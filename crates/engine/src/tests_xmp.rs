@@ -924,8 +924,12 @@ pub(crate) fn synthetic_dng_with(xmp: Option<&str>, metadata: lcc_meta::Metadata
 
 /// A synthetic Bayer DNG for denoise and cache tests.
 pub(crate) fn synthetic_dng_of(w: usize, h: usize, cfa: &str, data: Vec<u16>, xmp: Option<&str>, metadata: lcc_meta::Metadata) -> Vec<u8> {
+    synthetic_dng_cfa(w, h, lcc_raw::Cfa::bayer(cfa).unwrap(), data, xmp, metadata)
+}
+
+/// [`synthetic_dng_of`] for any colour filter array, Bayer or not (X-Trans).
+pub(crate) fn synthetic_dng_cfa(w: usize, h: usize, cfa: lcc_raw::Cfa, data: Vec<u16>, xmp: Option<&str>, metadata: lcc_meta::Metadata) -> Vec<u8> {
     use lcc_raw::*;
-    let cfa = Cfa::bayer(cfa).unwrap();
     let raw = RawImage {
         format: RawFormat::Dng,
         width: w,
