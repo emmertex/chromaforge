@@ -646,20 +646,35 @@ fn watermark_coverage(
 
 /// A watermark graphic, decoded once per file (and again when the file changes).
 pub(crate) fn watermark_logo(path: &str) -> Option<std::sync::Arc<Rgba8>> {
+    read_watermark_logo(path).ok()
+}
+
+/// [`watermark_logo`], or why the graphic can't be read or decoded.
+fn read_watermark_logo(path: &str) -> Result<std::sync::Arc<Rgba8>, String> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     static CACHE: Mutex<Option<HashMap<String, (std::time::SystemTime, Arc<Rgba8>)>>> = Mutex::new(None);
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).map_err(|e| format!("can't read {path}: {e}"))?;
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = c.get_or_insert_with(HashMap::new);
     if let Some((m, img)) = map.get(path)
         && *m == modified
     {
-        return Some(img.clone());
+        return Ok(img.clone());
     }
-    let img = Arc::new(read_graphic(path).ok()?);
+    let img = Arc::new(read_graphic(path)?);
     map.insert(path.to_string(), (modified, img.clone()));
-    Some(img)
+    Ok(img)
+}
+
+/// An export whose watermark is a graphic that can't be read is refused before anything is rendered or written: the
+/// files would otherwise go out without the watermark the user chose (a logo moved or renamed, a preset made on another
+/// computer, an imported `.lcexport` naming a path that isn't here).
+pub(crate) fn check_watermark_graphic(o: &ExportOptions) -> Result<(), String> {
+    let Some(path) = o.watermark.as_ref().map(|w| w.image.trim()).filter(|p| !p.is_empty()) else { return Ok(()) };
+    read_watermark_logo(path).map(|_| ()).map_err(|why| {
+        format!("the watermark graphic can't be used ({why}); choose it again in the watermark settings, or turn the watermark off, and export again")
+    })
 }
 
 /// A graphic file (a PNG with transparency, typically) as 8-bit sRGB with its alpha: the
@@ -1832,6 +1847,22 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
     r.map(|bytes| (bytes, None)).map_err(|e| e.to_string())
 }
 
+/// The warning for an AVIF file `name` written without metadata the policy included (`meta`): the AVIF writer embeds
+/// Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file. `None` for other formats, or
+/// when nothing was left out.
+fn avif_leaves_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
+    if o.format != ExportFormat::Avif {
+        return None;
+    }
+    let left = lcc_meta::exif_leaves_out(meta?);
+    (!left.is_empty()).then(|| {
+        format!(
+            "{name}: AVIF files hold no XMP metadata, so it was written without its {}; export as JPEG, TIFF, PNG, WebP or JPEG XL to keep them",
+            left.join(", ")
+        )
+    })
+}
+
 /// Apply the same file-size policy to ordinary JPEGs and complete HDR gain map JPEGs: `encode(q)`
 /// is the whole file of `img` at quality q, `fixed` of its bytes (metadata, profile, a gain map)
 /// don't change with q. Returns the file and, with a limit, the quality it was written at.
@@ -2285,7 +2316,9 @@ pub fn export_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalo
     let keywords = export_keywords(&m.keywords, catalog, o);
     out.keywords = keywords.flat;
     out.hierarchical_keywords = keywords.hierarchical;
-    out.capture_time = photo.captured.as_deref().and_then(DateTime::parse_iso);
+    // a capture time guessed from the file's date at import is the library's stand-in, never written as the photo's
+    // (as the sidecar writer does)
+    out.capture_time = photo.captured_stated().and_then(DateTime::parse_iso);
     out.rating = (photo.rating > 0).then_some(photo.rating as i8);
     // Pixels are exported upright: orientation is baked in.
     out.orientation = Some(lcc_meta::Orientation::Normal);
@@ -2579,6 +2612,7 @@ fn prepare_as(
     };
     let (full_px, long) = ((p.width as usize).saturating_mul(p.height as usize), p.width.max(p.height) as usize);
     let (work, weight) = if o.format.is_rendered() {
+        check_watermark_graphic(o)?;
         let (w, h) = output_size(p, o);
         let (nw, nh) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
@@ -3001,6 +3035,8 @@ impl PreparedExport {
                     None => encode_rendered_with_quality(&r, &opts, meta.as_ref())?,
                 };
                 lap("encode", &mut t);
+                let mut warnings = r.warnings.clone();
+                warnings.extend(avif_leaves_out(&opts, meta.as_ref(), &file_name));
                 Ok(Exported {
                     file_name,
                     bytes,
@@ -3009,7 +3045,7 @@ impl PreparedExport {
                     sidecars: Vec::new(),
                     gpu_fallback,
                     limit_quality,
-                    warnings: r.warnings.clone(),
+                    warnings,
                     video_file: None,
                 })
             }
