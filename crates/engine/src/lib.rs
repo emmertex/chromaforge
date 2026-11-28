@@ -2934,6 +2934,8 @@ mod tests_expand;
 #[cfg(test)]
 mod tests_export;
 #[cfg(test)]
+mod tests_export_batch;
+#[cfg(test)]
 mod tests_export_binning;
 #[cfg(test)]
 mod tests_export_new_files;

@@ -3408,8 +3408,30 @@ pub fn run_batch_cancellable(
     progress: &mut dyn FnMut(usize, &str) -> bool,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    run_batch_sharing(items, o, to, write, exists, stop_on_error, progress, cancel, &mut TakenNames::default())
+}
+
+/// [`run_batch_cancellable`] as one part of a larger run whose files are `taken` (an export with several presets runs
+/// photo by photo and preset by preset): the files written are added to it, and a file the run already wrote is never
+/// replaced, as within one batch.
+#[allow(clippy::too_many_arguments)]
+pub fn run_batch_sharing(
+    items: Vec<PreparedExport>,
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    exists: &dyn Fn(&str) -> bool,
+    stop_on_error: bool,
+    progress: &mut dyn FnMut(usize, &str) -> bool,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    taken: &mut TakenNames,
+) -> Result<Vec<serde_json::Value>, String> {
     let lanes = export_parallelism(items.len());
-    run_batch_with(items, &mut Placer::new(o, to, write, exists, stop_on_error), progress, lanes, cancel)
+    let mut placer = Placer::new(o, to, write, exists, stop_on_error);
+    placer.taken = std::mem::take(taken);
+    let r = run_batch_with(items, &mut placer, progress, lanes, cancel);
+    *taken = std::mem::take(&mut placer.taken);
+    r
 }
 
 /// [`export_batch`] with `lanes` photos side by side and nothing written (measurements, tests).
@@ -3971,11 +3993,36 @@ impl Queue {
 
 /// Where a batch's files go: each photo's path (destination folder, subfolder, conflict policy,
 /// sidecars, never an original) and its write, in batch order.
+/// The files an export run has written (main files and sidecars), compared as the volumes most photos land on compare
+/// names: ignoring case and Unicode form (APFS, HFS+, NTFS, exFAT and SMB shares all do), so `Harbour.jpg` and
+/// `harbour.jpg`, or an `é` composed and decomposed, are one file. A run never writes a second file over one it
+/// wrote: under Overwrite the second gets the next free name. On a case-sensitive volume that renames a file
+/// that could have kept its name; nothing is lost.
+#[derive(Default)]
+pub struct TakenNames(std::collections::HashSet<String>);
+
+impl TakenNames {
+    /// Whether the run wrote `path` (or a name the volume may take for the same file).
+    pub fn contains(&self, path: &str) -> bool {
+        self.0.contains(&Self::key(path))
+    }
+
+    pub fn extend(&mut self, paths: impl IntoIterator<Item = String>) {
+        self.0.extend(paths.into_iter().map(|p| Self::key(&p)));
+    }
+
+    /// `path` lower-cased and composed (NFC), as a case- and normalisation-insensitive volume compares it.
+    fn key(path: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        path.nfd().flat_map(char::to_lowercase).nfc().collect()
+    }
+}
+
 struct Placer<'a> {
     o: &'a ExportOptions,
     to: &'a Destination,
     single: bool,
-    taken: std::collections::HashSet<String>,
+    taken: TakenNames,
     out: Vec<serde_json::Value>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     exists: &'a dyn Fn(&str) -> bool,
