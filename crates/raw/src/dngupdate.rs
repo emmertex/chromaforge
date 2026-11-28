@@ -365,8 +365,8 @@ pub fn embedded_xmp(file: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(tiff.ifds.first().and_then(|i| i.bytes(t::XMP)).map(<[u8]>::to_vec))
 }
 
-/// Whether `ifd` is a preview a previous update of this app made.
-fn is_ours(ifd: &Ifd) -> bool {
+/// Whether `ifd` is a preview a previous update of this app made (the preview reader takes it first).
+pub(crate) fn is_ours(ifd: &Ifd) -> bool {
     ifd.u32(t::NEW_SUBFILE_TYPE) == Some(1)
         && ifd.string(PREVIEW_APPLICATION_NAME).is_some_and(|s| s.trim_end_matches('\0').trim() == lcc_brand::DISPLAY_NAME)
 }
@@ -1061,6 +1061,56 @@ mod tests {
             file[pos..pos + 2].copy_from_slice(&280u16.to_le_bytes());
         }
         (file, strip)
+    }
+
+    /// A camera DNG with the raw in a sub-directory and a 64 × 48 camera JPEG preview in another.
+    fn camera_with_preview() -> Vec<u8> {
+        use lcc_tiff::Value;
+        use lcc_tiff::writer::{IfdBuilder, ImageData, TiffWriter};
+        let mut raw = IfdBuilder::new();
+        raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]))
+            .set(t::IMAGE_WIDTH, Value::Long(vec![16]))
+            .set(t::IMAGE_LENGTH, Value::Long(vec![12]))
+            .set(t::BITS_PER_SAMPLE, Value::Short(vec![16]))
+            .set(t::COMPRESSION, Value::Short(vec![1]))
+            .set(t::PHOTOMETRIC, Value::Short(vec![32803]))
+            .set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+        raw.set_image(ImageData::Strips { rows_per_strip: 12, strips: vec![vec![7u8; 16 * 12 * 2]] });
+        let mut camera = IfdBuilder::new();
+        camera
+            .set(t::NEW_SUBFILE_TYPE, Value::Long(vec![1]))
+            .set(t::IMAGE_WIDTH, Value::Long(vec![64]))
+            .set(t::IMAGE_LENGTH, Value::Long(vec![48]))
+            .set(t::BITS_PER_SAMPLE, Value::Short(vec![8, 8, 8]))
+            .set(t::COMPRESSION, Value::Short(vec![t::compression::JPEG]))
+            .set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::YCBCR]))
+            .set(t::SAMPLES_PER_PIXEL, Value::Short(vec![3]));
+        camera.set_image(ImageData::Strips { rows_per_strip: 48, strips: vec![jpeg(64, 48)] });
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![1]))
+            .set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]))
+            .set(t::MAKE, Value::Ascii("Test camera maker".into()))
+            .set(t::SOFTWARE, Value::Ascii("LEICA Q2 1.0".into()));
+        ifd0.add_sub_ifd(raw).add_sub_ifd(camera);
+        TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).expect("writes")
+    }
+
+    /// After Update DNG the app shows the preview it wrote (the photo as edited), not the larger camera preview kept
+    /// beside it (the photo as shot), whenever its own is large enough for what is asked.
+    #[test]
+    fn the_updated_preview_is_shown_before_a_larger_camera_preview() {
+        let size = |j: Option<Vec<u8>>| j.and_then(|j| jpeg_frame(&j).ok()).map(|f| (f.width, f.height));
+        let file = camera_with_preview();
+        assert_eq!(size(crate::embedded_preview(&file)), Some((64, 48)), "before: the camera's");
+        let done = update(&file, &jpeg(32, 24), XMP).expect("updates").bytes;
+        assert_eq!(Tiff::parse(&done).expect("parses").ifds[0].sub_ifds.len(), 3, "the camera preview is kept");
+        assert_eq!(size(crate::embedded_preview(&done)), Some((32, 24)), "ours");
+        assert_eq!(size(crate::embedded_preview_covering(&done, 24)), Some((32, 24)));
+        assert_eq!(size(crate::embedded_preview_covering(&done, 32)), Some((32, 24)), "a long edge of exactly what is asked");
+        assert_eq!(size(crate::embedded_preview_covering(&done, 33)), Some((64, 48)), "larger than ours: the camera's");
+        // a second update replaces ours, and it is still the one shown
+        let again = update(&done, &jpeg(40, 30), XMP).expect("updates").bytes;
+        assert_eq!(size(crate::embedded_preview(&again)), Some((40, 30)));
     }
 
     /// The protected set covers what a camera DNG references below IFD0 (the raw's directory and strip, the Exif
