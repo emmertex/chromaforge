@@ -63,6 +63,7 @@ pub fn search(app: &mut LccApp, q: &str) -> Result<Value, String> {
 /// The online geocoder (Nominatim) for `q`, with consent: `map.search {online: true}`, the last
 /// step of `search`, and the saved-location list's "Search online for …" row (so a place that
 /// shares its name with saved locations can still be looked up).
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub fn search_online(app: &mut LccApp, q: &str) -> Result<Value, String> {
     let q = q.trim();
     app.map.location_matches.clear();

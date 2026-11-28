@@ -122,3 +122,102 @@ fn a_dng_whose_new_file_reads_back_different_is_left_as_it_was() {
     assert_eq!(ok["updated"].as_array().map(Vec::len), Some(1), "{ok}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A virtual copy shares its master's file; its edits live only in the catalog. Updating it must not write the
+/// copy's XMP and render into the master's original (every other writer of files refuses virtual copies): the copy
+/// is skipped with the reason, and with only copies selected the command is not available.
+#[test]
+fn a_virtual_copy_never_writes_into_its_masters_dng() {
+    let (mut s, dir, file) = with_dng("dng-update-copy", &synthetic_dng_with(None, lcc_meta::Metadata::default()));
+    let master = s.catalog.photos().next().unwrap().id;
+    s.execute("photo.virtualCopy", &json!({"ids": [master.0]})).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(master)).expect("a virtual copy").id;
+    s.execute("photo.rate", &json!({"ids": [copy.0], "rating": 5})).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    // named: refused, the file untouched
+    let e = s.execute("photo.updateDngPreview", &json!({"ids": [copy.0]})).unwrap_err().to_string();
+    assert!(e.contains("virtual copy"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the master's DNG is left byte for byte");
+    // selected: the menu item is not available
+    s.selection.ids = vec![copy];
+    s.selection.active = Some(copy);
+    let e = s.execute("photo.updateDngPreview", &json!({})).unwrap_err();
+    assert!(matches!(e, crate::EngineError::Disabled(..)), "{e:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    // master and copy together: the master's own edit is written, once; the copy is skipped
+    s.execute("photo.rate", &json!({"ids": [master.0], "rating": 2})).unwrap();
+    let r = s.execute("photo.updateDngPreview", &json!({"ids": [master.0, copy.0]})).unwrap();
+    let ids = |k: &str| r[k].as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!((ids("updated"), ids("skipped"), ids("failed")), (vec![master.0], vec![copy.0], vec![]), "{r}");
+    assert!(r["skipped"][0]["reason"].as_str().unwrap().contains("virtual copy"), "{r}");
+    let xmp = xmp_of(&std::fs::read(&file).unwrap());
+    assert!(xmp.contains("Rating=\"2\"") || xmp.contains("<xmp:Rating>2<"), "the master's rating: {xmp}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two catalog records of one file (whatever made them) rewrite it once: the first named; the other is skipped.
+#[test]
+fn one_file_is_updated_once_however_many_photos_name_it() {
+    let (mut s, dir, _file) = with_dng("dng-update-same-file", &synthetic_dng_with(None, lcc_meta::Metadata::default()));
+    let first = s.catalog.photos().next().unwrap().id;
+    let mut twin = (**s.catalog.photo(first).unwrap()).clone();
+    twin.id = s.catalog.alloc_photo_id();
+    let second = twin.id;
+    s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(twin) }).unwrap();
+    let r = s.execute("photo.updateDngPreview", &json!({"ids": [first.0, second.0]})).unwrap();
+    assert_eq!(r["updated"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["skipped"][0]["id"].as_u64(), Some(second.0), "{r}");
+    assert!(r["skipped"][0]["reason"].as_str().unwrap().contains("same file"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Run the update of the one photo in `s` while `meanwhile` happens to its file (another program, during the render).
+fn update_while(s: &mut Session, meanwhile: impl Fn(&std::path::Path) + 'static) -> crate::Result<Value> {
+    crate::dng_update::WHILE_RENDERING.with(|h| *h.borrow_mut() = Some(Box::new(meanwhile)));
+    let r = s.execute("photo.updateDngPreview", &json!({}));
+    crate::dng_update::WHILE_RENDERING.with(|h| *h.borrow_mut() = None);
+    r
+}
+
+/// Another program changes the DNG while its preview renders, keeping its size and modification time (as
+/// `exiftool -P` does, or within a volume's timestamp granularity): the update leaves that program's change alone.
+/// (Length and modification time alone used to be the check; removing it failed no test.)
+#[test]
+fn a_dng_changed_while_it_renders_is_left_alone_even_at_the_same_size_and_time() {
+    let original = synthetic_dng_with(None, lcc_meta::Metadata::default());
+    let (mut s, dir, file) = with_dng("dng-update-changed", &original);
+    let theirs = {
+        let mut b = original.clone();
+        let last = b.len() - 1;
+        b[last] ^= 0xff;
+        b
+    };
+    let edit = theirs.clone();
+    let e = update_while(&mut s, move |p| {
+        let mtime = std::fs::metadata(p).unwrap().modified().unwrap();
+        std::fs::write(p, &edit).unwrap();
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(mtime).unwrap();
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("changed"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), theirs, "the other program's change is kept");
+    // a plain change (another length) too
+    let longer = [original.as_slice(), b"more"].concat();
+    let edit = longer.clone();
+    assert!(update_while(&mut s, move |p| std::fs::write(p, &edit).unwrap()).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), longer);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A DNG moved or deleted while its preview renders is not brought back at its old path.
+#[test]
+fn a_dng_removed_while_it_renders_is_not_recreated() {
+    let (mut s, dir, file) = with_dng("dng-update-removed", &synthetic_dng_with(None, lcc_meta::Metadata::default()));
+    let moved = dir.join("moved.dng");
+    let to = moved.clone();
+    let e = update_while(&mut s, move |p| std::fs::rename(p, &to).unwrap()).unwrap_err();
+    assert!(!file.exists(), "the file was recreated at its old path: {e}");
+    assert!(moved.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

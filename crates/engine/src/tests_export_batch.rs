@@ -52,7 +52,7 @@ fn a_batch_never_writes_two_files_a_volume_takes_for_one() {
     for conflict in [Conflict::Overwrite, Conflict::Unique] {
         let out = dir.join(format!("out-{conflict:?}"));
         std::fs::create_dir_all(&out).unwrap();
-        let to = Destination { dir: out.to_string_lossy().into(), exact: None };
+        let to = Destination::on_disk(out.to_string_lossy().into(), None);
         let o = ExportOptions { naming: "{name}".into(), conflict, ..Default::default() };
         let files = crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &|p| Path::new(p).exists()).unwrap();
         let reported: Vec<String> = files.iter().filter_map(|f| f["path"].as_str()).map(str::to_string).collect();

@@ -27,7 +27,9 @@ use crate::json_ext::JsonExt as _;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use lcc_engine::cmd::edit_in::editor::{self, EditorEvent, Watched};
+#[cfg(not(target_arch = "wasm32"))]
+use lcc_engine::cmd::edit_in::editor;
+use lcc_engine::cmd::edit_in::editor::{EditorEvent, Watched};
 use serde_json::{Value, json};
 
 use crate::LccApp;
@@ -381,6 +383,7 @@ pub(crate) fn after_command(app: &mut LccApp, id: &str, r: &Value) {
 
 /// What the editor threads report.
 #[derive(Debug)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum Msg {
     Event(EditorEvent),
     /// The editor process exited.
@@ -393,6 +396,7 @@ enum Msg {
 /// Files out for editing and the editor threads' mailbox.
 struct RoundTrip {
     watched: Watched,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     tx: std::sync::mpsc::Sender<Msg>,
     rx: std::sync::mpsc::Receiver<Msg>,
     /// Control ports with a live event subscription.
@@ -944,6 +948,7 @@ fn run_preset_inner(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         if let Some(a) = &action {
             args.extend(a.args.iter().cloned());
         }
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
         if let Some(c) = &pr.control {
             #[cfg(not(target_arch = "wasm32"))]
             for (path, reload) in &files {

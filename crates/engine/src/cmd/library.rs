@@ -195,6 +195,7 @@ fn not_browsed(s: &Session, ids: Vec<PhotoId>, c: &str) -> Result<Vec<PhotoId>> 
 /// After a batch of an import was committed: the album (a new one named `album_name` when there
 /// is no `album` and something was imported) gets the photos. Returns the report as JSON (with
 /// `album`).
+#[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
 pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, mut album: Option<u64>, album_name: Option<&str>) -> Result<Value> {
     let mut report = serde_json::to_value(report).unwrap_or_default();
     // photos an import restored from Recently Deleted take part like new ones (album, selection)
