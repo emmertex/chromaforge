@@ -141,10 +141,12 @@ fn release_page(version: &str) -> String {
     format!("{repo}/releases/tag/v{}", plain(version))
 }
 
-/// The bundle's `CFBundleShortVersionString`: the release's `major.minor.patch` (packaging drops
-/// a prerelease suffix there, and keeps the full version in `AppFullVersion`).
+/// The bundle's `CFBundleShortVersionString`: the release's version up to its first `-` (a
+/// prerelease suffix is dropped there; the full version is in `AppFullVersion`). The same rule as
+/// the packaging that writes it (`packaging/env.sh`'s `short_version`, rendered into
+/// `packaging/macos/Info.plist.in`), which a test here runs.
 fn short_version(version: &str) -> &str {
-    plain(version).split(['-', '+']).next().unwrap_or_default()
+    plain(version).split('-').next().unwrap_or_default()
 }
 
 /// A disk image mounted read-only at a fresh folder; detached and the folder removed on drop.
@@ -291,17 +293,27 @@ fn check_version(bundle: &Path, version: &str) -> Result<(), UpdateError> {
         return Err(unreadable(tool_error(&out.stderr)));
     }
     let xml = String::from_utf8_lossy(&out.stdout);
-    let found = plist_string(&xml, "CFBundleShortVersionString").ok_or_else(|| unreadable("it names no version".into()))?;
+    check_plist(&xml, version)?;
+    check_system(&xml, system_version().as_deref())
+}
+
+/// The new bundle's Info.plist (`xml`) names the release's `version`: its
+/// `CFBundleShortVersionString` and its `AppFullVersion` (a prerelease shares its short version
+/// with the release: the full one tells them apart). The packaging writes both from one version; a
+/// plist without either, or with a full version this can't read, is not a release of this app.
+fn check_plist(xml: &str, version: &str) -> Result<(), UpdateError> {
+    let not_ours =
+        |why: &str| UpdateError::Install(format!("the new version's Info.plist {why}; the disk image is damaged or not a release of this app"));
+    let found = plist_string(xml, "CFBundleShortVersionString").ok_or_else(|| not_ours("names no version"))?;
     let want = short_version(version);
     if found != want {
         return Err(UpdateError::Install(format!("the disk image holds version {found}, not {want} as the release says; it was not installed")));
     }
-    check_system(&xml, system_version().as_deref())?;
-    // a prerelease shares its short version with the release: the full one tells them apart
-    if let Some(full) = plist_string(&xml, "AppFullVersion")
-        && let (Ok(have), Ok(want)) = (Version::parse(&full), Version::parse(version))
-        && have.to_text() != want.to_text()
-    {
+    let full = plist_string(xml, "AppFullVersion").ok_or_else(|| not_ours("names no full version (AppFullVersion)"))?;
+    let have = Version::parse(&full).map_err(|_| not_ours(&format!("names a full version that can't be read ({full})")))?;
+    let want = Version::parse(version)
+        .map_err(|_| UpdateError::Install(format!("the release's version {version} can't be read; the update was not installed")))?;
+    if have.to_text() != want.to_text() {
         return Err(UpdateError::Install(format!(
             "the disk image holds version {}, not {} as the release says; it was not installed",
             have.to_text(),
@@ -545,6 +557,7 @@ mod tests {
              <plist version=\"1.0\">\n<dict>\n\
              \x20 <key>CFBundleIdentifier</key>\n  <string>{}</string>\n\
              \x20 <key>CFBundleShortVersionString</key>\n  <string>{short}</string>\n\
+             \x20 <key>AppFullVersion</key>\n  <string>{short}</string>\n\
              </dict>\n</plist>\n",
             lcc_brand::APP_ID
         )
@@ -928,7 +941,7 @@ mod tests {
         let dmg = image(&s, |root| {
             let new = root.join(app_name());
             fake_app(&new, None, "new");
-            let plist = info_plist(RELEASE).replace("</dict>", "  <key>AppFullVersion</key>\n  <string>1.2.3-rc.1</string>\n</dict>");
+            let plist = info_plist(RELEASE).replace("<string>1.2.3</string>\n</dict>", "<string>1.2.3-rc.1</string>\n</dict>");
             std::fs::write(new.join("Contents/Info.plist"), plist).expect("Info.plist");
         });
         let (r, launched) = run(&dmg, Some(&app), "1.2.3-rc.2");
@@ -938,6 +951,68 @@ mod tests {
         assert!(launched.is_empty());
         assert!(leftovers(&s.apps()).is_empty(), "nothing should be left behind: {:?}", leftovers(&s.apps()));
         assert_unmounted(&s);
+    }
+
+    /// The full version tells a prerelease from the release it precedes: a plist without it, or
+    /// with one that can't be read, is not a release of this app (no check is skipped).
+    #[test]
+    fn a_plist_without_a_readable_full_version_is_refused() {
+        let with = |full: Option<&str>| {
+            let plist = info_plist(RELEASE);
+            let start = plist.find("  <key>AppFullVersion</key>").expect("the helper writes it");
+            let end = start + plist[start..].find("</string>\n").expect("its value") + "</string>\n".len();
+            match full {
+                Some(v) => format!("{}  <key>AppFullVersion</key>\n  <string>{v}</string>\n{}", &plist[..start], &plist[end..]),
+                None => format!("{}{}", &plist[..start], &plist[end..]),
+            }
+        };
+        assert!(check_plist(&with(Some(RELEASE)), RELEASE).is_ok());
+        let err = check_plist(&with(None), RELEASE).expect_err("no full version");
+        assert!(err.to_string().contains("AppFullVersion"), "{err}");
+        assert!(check_plist(&with(Some("one point two")), RELEASE).is_err(), "an unreadable full version");
+        assert!(check_plist(&with(Some("1.2.3-rc.1")), RELEASE).is_err(), "a prerelease of the release");
+        assert!(check_plist(&with(Some("1.2.3")), "1.2.3-rc.1").is_err(), "the release, for its prerelease");
+        assert!(check_plist(&with(Some(RELEASE)), "v1.2.3").is_ok(), "a tag's leading v");
+    }
+
+    /// The real template, rendered by the real packaging (`packaging/env.sh`'s `brand_render`, as
+    /// `packaging/macos/package.sh` does), names the version this check expects: each derivation of
+    /// the short version agrees with the others, and the full version is there.
+    #[test]
+    fn the_packaged_info_plist_names_the_version_the_update_check_expects() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !Path::new("/bin/bash").is_file() {
+            lcc_testkit::skip!(System, "no /bin/bash to run the packaging's renderer");
+            return;
+        }
+        let s = Scratch::new("render");
+        let render = |version: &str| -> String {
+            let out = s.0.join(format!("Info {version}.plist"));
+            let run = Command::new("/bin/bash")
+                .arg("-c")
+                .arg(". packaging/env.sh && brand_render packaging/macos/Info.plist.in \"$1\"")
+                .arg("render")
+                .arg(&out)
+                .current_dir(&root)
+                .env("PACKAGE_VERSION", version)
+                .env("DIST", s.0.join("dist"))
+                .env("BUILD_SHA", "0000000")
+                .env("BUILD_DATE", "2026-01-01")
+                .env_remove("BRAND_FILE")
+                .output()
+                .expect("bash runs");
+            assert!(run.status.success(), "brand_render failed: {}", String::from_utf8_lossy(&run.stderr));
+            std::fs::read_to_string(&out).expect("rendered")
+        };
+        for version in ["1.2.3", "26.48.2", "1.2.3-rc.1", "2.0.0-beta.2+build.7", "1.2.3+build.5"] {
+            let xml = render(version);
+            check_plist(&xml, version).unwrap_or_else(|e| panic!("{version}: {e}"));
+            check_plist(&xml, &format!("v{version}")).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            assert_eq!(plist_string(&xml, "CFBundleVersion").as_deref(), Some(short_version(version)), "{version}");
+        }
+        let rc1 = render("1.2.3-rc.1");
+        assert!(check_plist(&rc1, "1.2.3-rc.2").is_err() && check_plist(&rc1, "1.2.3").is_err());
+        assert!(check_plist(&render("1.2.3"), "1.2.4").is_err());
     }
 
     #[test]
