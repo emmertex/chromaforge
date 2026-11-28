@@ -57,7 +57,7 @@ fn an_unreadable_watermark_graphic_refuses_the_export() {
         let out = dir.join(format!("out-{i}"));
         let wm = Watermark { image: graphic.to_string_lossy().into(), ..Watermark::default() };
         let o = ExportOptions { watermark: Some(wm), resize: Some(crate::export::Resize::long_edge(64)), ..Default::default() };
-        let to = Destination { dir: out.to_string_lossy().into(), exact: None };
+        let to = Destination::on_disk(out.to_string_lossy().into(), None);
         let r = crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &|p| Path::new(p).exists());
         let written = std::fs::read_dir(&out).map(|d| d.count()).unwrap_or(0);
         if works {
@@ -75,7 +75,7 @@ fn an_unreadable_watermark_graphic_refuses_the_export() {
         resize: Some(crate::export::Resize::long_edge(64)),
         ..Default::default()
     };
-    let to = Destination { dir: out.to_string_lossy().into(), exact: None };
+    let to = Destination::on_disk(out.to_string_lossy().into(), None);
     assert!(crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &|p| Path::new(p).exists()).is_ok());
 }
 

@@ -9,7 +9,6 @@ description = "Geom (L0)"
 workspace = true
 
 [dependencies]
-lcc-brand = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
