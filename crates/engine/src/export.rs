@@ -1618,7 +1618,11 @@ impl ExportOptions {
         let base = if self.naming.trim().is_empty() { "{name}" } else { self.naming.as_str() };
         let n = seq + self.start_number.max(1) as usize - 1;
         let base = crate::rename::fill_texts(base, &|l| self.texts.get(l).cloned());
-        let name = crate::rename::expand_tokens(&base, p, n, 3).replace("{custom}", self.custom_text.trim());
+        // `{custom}` is one of the expansion's tokens, so its text counts toward the expansion's cap
+        // however often the template repeats it; like a `{text:…}` text, it is at most `MAX_TEXT` characters
+        let custom: String = self.custom_text.trim().chars().take(crate::rename::MAX_TEXT).collect();
+        let custom_token = |token: &str, _: Option<&str>, _: &str| (token == "custom").then(|| custom.clone());
+        let name = crate::rename::expand_tokens_with(&base, p, n, 3, &custom_token);
         let mut name = portable_stem(&name);
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         // the catalog's own file name is cleaned like the expansion: a supplied catalog may hold separators
@@ -5305,6 +5309,32 @@ mod tests {
         // nothing left after expanding: the original name
         p.meta.title.clear();
         assert_eq!(o("{title}").file_name_for(&p, 1), "DSC_0815.jpg");
+    }
+
+    /// A template's custom text counts toward the expansion's length cap however often the
+    /// template repeats `{custom}`, and is at most `MAX_TEXT` characters, used as typed (its own
+    /// braces aren't expanded again). Hostile texts and templates give a name, never a panic.
+    #[test]
+    fn custom_text_stays_within_the_name_length_cap() {
+        use crate::rename::{MAX_EXPANDED_BYTES, MAX_TEXT};
+        let p = named("a.jpg");
+        let o = |naming: String, custom_text: String| ExportOptions { naming, custom_text, ..Default::default() };
+        let name = o("{custom}".repeat(1000), "x".repeat(4096)).file_name_for(&p, 1);
+        assert!(name.len() <= MAX_EXPANDED_BYTES + ".jpg".len(), "a name of {} bytes (cap {MAX_EXPANDED_BYTES})", name.len());
+        assert_eq!(o("{custom}-{seq}".into(), "y".repeat(500)).file_name_for(&p, 1), format!("{}-001.jpg", "y".repeat(MAX_TEXT)));
+        assert_eq!(o("{custom}".into(), "  Trip {name} ".into()).file_name_for(&p, 1), "Trip {name}.jpg");
+        assert_eq!(o("{Custom}_{name}".into(), "Trip".into()).file_name_for(&p, 1), "Trip_a.jpg", "tokens ignore case");
+        for (naming, custom) in [
+            ("{custom}".repeat(200_000), "é".repeat(MAX_TEXT * 4)),
+            ("{custom}{".repeat(10_000), "{custom}".repeat(500)),
+            ("{custom}".into(), "\0/\\:*?\"<>|\u{7}".repeat(300)),
+            ("{custom}".into(), String::new()),
+            ("{custom}".into(), " ".repeat(10_000)),
+            ("{custom:5}{text:{custom}}".into(), "z".into()),
+        ] {
+            let name = o(naming.clone(), custom).file_name_for(&p, 1);
+            assert!(name.len() <= MAX_EXPANDED_BYTES + ".jpg".len() && !name.contains(['/', '\\', '\0']), "{} bytes", name.len());
+        }
     }
 
     #[test]
