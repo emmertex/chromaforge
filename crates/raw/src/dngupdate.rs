@@ -324,11 +324,6 @@ fn read_head(file: &[u8]) -> Result<Head> {
     Ok(Head { layout: l, ifd0, entries, next })
 }
 
-/// Whether a software name is one of Adobe's (Lightroom, Camera Raw, the DNG Converter, Photoshop).
-fn adobe_software(s: &str) -> bool {
-    s.to_ascii_lowercase().contains("adobe")
-}
-
 /// The structure checks shared by [`check`] and [`update`]: the file as parsed, its head.
 fn inspect(file: &[u8]) -> Result<(Tiff, Head)> {
     let head = read_head(file)?;
@@ -341,8 +336,9 @@ fn inspect(file: &[u8]) -> Result<(Tiff, Head)> {
     if version.first() != Some(&1) {
         return Err(unsupported("its DNG version is not 1.x"));
     }
+    // every directory, not only the first: a converter may name itself in a sub-directory or the Exif one
     for ifd in tiff.all_ifds() {
-        if ifd.string(t::SOFTWARE).is_some_and(|s| adobe_software(&s)) {
+        if ifd.string(t::SOFTWARE).is_some_and(|s| crate::software::adobe_word(&s).is_some()) {
             return Err(unsupported("it was written by Adobe software, which keeps its own preview and metadata consistent: update it there"));
         }
     }
@@ -1048,6 +1044,42 @@ mod tests {
 
     /// Hostile input: every truncation of a valid DNG and a flip of each header / directory byte gives
     /// an error or a file that still parses, never a panic and never a result that fails its own check.
+    /// A minimal DNG whose first directory names `ifd0_software` and whose raw sub-directory, or its Exif directory,
+    /// names `elsewhere`.
+    fn dng_with_software(ifd0_software: &str, elsewhere: &str, in_exif: bool) -> Vec<u8> {
+        use lcc_tiff::{IfdBuilder, TiffWriter, Value};
+        let mut ifd0 = IfdBuilder::new()
+            .with(t::NEW_SUBFILE_TYPE, Value::Long(vec![1]))
+            .with(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]))
+            .with(t::SOFTWARE, Value::Ascii(ifd0_software.into()));
+        let mut sub = IfdBuilder::new().with(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+        if in_exif {
+            ifd0.set_child(t::EXIF_IFD, IfdBuilder::new().with(t::SOFTWARE, Value::Ascii(elsewhere.into())));
+        } else {
+            sub.set(t::SOFTWARE, Value::Ascii(elsewhere.into()));
+        }
+        ifd0.add_sub_ifd(sub);
+        TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).expect("writes")
+    }
+
+    /// Adobe software is told by camdb's list of its names, in any directory: a camera DNG that a converter names in
+    /// a sub-directory or the Exif one, or one naming Lightroom or Camera Raw without the word "Adobe", is refused.
+    #[test]
+    fn adobe_software_is_refused_by_any_of_its_names_in_any_directory() {
+        let camera = "LEICA Q2 1.0";
+        assert!(check(&dng_with_software(camera, camera, false)).is_ok(), "{:?}", check(&dng_with_software(camera, camera, false)));
+        for name in ["Adobe Photoshop Lightroom Classic 13.0 (Macintosh)", "Lightroom 6.14", "Camera Raw 16.0", "DNG Converter 15.2"] {
+            for (file, where_) in [
+                (dng_with_software(name, camera, false), "first directory"),
+                (dng_with_software(camera, name, false), "sub-directory"),
+                (dng_with_software(camera, name, true), "Exif directory"),
+            ] {
+                let e = check(&file).expect_err("refused").to_string();
+                assert!(e.contains("Adobe"), "{name} in the {where_}: {e}");
+            }
+        }
+    }
+
     #[test]
     fn damaged_files_never_panic() {
         let good = dng(ByteOrder::Little);
