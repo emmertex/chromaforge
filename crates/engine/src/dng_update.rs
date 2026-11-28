@@ -16,7 +16,7 @@
 
 use std::path::Path;
 
-use lcc_catalog::{PhotoId, Source};
+use lcc_catalog::{Op, PhotoId, Source};
 use lcc_geom::Orientation;
 use serde_json::{Value, json};
 
@@ -75,6 +75,8 @@ pub struct Done {
     pub preview: (u32, u32),
     /// Previews of this app's that were replaced.
     pub replaced: usize,
+    /// The content hash of the file now on disk ([`lcc_preview::hash_bytes`], as import computes it).
+    pub content_hash: String,
 }
 
 /// Why a file was left as it was: not a DNG (`skipped`), or refused / failed (`error`).
@@ -257,7 +259,12 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
         std::io::ErrorKind::NotFound => "the file was moved or deleted while its preview was being made; nothing was written".to_string(),
         _ => format!("{}: {e}", item.path),
     })?;
-    Ok(Done { bytes: made.bytes.len() as u64, preview: made.preview_size, replaced: made.replaced_previews })
+    Ok(Done {
+        bytes: made.bytes.len() as u64,
+        preview: made.preview_size,
+        replaced: made.replaced_previews,
+        content_hash: lcc_preview::hash_bytes(&made.bytes).to_string(),
+    })
 }
 
 /// The orientation a reader applies to `dng`'s previews: the one the app's own embedded-preview reader uses
@@ -281,10 +288,13 @@ fn preview_jpeg(upright: &lcc_raster::Rgba8, turn: Orientation, jpeg: &ExportOpt
 pub fn finish(s: &mut Session, done: Vec<Updated>, cancelled: bool) -> Result<Value> {
     let single = done.len() == 1 && !cancelled;
     let (mut updated, mut skipped, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut facts = Vec::new();
     for u in done {
         match u.result {
             Ok(d) => {
-                s.media.forget(u.id);
+                for id in describe_rewritten(s, u.id, &u.path, &d, &mut facts) {
+                    s.media.forget(id);
+                }
                 updated.push(
                     json!({"id": u.id.0, "path": u.path, "bytes": d.bytes, "preview": [d.preview.0, d.preview.1], "replacedPreviews": d.replaced}),
                 );
@@ -294,7 +304,34 @@ pub fn finish(s: &mut Session, done: Vec<Updated>, cancelled: bool) -> Result<Va
             Err(Refusal::Error(e)) => failed.push(json!({"id": u.id.0, "name": u.name, "error": e})),
         }
     }
+    // the file was rewritten, which no undo takes back: the catalog's record of it follows, as bookkeeping
+    if !facts.is_empty() {
+        s.apply_system(Op::Batch { ops: facts })?;
+    }
     Ok(json!({"updated": updated, "skipped": skipped, "failed": failed, "cancelled": cancelled}))
+}
+
+/// The ops that make the catalog describe the file `d` rewrote at `path` (its size and content hash, as Reload records
+/// them; Find Missing, duplicate detection and Same Content match on them), for photo `id` and every photo sharing that
+/// file ([`crate::cmd::convert::shares_reload_source`]: its virtual copies), appended to `ops`; returns those photos.
+/// A content hash's `:dup` mark (a duplicate imported on purpose) is kept. The SHA-1 is left as it is, as Reload
+/// leaves it: one not yet known is filled from the new file by the background back-fill.
+fn describe_rewritten(s: &Session, id: PhotoId, path: &str, d: &Done, ops: &mut Vec<Op>) -> Vec<PhotoId> {
+    let Some(ph) = s.catalog.photo(id).filter(|p| matches!(&p.source, Source::File { path: at } if at == path)) else { return Vec::new() };
+    let family: Vec<&lcc_catalog::Photo> = s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, ph)).map(|p| &**p).collect();
+    for p in &family {
+        let mark = p.content_hash.as_deref().map_or("", |h| h.get(crate::sync::base_hash(h).len()..).unwrap_or_default());
+        ops.push(Op::SetContent {
+            id: p.id,
+            width: p.width,
+            height: p.height,
+            file_size: d.bytes,
+            content_hash: Some(format!("{}{mark}", d.content_hash)),
+            preview_only: p.preview_only.clone(),
+            preview_checked: p.preview_checked.clone(),
+        });
+    }
+    family.iter().map(|p| p.id).collect()
 }
 
 /// `photo.updateDngPreview` all in one go (a batch shows in the activity stack and can be cancelled

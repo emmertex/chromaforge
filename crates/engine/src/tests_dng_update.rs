@@ -281,3 +281,47 @@ fn the_updated_preview_of_a_turned_dng_shows_upright() {
         );
     }
 }
+
+/// After the rewrite the catalog describes the file on disk: its size and content hash (Find Missing's size filter,
+/// duplicate detection and Same Content match on them), for the photo and its virtual copies, which share the file.
+/// The SHA-1 is left as it was, as Reload leaves it (what it should be after the bytes change is an open question).
+#[test]
+fn the_catalog_describes_the_rewritten_file() {
+    let (mut s, _dir, file) = with_dng("dng-facts", &synthetic_dng_with(None, lcc_meta::Metadata::default()));
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(id)).expect("a virtual copy").id;
+    let (size_before, sha1_before) = (s.catalog.photo(id).unwrap().file_size, s.catalog.photo(id).unwrap().sha1.clone());
+    let facts = |s: &Session, id| s.catalog.photo(id).map(|p| (p.file_size, p.content_hash.clone()));
+    for long_edge in [256, 1024] {
+        s.execute("photo.updateDngPreview", &json!({"ids": [id.0], "longEdge": long_edge})).unwrap();
+        let on_disk = std::fs::read(&file).unwrap();
+        // as a fresh import would describe it
+        let probe = crate::files::probe_bytes("shot.dng", &on_disk).unwrap();
+        assert_eq!(probe.file_size, on_disk.len() as u64);
+        assert_ne!(probe.file_size, size_before, "fixture: the update changed the file's length");
+        for who in [id, copy] {
+            assert_eq!(facts(&s, who), Some((probe.file_size, probe.content_hash.clone())), "photo {who:?} (long edge {long_edge})");
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().sha1, sha1_before, "the SHA-1 is left as Reload leaves it");
+    }
+    // a duplicate imported on purpose keeps its mark
+    let p = s.catalog.photo(id).unwrap().clone();
+    s.apply_system(lcc_catalog::Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: Some("0:dup7".into()),
+        preview_only: p.preview_only.clone(),
+        preview_checked: p.preview_checked.clone(),
+    })
+    .unwrap();
+    s.execute("photo.updateDngPreview", &json!({"ids": [id.0], "longEdge": 512})).unwrap();
+    let probe = crate::files::probe_bytes("shot.dng", &std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, probe.content_hash.map(|h| format!("{h}:dup7")));
+    // the record follows the file, which no undo takes back
+    let size_now = s.catalog.photo(id).unwrap().file_size;
+    let _ = s.execute("edit.undo", &json!({}));
+    assert_eq!(s.catalog.photo(id).unwrap().file_size, size_now, "an undo put back the old file's size");
+}
