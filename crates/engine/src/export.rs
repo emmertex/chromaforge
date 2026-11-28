@@ -34,6 +34,40 @@ fn lap(what: &str, t: &mut Option<std::time::Instant>) {
 /// The error of a photo whose export was cancelled before it was done ([`PreparedExport::run_until`]).
 pub const CANCELLED: &str = "export cancelled";
 
+/// How much of an Original's (or a DNG export's) file is read between two cancel checks.
+const SOURCE_READ_CHUNK: u64 = 8 << 20;
+
+/// The whole file at `path` (the source of an Original or DNG export), read in
+/// [`SOURCE_READ_CHUNK`] pieces with `check` before each, so a cancelled export stops within a
+/// large file (a movie) rather than after it. Its buffer is reserved for the file's size
+/// fallibly ([`source_buffer`]): a file larger than memory allows is an error, not an abort.
+fn read_source_file(path: &str, check: &dyn Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let len = f.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    let mut bytes = source_buffer(path, len)?;
+    loop {
+        check()?;
+        let n = (&mut f).take(SOURCE_READ_CHUNK).read_to_end(&mut bytes).map_err(|e| format!("{path}: {e}"))?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        if bytes.len() as u64 > len {
+            return Err(format!("{path}: the file grew while it was being exported; export it again"));
+        }
+    }
+}
+
+/// An empty buffer with room for a `len`-byte file at `path`, or an error saying the file is too
+/// large to export from memory, when that room can't be had.
+fn source_buffer(path: &str, len: u64) -> Result<Vec<u8>, String> {
+    let too_large = || format!("{path}: the file ({:.1} GB) is too large to export from memory here", len as f64 / 1e9);
+    let n = usize::try_from(len).map_err(|_| too_large())?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(n).map_err(|_| too_large())?;
+    Ok(bytes)
+}
+
 /// A clock for [`lap`] when profiling or metering (never read otherwise: `Instant::now` panics on wasm32).
 fn lap_clock() -> Option<std::time::Instant> {
     (lcc_pipeline::profiling() || lcc_pipeline::meter::on()).then(std::time::Instant::now)
@@ -2964,7 +2998,7 @@ impl PreparedExport {
             Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, gps_cleared, private_places, camera } => {
                 let bytes = match &read {
                     Some(r) => r(&path)?,
-                    None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
+                    None => read_source_file(&path, &check)?,
                 };
                 let Some(dng) = dng else {
                     // the file is copied byte for byte: refuse rather than leak a location it embeds.
@@ -5246,6 +5280,35 @@ mod tests {
         let o = ExportOptions::from_json(&json!({"watermark": {"image": logo_path.to_string_lossy(), "imageWidth": 0.1}}));
         assert_eq!(o.watermark.as_ref().map(|w| w.image_width), Some(0.1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An Original's source is read whole, in chunks with a cancel check before each, for every
+    /// size around the chunk boundary; a size no buffer can hold is an error, never an abort.
+    #[test]
+    fn a_source_file_is_read_in_chunks_with_a_check_before_each() {
+        let dir = lcc_testkit::TempDir::new("export-source-read");
+        let chunk = SOURCE_READ_CHUNK as usize;
+        for len in [0, 1, chunk - 1, chunk, chunk + 1, 2 * chunk, 2 * chunk + 3] {
+            let path = dir.path().join(format!("f{len}.bin"));
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &data).unwrap();
+            let checks = std::cell::Cell::new(0usize);
+            let read = read_source_file(&path.to_string_lossy(), &|| {
+                checks.set(checks.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+            assert!(read == data, "{len} bytes read back differently");
+            // one check per chunk read, and one before the read that finds the end
+            assert_eq!(checks.get(), len.div_ceil(chunk) + 1, "{len} bytes");
+            let cancelled = read_source_file(&path.to_string_lossy(), &|| Err(CANCELLED.to_string()));
+            assert_eq!(cancelled, Err(CANCELLED.to_string()), "{len} bytes");
+        }
+        for len in [u64::MAX, isize::MAX as u64 + 1, isize::MAX as u64] {
+            let e = source_buffer("big.mov", len).unwrap_err();
+            assert!(e.contains("big.mov") && e.contains("too large"), "{len}: {e}");
+        }
+        assert!(read_source_file(&dir.path().join("missing.mov").to_string_lossy(), &|| Ok(())).is_err(), "a missing file is an error");
     }
 
     #[test]

@@ -357,6 +357,28 @@ fn library_with_jpeg(tag: &str) -> (Session, lcc_catalog::PhotoId, lcc_testkit::
     (s, id, dir, src, bytes)
 }
 
+/// An Original export of a large file stops within the file when the export is cancelled, rather
+/// than reading all of it first (a movie may be gigabytes).
+#[test]
+fn an_original_export_stops_within_a_large_file_when_cancelled() {
+    let (mut s, id, _dir, src, original) = library_with_jpeg("export-original-cancel");
+    // the original grows to 3 read chunks (bytes after a JPEG's end are kept as they are)
+    let mut big = original.clone();
+    big.resize(24 << 20, 0x5a);
+    std::fs::write(&src, &big).unwrap();
+    let o = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    let run = |s: &mut Session, stop_after: usize| {
+        let mut items = crate::export::prepare_batch(s, &[id], &o).unwrap();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let r = items.remove(0).run_until(&|| asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= stop_after);
+        (r.map(|e| e.bytes.len()), asked.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    let (whole, _) = run(&mut s, usize::MAX);
+    assert_eq!(whole, Ok(big.len()), "not cancelled: the whole file");
+    let (cut, asked) = run(&mut s, 1);
+    assert_eq!(cut, Err(crate::export::CANCELLED.to_string()), "cancelled after the first chunk (asked {asked} times)");
+}
+
 fn preset_export_preserves_originals(command: &str, selection: serde_json::Value, tag: &str) {
     let (mut s, _, dir, src, original) = library_with_jpeg(tag);
     // something for mask.exportEffects to write (the other commands ignore it)
