@@ -119,6 +119,7 @@ pub struct DiskCache {
     known: AtomicU64,
     /// A background count for [`Self::known_size`] is running ([`Self::claim_count`],
     /// [`crate::PreviewCache::disk_size_now_with`]).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     sizing: std::sync::atomic::AtomicBool,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
@@ -547,11 +548,13 @@ impl DiskCache {
 
     /// Claim the one background count of the size: false while another runs. The claimant calls
     /// [`Self::size`] off the interface's thread, then [`Self::count_ended`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn claim_count(&self) -> bool {
         !self.sizing.swap(true, Ordering::AcqRel)
     }
 
     /// The background count claimed by [`Self::claim_count`] ended (or never started).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn count_ended(&self) {
         self.sizing.store(false, Ordering::Release);
     }

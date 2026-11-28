@@ -1151,6 +1151,7 @@ pub struct LccApp {
     pub export_preview_hdr: Option<egui::TextureId>,
     /// The last GPU event told (`lcc_gpu::events_after`: the graphics card stopped
     /// responding, was restarted …).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     gpu_event_seen: u64,
     /// The window's size last frame: a resize asks the GPU's batch work (exports) to make room.
     last_screen: egui::Vec2,
