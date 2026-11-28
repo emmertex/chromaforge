@@ -3113,6 +3113,9 @@ mod tests_timelapse;
 mod tests_upright_jobs;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
+mod tests_video_outputs;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests_video_posters;
 #[cfg(test)]
 mod tests_view_undo;

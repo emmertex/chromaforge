@@ -2390,7 +2390,27 @@ impl Exported {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// The exported file's contents: the bytes, or a video clip's movie read from its temporary file (at most
+    /// [`MAX_MOVIE_IN_MEMORY`]: a longer one is an error saying so, never a cut or empty file). For consumers that
+    /// take the file as bytes (publish services); writing to disk is [`Self::save`].
+    pub fn contents(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        let Some(f) = &self.video_file else { return Ok(std::borrow::Cow::Borrowed(&self.bytes)) };
+        match crate::bounded_read::read_bounded(&f.0, MAX_MOVIE_IN_MEMORY) {
+            Ok(b) => Ok(std::borrow::Cow::Owned(b)),
+            Err(crate::bounded_read::ReadError::TooLarge(n)) => Err(format!(
+                "{}: the movie is {} MB, more than the {} MB that can be sent in one piece; export it to a folder instead",
+                self.file_name,
+                n >> 20,
+                MAX_MOVIE_IN_MEMORY >> 20
+            )),
+            Err(e) => Err(format!("{}: {e}", self.file_name)),
+        }
+    }
 }
+
+/// The largest movie [`Exported::contents`] reads into memory (a publish upload holds the whole file).
+pub const MAX_MOVIE_IN_MEMORY: u64 = 2 << 30;
 
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
 pub fn output_size(p: &lcc_catalog::Photo, o: &ExportOptions) -> (usize, usize) {
@@ -2496,10 +2516,29 @@ pub(crate) fn prepare_guarded(
     seq: usize,
     guard: std::sync::Arc<crate::originals::OriginalGuard>,
 ) -> Result<PreparedExport, String> {
+    prepare_as(session, id, o, seq, guard, true)
+}
+
+/// [`prepare_export`] of a still image: a video clip gives its poster frame rendered with its edits, in `o`'s format,
+/// not a movie (a web gallery's images, which its pages show as pictures).
+pub fn prepare_still(session: &mut crate::Session, id: lcc_catalog::PhotoId, o: &ExportOptions, seq: usize) -> Result<PreparedExport, String> {
+    let guard = std::sync::Arc::new(session.original_guard());
+    prepare_as(session, id, o, seq, guard, false)
+}
+
+/// [`prepare_guarded`]; `movie`: a video clip in a rendered format is exported as a movie (else as a still).
+fn prepare_as(
+    session: &mut crate::Session,
+    id: lcc_catalog::PhotoId,
+    o: &ExportOptions,
+    seq: usize,
+    guard: std::sync::Arc<crate::originals::OriginalGuard>,
+    movie: bool,
+) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     let mut file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
-    if let Some(v) = p.video.as_ref().filter(|_| o.format.is_rendered()) {
+    if let Some(v) = p.video.as_ref().filter(|_| movie && o.format.is_rendered()) {
         let lcc_catalog::Source::File { path } = &p.source else {
             return Err(format!("{}: a video clip without a file", p.file_name));
         };
