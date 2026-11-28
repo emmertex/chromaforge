@@ -3900,11 +3900,36 @@ impl Queue {
 
 /// Where a batch's files go: each photo's path (destination folder, subfolder, conflict policy,
 /// sidecars, never an original) and its write, in batch order.
+/// The files an export run has written (main files and sidecars), compared as the volumes most photos land on compare
+/// names: ignoring case and Unicode form (APFS, HFS+, NTFS, exFAT and SMB shares all do), so `Harbour.jpg` and
+/// `harbour.jpg`, or an `é` composed and decomposed, are one file. A run never writes a second file over one it
+/// wrote: under Overwrite the second gets the next free name. On a case-sensitive volume that renames a file
+/// that could have kept its name; nothing is lost.
+#[derive(Default)]
+pub struct TakenNames(std::collections::HashSet<String>);
+
+impl TakenNames {
+    /// Whether the run wrote `path` (or a name the volume may take for the same file).
+    pub fn contains(&self, path: &str) -> bool {
+        self.0.contains(&Self::key(path))
+    }
+
+    pub fn extend(&mut self, paths: impl IntoIterator<Item = String>) {
+        self.0.extend(paths.into_iter().map(|p| Self::key(&p)));
+    }
+
+    /// `path` lower-cased and composed (NFC), as a case- and normalisation-insensitive volume compares it.
+    fn key(path: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        path.nfd().flat_map(char::to_lowercase).nfc().collect()
+    }
+}
+
 struct Placer<'a> {
     o: &'a ExportOptions,
     to: &'a Destination,
     single: bool,
-    taken: std::collections::HashSet<String>,
+    taken: TakenNames,
     out: Vec<serde_json::Value>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     exists: &'a dyn Fn(&str) -> bool,
