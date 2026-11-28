@@ -1556,6 +1556,19 @@ pub fn shared_source_bytes() -> usize {
     }
 }
 
+/// Whole-frame colour noise models the GPU renders worked out so far (a diagnostic: the windows and
+/// tiles of one zoomed frame share one).
+pub fn colour_noise_models() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        render::noise_models()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
 /// Big sources uploaded to the shared copy so far (a diagnostic: one big photo is uploaded once, not once per window).
 pub fn source_uploads() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]

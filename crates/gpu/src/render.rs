@@ -888,7 +888,13 @@ pub fn render(
         Some((_, b)) => b,
         None => {
             if colour_noise.is_none() && draft_col.is_none() {
-                colour_noise = lcc_pipeline::colour_noise(src, info, plan).map(|n| (plan.noise_key, n));
+                colour_noise = frame_noise(src, plan.frame_lin_key)
+                    .or_else(|| {
+                        let n = lcc_pipeline::colour_noise(src, info, plan)?;
+                        keep_frame_noise(src, plan.frame_lin_key, n);
+                        Some(n)
+                    })
+                    .map(|n| (plan.noise_key, n));
             }
             Arc::new(linear(&mut cx, &sampled, info, plan, &mut host, colour_noise.as_ref().map(|c| &c.1), &mut draft_col))
         }
@@ -1318,6 +1324,43 @@ fn crop_rows<T: Copy>(v: &[T], w: usize, per: usize, k: lcc_pipeline::PixelWindo
 /// Pixels whose alpha is not 255 (cheap: no early exit, so it vectorizes).
 fn unwritten(data: &[[u8; 4]]) -> usize {
     data.chunks(4096).filter(|c| c.iter().fold(255u8, |a, p| a & p[3]) != 255).map(|c| c.iter().filter(|p| p[3] != 255).count()).sum()
+}
+
+/// The whole frame's colour noise model ([`lcc_pipeline::colour_noise`]) of the photos rendered
+/// lately, by photo (the source's identity) and [`lcc_pipeline::Plan::frame_lin_key`] (the same for
+/// every window of a frame). A zoomed view renders its window and each of its tiles as jobs of their
+/// own, the tiles with no stage cache: each measured the whole frame's noise again on the CPU, 270–450
+/// ms of a 45 MP raw's 700–900 ms render, so the sharp view after a slider was let go at 1:2 came
+/// 5–6 s later (13 renders, 2026-11-29).
+static FRAME_NOISE: Mutex<Vec<(std::sync::Weak<Rgb32f>, u64, JointNoise)>> = Mutex::new(Vec::new());
+
+/// Noise models kept ([`FRAME_NOISE`]): a few photos' (each is a handful of numbers).
+const FRAME_NOISE_KEPT: usize = 16;
+
+/// Noise models worked out so far (a diagnostic for tests: one per frame, not one per window).
+static NOISE_MODELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The noise model kept for `src` under `key`.
+fn frame_noise(src: &Arc<Rgb32f>, key: u64) -> Option<JointNoise> {
+    let kept = FRAME_NOISE.lock().unwrap_or_else(|e| e.into_inner());
+    kept.iter().find(|(w, k, _)| *k == key && std::ptr::eq(w.as_ptr(), Arc::as_ptr(src)) && w.strong_count() > 0).map(|(_, _, n)| *n)
+}
+
+/// Keep `n` for `src` under `key` (the oldest go past [`FRAME_NOISE_KEPT`], and those of photos no
+/// longer held).
+fn keep_frame_noise(src: &Arc<Rgb32f>, key: u64, n: JointNoise) {
+    NOISE_MODELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut kept = FRAME_NOISE.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(w, k, _)| w.strong_count() > 0 && !(*k == key && std::ptr::eq(w.as_ptr(), Arc::as_ptr(src))));
+    kept.push((Arc::downgrade(src), key, n));
+    while kept.len() > FRAME_NOISE_KEPT {
+        kept.remove(0);
+    }
+}
+
+/// Whole-frame noise models worked out so far in the process ([`FRAME_NOISE`]).
+pub(crate) fn noise_models() -> u64 {
+    NOISE_MODELS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The white-balanced, retouched, denoised image (`colour_noise`: see `denoise`). `draft_col`: a
@@ -2657,6 +2700,29 @@ fn mask_plane(
 
 #[cfg(test)]
 mod tests {
+    /// The whole frame's noise model is kept per photo and frame: a window of the same frame finds
+    /// it, another photo or another frame (other settings) does not, and a photo no longer held
+    /// leaves nothing behind.
+    #[test]
+    fn the_frame_noise_model_is_kept_per_photo_and_frame() {
+        let a = Arc::new(Rgb32f::new(4, 4));
+        let b = Arc::new(Rgb32f::new(4, 4));
+        let n = lcc_pipeline::nrc_joint::JointNoise {
+            model: lcc_pipeline::local::NrcNoise { alpha: [0.0; 3], beta: [0.0; 3] },
+            ymax: [1.0; 3],
+            tolerance: 1.0,
+        };
+        let before = super::noise_models();
+        super::keep_frame_noise(&a, 77_001, n);
+        assert!(super::noise_models() > before);
+        assert!(super::frame_noise(&a, 77_001).is_some(), "the same photo and frame");
+        assert!(super::frame_noise(&b, 77_001).is_none(), "another photo");
+        assert!(super::frame_noise(&a, 77_002).is_none(), "another frame or settings");
+        drop(a);
+        let c = Arc::new(Rgb32f::new(4, 4));
+        assert!(super::frame_noise(&c, 77_001).is_none(), "a photo no longer held (even at the same address)");
+    }
+
     use super::*;
     use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
 
