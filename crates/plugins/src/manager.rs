@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::context::{CallContext, HostApi, JobReporter, Unwatched};
-use crate::manifest::{Field, dialog_args, parse_version};
+use crate::manifest::{Field, dialog_args, parse_version, version_order};
 use crate::permissions::{Permissions, Request, refused_root};
 use crate::runtime::{Limits, ManifestSource, Plugin};
 use crate::settings::{MAX_SETTINGS_BYTES, SettingsStore, command_scope, destination_scope};
@@ -895,7 +895,7 @@ impl Manager {
         let new = manifest.semver();
         let old = self.installed_version(&manifest.id);
         let downgrade = match (&new, old) {
-            (Ok(new), Some(old)) => parse_version(&old).ok().filter(|o| new.cmp_precedence(o) == std::cmp::Ordering::Less).map(|_| old),
+            (Ok(new), Some(old)) => parse_version(&old).ok().filter(|o| version_order(new, o) == std::cmp::Ordering::Less).map(|_| old),
             _ => None,
         };
         (missing, new.err(), downgrade)
