@@ -311,7 +311,11 @@ impl Updater {
             error: None,
             job: None,
             appimage: lcc_updater::runs_from_appimage(),
-            package_managed: package_managed(std::env::var_os("APPIMAGE").as_deref(), std::env::current_exe().ok().as_deref()),
+            // ($APPIMAGE only when this copy runs from it: it is inherited by what an AppImage starts)
+            package_managed: package_managed(
+                std::env::var_os("APPIMAGE").filter(|_| lcc_updater::runs_from_appimage()).as_deref(),
+                std::env::current_exe().ok().as_deref(),
+            ),
         }
     }
 

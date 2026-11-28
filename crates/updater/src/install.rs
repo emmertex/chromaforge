@@ -558,10 +558,11 @@ fn install_appimage(new: &Path) -> Result<Outcome, UpdateError> {
         return Err(UpdateError::Install(format!("{} is not there", new.display())));
     }
     // Inside an AppImage `current_exe` is the binary in the read-only squashfs mount; the file
-    // to replace is the one the runtime names in `$APPIMAGE`. Without it this copy was installed
-    // another way (a package, a tarball, `cargo install`) and must not be overwritten by an
-    // AppImage.
-    let running = appimage_path(std::env::var_os("APPIMAGE")).ok_or_else(|| {
+    // to replace is the one the runtime names in `$APPIMAGE`. Without it, or when this program is
+    // not inside the runtime's mount (`$APPDIR`: the variables were inherited from another
+    // AppImage), this copy was installed another way (a package, a tarball, `cargo install`) and
+    // must not be overwritten by an AppImage.
+    let running = this_appimage().ok_or_else(|| {
         UpdateError::Install(format!(
             "this copy of the app is not running from an AppImage; the update was downloaded to {}, install it the way this copy was installed",
             new.display()
@@ -615,17 +616,35 @@ fn install_appimage(new: &Path) -> Result<Outcome, UpdateError> {
     Err(UpdateError::Install(format!("{} is an AppImage; this system installs it another way", new.display())))
 }
 
-/// Whether this copy runs from an AppImage (the runtime names the file in `$APPIMAGE`). Only such a
-/// copy can take an AppImage update; a package, a tarball or a Flatpak can't.
+/// Whether this copy runs from an AppImage ([`this_appimage`]). Only such a copy can take an
+/// AppImage update; a package, a tarball or a Flatpak can't.
 pub fn runs_from_appimage() -> bool {
-    std::env::var_os("APPIMAGE").is_some_and(|v| Path::new(&v).is_file())
+    this_appimage().is_some()
 }
 
-/// The AppImage file to replace, from the runtime's `$APPIMAGE` (an existing file, canonical).
-#[cfg(all(unix, not(target_os = "macos")))]
-fn appimage_path(var: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let path = PathBuf::from(var?);
-    if !path.is_file() {
+/// The AppImage file this copy runs from: the runtime's `$APPIMAGE`, only when this program runs
+/// from inside the runtime's mount, `$APPDIR`. Both are inherited by everything an AppImage starts
+/// (a terminal, an IDE): a copy installed another way and started from one would otherwise take
+/// that other app's file for its own, replace it and later delete its `.old`.
+fn this_appimage() -> Option<PathBuf> {
+    appimage_path(std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"), current_exe())
+}
+
+/// The AppImage file `appimage` names (an existing file, canonical), when the program `exe` runs
+/// from inside the AppImage runtime's mount `appdir`: both absolute and existing, the program's
+/// real path under the mount's real path (the rule the desktop entry's registration follows too).
+fn appimage_path(appimage: Option<std::ffi::OsString>, appdir: Option<std::ffi::OsString>, exe: Option<PathBuf>) -> Option<PathBuf> {
+    let path = PathBuf::from(appimage?);
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    let mount = PathBuf::from(appdir?);
+    let exe = exe.filter(|e| e.is_absolute())?;
+    if !mount.is_absolute() {
+        return None;
+    }
+    let (mount, exe) = (std::fs::canonicalize(&mount).ok()?, std::fs::canonicalize(&exe).ok()?);
+    if !exe.starts_with(&mount) {
         return None;
     }
     Some(std::fs::canonicalize(&path).unwrap_or(path))
@@ -638,7 +657,7 @@ fn file_name(path: &Path) -> String {
 
 /// Tidy up after an update, once, when the app starts: log why the last AppImage swap did not
 /// happen (if it left a note in `stage`, the download folder), delete the `<file>.old` an
-/// update left beside the AppImage this copy runs from (`$APPIMAGE`; nothing without it) or the
+/// update left beside the AppImage this copy runs from ([`this_appimage`]; nothing without it) or the
 /// `.<name>.app.old` beside the macOS bundle, and
 /// finish what a zip update left in a Windows copy unpacked from the zip ([`zipswap::clean_up`]). Never
 /// fails and never panics: anything it can't do is logged.
@@ -658,7 +677,7 @@ pub fn clean_up_after_update(stage: &Path) {
         Err(e) => log::warn!("updates: could not delete the previous version beside the app: {e}"),
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    match linux::remove_previous(std::env::var_os("APPIMAGE")) {
+    match linux::remove_previous(this_appimage().map(PathBuf::into_os_string)) {
         Ok(Some(old)) => log::info!("updates: deleted the previous version, {}", old.display()),
         Ok(None) => {}
         Err(e) => log::warn!("updates: could not delete the previous version beside $APPIMAGE: {e}"),
@@ -947,12 +966,49 @@ mod tests {
         }
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(unix)]
     #[test]
     fn only_a_real_appimage_file_is_replaced() {
-        assert_eq!(appimage_path(None), None, "not started from an AppImage");
-        assert_eq!(appimage_path(Some("/nowhere/app.AppImage".into())), None);
         let exe = current_exe().expect("test exe");
-        assert!(appimage_path(Some(exe.clone().into_os_string())).is_some());
+        // (the test program stands in for the program inside the mount, its folder for the mount)
+        let mount = || exe.parent().map(|d| d.as_os_str().to_os_string());
+        assert_eq!(appimage_path(None, mount(), Some(exe.clone())), None, "not started from an AppImage");
+        assert_eq!(appimage_path(Some("/nowhere/app.AppImage".into()), mount(), Some(exe.clone())), None);
+        assert!(appimage_path(Some(exe.clone().into_os_string()), mount(), Some(exe.clone())).is_some());
+    }
+
+    /// `$APPIMAGE` and `$APPDIR` are inherited by everything an AppImage starts: a copy installed
+    /// another way (a tarball) started from its terminal or IDE runs from outside that AppImage's
+    /// mount, and must not take its file for its own.
+    #[cfg(unix)]
+    #[test]
+    fn an_appimage_inherited_from_another_app_is_not_this_copys() {
+        let root = lcc_testkit::TempDir::new("lcc-updater-appimage");
+        let other = root.join("Other.AppImage");
+        std::fs::write(&other, "another app").unwrap();
+        let mount = root.join(".mount_Other");
+        std::fs::create_dir_all(mount.join("usr/bin")).unwrap();
+        let inside = mount.join("usr/bin/other");
+        std::fs::write(&inside, "").unwrap();
+        let tarball = root.join("tarball/bin/app");
+        std::fs::create_dir_all(tarball.parent().unwrap()).unwrap();
+        std::fs::write(&tarball, "").unwrap();
+        let var = |p: &Path| Some(p.as_os_str().to_os_string());
+        // the AppImage's own program, inside its mount: its file
+        let canon = std::fs::canonicalize(&other).unwrap();
+        assert_eq!(appimage_path(var(&other), var(&mount), Some(inside.clone())), Some(canon));
+        // a tarball copy started from that AppImage's terminal: not its file
+        assert_eq!(appimage_path(var(&other), var(&mount), Some(tarball.clone())), None);
+        // no mount named, an empty or relative one, or no program: not an AppImage start
+        assert_eq!(appimage_path(var(&other), None, Some(inside.clone())), None);
+        assert_eq!(appimage_path(var(&other), Some("".into()), Some(inside.clone())), None);
+        assert_eq!(appimage_path(var(&other), Some(".mount_Other".into()), Some(inside.clone())), None);
+        assert_eq!(appimage_path(var(&other), var(&mount), None), None);
+        assert_eq!(appimage_path(Some("Other.AppImage".into()), var(&mount), Some(inside.clone())), None, "a relative file");
+        // a mount whose name only starts like the real one is another folder
+        let lookalike = root.join(".mount_Other2/usr/bin/x");
+        std::fs::create_dir_all(lookalike.parent().unwrap()).unwrap();
+        std::fs::write(&lookalike, "").unwrap();
+        assert_eq!(appimage_path(var(&other), var(&mount), Some(lookalike)), None);
     }
 }

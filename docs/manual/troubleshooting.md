@@ -125,6 +125,9 @@ the keyboard focus, so Return presses it. Things that can go wrong:
   macOS is recent enough for it: "the new version needs macOS … or later" means the installed version stays),
   then swapped in. The previous app is kept beside it, hidden as `.<app name>.app.old`, until the new version has
   started; if the new one doesn't open, rename that folder back to use the previous version.
+- An AppImage update replaces the AppImage this copy runs from, and nothing else. A copy installed another way (a
+  package, a tarball) that was started from another AppImage's terminal or editor is told to install the update
+  the way it was installed.
 - A tarball (Linux riscv64, FreeBSD) is downloaded and its folder shown: quit the app and unpack it over the
   installation yourself.
 - "Check for updates when the app starts" is off until you turn it on (Settings → General, the welcome dialog
