@@ -20,7 +20,8 @@ pub struct DownloadOptions<'a> {
     pub size: Option<u64>,
     /// SHA-256 (hex, any case), when known.
     pub sha256: Option<String>,
-    /// Refuse anything larger (0: no cap besides `size`).
+    /// Refuse anything larger (0: no cap besides `size`). With `size` too, the smaller of the two
+    /// is the cap: a stated size never lifts it.
     pub max_size: u64,
     /// Extra headers (`secret`: dropped on cross-origin redirects).
     pub headers: Vec<(String, String, bool)>,
@@ -53,6 +54,30 @@ fn io(path: &Path, e: std::io::Error) -> NetError {
     NetError::Io(format!("{}: {e}", path.display()))
 }
 
+/// A write or flush of the `.part` file failed. On a full disk (or quota) the part file is
+/// deleted, so a failed download doesn't keep the space the next try needs; other failures keep it
+/// for that try to resume.
+fn part_failed(part: &Path, e: std::io::Error) -> NetError {
+    if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
+        let _ = std::fs::remove_file(part);
+    }
+    io(part, e)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: every `.part` write on this thread fails with this error kind.
+    pub(crate) static FAIL_PART_WRITES: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
+}
+
+fn write_part(file: &mut File, chunk: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = FAIL_PART_WRITES.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(kind, "simulated"));
+    }
+    file.write_all(chunk)
+}
+
 /// Parse `Content-Range: bytes START-END/TOTAL` → (start, total).
 fn content_range(v: &str) -> Option<(u64, Option<u64>)> {
     let rest = v.trim().strip_prefix("bytes")?.trim();
@@ -68,7 +93,8 @@ impl Client {
         let started = Instant::now();
         let deadline = opts.deadline.unwrap_or(DEFAULT_DEADLINE);
         let cap = match (opts.size, opts.max_size) {
-            (Some(s), _) => s,
+            (Some(s), 0) => s,
+            (Some(s), m) => s.min(m),
             (None, 0) => u64::MAX,
             (None, m) => m,
         };
@@ -144,6 +170,9 @@ impl Client {
         if let (Some(t), true) = (total, cap != u64::MAX)
             && t > cap
         {
+            // as when the cap is reached mid-transfer: nothing of it is kept
+            drop(file);
+            let _ = std::fs::remove_file(&part);
             return Err(NetError::TooLarge(cap));
         }
         let mut too_large = false;
@@ -165,14 +194,14 @@ impl Client {
                     too_large = true;
                     break;
                 }
-                file.write_all(chunk).map_err(|e| io(&part, e))?;
+                write_part(file, chunk).map_err(|e| part_failed(&part, e))?;
                 hasher.update(chunk);
                 if let Some(p) = opts.progress.as_mut() {
                     p(have, total);
                 }
             }
             if !too_large && !timed_out {
-                file.sync_all().map_err(|e| io(&part, e))?;
+                file.sync_all().map_err(|e| part_failed(&part, e))?;
             }
         }
         drop(file);
