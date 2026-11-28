@@ -48,7 +48,7 @@ pub struct Report {
 
 impl Report {
     pub fn json(&self) -> Value {
-        let written = self.files.iter().filter(|f| f.get("path").is_some() && f.get("error").is_none()).count();
+        let written = self.files.iter().filter(|f| crate::export::FileOutcome::written_path(f).is_some()).count();
         json!({"presets": self.presets, "photos": self.photos, "decodes": self.decodes, "written": written, "cancelled": self.cancelled})
     }
 }

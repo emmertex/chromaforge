@@ -476,6 +476,61 @@ fn disk_batch(
     crate::export::export_batch(s, &[id], o, to, &mut crate::export::write_file, &|p| std::path::Path::new(p).exists())
 }
 
+/// Every consumer of an export's per-photo results reads an entry the same way
+/// ([`crate::export::FileOutcome`]): the library's Exported date, Export with Several Presets'
+/// count, plug-in export hooks, Apple Photos and Render DNG agree on which entries wrote a file,
+/// also for the entries no export writes today but one edit could (an error beside a path, a null).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn every_reader_of_an_export_result_agrees_on_what_was_written() {
+    use crate::export::FileOutcome;
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    let table = [
+        (json!({"photo": id, "path": "a.dng", "width": 1, "height": 1}), true),
+        (json!({"photo": id, "file": "a.dng", "path": "a.dng", "error": "a.xmp: disk full"}), false),
+        (json!({"photo": id, "path": "a.dng", "error": null}), true),
+        (json!({"photo": id, "path": null}), false),
+        (json!({"photo": id, "skipped": "a.dng"}), false),
+        (json!({"photo": id, "skipped": "a.dng", "path": "a.dng"}), false),
+        (json!({"photo": id, "file": "a.dng", "error": "can't read the original"}), false),
+        (json!({"photo": id, "path": 7}), false),
+        (json!({"contactSheet": true, "path": "a.dng", "photos": 3}), true),
+    ];
+    for (entry, written) in table {
+        let one = std::slice::from_ref(&entry);
+        let has_photo = entry.get("photo").is_some();
+        assert_eq!(FileOutcome::written_path(&entry).is_some(), written, "classifier: {entry}");
+        assert_eq!(crate::export::mark_exported(&mut s, one) == 1, written && has_photo, "Exported date: {entry}");
+        let report = crate::run_presets::Report { presets: Vec::new(), files: one.to_vec(), photos: 1, decodes: 0, cancelled: false };
+        assert_eq!(report.json()["written"] == 1, written, "several presets: {entry}");
+        assert_eq!(crate::cmd::plugins::written_files(one).len() == 1, written, "plug-in hooks: {entry}");
+        assert_eq!(crate::apple_photos::written_paths(one).len() == 1, written, "Apple Photos: {entry}");
+        assert_eq!(crate::render_dng::written_dng(&entry).is_ok(), written, "Render DNG: {entry}");
+    }
+    // a skip names its photo, as a written or failed entry does
+    assert_eq!(
+        FileOutcome::of(&json!({"photo": 3, "skipped": "x.jpg"})),
+        FileOutcome::Skipped { photo: Some(lcc_catalog::PhotoId(3)), path: "x.jpg" }
+    );
+}
+
+/// A real export reports its entries so that [`crate::export::FileOutcome`] reads them as what
+/// happened: written, then skipped (Skip, naming its photo) when the file is already there.
+#[test]
+fn an_export_batch_reports_written_then_skipped_with_its_photo() {
+    use crate::export::{Conflict, Destination, FileOutcome};
+    let (mut s, id, dir, _src, _original) = library_with_jpeg("export-outcomes");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = Destination { dir: out.to_string_lossy().into(), exact: None, ..Default::default() };
+    let o = ExportOptions { naming: "{name}".into(), conflict: Conflict::Skip, ..Default::default() };
+    let first = disk_batch(&mut s, id, &o, &to).unwrap();
+    let again = disk_batch(&mut s, id, &o, &to).unwrap();
+    assert!(matches!(FileOutcome::of(&first[0]), FileOutcome::Written { photo: Some(p), .. } if p == id), "{first:?}");
+    assert!(matches!(FileOutcome::of(&again[0]), FileOutcome::Skipped { photo: Some(p), .. } if p == id), "{again:?}");
+}
+
 /// Upstream #1405: explicit paths honour the same conflict policy as folder exports, sidecars included, and an
 /// original or a folder named as the path is refused under every policy.
 #[test]

@@ -3249,6 +3249,56 @@ pub fn export_batch(
     run_batch(items, o, to, write, exists, true, &mut |_, _| true)
 }
 
+/// What one entry of an export's per-photo results (`files`) says happened to its photo: the one
+/// reading of an entry that every consumer matches on (the library's Exported date, Export with
+/// Several Presets' count, Apple Photos, plug-in export hooks, Render DNG, Email Photo, the
+/// desktop's summary). An entry with an `error` failed, whatever else it holds (a file it names may
+/// be incomplete); otherwise one with `skipped` was skipped (a file already had its name); otherwise
+/// one with a `path` text was written. `photo` is absent from results that aren't one photo's (a
+/// contact sheet, a timelapse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileOutcome<'a> {
+    Written {
+        photo: Option<lcc_catalog::PhotoId>,
+        path: &'a str,
+    },
+    Failed {
+        photo: Option<lcc_catalog::PhotoId>,
+        error: &'a str,
+    },
+    Skipped {
+        photo: Option<lcc_catalog::PhotoId>,
+        path: &'a str,
+    },
+    /// None of these: not an export result.
+    Unknown,
+}
+
+impl<'a> FileOutcome<'a> {
+    pub fn of(entry: &'a serde_json::Value) -> Self {
+        use serde_json::Value;
+        let photo = entry.get("photo").and_then(Value::as_u64).map(lcc_catalog::PhotoId);
+        if let Some(error) = entry.get("error").filter(|e| !e.is_null()) {
+            return Self::Failed { photo, error: error.as_str().unwrap_or_default() };
+        }
+        if let Some(path) = entry.get("skipped").and_then(Value::as_str) {
+            return Self::Skipped { photo, path };
+        }
+        match entry.get("path").and_then(Value::as_str) {
+            Some(path) => Self::Written { photo, path },
+            None => Self::Unknown,
+        }
+    }
+
+    /// The file `entry` says was written, if it was.
+    pub fn written_path(entry: &'a serde_json::Value) -> Option<&'a str> {
+        match Self::of(entry) {
+            Self::Written { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+
 /// Record that the photos `files` (the per-photo results of an export batch) wrote a file were exported now
 /// ([`lcc_catalog::Photo::exported`]; saved with the library, not an undo step). Failures, skipped files and results that
 /// name no photo (a contact sheet, a timelapse) leave their photos alone. Returns how many photos were marked.
@@ -3256,10 +3306,7 @@ pub fn mark_exported(session: &mut crate::Session, files: &[serde_json::Value]) 
     let now = (session.clock)();
     let mut marked = 0;
     for f in files {
-        if f.get("path").is_none() || f.get("error").is_some() {
-            continue;
-        }
-        let Some(id) = f.get("photo").and_then(serde_json::Value::as_u64).map(lcc_catalog::PhotoId) else { continue };
+        let FileOutcome::Written { photo: Some(id), .. } = FileOutcome::of(f) else { continue };
         if session.catalog.photo(id).is_none() {
             continue;
         }
@@ -4124,7 +4171,7 @@ impl<'a> Placer<'a> {
                 Conflict::Overwrite if group(&requested).iter().any(|p| taken.contains(p)) => unique(),
                 Conflict::Overwrite => Ok(requested.clone()),
                 Conflict::Skip => {
-                    self.out.push(json!({"skipped": requested}));
+                    self.out.push(json!({"photo": photo.0, "skipped": requested}));
                     return Ok(());
                 }
                 Conflict::Unique => unique(),
@@ -4168,7 +4215,7 @@ impl<'a> Placer<'a> {
             Err(format!("{requested}: no free file name (other files kept appearing under the names tried)"))
         });
         match written {
-            Ok(Placed::Skipped(path)) => self.out.push(json!({"skipped": path})),
+            Ok(Placed::Skipped(path)) => self.out.push(json!({"photo": photo.0, "skipped": path})),
             Ok(Placed::Written(path, files, sidecars)) => {
                 self.taken.extend(files);
                 let mut entry = json!({"photo": photo.0, "path": path, "width": e.width, "height": e.height, "bytes": e.len(), "sidecars": sidecars});
