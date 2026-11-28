@@ -1,0 +1,8 @@
+{
+  "format": "base-curve",
+  "version": 2,
+  "name": "Linear",
+  "curves": { "a": { "interpolation": "linear", "points": [[0, 0], [1, 1]] } },
+  "apply": [ { "op": "curve", "curve": "a", "on": "luminance" } ],
+  "notes": { "about": "Bundled. The identity: the scene's linear values shown as they are, so a flat, dark rendering to start from." }
+}

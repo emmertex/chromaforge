@@ -2957,3 +2957,40 @@ fn brightness_matches_the_cpu_on_a_dense_sweep_and_the_chart_colours() {
         brightness_agreement(&format!("brightness HDR {ev} stops"), Some(ev));
     }
 }
+
+// The curves that ship with the app (Linear and Soft shoulder, with its input gain below 1 and its roll-off extension):
+// the GPU takes the same tone table as the CPU, neutral, pushed well past the sensor's white, and in HDR.
+#[test]
+fn bundled_base_curves_match() {
+    let _lib = curve_library_lock();
+    if !gpu() {
+        return;
+    }
+    let files: [(&str, &str); 2] = [
+        ("base:Linear", include_str!("../../../engine/data/base-curves/linear.json")),
+        ("base:Soft shoulder", include_str!("../../../engine/data/base-curves/soft-shoulder.json")),
+    ];
+    let lib = files
+        .iter()
+        .map(|(id, text)| {
+            let curve = lcc_develop::base_curve::parse(text.as_bytes()).expect("a bundled curve is valid");
+            (id.to_string(), curve, lcc_develop::base_curve::hash_bytes(text.as_bytes()))
+        })
+        .collect();
+    lcc_develop::base_curve::install_library(lib);
+    let src = scene(2, 320, 240);
+    let tone = lcc_pipeline::tone::CameraTone::default_raw().expect("default camera tone");
+    let info = SourceInfo { raw: true, camera_tone: Some(tone), white_scale: Some(1.2), ..Default::default() };
+    for (id, _) in files {
+        let mut s = DevelopSettings::default();
+        s.profile.base_curve = id.into();
+        check(&format!("{id} neutral"), &src, &info, &s, &RenderRequest::fit(320, 240));
+        s.light.exposure = 2.0;
+        s.light.contrast = 20.0;
+        check(&format!("{id} exposure +2"), &src, &info, &s, &RenderRequest::fit(320, 240));
+        s.hdr.enabled = true;
+        s.hdr.max_ev = 2.0;
+        check_hdr(&format!("{id} hdr"), &src, &info, &s, 320, 240);
+    }
+    lcc_develop::base_curve::install_library(vec![]);
+}
