@@ -106,6 +106,7 @@ pub struct Look {
 /// What's New's own look.
 pub const WHATS_NEW_LOOK: Look = Look { h2: (14.0, 8.0), h3: (12.5, 6.0) };
 /// The update panel's, a little tighter.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const UPDATE_LOOK: Look = Look { h2: (13.5, 6.0), h3: (12.5, 4.0) };
 
 /// Draws lines of notes and collects the link a click opened.
@@ -199,6 +200,7 @@ impl Drawer<'_> {
 }
 
 /// `lines` of notes drawn one after the other (the update panel's). Returns the URL of a link that was clicked.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn flat<'a>(ui: &mut egui::Ui, t: &Tokens, look: Look, lines: impl Iterator<Item = &'a str>) -> Option<String> {
     let mut links = 0;
     let mut d = Drawer { t, look, links: &mut links, clicked: None };
