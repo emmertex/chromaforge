@@ -173,6 +173,7 @@ mod source_colour;
 #[cfg(not(target_arch = "wasm32"))]
 mod source_colour_scan;
 pub mod source_report;
+pub mod subject_store;
 pub mod sync;
 mod sync_same;
 pub mod template_folders;

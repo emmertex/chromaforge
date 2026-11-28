@@ -323,11 +323,69 @@ static SUBJECT_MODEL: std::sync::RwLock<Option<Arc<SubjectModel>>> = std::sync::
 /// Model selections by photo (pixels and framing; white balance left out, so a WB drag never
 /// re-runs the model).
 static SUBJECT_CACHE: Mutex<Vec<(u64, Plane)>> = Mutex::new(Vec::new());
-/// Held while the model runs: a second render of the same photo waits and takes the cached result.
-static SUBJECT_BUSY: Mutex<()> = Mutex::new(());
+/// The photos (keys) the model runs for now: a second render of the same photo waits and takes the cached result;
+/// other photos run beside it (one lock for all made six export workers queue for the model;
+/// a model that can't run twice at once keeps its own lock).
+static SUBJECT_RUNNING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static SUBJECT_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Holds a photo in [`SUBJECT_RUNNING`] while the model runs for it.
+struct SubjectRun(u64);
+
+impl SubjectRun {
+    /// Wait while the model runs for `key` elsewhere, then hold it.
+    fn claim(key: u64) -> SubjectRun {
+        let mut running = SUBJECT_RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        while running.contains(&key) {
+            running = SUBJECT_DONE.wait(running).unwrap_or_else(PoisonError::into_inner);
+        }
+        running.push(key);
+        SubjectRun(key)
+    }
+}
+
+impl Drop for SubjectRun {
+    fn drop(&mut self) {
+        SUBJECT_RUNNING.lock().unwrap_or_else(PoisonError::into_inner).retain(|k| *k != self.0);
+        SUBJECT_DONE.notify_all();
+    }
+}
 
 /// Long edge of the image the subject model is given.
 pub const MODEL_EDGE: usize = 1024;
+
+/// Where the model's selections are kept beyond this process's memory ([`set_subject_store`]): the engine keeps them
+/// with the library, so an export (and the next session) reuses the selection a preview build or the loupe found
+/// instead of running the model again for every photo (six export workers each
+/// waited 10–38 s for the model per photo, of photos whose previews had found their subject already).
+pub trait SubjectStore: Send + Sync {
+    /// The selection kept under `key` ([`photo_key`] of the photo), if there is one.
+    fn get(&self, key: u64) -> Option<Plane>;
+    /// Keep `plane` under `key`. Failures are the store's to log: the selection is in memory either way.
+    fn put(&self, key: u64, plane: &Plane);
+}
+
+static SUBJECT_STORE: std::sync::RwLock<Option<Arc<dyn SubjectStore>>> = std::sync::RwLock::new(None);
+
+/// Keep the model's selections in `store` as well as in memory (`None`: in memory only).
+pub fn set_subject_store(store: Option<Arc<dyn SubjectStore>>) {
+    *SUBJECT_STORE.write().unwrap_or_else(PoisonError::into_inner) = store;
+}
+
+/// A selection the store keeps under `key` that fits: the same shape rules as the model's own output.
+fn stored_subject(key: u64) -> Option<Plane> {
+    let store = SUBJECT_STORE.read().unwrap_or_else(PoisonError::into_inner).clone()?;
+    store.get(key).filter(|p| p.width > 0 && p.height > 0 && p.data.len() == p.width.saturating_mul(p.height))
+}
+
+/// Remember `p` under `key` in memory.
+fn remember_subject(key: u64, p: &Plane) {
+    let mut c = SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if c.len() >= CACHE_LEN {
+        c.remove(0);
+    }
+    c.push((key, p.clone()));
+}
 
 /// Install (or with `None` remove) the subject model; cached model selections are dropped.
 pub fn set_subject_model(m: Option<Arc<SubjectModel>>) {
@@ -368,13 +426,23 @@ pub fn model_input(img: &Rgb32f) -> Vec<u8> {
 /// The installed model's Subject selection of `src` under `s` (cached), if there is a model.
 fn model_subject(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
     let model = SUBJECT_MODEL.read().unwrap_or_else(PoisonError::into_inner).clone()?;
+    model_subject_with(&*model, src, info, s)
+}
+
+/// [`model_subject`] with `model`.
+fn model_subject_with(model: &SubjectModel, src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
     let frame = crate::frame_for(src, info, s, false);
     let key = photo_key(src, info, s, true, "subject", ());
     let cached = || SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone());
     if let Some(p) = cached() {
         return Some(p);
     }
-    let _busy = SUBJECT_BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+    // (looked up before waiting for a run of the same photo: a kept selection never waits)
+    if let Some(p) = stored_subject(key) {
+        remember_subject(key, &p);
+        return Some(p);
+    }
+    let _running = SubjectRun::claim(key);
     if let Some(p) = cached() {
         return Some(p);
     }
@@ -386,11 +454,10 @@ fn model_subject(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option
     if p.width == 0 || p.height == 0 || p.data.len() != p.width * p.height {
         return None;
     }
-    let mut c = SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if c.len() >= CACHE_LEN {
-        c.remove(0);
+    remember_subject(key, &p);
+    if let Some(store) = SUBJECT_STORE.read().unwrap_or_else(PoisonError::into_inner).clone() {
+        store.put(key, &p);
     }
-    c.push((key, p.clone()));
     Some(p)
 }
 
@@ -768,6 +835,77 @@ mod tests {
         let other = Rgb32f::from_fn(32, 24, |x, y| [y as f32 / 24.0, x as f32 / 32.0, 0.5171]);
         assert!(for_source_with(&other, &info, &plain, depth).depth.is_none());
         assert_eq!(asked.get(), 3);
+    }
+
+    /// A selection the store keeps is used instead of running the model again: an export of a photo whose preview
+    /// found its subject (the in-memory cache holds only the last 16 photos) reads it back, at any decode size.
+    #[test]
+    fn a_kept_subject_selection_is_not_found_again() {
+        #[derive(Default)]
+        struct Kept(Mutex<std::collections::HashMap<u64, Plane>>);
+        impl SubjectStore for Kept {
+            fn get(&self, key: u64) -> Option<Plane> {
+                self.0.lock().unwrap().get(&key).cloned()
+            }
+            fn put(&self, key: u64, plane: &Plane) {
+                self.0.lock().unwrap().insert(key, plane.clone());
+            }
+        }
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = runs.clone();
+        let model = move |_: &[u8], _: usize, _: usize| -> Option<Plane> {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut p = Plane::new(4, 4);
+            p.data[5] = 1.0;
+            Some(p)
+        };
+        let kept = Arc::new(Kept::default());
+        set_subject_store(Some(kept.clone()));
+        let s = DevelopSettings::default();
+        let photo = SourceInfo { identity: Some(crate::SourceIdentity { key: 0x57_0be5_7a11, size: [6000, 4000] }), ..Default::default() };
+        let small = Rgb32f::from_fn(300, 200, |x, _| [x as f32 / 300.0, 0.3, 0.2]);
+        let first = model_subject_with(&model, &small, &photo, &s).expect("a selection");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(kept.0.lock().unwrap().len(), 1, "kept in the store");
+        // the in-memory cache has moved on (more than 16 photos since)
+        let key = photo_key(&small, &photo, &s, true, "subject", ());
+        SUBJECT_CACHE.lock().unwrap().retain(|(k, _)| *k != key);
+        let large = Rgb32f::from_fn(900, 600, |x, _| [x as f32 / 900.0, 0.3, 0.2]);
+        let again = model_subject_with(&model, &large, &photo, &s).expect("the kept selection");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 1, "the model did not run again");
+        assert_eq!(again.data, first.data);
+        set_subject_store(None);
+    }
+
+    /// Two photos' selections are found at once (a model on each graphics card); the same photo twice runs the model
+    /// once, the second render taking the first one's result.
+    #[test]
+    fn photos_find_their_subjects_side_by_side() {
+        let inside = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (i, m, r) = (inside.clone(), most.clone(), runs.clone());
+        let model = move |_: &[u8], _: usize, _: usize| -> Option<Plane> {
+            use std::sync::atomic::Ordering::SeqCst;
+            r.fetch_add(1, SeqCst);
+            let now = i.fetch_add(1, SeqCst) + 1;
+            m.fetch_max(now, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            i.fetch_sub(1, SeqCst);
+            Some(Plane::new(4, 4))
+        };
+        let s = DevelopSettings::default();
+        let src = Rgb32f::from_fn(60, 40, |x, _| [x as f32 / 60.0, 0.3, 0.2]);
+        let info = |key| SourceInfo { identity: Some(crate::SourceIdentity { key, size: [6000, 4000] }), ..Default::default() };
+        std::thread::scope(|sc| {
+            for key in [0x5e1d_0001, 0x5e1d_0002, 0x5e1d_0002] {
+                let (model, src, s) = (&model, &src, &s);
+                sc.spawn(move || model_subject_with(model, src, &info(key), s).expect("a selection"));
+            }
+        });
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(most.load(SeqCst), 2, "the two photos ran at once");
+        assert_eq!(runs.load(SeqCst), 2, "the same photo ran once");
     }
 
     /// The stored grid is in unflipped image coordinates: a crop flip is applied once, by the

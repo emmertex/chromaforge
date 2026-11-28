@@ -56,7 +56,7 @@ Open **Masks** and pick a tile. Only masks that use **Subject** run the subject 
 - **Subject** and **Background** use the downloadable BiRefNet_lite matte when installed; otherwise a built-in whole-photo analysis. A raw that carries its own person mattes (for example iPhone ProRAW) uses those.
 - **Sky** uses a built-in colour analysis, the file's sky matte when it has one, or the optional EoMT model (Settings ▸ AI Models ▸ Sky, Landscape and People masks use).
 - Partial: measured only on synthetic demo scenes (Sky 0.79 overlap, Subject 0.88 with the built-in analysis). Calm seas under sunset skies, aurora and a sea the same blue as the sky are weak cases. BiRefNet_lite reads sharp synthetic bokeh as objects. Real-photo accuracy is unmeasured.
-- Subject and Background take a few seconds per photo on the CPU the first time and are cached.
+- Subject and Background take a few seconds per photo on the CPU the first time. The result is kept with the library (a `subject-masks` folder beside it), so an export, Build Previews and the next session reuse the subject a preview found. Several photos find their subjects at once.
 
 ## People
 
