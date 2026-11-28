@@ -218,9 +218,12 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 ### Tool profiles
 - A **tool profile** picks which groups and sliders the Develop panel shows. The low row at the top of the Edit panel
   names the profile in use: its menu switches profile, and the gear beside it opens this page.
-- **Default** (every group and slider) and **Witchcraft** (Primaries and HSL Curves in either grading mode, Eboda's
-  Color Grading hidden) are built in and can't be changed. **New** makes a profile showing everything;
-  **Duplicate** copies the one in use. Your own can be renamed and deleted.
+- **Default** (every group and slider but the Base curve row), **Witchcraft** (Primaries and HSL Curves in either
+  grading mode, Eboda's Color Grading and the Base curve row hidden) and **Alchemy** (for editing from a base curve:
+  the Base curve row shown, the Tone Equalizer off, everything else on, Primaries and HSL Curves following the grading
+  mode) are built in and can't be changed. A photo that has a base curve set always shows its Base curve row. **New**
+  makes a profile showing everything (the Base curve row too); **Duplicate** copies the one in use. Your own can be
+  renamed and deleted.
 - **Custom**: one group of the sliders you pick, in the order you set, shown first in the panel; a slider in it is
   not drawn again in its own group.
 - **Groups**: switch any group off, or open it to hide single sliders and options (the Auto · B&W | HDR row, the

@@ -257,6 +257,7 @@
   "Waiting to export {total} photo{}": "Väntar på att exportera {total} foto{:.0}",
   "What {name} does with it:": "Vad {name} gör med det:",
   "Where should the Capture One catalog “{catalog}” go?": "Vart ska Capture One-katalogen ”{catalog}” importeras?",
+  "Your own curve files go in {folder}": "Egna kurvfiler läggs i {folder}",
   "about {} hours": "cirka {} timmar",
   "about {} minutes": "cirka {} minuter",
   "about {} seconds": "cirka {} sekunder",

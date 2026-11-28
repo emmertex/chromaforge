@@ -165,7 +165,7 @@ fn the_witchcraft_profile_hides_ebodas_colour_grading_and_brings_the_palettes() 
 #[test]
 fn built_in_profiles_never_change() {
     let mut h = develop();
-    for id in ["default", "witchcraft"] {
+    for id in ["default", "witchcraft", "alchemy"] {
         for params in [
             json!({"op": "rename", "id": id, "name": "Other"}),
             json!({"op": "delete", "id": id}),
@@ -248,4 +248,46 @@ fn compact_and_modern_layouts_keep_the_tool_row_and_the_profile_browser() {
     click(&mut h, "modern:more:profile");
     assert!(rect(&h, "icon:profileBrowser").is_some(), "Modern: Profile & Treatment offers Browse Profiles");
     assert!(rect(&h, "button:auto").is_some(), "Modern: and the treatment buttons");
+}
+
+#[test]
+fn alchemy_is_built_in_shows_the_base_curve_and_drops_the_tone_equalizer() {
+    let mut h = develop();
+    let p = &h.app.ui.settings.tool_profiles;
+    assert_eq!(p.all().take(3).map(|q| q.id.as_str()).collect::<Vec<_>>(), ["default", "witchcraft", "alchemy"], "the built-ins, in order");
+    // the Base curve row is away in Default and Witchcraft and on in Alchemy
+    for id in ["default", "witchcraft"] {
+        assert!(!p.find(id).expect("built-in").shows_item("option:baseCurve"), "{id} hides the Base curve row");
+    }
+    let a = p.find("alchemy").expect("Alchemy");
+    assert!(a.builtin() && a.shows_item("option:baseCurve") && a.hidden.is_empty());
+    // the Tone Equalizer is away; Color Grading and the tone tools stay; the palettes follow the grading mode, not the profile
+    assert_eq!(a.groups_off, ["toneEq"]);
+    assert!(a.shows_group("grading") && a.shows_group("levels") && a.shows_group("curve") && a.shows_group("light"));
+    assert!(!a.witchcraft);
+    assert_eq!(p.find("alchemy").map(|q| q.label()), Some("Alchemy".to_string()));
+    // in use: the sections follow
+    ok(&mut h, "view.toolProfile", json!({"id": "alchemy"}));
+    let s = sections(&h);
+    assert!(!s.contains(&"toneEq".to_string()), "{s:?}");
+    for g in ["light", "levels", "curve", "mixer", "grading"] {
+        assert!(s.contains(&g.to_string()), "{g} is shown: {s:?}");
+    }
+    assert!(!crate::tool_profiles::group_shown(&h.app, "primaries"), "the palettes need the Witchcraft mode");
+    ok(&mut h, "view.gradingMode", json!({"mode": "witchcraft"}));
+    assert!(crate::tool_profiles::group_shown(&h.app, "primaries") && crate::tool_profiles::group_shown(&h.app, "hsl"));
+    // the option is a known item a user's profile can hide
+    assert!(crate::tool_profiles::is_item("option:baseCurve"));
+}
+
+#[test]
+fn a_curve_set_on_the_photo_keeps_the_base_curve_row_visible_whatever_the_profile_says() {
+    use crate::panels::edit::base_curve_row_shown as shown;
+    // (the profile lets it, a curve is set, curves listed)
+    assert!(shown(true, false, 2), "a profile that shows it, curves to pick from");
+    assert!(!shown(false, false, 2), "Default and Witchcraft hide it while no curve is set");
+    assert!(shown(false, true, 2), "a curve is set: shown although the profile hides it");
+    assert!(shown(false, true, 0), "a curve is set but its file is gone: still shown (it says missing)");
+    assert!(!shown(true, false, 0), "nothing to show");
+    assert!(shown(true, true, 0));
 }

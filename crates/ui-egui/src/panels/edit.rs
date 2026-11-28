@@ -891,15 +891,29 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
 /// How many curves the Base curve list shows at once (a folder can hold thousands; the filter narrows it).
 const BASE_CURVES_SHOWN: usize = 200;
 
+/// The list shows its filter only above this many curves (the two that ship with the app need none).
+const BASE_CURVES_FILTER_FROM: usize = 8;
+
+/// The tool profile option that hides the Base curve row ([`crate::tool_profiles::OPTIONS`]).
+pub(crate) const BASE_CURVE_OPTION: &str = "option:baseCurve";
+
+/// Whether the Base curve row shows: the tool profile in use lets it (`profile_shows`) or the photo has a curve set (a
+/// curve in use is always visible and changeable), and there is something to show: a curve set or a curve listed.
+pub(crate) fn base_curve_row_shown(profile_shows: bool, curve_set: bool, curves_listed: usize) -> bool {
+    (profile_shows || curve_set) && (curve_set || curves_listed > 0)
+}
+
 /// The Base curve row of the Profile section (`profile.base_curve`): "Default" first, then the curve files found in the
 /// base-curves folder. A selected curve whose file is missing stays selected and says so; one this version cannot render
-/// is listed as not supported. Shown only when the folder holds curves or the photo already names one.
+/// is listed as not supported. The app's own two curves come with it ("built in"), and the folder's files with the same
+/// name replace them. The tool profile in use may hide the row (Default and Witchcraft do), but a photo that has a curve
+/// set always shows it, so what the photo uses can be seen and changed.
 fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSettings) {
     // the curves made for the photo's camera first
     let camera = app.session.catalog.photo(id).map(|p| p.meta.camera.clone()).unwrap_or_default();
     let curves = lcc_engine::base_curves::list_for(&camera);
     let current = d.profile.base_curve.clone();
-    if curves.is_empty() && current.is_empty() {
+    if !base_curve_row_shown(shown_here(app, ui, BASE_CURVE_OPTION), !current.is_empty(), curves.len()) {
         return;
     }
     let m = crate::widgets::row_margin;
@@ -918,8 +932,13 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
             let r = crate::widgets::combo_box("profile.baseCurve").selected_text(selected).width(180.0).show_ui(ui, |ui| {
                 let filter_id = egui::Id::new("profile.baseCurve.filter");
                 let mut filter: String = ui.ctx().data(|data| data.get_temp(filter_id)).unwrap_or_default();
-                ui.add(egui::TextEdit::singleline(&mut filter).hint_text(crate::i18n::tr("Filter")));
-                ui.ctx().data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+                // a short list needs no filter
+                if curves.len() > BASE_CURVES_FILTER_FROM {
+                    ui.add(egui::TextEdit::singleline(&mut filter).hint_text(crate::i18n::tr("Filter")));
+                    ui.ctx().data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+                } else {
+                    filter.clear();
+                }
                 if ui.selectable_label(current.is_empty(), crate::i18n::tr("Default")).clicked() {
                     picked = Some(String::new());
                 }
@@ -929,10 +948,18 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
                         ui.weak("…");
                         break;
                     }
-                    let label = if c.unsupported.is_some() { format!("{} (not supported)", c.stem) } else { c.stem.clone() };
+                    let mut label = if c.unsupported.is_some() { format!("{} (not supported)", c.stem) } else { c.stem.clone() };
+                    if c.bundled {
+                        label = format!("{label} · {}", crate::i18n::tr("built in"));
+                    }
                     if ui.selectable_label(c.id == current, label).clicked() {
                         picked = Some(c.id.clone());
                     }
+                }
+                // where the person's own curves go
+                if let Some(folder) = lcc_engine::base_curves::dir() {
+                    let hint = crate::i18n::tr_format!("Your own curve files go in {folder}", folder = folder.display().to_string());
+                    ui.add(egui::Label::new(egui::RichText::new(hint.to_string()).size(11.0).weak()).wrap());
                 }
                 if ui.button(crate::i18n::tr("Refresh")).clicked() {
                     lcc_engine::base_curves::refresh();

@@ -243,6 +243,7 @@
   "Waiting to export {total} photo{}": "In attesa di esportare {total} foto{:.0}",
   "What {name} does with it:": "Cosa ne fa {name}:",
   "Where should the Capture One catalog “{catalog}” go?": "Dove importare il catalogo Capture One “{catalog}”?",
+  "Your own curve files go in {folder}": "I tuoi file di curve vanno in {folder}",
   "about {} hours": "circa {} ore",
   "about {} minutes": "circa {} minuti",
   "about {} seconds": "circa {} secondi",

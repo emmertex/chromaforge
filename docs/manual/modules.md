@@ -58,8 +58,13 @@ A tool profile picks which groups and sliders the Develop panel shows. The low r
 profile in use: its menu switches profile, and the gear beside it opens **Settings ▸ Develop**, where profiles are
 made.
 
-- **Default** shows every group and slider, as the panel always did. **Witchcraft** shows the colourist's Primaries
-  and HSL Curves (in either grading mode) and hides Eboda's Color Grading. Both are built in and can't be changed.
+- **Default** shows every group and slider, as the panel always did, except the Base curve row. **Witchcraft** shows
+  the colourist's Primaries and HSL Curves (in either grading mode), hides Eboda's Color Grading and the Base curve row.
+  **Alchemy** is for editing from a base curve: it shows the Base curve row (Profile section of a raw photo) and
+  switches the Tone Equalizer off, which reshapes the scene's tones before the base curve does its own work; every
+  other group, Color Grading and Highlights, Shadows, Whites and Blacks included, stays on, and Primaries and HSL
+  Curves follow the grading mode. All three are built in and can't be changed. A photo that has a base curve set
+  always shows its Base curve row, whichever profile is in use, so a curve in use can be seen and changed.
 - **New** makes a profile showing everything; **Duplicate** copies the profile in use (a built-in one too) to start
   from it. Your own profiles can be renamed and deleted (deleting the one in use goes back to Default).
 - **Custom** — one group per profile of the sliders you pick, in the order you set (↑ ↓), shown first in the panel. A

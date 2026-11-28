@@ -281,6 +281,7 @@
   "Waiting to export {total} photo{}": "Đang chờ xuất {total} ảnh{:.0}",
   "What {name} does with it:": "{name} làm gì với nó:",
   "Where should the Capture One catalog “{catalog}” go?": "Nhập danh mục Capture One «{catalog}» vào đâu?",
+  "Your own curve files go in {folder}": "Đặt tệp đường cong của bạn trong {folder}",
   "about {} hours": "khoảng {} giờ",
   "about {} minutes": "khoảng {} phút",
   "about {} seconds": "khoảng {} giây",

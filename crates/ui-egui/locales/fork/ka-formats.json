@@ -297,6 +297,7 @@
   "Waiting to export {total} photo{}": "ელოდება {total} ფოტოს ექსპორტს{:.0}",
   "What {name} does with it:": "რას აკეთებს ამით {name}:",
   "Where should the Capture One catalog “{catalog}” go?": "სად გადავიტანოთ Capture One-ის კატალოგი „{catalog}“?",
+  "Your own curve files go in {folder}": "საკუთარი მრუდის ფაილები ჩადეთ {folder}-ში",
   "about {} hours": "დაახლ. {} სთ",
   "about {} minutes": "დაახლ. {} წთ",
   "about {} seconds": "დაახლ. {} წმ",

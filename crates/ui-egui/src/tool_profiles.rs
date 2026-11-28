@@ -1,8 +1,10 @@
 //! Develop tool profiles (fork-owned, own design): which of the Edit panel's groups and sliders
-//! the right panel shows. Two built-in profiles that never change — Default (every group, as the
-//! panel always was) and Witchcraft (the colourist's Primaries and HSL Curves, without Eboda's
-//! Color Grading) — and the user's own, made in Settings ▸ Develop: any group switched off, any
-//! slider or option of a group hidden, and one Custom group of chosen sliders in a chosen order.
+//! the right panel shows. Three built-in profiles that never change — Default (every group, as the
+//! panel always was, but for the Base curve row), Witchcraft (the colourist's Primaries and HSL
+//! Curves, without Eboda's Color Grading) and Alchemy (for editing from a base curve: the Base
+//! curve row on, the Tone Equalizer away) — and the user's own, made in Settings ▸ Develop: any
+//! group switched off, any slider or option of a group hidden, and one Custom group of chosen
+//! sliders in a chosen order.
 //!
 //! Saved with the app's settings (`ui.json`, `settings.toolProfiles`). A stored profile naming a
 //! group, slider or option this build doesn't know keeps the rest: the unknown ids are dropped
@@ -21,6 +23,8 @@ use crate::menus::UiCommand;
 pub const DEFAULT: &str = "default";
 /// The Witchcraft profile's id: the colourist's palettes, Eboda's Color Grading away.
 pub const WITCHCRAFT: &str = "witchcraft";
+/// The Alchemy profile's id: for editing from a base curve, the Base curve row shown and the Tone Equalizer away.
+pub const ALCHEMY: &str = "alchemy";
 /// The Custom group's section id in the Edit panel.
 pub const CUSTOM: &str = "custom";
 
@@ -55,6 +59,7 @@ pub const OPTIONS: &[(&str, &str, &str)] = &[
     ("option:treatment", "light", "Auto · B&W · HDR"),
     ("option:wbSelector", "light", "White Balance Selector"),
     ("option:contrastMode", "light", "Contrast Mode"),
+    ("option:baseCurve", "light", "Base curve"),
     ("option:aiDenoise", "detail", "AI Denoise"),
     ("option:hotPixels", "detail", "Remove Hot Pixels"),
     ("option:newPhotoDefault", "optics", "New photos start from"),
@@ -180,16 +185,27 @@ impl ToolProfile {
     }
 }
 
-/// The built-in profiles: Default, then Witchcraft.
-static BUILTINS: LazyLock<[ToolProfile; 2]> = LazyLock::new(|| {
+/// The built-in profiles: Default, Witchcraft, then Alchemy. Default and Witchcraft keep the Base curve row away (a photo
+/// that has a curve set shows it anyway); Alchemy shows it and drops the Tone Equalizer, which reshapes the scene's zones
+/// before the base curve does its own job.
+static BUILTINS: LazyLock<[ToolProfile; 3]> = LazyLock::new(|| {
+    let base_curve = || vec!["option:baseCurve".to_string()];
     [
-        ToolProfile { id: DEFAULT.into(), name: "Default".into(), ..Default::default() },
-        ToolProfile { id: WITCHCRAFT.into(), name: "Witchcraft".into(), groups_off: vec!["grading".into()], witchcraft: true, ..Default::default() },
+        ToolProfile { id: DEFAULT.into(), name: "Default".into(), hidden: base_curve(), ..Default::default() },
+        ToolProfile {
+            id: WITCHCRAFT.into(),
+            name: "Witchcraft".into(),
+            groups_off: vec!["grading".into()],
+            hidden: base_curve(),
+            witchcraft: true,
+            ..Default::default()
+        },
+        ToolProfile { id: ALCHEMY.into(), name: "Alchemy".into(), groups_off: vec!["toneEq".into()], ..Default::default() },
     ]
 });
 
 pub fn is_builtin(id: &str) -> bool {
-    id == DEFAULT || id == WITCHCRAFT
+    id == DEFAULT || id == WITCHCRAFT || id == ALCHEMY
 }
 
 /// A name as typed, trimmed and cut to [`MAX_NAME`] characters; `None` when nothing is left.
@@ -248,7 +264,7 @@ impl ToolProfiles {
 
     /// The profile in use.
     pub fn active(&self) -> &ToolProfile {
-        let [default, _] = &*BUILTINS;
+        let [default, ..] = &*BUILTINS;
         self.find(&self.active).unwrap_or(default)
     }
 
