@@ -898,7 +898,7 @@ fn export_from_a_browsed_photo_writes_a_file() {
         ..Default::default()
     };
     let out = dir.join("out");
-    crate::panels::dialogs::start_export(&mut h.app, &opts, false, &lcc_engine::export::Resize::long_edge(16), 0, &out.to_string_lossy(), "")
+    crate::panels::dialogs::start_export(&mut h.app, &[], &opts, false, &lcc_engine::export::Resize::long_edge(16), 0, &out.to_string_lossy(), "")
         .unwrap();
     h.step_until(SETTLE, |h| h.app.export.is_none());
     h.settle(SETTLE);

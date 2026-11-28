@@ -2506,6 +2506,11 @@ pub enum Dialog {
         preset_name: String,
         limit_kb: u32,
         dir: String,
+        /// The photos it was opened for (the selection in grid order, else the active photo): the export writes these,
+        /// whatever is selected by the time Export is clicked (a background import, an agent or a sync may change
+        /// the selection meanwhile).
+        #[serde(default)]
+        ids: Vec<u64>,
     },
     /// Photo ▸ Enhance… options; the preview lives in the app (`crate::enhance_ui`).
     Enhance {
