@@ -932,6 +932,7 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
 
 /// What an empty library opens on once it is open at launch (a grid with the sidebar, where the
 /// way in is) — after the open, so a library with photos keeps the view it was left in.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn opened_start_view(app: &mut LccApp, empty_start: bool) {
     if empty_start && app.library_problem.is_none() {
         crate::panels::empty_library::open_on_empty_library(app);
