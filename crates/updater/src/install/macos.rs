@@ -14,9 +14,13 @@
 //! 4. It is copied beside the installed bundle as `.<name>.app.partial` (`ditto`, without
 //!    resource forks, extended attributes or ACLs), and its `Info.plist` must name the release's
 //!    version.
-//! 5. The swap is two renames in one folder: installed → `.<name>.app.old`, staged → installed.
-//!    If the second fails the first is undone; the `.old` copy is removed once the new one is in.
-//! 6. The new bundle is opened (`open -n`) once this process has quit, so it does not find the
+//! 5. The new bundle's `LSMinimumSystemVersion` must not be newer than this Mac's macOS: a
+//!    release that needs a newer system is refused, rather than installed and unable to open.
+//! 6. The swap is two renames in one folder: installed → `.<name>.app.old`, staged → installed.
+//!    If the second fails the first is undone. The `.old` copy stays until the new version has
+//!    started ([`remove_previous`], at its start), so a new version that can't start, or a power
+//!    cut before the new copy reached the disk, still leaves the previous app beside it.
+//! 7. The new bundle is opened (`open -n`) once this process has quit, so it does not find the
 //!    library still locked by this one.
 //!
 //! macOS lets a running app's bundle be renamed and replaced: the running process keeps the files
@@ -38,6 +42,7 @@ use crate::version::Version;
 const HDIUTIL: &str = "/usr/bin/hdiutil";
 const DITTO: &str = "/usr/bin/ditto";
 const PLUTIL: &str = "/usr/bin/plutil";
+const SW_VERS: &str = "/usr/bin/sw_vers";
 const SH: &str = "/bin/sh";
 /// An `Info.plist` larger than this is not one we wrote.
 const MAX_PLIST: u64 = 1 << 20;
@@ -291,6 +296,7 @@ fn check_version(bundle: &Path, version: &str) -> Result<(), UpdateError> {
     if found != want {
         return Err(UpdateError::Install(format!("the disk image holds version {found}, not {want} as the release says; it was not installed")));
     }
+    check_system(&xml, system_version().as_deref())?;
     // a prerelease shares its short version with the release: the full one tells them apart
     if let Some(full) = plist_string(&xml, "AppFullVersion")
         && let (Ok(have), Ok(want)) = (Version::parse(&full), Version::parse(version))
@@ -303,6 +309,56 @@ fn check_version(bundle: &Path, version: &str) -> Result<(), UpdateError> {
         )));
     }
     Ok(())
+}
+
+/// The new bundle's `LSMinimumSystemVersion` (from its Info.plist `xml`) against this Mac's macOS
+/// version `have`: a release that needs a newer macOS is refused, since it would be installed over
+/// the app and then not open. When either version can't be read the install goes ahead (macOS
+/// itself still refuses to open it, and the previous app is kept beside it until the new one
+/// starts).
+fn check_system(xml: &str, have: Option<&str>) -> Result<(), UpdateError> {
+    let Some(need) = plist_string(xml, "LSMinimumSystemVersion") else { return Ok(()) };
+    let Some(have) = have else {
+        log::warn!("updates: could not read this Mac's macOS version; the new version needs {need}");
+        return Ok(());
+    };
+    match system_at_least(have, &need) {
+        Some(false) => Err(UpdateError::Install(format!(
+            "the new version needs macOS {need} or later, and this Mac runs macOS {have}; it was not installed. The installed version keeps working"
+        ))),
+        Some(true) => Ok(()),
+        None => {
+            log::warn!("updates: could not compare this Mac's macOS {have} with the {need} the new version needs");
+            Ok(())
+        }
+    }
+}
+
+/// Whether macOS version `have` is `need` or later (`11.0`, `14.6.1`: dot-separated numbers, a
+/// missing part is 0). `None` when either is not such a version.
+fn system_at_least(have: &str, need: &str) -> Option<bool> {
+    let parts = |v: &str| -> Option<Vec<u32>> {
+        let v = v.trim();
+        if v.is_empty() {
+            return None;
+        }
+        v.split('.').map(|p| p.parse::<u32>().ok()).collect()
+    };
+    let (mut have, mut need) = (parts(have)?, parts(need)?);
+    let len = have.len().max(need.len());
+    have.resize(len, 0);
+    need.resize(len, 0);
+    Some(have >= need)
+}
+
+/// This Mac's macOS version (`sw_vers -productVersion`), `None` when it can't be read.
+fn system_version() -> Option<String> {
+    let out = Command::new(SW_VERS).arg("-productVersion").stdin(Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!v.is_empty()).then_some(v)
 }
 
 /// The `<string>` value of `key` in the top-level `<dict>` of an XML property list (keys of
@@ -351,7 +407,8 @@ fn unescape(text: &str) -> String {
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
-/// Put `staged` where `bundle` is, keeping the old bundle as `old` until the new one is in.
+/// Put `staged` where `bundle` is, keeping the old bundle as `old`: it stays there until the new
+/// version has started ([`remove_previous`]).
 pub(super) fn swap(bundle: &Path, staged: &Path, old: &Path) -> Result<(), UpdateError> {
     if let Err(e) = std::fs::rename(bundle, old) {
         remove_quietly(staged);
@@ -372,10 +429,23 @@ pub(super) fn swap(bundle: &Path, staged: &Path, old: &Path) -> Result<(), Updat
             ),
         }));
     }
-    if let Err(e) = std::fs::remove_dir_all(old) {
-        log::warn!("updates: could not remove the previous version at {}: {e}", old.display());
-    }
     Ok(())
+}
+
+/// At the start of the app in `bundle` (the program's `.app`, `None` outside one): delete the
+/// previous version an update kept beside it (`.<name>.old`, a real folder; a link or a file
+/// under that name is not ours). The new version has started, so it is no longer needed. The
+/// deleted folder, if any.
+pub(super) fn remove_previous(bundle: Option<&Path>) -> std::io::Result<Option<PathBuf>> {
+    let Some(bundle) = bundle.filter(|b| b.is_dir()) else { return Ok(None) };
+    let (Some(dir), Some(name)) = (bundle.parent(), bundle.file_name()) else { return Ok(None) };
+    let old = dir.join(format!(".{}.old", name.to_string_lossy()));
+    match std::fs::symlink_metadata(&old) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&old).map(|()| Some(old)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Remove a file, link or folder at `path` left by an earlier update, if there is one.
@@ -592,7 +662,73 @@ mod tests {
         assert!(out.exit, "the app has to quit so the new one can start");
         assert_eq!(marker(&app), "new", "the new bundle should be in place");
         assert_eq!(launched, vec![app.clone()], "the installed bundle should be started again");
+        // the previous app stays beside it until the new one has started
+        let old = s.apps().join(format!(".{}.old", app_name()));
+        assert_eq!(leftovers(&s.apps()), vec![format!(".{}.old", app_name())], "only the previous app is kept");
+        assert_eq!(marker(&old), "old");
+        assert_unmounted(&s);
+        // the new version's start deletes it
+        assert_eq!(remove_previous(Some(&app)).expect("removed"), Some(old));
         assert!(leftovers(&s.apps()).is_empty(), "no .partial or .old should be left: {:?}", leftovers(&s.apps()));
+        assert_eq!(marker(&app), "new");
+        assert_eq!(remove_previous(Some(&app)).expect("nothing to do"), None);
+    }
+
+    /// Only a real folder under the previous app's name goes: a link or a file there is not ours,
+    /// and nothing happens outside a bundle.
+    #[test]
+    fn the_previous_app_is_deleted_only_as_a_real_folder_beside_the_bundle() {
+        let s = Scratch::new("previous");
+        let app = installed(&s);
+        let old = s.apps().join(format!(".{}.old", app_name()));
+        let elsewhere = s.0.join("elsewhere");
+        fake_app(&elsewhere, Some("0.0.1"), "keep");
+        std::os::unix::fs::symlink(&elsewhere, &old).expect("link");
+        assert_eq!(remove_previous(Some(&app)).expect("left alone"), None);
+        assert_eq!(marker(&elsewhere), "keep", "what the link points to is not touched");
+        std::fs::remove_file(&old).expect("unlink");
+        std::fs::write(&old, "a file").expect("file");
+        assert_eq!(remove_previous(Some(&app)).expect("left alone"), None);
+        assert!(old.is_file());
+        assert_eq!(remove_previous(None).expect("no bundle"), None);
+    }
+
+    /// A release that needs a newer macOS than this Mac runs is refused before anything is swapped:
+    /// installed, it would not open, and the previous app would be gone.
+    #[test]
+    fn a_new_bundle_that_needs_a_newer_macos_is_refused() {
+        let plist =
+            |min: &str| info_plist(RELEASE).replace("</dict>", &format!("  <key>LSMinimumSystemVersion</key>\n  <string>{min}</string>\n</dict>"));
+        let err = check_system(&plist("15.0"), Some("14.6.1")).expect_err("15.0 is newer than 14.6.1");
+        assert!(err.to_string().contains("15.0") && err.to_string().contains("14.6.1"), "{err}");
+        assert!(check_system(&plist("11.0"), Some("14.6.1")).is_ok());
+        assert!(check_system(&plist("14.6.1"), Some("14.6.1")).is_ok(), "the same version runs");
+        assert!(check_system(&plist("14.6.2"), Some("14.6.1")).is_err(), "a newer patch release doesn't");
+        assert!(check_system(&plist("14"), Some("14.0.0")).is_ok(), "missing parts are 0");
+        assert!(check_system(&plist("14.1"), Some("14")).is_err());
+        assert!(check_system(&plist("10.15"), Some("11.0")).is_ok(), "compared as numbers, not text");
+        assert!(check_system(&info_plist(RELEASE), Some("11.0")).is_ok(), "no minimum: nothing to check");
+        // an unreadable version on either side doesn't block the install
+        assert!(check_system(&plist("15.0"), None).is_ok());
+        assert!(check_system(&plist("fifteen"), Some("14.6.1")).is_ok());
+        assert!(check_system(&plist("15.0"), Some("")).is_ok());
+        assert_eq!(system_at_least("14.6.1", "15.0"), Some(false));
+        assert_eq!(system_at_least("15.0", "15.0"), Some(true));
+        assert_eq!(system_at_least("1.2.x", "1.0"), None);
+        // the whole install: refused, the installed app untouched
+        let s = Scratch::new("too new");
+        let app = installed(&s);
+        let dmg = image(&s, |root| {
+            let new = root.join(app_name());
+            fake_app(&new, None, "new");
+            std::fs::write(new.join("Contents/Info.plist"), plist("999.0")).expect("Info.plist");
+        });
+        let (r, launched) = run(&dmg, Some(&app), RELEASE);
+        let err = r.expect_err("no Mac runs macOS 999");
+        assert!(err.to_string().contains("999.0"), "{err}");
+        assert_eq!(marker(&app), "old");
+        assert!(launched.is_empty());
+        assert!(leftovers(&s.apps()).is_empty(), "nothing should be left behind: {:?}", leftovers(&s.apps()));
         assert_unmounted(&s);
     }
 
@@ -678,7 +814,7 @@ mod tests {
         assert_eq!(rest, "done with old font\n", "the running CLI finishes with what it read at start");
         let fresh = Command::new(&cli).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&fresh.stdout), "new cli with new font\n", "the next start runs the new CLI and fonts");
-        assert!(leftovers(&s.apps()).is_empty(), "no .partial or .old should be left: {:?}", leftovers(&s.apps()));
+        assert_eq!(leftovers(&s.apps()), vec![format!(".{}.old", app_name())], "only the previous app is kept, until the new one starts");
     }
 
     #[test]
@@ -782,7 +918,7 @@ mod tests {
         println!("{}", out.message);
         let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).unwrap_or_default();
         assert_eq!(plist_string(&plist, "CFBundleShortVersionString").as_deref(), Some(short_version(&version)));
-        assert!(leftovers(bundle.parent().expect("a folder")).iter().all(|n| !n.ends_with(".partial") && !n.ends_with(".old")));
+        assert!(leftovers(bundle.parent().expect("a folder")).iter().all(|n| !n.ends_with(".partial")));
     }
 
     #[test]
@@ -895,7 +1031,7 @@ mod tests {
             assert!(sources.iter().all(|s| !s.contains(needle)), "the install must not use {needle}");
         }
         assert!(!RELAUNCH.contains(" sleep ") && RELAUNCH.contains("/usr/bin/open"), "the relaunch calls its tools by absolute path");
-        for tool in [HDIUTIL, DITTO, PLUTIL, SH] {
+        for tool in [HDIUTIL, DITTO, PLUTIL, SH, SW_VERS] {
             assert!(tool.starts_with('/'), "{tool} must be an absolute path");
         }
         for tool in ["hdiutil", "ditto", "open", "plutil"] {

@@ -638,7 +638,8 @@ fn file_name(path: &Path) -> String {
 
 /// Tidy up after an update, once, when the app starts: log why the last AppImage swap did not
 /// happen (if it left a note in `stage`, the download folder), delete the `<file>.old` an
-/// update left beside the AppImage this copy runs from (`$APPIMAGE`; nothing without it), and
+/// update left beside the AppImage this copy runs from (`$APPIMAGE`; nothing without it) or the
+/// `.<name>.app.old` beside the macOS bundle, and
 /// finish what a zip update left in a Windows copy unpacked from the zip ([`zipswap::clean_up`]). Never
 /// fails and never panics: anything it can't do is logged.
 pub fn clean_up_after_update(stage: &Path) {
@@ -649,6 +650,12 @@ pub fn clean_up_after_update(stage: &Path) {
     }
     if let Some(note) = take_failure_note(stage) {
         log::warn!("updates: the last update was not installed: {note}");
+    }
+    #[cfg(target_os = "macos")]
+    match macos::remove_previous(app_bundle().as_deref()) {
+        Ok(Some(old)) => log::info!("updates: deleted the previous version, {}", old.display()),
+        Ok(None) => {}
+        Err(e) => log::warn!("updates: could not delete the previous version beside the app: {e}"),
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     match linux::remove_previous(std::env::var_os("APPIMAGE")) {

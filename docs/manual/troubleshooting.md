@@ -121,6 +121,10 @@ the keyboard focus, so Return presses it. Things that can go wrong:
   - A copy under Program Files, or in a folder it can't write to, gets the zip and its folder shown instead. A copy
     the MSI installed (Windows Installer is asked, for every product that has the app's component) always updates
     through the MSI.
+- A Mac app is replaced in place: the new version is copied beside it, checked (its version, and that this Mac's
+  macOS is recent enough for it: "the new version needs macOS … or later" means the installed version stays),
+  then swapped in. The previous app is kept beside it, hidden as `.<app name>.app.old`, until the new version has
+  started; if the new one doesn't open, rename that folder back to use the previous version.
 - A tarball (Linux riscv64, FreeBSD) is downloaded and its folder shown: quit the app and unpack it over the
   installation yourself.
 - "Check for updates when the app starts" is off until you turn it on (Settings → General, the welcome dialog
