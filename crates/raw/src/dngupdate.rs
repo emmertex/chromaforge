@@ -378,15 +378,57 @@ fn overlaps(a: Span, b: Span) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
-/// Where an out-of-line value of `ifd` lives (`None` for a value inside its entry).
-fn value_slot(ifd: &Ifd, tag: u16, l: Layout) -> Option<Span> {
-    let e = ifd.get(tag)?;
-    let len = e.field_type().size().checked_mul(e.count())?;
-    if len <= l.inline() {
-        return None;
+/// The out-of-line values of the directory at `offset`, as stored: `(tag, span)` for every entry whose value is
+/// not inside the entry, read with the reader's own [`lcc_tiff::entry_span`] (its stored count, so an ASCII value
+/// padded with NULs or holding invalid UTF-8 spans what the file holds, not what it decodes to), and including
+/// entries the reader dropped.
+fn stored_values(file: &[u8], l: Layout, offset: u64) -> Vec<(u16, Span)> {
+    let Some(start) = usize::try_from(offset).ok() else { return Vec::new() };
+    let Some(n) = l.directory_count(file, start) else { return Vec::new() };
+    (0..n)
+        .filter_map(|i| {
+            let pos = start.checked_add(l.count_len())?.checked_add(i.checked_mul(l.entry_len())?)?;
+            let e = lcc_tiff::entry_span(file, pos, l.order, l.big, 0)?;
+            if e.len <= l.inline() as u64 {
+                return None;
+            }
+            let s = usize::try_from(e.start).ok()?;
+            Some((e.tag, (s, s.checked_add(usize::try_from(e.len).ok()?)?)))
+        })
+        .collect()
+}
+
+/// Where an out-of-line value of `ifd` lives (`None` for a value inside its entry), as stored ([`stored_values`]).
+fn value_slot(file: &[u8], ifd: &Ifd, tag: u16, l: Layout) -> Option<Span> {
+    stored_values(file, l, ifd.offset).into_iter().find(|(t, _)| *t == tag).map(|(_, s)| s)
+}
+
+/// The data an image directory points at: each strip, tile or JPEG thumbnail, by the offsets and byte counts as
+/// stored and, for strips and tiles, as the decoders read them (`ImageInfo::chunks`, which infers a missing or zero
+/// byte count up to the next chunk or the end of the file). The union of both: a span either rule reads is kept.
+fn image_spans(file: &[u8], ifd: &Ifd) -> Vec<Span> {
+    let mut out = Vec::new();
+    for (offsets, counts) in [
+        (t::STRIP_OFFSETS, t::STRIP_BYTE_COUNTS),
+        (t::TILE_OFFSETS, t::TILE_BYTE_COUNTS),
+        (t::JPEG_INTERCHANGE_FORMAT, t::JPEG_INTERCHANGE_FORMAT_LENGTH),
+    ] {
+        if let (Some(o), Some(c)) = (ifd.u64s(offsets), ifd.u64s(counts)) {
+            for (o, c) in o.into_iter().zip(c) {
+                if let (Ok(s), Ok(n)) = (usize::try_from(o), usize::try_from(c)) {
+                    out.push((s, s.saturating_add(n)));
+                }
+            }
+        }
     }
-    let start = usize::try_from(e.offset).ok()?;
-    Some((start, start.checked_add(len)?))
+    if let Ok(info) = lcc_tiff::image::ImageInfo::from_ifd(ifd) {
+        for c in info.chunks(file.len() as u64) {
+            if let (Ok(s), Ok(n)) = (usize::try_from(c.offset), usize::try_from(c.len)) {
+                out.push((s, s.saturating_add(n)));
+            }
+        }
+    }
+    out
 }
 
 /// The bytes of the directory at `offset`.
@@ -399,7 +441,7 @@ fn directory_slot(file: &[u8], l: Layout, offset: u64) -> Option<Span> {
 /// The bytes of a preview of ours: its directory, its strips and its out-of-line values.
 fn own_spans(file: &[u8], ifd: &Ifd, l: Layout) -> Vec<Span> {
     let mut out: Vec<Span> = directory_slot(file, l, ifd.offset).into_iter().collect();
-    out.extend(ifd.entries.iter().filter_map(|e| value_slot(ifd, e.tag, l)));
+    out.extend(stored_values(file, l, ifd.offset).into_iter().map(|(_, s)| s));
     if let (Some(o), Some(c)) = (ifd.u64s(t::STRIP_OFFSETS), ifd.u64s(t::STRIP_BYTE_COUNTS)) {
         for (o, c) in o.into_iter().zip(c) {
             if let (Ok(s), Ok(n)) = (usize::try_from(o), usize::try_from(c)) {
@@ -422,27 +464,13 @@ fn protected(file: &[u8], tiff: &Tiff, l: Layout) -> Vec<Span> {
         if !first && let Some(s) = directory_slot(file, l, ifd.offset) {
             out.push(s);
         }
-        for e in &ifd.entries {
-            if first && (e.tag == t::XMP || e.tag == t::SUB_IFDS) {
+        for (tag, s) in stored_values(file, l, ifd.offset) {
+            if first && (tag == t::XMP || tag == t::SUB_IFDS) {
                 continue;
             }
-            if let Some(s) = value_slot(ifd, e.tag, l) {
-                out.push(s);
-            }
+            out.push(s);
         }
-        for (offsets, counts) in [
-            (t::STRIP_OFFSETS, t::STRIP_BYTE_COUNTS),
-            (t::TILE_OFFSETS, t::TILE_BYTE_COUNTS),
-            (t::JPEG_INTERCHANGE_FORMAT, t::JPEG_INTERCHANGE_FORMAT_LENGTH),
-        ] {
-            if let (Some(o), Some(c)) = (ifd.u64s(offsets), ifd.u64s(counts)) {
-                for (o, c) in o.into_iter().zip(c) {
-                    if let (Ok(s), Ok(n)) = (usize::try_from(o), usize::try_from(c)) {
-                        out.push((s, s.saturating_add(n)));
-                    }
-                }
-            }
-        }
+        out.extend(image_spans(file, ifd));
         for s in &ifd.sub_ifds {
             if !(first && is_ours(s)) {
                 walk(file, s, l, false, depth + 1, out);
@@ -465,6 +493,13 @@ fn protected(file: &[u8], tiff: &Tiff, l: Layout) -> Vec<Span> {
 /// bytes an update appends there).
 fn untouched(guarded: &[Span], file: &[u8], out: &[u8]) -> bool {
     guarded.iter().all(|&(s, e)| file.get(s..e).is_some_and(|f| out.get(s..e) == Some(f)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: in the rewrite that reuses freed space, [`Out::place`] and [`Out::clear`] see no protected spans,
+    /// so only the read-back check after it stands between a write and the data the file still references.
+    static PLACE_UNGUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The builder: the original file, rewritten in place where a freed slot is big enough, appended to
@@ -655,11 +690,11 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
         });
         (
             l.directory_count(file, head.ifd0).and_then(|n| head.ifd0.checked_add(l.directory_len(n)).map(|end| (head.ifd0, end))),
-            value_slot(first, t::XMP, l),
+            value_slot(file, first, t::XMP, l),
             old.and_then(|p| directory_slot(file, l, p.offset)),
             strip,
-            old.and_then(|p| value_slot(p, t::BITS_PER_SAMPLE, l)),
-            old.map(|p| (value_slot(p, PREVIEW_APPLICATION_NAME, l), value_slot(p, PREVIEW_APPLICATION_VERSION, l))),
+            old.and_then(|p| value_slot(file, p, t::BITS_PER_SAMPLE, l)),
+            old.map(|p| (value_slot(file, p, PREVIEW_APPLICATION_NAME, l), value_slot(file, p, PREVIEW_APPLICATION_VERSION, l))),
         )
     } else {
         none
@@ -672,6 +707,10 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     let mut out =
         Out { bytes: Vec::with_capacity(file.len() + jpeg.len() + xmp.len() + 4096), layout: l, original: file.len(), protected: guarded.clone() };
     out.bytes.extend_from_slice(file);
+    #[cfg(test)]
+    if reuse && PLACE_UNGUARDED.with(std::cell::Cell::get) {
+        out.protected.clear();
+    }
 
     // the preview: its pixels, then the directory that describes them
     let jpeg_at = out.place(jpeg, old_strip)?;
@@ -733,7 +772,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     // list, every preview of ours). Never a byte the file still references, nor one this update wrote.
     let mut superseded: Vec<Span> = Vec::new();
     superseded.extend(l.directory_count(file, head.ifd0).and_then(|n| head.ifd0.checked_add(l.directory_len(n)).map(|end| (head.ifd0, end))));
-    superseded.extend(value_slot(first, t::XMP, l));
+    superseded.extend(value_slot(file, first, t::XMP, l));
     superseded.extend(old_list);
     for p in &ours {
         superseded.extend(own_spans(file, p, l));
@@ -830,7 +869,7 @@ mod tests {
             let old = Tiff::parse(&original).expect("parses");
             let l = Layout { order, big: false };
             let mut free = vec![(4usize, 8usize), directory_slot(&original, l, old.ifds[0].offset).expect("ifd0")];
-            free.extend(value_slot(&old.ifds[0], t::XMP, l));
+            free.extend(value_slot(&original, &old.ifds[0], t::XMP, l));
             for (i, (a, b)) in original.iter().zip(&done.bytes).enumerate() {
                 if a != b {
                     assert!(free.iter().any(|&(s, e)| (s..e).contains(&i)), "byte {i} changed");
@@ -900,6 +939,16 @@ mod tests {
     /// place: the strip stays byte for byte.
     #[test]
     fn space_something_else_uses_is_never_reused() {
+        let (bad, strip) = xmp_pointing_into_the_strip();
+        let before = pixels(&bad);
+        let done = update(&bad, &jpeg(32, 24), XMP).expect("updates");
+        assert_eq!(pixels(&done.bytes), before);
+        assert_eq!(done.bytes.get(strip..strip + 64), bad.get(strip..strip + 64));
+    }
+
+    /// An updated DNG whose IFD0 `XMP` entry was patched to point at the raw strip (so the slot the update would
+    /// reuse for the new packet is raw data), and the strip's offset.
+    fn xmp_pointing_into_the_strip() -> (Vec<u8>, usize) {
         let once = update(&dng(ByteOrder::Little), &jpeg(32, 24), XMP).expect("first").bytes;
         let tiff = Tiff::parse(&once).expect("parses");
         let raw_ifd = &tiff.ifds[0];
@@ -917,10 +966,137 @@ mod tests {
             }
         }
         assert!(patched);
+        (bad, strip)
+    }
+
+    /// The second layer: should an in-place write ever land on data the file still references (here the guard in
+    /// `Out::place` is switched off), the read-back check refuses that rewrite and the update is redone
+    /// append-only, the raw untouched.
+    #[test]
+    fn a_write_into_referenced_data_is_caught_after_the_fact() {
+        let (bad, strip) = xmp_pointing_into_the_strip();
         let before = pixels(&bad);
-        let done = update(&bad, &jpeg(32, 24), XMP).expect("updates");
+        PLACE_UNGUARDED.with(|g| g.set(true));
+        let done = update(&bad, &jpeg(32, 24), XMP);
+        PLACE_UNGUARDED.with(|g| g.set(false));
+        let done = done.expect("updates, append-only");
         assert_eq!(pixels(&done.bytes), before);
-        assert_eq!(done.bytes.get(strip..strip + 64), bad.get(strip..strip + 64));
+        assert_eq!(done.bytes.get(strip..strip + 64), bad.get(strip..strip + 64), "the raw strip is untouched");
+        assert!(done.appended_bytes > 0, "redone append-only");
+        assert_eq!(done.bytes.get(8..bad.len()).map(|b| b.len()), Some(bad.len() - 8));
+    }
+
+    /// Spans are half-open: one that ends where another starts doesn't overlap it.
+    #[test]
+    fn spans_that_only_touch_do_not_overlap() {
+        assert!(!overlaps((0, 4), (4, 8)) && !overlaps((4, 8), (0, 4)));
+        assert!(overlaps((0, 5), (4, 8)) && overlaps((4, 8), (0, 5)));
+        assert!(overlaps((0, 8), (2, 3)) && overlaps((2, 3), (0, 8)));
+        assert!(!overlaps((0, 4), (9, 12)));
+        // an empty span inside another counts as overlapping it (no write there)
+        assert!(overlaps((4, 4), (0, 8)));
+    }
+
+    /// `Out::place` writes in place only into an even slot that lies in the original and overlaps nothing
+    /// protected; anything else is appended, word-aligned, and the slot keeps its bytes.
+    #[test]
+    fn a_slot_is_written_only_when_free_and_word_aligned() {
+        let mut o = Out { bytes: vec![0xAA; 64], layout: Layout { order: ByteOrder::Little, big: false }, original: 64, protected: vec![(16, 32)] };
+        // overlapping a protected span: appended
+        let at = o.place(b"new!", Some((12, 20))).expect("placed");
+        assert_eq!(at, 64);
+        assert_eq!(o.bytes.get(12..20), Some(&[0xAA; 8][..]), "the protected bytes and the slot are unchanged");
+        // a free, even slot: in place, the rest of it zeroed, and now protected itself
+        assert_eq!(o.place(b"new!", Some((40, 48))).expect("placed"), 40);
+        assert_eq!(o.bytes.get(40..48), Some(&b"new!\0\0\0\0"[..]));
+        assert_eq!(o.place(b"again", Some((40, 48))).expect("placed") as usize, 68, "a slot already written is not reused");
+        // touching a protected span but not overlapping it: in place
+        assert_eq!(o.place(b"xy", Some((8, 16))).expect("placed"), 8);
+        // an odd slot: appended, at an even offset
+        let len = o.bytes.len();
+        let at = o.place(b"abc", Some((49, 55))).expect("placed");
+        assert!(at as usize >= len && at.is_multiple_of(2), "{at}");
+        assert_eq!(o.bytes.get(49..55), Some(&[0xAA; 6][..]));
+        let at = o.place(b"de", None).expect("placed");
+        assert_eq!(at % 2, 0, "after an odd-length block the next one is aligned");
+        // a slot too small, or past the original: appended
+        assert!(o.place(b"too long for it", Some((50, 52))).expect("placed") as usize >= 64);
+        assert!(o.place(b"x", Some((64, 66))).expect("placed") as usize >= 64);
+    }
+
+    /// A camera's layout: IFD0 a small directory, the raw in a sub-directory with a NUL-padded `Model`, an Exif
+    /// directory; `drop_counts` stores the raw strip without its byte count (as some writers do). The file and the
+    /// raw's strip.
+    fn camera_layout(drop_counts: bool) -> (Vec<u8>, Vec<u8>) {
+        use lcc_tiff::Value;
+        use lcc_tiff::writer::{IfdBuilder, ImageData, TiffWriter};
+        let strip: Vec<u8> = (0..16 * 12 * 2).map(|i| (i * 5 % 256) as u8).collect();
+        let mut raw = IfdBuilder::new();
+        raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]))
+            .set(t::IMAGE_WIDTH, Value::Long(vec![16]))
+            .set(t::IMAGE_LENGTH, Value::Long(vec![12]))
+            .set(t::BITS_PER_SAMPLE, Value::Short(vec![16]))
+            .set(t::COMPRESSION, Value::Short(vec![1]))
+            .set(t::PHOTOMETRIC, Value::Short(vec![32803]))
+            .set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]))
+            // 12 bytes stored, "Cam" when read
+            .set(t::MODEL, Value::Ascii("Cam\0\0\0\0\0\0\0\0".into()));
+        raw.set_image(ImageData::Strips { rows_per_strip: 12, strips: vec![strip.clone()] });
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![1]))
+            .set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]))
+            .set(t::MAKE, Value::Ascii("Test camera maker".into()))
+            .set(t::SOFTWARE, Value::Ascii("LEICA Q2 1.0".into()))
+            .set(t::XMP, Value::Byte(b"<x:xmpmeta old packet, long enough to be out of line/>".to_vec()));
+        ifd0.set_child(t::EXIF_IFD, IfdBuilder::new().with(36867, Value::Ascii("2026:01:01 10:00:00".into())));
+        ifd0.add_sub_ifd(raw);
+        let mut file = TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).expect("writes");
+        if drop_counts {
+            let tiff = Tiff::parse(&file).expect("parses");
+            let at = usize::try_from(tiff.ifds[0].sub_ifds[0].offset).expect("offset");
+            let n = u16::from_le_bytes([file[at], file[at + 1]]) as usize;
+            // StripByteCounts becomes MinSampleValue (the next tag up, so the directory stays sorted)
+            let pos = (0..n).map(|i| at + 2 + i * 12).find(|&p| u16::from_le_bytes([file[p], file[p + 1]]) == t::STRIP_BYTE_COUNTS);
+            let pos = pos.expect("a byte count");
+            file[pos..pos + 2].copy_from_slice(&280u16.to_le_bytes());
+        }
+        (file, strip)
+    }
+
+    /// The protected set covers what a camera DNG references below IFD0 (the raw's directory and strip, the Exif
+    /// directory), each out-of-line value as stored (a NUL-padded `Model` reads as "Cam" but holds 12 bytes), and
+    /// every chunk the decoders read, a strip without a byte count included.
+    #[test]
+    fn the_protected_set_covers_what_the_reader_and_decoders_read() {
+        let l = Layout { order: ByteOrder::Little, big: false };
+        for drop_counts in [false, true] {
+            let (file, strip) = camera_layout(drop_counts);
+            let tiff = Tiff::parse(&file).expect("parses");
+            let spans = protected(&file, &tiff, l);
+            let covered = |s: Span| spans.iter().any(|p| p.0 <= s.0 && s.1 <= p.1);
+            let raw = &tiff.ifds[0].sub_ifds[0];
+            assert!(covered(directory_slot(&file, l, raw.offset).expect("raw directory")), "the raw's directory");
+            let at = raw.u64(t::STRIP_OFFSETS).expect("strip") as usize;
+            assert_eq!(file.get(at..at + strip.len()), Some(&strip[..]));
+            assert!(covered((at, at + strip.len())), "the raw strip ({drop_counts})");
+            let exif = tiff.ifds[0].exif.as_deref().expect("exif");
+            assert!(covered(directory_slot(&file, l, exif.offset).expect("exif directory")), "the Exif directory");
+            let model = stored_values(&file, l, raw.offset).into_iter().find(|(tag, _)| *tag == t::MODEL).map(|(_, s)| s);
+            let model = model.expect("the Model is out of line as stored");
+            assert_eq!(model.1 - model.0, 12);
+            assert!(covered(model), "the padded Model");
+            // parity with the decoders: every chunk they read is protected
+            for ifd in tiff.all_ifds() {
+                if let Ok(info) = lcc_tiff::image::ImageInfo::from_ifd(ifd) {
+                    for c in info.chunks(file.len() as u64) {
+                        assert!(covered((c.offset as usize, (c.offset + c.len) as usize)), "chunk {c:?} ({drop_counts})");
+                    }
+                }
+            }
+            // and the update leaves all of it as it was
+            let done = update(&file, &jpeg(16, 12), XMP).expect("updates");
+            assert!(untouched(&spans, &file, &done.bytes));
+        }
     }
 
     /// An IFD0 stored out of tag order is accepted and written back in order.
