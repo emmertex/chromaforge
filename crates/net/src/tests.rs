@@ -360,8 +360,7 @@ fn b64(s: &str) -> Vec<u8> {
     tls::base64_decode(s).unwrap()
 }
 
-/// An HTTPS server for `n` connections answering "secure".
-fn tls_serve(n: usize) -> (u16, JoinHandle<()>) {
+fn tls_server_config() -> Arc<rustls::ServerConfig> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
         .with_safe_default_protocol_versions()
@@ -369,7 +368,88 @@ fn tls_serve(n: usize) -> (u16, JoinHandle<()>) {
         .with_no_client_auth()
         .with_single_cert(vec![CertificateDer::from(b64(LEAF_B64))], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(b64(KEY_B64))))
         .unwrap();
-    let config = Arc::new(config);
+    Arc::new(config)
+}
+
+/// An HTTPS server for one connection that sends `reply` and then closes the socket, with a TLS
+/// close_notify first or (as an on-path attacker or a middlebox cutting the stream would) without.
+fn tls_reply_once(reply: &'static [u8], close_notify: bool) -> (u16, JoinHandle<()>) {
+    let config = tls_server_config();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let Ok((s, _)) = listener.accept() else { return };
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conn = rustls::ServerConnection::new(config).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, s);
+        if read_req(&mut tls).is_none() {
+            return;
+        }
+        let _ = tls.write_all(reply);
+        if close_notify {
+            tls.conn.send_close_notify();
+        }
+        let _ = tls.flush();
+        let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+    });
+    (port, h)
+}
+
+fn pinned_tls_client() -> Client {
+    let trust = Trust::new().with_pinned(Fingerprint::of(&b64(LEAF_B64)));
+    Client::new(ClientConfig { trust, stall_timeout: Duration::from_secs(5), ..ClientConfig::default() }).unwrap()
+}
+
+/// A body that runs until the connection closes is whole only when the server says so with a TLS
+/// close_notify: anyone on the path can cut the TCP stream at will.
+#[test]
+fn a_tls_body_cut_without_close_notify_is_an_error() {
+    // cut: the body ends without close_notify
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst half of the bo", false);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.bytes());
+    h.join().unwrap();
+    assert!(matches!(&r, Err(NetError::Tls(m)) if m.contains("close_notify")), "a cut body read as complete: {r:?}");
+    // the same body closed properly is read whole
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nthe whole body", true);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.bytes());
+    h.join().unwrap();
+    assert_eq!(r.as_deref().ok(), Some(&b"the whole body"[..]), "{r:?}");
+    // a body with a length is complete before any further read: a server that then drops the
+    // connection without close_notify (common) is still fine
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure", false);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.text());
+    h.join().unwrap();
+    assert_eq!(r.as_deref().ok(), Some("secure"), "{r:?}");
+    // and so is a chunked one
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nsecure\r\n0\r\n\r\n", false);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.text());
+    h.join().unwrap();
+    assert_eq!(r.as_deref().ok(), Some("secure"), "{r:?}");
+}
+
+/// The cut through `Client::download` with no expected size or hash (an Immich original, a plug-in
+/// file): nothing is renamed into place.
+#[test]
+fn a_tls_download_cut_without_close_notify_is_never_renamed_into_place() {
+    let dir = tempdir("dl-tls-cut");
+    let dest = dir.join("original.jpg");
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst half of the original", false);
+    let r = pinned_tls_client().download(&format!("https://localhost:{port}/x"), &dest, DownloadOptions::default());
+    h.join().unwrap();
+    assert!(matches!(&r, Err(NetError::Tls(_))), "{r:?}");
+    assert!(!dest.exists(), "a truncated download was renamed into place");
+    // closed properly, the same download completes
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nthe whole original", true);
+    let r = pinned_tls_client().download(&format!("https://localhost:{port}/x"), &dest, DownloadOptions::default());
+    h.join().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"the whole original");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An HTTPS server for `n` connections answering "secure".
+fn tls_serve(n: usize) -> (u16, JoinHandle<()>) {
+    let config = tls_server_config();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let h = std::thread::spawn(move || {
