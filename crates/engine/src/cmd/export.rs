@@ -266,7 +266,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export with Several Presets",
         [],
         None,
-        "{presetIds: [export preset names, 1..32, distinct], ids?: photo ids (default: the selection), dir?: one folder for every preset (default: each preset's own)} → {presets: [{preset, files}], photos, decodes, written, cancelled}; photo by photo, each decoded once and rendered with every preset; one activity row (✕ stops it between steps, the files written stay); every argument is checked before anything is written; a preset that adds to Apple Photos is refused",
+        "{presetIds: [export preset names, 1..32, distinct], ids?: photo ids (default: the selection), dir?: one folder for every preset (default: each preset's own), fallbackDir?: the folder for the presets that name none (the others keep theirs)} → {presets: [{preset, files}], photos, decodes, written, cancelled}; photo by photo, each decoded once and rendered with every preset; one activity row (✕ stops it between steps, the files written stay); every argument is checked before anything is written; no file of the run replaces another of the run (names compared ignoring case and Unicode form); a preset that adds to Apple Photos is refused",
         always,
         |s, p| crate::run_presets::run_command(s, p).map_err(|e| bad("export.runPresets", e))
     ));

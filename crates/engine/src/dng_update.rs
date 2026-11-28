@@ -16,7 +16,8 @@
 
 use std::path::Path;
 
-use lcc_catalog::{PhotoId, Source};
+use lcc_catalog::{Op, PhotoId, Source};
+use lcc_geom::Orientation;
 use serde_json::{Value, json};
 
 use crate::export::{ExportOptions, PreparedExport};
@@ -42,8 +43,11 @@ struct Item {
     id: PhotoId,
     name: String,
     path: String,
-    /// The preview's render; `None` for a photo that is not a DNG on disk (`skipped`).
+    /// The preview's render, as an uncompressed 8-bit sRGB TIFF ([`preview_jpeg`] turns it and
+    /// makes the JPEG); `None` for a photo that is not a DNG on disk (`skipped`).
     export: Option<PreparedExport>,
+    /// What the preview JPEG is encoded with.
+    jpeg: ExportOptions,
     /// The photo's XMP as the app writes it (merged with the packet in the file when it runs).
     xmp: String,
     skipped: Option<String>,
@@ -67,9 +71,12 @@ pub struct Updated {
 #[derive(Clone, Debug)]
 pub struct Done {
     pub bytes: u64,
+    /// The preview's size as stored: before the file's orientation turns it.
     pub preview: (u32, u32),
     /// Previews of this app's that were replaced.
     pub replaced: usize,
+    /// The content hash of the file now on disk ([`lcc_preview::hash_bytes`], as import computes it).
+    pub content_hash: String,
 }
 
 /// Why a file was left as it was: not a DNG (`skipped`), or refused / failed (`error`).
@@ -115,15 +122,27 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<UpdateJob> {
             v.as_u64().filter(|q| (1..=100).contains(q)).map(|q| q as u8).ok_or_else(|| bad("quality must be a whole number from 1 to 100"))?
         }
     };
-    // sRGB, no metadata of its own: the preview is pixels, the metadata is the XMP packet
-    let opts = ExportOptions::from_json(&json!({"format": "jpeg", "quality": quality, "longEdge": edge, "colorSpace": "srgb", "metadata": "none"}));
+    // sRGB, no metadata of its own: the preview is pixels, the metadata is the XMP packet. It renders to an
+    // uncompressed 8-bit TIFF so it can be turned to the file's stored orientation before its one JPEG encode.
+    let jpeg = ExportOptions::from_json(&json!({"format": "jpeg", "quality": quality, "longEdge": edge, "colorSpace": "srgb", "metadata": "none"}));
+    let opts = ExportOptions::from_json(
+        &json!({"format": "tiff", "tiffCompression": "none", "bitDepth": 8, "longEdge": edge, "colorSpace": "srgb", "metadata": "none"}),
+    );
     let mut items = Vec::with_capacity(ids.len());
     // each file is rewritten once, for the first photo that names it
     let mut seen: std::collections::HashMap<String, PhotoId> = std::collections::HashMap::new();
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| bad(format!("no photo {}", id.0)))?;
         let name = ph.file_name.clone();
-        let skip = |why: String| Item { id, name: name.clone(), path: String::new(), export: None, xmp: String::new(), skipped: Some(why) };
+        let skip = |why: String| Item {
+            id,
+            name: name.clone(),
+            path: String::new(),
+            export: None,
+            jpeg: jpeg.clone(),
+            xmp: String::new(),
+            skipped: Some(why),
+        };
         // a virtual copy's edits live only in the catalog: its file is the master's, which must not get the copy's
         // metadata and render (every other writer of files refuses copies too)
         if ph.copy_of.is_some() {
@@ -144,7 +163,7 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<UpdateJob> {
         seen.insert(path.clone(), id);
         let xmp = crate::sidecar::sidecar_packet(ph, &s.catalog);
         let export = crate::export::prepare_export(s, id, &opts, 1).map_err(bad)?;
-        items.push(Item { id, name, path, export: Some(export), xmp, skipped: None });
+        items.push(Item { id, name, path, export: Some(export), jpeg: jpeg.clone(), xmp, skipped: None });
     }
     if items.iter().all(|i| i.skipped.is_some()) {
         if items.iter().all(|i| s.catalog.photo(i.id).is_some_and(|p| p.copy_of.is_some())) {
@@ -210,10 +229,21 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
     let existing = lcc_raw::dngupdate::embedded_xmp(&file).map_err(|e| e.to_string())?;
     let xmp = merged_xmp(existing, &item.xmp)?;
     let export = item.export.ok_or("no preview was prepared")?;
-    let preview = export.run()?;
+    let upright = export.run()?;
     #[cfg(test)]
     WHILE_RENDERING.with(|h| h.borrow().as_ref().map(|h| h(path)));
-    let made = lcc_raw::dngupdate::update(&file, &preview.bytes, xmp.as_bytes()).map_err(|e| e.to_string())?;
+    let upright = lcc_codecs::decode(&upright.bytes, lcc_codecs::DecodeOptions::default())
+        .map_err(|e| format!("the preview could not be read back: {e}"))?
+        .to_srgb8();
+    let mut made =
+        lcc_raw::dngupdate::update(&file, &preview_jpeg(&upright, Orientation::Normal, &item.jpeg)?, xmp.as_bytes()).map_err(|e| e.to_string())?;
+    // A reader turns a DNG's preview by the file's orientation (IFD0's, or the XMP's `tiff:Orientation`), as it does
+    // the raw: the preview is stored turned back by it, so it shows upright. The orientation is read from the
+    // rewritten file, so the new XMP counts, exactly as the app's own preview reader reads it.
+    let turn = file_orientation(&made.bytes);
+    if turn != Orientation::Normal {
+        made = lcc_raw::dngupdate::update(&file, &preview_jpeg(&upright, turn, &item.jpeg)?, xmp.as_bytes()).map_err(|e| e.to_string())?;
+    }
     // The original is replaced only by a file that reads back as written (a raw may have no other copy), and only
     // while it is still the file that was read, checked right before the rename: its length and time first, then
     // every byte. A same-size edit within a volume's timestamp granularity, or by a tool that keeps the time
@@ -229,7 +259,27 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
         std::io::ErrorKind::NotFound => "the file was moved or deleted while its preview was being made; nothing was written".to_string(),
         _ => format!("{}: {e}", item.path),
     })?;
-    Ok(Done { bytes: made.bytes.len() as u64, preview: made.preview_size, replaced: made.replaced_previews })
+    Ok(Done {
+        bytes: made.bytes.len() as u64,
+        preview: made.preview_size,
+        replaced: made.replaced_previews,
+        content_hash: lcc_preview::hash_bytes(&made.bytes).to_string(),
+    })
+}
+
+/// The orientation a reader applies to `dng`'s previews: the one the app's own embedded-preview reader uses
+/// ([`crate::files::embedded_preview_srgb`] for a preview JPEG with no orientation of its own).
+fn file_orientation(dng: &[u8]) -> Orientation {
+    crate::files::preview_orientation(dng, 1)
+}
+
+/// The preview JPEG: the upright render turned back by `turn` (the file's orientation), so that a reader that
+/// applies `turn` shows it upright.
+fn preview_jpeg(upright: &lcc_raster::Rgba8, turn: Orientation, jpeg: &ExportOptions) -> std::result::Result<Vec<u8>, String> {
+    if turn == Orientation::Normal {
+        return crate::export::encode_image(upright, jpeg);
+    }
+    crate::export::encode_image(&upright.oriented(turn.inverse()), jpeg)
 }
 
 /// Forget what the session cached of the rewritten files (their embedded preview and size
@@ -238,10 +288,13 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
 pub fn finish(s: &mut Session, done: Vec<Updated>, cancelled: bool) -> Result<Value> {
     let single = done.len() == 1 && !cancelled;
     let (mut updated, mut skipped, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut facts = Vec::new();
     for u in done {
         match u.result {
             Ok(d) => {
-                s.media.forget(u.id);
+                for id in describe_rewritten(s, u.id, &u.path, &d, &mut facts) {
+                    s.media.forget(id);
+                }
                 updated.push(
                     json!({"id": u.id.0, "path": u.path, "bytes": d.bytes, "preview": [d.preview.0, d.preview.1], "replacedPreviews": d.replaced}),
                 );
@@ -251,7 +304,34 @@ pub fn finish(s: &mut Session, done: Vec<Updated>, cancelled: bool) -> Result<Va
             Err(Refusal::Error(e)) => failed.push(json!({"id": u.id.0, "name": u.name, "error": e})),
         }
     }
+    // the file was rewritten, which no undo takes back: the catalog's record of it follows, as bookkeeping
+    if !facts.is_empty() {
+        s.apply_system(Op::Batch { ops: facts })?;
+    }
     Ok(json!({"updated": updated, "skipped": skipped, "failed": failed, "cancelled": cancelled}))
+}
+
+/// The ops that make the catalog describe the file `d` rewrote at `path` (its size and content hash, as Reload records
+/// them; Find Missing, duplicate detection and Same Content match on them), for photo `id` and every photo sharing that
+/// file ([`crate::cmd::convert::shares_reload_source`]: its virtual copies), appended to `ops`; returns those photos.
+/// A content hash's `:dup` mark (a duplicate imported on purpose) is kept. The SHA-1 is left as it is, as Reload
+/// leaves it: one not yet known is filled from the new file by the background back-fill.
+fn describe_rewritten(s: &Session, id: PhotoId, path: &str, d: &Done, ops: &mut Vec<Op>) -> Vec<PhotoId> {
+    let Some(ph) = s.catalog.photo(id).filter(|p| matches!(&p.source, Source::File { path: at } if at == path)) else { return Vec::new() };
+    let family: Vec<&lcc_catalog::Photo> = s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, ph)).map(|p| &**p).collect();
+    for p in &family {
+        let mark = p.content_hash.as_deref().map_or("", |h| h.get(crate::sync::base_hash(h).len()..).unwrap_or_default());
+        ops.push(Op::SetContent {
+            id: p.id,
+            width: p.width,
+            height: p.height,
+            file_size: d.bytes,
+            content_hash: Some(format!("{}{mark}", d.content_hash)),
+            preview_only: p.preview_only.clone(),
+            preview_checked: p.preview_checked.clone(),
+        });
+    }
+    family.iter().map(|p| p.id).collect()
 }
 
 /// `photo.updateDngPreview` all in one go (a batch shows in the activity stack and can be cancelled
