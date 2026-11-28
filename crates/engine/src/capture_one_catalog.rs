@@ -310,6 +310,8 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     let layers = crate::capture_one_develop::read_layers(&reader, &entities, cancel).map_err(|e| e.replace("Lightroom", "Capture One"))?;
     done.fetch_add(1, Ordering::Relaxed);
     let mut not_imported: BTreeMap<String, usize> = BTreeMap::new();
+    let mut levels_too_close = 0usize;
+    let mut levels_unreadable = 0usize;
     let mut keyword_names: HashMap<String, Vec<i64>> = HashMap::new();
     for (pk, k) in &keyword_tree {
         keyword_names.entry(text(k, "ZNAME").trim().to_lowercase()).or_default().push(*pk);
@@ -421,10 +423,16 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
             let develop = layers
                 .get(&variant_pk)
                 .map(|l| crate::capture_one_develop::develop_of(l, [width as f64, height as f64], (camera_make, camera_model)))
-                .filter(|d| !d.is_empty() || !d.not_imported.is_empty());
+                .filter(|d| !d.is_empty() || !d.not_imported.is_empty() || d.levels_unreadable);
             for tool in develop.iter().flat_map(|d| &d.not_imported) {
                 let count = not_imported.entry(tool.clone()).or_default();
                 *count = count.saturating_add(1);
+            }
+            if develop.as_ref().is_some_and(|d| d.levels_too_close) {
+                levels_too_close = levels_too_close.saturating_add(1);
+            }
+            if develop.as_ref().is_some_and(|d| d.levels_unreadable) {
+                levels_unreadable = levels_unreadable.saturating_add(1);
             }
             photos.push(CatalogPhoto {
                 source_id: variant_pk,
@@ -463,6 +471,15 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     not_imported.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     for (tool, count) in not_imported {
         warnings.push(format!("Capture One {tool}: used on {count} photo(s), not imported yet (the photos keep the rest of their settings)"));
+    }
+    if levels_unreadable > 0 {
+        warnings.push(format!("Capture One Levels: values could not be read on {levels_unreadable} photo(s); Levels skipped for these photos"));
+    }
+    if levels_too_close > 0 {
+        warnings.push(format!(
+            "Capture One Levels: black and white points closer than {} levels on {levels_too_close} photo(s); they were moved apart",
+            lcc_develop::LEVELS_MIN_GAP
+        ));
     }
 
     // ---- albums, with the projects and groups that hold them
@@ -813,15 +830,17 @@ mod tests {
         let read = read_with_progress(&db, &cancel, &AtomicUsize::new(0), &AtomicUsize::new(0)).unwrap();
         let c1 = read.photos[0].capture_one.as_deref().expect("variant 7 has settings");
         assert_eq!(c1.not_imported, vec!["LCC", "Local adjustment layers"], "Brightness is imported");
+        assert_eq!(c1.sliders.get("light.brightness"), Some(&25.0), "Capture One's 12.5 doubled");
         assert!(read.photos[1].capture_one.is_none(), "an untouched variant has nothing to import");
         let warnings = read.warnings.join("\n");
         assert!(warnings.contains("Capture One LCC: used on 1 photo(s), not imported yet"), "{warnings}");
+        assert!(!warnings.contains("Capture One Brightness"), "Brightness is imported now: {warnings}");
         let mut s = crate::Session::new();
         let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
         let photo = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
         let a = photo("a.NEF");
         assert_eq!(a.develop.light.exposure, 0.75);
-        assert_eq!(a.develop.light.brightness, 25.0, "Capture One's Brightness doubled onto the app's scale");
+        assert_eq!(a.develop.light.brightness, 25.0, "Capture One's Brightness doubled onto the app's scale, unrounded");
         assert_eq!(a.develop.orientation, lcc_geom::Orientation::from_parts(false, 1));
         let g = a.develop.crop.geometry.rect;
         // the centre (3000, 2000) of the 6000 × 4000 stored image is the centre shown; 2000 × 3000 of 4000 × 6000
@@ -839,6 +858,98 @@ mod tests {
         let b = photo("b.NEF");
         assert_eq!((b.develop.light.exposure, b.develop.orientation), (0.0, lcc_geom::Orientation::Normal));
         assert!(report["unmapped"].get("8").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Brightness and the global Levels land in the photo's settings; Levels on a local adjustment layer are named
+    /// next to the generic local-layers line, and points the Levels tool would have to move apart are said so.
+    #[test]
+    fn brightness_and_global_levels_import_and_local_levels_are_named() {
+        let dir = std::env::temp_dir().join(format!("c1-levels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let defaults = json!({"ZBRIGHTNESS": 0, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.000", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000",
+            "ZMIDTONE": "0.000;0.000;0.000;0.000", "ZLEVELSTARGETSHADOW": "0.000;0.000;0.000;0.000",
+            "ZLEVELSTARGETHIGHLIGHT": "1.000;1.000;1.000;1.000", "ZLEVELSTARGETENABLE": 1});
+        std::fs::write(
+            &db,
+            develop_catalog(vec![
+                layer(1, 18, 7, defaults.clone()),
+                layer(
+                    2,
+                    17,
+                    7,
+                    json!({"ZBRIGHTNESS": 20.5, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.750", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.250",
+                        "ZMIDTONE": "0.000;0.000;0.000;0.500", "ZLEVELSTARGETENABLE": 1}),
+                ),
+                // a local layer with Levels of its own, and one without
+                layer(3, 23, 7, json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.600", "ZLEVELSTARGETENABLE": 1})),
+                layer(4, 23, 7, json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000", "ZLEVELSTARGETENABLE": 1})),
+                layer(5, 18, 8, defaults),
+                layer(6, 17, 8, json!({"ZLEVELSSHADOW": "0.000;0.000;0.000;0.500", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.502"})),
+            ]),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let photo = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        let a = photo("a.NEF");
+        assert_eq!(a.develop.light.brightness, 41.0);
+        let m = a.develop.levels.master;
+        assert_eq!((m.black, m.white, m.midtone), (191.25, 63.75, 0.5), "inverted, as stored");
+        assert!(a.develop.levels.red.is_default() && a.develop.levels.green.is_default() && a.develop.levels.blue.is_default());
+        // black 127.5 and white 128.01: the tool keeps them at least 2 levels apart
+        let b = photo("b.NEF").develop.levels.master;
+        assert!((b.white - b.black).abs() >= lcc_develop::LEVELS_MIN_GAP, "{b:?}");
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for line in [
+            "Capture One Levels (local adjustments): used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Local adjustment layers: used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Levels: black and white points closer than 2 levels on 1 photo(s); they were moved apart",
+        ] {
+            assert!(warnings.contains(&line), "{line}: {warnings:?}");
+        }
+        assert!(!warnings.iter().any(|w| w.starts_with("Capture One Brightness")), "{warnings:?}");
+        let unmapped =
+            |id: &str| report["unmapped"].get(id).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+        assert_eq!(unmapped("7"), Some(vec!["Levels (local adjustments)", "Local adjustment layers"]));
+        assert_eq!(unmapped("8"), None, "the second variant's Levels are all imported");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Capture One can save Brightness and Levels as the camera's defaults: a variant that keeps them has
+    /// them imported, even with no adjustment layer of its own; a neutral default alone imports nothing.
+    #[test]
+    fn a_default_layer_with_brightness_and_levels_is_imported_without_edits() {
+        let dir = std::env::temp_dir().join(format!("c1-defaults-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let neutral = json!({"ZBRIGHTNESS": 0, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.000", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000"});
+        let saved = json!({"ZBRIGHTNESS": 10, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.100", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.800"});
+        std::fs::write(
+            &db,
+            develop_catalog(vec![
+                // variant 7: a saved default and no layer of the user's; variant 8: a neutral default, nothing else
+                layer(1, 18, 7, saved),
+                layer(2, 18, 8, neutral),
+            ]),
+        )
+        .unwrap();
+        let read = read_with_progress(&db, &AtomicBool::new(false), &AtomicUsize::new(0), &AtomicUsize::new(0)).unwrap();
+        assert!(read.photos[0].capture_one.is_some(), "the saved default is imported");
+        assert!(read.photos[1].capture_one.is_none(), "a neutral default has nothing to import");
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let photo = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        let a = photo("a.NEF");
+        assert_eq!(a.develop.light.brightness, 20.0);
+        assert_eq!((a.develop.levels.master.black, a.develop.levels.master.white), (25.5, 204.0));
+        let b = photo("b.NEF");
+        assert_eq!(b.develop.light.brightness, 0.0);
+        assert!(b.develop.levels.master.is_default());
+        assert!(report["unmapped"].get("7").is_none() && report["unmapped"].get("8").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1258,5 +1369,7 @@ mod tests {
         ] {
             assert!(warnings.iter().any(|w| w.starts_with(line)), "{line}: {warnings:?}");
         }
+        // Brightness and Levels are imported now: the shot's list of what is not imported lost two lines
+        assert!(!warnings.iter().any(|w| w.starts_with("Capture One Brightness") || w.starts_with("Capture One Levels")), "{warnings:?}");
     }
 }

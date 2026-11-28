@@ -262,20 +262,22 @@ fn curves_become_point_curves() {
     assert!(lcc_develop::ToneCurve::point_curve_is_identity(&s.curve.blue), "a straight line changes nothing");
 }
 
+/// Capture One writes four slots, `red;green;blue;master` (the master edit of a catalog is `0.000;0.000;0.000;0.078`),
+/// and the midtone as the tool's own signed value (0 neutral; the default layer holds `0.000;0.000;0.000;0.000`).
 #[test]
-fn levels_per_channel() {
+fn levels_per_channel_in_the_stored_slot_order() {
     let l = layers(
-        json!({"ZLEVELSSHADOW": "0.1;0;0.2;0", "ZLEVELSHIGHLIGHT": "0.9", "ZMIDTONE": "0.4;0.5;0.5;0.5", "ZLEVELSTARGETHIGHLIGHT": 250}),
-        json!({"ZLEVELSSHADOW": "0;0;0;0", "ZLEVELSHIGHLIGHT": "1;1;1;1", "ZMIDTONE": "0.5;0.5;0.5;0.5", "ZLEVELSTARGETSHADOW": "0", "ZLEVELSTARGETHIGHLIGHT": 255}),
+        json!({"ZLEVELSSHADOW": "0.1;0;0.2;0", "ZLEVELSHIGHLIGHT": "1;0.9;1;0.8", "ZMIDTONE": "0;0;0;0.4", "ZLEVELSTARGETHIGHLIGHT": "1;1;1;0.98"}),
+        levels_neutral(),
     );
     let d = develop_of(&l, [6000.0, 4000.0], ("", ""));
-    assert!(d.not_imported.is_empty(), "{:?}", d.not_imported);
+    assert!(d.not_imported.is_empty() && !d.levels_unreadable && !d.levels_too_close, "{d:?}");
     let (s, _) = applied(&d);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(s.levels.red.black, 25.5) && near(s.levels.blue.black, 51.0) && s.levels.green.black == 0.0);
+    assert!(near(s.levels.green.white, 229.5) && s.levels.red.white == 255.0);
     let m = s.levels.master;
-    assert!((m.black - 25.5).abs() < 1e-6 && (m.white - 229.5).abs() < 1e-6 && (m.out_white - 250.0).abs() < 1e-6, "{m:?}");
-    assert!(m.midtone > 0.0, "a marker nearer black brightens the midtones");
-    assert!((s.levels.green.black - 51.0).abs() < 1e-6);
-    assert_eq!(s.levels.red.black, 0.0);
+    assert!(m.black == 0.0 && near(m.white, 204.0) && m.midtone == 0.4 && near(m.out_white, 249.9), "{m:?}");
     assert_eq!(s.levels.red.midtone, 0.0);
 }
 
@@ -290,13 +292,8 @@ fn unreadable_tool_values_are_reported() {
         ("ZGRADATIONCURVE", json!("nan,0;1,1"), "Curve"),
         ("ZGRADATIONCURVE", json!(format!("0,0;{}1,1", "0.5,0.5;".repeat(400))), "Curve"),
         ("ZGRADATIONCURVE", json!(12), "Curve"),
-        ("ZLEVELSSHADOW", json!("0.1;0.2"), "Levels"),
-        ("ZLEVELSSHADOW", json!("300"), "Levels"),
-        ("ZLEVELSSHADOW", json!("-0.5"), "Levels"),
-        ("ZMIDTONE", json!("1.5"), "Levels"),
-        ("ZMIDTONE", json!("0"), "Levels"),
-        ("ZLEVELSHIGHLIGHT", json!({"a": 1}), "Levels"),
         ("ZCONTRAST", json!("lots"), "Contrast"),
+        ("ZBRIGHTNESS", json!("lots"), "Brightness"),
         ("ZCLARITY", json!("1e999"), "Clarity"),
     ];
     for (column, value, tool) in cases {
@@ -306,6 +303,33 @@ fn unreadable_tool_values_are_reported() {
         assert!(d.curves.is_empty() && d.levels.is_empty() && d.sliders.is_empty(), "{column} = {value}");
         let _ = applied(&d);
     }
+    // Levels: four numbers in range (0..1, the midtone -1..1), or the variant's Levels have a line of their own in the
+    // report ("values could not be read") and nothing is set
+    let levels: &[(&str, Value)] = &[
+        ("ZLEVELSSHADOW", json!("0.1;0.2")),
+        ("ZLEVELSSHADOW", json!("0.1;0.2;0.3")),
+        ("ZLEVELSSHADOW", json!("0;0;0;0;0")),
+        ("ZLEVELSSHADOW", json!("300")),
+        ("ZLEVELSSHADOW", json!("-0.5")),
+        ("ZLEVELSSHADOW", json!("0;0;0;1.5")),
+        ("ZLEVELSSHADOW", json!("0;0;0;-0.1")),
+        ("ZMIDTONE", json!("1.5")),
+        ("ZMIDTONE", json!("0")),
+        ("ZMIDTONE", json!("0;0;0;1.5")),
+        ("ZMIDTONE", json!("0;0;0;-1.5")),
+        ("ZLEVELSHIGHLIGHT", json!({"a": 1})),
+        ("ZLEVELSHIGHLIGHT", json!("0;0;0;nan")),
+        ("ZLEVELSHIGHLIGHT", json!(0.5)),
+    ];
+    for (column, value) in levels {
+        let d = develop_of(&layers(json!({ *column: value }), levels_neutral()), [6000.0, 4000.0], ("", ""));
+        assert!(d.levels_unreadable && d.levels.is_empty() && d.not_imported.is_empty(), "{column} = {value}: {d:?}");
+        let _ = applied(&d);
+    }
+    // an unreadable camera default is the same
+    let mut bad = levels_neutral();
+    bad["ZMIDTONE"] = json!("0;0;0");
+    assert!(develop_of(&layers(json!({"ZEXPOSURE": 0.5}), bad), [6000.0, 4000.0], ("", "")).levels_unreadable);
     // an archive with values out of range still applies within range
     let d = CaptureOneDevelop {
         sliders: [("light.contrast".to_string(), 1e9), ("nogroup".to_string(), 1.0)].into_iter().collect(),
@@ -316,4 +340,281 @@ fn unreadable_tool_values_are_reported() {
     let (s, _) = applied(&d);
     assert_eq!(s.light.contrast, 100.0);
     assert!(s.levels.master.white <= 255.0 && s.levels.master.midtone <= 1.0);
+}
+
+/// What the camera's default layer holds for Exposure, Brightness and Levels when nothing is saved there: neutral.
+fn levels_neutral() -> Value {
+    json!({"ZEXPOSURE": 0, "ZBRIGHTNESS": 0, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.000", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000",
+        "ZMIDTONE": "0.000;0.000;0.000;0.000", "ZLEVELSTARGETSHADOW": "0.000;0.000;0.000;0.000",
+        "ZLEVELSTARGETHIGHLIGHT": "1.000;1.000;1.000;1.000", "ZLEVELSTARGETENABLE": 1})
+}
+
+fn develop(adjustment: Value) -> CaptureOneDevelop {
+    develop_of(&layers(adjustment, levels_neutral()), [6000.0, 4000.0], ("", ""))
+}
+
+fn develop_over(adjustment: Value, default: Value) -> CaptureOneDevelop {
+    develop_of(&layers(adjustment, default), [6000.0, 4000.0], ("", ""))
+}
+
+fn brightness_of(d: &CaptureOneDevelop) -> Option<f64> {
+    d.sliders.get("light.brightness").copied()
+}
+
+fn channel(d: &CaptureOneDevelop, name: &str) -> Option<[f64; 5]> {
+    d.levels.get(name).copied()
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+/// A camera default that isn't neutral (Capture One can save Brightness and Levels as defaults).
+fn saved_default() -> Value {
+    let mut d = levels_neutral();
+    d["ZBRIGHTNESS"] = json!(10);
+    d["ZLEVELSHIGHLIGHT"] = json!("1.000;1.000;1.000;0.800");
+    d["ZMIDTONE"] = json!("0.000;0.000;0.000;0.250");
+    d
+}
+
+#[test]
+fn brightness_doubles_without_rounding() {
+    // fractions are common in the catalog: no rounding on the way
+    let b = |v: Value| brightness_of(&develop(json!({"ZBRIGHTNESS": v})));
+    assert_eq!(b(json!(12.345)).map(|x| (x * 1e9).round() / 1e9), Some(24.69));
+    assert_eq!(b(json!(23)), Some(46.0));
+    assert_eq!(b(json!(-0.25)), Some(-0.5));
+    // the ends of Capture One's range are the ends of the app's; beyond them (hostile or damaged) it is held there
+    assert_eq!((b(json!(50)), b(json!(-50))), (Some(100.0), Some(-100.0)));
+    assert_eq!((b(json!(75)), b(json!(-1.0e12))), (Some(100.0), Some(-100.0)));
+    // it lands in the settings
+    let (p, _) = partial(&develop(json!({"ZBRIGHTNESS": 10})), crate::crs::Target::RawAbsolute, None);
+    assert_eq!(p["light"], json!({"brightness": 20.0}));
+}
+
+#[test]
+fn brightness_at_its_default_or_within_noise_of_it_is_nothing() {
+    for own in [json!(0), json!(0.0), json!(null)] {
+        let d = develop(json!({"ZBRIGHTNESS": own}));
+        assert!(d.sliders.is_empty() && d.is_empty() && d.not_imported.is_empty());
+    }
+    // float noise left by a reset, as the photo's own value and as a camera default; from a thousandth on it is a setting
+    for tiny in [9.0e-9, -2.0e-8, 0.0005, -0.00099] {
+        let d = develop(json!({"ZBRIGHTNESS": tiny}));
+        assert!(d.sliders.is_empty() && d.is_empty(), "{tiny}");
+        let kept = develop_over(json!({}), json!({"ZBRIGHTNESS": tiny}));
+        assert!(kept.sliders.is_empty() && kept.is_empty(), "{tiny} as a default");
+    }
+    assert_eq!(brightness_of(&develop(json!({"ZBRIGHTNESS": 0.001}))), Some(0.002));
+    // a value that isn't a number is reported, not guessed
+    let bad = develop(json!({"ZBRIGHTNESS": "not a number"}));
+    assert!(bad.sliders.is_empty() && bad.not_imported == ["Brightness"]);
+}
+
+#[test]
+fn the_master_slot_scales_to_the_0_to_255_scale() {
+    let d = develop(
+        json!({"ZLEVELSSHADOW": "0.000;0.000;0.000;0.200", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.800", "ZMIDTONE": "0.000;0.000;0.000;0.250"}),
+    );
+    assert!(d.not_imported.is_empty() && !d.is_empty() && !d.levels_too_close && !d.levels_unreadable);
+    // the colour channels are untouched, and not written
+    assert_eq!(d.levels.keys().collect::<Vec<_>>(), ["master"]);
+    let m = channel(&d, "master").unwrap();
+    assert!(near(m[0], 51.0) && near(m[1], 0.25) && near(m[2], 204.0) && near(m[3], 0.0) && near(m[4], 255.0), "{m:?}");
+    let (p, _) = partial(&d, crate::crs::Target::RawAbsolute, None);
+    assert_eq!(p["levels"].as_object().unwrap().keys().collect::<Vec<_>>(), ["master"]);
+}
+
+#[test]
+fn output_levels_scale_like_the_input_points() {
+    let d = develop(json!({"ZLEVELSTARGETSHADOW": "0.000;0.000;0.000;0.100", "ZLEVELSTARGETHIGHLIGHT": "1.000;1.000;1.000;0.900"}));
+    let m = channel(&d, "master").unwrap();
+    assert!(near(m[0], 0.0) && near(m[2], 255.0) && near(m[3], 25.5) && near(m[4], 229.5), "{m:?}");
+}
+
+#[test]
+fn inverted_points_and_output_levels_are_kept_as_they_are() {
+    // black above white, and output black above output white: nothing is swapped, clamped or refused
+    let d = develop(json!({"ZLEVELSSHADOW": "0.000;0.000;0.000;0.750", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.250",
+        "ZLEVELSTARGETSHADOW": "0.000;0.000;0.000;0.800", "ZLEVELSTARGETHIGHLIGHT": "1.000;1.000;1.000;0.200"}));
+    assert!(!d.levels_too_close);
+    let m = channel(&d, "master").unwrap();
+    assert!(near(m[0], 191.25) && near(m[2], 63.75) && near(m[3], 204.0) && near(m[4], 51.0), "{m:?}");
+    // through the app's own settings too
+    let (s, _) = applied(&d);
+    assert!(s.levels.master.black > s.levels.master.white && s.levels.master.out_black > s.levels.master.out_white);
+}
+
+#[test]
+fn the_midtone_goes_across_signed_and_unchanged() {
+    for m in [-1.0, -0.5, -0.125, 0.0625, 0.5, 1.0] {
+        let d = develop(json!({"ZMIDTONE": format!("0.000;0.000;0.000;{m:.4}")}));
+        assert_eq!(channel(&d, "master").unwrap()[1], m, "{m}");
+    }
+}
+
+/// Inverted points, a midtone and enabled output levels in one master edit, as the Levels tool stores them: nothing is
+/// dropped, swapped or rounded, in the stored slot order.
+#[test]
+fn inverted_points_a_midtone_and_output_levels_are_all_kept_together() {
+    let d = develop(json!({"ZLEVELSSHADOW": "0.000;0.000;0.000;0.843", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.157",
+        "ZMIDTONE": "0.000;0.000;0.000;0.300", "ZLEVELSTARGETSHADOW": "0.000;0.000;0.000;0.118",
+        "ZLEVELSTARGETHIGHLIGHT": "1.000;1.000;1.000;0.863", "ZLEVELSTARGETENABLE": 1}));
+    assert_eq!(d.levels.keys().collect::<Vec<_>>(), ["master"]);
+    let m = channel(&d, "master").unwrap();
+    assert!(near(m[0], 214.965) && near(m[1], 0.3) && near(m[2], 40.035) && near(m[3], 30.09) && near(m[4], 220.065), "{m:?}");
+    let (s, _) = applied(&d);
+    let l = s.levels.master;
+    assert!(l.black > l.white && l.out_black < l.out_white && (l.midtone - 0.3).abs() < 1e-9, "{l:?}");
+}
+#[test]
+fn a_column_the_variant_does_not_set_keeps_the_defaults() {
+    // only the white point is set: black, midtone and the outputs stay neutral
+    let m = channel(&develop(json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.500"})), "master").unwrap();
+    assert!(near(m[0], 0.0) && near(m[1], 0.0) && near(m[2], 127.5) && near(m[3], 0.0) && near(m[4], 255.0), "{m:?}");
+    // a column set to its default value is no change
+    let none = develop(json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000", "ZMIDTONE": "0.0;0.0;0.0;0.0", "ZLEVELSTARGETENABLE": 1}));
+    assert!(none.levels.is_empty() && none.is_empty());
+}
+
+#[test]
+fn the_adjustment_layer_wins_over_a_style_and_a_style_counts_alone() {
+    let mut l = layers(json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.800"}), levels_neutral());
+    l.styles = vec![(1, row(json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.900", "ZLEVELSSHADOW": "0.000;0.000;0.000;0.100"})))];
+    let m = channel(&develop_of(&l, [6000.0, 4000.0], ("", "")), "master").unwrap();
+    assert!(near(m[2], 204.0) && near(m[0], 25.5), "the white point is the adjustment layer's, the black point the style's: {m:?}");
+    let style_only = Layers { styles: l.styles.clone(), default: row(levels_neutral()), ..Default::default() };
+    assert!(near(channel(&develop_of(&style_only, [6000.0, 4000.0], ("", "")), "master").unwrap()[2], 229.5));
+}
+
+#[test]
+fn output_levels_count_only_while_they_are_enabled() {
+    let own = json!({"ZLEVELSSHADOW": "0.000;0.000;0.000;0.100", "ZLEVELSTARGETSHADOW": "0.000;0.000;0.000;0.500", "ZLEVELSTARGETENABLE": 0});
+    let m = channel(&develop(own), "master").unwrap();
+    assert!(near(m[0], 25.5) && near(m[3], 0.0) && near(m[4], 255.0), "{m:?}");
+    // disabled outputs alone are no change
+    assert!(develop(json!({"ZLEVELSTARGETSHADOW": "0.000;0.000;0.000;0.500", "ZLEVELSTARGETENABLE": 0})).is_empty());
+}
+
+#[test]
+fn points_closer_than_the_levels_tool_allows_are_flagged() {
+    let gap = |black: f64, white: f64| {
+        develop(json!({"ZLEVELSSHADOW": format!("0;0;0;{black}"), "ZLEVELSHIGHLIGHT": format!("1;1;1;{white}")})).levels_too_close
+    };
+    assert!(gap(0.5, 0.5), "equal points");
+    assert!(gap(0.5, 0.504), "1 level apart");
+    assert!(gap(0.504, 0.5), "1 level apart, inverted");
+    assert!(!gap(0.5, 0.51), "2.55 levels apart");
+    assert!(!gap(0.75, 0.25), "inverted but wide");
+    assert!(!gap(0.0, 1.0));
+    // and the Levels settings keep the distance they need
+    let (s, _) = applied(&develop(json!({"ZLEVELSSHADOW": "0;0;0;0.5", "ZLEVELSHIGHLIGHT": "1;1;1;0.5"})));
+    assert!((s.levels.master.white - s.levels.master.black).abs() >= lcc_develop::LEVELS_MIN_GAP);
+}
+
+#[test]
+fn local_levels_are_found_by_comparing_with_neutral() {
+    assert!(!uses_levels(&row(json!({"ZLEVELSSHADOW": "0.000;0.000;0.000;0.000", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000"}))));
+    assert!(!uses_levels(&row(json!({"ZLEVELSSHADOW": null, "ZMIDTONE": null}))), "NULL is not a setting");
+    assert!(!uses_levels(&row(json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.99995"}))), "within a ten-thousandth");
+    assert!(!uses_levels(&row(json!({"ZEXPOSURE": 1.0, "ZBRIGHTNESS": 25}))), "other settings are not Levels");
+    assert!(uses_levels(&row(json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.9998"}))), "beyond a ten-thousandth");
+    assert!(uses_levels(&row(json!({"ZLEVELSSHADOW": "0.1;0;0;0"}))), "a colour channel counts");
+    assert!(uses_levels(&row(json!({"ZMIDTONE": "0;0;0;-0.25"}))));
+    assert!(uses_levels(&row(json!({"ZLEVELSTARGETHIGHLIGHT": "1;1;1;0.5"}))), "output levels count");
+    // the variant is told: the specific line next to the generic one, and its global Levels still go across
+    let mut l = layers(json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.800"}), levels_neutral());
+    l.local = 2;
+    l.local_levels = 1;
+    let d = develop_of(&l, [6000.0, 4000.0], ("", ""));
+    assert_eq!(d.not_imported, vec!["Levels (local adjustments)", "Local adjustment layers"]);
+    assert!(near(channel(&d, "master").unwrap()[2], 204.0));
+    // local layers without Levels: only the generic line
+    l.local_levels = 0;
+    assert_eq!(develop_of(&l, [6000.0, 4000.0], ("", "")).not_imported, vec!["Local adjustment layers"]);
+}
+
+#[test]
+fn levels_within_a_ten_thousandth_of_neutral_are_none() {
+    // every column a little off neutral by float noise: no channel is written, as own values and as defaults
+    let noise = |scale: f64| {
+        json!({"ZLEVELSSHADOW": format!("{0};{0};{0};{0}", 0.00005 * scale), "ZLEVELSHIGHLIGHT": format!("{0};{0};{0};{0}", 1.0 - 0.00005 * scale),
+            "ZMIDTONE": format!("{0};{0};{0};{0}", -0.00005 * scale), "ZLEVELSTARGETSHADOW": format!("{0};{0};{0};{0}", 0.00005 * scale),
+            "ZLEVELSTARGETHIGHLIGHT": format!("{0};{0};{0};{0}", 1.0 - 0.00005 * scale)})
+    };
+    let own = develop_over(noise(1.0), levels_neutral());
+    assert!(own.levels.is_empty() && own.is_empty() && !own.levels_too_close);
+    assert!(develop_over(json!({"ZEXPOSURE": 0.5}), noise(1.0)).levels.is_empty());
+    // beyond it (0.0002 on every value) each channel is written
+    assert_eq!(develop_over(noise(4.0), levels_neutral()).levels.len(), 4);
+    // one value beyond it is enough, and only its channel is written
+    let one = develop(json!({"ZMIDTONE": "0;0;0.0002;0"}));
+    assert_eq!(one.levels.keys().collect::<Vec<_>>(), ["blue"]);
+    // the closeness check is unaffected: points 1 level apart are flagged however the other values look
+    assert!(develop(json!({"ZLEVELSSHADOW": "0;0;0;0.5", "ZLEVELSHIGHLIGHT": "1;1;1;0.504"})).levels_too_close);
+}
+
+#[test]
+fn a_default_that_is_not_neutral_applies_to_a_photo_that_keeps_it() {
+    // no adjustment layer values of its own: the default is what the photo has
+    let d = develop_over(json!({"ZEXPOSURE": 0.5}), saved_default());
+    assert_eq!(brightness_of(&d), Some(20.0));
+    let m = channel(&d, "master").unwrap();
+    assert!(near(m[0], 0.0) && near(m[1], 0.25) && near(m[2], 204.0), "{m:?}");
+    // a style that sets one column leaves the others to the default; so does an adjustment
+    let mut l = layers(json!({}), saved_default());
+    l.styles = vec![(1, row(json!({"ZLEVELSSHADOW": "0.000;0.000;0.000;0.100"})))];
+    let m = channel(&develop_of(&l, [6000.0, 4000.0], ("", "")), "master").unwrap();
+    assert!(near(m[0], 25.5) && near(m[1], 0.25) && near(m[2], 204.0), "{m:?}");
+    let m = channel(&develop_over(json!({"ZLEVELSSHADOW": "0.000;0.000;0.000;0.100"}), saved_default()), "master").unwrap();
+    assert!(near(m[0], 25.5) && near(m[1], 0.25) && near(m[2], 204.0), "{m:?}");
+}
+
+#[test]
+fn an_adjustment_that_resets_to_neutral_over_a_non_neutral_default_writes_nothing() {
+    let d = develop_over(
+        json!({"ZBRIGHTNESS": 0, "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000", "ZMIDTONE": "0.000;0.000;0.000;0.000"}),
+        saved_default(),
+    );
+    assert!(d.sliders.is_empty() && d.levels.is_empty() && d.is_empty() && d.not_imported.is_empty());
+    let (p, _) = partial(&d, crate::crs::Target::RawAbsolute, None);
+    assert!(p.get("light").is_none() && p.get("levels").is_none(), "{p}");
+}
+
+#[test]
+fn the_closeness_check_runs_on_the_effective_points() {
+    // a default whose points are 1 level apart, kept by the photo
+    let mut close = levels_neutral();
+    close["ZLEVELSSHADOW"] = json!("0;0;0;0.5");
+    close["ZLEVELSHIGHLIGHT"] = json!("1;1;1;0.504");
+    assert!(develop_over(json!({"ZEXPOSURE": 0.5}), close.clone()).levels_too_close);
+    // the photo moves them apart: the default's no longer counts
+    assert!(!develop_over(json!({"ZLEVELSHIGHLIGHT": "1;1;1;0.9"}), close.clone()).levels_too_close);
+    // or resets them to neutral
+    let reset = develop_over(json!({"ZLEVELSSHADOW": "0;0;0;0", "ZLEVELSHIGHLIGHT": "1;1;1;1"}), close);
+    assert!(!reset.levels_too_close && reset.levels.is_empty());
+}
+
+#[test]
+fn a_camera_default_layer_applies_when_it_sets_something() {
+    assert!(default_applies(&row(json!({"ZBRIGHTNESS": "-3"}))));
+    assert!(default_applies(&row(json!({"ZLEVELSHIGHLIGHT": "1;1;1;0.9"}))));
+    assert!(!default_applies(&row(levels_neutral())));
+    assert!(!default_applies(&row(json!({"ZEXPOSURE": 1e-8, "ZBRIGHTNESS": 0.0004, "ZLEVELSSHADOW": "0;0;0;0.00005"}))), "noise is not a setting");
+}
+
+#[test]
+fn an_archive_from_before_the_levels_flags_still_reads() {
+    let old = json!({"exposure": 0.5, "rotation": 0.0, "camera_rotation": 0.0, "size": [6000.0, 4000.0]});
+    let d: CaptureOneDevelop = serde_json::from_value(old).unwrap();
+    assert!(!d.levels_too_close && !d.levels_unreadable && d.levels.is_empty());
+    // and the new fields survive the archive
+    let new = develop(json!({"ZLEVELSHIGHLIGHT": "1;1;1;0.8", "ZLEVELSSHADOW": "0;0;0;0.5", "ZBRIGHTNESS": 5}));
+    let back: CaptureOneDevelop = serde_json::from_value(serde_json::to_value(&new).unwrap()).unwrap();
+    assert_eq!(back, new);
+    let unreadable = develop(json!({"ZLEVELSSHADOW": "1;2"}));
+    assert!(unreadable.levels_unreadable);
+    let back: CaptureOneDevelop = serde_json::from_value(serde_json::to_value(&unreadable).unwrap()).unwrap();
+    assert!(back.levels_unreadable);
 }

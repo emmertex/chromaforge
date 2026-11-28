@@ -359,13 +359,23 @@ Capture One 16.9.0 on Windows (catalog format 160906).
     only approximates Capture One's (the result window says so, with the photo count); a rendered file's white
     balance is not imported.
   - **Tone and clarity**: `ZCONTRAST`, `ZBRIGHTNESS`, `ZSATURATION` (Capture One's ±50, doubled onto the app's
-    sliders), High Dynamic Range (`ZHIGHLIGHTRECOVERY` / `ZWHITERECOVERY` pull Highlights / Whites down,
+    sliders; Brightness is often fractional and not rounded: its scale was checked against Capture One's exports to
+    0.2 of an 8-bit level), High Dynamic Range (`ZHIGHLIGHTRECOVERY` / `ZWHITERECOVERY` pull Highlights / Whites down,
     `ZSHADOWRECOVERY` / `ZBLACKRECOVERY` lift Shadows / Blacks), `ZCLARITY` → Clarity, `ZCLARITYSTRUCTURE` → Texture
     (the clarity method has no equivalent and is reported).
   - **Curves** (`ZGRADATIONCURVE`, `…RED`, `…GREEN`, `…BLUE`, `x,y;x,y;…` in 0..1 or 0..255) → the Tone Curve's
     point curves; the luma curve (`…Y`) is reported.
-  - **Levels** (`ZLEVELSSHADOW`, `ZLEVELSHIGHLIGHT`, `ZLEVELSTARGETSHADOW`, `ZLEVELSTARGETHIGHLIGHT`, `ZMIDTONE`; one
-    value or `rgb;r;g;b`, 0..1 or 0..255, the midtone as the marker's place between the points) → Levels per channel.
+  - **Levels** (`ZLEVELSSHADOW` and `ZLEVELSHIGHLIGHT`: the black and white points; `ZLEVELSTARGETSHADOW` and
+    `ZLEVELSTARGETHIGHLIGHT`: the output levels; `ZMIDTONE`): each is four numbers, `red;green;blue;master`, the points
+    in 0..1 of the 0..255 scale and the midtone as the tool's own signed value (−1..1, 0 neutral). They become the
+    Levels of the red, green and blue channels and of the master. The values are stored to three decimals and
+    Capture One renders a reopened catalog from them, so they are read as stored, not rounded to whole levels; a
+    black point above the white point (an inverted channel) is kept. Output levels count while `ZLEVELSTARGETENABLE`
+    isn't 0. Brightness and Levels are the variant's *effective* value (the adjustment layer's, else a style's, else the
+    camera default layer's, since Capture One can save them as camera defaults) and are written when they differ from
+    neutral by more than float noise (under 0.001 for Brightness, 0.0001 for each Levels value). Levels on a local
+    adjustment layer are named in the result window ("Levels (local adjustments)"); the Levels tool keeps its black and
+    white points at least 2 levels apart, and the window says how many photos had them closer.
   - A value that doesn't read as described (wrong count, out of range, not a number) is reported, never guessed.
   - The ICC profile choice is left out on purpose: photos get the app's camera colour.
 

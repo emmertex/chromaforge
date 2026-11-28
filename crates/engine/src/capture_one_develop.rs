@@ -3,14 +3,18 @@
 //! Capture One keeps a variant's develop settings in `ZVARIANTLAYER`, one row per layer, told apart by the
 //! Core Data entity in `Z_ENT` (named in `ZENTITIES`): the *adjustment* layer holds what the user set (a column
 //! the user never touched is NULL), *style* layers what applied styles set, and the *default* layer the camera's
-//! defaults (every column filled). A setting counts as the variant's when the adjustment layer (else a style)
-//! sets it to something other than the default.
+//! defaults (every column filled). Brightness and the Levels are the variant's *effective* value: the adjustment
+//! layer's, else a style's, else the default layer's (Capture One can save them as the camera's defaults), imported
+//! when it differs from neutral by more than a tolerance (float noise left by a reset isn't an edit). The other
+//! settings count as the variant's when the adjustment layer (else a style) sets them to something other than the
+//! default.
 //!
 //! Imported so far: exposure, contrast, brightness, saturation, High Dynamic Range (highlight, shadow, white and
-//! black recovery), clarity and structure, levels (per channel, input and target), the curves (RGB, red, green,
-//! blue), the orientation and straighten angle, the crop and its aspect, flips and white balance. Every other setting
-//! a variant uses, and any of those whose stored value can't be read, is named in the import report as not imported. The ICC profile
-//! choice is left out on purpose: photos get the app's standard camera colour.
+//! black recovery), clarity and structure, levels (per channel, input and output), the curves (RGB, red, green,
+//! blue), the orientation and straighten angle, the crop and its aspect, flips and white balance. Every other
+//! setting a variant uses, and any of those whose stored value can't be read, is named in the import report as not
+//! imported. Local adjustment layers are not imported. The ICC profile choice is left out on purpose: photos get
+//! the app's standard camera colour.
 //!
 //! How Capture One writes the values (observed in catalogs written by Capture One 16.x, own design; no Capture One
 //! code or documentation was used):
@@ -21,18 +25,21 @@
 //! - `ZFLIP` 0 none, 1 horizontal, 2 vertical.
 //! - `ZWHITEBALANCE` `r;g;b`: the gains on the camera's raw channels (green 1).
 //! - `ZEXPOSURE` EV.
-//! - `ZCONTRAST`, `ZBRIGHTNESS`, `ZSATURATION` −50..50 (the app's sliders run −100..100: doubled).
+//! - `ZCONTRAST`, `ZBRIGHTNESS`, `ZSATURATION` −50..50 (the app's sliders run −100..100: doubled; fractions are
+//!   common in Brightness).
 //! - `ZHIGHLIGHTRECOVERY`, `ZSHADOWRECOVERY`, `ZWHITERECOVERY`, `ZBLACKRECOVERY`: recovery amounts (positive pulls
 //!   highlights and whites down, lifts shadows and blacks), on the app's −100..100 scale.
 //! - `ZCLARITY`, `ZCLARITYSTRUCTURE` −100..100 (structure is the app's Texture); `ZCLARITYMETHOD` has no equivalent.
 //! - `ZGRADATIONCURVE[RED|GREEN|BLUE]` `x,y;x,y;…`: curve points, 0..1 (0..255 accepted); `…Y` (the luma curve) has
 //!   no equivalent.
-//! - `ZLEVELSSHADOW`, `ZLEVELSHIGHLIGHT`, `ZLEVELSTARGETSHADOW`, `ZLEVELSTARGETHIGHLIGHT`, `ZMIDTONE`: one value for
-//!   all channels or four (`rgb;r;g;b`), 0..1 (0..255 accepted); the midtone is where its marker sits between the
-//!   black and white points (0.5 neutral).
+//! - Levels, one text per column with four slots `red;green;blue;master`: `ZLEVELSSHADOW` and `ZLEVELSHIGHLIGHT`
+//!   (the input black and white points) and `ZLEVELSTARGETSHADOW` and `ZLEVELSTARGETHIGHLIGHT` (the output levels),
+//!   all 0..1 of the 0..255 scale, and `ZMIDTONE`, the signed midtone (−1..1, 0 neutral, as the tool shows it). The
+//!   values are stored to three decimals, and Capture One itself renders a reopened catalog from them, so they are
+//!   read exactly, not snapped to whole levels. A black point above the white point is stored as it is (the channel
+//!   is inverted); nothing is swapped. Output levels count only while `ZLEVELSTARGETENABLE` isn't 0.
 //!
-//! The tool formats below the exposure line follow Capture One's own sidecar (`.cos`) keys of the same names; values
-//! that don't read as described are reported, never guessed.
+//! Values that don't read as described are reported, never guessed.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -83,6 +90,13 @@ pub struct CaptureOneDevelop {
     /// Levels by the app's channel name: black, midtone (−1..1), white, output black, output white (0..255).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub levels: BTreeMap<String, [f64; 5]>,
+    /// Whether an imported channel has its black and white points closer together than the Levels tool allows
+    /// (it moves them apart on import).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub levels_too_close: bool,
+    /// Whether a Levels column holds something other than four numbers: the variant's Levels are skipped.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub levels_unreadable: bool,
     /// The settings the variant uses that this import doesn't bring across (names as Capture One shows them).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_imported: Vec<String>,
@@ -160,7 +174,7 @@ const TOOLS: &[(&str, &[&str])] = &[
 ];
 
 /// Columns this import reads for itself.
-const IMPORTED: &[&str] = &["ZEXPOSURE", "ZROTATION", "ZFLIP", "ZCROP", "ZCROPASPECTRATIONAME", "ZWHITEBALANCE"];
+const IMPORTED: &[&str] = &["ZEXPOSURE", "ZROTATION", "ZFLIP", "ZCROP", "ZCROPASPECTRATIONAME", "ZWHITEBALANCE", "ZLEVELSTARGETENABLE"];
 
 /// Sliders read one to one: column, the app's group and name, factor onto the app's scale.
 const SLIDERS: &[(&str, &str, &str, f64)] = &[
@@ -175,12 +189,34 @@ const SLIDERS: &[(&str, &str, &str, f64)] = &[
     ("ZCLARITYSTRUCTURE", "effects", "texture", 1.0),
 ];
 
+/// The sliders of [`SLIDERS`] read as the variant's effective value (the adjustment layer's, else a style's, else the
+/// camera default's), with float noise counting as neutral. Brightness is the one whose scale was measured against
+/// Capture One's own exports (the app's slider has the same effect on twice the range, to 0.2 of an 8-bit level).
+const EFFECTIVE_SLIDERS: &[&str] = &["ZBRIGHTNESS"];
+
+/// A slider this close to 0 (in Capture One's units, where the sliders' step is 1) is none, for the same reason.
+const SLIDER_NEUTRAL: f64 = 1e-3;
+
+/// A Levels value within this of neutral (in Capture One's 0..1 units, finer than the three decimals it stores) is
+/// neutral.
+const LEVELS_NEUTRAL: f64 = 1e-4;
+
+/// The columns of the default layer that are always kept: Brightness and Levels apply from the camera's defaults too.
+const TONE_DEFAULTS: &[&str] =
+    &["ZBRIGHTNESS", "ZLEVELSSHADOW", "ZLEVELSHIGHLIGHT", "ZMIDTONE", "ZLEVELSTARGETSHADOW", "ZLEVELSTARGETHIGHLIGHT", "ZLEVELSTARGETENABLE"];
+
 /// Curve columns and the app's channel they become.
 const CURVES: &[(&str, &str)] =
     &[("ZGRADATIONCURVE", "master"), ("ZGRADATIONCURVERED", "red"), ("ZGRADATIONCURVEGREEN", "green"), ("ZGRADATIONCURVEBLUE", "blue")];
 
-/// Levels columns, in the order [`levels_of`] reads them.
+/// Levels columns, in the order [`levels_of`] reads them: black, midtone, white, output black, output white.
 const LEVELS: [&str; 5] = ["ZLEVELSSHADOW", "ZMIDTONE", "ZLEVELSHIGHLIGHT", "ZLEVELSTARGETSHADOW", "ZLEVELSTARGETHIGHLIGHT"];
+
+/// The value of each [`LEVELS`] column that changes nothing, in Capture One's units (0..1; the midtone signed).
+const LEVELS_AT_REST: [f64; 5] = [0.0, 0.0, 1.0, 0.0, 1.0];
+
+/// The app's channel of each slot of a Levels value, in the order Capture One stores them.
+const LEVELS_SLOTS: [&str; 4] = ["red", "green", "blue", "master"];
 
 /// A column's tool in the report, or `None` for a column that is never reported. A longer prefix wins
 /// (`ZLENSLCC…` is LCC, other `ZLENS…` columns lens correction).
@@ -234,6 +270,8 @@ pub(crate) struct Layers {
     styles: Vec<(i64, Row)>,
     default: Row,
     local: usize,
+    /// How many of the local adjustment layers have Levels set to something other than neutral.
+    local_levels: usize,
 }
 
 impl Layers {
@@ -253,6 +291,12 @@ impl Layers {
 
     fn number(&self, column: &str) -> Option<f64> {
         self.changed(column).and_then(Value::as_f64).filter(|v| v.is_finite())
+    }
+
+    /// What applies to the variant: the adjustment layer's value, else a style's, else the default layer's (Capture
+    /// One can save settings as the camera's defaults, so this isn't necessarily neutral).
+    fn effective(&self, column: &str) -> Option<&Value> {
+        self.own(column).or_else(|| self.default(column))
     }
 }
 
@@ -282,25 +326,52 @@ pub(crate) fn read_layers(reader: &Reader, entities: &HashMap<i64, String>, canc
         } else if local.contains(&ent) && row.get("ZENABLED").and_then(Value::as_i64) != Some(0) {
             let layers = out.entry(variant).or_default();
             layers.local = layers.local.saturating_add(1);
+            if uses_levels(&row) {
+                layers.local_levels = layers.local_levels.saturating_add(1);
+            }
         }
         Ok(())
     })?;
     for layers in out.values_mut() {
         layers.styles.sort_by_key(|(index, _)| *index);
     }
-    // the default layer: its rotation always (the camera's orientation), the rest where the variant sets something
+    // the default layer: its rotation always (the camera's orientation), the tone columns that apply from the camera's
+    // defaults (see [`TONE_DEFAULTS`]), the rest where the variant sets something
     reader.each_row("ZVARIANTLAYER", false, false, cancel, |row, _| {
         let (Some(ent), Some(variant)) = (key(&row, "Z_ENT"), key(&row, "ZVARIANT")) else { return Ok(()) };
         if !default.contains(&ent) {
             return Ok(());
         }
-        // (a variant with no adjustment or style layer has nothing to import)
-        let Some(layers) = out.get_mut(&variant) else { return Ok(()) };
+        // (a variant with no adjustment or style layer has nothing to import, unless its camera default sets
+        // Brightness or Levels: Capture One can save those as defaults)
+        if !out.contains_key(&variant) && !(variant > 0 && default_applies(&row)) {
+            return Ok(());
+        }
+        let layers = out.entry(variant).or_default();
         let used: HashSet<String> = layers.adjustment.keys().chain(layers.styles.iter().flat_map(|(_, s)| s.keys())).cloned().collect();
-        layers.default = row.into_iter().filter(|(k, v)| !v.is_null() && (k == "ZROTATION" || used.contains(k))).collect();
+        layers.default =
+            row.into_iter().filter(|(k, v)| !v.is_null() && (k == "ZROTATION" || used.contains(k) || TONE_DEFAULTS.contains(&k.as_str()))).collect();
         Ok(())
     })?;
     Ok(out)
+}
+
+/// Whether a slider value is a setting: finite and not under [`SLIDER_NEUTRAL`] from 0.
+fn slider_is_set(v: f64) -> bool {
+    v.is_finite() && v.abs() >= SLIDER_NEUTRAL
+}
+
+/// Whether a camera default layer sets a slider or Levels that apply to every photo that keeps them.
+fn default_applies(row: &Row) -> bool {
+    let number = |column: &str| row.get(column).and_then(number_of);
+    EFFECTIVE_SLIDERS.iter().any(|column| number(column).is_some_and(slider_is_set)) || uses_levels(row)
+}
+
+/// Whether a layer row has any Levels column set to something other than neutral (read as [`slots_of`] reads it).
+fn uses_levels(row: &Row) -> bool {
+    LEVELS.iter().zip(LEVELS_AT_REST).any(|(column, rest)| {
+        row.get(*column).and_then(Value::as_str).and_then(numbers).is_some_and(|n| n.iter().any(|v| (v - rest).abs() > LEVELS_NEUTRAL))
+    })
 }
 
 /// A crop rectangle that is a crop: finite, positive size.
@@ -367,50 +438,36 @@ fn curve_of(v: &Value) -> Option<Vec<[f64; 2]>> {
     Some(if points.iter().all(|p| (p[0] - p[1]).abs() < 1e-9) { Vec::new() } else { points })
 }
 
-/// One levels value: the same for every channel, or four (`rgb;r;g;b`).
-fn channels_of(v: &Value) -> Option<[f64; 4]> {
-    let n = match v {
-        Value::String(s) => numbers(s)?,
-        _ => vec![number_of(v)?],
-    };
-    match n.as_slice() {
-        [a] => Some([*a; 4]),
-        [a, b, c, d] => Some([*a, *b, *c, *d]),
-        _ => None,
-    }
+/// A Levels column's four slots (`red;green;blue;master`), each within `lo..=hi`; `None` when the value isn't four such
+/// numbers (a single number, another count, text, NaN, out of range).
+fn slots_of(v: &Value, lo: f64, hi: f64) -> Option<[f64; 4]> {
+    let n = <[f64; 4]>::try_from(numbers(v.as_str()?)?).ok()?;
+    n.iter().all(|x| (lo..=hi).contains(x)).then_some(n)
 }
 
-/// The variant's levels by the app's channel; `None` when a set value can't be read. Points given as fractions
-/// (all within 0..1) are scaled to 0..255.
+/// The variant's Levels by the app's channel, from the effective value of each column ([`Layers::effective`]; a
+/// column no layer sets is neutral): `red`, `green`, `blue` and `master`, each as black, midtone, white, output black
+/// and output white on the app's scale (0..255, the midtone signed), for the channels that aren't neutral. Output
+/// levels count only while `ZLEVELSTARGETENABLE` isn't 0. `None` when a Levels column holds something that isn't four
+/// numbers in range (0..1, the midtone −1..1): reported, never guessed.
 fn levels_of(layers: &Layers) -> Option<BTreeMap<String, [f64; 5]>> {
-    let mut out = BTreeMap::new();
-    if LEVELS.iter().all(|c| layers.changed(c).is_none()) {
-        return Some(out);
-    }
-    // (a column the variant leaves alone is the default layer's, else neutral)
-    let neutral = [0.0, 0.5, 1.0, 0.0, 1.0];
-    let mut v = [[0.0; 4]; 5];
+    let outputs = layers.effective("ZLEVELSTARGETENABLE").and_then(Value::as_f64) != Some(0.0);
+    let mut columns = [[0.0; 4]; 5];
     for (i, column) in LEVELS.iter().enumerate() {
-        let raw = match layers.own(column).or_else(|| layers.default(column)) {
-            Some(value) => channels_of(value)?,
-            None => [neutral[i]; 4],
-        };
-        v[i] = if i == 1 {
-            // the midtone marker: strictly between the points
-            raw.iter().all(|m| *m > 0.0 && *m < 1.0).then_some(raw)?
-        } else if raw.iter().all(|x| (0.0..=1.0).contains(x)) {
-            raw.map(|x| x * 255.0)
-        } else if raw.iter().all(|x| (0.0..=255.0).contains(x)) {
-            raw
-        } else {
-            return None;
+        columns[i] = match layers.effective(column) {
+            Some(v) => slots_of(v, if i == 1 { -1.0 } else { 0.0 }, 1.0)?,
+            None => [LEVELS_AT_REST[i]; 4],
         };
     }
-    for (c, name) in ["master", "red", "green", "blue"].iter().enumerate() {
-        let mut l = lcc_develop::ChannelLevels { black: v[0][c], midtone: 0.0, white: v[2][c], out_black: v[3][c], out_white: v[4][c] }.sanitized();
-        l.set_midtone_position(l.black + (l.white - l.black) * v[1][c]);
-        if !l.is_default() {
-            out.insert((*name).to_string(), [l.black, l.midtone, l.white, l.out_black, l.out_white]);
+    let mut out = BTreeMap::new();
+    for (slot, name) in LEVELS_SLOTS.iter().enumerate() {
+        let mut v: [f64; 5] = std::array::from_fn(|i| columns[i][slot]);
+        if !outputs {
+            (v[3], v[4]) = (LEVELS_AT_REST[3], LEVELS_AT_REST[4]);
+        }
+        if v.iter().zip(LEVELS_AT_REST).any(|(x, rest)| (x - rest).abs() > LEVELS_NEUTRAL) {
+            // 0..1 of the 0..255 scale (the midtone is the tool's own signed value)
+            out.insert((*name).to_string(), [v[0] * 255.0, v[1], v[2] * 255.0, v[3] * 255.0, v[4] * 255.0]);
         }
     }
     Some(out)
@@ -421,6 +478,8 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
     let mut d = CaptureOneDevelop { size, ..Default::default() };
     let mut not_imported: BTreeMap<&'static str, ()> = BTreeMap::new();
     d.exposure = layers.number("ZEXPOSURE");
+    // Brightness and the Levels are the effective values, not the change from the default layer: Capture One can save
+    // them as the camera's defaults
     d.camera_rotation = layers.default("ZROTATION").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0);
     d.rotation = layers.own("ZROTATION").and_then(Value::as_f64).filter(|v| v.is_finite() && v.abs() < 1e6).unwrap_or(d.camera_rotation);
     d.flip = layers.changed("ZFLIP").and_then(Value::as_i64).filter(|f| *f != 0);
@@ -449,7 +508,14 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
     // the columns brought across: never reported
     let mut handled: HashSet<&str> = HashSet::new();
     for (column, group, name, factor) in SLIDERS {
-        if let Some(v) = layers.changed(column).and_then(number_of) {
+        if EFFECTIVE_SLIDERS.contains(column) {
+            if let Some(v) = layers.effective(column).and_then(number_of) {
+                if slider_is_set(v) {
+                    d.sliders.insert(format!("{group}.{name}"), (v * factor).clamp(-100.0, 100.0));
+                }
+                handled.insert(column);
+            }
+        } else if let Some(v) = layers.changed(column).and_then(number_of) {
             d.sliders.insert(format!("{group}.{name}"), (v * factor).clamp(-100.0, 100.0));
             handled.insert(column);
         }
@@ -462,10 +528,14 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
             handled.insert(column);
         }
     }
-    if let Some(levels) = levels_of(layers) {
-        d.levels = levels;
-        handled.extend(LEVELS);
+    // the Levels columns have lines of their own in the report (values that can't be read, points too close, local
+    // layers), never a tool's
+    match levels_of(layers) {
+        Some(levels) => d.levels = levels,
+        None => d.levels_unreadable = true,
     }
+    handled.extend(LEVELS);
+    d.levels_too_close = d.levels.values().any(|[black, _, white, ..]| (white - black).abs() < lcc_develop::LEVELS_MIN_GAP);
     let columns: HashSet<&String> = layers.adjustment.keys().chain(layers.styles.iter().flat_map(|(_, s)| s.keys())).collect();
     for column in columns {
         if let Some(tool) = tool_of(column)
@@ -477,6 +547,9 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
     }
     if layers.local > 0 {
         not_imported.insert("Local adjustment layers", ());
+    }
+    if layers.local_levels > 0 {
+        not_imported.insert("Levels (local adjustments)", ());
     }
     d.not_imported = not_imported.into_keys().map(str::to_string).collect();
     d
