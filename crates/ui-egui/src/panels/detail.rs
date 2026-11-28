@@ -797,11 +797,14 @@ fn rest_job(
 /// Share of a frame the loupe waits for a slider drag's update to finish so it is drawn in that
 /// frame (`Renderer::wait_for_draft`): a draft, and a full-quality update (high quality adjustment
 /// previews), which takes longer but leaves the rest of the frame as cheap.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const DRAFT_WAIT_SHARE: f32 = 0.4;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const FULL_WAIT_SHARE: f32 = 0.6;
 
 /// How long a frame of `frame` seconds (egui's predicted frame time) waits for a slider drag's
 /// update: a draft's share, or a full-quality update's.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn wait_budget(frame: f32, drafting: bool) -> std::time::Duration {
     let frame = frame.clamp(1.0 / 240.0, 1.0 / 30.0);
     let share = if drafting { DRAFT_WAIT_SHARE } else { FULL_WAIT_SHARE };
