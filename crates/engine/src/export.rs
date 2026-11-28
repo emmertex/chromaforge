@@ -2275,7 +2275,9 @@ pub fn export_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalo
     let keywords = catalog.export_keywords(&m.keywords);
     out.keywords = keywords.flat;
     out.hierarchical_keywords = keywords.hierarchical;
-    out.capture_time = photo.captured.as_deref().and_then(DateTime::parse_iso);
+    // a capture time guessed from the file's date at import is the library's stand-in, never written as the photo's
+    // (as the sidecar writer does)
+    out.capture_time = photo.captured_stated().and_then(DateTime::parse_iso);
     out.rating = (photo.rating > 0).then_some(photo.rating as i8);
     // Pixels are exported upright: orientation is baked in.
     out.orientation = Some(lcc_meta::Orientation::Normal);

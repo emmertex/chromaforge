@@ -10,6 +10,7 @@ import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 ## Metadata
+- The capture time is written only when the photo states one: a photo with no date of its own, which the library dates by its file at import, is exported without a capture time.
 - **All**, **No camera**, **Copyright**, **Copyright & Contact**, **None**.
 - **Remove location info** strips GPS. An original copied byte for byte is refused when it embeds GPS or place names, or when its metadata cannot be fully checked (a cut-short PNG or WebP, an over-limit XMP packet), with JPEG or TIFF offered instead.
 

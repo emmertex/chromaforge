@@ -2939,6 +2939,8 @@ mod tests_export_binning;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_export_video;
 #[cfg(test)]
+mod tests_exported_contents;
+#[cfg(test)]
 mod tests_eye_store;
 #[cfg(test)]
 mod tests_face_models;
