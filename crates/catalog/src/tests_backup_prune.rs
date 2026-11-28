@@ -166,3 +166,33 @@ fn a_backup_name_is_a_stamp_with_an_optional_number() {
         assert!(!is_stamp(not), "{not:?}");
     }
 }
+
+/// A scheduled backup is on disk whole (each file flushed and read back, then its folder) before older ones are pruned
+/// on its strength: one whose copy can't be flushed fails, is removed, and leaves the older backup, the restore hint
+/// and the "changed since the last backup" mark as they were.
+#[test]
+fn a_backup_that_cannot_be_flushed_never_prunes_the_older_ones() {
+    use crate::upgrade_backup::{FAULT, Fault};
+    let s = Scratch::new("prune-unflushed");
+    let lib = s.path().join("lib");
+    let (mut j, mut c) = library(&lib);
+    let root = CatalogSettings::load(&lib).backup_root(&lib);
+    assert_eq!(root, lib.join(BACKUPS_DIR));
+    let first = j.backup(&c, &root, 1).unwrap();
+    let mark = CatalogSettings::load(&lib).backup_mark;
+    let id = c.photos().map(|p| p.id).next().unwrap();
+    let rate = Op::SetRating { id, rating: 3 };
+    c.apply(rate.clone()).unwrap();
+    j.append(&[rate]).unwrap();
+    FAULT.with(|f| f.set(Some(Fault::FlushFails)));
+    let failed = j.backup(&c, &root, 1);
+    FAULT.with(|f| f.set(None));
+    let e = failed.expect_err("a backup that can't be flushed fails");
+    assert!(e.to_string().contains("flushed"), "{e}");
+    assert_eq!(folders(&root), vec![first.clone()], "the older backup is kept, the failed one removed");
+    assert_eq!(CatalogSettings::load(&lib).backup_mark, mark, "the mark is not moved");
+    assert_eq!(library::latest_backup(&lib), Some(first), "the hint still names the older backup");
+    // the next one is made, and then the older one goes
+    let second = j.backup(&c, &root, 1).unwrap();
+    assert_eq!(folders(&root), vec![second]);
+}

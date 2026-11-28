@@ -35,6 +35,9 @@ pub(crate) enum Fault {
     DiskFull { after: u64 },
     /// The process dies after the first file is copied: the partial folder stays behind.
     Crash,
+    /// The volume can't flush the copy to disk (an unplugged drive, a share that stopped
+    /// answering).
+    FlushFails,
 }
 
 #[cfg(test)]
@@ -129,6 +132,20 @@ fn fill(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Re
     Ok(())
 }
 
+/// Copy each of `names` that exists in `dir` to `to_dir` (a new, empty folder), each synced and
+/// read back, then sync `to_dir`: what a scheduled backup is made with ([`crate::Journal::backup`]).
+pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
+    let sources: Vec<(&String, PathBuf)> = names.iter().map(|n| (n, dir.join(n))).filter(|(_, p)| p.is_file()).collect();
+    let total = sources.iter().map(|(_, p)| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
+    let mut written = 0u64;
+    for (name, src) in sources {
+        copy_verified(&src, &to_dir.join(name), written, total, &mut written)
+            .map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+    }
+    crate::safe_file::sync_dir(to_dir);
+    Ok(())
+}
+
 /// Copy `src` to `dst`, sync it, then read both back and compare. `written`/`total` say how many
 /// of the copy's bytes are done (reported to [`crate::progress`] while something is running, so
 /// the interface can show a moving bar over a store of gigabytes).
@@ -156,6 +173,10 @@ fn copy_verified(src: &Path, dst: &Path, done: u64, total: u64, written: &mut u6
         if report {
             crate::progress::bytes(done.saturating_add(*written), total);
         }
+    }
+    #[cfg(test)]
+    if fault() == Some(Fault::FlushFails) {
+        return Err(io::Error::other("the copy could not be flushed to disk (simulated)"));
     }
     crate::safe_file::sync_file(&out, false)?;
     drop(out);

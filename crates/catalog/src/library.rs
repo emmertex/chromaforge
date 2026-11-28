@@ -868,17 +868,23 @@ impl Journal {
         if let Some(e) = find_entry(&dir).and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned())) {
             files.push(e);
         }
-        for f in files {
-            let src = dir.join(&f);
-            if src.exists() {
-                std::fs::copy(&src, dest.join(&f)).map_err(|e| CatalogError::Io(format!("backup of {f}: {e}")))?;
+        // each file synced and read back, and the folder synced: older backups are pruned, and the
+        // restore hint names this one, only once it is on disk whole. A backup that fails is removed,
+        // so it is never taken for the newest.
+        let made = crate::upgrade_backup::copy_synced(&dir, &dest, &files).map_err(|e| CatalogError::Io(e.to_string())).and_then(|()| {
+            let mut copy = CatalogDb::open(&dest.join(DB_FILE))?;
+            if !copy.check_integrity()? {
+                return Err(CatalogError::Corrupt(format!("the backup in {} failed its integrity test", dest.display())));
             }
+            Ok(())
+        });
+        if let Err(e) = made {
+            if let Err(rm) = std::fs::remove_dir_all(&dest) {
+                log::warn!("catalog: can't remove the failed backup {}: {rm}", dest.display());
+            }
+            return Err(e);
         }
-        let mut copy = CatalogDb::open(&dest.join(DB_FILE))?;
-        if !copy.check_integrity()? {
-            return Err(CatalogError::Corrupt(format!("the backup in {} failed its integrity test", dest.display())));
-        }
-        drop(copy);
+        crate::safe_file::sync_dir(root);
         let mut settings = CatalogSettings::load(&dir);
         settings.last_backup = Some(now_secs());
         settings.backup_mark = mark;
