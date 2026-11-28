@@ -77,7 +77,8 @@ File → Export… opens the export dialog; File → Export with Previous (`Cmd+
 - Watermarks: text (also vertical, for CJK) or a graphic, with size, opacity, anchor and inset.
 - Save the settings as an export preset (`export.savePreset`); plug-ins can post-process exported files.
 - File → More Exports → Export with Several Presets… exports the selection with several presets in one run, reading
-  each photo once (`export.runPresets {presetIds}`).
+  each photo once (`export.runPresets {presetIds, fallbackDir?}`); a folder asked for goes only to presets that name
+  none, and the run never writes a file over another of its own.
 - File → Contact Sheet PDF… writes a quick contact sheet; the Print module does full layouts.
 
 Export never overwrites an original or its sidecar (`export.checkTarget`), however the path is spelled; a path whose `..` runs through a folder that doesn't exist yet is refused, since it can't be checked until that folder exists. A subfolder or destination that escapes with `..`, or uses a Windows-reserved name, is refused. The Export screen previews the first photo as its file will be (SDR, or in HDR on an HDR display with its SDR | HDR choice); entering Export or Print from Develop selects the photo on screen. Print takes the single selected photo; only an empty selection prints the whole filmstrip.

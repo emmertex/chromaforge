@@ -648,20 +648,35 @@ fn watermark_coverage(
 
 /// A watermark graphic, decoded once per file (and again when the file changes).
 pub(crate) fn watermark_logo(path: &str) -> Option<std::sync::Arc<Rgba8>> {
+    read_watermark_logo(path).ok()
+}
+
+/// [`watermark_logo`], or why the graphic can't be read or decoded.
+fn read_watermark_logo(path: &str) -> Result<std::sync::Arc<Rgba8>, String> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     static CACHE: Mutex<Option<HashMap<String, (std::time::SystemTime, Arc<Rgba8>)>>> = Mutex::new(None);
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).map_err(|e| format!("can't read {path}: {e}"))?;
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = c.get_or_insert_with(HashMap::new);
     if let Some((m, img)) = map.get(path)
         && *m == modified
     {
-        return Some(img.clone());
+        return Ok(img.clone());
     }
-    let img = Arc::new(read_graphic(path).ok()?);
+    let img = Arc::new(read_graphic(path)?);
     map.insert(path.to_string(), (modified, img.clone()));
-    Some(img)
+    Ok(img)
+}
+
+/// An export whose watermark is a graphic that can't be read is refused before anything is rendered or written: the
+/// files would otherwise go out without the watermark the user chose (a logo moved or renamed, a preset made on another
+/// computer, an imported `.lcexport` naming a path that isn't here).
+pub(crate) fn check_watermark_graphic(o: &ExportOptions) -> Result<(), String> {
+    let Some(path) = o.watermark.as_ref().map(|w| w.image.trim()).filter(|p| !p.is_empty()) else { return Ok(()) };
+    read_watermark_logo(path).map(|_| ()).map_err(|why| {
+        format!("the watermark graphic can't be used ({why}); choose it again in the watermark settings, or turn the watermark off, and export again")
+    })
 }
 
 /// A graphic file (a PNG with transparency, typically) as 8-bit sRGB with its alpha: the
@@ -864,6 +879,9 @@ pub struct ExportOptions {
     pub metadata: MetadataPolicy,
     /// Strip GPS / location even when the policy would include it.
     pub remove_location: bool,
+    /// Leave out keywords marked as a person (Lightroom's Remove Person Info; FX-142).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub remove_person_info: bool,
     /// Text watermark (none when absent or the text is empty).
     pub watermark: Option<Watermark>,
     /// Output colour space (AVIF is always sRGB: its muxer cannot embed a profile; lossy JPEG XL
@@ -930,6 +948,7 @@ impl Default for ExportOptions {
             dng_compression: DngCompression::Lossless,
             metadata: MetadataPolicy::All,
             remove_location: false,
+            remove_person_info: false,
             watermark: None,
             color_space: OutputSpace::Srgb,
             bit_depth: None,
@@ -982,6 +1001,7 @@ pub const OPTION_PARAMS: &[&str] = &[
     "dngCompression",
     "metadata",
     "removeLocation",
+    "removePersonInfo",
     "watermark",
     "colorSpace",
     "bitDepth",
@@ -1220,7 +1240,7 @@ impl ExportOptions {
                     }
                     serde_json::from_value::<Resize>(v.clone()).map_err(|e| bad(format!("`{k}`: {e}")))?;
                 }
-                "dontEnlarge" | "removeLocation" | "background" | "hdr" | "jxlLossless" | "webpLossless" | "jxlProgressive" => {
+                "dontEnlarge" | "removeLocation" | "removePersonInfo" | "background" | "hdr" | "jxlLossless" | "webpLossless" | "jxlProgressive" => {
                     boolean(k, v)?;
                 }
                 "addToPhotos" => {
@@ -1383,7 +1403,7 @@ impl ExportOptions {
     }
 
     /// Read options from command params (`format`, `quality`, `limitKb`, `sharpen`, `sharpenAmount`,
-    /// `naming`, `metadata`, `removeLocation`, `watermark`, `colorSpace`, `bitDepth`, `ppi`,
+    /// `naming`, `metadata`, `removeLocation`, `removePersonInfo`, `watermark`, `colorSpace`, `bitDepth`, `ppi`,
     /// `addToPhotos`, `photosAlbum`) and the
     /// size: one of `longEdge`, `shortEdge`, `width`, `height` (both = fit inside W × H),
     /// `megapixels`, `percent` (absent or 0 = full size), or a [`Resize`] object as `resize`; plus
@@ -1432,6 +1452,7 @@ impl ExportOptions {
             dng_compression: enm(p, "dngCompression").unwrap_or(d.dng_compression),
             metadata: s("metadata").and_then(MetadataPolicy::parse).unwrap_or(d.metadata),
             remove_location: p.get("removeLocation").and_then(Value::as_bool).unwrap_or(d.remove_location),
+            remove_person_info: p.get("removePersonInfo").and_then(Value::as_bool).unwrap_or(d.remove_person_info),
             watermark: match p.get("watermark") {
                 Some(Value::String(t)) => Some(Watermark { text: t.clone(), ..Default::default() }),
                 Some(v @ Value::Object(_)) => watermark_from_json(v).ok(),
@@ -1819,6 +1840,22 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
         ExportFormat::Exr => return Err("OpenEXR export needs a float render".into()),
     };
     r.map(|bytes| (bytes, None)).map_err(|e| e.to_string())
+}
+
+/// The warning for an AVIF file `name` written without metadata the policy included (`meta`): the AVIF writer embeds
+/// Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file. `None` for other formats, or
+/// when nothing was left out.
+fn avif_leaves_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
+    if o.format != ExportFormat::Avif {
+        return None;
+    }
+    let left = lcc_meta::exif_leaves_out(meta?);
+    (!left.is_empty()).then(|| {
+        format!(
+            "{name}: AVIF files hold no XMP metadata, so it was written without its {}; export as JPEG, TIFF, PNG, WebP or JPEG XL to keep them",
+            left.join(", ")
+        )
+    })
 }
 
 /// Apply the same file-size policy to ordinary JPEGs and complete HDR gain map JPEGs: `encode(q)`
@@ -2225,8 +2262,15 @@ pub fn removes_location(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catal
     o.remove_location || photo.meta.gps.is_some_and(|g| catalog.is_private_location(g))
 }
 
+/// The keywords an export under `o` writes for a photo carrying `keywords`: the keyword list's
+/// options ([`lcc_catalog::Catalog::export_keywords_with`]), without people under Remove Person
+/// Info. Every file an export writes takes its keywords from here.
+pub fn export_keywords(keywords: &[String], catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> lcc_catalog::keywords::ExportKeywords {
+    catalog.export_keywords_with(keywords, o.remove_person_info)
+}
+
 /// The metadata to embed for `photo` under `o.metadata` / `o.remove_location`. `None` = embed nothing.
-/// Keywords follow the catalog's keyword list (`Catalog::export_keywords`).
+/// Keywords follow the catalog's keyword list ([`export_keywords`]).
 pub fn export_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> Option<Metadata> {
     let m = &photo.meta;
     let text = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
@@ -2264,10 +2308,12 @@ pub fn export_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalo
     out.state = text(&m.state);
     out.country = text(&m.country);
     out.country_code = text(&m.country_code);
-    let keywords = catalog.export_keywords(&m.keywords);
+    let keywords = export_keywords(&m.keywords, catalog, o);
     out.keywords = keywords.flat;
     out.hierarchical_keywords = keywords.hierarchical;
-    out.capture_time = photo.captured.as_deref().and_then(DateTime::parse_iso);
+    // a capture time guessed from the file's date at import is the library's stand-in, never written as the photo's
+    // (as the sidecar writer does)
+    out.capture_time = photo.captured_stated().and_then(DateTime::parse_iso);
     out.rating = (photo.rating > 0).then_some(photo.rating as i8);
     // Pixels are exported upright: orientation is baked in.
     out.orientation = Some(lcc_meta::Orientation::Normal);
@@ -2372,7 +2418,27 @@ impl Exported {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// The exported file's contents: the bytes, or a video clip's movie read from its temporary file (at most
+    /// [`MAX_MOVIE_IN_MEMORY`]: a longer one is an error saying so, never a cut or empty file). For consumers that
+    /// take the file as bytes (publish services); writing to disk is [`Self::save`].
+    pub fn contents(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        let Some(f) = &self.video_file else { return Ok(std::borrow::Cow::Borrowed(&self.bytes)) };
+        match crate::bounded_read::read_bounded(&f.0, MAX_MOVIE_IN_MEMORY) {
+            Ok(b) => Ok(std::borrow::Cow::Owned(b)),
+            Err(crate::bounded_read::ReadError::TooLarge(n)) => Err(format!(
+                "{}: the movie is {} MB, more than the {} MB that can be sent in one piece; export it to a folder instead",
+                self.file_name,
+                n >> 20,
+                MAX_MOVIE_IN_MEMORY >> 20
+            )),
+            Err(e) => Err(format!("{}: {e}", self.file_name)),
+        }
+    }
 }
+
+/// The largest movie [`Exported::contents`] reads into memory (a publish upload holds the whole file).
+pub const MAX_MOVIE_IN_MEMORY: u64 = 2 << 30;
 
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
 pub fn output_size(p: &lcc_catalog::Photo, o: &ExportOptions) -> (usize, usize) {
@@ -2478,10 +2544,29 @@ pub(crate) fn prepare_guarded(
     seq: usize,
     guard: std::sync::Arc<crate::originals::OriginalGuard>,
 ) -> Result<PreparedExport, String> {
+    prepare_as(session, id, o, seq, guard, true)
+}
+
+/// [`prepare_export`] of a still image: a video clip gives its poster frame rendered with its edits, in `o`'s format,
+/// not a movie (a web gallery's images, which its pages show as pictures).
+pub fn prepare_still(session: &mut crate::Session, id: lcc_catalog::PhotoId, o: &ExportOptions, seq: usize) -> Result<PreparedExport, String> {
+    let guard = std::sync::Arc::new(session.original_guard());
+    prepare_as(session, id, o, seq, guard, false)
+}
+
+/// [`prepare_guarded`]; `movie`: a video clip in a rendered format is exported as a movie (else as a still).
+fn prepare_as(
+    session: &mut crate::Session,
+    id: lcc_catalog::PhotoId,
+    o: &ExportOptions,
+    seq: usize,
+    guard: std::sync::Arc<crate::originals::OriginalGuard>,
+    movie: bool,
+) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     let mut file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
-    if let Some(v) = p.video.as_ref().filter(|_| o.format.is_rendered()) {
+    if let Some(v) = p.video.as_ref().filter(|_| movie && o.format.is_rendered()) {
         let lcc_catalog::Source::File { path } = &p.source else {
             return Err(format!("{}: a video clip without a file", p.file_name));
         };
@@ -2522,6 +2607,7 @@ pub(crate) fn prepare_guarded(
     };
     let (full_px, long) = ((p.width as usize).saturating_mul(p.height as usize), p.width.max(p.height) as usize);
     let (work, weight) = if o.format.is_rendered() {
+        check_watermark_graphic(o)?;
         let (w, h) = output_size(p, o);
         let (nw, nh) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
@@ -2569,7 +2655,8 @@ pub(crate) fn prepare_guarded(
             camera: p.develop.profile.camera.clone(),
             path: path.clone(),
             read: session.media.file_bytes.clone(),
-            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o)),
+            // the edits, and the metadata the export's choices let out (as a rendered file's, FX-137)
+            packet: crate::sidecar::export_packet(p, &session.catalog, o),
             dng,
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
@@ -2943,6 +3030,8 @@ impl PreparedExport {
                     None => encode_rendered_with_quality(&r, &opts, meta.as_ref())?,
                 };
                 lap("encode", &mut t);
+                let mut warnings = r.warnings.clone();
+                warnings.extend(avif_leaves_out(&opts, meta.as_ref(), &file_name));
                 Ok(Exported {
                     file_name,
                     bytes,
@@ -2951,7 +3040,7 @@ impl PreparedExport {
                     sidecars: Vec::new(),
                     gpu_fallback,
                     limit_quality,
-                    warnings: r.warnings.clone(),
+                    warnings,
                     video_file: None,
                 })
             }
@@ -3389,8 +3478,30 @@ pub fn run_batch_cancellable(
     progress: &mut dyn FnMut(usize, &str) -> bool,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    run_batch_sharing(items, o, to, write, exists, stop_on_error, progress, cancel, &mut TakenNames::default())
+}
+
+/// [`run_batch_cancellable`] as one part of a larger run whose files are `taken` (an export with several presets runs
+/// photo by photo and preset by preset): the files written are added to it, and a file the run already wrote is never
+/// replaced, as within one batch.
+#[allow(clippy::too_many_arguments)]
+pub fn run_batch_sharing(
+    items: Vec<PreparedExport>,
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    exists: &dyn Fn(&str) -> bool,
+    stop_on_error: bool,
+    progress: &mut dyn FnMut(usize, &str) -> bool,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    taken: &mut TakenNames,
+) -> Result<Vec<serde_json::Value>, String> {
     let lanes = export_parallelism(items.len());
-    run_batch_with(items, &mut Placer::new(o, to, write, exists, stop_on_error), progress, lanes, cancel)
+    let mut placer = Placer::new(o, to, write, exists, stop_on_error);
+    placer.taken = std::mem::take(taken);
+    let r = run_batch_with(items, &mut placer, progress, lanes, cancel);
+    *taken = std::mem::take(&mut placer.taken);
+    r
 }
 
 /// [`export_batch`] with `lanes` photos side by side and nothing written (measurements, tests).
@@ -3952,11 +4063,36 @@ impl Queue {
 
 /// Where a batch's files go: each photo's path (destination folder, subfolder, conflict policy,
 /// sidecars, never an original) and its write, in batch order.
+/// The files an export run has written (main files and sidecars), compared as the volumes most photos land on compare
+/// names: ignoring case and Unicode form (APFS, HFS+, NTFS, exFAT and SMB shares all do), so `Harbour.jpg` and
+/// `harbour.jpg`, or an `é` composed and decomposed, are one file. A run never writes a second file over one it
+/// wrote: under Overwrite the second gets the next free name. On a case-sensitive volume that renames a file
+/// that could have kept its name; nothing is lost.
+#[derive(Default)]
+pub struct TakenNames(std::collections::HashSet<String>);
+
+impl TakenNames {
+    /// Whether the run wrote `path` (or a name the volume may take for the same file).
+    pub fn contains(&self, path: &str) -> bool {
+        self.0.contains(&Self::key(path))
+    }
+
+    pub fn extend(&mut self, paths: impl IntoIterator<Item = String>) {
+        self.0.extend(paths.into_iter().map(|p| Self::key(&p)));
+    }
+
+    /// `path` lower-cased and composed (NFC), as a case- and normalisation-insensitive volume compares it.
+    fn key(path: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        path.nfd().flat_map(char::to_lowercase).nfc().collect()
+    }
+}
+
 struct Placer<'a> {
     o: &'a ExportOptions,
     to: &'a Destination,
     single: bool,
-    taken: std::collections::HashSet<String>,
+    taken: TakenNames,
     out: Vec<serde_json::Value>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     exists: &'a dyn Fn(&str) -> bool,
