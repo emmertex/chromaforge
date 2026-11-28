@@ -1775,6 +1775,26 @@ fn custom_as_shot(reader: &Reader, develops: &HashMap<i64, String>, cancel: &Ato
     found
 }
 
+/// The id of the installed base curve whose file stem is `stem` (a Capture One film curve's file name), or `None`
+/// when no such curve file is installed. The folder is read when nothing is installed yet, and once more per import
+/// when a curve is missing but its file is in the folder (it was added since the last scan).
+fn capture_one_curve_installed(stem: &str, rescanned: &mut bool) -> Option<String> {
+    use lcc_develop::base_curve;
+    if base_curve::library().is_empty() {
+        crate::base_curves::install_once();
+    }
+    let id = base_curve::id_for(stem);
+    if base_curve::get(&id).is_some() {
+        return Some(id);
+    }
+    if !*rescanned && crate::base_curves::dir().is_some_and(|d| d.join(format!("{stem}.json")).is_file()) {
+        *rescanned = true;
+        crate::base_curves::refresh();
+        return base_curve::get(&id).map(|_| id);
+    }
+    None
+}
+
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
 /// land in the displayed photo, naming the displayed corners A, B, C, D clockwise from the top left
 /// (`AB` upright, `BC` a quarter turn clockwise, `DA` a quarter turn counter-clockwise, `BA` mirrored).
@@ -2038,6 +2058,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut unmapped = BTreeMap::new();
     // Capture One white balances applied on the relative scale (`crate::capture_one_develop`): approximate
     let mut capture_one_wb_approximate = 0usize;
+    // Capture One film curves whose base curve file isn't installed, by file stem, with the photos using each
+    let mut capture_one_missing_curves: BTreeMap<String, usize> = BTreeMap::new();
+    // (the curve folder is scanned again once per import, when a curve is missing but its file is in the folder)
+    let mut capture_one_rescanned = false;
+    // Capture One photos with a film curve that weren't developed as raws (a file the app can't develop, or not read)
+    let mut capture_one_not_raw = 0usize;
     let mut preserved = 0;
     let mut history_imported = 0usize;
     let mut snapshots_imported = 0usize;
@@ -2108,7 +2134,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             let turned = lightroom_orientation(text(&src.image, "orientation")).is_some_and(|o| o.swaps_axes());
             let (upright_w, upright_h) = if turned { (h, w) } else { (w, h) };
             let mut p = Photo::new(id, Source::File { path: src.path.clone() }, &name, text(&src.image, "fileFormat"), upright_w, upright_h, &now);
-            if ["RAW", "DNG", "ARW", "CR2", "CR3", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
+            // (a Capture One variant with a camera model and a film curve of a raw is one, whatever its extension)
+            let c1_raw = src.capture_one.as_deref().is_some_and(|c| c.film_curve.is_some());
+            if c1_raw || ["RAW", "DNG", "ARW", "CR2", "CR3", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
                 p.kind = lcc_catalog::MediaKind::Raw;
             }
             catalog_only = true;
@@ -2162,9 +2190,29 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         {
             p.develop = Arc::new(p.camera_defaults());
         }
+        // a raw's Capture One film curve becomes the base curve of the same name when that file is installed, and the
+        // raw is then developed with the app's own colour; otherwise it keeps the default base tone and colour, and the
+        // curve is reported (a photo that isn't developed as a raw is reported on its own line)
+        let curve = match src.capture_one.as_deref() {
+            Some(c1) if src.settings.is_empty() && !keep_develop && !p.develops_raw() && c1.film_curve.is_some() => {
+                capture_one_not_raw = capture_one_not_raw.saturating_add(1);
+                None
+            }
+            Some(c1) if src.settings.is_empty() && !keep_develop && p.develops_raw() => c1.film_curve.as_deref().and_then(|stem| {
+                let found = capture_one_curve_installed(stem, &mut capture_one_rescanned);
+                if found.is_none() {
+                    let count = capture_one_missing_curves.entry(stem.to_string()).or_default();
+                    *count = count.saturating_add(1);
+                }
+                found
+            }),
+            _ => None,
+        };
         // a Capture One variant's settings (partial: what it uses) start from the camera's defaults too
         if fresh && src.settings.is_empty() && src.capture_one.as_deref().is_some_and(|c| !c.is_empty()) {
-            p.develop = Arc::new(p.camera_defaults());
+            let relative =
+                curve.is_none() && p.relative_wb() || curve.is_some() && lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc");
+            p.develop = Arc::new(p.camera_defaults_as(relative));
         }
         if !src.xmp.is_empty() {
             match lcc_meta::parse_xmp(&src.xmp).map(|mut d| {
@@ -2259,8 +2307,39 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             && !keep_develop
         {
             // what the variant uses that isn't imported is reported for it, settings applied or not
-            let target = crate::crs::Target::for_photo(&p);
-            let (partial, unknown) = crate::capture_one_develop::partial(c1, target, p.as_shot_wb);
+            let target = if curve.is_some() { crate::crs::Target::for_photo_as(&p, "lc") } else { crate::crs::Target::for_photo(&p) };
+            let (mut partial, unknown) = crate::capture_one_develop::partial(c1, target, p.as_shot_wb);
+            if let Some(id) = &curve {
+                let profile = serde_json::json!({"profile": {"camera": "lc", "base_curve": id}});
+                if fresh || !p.is_edited() {
+                    // Capture One's base look for a raw, the camera's own curve with the app's colour (and the as-shot
+                    // white balance that goes with it), is the photo's baseline, not an edit: Reset returns to it, and
+                    // a photo with nothing else imported stays unedited. A curve the variant chose itself goes on top
+                    // of it as an edit; when the camera's own curve isn't installed the baseline has the colour only.
+                    let baseline = if c1.film_curve_own {
+                        c1.film_curve_default.as_deref().and_then(|stem| capture_one_curve_installed(stem, &mut capture_one_rescanned))
+                    } else {
+                        Some(id.clone())
+                    };
+                    let mut base_profile = serde_json::json!({"camera": "lc"});
+                    if let (Some(base), Some(m)) = (&baseline, base_profile.as_object_mut()) {
+                        m.insert("base_curve".into(), base.clone().into());
+                    }
+                    let relative = lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc");
+                    let look =
+                        Arc::new(lcc_develop::apply_partial(&p.camera_defaults_as(relative), &serde_json::json!({"profile": base_profile}), 1.0));
+                    p.import_look = Some(look.clone());
+                    p.develop = look;
+                    if baseline.as_ref() != Some(id)
+                        && let Some(map) = partial.as_object_mut()
+                    {
+                        map.insert("profile".into(), serde_json::json!({"base_curve": id}));
+                    }
+                } else if let (Some(map), Some(extra)) = (partial.as_object_mut(), profile.as_object()) {
+                    // a photo edited here that is updated: the curve and colour are applied as edits
+                    map.extend(extra.clone());
+                }
+            }
             if target == crate::crs::Target::RawRelative && partial.get("wb").is_some() {
                 capture_one_wb_approximate = capture_one_wb_approximate.saturating_add(1);
             }
@@ -2298,13 +2377,15 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             planned.insert(photo_id, p.clone());
         }
         if let Some(old) = s.catalog.photo(p.id) {
-            if old.kind != p.kind || old.copy_name != p.copy_name {
-                // Repair older imports, and bring a changed Copy Name across (no op sets one), with existing
-                // reversible operations. Removing just the record leaves album/stack membership intact; the
-                // enclosing batch is atomic. The record's cached previews go with it, so they render again.
+            if old.kind != p.kind || old.copy_name != p.copy_name || old.import_look != p.import_look {
+                // Repair older imports, bring a changed Copy Name across, and give a photo the import look that is
+                // Capture One's base look (no op sets these), with existing reversible operations. Removing just the
+                // record leaves album/stack membership intact; the enclosing batch is atomic. The record's cached
+                // previews go with it, so they render again.
                 let mut repaired = (**old).clone();
                 repaired.kind = p.kind;
                 repaired.copy_name = p.copy_name.clone();
+                repaired.import_look = p.import_look.clone();
                 ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
             }
             if was_local && promoted.insert(p.id) {
@@ -2351,6 +2432,27 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         warnings.push(format!(
             "Capture One White Balance: approximate on {capture_one_wb_approximate} photo(s); their raws are edited on the \
              relative white balance scale, where Capture One's change can only be approximated"
+        ));
+    }
+    if !capture_one_missing_curves.is_empty() {
+        let photos = capture_one_missing_curves.values().fold(0usize, |a, n| a.saturating_add(*n));
+        // the most used first
+        let mut by_use: Vec<(&String, &usize)> = capture_one_missing_curves.iter().collect();
+        by_use.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let named: Vec<&str> = by_use.iter().take(3).map(|(stem, _)| stem.as_str()).collect();
+        let n = by_use.len();
+        warnings.push(format!(
+            "Capture One base curve: {photos} photo(s) use a curve file that isn't installed ({n} curve{}, e.g. {}); they use the default \
+             base tone. After adding the file, import the catalog again: photos you haven't edited here pick the curve up, edited ones keep \
+             their settings",
+            if n == 1 { "" } else { "s" },
+            named.join(", ")
+        ));
+    }
+    if capture_one_not_raw > 0 {
+        warnings.push(format!(
+            "Capture One base curve: {capture_one_not_raw} photo(s) have a film curve but were not set up as raws (a file the app can't develop \
+             yet, or one that couldn't be read); no curve or colour was set for them"
         ));
     }
     if let Some(first) = untimed.first() {

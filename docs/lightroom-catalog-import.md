@@ -104,7 +104,9 @@ image id with its reason, `missingFile`, `missingFolder`, `missingRoot`, `incomp
 `masterSkipped`), also in `library.inspectLightroom`, and the desktop result window says how many in the UI language.
 Virtual copies count as added records too; reimport reports zero additions when all
 records already exist. Existing
-edits are preserved by default; `updateExisting=true` explicitly replaces them. Settings read from an
+edits are preserved by default; `updateExisting=true` explicitly replaces them. Ratings, flags and colour labels are
+not edits in this sense: importing a catalog again takes them from the catalog again, replacing changes made in
+Chromaforge since the first import. Settings read from an
 original's own XMP (embedded or a sidecar) while the import adds it, or while it was browsed, are not
 existing edits: a photo the import adds, or a Local one unchanged since browsing, takes the
 catalog's settings, history and snapshots, and a setting the catalog leaves out (Lightroom omits
@@ -332,7 +334,8 @@ Capture One 16.9.0 on Windows (catalog format 160906).
   camera's clock, no offset), camera make, model and lens from the catalog; a file that is there keeps its own.
   Capture One's stand-ins for a file without a camera ("Tiff File", "Jpeg File") are no camera.
 - **Ratings and colour tags** (`ZVARIANTMETADATA`): red, yellow, green, blue and purple become labels; orange and
-  pink have no label here and come in without one, with a warning.
+  pink have no label here and come in without one, with a warning. Importing the catalog again takes ratings, flags and
+  colour labels from the catalog again, replacing changes made in Chromaforge since the first import.
 - **Keywords:** `ZCONTENT_KEYWORDS` lists each keyword as its full path with an order suffix
   (`Animals|Birds|Owls||4`) and the parents of an assigned keyword as entries of their own; the parents are
   dropped, as the path implies them.
@@ -378,7 +381,25 @@ Capture One 16.9.0 on Windows (catalog format 160906).
     adjustment layer are named in the result window ("Levels (local adjustments)"); the Levels tool keeps its black and
     white points at least 2 levels apart, and the window says how many photos had them closer.
   - A value that doesn't read as described (wrong count, out of range, not a number) is reported, never guessed.
-  - The ICC profile choice is left out on purpose: photos get the app's camera colour.
+  - **Film curve** (`ZFILMCURVE`, the variant's effective value, raw files only): the catalog holds a file name
+    (`<Camera>-Auto.fcrv`); the import uses only that name. Its stem names a base curve file in the app's own format:
+    `<Camera>-Auto.fcrv` becomes the base curve `base:<Camera>-Auto`. Curve files are user-provided, in the base curve
+    folder; nothing is bundled, and no file of Capture One's is read. A photo that gets a curve is also set to the
+    app's own colour (Built-in), and its white balance is converted for that colour. The import checks that the curve
+    file is installed (it scans the folder once more when a missing curve's file is there): a curve whose file isn't
+    installed sets no id, the photo keeps the default base tone and colour, and the result window names the missing
+    curves with the photo count. After adding the file, import the catalog again: photos you haven't edited here pick
+    the curve up; edited ones keep their settings.
+    The camera's own curve is what Capture One gives an unedited raw, so it is not an edit: the curve, the app's colour
+    and the as-shot white balance are the photo's baseline (Reset returns to them), and a photo with nothing else
+    imported stays unedited. A curve the variant chose itself goes on top of that baseline (the camera's own curve, when
+    it is installed) as an edit, and so does any other imported setting (a non-as-shot white balance, Exposure,
+    Brightness, Levels, …). A rendered file has no base tone, so its film curve is not imported. A record made from the
+    catalog alone counts as a raw when the variant has a camera model and a film curve that is not a rendered format's,
+    whatever its extension; a photo with a film curve that the app does not develop as a raw (a file it cannot develop
+    yet, or one that could not be read) gets no curve or colour and is counted on its own line of the result window. A
+    value that is not a file name is reported ("base curve: values could not be read") and sets no curve.
+  - The rest of the ICC profile choice is left out on purpose: photos get the app's camera colour.
 
   Every other setting a photo uses is named in the result window, by Capture One tool (Color Editor, Dehaze, Luma
   curve, LCC, Local adjustment layers, …, with how many photos use it), and per photo in the report's

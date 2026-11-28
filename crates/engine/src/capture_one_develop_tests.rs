@@ -674,3 +674,63 @@ fn an_exposure_within_a_thousandth_of_zero_is_none() {
     assert_eq!(develop_over(json!({"ZEXPOSURE": 0.002}), json!({"ZEXPOSURE": 0})).exposure, Some(0.002));
     assert_eq!(develop_over(json!({"ZEXPOSURE": -0.01}), json!({"ZEXPOSURE": 0})).exposure, Some(-0.01));
 }
+
+#[test]
+fn a_film_curve_names_the_stem_of_its_base_curve_file() {
+    let stem = |v: Value| film_curve_stem(&v);
+    assert_eq!(stem(json!("Example-Auto.fcrv")), Ok(Some("Example-Auto".into())));
+    assert_eq!(stem(json!("Example Low Contrast.FCRV")), Ok(Some("Example Low Contrast".into())), "any case, spaces kept");
+    assert_eq!(stem(json!(" Example-Auto ")), Ok(Some("Example-Auto".into())), "no extension needed");
+    assert_eq!(stem(json!("")), Ok(None));
+    assert_eq!(stem(json!("FileSystemTiff-Auto.fcrv")), Ok(None), "a rendered file's format has no tone of its own");
+    for bad in [json!(12), json!(null), json!(["a"]), json!("a/b.fcrv"), json!("a\\b.fcrv"), json!("a:b.fcrv"), json!(".fcrv"), json!("x\u{7}y.fcrv")]
+    {
+        assert_eq!(stem(bad.clone()), Err(()), "{bad}");
+    }
+    assert_eq!(stem(json!("é.fcrv")), Ok(Some("é".into())), "not only ASCII");
+}
+
+#[test]
+fn the_film_curve_is_the_effective_value_of_a_raw() {
+    let raw = ("EXAMPLE CORP", "EXAMPLE X1");
+    let curve = |adjustment: Value, default: Value, camera| develop_of(&layers(adjustment, default), [6000.0, 4000.0], camera);
+    // the camera's default alone, and the user's own choice over it
+    let d = curve(json!({}), json!({"ZFILMCURVE": "Example-Auto.fcrv"}), raw);
+    assert_eq!(d.film_curve.as_deref(), Some("Example-Auto"));
+    assert!(!d.film_curve_own && d.film_curve_default.is_none());
+    assert!(!d.is_empty() && d.not_imported.is_empty(), "the column is imported, not reported");
+    let d = curve(json!({"ZFILMCURVE": "Example-Other.fcrv"}), json!({"ZFILMCURVE": "Example-Auto.fcrv"}), raw);
+    assert_eq!(d.film_curve.as_deref(), Some("Example-Other"));
+    assert!(d.film_curve_own && d.film_curve_default.as_deref() == Some("Example-Auto"), "the camera's own curve is kept for the baseline");
+    // a style supplies it where the adjustment layer doesn't
+    let mut l = layers(json!({}), json!({"ZFILMCURVE": "Example-Auto.fcrv"}));
+    l.styles = vec![(1, row(json!({"ZFILMCURVE": "Example-Style.fcrv"})))];
+    assert_eq!(develop_of(&l, [6000.0, 4000.0], raw).film_curve.as_deref(), Some("Example-Style"));
+    // a rendered file (Capture One names its format in place of a camera) has none, and a change of it stays reported
+    let d = curve(json!({"ZFILMCURVE": "Example-Other.fcrv"}), json!({"ZFILMCURVE": "Example-Auto.fcrv"}), ("", ""));
+    assert!(d.film_curve.is_none() && !d.film_curve_unreadable);
+    assert_eq!(d.not_imported, vec!["Base Characteristics curve"]);
+    let d = curve(json!({}), json!({"ZFILMCURVE": "FileSystemTiff-Auto.fcrv"}), ("", ""));
+    assert!(d.is_empty() && d.not_imported.is_empty());
+    // a value that isn't a file name sets no curve and is flagged
+    let d = curve(json!({"ZFILMCURVE": 5}), json!({"ZFILMCURVE": "Example-Auto.fcrv"}), raw);
+    assert!(d.film_curve.is_none() && d.film_curve_unreadable);
+}
+
+#[test]
+fn a_camera_default_film_curve_makes_a_variant_with_no_edits_readable() {
+    assert!(default_applies(&row(json!({"ZFILMCURVE": "Example-Auto.fcrv"}))));
+    assert!(!default_applies(&row(json!({"ZFILMCURVE": ""}))));
+    assert!(!default_applies(&row(json!({"ZFILMCURVE": null}))));
+    assert!(default_applies(&row(json!({"ZFILMCURVE": 12}))), "a value that is not a name is read, to be reported");
+}
+
+#[test]
+fn an_archive_from_before_the_film_curve_still_reads() {
+    let old = json!({"rotation": 0.0, "camera_rotation": 0.0, "size": [6000.0, 4000.0]});
+    let d: CaptureOneDevelop = serde_json::from_value(old).unwrap();
+    assert!(d.film_curve.is_none() && !d.film_curve_unreadable);
+    let with = CaptureOneDevelop { film_curve: Some("Example-Auto".into()), ..Default::default() };
+    assert_eq!(serde_json::from_value::<CaptureOneDevelop>(serde_json::to_value(&with).unwrap()).unwrap(), with);
+    assert!(serde_json::to_value(CaptureOneDevelop::default()).unwrap().get("film_curve").is_none());
+}

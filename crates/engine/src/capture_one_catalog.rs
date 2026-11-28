@@ -312,6 +312,7 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     let mut not_imported: BTreeMap<String, usize> = BTreeMap::new();
     let mut levels_too_close = 0usize;
     let mut levels_unreadable = 0usize;
+    let mut film_curve_unreadable = 0usize;
     let mut keyword_names: HashMap<String, Vec<i64>> = HashMap::new();
     for (pk, k) in &keyword_tree {
         keyword_names.entry(text(k, "ZNAME").trim().to_lowercase()).or_default().push(*pk);
@@ -423,13 +424,16 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
             let develop = layers
                 .get(&variant_pk)
                 .map(|l| crate::capture_one_develop::develop_of(l, [width as f64, height as f64], (camera_make, camera_model)))
-                .filter(|d| !d.is_empty() || !d.not_imported.is_empty() || d.levels_unreadable);
+                .filter(|d| !d.is_empty() || !d.not_imported.is_empty() || d.levels_unreadable || d.film_curve_unreadable);
             for tool in develop.iter().flat_map(|d| &d.not_imported) {
                 let count = not_imported.entry(tool.clone()).or_default();
                 *count = count.saturating_add(1);
             }
             if develop.as_ref().is_some_and(|d| d.levels_too_close) {
                 levels_too_close = levels_too_close.saturating_add(1);
+            }
+            if develop.as_ref().is_some_and(|d| d.film_curve_unreadable) {
+                film_curve_unreadable = film_curve_unreadable.saturating_add(1);
             }
             if develop.as_ref().is_some_and(|d| d.levels_unreadable) {
                 levels_unreadable = levels_unreadable.saturating_add(1);
@@ -471,6 +475,10 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     not_imported.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     for (tool, count) in not_imported {
         warnings.push(format!("Capture One {tool}: used on {count} photo(s), not imported yet (the photos keep the rest of their settings)"));
+    }
+    if film_curve_unreadable > 0 {
+        warnings
+            .push(format!("Capture One base curve: values could not be read on {film_curve_unreadable} photo(s); no curve was set for these photos"));
     }
     if levels_unreadable > 0 {
         warnings.push(format!("Capture One Levels: values could not be read on {levels_unreadable} photo(s); Levels skipped for these photos"));
@@ -614,6 +622,7 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lcc_develop::base_curve;
 
     /// A SQLite file with these tables, one leaf page each; a table's columns are its rows' keys.
     fn sqlite(tables: &[(&str, Vec<Value>)]) -> Vec<u8> {
@@ -1374,5 +1383,258 @@ mod tests {
         }
         // Brightness and Levels are imported now: the shot's list of what is not imported lost two lines
         assert!(!warnings.iter().any(|w| w.starts_with("Capture One Brightness") || w.starts_with("Capture One Levels")), "{warnings:?}");
+    }
+
+    /// A catalog of photos shot on one (synthetic) camera, in `location`, with the layers given. The photo at index `i`
+    /// (from 0) is image `i + 1`; its variant is `7 + i`.
+    fn curve_catalog(layers: Vec<Value>, names: &[&str], location: Value) -> Vec<u8> {
+        let photo = |pk: i64, name: &str| {
+            json!({"Z_PK": pk, "ZIMAGEFILENAME": name, "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                "ZCAMERA_MAKE": "EXAMPLE CORP", "ZCAMERA_MODEL": "EXAMPLE X1"})
+        };
+        let n = names.len() as i64;
+        sqlite(&[
+            ("ZPATHLOCATION", vec![location]),
+            ("ZIMAGE", names.iter().enumerate().map(|(i, name)| photo(i as i64 + 1, name)).collect()),
+            ("ZVARIANT", (1..=n).map(|i| json!({"Z_PK": 6 + i, "ZIMAGE": i, "ZVARIANTUUID": format!("v{i}")})).collect()),
+            (
+                "ZENTITIES",
+                vec![
+                    json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}),
+                    json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"}),
+                    json!({"Z_ENT": 19, "ZNAME": "VariantStyleLayer"}),
+                    json!({"Z_ENT": 23, "ZNAME": "LocalAdjustmentsLayer"}),
+                ],
+            ),
+            ("ZVARIANTLAYER", layers),
+        ])
+    }
+
+    /// A synthetic base curve file (the same as the base curve folder's tests use).
+    fn synthetic_curve() -> (base_curve::BaseCurve, u64) {
+        let bytes = json!({
+            "format": "base-curve", "version": 1, "name": "synthetic",
+            "curves": { "a": { "interpolation": "linear", "points": [[0, 0], [0.5, 0.6], [1, 1]] } },
+            "apply": [ { "op": "curve", "curve": "a", "on": "luminance" } ]
+        })
+        .to_string()
+        .into_bytes();
+        (base_curve::parse(&bytes).expect("valid"), base_curve::hash_bytes(&bytes))
+    }
+
+    /// A raw's film curve becomes the base curve of the same name, with the app's own colour; one whose file isn't
+    /// installed keeps the default base tone and is reported once, and importing again after the file is added gives
+    /// it to the photos nothing else was imported for. The camera's own curve is the photo's baseline, not an edit; a
+    /// curve of the variant's own choosing, or any other imported setting, is.
+    #[test]
+    fn a_raws_film_curve_becomes_its_base_curve_and_a_missing_file_is_reported() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        base_curve::install_library(vec![("base:Example-Auto".to_string(), curve.clone(), hash)]);
+        let dir = std::env::temp_dir().join(format!("c1-film-curve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let defaults = |curve: &str| json!({"ZBRIGHTNESS": 0, "ZFILMCURVE": curve});
+        let offline = json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"});
+        std::fs::write(
+            &db,
+            curve_catalog(
+                vec![
+                    // a: the installed curve as the camera's default, nothing edited
+                    layer(1, 18, 7, defaults("Example-Auto.fcrv")),
+                    // b: a curve that isn't installed, and a Brightness edit
+                    layer(2, 18, 8, defaults("Example-Missing.fcrv")),
+                    layer(3, 17, 8, json!({"ZBRIGHTNESS": 10})),
+                    // c: the default is installed, the user's own choice is not
+                    layer(4, 18, 9, defaults("Example-Auto.fcrv")),
+                    layer(5, 17, 9, json!({"ZFILMCURVE": "Example-Other.fcrv"})),
+                    // d: a value that is not a file name
+                    layer(6, 18, 10, json!({"ZBRIGHTNESS": 0, "ZFILMCURVE": 12})),
+                    // e: the installed default curve and a Brightness edit
+                    layer(7, 18, 11, defaults("Example-Auto.fcrv")),
+                    layer(8, 17, 11, json!({"ZBRIGHTNESS": 5})),
+                    // f: the camera's own curve isn't installed, the user's own choice is
+                    layer(9, 18, 12, defaults("Example-Gone.fcrv")),
+                    layer(10, 17, 12, json!({"ZFILMCURVE": "Example-Auto.fcrv"})),
+                    // g: an offline raw with an extension nothing lists, its default curve installed
+                    layer(11, 18, 13, defaults("Example-Auto.fcrv")),
+                    // h: a JPEG with a camera model, whose curve is a rendered format's
+                    layer(12, 18, 14, defaults("FileSystemJpeg-Auto.fcrv")),
+                ],
+                &["a.NEF", "b.NEF", "c.NEF", "d.NEF", "e.NEF", "f.NEF", "g.X3F", "h.JPG"],
+                offline,
+            ),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let photo = |s: &crate::Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        let a = photo(&s, "a.NEF");
+        assert_eq!((a.develop.profile.camera.as_str(), a.develop.profile.base_curve.as_str()), ("lc", "base:Example-Auto"));
+        // the camera's own curve, with the app's colour, is what an unedited raw has: no edit, and Reset returns to it
+        assert!(!a.is_edited() && a.edited.is_none(), "a photo with nothing but its default curve is not edited");
+        assert_eq!(a.import_look.as_deref(), Some(&*a.develop));
+        assert!(photo(&s, "b.NEF").is_edited(), "a real edit still counts");
+        let e = photo(&s, "e.NEF");
+        assert!(
+            e.is_edited() && e.develop.profile.base_curve == "base:Example-Auto" && e.develop.light.brightness == 10.0,
+            "the curve and a real edit"
+        );
+        for name in ["b.NEF", "c.NEF", "d.NEF"] {
+            let p = photo(&s, name);
+            assert_eq!((p.develop.profile.camera.as_str(), p.develop.profile.base_curve.as_str()), ("", ""), "{name}");
+        }
+        assert_eq!(photo(&s, "b.NEF").develop.light.brightness, 20.0, "the rest of its settings still come across");
+        // f: the own curve is installed, the camera's isn't: the baseline has the colour only, the own curve is an edit
+        let f = photo(&s, "f.NEF");
+        assert_eq!((f.develop.profile.camera.as_str(), f.develop.profile.base_curve.as_str()), ("lc", "base:Example-Auto"));
+        let look = f.import_look.as_deref().expect("a baseline");
+        assert_eq!((look.profile.camera.as_str(), look.profile.base_curve.as_str()), ("lc", ""));
+        assert!(f.is_edited());
+        // g and h: a raw of a kind nothing lists is one when Capture One gives it a camera's curve; a JPEG is not
+        let g = photo(&s, "g.X3F");
+        assert_eq!(g.kind, lcc_catalog::MediaKind::Raw);
+        assert_eq!(g.develop.profile.base_curve, "base:Example-Auto");
+        assert!(!g.is_edited());
+        let h = photo(&s, "h.JPG");
+        assert_ne!(h.kind, lcc_catalog::MediaKind::Raw);
+        assert_eq!((h.develop.profile.camera.as_str(), h.develop.profile.base_curve.as_str()), ("", ""));
+        assert!(!warnings.iter().any(|w| w.contains("not set up as raws")), "{warnings:?}");
+        let missing = "Capture One base curve: 2 photo(s) use a curve file that isn't installed (2 curves, e.g. Example-Missing, Example-Other); \
+                       they use the default base tone. After adding the file, import the catalog again: photos you haven't edited here pick the \
+                       curve up, edited ones keep their settings";
+        assert!(warnings.contains(&missing), "{warnings:?}");
+        assert!(
+            warnings.contains(&"Capture One base curve: values could not be read on 1 photo(s); no curve was set for these photos"),
+            "{warnings:?}"
+        );
+        assert!(!warnings.iter().any(|w| w.starts_with("Capture One Base Characteristics curve")), "{warnings:?}");
+
+        // what the user did with c in the library since the first import: a rating, a flag, a colour label, a keyword,
+        // an album and a stack with another photo
+        let (c0, a0) = (photo(&s, "c.NEF"), photo(&s, "a.NEF"));
+        let mut meta = c0.meta.clone();
+        meta.keywords.push("my keyword".into());
+        // (b, which the import does not replace, gets the same, to see what the import itself keeps)
+        let b0 = photo(&s, "b.NEF");
+        let mut b_meta = b0.meta.clone();
+        b_meta.keywords.push("my keyword".into());
+        let (album, stack) = (s.catalog.alloc_album_id(), s.catalog.alloc_stack_id());
+        let mut mine = lcc_catalog::Album::new(album, "Mine");
+        mine.photos = vec![c0.id, a0.id];
+        s.commit(
+            "Organise",
+            lcc_catalog::Op::Batch {
+                ops: vec![
+                    lcc_catalog::Op::SetRating { id: c0.id, rating: 4 },
+                    lcc_catalog::Op::SetRating { id: b0.id, rating: 4 },
+                    lcc_catalog::Op::SetFlag { id: b0.id, flag: lcc_catalog::Flag::Pick },
+                    lcc_catalog::Op::SetLabel { id: b0.id, label: Some(lcc_catalog::ColorLabel::Green) },
+                    lcc_catalog::Op::SetMeta { id: b0.id, meta: Box::new(b_meta) },
+                    lcc_catalog::Op::SetFlag { id: c0.id, flag: lcc_catalog::Flag::Pick },
+                    lcc_catalog::Op::SetLabel { id: c0.id, label: Some(lcc_catalog::ColorLabel::Green) },
+                    lcc_catalog::Op::SetMeta { id: c0.id, meta: Box::new(meta) },
+                    lcc_catalog::Op::AddAlbum { album: mine },
+                    lcc_catalog::Op::AddStack { stack: lcc_catalog::Stack { id: stack, photos: vec![a0.id, c0.id], collapsed: false } },
+                ],
+            },
+        )
+        .unwrap();
+        let c0 = photo(&s, "c.NEF");
+
+        // the missing files are added: importing again gives the curve to c (nothing else was imported for it), not to b
+        // (its Brightness made it an edited photo here)
+        base_curve::install_library(vec![
+            ("base:Example-Auto".to_string(), curve.clone(), hash),
+            ("base:Example-Missing".to_string(), curve.clone(), hash),
+            ("base:Example-Other".to_string(), curve, hash),
+        ]);
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!warnings.iter().any(|w| w.contains("isn't installed")), "{warnings:?}");
+        // c: Reset returns to the camera's base look (its own curve and colour), the own curve is the edit on top
+        let c = photo(&s, "c.NEF");
+        assert_eq!(c.develop.profile.base_curve, "base:Example-Other");
+        assert!(c.is_edited(), "a curve of the variant's own choosing is an edit");
+        let look = c.import_look.as_deref().expect("a baseline");
+        assert_eq!((look.profile.camera.as_str(), look.profile.base_curve.as_str()), ("lc", "base:Example-Auto"));
+        // the photo was replaced to carry its new import look, and kept everything else that belongs to it: its id and
+        // dates, rating, flag, label, keywords, album and stack, and the other photo's
+        assert_eq!((c.id, &c.imported, &c.captured, &c.file_name), (c0.id, &c0.imported, &c0.captured, &c0.file_name));
+        // (the import itself writes the catalog's rating, flag and label, so b, which is not replaced, is the yardstick)
+        let b = photo(&s, "b.NEF");
+        assert_eq!((c.rating, c.flag, c.label), (b.rating, b.flag, b.label), "the replacement loses nothing the import keeps");
+        assert!(c.meta.keywords.contains(&"my keyword".to_string()), "{:?}", c.meta.keywords);
+        assert_eq!(c.meta.keywords, b.meta.keywords);
+        assert_eq!(s.catalog.album(album).unwrap().photos, vec![c0.id, a0.id]);
+        assert_eq!(s.catalog.stack_of(c0.id).map(|st| st.photos.clone()), Some(vec![a0.id, c0.id]));
+        assert!(!photo(&s, "a.NEF").is_edited());
+        assert_eq!(photo(&s, "b.NEF").develop.profile.base_curve, "", "an edited photo keeps its settings");
+        base_curve::install_library(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A film curve on a file the app doesn't develop as a raw (here: a raw it can't decode, and a file that reads as an
+    /// image) sets no curve and no colour, and is reported on its own line.
+    #[test]
+    fn a_film_curve_on_a_file_that_is_not_developed_as_a_raw_is_reported() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        base_curve::install_library(vec![("base:Example-Auto".to_string(), curve, hash)]);
+        let dir = std::env::temp_dir().join(format!("c1-film-curve-not-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Originals")).unwrap();
+        for name in ["a.NEF", "b.NEF", "c.NEF"] {
+            std::fs::write(dir.join("Originals").join(name), b"original").unwrap();
+        }
+        let db = dir.join("Test.cocatalogdb");
+        let defaults = json!({"ZBRIGHTNESS": 0, "ZFILMCURVE": "Example-Auto.fcrv"});
+        std::fs::write(
+            &db,
+            curve_catalog(
+                vec![layer(1, 18, 7, defaults.clone()), layer(2, 18, 8, defaults.clone()), layer(3, 18, 9, defaults)],
+                &["a.NEF", "b.NEF", "c.NEF"],
+                json!({"Z_PK": 1, "ZISRELATIVE": 1, "ZRELATIVEPATH": "./Originals"}),
+            ),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        // the originals are read: a is an image to the app, b a raw it can't decode yet, c a raw
+        s.media.file_probe = Some(std::sync::Arc::new(|path: &str| {
+            let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let (kind, preview_only) = match name.as_str() {
+                "a.NEF" => (lcc_catalog::MediaKind::Image, None),
+                "b.NEF" => (lcc_catalog::MediaKind::Raw, Some("unsupported".to_string())),
+                _ => (lcc_catalog::MediaKind::Raw, None),
+            };
+            Ok(crate::media::ProbeInfo {
+                format: "NEF".into(),
+                width: 20,
+                height: 10,
+                file_size: 8,
+                content_hash: Some(format!("hash-{name}")),
+                kind,
+                preview_only,
+                ..Default::default()
+            })
+        }));
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let photo = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        for name in ["a.NEF", "b.NEF"] {
+            let p = photo(name);
+            assert_eq!((p.develop.profile.camera.as_str(), p.develop.profile.base_curve.as_str()), ("", ""), "{name}");
+        }
+        assert_eq!(photo("c.NEF").develop.profile.base_curve, "base:Example-Auto");
+        let line = "Capture One base curve: 2 photo(s) have a film curve but were not set up as raws (a file the app can't develop yet, or one that \
+                    couldn't be read); no curve or colour was set for them";
+        assert!(warnings.contains(&line), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("isn't installed")), "{warnings:?}");
+        base_curve::install_library(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

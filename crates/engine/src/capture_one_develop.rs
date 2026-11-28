@@ -13,8 +13,10 @@
 //! blue), the orientation and straighten angle, the crop and its aspect, flips and white balance. Every other
 //! setting a variant uses, and any of those whose stored value can't be read, is named in the import report as not
 //! imported (Contrast, Saturation, High Dynamic Range and Clarity come back once their scales are measured against
-//! Capture One's own exports). Local adjustment layers are not imported. The ICC profile choice is left out on
-//! purpose: photos get the app's standard camera colour.
+//! Capture One's own exports). Local adjustment layers are not imported. A raw's film curve (`ZFILMCURVE`, the
+//! effective value) is kept as the stem of its file name: the import turns it into the base curve of that name when
+//! the file is installed (see `crate::lightroom_catalog`). The ICC profile choice is left out on purpose: photos get
+//! the app's standard camera colour, except that a raw given a base curve gets the app's own (Built-in) colour.
 //!
 //! How Capture One writes the values (observed in catalogs written by Capture One 16.x, own design; no Capture One
 //! code or documentation was used):
@@ -93,6 +95,21 @@ pub struct CaptureOneDevelop {
     /// Whether a Levels column holds something other than four numbers: the variant's Levels are skipped.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub levels_unreadable: bool,
+    /// The raw's film curve (`ZFILMCURVE`, the effective value) as the stem of its curve file: `<Camera>-Auto.fcrv` is
+    /// `<Camera>-Auto`, the base curve `base:<Camera>-Auto` once such a file is installed. Not set for a rendered file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film_curve: Option<String>,
+    /// Whether the film curve column holds something that isn't a file name: no curve is set.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub film_curve_unreadable: bool,
+    /// Whether the curve is the variant's own choice (an adjustment or style sets a curve other than the camera's
+    /// default): an edit. The camera's default curve is what an unedited raw has.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub film_curve_own: bool,
+    /// The camera's default curve (the default layer's, as a file stem) when the variant chose another one: what the
+    /// photo's baseline has, with the own choice on top as an edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film_curve_default: Option<String>,
     /// The settings the variant uses that this import doesn't bring across (names as Capture One shows them).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_imported: Vec<String>,
@@ -192,6 +209,7 @@ const LEVELS_NEUTRAL: f64 = 1e-4;
 /// The columns of the default layer that are always kept: Exposure, Brightness and Levels apply from the camera's
 /// defaults too.
 const TONE_DEFAULTS: &[&str] = &[
+    "ZFILMCURVE",
     "ZEXPOSURE",
     "ZBRIGHTNESS",
     "ZLEVELSSHADOW",
@@ -362,7 +380,8 @@ fn slider_is_set(v: f64) -> bool {
 /// Whether a camera default layer sets an exposure, a slider or Levels that apply to every photo that keeps them.
 fn default_applies(row: &Row) -> bool {
     let number = |column: &str| row.get(column).and_then(number_of);
-    number("ZEXPOSURE").is_some_and(exposure_is_set)
+    row.get("ZFILMCURVE").is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+        || number("ZEXPOSURE").is_some_and(exposure_is_set)
         || SLIDERS.iter().any(|(column, ..)| number(column).is_some_and(slider_is_set))
         || uses_levels(row)
 }
@@ -473,6 +492,25 @@ fn levels_of(layers: &Layers) -> Option<BTreeMap<String, [f64; 5]>> {
     Some(out)
 }
 
+/// The stem of the curve file a `ZFILMCURVE` value names: `<Camera>-Auto.fcrv` is `<Camera>-Auto`. `Ok(None)` for an
+/// empty value or the curve of a rendered file's format (`FileSystemTiff-Auto`: no tone of its own); `Err` for
+/// anything that can't name a base curve (not text, control characters, path separators, too long).
+fn film_curve_stem(v: &Value) -> Result<Option<String>, ()> {
+    let Some(text) = v.as_str() else { return Err(()) };
+    let name = text.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let stem = match name.len().checked_sub(5).and_then(|at| name.get(at..)) {
+        Some(ext) if ext.eq_ignore_ascii_case(".fcrv") => &name[..name.len() - 5],
+        _ => name,
+    };
+    if !lcc_develop::base_curve::is_valid_id(&lcc_develop::base_curve::id_for(stem)) {
+        return Err(());
+    }
+    Ok((!stem.starts_with("FileSystem")).then(|| stem.to_string()))
+}
+
 /// One variant's develop settings, for an image of `size` pixels shot on `camera` (Exif make and model).
 pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) -> CaptureOneDevelop {
     let mut d = CaptureOneDevelop { size, ..Default::default() };
@@ -514,6 +552,23 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
             }
             handled.insert(column);
         }
+    }
+    // the film curve of a raw (its file name is the stem of the base curve file); a rendered file has none, and its
+    // column stays in the report when the variant changes it
+    if !camera.1.is_empty()
+        && let Some(v) = layers.effective("ZFILMCURVE")
+    {
+        match film_curve_stem(v) {
+            Ok(stem) => {
+                d.film_curve_own = stem.is_some() && layers.changed("ZFILMCURVE").is_some();
+                if d.film_curve_own {
+                    d.film_curve_default = layers.default("ZFILMCURVE").and_then(|v| film_curve_stem(v).ok().flatten());
+                }
+                d.film_curve = stem;
+            }
+            Err(()) => d.film_curve_unreadable = true,
+        }
+        handled.insert("ZFILMCURVE");
     }
     for (column, channel) in CURVES {
         if let Some(points) = layers.changed(column).and_then(curve_of) {
@@ -561,6 +616,7 @@ impl CaptureOneDevelop {
             && self.flip.is_none()
             && self.crop.is_none()
             && self.white.is_none()
+            && self.film_curve.is_none()
             && (self.rotation - self.camera_rotation).abs() < 1e-9
     }
 }
