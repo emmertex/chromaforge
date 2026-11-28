@@ -290,10 +290,12 @@ pub fn subfolder_problem(name: &str) -> Option<&'static str> {
     if t.chars().all(|c| c == '.') {
         return Some("the subfolder can't be `.` or `..`");
     }
-    // a name every file system takes: no character Windows refuses (`* ? " < > |`), no trailing dot or space, and no
+    // a name every file system takes: no character Windows refuses (`* ? " < > |`), no leading or trailing dot or space, and no
     // device name Windows reserves (`CON`, `NUL`, `COM1`…, also before a dot), as for a file name
     if portable_stem(t) != t {
-        return Some("the subfolder can't hold `* ? \" < > |`, end in a dot or space, or be a reserved Windows name such as `CON` or `NUL`");
+        return Some(
+            "the subfolder can't hold `* ? \" < > |`, start or end with a dot or space, or be a reserved Windows name such as `CON` or `NUL`",
+        );
     }
     None
 }
@@ -1641,21 +1643,10 @@ impl ExportOptions {
     }
 }
 
-/// A file name stem every file system takes (issue #2140): path separators, the characters Windows
-/// forbids (`: * ? " < > |`) and control characters become `_`, trailing dots and spaces go (Windows
-/// drops them), and a device name Windows reserves (`CON`, `NUL`, `COM1`…, also before a dot) gets
-/// a `_` so it names a file.
+/// A file name stem every file system takes ([`crate::rename::portable_name`], forbidden characters
+/// becoming `_`).
 pub(crate) fn portable_stem(name: &str) -> String {
-    let mut s: String =
-        name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c }).collect();
-    s.truncate(s.trim_end_matches(['.', ' ']).len());
-    let device = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let numbered =
-        device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| ('1'..='9').contains(&c));
-    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered {
-        s.insert(device.len(), '_');
-    }
-    s
+    crate::rename::portable_name(name, '_')
 }
 
 /// Output sharpening of an 8-bit image encoded in `space`: an unsharp mask on its luma ([`unsharp`]).

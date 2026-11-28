@@ -426,6 +426,14 @@ fn unique_path(dir: &str, stem: &str, ext: &str) -> Result<PathBuf> {
     Err(bad("photo.editIn", format!("no free file name for {stem}.{ext} in {dir}")))
 }
 
+/// The file name stem (no extension) of the copy an editor gets of `ph`, from the naming template:
+/// a name every file system takes ([`crate::rename::portable_name`]); `{stem}-Edit` when nothing is left.
+pub(crate) fn edit_stem(naming: &str, ph: &lcc_catalog::Photo) -> String {
+    let stem = crate::rename::expand_tokens(naming, ph, 1, 3).replace("{name}", &stem_of(&ph.file_name));
+    let stem = crate::rename::portable_name(&stem, '_');
+    if stem.is_empty() { format!("{}-Edit", crate::rename::portable_name(&stem_of(&ph.file_name), '_')) } else { stem }
+}
+
 fn stem_of(file_name: &str) -> String {
     Path::new(file_name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into())
 }
@@ -683,8 +691,7 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
         None => s.active().ok_or_else(|| bad(C, "no active photo"))?,
     };
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
-    let stem = crate::rename::expand_tokens(&pr.naming, &ph, 1, 3).replace("{name}", &stem_of(&ph.file_name));
-    let stem = if stem.trim().is_empty() || stem.contains(['/', '\\']) { format!("{}-Edit", stem_of(&ph.file_name)) } else { stem };
+    let stem = edit_stem(&pr.naming, &ph);
     let (path, new) = match pr.mode {
         Mode::Original => (PathBuf::from(editable_path(s, id, C)?), None),
         Mode::Source => (source_path(s, id, C)?, None),
