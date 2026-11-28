@@ -19,7 +19,7 @@ import { Aside } from '@astrojs/starlight/components';
 - **Edit**: Light, Color, tone curve, Color Mixer, Color Grading, and presets that only use those.
 - **Frame**: crop, straighten and flips; **Lens Corrections** (distortion, vignetting, chromatic aberration, a lens profile); **Transform** (Upright Auto, Level, Vertical, Full and the Vertical, Horizontal, Rotate, Aspect, Scale and Offset sliders). Every frame gets the same correction. Upright looks at the poster frame once and keeps the result, so pick the poster before you click Upright. Playback draws the lens and Transform warp live; the lens vignetting shows in paused frames, Capture Frame and export.
 - Not for video ("Not available for video", greyed out): masks, spot removal, red eye, denoise, Guided Upright, Effects and Detail.
-- **Export**: the sheet's **Video** section: H.264 (MP4) or ProRes (MOV), quality, long edge. Every frame keeps the trim, crop, lens corrections, Transform, grade and sound. **Original files** copies the clip.
+- **Export**: the sheet's **Video** section: H.264 (MP4) or ProRes (MOV), quality, long edge. Every frame keeps the trim, crop, lens corrections, Transform, grade and sound. **Original files** copies the clip. A publish service gets the clip's movie the same way (up to 2 GB; a longer one is reported failed: export it instead); a web gallery shows the clip as its poster frame, graded.
 - **Timelapse Video…** (**File ▸ More Exports**) makes a movie from stills.
 - 🟡 No audio editing, no cuts or transitions between clips.
 
