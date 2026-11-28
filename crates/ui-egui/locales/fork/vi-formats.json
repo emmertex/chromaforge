@@ -14,6 +14,7 @@
   "1 task can't be stopped and may be cut off if you quit now: {names}.": "1 tác vụ không thể dừng và có thể bị cắt ngang nếu bạn thoát bây giờ: {names}.",
   ": {accepted} accepted, {pending} to review, {rejected} rejected": ": {accepted} được chấp nhận, {pending} cần xem lại, {rejected} bị loại",
   "; {unplaceable} with a time the zone can't place": "; {unplaceable} có thời gian mà múi giờ không thể xác định",
+  "A group named “{name}” is already there": "Đã có một nhóm tên “{name}” ở đó",
   "A profile “{name}” is already there.": "Hồ sơ “{name}” đã tồn tại.",
   "A saved location named “{name}” already exists": "Đã có vị trí đã lưu tên “{name}”",
   "A test information message. It stays {secs} s.": "Tin nhắn thông tin thử. Hiện trong {secs} giây.",

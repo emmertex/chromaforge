@@ -10,6 +10,7 @@
   "1 task can't be stopped and may be cut off if you quit now: {names}.": "1 úlohu nelze zastavit a při ukončení teď může být přerušena: {names}.",
   ": {accepted} accepted, {pending} to review, {rejected} rejected": ": {accepted} přijato, {pending} k prohlédnutí, {rejected} odmítnuto",
   "; {unplaceable} with a time the zone can't place": "; {unplaceable} s časem, který pásmo nedokáže umístit",
+  "A group named “{name}” is already there": "Skupina s názvem „{name}“ už tam je",
   "A profile “{name}” is already there.": "Profil „{name}“ už existuje.",
   "A saved location named “{name}” already exists": "Uložené místo s názvem „{name}“ už existuje",
   "A test information message. It stays {secs} s.": "Zkušební informační zpráva. Zůstane {secs} s.",

@@ -11,6 +11,7 @@
   "1 task can't be stopped and may be cut off if you quit now: {names}.": "1 задачу нельзя остановить, и при выходе сейчас она может прерваться: {names}.",
   ": {accepted} accepted, {pending} to review, {rejected} rejected": ": принято {accepted}, на проверку {pending}, отклонено {rejected}",
   "; {unplaceable} with a time the zone can't place": "; {unplaceable} со временем, которое пояс не может разместить",
+  "A group named “{name}” is already there": "Группа с именем «{name}» там уже есть",
   "A profile “{name}” is already there.": "Профиль «{name}» уже существует.",
   "A saved location named “{name}” already exists": "Сохранённое место «{name}» уже существует",
   "A test information message. It stays {secs} s.": "Тестовое информационное сообщение. Оно остаётся {secs} с.",
