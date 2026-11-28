@@ -1,4 +1,5 @@
-//! What a rendered export's file carries: the capture time the photo states (never the import's file-date guess).
+//! What a rendered export's file carries: the capture time the photo states (never the import's file-date guess), and
+//! the watermark the user chose (or no file at all).
 
 use std::path::Path;
 
@@ -6,7 +7,7 @@ use lcc_catalog::PhotoId;
 use serde_json::json;
 
 use crate::Session;
-use crate::export::{ExportOptions, export_photo};
+use crate::export::{Destination, ExportOptions, Watermark, export_photo};
 
 fn jpeg_bytes(seed: u8) -> Vec<u8> {
     let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8 ^ seed, (y * 7) as u8, seed, 255]);
@@ -36,4 +37,43 @@ fn a_file_date_guess_is_never_exported_as_the_capture_time() {
     s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "2001-02-03T04:05:06"})).unwrap();
     let e = export_photo(&mut s, id, &ExportOptions::default(), 1).unwrap();
     assert_eq!(lcc_meta::extract(&e.bytes).capture_time.map(|d| d.to_iso()).as_deref(), Some("2001-02-03T04:05:06"));
+}
+
+/// A watermark graphic that can't be read (moved, from a preset made on another computer, not an image) used to be
+/// skipped with only a log line, every file exported without it. The export is now refused before anything is written,
+/// with what to do; a graphic that reads is drawn as before.
+#[test]
+fn an_unreadable_watermark_graphic_refuses_the_export() {
+    let dir = lcc_testkit::TempDir::new("lcc-export-watermark");
+    let mut s = Session::with_demo();
+    let ids: Vec<PhotoId> = s.visible_cloned().into_iter().take(2).collect();
+    let not_an_image = dir.join("logo.png");
+    std::fs::write(&not_an_image, b"not a picture").unwrap();
+    let good = dir.join("good.png");
+    let logo = lcc_raster::Rgba8::from_fn(8, 8, |_, _| [255, 0, 0, 255]);
+    std::fs::write(&good, lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&logo), &lcc_codecs::EncodeMeta::default()).unwrap()).unwrap();
+    for (i, (graphic, works)) in [(dir.join("moved.png"), false), (not_an_image, false), (good, true)].into_iter().enumerate() {
+        let out = dir.join(format!("out-{i}"));
+        let wm = Watermark { image: graphic.to_string_lossy().into(), ..Watermark::default() };
+        let o = ExportOptions { watermark: Some(wm), resize: Some(crate::export::Resize::long_edge(64)), ..Default::default() };
+        let to = Destination { dir: out.to_string_lossy().into(), exact: None };
+        let r = crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &|p| Path::new(p).exists());
+        let written = std::fs::read_dir(&out).map(|d| d.count()).unwrap_or(0);
+        if works {
+            assert!(r.is_ok() && written == 2, "{}: {r:?}, {written} files", graphic.display());
+        } else {
+            let e = r.expect_err("an export without its watermark");
+            assert!(e.contains("watermark") && e.contains(&*graphic.to_string_lossy()), "{e}");
+            assert_eq!(written, 0, "{}: files were written without the watermark", graphic.display());
+        }
+    }
+    // no watermark, or a text one, needs no graphic
+    let out = dir.join("text");
+    let o = ExportOptions {
+        watermark: Some(Watermark { text: "© me".into(), ..Watermark::default() }),
+        resize: Some(crate::export::Resize::long_edge(64)),
+        ..Default::default()
+    };
+    let to = Destination { dir: out.to_string_lossy().into(), exact: None };
+    assert!(crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &|p| Path::new(p).exists()).is_ok());
 }

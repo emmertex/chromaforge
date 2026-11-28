@@ -646,20 +646,35 @@ fn watermark_coverage(
 
 /// A watermark graphic, decoded once per file (and again when the file changes).
 pub(crate) fn watermark_logo(path: &str) -> Option<std::sync::Arc<Rgba8>> {
+    read_watermark_logo(path).ok()
+}
+
+/// [`watermark_logo`], or why the graphic can't be read or decoded.
+fn read_watermark_logo(path: &str) -> Result<std::sync::Arc<Rgba8>, String> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     static CACHE: Mutex<Option<HashMap<String, (std::time::SystemTime, Arc<Rgba8>)>>> = Mutex::new(None);
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).map_err(|e| format!("can't read {path}: {e}"))?;
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = c.get_or_insert_with(HashMap::new);
     if let Some((m, img)) = map.get(path)
         && *m == modified
     {
-        return Some(img.clone());
+        return Ok(img.clone());
     }
-    let img = Arc::new(read_graphic(path).ok()?);
+    let img = Arc::new(read_graphic(path)?);
     map.insert(path.to_string(), (modified, img.clone()));
-    Some(img)
+    Ok(img)
+}
+
+/// An export whose watermark is a graphic that can't be read is refused before anything is rendered or written: the
+/// files would otherwise go out without the watermark the user chose (a logo moved or renamed, a preset made on another
+/// computer, an imported `.lcexport` naming a path that isn't here).
+pub(crate) fn check_watermark_graphic(o: &ExportOptions) -> Result<(), String> {
+    let Some(path) = o.watermark.as_ref().map(|w| w.image.trim()).filter(|p| !p.is_empty()) else { return Ok(()) };
+    read_watermark_logo(path).map(|_| ()).map_err(|why| {
+        format!("the watermark graphic can't be used ({why}); choose it again in the watermark settings, or turn the watermark off, and export again")
+    })
 }
 
 /// A graphic file (a PNG with transparency, typically) as 8-bit sRGB with its alpha: the
@@ -2527,6 +2542,7 @@ pub(crate) fn prepare_guarded(
     };
     let (full_px, long) = ((p.width as usize).saturating_mul(p.height as usize), p.width.max(p.height) as usize);
     let (work, weight) = if o.format.is_rendered() {
+        check_watermark_graphic(o)?;
         let (w, h) = output_size(p, o);
         let (nw, nh) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
