@@ -3337,8 +3337,30 @@ pub fn run_batch_cancellable(
     progress: &mut dyn FnMut(usize, &str) -> bool,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    run_batch_sharing(items, o, to, write, exists, stop_on_error, progress, cancel, &mut TakenNames::default())
+}
+
+/// [`run_batch_cancellable`] as one part of a larger run whose files are `taken` (an export with several presets runs
+/// photo by photo and preset by preset): the files written are added to it, and a file the run already wrote is never
+/// replaced, as within one batch.
+#[allow(clippy::too_many_arguments)]
+pub fn run_batch_sharing(
+    items: Vec<PreparedExport>,
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    exists: &dyn Fn(&str) -> bool,
+    stop_on_error: bool,
+    progress: &mut dyn FnMut(usize, &str) -> bool,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    taken: &mut TakenNames,
+) -> Result<Vec<serde_json::Value>, String> {
     let lanes = export_parallelism(items.len());
-    run_batch_with(items, &mut Placer::new(o, to, write, exists, stop_on_error), progress, lanes, cancel)
+    let mut placer = Placer::new(o, to, write, exists, stop_on_error);
+    placer.taken = std::mem::take(taken);
+    let r = run_batch_with(items, &mut placer, progress, lanes, cancel);
+    *taken = std::mem::take(&mut placer.taken);
+    r
 }
 
 /// [`export_batch`] with `lanes` photos side by side and nothing written (measurements, tests).

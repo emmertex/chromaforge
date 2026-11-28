@@ -38,14 +38,15 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
                 return Some(Err("an export is already running".into()));
             }
             let mut params = p.clone();
-            if p.get("dir").is_none() && needs_folder(app, p) {
-                let paths = match crate::pick::ask(app, id, p, "dir", PickRequest::folder(crate::i18n::tr("Export To")), |_| None) {
+            // the folder asked for goes to the presets that name none; the others keep their own
+            if p.get("dir").is_none() && p.get("fallbackDir").is_none() && needs_folder(app, p) {
+                let paths = match crate::pick::ask(app, id, p, "fallbackDir", PickRequest::folder(crate::i18n::tr("Export To")), |_| None) {
                     Picked::Now(paths) => paths,
                     Picked::Later => return Some(Ok(Value::Null)),
-                    Picked::Unavailable => return Some(Err("no folder dialog on this platform; supply dir".into())),
+                    Picked::Unavailable => return Some(Err("no folder dialog on this platform; supply fallbackDir".into())),
                 };
                 let Some(dir) = paths.first() else { return Some(Ok(Value::Null)) };
-                *params.field_mut("dir") = json!(dir);
+                *params.field_mut("fallbackDir") = json!(dir);
             }
             start(app, &params)
         }
@@ -53,7 +54,7 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     })
 }
 
-/// Whether one of the presets `p.presetIds` names no folder of its own (so the run needs `dir`).
+/// Whether one of the presets `p.presetIds` names no folder of its own (so the run needs `fallbackDir`).
 fn needs_folder(app: &LccApp, p: &Value) -> bool {
     let names = p.get("presetIds").and_then(Value::as_array).cloned().unwrap_or_default();
     names.iter().filter_map(Value::as_str).any(|name| {
