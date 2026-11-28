@@ -36,6 +36,9 @@ use lcc_raster::Rgb32f;
 pub mod ai;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backend;
+/// BiRefNet (the Subject AI mask) on the graphics cards.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod birefnet;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod bm3d;
 #[cfg(not(target_arch = "wasm32"))]
