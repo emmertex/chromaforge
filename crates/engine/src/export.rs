@@ -277,6 +277,28 @@ impl DestinationMode {
     }
 }
 
+/// `tiffCompression`: `none` / `lzw` / `zip` (also `deflate`) / `packBits` (any case), every
+/// [`TiffCompression`] the encoder writes, so options written by [`ExportOptions::to_json`] read back.
+pub fn tiff_compression(s: &str) -> Option<TiffCompression> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(TiffCompression::None),
+        "lzw" => Some(TiffCompression::Lzw),
+        "zip" | "deflate" => Some(TiffCompression::Deflate),
+        "packbits" => Some(TiffCompression::PackBits),
+        _ => None,
+    }
+}
+
+/// `fit` with `width` + `height`: `dimensions` (either orientation fits the box: `false`) or
+/// `widthHeight` (the width limited to `width`, the height to `height`: `true`), any case.
+fn fit_bounds_each_edge(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "dimensions" => Some(false),
+        "widthheight" => Some(true),
+        _ => None,
+    }
+}
+
 /// Why `name` can't be an export subfolder: it must be one plain folder name, created inside the
 /// destination folder, never a path out of it (no `..`, no absolute path, no separator).
 pub fn subfolder_problem(name: &str) -> Option<&'static str> {
@@ -1165,10 +1187,6 @@ impl ExportOptions {
             v.as_str().ok_or_else(|| crate::cmd::bad(cmd, format!("`{k}` must be a string")))
         }
         let boolean = |k: &str, v: &Value| -> crate::Result<bool> { v.as_bool().ok_or_else(|| bad(format!("`{k}` must be true or false"))) };
-        let one_of = |k: &str, v: &Value, options: &[&str]| -> crate::Result<()> {
-            let s = string(cmd, k, v)?;
-            if options.iter().any(|o| o.eq_ignore_ascii_case(s)) { Ok(()) } else { Err(bad(format!("`{k}` must be one of {}", options.join("|")))) }
-        };
         // a choice `from_json` reads with the same `parse`, so what passes here is what gets exported
         let parses = |k: &str, v: &Value, parse: fn(&str) -> bool, options: &[&str]| -> crate::Result<()> {
             if parse(string(cmd, k, v)?) { Ok(()) } else { Err(bad(format!("`{k}` must be one of {}", options.join("|")))) }
@@ -1186,7 +1204,7 @@ impl ExportOptions {
                 "quality" | "videoQuality" => {
                     int(k, v, 1, 100)?;
                 }
-                "videoFormat" => one_of(k, v, crate::export_video::VideoFormat::NAMES)?,
+                "videoFormat" => parses(k, v, |s| crate::export_video::VideoFormat::parse(s).is_some(), crate::export_video::VideoFormat::NAMES)?,
                 "videoMaxSide" => {
                     let (lo, hi) = crate::export_video::VIDEO_MAX_SIDE_RANGE;
                     if !whole(v).is_some_and(|i| i == 0 || (i64::from(lo)..=i64::from(hi)).contains(&i)) {
@@ -1210,7 +1228,7 @@ impl ExportOptions {
                 "longEdge" | "shortEdge" | "width" | "height" | "megapixels" | "percent" => {
                     num(k, v, 0.0, 1.0e9)?;
                 }
-                "fit" => one_of(k, v, &["dimensions", "widthHeight"])?,
+                "fit" => parses(k, v, |s| fit_bounds_each_edge(s).is_some(), &["dimensions", "widthHeight"])?,
                 "resize" => {
                     let Some(r) = v.as_object() else { return Err(bad(format!("`{k}` must be an object {{mode, value, height?, dontEnlarge?}}"))) };
                     if let Some(x) = r.keys().find(|x| !matches!(x.as_str(), "mode" | "value" | "height" | "dontEnlarge")) {
@@ -1249,12 +1267,12 @@ impl ExportOptions {
                 }
                 "sharpen" => parses(k, v, |s| SharpenFor::parse(s).is_some(), &["none", "screen", "matte", "glossy"])?,
                 "sharpenAmount" => parses(k, v, |s| SharpenAmount::parse(s).is_some(), &["low", "standard", "high"])?,
-                "hdrMode" => one_of(k, v, &["hdr", "gainMap"])?,
-                "hdrTransfer" => one_of(k, v, &["pq", "hlg"])?,
+                "hdrMode" => parses(k, v, |s| HdrMode::parse(s).is_some(), &["hdr", "gainMap"])?,
+                "hdrTransfer" => parses(k, v, |s| HdrCurve::parse(s).is_some(), &["pq", "hlg"])?,
                 "conflict" => parses(k, v, |s| Conflict::parse(s).is_some(), &["unique", "overwrite", "skip"])?,
-                "destinationMode" => one_of(k, v, &["specificFolder", "sameAsOriginal", "chooseLater"])?,
-                "tiffCompression" => one_of(k, v, &["none", "lzw", "zip", "deflate"])?,
-                "jxlEffort" => one_of(k, v, &["fast", "normal"])?,
+                "destinationMode" => parses(k, v, |s| DestinationMode::parse(s).is_some(), &["specificFolder", "sameAsOriginal", "chooseLater"])?,
+                "tiffCompression" => parses(k, v, |s| tiff_compression(s).is_some(), &["none", "lzw", "zip", "packBits"])?,
+                "jxlEffort" => parses(k, v, |s| JxlEffort::parse(s).is_some(), &["fast", "normal"])?,
                 "exrPrimaries" => parses(k, v, |s| ExrPrimaries::parse(s).is_some(), ExrPrimaries::NAMES)?,
                 "dngCompression" => {
                     serde_json::from_value::<DngCompression>(v.clone())
@@ -1421,12 +1439,7 @@ impl ExportOptions {
                 if subfolder_problem(&v).is_some() { String::new() } else { v }
             }),
             conflict: s("conflict").and_then(Conflict::parse).unwrap_or(d.conflict),
-            tiff_compression: match s("tiffCompression").map(str::to_ascii_lowercase).as_deref() {
-                Some("none") => TiffCompression::None,
-                Some("lzw") => TiffCompression::Lzw,
-                Some("zip" | "deflate") => TiffCompression::Deflate,
-                _ => d.tiff_compression,
-            },
+            tiff_compression: s("tiffCompression").and_then(tiff_compression).unwrap_or(d.tiff_compression),
             dng_compression: enm(p, "dngCompression").unwrap_or(d.dng_compression),
             metadata: s("metadata").and_then(MetadataPolicy::parse).unwrap_or(d.metadata),
             remove_location: p.get("removeLocation").and_then(Value::as_bool).unwrap_or(d.remove_location),
@@ -1466,7 +1479,7 @@ impl ExportOptions {
         }
         let r = |mode, value: f64| Resize { mode, value: value.min(65_535.0) as f32, height: 0, dont_enlarge };
         // `fit: widthHeight` binds each edge to its own number; the default fits either orientation
-        let bound = p.get("fit").and_then(Value::as_str).is_some_and(|fit| fit.eq_ignore_ascii_case("widthHeight"));
+        let bound = p.get("fit").and_then(Value::as_str).and_then(fit_bounds_each_edge) == Some(true);
         Some(match (f("width"), f("height")) {
             (Some(w), Some(h)) => {
                 Resize { height: h.min(65_535.0) as u32, ..r(if bound { ResizeMode::WidthHeight } else { ResizeMode::Dimensions }, w) }
@@ -4559,6 +4572,90 @@ mod tests {
 
     /// `hdrMode` is validated per format, round-trips through params, and older params (without
     /// it) and the default serialisation keep their meaning.
+    /// Each choice option is checked by the `parse` its reader uses, so a value the check takes is
+    /// read as that value (never the default instead), and what the check refuses the reader would
+    /// not have read either; every value the options can hold survives `to_json`, the check and
+    /// `from_json`.
+    #[test]
+    fn every_choice_option_is_checked_by_its_readers_parse() {
+        use serde_json::json;
+        let check = |p: &serde_json::Value| ExportOptions::validate_as("app.export", p, None);
+        let read = |k: &str, v: &str| {
+            let p = if k == "fit" { json!({"width": 100, "height": 50, k: v}) } else { json!({k: v}) };
+            let o = ExportOptions::from_json(&p);
+            match k {
+                "destinationMode" => format!("{:?}", o.destination_mode),
+                "tiffCompression" => format!("{:?}", o.tiff_compression),
+                "hdrMode" => format!("{:?}", o.hdr_mode),
+                "hdrTransfer" => format!("{:?}", o.hdr_transfer),
+                "jxlEffort" => format!("{:?}", o.jxl_effort),
+                "videoFormat" => format!("{:?}", o.video_format),
+                _ => format!("{:?}", o.resize.map(|r| r.mode)),
+            }
+        };
+        // (key, value, what the reader reads it as; None: refused)
+        let table: &[(&str, &str, Option<&str>)] = &[
+            ("destinationMode", "specificFolder", Some("SpecificFolder")),
+            ("destinationMode", " SameAsOriginal ", Some("SameAsOriginal")),
+            ("destinationMode", "chooseLater", Some("ChooseLater")),
+            ("destinationMode", "later", None),
+            ("tiffCompression", "none", Some("None")),
+            ("tiffCompression", "LZW", Some("Lzw")),
+            ("tiffCompression", "zip", Some("Deflate")),
+            ("tiffCompression", "deflate", Some("Deflate")),
+            ("tiffCompression", "PackBits", Some("PackBits")),
+            ("tiffCompression", "jpeg", None),
+            ("hdrMode", "hdr", Some("SingleLayer")),
+            ("hdrMode", "gainmap", Some("GainMap")),
+            ("hdrMode", "hdr10", None),
+            ("hdrTransfer", "pq", Some("Pq")),
+            ("hdrTransfer", "HLG", Some("Hlg")),
+            ("hdrTransfer", "sdr", None),
+            ("jxlEffort", "fast", Some("Fast")),
+            ("jxlEffort", "Normal", Some("Normal")),
+            ("jxlEffort", "slow", None),
+            ("videoFormat", "h264", Some("H264")),
+            ("videoFormat", "mp4", Some("H264")),
+            ("videoFormat", "ProRes", Some("ProRes")),
+            ("videoFormat", "mov", Some("ProRes")),
+            ("videoFormat", "webm", None),
+            ("fit", "dimensions", Some("Some(Dimensions)")),
+            ("fit", "WidthHeight", Some("Some(WidthHeight)")),
+            ("fit", "width", None),
+        ];
+        for (k, v, want) in table {
+            let checked = check(&json!({*k: *v}));
+            match want {
+                Some(want) => {
+                    assert!(checked.is_ok(), "`{k}: {v}` refused: {checked:?}");
+                    assert_eq!(read(k, v), *want, "`{k}: {v}`");
+                }
+                None => assert!(checked.is_err(), "`{k}: {v}` taken, but the reader doesn't know it"),
+            }
+        }
+        let mut held = Vec::new();
+        for m in [DestinationMode::SpecificFolder, DestinationMode::SameAsOriginal, DestinationMode::ChooseLater] {
+            held.push(ExportOptions { destination_mode: m, ..Default::default() });
+        }
+        for c in [TiffCompression::None, TiffCompression::Lzw, TiffCompression::Deflate, TiffCompression::PackBits] {
+            held.push(ExportOptions { format: ExportFormat::Tiff, tiff_compression: c, ..Default::default() });
+        }
+        for (m, t) in [(HdrMode::SingleLayer, HdrCurve::Hlg), (HdrMode::GainMap, HdrCurve::Pq)] {
+            held.push(ExportOptions { format: ExportFormat::Jxl, hdr: true, hdr_mode: m, hdr_transfer: t, ..Default::default() });
+        }
+        for e in [JxlEffort::Fast, JxlEffort::Normal] {
+            held.push(ExportOptions { format: ExportFormat::Jxl, jxl_effort: e, ..Default::default() });
+        }
+        for f in [crate::export_video::VideoFormat::H264, crate::export_video::VideoFormat::ProRes] {
+            held.push(ExportOptions { video_format: f, ..Default::default() });
+        }
+        for o in held {
+            let p = o.to_json();
+            assert!(check(&p).is_ok(), "{p} refused: {:?}", check(&p));
+            assert_eq!(ExportOptions::from_json(&p), o, "{p}");
+        }
+    }
+
     #[test]
     fn hdr_mode_params() {
         let o = |v: serde_json::Value| ExportOptions::from_params(&v);
