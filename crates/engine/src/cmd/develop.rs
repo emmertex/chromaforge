@@ -1516,13 +1516,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Photo", "Develop Settings"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup], settings?: [settingItem] (default: the copy choice)}: from the photo that was active before this one",
+            "{ids?, groups?: [settingsGroup], settings?: [settingItem] (default: every setting, whatever Copy Settings has ticked)}: from the photo that was active before this one",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
                 let prev =
                     s.previous_active.filter(|id| s.catalog.photo(*id).is_some_and(|ph| !ph.deleted)).ok_or_else(|| bad(c, "no previous photo"))?;
-                let pick = pick_param(p, c)?.unwrap_or_else(|| s.dialogs.copy.clone());
+                // Paste from Previous carries every setting; only Copy / Paste and
+                // Sync follow the ticked groups.
+                let pick = pick_param(p, c)?.unwrap_or_else(|| SettingsPick::of_groups(SettingsGroup::ALL.to_vec()));
                 let src = s.develop_of(prev).unwrap_or_default();
                 let mut partial = pick.extract(&src);
                 lcc_develop::presets::to_recipes(&mut partial);
