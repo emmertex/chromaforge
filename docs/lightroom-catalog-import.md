@@ -345,7 +345,9 @@ Capture One 16.9.0 on Windows (catalog format 160906).
   *style* layers what applied styles set, the *default* layer the camera's defaults. A setting is the variant's when
   the adjustment layer (else a style) sets it to something other than the default. Imported so far, on top of the
   photo's camera defaults:
-  - **Exposure** (`ZEXPOSURE`, EV).
+  - **Exposure** (`ZEXPOSURE`, EV): the variant's effective value (the adjustment layer's, else a style's, else the
+    camera default layer's), written when it differs from 0 by more than 0.001 EV (finer than the slider's step, so
+    float noise left by a reset doesn't count as an edit).
   - **Orientation and straighten** (`ZROTATION`): the whole turn in degrees, clockwise as shown, including the
     camera's own orientation (the default layer's value, which the file's orientation already shows). The quarter
     turns beyond the camera's become the photo's orientation, the rest (±45°) the straighten angle.

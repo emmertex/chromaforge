@@ -3,11 +3,11 @@
 //! Capture One keeps a variant's develop settings in `ZVARIANTLAYER`, one row per layer, told apart by the
 //! Core Data entity in `Z_ENT` (named in `ZENTITIES`): the *adjustment* layer holds what the user set (a column
 //! the user never touched is NULL), *style* layers what applied styles set, and the *default* layer the camera's
-//! defaults (every column filled). Brightness and the Levels are the variant's *effective* value: the adjustment
-//! layer's, else a style's, else the default layer's (Capture One can save them as the camera's defaults), imported
-//! when it differs from neutral by more than a tolerance (float noise left by a reset isn't an edit). The other
-//! settings count as the variant's when the adjustment layer (else a style) sets them to something other than the
-//! default.
+//! defaults (every column filled). Exposure, Brightness and the Levels are the variant's *effective* value: the
+//! adjustment layer's, else a style's, else the default layer's (Capture One can save them as the camera's defaults),
+//! imported when it differs from neutral by more than a tolerance (float noise left by a reset isn't an edit). The
+//! other settings count as the variant's when the adjustment layer (else a style) sets them to something other than
+//! the default.
 //!
 //! Imported so far: exposure, contrast, brightness, saturation, High Dynamic Range (highlight, shadow, white and
 //! black recovery), clarity and structure, levels (per channel, input and output), the curves (RGB, red, green,
@@ -194,6 +194,10 @@ const SLIDERS: &[(&str, &str, &str, f64)] = &[
 /// Capture One's own exports (the app's slider has the same effect on twice the range, to 0.2 of an 8-bit level).
 const EFFECTIVE_SLIDERS: &[&str] = &["ZBRIGHTNESS"];
 
+/// An exposure this close to 0 EV (a thousandth, finer than the slider's 0.01 step) is none: Capture One's catalogs
+/// hold float noise such as 1e-8 where an exposure was set back to 0.
+const EXPOSURE_NEUTRAL: f64 = 1e-3;
+
 /// A slider this close to 0 (in Capture One's units, where the sliders' step is 1) is none, for the same reason.
 const SLIDER_NEUTRAL: f64 = 1e-3;
 
@@ -201,9 +205,18 @@ const SLIDER_NEUTRAL: f64 = 1e-3;
 /// neutral.
 const LEVELS_NEUTRAL: f64 = 1e-4;
 
-/// The columns of the default layer that are always kept: Brightness and Levels apply from the camera's defaults too.
-const TONE_DEFAULTS: &[&str] =
-    &["ZBRIGHTNESS", "ZLEVELSSHADOW", "ZLEVELSHIGHLIGHT", "ZMIDTONE", "ZLEVELSTARGETSHADOW", "ZLEVELSTARGETHIGHLIGHT", "ZLEVELSTARGETENABLE"];
+/// The columns of the default layer that are always kept: Exposure, Brightness and Levels apply from the camera's
+/// defaults too.
+const TONE_DEFAULTS: &[&str] = &[
+    "ZEXPOSURE",
+    "ZBRIGHTNESS",
+    "ZLEVELSSHADOW",
+    "ZLEVELSHIGHLIGHT",
+    "ZMIDTONE",
+    "ZLEVELSTARGETSHADOW",
+    "ZLEVELSTARGETHIGHLIGHT",
+    "ZLEVELSTARGETENABLE",
+];
 
 /// Curve columns and the app's channel they become.
 const CURVES: &[(&str, &str)] =
@@ -289,10 +302,6 @@ impl Layers {
         self.own(column).filter(|v| self.default(column).is_none_or(|d| !same(v, d)))
     }
 
-    fn number(&self, column: &str) -> Option<f64> {
-        self.changed(column).and_then(Value::as_f64).filter(|v| v.is_finite())
-    }
-
     /// What applies to the variant: the adjustment layer's value, else a style's, else the default layer's (Capture
     /// One can save settings as the camera's defaults, so this isn't necessarily neutral).
     fn effective(&self, column: &str) -> Option<&Value> {
@@ -343,7 +352,7 @@ pub(crate) fn read_layers(reader: &Reader, entities: &HashMap<i64, String>, canc
             return Ok(());
         }
         // (a variant with no adjustment or style layer has nothing to import, unless its camera default sets
-        // Brightness or Levels: Capture One can save those as defaults)
+        // Exposure, Brightness or Levels: Capture One can save those as defaults)
         if !out.contains_key(&variant) && !(variant > 0 && default_applies(&row)) {
             return Ok(());
         }
@@ -356,15 +365,22 @@ pub(crate) fn read_layers(reader: &Reader, entities: &HashMap<i64, String>, canc
     Ok(out)
 }
 
+/// Whether an exposure is a setting: finite and more than [`EXPOSURE_NEUTRAL`] from 0.
+fn exposure_is_set(e: f64) -> bool {
+    e.is_finite() && e.abs() > EXPOSURE_NEUTRAL
+}
+
 /// Whether a slider value is a setting: finite and not under [`SLIDER_NEUTRAL`] from 0.
 fn slider_is_set(v: f64) -> bool {
     v.is_finite() && v.abs() >= SLIDER_NEUTRAL
 }
 
-/// Whether a camera default layer sets a slider or Levels that apply to every photo that keeps them.
+/// Whether a camera default layer sets an exposure, a slider or Levels that apply to every photo that keeps them.
 fn default_applies(row: &Row) -> bool {
     let number = |column: &str| row.get(column).and_then(number_of);
-    EFFECTIVE_SLIDERS.iter().any(|column| number(column).is_some_and(slider_is_set)) || uses_levels(row)
+    number("ZEXPOSURE").is_some_and(exposure_is_set)
+        || EFFECTIVE_SLIDERS.iter().any(|column| number(column).is_some_and(slider_is_set))
+        || uses_levels(row)
 }
 
 /// Whether a layer row has any Levels column set to something other than neutral (read as [`slots_of`] reads it).
@@ -477,9 +493,9 @@ fn levels_of(layers: &Layers) -> Option<BTreeMap<String, [f64; 5]>> {
 pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) -> CaptureOneDevelop {
     let mut d = CaptureOneDevelop { size, ..Default::default() };
     let mut not_imported: BTreeMap<&'static str, ()> = BTreeMap::new();
-    d.exposure = layers.number("ZEXPOSURE");
-    // Brightness and the Levels are the effective values, not the change from the default layer: Capture One can save
-    // them as the camera's defaults
+    // Exposure, the sliders and the Levels are the effective values, not the change from the default layer: Capture One
+    // can save them as the camera's defaults
+    d.exposure = layers.effective("ZEXPOSURE").and_then(number_of).filter(|e| exposure_is_set(*e));
     d.camera_rotation = layers.default("ZROTATION").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0);
     d.rotation = layers.own("ZROTATION").and_then(Value::as_f64).filter(|v| v.is_finite() && v.abs() < 1e6).unwrap_or(d.camera_rotation);
     d.flip = layers.changed("ZFLIP").and_then(Value::as_i64).filter(|f| *f != 0);

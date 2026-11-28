@@ -598,6 +598,7 @@ fn the_closeness_check_runs_on_the_effective_points() {
 
 #[test]
 fn a_camera_default_layer_applies_when_it_sets_something() {
+    assert!(default_applies(&row(json!({"ZEXPOSURE": 0.5}))));
     assert!(default_applies(&row(json!({"ZBRIGHTNESS": "-3"}))));
     assert!(default_applies(&row(json!({"ZLEVELSHIGHLIGHT": "1;1;1;0.9"}))));
     assert!(!default_applies(&row(levels_neutral())));
@@ -617,4 +618,56 @@ fn an_archive_from_before_the_levels_flags_still_reads() {
     assert!(unreadable.levels_unreadable);
     let back: CaptureOneDevelop = serde_json::from_value(serde_json::to_value(&unreadable).unwrap()).unwrap();
     assert!(back.levels_unreadable);
+}
+
+#[test]
+fn a_default_exposure_applies_to_a_photo_that_keeps_it() {
+    // Capture One can save an exposure as the camera's default: a photo with no exposure of its own has it
+    let d = develop_over(json!({"ZBRIGHTNESS": 5}), json!({"ZEXPOSURE": 0.5, "ZBRIGHTNESS": 0}));
+    assert_eq!(d.exposure, Some(0.5));
+    assert_eq!(partial(&d, crate::crs::Target::RawAbsolute, None).0["light"]["exposure"], json!(0.5));
+    // a style supplies it where the adjustment layer doesn't
+    let mut l = layers(json!({}), json!({"ZEXPOSURE": 0.5}));
+    l.styles = vec![(1, row(json!({"ZEXPOSURE": -1.0})))];
+    assert_eq!(develop_of(&l, [6000.0, 4000.0], ("", "")).exposure, Some(-1.0));
+    // and the photo's own value wins over the default
+    assert_eq!(develop_over(json!({"ZEXPOSURE": 1.25}), json!({"ZEXPOSURE": 0.5})).exposure, Some(1.25));
+    // a default alone is a variant with something to import
+    let alone = develop_over(json!({}), json!({"ZEXPOSURE": 0.75}));
+    assert!(!alone.is_empty() && alone.exposure == Some(0.75));
+}
+
+#[test]
+fn an_exposure_reset_to_zero_over_a_non_zero_default_writes_nothing() {
+    let d = develop_over(json!({"ZEXPOSURE": 0}), json!({"ZEXPOSURE": 0.5}));
+    assert_eq!(d.exposure, None);
+    assert!(d.is_empty() && d.not_imported.is_empty());
+    let (p, _) = partial(&d, crate::crs::Target::RawAbsolute, None);
+    assert!(p.get("light").is_none(), "{p}");
+    assert_eq!(develop_over(json!({"ZEXPOSURE": 0.0}), json!({"ZEXPOSURE": 0})).exposure, None);
+}
+
+#[test]
+fn exposure_values_are_held_to_the_apps_range_and_unreadable_ones_are_nothing() {
+    let ev = |v: Value| {
+        partial(&develop_over(json!({"ZEXPOSURE": v}), json!({"ZEXPOSURE": 0})), crate::crs::Target::RawAbsolute, None).0["light"]["exposure"]
+            .as_f64()
+    };
+    assert_eq!((ev(json!(0.125)), ev(json!(-5))), (Some(0.125), Some(-5.0)));
+    assert_eq!((ev(json!(1.0e9)), ev(json!(-1.0e9))), (Some(5.0), Some(-5.0)));
+    for bad in [json!("x"), json!("1;2"), json!(null)] {
+        assert_eq!(develop_over(json!({"ZEXPOSURE": bad.clone()}), json!({"ZEXPOSURE": 0})).exposure, None, "{bad}");
+    }
+}
+
+#[test]
+fn an_exposure_within_a_thousandth_of_zero_is_none() {
+    // float noise where an exposure was set back to 0, as a default and as a value of the photo's own
+    for tiny in [9.0e-9, -2.0e-8, 0.0005, -0.001] {
+        let d = develop_over(json!({"ZEXPOSURE": tiny}), json!({"ZEXPOSURE": 0}));
+        assert!(d.exposure.is_none() && d.is_empty(), "{tiny}");
+        assert_eq!(develop_over(json!({}), json!({"ZEXPOSURE": tiny})).exposure, None, "{tiny} as a default");
+    }
+    assert_eq!(develop_over(json!({"ZEXPOSURE": 0.002}), json!({"ZEXPOSURE": 0})).exposure, Some(0.002));
+    assert_eq!(develop_over(json!({"ZEXPOSURE": -0.01}), json!({"ZEXPOSURE": 0})).exposure, Some(-0.01));
 }

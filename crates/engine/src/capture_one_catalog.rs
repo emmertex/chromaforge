@@ -918,16 +918,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Capture One can save Brightness and Levels as the camera's defaults: a variant that keeps them has
+    /// Capture One can save Exposure, Brightness and Levels as the camera's defaults: a variant that keeps them has
     /// them imported, even with no adjustment layer of its own; a neutral default alone imports nothing.
     #[test]
-    fn a_default_layer_with_brightness_and_levels_is_imported_without_edits() {
+    fn a_default_layer_with_exposure_brightness_and_levels_is_imported_without_edits() {
         let dir = std::env::temp_dir().join(format!("c1-defaults-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("Test.cocatalogdb");
-        let neutral = json!({"ZBRIGHTNESS": 0, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.000", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000"});
-        let saved = json!({"ZBRIGHTNESS": 10, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.100", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.800"});
+        let neutral =
+            json!({"ZEXPOSURE": 0, "ZBRIGHTNESS": 0, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.000", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000"});
+        let saved = json!({"ZEXPOSURE": 0.5, "ZBRIGHTNESS": 10, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.100",
+            "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.800"});
         std::fs::write(
             &db,
             develop_catalog(vec![
@@ -944,10 +946,10 @@ mod tests {
         let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
         let photo = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
         let a = photo("a.NEF");
-        assert_eq!(a.develop.light.brightness, 20.0);
+        assert_eq!((a.develop.light.exposure, a.develop.light.brightness), (0.5, 20.0));
         assert_eq!((a.develop.levels.master.black, a.develop.levels.master.white), (25.5, 204.0));
         let b = photo("b.NEF");
-        assert_eq!(b.develop.light.brightness, 0.0);
+        assert_eq!((b.develop.light.exposure, b.develop.light.brightness), (0.0, 0.0));
         assert!(b.develop.levels.master.is_default());
         assert!(report["unmapped"].get("7").is_none() && report["unmapped"].get("8").is_none());
         let _ = std::fs::remove_dir_all(&dir);
