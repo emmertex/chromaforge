@@ -1455,7 +1455,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             .color(t.text_dim),
                     );
                 }
-                Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir } => {
+                Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, .. } => {
                     export_body(app, ui, ExportForm { opts, full_size, resize, preset_name, limit_kb, dir }, window_id, settings_height)
                 }
                 Dialog::Merge { opts } => crate::merge::body(app, ui, opts),
@@ -2018,7 +2018,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     _ if informational => "Close",
                     // the confirm button names its action (upstream #2075)
                     Dialog::Export { .. } => {
-                        let n = app.session.selection.ids.len().max(1);
+                        let n = export_targets(app).len().max(1);
                         add_label = crate::i18n::tr_format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }, verb = crate::i18n::tr("Export"), n = n);
                         add_label.as_str()
                     }
@@ -2988,8 +2988,9 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             app.run("develop.sync", params)
         }
         Dialog::SyncSnapshots { groups } => app.run("version.sync", pick_params(groups)),
-        Dialog::Export { opts, full_size, resize, limit_kb, dir, preset_name } => {
-            start_export(app, opts, *full_size, resize, *limit_kb, dir, preset_name)
+        Dialog::Export { opts, full_size, resize, limit_kb, dir, preset_name, ids } => {
+            let ids: Vec<lcc_catalog::PhotoId> = ids.iter().copied().map(lcc_catalog::PhotoId).collect();
+            start_export(app, &ids, opts, *full_size, resize, *limit_kb, dir, preset_name)
         }
         Dialog::Merge { opts } => {
             let r = crate::merge::start_final(app, opts);
@@ -3117,10 +3118,21 @@ pub fn prompt(app: &mut LccApp, title: &str, hint: &str, value: &str, command: &
         Some(Dialog::TextPrompt { title: title.into(), hint: hint.into(), value: value.into(), command: command.into(), params, key: key.into() });
 }
 
-/// Starts the export the Export dialog (or the Export module) is set up for: saves a preset name
-/// typed in the name field, then runs `app.export` in the background.
+/// The photos the Export dialog writes: the ones it was opened for while it is open (the selection may have changed
+/// since), else the selection as the Export module shows it.
+pub(crate) fn export_targets(app: &mut LccApp) -> Vec<lcc_catalog::PhotoId> {
+    match &app.ui.dialog {
+        Some(Dialog::Export { ids, .. }) if !ids.is_empty() => ids.iter().copied().map(lcc_catalog::PhotoId).collect(),
+        _ => crate::export_module::targets(app),
+    }
+}
+
+/// Starts the export the Export dialog (or the Export module) is set up for, of `ids` (none: the selection): saves a
+/// preset name typed in the name field, then runs `app.export` in the background.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_export(
     app: &mut LccApp,
+    ids: &[lcc_catalog::PhotoId],
     opts: &lcc_engine::export::ExportOptions,
     full_size: bool,
     resize: &lcc_engine::export::Resize,
@@ -3145,6 +3157,9 @@ pub(crate) fn start_export(
         *p.field_mut("dir") = json!(dir);
     }
     *p.field_mut("background") = json!(true);
+    if !ids.is_empty() {
+        *p.field_mut("ids") = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(d) = crate::panels::plugins::chosen_destination() {
         *p.field_mut("pluginDestination") = d;
@@ -3254,9 +3269,9 @@ pub(crate) fn load_export_preset(
 
 /// If the Export dialog is open, select and load the export preset `name` into it.
 pub(crate) fn apply_export_preset_to_open_dialog(app: &mut LccApp, ctx: &egui::Context, name: &str) {
-    let Some(Dialog::Export { mut opts, mut full_size, mut resize, preset_name, mut limit_kb, mut dir }) = app.ui.dialog.clone() else { return };
+    let Some(Dialog::Export { mut opts, mut full_size, mut resize, preset_name, mut limit_kb, mut dir, ids }) = app.ui.dialog.clone() else { return };
     load_export_preset(app, name, &mut opts, &mut full_size, &mut resize, &mut limit_kb, &mut dir);
-    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir });
+    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, ids });
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("export-preset-picked"), name.to_string()));
 }
 
@@ -3285,7 +3300,7 @@ pub(crate) fn export_presets(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<
     let t = Tokens::get(ui.ctx());
     let picked_id = egui::Id::new("export-preset-picked");
     let mut picked = ui.data(|d| d.get_temp::<String>(picked_id)).unwrap_or_default();
-    let n = app.session.selection.ids.len().max(1);
+    let n = export_targets(app).len().max(1);
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_label));
     ui.add_space(2.0);
     ui.label(egui::RichText::new(crate::i18n::tr("Preset")).color(t.text_dim));
@@ -3435,7 +3450,9 @@ const EXPORT_GROUPS: [(&str, &[&str]); 8] = [
 /// what will be written, with Export. Back, Esc and Cancel close it. Own design.
 pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
     use lcc_engine::export::DestinationMode as D;
-    let Some(Dialog::Export { mut opts, mut full_size, mut resize, mut preset_name, mut limit_kb, mut dir }) = app.ui.dialog.clone() else { return };
+    let Some(Dialog::Export { mut opts, mut full_size, mut resize, mut preset_name, mut limit_kb, mut dir, ids }) = app.ui.dialog.clone() else {
+        return;
+    };
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let roomy = screen.width() >= crate::settings_screen::ROOMY;
@@ -3443,7 +3460,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
         && !ctx.egui_wants_keyboard_input()
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let mut go = false;
-    let n = app.session.selection.ids.len().max(1);
+    let n = export_targets(app).len().max(1);
     // last frame's section tops, for the rail's highlight
     let tops: Vec<(String, f32, String)> = ctx.data_mut(|d| d.remove_temp(egui::Id::new(EXPORT_TOPS))).unwrap_or_default();
     // the dialog's own id and the modal layer: popups opened in it (dropdowns) stay open
@@ -3641,7 +3658,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
     if !matches!(app.ui.dialog, Some(Dialog::Export { .. })) {
         return;
     }
-    let now = Some(Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir });
+    let now = Some(Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, ids });
     app.ui.dialog = now.clone();
     if cancel {
         app.ui.dialog = None;
@@ -3675,7 +3692,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
     let ExportForm { opts, full_size, resize, preset_name, limit_kb, dir } = f;
     let picked_id = egui::Id::new("export-preset-picked");
     if presets_here {
-        let n = app.session.selection.ids.len().max(1);
+        let n = export_targets(app).len().max(1);
         crate::dialog_frame::group_begin(ui, None);
         crate::dialog_frame::note(
             ui,
