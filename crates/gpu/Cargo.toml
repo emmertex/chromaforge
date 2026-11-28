@@ -15,13 +15,13 @@ lcc-geom = { workspace = true }
 lcc-color = { workspace = true }
 lcc-raster = { workspace = true }
 lcc-develop = { workspace = true }
-lcc-faces = { workspace = true }
 lcc-pipeline = { workspace = true }
-log = { workspace = true }
 
 # Native only: Metal / Vulkan / DX12 through wgpu (pure Rust; the drivers are the system's).
 # The browser build keeps the CPU pipeline (WebGPU needs async device creation: see docs/gpu-pipeline.md).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+log = { workspace = true }
+lcc-faces = { workspace = true }
 wgpu = { workspace = true }
 pollster = { workspace = true }
 bytemuck = { workspace = true }

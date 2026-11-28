@@ -96,6 +96,10 @@ each marked `Patch (zip 9)`:
 - `src/npy.rs`: `ZipFile::name()` now validates the entry's encoding and returns `Result<Cow<str>>` — two call sites use `?` and borrow the name.
 - `src/pickle.rs`: `ZipArchive::file_names()` items are now `Result<Cow<str>>` — `read_pth_tensor_info` maps each item into the crate's error type before collecting.
 
+Patch (deprecation): `src/cpu/erf.rs` drops the `use std::f64;` so the four `f64::INFINITY` /
+`f64::NEG_INFINITY` uses resolve to the associated constants (the inherent re-export module is
+deprecated since Rust 1.85 and warns on every build). Behaviour is identical.
+
 Everything else is upstream 0.9.2 unchanged; lcc-ml only touches safetensors loading, so the
 patched paths (npz/pth) are not on the app's critical path. To upgrade candle: re-copy the new
 release, re-apply the marked changes (or drop the patch once upstream bumps zip to 9 and stays
