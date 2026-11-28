@@ -7,7 +7,8 @@
 //! the space of what it replaces is big enough: the old IFD0, the old XMP packet and `SubIFDs` list,
 //! and a preview a previous update of this app made. What does not fit there is **appended** after the
 //! end of the file, and the header (for IFD0) or the entry that names it then points at the new copy;
-//! the space it leaves is unreferenced. So a second update with a preview and packet no bigger than
+//! the space it leaves is unreferenced and zeroed, so no copy of what was replaced (a location the
+//! user cleared) stays in the file's bytes. So a second update with a preview and packet no bigger than
 //! the first leaves the file the same length, and a first update grows it by what it adds. A write
 //! in place never touches a range anything else in the file references (every directory, strip,
 //! tile and out-of-line value is listed and checked before and after); should the result not read
@@ -345,6 +346,14 @@ fn inspect(file: &[u8]) -> Result<(Tiff, Head)> {
             return Err(unsupported("it was written by Adobe software, which keeps its own preview and metadata consistent: update it there"));
         }
     }
+    // Everything the update appends goes after the end of the file: a strip, tile or value the file says runs past
+    // its end (a copy cut short, a wrong byte count) would then hold the new bytes, read as its own
+    if let Some(&(s, e)) = protected(file, &tiff, head.layout).iter().find(|&&(s, e)| e > file.len() || s > e) {
+        return Err(unsupported(format!(
+            "it says it holds data from byte {s} to {e}, past the end of the file ({} bytes): it may have been cut short",
+            file.len()
+        )));
+    }
     Ok((tiff, head))
 }
 
@@ -389,6 +398,20 @@ fn directory_slot(file: &[u8], l: Layout, offset: u64) -> Option<Span> {
     let start = usize::try_from(offset).ok()?;
     let n = l.directory_count(file, start)?;
     Some((start, start.checked_add(l.directory_len(n))?))
+}
+
+/// The bytes of a preview of ours: its directory, its strips and its out-of-line values.
+fn own_spans(file: &[u8], ifd: &Ifd, l: Layout) -> Vec<Span> {
+    let mut out: Vec<Span> = directory_slot(file, l, ifd.offset).into_iter().collect();
+    out.extend(ifd.entries.iter().filter_map(|e| value_slot(ifd, e.tag, l)));
+    if let (Some(o), Some(c)) = (ifd.u64s(t::STRIP_OFFSETS), ifd.u64s(t::STRIP_BYTE_COUNTS)) {
+        for (o, c) in o.into_iter().zip(c) {
+            if let (Ok(s), Ok(n)) = (usize::try_from(o), usize::try_from(c)) {
+                out.push((s, s.saturating_add(n)));
+            }
+        }
+    }
+    out
 }
 
 /// Every byte range the update must leave alone: the header, every directory but IFD0, every out-of-line
@@ -441,6 +464,13 @@ fn protected(file: &[u8], tiff: &Tiff, l: Layout) -> Vec<Span> {
     out
 }
 
+/// Whether every span of `guarded` holds in `out` what it holds in `file`. A span `file` doesn't hold whole is
+/// never unchanged ([`inspect`] refuses such a file; clipping it to the file's length would excuse exactly the
+/// bytes an update appends there).
+fn untouched(guarded: &[Span], file: &[u8], out: &[u8]) -> bool {
+    guarded.iter().all(|&(s, e)| file.get(s..e).is_some_and(|f| out.get(s..e) == Some(f)))
+}
+
 /// The builder: the original file, rewritten in place where a freed slot is big enough, appended to
 /// (word-aligned) where it is not.
 struct Out {
@@ -453,6 +483,20 @@ struct Out {
 }
 
 impl Out {
+    /// Zero each of `spans` that lies within the original and overlaps nothing in `protected` (what the file still
+    /// references, and what this update wrote in place).
+    fn clear(&mut self, spans: &[Span]) {
+        for &(s, e) in spans {
+            let keep = self.protected.iter().any(|p| overlaps(*p, (s, e)));
+            if s < e
+                && e <= self.original
+                && !keep
+                && let Some(b) = self.bytes.get_mut(s..e)
+            {
+                b.fill(0);
+            }
+        }
+    }
     fn align(&mut self) {
         if self.bytes.len() % 2 == 1 {
             self.bytes.push(0);
@@ -624,6 +668,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     } else {
         none
     };
+    let old_list = list_slot;
     let list_slot = if reuse { list_slot } else { None };
     let (name_slot, version_slot) = old_names.unwrap_or((None, None));
 
@@ -687,11 +732,20 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     let at = l.header_offset_at();
     out.bytes.get_mut(at..at + l.offset_len()).ok_or_else(|| RawError::Corrupt("the header is cut short".into()))?.copy_from_slice(&header_offset);
 
+    // What this update replaced and didn't write over is cleared, so the file keeps no copy of it: a location or
+    // a keyword the user removed must not stay in its bytes, unreferenced (the old IFD0, its XMP packet and SubIFDs
+    // list, every preview of ours). Never a byte the file still references, nor one this update wrote.
+    let mut superseded: Vec<Span> = Vec::new();
+    superseded.extend(l.directory_count(file, head.ifd0).and_then(|n| head.ifd0.checked_add(l.directory_len(n)).map(|end| (head.ifd0, end))));
+    superseded.extend(value_slot(first, t::XMP, l));
+    superseded.extend(old_list);
+    for p in &ours {
+        superseded.extend(own_spans(file, p, l));
+    }
+    out.clear(&superseded);
+
     // the result must read back the way it was built, and nothing the file still references moved
-    let untouched = guarded.iter().all(|&(s, e)| {
-        let e = e.min(file.len());
-        s >= e || out.bytes.get(s..e) == file.get(s..e)
-    });
+    let untouched = untouched(&guarded, file, &out.bytes);
     let check = Tiff::parse(&out.bytes)?;
     let new_first = check.ifds.first().ok_or_else(|| RawError::Corrupt("the rewritten file has no image directory".into()))?;
     let ok = untouched
@@ -1053,5 +1107,126 @@ mod tests {
         }
         assert!(jpeg_frame(&[0xFF, 0xD8, 0xFF]).is_err());
         assert!(jpeg_frame(&[0xFF, 0xD8, 0xFF, 0xC0, 0xFF, 0xFF]).is_err());
+    }
+
+    /// The raw IFD's strip: where its byte count is stored, its start, and the file with that count set to `len`.
+    fn with_strip_len(file: &[u8], len: usize) -> Vec<u8> {
+        let tiff = Tiff::parse(file).expect("parses");
+        let raw_ifd = tiff
+            .all_ifds()
+            .into_iter()
+            .find(|i| i.u32(t::NEW_SUBFILE_TYPE).unwrap_or(0) == 0 && i.contains(t::STRIP_OFFSETS))
+            .expect("a raw IFD with strips");
+        let counts = raw_ifd.get(t::STRIP_BYTE_COUNTS).expect("counts");
+        assert_eq!((counts.count(), counts.field_type().size()), (1, 4), "fixture: one LONG byte count");
+        let at = usize::try_from(counts.offset).unwrap();
+        let mut out = file.to_vec();
+        out[at..at + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        out
+    }
+
+    fn strip_start(file: &[u8]) -> usize {
+        let tiff = Tiff::parse(file).expect("parses");
+        let raw_ifd = tiff.all_ifds().into_iter().find(|i| i.u32(t::NEW_SUBFILE_TYPE).unwrap_or(0) == 0 && i.contains(t::STRIP_OFFSETS)).unwrap();
+        usize::try_from(raw_ifd.u64(t::STRIP_OFFSETS).unwrap()).unwrap()
+    }
+
+    /// A file cut short (an interrupted card or network copy) or with a wrong strip count claims raw data past its
+    /// end. The update appends at the end, so its new bytes would land inside what the strip claims (and read as
+    /// sensor data): such a file is refused, by `check` too. A strip that ends exactly at the end is fine.
+    #[test]
+    fn a_dng_whose_strip_runs_past_its_end_is_refused() {
+        let good = dng(ByteOrder::Little);
+        let start = strip_start(&good);
+        let to_end = good.len() - start;
+        for (claimed, refused) in [(to_end - 1, false), (to_end, false), (to_end + 1, true), (to_end + 4096, true)] {
+            let file = with_strip_len(&good, claimed);
+            assert!(Tiff::parse(&file).is_ok(), "fixture: still parses");
+            let r = update(&file, &jpeg(32, 24), XMP);
+            assert_eq!(
+                r.is_err(),
+                refused,
+                "a strip of {claimed} bytes ending {to_end} bytes into the file: {:?}",
+                r.as_ref().map(|d| d.appended_bytes)
+            );
+            assert_eq!(check(&file).is_err(), refused, "check agrees ({claimed})");
+            if refused {
+                let e = r.err().unwrap().to_string();
+                assert!(e.contains("past the end"), "{e}");
+            }
+        }
+    }
+
+    /// The read-back check compares every span the file still references with the original, and a span the
+    /// original doesn't hold whole is never "unchanged" (it used to be clipped to the original's length, which
+    /// excused exactly the bytes an update appends there).
+    #[test]
+    fn a_span_past_the_original_is_never_unchanged() {
+        let file = b"0123456789".to_vec();
+        let mut out = file.clone();
+        out.extend_from_slice(b"appended");
+        assert!(untouched(&[(0, 10)], &file, &out));
+        assert!(untouched(&[(4, 4)], &file, &out), "an empty span");
+        assert!(!untouched(&[(8, 12)], &file, &out), "a span running past the original");
+        out[3] = b'x';
+        assert!(!untouched(&[(0, 10)], &file, &out));
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    const GPS_PACKET: &[u8] = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="51,30.1234N" exif:GPSLongitude="0,7.5678W"/></rdf:RDF></x:xmpmeta>"#;
+
+    /// A cleared location (or a removed private keyword): the new packet doesn't name it but is longer than the
+    /// old one, so it is appended. The old packet, IFD0 and SubIFDs list it replaces are cleared, so no copy of what
+    /// was removed stays in the file's bytes; nothing the file still uses is touched.
+    #[test]
+    fn an_update_leaves_no_copy_of_what_it_replaced() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let original = write_dng(
+                &raw(),
+                &DngWriteOptions {
+                    compression: DngCompression::Uncompressed,
+                    order,
+                    xmp: Some(String::from_utf8(GPS_PACKET.to_vec()).unwrap()),
+                    ..Default::default()
+                },
+            )
+            .expect("writes");
+            assert!(contains(&original, b"51,30.1234N"), "fixture carries the location");
+            let mut fresh = String::from(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:subject><rdf:Bag>"#,
+            );
+            for i in 0..20 {
+                fresh.push_str(&format!("<rdf:li>keyword {i}</rdf:li>"));
+            }
+            fresh.push_str("</rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>");
+            let done = update(&original, &jpeg(32, 24), fresh.as_bytes()).expect("updates");
+            assert!(done.appended_bytes > 0, "fixture: the packet is appended");
+            let tiff = Tiff::parse(&done.bytes).expect("parses");
+            assert_eq!(tiff.ifds[0].bytes(t::XMP), Some(fresh.as_bytes()));
+            assert!(!contains(&done.bytes, b"51,30.1234N"), "{order:?}: the cleared position is still in the file's bytes");
+            assert_eq!(pixels(&done.bytes), pixels(&original), "{order:?}: the raw is untouched");
+        }
+    }
+
+    /// A second update whose preview no longer fits where the first one's was: the old preview, its directory and
+    /// its values are cleared, not left in the file unreferenced.
+    #[test]
+    fn a_replaced_preview_that_doesnt_fit_is_cleared() {
+        let original = dng(ByteOrder::Little);
+        let small = jpeg(16, 12);
+        let once = update(&original, &small, XMP).expect("first").bytes;
+        assert!(contains(&once, &small));
+        let big = jpeg(64, 48);
+        let twice = update(&once, &big, XMP).expect("second");
+        assert_eq!(twice.replaced_previews, 1);
+        assert!(twice.appended_bytes > 0, "fixture: the new preview is appended");
+        assert!(!contains(&twice.bytes, &small), "the replaced preview is still in the file");
+        assert_eq!(pixels(&twice.bytes), pixels(&original));
+        // and a third, as a reader that follows the file would see it
+        let thrice = update(&twice.bytes, &jpeg(16, 12), XMP).expect("third");
+        assert_eq!(pixels(&thrice.bytes), pixels(&original));
     }
 }
