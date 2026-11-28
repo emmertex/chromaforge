@@ -1,0 +1,41 @@
+# `release` takes only what `main` has tested (docs/ci.md). A PR to `release` is the merge of `main` into
+# `release`; when nothing else rode along, the tree of that merge is the tree of `main`'s tip. Anything
+# else — a fix made on the way, or a `main` that moved since — fails here, before the release is built.
+name: Release source
+
+on:
+  pull_request:
+    branches: [release]
+
+concurrency:
+  group: release-source-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Release source (tree equals main)
+    runs-on: [self-hosted, Linux, X64, lcc]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+      - run: bash .github/scripts/install-gh.sh
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # the checkout is GitHub's merge of the PR into `release`
+          merged=$(git rev-parse 'HEAD^{tree}')
+          main=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.commit.tree.sha')
+          if [ -z "$main" ]; then
+            echo "::error::could not read the tree of main"
+            exit 1
+          fi
+          if [ "$merged" != "$main" ]; then
+            echo "::error::this PR would put tree $merged on release, but main's tip has tree $main. release takes only what main has tested: land the change on main (or merge the newest main into this branch) and try again."
+            exit 1
+          fi
+          echo "::notice::the merged tree $merged is main's tip tree"

@@ -1034,3 +1034,43 @@ fn a_job_with_controls_has_pause_resume_and_a_gear_on_its_row() {
     assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "ai".into() }), "the gear opened its Settings page");
     drop(g);
 }
+
+/// The Export dialog exports the photos it was opened for. It used to send no ids, so whatever was selected at the
+/// click went out (a background import, an agent or a sync changing the selection meanwhile), and its photo count
+/// followed the live selection too.
+#[test]
+fn the_export_dialog_exports_the_photos_it_was_opened_for() {
+    let mut h = demo();
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let w = written.clone();
+    h.app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, _: &[u8]| {
+        w.lock().unwrap().push(p.to_string());
+        Ok(())
+    }));
+    let visible: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (opened_for, later) = (visible[..2].to_vec(), visible[2..5].to_vec());
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": opened_for}}), T);
+    h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
+    h.step();
+    if let Some(crate::state::Dialog::Export { opts, full_size, resize, dir, .. }) = &mut h.app.ui.dialog {
+        opts.destination_mode = lcc_engine::export::DestinationMode::SpecificFolder;
+        *full_size = false;
+        *resize = lcc_engine::export::Resize::long_edge(64);
+        *dir = "/lc-test-out".into();
+    }
+    // the selection changes while the dialog is open
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": later}}), T);
+    h.step();
+    let text = h.painted_text().join("\n").to_lowercase();
+    assert!(text.contains("export 2 photos") && !text.contains("export 3 photos"), "the dialog counts the photos it was opened for:\n{text}");
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()), "the export ends");
+    let stem = |p: &str| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut got: Vec<String> = written.lock().unwrap().iter().map(|p| stem(p)).collect();
+    let mut want: Vec<String> =
+        opened_for.iter().filter_map(|id| h.app.session.catalog.photo(lcc_catalog::PhotoId(*id))).map(|p| stem(&p.file_name)).collect();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "the export wrote the selection at the click, not the photos the dialog was opened for");
+}
