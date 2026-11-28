@@ -220,7 +220,7 @@ fn prepare_upgrade_inner(dir: &Path) -> Result<bool> {
     crate::progress::phase(MigrationPhase::Finishing, 0, 0);
     db.mark_version().map_err(|e| match e {
         CatalogError::Io(e) => CatalogError::Io(format!(
-            "can't upgrade {} from catalog format v{stored} to v{} ({e}). The catalog was left unchanged: free some disk space (or make it writable), then try again",
+            "can't upgrade {} from catalog format v{stored} to v{} ({e}). The catalog was left unchanged: make sure the library's folder can be written to and has free space, then try again",
             db_path.display(),
             crate::journal::VERSION
         )),
@@ -316,7 +316,7 @@ impl Journal {
             report.upgrade_backup = Some(kept);
             db.mark_version().map_err(|e| match e {
                 CatalogError::Io(e) => CatalogError::Io(format!(
-                    "can't upgrade {} from catalog format v{stored} to v{} ({e}). The catalog was left unchanged: free some disk space (or make it writable), then try again",
+                    "can't upgrade {} from catalog format v{stored} to v{} ({e}). The catalog was left unchanged: make sure the library's folder can be written to and has free space, then try again",
                     db_path.display(),
                     crate::journal::VERSION
                 )),

@@ -124,7 +124,7 @@ fn fill(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Re
     );
     let mut f = File::create(to_dir.join(README))?;
     f.write_all(text.as_bytes())?;
-    f.sync_all()?;
+    crate::safe_file::sync_file(&f, false)?;
     crate::safe_file::sync_dir(to_dir);
     Ok(())
 }
@@ -157,7 +157,7 @@ fn copy_verified(src: &Path, dst: &Path, done: u64, total: u64, written: &mut u6
             crate::progress::bytes(done.saturating_add(*written), total);
         }
     }
-    out.sync_all()?;
+    crate::safe_file::sync_file(&out, false)?;
     drop(out);
     if !same_bytes(src, dst)? {
         return Err(io::Error::other(format!("the copy of {} doesn't match it (was it changed meanwhile?)", src.display())));

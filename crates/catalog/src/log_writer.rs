@@ -234,10 +234,8 @@ impl Log {
 }
 
 fn sync_dir(dir: &Path) {
-    // makes a new name durable on POSIX; opening a directory fails on Windows (where NTFS journals it)
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
+    // makes a new name durable on POSIX, with the plain `fsync` fallback of an SMB share
+    crate::safe_file::sync_dir(dir);
 }
 
 fn run(rx: &Receiver<Msg>, progress: &Mutex<Progress>, p: Paths, len: u64) {
