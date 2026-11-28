@@ -82,8 +82,8 @@ fn write_part(file: &mut File, chunk: &[u8]) -> std::io::Result<()> {
 fn content_range(v: &str) -> Option<(u64, Option<u64>)> {
     let rest = v.trim().strip_prefix("bytes")?.trim();
     let (range, total) = rest.split_once('/')?;
-    let start = range.split_once('-')?.0.trim().parse().ok()?;
-    Some((start, total.trim().parse().ok()))
+    let start = crate::http::decimal(range.split_once('-')?.0.trim())?;
+    Some((start, crate::http::decimal(total.trim())))
 }
 
 impl Client {
@@ -161,10 +161,11 @@ impl Client {
 
         // the length the server promised for this response (the framing already rejects a short body; checked
         // again below so a truncated transfer can never be renamed into place)
-        let promised_end = resp.as_ref().and_then(|r| r.header("content-length")?.trim().parse::<u64>().ok()).map(|n| n.saturating_add(have));
+        let promised_end =
+            resp.as_ref().and_then(|r| crate::http::decimal::<u64>(r.header("content-length")?.trim())).map(|n| n.saturating_add(have));
         let total = opts.size.or_else(|| {
             let r = resp.as_ref()?;
-            let len: u64 = r.header("content-length")?.trim().parse().ok()?;
+            let len: u64 = crate::http::decimal(r.header("content-length")?.trim())?;
             Some(len.saturating_add(have))
         });
         if let (Some(t), true) = (total, cap != u64::MAX)

@@ -4950,6 +4950,7 @@ dependencies = [
  "lcc-merge",
  "lcc-meta",
  "lcc-ml",
+ "lcc-net",
  "lcc-onnxrt",
  "lcc-peer",
  "lcc-pipeline",
