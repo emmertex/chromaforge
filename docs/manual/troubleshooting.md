@@ -111,7 +111,9 @@ the keyboard focus, so Return presses it. Things that can go wrong:
   - The previous files are kept as `<file>.update-old` until the new version is up. If it doesn't come up (it
     stops before its window shows), its next start puts the previous files back and starts the previous version;
     the new version's files are then deleted as `<file>.update-failed`. Starting the app again while the new
-    version is still coming up (a large library opening) doesn't count as a failure.
+    version is still coming up (a large library opening) doesn't count as a failure. If a previous file can't be
+    put back (another program, often a virus scanner, holds it), the new version's file stays in its place,
+    nothing is deleted, and the next start tries again.
   - The updater keeps its record of an update in `.<binary>-update.json` beside the program, and leaves a small
     hidden `.<binary>-update.json.lock` there for good.
   - The restart doesn't carry over the command-line arguments the app was started with (`--library`, files to
