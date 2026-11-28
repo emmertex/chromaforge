@@ -41,6 +41,7 @@ impl crate::Session {
     }
 
     /// Queues a notice for the user (an equal one still waiting is not repeated).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn notify(&mut self, n: Notice) {
         log::warn!("{}", n.english());
         if !self.notices.contains(&n) && self.notices.len() < 64 {

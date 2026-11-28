@@ -1949,6 +1949,7 @@ fn develop_reporting_fitted(
 }
 
 /// What [`on_screen`] made.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum OnScreen {
     /// A texture on the window's device, and the histogram.
     Frame(ScreenFrame, Histogram),

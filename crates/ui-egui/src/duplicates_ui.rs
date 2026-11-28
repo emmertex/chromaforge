@@ -290,9 +290,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(finder) = duplicates.as_mut().filter(|f| f.open) else { return };
     let t = Tokens::get(ctx);
     let id = egui::Id::new("find-duplicates");
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut action: Option<Action> = None;
     let mut close = false;
     let mut closed = false;
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut similar = false;
     let mut forget = false;
     let mut compare: Option<usize> = None;

@@ -13,7 +13,6 @@ lcc-brand = { workspace = true }
 lcc-geom = { workspace = true }
 lcc-color = { workspace = true }
 lcc-raster = { workspace = true }
-lcc-meta = { workspace = true }
 lcc-heif = { workspace = true, optional = true }
 serde = { workspace = true }
 bytemuck = { workspace = true }
@@ -32,6 +31,7 @@ moxcms = { workspace = true }
 jxl-oxide = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+lcc-meta = { workspace = true }
 # AVIF decode: clean-room pure-Rust AV1 decoder (no unsafe), the same pin as lcc-video. Native
 # only: it indexes its buffers directly, and on wasm32 (panic = abort) a malformed file could
 # take the page down instead of becoming an error, so the web build refuses AVIF.

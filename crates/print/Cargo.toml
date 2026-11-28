@@ -11,7 +11,6 @@ workspace = true
 [dependencies]
 lcc-codecs = { workspace = true }
 lcc-layout = { workspace = true }
-lcc-net = { workspace = true }
 lcc-pdf = { workspace = true }
 lcc-raster = { workspace = true }
 lcc-text = { workspace = true }
@@ -19,6 +18,9 @@ lcc-winspool = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+lcc-net = { workspace = true }
 
 [dev-dependencies]
 lcc-fuzzkit = { workspace = true }

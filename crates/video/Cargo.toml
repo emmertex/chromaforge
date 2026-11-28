@@ -9,7 +9,6 @@ description = "Video clips (L3): probe, frame reader and poster frames on FilmCr
 workspace = true
 
 [dependencies]
-chrono = { workspace = true, features = ["clock"] }
 lcc-raster = { workspace = true }
 thiserror = { workspace = true }
 
@@ -18,6 +17,7 @@ thiserror = { workspace = true }
 # the Matroska / MPEG-TS / MXF demuxers and each decoder crate are used directly instead (every one is
 # std-only, MIT OR Apache-2.0, no unsafe).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+chrono = { workspace = true, features = ["clock"] }
 filmcraft-color = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }
 filmcraft-frame = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }
 filmcraft-time = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }

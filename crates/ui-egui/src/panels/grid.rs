@@ -287,6 +287,7 @@ impl GridCache {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn publish(&mut self, session: &lcc_engine::Session, ids: &[PhotoId], generation: u64) -> Option<Arc<Vec<DateRun>>> {
         match &self.publish {
             Some((g, r)) if *g == generation => r.clone(),

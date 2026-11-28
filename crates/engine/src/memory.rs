@@ -433,6 +433,7 @@ thread_local! {
 
 /// Run `f` as the I/O job `job` (`None`: as no job), restoring the thread's previous job after,
 /// a panic included.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn with_job<R>(job: Option<std::sync::Arc<crate::io_sched::JobState>>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<std::sync::Arc<crate::io_sched::JobState>>);
     impl Drop for Restore {

@@ -10,6 +10,7 @@ use lcc_geo::TileKey;
 use lcc_geo::tiles::TileServer;
 
 /// Concurrent downloads (OSM's policy asks for few connections).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MAX_INFLIGHT: usize = 4;
 /// Textures kept.
 const MAX_TEXTURES: usize = 384;
@@ -20,6 +21,7 @@ type Key = (String, TileKey);
 type Decoded = Result<(u32, u32, Vec<u8>), String>;
 
 enum Slot {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Loading,
     Ready(egui::TextureHandle, u64),
     Failed(u64),
@@ -27,6 +29,7 @@ enum Slot {
 
 pub struct TileLoader {
     slots: HashMap<Key, Slot>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     tx: Sender<(Key, Decoded)>,
     rx: Receiver<(Key, Decoded)>,
     inflight: usize,

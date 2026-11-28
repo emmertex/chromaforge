@@ -74,6 +74,7 @@ const FEATHER: usize = 6;
 struct Canvas {
     img: Rgb32f,
     /// Pixels past the photo.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     hole: Vec<bool>,
     /// The fill's weight: 1 past the photo, falling to 0 over [`FEATHER`] px into it.
     alpha: Vec<f32>,

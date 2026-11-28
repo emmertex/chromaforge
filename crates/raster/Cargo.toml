@@ -9,7 +9,6 @@ description = "Raster (L0)"
 workspace = true
 
 [dependencies]
-lcc-brand = { workspace = true }
 serde = { workspace = true }
 lcc-geom = { workspace = true }
 lcc-color = { workspace = true }

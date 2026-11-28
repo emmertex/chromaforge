@@ -15,11 +15,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lcc_catalog::{Photo, PhotoId};
+#[cfg(not(target_arch = "wasm32"))]
 use lcc_develop::DevelopSettings;
 use lcc_ml::{
-    CLIP_VIT_B32_ID, Config, Ctx, Device, Download, Encoder, Job, JobError, ModelManifest, Outcome, Preference, Priority, Probe, Queue, RgbImage,
-    Role, Row, Rows, Status, Store, SubmitError, fingerprint, store_file_name, valid_id,
+    CLIP_VIT_B32_ID, Config, Device, Download, Job, ModelManifest, Preference, Probe, Queue, Role, Row, Rows, Status, Store, SubmitError,
+    fingerprint, valid_id,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use lcc_ml::{Ctx, Encoder, JobError, Outcome, Priority, RgbImage, store_file_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -51,29 +54,36 @@ pub const STAGING_DIR: &str = ".downloads";
 const SETTINGS_FILE: &str = "settings.json";
 
 /// Long edge of the preview decoded for CLIP embedding (more than 2× the 224 px input).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const EMBED_PREVIEW_EDGE: usize = 512;
 
 /// Minimum embedded raw preview edge accepted without running the develop pipeline.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MIN_RAW_PREVIEW_EDGE: usize = 224;
 
 /// How often dirty embeddings are flushed to disk while a batch is running.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const SAVE_EVERY: Duration = Duration::from_secs(3);
 
 /// How long the cached model check is reused by per-frame `ml.pump`.
 const MODEL_RECHECK: Duration = Duration::from_secs(1);
 
 /// Rest between photos when `ml.pump` runs at `light` pace.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const LIGHT_REST: Duration = Duration::from_millis(25);
 
 /// Poll interval when `ml.pump` pauses background work.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const PAUSE_POLL: Duration = Duration::from_millis(25);
 
 /// Photos in a row that fail to index, with none indexed between them, before background indexing pauses itself: a
 /// fault that fails every photo (a model or device that can't run here) would otherwise read and decode the whole
 /// library, at full speed, on every start. Resuming (the row's button, `ml.resume`) tries again.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const FAIL_STREAK_PAUSE: u32 = 25;
 
 /// How many failures a session writes to the log with their reason (then every hundredth): enough to say why.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const FAILURES_LOGGED: u32 = 5;
 
 /// Default `topK` when semantic search filters the grid (`library.filter {semantic}` or `search.semantic {filter: true}`).
@@ -85,6 +95,7 @@ pub const DEFAULT_FILTER_THRESHOLD: f32 = 0.25;
 /// Cached text query embedding for an active semantic filter so `drain_ml_results` can refresh
 /// `Session::filter.only` as new photo embeddings finish in the background.
 #[derive(Clone, Debug)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct CachedQuery {
     pub text: String,
     pub tag: String,
@@ -103,6 +114,7 @@ pub(crate) enum Pace {
 }
 
 impl Pace {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn parse(name: Option<&str>) -> Self {
         match name {
             Some("pause") => Self::Pause,
@@ -112,6 +124,7 @@ impl Pace {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::Pause,
@@ -152,6 +165,7 @@ fn write_settings(dir: &Path, settings: &MlSettings) -> Result<(), String> {
 }
 
 /// Output of a photo embedding job on [`Queue`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct EmbedOutput {
     epoch: u64,
     tag: String,
@@ -161,6 +175,7 @@ struct EmbedOutput {
 }
 
 /// Output of a text query embedding job on [`Queue`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct QueryOutput(Vec<f32>);
 
 /// State of an ML model download.
@@ -281,12 +296,14 @@ pub(crate) struct State {
     /// Photos that failed in a row since one was last indexed ([`FAIL_STREAK_PAUSE`]).
     fail_streak: u32,
     /// Failures this session (for [`FAILURES_LOGGED`]).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     failures_seen: u32,
     /// Last time `store` was saved to disk.
     last_saved: Option<web_time::Instant>,
     /// Last time `ml_models_dir` was checked by `ml.pump`.
     last_checked: Option<web_time::Instant>,
     /// Monotonic counter for interactive text query keys.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     query_seq: u64,
     /// Cached text query embedding for live semantic filter updates.
     pub(crate) last_query: Option<CachedQuery>,

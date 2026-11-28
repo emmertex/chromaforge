@@ -16,12 +16,12 @@ cloud = ["dep:lcc-fetch", "dep:png"]
 [dependencies]
 lcc-color = { workspace = true }
 lcc-raster = { workspace = true }
-lcc-brand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 miniz_oxide = { workspace = true }
-log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+lcc-brand = { workspace = true }
+log = { workspace = true }
 lcc-fetch = { workspace = true, optional = true }
 png = { workspace = true, optional = true }

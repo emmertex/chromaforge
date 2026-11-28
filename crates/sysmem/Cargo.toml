@@ -16,4 +16,3 @@ dbg_macro = "warn"
 todo = "warn"
 
 [dependencies]
-lcc-brand = { workspace = true }

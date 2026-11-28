@@ -1852,6 +1852,7 @@ impl Session {
 
     /// No sidecar move is waiting to be repaired: what a background write needs, since only the command path keeps the
     /// repairs' bookkeeping in step with a write.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn no_sidecar_repairs(&self) -> bool {
         self.pending_sidecar_repairs.is_empty() && self.undo.iter().chain(&self.redo).all(|e| e.retry_sidecars.is_empty())
     }

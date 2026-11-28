@@ -11,7 +11,6 @@ chrono = { workspace = true }
 lcc-hash = { workspace = true }
 lcc-geom = { workspace = true }
 lcc-meta = { workspace = true }
-lcc-publish = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
@@ -21,6 +20,7 @@ workspace = true
 # Native only: on wasm32 the client is empty (the web build talks to no servers).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-net = { workspace = true }
+lcc-publish = { workspace = true }
 lcc-credentials = { workspace = true }
 log = { workspace = true }
 

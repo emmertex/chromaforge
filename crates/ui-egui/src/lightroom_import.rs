@@ -9,18 +9,22 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
-use lcc_engine::activity::{Cancel, TaskGuard};
+#[cfg(not(target_arch = "wasm32"))]
+use lcc_engine::activity::Cancel;
+use lcc_engine::activity::TaskGuard;
 use lcc_engine::lightroom_job::{LightroomProgress, LightroomStep};
 use serde_json::{Value, json};
 
 use crate::LccApp;
 
 #[derive(Clone, Copy)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum Kind {
     Inspect,
     Import,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum Message {
     Inspected(Result<Value, String>),
     Prepared(Result<Box<lcc_engine::lightroom_job::PreparedLightroom>, String>),
@@ -138,6 +142,7 @@ impl LightroomTask {
         })
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn cancel(&mut self) {
         self.cancelled = true;
         self.cancel.store(true, Ordering::Relaxed);

@@ -32,6 +32,9 @@ pub mod lock;
 #[cfg(not(target_arch = "wasm32"))]
 mod log_writer;
 pub mod model;
+// Migration progress is reported from the native migration paths (library.rs, upgrade_backup.rs,
+// db.rs); on wasm32 nothing starts a migration, so its internals are unreached.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod progress;
 pub mod query;
 pub mod remote;

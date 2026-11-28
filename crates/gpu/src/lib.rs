@@ -1549,6 +1549,7 @@ pub fn try_render_fitted(
 
 /// The display fit asked of a render: the size the image is drawn at, and where to put the
 /// full-size image too when the caller keeps that (left `None` when no fit was made).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct Fit<'a> {
     pub size: (usize, usize),
     pub full: Option<&'a mut Option<lcc_raster::Rgba8>>,
@@ -1636,8 +1637,8 @@ fn try_render_inner(
     s: &DevelopSettings,
     req: &RenderRequest,
     stages: Option<&StageCache>,
-    mut fit: Option<Fit<'_>>,
-    mut texels: Option<(f32, &mut Vec<u16>)>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut fit: Option<Fit<'_>>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut texels: Option<(f32, &mut Vec<u16>)>,
     #[cfg(not(target_arch = "wasm32"))] mut display: Option<&mut Option<DisplayFrame>>,
 ) -> Result<Rendered, Fallback> {
     #[cfg(not(target_arch = "wasm32"))]

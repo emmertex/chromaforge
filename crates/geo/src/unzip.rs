@@ -6,21 +6,25 @@ use std::io::Read;
 
 use crate::GeoError;
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn u16_at(b: &[u8], i: usize) -> Option<u16> {
     let i2 = i.checked_add(1)?;
     Some(u16::from_le_bytes([*b.get(i)?, *b.get(i2)?]))
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn u32_at(b: &[u8], i: usize) -> Option<u32> {
     let s = b.get(i..i.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn bad(what: &str) -> GeoError {
     GeoError::Invalid(format!("not a readable ZIP archive ({what})"))
 }
 
 /// The contents of the entry whose name ends with `name`, at most `max` bytes.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn extract(zip: &[u8], name: &str, max: u64) -> Result<Vec<u8>, GeoError> {
     // end of central directory: the last "PK\x05\x06" within the final 64 KiB + 22 bytes
     let from = zip.len().saturating_sub(65_557);
