@@ -593,9 +593,9 @@ fn a_dot_dot_through_a_missing_folder_never_replaces_an_original() {
         let (mut s, id, dir, src, original) = library_with_jpeg(&format!("export-dotdot-missing-{case}-{conflict:?}"));
         let o = ExportOptions { naming: "{name}".into(), conflict, ..Default::default() };
         let to = if case == "exact" {
-            Destination { dir: String::new(), exact: Some(dir.join("missing/../IMG_1.jpg").to_string_lossy().into()) }
+            Destination { dir: String::new(), exact: Some(dir.join("missing/../IMG_1.jpg").to_string_lossy().into()), ..Default::default() }
         } else {
-            Destination { dir: dir.join("missing/..").to_string_lossy().into(), exact: None }
+            Destination { dir: dir.join("missing/..").to_string_lossy().into(), exact: None, ..Default::default() }
         };
         let r = disk_batch(&mut s, id, &o, &to);
         assert!(std::fs::read(&src).unwrap() == original, "{case} {conflict:?}: the original was replaced; result {r:?}");
