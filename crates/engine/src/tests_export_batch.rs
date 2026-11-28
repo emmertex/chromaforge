@@ -1,0 +1,135 @@
+//! One export run never writes a second file over one it wrote: within a batch, names that a volume takes for one
+//! file (case, Unicode form), and across the photos and presets of Export with Several Presets.
+
+use std::path::Path;
+
+use lcc_catalog::PhotoId;
+use serde_json::json;
+
+use crate::Session;
+use crate::export::{Conflict, Destination, ExportOptions};
+
+fn jpeg_bytes(seed: u8) -> Vec<u8> {
+    let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8 ^ seed, (y * 7) as u8, seed, 255]);
+    crate::export::encode_image(&img, &ExportOptions::default()).unwrap()
+}
+
+fn import(s: &mut Session, path: &Path) -> PhotoId {
+    let before: std::collections::HashSet<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    s.catalog.photos().map(|p| p.id).find(|id| !before.contains(id)).expect("imported")
+}
+
+/// A name as a case- and normalisation-insensitive volume compares it (written here independently of the code).
+fn folded(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.to_lowercase().nfc().collect()
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> =
+        std::fs::read_dir(dir).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Photos whose names differ only in case (`Harbour.jpg`, `harbour.jpg`) or Unicode form (`Café.jpg` composed and
+/// decomposed), exported in one batch with `{name}` into one folder: four files, under Overwrite (the second of a pair
+/// gets the next free name, as an exact repeat does) and Unique. On APFS, NTFS, exFAT and SMB the pairs used to leave
+/// one file each, every photo reported written.
+#[test]
+fn a_batch_never_writes_two_files_a_volume_takes_for_one() {
+    let dir = lcc_testkit::TempDir::new("lcc-export-fold");
+    let names = [("a", "Harbour.jpg"), ("b", "harbour.jpg"), ("c", "Cafe\u{301}.jpg"), ("d", "Caf\u{e9}.jpg")];
+    let mut s = Session::new().with_fs();
+    let mut ids = Vec::new();
+    for (i, (sub, name)) in names.iter().enumerate() {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+        let src = dir.join(sub).join(name);
+        std::fs::write(&src, jpeg_bytes(40 + i as u8 * 30)).unwrap();
+        ids.push(import(&mut s, &src));
+    }
+    for conflict in [Conflict::Overwrite, Conflict::Unique] {
+        let out = dir.join(format!("out-{conflict:?}"));
+        std::fs::create_dir_all(&out).unwrap();
+        let to = Destination::on_disk(out.to_string_lossy().into(), None);
+        let o = ExportOptions { naming: "{name}".into(), conflict, ..Default::default() };
+        let files = crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &|p| Path::new(p).exists()).unwrap();
+        let reported: Vec<String> = files.iter().filter_map(|f| f["path"].as_str()).map(str::to_string).collect();
+        assert_eq!(reported.len(), 4, "{conflict:?}: {files:?}");
+        let distinct: std::collections::HashSet<String> = reported.iter().map(|p| folded(p)).collect();
+        assert_eq!(distinct.len(), 4, "{conflict:?}: two files of the batch are one file on such a volume: {reported:?}");
+        assert_eq!(files_in(&out).len(), 4, "{conflict:?}: on disk {:?}, reported {reported:?}", files_in(&out));
+        // A later run under Overwrite replaces the first of each pair; the second moves on to the next number that is
+        // free on disk, as the second of two photos with exactly one name always has (pinned as it is: whether
+        // Overwrite should replace the earlier run's numbered file instead is an open question).
+        if conflict == Conflict::Overwrite {
+            let again = crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &|p| Path::new(p).exists()).unwrap();
+            let reported: std::collections::HashSet<String> = again.iter().filter_map(|f| f["path"].as_str()).map(folded).collect();
+            assert_eq!(reported.len(), 4, "{again:?}");
+            assert_eq!(files_in(&out).len(), 6, "{:?}", files_in(&out));
+        }
+    }
+}
+
+fn save_preset(s: &mut Session, name: &str, params: serde_json::Value) {
+    s.execute("export.savePreset", &json!({"name": name, "params": params})).unwrap();
+}
+
+/// Export with Several Presets runs each photo with each preset as its own batch. Its files used to replace each other
+/// under Overwrite: two photos named alike by one preset, or two presets sharing a folder and a naming. Now the run is
+/// one export as far as its own files go.
+#[test]
+fn several_presets_never_replace_another_file_of_the_run() {
+    let dir = lcc_testkit::TempDir::new("lcc-run-presets-taken");
+    // one preset, two photos, a naming that gives both the same name
+    let mut s = Session::with_demo();
+    let one = dir.join("one");
+    save_preset(&mut s, "Fixed", json!({"format": "jpeg", "longEdge": 32, "naming": "fixed", "conflict": "overwrite", "dir": one.to_string_lossy()}));
+    let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let r = s.execute("export.runPresets", &json!({"presetIds": ["Fixed"], "ids": ids})).unwrap();
+    assert_eq!((files_in(&one).len(), r["written"].as_u64()), (2, Some(2)), "{:?} {r}", files_in(&one));
+    // two presets sharing a folder and a naming, one photo
+    let mut s = Session::with_demo();
+    let two = dir.join("two");
+    for (name, edge) in [("A", 32), ("B", 24)] {
+        save_preset(
+            &mut s,
+            name,
+            json!({"format": "jpeg", "longEdge": edge, "naming": "{name}", "conflict": "overwrite", "dir": two.to_string_lossy()}),
+        );
+    }
+    let ids: Vec<u64> = s.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    let r = s.execute("export.runPresets", &json!({"presetIds": ["A", "B"], "ids": ids})).unwrap();
+    assert_eq!((files_in(&two).len(), r["written"].as_u64()), (2, Some(2)), "{:?} {r}", files_in(&two));
+    // run again: A's file is replaced and B's moves on to the next free number, as within one batch (see above)
+    let r = s.execute("export.runPresets", &json!({"presetIds": ["A", "B"], "ids": ids})).unwrap();
+    assert_eq!((files_in(&two).len(), r["written"].as_u64()), (3, Some(2)), "{:?} {r}", files_in(&two));
+}
+
+/// `fallbackDir` (what the desktop sends once it asked for a folder) is the folder of the presets that name none; a
+/// preset with its own folder keeps it. `dir` replaces every preset's folder, as documented.
+#[test]
+fn several_presets_keep_their_own_folders_beside_one_that_names_none() {
+    let dir = lcc_testkit::TempDir::new("lcc-run-presets-folders");
+    let mut s = Session::with_demo();
+    let own = dir.join("own");
+    save_preset(&mut s, "Own", json!({"format": "jpeg", "longEdge": 32, "dir": own.to_string_lossy()}));
+    save_preset(&mut s, "None", json!({"format": "jpeg", "longEdge": 24}));
+    let ids: Vec<u64> = s.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    // without a folder for the preset that names none: refused, nothing written
+    let e = s.execute("export.runPresets", &json!({"presetIds": ["Own", "None"], "ids": ids})).unwrap_err().to_string();
+    assert!(e.contains("fallbackDir"), "{e}");
+    assert!(files_in(&own).is_empty());
+    let asked = dir.join("asked");
+    s.execute("export.runPresets", &json!({"presetIds": ["Own", "None"], "ids": ids, "fallbackDir": asked.to_string_lossy()})).unwrap();
+    assert_eq!((files_in(&own).len(), files_in(&asked).len()), (1, 1), "own {:?}, asked {:?}", files_in(&own), files_in(&asked));
+    // `dir` is one folder for every preset
+    let all = dir.join("all");
+    s.execute("export.runPresets", &json!({"presetIds": ["Own", "None"], "ids": ids, "dir": all.to_string_lossy()})).unwrap();
+    assert_eq!((files_in(&own).len(), files_in(&all).len()), (1, 2), "own {:?}, all {:?}", files_in(&own), files_in(&all));
+    // a bad `fallbackDir` is refused like a bad `dir`
+    for bad in [json!(5), json!(""), json!(["x"])] {
+        assert!(s.execute("export.runPresets", &json!({"presetIds": ["None"], "ids": ids, "fallbackDir": bad})).is_err(), "{bad}");
+    }
+}

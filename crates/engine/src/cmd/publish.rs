@@ -488,7 +488,9 @@ impl Plan {
                     return out;
                 }
                 let r = r.and_then(|x| {
-                    let up = Upload { photo, file_name: &x.file_name, bytes: &x.bytes, sidecars: &x.sidecars, previous: previous.as_deref() };
+                    // (a video clip's movie, which its export keeps in a file)
+                    let bytes = x.contents()?;
+                    let up = Upload { photo, file_name: &x.file_name, bytes: &bytes, sidecars: &x.sidecars, previous: previous.as_deref() };
                     svc.publish(&up).map_err(|e| e.to_string())
                 });
                 match r {

@@ -55,7 +55,7 @@ fn fresh_form(app: &mut LccApp) -> Option<Form> {
     let opened = app.run("dialog.export", json!({})).ok().and(app.ui.dialog.take());
     app.ui.dialog = before;
     match opened {
-        Some(Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir }) => {
+        Some(Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, .. }) => {
             Some(Form { opts, full_size, resize, preset_name, limit_kb, dir })
         }
         _ => None,
@@ -169,7 +169,18 @@ impl Module for ExportModule {
             foot_ui.label(egui::RichText::new(crate::i18n::tr("Exporting…")).color(t.text_dim));
         }
         if b.clicked() {
-            match crate::panels::dialogs::start_export(app, &form.opts, form.full_size, &form.resize, form.limit_kb, &form.dir, &form.preset_name) {
+            // the photos the preview shows now
+            let ids = targets(app);
+            match crate::panels::dialogs::start_export(
+                app,
+                &ids,
+                &form.opts,
+                form.full_size,
+                &form.resize,
+                form.limit_kb,
+                &form.dir,
+                &form.preset_name,
+            ) {
                 Ok(_) => form.preset_name.clear(),
                 Err(e) => app.ui.status = e,
             }

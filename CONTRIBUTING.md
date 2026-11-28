@@ -20,7 +20,8 @@ issue. A checklist row with no issue is named in the PR title instead.
 ## Open a pull request
 
 - **From a fork**, branched from latest `staging`, targeted at `staging` (the default branch; PRs never
-  target `main` directly — batches of `staging` land there together, see [`docs/ci.md`](docs/ci.md)). GitHub merges
+  target `main` directly — batches of `staging` land there together, see [`docs/ci.md`](docs/ci.md); `staging`,
+  `main` and `release` are permanent and never a PR's head). GitHub merges
   only up-to-date branches: when `staging` moves, merge it in, re-run the checks, push.
 - **Template** ([`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)); one change per PR.
 - **Title:** task/checklist id first, as commits do (`LR-IMP-FORMATS: …`), or `Issue #123: …`.

@@ -46,6 +46,9 @@ pub use xmp::{
 };
 pub use xmp_merge::{MergeRules, merge_xmp};
 
+mod exif_carry;
+pub use exif_carry::exif_leaves_out;
+
 use serde::{Deserialize, Serialize};
 
 /// GPS position (WGS 84). Latitude/longitude in signed decimal degrees (north / east positive).

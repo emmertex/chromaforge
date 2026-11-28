@@ -7,7 +7,7 @@
 
 use serde_json::{Value, json};
 
-use crate::export::{CANCELLED, Destination, DestinationMode, ExportOptions, PreparedExport, prepare_batch, run_batch_cancellable};
+use crate::export::{CANCELLED, Destination, DestinationMode, ExportOptions, PreparedExport, TakenNames, prepare_batch, run_batch_sharing};
 
 /// The most presets one run takes.
 pub const MAX_PRESETS: usize = 32;
@@ -98,30 +98,44 @@ fn photo_ids(s: &crate::Session, p: &Value) -> Result<Vec<lcc_catalog::PhotoId>,
     Ok(ids.into_iter().filter(|id| seen.insert(*id)).collect())
 }
 
-/// Set up `export.runPresets {presetIds, ids?, dir?}`: every argument is checked and every recipe's
-/// folder known before anything is decoded or written.
+/// A folder argument `key` of `p`: absent, or a non-empty path.
+fn folder_arg(p: &Value, key: &str) -> Result<Option<String>, String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(d)) if !d.trim().is_empty() => Ok(Some(d.clone())),
+        Some(v) => Err(format!("`{key}` must be a folder path, got {v}")),
+    }
+}
+
+/// Set up `export.runPresets {presetIds, ids?, dir?, fallbackDir?}`: every argument is checked and every recipe's
+/// folder known before anything is decoded or written. `dir` replaces every preset's folder; `fallbackDir` is the
+/// folder of the presets that name none (and export to a specific folder), the others keep their own.
 pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
     let names = preset_names(s, p)?;
     let ids = photo_ids(s, p)?;
-    let dir = match p.get("dir") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(d)) if !d.trim().is_empty() => Some(d.clone()),
-        Some(v) => return Err(format!("`dir` must be a folder path, got {v}")),
-    };
+    let dir = folder_arg(p, "dir")?;
+    let fallback = folder_arg(p, "fallbackDir")?;
     let mut recipes = Vec::with_capacity(names.len());
     for name in &names {
         let mut call = json!({"preset": name});
         if let Some(d) = &dir {
             call["dir"] = json!(d);
         }
-        let params = s.export_params(&call)?;
+        let mut params = s.export_params(&call)?;
+        if dir.is_none()
+            && let Some(d) = &fallback
+            && params.get("dir").and_then(Value::as_str).is_none_or(|f| f.trim().is_empty())
+        {
+            call["dir"] = json!(d);
+            params = s.export_params(&call)?;
+        }
         let opts = ExportOptions::from_params(&params).map_err(|e| format!("preset `{name}`: {e}"))?;
         if opts.add_to_photos {
             return Err(format!("preset `{name}` adds to Apple Photos, which a run of several presets doesn't do; export with it on its own"));
         }
         let folder = params.get("dir").and_then(Value::as_str).unwrap_or("").to_string();
         if folder.trim().is_empty() && opts.destination_mode != DestinationMode::SameAsOriginal {
-            return Err(format!("preset `{name}` names no folder: pass `dir`"));
+            return Err(format!("preset `{name}` names no folder: pass `fallbackDir` (or `dir`, for every preset)"));
         }
         recipes.push(Recipe { name: name.clone(), opts, to: Destination::on_disk(folder, None) });
     }
@@ -163,7 +177,8 @@ impl Prepared {
     }
 
     /// Export photo by photo, each decoded once for all recipes; `progress(done, file)` before each
-    /// photo. A set `cancel` stops it between steps; the files written so far stay.
+    /// photo. A set `cancel` stops it between steps; the files written so far stay. The run is one export as far
+    /// as its own files go: one never replaces another, whichever photo and preset wrote it ([`TakenNames`]).
     pub fn run(self, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(usize, &str)) -> Report {
         use std::sync::atomic::Ordering;
         let Prepared { recipes, steps, failed } = self;
@@ -177,6 +192,7 @@ impl Prepared {
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (mut decodes, photos) = (0, steps.len());
         let mut cancelled = false;
+        let mut taken = TakenNames::default();
         for (done, step) in steps.into_iter().enumerate() {
             progress(done, &step.label);
             if stopped() {
@@ -198,7 +214,7 @@ impl Prepared {
                 }
                 let (Some(r), Some(out)) = (recipes.get(ri), per.get_mut(ri)) else { continue };
                 flag.store(false, Ordering::Relaxed);
-                let res = run_batch_cancellable(
+                let res = run_batch_sharing(
                     vec![item],
                     &r.opts,
                     &r.to,
@@ -207,6 +223,7 @@ impl Prepared {
                     false,
                     &mut |_, _| !stopped(),
                     Some(flag.clone()),
+                    &mut taken,
                 );
                 match res {
                     Ok(files) => out.extend(files),
