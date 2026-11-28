@@ -12,6 +12,9 @@ use crate::{NetError, Url};
 /// How often a blocked read or write wakes up to look at the cancel flag.
 const POLL: Duration = Duration::from_millis(250);
 
+/// Why a TLS stream closed without close_notify is refused.
+const TRUNCATED: &str = "the connection closed without a TLS close_notify, so the response may be cut short; try again";
+
 /// A TCP stream whose reads and writes only return data or a real error: they wait through
 /// socket timeouts, fail with [`NetError::Stalled`] after `stall` without progress and with
 /// [`NetError::Cancelled`] once the flag is raised.
@@ -83,9 +86,11 @@ impl Read for Conn {
         match self {
             Conn::Plain(s) => s.read(buf),
             Conn::Tls(s) => match s.read(buf) {
-                // servers that close without close_notify: treat as end of stream (the body
-                // framing, Content-Length or chunked, still catches truncation)
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(0),
+                // closed without close_notify: anyone on the path can cut a TLS stream at will, so
+                // this is never a clean end. A body with a Content-Length or chunked framing is
+                // complete before any further read, so only a body that runs until the connection
+                // closes (and a response cut before its end) reaches this; `fetch` does the same.
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(NetError::Tls(TRUNCATED.into()).into()),
                 other => other,
             },
         }

@@ -2934,12 +2934,16 @@ mod tests_expand;
 #[cfg(test)]
 mod tests_export;
 #[cfg(test)]
+mod tests_export_batch;
+#[cfg(test)]
 mod tests_export_binning;
 #[cfg(test)]
 mod tests_export_new_files;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_export_video;
+#[cfg(test)]
+mod tests_exported_contents;
 #[cfg(test)]
 mod tests_eye_store;
 #[cfg(test)]
@@ -2992,6 +2996,8 @@ mod tests_import_local;
 mod tests_import_move;
 #[cfg(test)]
 mod tests_import_tab;
+#[cfg(test)]
+mod tests_keyword_export;
 #[cfg(test)]
 mod tests_keyword_list;
 #[cfg(test)]
@@ -3107,6 +3113,9 @@ mod tests_target_params;
 mod tests_timelapse;
 #[cfg(test)]
 mod tests_upright_jobs;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_video_outputs;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_video_posters;

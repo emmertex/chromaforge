@@ -1171,6 +1171,47 @@ sQ6l5HDDBbhGkYuLCq/Hs2w/8suhRANCAATfwLLDsrJ+pxUuCMLz7sTkEYam3ozL\
         (server_cfg, client_cfg)
     }
 
+    /// A body that runs until the connection closes is whole only when the server ends it with a TLS close_notify:
+    /// anyone on the path can cut the TCP stream at will. Pins the guard of 6fd5d9743 (the review's mutant F6
+    /// turned the cut into a clean end with every other test green, as this server used to always send close_notify).
+    #[test]
+    fn a_tls_body_cut_without_close_notify_is_an_error() {
+        let run = |close_notify: bool| {
+            let (server_cfg, client_cfg) = test_tls();
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let (sock, _) = l.accept().unwrap();
+                let conn = rustls::ServerConnection::new(Arc::new(server_cfg)).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, sock);
+                let mut r = BufReader::new(&mut tls);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                // no Content-Length, not chunked: the body ends where the connection does
+                write!(tls, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst half of the mo").unwrap();
+                if close_notify {
+                    tls.conn.send_close_notify();
+                }
+                let _ = tls.flush();
+                let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+            });
+            let cancel = AtomicBool::new(false);
+            let limits = Limits { connect: Duration::from_secs(5), stall: Duration::from_secs(5), cancel: &cancel };
+            let url = Url::parse(&format!("https://localhost:{port}/model.onnx")).unwrap();
+            let r =
+                request_with("GET", &url, &[], None, &limits, Some(client_cfg)).map_err(|(e, _)| e).and_then(|mut r| r.read_to_end(1 << 20, &limits));
+            server.join().unwrap();
+            r
+        };
+        assert_eq!(run(false), Err(HttpError::Tls(TRUNCATED.into())));
+        assert_eq!(run(true), Ok(b"first half of the mo".to_vec()));
+    }
+
     /// A server that reads the upload slowly (a slow uplink: the client's sends wait longer than one cancel tick)
     /// still gets every byte intact. On Windows a socket send that times out may already have sent part of its
     /// data ("the socket state is indeterminate"), so sending it again corrupted the TLS record stream and the
