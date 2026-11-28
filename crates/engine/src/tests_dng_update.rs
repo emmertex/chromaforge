@@ -221,3 +221,107 @@ fn a_dng_removed_while_it_renders_is_not_recreated() {
     assert!(moved.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A tiny Bayer DNG like [`synthetic_dng_with`] whose raw has the orientation `o` (a camera held sideways).
+fn turned_dng(o: lcc_geom::Orientation) -> Vec<u8> {
+    use lcc_raw::*;
+    let raw = decode(&synthetic_dng_with(None, lcc_meta::Metadata::default())).unwrap();
+    write_dng(&RawImage { orientation: o, ..raw }, &DngWriteOptions::default()).unwrap()
+}
+
+/// The photo rendered upright as 8-bit sRGB at a long edge of 256, as the update renders its preview.
+fn upright_render(s: &mut Session, id: lcc_catalog::PhotoId) -> lcc_raster::Rgba8 {
+    let opts = crate::export::ExportOptions::from_json(
+        &json!({"format": "tiff", "tiffCompression": "none", "bitDepth": 8, "longEdge": 256, "colorSpace": "srgb", "metadata": "none"}),
+    );
+    let tiff = crate::export::prepare_export(s, id, &opts, 1).unwrap().run().unwrap().bytes;
+    lcc_codecs::decode(&tiff, lcc_codecs::DecodeOptions::default()).unwrap().to_srgb8()
+}
+
+/// Mean absolute difference per channel of two images of one size (`None` for different sizes).
+fn mean_diff(a: &lcc_raster::Rgba8, b: &lcc_raster::Rgba8) -> Option<f64> {
+    ((a.width, a.height) == (b.width, b.height)).then(|| {
+        // (colour channels only: the alpha is opaque in both)
+        let sum: u64 = a.data.iter().zip(&b.data).flat_map(|(x, y)| x.iter().zip(y).take(3)).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
+        sum as f64 / (a.data.len().max(1) * 3) as f64
+    })
+}
+
+/// A reader turns a DNG's preview by the file's orientation, as it does the raw. The preview is stored turned back by
+/// it, so the app's own reader shows it upright for every orientation (it used to be stored upright and so turned
+/// twice: 32 × 24 shown for a 24 × 32 photo).
+#[test]
+fn the_updated_preview_of_a_turned_dng_shows_upright() {
+    use lcc_geom::Orientation as O;
+    for o in [O::Normal, O::Rotate90, O::Rotate270, O::Rotate180, O::FlipH, O::FlipV, O::Transpose, O::Transverse] {
+        let (mut s, _dir, file) = with_dng("dng-turned", &turned_dng(o));
+        let id = s.catalog.photos().next().unwrap().id;
+        let upright = upright_render(&mut s, id);
+        // fixture: the gradient is not symmetric, so a wrong turn shows
+        assert!(mean_diff(&upright, &upright.oriented(O::Rotate180)).unwrap() > 20.0, "{o:?}: the fixture can't tell turns apart");
+        let r = s.execute("photo.updateDngPreview", &json!({"longEdge": 256})).unwrap();
+        assert_eq!(r["updated"].as_array().map(Vec::len), Some(1), "{o:?}: {r}");
+        let shown = crate::files::embedded_preview_srgb(&std::fs::read(&file).unwrap(), 4096).expect("an embedded preview");
+        let diff = mean_diff(&shown, &upright);
+        assert!(
+            diff.is_some_and(|d| d < 6.0),
+            "{o:?}: the preview the app shows ({}x{}) is not the upright render ({}x{}); mean difference {diff:?}",
+            shown.width,
+            shown.height,
+            upright.width,
+            upright.height
+        );
+        // the result reports the preview as stored, before the file's orientation turns it
+        let stored = (r["updated"][0]["preview"][0].as_u64().unwrap(), r["updated"][0]["preview"][1].as_u64().unwrap());
+        let swapped = o.swaps_axes();
+        assert_eq!(
+            stored,
+            if swapped { (upright.height as u64, upright.width as u64) } else { (upright.width as u64, upright.height as u64) },
+            "{o:?}"
+        );
+    }
+}
+
+/// After the rewrite the catalog describes the file on disk: its size and content hash (Find Missing's size filter,
+/// duplicate detection and Same Content match on them), for the photo and its virtual copies, which share the file.
+/// The SHA-1 is left as it was, as Reload leaves it (what it should be after the bytes change is an open question).
+#[test]
+fn the_catalog_describes_the_rewritten_file() {
+    let (mut s, _dir, file) = with_dng("dng-facts", &synthetic_dng_with(None, lcc_meta::Metadata::default()));
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(id)).expect("a virtual copy").id;
+    let (size_before, sha1_before) = (s.catalog.photo(id).unwrap().file_size, s.catalog.photo(id).unwrap().sha1.clone());
+    let facts = |s: &Session, id| s.catalog.photo(id).map(|p| (p.file_size, p.content_hash.clone()));
+    for long_edge in [256, 1024] {
+        s.execute("photo.updateDngPreview", &json!({"ids": [id.0], "longEdge": long_edge})).unwrap();
+        let on_disk = std::fs::read(&file).unwrap();
+        // as a fresh import would describe it
+        let probe = crate::files::probe_bytes("shot.dng", &on_disk).unwrap();
+        assert_eq!(probe.file_size, on_disk.len() as u64);
+        assert_ne!(probe.file_size, size_before, "fixture: the update changed the file's length");
+        for who in [id, copy] {
+            assert_eq!(facts(&s, who), Some((probe.file_size, probe.content_hash.clone())), "photo {who:?} (long edge {long_edge})");
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().sha1, sha1_before, "the SHA-1 is left as Reload leaves it");
+    }
+    // a duplicate imported on purpose keeps its mark
+    let p = s.catalog.photo(id).unwrap().clone();
+    s.apply_system(lcc_catalog::Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: Some("0:dup7".into()),
+        preview_only: p.preview_only.clone(),
+        preview_checked: p.preview_checked.clone(),
+    })
+    .unwrap();
+    s.execute("photo.updateDngPreview", &json!({"ids": [id.0], "longEdge": 512})).unwrap();
+    let probe = crate::files::probe_bytes("shot.dng", &std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, probe.content_hash.map(|h| format!("{h}:dup7")));
+    // the record follows the file, which no undo takes back
+    let size_now = s.catalog.photo(id).unwrap().file_size;
+    let _ = s.execute("edit.undo", &json!({}));
+    assert_eq!(s.catalog.photo(id).unwrap().file_size, size_now, "an undo put back the old file's size");
+}
