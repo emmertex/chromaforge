@@ -226,23 +226,26 @@ fn applied(d: &CaptureOneDevelop) -> (lcc_develop::DevelopSettings, Vec<String>)
     (lcc_develop::apply_partial(&lcc_develop::DevelopSettings::default(), &p, 1.0), skipped)
 }
 
+/// Only Brightness has a measured scale; the other tone sliders are reported until theirs is (no guessed factor).
 #[test]
-fn tone_sliders_and_clarity_come_across_on_the_apps_scale() {
+fn brightness_comes_across_on_the_apps_scale_and_the_unmeasured_sliders_are_reported() {
     let l = layers(
-        json!({"ZCONTRAST": 20, "ZBRIGHTNESS": "-10", "ZSATURATION": 15, "ZHIGHLIGHTRECOVERY": 60, "ZSHADOWRECOVERY": 40,
-               "ZCLARITY": 30, "ZCLARITYSTRUCTURE": -25, "ZCLARITYMETHOD": 2}),
+        json!({"ZCONTRAST": 20, "ZBRIGHTNESS": "-10", "ZSATURATION": 15, "ZHIGHLIGHTRECOVERY": -60, "ZSHADOWRECOVERY": 40,
+               "ZWHITERECOVERY": -10, "ZBLACKRECOVERY": 10, "ZCLARITY": 30, "ZCLARITYSTRUCTURE": -25, "ZCLARITYMETHOD": 2}),
         json!({"ZCONTRAST": 0, "ZBRIGHTNESS": 0, "ZSATURATION": 0, "ZHIGHLIGHTRECOVERY": 0, "ZSHADOWRECOVERY": 0,
-               "ZCLARITY": 0, "ZCLARITYSTRUCTURE": 0, "ZCLARITYMETHOD": 1}),
+               "ZWHITERECOVERY": 0, "ZBLACKRECOVERY": 0, "ZCLARITY": 0, "ZCLARITYSTRUCTURE": 0, "ZCLARITYMETHOD": 1}),
     );
     let d = develop_of(&l, [6000.0, 4000.0], ("", ""));
-    assert_eq!(d.not_imported, vec!["Clarity method"], "only the method has no equivalent");
+    assert_eq!(d.not_imported, vec!["Clarity", "Clarity method", "Contrast", "High Dynamic Range", "Saturation"]);
+    assert_eq!(d.sliders.keys().collect::<Vec<_>>(), ["light.brightness"]);
     assert!(!d.is_empty());
     let (s, skipped) = applied(&d);
-    assert_eq!(skipped, vec!["Clarity method"]);
-    assert_eq!((s.light.contrast, s.light.brightness), (40.0, -20.0), "Capture One's ±50 doubled");
-    assert_eq!(s.color.saturation, 30.0);
-    assert!(s.light.highlights < 0.0 && s.light.shadows > 0.0, "recovery pulls highlights down and lifts shadows");
-    assert_eq!((s.effects.clarity, s.effects.texture), (30.0, -25.0));
+    assert_eq!(skipped, d.not_imported);
+    assert_eq!(s.light.brightness, -20.0, "Capture One's ±50 doubled; a number written as text is read");
+    // nothing else moved: the unmeasured sliders have no factor yet
+    let others = (s.light.contrast, s.color.saturation, s.light.highlights, s.light.shadows, s.light.whites, s.light.blacks);
+    assert_eq!(others, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+    assert_eq!((s.effects.clarity, s.effects.texture), (0.0, 0.0));
 }
 
 #[test]

@@ -360,11 +360,10 @@ Capture One 16.9.0 on Windows (catalog format 160906).
     relative scale (no matrices for its camera) gets the same change through that scale, which on those cameras
     only approximates Capture One's (the result window says so, with the photo count); a rendered file's white
     balance is not imported.
-  - **Tone and clarity**: `ZCONTRAST`, `ZBRIGHTNESS`, `ZSATURATION` (Capture One's ±50, doubled onto the app's
-    sliders; Brightness is often fractional and not rounded: its scale was checked against Capture One's exports to
-    0.2 of an 8-bit level), High Dynamic Range (`ZHIGHLIGHTRECOVERY` / `ZWHITERECOVERY` pull Highlights / Whites down,
-    `ZSHADOWRECOVERY` / `ZBLACKRECOVERY` lift Shadows / Blacks), `ZCLARITY` → Clarity, `ZCLARITYSTRUCTURE` → Texture
-    (the clarity method has no equivalent and is reported).
+  - **Brightness** (`ZBRIGHTNESS`, −50..50, often fractional) → Brightness doubled, not rounded: the app's slider has
+    Capture One's effect on twice the range (checked against Capture One's exports to 0.2 of an 8-bit level). The
+    other tone sliders (Contrast, Saturation, the High Dynamic Range sliders, Clarity and Structure) are named in the
+    result window until their scales are measured the same way.
   - **Curves** (`ZGRADATIONCURVE`, `…RED`, `…GREEN`, `…BLUE`, `x,y;x,y;…` in 0..1 or 0..255) → the Tone Curve's
     point curves; the luma curve (`…Y`) is reported.
   - **Levels** (`ZLEVELSSHADOW` and `ZLEVELSHIGHLIGHT`: the black and white points; `ZLEVELSTARGETSHADOW` and

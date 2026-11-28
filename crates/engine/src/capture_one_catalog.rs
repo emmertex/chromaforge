@@ -1365,6 +1365,7 @@ mod tests {
         // all of them fit the result window's eight warnings
         assert!(warnings.len() <= 8, "{warnings:?}");
         for line in [
+            "Capture One High Dynamic Range: used on 3 photo(s)",
             "Capture One LCC: used on 2 photo(s)",
             "Capture One Local adjustment layers: used on 1 photo(s)",
             "Capture One White Balance: approximate on 5 photo(s)",

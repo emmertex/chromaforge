@@ -9,12 +9,12 @@
 //! other settings count as the variant's when the adjustment layer (else a style) sets them to something other than
 //! the default.
 //!
-//! Imported so far: exposure, contrast, brightness, saturation, High Dynamic Range (highlight, shadow, white and
-//! black recovery), clarity and structure, levels (per channel, input and output), the curves (RGB, red, green,
+//! Imported so far: exposure, brightness, levels (per channel, input and output), the curves (RGB, red, green,
 //! blue), the orientation and straighten angle, the crop and its aspect, flips and white balance. Every other
 //! setting a variant uses, and any of those whose stored value can't be read, is named in the import report as not
-//! imported. Local adjustment layers are not imported. The ICC profile choice is left out on purpose: photos get
-//! the app's standard camera colour.
+//! imported (Contrast, Saturation, High Dynamic Range and Clarity come back once their scales are measured against
+//! Capture One's own exports). Local adjustment layers are not imported. The ICC profile choice is left out on
+//! purpose: photos get the app's standard camera colour.
 //!
 //! How Capture One writes the values (observed in catalogs written by Capture One 16.x, own design; no Capture One
 //! code or documentation was used):
@@ -25,11 +25,7 @@
 //! - `ZFLIP` 0 none, 1 horizontal, 2 vertical.
 //! - `ZWHITEBALANCE` `r;g;b`: the gains on the camera's raw channels (green 1).
 //! - `ZEXPOSURE` EV.
-//! - `ZCONTRAST`, `ZBRIGHTNESS`, `ZSATURATION` −50..50 (the app's sliders run −100..100: doubled; fractions are
-//!   common in Brightness).
-//! - `ZHIGHLIGHTRECOVERY`, `ZSHADOWRECOVERY`, `ZWHITERECOVERY`, `ZBLACKRECOVERY`: recovery amounts (positive pulls
-//!   highlights and whites down, lifts shadows and blacks), on the app's −100..100 scale.
-//! - `ZCLARITY`, `ZCLARITYSTRUCTURE` −100..100 (structure is the app's Texture); `ZCLARITYMETHOD` has no equivalent.
+//! - `ZBRIGHTNESS` −50..50 (fractions are common; the app's slider runs −100..100 with the same effect: doubled).
 //! - `ZGRADATIONCURVE[RED|GREEN|BLUE]` `x,y;x,y;…`: curve points, 0..1 (0..255 accepted); `…Y` (the luma curve) has
 //!   no equivalent.
 //! - Levels, one text per column with four slots `red;green;blue;master`: `ZLEVELSSHADOW` and `ZLEVELSHIGHLIGHT`
@@ -176,23 +172,11 @@ const TOOLS: &[(&str, &[&str])] = &[
 /// Columns this import reads for itself.
 const IMPORTED: &[&str] = &["ZEXPOSURE", "ZROTATION", "ZFLIP", "ZCROP", "ZCROPASPECTRATIONAME", "ZWHITEBALANCE", "ZLEVELSTARGETENABLE"];
 
-/// Sliders read one to one: column, the app's group and name, factor onto the app's scale.
-const SLIDERS: &[(&str, &str, &str, f64)] = &[
-    ("ZCONTRAST", "light", "contrast", 2.0),
-    ("ZBRIGHTNESS", "light", "brightness", 2.0),
-    ("ZSATURATION", "color", "saturation", 2.0),
-    ("ZHIGHLIGHTRECOVERY", "light", "highlights", -1.0),
-    ("ZSHADOWRECOVERY", "light", "shadows", 1.0),
-    ("ZWHITERECOVERY", "light", "whites", -1.0),
-    ("ZBLACKRECOVERY", "light", "blacks", 1.0),
-    ("ZCLARITY", "effects", "clarity", 1.0),
-    ("ZCLARITYSTRUCTURE", "effects", "texture", 1.0),
-];
-
-/// The sliders of [`SLIDERS`] read as the variant's effective value (the adjustment layer's, else a style's, else the
-/// camera default's), with float noise counting as neutral. Brightness is the one whose scale was measured against
-/// Capture One's own exports (the app's slider has the same effect on twice the range, to 0.2 of an 8-bit level).
-const EFFECTIVE_SLIDERS: &[&str] = &["ZBRIGHTNESS"];
+/// Sliders read one to one: column, the app's group and name, factor onto the app's scale. Only Brightness is here:
+/// its scale was measured against Capture One's own exports (the app's slider has the same effect on twice the
+/// range, to 0.2 of an 8-bit level). Contrast, Saturation, the High Dynamic Range sliders, Clarity and Structure
+/// stay in the report until their scales (and signs) are measured the same way; no guessed factor is applied.
+const SLIDERS: &[(&str, &str, &str, f64)] = &[("ZBRIGHTNESS", "light", "brightness", 2.0)];
 
 /// An exposure this close to 0 EV (a thousandth, finer than the slider's 0.01 step) is none: Capture One's catalogs
 /// hold float noise such as 1e-8 where an exposure was set back to 0.
@@ -379,7 +363,7 @@ fn slider_is_set(v: f64) -> bool {
 fn default_applies(row: &Row) -> bool {
     let number = |column: &str| row.get(column).and_then(number_of);
     number("ZEXPOSURE").is_some_and(exposure_is_set)
-        || EFFECTIVE_SLIDERS.iter().any(|column| number(column).is_some_and(slider_is_set))
+        || SLIDERS.iter().any(|(column, ..)| number(column).is_some_and(slider_is_set))
         || uses_levels(row)
 }
 
@@ -524,15 +508,10 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
     // the columns brought across: never reported
     let mut handled: HashSet<&str> = HashSet::new();
     for (column, group, name, factor) in SLIDERS {
-        if EFFECTIVE_SLIDERS.contains(column) {
-            if let Some(v) = layers.effective(column).and_then(number_of) {
-                if slider_is_set(v) {
-                    d.sliders.insert(format!("{group}.{name}"), (v * factor).clamp(-100.0, 100.0));
-                }
-                handled.insert(column);
+        if let Some(v) = layers.effective(column).and_then(number_of) {
+            if slider_is_set(v) {
+                d.sliders.insert(format!("{group}.{name}"), (v * factor).clamp(-100.0, 100.0));
             }
-        } else if let Some(v) = layers.changed(column).and_then(number_of) {
-            d.sliders.insert(format!("{group}.{name}"), (v * factor).clamp(-100.0, 100.0));
             handled.insert(column);
         }
     }
