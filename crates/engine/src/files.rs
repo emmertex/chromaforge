@@ -1275,7 +1275,7 @@ pub(crate) fn dng_tone_curve(curve: &lcc_raw::profile::ToneCurve) -> Option<lcc_
 }
 
 /// Orientation for an embedded preview: its own EXIF orientation when it has one, else the raw file's.
-fn preview_orientation(raw_bytes: &[u8], jpeg_orientation: u16) -> Orientation {
+pub(crate) fn preview_orientation(raw_bytes: &[u8], jpeg_orientation: u16) -> Orientation {
     if jpeg_orientation > 1 {
         return Orientation::from_exif(jpeg_orientation);
     }
