@@ -1,13 +1,14 @@
-//! What a rendered export's file carries: the capture time the photo states (never the import's file-date guess), and
-//! the watermark the user chose (or no file at all).
+//! What a rendered export's file carries: the capture time the photo states (never the import's file-date guess), the
+//! watermark the user chose (or no file at all), and every metadata field its format can hold (AVIF says what it
+//! can't).
 
 use std::path::Path;
 
-use lcc_catalog::PhotoId;
+use lcc_catalog::{Op, PhotoId};
 use serde_json::json;
 
 use crate::Session;
-use crate::export::{Destination, ExportOptions, Watermark, export_photo};
+use crate::export::{Destination, ExportFormat, ExportOptions, MetadataPolicy, Watermark, export_photo};
 
 fn jpeg_bytes(seed: u8) -> Vec<u8> {
     let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8 ^ seed, (y * 7) as u8, seed, 255]);
@@ -76,4 +77,45 @@ fn an_unreadable_watermark_graphic_refuses_the_export() {
     };
     let to = Destination { dir: out.to_string_lossy().into(), exact: None };
     assert!(crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &|p| Path::new(p).exists()).is_ok());
+}
+
+/// Per rendered format, what the file carries of a photo's metadata under "All": every format that can hold XMP has the
+/// title and keywords; AVIF (the app writes Exif only) has the Exif part and says per file what it left out.
+#[test]
+fn every_format_carries_the_metadata_or_says_what_it_left_out() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.title = "ContentsTitle".into();
+    meta.keywords = vec!["contentskw".into()];
+    meta.copyright = "ContentsCopyright".into();
+    s.catalog.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let mut formats = vec![ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Webp];
+    if cfg!(not(target_arch = "wasm32")) {
+        formats.extend([ExportFormat::Jxl, ExportFormat::Avif]);
+    }
+    for format in formats {
+        let o = ExportOptions { format, metadata: MetadataPolicy::All, resize: Some(crate::export::Resize::long_edge(64)), ..Default::default() };
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        let back = lcc_meta::extract(&e.bytes);
+        assert_eq!(back.copyright.as_deref(), Some("ContentsCopyright"), "{format:?}: the copyright");
+        if format == ExportFormat::Avif {
+            let w = e.warnings.join("\n");
+            assert!(w.contains("AVIF") && w.contains("title") && w.contains("keywords"), "{format:?}: no word of what was left out: {w:?}");
+        } else {
+            assert_eq!((back.title.as_deref(), back.keywords.as_slice()), (Some("ContentsTitle"), &["contentskw".to_string()][..]), "{format:?}");
+            assert!(e.warnings.iter().all(|w| !w.contains("XMP")), "{format:?}: {:?}", e.warnings);
+        }
+    }
+    // an AVIF with nothing beyond what Exif holds says nothing
+    if cfg!(not(target_arch = "wasm32")) {
+        let o = ExportOptions {
+            format: ExportFormat::Avif,
+            metadata: MetadataPolicy::Copyright,
+            resize: Some(crate::export::Resize::long_edge(64)),
+            ..Default::default()
+        };
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        assert!(e.warnings.is_empty(), "{:?}", e.warnings);
+    }
 }

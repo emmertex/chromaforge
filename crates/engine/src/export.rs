@@ -1841,6 +1841,22 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
     r.map(|bytes| (bytes, None)).map_err(|e| e.to_string())
 }
 
+/// The warning for an AVIF file `name` written without metadata the policy included (`meta`): the AVIF writer embeds
+/// Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file. `None` for other formats, or
+/// when nothing was left out.
+fn avif_leaves_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
+    if o.format != ExportFormat::Avif {
+        return None;
+    }
+    let left = lcc_meta::exif_leaves_out(meta?);
+    (!left.is_empty()).then(|| {
+        format!(
+            "{name}: AVIF files hold no XMP metadata, so it was written without its {}; export as JPEG, TIFF, PNG, WebP or JPEG XL to keep them",
+            left.join(", ")
+        )
+    })
+}
+
 /// Apply the same file-size policy to ordinary JPEGs and complete HDR gain map JPEGs: `encode(q)`
 /// is the whole file of `img` at quality q, `fixed` of its bytes (metadata, profile, a gain map)
 /// don't change with q. Returns the file and, with a limit, the quality it was written at.
@@ -2954,6 +2970,8 @@ impl PreparedExport {
                     None => encode_rendered_with_quality(&r, &opts, meta.as_ref())?,
                 };
                 lap("encode", &mut t);
+                let mut warnings = r.warnings.clone();
+                warnings.extend(avif_leaves_out(&opts, meta.as_ref(), &file_name));
                 Ok(Exported {
                     file_name,
                     bytes,
@@ -2962,7 +2980,7 @@ impl PreparedExport {
                     sidecars: Vec::new(),
                     gpu_fallback,
                     limit_quality,
-                    warnings: r.warnings.clone(),
+                    warnings,
                     video_file: None,
                 })
             }
