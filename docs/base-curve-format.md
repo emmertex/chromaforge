@@ -1,8 +1,9 @@
 # Base curve files
 
 A **base curve** replaces the app's base tone (the camera look's tone, or the generic raw curve) for a raw photo
-that selects it. Nothing is bundled with the app: base curves are plain JSON files that you put in a folder, and the
-Base curve selector of the Profile section lists what it finds there.
+that selects it. Two curves come with the app (see "Bundled curves" below); any others are plain JSON files that you
+put in a folder, and the Base curve selector of the Profile section lists what it finds there. In the tool profiles
+Default and Witchcraft the selector is hidden (unless the photo has a curve set); Alchemy shows it.
 
 This is not the Tone Curve tool. The Tone Curve is a point curve you edit on display values after the base tone; a
 base curve is the base tone itself.
@@ -16,6 +17,33 @@ base curve is the base tone itself.
   photo whose selected curve is not in the folder keeps the id, renders with the default base tone and shows a
   warning (also on export); the curve is used again as soon as the file is back.
 - A curve file's *content* is part of the photo's settings hash: replacing the file refreshes previews.
+- A file named like a bundled curve (`Linear.json`, `Soft shoulder.json`) replaces it. The selector marks the curves
+  that come with the app as "built in".
+
+## Bundled curves
+
+Two curves are embedded in the app and installed before the folder's files, so they are there with an empty folder:
+
+- **Linear** — the identity: `[0, 0]`, `[1, 1]` with linear interpolation, input gain 1. The scene's linear values are
+  shown as they are, which is flat and dark; a plain starting point for the tools that follow (Brightness, Levels, the
+  Tone Curve).
+- **Soft shoulder** — a gentle toe, mid-grey about where the app's default raw rendering puts it, and a soft shoulder
+  with headroom above the sensor's white. With `v` the scene value relative to the sensor's white, `n = 1.5`,
+  `G = 4.5` and `V = 3`:
+
+  ```
+  S(u) = u^n / (u^n + 1)
+  y(v) = S(G · v) / S(G · V)
+  ```
+
+  `S` is a saturating power function (a Naka–Rushton curve): `uⁿ` makes the toe, the saturation the shoulder, and the
+  division by `S(G · V)` makes `y(V) = 1`. The file has the input gain `1 / V` (the curve's domain reaches three times the
+  sensor's white, so raising Exposure keeps rolling off instead of clipping), `"extension": "rolloff"`, no
+  `channel_share`, and 33 points at `x = (i / 32)²` (`i = 0 … 32`, denser in the shadows, `x = v / V`) with monotone
+  cubic interpolation. Some values: `y(0.02) = 0.027`, `y(0.18) = 0.43`, `y(0.6) = 0.83`, `y(0.9) = 0.91`, `y(1) = 0.92`,
+  `y(2) = 0.98`.
+
+Both are designed for this app from the formulas above; they are not copies of any other software's curves.
 
 ## Format (version 2)
 
