@@ -118,15 +118,14 @@ Prerelease tags get a manifest too (with `prerelease: true`): the app only offer
 
 ## Builds and artifacts
 
-Release jobs build macOS (Apple silicon, Intel and universal), Windows x64/ARM64, Linux x86_64 (aarch64 paused),
+Release jobs build macOS (Apple silicon and Intel), Windows x64/ARM64, Linux x86_64 (aarch64 paused),
 and the WASM web app. The platform scripts in [`packaging/`](../packaging/) write their outputs to
 `dist/release/` (the full list of files is the README's Downloads section):
 
-- macOS: three app DMGs from one build of each architecture: `-macos-arm64.dmg`, `-macos-x64.dmg` and
-  `-macos-universal.dmg` (both builds). The CLI and the craft-fonts faces are inside the app. The
-  universal image stays while installed copies need it: builds before issue #1228 update only through it
-  (they take any `-macos-universal`, `-macos-aarch64` or `-macos-x86_64` file, so the per-architecture
-  images must never use those two slugs). Dropping it is the maintainer's call and its own change.
+- macOS: two app DMGs, one build of each architecture: `-macos-arm64.dmg` and `-macos-x64.dmg`. The CLI and
+  the craft-fonts faces are inside the app. The universal image was published through 26.48.x (#1269) for
+  builds before issue #1228, which update only through it (they take any `-macos-universal`, `-macos-aarch64`
+  or `-macos-x86_64` file, so the per-architecture images must never use those two slugs).
 - Windows: MSI installer and portable ZIP for each architecture.
 - Linux: AppImage (with its `.AppImage.zsync`), `.deb`, `.rpm`, and `.tar.gz` for each
   architecture (`packaging/linux/package.sh`). Each AppImage embeds
