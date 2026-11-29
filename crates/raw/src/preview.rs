@@ -202,8 +202,18 @@ fn is_mask_or_depth(ifd: &Ifd) -> bool {
         || matches!(ifd.u16(t::PHOTOMETRIC), Some(t::photometric::MASK | PHOTOMETRIC_DEPTH))
 }
 
+/// The JPEG of a preview this app's Update DNG wrote into the file ([`crate::dngupdate`]), if there is one.
+fn own_preview<'a>(bytes: &'a [u8], tiff: &Tiff) -> Option<&'a [u8]> {
+    tiff.all_ifds().into_iter().filter(|i| crate::dngupdate::is_ours(i)).find_map(|i| {
+        let info = i.image().ok()?;
+        let chunk = info.single_chunk(bytes.len() as u64)?;
+        chunk_bytes(bytes, &chunk).filter(|s| is_dct_jpeg(s))
+    })
+}
+
 /// The largest embedded preview, if any: a JPEG, or (DNG 1.7) a JPEG XL file, or for a Hasselblad 3FR / FFF, which
-/// has no JPEG, its uncompressed RGB preview wrapped as a baseline TIFF — all decode with `lcc_codecs::decode`.
+/// has no JPEG, its uncompressed RGB preview wrapped as a baseline TIFF — all decode with `lcc_codecs::decode`. A
+/// preview this app's Update DNG wrote is taken first.
 pub fn embedded_preview(bytes: &[u8]) -> Option<Vec<u8>> {
     preview_covering(bytes, None)
 }
@@ -215,7 +225,8 @@ pub(crate) fn embedded_preview_size(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// The smallest embedded JPEG whose long edge is at least `min_edge` and that looks like a copy of the largest preview
 /// (its aspect ratio within 1 %, so not a letterboxed or cropped thumbnail, and as many colour components, so not a
-/// grey mask or depth map), else [`embedded_preview`]. Only TIFF-based raws keep several: an A7R VI's 1616 × 1080
+/// grey mask or depth map), else [`embedded_preview`]; a preview this app's Update DNG wrote is taken first when
+/// its long edge is at least `min_edge`. Only TIFF-based raws keep several: an A7R VI's 1616 × 1080
 /// preview is 0.3 MB beside its 9984 × 6656 one (5.6 MB), so a stand-in up to 1616 px decodes about a twentieth of the data.
 pub fn embedded_preview_covering(bytes: &[u8], min_edge: u32) -> Option<Vec<u8>> {
     preview_covering(bytes, Some(min_edge))
@@ -284,6 +295,14 @@ fn preview_covering(bytes: &[u8], min_edge: Option<u32>) -> Option<Vec<u8>> {
         found.push(p);
     }
     bound_candidates(&mut found, bytes.len());
+    // the preview Update DNG Preview & Metadata wrote shows the photo as it was edited: it is the one shown whenever
+    // it is large enough for what is asked, even beside a larger camera preview (which shows the photo as shot)
+    if let Some(ours) = own_preview(bytes, &tiff)
+        && found.contains(&ours)
+        && min_edge.is_none_or(|min| jpeg_frame(ours).is_some_and(|(w, h, _)| w.max(h) >= min))
+    {
+        return Some(trim_eoi(ours).to_vec());
+    }
     let largest = found.iter().copied().filter(|s| is_dct_jpeg(s) || is_jxl(s)).max_by_key(|s| s.len());
     let best = min_edge
         .zip(largest)
