@@ -8,7 +8,10 @@
 //! `write_atomic_with`. The v4 store's rewrite and the library's migration renames act on their own files only and
 //! are not callable on an arbitrary name, so they are not in the table. Unix only: the table plants symbolic links.
 
-use std::io::{BufReader, Write};
+use std::io::BufReader;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
 use std::path::Path;
 
 use crate::journal::{MAX_CHECKED_LINE, encode_record, refuse_newer_records_in};
@@ -75,6 +78,8 @@ fn the_stores_atomic_replace_flushes_the_file_and_its_folder() {
     assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, file_and_folder, "safe_file::write_atomic: the file and its folder");
 }
 
+// the writers side by side: their test checks Unix modes and links, so these are Unix only
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Writer {
     StoreData,
@@ -84,11 +89,14 @@ enum Writer {
     SafeWith,
 }
 
+#[cfg(unix)]
 const WRITERS: [Writer; 5] = [Writer::StoreData, Writer::StoreWith, Writer::LogThread, Writer::SafeData, Writer::SafeWith];
+#[cfg(unix)]
 const NAME: &str = "catalog.log";
 
 /// Runs `w` writing `data` as `dir/NAME`; `fail` makes a filling writer fail after its first bytes. The store (and
 /// its log thread) is dropped before returning, so nothing is still being written.
+#[cfg(unix)]
 fn write(w: Writer, dir: &Path, data: &[u8], fail: bool) -> std::io::Result<()> {
     let mut fill = |out: &mut dyn Write| {
         out.write_all(data.get(..2).unwrap_or(data))?;
@@ -122,6 +130,7 @@ fn write(w: Writer, dir: &Path, data: &[u8], fail: bool) -> std::io::Result<()> 
 }
 
 /// The names in `dir`, sorted.
+#[cfg(unix)]
 fn listing(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     v.sort();
