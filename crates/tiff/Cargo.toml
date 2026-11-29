@@ -9,10 +9,10 @@ description = "TIFF/IFD reader and writer (L0)"
 workspace = true
 
 [dependencies]
-lcc-brand = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 lcc-fuzzkit = { workspace = true }
+lcc-testkit = { workspace = true }
 proptest = { workspace = true }

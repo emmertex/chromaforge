@@ -10,13 +10,17 @@ import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 ## Metadata
+- The capture time is written only when the photo states one: a photo with no date of its own, which the library dates by its file at import, is exported without a capture time.
 - **All**, **No camera**, **Copyright**, **Copyright & Contact**, **None**.
-- **Remove location info** strips GPS. An original copied byte for byte is refused when it embeds GPS or place names, or when its metadata cannot be fully checked (a cut-short PNG or WebP, an over-limit XMP packet), with JPEG or TIFF offered instead.
-- The **Metadata** choice holds for **Original** and **DNG** too: the sidecar of an original and the XMP inside a DNG carry only what it includes (the edits always go along). An original whose own file embeds metadata the choice leaves out (its camera, for anything but **All**) is refused rather than copied, with JPEG or TIFF offered instead.
+- Keywords marked not to be included on export (Keyword List ▸ Edit Keyword) are left out of every file an export writes, an Original's sidecar and a DNG included, and of a web gallery's pages.
+- **Original** and **DNG**: the choice applies to the XMP the export writes (an Original's `.xmp` sidecar, the DNG's embedded XMP). The edits go with it under every choice; under **Copyright** only the copyright fields go, under **None** nothing else. An Original's own file is copied as it is, with whatever metadata it already holds.
+- **Remove location info** strips GPS and every place name: sublocation, city, state, country and country code. An original copied byte for byte is refused when it embeds any of them (in Exif, XMP, including the IPTC Extension's Location Created and Location Shown, or IPTC-IIM), or when its metadata cannot be fully checked (a cut-short PNG or WebP, an over-limit XMP packet), with JPEG or TIFF offered instead. A video clip's original is always refused under it: export the clip in another format, which writes a new movie.
+- An original is also refused, with or without **Remove location info**, when its own GPS position lies inside a private saved location (even if the library has since moved the photo elsewhere), or when the library's position was cleared and the file still holds one: a copy of the file would bring it back.
+- **Remove person info** (with **All** or **No camera**): keywords marked as a person, and the keywords containing them, are left out. A Lightroom Classic preset with Remove Person Info imports with it on.
 
 ## Watermarking
 - **Watermark** checkbox with a live preview on the photo.
-- **Style**: **Text** or **Graphic** (an image file).
+- **Style**: **Text** or **Graphic** (an image file). A graphic that can't be read (moved, renamed, or named by a preset made on another computer) stops the export before anything is written; choose it again or turn the watermark off.
 - **Text direction**: **Horizontal text** or **Vertical text** (columns run down, a newline starts the next column to the left; built for Japanese).
 - **Position**: nine anchors in a 3 × 3 grid laid out like the corners, edges and centre they pick; **Rotate** 0°, 90°, 180°, 270°.
 - **Size** (% of short edge), **Opacity**, **Horizontal / Vertical inset**, **Shadow**.

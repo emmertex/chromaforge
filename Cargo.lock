@@ -4801,8 +4801,6 @@ dependencies = [
 name = "lcc-color"
 version = "26.48.2"
 dependencies = [
- "lcc-brand",
- "lcc-geom",
  "proptest",
  "serde",
 ]
@@ -4885,8 +4883,6 @@ dependencies = [
 name = "lcc-develop"
 version = "26.48.2"
 dependencies = [
- "lcc-brand",
- "lcc-color",
  "lcc-fuzzkit",
  "lcc-geom",
  "miniz_oxide 0.8.9",
@@ -4955,6 +4951,7 @@ dependencies = [
  "lcc-merge",
  "lcc-meta",
  "lcc-ml",
+ "lcc-net",
  "lcc-onnxrt",
  "lcc-peer",
  "lcc-pipeline",
@@ -5107,7 +5104,6 @@ dependencies = [
 name = "lcc-geom"
 version = "26.48.2"
 dependencies = [
- "lcc-brand",
  "proptest",
  "serde",
 ]
@@ -5171,7 +5167,6 @@ name = "lcc-heif"
 version = "26.48.2"
 dependencies = [
  "heic-rs",
- "lcc-brand",
  "rayon",
 ]
 
@@ -5289,9 +5284,8 @@ name = "lcc-ml"
 version = "26.48.2"
 dependencies = [
  "candle-core",
- "candle-nn",
  "lcc-brand",
- "lcc-fetch",
+ "lcc-onnxrt",
  "lcc-testkit",
  "log",
  "serde",
@@ -5486,7 +5480,6 @@ dependencies = [
 name = "lcc-raster"
 version = "26.48.2"
 dependencies = [
- "lcc-brand",
  "lcc-color",
  "lcc-geom",
  "libc",
@@ -5531,7 +5524,6 @@ name = "lcc-scenes"
 version = "26.48.2"
 dependencies = [
  "image",
- "lcc-brand",
  "lcc-color",
  "lcc-raster",
  "rayon",
@@ -5589,9 +5581,6 @@ dependencies = [
 [[package]]
 name = "lcc-sysmem"
 version = "26.48.2"
-dependencies = [
- "lcc-brand",
-]
 
 [[package]]
 name = "lcc-testkit"
@@ -5641,8 +5630,8 @@ dependencies = [
 name = "lcc-tiff"
 version = "26.48.2"
 dependencies = [
- "lcc-brand",
  "lcc-fuzzkit",
+ "lcc-testkit",
  "proptest",
  "serde",
  "thiserror 2.0.21",
@@ -5709,7 +5698,6 @@ version = "26.48.2"
 dependencies = [
  "base64",
  "ed25519-dalek 2.2.0",
- "flate2",
  "lcc-brand",
  "lcc-net",
  "lcc-testkit",

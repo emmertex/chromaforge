@@ -18,6 +18,15 @@ pub fn read_exif(bytes: &[u8]) -> Metadata {
     try_read_exif(bytes).unwrap_or_default()
 }
 
+/// Whether an Exif block (as [`read_exif`] takes it) has a GPS latitude or longitude, whether or not
+/// it reads as a position: [`Metadata::gps`] is left empty when a hemisphere ref is missing or not
+/// `N`/`S`/`E`/`W`, but the coordinates are still in the file. A block that can't be parsed says
+/// nothing here (Remove Location's check treats unreadable metadata on its own).
+pub fn exif_has_gps_coordinates(bytes: &[u8]) -> bool {
+    let Ok(tiff) = lcc_tiff::Tiff::parse(strip_exif_header(bytes)) else { return false };
+    tiff.gps().is_some_and(|g| g.value(t::GPS_LATITUDE).is_some() || g.value(t::GPS_LONGITUDE).is_some())
+}
+
 /// Like [`read_exif`] but reports a structurally invalid TIFF header / IFD0.
 pub fn try_read_exif(bytes: &[u8]) -> Result<Metadata, TiffError> {
     try_read_exif_with(bytes, &ParseOptions::default())
@@ -667,6 +676,32 @@ pub(crate) mod tests {
         ifd0.set_child(t::EXIF_IFD, exif);
         ifd0.set_child(t::GPS_IFD, gps);
         TiffWriter::new(order, false).write(&[ifd0]).unwrap()
+    }
+
+    /// Exif text written in Latin-1 (older cameras and software): a "©" in Copyright, Artist and Description is read
+    /// as "©", not turned into U+FFFD (which Update DNG would then write into the original's XMP as the rights).
+    #[test]
+    fn latin1_copyright_artist_and_description_are_read_as_written() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let mut ifd0 = IfdBuilder::new();
+            ifd0.set(t::ARTIST, Value::Ascii("Ren# Dupont".into()));
+            ifd0.set(t::COPYRIGHT, Value::Ascii("# 2009 Ren# Dupont".into()));
+            ifd0.set(t::IMAGE_DESCRIPTION, Value::Ascii("Caf# au lait".into()));
+            let mut file = TiffWriter::new(order, false).write(&[ifd0]).unwrap();
+            // the same text as Latin-1 bytes: '#' stands for the byte the writer can't be given
+            for (at, byte) in [("Ren#", 0xe9u8), ("# 2009", 0xa9), ("Caf#", 0xe9)] {
+                let mut from = 0;
+                while let Some(i) = file[from..].windows(at.len()).position(|w| w == at.as_bytes()) {
+                    let hash = from + i + at.find('#').unwrap();
+                    file[hash] = byte;
+                    from = from + i + 1;
+                }
+            }
+            let m = read_exif(&file);
+            assert_eq!(m.artist.as_deref(), Some("Ren\u{e9} Dupont"), "{order:?}");
+            assert_eq!(m.copyright.as_deref(), Some("\u{a9} 2009 Ren\u{e9} Dupont"), "{order:?}");
+            assert_eq!(m.caption.as_deref(), Some("Caf\u{e9} au lait"), "{order:?}");
+        }
     }
 
     #[test]

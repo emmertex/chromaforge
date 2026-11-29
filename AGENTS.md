@@ -47,6 +47,15 @@ fuzzing guard it afterwards; [docs/ci.md](docs/ci.md)). Merge agent branches one
 `cargo xtask ci --fast` + targeted tests between (two green branches can still conflict). Resuming after a crash:
 check `git status` on staging, `git worktree list`, `staging..HEAD` per worktree; commit small and often.
 
+**Permanent branches:** `staging`, `main` and `release` are never deleted, renamed or force-pushed, and none of
+them is ever the head of a PR except `staging` in the batch PR `staging` → `main` (the repository deletes a merged
+PR's head branch: a PR with head `main` deleted `main` on 2026-11-28). Flow, one direction only:
+PR → `staging` (fast gate, no tests) → batch PR → `main` (full tests) → `release` (packaging only). A fix the full
+gate asks for is a PR to `main`; afterwards bring it back with a throwaway branch
+(`git switch -c sync/main-to-staging-<date> origin/main`, PR to `staging`). Nothing is ever fixed on `release`:
+it takes only what `main` already tested (the "Release source" check compares the trees). Never pass
+`--delete-branch` on a PR whose head is one of the three. [`docs/ci.md`](docs/ci.md).
+
 ## Never crash (outranks features)
 Malformed raw/JPEG/XMP, bad command/control/MCP argument, corrupt catalog/settings, full disk → actionable error,
 never a panic. Never ship a panic path; fix crashes before building on them. This section is the full standard.

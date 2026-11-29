@@ -13,7 +13,8 @@
 //!   either the old or the complete new content is there — never a truncated mix. The content
 //!   goes to a new temp file in the same folder (unique name, `create_new`), is synced to disk and
 //!   renamed over the target; then the folder is synced (POSIX). Any failure removes the temp
-//!   file and leaves the target as it was.
+//!   file and leaves the target as it was. The new file keeps the replaced one's permission bits
+//!   (Unix); see `keep_mode` for what it doesn't keep.
 //! - [`write_atomic_nosync`] is the same temp file + rename without the two syncs, for
 //!   recreatable outputs only: a failed write still removes the temp file and leaves the target as
 //!   it was, but after a power cut the new file may be lost (on some file systems left empty) —
@@ -41,13 +42,19 @@ use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// How many [`full_sync_unsupported`] guards are alive (for tests). Process-wide, so the flushes
+/// made by the catalog's log thread and by the store fail as they would on the share.
+static NO_FULL_SYNC: AtomicUsize = AtomicUsize::new(0);
+/// Every plain `fsync` fallback [`sync_file`] made, on any thread (for tests).
+static PLAIN_FSYNCS_ALL: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static FAIL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     static SYNCS: Cell<u64> = const { Cell::new(0) };
-    static NO_FULL_SYNC: Cell<bool> = const { Cell::new(false) };
     static PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
+    static SPOIL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// How many file and folder syncs this module made **on the calling thread** (for tests: a
@@ -67,7 +74,7 @@ fn counted_sync(f: &File) -> io::Result<()> {
 /// On macOS both are `F_FULLFSYNC`, which an SMB share refuses with ENOTSUP (issue #1407) while a
 /// plain `fsync` works there: that is the fallback. If it fails too, the write fails.
 pub fn sync_file(f: &File, data_only: bool) -> io::Result<()> {
-    let r = if NO_FULL_SYNC.with(Cell::get) {
+    let r = if NO_FULL_SYNC.load(Ordering::Relaxed) > 0 {
         Err(enotsup())
     } else if data_only {
         f.sync_data()
@@ -77,6 +84,7 @@ pub fn sync_file(f: &File, data_only: bool) -> io::Result<()> {
     match r {
         Err(e) if flush_unsupported(&e) => {
             PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+            PLAIN_FSYNCS_ALL.fetch_add(1, Ordering::Relaxed);
             lcc_sysmem::fsync(f)
         }
         r => r,
@@ -100,11 +108,19 @@ pub fn plain_fsyncs_on_this_thread() -> u64 {
     PLAIN_FSYNCS.with(Cell::get)
 }
 
-/// For tests (in any crate): while the guard lives, every full flush [`sync_file`] asks for on
-/// the calling thread fails as on an SMB share mounted by macOS (issue #1407).
+/// How many plain `fsync` fallbacks [`sync_file`] made on any thread (for tests: the log thread's
+/// and the store's flushes are not on the test's thread).
+#[doc(hidden)]
+pub fn plain_fsyncs_in_process() -> u64 {
+    PLAIN_FSYNCS_ALL.load(Ordering::Relaxed)
+}
+
+/// For tests (in any crate): while the guard lives, every full flush [`sync_file`] asks for, on
+/// any thread, fails as on an SMB share mounted by macOS (issue #1407). Other tests running at the
+/// same time get a plain `fsync` too, which is still a flush.
 #[doc(hidden)]
 pub fn full_sync_unsupported() -> NoFullSync {
-    NO_FULL_SYNC.with(|c| c.set(true));
+    NO_FULL_SYNC.fetch_add(1, Ordering::Relaxed);
     NoFullSync(())
 }
 
@@ -114,7 +130,7 @@ pub struct NoFullSync(());
 
 impl Drop for NoFullSync {
     fn drop(&mut self) {
-        NO_FULL_SYNC.with(|c| c.set(false));
+        NO_FULL_SYNC.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -143,6 +159,40 @@ impl Drop for FaultGuard {
     fn drop(&mut self) {
         FAIL_AFTER.with(|c| c.set(None));
     }
+}
+
+/// Fault injection for tests (in any crate): while the returned guard lives, every file this
+/// module writes **on the calling thread** reads back with its first byte changed after it was
+/// written and synced, as from a failing drive or a flaky network volume.
+#[doc(hidden)]
+pub fn spoil_written_files() -> SpoilGuard {
+    SPOIL.with(|c| c.set(true));
+    SpoilGuard(())
+}
+
+/// Ends a [`spoil_written_files`] when dropped.
+#[doc(hidden)]
+pub struct SpoilGuard(());
+
+impl Drop for SpoilGuard {
+    fn drop(&mut self) {
+        SPOIL.with(|c| c.set(false));
+    }
+}
+
+/// Under [`spoil_written_files`]: change the first byte of the file at `path`.
+fn spoil(path: &Path) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !SPOIL.with(Cell::get) {
+        return Ok(());
+    }
+    let mut f = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut b = [0u8; 1];
+    if f.read(&mut b)? == 1 {
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&[!b[0]])?;
+    }
+    Ok(())
 }
 
 /// Counts what is written; fails past an injected limit.
@@ -218,6 +268,8 @@ fn write_temp(path: &Path, sync: Option<&dyn WriteProgress>, fill: &mut dyn FnMu
         if let Some(p) = sync {
             p.flushing(&mut || counted_sync(&f))?;
         }
+        drop(f);
+        spoil(&tmp)?;
         Ok(n)
     })();
     match r {
@@ -253,7 +305,7 @@ fn replace_with(path: &Path, sync: bool, fill: &mut dyn FnMut(&mut dyn Write) ->
     let real = replace_target(path)?;
     let path = real.as_path();
     let (tmp, n) = write_temp(path, sync.then_some(&NoProgress as &dyn WriteProgress), fill)?;
-    if let Err(e) = fs::rename(&tmp, path) {
+    if let Err(e) = keep_mode(&tmp, path).and_then(|()| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -261,6 +313,69 @@ fn replace_with(path: &Path, sync: bool, fill: &mut dyn FnMut(&mut dyn Write) ->
         sync_dir(parent_of(path));
     }
     Ok(n)
+}
+
+/// Replace `path`, an original the user may have no other copy of (Update DNG rewrites a raw in
+/// place), with `data`: as [`write_atomic`], but the synced temp file is read back and must hold
+/// exactly `data` before it is renamed over `path`. When it reads back different (a failing drive,
+/// a flaky network volume) the temp file is removed and `path` is left as it was. The same check
+/// as [`write_new`]'s (issue #134 point 4), for a file that replaces rather than adds one.
+pub fn replace_verified(path: &Path, data: &[u8]) -> io::Result<()> {
+    replace_verified_if(path, data, &mut |_| Ok(true))
+}
+
+/// [`replace_verified`], and only while `path` is still what the caller read: `unchanged` is asked about the file
+/// (the one a symbolic link leads to) right before the rename, after the new file was written and read back, and
+/// the replacement goes ahead only on `Ok(true)`. On `Ok(false)` or an error (a file moved or deleted meanwhile
+/// gives `NotFound`: it is never recreated) the temp file is removed and the file is left as it is. What remains is
+/// the moment between that check and the rename.
+pub fn replace_verified_if(path: &Path, data: &[u8], unchanged: &mut dyn FnMut(&Path) -> io::Result<bool>) -> io::Result<()> {
+    let real = replace_target(path)?;
+    let path = real.as_path();
+    let (tmp, _) = write_temp(path, Some(&NoProgress), &mut |w| w.write_all(data))?;
+    let checked = match keep_mode(&tmp, path).and_then(|()| same_content(&tmp, data, &NoProgress)) {
+        Ok(true) => match unchanged(path) {
+            Ok(true) => fs::rename(&tmp, path),
+            Ok(false) => Err(io::Error::other("it changed while the new file was being made, so it was left as it is now; try again")),
+            Err(e) => Err(e),
+        },
+        Ok(false) => Err(io::Error::other(
+            "the new file read back different from what was written (a failing drive or connection?), so it did not replace the \
+             original, which was left as it was",
+        )),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = checked {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync_dir(parent_of(path));
+    Ok(())
+}
+
+/// Give the temp file `tmp` that is about to replace `path` the permission bits `path` has (Unix): a file the user
+/// made private or read-only stays so. Only the permission bits (`0o777`): set-user-ID, set-group-ID and sticky are
+/// not carried to a file that may belong to whoever replaced it. Nothing to do when `path` doesn't exist (it is
+/// created with the usual mode) and on other systems (Windows refuses to replace a read-only file).
+///
+/// Not kept (yet): extended attributes (macOS Finder tags), ACLs, the owner (only an administrator could set it),
+/// the creation date; and a hard link to the old file keeps the old content, since the new file is renamed over
+/// the name (writing in place would keep the link but lose the all-or-nothing replace).
+fn keep_mode(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let old = match fs::metadata(path) {
+            Ok(m) => m.permissions().mode() & 0o777,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        fs::set_permissions(tmp, fs::Permissions::from_mode(old))
+            .map_err(|e| io::Error::new(e.kind(), format!("can't give the new file the permissions of {} ({e})", path.display())))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (tmp, path);
+    Ok(())
 }
 
 /// The file a replacement of `path` must land on. A symbolic link is written **through**: the
@@ -290,6 +405,18 @@ fn replace_target(path: &Path) -> io::Result<PathBuf> {
 /// the file only appears once it is complete, synced and read back identical.
 pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
     write_new_unique(&mut std::iter::once(path.to_path_buf()), data).map(|_| ())
+}
+
+/// [`write_new`] for an output that can always be made again (an export), so neither synced nor
+/// read back (as [`write_atomic_nosync`]): `data` goes to a temp file, which takes the name `path`
+/// only while it is free ([`publish_new`]). Never replaces a file, also not one that appeared
+/// after the caller looked: `AlreadyExists` then, with that file left as it is.
+pub fn write_new_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
+    let (tmp, _) = write_temp(path, None, &mut |w| w.write_all(data))?;
+    let r = publish_new(&tmp, path);
+    // after a hard link the temp name is a second name of the new file; after a rename it's gone
+    let _ = fs::remove_file(&tmp);
+    r
 }
 
 /// [`write_new`] under the first free name of `candidates` (all in the same folder, e.g.
@@ -390,6 +517,11 @@ fn publish_new_by_rename(tmp: &Path, path: &Path, before_claim: &dyn Fn()) -> io
 }
 
 /// Does the file at `path` hold exactly `data`?
+/// Whether the file at `path` holds exactly `data` (read in 1 MiB pieces, stopping at the first difference).
+pub fn same_content_as(path: &Path, data: &[u8]) -> io::Result<bool> {
+    same_content(path, data, &NoProgress)
+}
+
 fn same_content(path: &Path, data: &[u8], progress: &dyn WriteProgress) -> io::Result<bool> {
     use std::io::Read;
     let mut f = File::open(path)?;
@@ -985,5 +1117,182 @@ mod tests {
         assert!(!same_file_id((7, 42), (8, 42)));
         assert!(!same_file_id((7, 0), (7, 0)), "two files on a volume that reports index 0 are not the same file");
         assert!(!same_file_id((0, 0), (0, 0)));
+    }
+}
+
+/// A file that replaces an original ([`replace_verified`]) or adds one ([`write_new`]) must read back as written
+/// before it takes the name; [`write_atomic`] (catalog files, sidecars) has no such check.
+#[cfg(test)]
+mod read_back_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> lcc_testkit::TempDir {
+        lcc_testkit::TempDir::new(&format!("safe-file-read-back-{tag}"))
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn an_original_is_replaced_by_a_file_that_reads_back_as_written() {
+        let d = scratch("ok");
+        let p = d.path().join("IMG_1.dng");
+        fs::write(&p, b"the original").unwrap();
+        replace_verified(&p, b"the new file").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"the new file");
+        assert_eq!(names(d.path()), ["IMG_1.dng"], "no temp file left");
+    }
+
+    /// The caller's "still what I read" check runs after the new file is written and read back, right before the
+    /// rename, and decides: a changed file is left as it is now, a vanished one is not recreated, and neither keeps
+    /// a temp file.
+    #[test]
+    fn an_original_is_replaced_only_while_the_caller_says_it_is_unchanged() {
+        let d = scratch("unchanged");
+        let p = d.path().join("IMG_1.dng");
+        fs::write(&p, b"the original").unwrap();
+        let mut asked = Vec::new();
+        let e = replace_verified_if(&p, b"the new file", &mut |at| {
+            asked.push(at.to_path_buf());
+            fs::write(at, b"another program's").map(|()| false)
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("changed"), "{e}");
+        assert_eq!(asked, vec![p.clone()], "asked once, about the file itself");
+        assert_eq!(fs::read(&p).unwrap(), b"another program's");
+        assert_eq!(names(d.path()), ["IMG_1.dng"], "no temp file left");
+
+        let e = replace_verified_if(&p, b"the new file", &mut |at| fs::remove_file(at).and_then(|()| fs::metadata(at)).map(|_| true)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        assert!(names(d.path()).is_empty(), "not recreated, no temp file left");
+
+        fs::write(&p, b"the original").unwrap();
+        replace_verified_if(&p, b"the new file", &mut |at| same_content_as(at, b"the original")).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"the new file");
+    }
+
+    #[test]
+    fn an_original_is_left_as_it_was_when_its_replacement_reads_back_different() {
+        let d = scratch("spoiled");
+        let p = d.path().join("IMG_1.dng");
+        fs::write(&p, b"the original").unwrap();
+        let e = {
+            let _spoil = spoil_written_files();
+            replace_verified(&p, b"the new file").expect_err("refused")
+        };
+        assert!(e.to_string().contains("read back different") && e.to_string().contains("left as it was"), "{e}");
+        assert_eq!(fs::read(&p).unwrap(), b"the original");
+        assert_eq!(names(d.path()), ["IMG_1.dng"], "the temp file is removed");
+    }
+
+    /// Issue #134 point 4: a new file that replaces a raw (Convert / Copy as DNG) is read back too.
+    #[test]
+    fn a_new_file_that_reads_back_different_is_not_published() {
+        let d = scratch("new");
+        let p = d.path().join("IMG_1.dng");
+        let e = {
+            let _spoil = spoil_written_files();
+            write_new(&p, b"converted").expect_err("refused")
+        };
+        assert!(e.to_string().contains("reads back different"), "{e}");
+        assert!(names(d.path()).is_empty(), "neither the file nor its temp file is left");
+    }
+
+    #[test]
+    fn a_folder_or_a_dangling_link_is_never_replaced() {
+        let d = scratch("targets");
+        let folder = d.path().join("dir.dng");
+        fs::create_dir(&folder).unwrap();
+        assert!(replace_verified(&folder, b"x").is_err());
+        assert!(folder.is_dir());
+        #[cfg(unix)]
+        {
+            let link = d.path().join("gone.dng");
+            std::os::unix::fs::symlink(d.path().join("nowhere"), &link).unwrap();
+            assert!(replace_verified(&link, b"x").is_err());
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is kept");
+        }
+    }
+}
+
+/// A replaced file keeps its permission bits (Unix): a sidecar or original the user made private (0600) or
+/// read-only (0444) stays so after a save or an Update DNG. What is not kept, by design or for now, is pinned here.
+#[cfg(test)]
+#[cfg(unix)]
+mod mode_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn file(d: &lcc_testkit::TempDir, mode: u32) -> PathBuf {
+        let p = d.path().join("IMG_1.xmp");
+        fs::write(&p, b"old").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_its_permission_bits() {
+        let d = lcc_testkit::TempDir::new("safe-file-mode");
+        for m in [0o600, 0o640, 0o644, 0o664, 0o444, 0o400] {
+            let p = file(&d, m);
+            write_atomic(&p, b"new").unwrap();
+            assert_eq!((fs::read(&p).unwrap(), mode(&p)), (b"new".to_vec(), m), "write_atomic, {m:o}");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(m)).unwrap();
+            replace_verified(&p, b"newer").unwrap();
+            assert_eq!(mode(&p), m, "replace_verified, {m:o}");
+            write_atomic_nosync(&p, b"newest").unwrap();
+            assert_eq!(mode(&p), m, "write_atomic_nosync, {m:o}");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::remove_file(&p).unwrap();
+        }
+    }
+
+    /// Only the permission bits: set-user-ID, set-group-ID and sticky are not carried to the new file (it may
+    /// belong to whoever replaced it).
+    #[test]
+    fn the_special_bits_are_not_carried_over() {
+        let d = lcc_testkit::TempDir::new("safe-file-mode-special");
+        let p = file(&d, 0o644);
+        if fs::set_permissions(&p, fs::Permissions::from_mode(0o4755)).is_err() || mode(&p) != 0o4755 {
+            lcc_testkit::skip!(System, "can't set the set-user-ID bit here");
+        }
+        write_atomic(&p, b"new").unwrap();
+        assert_eq!(mode(&p), 0o755);
+    }
+
+    /// A file that is created (nothing to keep) gets the usual mode, whatever the folder holds.
+    #[test]
+    fn a_new_file_gets_the_usual_mode() {
+        let d = lcc_testkit::TempDir::new("safe-file-mode-new");
+        let _private = file(&d, 0o600);
+        let p = d.path().join("IMG_2.xmp");
+        write_atomic(&p, b"new").unwrap();
+        assert_ne!(mode(&p), 0o600, "not the mode of another file");
+    }
+
+    /// Pinned as it is: a replace is a new file renamed over the old one, so a hard link to the old one keeps the
+    /// old content (the name that was saved to gets the new one). Writing in place would keep the link but lose
+    /// the all-or-nothing replace.
+    #[test]
+    fn a_hard_link_keeps_the_old_content() {
+        let d = lcc_testkit::TempDir::new("safe-file-hard-link");
+        let p = file(&d, 0o644);
+        let link = d.path().join("link.xmp");
+        if fs::hard_link(&p, &link).is_err() {
+            lcc_testkit::skip!(System, "no hard links on this volume");
+        }
+        write_atomic(&p, b"new").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"new");
+        assert_eq!(fs::read(&link).unwrap(), b"old");
+        assert_ne!(fs::metadata(&p).unwrap().ino(), fs::metadata(&link).unwrap().ino());
     }
 }

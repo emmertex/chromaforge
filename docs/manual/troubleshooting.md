@@ -113,7 +113,9 @@ manager handles updates. Things that can go wrong:
   - The previous files are kept as `<file>.update-old` until the new version is up. If it doesn't come up (it
     stops before its window shows), its next start puts the previous files back and starts the previous version;
     the new version's files are then deleted as `<file>.update-failed`. Starting the app again while the new
-    version is still coming up (a large library opening) doesn't count as a failure.
+    version is still coming up (a large library opening) doesn't count as a failure. If a previous file can't be
+    put back (another program, often a virus scanner, holds it), the new version's file stays in its place,
+    nothing is deleted, and the next start tries again.
   - The updater keeps its record of an update in `.<binary>-update.json` beside the program, and leaves a small
     hidden `.<binary>-update.json.lock` there for good.
   - The restart doesn't carry over the command-line arguments the app was started with (`--library`, files to
@@ -121,6 +123,13 @@ manager handles updates. Things that can go wrong:
   - A copy under Program Files, or in a folder it can't write to, gets the zip and its folder shown instead. A copy
     the MSI installed (Windows Installer is asked, for every product that has the app's component) always updates
     through the MSI.
+- A Mac app is replaced in place: the new version is copied beside it, checked (its version, and that this Mac's
+  macOS is recent enough for it: "the new version needs macOS … or later" means the installed version stays),
+  then swapped in. The previous app is kept beside it, hidden as `.<app name>.app.old`, until the new version has
+  started; if the new one doesn't open, rename that folder back to use the previous version.
+- An AppImage update replaces the AppImage this copy runs from, and nothing else. A copy installed another way (a
+  package, a tarball) that was started from another AppImage's terminal or editor is told to install the update
+  the way it was installed.
 - A tarball (Linux riscv64, FreeBSD) is downloaded and its folder shown: quit the app and unpack it over the
   installation yourself.
 - "Check for updates when the app starts" is off until you turn it on (Settings → General, the welcome dialog

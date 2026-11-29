@@ -389,26 +389,13 @@ impl Library {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn library_id(dir: &Path) -> String {
     use std::hash::{Hash, Hasher};
-    let mut cs = lcc_catalog::library::CatalogSettings::load(dir);
-    if let Some(id) = cs.library_id.as_ref().filter(|s| !s.is_empty()) {
-        return id.clone();
-    }
-    let hash = |fresh: bool| {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        dir.hash(&mut h);
-        if fresh {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default().hash(&mut h);
-            std::process::id().hash(&mut h);
-        }
-        format!("{:016x}", h.finish())
-    };
-    let id = hash(true);
-    cs.library_id = Some(id.clone());
-    match cs.save(dir) {
-        Ok(()) => id,
+    match lcc_catalog::library::ensure_library_id(dir) {
+        Ok(id) => id,
         Err(e) => {
             log::warn!("library id: {e}");
-            format!("path-{}", hash(false))
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            dir.hash(&mut h);
+            format!("path-{:016x}", h.finish())
         }
     }
 }
@@ -1061,6 +1048,7 @@ impl Session {
         let frozen = if own_store { serde_json::Map::new() } else { read_frozen(files.as_mut()) };
         let upgraded = upgrade_notice(&report);
         let torn = torn_notice(&report);
+        let unreadable = unreadable_notice(&report);
         self.library = Some(Library {
             dir,
             on_disk,
@@ -1075,7 +1063,13 @@ impl Session {
             forgot_local: None,
             presets_saved,
             view_written,
-            settings_warnings: unlocked_warning(lock.as_ref()).into_iter().chain(upgraded).chain(torn).chain(settings.warnings).collect(),
+            settings_warnings: unlocked_warning(lock.as_ref())
+                .into_iter()
+                .chain(upgraded)
+                .chain(torn)
+                .chain(unreadable)
+                .chain(settings.warnings)
+                .collect(),
             warnings_reported: 0,
             blocked: settings.blocked,
             lock: lock.take(),
@@ -1166,8 +1160,19 @@ impl Session {
                 // a log write failed after earlier changes were handed over (natively the log is
                 // written by a thread of its own): a snapshot now saves them and the queued ones
                 let queued = self.pending_log.len() as u64;
-                if lib.journal.snapshot_with_unlogged(&self.catalog, queued).is_ok() && lib.journal.lost() == 0 {
-                    log::warn!("library: a catalog log write failed; a snapshot saved every change");
+                let before = lib.journal.seq().saturating_add(lib.journal.lost());
+                let snapshot = lib.journal.snapshot_with_unlogged(&self.catalog, queued);
+                // Once the snapshot is durable it holds the queued ops, even when resetting the log after it then
+                // fails (that error is still returned): they are saved, and appending them again would give them
+                // new numbers after the snapshot's, so the next open would replay them a second time (as
+                // `close_library` already knew).
+                if lib.journal.seq() == before.saturating_add(queued) && lib.journal.lost() == 0 {
+                    match snapshot {
+                        Ok(()) => log::warn!("library: a catalog log write failed; a snapshot saved every change"),
+                        Err(e) => log::warn!(
+                            "library: a catalog log write failed; a snapshot saved every change, but the log could not be reset after it ({e})"
+                        ),
+                    }
                     appended = Ok(());
                 }
             }
@@ -1802,6 +1807,26 @@ fn torn_notice(report: &LoadReport) -> Option<String> {
     })
 }
 
+/// What a library whose catalog store holds records this version could not read must tell the user: they are left
+/// out of what the library shows, kept as they are in the store, and the store is not optimised meanwhile (that would
+/// delete them). The likely cause is a version of the app that wrote something this one can't read.
+fn unreadable_notice(report: &LoadReport) -> Option<String> {
+    let n = report.unreadable;
+    (n > 0).then(|| {
+        let what = if n == 1 { "1 record".to_string() } else { format!("{n} records") };
+        format!(
+            "{what} in this library's catalog could not be read, so the photos, collections or other items {} are \
+             left out of what the library shows. {} kept in the catalog as {}, and the catalog is not optimised \
+             while this lasts, because optimising would delete {}. If another version of the app opened this library \
+             recently, open it in that version; otherwise restore the catalog from a backup.",
+            if n == 1 { "it holds" } else { "they hold" },
+            if n == 1 { "It is" } else { "They are" },
+            if n == 1 { "it is" } else { "they are" },
+            if n == 1 { "it" } else { "them" },
+        )
+    })
+}
+
 fn unlocked_warning(lock: Option<&LibraryLock>) -> Option<String> {
     lock.filter(|l| !l.held()).map(|_| {
         "This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
@@ -1856,6 +1881,17 @@ mod resolve_tests {
         let big = torn_notice(&r(6_442_450_941)).unwrap();
         assert!(big.contains("6.4 GB") && big.contains("import them"), "{big}");
         assert!(torn_notice(&r(49_000_000)).unwrap().contains("49 MB"));
+    }
+
+    /// Records the catalog store could not decode are said in plain words at open; a library read whole says nothing.
+    #[test]
+    fn unreadable_catalog_records_are_said_in_plain_words() {
+        let r = |unreadable| LoadReport { unreadable, ..Default::default() };
+        assert!(unreadable_notice(&r(0)).is_none());
+        let one = unreadable_notice(&r(1)).unwrap();
+        assert!(one.starts_with("1 record ") && one.contains("not optimised") && one.contains("backup"), "{one}");
+        let many = unreadable_notice(&r(12)).unwrap();
+        assert!(many.starts_with("12 records ") && many.contains("delete them"), "{many}");
     }
 
     /// `--library <dir>/catalog.snap` failed with the OS's "File exists" (creating a folder over

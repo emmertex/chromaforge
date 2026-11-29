@@ -285,7 +285,7 @@ fn paths(result: &Value) -> Vec<String> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|f| f.get("path").and_then(Value::as_str))
+        .filter_map(lcc_engine::export::FileOutcome::written_path)
         .map(str::to_string)
         .collect()
 }

@@ -721,6 +721,10 @@ pub struct Services {
     /// Save dialog for an exported print template (`.lcprint`).
     pub save_print_template: Option<SaveFile>,
     pub write: Option<WriteFn>,
+    /// Writes a file that must be new ([`lcc_engine::export::write_file_new`] on disk): exports
+    /// under Unique and Skip use it so a file that appears while they run is never replaced.
+    /// None (the web, tests with their own `write`): `write` writes every file.
+    pub write_new: Option<lcc_engine::export::NewFileWrite>,
     /// Thread-safe writer: with it, UI-started exports run in the background (desktop only).
     pub write_shared: Option<SharedWrite>,
     /// PNG encoder (the host links an image encoder; the UI crate stays codec-free).
@@ -1156,6 +1160,7 @@ pub struct LccApp {
     pub export_preview_hdr: Option<egui::TextureId>,
     /// The last GPU event told (`lcc_gpu::events_after`: the graphics card stopped
     /// responding, was restarted …).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     gpu_event_seen: u64,
     /// The window's size last frame: a resize asks the GPU's batch work (exports) to make room.
     last_screen: egui::Vec2,

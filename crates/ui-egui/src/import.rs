@@ -2655,6 +2655,7 @@ pub(crate) fn preset_stack_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mut 
 /// Start the Auto Import a `library.autoImportScan` result `r` asks for, or, when another import
 /// took `app.import` meanwhile, release the files the scan marked as tried so the next scan offers
 /// them again rather than dropping them until a Synchronize Folder (#1302).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn auto_import_take(app: &mut LccApp, r: &Value) {
     let Some(mut params) = r.get("import").cloned() else { return };
     let paths: Vec<String> =

@@ -1,0 +1,3 @@
+## Fixes
+
+- **`net` gets `fetch`'s fixes:** the HTTP client behind Immich, plug-ins, the map, IPPS printing and the updater now bounds the name lookup by the connect timeout and lets Cancel stop it (as model downloads do since #1532), shares one connect deadline across a host's addresses, uses non-blocking sockets instead of socket timeouts (a timed-out send on Windows may already have sent part of its data), resolves a redirect's `Location` as RFC 3986 says (dot segments, query-only and empty references, other schemes refused), and reads the numbers a server sends (status, `Content-Length`, chunk sizes, `Content-Range`, a URL's port) as digits only. `fetch` reads the status code the same way. A test runs both stacks on the same URLs, redirects and hostile responses.

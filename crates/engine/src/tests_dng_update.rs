@@ -102,3 +102,226 @@ fn files_it_must_not_touch_are_left_byte_for_byte() {
     assert_eq!(std::fs::read(&file).unwrap(), cut);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A new file that doesn't read back as written (a failing drive, a flaky network volume) never replaces the
+/// original: the photo is reported failed and the DNG is left byte for byte as it was.
+#[test]
+fn a_dng_whose_new_file_reads_back_different_is_left_as_it_was() {
+    let original = synthetic_dng_with(None, lcc_meta::Metadata::default());
+    let (mut s, dir, file) = with_dng("dng-update-read-back", &original);
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    let r = {
+        let _spoil = lcc_catalog::safe_file::spoil_written_files();
+        s.execute("photo.updateDngPreview", &json!({}))
+    };
+    let e = r.expect_err("a single photo that failed is an error");
+    assert!(e.to_string().contains("read back different"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), original, "the original is left byte for byte");
+    // with the volume working again, the same update goes through
+    let ok = s.execute("photo.updateDngPreview", &json!({})).unwrap();
+    assert_eq!(ok["updated"].as_array().map(Vec::len), Some(1), "{ok}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A virtual copy shares its master's file; its edits live only in the catalog. Updating it must not write the
+/// copy's XMP and render into the master's original (every other writer of files refuses virtual copies): the copy
+/// is skipped with the reason, and with only copies selected the command is not available.
+#[test]
+fn a_virtual_copy_never_writes_into_its_masters_dng() {
+    let (mut s, dir, file) = with_dng("dng-update-copy", &synthetic_dng_with(None, lcc_meta::Metadata::default()));
+    let master = s.catalog.photos().next().unwrap().id;
+    s.execute("photo.virtualCopy", &json!({"ids": [master.0]})).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(master)).expect("a virtual copy").id;
+    s.execute("photo.rate", &json!({"ids": [copy.0], "rating": 5})).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    // named: refused, the file untouched
+    let e = s.execute("photo.updateDngPreview", &json!({"ids": [copy.0]})).unwrap_err().to_string();
+    assert!(e.contains("virtual copy"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the master's DNG is left byte for byte");
+    // selected: the menu item is not available
+    s.selection.ids = vec![copy];
+    s.selection.active = Some(copy);
+    let e = s.execute("photo.updateDngPreview", &json!({})).unwrap_err();
+    assert!(matches!(e, crate::EngineError::Disabled(..)), "{e:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    // master and copy together: the master's own edit is written, once; the copy is skipped
+    s.execute("photo.rate", &json!({"ids": [master.0], "rating": 2})).unwrap();
+    let r = s.execute("photo.updateDngPreview", &json!({"ids": [master.0, copy.0]})).unwrap();
+    let ids = |k: &str| r[k].as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!((ids("updated"), ids("skipped"), ids("failed")), (vec![master.0], vec![copy.0], vec![]), "{r}");
+    assert!(r["skipped"][0]["reason"].as_str().unwrap().contains("virtual copy"), "{r}");
+    let xmp = xmp_of(&std::fs::read(&file).unwrap());
+    assert!(xmp.contains("Rating=\"2\"") || xmp.contains("<xmp:Rating>2<"), "the master's rating: {xmp}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two catalog records of one file (whatever made them) rewrite it once: the first named; the other is skipped.
+#[test]
+fn one_file_is_updated_once_however_many_photos_name_it() {
+    let (mut s, dir, _file) = with_dng("dng-update-same-file", &synthetic_dng_with(None, lcc_meta::Metadata::default()));
+    let first = s.catalog.photos().next().unwrap().id;
+    let mut twin = (**s.catalog.photo(first).unwrap()).clone();
+    twin.id = s.catalog.alloc_photo_id();
+    let second = twin.id;
+    s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(twin) }).unwrap();
+    let r = s.execute("photo.updateDngPreview", &json!({"ids": [first.0, second.0]})).unwrap();
+    assert_eq!(r["updated"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["skipped"][0]["id"].as_u64(), Some(second.0), "{r}");
+    assert!(r["skipped"][0]["reason"].as_str().unwrap().contains("same file"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Run the update of the one photo in `s` while `meanwhile` happens to its file (another program, during the render).
+fn update_while(s: &mut Session, meanwhile: impl Fn(&std::path::Path) + 'static) -> crate::Result<Value> {
+    crate::dng_update::WHILE_RENDERING.with(|h| *h.borrow_mut() = Some(Box::new(meanwhile)));
+    let r = s.execute("photo.updateDngPreview", &json!({}));
+    crate::dng_update::WHILE_RENDERING.with(|h| *h.borrow_mut() = None);
+    r
+}
+
+/// Another program changes the DNG while its preview renders, keeping its size and modification time (as
+/// `exiftool -P` does, or within a volume's timestamp granularity): the update leaves that program's change alone.
+/// (Length and modification time alone used to be the check; removing it failed no test.)
+#[test]
+fn a_dng_changed_while_it_renders_is_left_alone_even_at_the_same_size_and_time() {
+    let original = synthetic_dng_with(None, lcc_meta::Metadata::default());
+    let (mut s, dir, file) = with_dng("dng-update-changed", &original);
+    let theirs = {
+        let mut b = original.clone();
+        let last = b.len() - 1;
+        b[last] ^= 0xff;
+        b
+    };
+    let edit = theirs.clone();
+    let e = update_while(&mut s, move |p| {
+        let mtime = std::fs::metadata(p).unwrap().modified().unwrap();
+        std::fs::write(p, &edit).unwrap();
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(mtime).unwrap();
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("changed"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), theirs, "the other program's change is kept");
+    // a plain change (another length) too
+    let longer = [original.as_slice(), b"more"].concat();
+    let edit = longer.clone();
+    assert!(update_while(&mut s, move |p| std::fs::write(p, &edit).unwrap()).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), longer);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A DNG moved or deleted while its preview renders is not brought back at its old path.
+#[test]
+fn a_dng_removed_while_it_renders_is_not_recreated() {
+    let (mut s, dir, file) = with_dng("dng-update-removed", &synthetic_dng_with(None, lcc_meta::Metadata::default()));
+    let moved = dir.join("moved.dng");
+    let to = moved.clone();
+    let e = update_while(&mut s, move |p| std::fs::rename(p, &to).unwrap()).unwrap_err();
+    assert!(!file.exists(), "the file was recreated at its old path: {e}");
+    assert!(moved.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tiny Bayer DNG like [`synthetic_dng_with`] whose raw has the orientation `o` (a camera held sideways).
+fn turned_dng(o: lcc_geom::Orientation) -> Vec<u8> {
+    use lcc_raw::*;
+    let raw = decode(&synthetic_dng_with(None, lcc_meta::Metadata::default())).unwrap();
+    write_dng(&RawImage { orientation: o, ..raw }, &DngWriteOptions::default()).unwrap()
+}
+
+/// The photo rendered upright as 8-bit sRGB at a long edge of 256, as the update renders its preview.
+fn upright_render(s: &mut Session, id: lcc_catalog::PhotoId) -> lcc_raster::Rgba8 {
+    let opts = crate::export::ExportOptions::from_json(
+        &json!({"format": "tiff", "tiffCompression": "none", "bitDepth": 8, "longEdge": 256, "colorSpace": "srgb", "metadata": "none"}),
+    );
+    let tiff = crate::export::prepare_export(s, id, &opts, 1).unwrap().run().unwrap().bytes;
+    lcc_codecs::decode(&tiff, lcc_codecs::DecodeOptions::default()).unwrap().to_srgb8()
+}
+
+/// Mean absolute difference per channel of two images of one size (`None` for different sizes).
+fn mean_diff(a: &lcc_raster::Rgba8, b: &lcc_raster::Rgba8) -> Option<f64> {
+    ((a.width, a.height) == (b.width, b.height)).then(|| {
+        // (colour channels only: the alpha is opaque in both)
+        let sum: u64 = a.data.iter().zip(&b.data).flat_map(|(x, y)| x.iter().zip(y).take(3)).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
+        sum as f64 / (a.data.len().max(1) * 3) as f64
+    })
+}
+
+/// A reader turns a DNG's preview by the file's orientation, as it does the raw. The preview is stored turned back by
+/// it, so the app's own reader shows it upright for every orientation (it used to be stored upright and so turned
+/// twice: 32 × 24 shown for a 24 × 32 photo).
+#[test]
+fn the_updated_preview_of_a_turned_dng_shows_upright() {
+    use lcc_geom::Orientation as O;
+    for o in [O::Normal, O::Rotate90, O::Rotate270, O::Rotate180, O::FlipH, O::FlipV, O::Transpose, O::Transverse] {
+        let (mut s, _dir, file) = with_dng("dng-turned", &turned_dng(o));
+        let id = s.catalog.photos().next().unwrap().id;
+        let upright = upright_render(&mut s, id);
+        // fixture: the gradient is not symmetric, so a wrong turn shows
+        assert!(mean_diff(&upright, &upright.oriented(O::Rotate180)).unwrap() > 20.0, "{o:?}: the fixture can't tell turns apart");
+        let r = s.execute("photo.updateDngPreview", &json!({"longEdge": 256})).unwrap();
+        assert_eq!(r["updated"].as_array().map(Vec::len), Some(1), "{o:?}: {r}");
+        let shown = crate::files::embedded_preview_srgb(&std::fs::read(&file).unwrap(), 4096).expect("an embedded preview");
+        let diff = mean_diff(&shown, &upright);
+        assert!(
+            diff.is_some_and(|d| d < 6.0),
+            "{o:?}: the preview the app shows ({}x{}) is not the upright render ({}x{}); mean difference {diff:?}",
+            shown.width,
+            shown.height,
+            upright.width,
+            upright.height
+        );
+        // the result reports the preview as stored, before the file's orientation turns it
+        let stored = (r["updated"][0]["preview"][0].as_u64().unwrap(), r["updated"][0]["preview"][1].as_u64().unwrap());
+        let swapped = o.swaps_axes();
+        assert_eq!(
+            stored,
+            if swapped { (upright.height as u64, upright.width as u64) } else { (upright.width as u64, upright.height as u64) },
+            "{o:?}"
+        );
+    }
+}
+
+/// After the rewrite the catalog describes the file on disk: its size and content hash (Find Missing's size filter,
+/// duplicate detection and Same Content match on them), for the photo and its virtual copies, which share the file.
+/// The SHA-1 is left as it was, as Reload leaves it (what it should be after the bytes change is an open question).
+#[test]
+fn the_catalog_describes_the_rewritten_file() {
+    let (mut s, _dir, file) = with_dng("dng-facts", &synthetic_dng_with(None, lcc_meta::Metadata::default()));
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(id)).expect("a virtual copy").id;
+    let (size_before, sha1_before) = (s.catalog.photo(id).unwrap().file_size, s.catalog.photo(id).unwrap().sha1.clone());
+    let facts = |s: &Session, id| s.catalog.photo(id).map(|p| (p.file_size, p.content_hash.clone()));
+    for long_edge in [256, 1024] {
+        s.execute("photo.updateDngPreview", &json!({"ids": [id.0], "longEdge": long_edge})).unwrap();
+        let on_disk = std::fs::read(&file).unwrap();
+        // as a fresh import would describe it
+        let probe = crate::files::probe_bytes("shot.dng", &on_disk).unwrap();
+        assert_eq!(probe.file_size, on_disk.len() as u64);
+        assert_ne!(probe.file_size, size_before, "fixture: the update changed the file's length");
+        for who in [id, copy] {
+            assert_eq!(facts(&s, who), Some((probe.file_size, probe.content_hash.clone())), "photo {who:?} (long edge {long_edge})");
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().sha1, sha1_before, "the SHA-1 is left as Reload leaves it");
+    }
+    // a duplicate imported on purpose keeps its mark
+    let p = s.catalog.photo(id).unwrap().clone();
+    s.apply_system(lcc_catalog::Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: Some("0:dup7".into()),
+        preview_only: p.preview_only.clone(),
+        preview_checked: p.preview_checked.clone(),
+    })
+    .unwrap();
+    s.execute("photo.updateDngPreview", &json!({"ids": [id.0], "longEdge": 512})).unwrap();
+    let probe = crate::files::probe_bytes("shot.dng", &std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, probe.content_hash.map(|h| format!("{h}:dup7")));
+    // the record follows the file, which no undo takes back
+    let size_now = s.catalog.photo(id).unwrap().file_size;
+    let _ = s.execute("edit.undo", &json!({}));
+    assert_eq!(s.catalog.photo(id).unwrap().file_size, size_now, "an undo put back the old file's size");
+}

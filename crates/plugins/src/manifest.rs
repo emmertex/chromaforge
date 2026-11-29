@@ -347,6 +347,14 @@ pub fn parse_version(v: &str) -> std::result::Result<semver::Version, String> {
     semver::Version::parse(v).map_err(|e| format!("version {v:?} is not semver ({e}): {form}"))
 }
 
+/// How plug-in version `a` orders against `b`: by semver precedence, so build metadata (`+build`)
+/// never makes one version newer or older than another (`1.3.0+rebuild` is `1.3.0`), and a
+/// pre-release comes before its release. Every "newer", "same" or "older" decision (the update
+/// feed, the marketplace, the install check) asks this one function.
+pub fn version_order(a: &semver::Version, b: &semver::Version) -> std::cmp::Ordering {
+    a.cmp_precedence(b)
+}
+
 /// At most 64 characters of `s`, for messages about hostile input.
 fn short(s: &str) -> String {
     s.chars().take(64).collect()
