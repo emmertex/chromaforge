@@ -1830,6 +1830,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A Capture One catalog is the only source of its photos: a sidecar next to an original (another editor's rating,
+    /// title and develop settings) reaches nothing, however the catalog is imported, and no line about sidecars that
+    /// differ from the catalog is made.
+    #[test]
+    fn a_capture_one_import_reads_no_xmp_sidecar() {
+        let dir = std::env::temp_dir().join(format!("c1-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Originals")).unwrap();
+        std::fs::write(dir.join("Originals").join("a.NEF"), b"original").unwrap();
+        // what another editor wrote: a rating, a title and a creator, and develop settings
+        std::fs::write(
+            dir.join("Originals").join("a.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""
+ xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+ xmp:Rating="5" crs:Exposure2012="+1.50" crs:HasSettings="True"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">Sidecar title</rdf:li></rdf:Alt></dc:title>
+ <dc:creator><rdf:Seq><rdf:li>Sidecar creator</rdf:li></rdf:Seq></dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(
+            &db,
+            sqlite(&[
+                ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZISRELATIVE": 1, "ZRELATIVEPATH": "./Originals"})]),
+                (
+                    "ZIMAGE",
+                    vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                        "ZCAMERA_MAKE": "EXAMPLE CORP", "ZCAMERA_MODEL": "EXAMPLE X1"})],
+                ),
+                ("ZVARIANT", vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "a", "ZADJUSTMENTLAYER": 101})]),
+                ("ZVARIANTMETADATA", vec![json!({"Z_PK": 1, "ZLAYER": 101, "ZBASIC_RATING": 2})]),
+                (
+                    "ZENTITIES",
+                    vec![
+                        json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}),
+                        json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"}),
+                        json!({"Z_ENT": 19, "ZNAME": "VariantStyleLayer"}),
+                        json!({"Z_ENT": 23, "ZNAME": "LocalAdjustmentsLayer"}),
+                    ],
+                ),
+                ("ZVARIANTLAYER", vec![layer(1, 18, 7, json!({"ZBRIGHTNESS": 0})), layer(2, 17, 7, json!({"ZBRIGHTNESS": 10}))]),
+            ]),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(std::sync::Arc::new(|_: &str| {
+            Ok(crate::media::ProbeInfo {
+                format: "NEF".into(),
+                width: 20,
+                height: 10,
+                file_size: 8,
+                content_hash: Some("hash".into()),
+                kind: lcc_catalog::MediaKind::Raw,
+                ..Default::default()
+            })
+        }));
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let p = s.catalog.photos().next().unwrap();
+        assert_eq!(p.rating, 2, "the catalog's rating, not the sidecar's");
+        assert_eq!((p.develop.light.exposure, p.develop.light.brightness), (0.0, 20.0), "the catalog's settings only");
+        let meta = serde_json::to_string(&p.meta).unwrap();
+        assert!(!meta.contains("Sidecar title") && !meta.contains("Sidecar creator"), "{meta}");
+        assert_eq!(report["sidecarsDisagree"], 0, "{report}");
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!warnings.iter().any(|w| w.contains("sidecar") || w.contains("edit time")), "{warnings:?}");
+        assert!(p.edited.is_some(), "a photo with settings is dated at the import");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A catalog of one image `a.NEF` (a raw on a drive that isn't there) with the variants, their metadata and layers
     /// given. A variant row names its metadata layer in `ZADJUSTMENTLAYER`.
     fn variants_catalog(variants: Vec<Value>, metadata: Vec<Value>, layers: Vec<Value>) -> Vec<u8> {

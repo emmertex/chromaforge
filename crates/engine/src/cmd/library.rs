@@ -169,6 +169,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         local: bool_or(p, "local", false),
         preset_profile: bool_or(p, "presetProfile", false),
         keep_sidecars: false,
+        ignore_xmp: false,
         recipe: super::recipe_param(p, "library.import")?,
         import_duplicates: bool_or(p, "importDuplicates", false),
         plugin_hooks: bool_or(p, "pluginHooks", true),

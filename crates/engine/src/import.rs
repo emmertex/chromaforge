@@ -133,6 +133,10 @@ pub struct ImportOptions {
     /// Keep what each new photo's sidecar said, as it was merged ([`ImportReport::sidecars_read`]): a Lightroom
     /// catalog import puts the catalog's values over it and then compares the two (issue #1312). Off by default.
     pub keep_sidecars: bool,
+    /// Read neither a sidecar nor the XMP embedded in a file: the import's other source (a Capture One catalog, which
+    /// holds the photo's settings and metadata itself) is the only one, so nothing a file or a sidecar says reaches the
+    /// photo. Off by default.
+    pub ignore_xmp: bool,
     /// A batch-edit recipe: develop control id / value pairs (e.g. `light.exposure` → 0.5),
     /// applied to every imported photo *after* its XMP sidecar, camera default and import preset,
     /// as one more History step (`Import adjustments`). Only the named controls change; the recipe
@@ -2012,8 +2016,9 @@ impl ImportJob {
         // found keeps precedence even when it can't be read, as on a manual reread
         // (`sidecar::read_packet`): the embedded values don't apply (upstream #3607).
         let raw = info.kind == MediaKind::Raw;
-        let packet = match crate::sidecar::find_sidecar_for_import(stems, self.naming, &path, listing) {
+        let packet = match crate::sidecar::find_sidecar_for_import(stems, self.naming, &path, listing).filter(|_| !self.opts.ignore_xmp) {
             Some(f) => std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok(),
+            None if self.opts.ignore_xmp => None,
             None => info.xmp.clone(),
         };
         let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);

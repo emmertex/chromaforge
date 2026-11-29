@@ -429,6 +429,10 @@ Capture One 16.9.0 on Windows (catalog format 160906).
     edit date, history or keywords; only its own variant's settings go on top. Catalog images that point to the same
     original file share that file's one record: the record keeps the settings of the last of them, and the result window
     counts the others.
+  - **XMP sidecars and embedded XMP are not read** by a Capture One import, in the window or by any other way of
+    importing (script, CLI, MCP): the catalog is the only source of the photo's settings, rating, flag, label, keywords
+    and metadata, so nothing a sidecar says, another editor's settings included, reaches an imported photo. (A Lightroom
+    import reads them first and puts the catalog's values over them.)
   - The rest of the ICC profile choice is left out on purpose: photos get the app's camera colour.
 
   Every other setting a photo uses is named in the result window, by Capture One tool (Color Editor, Dehaze, Luma

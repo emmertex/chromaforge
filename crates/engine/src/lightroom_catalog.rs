@@ -1937,7 +1937,12 @@ fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> 
         .collect();
     let missing_sources: HashSet<String> =
         data.photos.iter().filter(|p| number(&p.image, "masterImage") == 0).filter(|p| !p.original_is_file()).map(|p| key(&p.path)).collect();
-    let opts = crate::import::ImportOptions { mode: crate::import::ImportMode::Add, keep_sidecars: true, ..Default::default() };
+    let opts = crate::import::ImportOptions {
+        mode: crate::import::ImportMode::Add,
+        keep_sidecars: true,
+        ignore_xmp: crate::capture_one_catalog::is_capture_one(Path::new(&data.source)),
+        ..Default::default()
+    };
     let files = crate::import::import_with(s, &paths, &opts)?;
     let applied = match apply_prepared(
         s,
