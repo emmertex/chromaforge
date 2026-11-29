@@ -320,7 +320,10 @@ mod tests {
         let closed: Vec<SocketAddr> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()).collect();
         let t = Instant::now();
         assert!(connect_any("closed", &closed, Instant::now() + Duration::from_secs(5), &none).is_err());
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        // Windows answers a connect to a closed local port only after its SYN retries (about 2 s each), so there
+        // the three addresses run into the one deadline instead: still never a timeout per address.
+        let refused_within = if cfg!(windows) { Duration::from_secs(6) } else { Duration::from_secs(2) };
+        assert!(t.elapsed() < refused_within, "{:?}", t.elapsed());
         let r = connect_any("late", &closed, Instant::now(), &none);
         assert!(matches!(&r, Err(NetError::Connect(m)) if m.contains("timed out")), "{r:?}");
         // a listening address connects
