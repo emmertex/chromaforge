@@ -49,14 +49,6 @@ const FIELDS: &[(&str, usize)] = &[
     ("SHARPEN_V4", 1),
     // process V5: over-range colours keep hue and saturation (`lcc_pipeline::finish::hue_clip`)
     ("HUE_CLIP", 1),
-    // a base curve file's channel share (`lcc_pipeline::tone::ToneMap::channel_share`)
-    ("TONE_SHARE", 1),
-    // a base curve's post-tone colour map (`lcc_pipeline::colour_map`): flag, table offset in `aux`, knot counts (hues, lightness, chroma)
-    ("COLOUR_MAP", 1),
-    ("CM_OFF", 1),
-    ("CM_NH", 1),
-    ("CM_NL", 1),
-    ("CM_NC", 1),
     // process V8: 8-bit output is ordered-dithered (`lcc_pipeline::finish::bayer_dither_offset`)
     ("DITHER", 1),
     ("SHARPEN", 1),
@@ -205,6 +197,17 @@ const FIELDS: &[(&str, usize)] = &[
     // (planes too big for one buffer reach the kernel band by band, see `render`)
     ("MASK_N", 1),
     ("MASK_I0", 1),
+    // New fields go here, at the end, so the fields before keep their offsets: with the base curve's six inserted
+    // after HUE_CLIP instead, WARP (DX12's software adapter, the Nightly's GPU equivalence job) rendered every
+    // equivalence scene 7-11 LSB off the CPU while hardware GPUs and lavapipe still matched (cause not found).
+    // a base curve file's channel share (`lcc_pipeline::tone::ToneMap::channel_share`)
+    ("TONE_SHARE", 1),
+    // a base curve's post-tone colour map (`lcc_pipeline::colour_map`): flag, table offset in `aux`, knot counts (hues, lightness, chroma)
+    ("COLOUR_MAP", 1),
+    ("CM_OFF", 1),
+    ("CM_NH", 1),
+    ("CM_NL", 1),
+    ("CM_NC", 1),
 ];
 
 /// `(name, index)` of every field (for the WGSL constants).

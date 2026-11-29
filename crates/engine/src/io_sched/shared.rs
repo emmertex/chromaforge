@@ -159,6 +159,7 @@ impl Shared {
 
     /// Make volume `key`'s raise `n` whatever the controller publishes (tests).
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))] // (its tests are Unix only)
     pub(crate) fn pin_raised(&self, key: VolumeKey, n: usize) {
         self.pinned.lock().unwrap_or_else(PoisonError::into_inner).insert(key, n);
     }
