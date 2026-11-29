@@ -2,6 +2,7 @@
 //! metadata, albums, import.
 
 use lcc_catalog::{Album, AlbumId, ColorLabel, CopyrightStatus, Filter, Flag, GroupBy, Op, PhotoId, Sort, SortKey};
+use lcc_develop::DevelopSettings;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, has_active, has_library_selection, has_selection, ok, str_param};
@@ -194,6 +195,7 @@ fn not_browsed(s: &Session, ids: Vec<PhotoId>, c: &str) -> Result<Vec<PhotoId>> 
 /// After a batch of an import was committed: the album (a new one named `album_name` when there
 /// is no `album` and something was imported) gets the photos. Returns the report as JSON (with
 /// `album`).
+#[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
 pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, mut album: Option<u64>, album_name: Option<&str>) -> Result<Value> {
     let mut report = serde_json::to_value(report).unwrap_or_default();
     // photos an import restored from Recently Deleted take part like new ones (album, selection)
@@ -559,22 +561,32 @@ fn row_step(p: &Value) -> isize {
     p.get("rows").and_then(Value::as_u64).unwrap_or(1).clamp(1, 1 << 20) as isize
 }
 
+/// `before` (photo `id`'s settings) turned `quarter_turns` × 90° (clockwise when `cw`), with its crop and masks.
+pub(crate) fn turned(s: &Session, id: PhotoId, before: &DevelopSettings, cw: bool, quarter_turns: u8) -> DevelopSettings {
+    let mut d = before.clone();
+    for i in 0..quarter_turns % 4 {
+        d.orientation = d.orientation.rotated(cw);
+        // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts the photo)
+        let turn = lcc_geom::Orientation::Normal.rotated(cw);
+        d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);
+        // and so do the masks: on the photo first (an old one), then turned with it
+        if i == 0 {
+            s.attach_masks(id, before, &mut d);
+        }
+        for m in &mut d.masks {
+            lcc_pipeline::mask_space::turn(m, turn);
+        }
+        d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
+    }
+    d
+}
+
 fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
     let targets = s.targets(p)?;
     let mut ops = Vec::new();
     for id in targets {
         if let Some(before) = s.develop_of(id) {
-            let mut d = (*before).clone();
-            d.orientation = d.orientation.rotated(cw);
-            // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts the photo)
-            let turn = lcc_geom::Orientation::Normal.rotated(cw);
-            d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);
-            // and so do the masks: on the photo first (an old one), then turned with it
-            s.attach_masks(id, &before, &mut d);
-            for m in &mut d.masks {
-                lcc_pipeline::mask_space::turn(m, turn);
-            }
-            d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
+            let d = turned(s, id, &before, cw, 1);
             ops.extend(s.develop_op(id, d, "Rotate"));
         }
     }
@@ -1639,6 +1651,15 @@ pub fn specs() -> Vec<CommandSpec> {
         // ---- orientation
         cmd!("photo.rotateLeft", "Rotate Left", ["Photo", "Rotate & Flip"], Some("Cmd+["), "{ids?}", has_selection, |s, p| rotate(s, p, false)),
         cmd!("photo.rotateRight", "Rotate Right", ["Photo", "Rotate & Flip"], Some("Cmd+]"), "{ids?}", has_selection, |s, p| rotate(s, p, true)),
+        cmd!(
+            "photo.autoOrient",
+            "Auto Orient (AI)",
+            ["Photo", "Rotate & Flip"],
+            None,
+            "{ids?, minConfidence?: 0..1 (default: the classifier's own), apply?: true, wait?: false, budgetMs?: 60000} → {done, checked, total, turnedCount, uncertain, minConfidence, photos: [{id, turn: 0 | 90 | 180 | 270, confidence, applied}], failed, skipped} (or {done: false, queued} while it runs): find the selected photos (or `ids`) that are shown the wrong way up with the active CLIP model and an orientation classifier, and turn those it is sure about, in one undoable step (as Rotate Left/Right: the file is never touched). Runs in the background with a `mlOrient` row in the activity stack (its ✕ stops it, nothing turned); `wait: true` waits for the answer; `apply: false` only reports. Needs the CLIP model (Settings ▸ AI Models)",
+            has_selection,
+            |s, p| s.photo_auto_orient(p)
+        ),
         cmd!("photo.flipHorizontal", "Flip Horizontal", ["Photo", "Rotate & Flip"], None, "{ids?}", has_selection, |s, p| flip(s, p, true)),
         cmd!("photo.flipVertical", "Flip Vertical", ["Photo", "Rotate & Flip"], None, "{ids?}", has_selection, |s, p| flip(s, p, false)),
         // ---- face / pet regions
@@ -2785,7 +2806,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone; skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone; skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
             always,
             |s, p| {
                 let req = import_params(s, p)?;
@@ -2856,6 +2877,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "created": lib.report.created,
                     "replayed": lib.report.replayed,
                     "tornBytes": lib.report.torn_bytes,
+                    // records in the catalog store that could not be read: left out, kept in the store (no optimise)
+                    "unreadable": lib.report.unreadable,
                     "damaged": lib.report.damaged,
                     // the catalog was in an older format: upgraded, a verified copy kept as it was
                     "upgradedFrom": lib.report.upgraded_from,

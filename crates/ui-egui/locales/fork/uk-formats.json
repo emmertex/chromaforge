@@ -225,6 +225,7 @@
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Калібрування віньєтування не застосовано до {n} фото: немає еталона для їхньої камери, об’єктива й діафрагми",
   "Waiting to export {total} photo{}": "Очікує експорту фото: {total}{:.0}",
   "Where should the Capture One catalog “{catalog}” go?": "Куди імпортувати каталог Capture One «{catalog}»?",
+  "Your own curve files go in {folder}": "Власні файли кривих кладіть у {folder}",
   "about {} hours": "близько {} год",
   "about {} minutes": "близько {} хв",
   "about {} seconds": "близько {} с",

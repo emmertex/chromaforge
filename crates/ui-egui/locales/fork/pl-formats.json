@@ -242,6 +242,7 @@
   "Waiting to export {total} photo{}": "Oczekuje na eksport: zdjęcia {total}{:.0}",
   "What {name} does with it:": "Co {name} z tym robi:",
   "Where should the Capture One catalog “{catalog}” go?": "Dokąd zaimportować katalog Capture One „{catalog}”?",
+  "Your own curve files go in {folder}": "Własne pliki krzywych umieść w {folder}",
   "about {} hours": "około {} godz.",
   "about {} minutes": "około {} min",
   "about {} seconds": "około {} s",

@@ -662,3 +662,38 @@ fn a_run_of_failures_pauses_background_indexing() {
     assert_eq!(s.execute("ml.resume", &json!({})).unwrap()["paused"], false);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A model reinstall (`ml.models.download` or `ml.models.install` over a model already there) that can't move the new
+/// copy into place keeps the installed model whole, rather than deleting it first and leaving none; one that can
+/// replaces it and leaves nothing aside.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_model_reinstall_that_fails_keeps_the_installed_model() {
+    use crate::ml::replace_model_dir;
+    let root = lcc_testkit::TempDir::new("lcc-ml-replace");
+    let names = || {
+        let mut v: Vec<String> = std::fs::read_dir(&*root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    let dest = root.join("clip-x");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("weights.bin"), b"installed").unwrap();
+    // the new copy can't be renamed in (here it isn't there; a staging folder on another volume, or a file held open
+    // on Windows, in practice)
+    assert!(replace_model_dir(&root.join(".staging-gone"), &dest).is_err());
+    assert_eq!(std::fs::read(dest.join("weights.bin")).unwrap(), b"installed", "the installed model is kept whole");
+    assert_eq!(names(), ["clip-x"], "nothing is left aside");
+    // a reinstall that works replaces it
+    let new = root.join(".staging");
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::write(new.join("weights.bin"), b"new").unwrap();
+    replace_model_dir(&new, &dest).unwrap();
+    assert_eq!(std::fs::read(dest.join("weights.bin")).unwrap(), b"new");
+    assert_eq!(names(), ["clip-x"], "the previous copy is deleted, the staging folder moved");
+    // and a first install has nothing to move aside
+    let first = root.join(".staging-y");
+    std::fs::create_dir_all(&first).unwrap();
+    replace_model_dir(&first, &root.join("clip-y")).unwrap();
+    assert_eq!(names(), ["clip-x", "clip-y"]);
+}

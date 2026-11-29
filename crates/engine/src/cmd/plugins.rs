@@ -1085,7 +1085,7 @@ impl lcc_publish::PublishService for PluginService {
         };
         let r = self.with_publisher(|p| p.upload(&mut lcc_plugins::NoHost, &item));
         let _ = std::fs::remove_file(&path);
-        r.map(|r| lcc_publish::Published { remote_id: r.remote_id })
+        r.map(|r| lcc_publish::Published::new(r.remote_id))
     }
 
     fn remove(&mut self, remote_id: &str) -> std::result::Result<(), lcc_publish::PublishError> {
@@ -1131,10 +1131,15 @@ pub struct ExportHooks {
     calls: Vec<(String, Option<String>, std::result::Result<(Value, Vec<PathBuf>), lcc_plugins::Error>)>,
 }
 
+/// The results of `files` that wrote a file: what plug-in export hooks are given.
+pub(crate) fn written_files(files: &[Value]) -> Vec<Value> {
+    files.iter().filter(|f| crate::export::FileOutcome::written_path(f).is_some()).cloned().collect()
+}
+
 /// The plug-in calls after an export of `files` to `destination` from a session with `library`
 /// open ([`Session::plugin_library`], see [`after_export`]); `None` when there are none.
 pub fn export_hooks(library: &str, files: &[Value], destination: Option<&Value>) -> Option<ExportHooks> {
-    let files: Vec<Value> = files.iter().filter(|f| f.get("path").and_then(Value::as_str).is_some()).cloned().collect();
+    let files = written_files(files);
     let destination = destination.filter(|d| d.is_object());
     if files.is_empty() {
         return None;
@@ -1345,7 +1350,7 @@ pub fn before_import_hook(s: &Session, source: Value, attended: bool) -> Option<
     let host = {
         // the process-wide relay pair (a `program.end` hook's and a job's): its requests are
         // answered every frame; a session nobody answers for refuses them at once
-        let relay = RelayHost::new(super::plugin_programs::relay_sender(), s.desktop.clone());
+        let relay = RelayHost::new(super::plugin_programs::relay_sender(), s);
         if attended { relay.allowing_program_start() } else { relay }
     };
     Some(std::sync::Arc::new(BeforeImportHook { library, source, host: std::sync::Mutex::new(host) }))
@@ -1443,6 +1448,10 @@ pub struct HostRequest {
     method: Relayed,
     params: Value,
     reply: std::sync::mpsc::Sender<std::result::Result<Value, String>>,
+    /// The library the call came from ([`Session::library_generation`] when the host was made):
+    /// photo ids are per library, so a request is answered only while that library is open
+    /// (FX-144).
+    library: u64,
     /// Who got to the request first: the session's thread taking it (`TAKEN`) or a caller
     /// that gave up waiting (`ABANDONED`), so a request is never run after its caller was
     /// told it failed.
@@ -1524,6 +1533,12 @@ impl HostRequest {
         if self.state.compare_exchange(WAITING, TAKEN, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
+        if self.library != s.library_generation() {
+            // another library was opened since the plug-in's call began: the same numbers name
+            // other photos there, so nothing is read or written
+            let _ = self.reply.send(Err(LIBRARY_CLOSED.into()));
+            return;
+        }
         let mut host = SessionHost(s);
         let r = match &self.method {
             Relayed::Catalog(m) => host.catalog(m, &self.params),
@@ -1545,17 +1560,24 @@ impl HostRequest {
     }
 }
 
+/// Why a relayed request was refused after a library switch (FX-144).
+pub(super) const LIBRARY_CLOSED: &str =
+    "the library this plug-in call started in has been closed: nothing was read or changed in the library open now";
+
 /// Why a hook can't start a program: a run starts from a plug-in command, which the user chose.
 pub(super) const HOOK_NO_START: &str = "program.start is not available in hooks or export destinations; start the program from a command";
 
 /// What plug-ins running on a worker see of the catalog: each request goes to the session's thread
 /// (see [`relay_host`]) and waits for its answer. Programs are looked up through the session's
 /// desktop; none is started ([`HOOK_NO_START`]).
-pub struct RelayHost(std::sync::mpsc::Sender<HostRequest>, std::sync::Arc<dyn crate::desktop::Desktop>, bool);
+/// Its requests carry the library it was made for, and are refused once another is open.
+pub struct RelayHost(std::sync::mpsc::Sender<HostRequest>, std::sync::Arc<dyn crate::desktop::Desktop>, bool, u64);
 
 impl RelayHost {
-    pub(super) fn new(tx: std::sync::mpsc::Sender<HostRequest>, desktop: std::sync::Arc<dyn crate::desktop::Desktop>) -> RelayHost {
-        RelayHost(tx, desktop, false)
+    /// A host for calls of session `s` (its desktop, and the library it has open now) whose
+    /// requests go to `tx`.
+    pub(super) fn new(tx: std::sync::mpsc::Sender<HostRequest>, s: &Session) -> RelayHost {
+        RelayHost(tx, s.desktop.clone(), false, s.library_generation())
     }
 
     /// [`RelayHost`] where `program.start` is relayed to the session's thread (only a
@@ -1568,7 +1590,9 @@ impl RelayHost {
     fn ask(&self, method: Relayed, params: &Value) -> std::result::Result<Value, String> {
         let (reply, rx) = std::sync::mpsc::channel();
         let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(WAITING));
-        self.0.send(HostRequest { method, params: params.clone(), reply, state }).map_err(|_| "the catalog is closed".to_string())?;
+        self.0
+            .send(HostRequest { method, params: params.clone(), reply, library: self.3, state })
+            .map_err(|_| "the catalog is closed".to_string())?;
         rx.recv().map_err(|_| "the catalog is closed".to_string())?
     }
 
@@ -1592,7 +1616,7 @@ impl RelayHost {
         use std::sync::atomic::Ordering;
         let (reply, rx) = std::sync::mpsc::channel();
         let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(WAITING));
-        let request = HostRequest { method, params: params.clone(), reply, state: state.clone() };
+        let request = HostRequest { method, params: params.clone(), reply, library: self.3, state: state.clone() };
         self.0.send(request).map_err(|_| "the catalog is closed".to_string())?;
         match rx.recv_timeout(limit) {
             Ok(r) => r,
@@ -1652,7 +1676,7 @@ impl HostApi for RelayHost {
 /// session's thread to answer.
 pub fn relay_host(s: &Session) -> (RelayHost, std::sync::mpsc::Receiver<HostRequest>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    (RelayHost::new(tx, s.desktop.clone()), rx)
+    (RelayHost::new(tx, s), rx)
 }
 
 /// [`SessionHost`] for hooks and export destinations: the same catalog and lookups, no starts
@@ -1975,7 +1999,7 @@ pub(crate) mod tests {
         assert!(is_plugin_kind("plugin:test.pub"));
         assert!(!is_plugin_kind("plugin:nope") && !is_plugin_kind("hardDrive"));
         let svc: lcc_publish::ServiceConfig = serde_json::from_value(json!({"id": "svc-9", "kind": "plugin:test.pub", "name": "P"})).unwrap();
-        let coll = lcc_publish::CollectionConfig { album: lcc_catalog::AlbumId(1), folder: "Web".into() };
+        let coll = lcc_publish::CollectionConfig { album: lcc_catalog::AlbumId(1), folder: "Web".into(), sidecars: Default::default() };
         let mut service = open_plugin_service(&svc, &coll).unwrap().unwrap();
         let up = lcc_publish::Upload { photo: lcc_catalog::PhotoId(7), file_name: "../evil/a.jpg", bytes: b"jpeg", sidecars: &[], previous: None };
         assert_eq!(service.publish(&up).unwrap().remote_id, "r1");

@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::metadata_files::{ext_of, free_name, stem_of, strings};
+use super::metadata_files::{FreeNames, ext_of, stem_of, strings};
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::export::{ExportOptions, ExportPreset, builtin_presets, subfolder_problem};
 use crate::preset_import::{Lua, delocalize, parse_lua, read_zip};
@@ -20,7 +20,8 @@ pub const EXPORT_PRESET_EXT: &str = "lcexport";
 /// `format` tag of an exported export-preset file.
 const FILE_FORMAT: &str = "photo.exportPresets";
 /// More presets than this in one file are not read.
-const MAX_PRESETS: usize = 10_000;
+/// Most export presets one file, and one import (all its files and zip entries together), adds.
+pub const MAX_PRESETS: usize = 10_000;
 
 #[derive(Serialize, Deserialize)]
 struct PresetFile {
@@ -503,8 +504,14 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
     if lbool(v, "reimportExportedPhoto") == Some(true) {
         unmapped.push("add to this catalog".into());
     }
-    if lbool(v, "removeFaceMetadata") == Some(false) {
-        unmapped.push("person info (never written)".into());
+    // Remove Person Info: person keywords stay out of the files (FX-142); with it off they go out
+    // as keywords, but face regions are never written
+    match lbool(v, "removeFaceMetadata") {
+        Some(true) => {
+            o.insert("removePersonInfo".into(), json!(true));
+        }
+        Some(false) => unmapped.push("person info (face regions are never written)".into()),
+        None => {}
     }
     if lbool(v, "includeVideoFiles") == Some(false) || lstr(v, "export_videoFileHandling").is_some_and(|s| s.eq_ignore_ascii_case("exclude")) {
         unmapped.push("exclude video files".into());
@@ -598,6 +605,10 @@ pub fn parse_bytes(file: &str, bytes: &[u8]) -> Option<std::result::Result<Vec<F
             let entries = read_zip(bytes).ok()?;
             let mut out = Vec::new();
             for (inner, data) in entries {
+                // past the import's cap nothing more is added: one more than it is enough for [`gather`] to say so
+                if out.len() > MAX_PRESETS {
+                    break;
+                }
                 if ext_of(&inner) == "zip" {
                     continue;
                 }
@@ -612,23 +623,36 @@ pub fn parse_bytes(file: &str, bytes: &[u8]) -> Option<std::result::Result<Vec<F
     }
 }
 
+/// Add the presets of `list` (found in `file`) to `found`, at most [`MAX_PRESETS`] in all; those
+/// past it are left out, with a line in `failed` saying so.
+pub(crate) fn gather(found: &mut Vec<Found>, list: Vec<Found>, file: &str, failed: &mut Vec<Value>) {
+    let room = MAX_PRESETS.saturating_sub(found.len());
+    if list.len() > room {
+        failed.push(json!([file, format!("one import adds at most {MAX_PRESETS} export presets: the rest of this file's were not imported")]));
+    }
+    found.extend(list.into_iter().take(room));
+}
+
 /// Add what was found: identical (name and settings) presets are skipped, a name in use (or a
-/// built-in's) gets ` (2)`. Saves the library prefs once → the report rows.
+/// built-in's) gets ` (2)`. Saves the library prefs once → the report rows. The names and
+/// settings in use are indexed once, so the time grows with the number of presets, not its square.
 pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Value>> {
     let builtins: Vec<String> = builtin_presets().into_iter().map(|b| b.name).collect();
+    let mut names = FreeNames::new(builtins.iter().map(String::as_str).chain(s.export_presets.iter().map(|x| x.name.as_str())));
+    // a preset as (lower-case name, settings as JSON text: object keys sorted, so equal settings give equal text)
+    let key = |name: &str, params: &Value| (name.to_ascii_lowercase(), params.to_string());
+    let mut have: std::collections::HashSet<(String, String)> = s.export_presets.iter().map(|x| key(&x.name, &x.params)).collect();
     let mut rows = Vec::new();
     let mut changed = false;
-    for f in found {
-        let same = s.export_presets.iter().any(|x| x.name.eq_ignore_ascii_case(&f.preset.name) && x.params == f.preset.params);
-        if same {
+    for f in found.into_iter().take(MAX_PRESETS) {
+        if have.contains(&key(&f.preset.name, &f.preset.params)) {
             rows.push(json!({"name": f.preset.name, "file": f.file, "unmapped": f.unmapped, "skipped": true}));
             continue;
         }
-        let name = free_name(&f.preset.name, |n| {
-            builtins.iter().any(|b| b.eq_ignore_ascii_case(n)) || s.export_presets.iter().any(|x| x.name.eq_ignore_ascii_case(n))
-        });
+        let name = names.claim(&f.preset.name);
         rows.push(json!({"name": name, "file": f.file, "unmapped": f.unmapped, "params": f.preset.params}));
         if !dry {
+            have.insert(key(&name, &f.preset.params));
             s.export_presets.push(ExportPreset { name, params: f.preset.params, unmapped: f.unmapped });
             changed = true;
         }
@@ -654,7 +678,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         match parse_bytes(&f, &bytes) {
-            Some(Ok(list)) => found.extend(list),
+            Some(Ok(list)) => gather(&mut found, list, &f, &mut failed),
             Some(Err(e)) => failed.push(json!([f, e])),
             None => failed.push(json!([f, "not an export preset"])),
         }

@@ -23,8 +23,6 @@ lcc-raw = { workspace = true }
 lcc-geo = { workspace = true }
 web-time = { workspace = true }
 lcc-engine = { workspace = true }
-# the device-sync pill (Settings ▸ Sync, grid cells, collection rows)
-lcc-sync = { workspace = true }
 lcc-layout = { workspace = true }
 lcc-pdf = { workspace = true }
 lcc-print = { workspace = true }
@@ -45,9 +43,11 @@ log = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-immich = { workspace = true }
 lcc-publish = { workspace = true }
+# the device-sync pill (Settings ▸ Sync, grid cells, collection rows)
+lcc-sync = { workspace = true }
 lcc-codecs = { workspace = true }
 # identity plate graphic from an SVG (MIT/Apache-2.0, pure Rust); no text or system fonts
-resvg = { version = "0.45", default-features = false }
+resvg = { workspace = true }
 
 [dev-dependencies]
 image = { workspace = true }

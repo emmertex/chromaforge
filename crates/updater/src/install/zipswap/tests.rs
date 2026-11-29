@@ -572,3 +572,46 @@ fn a_running_program_is_renamed_aside_and_deleted_once_it_has_quit() {
     }
     assert!(!dir.join("app.exe.update-old").exists() && !manifest_path(&dir, "app.exe").exists());
 }
+
+/// An undo that can't put the previous program back (Windows refusing the rename past `RETRY_FOR`: a virus scanner or
+/// another process holding it; `chflags uchg` stands in for that here) leaves the new program in its place and the
+/// update unfinished, so nothing is deleted; the next start, once the rename works, puts the previous version back.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_undo_that_could_not_put_the_program_back_never_deletes_the_new_one() {
+    fn chflags(flag: &str, p: &Path) {
+        let ok = std::process::Command::new("/usr/bin/chflags").arg(flag).arg(p).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "chflags {flag} {}", p.display());
+    }
+    let root = scratch("undo-refused");
+    let dir = root.join("copy");
+    copy_in(&dir);
+    update(&root, &dir, &[("app.exe", "new app"), ("app-cli.exe", "new cli")]).unwrap();
+    assert_eq!(start_new(&dir).0, Start::AfterUpdate);
+    crash(&dir);
+    // the previous program can't be renamed back
+    let old = dir.join("app.exe.update-old");
+    chflags("uchg", &old);
+    let s = on_start(&dir.join("app.exe"), false, &mut || {}, &mut |_| panic!("the previous version isn't there to start"));
+    chflags("nouchg", &old);
+    assert_eq!(s, Start::Go);
+    assert_eq!(read(&dir.join("app.exe")), "new app", "the new program is back in its place");
+    assert_eq!(read(&old), "old app");
+    assert_eq!(manifest(&dir).unwrap().state, State::Swapping, "not recorded as undone");
+    // the new version coming up now doesn't confirm a half-undone copy, and a clean-up deletes nothing
+    confirm(&dir.join("app.exe"));
+    clean_up(&dir, "app.exe");
+    assert_eq!(read(&dir.join("app.exe")), "new app");
+    assert_eq!(read(&old), "old app");
+    // the next start puts the previous version back and starts it
+    let mut started = Vec::new();
+    let s = on_start(&dir.join("app.exe"), false, &mut || {}, &mut |exe| {
+        started.push(exe.to_path_buf());
+        Ok(())
+    });
+    assert_eq!(s, Start::Undone(dir.join("app.exe")));
+    assert_eq!(started, [dir.join("app.exe")]);
+    assert_eq!((read(&dir.join("app.exe")), read(&dir.join("app-cli.exe"))), ("old app".to_string(), "old cli".to_string()));
+    clean_up(&dir, "app.exe");
+    assert!(!dir.join("app.exe.update-failed").exists() && !manifest_path(&dir, "app.exe").exists());
+}

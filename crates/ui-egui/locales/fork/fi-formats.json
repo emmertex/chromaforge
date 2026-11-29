@@ -253,6 +253,7 @@
   "Waiting to export {total} photo{}": "Odottaa viennin alkua: {total} kuvaa{:.0}",
   "What {name} does with it:": "Mitä {name} tekee sillä:",
   "Where should the Capture One catalog “{catalog}” go?": "Minne Capture One -luettelo ”{catalog}” tuodaan?",
+  "Your own curve files go in {folder}": "Omat käyrätiedostot kuuluvat kansioon {folder}",
   "about {} hours": "noin {} h",
   "about {} minutes": "noin {} min",
   "about {} seconds": "noin {} s",

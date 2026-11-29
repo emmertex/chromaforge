@@ -164,8 +164,10 @@ impl JobReporter for Unwatched {
 /// Everything one plug-in call may reach.
 pub(crate) struct CallContext<'a> {
     /// The plug-in's id.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub plugin: &'a str,
     /// Its display name (the manifest's `name`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub plugin_name: &'a str,
     /// What its manifest asks for (`program.list` answers for declared programs).
     pub requested: &'a Permissions,
@@ -176,6 +178,7 @@ pub(crate) struct CallContext<'a> {
     /// Folders lent for this call only, for reading (a program run's folder in `program.end`).
     pub lent_dirs: &'a [PathBuf],
     /// Where `program.start` makes run folders (`None`: [`crate::programs::runs_root`]).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub runs_root: Option<&'a std::path::Path>,
     pub host: &'a mut dyn HostApi,
     pub store: &'a mut NamespaceStore,
