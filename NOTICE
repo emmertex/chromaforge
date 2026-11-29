@@ -1,7 +1,9 @@
 This software is dual-licensed: the GNU General Public License version 3 or later
 (LICENSE-GPL-3.0.txt) is the primary licence; at your option you may instead use it under the MIT
-License (LICENSE) (maintainer decision 2026-11-10; GPL made primary 2026-11-30). crates/segment and crates/fetch additionally remain available under the
-Apache License 2.0 inherited from upstream (see LICENSE-APACHE in each of those crate folders).
+License (LICENSE) (maintainer decision 2026-11-10; GPL made primary 2026-11-30). Code adopted from
+upstream or third parties remains under its original licence, as stated below. crates/segment and
+crates/fetch are licensed under GPL-3.0-or-later OR Apache-2.0, not MIT (see LICENSE-APACHE in each
+of those crate folders).
 
 Upstream attribution
 
@@ -139,8 +141,8 @@ crates/segment (lightcraft-segment) ports the SAM 3 model code of Hugging Face T
 Copyright The HuggingFace Team and Meta Platforms, Inc., licensed under the Apache License 2.0.
 The port was modified by the upstream contributors (2026): translated from Python/PyTorch to
 Rust on candle and restructured; each ported file says so. Because of this, crates/segment is
-licensed under the Apache License 2.0 only (crates/segment/LICENSE-APACHE), not under MIT.
-crates/fetch is likewise licensed under the Apache License 2.0 only (crates/fetch/LICENSE-APACHE).
+licensed under GPL-3.0-or-later OR Apache-2.0 (crates/segment/LICENSE-APACHE), not under MIT.
+crates/fetch is likewise licensed under GPL-3.0-or-later OR Apache-2.0 (crates/fetch/LICENSE-APACHE).
 
 The SAM 3 weights are not part of this software and are never distributed with it. A user downloads
 the facebook/sam3 checkpoint only when they choose to (in the app, or by hand), under Meta's SAM

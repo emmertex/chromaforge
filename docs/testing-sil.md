@@ -6,7 +6,7 @@ and is judged elsewhere. What it checks is that nothing crashes, hangs, loses wo
 
 ## How it works
 
-`apps/cli/tests/sil.rs` starts `chromaforge-cli snapshot --library DIR --script -` as a child process. That is the whole
+`apps/cli/tests/sil.rs` starts `app-cli snapshot --library DIR --script -` as a child process. That is the whole
 desktop app (UI, engine, catalog, files on disk) running headless on the CPU, with no window, and answering
 [control-protocol](control-protocol.md) requests one line at a time on stdin/stdout. No OS-level input is ever sent.
 The library is a fresh temporary folder, the settings folder is isolated through `CHROMAFORGE_CONFIG_DIR`, and the

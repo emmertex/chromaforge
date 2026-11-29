@@ -2,7 +2,7 @@
 //! template rendering, and the two brand commands:
 //!
 //! - `cargo xtask brand check`: no product name (current or legacy) in any source file outside the allowlist;
-//!   Markdown files may use the display name;
+//!   Markdown files may use the current names (display name, binary, CLI and env prefix);
 //! - `cargo xtask brand test`: build the CLI with the throw-away brand `xtask/test-brand.toml` and check that its
 //!   help, UI snapshot, MCP `serverInfo` and config/log folders use that brand only.
 
@@ -254,7 +254,7 @@ fn is_rendered_doc(root: &Path, path: &str) -> bool {
 /// Markdown docs may name the product by its current names (display name 2026-10-25; binary, CLI and env prefix
 /// 2026-11-30: docs write them literally, no placeholders); legacy names stay out of them.
 fn doc_may_name(path: &str, what: &str) -> bool {
-    (path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".md.in")) && matches!(what, "display_name" | "binary" | "env_prefix")
+    (path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".md.in")) && matches!(what, "display_name" | "binary" | "cli_binary" | "env_prefix")
 }
 
 pub fn is_allowed(path: &str) -> bool {
@@ -276,6 +276,7 @@ fn needles(brand: &Brand) -> Result<Vec<(String, Match, &'static str)>, String> 
     let mut n = vec![
         (brand.req("display_name")?.to_string(), Match::Word, "display_name"),
         (brand.req("binary")?.to_string(), Match::Word, "binary"),
+        (brand.req("cli_binary")?.to_string(), Match::Word, "cli_binary"),
         (brand.req("env_prefix")?.to_string(), Match::Prefix, "env_prefix"),
     ];
     for legacy in LEGACY_NAMES {
@@ -654,6 +655,7 @@ settings_dirs = ["A", "B"]
         assert!(doc_may_name("README.md", "display_name"));
         assert!(doc_may_name("README.md.in", "display_name"));
         assert!(doc_may_name("docs/pipeline.md", "binary"));
+        assert!(doc_may_name("docs/pipeline.md", "cli_binary"));
         assert!(doc_may_name("docs/pipeline.md", "env_prefix"));
         assert!(!doc_may_name("docs/pipeline.md", "legacy name"));
         assert!(!doc_may_name("crates/engine/src/lib.rs", "display_name"));

@@ -21,7 +21,7 @@ import { Aside } from '@astrojs/starlight/components';
 - Flatpak can reach the network and the Pictures folder only; widen with a Flatpak override if you keep photos elsewhere.
 
 ## One copy at a time
-- Opening the app again while it runs (its icon, a photo opened with it, an `Chromaforge` link) brings the running copy to the front and hands it what was opened: photos and folders are imported, a link is followed. The new launch ends there.
+- Opening the app again while it runs (its icon, a photo opened with it, a `chromaforge://` link) brings the running copy to the front and hands it what was opened: photos and folders are imported, a link is followed. The new launch ends there.
 - Starting it with an option (`--library`, `--control`, `--demo`, …), or with `CHROMAFORGE_NEW_INSTANCE` set, always starts a separate copy.
 - **Links** (`chromaforge://sync?path=FOLDER` opens Synchronize Folder for that folder) are registered with the system by the Windows installer and by the Linux packages' desktop entry, so a script, a sync tool or a browser can open them. On macOS links are not registered yet: use `chromaforge-cli open-url` or `chromaforge-cli sync-folder` instead.
 

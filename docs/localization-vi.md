@@ -62,8 +62,8 @@ Tiếng Việt dùng Inter (Latin + dấu). Không cần craft-fonts CJK. Kiểm
 
 ```sh
 cargo test -p lcc-ui-egui i18n::tests -- --nocapture
-CHROMAFORGE_LANGUAGE=vi lcc-cli snapshot --demo -o vi.png --size 1600x1000
-CHROMAFORGE_LANGUAGE=vi lcc-cli snapshot --demo -o vi-narrow.png --size 1280x800
+CHROMAFORGE_LANGUAGE=vi chromaforge-cli snapshot --demo -o vi.png --size 1600x1000
+CHROMAFORGE_LANGUAGE=vi chromaforge-cli snapshot --demo -o vi-narrow.png --size 1280x800
 ```
 
 Các test tiếng Việt kiểm tra đổi ngôn ngữ, lưu `vi`, formats, ngày, dữ liệu người dùng và glyph

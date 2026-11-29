@@ -344,8 +344,8 @@ $env:HF_TOKEN = "hf_..."; .\tools\install-sam3.ps1   # Windows
 
 ## Licence of the model
 
-The app's code is MIT; `crates/segment` (a port of Apache-2.0 code) is
-Apache-2.0. **The SAM 3 weights are neither**: they are Meta's, released under the **SAM
+The app's own code is GPL-3.0-or-later or MIT; `crates/segment` (a port of Apache-2.0 code) is
+GPL-3.0-or-later or Apache-2.0, not MIT. **The SAM 3 weights are neither**: they are Meta's, released under the **SAM
 License** (<https://github.com/facebookresearch/sam3/blob/main/LICENSE>), a custom licence that
 is not an OSI open-source licence. It grants a non-exclusive, worldwide, non-transferable,
 royalty-free licence to use, reproduce, distribute, copy, modify and create derivative works of

@@ -280,7 +280,7 @@ Settings → Shortcuts → Keymap switches to the *Alternative* set.
 ## Licence and credits
 
 The app is licensed under the [GNU GPL v3 or later](LICENSE-GPL-3.0.txt), or, at your option, the [MIT License](LICENSE).
-`crates/segment` and `crates/fetch` are also available under Apache-2.0. It is a fork of an open-source project; that project's copyright notices and required
+`crates/segment` and `crates/fetch` are licensed under `GPL-3.0-or-later OR Apache-2.0` (no MIT option). Code adopted from the upstream project remains under its original licence. It is a fork of an open-source project; that project's copyright notices and required
 third-party notices are in [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 Privacy: the app collects no data; see [PRIVACY.md](PRIVACY.md).

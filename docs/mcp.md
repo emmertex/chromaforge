@@ -37,7 +37,7 @@ Logs go to stderr; stdout carries only protocol messages.
 
 ## Wiring it into a client
 
-Build once: `cargo build --release -p lcc-cli` (binary: `target/release/chromaforge-cli`).
+Build once: `cargo build --release -p lcc-cli` (binary: `target/release/app-cli`).
 
 ### Claude Code
 

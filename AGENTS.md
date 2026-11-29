@@ -19,7 +19,8 @@ This is the one rulebook for agents and humans; `CLAUDE.md` only imports it. Cla
 - `cargo xtask brand check` (in `ci`) enforces; exceptions: `brand.toml`, `[legacy]` handling, `NOTICE`, `LICENSE`,
   `assets/ATTRIBUTION.md`, `docs/upstream-merge.md`, Markdown, `.md.in`.
 - Docs (Markdown) just write the real names: Chromaforge, `chromaforge`, `chromaforge-cli`, `CHROMAFORGE_*`. Templates
-  (`README.md.in`, `calibrate-lightroom.md.in`) use `{{app}}`-style fields rendered by `cargo xtask docs`.
+  (`README.md.in`, `calibrate-lightroom.md.in`) use `{{…}}` fields where a value must be rendered (`{{website}}`,
+  `{{cli_binary}}`, …), rendered by `cargo xtask docs`.
 - Crates `lcc-*`; binaries `lcc-app`/`lcc-cli`/`lcc-web`; in `target/` always `app`/`app-cli` (brand names via
   `cargo xtask run|package|install`). Env vars `CHROMAFORGE_X` (e.g. `CHROMAFORGE_PROFILE`); legacy prefix still read.
 
