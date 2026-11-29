@@ -761,6 +761,55 @@ impl MetadataPolicy {
             _ => None,
         }
     }
+
+    /// `m` with only what this policy embeds (adapted from upstream #1704). Technical fields (dimensions,
+    /// orientation, software) are always kept: they describe the file, not the photo or the photographer.
+    pub fn restrict(self, m: &Metadata) -> Metadata {
+        let mut out = m.clone();
+        if self == Self::All {
+            return out;
+        }
+        // camera, lens and capture settings
+        (out.make, out.model, out.serial_number) = (None, None, None);
+        (out.lens_make, out.lens_model, out.lens_serial_number, out.lens_spec) = (None, None, None, None);
+        (out.exposure_time, out.f_number, out.iso, out.focal_length, out.focal_length_35mm) = (None, None, None, None, None);
+        (out.flash, out.exposure_bias, out.exposure_program, out.metering_mode, out.white_balance) = (None, None, None, None, None);
+        (out.stabilization, out.focus, out.fuji_recipe) = (None, None, None);
+        if self == Self::AllExceptCamera {
+            return out;
+        }
+        // everything but the copyright info (and, under "copyright and contact", the creator's contact)
+        (out.capture_time, out.gps, out.title, out.headline, out.caption) = (None, None, None, None, None);
+        (out.description_writer, out.category, out.alt_text, out.extended_description) = (None, None, None, None);
+        (out.sublocation, out.city, out.state, out.country, out.country_code) = (None, None, None, None, None);
+        (out.keywords, out.hierarchical_keywords, out.regions) = (Vec::new(), Vec::new(), Vec::new());
+        (out.supplemental_categories, out.subject_code) = (Vec::new(), Vec::new());
+        (out.rating, out.label) = (None, None);
+        if self != Self::CopyrightContact {
+            out.contact = Default::default();
+        }
+        if matches!(self, Self::Copyright | Self::CopyrightContact) {
+            return out;
+        }
+        (out.artist, out.copyright, out.copyright_marked, out.usage_terms, out.copyright_url) = (None, None, None, None, None);
+        out
+    }
+
+    /// Whether this policy embeds where the photo was taken.
+    pub fn includes_location(self) -> bool {
+        matches!(self, Self::All | Self::AllExceptCamera)
+    }
+
+    /// The setting's name as options and presets spell it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::AllExceptCamera => "allExceptCamera",
+            Self::Copyright => "copyright",
+            Self::CopyrightContact => "copyrightContact",
+            Self::None => "none",
+        }
+    }
 }
 
 /// Transfer curve of an HDR AVIF export (`hdrTransfer`): PQ (absolute, SDR white at 203 cd/m²) or
@@ -2452,6 +2501,8 @@ enum Work {
         lossy_edge: Option<u32>,
         /// The original must not carry a location ([`removes_location`]).
         remove_location: bool,
+        /// The original must not carry metadata this policy leaves out.
+        policy: MetadataPolicy,
         label: String,
         size: (usize, usize),
         /// The photo's camera-profile choice (`profile.camera`): a DNG carries the colour the photo renders with.
@@ -2564,7 +2615,8 @@ pub(crate) fn prepare_guarded(
             camera: p.develop.profile.camera.clone(),
             path: path.clone(),
             read: session.media.file_bytes.clone(),
-            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o)),
+            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.metadata),
+            policy: o.metadata,
             dng,
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
@@ -2949,7 +3001,7 @@ impl PreparedExport {
                 })
             }
 
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, camera } => {
+            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, policy, camera } => {
                 let bytes = match &read {
                     Some(r) => r(&path)?,
                     None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
@@ -2971,6 +3023,19 @@ impl PreparedExport {
                             let instead = if lcc_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
                             return Err(format!(
                                 "{label}: can't remove the location from this original file: it contains GPS or place names, or its location metadata could not be fully checked; export as {instead} instead"
+                            ));
+                        }
+                    }
+                    // copied byte for byte, so its own metadata can't be filtered: refuse one that embeds what the
+                    // metadata setting leaves out (fail closed when it can't be read)
+                    if policy != MetadataPolicy::All {
+                        let embedded = lcc_meta::try_extract(&bytes).map_err(|e| {
+                            format!("{label}: can't read the metadata of the original file ({e}), so it can't be copied unchanged; export as JPEG or TIFF instead")
+                        })?;
+                        if policy.restrict(&embedded) != embedded {
+                            return Err(format!(
+                                "{label}: an original file is copied unchanged, and this one embeds metadata that the \"{}\" metadata setting leaves out; export as JPEG or TIFF instead",
+                                policy.name()
                             ));
                         }
                     }
