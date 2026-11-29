@@ -4020,6 +4020,8 @@ mod tests {
         assert!(!file_local_look(RawFormat::Dng));
         // Mamiya MEF has no camera JPEG to measure a look from (its previews are uncompressed RGB)
         assert!(!file_local_look(RawFormat::Mef));
+        // FITS keeps no camera JPEG (no embedded preview at all) to measure a look from
+        assert!(!file_local_look(RawFormat::Fits));
     }
 
     #[test]
