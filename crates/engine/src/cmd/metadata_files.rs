@@ -334,6 +334,39 @@ pub fn parse_bytes(file: &str, bytes: &[u8]) -> Option<std::result::Result<Vec<F
     }
 }
 
+/// [`free_name`] for many names in a row: the names in use (compared ignoring ASCII case) are kept
+/// in a set, each name given out is added to it, and the next number to try is remembered per
+/// name, so naming thousands of presets that share a name stays linear.
+pub(crate) struct FreeNames {
+    taken: std::collections::HashSet<String>,
+    next: std::collections::HashMap<String, u32>,
+}
+
+impl FreeNames {
+    pub(crate) fn new<'a>(in_use: impl IntoIterator<Item = &'a str>) -> Self {
+        Self { taken: in_use.into_iter().map(str::to_ascii_lowercase).collect(), next: std::collections::HashMap::new() }
+    }
+
+    /// `name`, or `name (2)`, `name (3)`… — the first not in use, as [`free_name`] gives it; it is
+    /// in use from now on.
+    pub(crate) fn claim(&mut self, name: &str) -> String {
+        let key = name.to_ascii_lowercase();
+        let out = if self.taken.contains(&key) {
+            let start = self.next.get(&key).copied().unwrap_or(2);
+            let taken = &self.taken;
+            let found = (start..100_000).find(|i| !taken.contains(&format!("{key} ({i})")));
+            if let Some(i) = found {
+                self.next.insert(key, i.saturating_add(1));
+            }
+            found.map_or_else(|| format!("{name} (copy)"), |i| format!("{name} ({i})"))
+        } else {
+            name.to_string()
+        };
+        self.taken.insert(out.to_ascii_lowercase());
+        out
+    }
+}
+
 /// `name`, or `name (2)`, `name (3)`… — the first `taken` doesn't know.
 pub(crate) fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(name) {

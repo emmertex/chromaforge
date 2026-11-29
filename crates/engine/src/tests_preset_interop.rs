@@ -507,3 +507,69 @@ fn hostile_preset_files_do_not_panic() {
     assert!(s.export_presets.iter().all(|p| ExportOptions::validate("app.export", &p.params).is_ok()), "only presets the exporter takes");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An `.lcexport` file holding `n` export presets, numbered from `start`, named by `name`.
+fn many_export_presets(n: usize, start: usize, name: &dyn Fn(usize) -> String) -> Vec<u8> {
+    let presets: Vec<Value> = (start..start + n).map(|i| json!({"name": name(i), "params": {"quality": 1 + i % 100, "startNumber": i}})).collect();
+    json!({"format": "photo.exportPresets", "version": 1, "presets": presets}).to_string().into_bytes()
+}
+
+/// Thousands of export presets sharing one name import in linear time: the names and settings in
+/// use are indexed once, instead of every preset being scanned for every name tried.
+#[test]
+fn many_export_presets_of_one_name_import_quickly() {
+    let dir = temp_dir("export-preset-one-name");
+    let f = dir.join("same.lcexport");
+    std::fs::write(&f, many_export_presets(4_000, 0, &|_| "Same".into())).unwrap();
+    let mut s = Session::new();
+    let started = std::time::Instant::now();
+    let r = s.execute("export.importPresets", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+    let took = started.elapsed();
+    let names: std::collections::HashSet<String> = s.export_presets.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+    assert_eq!((s.export_presets.len(), names.len()), (4_000, 4_000), "{}", r["failed"]);
+    assert_eq!((s.export_presets[0].name.as_str(), s.export_presets[1].name.as_str()), ("Same", "Same (2)"));
+    assert!(took < std::time::Duration::from_secs(5), "4000 presets of one name took {took:?}");
+    // the same file again: only a preset of the same name and settings is skipped (the first); the
+    // others' settings are under numbered names, so they are added again, numbered on (as before)
+    let again = s.execute("export.importPresets", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+    assert_eq!(again["imported"][0]["skipped"], true, "{}", again["imported"][0]);
+    assert_eq!((s.export_presets.len(), s.export_presets[4_000].name.as_str()), (7_999, "Same (4001)"));
+}
+
+/// One import adds at most `MAX_PRESETS` export presets, however many files and zip entries hold
+/// them; the files whose presets were left out are named in `failed`.
+#[test]
+fn an_export_preset_import_adds_at_most_the_cap() {
+    let max = export_preset_files::MAX_PRESETS;
+    let dir = temp_dir("export-preset-cap");
+    let (a, b) = (dir.join("a.lcexport"), dir.join("b.lcexport"));
+    std::fs::write(&a, many_export_presets(6_000, 0, &|i| format!("P{i}"))).unwrap();
+    std::fs::write(&b, many_export_presets(6_000, 6_000, &|i| format!("P{i}"))).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [a.to_string_lossy(), b.to_string_lossy()]})).unwrap();
+    assert_eq!(s.export_presets.len(), max, "{}", r["failed"]);
+    let failed = r["failed"].to_string();
+    assert!(failed.contains("b.lcexport") && failed.contains(&format!("at most {max}")), "{failed}");
+    // zip entries count toward it together
+    let (x, y) = (many_export_presets(6_000, 20_000, &|i| format!("Z{i}")), many_export_presets(6_000, 30_000, &|i| format!("Z{i}")));
+    let zip = crate::preset_import::tests::zip(&[("x.lcexport", &x), ("y.lcexport", &y)], true);
+    let z = dir.join("many.zip");
+    std::fs::write(&z, zip).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [z.to_string_lossy()]})).unwrap();
+    assert_eq!(s.export_presets.len(), max, "{}", r["failed"]);
+    assert!(r["failed"].to_string().contains("many.zip"), "{}", r["failed"]);
+}
+
+/// `FreeNames::claim` gives each name `free_name` gives, one claim after another (case ignored).
+#[test]
+fn free_names_give_what_free_name_gives() {
+    let in_use = ["Same", "same (2)", "Other (3)", "X"];
+    let mut taken: Vec<String> = in_use.iter().map(|s| s.to_string()).collect();
+    let mut names = metadata_files::FreeNames::new(in_use);
+    for ask in ["Same", "SAME", "Same", "Other", "Other", "Other", "New", "new", "X (2)", "X", "X", "Same (4)", "Same", ""] {
+        let want = metadata_files::free_name(ask, |n| taken.iter().any(|t| t.eq_ignore_ascii_case(n)));
+        assert_eq!(names.claim(ask), want, "{ask:?}");
+        taken.push(want);
+    }
+}
