@@ -340,6 +340,29 @@ mod tests {
         assert!(import_sources(&mut h).is_none());
     }
 
+    /// The Export dialog's Choose… never shows a modal chooser inside the frame (it crashed the
+    /// macOS app the moment a folder was picked); the answer fills the dialog's Folder field.
+    #[test]
+    fn export_dialog_choose_fills_the_folder_off_the_ui_thread() {
+        let (mut h, asked) = app_with_picker();
+        h.app.run("dialog.export", json!({})).unwrap();
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::Export { .. })));
+        h.app.run("app.exportDialogFolder", json!({})).unwrap();
+        assert_eq!(asked.lock().unwrap()[0].0.kind, PickKind::Folder, "asked through the host's picker");
+        asked.lock().unwrap()[0].1.send(Ok(vec!["/pics/out".to_string()])).unwrap();
+        let ctx = h.view.ctx.clone();
+        poll(&mut h.app, &ctx);
+        let Some(Dialog::Export { dir, .. }) = &h.app.ui.dialog else { panic!("the dialog stays open") };
+        assert_eq!(dir, "/pics/out");
+    }
+
+    #[test]
+    fn a_folder_answered_after_the_export_dialog_closed_is_dropped() {
+        let (mut h, _asked) = app_with_picker();
+        assert!(h.app.ui.dialog.is_none());
+        assert_eq!(h.app.run("app.exportDialogFolder", json!({"dir": "/pics/out"})).unwrap(), Value::Null);
+    }
+
     #[test]
     fn move_folder_asks_off_the_ui_thread_and_runs_when_the_dialog_closes() {
         let (mut h, asked) = app_with_picker();

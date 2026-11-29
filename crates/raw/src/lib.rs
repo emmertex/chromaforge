@@ -56,6 +56,7 @@ pub mod profile;
 mod saturation;
 pub mod semantic;
 pub mod sensor_window;
+pub mod software;
 pub mod sparse;
 pub mod spectral;
 mod tiffraw;

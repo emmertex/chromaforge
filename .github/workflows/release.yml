@@ -217,6 +217,12 @@ jobs:
           repository: storytold/craft-fonts
           ref: b4ce3ee090ea4b06791e9501ea2f8e6f746d5cd3 # bump deliberately
           path: craft-fonts
+      # LibRaw (opt-in raw decoder, compiled in statically): crates/libraw/build.rs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LibRaw/LibRaw
+          ref: cf02d66eb5c19d4e46df7aee0582e47a4918509a # 0.22.3, bump deliberately
+          path: libraw-src
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
@@ -229,22 +235,21 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: packaging/macos/import-cert.sh
-      # Three disk images from one dist-profile build of each architecture: Apple silicon (arm64),
-      # Intel (x64), and the universal one. The universal image is kept through 26.48.x only, so
-      # installs of 26.47.x and earlier (whose updater takes only it) can update to 26.48; remove it
-      # (the `--arch universal` line and its size-budget entry) with 26.49.0 (#1269). Each is signed,
-      # notarized and stapled.
+      # Two disk images, one dist-profile build each: Apple silicon (arm64) and Intel (x64). (The
+      # universal image went with 26.49.0, #1269: 26.48 brought the installs that could only take it
+      # over.) Each is signed, notarized and stapled.
       - name: Build, sign, notarize
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
+          LIBRAW_DIR: ${{ github.workspace }}/libraw-src
+          LIBRAW_REQUIRED: "1"
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          packaging/macos/package.sh --arch universal
-          packaging/macos/package.sh --arch arm64 --skip-build
-          packaging/macos/package.sh --arch x64 --skip-build
+          packaging/macos/package.sh --arch arm64
+          packaging/macos/package.sh --arch x64
       # Fails when a download grew more than 10 % over packaging/size-budget.toml (docs/release-process.md).
       - name: Package size
         shell: bash
@@ -310,6 +315,12 @@ jobs:
           repository: storytold/craft-fonts
           ref: b4ce3ee090ea4b06791e9501ea2f8e6f746d5cd3 # bump deliberately
           path: craft-fonts
+      # LibRaw (opt-in raw decoder, compiled in statically): crates/libraw/build.rs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LibRaw/LibRaw
+          ref: cf02d66eb5c19d4e46df7aee0582e47a4918509a # 0.22.3, bump deliberately
+          path: libraw-src
       - name: Low priority, release build cache
         shell: pwsh
         run: |
@@ -375,6 +386,8 @@ jobs:
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
+          LIBRAW_DIR: ${{ github.workspace }}/libraw-src
+          LIBRAW_REQUIRED: "1"
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
@@ -461,6 +474,12 @@ jobs:
           repository: storytold/craft-fonts
           ref: b4ce3ee090ea4b06791e9501ea2f8e6f746d5cd3 # bump deliberately
           path: craft-fonts
+      # LibRaw (opt-in raw decoder, compiled in statically): crates/libraw/build.rs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LibRaw/LibRaw
+          ref: cf02d66eb5c19d4e46df7aee0582e47a4918509a # 0.22.3, bump deliberately
+          path: libraw-src
       - name: Install build and packaging tools
         run: |
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -485,6 +504,8 @@ jobs:
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
+          LIBRAW_DIR: ${{ github.workspace }}/libraw-src
+          LIBRAW_REQUIRED: "1"
           # appimagetool is an AppImage; no FUSE in the container
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: packaging/linux/package.sh

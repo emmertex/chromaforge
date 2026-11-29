@@ -159,7 +159,9 @@ fn fields(s: &Session, id: PhotoId) -> BTreeMap<String, String> {
     put("lens", m.lens.clone());
     put("copyright", m.copyright.clone());
     put("creator", m.creator.clone());
-    put("keywords", m.keywords.join(", "));
+    // what an exported file lists: keywords marked "don't include on export" stay out of the page
+    // the gallery uploads (FX-141)
+    put("keywords", s.catalog.export_keywords(&m.keywords).flat.join(", "));
     put("rating", if p.rating > 0 { "★".repeat(usize::from(p.rating.min(5))) } else { String::new() });
     put("iso", m.iso.map(|i| format!("ISO {i}")).unwrap_or_default());
     put("aperture", m.aperture.filter(|a| a.is_finite()).map(|a| format!("f/{a:.1}")).unwrap_or_default());
@@ -276,7 +278,8 @@ fn prepare_site(s: &mut Session, g: &GallerySettings, ids: &[PhotoId], c: &str) 
     for (seq, r) in site.images.iter().enumerate() {
         let id = ids.get(r.photo).copied().ok_or_else(|| bad(c, "internal: image for an unknown photo"))?;
         let o = image_options(g, r.long_edge, r.large);
-        let work = crate::export::prepare_export(s, id, &o, seq).map_err(|e| bad(c, format!("{}: {e}", r.path)))?;
+        // a video clip shows as its poster frame (the page's image), not a movie under the image's name
+        let work = crate::export::prepare_still(s, id, &o, seq).map_err(|e| bad(c, format!("{}: {e}", r.path)))?;
         let created = s.catalog.photo(id).map(|p| p.captured.clone().unwrap_or_else(|| p.imported.clone())).unwrap_or_default();
         // a year or a month alone (`1983-04`) is sent as the start of its period, a time the server reads
         let created = lcc_catalog::dates::capture_start(&created).into_owned();

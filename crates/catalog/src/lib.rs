@@ -18,6 +18,7 @@ pub mod dates;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod db;
 pub mod facets;
+mod finite;
 pub mod folders;
 pub mod incoming;
 mod index;
@@ -32,6 +33,9 @@ pub mod lock;
 #[cfg(not(target_arch = "wasm32"))]
 mod log_writer;
 pub mod model;
+// Migration progress is reported from the native migration paths (library.rs, upgrade_backup.rs,
+// db.rs); on wasm32 nothing starts a migration, so its internals are unreached.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod progress;
 pub mod query;
 pub mod remote;
@@ -844,6 +848,11 @@ impl Catalog {
     /// remembered of the op in what the latest ops touched. The one exception is a batch whose rollback fails: the
     /// catalog did change, so the revision advances and anything may be taken to have changed.
     pub fn apply(&mut self, op: Op) -> Result<Op> {
+        // JSON can't hold NaN or infinity: refused before anything changes, so no writer meets it (the log refuses
+        // such a record, and a snapshot or checkpoint would write `null`, which drops the photo at the next open)
+        if let Some(field) = finite::non_finite_field(&op) {
+            return Err(CatalogError::Invalid(format!("an edit holds a value that can't be saved (`{field}` is not a finite number)")));
+        }
         // the revision was set from outside: what is remembered is of another past
         self.forget_other_past();
         let broad = self.changes.broad;
@@ -1917,6 +1926,8 @@ mod tests_album_order;
 #[cfg(test)]
 mod tests_background;
 #[cfg(test)]
+mod tests_backup_prune;
+#[cfg(test)]
 mod tests_custom_order;
 #[cfg(test)]
 mod tests_folder_index;
@@ -1941,6 +1952,8 @@ mod tests_lock;
 #[cfg(test)]
 mod tests_log_thread;
 #[cfg(test)]
+mod tests_non_finite;
+#[cfg(test)]
 mod tests_quality;
 #[cfg(test)]
 mod tests_repair;
@@ -1955,6 +1968,8 @@ mod tests_tally;
 #[cfg(test)]
 mod tests_torn_append;
 #[cfg(test)]
+mod tests_unreadable;
+#[cfg(test)]
 mod tests_upgrade_backup;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -1963,3 +1978,6 @@ mod tests_v4;
 mod tests_video;
 #[cfg(test)]
 mod tests_volume_key;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_writer_guards;

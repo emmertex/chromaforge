@@ -15,9 +15,14 @@ Written after 26.46.2; keep it current. CI mechanics: [`ci.md`](ci.md). Changelo
    suite is the only place stale tests of changes merged days earlier show up; most reproduce locally in seconds.
 3. **Open the prep PR** to `main` and **dispatch the full CI** on the prep branch (`gh workflow run CI --ref
    prep/release-<ver>`, about 2.5 h). All three OSes must be green apart from the known Windows noise below.
-4. **Fix failures on a `fix/release-<ver>-ci` branch** merged to `main` (re-merge `origin/main` first), never on `release`.
+4. **Fix failures on a `fix/release-<ver>-ci` branch** cut from `main`, as a PR to `main` — never on `release`,
+   which only ever takes what `main` has tested. Afterwards bring `main` back into `staging` through a
+   `sync/main-to-staging-<date>` branch (never a PR with head `main`: merging it deletes the head branch;
+   [`ci.md`](ci.md)).
 5. **main → release:** branch `prep/release-<ver>-to-release` from `origin/release`, merge `origin/main`, PR to
    `release`, merge with `gh pr merge --admin --merge` (the ruleset wants a non-author approval; admins bypass).
+   The **Release source** check must be green first: it fails when the PR's merged tree is not `main`'s tip
+   tree, which means something reached the branch that `main` never tested (or `main` moved: merge it again).
    **Nightly gate:** the Release workflow fails before any draft is made when the newest completed Nightly on the
    release commit's history is red ([`ci.md`](ci.md) → *Release gate*). Check it before this step
    (`gh run list --workflow nightly.yml -L 3`); if red, fix on `main`, dispatch Nightly
@@ -32,11 +37,8 @@ Written after 26.46.2; keep it current. CI mechanics: [`ci.md`](ci.md). Changelo
    A download with no entry fails too (a new or renamed file: add its entry, drop the old name's); a pre-release
    (`26.48.0-rc.1`) is checked against the release's entries. The desktop packages build with the `dist` cargo
    profile (thin LTO, one codegen unit; `PACKAGE_PROFILE=release` for a quicker local package).
-   macOS ships `-macos-arm64.dmg`, `-macos-x64.dmg` and, through 26.48.x only, `-macos-universal.dmg`: the
-   updater since 26.48.0 takes the image for the Mac it runs on, while 26.47.x and earlier take only the
-   universal one, so 26.48 keeps it to bring them over. **With 26.49.0, remove it (#1269):** drop
-   `--arch universal` (and `--skip-build` from the next line) in `release.yml`, the `macos-universal.dmg` entry in
-   `packaging/size-budget.toml`, and the universal mentions on the download/install pages.
+   macOS ships `-macos-arm64.dmg` and `-macos-x64.dmg`, one build each. Through 26.48.x it also shipped
+   `-macos-universal.dmg` for 26.47.x and earlier, whose updater takes only that one; 26.49.0 dropped it (#1269).
 7. **Publish** when the Release workflow succeeded and the draft has all assets (19 in 26.46.2; compare with the
    previous release): `gh release edit v<ver> --draft=false --latest`.
 8. **Clean up** local prep branches, finished agents' worktrees and scratch/target dirs.

@@ -110,6 +110,14 @@ pub fn download(
         }
     };
     let size = (update.asset.size > 0).then_some(update.asset.size);
+    // the feed isn't signed: the size it states may lower the cap, never lift it past what an update may be
+    if let Some(bytes) = size
+        && bytes > MAX_DOWNLOAD_BYTES
+    {
+        return Err(UpdateError::Verify(format!(
+            "the release says its file is {bytes} bytes, more than an update may be ({MAX_DOWNLOAD_BYTES} bytes); it was not downloaded"
+        )));
+    }
     if let Some(done) = already_verified(&dest, &name, size, Some(&hash_we_want)) {
         return Ok(done);
     }
@@ -522,6 +530,28 @@ mod tests {
         assert!(matches!(err, UpdateError::Signature(_)), "{err}");
         assert!(err.to_string().contains("SHA256SUMS.txt"), "{err}");
         assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The feed is not signed: a size it states above what an update may be is refused before the file is asked for,
+    /// rather than becoming the download's cap (a changed feed could otherwise fill the disk before the hash fails).
+    #[test]
+    fn a_feed_size_past_the_limit_never_lifts_the_cap() {
+        let dir = scratch("feed-size");
+        let (signing, key) = test_key(1);
+        let bytes: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
+        let (url, hits) = serve(signed(bytes.clone(), "app-2.0.0-windows-x64.msi", &signing));
+        let file = format!("{url}/app-2.0.0-windows-x64.msi");
+        let u = update(&file, "app-2.0.0-windows-x64.msi", MAX_DOWNLOAD_BYTES + 1, None);
+        let err = download(&u, Some(&key), &client(), &dir, None, None).expect_err("refused");
+        assert!(matches!(err, UpdateError::Verify(_)) && err.to_string().contains("more than an update may be"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "the file was never asked for");
+        assert!(!dir.join("app-2.0.0-windows-x64.msi.part").exists());
+        // at the limit it is the cap (here the real file is smaller, so the size check refuses it after the transfer)
+        let u = update(&file, "app-2.0.0-windows-x64.msi", MAX_DOWNLOAD_BYTES, None);
+        let err = download(&u, Some(&key), &client(), &dir, None, None).expect_err("wrong size");
+        assert!(!err.to_string().contains("more than an update may be"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

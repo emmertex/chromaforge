@@ -10,6 +10,7 @@
 //! 4:4:4 / 4:2:0.
 
 use crate::encode::ChromaSubsampling;
+use crate::{Error, Result};
 
 /// T.81 Annex K.1 / K.2 example quantization tables (natural order).
 const Q_LUMA: [u16; 64] = [
@@ -362,21 +363,33 @@ impl Plane {
     }
 }
 
-fn segment(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
+/// The largest payload one marker segment can hold: its length field is 16 bits and counts itself (T.81 B.1.1.4).
+pub const MAX_SEGMENT_PAYLOAD: usize = u16::MAX as usize - 2;
+
+/// Appends marker segment `marker` with `payload`, refusing a payload its 16-bit length field can't state (it would
+/// wrap into a length that cuts the segment short and breaks the file).
+fn segment(out: &mut Vec<u8>, marker: u8, payload: &[u8]) -> Result<()> {
+    let len = payload
+        .len()
+        .checked_add(2)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| Error::Encode(format!("JPEG segment {marker:#04X} of {} bytes is larger than one segment (64 KiB)", payload.len())))?;
     out.extend_from_slice(&[0xFF, marker]);
-    out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(payload);
+    Ok(())
 }
 
-fn dht(out: &mut Vec<u8>, class_id: u8, bits: &[u8; 16], vals: &[u8]) {
+fn dht(out: &mut Vec<u8>, class_id: u8, bits: &[u8; 16], vals: &[u8]) -> Result<()> {
     let mut p = vec![class_id];
     p.extend_from_slice(bits);
     p.extend_from_slice(vals);
-    segment(out, 0xC4, &p);
+    segment(out, 0xC4, &p)
 }
 
 /// Encode interleaved 8-bit samples (`channels` 1, 3 or 4; alpha is dropped), with Huffman
-/// tables made for the image.
+/// tables made for the image. Refuses dimensions it can't encode from `data` and an APP segment
+/// larger than [`MAX_SEGMENT_PAYLOAD`].
 pub fn encode(
     data: &[u8],
     width: usize,
@@ -385,7 +398,7 @@ pub fn encode(
     quality: u8,
     sub: ChromaSubsampling,
     app_segments: &[(u8, Vec<u8>)],
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     encode_with(data, width, height, channels, quality, sub, app_segments, true)
 }
 
@@ -400,12 +413,12 @@ fn encode_with(
     sub: ChromaSubsampling,
     app_segments: &[(u8, Vec<u8>)],
     optimize: bool,
-) -> Vec<u8> {
-    // The public entry takes caller-sized dimensions: refuse (an empty output) what would size an allocation from
-    // them or index past `data`, rather than panic or allocate for them.
+) -> Result<Vec<u8>> {
+    // The public entry takes caller-sized dimensions: refuse what would size an allocation from them or index past
+    // `data`, rather than panic or allocate for them.
     let fits = width.checked_mul(height).and_then(|n| n.checked_mul(channels)).is_some_and(|n| n <= data.len());
     if !fits || width == 0 || height == 0 || width > 65_535 || height > 65_535 || !matches!(channels, 1 | 3 | 4) {
-        return Vec::new();
+        return Err(Error::Encode(format!("JPEG of {width} x {height} x {channels} can't be encoded from {} bytes", data.len())));
     }
     let gray = channels == 1;
     let (hs, vs) = match (gray, sub) {
@@ -538,19 +551,19 @@ fn encode_with(
     out.extend_from_slice(&[0xFF, 0xD8]);
     // JFIF APP0 first (callers may pass their own, e.g. with a print density)
     if !app_segments.iter().any(|(m, _)| *m == 0xE0) {
-        segment(&mut out, 0xE0, &[b'J', b'F', b'I', b'F', 0, 1, 2, 0, 0, 1, 0, 1, 0, 0]);
+        segment(&mut out, 0xE0, &[b'J', b'F', b'I', b'F', 0, 1, 2, 0, 0, 1, 0, 1, 0, 0])?;
     }
     for (marker, payload) in app_segments {
-        segment(&mut out, *marker, payload);
+        segment(&mut out, *marker, payload)?;
     }
     let dqt = |id: u8, q: &[u16; 64]| -> Vec<u8> {
         let mut p = vec![id];
         p.extend(ZIGZAG.iter().map(|&i| q[i] as u8));
         p
     };
-    segment(&mut out, 0xDB, &dqt(0, &ql));
+    segment(&mut out, 0xDB, &dqt(0, &ql))?;
     if !gray {
-        segment(&mut out, 0xDB, &dqt(1, &qc));
+        segment(&mut out, 0xDB, &dqt(1, &qc))?;
     }
     let mut sof = vec![8];
     sof.extend_from_slice(&(height as u16).to_be_bytes());
@@ -560,22 +573,22 @@ fn encode_with(
     } else {
         sof.extend_from_slice(&[3, 1, ((hs as u8) << 4) | vs as u8, 0, 2, 0x11, 1, 3, 0x11, 1]);
     }
-    segment(&mut out, 0xC0, &sof);
+    segment(&mut out, 0xC0, &sof)?;
     let [(dlb, dlv), (alb, alv), (dcb, dcv), (acb, acv)] = &tables;
-    dht(&mut out, 0x00, dlb, dlv);
-    dht(&mut out, 0x10, alb, alv);
+    dht(&mut out, 0x00, dlb, dlv)?;
+    dht(&mut out, 0x10, alb, alv)?;
     if !gray {
-        dht(&mut out, 0x01, dcb, dcv);
-        dht(&mut out, 0x11, acb, acv);
+        dht(&mut out, 0x01, dcb, dcv)?;
+        dht(&mut out, 0x11, acb, acv)?;
     }
     let interval = (rows_per_band * mx) as u16;
     if coded.len() > 1 {
-        segment(&mut out, 0xDD, &interval.to_be_bytes());
+        segment(&mut out, 0xDD, &interval.to_be_bytes())?;
     }
     if gray {
-        segment(&mut out, 0xDA, &[1, 1, 0x00, 0, 63, 0]);
+        segment(&mut out, 0xDA, &[1, 1, 0x00, 0, 63, 0])?;
     } else {
-        segment(&mut out, 0xDA, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
+        segment(&mut out, 0xDA, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0])?;
     }
     let last = coded.len().saturating_sub(1);
     for (i, c) in coded.iter().enumerate() {
@@ -585,7 +598,7 @@ fn encode_with(
         }
     }
     out.extend_from_slice(&[0xFF, 0xD9]);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -593,9 +606,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hostile_dimensions_give_no_output_instead_of_a_panic_or_allocation() {
+    fn hostile_dimensions_are_refused_instead_of_a_panic_or_allocation() {
         for (w, h, c) in [(1usize << 40, 1usize << 40, 3usize), (0, 8, 3), (70_000, 2, 3), (8, 8, 7), (8, 8, 3)] {
-            assert!(encode(&[0u8; 16], w, h, c, 90, ChromaSubsampling::S444, &[]).is_empty(), "{w} x {h} x {c}");
+            assert!(encode(&[0u8; 16], w, h, c, 90, ChromaSubsampling::S444, &[]).is_err(), "{w} x {h} x {c}");
         }
     }
 
@@ -655,7 +668,7 @@ mod tests {
             (803, 600, ChromaSubsampling::S444),
         ] {
             let src = test_rgb(w, h);
-            let jpg = encode(&src, w, h, 3, 92, sub, &[]);
+            let jpg = encode(&src, w, h, 3, 92, sub, &[]).unwrap();
             let mut d = jpeg_decoder::Decoder::new(&jpg[..]);
             let px = d.decode().expect("jpeg-decoder");
             let info = d.info().unwrap();
@@ -745,8 +758,8 @@ mod tests {
             .collect();
         for (q, sub) in [(100, ChromaSubsampling::S444), (92, ChromaSubsampling::S444), (75, ChromaSubsampling::S420), (30, ChromaSubsampling::S420)]
         {
-            let std = encode_with(&src, w, h, 3, q, sub, &[], false);
-            let opt = encode(&src, w, h, 3, q, sub, &[]);
+            let std = encode_with(&src, w, h, 3, q, sub, &[], false).unwrap();
+            let opt = encode(&src, w, h, 3, q, sub, &[]).unwrap();
             assert!(opt.len() < std.len(), "q{q} {sub:?}: {} ≥ {}", opt.len(), std.len());
             let a = jpeg_decoder::Decoder::new(&std[..]).decode().expect("standard tables");
             let b = jpeg_decoder::Decoder::new(&opt[..]).decode().expect("optimized tables");
@@ -756,8 +769,8 @@ mod tests {
         }
         // grayscale too
         let gray: Vec<u8> = src.iter().step_by(3).copied().collect();
-        let std = encode_with(&gray, w, h, 1, 90, ChromaSubsampling::S444, &[], false);
-        let opt = encode(&gray, w, h, 1, 90, ChromaSubsampling::S444, &[]);
+        let std = encode_with(&gray, w, h, 1, 90, ChromaSubsampling::S444, &[], false).unwrap();
+        let opt = encode(&gray, w, h, 1, 90, ChromaSubsampling::S444, &[]).unwrap();
         assert!(opt.len() < std.len());
         assert_eq!(jpeg_decoder::Decoder::new(&std[..]).decode().unwrap(), jpeg_decoder::Decoder::new(&opt[..]).decode().unwrap());
     }
@@ -777,7 +790,7 @@ mod tests {
             (&gray, 1, 90, ChromaSubsampling::S444, &gray),
             (&rgba, 4, 85, ChromaSubsampling::S444, &rgb),
         ] {
-            let jpg = encode(data, w, h, ch, q, sub, &[]);
+            let jpg = encode(data, w, h, ch, q, sub, &[]).unwrap();
             let px = jpeg_decoder::Decoder::new(&jpg[..]).decode().unwrap();
             assert_eq!(px.len(), want.len(), "{ch} channels, {sub:?}");
             // the worst 8-pixel row run anywhere stays close: a misplaced band would differ by far more
@@ -804,8 +817,8 @@ mod tests {
     fn grayscale_and_quality_monotone() {
         let (w, h) = (300, 200);
         let src: Vec<u8> = (0..w * h).map(|i| ((i % w) * 255 / w) as u8 ^ ((i / w) as u8 & 0x10)).collect();
-        let lo = encode(&src, w, h, 1, 30, ChromaSubsampling::S444, &[]);
-        let hi = encode(&src, w, h, 1, 95, ChromaSubsampling::S444, &[]);
+        let lo = encode(&src, w, h, 1, 30, ChromaSubsampling::S444, &[]).unwrap();
+        let hi = encode(&src, w, h, 1, 95, ChromaSubsampling::S444, &[]).unwrap();
         assert!(lo.len() < hi.len());
         let px = jpeg_decoder::Decoder::new(&hi[..]).decode().unwrap();
         assert!(psnr(&src, &px) > 35.0);

@@ -15,17 +15,24 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lcc_catalog::{Photo, PhotoId};
+#[cfg(not(target_arch = "wasm32"))]
 use lcc_develop::DevelopSettings;
 use lcc_ml::{
-    CLIP_VIT_B32_ID, Config, Ctx, Device, Download, Encoder, Job, JobError, ModelManifest, Outcome, Preference, Priority, Probe, Queue, RgbImage,
-    Role, Row, Rows, Status, Store, SubmitError, fingerprint, store_file_name, valid_id,
+    CLIP_VIT_B32_ID, Config, Device, Download, Job, ModelManifest, Preference, Probe, Queue, Role, Row, Rows, Status, Store, SubmitError,
+    fingerprint, valid_id,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use lcc_ml::{Ctx, Encoder, JobError, Outcome, Priority, RgbImage, store_file_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Session;
 use crate::activity::{Activity, Cancel, TaskGuard, TaskHandle, Unit};
 use crate::cmd::bad;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ml_orient.rs"]
+pub(crate) mod orient;
 
 /// What a job hands back; its owner (known by the job's key) downcasts it.
 pub(crate) type Output = Box<dyn Any + Send>;
@@ -47,29 +54,36 @@ pub const STAGING_DIR: &str = ".downloads";
 const SETTINGS_FILE: &str = "settings.json";
 
 /// Long edge of the preview decoded for CLIP embedding (more than 2× the 224 px input).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const EMBED_PREVIEW_EDGE: usize = 512;
 
 /// Minimum embedded raw preview edge accepted without running the develop pipeline.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MIN_RAW_PREVIEW_EDGE: usize = 224;
 
 /// How often dirty embeddings are flushed to disk while a batch is running.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const SAVE_EVERY: Duration = Duration::from_secs(3);
 
 /// How long the cached model check is reused by per-frame `ml.pump`.
 const MODEL_RECHECK: Duration = Duration::from_secs(1);
 
 /// Rest between photos when `ml.pump` runs at `light` pace.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const LIGHT_REST: Duration = Duration::from_millis(25);
 
 /// Poll interval when `ml.pump` pauses background work.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const PAUSE_POLL: Duration = Duration::from_millis(25);
 
 /// Photos in a row that fail to index, with none indexed between them, before background indexing pauses itself: a
 /// fault that fails every photo (a model or device that can't run here) would otherwise read and decode the whole
 /// library, at full speed, on every start. Resuming (the row's button, `ml.resume`) tries again.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const FAIL_STREAK_PAUSE: u32 = 25;
 
 /// How many failures a session writes to the log with their reason (then every hundredth): enough to say why.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const FAILURES_LOGGED: u32 = 5;
 
 /// Default `topK` when semantic search filters the grid (`library.filter {semantic}` or `search.semantic {filter: true}`).
@@ -81,6 +95,7 @@ pub const DEFAULT_FILTER_THRESHOLD: f32 = 0.25;
 /// Cached text query embedding for an active semantic filter so `drain_ml_results` can refresh
 /// `Session::filter.only` as new photo embeddings finish in the background.
 #[derive(Clone, Debug)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct CachedQuery {
     pub text: String,
     pub tag: String,
@@ -99,6 +114,7 @@ pub(crate) enum Pace {
 }
 
 impl Pace {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn parse(name: Option<&str>) -> Self {
         match name {
             Some("pause") => Self::Pause,
@@ -108,6 +124,7 @@ impl Pace {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::Pause,
@@ -148,6 +165,7 @@ fn write_settings(dir: &Path, settings: &MlSettings) -> Result<(), String> {
 }
 
 /// Output of a photo embedding job on [`Queue`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct EmbedOutput {
     epoch: u64,
     tag: String,
@@ -157,6 +175,7 @@ struct EmbedOutput {
 }
 
 /// Output of a text query embedding job on [`Queue`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct QueryOutput(Vec<f32>);
 
 /// State of an ML model download.
@@ -226,6 +245,9 @@ impl Drop for Downloads {
 pub(crate) struct State {
     /// Made on the first job (no thread, no GPU probe before).
     queue: Option<Queue<Output>>,
+    /// Orientation detection runs (`photo.autoOrient`, `ml.orientation.fit`).
+    #[cfg(not(target_arch = "wasm32"))]
+    orient: orient::State,
     /// Dedicated interactive queue for text queries (`rows: None`) so a search query never waits behind
     /// a running background photo embedding job on `queue` or flickers the `mlIndex` activity row.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -274,12 +296,14 @@ pub(crate) struct State {
     /// Photos that failed in a row since one was last indexed ([`FAIL_STREAK_PAUSE`]).
     fail_streak: u32,
     /// Failures this session (for [`FAILURES_LOGGED`]).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     failures_seen: u32,
     /// Last time `store` was saved to disk.
     last_saved: Option<web_time::Instant>,
     /// Last time `ml_models_dir` was checked by `ml.pump`.
     last_checked: Option<web_time::Instant>,
     /// Monotonic counter for interactive text query keys.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     query_seq: u64,
     /// Cached text query embedding for live semantic filter updates.
     pub(crate) last_query: Option<CachedQuery>,
@@ -289,6 +313,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             queue: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            orient: orient::State::default(),
             query_queue: None,
             preference: None,
             device_choice: Arc::new(Mutex::new(None)),
@@ -526,6 +552,14 @@ pub(crate) fn clip_accelerator_for(device_choice: Arc<Mutex<Option<String>>>) ->
         let target = device_choice.lock().unwrap_or_else(PoisonError::into_inner).clone();
         match w {
             lcc_ml::TowerWeights::Vision(vw) => {
+                // ONNX Runtime first where the build and the machine have it (WebGPU, Core ML or CUDA), else our wgpu
+                // kernels; either is checked against the CPU encoder before it is used
+                if lcc_onnxrt::compiled_in() && !target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("cpu")) {
+                    match lcc_ml::onnx::OrtVision::new(vw) {
+                        Ok(r) => return Ok(Arc::new(r) as Arc<dyn lcc_ml::Accelerator>),
+                        Err(why) => log::info!("clip: the vision tower is not on ONNX Runtime: {why}"),
+                    }
+                }
                 let blocks = clip_block_refs(&vw.blocks);
                 let spec = lcc_gpu::clip::VisionTowerSpec {
                     hidden: vw.hidden,
@@ -1182,8 +1216,7 @@ impl Session {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 bad(C, e.to_string())
             })?;
-            let _ = std::fs::remove_dir_all(&dst_dir);
-            std::fs::rename(&tmp_dir, &dst_dir).map_err(|e| {
+            replace_model_dir(&tmp_dir, &dst_dir).map_err(|e| {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 bad(C, format!("cannot install model to {}: {e}", dst_dir.display()))
             })?;
@@ -1361,6 +1394,35 @@ fn start_model_download(downloads: &mut Downloads, spec: Download, models_dir: &
     Ok(())
 }
 
+/// Put the verified model folder `new` in place at `dest` (a reinstall or an update of a model
+/// already there): the installed folder is renamed aside first, the new one renamed in, and only
+/// then the previous one deleted. When the new one can't be renamed in, the previous one is put
+/// back, so a failed reinstall leaves the model that was installed, not none or half of one.
+pub(crate) fn replace_model_dir(new: &Path, dest: &Path) -> std::io::Result<()> {
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let aside = dest.with_file_name(format!(".{name}.previous-{}", std::process::id()));
+    let had = match std::fs::symlink_metadata(dest) {
+        Ok(_) => {
+            // (a leftover of an earlier attempt of this process, never the installed model)
+            let _ = std::fs::remove_dir_all(&aside);
+            std::fs::rename(dest, &aside)?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = std::fs::rename(new, dest) {
+        if had && let Err(back) = std::fs::rename(&aside, dest) {
+            log::warn!("ml: the previous model could not be put back ({back}); it is at {}", aside.display());
+        }
+        return Err(e);
+    }
+    if had && let Err(e) = std::fs::remove_dir_all(&aside) {
+        log::warn!("ml: could not delete the previous model at {}: {e}", aside.display());
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn run_model_download(spec: &Download, staging_dir: &Path, models_dir: &Path, shared: &DownloadShared) {
     let total = spec.manifest.total_bytes();
@@ -1391,8 +1453,7 @@ fn run_model_download(spec: &Download, staging_dir: &Path, models_dir: &Path, sh
                 return;
             }
             let final_dir = models_dir.join(&spec.manifest.id);
-            let _ = std::fs::remove_dir_all(&final_dir);
-            if let Err(e) = std::fs::rename(staging_dir, &final_dir) {
+            if let Err(e) = replace_model_dir(staging_dir, &final_dir) {
                 shared.set(DownloadState::Failed(format!("cannot move verified model into place: {e}")));
                 return;
             }
@@ -1506,6 +1567,13 @@ impl Session {
         let mut failed = 0usize;
         let mut last_failure = None;
         for f in finished {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(rest) = f.key.strip_prefix(orient::KEY)
+                && let Ok(raw_id) = rest.parse::<u64>()
+            {
+                self.orient_finished(PhotoId(raw_id), f.outcome);
+                continue;
+            }
             if let Some(rest) = f.key.strip_prefix("embed:")
                 && let Ok(raw_id) = rest.parse::<u64>()
             {
@@ -1546,6 +1614,8 @@ impl Session {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.orient_check_cancel();
         if self.ml.fail_streak >= FAIL_STREAK_PAUSE && !self.ml.paused {
             log::warn!(
                 "ml: {} photos in a row could not be indexed; background indexing pauses until it is resumed (last: {})",
@@ -1735,7 +1805,11 @@ impl Session {
             None => (0, None, 0, 0),
         };
         let active = ready && self.ml.enabled && !self.ml.paused_by_user && !self.ml.paused;
+        let oriented = std::mem::take(&mut self.ml.orient.turned_unseen);
+        let orient_busy = self.ml.orient.busy();
         Ok(json!({
+            "oriented": oriented,
+            "orientBusy": orient_busy,
             "active": active,
             "ready": ready,
             "enabled": self.ml.enabled,
@@ -2042,6 +2116,8 @@ impl Session {
     }
     pub(crate) fn ml_pump(&mut self, _p: &Value) -> crate::Result<Value> {
         Ok(json!({
+            "oriented": 0,
+            "orientBusy": false,
             "active": false,
             "ready": false,
             "enabled": self.ml_enabled(),
@@ -2064,5 +2140,19 @@ impl Session {
 
     pub(crate) fn search_semantic(&mut self, _p: &Value) -> crate::Result<Value> {
         Err(bad("search.semantic", "semantic search is not available in the web build"))
+    }
+
+    pub(crate) fn photo_auto_orient(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("photo.autoOrient", "AI orientation detection is not available in the web build"))
+    }
+
+    pub(crate) fn ml_orientation_fit(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.orientation.fit", "AI orientation detection is not available in the web build"))
+    }
+
+    pub(crate) fn ml_orientation_status(&mut self, _p: &Value) -> crate::Result<Value> {
+        Ok(
+            json!({"classifier": {"available": false, "reason": "AI orientation detection is not available in the web build"}, "running": null, "last": null}),
+        )
     }
 }

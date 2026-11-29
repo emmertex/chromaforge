@@ -144,11 +144,8 @@ impl FsStore {
         let _ = name;
     }
     fn sync_dir(&self) {
-        // Makes the rename durable on POSIX; opening a directory fails on Windows (where
-        // `rename` is already journaled by NTFS), so errors are ignored.
-        if let Ok(d) = std::fs::File::open(&self.dir) {
-            let _ = d.sync_all();
-        }
+        // makes the rename durable on POSIX, with the plain `fsync` fallback of an SMB share
+        crate::safe_file::sync_dir(&self.dir);
     }
 }
 

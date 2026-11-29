@@ -1466,6 +1466,30 @@ mod tests {
     }
 
     #[test]
+    fn a_culling_key_with_auto_advance_is_one_step_whatever_the_move() {
+        // the move to the next photo is the app's, not a "Selection" step (Edit reads Undo Set Flag)
+        use lcc_catalog::PhotoId;
+        let mut h = library();
+        h.app.ui.auto_advance = true;
+        let steps = h.app.session.undo.len();
+        key(&mut h, "P", false);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "a plain key: the flag is the only step");
+        key(&mut h, "P", true);
+        assert_eq!(h.app.session.undo.len(), steps + 2, "Shift+key: the same");
+        // a rating that takes the photo out of the filter: the next photo is active already, and still only the rating is a step
+        let mut h = library();
+        h.app.session.execute("library.selectAll", &json!({})).unwrap();
+        h.app.session.execute("photo.rate", &json!({"rating": 1})).unwrap();
+        h.app.session.execute("library.filter", &json!({"rating": 1, "ratingOp": "exactly"})).unwrap();
+        h.app.session.execute("library.select", &json!({"ids": [2]})).unwrap();
+        h.app.ui.auto_advance = true;
+        let steps = h.app.session.undo.len();
+        key(&mut h, "0", false);
+        assert_eq!(h.app.session.active(), Some(PhotoId(3)));
+        assert_eq!(h.app.session.undo.len(), steps + 1, "the rating that left the filter: its own step, no Selection step");
+    }
+
+    #[test]
     fn culling_keys_go_on_from_a_photo_that_leaves_the_filter() {
         // #2312: the filter shows one-star photos; taking photo 2's star off makes photo 3 active, once, with or
         // without Shift and Auto Advance, and → goes on from there instead of from the first photo
