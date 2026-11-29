@@ -764,7 +764,10 @@ fn expand_report_noting(
                 }
                 keep
             };
+            // one root can't overlap another: it is walked without asking for canonical paths
             let w = match note.as_mut() {
+                Some(note) if paths.len() < 2 => crate::walk::files_in_noting(p, skip, walk_limits, keep, &mut **note),
+                None if paths.len() < 2 => crate::walk::files_in(p, skip, walk_limits, keep),
                 Some(note) => crate::walk::files_in_with_seen(p, skip, walk_limits, keep, Some(&mut **note), &mut seen_dirs),
                 None => crate::walk::files_in_with_seen(p, skip, walk_limits, keep, None, &mut seen_dirs),
             };

@@ -213,8 +213,16 @@ fn walk(
         if skip.is_some_and(|s| path == s) || skip_canonical.as_ref().is_some_and(|s| std::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(s))) {
             continue;
         }
+        if depth >= limits.max_depth {
+            out.truncated = true;
+            continue;
+        }
+        // after the depth check: a folder too deep to be read here was not walked, so a later root
+        // that names it still is
         if let Some(seen) = shared.as_deref_mut() {
-            let Ok(real) = std::fs::canonicalize(&path) else { continue };
+            // a folder whose canonical path can't be had (some network and virtual drives) is
+            // walked under its own spelling rather than left out
+            let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             if seen.len() >= MAX_ENTRIES && !seen.contains(&real) {
                 out.truncated = true;
                 break;
@@ -222,10 +230,6 @@ fn walk(
             if !seen.insert(real) {
                 continue;
             }
-        }
-        if depth >= limits.max_depth {
-            out.truncated = true;
-            continue;
         }
         let Ok(rd) = std::fs::read_dir(&path) else {
             out.unreadable = out.unreadable.saturating_add(1);
@@ -550,6 +554,25 @@ mod tests {
         assert!(!w.truncated, "{w:?}");
         assert!(w.files.len() <= 2, "{w:?}");
         assert!(w.files.iter().any(|p| p.ends_with("a/b/p.jpg")), "{w:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Roots sharing `seen`: a folder is walked once, but one that an earlier root only passed by
+    /// (too deep for it: an import without subfolders) is still walked when a later root names it.
+    #[test]
+    fn shared_roots_walk_a_folder_once_but_not_one_they_only_passed() {
+        let d = tmp("seen");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("top.jpg"), b"x").unwrap();
+        std::fs::write(d.join("sub/inner.jpg"), b"x").unwrap();
+        let flat = Limits { max_depth: 1, ..Limits::default() };
+        let mut seen = HashSet::new();
+        let top = files_in_with_seen(&d, None, flat, |_| true, None, &mut seen);
+        assert_eq!(top.files, [d.join("top.jpg")]);
+        let sub = files_in_with_seen(&d.join("sub"), None, flat, |_| true, None, &mut seen);
+        assert_eq!(sub.files, [d.join("sub/inner.jpg")], "the subfolder named as a root of its own");
+        let again = files_in_with_seen(&d.join("sub"), None, flat, |_| true, None, &mut seen);
+        assert!(again.files.is_empty(), "walked once: {again:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
