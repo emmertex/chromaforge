@@ -767,6 +767,9 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
 }
 
 #[cfg(test)]
+mod tests_camera;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::dngwrite::{DngCompression, DngWriteOptions, write_dng};
@@ -861,7 +864,7 @@ mod tests {
         }
     }
 
-    /// Updating again replaces our own preview (the list does not grow) and keeps a foreign one.
+    /// Updating again replaces our own preview (the list does not grow). A camera's preview kept beside it: `tests_camera`.
     #[test]
     fn a_second_update_replaces_our_preview_and_keeps_others() {
         let once = update(&dng(ByteOrder::Little), &jpeg(32, 24), XMP).expect("first").bytes;
