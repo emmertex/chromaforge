@@ -2093,6 +2093,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // date of the master's. (A Lightroom virtual copy's own settings replace its master's, so it keeps starting from
     // the master as it is.)
     let is_capture_one = crate::capture_one_catalog::is_capture_one(Path::new(&data.source));
+    // (for the lines of the result window that name the program the catalog came from)
+    let source_name = if is_capture_one { "Capture One" } else { "Lightroom" };
     let mut unmerged_masters: HashMap<PhotoId, Photo> = HashMap::new();
     // diagnostics (issue #1363): the per-photo loop as one step, how far it has got, and each photo's time in aggregate
     // `done` counts the photos finished before the current one (a hang in photo k shows done=k-1); an error passed up
@@ -2470,7 +2472,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 ops.push(Op::SetCaptured { id: p.id, captured: p.captured.clone() });
             } else if let (Some(stored), true) = (&stored, p.captured != stored) {
                 warnings.push(format!(
-                    "image {}: the library's capture time “{stored}” is not a date, so Lightroom's was not applied (undoing the import could not restore it)",
+                    "image {}: the library's capture time “{stored}” is not a date, so {source_name}'s was not applied (undoing the import could not restore it)",
                     src.source_id
                 ));
             }
@@ -2537,8 +2539,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let n = by_use.len();
         warnings.push(format!(
             "Capture One base curve: {photos} photo(s) use a curve file that isn't installed ({n} curve{}, e.g. {}); they use the default \
-             base tone. After adding the file, import the catalog again: photos you haven't edited here pick the curve up, edited ones keep \
-             their settings",
+             base tone. After adding the file, import the catalog again: photos with nothing else imported pick the curve up; photos that got \
+             other Capture One settings keep theirs. To give them the curve, import into a new library with the file in place",
             if n == 1 { "" } else { "s" },
             named.join(", ")
         ));
@@ -2554,7 +2556,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
              yet, or one that couldn't be read); no curve or colour was set for them"
         ));
     }
-    if let Some(first) = untimed.first() {
+    // (a Capture One catalog has no usable edit time for an image: its photos with settings are dated at the import and the line would
+    // only repeat that for nearly every photo)
+    if let Some(first) = untimed.first().filter(|_| !is_capture_one) {
         let named: Vec<String> = untimed.iter().take(LEFT_OUT_NAMED).map(i64::to_string).collect();
         let more = untimed.len() - named.len();
         let more = if more > 0 { format!(" and {more} more") } else { String::new() };
@@ -2769,7 +2773,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 {
                     album.parent = None;
                     warnings.push(format!(
-                        "{}: its collection set could not be created first; imported at the top level (Lightroom collection {})",
+                        "{}: its collection set could not be created first; imported at the top level ({source_name} collection {})",
                         album.name,
                         number(collection, "id_local")
                     ));
@@ -2792,7 +2796,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                         (None, None) => "at the top level".to_string(),
                     };
                     // the Lightroom id tells apart collections that share a name (#2165)
-                    warnings.push(format!("{}: {why}; imported {to} (Lightroom collection {})", album.name, number(collection, "id_local")));
+                    warnings.push(format!("{}: {why}; imported {to} ({source_name} collection {})", album.name, number(collection, "id_local")));
                 }
                 if album.folder {
                     added_folders.insert(id);

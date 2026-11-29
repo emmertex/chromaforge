@@ -1504,8 +1504,9 @@ mod tests {
         assert_eq!((h.develop.profile.camera.as_str(), h.develop.profile.base_curve.as_str()), ("", ""));
         assert!(!warnings.iter().any(|w| w.contains("not set up as raws")), "{warnings:?}");
         let missing = "Capture One base curve: 2 photo(s) use a curve file that isn't installed (2 curves, e.g. Example-Missing, Example-Other); \
-                       they use the default base tone. After adding the file, import the catalog again: photos you haven't edited here pick the \
-                       curve up, edited ones keep their settings";
+                       they use the default base tone. After adding the file, import the catalog again: photos with nothing else imported pick \
+                       the curve up; photos that got other Capture One settings keep theirs. To give them the curve, import into a new library \
+                       with the file in place";
         assert!(warnings.contains(&missing), "{warnings:?}");
         assert!(
             warnings.contains(&"Capture One base curve: values could not be read on 1 photo(s); no curve was set for these photos"),
@@ -1804,6 +1805,28 @@ mod tests {
         assert_eq!(s.catalog.photo(id).unwrap().develop.profile.camera, "lc");
         assert!((wb.temp - temp).abs() < 1e-6 && (wb.tint - tint).abs() < 1e-9, "{wb:?} against {temp} {tint}");
         base_curve::install_library(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Capture One catalog has no edit time for its images (the column is empty in catalogs written by Capture One): the
+    /// import dates a photo with settings at the import and says nothing about it, where a Lightroom import names the
+    /// images whose time it can't read. A date the column does hold is used.
+    #[test]
+    fn a_capture_one_import_makes_no_edit_time_line() {
+        let dir = std::env::temp_dir().join(format!("c1-edit-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let offline = json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"});
+        let zero = json!({"ZBRIGHTNESS": 0});
+        let layers: Vec<Value> =
+            (7..=9).flat_map(|v| vec![layer(v * 2 - 1, 18, v, zero.clone()), layer(v * 2, 17, v, json!({"ZBRIGHTNESS": 10}))]).collect();
+        std::fs::write(&db, curve_catalog(layers, &["a.NEF", "b.NEF", "c.NEF"], offline)).unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!warnings.iter().any(|w| w.contains("edit time") || w.contains("Lightroom")), "{warnings:?}");
+        assert!(s.catalog.photos().all(|p| p.edited.is_some() && p.develop.light.brightness == 20.0), "dated at the import, with its settings");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

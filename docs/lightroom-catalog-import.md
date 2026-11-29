@@ -411,8 +411,9 @@ Capture One 16.9.0 on Windows (catalog format 160906).
     The import checks that the curve
     file is installed (it scans the folder once more when a missing curve's file is there): a curve whose file isn't
     installed sets no id, the photo keeps the default base tone and colour, and the result window names the missing
-    curves with the photo count. After adding the file, import the catalog again: photos you haven't edited here pick
-    the curve up; edited ones keep their settings.
+    curves with the photo count. After adding the file, import the catalog again: photos with nothing else imported
+    (only the camera's own curve) pick the curve up; photos that got other Capture One settings count as edited and keep
+    theirs. To give them the curve, import into a new library with the file in place.
     The camera's own curve is what Capture One gives an unedited raw, so it is not an edit: the curve, the app's colour
     and the as-shot white balance are the photo's baseline (Reset returns to them), and a photo with nothing else
     imported stays unedited. A curve the variant chose itself goes on top of that baseline (the camera's own curve, when
@@ -432,7 +433,11 @@ Capture One 16.9.0 on Windows (catalog format 160906).
 
   Every other setting a photo uses is named in the result window, by Capture One tool (Color Editor, Dehaze, Luma
   curve, LCC, Local adjustment layers, …, with how many photos use it), and per photo in the report's
-  `unmapped`. A photo is dated at Capture One's last settings change (`ZSETTINGSMODIFICATIONDATE`).
+  `unmapped`. **Edit date:** a Capture One catalog keeps no edit date per variant that the catalogs checked fill in
+  (`ZSETTINGSMODIFICATIONDATE` and the variant's metadata dates are empty; the image's import date is not an edit date),
+  so a photo that gets settings from the catalog is dated at the import, one without keeps any edit date it already had,
+  and the result window says nothing about it (a date the column does hold is used). Lightroom keeps a touch time for
+  every image, and its catalogs report the images where it is missing or not a date.
 
   Checked against Capture One's own exports of the same raws (`<cli> compare`, aligned, 1000 px renders; 12 photos
   for geometry, 8 for white balance): straightened and turned photos (−18.9° to +2.4°, camera portraits at +2° and
