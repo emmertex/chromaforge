@@ -1669,6 +1669,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A raw that gets a base curve has its Capture One white balance converted through the camera database alone: the
+    /// as-shot white the app may have read from the file (under a camera profile of the user's, say) is not the reference.
+    #[test]
+    fn a_curve_photos_white_balance_does_not_depend_on_the_as_shot_white_the_app_read() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        base_curve::install_library(vec![("base:Example-Auto".to_string(), curve, hash)]);
+        // a camera with matrices: its raws are developed in Kelvin
+        let camera = lcc_camdb::entries().into_iter().find(|e| lcc_raw::color::has_matrix(&e.color_data())).expect("a camera with matrices");
+        let dir = std::env::temp_dir().join(format!("c1-asshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let offline = json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"});
+        let catalog = |white: Option<&str>| {
+            let mut layers =
+                vec![layer(1, 18, 7, json!({"ZBRIGHTNESS": 0, "ZFILMCURVE": "Example-Auto.fcrv", "ZWHITEBALANCE": "2.000;1.000;1.400"}))];
+            if let Some(w) = white {
+                layers.push(layer(2, 17, 7, json!({"ZWHITEBALANCE": w})));
+            }
+            sqlite(&[
+                ("ZPATHLOCATION", vec![offline.clone()]),
+                (
+                    "ZIMAGE",
+                    vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                        "ZCAMERA_MAKE": camera.make, "ZCAMERA_MODEL": camera.model})],
+                ),
+                ("ZVARIANT", vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "v1"})]),
+                (
+                    "ZENTITIES",
+                    vec![
+                        json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}),
+                        json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"}),
+                        json!({"Z_ENT": 19, "ZNAME": "VariantStyleLayer"}),
+                        json!({"Z_ENT": 23, "ZNAME": "LocalAdjustmentsLayer"}),
+                    ],
+                ),
+                ("ZVARIANTLAYER", layers),
+            ])
+        };
+        // the photo first, with nothing but its camera's curve: unedited
+        std::fs::write(&db, catalog(None)).unwrap();
+        let mut s = crate::Session::new();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        use crate::capture_one_develop::kelvin;
+        assert!(!s.catalog.photo(id).unwrap().is_edited());
+        // the app then reads the file's white balance under another reference (a profile of the user's gives another Kelvin)
+        s.apply_system(lcc_catalog::Op::SetAsShotWb { id, wb: Some((3100.0, -20.0)) }).unwrap();
+        // Capture One's white balance is set, and the catalog imported again
+        std::fs::write(&db, catalog(Some("2.200;1.000;1.200"))).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let wb = s.catalog.photo(id).unwrap().develop.wb;
+        let make = Some(camera.make.as_str()).filter(|m| !m.is_empty());
+        let entry = lcc_camdb::find(make, &camera.model).unwrap();
+        let (temp, tint) = kelvin(Some(&entry), [2.2, 1.0, 1.2]).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().develop.profile.camera, "lc");
+        assert!((wb.temp - temp).abs() < 1e-6 && (wb.tint - tint).abs() < 1e-9, "{wb:?} against {temp} {tint}");
+        base_curve::install_library(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A catalog of one image `a.NEF` (a raw on a drive that isn't there) with the variants, their metadata and layers
     /// given. A variant row names its metadata layer in `ZADJUSTMENTLAYER`.
     fn variants_catalog(variants: Vec<Value>, metadata: Vec<Value>, layers: Vec<Value>) -> Vec<u8> {

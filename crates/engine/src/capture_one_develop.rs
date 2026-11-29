@@ -412,7 +412,7 @@ fn gains(v: &Value) -> Option<[f32; 3]> {
 /// camera database's), else through the white a raw without colour tags has (`lcc_raw::color::as_shot_white_of`).
 /// Only the change from as shot is applied ([`partial`]), so a raw whose own file carries matrices still gets
 /// Capture One's change.
-fn kelvin(camera: Option<&lcc_camdb::Entry>, gains: [f32; 3]) -> Option<(f64, f64)> {
+pub(crate) fn kelvin(camera: Option<&lcc_camdb::Entry>, gains: [f32; 3]) -> Option<(f64, f64)> {
     let none = lcc_raw::ColorData::default();
     let xy = match camera {
         Some(c) => c.as_shot_white_through(&none, Some(gains))?,

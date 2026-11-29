@@ -2348,7 +2348,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // (a rendered file's exposure is converted: Capture One's acts on its encoded values; a raw's, even one shown from
             // its preview, is taken as it is)
             let rendered = p.kind == lcc_catalog::MediaKind::Image;
-            let (mut partial, unknown) = crate::capture_one_develop::partial_for(c1, target, p.as_shot_wb, rendered);
+            // (a photo that gets a curve is developed as the app's own colour, not through a profile of the user's: its
+            // white balance is converted through the camera database alone, not measured against an as-shot white the
+            // app may have read under such a profile)
+            let as_shot = if curve.is_some() { None } else { p.as_shot_wb };
+            let (mut partial, unknown) = crate::capture_one_develop::partial_for(c1, target, as_shot, rendered);
             if rendered && c1.exposure.is_some_and(crate::capture_one_develop::exposure_is_approximate) {
                 capture_one_exposure_approximate = capture_one_exposure_approximate.saturating_add(1);
             }
