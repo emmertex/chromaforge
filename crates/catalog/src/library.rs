@@ -355,6 +355,18 @@ pub fn latest_backup(dir: &Path) -> Option<PathBuf> {
         .max_by(|a, b| a.file_name().cmp(&b.file_name()))
 }
 
+/// Where a scheduled backup's folder stands in time among those of its root: its [`stamp`], then the
+/// `-<n>` it got when that second was taken (none: 1). Names alone don't sort so: `-10` comes before `-2`.
+fn backup_order(folder: &Path) -> (String, u32) {
+    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let at = name.char_indices().nth(STAMP_CHARS).map_or(name.len(), |(i, _)| i);
+    let (time, rest) = name.split_at(at);
+    (time.to_string(), rest.strip_prefix('-').and_then(|n| n.parse().ok()).unwrap_or(1))
+}
+
+/// Characters in a [`stamp`] (`2026-10-10 153005`).
+const STAMP_CHARS: usize = 17;
+
 /// Folders looked at in a backup root, at most.
 const MAX_BACKUP_SCAN: usize = 100_000;
 
@@ -924,9 +936,20 @@ impl Journal {
 }
 
 /// A new folder `root/<time>` (or `<time>-2`, … when taken: two libraries can share a backup
-/// folder, and one library can be backed up twice in a second). Never an existing folder.
+/// folder, and one library can be backed up twice in a second). Never an existing folder, and
+/// always after every folder of that second still there ([`backup_order`]): a name an earlier
+/// prune freed is not taken again, or the newest backup would pass for the oldest and be pruned.
 fn new_backup_folder(root: &Path, time: &str) -> Result<PathBuf> {
-    for n in 1..1000u32 {
+    let taken = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .take(MAX_BACKUP_SCAN)
+        .filter_map(|e| e.ok().map(|e| backup_order(&e.path())))
+        .filter(|(t, _)| t == time)
+        .map(|(_, n)| n)
+        .max()
+        .unwrap_or(0);
+    for n in (taken.saturating_add(1)..).take(1000) {
         let dest = root.join(if n == 1 { time.to_string() } else { format!("{time}-{n}") });
         match std::fs::create_dir(&dest) {
             Ok(()) => return Ok(dest),
@@ -948,7 +971,7 @@ fn prune_backups(root: &Path, keep: usize, id: &str, own_root: bool) {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| backup_folder(p, Some(id), own_root) == Some(BackupFolder::Scheduled))
         .collect();
-    dirs.sort();
+    dirs.sort_by_cached_key(|d| backup_order(d));
     let excess = dirs.len().saturating_sub(keep);
     for d in dirs.into_iter().take(excess) {
         if let Err(e) = std::fs::remove_dir_all(&d) {
