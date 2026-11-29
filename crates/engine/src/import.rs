@@ -745,9 +745,12 @@ fn expand_report_noting(
     subfolders: bool,
 ) -> Expansion {
     let mut out = Expansion::default();
+    // canonical folders walked so far: overlapping roots (an alias, a folder inside another) are walked once
+    let mut seen_dirs = std::collections::HashSet::new();
+    let skipped = skip.and_then(|p| std::fs::canonicalize(p).ok());
     for p in paths {
         let p = Path::new(p);
-        if skip.is_some_and(|s| p == s) {
+        if skip.is_some_and(|s| p == s) || skipped.as_ref().is_some_and(|s| std::fs::canonicalize(p).as_ref().ok() == Some(s)) {
             continue;
         }
         if p.is_dir() {
@@ -762,8 +765,8 @@ fn expand_report_noting(
                 keep
             };
             let w = match note.as_mut() {
-                Some(note) => crate::walk::files_in_noting(p, skip, walk_limits, keep, &mut **note),
-                None => crate::walk::files_in(p, skip, walk_limits, keep),
+                Some(note) => crate::walk::files_in_with_seen(p, skip, walk_limits, keep, Some(&mut **note), &mut seen_dirs),
+                None => crate::walk::files_in_with_seen(p, skip, walk_limits, keep, None, &mut seen_dirs),
             };
             let truncated = if subfolders { w.truncated } else { w.entries >= limits.max_entries };
             if truncated {

@@ -143,7 +143,7 @@ pub type NoteFolder<'a> = &'a mut dyn FnMut(&Path, Vec<(std::ffi::OsString, Entr
 /// at `limits` (see [`Walked::truncated`]). Unreadable folders are skipped and counted
 /// ([`Walked::unreadable`]), as are the files `keep` refuses ([`Walked::skipped`]).
 pub fn files_in(root: &Path, skip: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool) -> Walked {
-    walk(root, skip, limits, keep, |_| true, None)
+    walk(root, skip, limits, keep, |_| true, None, None)
 }
 
 /// [`files_in`], entering a folder below `root` only when `enter` accepts it: a folder it turns
@@ -156,14 +156,30 @@ pub fn files_in_entering(
     keep: impl FnMut(&Path) -> bool,
     enter: impl FnMut(&Path) -> bool,
 ) -> Walked {
-    walk(root, skip, limits, keep, enter, None)
+    walk(root, skip, limits, keep, enter, None, None)
 }
 
 /// [`files_in`], handing the listing of every folder it reads to `note`: who walks a folder to
 /// find its files has, with that, the answer to "is this name there" for everything in it, and
 /// need not ask the disk again (a round trip for each name on a network share).
 pub fn files_in_noting(root: &Path, skip: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
-    walk(root, skip, limits, keep, |_| true, Some(note))
+    walk(root, skip, limits, keep, |_| true, Some(note), None)
+}
+
+/// [`files_in`] (or [`files_in_noting`] with `note`) sharing canonical folder identities across
+/// the roots of one request in `seen`: a folder already walked from an earlier root (named twice,
+/// inside another root, or reached through a link) is not walked again, and the first spelling of
+/// its path is the one kept. It costs one `canonicalize` per folder (not per entry), which is why
+/// only multi-root requests ask for it. Adapted from upstream #1638.
+pub(crate) fn files_in_with_seen(
+    root: &Path,
+    skip: Option<&Path>,
+    limits: Limits,
+    keep: impl FnMut(&Path) -> bool,
+    note: Option<NoteFolder>,
+    seen: &mut HashSet<PathBuf>,
+) -> Walked {
+    walk(root, skip, limits, keep, |_| true, note, Some(seen))
 }
 
 fn walk(
@@ -173,6 +189,7 @@ fn walk(
     mut keep: impl FnMut(&Path) -> bool,
     mut enter: impl FnMut(&Path) -> bool,
     mut note: Option<NoteFolder>,
+    mut shared: Option<&mut HashSet<PathBuf>>,
 ) -> Walked {
     let mut out = Walked::default();
     // canonical folders reached through a link, so a link loop is walked at most once
@@ -195,6 +212,16 @@ fn walk(
         }
         if skip.is_some_and(|s| path == s) || skip_canonical.as_ref().is_some_and(|s| std::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(s))) {
             continue;
+        }
+        if let Some(seen) = shared.as_deref_mut() {
+            let Ok(real) = std::fs::canonicalize(&path) else { continue };
+            if seen.len() >= MAX_ENTRIES && !seen.contains(&real) {
+                out.truncated = true;
+                break;
+            }
+            if !seen.insert(real) {
+                continue;
+            }
         }
         if depth >= limits.max_depth {
             out.truncated = true;
