@@ -792,6 +792,37 @@ fn expand_report_noting(
     out
 }
 
+/// The string used for an absolute folder in Local browse: trailing separators trimmed, except on a
+/// filesystem root (`/`, `C:\`, a UNC share), which keeps its own (adapted from upstream #4628).
+pub fn browse_folder_string(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if path.parent().is_none() { text.into_owned() } else { text.trim_end_matches(['/', '\\']).to_string() }
+}
+
+#[cfg(test)]
+mod browse_folder_tests {
+    use super::{Path, browse_folder_string};
+
+    #[test]
+    fn browse_folder_string_keeps_filesystem_roots() {
+        #[cfg(windows)]
+        {
+            assert_eq!(browse_folder_string(Path::new(r"C:\")), r"C:\");
+            assert_eq!(browse_folder_string(Path::new(r"\\server\share\")), r"\\server\share\");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(browse_folder_string(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn browse_folder_string_removes_trailing_separators_from_other_folders() {
+        #[cfg(windows)]
+        assert_eq!(browse_folder_string(Path::new(r"C:\photos\")), r"C:\photos");
+        #[cfg(not(windows))]
+        assert_eq!(browse_folder_string(Path::new("/photos/")), "/photos");
+    }
+}
+
 /// What a path given on the command line at launch becomes ([`launch_path`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchPath {
