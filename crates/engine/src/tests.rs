@@ -1825,8 +1825,8 @@ fn saved_presets_with_unknown_keys_still_export() {
 }
 
 /// Undo and redo bring the photo they change on screen (issue #293): after editing one photo and
-/// moving on, Undo makes it the active photo again; a step that changes several photos leaves the
-/// selection alone.
+/// moving on, Undo makes it the active photo again; a step that changes several photos puts back the
+/// selection it was made on.
 #[test]
 fn undo_and_redo_show_the_photo_they_change() {
     {
@@ -1846,13 +1846,13 @@ fn undo_and_redo_show_the_photo_they_change() {
         s.selection = crate::Selection::single(b);
         s.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(s.active(), Some(a), "so does redo");
-        // rating both selected photos is one step over two photos: undoing it leaves the selection
+        // rating both selected photos is one step over two photos: undoing it puts the selection it was made on back
         s.execute("library.select", &json!({"ids": [a.0, b.0], "active": b.0})).unwrap();
+        let made_on = s.selection.clone();
         s.execute("photo.rate", &json!({"rating": 3})).unwrap();
         s.selection = crate::Selection { ids: vec![a, b], active: Some(a) };
-        let before = s.selection.clone();
         s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.selection, before, "a step over several photos keeps the selection");
+        assert_eq!(s.selection, made_on, "a step over several photos shows the selection it was made on");
     }
     // Undoing a step that created photos (here a virtual copy) never leaves them in the selection.
     {

@@ -592,7 +592,6 @@ pub fn encode_gain(gain: &GainImage, m: &GainMapMeta, quality: u8) -> Result<Vec
     if !matches!(gain.channels, 1 | 3) || gain.width == 0 || gain.height == 0 || gain.data.len() < gain.width * gain.height * gain.channels {
         return Err(Error::Encode("gain map image is malformed".into()));
     }
-    // (jpeg_par::encode gives an empty JPEG past this, which would be appended as a size-0 gain map)
     if gain.width > u16::MAX as usize || gain.height > u16::MAX as usize {
         return Err(Error::Encode("JPEG dimensions are limited to 65535".into()));
     }
@@ -600,7 +599,7 @@ pub fn encode_gain(gain: &GainImage, m: &GainMapMeta, quality: u8) -> Result<Vec
         return Err(Error::Encode("gain map metadata doesn't match the map".into()));
     }
     let gain_segs = vec![(0xE1, xmp_segment(&m.to_gain_map_xmp())?), (0xE2, m.to_iso())];
-    Ok(jpeg_par::encode(&gain.data, gain.width, gain.height, gain.channels, quality, ChromaSubsampling::S444, &gain_segs))
+    jpeg_par::encode(&gain.data, gain.width, gain.height, gain.channels, quality, ChromaSubsampling::S444, &gain_segs)
 }
 
 /// A gain map JPEG of `base` at `quality` with the gain map `gain_jpeg` from [`encode_gain`].
@@ -624,7 +623,7 @@ pub fn encode_with_gain(base: &EncodeImage, gain_jpeg: &[u8], quality: u8, sub: 
     iso_marker.extend_from_slice(&[0, 0, 0, 0]); // versions only: "this image has a gain map"
     segs.push((0xE2, iso_marker));
     segs.push((0xE2, mpf_placeholder()));
-    let mut primary = jpeg_par::encode(data, w, h, base.channels as usize, quality, sub, &segs);
+    let mut primary = jpeg_par::encode(data, w, h, base.channels as usize, quality, sub, &segs)?;
 
     // patch the MPF index: sizes, and the gain map's offset from the MPF endian field
     let markers = jpeg::parse_markers(&primary).ok_or_else(|| Error::Encode("gain map JPEG: primary image unreadable".into()))?;
