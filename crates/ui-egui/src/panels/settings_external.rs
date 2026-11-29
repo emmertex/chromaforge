@@ -325,11 +325,11 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
 fn save_preset(app: &mut LccApp, old_name: &str, draft: &Draft) -> Result<(), String> {
     let params = draft.to_params();
     app.session.execute("editIn.savePreset", &params).map_err(|e| e.to_string())?;
-    if params["name"].as_str().is_some_and(|n| n != old_name) {
+    if params.get("name").and_then(|v| v.as_str()).is_some_and(|n| n != old_name) {
         app.session.execute("editIn.deletePreset", &json!({"name": old_name})).map_err(|e| e.to_string())?;
     }
     page(|pg| {
-        pg.open = params["name"].as_str().map(str::to_string);
+        pg.open = params.get("name").and_then(|v| v.as_str()).map(str::to_string);
         pg.draft = Some(draft.clone());
     });
     Ok(())

@@ -746,24 +746,6 @@ pub(crate) fn language_label(ctx: &egui::Context, language: crate::i18n::Locale)
     english.to_string()
 }
 
-/// The file Edit In hands an editor: format, colour space and bit depth (`button:{id}Format-…`).
-fn edit_file_rows(ui: &mut egui::Ui, t: &Tokens, id: &str, file: &mut crate::state::EditFile) {
-    use crate::state::{EditFormat, EditSpace};
-    row(ui, t, "", |ui| {
-        choices(ui, &format!("{id}Format"), &[(EditFormat::Psd, "PSD"), (EditFormat::Tiff, "TIFF")], &mut file.format);
-        ui.separator();
-        choices(ui, &format!("{id}Depth"), &[(16u8, "16-bit"), (8, "8-bit")], &mut file.bit_depth);
-    });
-    row(ui, t, "", |ui| {
-        choices(
-            ui,
-            &format!("{id}Space"),
-            &[(EditSpace::AdobeRgb, "Adobe RGB"), (EditSpace::ProPhoto, "ProPhoto"), (EditSpace::DisplayP3, "P3"), (EditSpace::Srgb, "sRGB")],
-            &mut file.color_space,
-        );
-    });
-}
-
 // -------------------------------------------------------------------------------------- Import
 
 /// A preset picker: `None` = `none_label`. Returns the new choice when it changed.
