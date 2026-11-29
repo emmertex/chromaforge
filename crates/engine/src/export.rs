@@ -290,10 +290,12 @@ pub fn subfolder_problem(name: &str) -> Option<&'static str> {
     if t.chars().all(|c| c == '.') {
         return Some("the subfolder can't be `.` or `..`");
     }
-    // a name every file system takes: no character Windows refuses (`* ? " < > |`), no trailing dot or space, and no
+    // a name every file system takes: no character Windows refuses (`* ? " < > |`), no leading or trailing dot or space, and no
     // device name Windows reserves (`CON`, `NUL`, `COM1`…, also before a dot), as for a file name
     if portable_stem(t) != t {
-        return Some("the subfolder can't hold `* ? \" < > |`, end in a dot or space, or be a reserved Windows name such as `CON` or `NUL`");
+        return Some(
+            "the subfolder can't hold `* ? \" < > |`, start or end with a dot or space, or be a reserved Windows name such as `CON` or `NUL`",
+        );
     }
     None
 }
@@ -1639,7 +1641,11 @@ impl ExportOptions {
         let base = if self.naming.trim().is_empty() { "{name}" } else { self.naming.as_str() };
         let n = seq + self.start_number.max(1) as usize - 1;
         let base = crate::rename::fill_texts(base, &|l| self.texts.get(l).cloned());
-        let name = crate::rename::expand_tokens(&base, p, n, 3).replace("{custom}", self.custom_text.trim());
+        // `{custom}` is one of the expansion's tokens, so its text counts toward the expansion's cap
+        // however often the template repeats it; like a `{text:…}` text, it is at most `MAX_TEXT` characters
+        let custom: String = self.custom_text.trim().chars().take(crate::rename::MAX_TEXT).collect();
+        let custom_token = |token: &str, _: Option<&str>, _: &str| (token == "custom").then(|| custom.clone());
+        let name = crate::rename::expand_tokens_with(&base, p, n, 3, &custom_token);
         let mut name = portable_stem(&name);
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         // the catalog's own file name is cleaned like the expansion: a supplied catalog may hold separators
@@ -1658,21 +1664,10 @@ impl ExportOptions {
     }
 }
 
-/// A file name stem every file system takes (issue #2140): path separators, the characters Windows
-/// forbids (`: * ? " < > |`) and control characters become `_`, trailing dots and spaces go (Windows
-/// drops them), and a device name Windows reserves (`CON`, `NUL`, `COM1`…, also before a dot) gets
-/// a `_` so it names a file.
+/// A file name stem every file system takes ([`crate::rename::portable_name`], forbidden characters
+/// becoming `_`).
 pub(crate) fn portable_stem(name: &str) -> String {
-    let mut s: String =
-        name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c }).collect();
-    s.truncate(s.trim_end_matches(['.', ' ']).len());
-    let device = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let numbered =
-        device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| ('1'..='9').contains(&c));
-    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered {
-        s.insert(device.len(), '_');
-    }
-    s
+    crate::rename::portable_name(name, '_')
 }
 
 /// Output sharpening of an 8-bit image encoded in `space`: an unsharp mask on its luma ([`unsharp`]).
@@ -5441,6 +5436,32 @@ mod tests {
         // nothing left after expanding: the original name
         p.meta.title.clear();
         assert_eq!(o("{title}").file_name_for(&p, 1), "DSC_0815.jpg");
+    }
+
+    /// A template's custom text counts toward the expansion's length cap however often the
+    /// template repeats `{custom}`, and is at most `MAX_TEXT` characters, used as typed (its own
+    /// braces aren't expanded again). Hostile texts and templates give a name, never a panic.
+    #[test]
+    fn custom_text_stays_within_the_name_length_cap() {
+        use crate::rename::{MAX_EXPANDED_BYTES, MAX_TEXT};
+        let p = named("a.jpg");
+        let o = |naming: String, custom_text: String| ExportOptions { naming, custom_text, ..Default::default() };
+        let name = o("{custom}".repeat(1000), "x".repeat(4096)).file_name_for(&p, 1);
+        assert!(name.len() <= MAX_EXPANDED_BYTES + ".jpg".len(), "a name of {} bytes (cap {MAX_EXPANDED_BYTES})", name.len());
+        assert_eq!(o("{custom}-{seq}".into(), "y".repeat(500)).file_name_for(&p, 1), format!("{}-001.jpg", "y".repeat(MAX_TEXT)));
+        assert_eq!(o("{custom}".into(), "  Trip {name} ".into()).file_name_for(&p, 1), "Trip {name}.jpg");
+        assert_eq!(o("{Custom}_{name}".into(), "Trip".into()).file_name_for(&p, 1), "Trip_a.jpg", "tokens ignore case");
+        for (naming, custom) in [
+            ("{custom}".repeat(200_000), "é".repeat(MAX_TEXT * 4)),
+            ("{custom}{".repeat(10_000), "{custom}".repeat(500)),
+            ("{custom}".into(), "\0/\\:*?\"<>|\u{7}".repeat(300)),
+            ("{custom}".into(), String::new()),
+            ("{custom}".into(), " ".repeat(10_000)),
+            ("{custom:5}{text:{custom}}".into(), "z".into()),
+        ] {
+            let name = o(naming.clone(), custom).file_name_for(&p, 1);
+            assert!(name.len() <= MAX_EXPANDED_BYTES + ".jpg".len() && !name.contains(['/', '\\', '\0']), "{} bytes", name.len());
+        }
     }
 
     #[test]
