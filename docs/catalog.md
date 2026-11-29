@@ -107,6 +107,12 @@ fast (below), not about leaving photos on disk.
   and reads them off in order, so no query sorts. Ops that change a sort key bump an epoch that retires the stale
   orders; capture-date, import-date and random orders survive everything but added or removed photos and capture-time
   changes, so rating, flagging and editing never re-sort them;
+- **no NaN or infinity is saved** (`finite.rs`): JSON has neither, and `serde_json` writes them as `null`, which a
+  number field can't read back (the photo record would be skipped at the next open, a JSON snapshot wouldn't open).
+  `Catalog::apply` refuses an op holding one before it changes anything; the checkpoint (each photo, each distinct
+  develop settings value as `settings_ref` first writes it, the head record) and the JSON snapshot refuse to write one
+  that got in another way, and nothing is written. A non-finite number directly in an optional field (an aperture of
+  0/0) is let through: it is written as `null` and reads back as "not known", as before;
 - redb panics on some damaged files: every call into it is wrapped (`guarded`), so a damaged store is an error
   ("restore it from a backup"), never a crash (`tests_v4::damaged_or_missing_store_is_an_error_not_a_crash` flips and
   truncates bytes).
@@ -119,7 +125,10 @@ snapshot is rewritten in this build's format, and the store's `meta.version` is 
 records stay as the older build wrote them, since newer builds read every older format). From then on the older build
 refuses the library instead of opening it and dropping fields it doesn't know. If the store can't be marked (a full
 disk, a store file that can't be written), the open is refused and the library left unchanged, as it is when the log
-holds a record of a newer build; `LoadReport::upgraded_from` names the format it was upgraded from.
+holds a record of a newer build; `LoadReport::upgraded_from` names the format it was upgraded from. The open keeps
+what it loaded as the baseline the first checkpoint compares against (the store isn't reopened after the copy), so
+photos, albums and stacks deleted after an upgrading open, or by the log it replays, are removed from the store like
+any other deletion.
 
 ### Tables
 
@@ -180,10 +189,23 @@ My Catalog/
   the v3 library (migrated again on the next open) or the finished v4 one.
 - **Backup**: `Journal::backup(catalog, root, keep)` checkpoints, copies the store, log, stub, settings and entry point
   into `root/<time>/`, opens the copy and runs redb's integrity check on it, then prunes to the newest `keep`.
+  The settings copy carries the library's id (`ensure_library_id`, made if missing), and a new folder is always
+  used (`<time>-2`, … when taken). `backup_folder` is the one test of what a folder in a backup root is to a
+  library, used by both pruning and `latest_backup`: a scheduled backup (a real folder named by a backup's time,
+  holding a store or a v3 snapshot, whose settings copy names this library; one naming no library only in the
+  library's own `backups/`), a copy kept before an upgrade (`before-v<N> <time>`, never pruned), or nothing
+  (never pruned, never offered to restore).
   `Journal::backup_if_due` applies `catalog-settings.json` (never / every exit / daily / weekly / monthly; integrity
   test before, optimise after). `Journal::check_integrity` (store pages, photo count, dangling album/stack
   references) and `Journal::optimize` (the store rewritten from the catalog: unused settings dropped, indexes rebuilt;
   then compacted).
+- **Unreadable records**: a load skips any store record it can't decode (photo, settings, album, stack, preview,
+  vignetting map, remote link) and counts it in `LoadReport::unreadable` (also folded into `failed`); the app says so
+  at open and `library.info` → `load.unreadable` reports it. The record stays in the store (a checkpoint writes only
+  what changed), and everything that rewrites the store whole from memory, which would delete it, is refused while
+  `CatalogDb::unreadable` is non-zero: `CatalogDb::rewrite` (Optimise), and the full rewrite of a checkpoint that
+  finds the store changed by another writer (its changes stay in the log). `backup_if_due` makes the backup and
+  leaves out its optimise. Skipped photo records also fail the integrity test (`stored_photos != photos`).
 
 ## Export as library / import from another library
 

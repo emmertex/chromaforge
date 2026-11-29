@@ -419,9 +419,10 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             let msg = match r {
                 Ok((files, photos, _)) => {
                     let sheet = files.first().filter(|f| f["contactSheet"] == true);
-                    let ok = files.iter().filter(|f| f.get("path").is_some()).count();
-                    let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
-                    let skipped = files.iter().filter(|f| f.get("skipped").is_some()).count();
+                    use lcc_engine::export::FileOutcome;
+                    let ok = files.iter().filter(|f| matches!(FileOutcome::of(f), FileOutcome::Written { .. })).count();
+                    let failed: Vec<&Value> = files.iter().filter(|f| matches!(FileOutcome::of(f), FileOutcome::Failed { .. })).collect();
+                    let skipped = files.iter().filter(|f| matches!(FileOutcome::of(f), FileOutcome::Skipped { .. })).count();
                     let mut m =
                         crate::i18n::tr_format!("Exported {ok} of {total} photo{}", if total == 1 { "" } else { "s" }, ok = ok, total = total);
                     let timelapse = files.first().filter(|f| f["timelapse"] == true);

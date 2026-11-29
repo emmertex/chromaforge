@@ -471,6 +471,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("app.sam3Folder", "Choose SAM 3 Model Folder…", None, ""),
     ("app.folders", "Folders", None, ""),
     ("app.exportFolder", "Choose Export Folder…", None, ""),
+    ("app.exportDialogFolder", "Choose…", None, ""),
     ("app.about", "About {app}", None, "Help"),
     ("app.checkForUpdates", "Check for Updates…", None, "Help"),
     ("app.openReleasePage", "Open the Release Page", None, ""),
@@ -1454,6 +1455,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "app.sam3Folder" => crate::panels::ai_models::sam3_folder_command(app, p),
         "app.folders" => Ok(crate::panels::settings_folders::folders(app)),
         "app.exportFolder" => crate::panels::settings_folders::export_folder(app, p),
+        "app.exportDialogFolder" => crate::panels::dialogs::export_dialog_folder(app, p),
         "file.backupLibrary" | "file.restoreLibrary" => {
             let action = if id == "file.backupLibrary" { app.services.backup_library.as_mut() } else { app.services.restore_library.as_mut() };
             match action {
@@ -2577,7 +2579,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             // no previous export: 2048 px long edge; a previous full-size export: full size
             let full_size = opts.resize.is_none() && lcc_engine::export::ExportOptions::has_size_param(&prev);
             let resize = opts.resize.unwrap_or_default();
-            app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb: u("limitKb", 0) as u32, dir });
+            let ids = crate::export_module::targets(app).into_iter().map(|id| id.0).collect();
+            app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb: u("limitKb", 0) as u32, dir, ids });
             Ok(Value::Null)
         }
         "merge.hdrLast" => {

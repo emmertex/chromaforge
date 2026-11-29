@@ -360,8 +360,7 @@ fn b64(s: &str) -> Vec<u8> {
     tls::base64_decode(s).unwrap()
 }
 
-/// An HTTPS server for `n` connections answering "secure".
-fn tls_serve(n: usize) -> (u16, JoinHandle<()>) {
+fn tls_server_config() -> Arc<rustls::ServerConfig> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
         .with_safe_default_protocol_versions()
@@ -369,7 +368,88 @@ fn tls_serve(n: usize) -> (u16, JoinHandle<()>) {
         .with_no_client_auth()
         .with_single_cert(vec![CertificateDer::from(b64(LEAF_B64))], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(b64(KEY_B64))))
         .unwrap();
-    let config = Arc::new(config);
+    Arc::new(config)
+}
+
+/// An HTTPS server for one connection that sends `reply` and then closes the socket, with a TLS
+/// close_notify first or (as an on-path attacker or a middlebox cutting the stream would) without.
+fn tls_reply_once(reply: &'static [u8], close_notify: bool) -> (u16, JoinHandle<()>) {
+    let config = tls_server_config();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let Ok((s, _)) = listener.accept() else { return };
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conn = rustls::ServerConnection::new(config).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, s);
+        if read_req(&mut tls).is_none() {
+            return;
+        }
+        let _ = tls.write_all(reply);
+        if close_notify {
+            tls.conn.send_close_notify();
+        }
+        let _ = tls.flush();
+        let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+    });
+    (port, h)
+}
+
+fn pinned_tls_client() -> Client {
+    let trust = Trust::new().with_pinned(Fingerprint::of(&b64(LEAF_B64)));
+    Client::new(ClientConfig { trust, stall_timeout: Duration::from_secs(5), ..ClientConfig::default() }).unwrap()
+}
+
+/// A body that runs until the connection closes is whole only when the server says so with a TLS
+/// close_notify: anyone on the path can cut the TCP stream at will.
+#[test]
+fn a_tls_body_cut_without_close_notify_is_an_error() {
+    // cut: the body ends without close_notify
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst half of the bo", false);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.bytes());
+    h.join().unwrap();
+    assert!(matches!(&r, Err(NetError::Tls(m)) if m.contains("close_notify")), "a cut body read as complete: {r:?}");
+    // the same body closed properly is read whole
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nthe whole body", true);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.bytes());
+    h.join().unwrap();
+    assert_eq!(r.as_deref().ok(), Some(&b"the whole body"[..]), "{r:?}");
+    // a body with a length is complete before any further read: a server that then drops the
+    // connection without close_notify (common) is still fine
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure", false);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.text());
+    h.join().unwrap();
+    assert_eq!(r.as_deref().ok(), Some("secure"), "{r:?}");
+    // and so is a chunked one
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nsecure\r\n0\r\n\r\n", false);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.text());
+    h.join().unwrap();
+    assert_eq!(r.as_deref().ok(), Some("secure"), "{r:?}");
+}
+
+/// The cut through `Client::download` with no expected size or hash (an Immich original, a plug-in
+/// file): nothing is renamed into place.
+#[test]
+fn a_tls_download_cut_without_close_notify_is_never_renamed_into_place() {
+    let dir = tempdir("dl-tls-cut");
+    let dest = dir.join("original.jpg");
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst half of the original", false);
+    let r = pinned_tls_client().download(&format!("https://localhost:{port}/x"), &dest, DownloadOptions::default());
+    h.join().unwrap();
+    assert!(matches!(&r, Err(NetError::Tls(_))), "{r:?}");
+    assert!(!dest.exists(), "a truncated download was renamed into place");
+    // closed properly, the same download completes
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nthe whole original", true);
+    let r = pinned_tls_client().download(&format!("https://localhost:{port}/x"), &dest, DownloadOptions::default());
+    h.join().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"the whole original");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An HTTPS server for `n` connections answering "secure".
+fn tls_serve(n: usize) -> (u16, JoinHandle<()>) {
+    let config = tls_server_config();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let h = std::thread::spawn(move || {
@@ -510,5 +590,77 @@ fn a_download_stops_at_its_deadline() {
     assert!(start.elapsed() < Duration::from_secs(4));
     assert!(!dest.exists());
     drop(h);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A body with no length (chunked here; close-framed the same) is stopped by the download's own cap as it arrives:
+/// the up-front check has no length to compare, so this is what keeps a hostile or broken server from filling the disk.
+#[test]
+fn a_download_without_a_length_stops_at_its_cap() {
+    let dir = tempdir("dl-chunked-cap");
+    let dest = dir.join("big.bin");
+    let (port, _, h) = serve(1, |_| {
+        let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..5 {
+            out.extend_from_slice(b"3e8\r\n");
+            out.extend_from_slice(&[7u8; 1000]);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    });
+    let opts = DownloadOptions { max_size: 1000, ..Default::default() };
+    let r = client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts);
+    h.join().unwrap();
+    assert_eq!(r.unwrap_err(), NetError::TooLarge(1000));
+    assert!(!dest.exists() && !dir.join("big.bin.part").exists(), "nothing is kept");
+    // exactly at the cap is whole
+    let (port, _, h) = serve(1, |_| b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n".to_vec());
+    let opts = DownloadOptions { max_size: 4, ..Default::default() };
+    assert_eq!(client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts).unwrap().bytes, 4);
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A stated size never lifts the cap: with both, the smaller one stops the download.
+#[test]
+fn a_stated_size_above_the_cap_is_refused() {
+    let dir = tempdir("dl-size-over-cap");
+    let dest = dir.join("big.bin");
+    let (port, _, h) = serve(1, |_| response("200 OK", &[], &[1u8; 5000]));
+    let opts = DownloadOptions { size: Some(5000), max_size: 1000, ..Default::default() };
+    let r = client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts);
+    h.join().unwrap();
+    assert_eq!(r.unwrap_err(), NetError::TooLarge(1000));
+    assert!(!dest.exists() && !dir.join("big.bin.part").exists());
+    // a size at or under the cap is the cap
+    for (size, max) in [(5000, 5000), (5000, 0), (5000, 9000)] {
+        let (port, _, h) = serve(1, |_| response("200 OK", &[], &[1u8; 5000]));
+        let opts = DownloadOptions { size: Some(size), max_size: max, ..Default::default() };
+        assert_eq!(client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts).unwrap().bytes, 5000, "size {size}, cap {max}");
+        h.join().unwrap();
+        std::fs::remove_file(&dest).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A download that runs out of disk space deletes its `.part` (keeping it would hold the space the next try needs);
+/// another write failure keeps it for that try to resume.
+#[test]
+fn a_full_disk_deletes_the_part_file() {
+    use crate::download::FAIL_PART_WRITES;
+    let dir = tempdir("dl-full");
+    let dest = dir.join("big.bin");
+    for (kind, kept) in [(std::io::ErrorKind::StorageFull, false), (std::io::ErrorKind::QuotaExceeded, false), (std::io::ErrorKind::Other, true)] {
+        let (port, _, h) = serve(1, |_| response("200 OK", &[], &[1u8; 5000]));
+        FAIL_PART_WRITES.with(|f| f.set(Some(kind)));
+        let r = client().download(&format!("http://127.0.0.1:{port}/m"), &dest, DownloadOptions::default());
+        FAIL_PART_WRITES.with(|f| f.set(None));
+        h.join().unwrap();
+        assert!(matches!(r, Err(NetError::Io(_))), "{kind:?}: {r:?}");
+        assert!(!dest.exists());
+        assert_eq!(dir.join("big.bin.part").exists(), kept, "{kind:?}");
+        let _ = std::fs::remove_file(dir.join("big.bin.part"));
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

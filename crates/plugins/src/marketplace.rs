@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::about::{hidden, link_field};
-use crate::manifest::{MAX_REQUIRES, parse_version, valid_id};
+use crate::manifest::{MAX_REQUIRES, parse_version, valid_id, version_order};
 use crate::permissions::Group;
 
 /// The index format this version reads.
@@ -349,7 +349,7 @@ pub fn plain(text: &str, cap: usize) -> String {
 /// `1.10`, a missing part counting as 0). Versions that can't be compared offer nothing.
 pub fn newer(offered: &str, installed: &str) -> bool {
     if let (Ok(o), Ok(i)) = (parse_version(offered), parse_version(installed)) {
-        return o.cmp_precedence(&i) == std::cmp::Ordering::Greater;
+        return version_order(&o, &i) == std::cmp::Ordering::Greater;
     }
     let parts = |v: &str| -> Option<Vec<u64>> {
         let parts: Vec<&str> = v.split('.').collect();
