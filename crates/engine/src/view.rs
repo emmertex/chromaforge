@@ -116,6 +116,28 @@ pub struct Browse {
     pub not_imported: bool,
 }
 
+/// What the library shows whose photos can be put in Custom Order (issue #1583): a regular
+/// album, or one folder of the Folders panel shown as its own photos: without the photos of the
+/// folders inside it, or holding none below it. With the photos of several folders shown there is
+/// no one order to go by. What `library.sort {key: custom}` sorts by and what a drag in the grid
+/// rearranges; see [`crate::Session::custom_order_source`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CustomOrderSource {
+    Album(AlbumId),
+    /// The folder, spelled as [`crate::Session::library_folder`] spells it.
+    Folder(String),
+}
+
+impl CustomOrderSource {
+    /// What a message calls it: "collection" or "folder".
+    pub(crate) fn noun(&self) -> &'static str {
+        match self {
+            CustomOrderSource::Album(_) => "collection",
+            CustomOrderSource::Folder(_) => "folder",
+        }
+    }
+}
+
 /// How far back Recently Added reaches from the latest import.
 pub const RECENT_DAYS: i64 = 30;
 

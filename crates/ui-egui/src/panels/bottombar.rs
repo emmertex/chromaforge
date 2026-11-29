@@ -507,10 +507,11 @@ fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
             let _ = app.run("library.sort", json!({"key": k}));
         }
     }
-    // Custom Order: the order set by hand in a regular album (drag photos in the grid)
-    let in_album = crate::panels::grid::custom_order_album(app).is_some();
-    ui.add_enabled_ui(in_album, |ui| {
-        if ui.selectable_label(cur.key == Custom && in_album, crate::i18n::tr("Custom Order")).clicked() {
+    // Custom Order: the order set by hand in a regular album or in a folder of the Folders panel shown on its
+    // own (drag photos in the grid)
+    let can_custom = crate::panels::grid::custom_order_source(app).is_some();
+    ui.add_enabled_ui(can_custom, |ui| {
+        if ui.selectable_label(cur.key == Custom && can_custom, crate::i18n::tr("Custom Order")).clicked() {
             let _ = app.run("library.sort", json!({"key": "custom"}));
         }
     });

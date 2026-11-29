@@ -569,6 +569,8 @@ pub type PngEncode = Box<dyn Fn(&lcc_raster::Rgba8) -> Vec<u8>>;
 pub type PickFolder = Box<dyn FnMut() -> Option<String>>;
 /// Reveal a file in the system file manager (Finder / Explorer / the folder on Linux).
 pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
+/// Shows several files at once in the system file manager, selected in one window.
+pub type RevealManyFn = Box<dyn FnMut(&[String]) -> Result<(), String>>;
 /// Open a URL in the user's browser.
 /// Starts listing (or copying) the device's camera roll; the channel answers with the photos'
 /// paths, or why there are none (permission denied, …). `Err` when it could not start (Android).
@@ -729,6 +731,9 @@ pub struct Services {
     pub png: Option<PngEncode>,
     /// Show a file in the system file manager (desktop only).
     pub reveal: Option<RevealFn>,
+    /// Show several files selected in one file-manager window (Linux `FileManager1.ShowItems`);
+    /// None where the host reveals only one (macOS `open -R`, Windows `explorer /select`).
+    pub reveal_many: Option<RevealManyFn>,
     /// The host's current log file (`<settings>/logs/<binary>.log`), which Help ▸ Open Log
     /// Folder reveals (#260). None where no log is kept: the web, `--memory`, `<ENV_PREFIX>_NO_PREFS`.
     pub log_file: Option<String>,

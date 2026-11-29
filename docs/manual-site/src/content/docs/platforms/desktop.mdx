@@ -16,6 +16,7 @@ import { Aside } from '@astrojs/starlight/components';
 | FreeBSD | `.tar.gz`; the release job is currently disabled |
 | RISC-V | not shipped |
 
+- **Photo ▸ File ▸ Show in Finder** (`Ctrl+R`) shows the original in the file manager. On Linux it selects the file in the window (every selected photo at once) through the desktop's file-manager service, and where there is none it opens the folder; the app keeps working while that window is open.
 - Linux packages install a desktop entry, file types and a camera (PTP) udev rule. AppImage and Flatpak users add the rule by hand for tethering.
 - Flatpak can reach the network and the Pictures folder only; widen with a Flatpak override if you keep photos elsewhere.
 
@@ -26,6 +27,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Updates
 - **Help ▸ Check for Updates…** reads the release feed, shows the notes and how long ago it last checked ("Last checked 5 minutes ago"), then **Download** fetches the file for your platform, verifies that it was signed by the Chromaforge authors, and offers to install it over this version (where the app can't install itself, it opens the file's folder instead). When the download is ready, **Install and Relaunch** is highlighted and has the keyboard focus, so Return presses it. The notes show `code`, **bold** and links as such; a link opens in your browser.
+- Installed from a distro package (the Nix package, for example), the package manager handles updates: when the environment variable `<PREFIX>_DISABLE_UPDATES` is `1`, `on`, `true` or `yes`, the start-up check never runs and **Help ▸ Check for Updates…** is greyed out; hovering it says why.
 - **Help ▸ What's New** lists the changes under a heading for each date, newest first. The newest date is open; click a date's arrow, or focus it and press Space or Enter, to open or close it. Older dates are added as you scroll to them. Its text is formatted like the update notes.
 - A download is installed only when the release's checksum list carries a valid signature; it is checked again before install.
 - Installing an update restarts the app. On Windows the app quits, the installer runs, and the app starts again when it is done (after a restart the installer asked for, if it needs one). If the installer fails or its permission prompt is declined, the old version stays and the next start logs why (the installer's own log is `update-install.log` beside the download); Start-menu shortcuts, and taskbar entries pinned from them, keep working across updates. macOS, AppImage and portable-zip copies swap the new version in and start it once the app has quit. On a Mac, a release that needs a newer macOS than the Mac runs is not installed, and the previous app is kept beside the new one (hidden, as `.<name>.app.old`) until the new version has started. An AppImage update replaces only the AppImage this copy runs from: a copy installed another way that was started from another AppImage's terminal is told to install it the way it was installed.

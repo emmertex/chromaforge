@@ -4581,6 +4581,7 @@ dependencies = [
  "lcc-gpu",
  "lcc-gpumem",
  "lcc-hdrmeta",
+ "lcc-opendocs",
  "lcc-pipeline",
  "lcc-preview",
  "lcc-raster",
@@ -5323,6 +5324,17 @@ dependencies = [
  "log",
  "ort",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lcc-opendocs"
+version = "26.48.2"
+dependencies = [
+ "block2 0.6.2",
+ "log",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]

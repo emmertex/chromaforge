@@ -511,10 +511,11 @@ impl Prepared {
         if pages == 0 {
             return Err("no slide could be rendered".into());
         }
-        let bytes = pdf.len();
         let catalog = if self.request.settings.full_screen { " /PageMode /FullScreen" } else { "" };
         let pdf_file = pdf.finish(catalog)?.into_inner().map_err(|e| format!("PDF: {}", e.error()))?;
         lcc_catalog::safe_file::sync_file(&pdf_file, false).map_err(|e| format!("PDF: {e}"))?;
+        // the finished file's size: the trailer and cross-reference table come after the pages
+        let bytes = pdf_file.metadata().map_err(|e| format!("PDF: {e}"))?.len();
         // closed before the rename: Windows can't rename a file that is still open
         drop(pdf_file);
         part.commit(&self.guard)?;
