@@ -28,6 +28,7 @@ mod convert;
 pub mod display;
 pub mod encode;
 pub mod exif;
+mod exr_decode;
 mod exr_encode;
 pub mod gainmap;
 mod heif;
@@ -280,6 +281,7 @@ pub fn read_header_unguarded(bytes: &[u8], format: Format) -> Result<Header> {
         Format::Tiff => tiff_codec::header(bytes)?,
         Format::WebP => webp::header(bytes)?,
         Format::Psd => psd::header(bytes)?,
+        Format::Exr => exr_decode::header(bytes)?,
         Format::Heif => heif::header(bytes)?,
         #[cfg(not(target_arch = "wasm32"))]
         Format::Avif => avif::header(bytes)?,
@@ -320,6 +322,7 @@ pub fn decode_unguarded(bytes: &[u8], format: Format, opts: &DecodeOptions) -> R
         Format::WebP => webp::decode(bytes, &opts),
         Format::Gif | Format::Bmp => other::decode(bytes, format, &opts),
         Format::Psd => psd::decode(bytes, &opts),
+        Format::Exr => exr_decode::decode(bytes, &opts),
         #[cfg(feature = "jxl")]
         Format::Jxl => jxl::decode(bytes, &opts),
         #[cfg(not(feature = "jxl"))]

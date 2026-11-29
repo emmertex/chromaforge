@@ -1941,6 +1941,9 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             if ui.button(crate::i18n::tr("Edit in Other Editor")).clicked() {
                 let _ = app.run("photo.editInExternal", json!({}));
             }
+            if ui.button(crate::i18n::tr("Edit in Default Editor")).clicked() {
+                let _ = app.run("photo.editInDefault", json!({}));
+            }
             // the raw itself, unrendered: for a raw developer set as the other editor
             if ui
                 .add_enabled(

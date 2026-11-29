@@ -600,6 +600,19 @@ pub type MidiReload = Box<dyn FnMut() -> Result<String, String>>;
 /// Whether an external editor can be started (its name as in [`Services::open_with`]); the
 /// error says why not and what to do (e.g. PhotoCraft isn't installed).
 pub type CheckEditorFn = Box<dyn Fn(&str) -> Result<(), String>>;
+/// Open dialog for an editor's program (Settings ▸ External Editing ▸ Browse…; desktop only).
+pub type PickExecutable = Box<dyn FnMut() -> Vec<String>>;
+/// One photo editor found on this machine (Settings ▸ External Editing's Application combo).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetectedEditor {
+    /// What it calls itself (`GIMP`, `Affinity Photo 2`).
+    pub name: String,
+    /// The application: a program path, or an application name on macOS.
+    pub app: String,
+}
+/// The photo editors installed on this machine, as [`DetectedEditor`]s. None: the host looks
+/// nothing up (the web, tests) — the combo then offers Browse… only.
+pub type DetectEditorsFn = Box<dyn Fn() -> Vec<DetectedEditor>>;
 /// Something the host does with the session (web: back up or restore the library in browser
 /// storage); the work may finish asynchronously.
 pub type HostAction = Box<dyn FnMut(&mut Session) -> Result<Value, String>>;
@@ -759,6 +772,11 @@ pub struct Services {
     /// Checked before Edit In renders a copy, so a missing editor leaves no copy behind (none =
     /// assume it can).
     pub check_editor: Option<CheckEditorFn>,
+    /// Open dialog for an editor's program (Settings ▸ External Editing ▸ Browse…; desktop only).
+    pub pick_executable: Option<PickExecutable>,
+    /// The photo editors installed on this machine (Settings ▸ External Editing's Application
+    /// combo; none: the host looks nothing up).
+    pub detect_editors: Option<DetectEditorsFn>,
     /// File ▸ Back Up Library…: save the whole library (catalog and originals) as one file the
     /// user keeps (web only: there the library lives in browser storage, which the browser may
     /// clear; on the desktop it is a folder backed up like any other).

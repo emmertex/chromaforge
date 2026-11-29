@@ -9,17 +9,31 @@ editor, with Lightroom's three choices:
 
 | Mode | What the editor gets |
 |---|---|
-| Edit a copy with adjustments (`copyWithAdjustments`) | a TIFF (or layered PSD) rendered with your edits |
+| Edit a copy with adjustments (`copyWithAdjustments`) | a TIFF, layered PSD, PNG or scene-linear OpenEXR rendered with your edits, or a raw's DNG with the edits in its XMP |
 | Edit a copy (`copy`) | a copy of the original file |
 | Edit original (`original`) | the original itself (JPEG, TIFF, PNG, PSD, WebP only) |
 | Open source file (`sourceFile`) | the photo's own file, a raw included: nothing is made and the library is not touched |
 
 A new file (default naming `{name}-Edit`; characters no file system takes become `_`, and leading or trailing dots and
 spaces are dropped, as in an export's name) is added to the library, stacked on the original and selected; the desktop app
-opens it in the preset's editor and reloads the photo when it regains focus. Each **Edit In preset** names an application and its
-arguments (`{file}` marks where the path goes), the format, colour space (sRGB, Adobe RGB, Display P3, ProPhoto) and
-bit depth. Built-in presets: *External Editor* (the editor set in Settings → General, or the system default) and
-*PhotoCraft*. Add your own with `editIn.savePreset`; `editIn.presets` lists them.
+opens it in the preset's editor and reloads the photo when it regains focus. The editor is checked before anything is
+made: a missing editor reports why and leaves no copy behind. Each **Edit In preset** names an application and its
+arguments (`{file}` marks where the path goes), the format, colour space (sRGB, Adobe RGB, Display P3, ProPhoto, Rec. 2020),
+bit depth (8, 16 or 32 as the format takes; an OpenEXR copy is always scene-linear Rec. 2020), and `xmp`, which hands an
+Edit a Copy or Edit Original file its XMP sidecar too (metadata and edits beside the file, for raw developers that read
+Lightroom-style sidecars). Built-in presets: *External Editor* (the editor set in Settings, or the system default) and
+*PhotoCraft*. Add your own with `editIn.savePreset`; `editIn.presets` lists them. Photo ▸ Edit In ▸ **Edit in Default
+Editor** renders the copy and hands it to the operating system's application for its file type.
+
+### Settings ▸ External Editing
+
+Every editor Photo ▸ Edit In offers is listed on its own settings page: **Default editor** (the system's application for
+the file type, with the file choices the Edit in Default Editor command reads), **PhotoCraft**, and the saved editors.
+**Add Editor** makes a row; clicking it opens its fields: **Name**, **Application** (the photo editors found on this
+machine, or **Browse…** for any program), **Launch Options** (the arguments before the file), and the file it hands over:
+**Format Options** (TIFF, layered PSD, PNG, OpenEXR, DNG +XMP, or the original +XMP), **Bit Level** (8, 16, 32 as the
+format takes) and **Colour Space**. The page edits the same presets as the Edit In Presets dialog; Photo ▸ Edit In and
+every photo's right-click menu list them all.
 
 ### Presets in the menu
 

@@ -59,6 +59,7 @@ struct Section {
 
 const SECTIONS: &[Section] = &[
     Section { key: "general", label: "General", icon: Icon::Gear, tabs: &["general"] },
+    Section { key: "external", label: "External Editing", icon: Icon::Pencil, tabs: &["external"] },
     Section { key: "import", label: "Import", icon: Icon::Plus, tabs: &["import"] },
     Section { key: "folders", label: "Folders", icon: Icon::Folder, tabs: &["folders"] },
     Section { key: "performance", label: "Performance", icon: Icon::Activity, tabs: &["performance"] },
