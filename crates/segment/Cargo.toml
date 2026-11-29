@@ -2,7 +2,8 @@
 name = "lcc-segment"
 version.workspace = true
 edition.workspace = true
-license = "GPL-3.0-or-later OR Apache-2.0"
+# The project distribution is GPL-3.0-or-later; Apache-2.0 portions keep their notices (NOTICE).
+license = "GPL-3.0-or-later"
 description = "Segmentation: SAM 3 (Segment Anything with Concepts) inference in pure Rust (L3)"
 
 [lints]

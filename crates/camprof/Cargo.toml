@@ -2,7 +2,9 @@
 name = "lcc-camprof"
 version.workspace = true
 edition.workspace = true
-license = "GPL-3.0-or-later OR MIT OR Apache-2.0"
+# The project distribution is GPL-3.0-or-later; ported RADcamProfiles files keep their MIT/Apache
+# notices (NOTICE) and remain available under those terms.
+license = "GPL-3.0-or-later"
 description = "Camera profiling from a ColorChecker photograph (L1; the RADcamProfiles engine)"
 authors = ["RAD Films - Roman Alurkoff"]
 

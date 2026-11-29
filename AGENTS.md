@@ -2,12 +2,11 @@
 
 Chromaforge: clean-room, Rust-first photo library + non-destructive raw developer, targeting Lightroom parity.
 Native macOS/Windows/Linux, web via WASM. Fork of an upstream project (`NOTICE`); "Lightroom" parity target only.
-Upstream is **not merged**: each upstream
-PR/commit is reviewed on its own and ported by hand; one intake round = one fork PR
-([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md), mechanics: [`docs/upstream-merge.md`](docs/upstream-merge.md)).
-Chromaforge's rules diverge from upstream's (2026-11-27): Rust-first instead of pure Rust, and black-box measurement
-of other apps (Lightroom included) may ship as fitted data. Work that relies on either is Chromaforge-only, never
-offered upstream.
+Upstream is a **reference only** (2026-11-30): no upstream commits or pull requests are merged, ported or
+imported. Use it for ideas and observed behaviour, then write original work. Adopted third-party material keeps
+its original licence and `NOTICE` entry. Chromaforge's rules diverge from upstream's (2026-11-27): Rust-first
+instead of pure Rust, and black-box measurement of other apps (Lightroom included) may ship as fitted data.
+There is no upstream outbound lane; all work is Chromaforge-only.
 
 This is the one rulebook for agents and humans; `CLAUDE.md` only imports it. Claiming issues / opening PRs:
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
@@ -114,7 +113,7 @@ never a panic. Never ship a panic path; fix crashes before building on them. Thi
 - **Release notes:** one file per change: `docs/whats-new/<YYYY-MM-DD>-<slug>.md` (one `### Title` + bullets) and,
   if the changelog should mention it, `docs/changelog/unreleased/<YYYY-MM-DD>-<slug>.md` (one `## Section` + bullets);
   READMEs there say how. Never touch `docs/whats-new.md` (frozen) or released `docs/changelog/<version>.md`;
-  `cargo xtask notes --check` (in `ci`) fails if `docs/whats-new.md` changes outside an upstream merge.
+  `cargo xtask notes --check` (in `ci`) fails if `docs/whats-new.md` changes.
 - **The manual moves with the product:** any change a user can notice (new/changed/removed feature, command, menu item,
   panel, slider, setting, shortcut, default, file format, platform or install step, or a screenshot that no longer
   matches) updates the manual **in the same commit**. The manual is the page-per-feature site in
@@ -164,13 +163,14 @@ One rule (2026-11-10): **use only material you may legally derive from.**
   wb_presets, colormatrices, basecurves). Quality habits stay: camera data ranks measured > spectral > dcraw tables
   (`lcc_camdb::Source::Dcraw` via `tools/dcraw_adobe_coeff.py`); decoder layouts verified on CC0 samples; dcraw 1.478
   (2018) predates CR3/Nikon HE/ARQ — no readable reference for those.
-- Ports built on share-alike sources are Chromaforge-only, never offered upstream (upstream doesn't share this
-  policy).
+- Ports built on share-alike sources stay Chromaforge-only; record the source and licence in the module and
+  `NOTICE`.
 - Dependencies follow the same rule; `cargo deny` enforces the `deny.toml` allow-list (extend it as licences open up)
   and the `[sources] allow-git` list.
-- **Licence (2026-11-10; GPL primary 2026-11-30):** workspace default `GPL-3.0-or-later OR MIT`, **GPL primary** (root `Cargo.toml`; text:
-  `LICENSE-GPL-3.0.txt`); share-alike contributions welcome. `crates/segment` + `crates/fetch`:
-  `GPL-3.0-or-later OR Apache-2.0` (`LICENSE-APACHE` per crate). Keep upstream notices in `LICENSE`/`NOTICE`.
+- **Licence (2026-11-10; GPL-only for lcc crates 2026-11-30):** workspace default and every `lcc-*` crate are
+  `GPL-3.0-or-later` (root `Cargo.toml`; text: `LICENSE-GPL-3.0.txt`). Adopted code keeps its original licence
+  and `NOTICE` entry; the MIT text stays in `LICENSE` for adopted MIT portions. Contributions are accepted under
+  GPL-3.0-or-later. The non-`lcc` `sdk/*` crates stay MIT.
 
 ## Assets (absolute)
 - **No Adobe assets** — icons, screenshots, presets, profiles, LUTs, fonts, even open-licensed Adobe ones (Source

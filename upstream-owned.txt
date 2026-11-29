@@ -1,5 +1,6 @@
+# Historical since 2026-11-30: upstream is no longer merged or ported; this manifest is provenance only.
 # Upstream ownership manifest (plan/upstream.md -> "What we own"; read by `cargo xtask upstream-review`,
-# `cargo xtask upstream-merge`, `cargo xtask shared-check`). The fork no longer merges upstream: see
+# `cargo xtask upstream-merge`, `cargo xtask shared-check`). The fork no longer merges or ports upstream: see
 # docs/upstream-merge.md.
 #
 # Syntax (a subset of .gitignore): one path glob per line, `#` starts a comment.

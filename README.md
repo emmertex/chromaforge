@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE-GPL-3.0.txt"><img alt="Licence: GPL-3.0-or-later or MIT" src="https://img.shields.io/badge/licence-GPL--3.0--or--later%20%7C%20MIT-blue"></a>
+  <a href="LICENSE-GPL-3.0.txt"><img alt="Licence: GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue"></a>
   <img alt="Rust" src="https://img.shields.io/badge/built_with-Rust-orange">
   <img alt="Platforms: macOS, Windows, Linux, web, Android" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20web%20%7C%20Android-lightgrey">
 </p>
@@ -41,7 +41,7 @@ UI, the CLI, a control channel and an MCP server all share.
 - **Local-first:** no account, no cloud, no telemetry, no subscription. The network is used only for things you turn on.
 - **Non-destructive:** originals are never touched; edits live in the catalog and, if you like, in XMP sidecars.
 - **Drivable end to end by AI agents** over MCP, with undo for everything they do.
-- **Open source** (GPL-3.0-or-later, or MIT at your option). Chromaforge is a fork of an open-source project; its copyright notices are kept in [NOTICE](NOTICE)
+- **Open source** (GPL-3.0-or-later). Chromaforge is a fork of an open-source project; its copyright notices are kept in [NOTICE](NOTICE)
   and [LICENSE](LICENSE).
 
 ## Contents
@@ -279,9 +279,11 @@ Settings → Shortcuts → Keymap switches to the *Alternative* set.
 
 ## Licence and credits
 
-The app is licensed under the [GNU GPL v3 or later](LICENSE-GPL-3.0.txt), or, at your option, the [MIT License](LICENSE).
-`crates/segment` and `crates/fetch` are licensed under `GPL-3.0-or-later OR Apache-2.0` (no MIT option). Code adopted from the upstream project remains under its original licence. It is a fork of an open-source project; that project's copyright notices and required
-third-party notices are in [LICENSE](LICENSE) and [NOTICE](NOTICE).
+The app and every `lcc-*` crate are licensed under the [GNU GPL v3 or later](LICENSE-GPL-3.0.txt).
+Code adopted from the upstream project or other third parties remains under its original licence
+(see [NOTICE](NOTICE)); the combined work is distributed under GPL-3.0-or-later. It is a fork of an
+open-source project; that project's copyright notices and required third-party notices are in
+[LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 Privacy: the app collects no data; see [PRIVACY.md](PRIVACY.md).
 

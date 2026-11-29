@@ -8,9 +8,9 @@ Questions/ideas: [the Discord](https://discord.gg/c3dfYATzsQ), [project channel]
 - [`docs/gaps.md`](docs/gaps.md) (impact-ranked; `B` = beta blocker), [`docs/parity-checklist.md`](docs/parity-checklist.md)
   (one row per feature/menu item/shortcut), or a GitHub issue.
 - **Check nobody has it:** claims live in issue comments; search open PRs for the issue number and checklist id.
-- **Check upstream:** upstream is no longer merged — each round is reviewed and ported by hand
-  ([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md)), landing as one fork PR. Search the log and open PRs
-  for the upstream issue/PR number before starting; the fix may be ported already or due to be.
+- **Upstream:** no longer merged or ported. It is a reference for ideas and observed behaviour only; do not copy
+  code or open intake PRs. New work is original, or derives from a source whose licence and provenance are
+  recorded in `NOTICE`.
 
 ## Claim it
 
@@ -43,9 +43,9 @@ issue. A checklist row with no issue is named in the PR title instead.
   What may be read: [`AGENTS.md`](AGENTS.md) → third-party policy.
 - **Assets:** every image/icon/font gets an [`assets/ATTRIBUTION.md`](assets/ATTRIBUTION.md) entry in the same
   commit. New fonts go to [craft-fonts](https://github.com/storytold/craft-fonts), not here.
-- **Licence:** contributions are offered under the licence of the code you change — `GPL-3.0-or-later OR MIT`
-  (default; GPL-3.0-or-later share-alike welcome, [`LICENSE-GPL-3.0.txt`](LICENSE-GPL-3.0.txt)); `crates/segment` +
-  `crates/fetch` also offer Apache-2.0.
+- **Licence:** contributions are offered under `GPL-3.0-or-later`
+  ([`LICENSE-GPL-3.0.txt`](LICENSE-GPL-3.0.txt)). Adopted third-party code keeps its original licence and
+  `NOTICE` entry.
 - CI is maintainer-run; a fork PR's result can come back hours after push.
 
 ## Credits

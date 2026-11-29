@@ -1,6 +1,6 @@
 # Status
 
-> **Last updated:** 2026-11-27 · **Change:** patch (checklist 91.9% of 637 rows: Generative expand in scope, #861); patch (checklist 92.0% of 636 rows after the feature-freeze parity pass); patch (checklist 631 rows after Glow); patch (Metrics: first `cargo xtask bench` budget run, 4.4); patch (Metrics: 100k-grid wheel-scroll frame, plan 4.8); major (created: tracked replacement for the gitignored `plan/STATUS.md`); minor (Metrics: draft NR drag, task 4.5); minor (Metrics: CPU-only stages, plan 4.6)
+> **Last updated:** 2026-11-30 · **Change:** major (lcc crates GPL-3.0-or-later; upstream is reference-only); patch (checklist 91.9% of 637 rows: Generative expand in scope, #861); patch (checklist 92.0% of 636 rows after the feature-freeze parity pass); patch (checklist 631 rows after Glow); patch (Metrics: first `cargo xtask bench` budget run, 4.4); patch (Metrics: 100k-grid wheel-scroll frame, plan 4.8); major (created: tracked replacement for the gitignored `plan/STATUS.md`); minor (Metrics: draft NR drag, task 4.5); minor (Metrics: CPU-only stages, plan 4.6)
 
 The one tracked place for where Chromaforge stands right now. Agents read it first (see `AGENTS.md`, *Session start*)
 and update it in the commit that changes what it says. The detailed phased plan lives in the gitignored
@@ -36,12 +36,11 @@ estimated, not measured; gap 2, CR3 variants; gap 10 B, per-model verification).
 - **Local test run:** the full `lcc-ui-egui --lib` run crashes locally on Windows; run it filtered with
   `--test-threads=1` and `WGPU_BACKEND=dx12`.
 
-## Upstream intake
+## Upstream
 
-- `upstream-intake-2026-11-17` (local branch, no PR): checked 2026-11-23. Its tip `d5ae7373d` is an ancestor of
-  `origin/main` and `git log origin/main..upstream-intake-2026-11-17` is empty: every commit already landed. Nothing to
-  port; the branch can be deleted locally. The next round starts from latest `main`
-  ([upstream-pr-intake.md](upstream-pr-intake.md)).
+Upstream is a reference only since 2026-11-30: no commits or pull requests are merged, ported or imported.
+Ideas and observed behaviour may inform original work; adopted material keeps its original licence and
+`NOTICE` entry. The historical intake/merge pages are retired and kept for provenance.
 
 ## Metrics
 

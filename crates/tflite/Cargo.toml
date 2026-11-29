@@ -2,7 +2,8 @@
 name = "lcc-tflite"
 version.workspace = true
 edition.workspace = true
-license = "Apache-2.0"
+# The project distribution is GPL-3.0-or-later; the Apache-2.0 provenance notices remain in NOTICE.
+license = "GPL-3.0-or-later"
 description = "A small, bounded TensorFlow Lite interpreter in pure Rust for the MediaPipe models, and their pre/post-processing (L1)"
 
 [lints]

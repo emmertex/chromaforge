@@ -25,9 +25,10 @@ limits a dry run; a real run builds every platform.
 
 1. **Prep branch** `prep/release-<ver>` from latest `main`: `cargo xtask version set <ver>` (versions with a hyphen
    are prereleases), then `cargo xtask notes --release <ver>` (gathers `docs/changelog/unreleased/*` into
-   `docs/changelog/<ver>.md`; `--dry-run` previews). Edit the changelog; add `## Upstream` lines
-   (`(upstream #N, <author>)`, unlinked: the brand check rejects the upstream name); run `cargo xtask docs` if the
-   README names the version. If `main` moves before the PR merges, merge it in and re-run `notes --release`.
+   `docs/changelog/<ver>.md`; `--dry-run` previews). Edit the changelog; `## Upstream` lines are only for
+   material adopted before 2026-11-30 (`(upstream #N, <author>)`, unlinked: the brand check rejects the upstream
+   name). Run `cargo xtask docs` if the README names the version. If `main` moves before the PR merges, merge it
+   in and re-run `notes --release`.
    **Check the manual against the changelog:** every changelog feature has its page in `docs/manual-site/`, nothing
    describes removed behaviour, install/signing statements still hold. Commit `Release <ver>: changelog and version`.
 2. **Local checks:** `cargo xtask ci --quick`, `cargo test -p lcc-engine --lib`, and

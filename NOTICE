@@ -1,9 +1,8 @@
-This software is dual-licensed: the GNU General Public License version 3 or later
-(LICENSE-GPL-3.0.txt) is the primary licence; at your option you may instead use it under the MIT
-License (LICENSE) (maintainer decision 2026-11-10; GPL made primary 2026-11-30). Code adopted from
-upstream or third parties remains under its original licence, as stated below. crates/segment and
-crates/fetch are licensed under GPL-3.0-or-later OR Apache-2.0, not MIT (see LICENSE-APACHE in each
-of those crate folders).
+The lcc crates and this application are licensed under the GNU General Public License version 3 or
+later (LICENSE-GPL-3.0.txt) (maintainer decisions 2026-11-10 and 2026-11-30). Code adopted from
+upstream or third parties remains under its original licence, as stated below (the MIT text is in
+LICENSE, Apache texts sit beside the relevant crates); those parts are included in this GPL work
+without changing their terms.
 
 Upstream attribution
 
@@ -141,8 +140,10 @@ crates/segment (lightcraft-segment) ports the SAM 3 model code of Hugging Face T
 Copyright The HuggingFace Team and Meta Platforms, Inc., licensed under the Apache License 2.0.
 The port was modified by the upstream contributors (2026): translated from Python/PyTorch to
 Rust on candle and restructured; each ported file says so. Because of this, crates/segment is
-licensed under GPL-3.0-or-later OR Apache-2.0 (crates/segment/LICENSE-APACHE), not under MIT.
-crates/fetch is likewise licensed under GPL-3.0-or-later OR Apache-2.0 (crates/fetch/LICENSE-APACHE).
+distributed as part of this GPL-3.0-or-later work; its adopted Apache-2.0 portions remain available
+under the Apache License 2.0 (crates/segment/LICENSE-APACHE), not under MIT.
+crates/fetch is likewise distributed under GPL-3.0-or-later; its Apache-2.0 portions remain
+available under the Apache License 2.0 (crates/fetch/LICENSE-APACHE).
 
 The SAM 3 weights are not part of this software and are never distributed with it. A user downloads
 the facebook/sam3 checkpoint only when they choose to (in the app, or by hand), under Meta's SAM
@@ -298,7 +299,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-crates/tflite (lcc-tflite, Apache License 2.0) — a TensorFlow Lite interpreter written by OneSlips
+crates/tflite (lcc-tflite; its TensorFlow-derived portions are Apache License 2.0) — a TensorFlow Lite interpreter written by OneSlips
 in 2026 from the TensorFlow Lite model schema (schema.fbs: field order, enum values, option
 defaults; Copyright The TensorFlow Authors, Apache License 2.0) and the documented behaviour of
 its builtin operators; no TensorFlow code was copied. Its MediaPipe landmark index lists are data
@@ -308,7 +309,8 @@ from MediaPipe's face_landmarks_connections (Copyright 2023 The MediaPipe Author
 crates/camprof (lcc-camprof) ports the camera-profiling engine of RADcamProfiles
 (https://github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine), Copyright (c) 2026 RAD Films -
 Roman Alurkoff (@OneSlips), licensed under the MIT License and relicensed under the MIT License or the
-Apache License 2.0 by its author. It is clean-room, own work, confirmed by the author 2026-11-03: no DCamProf
+Apache License 2.0 by its author. It is distributed as part of the GPL-3.0-or-later work; those ported files
+remain available under MIT or Apache-2.0. It is clean-room, own work, confirmed by the author 2026-11-03: no DCamProf
 or other GPL code was used, and its data is public or the author's own. The port was modified by the
 Chromaforge contributors (2026); each ported file says so. It carries the CIE 1931 2-degree colour-matching
 functions and the CIE standard illuminants A, D50, D55, D65, D75 and E (CIE 015:2018 / ISO/CIE 11664

@@ -1,12 +1,16 @@
-# Pulling upstream work: the intake runbook
+# Pulling upstream work: the intake runbook (retired)
+
+> **Retired 2026-11-30.** Upstream is no longer merged or ported; it is a reference for ideas only. This page
+> is kept for provenance and must not be used as a workflow. Adopted material keeps its original licence and
+> `NOTICE` entry.
 
 > **Last updated:** 2026-11-25 · **Change:** craft-libs is a second source (its own lane, `--repo craft-libs`, rows
 > `craft-libs#<n>`). Previously: 2026-11-17, `drift` reports waiting rows whose upstream PR moved. Previously: 2026-11-08, an intake PR merges when it is ready, in any order with other PRs, as
 > every round so far has; it is no longer held for a release. Previously: 2026-11-02, created (per-PR and per-commit
 > intake, one PR per round, release-gated; the merge routine is retired).
 
-This page is the whole procedure for bringing work down from upstream. It is written so an agent can run one intake
-round end to end without asking questions. Read [`AGENTS.md`](../AGENTS.md) first: its clean-room, brand, never-crash,
+This page was the procedure for bringing work down from upstream through 2026-11-30. It is kept for provenance;
+do not run it. Read [`AGENTS.md`](../AGENTS.md) first: its clean-room, brand, never-crash,
 layering and testing rules apply to everything here.
 
 ## Why there is no merge any more
@@ -14,9 +18,9 @@ layering and testing rules apply to everything here.
 The last merge (PR #486: 281 commits, 88 conflicted files) showed that merging has stopped working: the fork's
 UI, catalog and shell replaced upstream's, so every merge conflicts there, and resolving those conflicts silently
 brought in upstream behaviour and tests that had to be undone afterwards. That is where unintentional degradation came
-from. **Never merge upstream, and never use `cargo xtask upstream-merge`.** The only path is one upstream PR or commit
-at a time, read in full, ported deliberately, and proved by the fork's own checks. This is slower per change and much
-safer per release.
+from. **Never merge upstream, and never use `cargo xtask upstream-merge`.** Through 2026-11-30 work was taken one
+upstream PR or commit at a time, read in full, ported deliberately, and proved by the fork's own checks. That is now
+retired: upstream is reference-only.
 
 ## Scope: what a round pulls
 

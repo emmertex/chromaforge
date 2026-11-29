@@ -70,8 +70,8 @@ commands:
                   change, offers per keystroke, the first ask after an edit (default 2000 listed, 20000 photos)
   notes --check | --upstream | --release <version> [--dry-run]
                   release notes, one file per change: --check (in ci) checks docs/whats-new/ and
-                  docs/changelog/unreleased/ entries and that docs/whats-new.md is upstream's as last recorded;
-                  --upstream records it after an upstream merge; --release gathers the changelog entries into
+                  docs/changelog/unreleased/ entries and that docs/whats-new.md is frozen; --upstream is
+                  historical (provenance only); --release gathers the changelog entries into
                   docs/changelog/<version>.md and deletes them
   i18n --check | --sort
                   the fork's message catalogs (crates/ui-egui/locales/fork/*.json): --check (in ci) fails when
@@ -95,8 +95,8 @@ commands:
   package-size [--update] [--budget FILE] FILE…
                   compare release downloads with packaging/size-budget.toml; fails on > 10 % growth
   rename-crates <prefix> [--from OLD] | --upstream [--since REV]
-                  change the internal crate prefix (lcc-*) everywhere; --upstream rewrites incoming
-                  upstream crate paths (UPSTREAM_PREFIX-*) in files changed since REV (fork-base)
+                  change the internal crate prefix (lcc-*) everywhere; --upstream is historical (upstream
+                  is no longer merged)
   run [--release] [ARGS…]
                   build and run the app under its brand.binary name (target/<profile>/branded/)
   immich up | down [--volumes] | seed
@@ -147,18 +147,14 @@ commands:
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite, CC0 raw samples (raw.pixls.us) and public-domain / CC-BY video clips into corpus/ and checks their sha256
   upstream-review [--ref REF] | --done [REF]
-                  list the upstream commits since the last review (upstream-reviewed.txt), grouped by area, into
-                  target/upstream/upstream-review-YYYYMMDD.md for porting by hand; --done records REF as reviewed.
-                  Commit lane only: pull requests are enumerated with tools/upstream_intake.py, per
-                  docs/upstream-pr-intake.md (one PR per round, merged at a release)
+                  (retired 2026-11-30: upstream is reference-only; kept for provenance) list the upstream
+                  commits since the last review, grouped by area
   upstream-merge [--ref REF] [--no-ci]
-                  (retired: do not use, docs/upstream-pr-intake.md) merge upstream on
-                  merge/upstream-YYYYMMDD, keep owned paths, write a review list, map crate names, run ci
+                  (retired 2026-11-30: do not use) historical merge command
   upstream-pr <branch> <commit>...
-                  replay commits onto a new branch off upstream/main with upstream crate names (never pushes)
+                  (retired 2026-11-30) historical replay command
   shared-check [--strict]
-                  commits since the last upstream merge that change shared paths without `UPSTREAM-PR:`
-                  (warns; --strict fails)
+                  historical shared-path check (upstream is no longer merged; kept for provenance)
   update-key new --out FILE | sign FOLDER [--key-file FILE] | verify FOLDER
                   the key a release's SHA256SUMS.txt is signed with (the in-app updater installs
                   nothing else): new writes a private key to FILE (outside the repository) and prints
