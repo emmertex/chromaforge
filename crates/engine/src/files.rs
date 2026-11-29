@@ -3654,6 +3654,66 @@ pub(crate) mod tests {
         assert_eq!((img.width, img.height, src.raw), (64, 48, true));
     }
 
+    /// FITS (issue #1604): its three extensions are imported, the file is described from its header as a raw photo
+    /// (the header cards fill the metadata) and it loads from its samples.
+    #[test]
+    fn fits_probes_and_loads_as_a_raw_photo() {
+        for ext in ["fits", "fit", "fts"] {
+            let name = format!("M 31.{ext}");
+            assert!(crate::import::is_supported(std::path::Path::new(&name)), "folder imports find {name}");
+        }
+        let kw = |name: &str, value: i32| format!("{:<80}", format!("{name:<8}= {value:>20}"));
+        let card = |text: &str| format!("{text:<80}");
+        let cards = [
+            card("SIMPLE  =                    T"),
+            kw("BITPIX", 16),
+            kw("NAXIS", 2),
+            kw("NAXIS1", 16),
+            kw("NAXIS2", 8),
+            kw("BZERO", 32768),
+            card("BAYERPAT= 'RGGB    '"),
+            card("DATE-OBS= '2026-11-28T12:34:56'"),
+            card("INSTRUME= 'ZWO ASI260MC'"),
+            card("EXPTIME =              120.5"),
+            card("OBJECT  = 'M 31    '"),
+        ];
+        // a header unit (whole 2880-byte blocks) and its samples
+        let file = |cards: &[String], data: &[u8]| -> Vec<u8> {
+            let mut out: Vec<u8> = cards.iter().flat_map(|c| c.as_bytes().iter().copied()).collect();
+            out.extend_from_slice(b"END");
+            out.resize(out.len().div_ceil(2880) * 2880, b' ');
+            out.extend_from_slice(data);
+            out
+        };
+        let f = file(&cards, &(0..16 * 8).flat_map(|i| ((i * 997 % 60000 + 500 - 32768) as i16).to_be_bytes()).collect::<Vec<u8>>());
+        for name in ["M31.FITS", "m31.fit", "m31.fts"] {
+            let p = probe_bytes(name, &f).unwrap();
+            assert_eq!((p.kind, p.preview_only.as_ref(), p.width, p.height), (MediaKind::Raw, None, 16, 8), "{name}");
+            assert_eq!(p.format, name.rsplit_once('.').map(|(_, e)| e.to_uppercase()).unwrap_or_default(), "its extension, as for any raw");
+            assert_eq!((p.meta.camera_model.as_str(), p.meta.camera.as_str()), ("ZWO ASI260MC", "ZWO ASI260MC"));
+            assert_eq!(p.meta.exposure_time, Some(120.5));
+            assert!(p.captured.as_deref().is_some_and(|c| c.starts_with("2026-11-28T12:34:56")), "{:?}", p.captured);
+            assert_eq!(p.orientation, Some(Orientation::Normal));
+        }
+        // a variant that cannot be read is refused, saying why (a FITS file has no embedded preview to show instead)
+        let cube = file(
+            &[
+                card("SIMPLE  =                    T"),
+                kw("BITPIX", 16),
+                kw("NAXIS", 4),
+                kw("NAXIS1", 2),
+                kw("NAXIS2", 2),
+                kw("NAXIS3", 2),
+                kw("NAXIS4", 2),
+            ],
+            &[0; 16],
+        );
+        let err = probe_bytes("cube.fits", &cube).unwrap_err();
+        assert!(err.contains("4 axes") && err.contains("without an embedded preview"), "{err}");
+        let (img, src) = load_bytes(&f, 64).unwrap();
+        assert_eq!((img.width, img.height, src.raw), (16, 8, true));
+    }
+
     /// Any failure of a recognised raw (not only an unsupported variant) can fall back to its preview;
     /// CR3 keeps its own wording.
     #[test]
