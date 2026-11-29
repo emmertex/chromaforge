@@ -170,10 +170,11 @@ pub(crate) fn transform_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
-/// Upright's controls, shared by the Crop panel's Geometry and the Edit panel's Transform (#1274):
-/// a status row that names the mode in use (no separate "Upright" heading: the panel says what it
-/// is) with the Guided Upright tool's icon and Update at its right, then the six modes. The status
-/// row keeps one height whatever the mode, so switching modes never moves the buttons under it.
+/// Upright's controls of the Edit panel's Transform (#1274): a status row that names the mode in use (no
+/// separate "Upright" heading: the panel says what it is) with the Guided Upright tool's icon and Update at
+/// its right, then the six modes. The status row keeps one height whatever the mode, so switching modes never
+/// moves the buttons under it. The icon and the Guided mode arm the tool where they are: the guides draw
+/// over the Edit panel, without opening Crop & Straighten first (`detail::guided_tool`, issue #1684).
 pub(crate) fn upright_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSettings) {
     use lcc_develop::Upright;
     let modes = [
