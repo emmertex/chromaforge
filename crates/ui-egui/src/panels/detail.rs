@@ -6768,8 +6768,9 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 }
                 // in the Map module photos are dragged from the strip onto the map to geotag them
                 let map = app.ui.module == crate::module::ModuleId::Map;
-                // in a regular album they are dragged along the strip to put them in Custom Order
-                let reorder = !map && super::grid::custom_order_album(app).is_some();
+                // in a regular album, or in a folder of the Folders panel shown on its own, they are dragged along
+                // the strip to put them in Custom Order
+                let reorder = !map && super::grid::custom_order_source(app).is_some();
                 // cells drawn ahead of the scroll (off view, under the side panels) take no clicks or
                 // keyboard focus: Tab never lands on a thumbnail nobody can see
                 let sense = if !local.intersects(vp) {
