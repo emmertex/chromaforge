@@ -2061,8 +2061,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // Capture One exposures on rendered files above its highlight shoulder's start (`crate::capture_one_develop`): approximate
     let mut capture_one_exposure_approximate = 0usize;
     // Capture One tone settings that are only approximate (`crate::capture_one_develop::approximate`): a negative
-    // Highlight, a positive Saturation on a raw (as Vibrance), a negative Saturation on a rendered file
+    // Highlight, a positive Shadow, a positive Saturation on a raw (as Vibrance), a negative Saturation on a rendered file
     let mut capture_one_highlight_approximate = 0usize;
+    let mut capture_one_shadow_approximate = 0usize;
     let mut capture_one_saturation_as_vibrance = 0usize;
     let mut capture_one_saturation_rendered = 0usize;
     // a positive Saturation on a rendered file, which isn't imported
@@ -2365,6 +2366,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             }
             let approximate = crate::capture_one_develop::approximate(c1, rendered);
             capture_one_highlight_approximate = capture_one_highlight_approximate.saturating_add(usize::from(approximate.highlight));
+            capture_one_shadow_approximate = capture_one_shadow_approximate.saturating_add(usize::from(approximate.shadow));
             capture_one_saturation_as_vibrance = capture_one_saturation_as_vibrance.saturating_add(usize::from(approximate.saturation_as_vibrance));
             capture_one_saturation_rendered = capture_one_saturation_rendered.saturating_add(usize::from(approximate.saturation_rendered));
             if unknown.iter().any(|u| u == crate::capture_one_develop::SATURATION_POSITIVE_RENDERED) {
@@ -2498,6 +2500,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     if capture_one_highlight_approximate > 0 {
         warnings.push(format!(
             "Capture One Highlight: approximate on {capture_one_highlight_approximate} photo(s); strong negative values stay lighter than in Capture One in very bright areas"
+        ));
+    }
+    if capture_one_shadow_approximate > 0 {
+        warnings.push(format!(
+            "Capture One Shadow: approximate on {capture_one_shadow_approximate} photo(s); positive values are imported at twice their value, held to the app's 100, and strong lifts stay darker than in Capture One"
         ));
     }
     if capture_one_saturation_as_vibrance > 0 {

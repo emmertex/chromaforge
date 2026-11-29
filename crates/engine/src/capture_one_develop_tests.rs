@@ -237,7 +237,7 @@ fn tone_defaults() -> Value {
 }
 
 /// Brightness, a negative Highlight, Shadow and Saturation have measured scales; the others are reported (no guessed
-/// factor): Contrast, White, Black, Clarity, Structure and the positive Highlight and Shadow.
+/// factor): Contrast, White, Black, Clarity, Structure and the positive Highlight.
 #[test]
 fn measured_sliders_come_across_on_the_apps_scale_and_the_others_are_reported() {
     let l = layers(
@@ -261,8 +261,9 @@ fn measured_sliders_come_across_on_the_apps_scale_and_the_others_are_reported() 
     assert_eq!(others, (0.0, 0.0, 0.0, 0.0, 0.0));
 }
 
-/// A negative Highlight is imported one to one, a negative Shadow 1.2 times (held to the range); positive Highlight and
-/// Shadow reach further in Capture One than the app's sliders can and are reported, whatever the file.
+/// A negative Highlight is imported one to one, a negative Shadow 1.2 times and a positive Shadow twice (held to the
+/// range: at 50 and up); a positive Highlight reaches further in Capture One than the app's slider can and is
+/// reported, whatever the file.
 #[test]
 fn highlight_and_shadow_are_imported_by_sign() {
     let cases = [
@@ -270,8 +271,12 @@ fn highlight_and_shadow_are_imported_by_sign() {
         ((-100.0, -100.0), (Some(-100.0), Some(-100.0))),
         ((-50.0, -25.0), (Some(-50.0), Some(-30.0))),
         ((-1.0, -90.0), (Some(-1.0), Some(-100.0))),
-        ((60.0, 40.0), (None, None)),
-        ((87.0, 100.0), (None, None)),
+        ((60.0, 10.0), (None, Some(20.0))),
+        ((87.0, 25.0), (None, Some(50.0))),
+        ((30.0, 49.0), (None, Some(98.0))),
+        ((30.0, 50.0), (None, Some(100.0))),
+        ((30.0, 51.0), (None, Some(100.0))),
+        ((30.0, 100.0), (None, Some(100.0))),
     ];
     for ((highlight, shadow), (want_h, want_s)) in cases {
         let l = layers(json!({"ZHIGHLIGHTRECOVERY": highlight, "ZSHADOWRECOVERY": shadow}), tone_defaults());
@@ -289,7 +294,8 @@ fn highlight_and_shadow_are_imported_by_sign() {
             }
             assert_eq!(skipped, expected, "{highlight}/{shadow}");
         }
-        assert_eq!(approximate(&d, false).highlight, want_h.is_some());
+        assert_eq!((approximate(&d, false).highlight, approximate(&d, true).highlight), (want_h.is_some(), want_h.is_some()));
+        assert_eq!(approximate(&d, false).shadow, shadow > 0.0, "{shadow}");
     }
     // a sign change at zero: a tiny value is no setting
     let l = layers(json!({"ZHIGHLIGHTRECOVERY": 0.0005, "ZSHADOWRECOVERY": -0.0005}), tone_defaults());

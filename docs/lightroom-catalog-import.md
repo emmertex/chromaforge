@@ -372,9 +372,11 @@ Capture One 16.9.0 on Windows (catalog format 160906).
   - **Highlight, Shadow** (`ZHIGHLIGHTRECOVERY`, `ZSHADOWRECOVERY`, −100..100, the sliders' own numbers; the variant's
     effective value, as for Brightness). A *negative* Highlight → Highlights one to one; the result window counts these
     photos as approximate (strong values stay lighter than in Capture One in very bright areas). A *negative* Shadow →
-    Shadows times 1.2, held to −100, with no warning. Positive Highlight and positive Shadow are not imported: Capture
-    One's reach further than the app's sliders can follow, and the window names them ("Highlight (positive values)",
-    "Shadow (positive values)") with their photo counts.
+    Shadows times 1.2, held to −100, with no warning. A *positive* Shadow → Shadows times 2, held to 100: Capture One's
+    reaches about twice as far as the app's slider, so strong lifts (from +50 up) are held at the app's limit and stay
+    darker than in Capture One; the result window counts these photos as approximate. A positive Highlight is not
+    imported (Capture One's reaches further than the app's slider can follow); the window names it ("Highlight
+    (positive values)") with its photo count.
   - **Saturation** (`ZSATURATION`, −100..100). A *negative* value → Saturation one to one (a rendered file is counted as
     approximate: the most saturated colours don't darken as much as in Capture One). A *positive* value on a raw →
     Vibrance, because Capture One's positive Saturation leaves strongly saturated colours alone and lifts the rest, as

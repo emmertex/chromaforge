@@ -10,10 +10,10 @@
 //! the default.
 //!
 //! Imported so far: exposure, brightness, levels (per channel, input and output), the curves (RGB, red, green,
-//! blue), negative Highlight, Shadow (negative; Capture One's positive Shadow reaches further than the app's), Saturation
+//! blue), negative Highlight, Shadow (a positive one at twice its value, held to the app's range), Saturation
 //! (see [`vibrance_for_saturation`]), the orientation and straighten angle, the crop and its aspect, flips and white
 //! balance. Every other setting a variant uses, and any of those whose stored value can't be read, is named in the
-//! import report as not imported (Contrast, White, Black, Clarity and Structure, positive Highlight and Shadow, and
+//! import report as not imported (Contrast, White, Black, Clarity and Structure, positive Highlight, and
 //! positive Saturation on a rendered file: their scales differ from the app's by more than a factor can bridge). Local
 //! adjustment layers are not imported. A raw's film curve (`ZFILMCURVE`, the
 //! effective value) is kept as the stem of its file name: the import turns it into the base curve of that name when
@@ -215,10 +215,11 @@ struct Slider {
 
 /// Sliders imported with a factor, each measured against Capture One's own exports: Brightness has the same effect on
 /// twice the range (to 0.2 of an 8-bit level); a negative Highlight is close to the app's own (strong values stay
-/// lighter in very bright areas); a negative Shadow needs a little more than the app's (1.2 times), and Capture One's
-/// positive Shadow and Highlight reach further than the app's slider can, so those aren't imported. Saturation
-/// depends on the file ([`partial_for`]). Contrast, White, Black, Clarity and Structure stay in the report; no guessed
-/// factor is applied.
+/// lighter in very bright areas); a negative Shadow needs a little more than the app's (1.2 times), a positive Shadow
+/// twice as much (held to the app's 100: Capture One's +100 reaches about twice as far as the app's slider can, and
+/// strong lifts stay darker than in Capture One), and Capture One's positive Highlight reaches further than the app's
+/// slider can, so it isn't imported. Saturation depends on the file ([`partial_for`]). Contrast, White, Black, Clarity
+/// and Structure stay in the report; no guessed factor is applied.
 const SLIDERS: &[Slider] = &[
     Slider { column: "ZBRIGHTNESS", group: "light", name: "brightness", negative: 2.0, positive: Some(2.0), positive_name: "" },
     Slider {
@@ -229,7 +230,7 @@ const SLIDERS: &[Slider] = &[
         positive: None,
         positive_name: "Highlight (positive values)",
     },
-    Slider { column: "ZSHADOWRECOVERY", group: "light", name: "shadows", negative: 1.2, positive: None, positive_name: "Shadow (positive values)" },
+    Slider { column: "ZSHADOWRECOVERY", group: "light", name: "shadows", negative: 1.2, positive: Some(2.0), positive_name: "" },
 ];
 
 /// What Capture One's Saturation is worth in the app. Negative values go one to one: they desaturate evenly in both
@@ -721,6 +722,9 @@ pub const SATURATION_POSITIVE_RENDERED: &str = "Saturation (positive values)";
 pub struct Approximate {
     /// A negative Highlight: close to the app's own, but strong values stay lighter in very bright areas.
     pub highlight: bool,
+    /// A positive Shadow, imported at twice its value (held to the app's range): strong lifts stay darker than in
+    /// Capture One.
+    pub shadow: bool,
     /// A positive Saturation on a raw, imported as Vibrance.
     pub saturation_as_vibrance: bool,
     /// A negative Saturation on a rendered file: the most saturated colours don't darken as they do in Capture One.
@@ -731,6 +735,7 @@ pub struct Approximate {
 pub fn approximate(d: &CaptureOneDevelop, rendered: bool) -> Approximate {
     Approximate {
         highlight: d.sliders.contains_key("light.highlights"),
+        shadow: d.sliders.get("light.shadows").is_some_and(|v| *v > 0.0),
         saturation_as_vibrance: !rendered && d.saturation.is_some_and(|v| v > 0.0),
         saturation_rendered: rendered && d.saturation.is_some_and(|v| v < 0.0),
     }
