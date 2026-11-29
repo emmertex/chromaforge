@@ -3055,7 +3055,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Build Face Thumbnails",
             [],
             None,
-            "{edge?: 256, lanes?: 1..8 (2 in the background, with wait an eighth of the threads up to 4), wait?: bool, status?: bool, cancel?: bool}: render a tile of every face in the library (the ignored ones aside) at one tile edge into the thumbnail cache, memory and disk, so the People view shows them without rendering while it scrolls — with `edge` the size the frontend's tiles are now, else 256; tiles cached already cost a lookup. Runs in the background (an activity row, cancellable); `wait` runs it now; `status` reports the last run; `cancel` stops it → {active, done, total, built, failed, cancelled, edge, ms?, lanes?}",
+            "{edge?: 256, lanes?: 1..8 (2 in the background, with wait an eighth of the threads up to 4), wait?: bool, status?: bool, cancel?: bool}: render a tile of every face in the library (the ignored ones aside) at one tile edge into the thumbnail cache, memory and disk, so the People view shows them without rendering while it scrolls; `edge` is the size the frontend's tiles are now, else 256, and tiles cached already cost a lookup. Runs in the background (an activity row, cancellable); `wait` runs it now; `status` reports the last run; `cancel` stops it → {active, done, total, built, failed, cancelled, edge, ms?, lanes?}",
             super::always,
             crate::face_thumbs::build
         ),
