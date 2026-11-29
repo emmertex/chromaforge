@@ -3637,8 +3637,9 @@ pub struct Caches {
     pub last_move: f64,
     /// Name suggestions for the photo in the loupe: (photo, catalog revision, faces indexed, suggestions by region).
     pub face_hints: Option<(u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
-    /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
-    pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
+    /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the sort it was asked
+    /// with, the page).
+    pub person_page: Option<(String, u64, u64, f64, crate::state::PersonSort, std::sync::Arc<panels::person::PersonPage>)>,
     /// The Advanced Search panel's lists of the library's cameras, lenses, formats, keywords and people, with the
     /// catalog revision they were read at.
     pub search_choices: Option<(u64, std::sync::Arc<advanced_search::Choices>)>,

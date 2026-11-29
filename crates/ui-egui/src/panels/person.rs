@@ -78,21 +78,25 @@ pub(crate) fn follow_filter(app: &mut LccApp) {
     }
 }
 
-/// The page for `name`, asked for again only when the catalog changed, or (while the scan runs) at most once a second
-/// as it learns more faces.
+/// The page for `name`, asked for again only when the catalog or the sort changed, or (while the scan runs) at most
+/// once a second as it learns more faces.
 fn page_for(app: &mut LccApp, name: &str, now: f64) -> Arc<PersonPage> {
     follow_filter(app);
-    let (rev, indexed) = (app.session.catalog.revision, app.caches.faces_indexed);
-    if let Some((n, r, i, at, page)) = &app.caches.person_page
+    let (rev, indexed, sort) = (app.session.catalog.revision, app.caches.faces_indexed, app.ui.person_sort);
+    if let Some((n, r, i, at, cached_sort, page)) = &app.caches.person_page
         && n == name
         && *r == rev
+        && *cached_sort == sort
         && (*i == indexed || now - *at < 1.0)
     {
         return page.clone();
     }
-    let v = app.session.execute("faces.person", &json!({"name": name, "scope": "filter"})).unwrap_or(Value::Null);
+    let v = app
+        .session
+        .execute("faces.person", &json!({"name": name, "scope": "filter", "sort": sort.id()}))
+        .unwrap_or(Value::Null);
     let page = Arc::new(parse(&v));
-    app.caches.person_page = Some((name.to_string(), rev, indexed, now, page.clone()));
+    app.caches.person_page = Some((name.to_string(), rev, indexed, now, sort, page.clone()));
     page
 }
 
@@ -269,7 +273,7 @@ pub(crate) fn handle_bulk_key(app: &mut LccApp, ctx: &egui::Context) -> bool {
     if !ctx.input(|i| i.modifiers == egui::Modifiers::NONE && i.key_pressed(egui::Key::A)) {
         return false;
     }
-    let Some((cached_name, cached_revision, _, _, page)) = &app.caches.person_page else { return false };
+    let Some((cached_name, cached_revision, _, _, _, page)) = &app.caches.person_page else { return false };
     if *cached_name != name || *cached_revision != app.session.catalog.revision {
         return false;
     }
@@ -325,6 +329,17 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
                 let _ = app.run("library.filter", json!({"person": shown_name}));
                 let _ = app.run("view.photoGrid", json!({}));
             }
+            // the faces' order (issue #1691): picking one asks for the page again with `faces.person`'s `sort`
+            let combo = crate::widgets::combo_box("person:sort")
+                .selected_text(crate::i18n::tr(app.ui.person_sort.title()))
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    for s in crate::state::PersonSort::ALL {
+                        let r = ui.selectable_value(&mut app.ui.person_sort, s, crate::i18n::tr(s.title()));
+                        register(ui.ctx(), format!("person:sort:{}", s.id()), r.rect);
+                    }
+                });
+            register(ui.ctx(), "combo:personSort", combo.response.rect);
         });
     });
     ui.add_space(6.0);

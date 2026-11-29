@@ -706,6 +706,96 @@ fn rect_json(r: &lcc_geom::Rect) -> Value {
 /// Most confirmed faces `faces.person` lists.
 const MAX_CONFIRMED: usize = 5000;
 
+/// How a person's confirmed faces are ordered (`faces.person`'s `sort`, issue #1691): the order the
+/// photos came into the library (the default, what the page showed before), their capture time
+/// oldest or newest first (to see someone grow up or age), by folder and file name, or the largest
+/// face first (to pick a good portrait).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PersonSort {
+    #[default]
+    Photo,
+    Oldest,
+    Newest,
+    Folder,
+    FaceSize,
+}
+
+/// The `sort` a `faces.person` call asks for.
+fn person_sort_of(cmd: &str, p: &Value) -> Result<PersonSort> {
+    match p.get("sort") {
+        None | Some(Value::Null) => Ok(PersonSort::default()),
+        Some(Value::String(v)) => match v.as_str() {
+            "photo" => Ok(PersonSort::Photo),
+            "oldest" => Ok(PersonSort::Oldest),
+            "newest" => Ok(PersonSort::Newest),
+            "folder" => Ok(PersonSort::Folder),
+            "faceSize" => Ok(PersonSort::FaceSize),
+            other => Err(bad(cmd, format!("`sort` must be \"photo\", \"oldest\", \"newest\", \"folder\" or \"faceSize\", not \"{other}\""))),
+        },
+        Some(_) => Err(bad(cmd, "`sort` must be a string")),
+    }
+}
+
+/// One of a person's confirmed faces, with what its order depends on. The photo is borrowed from the
+/// catalog (its capture time reads off it); the folder and file name keys are made once, lower-cased,
+/// so the sort itself does not allocate.
+struct FaceRow<'a> {
+    photo: u64,
+    index: usize,
+    rect: lcc_geom::Rect,
+    view: lcc_geom::Rect,
+    captured: Option<&'a str>,
+    folder: String,
+    file: String,
+    /// The face's size in pixels of the photo; never NaN or infinite (a broken box sorts last).
+    area: f64,
+}
+
+/// The photo's folder (everything before the last separator; `""` when the path has none, or for a
+/// demo photo, which has no folder at all).
+fn folder_of(ph: &lcc_catalog::Photo) -> &str {
+    match &ph.source {
+        lcc_catalog::Source::File { path } => path.rsplit_once(['/', '\\']).map_or(path.as_str(), |(dir, _)| dir),
+        lcc_catalog::Source::Demo { .. } => "",
+    }
+}
+
+/// How two faces compare by capture time (ISO 8601 texts compare as dates, as the grid's capture-date
+/// sort does): oldest first, or newest. A photo with no capture time has no place on the timeline:
+/// it comes last, whichever way.
+fn by_captured(a: Option<&str>, b: Option<&str>, newest: bool) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if newest {
+                y.cmp(x)
+            } else {
+                x.cmp(y)
+            }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// `sort`'s order for two of a person's faces; every way ends in the photo, then the region, so the
+/// order never depends on how the list was walked.
+fn face_order(sort: PersonSort, a: &FaceRow, b: &FaceRow) -> std::cmp::Ordering {
+    match sort {
+        // as imported: the photo ids, then the regions on the photo
+        PersonSort::Photo => a.photo.cmp(&b.photo).then(a.index.cmp(&b.index)),
+        PersonSort::Oldest => by_captured(a.captured, b.captured, false),
+        PersonSort::Newest => by_captured(a.captured, b.captured, true),
+        // the folders in the library's path order (lower-cased, so a case difference does not
+        // separate two folders a file system counts the same), then the file names
+        PersonSort::Folder => a.folder.cmp(&b.folder).then(a.file.cmp(&b.file)),
+        // the largest face first (a broken box's area was made -inf, so it comes last)
+        PersonSort::FaceSize => b.area.total_cmp(&a.area),
+    }
+    .then(a.photo.cmp(&b.photo))
+    .then(a.index.cmp(&b.index))
+}
+
 /// `faces.person {name, more?}`: the faces named `name` (case-insensitively) across the library, and, when a recognition
 /// model is chosen, the unnamed faces that look most like them, to be confirmed one by one.
 fn person(s: &mut Session, p: &Value) -> Result<Value> {
@@ -714,7 +804,9 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
     let key = name.to_lowercase();
     let limit = p.get("more").and_then(Value::as_u64).map_or(120, |n| usize::try_from(n).unwrap_or(120)).min(1000);
     let scope = scope_of(s, C, p)?;
-    let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
+    let sort = person_sort_of(C, p)?;
+    let (mut shown, mut total) = (name.to_string(), 0usize);
+    let mut confirmed: Vec<FaceRow> = Vec::new();
     for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
         for (index, r) in ph.meta.regions.iter().enumerate() {
             let Some(n) = r.name.as_deref().filter(|n| r.kind == lcc_meta::RegionKind::Face && n.trim().to_lowercase() == key) else {
@@ -724,12 +816,29 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
                 shown = n.trim().to_string();
             }
             total += 1;
-            // the count is the whole library's; the faces shown follow the scope
-            if confirmed.len() < MAX_CONFIRMED && in_scope(&scope, ph.id.0) {
-                confirmed.push(json!({"photo": ph.id.0, "index": index, "rect": rect_json(&r.rect), "view": rect_json(&s.face_view(ph.id, r.rect))}));
+            // the count is the whole library's; the faces shown follow the scope, in `sort`'s order
+            if in_scope(&scope, ph.id.0) {
+                let w = f64::from(ph.width.max(1));
+                let h = f64::from(ph.height.max(1));
+                // `.max` puts a negative or NaN box's measures at 0 (so the face sorts last, not first)
+                let area = (r.rect.x1 - r.rect.x0).max(0.0) * (r.rect.y1 - r.rect.y0).max(0.0) * w * h;
+                confirmed.push(FaceRow {
+                    photo: ph.id.0,
+                    index,
+                    rect: r.rect,
+                    view: s.face_view(ph.id, r.rect),
+                    captured: ph.captured.as_deref(),
+                    folder: folder_of(ph).to_lowercase(),
+                    file: ph.file_name.to_lowercase(),
+                    area: if area.is_finite() { area } else { f64::NEG_INFINITY },
+                });
             }
         }
     }
+    confirmed.sort_by(|a, b| face_order(sort, a, b));
+    confirmed.truncate(MAX_CONFIRMED);
+    let confirmed: Vec<Value> =
+        confirmed.iter().map(|f| json!({"photo": f.photo, "index": f.index, "rect": rect_json(&f.rect), "view": rect_json(&f.view)})).collect();
     let similar = if total > 0 { imp::similar(s, &key, limit, &scope) } else { Similar { items: Vec::new(), ready: false, pending: 0 } };
     Ok(
         json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending}),
@@ -2942,6 +3051,15 @@ pub fn specs() -> Vec<CommandSpec> {
             imp::maintain
         ),
         cmd!(
+            "faces.buildThumbnails",
+            "Build Face Thumbnails",
+            [],
+            None,
+            "{edge?: 256, lanes?: 1..8 (2 in the background, with wait an eighth of the threads up to 4), wait?: bool, status?: bool, cancel?: bool}: render a tile of every face in the library (the ignored ones aside) at one tile edge into the thumbnail cache, memory and disk, so the People view shows them without rendering while it scrolls — with `edge` the size the frontend's tiles are now, else 256; tiles cached already cost a lookup. Runs in the background (an activity row, cancellable); `wait` runs it now; `status` reports the last run; `cancel` stops it → {active, done, total, built, failed, cancelled, edge, ms?, lanes?}",
+            super::always,
+            crate::face_thumbs::build
+        ),
+        cmd!(
             query "faces.scanStatus",
             "Face Maintenance Status",
             [],
@@ -3090,7 +3208,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120, scope?: \"filter\"} → {name, total, confirmed: [{photo, index, rect}], more: [{photo, index, rect, score}], ready, pendingPhotos}: the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once a recognition model is chosen); confirm one with `faces.setName`. `scope: \"filter\"` shows only the faces in the photos the library shows (the sidebar's source and the filter, any person filter aside); `total` still counts the whole library",
+            "{name, more?: 120, scope?: \"filter\", sort?: photo | oldest | newest | folder | faceSize} → {name, total, confirmed: [{photo, index, rect}], more: [{photo, index, rect, score}], ready, pendingPhotos}: the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once a recognition model is chosen); confirm one with `faces.setName`. `scope: \"filter\"` shows only the faces in the photos the library shows (the sidebar's source and the filter, any person filter aside); `total` still counts the whole library. `sort` orders the confirmed faces: `photo` (the import order, the default), `oldest`/`newest` (capture time; photos without a capture time last either way), `folder` (path, then file name) or `faceSize` (largest face first, to pick a portrait)",
             super::always,
             person
         ),

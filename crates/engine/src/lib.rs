@@ -66,6 +66,7 @@ pub mod eye_prep;
 pub mod eye_store;
 pub mod eyes;
 pub mod face_download;
+pub mod face_thumbs;
 #[cfg(not(target_arch = "wasm32"))]
 mod face_suggestions;
 pub mod face_tiles;
@@ -707,6 +708,8 @@ pub struct Session {
     pub(crate) face_detect_results: Vec<(PhotoId, std::result::Result<Vec<lcc_faces::yunet::Face>, String>)>,
     /// The last `eyes.analyze` run in the background.
     pub(crate) eye_prep: Option<Arc<eye_prep::EyePrep>>,
+    /// The last `faces.buildThumbnails` run in the background.
+    pub(crate) face_thumbs: Option<Arc<face_thumbs::FaceThumbs>>,
     /// Look-alike signatures by content key (Find Similar).
     pub signatures: std::collections::HashMap<String, [f32; 64]>,
     /// Imported `.cube` LUT profiles.
@@ -1048,6 +1051,7 @@ impl Session {
             face_detect: None,
             face_detect_results: Vec::new(),
             eye_prep: None,
+            face_thumbs: None,
             signatures: Default::default(),
             lut_profiles: Vec::new(),
             target_album: None,
@@ -2979,6 +2983,9 @@ mod tests_face_recognize;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_face_tiles;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_face_thumbs;
 #[cfg(test)]
 mod tests_facets;
 #[cfg(test)]

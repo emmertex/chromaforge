@@ -490,6 +490,67 @@ fn unit64(parts: &[(usize, f32)]) -> Vec<f32> {
 }
 
 #[test]
+fn faces_person_sorts_the_confirmed_faces_its_sort_asks_for() {
+    let d = temp("person-sort");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    // the two lowest ids, then the next two (ids ascend). Ann is on all four; a is the newest photo
+    // (2024), b the oldest (2020), c in between (2022) and u has no capture time at all.
+    let (a, b) = two_photos(&s);
+    let mut rest: Vec<_> = s.catalog.photos().map(|p| p.id).filter(|id| *id != a && *id != b).collect();
+    rest.sort();
+    let (c, u) = (rest[0], rest[1]);
+    let big = Region { rect: Rect { x0: 0.05, y0: 0.1, x1: 0.55, y1: 0.7 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None };
+    // (0.25 and 0.5 so the two boxes' areas come out equal in floating point too, and the tie is
+    // decided by the photo and the region)
+    set_regions(&mut s, a, vec![region(0.25, Some("Ann")), region(0.5, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, c, vec![big]);
+    set_regions(&mut s, u, vec![region(0.1, Some("Ann"))]);
+    s.commit("setup", Op::SetCaptured { id: a, captured: Some("2024-05-01T10:00:00".into()) }).unwrap();
+    s.commit("setup", Op::SetCaptured { id: b, captured: Some("2020-01-01T09:00:00".into()) }).unwrap();
+    s.commit("setup", Op::SetCaptured { id: c, captured: Some("2022-06-01T12:00:00".into()) }).unwrap();
+    s.commit("setup", Op::SetCaptured { id: u, captured: None }).unwrap();
+    let at = |s: &mut Session, sort: &[&str]| -> Vec<(u64, u64)> {
+        let mut p = json!({"name": "Ann"});
+        if let Some(sort) = sort.first() {
+            p["sort"] = json!(sort);
+        }
+        let r = s.execute("faces.person", &p).unwrap();
+        assert_eq!(r["total"], 5, "the count does not follow the sort: {r}");
+        r["confirmed"].as_array().unwrap().iter().map(|f| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap())).collect()
+    };
+    // the default and "photo": the library's import order, the regions of a photo in their own order
+    assert_eq!(at(&mut s, &[]), vec![(a.0, 0), (a.0, 1), (b.0, 0), (c.0, 0), (u.0, 0)]);
+    assert_eq!(at(&mut s, &["photo"]), vec![(a.0, 0), (a.0, 1), (b.0, 0), (c.0, 0), (u.0, 0)]);
+    // capture time, oldest first (b 2020, c 2022, a 2024) and newest first (the other way);
+    // the photo without a capture time comes last either way
+    assert_eq!(at(&mut s, &["oldest"]), vec![(b.0, 0), (c.0, 0), (a.0, 0), (a.0, 1), (u.0, 0)]);
+    assert_eq!(at(&mut s, &["newest"]), vec![(a.0, 0), (a.0, 1), (c.0, 0), (b.0, 0), (u.0, 0)]);
+    // the largest face first (c's is much the bigger), ties by photo
+    assert_eq!(at(&mut s, &["faceSize"]), vec![(c.0, 0), (a.0, 0), (a.0, 1), (b.0, 0), (u.0, 0)]);
+    // by folder, then file name: the demo photos share no folder, so the file names decide
+    let by_name: Vec<(u64, u64)> = {
+        let mut rows: Vec<(String, u64, u64)> = s
+            .catalog
+            .photos()
+            .filter(|p| p.in_library())
+            .flat_map(|p| {
+                let id = p.id;
+                p.meta.regions.iter().enumerate().filter(|(_, r)| r.name.as_deref() == Some("Ann")).map(move |(i, _)| (p.file_name.to_lowercase(), id.0, i as u64))
+            })
+            .collect();
+        rows.sort();
+        rows.into_iter().map(|(_, photo, index)| (photo, index)).collect()
+    };
+    assert_eq!(at(&mut s, &["folder"]), by_name);
+    // a sort nobody knows is refused
+    assert!(s.execute("faces.person", &json!({"name": "Ann", "sort": "sharpness"})).is_err());
+    assert!(s.execute("faces.person", &json!({"name": "Ann", "sort": 7})).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_suggest() {
     let d = temp("unnamed");
     let (mut s, _) = setup(&d, 64);

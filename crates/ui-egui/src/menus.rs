@@ -113,6 +113,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.people", "People", None, "View"),
     ("view.person", "Show Person", None, ""),
     ("people.category", "Face Category", None, ""),
+    ("person.sort", "Person Sort", None, ""),
+    ("people.buildThumbnails", "Build Face Thumbnails", None, ""),
     ("view.faceBoxes", "Face Boxes", None, "View>Loupe Info"),
     ("view.focusPoint", "Show Focus Point", Some("Alt+F"), "View>Loupe Info"),
     ("view.zoomToFocus", "Zoom to Focus Point", None, "View>Loupe Info"),
@@ -1146,6 +1148,31 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.person_from = None;
             app.ui.person_page = Some(name.to_string());
             Ok(json!({"person": name}))
+        }
+        "person.sort" => {
+            // {sort}: how a person's page orders their faces (issue #1691), for a control surface or a script
+            let Some(sort) = p.get("sort").and_then(Value::as_str).and_then(crate::state::PersonSort::parse) else {
+                return Some(Err("person.sort: `sort` must be photo, oldest, newest, folder or faceSize".into()));
+            };
+            app.ui.person_sort = sort;
+            app.caches.person_page = None;
+            Ok(json!({"sort": sort.id()}))
+        }
+        "people.buildThumbnails" => {
+            // {edge?}: the People view's tiles (or, on the Confirmed category, the person cards') at
+            // their current size, so the run fills the cache keys that view asks for; else the
+            // engine's own default (256), when no window says what a point is
+            let ppp = app.tasks.repaint.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point());
+            let points = if app.ui.view == ViewMode::People
+                && app.ui.person_page.is_none()
+                && app.ui.people_category == crate::state::PeopleCategory::Confirmed
+            {
+                crate::panels::people::card_edge(app.ui.thumb_size)
+            } else {
+                crate::panels::people::tile_edge(app.ui.thumb_size)
+            };
+            let edge = p.get("edge").and_then(Value::as_u64).unwrap_or_else(|| ((points * ppp).ceil() as u64).max(1));
+            app.run("faces.buildThumbnails", json!({"edge": edge}))
         }
         "view.survey" => {
             app.leave_fullscreen_preview();
