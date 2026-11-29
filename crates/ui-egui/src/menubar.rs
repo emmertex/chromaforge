@@ -130,6 +130,9 @@ pub fn native_menu_structure(bar: &[(String, Vec<MenuNode>)], keymap: &crate::sh
     s
 }
 
+/// Hover text of Help ▸ Check for Updates… when `<PREFIX>_DISABLE_UPDATES` turned it off.
+const UPDATES_DISABLED_HINT: &str = "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.";
+
 /// The Library module's menus in order (the macOS app menu is added by the host); [`menus`] gives
 /// the module on screen's.
 pub const MENUS: &[&str] = &["File", "Edit", "Library", "Photo", "Metadata", "View", "Window", "Help"];
@@ -1605,6 +1608,10 @@ pub(crate) fn nodes_ui(
                 if crate::lrc_menus::is_coming_soon(id) {
                     r = r.on_disabled_hover_text(crate::i18n::tr(crate::lrc_menus::COMING_SOON_HINT));
                 }
+                // Check for Updates turned off by the environment says why (upstream #4663)
+                if id == "app.checkForUpdates" && crate::menus::updates_disabled_by_env() {
+                    r = r.on_disabled_hover_text(crate::i18n::tr(UPDATES_DISABLED_HINT));
+                }
                 crate::widgets::register(ui.ctx(), format!("menuitem:{id}"), r.rect);
                 if *checked == Some(true) {
                     let t = crate::theme::Tokens::get(ui.ctx());
@@ -2220,6 +2227,50 @@ mod tests {
         // the file manager's failure is the command's
         app.services.reveal = Some(Box::new(|_: &str| Err("no file manager".into())));
         assert_eq!(run_item(&mut app, "app.openLogFolder", Value::Null).unwrap_err(), "no file manager");
+    }
+
+    /// Upstream #4653: Show in Finder reveals the whole selection where the host selects several
+    /// files at once (`reveal_many`), and the active photo where it reveals one.
+    #[test]
+    fn show_in_finder_reveals_the_selection() {
+        let dir = lcc_testkit::TempDir::new("lc-ui-reveal");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
+        for (name, base) in [("one.png", 0usize), ("two.png", 40)] {
+            let img = lcc_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 7 + base) as u8, (y * 11) as u8, 50, 255]);
+            std::fs::write(dir.join(name), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+        }
+        let mut photos = LccApp::new(lcc_engine::Session::new().with_fs(), Default::default());
+        photos.session.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+        let ids: Vec<u64> = photos.session.catalog.photos().map(|p| p.id.0).collect();
+        assert_eq!(ids.len(), 2);
+        photos.session.execute("library.select", &json!({"ids": ids})).unwrap();
+        // a demo scene has no file to reveal
+        let mut demo = app();
+        assert!(run_item(&mut demo, "app.showInFinder", Value::Null).is_err());
+        assert!(!crate::menus::ui_enabled(&demo, "app.showInFinder"));
+        // several files at once where the host supports it
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = shown.clone();
+        photos.services.reveal_many = Some(Box::new(move |paths: &[String]| {
+            captured.lock().unwrap().extend(paths.iter().cloned());
+            Ok(())
+        }));
+        assert!(crate::menus::ui_enabled(&photos, "app.showInFinder"));
+        let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+        assert_eq!(shown.lock().unwrap().len(), 2, "{r}");
+        assert_eq!(r["paths"].as_array().map(Vec::len), Some(2));
+        // without it, one photo is revealed, as before
+        let single = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let one = single.clone();
+        photos.services.reveal_many = None;
+        photos.services.reveal = Some(Box::new(move |p: &str| {
+            one.lock().unwrap().push(p.to_string());
+            Ok(())
+        }));
+        run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+        assert_eq!(single.lock().unwrap().len(), 1);
     }
 
     #[test]

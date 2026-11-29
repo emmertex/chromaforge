@@ -3992,6 +3992,7 @@
   "Update this one automatically": "ამის ავტომატურად განახლება",
   "Update to Current Process Version": "მიმდინარე დამუშავების ვერსიამდე განახლება",
   "Update with Current Settings…": "განახლება მიმდინარე პარამეტრებით…",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "განახლებები გამორთულია ({env}_DISABLE_UPDATES დაყენებულია); განახლებებს პაკეტების მმართველი უზრუნველყოფს.",
   "Updates the installed version": "აახლებს დაინსტალირებულ ვერსიას",
   "Updates…": "განახლებები…",
   "Updating the DNG previews stopped unexpectedly": "DNG გადახედვების განახლება მოულოდნელად შეჩერდა",
