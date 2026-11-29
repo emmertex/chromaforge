@@ -100,6 +100,12 @@ pub struct LoupePlan {
 /// it, or full-size drafts of this drag went over [`DRAFT_BUDGET_MS`]), against the render at rest.
 pub const CPU_DRAFT_SCALE: f32 = 0.6;
 
+/// The interaction label of a mask edit on the photo (moving, resizing or turning a gradient or
+/// pin). Its drafts are always full size, on the CPU too, and never drop to [`CPU_DRAFT_SCALE`]:
+/// the edit changes part of the photo, and a smaller draft blurred the whole photo for it
+/// (adapted from upstream #4444). A slow machine shows fewer drafts instead.
+pub const SHARP_DRAG: &str = "Edit Mask";
+
 /// The slider budget (ms): a drag whose full-size drafts take longer gets smaller drafts next time.
 /// A draft's time is its render plus the frame that shows it (the texture upload is part of it).
 pub const DRAFT_BUDGET_MS: f64 = 16.0;
@@ -187,7 +193,7 @@ impl DragScale {
         }
         let key = (photo, control.to_string());
         let small = matches!(self.verdict(&key), Some(Verdict::Slow { until, .. }) if now < until);
-        let s = if gpu && !small { 1.0 } else { CPU_DRAFT_SCALE };
+        let s = if control == SHARP_DRAG || (gpu && !small) { 1.0 } else { CPU_DRAFT_SCALE };
         self.current = Some((key, s));
         self.seen = shown;
         Some(s)
@@ -211,7 +217,8 @@ impl DragScale {
             }
             if self.samples.len() > GIVE_UP_AFTER
                 && median_after_first(&self.samples).is_some_and(|m| m > DRAFT_BUDGET_MS * GIVE_UP_FACTOR)
-                && let Some((_, s)) = self.current.as_mut()
+                && let Some(((_, control), s)) = self.current.as_mut()
+                && control != SHARP_DRAG
             {
                 *s = CPU_DRAFT_SCALE;
                 return;
@@ -1103,6 +1110,28 @@ mod tests {
     }
 
     /// One whole drag of `drag` at full size whose drafts all take `ms` to show, ending at `now`.
+    // Given a mask edit on the photo (a gradient's handle or pin dragged), its drafts are full size
+    // even on the CPU, after slow drags, and when they are far over budget: the photo stays sharp
+    // (upstream #4444)
+    #[test]
+    fn a_mask_edit_always_drafts_at_full_size() {
+        use lcc_catalog::PhotoId;
+        let mut d = DragScale::default();
+        let mask = Some((PhotoId(1), SHARP_DRAG));
+        assert_eq!(d.scale(mask, false, None, 0.0), Some(1.0), "on the CPU too");
+        d.scale(None, false, None, 0.0);
+        for i in 0..3 {
+            assert_eq!(timed_drag(&mut d, mask, 400.0, f64::from(i)), Some(1.0), "drag {i}: slow drags don't shrink the next");
+        }
+        assert_eq!(d.scale(mask, true, None, 10.0), Some(1.0));
+        for key in 100..110 {
+            d.observe(key, 400.0, None);
+        }
+        assert_eq!(d.scale(mask, true, None, 10.0), Some(1.0));
+        d.scale(None, true, None, 10.0);
+        assert_eq!(d.scale(Some((PhotoId(1), "Exposure")), false, None, 10.0), Some(CPU_DRAFT_SCALE));
+    }
+
     fn timed_drag(d: &mut DragScale, drag: Option<(lcc_catalog::PhotoId, &str)>, ms: f64, now: f64) -> Option<f32> {
         let scale = d.scale(drag, true, None, now);
         for key in 1..=6 {
