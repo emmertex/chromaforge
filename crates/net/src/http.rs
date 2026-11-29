@@ -12,6 +12,24 @@ const MAX_HEADERS: usize = 256;
 /// Longest chunk-size or trailer line.
 const MAX_LINE: usize = 8 * 1024;
 
+/// A decimal number as HTTP writes one (`1*DIGIT`): a sign, a space, a `0x` or any other character
+/// makes it not one (Rust's own parse accepts a leading `+`). The one reader of the numbers a server
+/// sends: status codes, `Content-Length`, `Content-Range`; and of a URL's port.
+pub(crate) fn decimal<T: std::str::FromStr>(s: &str) -> Option<T> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// A chunk size (`1*HEXDIG`), under the same rule as [`decimal`].
+pub(crate) fn hex(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(s, 16).ok()
+}
+
 /// A response's status line and headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Head {
@@ -63,11 +81,8 @@ pub fn read_head(r: &mut impl Read) -> Result<Head, NetError> {
         if !version.starts_with("HTTP/1.") {
             return Err(NetError::Protocol(format!("not an HTTP/1.x response: {:?}", status_line.chars().take(40).collect::<String>())));
         }
-        let status: u16 = parts
-            .next()
-            .and_then(|s| s.parse().ok())
-            .filter(|s| (100..1000).contains(s))
-            .ok_or_else(|| NetError::Protocol("bad status code".into()))?;
+        let status: u16 =
+            parts.next().and_then(decimal::<u16>).filter(|s| (100..1000).contains(s)).ok_or_else(|| NetError::Protocol("bad status code".into()))?;
         let reason = parts.next().unwrap_or_default().to_string();
         let mut headers = Vec::new();
         loop {
@@ -112,7 +127,7 @@ impl Framing {
             return Ok(Framing::Chunked);
         }
         match head.header("content-length") {
-            Some(v) => v.trim().parse().map(Framing::Length).map_err(|_| NetError::Protocol("bad Content-Length".into())),
+            Some(v) => decimal(v.trim()).map(Framing::Length).ok_or_else(|| NetError::Protocol("bad Content-Length".into())),
             None => Ok(Framing::Close),
         }
     }
@@ -159,7 +174,7 @@ impl<R: BufRead> BodyReader<R> {
         }
         let line = read_line(&mut self.inner, MAX_LINE)?;
         let size = line.split(';').next().unwrap_or_default().trim();
-        let size = u64::from_str_radix(size, 16).map_err(|_| NetError::Protocol("bad chunk size".into()))?;
+        let size = hex(size).ok_or_else(|| NetError::Protocol("bad chunk size".into()))?;
         if size == 0 {
             // trailers, then the empty line
             let mut used = 0usize;

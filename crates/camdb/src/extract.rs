@@ -8,9 +8,6 @@
 //! `CameraCalibration1/2` and the as-shot white are not copied: they describe one camera body and one photo.
 use crate::{Entry, Error, Provenance, Source};
 
-/// Words in a `Software` tag that mark a converter's DNG (compared without case).
-const CONVERTERS: &[&str] = &["adobe", "lightroom", "camera raw", "dng converter", "photoshop"];
-
 /// Other raw converters that write DNGs, as (word in the `Software` tag, name to report), compared without case
 /// and ignoring spaces, hyphens and underscores. Their matrices come from their own or third-party (often GPL)
 /// tables, not from the camera maker, so they must never enter the database as camera-native.
@@ -30,7 +27,8 @@ const THIRD_PARTY: &[(&str, &str)] = &[
 /// Why `software` marks a DNG written by a converter, if it does.
 pub fn converter(software: &str) -> Option<String> {
     let lower = software.to_lowercase();
-    if let Some(word) = CONVERTERS.iter().find(|w| lower.contains(*w)) {
+    // (Adobe's words are `lcc_raw`'s list, which Update DNG refuses by too)
+    if let Some(word) = lcc_raw::software::adobe_word(software) {
         return Some(format!("written by Adobe software (\"{software}\" contains \"{word}\"); Adobe-converted DNGs are never a source"));
     }
     let squashed: String = lower.chars().filter(|c| !matches!(c, ' ' | '-' | '_')).collect();
