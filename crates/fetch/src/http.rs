@@ -766,7 +766,12 @@ fn read_head(mut conn: Conn, limits: &Limits) -> Result<Response, HttpError> {
         if !version.starts_with("HTTP/1.") {
             return Err(HttpError::Protocol(format!("not an HTTP/1.x response: {}", status_line.chars().take(60).collect::<String>())));
         }
-        let status = parts.next().and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| HttpError::Protocol("bad status line".into()))?;
+        // `3DIGIT`: `u16::from_str` alone would also take a leading '+'
+        let status = parts
+            .next()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| HttpError::Protocol("bad status line".into()))?;
         let mut headers = Vec::new();
         let mut total = status_line.len();
         loop {

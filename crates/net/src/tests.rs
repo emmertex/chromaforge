@@ -592,3 +592,75 @@ fn a_download_stops_at_its_deadline() {
     drop(h);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A body with no length (chunked here; close-framed the same) is stopped by the download's own cap as it arrives:
+/// the up-front check has no length to compare, so this is what keeps a hostile or broken server from filling the disk.
+#[test]
+fn a_download_without_a_length_stops_at_its_cap() {
+    let dir = tempdir("dl-chunked-cap");
+    let dest = dir.join("big.bin");
+    let (port, _, h) = serve(1, |_| {
+        let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..5 {
+            out.extend_from_slice(b"3e8\r\n");
+            out.extend_from_slice(&[7u8; 1000]);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    });
+    let opts = DownloadOptions { max_size: 1000, ..Default::default() };
+    let r = client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts);
+    h.join().unwrap();
+    assert_eq!(r.unwrap_err(), NetError::TooLarge(1000));
+    assert!(!dest.exists() && !dir.join("big.bin.part").exists(), "nothing is kept");
+    // exactly at the cap is whole
+    let (port, _, h) = serve(1, |_| b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n".to_vec());
+    let opts = DownloadOptions { max_size: 4, ..Default::default() };
+    assert_eq!(client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts).unwrap().bytes, 4);
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A stated size never lifts the cap: with both, the smaller one stops the download.
+#[test]
+fn a_stated_size_above_the_cap_is_refused() {
+    let dir = tempdir("dl-size-over-cap");
+    let dest = dir.join("big.bin");
+    let (port, _, h) = serve(1, |_| response("200 OK", &[], &[1u8; 5000]));
+    let opts = DownloadOptions { size: Some(5000), max_size: 1000, ..Default::default() };
+    let r = client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts);
+    h.join().unwrap();
+    assert_eq!(r.unwrap_err(), NetError::TooLarge(1000));
+    assert!(!dest.exists() && !dir.join("big.bin.part").exists());
+    // a size at or under the cap is the cap
+    for (size, max) in [(5000, 5000), (5000, 0), (5000, 9000)] {
+        let (port, _, h) = serve(1, |_| response("200 OK", &[], &[1u8; 5000]));
+        let opts = DownloadOptions { size: Some(size), max_size: max, ..Default::default() };
+        assert_eq!(client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts).unwrap().bytes, 5000, "size {size}, cap {max}");
+        h.join().unwrap();
+        std::fs::remove_file(&dest).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A download that runs out of disk space deletes its `.part` (keeping it would hold the space the next try needs);
+/// another write failure keeps it for that try to resume.
+#[test]
+fn a_full_disk_deletes_the_part_file() {
+    use crate::download::FAIL_PART_WRITES;
+    let dir = tempdir("dl-full");
+    let dest = dir.join("big.bin");
+    for (kind, kept) in [(std::io::ErrorKind::StorageFull, false), (std::io::ErrorKind::QuotaExceeded, false), (std::io::ErrorKind::Other, true)] {
+        let (port, _, h) = serve(1, |_| response("200 OK", &[], &[1u8; 5000]));
+        FAIL_PART_WRITES.with(|f| f.set(Some(kind)));
+        let r = client().download(&format!("http://127.0.0.1:{port}/m"), &dest, DownloadOptions::default());
+        FAIL_PART_WRITES.with(|f| f.set(None));
+        h.join().unwrap();
+        assert!(matches!(r, Err(NetError::Io(_))), "{kind:?}: {r:?}");
+        assert!(!dest.exists());
+        assert_eq!(dir.join("big.bin.part").exists(), kept, "{kind:?}");
+        let _ = std::fs::remove_file(dir.join("big.bin.part"));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

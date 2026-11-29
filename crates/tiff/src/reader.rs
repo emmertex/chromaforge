@@ -1,7 +1,7 @@
 //! Bounds-checked IFD parsing.
 
 use crate::{ByteOrder, Entry, FieldType, Ifd, Result, Tiff, TiffError, Value, tags};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Limits applied while parsing. The defaults are generous for real files and safe for hostile ones.
 #[derive(Clone, Debug)]
@@ -215,36 +215,19 @@ struct Ctx<'a> {
     /// Offsets of the IFDs being parsed (the current path from the root): a child pointing at one of them is a
     /// cycle.
     ancestors: Vec<u64>,
-    /// IFDs produced so far, counting every copy of a shared one (bounded by `max_ifds`).
+    /// IFDs produced so far, counting every copy of a shared one (bounded by `max_ifds`). A second pointer to an
+    /// IFD (two `SubIFDs` entries, or an Exif pointer shared by two directories) parses it again, as a copy charged
+    /// like any IFD to every limit. Nothing parsed is kept aside: a kept copy of each subtree, which no limit
+    /// charged, held a value nested `d` deep `d + 2` times while the file was read.
     visits: usize,
-    /// IFDs already parsed, by (offset, base, depth): a second pointer to one (two `SubIFDs` entries, or an Exif
-    /// pointer shared by two directories) gets a copy instead of being dropped. Keyed by depth too, so a copy has
-    /// exactly the children a fresh parse at that depth would have; a copy is charged the IFDs, entries and value
-    /// bytes of the first parse, so copies stay inside every limit.
-    parsed: HashMap<(u64, u64, usize), Parsed>,
     budget: u64,
     entries_total: usize,
-}
-
-/// What parsing one IFD and its children used up: a copy of it is charged the same.
-#[derive(Clone, Copy)]
-struct Cost {
-    ifds: usize,
-    entries: usize,
-    bytes: u64,
-}
-
-/// An IFD parsed once, kept for later pointers to it.
-struct Parsed {
-    ifd: Ifd,
-    next: u64,
-    cost: Cost,
 }
 
 impl<'a> Ctx<'a> {
     fn new(data: &'a [u8], order: ByteOrder, big: bool, opts: &'a ParseOptions) -> Self {
         let budget = opts.budget_for(data.len());
-        Self { data, order, big, opts, ancestors: Vec::new(), visits: 0, parsed: HashMap::new(), budget, entries_total: 0 }
+        Self { data, order, big, opts, ancestors: Vec::new(), visits: 0, budget, entries_total: 0 }
     }
 
     fn read_off(&self, pos: usize) -> Option<u64> {
@@ -259,41 +242,14 @@ impl<'a> Ctx<'a> {
         if self.ancestors.contains(&offset) {
             return Err(TiffError::Invalid(format!("IFD loop at {offset}")));
         }
-        let key = (offset, base, depth);
-        if let Some(c) = self.parsed.get(&key) {
-            // a copy costs what the first parse did: its IFDs, entries and value bytes
-            let visits = self.visits.saturating_add(c.cost.ifds);
-            if visits > self.opts.max_ifds {
-                return Err(TiffError::Limit("IFD count"));
-            }
-            let entries = self.entries_total.saturating_add(c.cost.entries);
-            if entries > self.opts.max_entries_total {
-                return Err(TiffError::Limit("entry count"));
-            }
-            if c.cost.bytes > self.budget {
-                return Err(TiffError::Limit("value bytes"));
-            }
-            self.visits = visits;
-            self.entries_total = entries;
-            self.budget = self.budget.saturating_sub(c.cost.bytes);
-            return Ok((c.ifd.clone(), c.next));
-        }
         if self.visits >= self.opts.max_ifds {
             return Err(TiffError::Limit("IFD count"));
         }
-        let (visits0, entries0, budget0) = (self.visits, self.entries_total, self.budget);
         self.visits = self.visits.saturating_add(1);
         self.ancestors.push(offset);
         let r = self.parse_dir(offset, base, depth);
         self.ancestors.pop();
-        let (ifd, next) = r?;
-        let cost = Cost {
-            ifds: self.visits.saturating_sub(visits0),
-            entries: self.entries_total.saturating_sub(entries0),
-            bytes: budget0.saturating_sub(self.budget),
-        };
-        self.parsed.insert(key, Parsed { ifd: ifd.clone(), next, cost });
-        Ok((ifd, next))
+        r
     }
 
     fn parse_dir(&mut self, offset: u64, base: u64, depth: usize) -> Result<(Ifd, u64)> {
@@ -713,5 +669,103 @@ mod tests {
         assert_eq!(exif.u64(0x9000), Some(1));
         let gps = tiff.ifds[0].gps.as_ref().expect("GPS child present");
         assert_eq!(gps.u64(0x0000), Some(1));
+    }
+
+    /// A classic TIFF: a blob of `blob` bytes at 8, then a chain of `depth` IFDs each naming the next as its one
+    /// SubIFD; the last holds eight UNDEFINED entries that all point at the blob.
+    fn nested_values(depth: usize, blob: usize) -> Vec<u8> {
+        let mut f = b"II*\0".to_vec();
+        let first = blob.saturating_add(8);
+        f.extend_from_slice(&(first as u32).to_le_bytes());
+        f.extend((0..blob).map(|i| (i % 251) as u8));
+        let mut at = first;
+        for _ in 0..depth {
+            let next = at.saturating_add(18);
+            f.extend_from_slice(&1u16.to_le_bytes());
+            f.extend_from_slice(&330u16.to_le_bytes());
+            f.extend_from_slice(&4u16.to_le_bytes());
+            f.extend_from_slice(&1u32.to_le_bytes());
+            f.extend_from_slice(&(next as u32).to_le_bytes());
+            f.extend_from_slice(&0u32.to_le_bytes());
+            at = next;
+        }
+        f.extend_from_slice(&8u16.to_le_bytes());
+        for i in 0..8u16 {
+            f.extend_from_slice(&0x9000u16.saturating_add(i).to_le_bytes());
+            f.extend_from_slice(&7u16.to_le_bytes());
+            f.extend_from_slice(&(blob as u32).to_le_bytes());
+            f.extend_from_slice(&8u32.to_le_bytes());
+        }
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f
+    }
+
+    /// Hostile input: large values nested deep, at every depth up to the limit and past it, parse within the limits
+    /// or are refused, never panic; what is read is the same however deep it sits, and past the limit it is left out.
+    #[test]
+    fn values_nested_deep_parse_within_the_limits() {
+        let opts = ParseOptions::default();
+        for depth in 0..=opts.max_depth + 2 {
+            let f = nested_values(depth, 4096);
+            match Tiff::parse(&f) {
+                Ok(t) => {
+                    let reached: usize = t.all_ifds().iter().map(|i| i.entries.iter().filter(|e| e.tag >= 0x9000).count()).sum();
+                    // past the depth limit the directory holding them is left out
+                    let expected = if depth <= opts.max_depth { 8 } else { 0 };
+                    assert_eq!(reached, expected, "depth {depth}");
+                }
+                Err(e) => assert!(depth > opts.max_depth || matches!(e, TiffError::Limit(_)), "depth {depth}: {e}"),
+            }
+        }
+        // a budget too small for the values: refused or read without them, never past it
+        let small = ParseOptions { value_budget: Some(4096), ..ParseOptions::default() };
+        let _ = Tiff::parse_with(&nested_values(6, 8192), &small);
+    }
+
+    /// Reading a file whose large values sit ten directories deep takes no more memory than reading the same values
+    /// in IFD0 (peak RSS of a child process running only the parse; the reader used to keep an uncharged copy of
+    /// every subtree, holding a value at depth `d` `d + 2` times). Opt-in: it parses 16 MiB values in two child
+    /// processes (`<PREFIX>_PROBES=1`), on systems with `/usr/bin/time`.
+    #[test]
+    fn nested_values_take_no_more_memory_than_flat_ones() {
+        const MODE: &str = "LCC_TIFF_PEAK_PARSE";
+        if let Ok(depth) = std::env::var(MODE) {
+            // the child: parse only
+            let depth: usize = depth.parse().unwrap_or(0);
+            let t = Tiff::parse(&nested_values(depth, 16 << 20)).expect("parses");
+            assert!(t.all_ifds().iter().map(|i| i.entries.len()).sum::<usize>() >= 8);
+            return;
+        }
+        if !lcc_testkit::probe("peak memory of a nested TIFF parse") {
+            return;
+        }
+        if !std::path::Path::new("/usr/bin/time").is_file() {
+            lcc_testkit::skip!(System, "no /usr/bin/time to measure peak memory");
+            return;
+        }
+        let peak = |depth: usize| -> u64 {
+            let exe = std::env::current_exe().expect("test binary");
+            let flag = if cfg!(target_os = "macos") { "-l" } else { "-v" };
+            let out = std::process::Command::new("/usr/bin/time")
+                .arg(flag)
+                .arg(exe)
+                .args(["--exact", "reader::tests::nested_values_take_no_more_memory_than_flat_ones", "--test-threads=1"])
+                .env(MODE, depth.to_string())
+                .output()
+                .expect("runs");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let text = String::from_utf8_lossy(&out.stderr);
+            // macOS: "<bytes>  maximum resident set size"; GNU time: "Maximum resident set size (kbytes): <n>"
+            let mac = text.lines().find(|l| l.contains("maximum resident set size")).and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
+            let gnu = text
+                .lines()
+                .find(|l| l.contains("Maximum resident set size"))
+                .and_then(|l| l.rsplit(':').next()?.trim().parse::<u64>().ok())
+                .map(|k| k * 1024);
+            mac.or(gnu).expect("a peak RSS line")
+        };
+        let (flat, nested) = (peak(0), peak(10));
+        eprintln!("peak RSS: flat {} MiB, nested 10 deep {} MiB", flat >> 20, nested >> 20);
+        assert!(nested <= flat + flat / 2, "nested {} MiB against flat {} MiB", nested >> 20, flat >> 20);
     }
 }

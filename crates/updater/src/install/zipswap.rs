@@ -797,11 +797,15 @@ pub fn release_start(exe: &Path) {
 }
 
 /// Put the previous files back (the new ones become `.update-failed`), record it, and start the
-/// previous program when this one's file was among them.
+/// previous program when this one's file was among them. When a previous file can't be put back
+/// (Windows refusing the rename past [`RETRY_FOR`]), the new one goes back to its place and the
+/// update is recorded as a move that stopped half way, not as undone: nothing is deleted, and the
+/// next start tries again.
 fn undo(dir: &Path, exe_name: &str, held: Held, m: &mut Manifest, start: &mut dyn FnMut(&Path) -> Result<(), String>) -> Start {
     // the program is put back only when it was swapped: a swap stopped before reaching it left it
     // as it was, and that is the program running now
     let program_swapped = m.files.iter().any(|f| is_program(f, exe_name) && (old_path(&dir.join(f)).exists() || m.added.contains(f)));
+    let mut not_back = 0usize;
     for rel in &m.files {
         let target = dir.join(rel);
         let (old, failed) = (old_path(&target), failed_path(&target));
@@ -813,14 +817,34 @@ fn undo(dir: &Path, exe_name: &str, held: Held, m: &mut Manifest, start: &mut dy
             let _ = fs::remove_file(&failed);
             if let Err(e) = retry(|| fs::rename(&target, &failed)) {
                 log::warn!("updates: could not move {} aside: {e}", target.display());
+                not_back += usize::from(old.exists());
                 continue;
             }
         }
         if old.exists()
             && let Err(e) = retry(|| fs::rename(&old, &target))
         {
+            not_back += 1;
             log::warn!("updates: could not put {} back: {e}", target.display());
+            // the new file goes back to its place rather than leaving none there
+            if let Err(e) = retry(|| fs::rename(&failed, &target)) {
+                log::warn!("updates: could not put the new {} back either ({e}); it is {}", target.display(), failed.display());
+            }
         }
+    }
+    if not_back > 0 {
+        // not undone: recorded as a move that stopped half way, so nothing is deleted, the new
+        // version's confirm leaves it alone, and the next start puts the rest back
+        m.state = State::Swapping;
+        if let Err(e) = held.write(m) {
+            log::warn!("updates: could not record the unfinished undo: {e}");
+        }
+        log::warn!(
+            "updates: {not_back} file(s) of {} could not be put back; this copy keeps {} for now and tries again at its next start",
+            m.from,
+            m.to
+        );
+        return Start::Go;
     }
     m.state = State::Undone;
     if let Err(e) = held.write(m) {

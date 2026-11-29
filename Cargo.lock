@@ -4950,6 +4950,7 @@ dependencies = [
  "lcc-merge",
  "lcc-meta",
  "lcc-ml",
+ "lcc-net",
  "lcc-onnxrt",
  "lcc-peer",
  "lcc-pipeline",
@@ -5618,6 +5619,7 @@ name = "lcc-tiff"
 version = "26.48.2"
 dependencies = [
  "lcc-fuzzkit",
+ "lcc-testkit",
  "proptest",
  "serde",
  "thiserror 2.0.21",
