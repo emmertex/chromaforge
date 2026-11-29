@@ -60,16 +60,19 @@ fn the_stores_atomic_replace_flushes_the_file_and_its_folder() {
     let s = Scratch::new("writer-guards-sync");
     let mut store = FsStore::open(s.path()).unwrap();
     let _share = safe_file::full_sync_unsupported();
+    // Unix only for the folder: on Windows a directory cannot be opened, so `sync_dir` has nothing to flush
+    // (NTFS journals the rename itself) and only the file's flush is heard.
+    let file_and_folder = if cfg!(unix) { 2 } else { 1 };
     let before = safe_file::plain_fsyncs_on_this_thread();
     store.write_atomic("catalog.snap", b"{}").unwrap();
-    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, 2, "write_atomic: the file and its folder");
+    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, file_and_folder, "write_atomic: the file and its folder");
     let before = safe_file::plain_fsyncs_on_this_thread();
     store.write_atomic_with("catalog.snap", &mut |w| w.write_all(b"{\"a\":1}")).unwrap();
-    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, 2, "write_atomic_with: the file and its folder");
+    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, file_and_folder, "write_atomic_with: the file and its folder");
     // safe_file's writer, for parity
     let before = safe_file::plain_fsyncs_on_this_thread();
     safe_file::write_atomic(&s.path().join("prefs.json"), b"{}").unwrap();
-    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, 2, "safe_file::write_atomic: the file and its folder");
+    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, file_and_folder, "safe_file::write_atomic: the file and its folder");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
