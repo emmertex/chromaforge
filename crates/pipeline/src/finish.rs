@@ -1097,10 +1097,16 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                     if v.style == VignetteStyle::PaintOverlay {
                         // Paint is a flat overlay toward black (negative) or white (positive); Color and
                         // Highlight Priority stay a multiply or a lift, so the style tabs differ once Amount
-                        // leaves 0. Adapted from upstream #1261.
+                        // leaves 0. Adapted from upstream #1261. (finish.wgsl does the same.)
                         let w = v.amount.abs() * t;
-                        let toward = if v.amount < 0.0 { 0.0 } else { 1.0 };
-                        d = d.map(|c| c * (1.0 - w) + toward * w);
+                        if v.amount < 0.0 {
+                            d = d.map(|c| c * (1.0 - w));
+                        } else if hdr {
+                            // towards SDR white; never pull HDR highlights down to it
+                            d = d.map(|c| c.max(c * (1.0 - w) + w));
+                        } else {
+                            d = d.map(|c| c * (1.0 - w) + w);
+                        }
                     } else if v.amount < 0.0 {
                         let mut f = 1.0 + v.amount * t;
                         if v.style == VignetteStyle::HighlightPriority {
