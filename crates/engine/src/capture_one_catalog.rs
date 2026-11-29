@@ -1637,4 +1637,35 @@ mod tests {
         base_curve::install_library(vec![]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A rendered file's exposure is converted (1.17 times Capture One's), a raw's is taken as it is, and an exposure above
+    /// half a stop is reported as approximate whatever the file.
+    #[test]
+    fn a_rendered_files_exposure_is_converted_and_big_exposures_are_reported() {
+        let dir = std::env::temp_dir().join(format!("c1-exposure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let offline = json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"});
+        let ev = |variant: i64, pk: i64, ev: f64| {
+            vec![layer(pk * 2 - 1, 18, variant, json!({"ZEXPOSURE": 0})), layer(pk * 2, 17, variant, json!({"ZEXPOSURE": ev}))]
+        };
+        let layers: Vec<Value> =
+            [(7, 1, 1.0), (8, 2, 1.0), (9, 3, 0.4), (10, 4, -2.0), (11, 5, 4.5)].iter().flat_map(|(v, pk, e)| ev(*v, *pk, *e)).collect();
+        std::fs::write(&db, curve_catalog(layers, &["a.NEF", "b.TIF", "c.TIF", "d.JPG", "e.TIF"], offline)).unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let exposure = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().develop.light.exposure;
+        assert_eq!(exposure("a.NEF"), 1.0, "a raw's exposure is taken as it is");
+        assert!((exposure("b.TIF") - 1.17).abs() < 1e-9);
+        assert!((exposure("c.TIF") - 0.468).abs() < 1e-9);
+        assert!((exposure("d.JPG") + 2.34).abs() < 1e-9);
+        assert_eq!(exposure("e.TIF"), 5.0, "held to the app's range");
+        // two of the rendered files are above half a stop (the raw above it is not counted)
+        let line = "Capture One Exposure: approximate on 2 photo(s); on a rendered file the exposure is converted, and above +0.5 EV Capture One's \
+                    highlight shoulder isn't reproduced";
+        assert!(warnings.contains(&line), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

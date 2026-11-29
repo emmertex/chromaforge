@@ -2058,6 +2058,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut unmapped = BTreeMap::new();
     // Capture One white balances applied on the relative scale (`crate::capture_one_develop`): approximate
     let mut capture_one_wb_approximate = 0usize;
+    // Capture One exposures on rendered files above its highlight shoulder's start (`crate::capture_one_develop`): approximate
+    let mut capture_one_exposure_approximate = 0usize;
     // Capture One film curves whose base curve file isn't installed, by file stem, with the photos using each
     let mut capture_one_missing_curves: BTreeMap<String, usize> = BTreeMap::new();
     // (the curve folder is scanned again once per import, when a curve is missing but its file is in the folder)
@@ -2308,7 +2310,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         {
             // what the variant uses that isn't imported is reported for it, settings applied or not
             let target = if curve.is_some() { crate::crs::Target::for_photo_as(&p, "lc") } else { crate::crs::Target::for_photo(&p) };
-            let (mut partial, unknown) = crate::capture_one_develop::partial(c1, target, p.as_shot_wb);
+            // (a rendered file's exposure is converted: Capture One's acts on its encoded values; a raw's, even one shown from
+            // its preview, is taken as it is)
+            let rendered = p.kind == lcc_catalog::MediaKind::Image;
+            let (mut partial, unknown) = crate::capture_one_develop::partial_for(c1, target, p.as_shot_wb, rendered);
+            if rendered && c1.exposure.is_some_and(crate::capture_one_develop::exposure_is_approximate) {
+                capture_one_exposure_approximate = capture_one_exposure_approximate.saturating_add(1);
+            }
             if let Some(id) = &curve {
                 let profile = serde_json::json!({"profile": {"camera": "lc", "base_curve": id}});
                 if fresh || !p.is_edited() {
@@ -2427,6 +2435,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if ops.len() >= COMMIT_PART_OPS {
             commit_part(s, step, &mut ops, undo0)?;
         }
+    }
+    if capture_one_exposure_approximate > 0 {
+        warnings.push(format!(
+            "Capture One Exposure: approximate on {capture_one_exposure_approximate} photo(s); on a rendered file the exposure is converted, and above +{} EV Capture One's highlight shoulder isn't reproduced",
+            crate::capture_one_develop::EXPOSURE_SHOULDER_EV
+        ));
     }
     if capture_one_wb_approximate > 0 {
         warnings.push(format!(

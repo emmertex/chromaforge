@@ -350,7 +350,11 @@ Capture One 16.9.0 on Windows (catalog format 160906).
   photo's camera defaults:
   - **Exposure** (`ZEXPOSURE`, EV): the variant's effective value (the adjustment layer's, else a style's, else the
     camera default layer's), written when it differs from 0 by more than 0.001 EV (finer than the slider's step, so
-    float noise left by a reset doesn't count as an edit).
+    float noise left by a reset doesn't count as an edit). A raw's exposure is taken as it is. On a rendered file (TIFF,
+    JPEG, …) Capture One's exposure acts on the file's encoded values, so it is multiplied by 1.17 (measured against
+    Capture One's exports; the best factor was 1.14 to 1.21 over the range) and held to the app's range of ±5 EV. Above
+    +0.5 EV Capture One's highlight shoulder is not reproduced, so the result is approximate: the result window counts
+    those rendered files. (On a raw the remaining difference is small and not reported.)
   - **Orientation and straighten** (`ZROTATION`): the whole turn in degrees, clockwise as shown, including the
     camera's own orientation (the default layer's value, which the file's orientation already shows). The quarter
     turns beyond the camera's become the photo's orientation, the rest (±45°) the straighten angle.

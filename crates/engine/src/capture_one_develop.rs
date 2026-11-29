@@ -621,12 +621,34 @@ impl CaptureOneDevelop {
     }
 }
 
+/// What an exposure of Capture One's counts as on a rendered file (TIFF, JPEG, …): measured against Capture One's own
+/// exports, the app's Exposure matches Capture One's when Capture One's value is multiplied by 1.17 (the best factor
+/// was 1.14 to 1.21 over the range). A raw's exposure is taken as it is.
+pub const RENDERED_EXPOSURE_FACTOR: f64 = 1.17;
+/// A rendered file's exposure above this many EV (Capture One's value) is only approximated: Capture One's highlight
+/// shoulder isn't reproduced, so the result brightens highlights more than Capture One does. (On a raw the remaining
+/// difference is small and isn't reported.)
+/// reproduced, so the result brightens highlights more than Capture One does.
+pub const EXPOSURE_SHOULDER_EV: f64 = 0.5;
+
+/// Whether an exposure of Capture One's is above [`EXPOSURE_SHOULDER_EV`].
+pub fn exposure_is_approximate(ev: f64) -> bool {
+    ev.is_finite() && ev > EXPOSURE_SHOULDER_EV
+}
+
 /// The partial develop settings (the app's names) for `d` on a photo developed for `target`, whose as-shot white
 /// balance the app read from the file (`as_shot`, Kelvin and tint, when known), with what couldn't be applied.
 pub fn partial(d: &CaptureOneDevelop, target: crate::crs::Target, as_shot: Option<(f64, f64)>) -> (Value, Vec<String>) {
+    partial_for(d, target, as_shot, false)
+}
+
+/// [`partial`] for a photo that may be a rendered file (`rendered`: not a raw, so its exposure is converted by
+/// [`RENDERED_EXPOSURE_FACTOR`]).
+pub fn partial_for(d: &CaptureOneDevelop, target: crate::crs::Target, as_shot: Option<(f64, f64)>, rendered: bool) -> (Value, Vec<String>) {
     let mut out = serde_json::Map::new();
     let mut skipped = d.not_imported.clone();
     if let Some(ev) = d.exposure {
+        let ev = if rendered { ev * RENDERED_EXPOSURE_FACTOR } else { ev };
         out.insert("light".into(), json!({"exposure": ev.clamp(-5.0, 5.0)}));
     }
     for (key, v) in &d.sliders {

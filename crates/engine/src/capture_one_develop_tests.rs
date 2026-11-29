@@ -734,3 +734,29 @@ fn an_archive_from_before_the_film_curve_still_reads() {
     assert_eq!(serde_json::from_value::<CaptureOneDevelop>(serde_json::to_value(&with).unwrap()).unwrap(), with);
     assert!(serde_json::to_value(CaptureOneDevelop::default()).unwrap().get("film_curve").is_none());
 }
+
+#[test]
+fn a_rendered_files_exposure_is_converted_and_a_raws_is_not() {
+    let d = develop_over(json!({"ZEXPOSURE": 1.0}), json!({"ZEXPOSURE": 0}));
+    let ev =
+        |rendered: bool, d: &CaptureOneDevelop| partial_for(d, crate::crs::Target::Rendered, None, rendered).0["light"]["exposure"].as_f64().unwrap();
+    assert_eq!(ev(false, &d), 1.0, "a raw's exposure is taken as it is");
+    assert!((ev(true, &d) - 1.17).abs() < 1e-12, "a rendered file's is converted");
+    assert_eq!(partial(&d, crate::crs::Target::RawAbsolute, None).0["light"]["exposure"], json!(1.0));
+    let low = develop_over(json!({"ZEXPOSURE": -2.0}), json!({"ZEXPOSURE": 0}));
+    assert!((ev(true, &low) + 2.34).abs() < 1e-12);
+    // the app's range holds after the conversion
+    let high = develop_over(json!({"ZEXPOSURE": 4.5}), json!({"ZEXPOSURE": 0}));
+    assert_eq!(ev(true, &high), 5.0);
+    assert_eq!(ev(false, &high), 4.5);
+    // no exposure, nothing to convert
+    let none = develop_over(json!({"ZBRIGHTNESS": 5}), json!({"ZEXPOSURE": 0, "ZBRIGHTNESS": 0}));
+    assert!(partial_for(&none, crate::crs::Target::Rendered, None, true).0["light"].get("exposure").is_none());
+}
+
+#[test]
+fn an_exposure_is_approximate_above_half_a_stop() {
+    for (ev, approximate) in [(0.5, false), (0.0, false), (-3.0, false), (0.51, true), (1.0, true), (5.0, true), (f64::NAN, false)] {
+        assert_eq!(exposure_is_approximate(ev), approximate, "{ev}");
+    }
+}
