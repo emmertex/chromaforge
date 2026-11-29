@@ -15,9 +15,14 @@ Written after 26.46.2; keep it current. CI mechanics: [`ci.md`](ci.md). Changelo
    suite is the only place stale tests of changes merged days earlier show up; most reproduce locally in seconds.
 3. **Open the prep PR** to `main` and **dispatch the full CI** on the prep branch (`gh workflow run CI --ref
    prep/release-<ver>`, about 2.5 h). All three OSes must be green apart from the known Windows noise below.
-4. **Fix failures on a `fix/release-<ver>-ci` branch** merged to `main` (re-merge `origin/main` first), never on `release`.
+4. **Fix failures on a `fix/release-<ver>-ci` branch** cut from `main`, as a PR to `main` — never on `release`,
+   which only ever takes what `main` has tested. Afterwards bring `main` back into `staging` through a
+   `sync/main-to-staging-<date>` branch (never a PR with head `main`: merging it deletes the head branch;
+   [`ci.md`](ci.md)).
 5. **main → release:** branch `prep/release-<ver>-to-release` from `origin/release`, merge `origin/main`, PR to
    `release`, merge with `gh pr merge --admin --merge` (the ruleset wants a non-author approval; admins bypass).
+   The **Release source** check must be green first: it fails when the PR's merged tree is not `main`'s tip
+   tree, which means something reached the branch that `main` never tested (or `main` moved: merge it again).
    **Nightly gate:** the Release workflow fails before any draft is made when the newest completed Nightly on the
    release commit's history is red ([`ci.md`](ci.md) → *Release gate*). Check it before this step
    (`gh run list --workflow nightly.yml -L 3`); if red, fix on `main`, dispatch Nightly
