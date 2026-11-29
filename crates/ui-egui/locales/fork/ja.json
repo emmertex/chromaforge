@@ -3686,6 +3686,7 @@
   "Update to Current Process": "現在のプロセスに更新",
   "Update to Current Process Version": "現在のプロセスバージョンに更新",
   "Update with Current Settings…": "現在の設定で更新…",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "アップデートはオフです（{env}_DISABLE_UPDATES が設定されています）。アップデートはパッケージマネージャーが行います。",
   "Updates the installed version": "インストール済みのバージョンを更新します",
   "Updates…": "アップデート…",
   "Updating the DNG previews stopped unexpectedly": "DNG プレビューの更新が予期せず停止しました",

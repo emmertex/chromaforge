@@ -26,6 +26,22 @@ pub const ACTIVITY_KIND: &str = "update";
 /// The row's label (English; the frontend translates it).
 pub const ACTIVITY_LABEL: &str = "Downloading update";
 
+/// The variable (after the brand's env prefix) that turns every update check and prompt off.
+pub const DISABLE_ENV: &str = "DISABLE_UPDATES";
+
+/// Whether `<PREFIX>_DISABLE_UPDATES` (or a legacy spelling) turns update checks off for this
+/// process. Distro packages (NixOS, deb/rpm, …) set it: the package manager owns the update flow,
+/// so the app's own start-up prompt and manual check would only nag. Adapted from upstream #4663.
+pub fn disabled_by_env() -> bool {
+    disabled_by_value(lcc_brand::env(DISABLE_ENV).as_deref())
+}
+
+/// [`disabled_by_env`] for a known value, without reading the environment: `1`, `on`, `true` or
+/// `yes` (case-insensitive, trimmed) turn updates off; anything else, or no variable, leaves them on.
+pub fn disabled_by_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 /// Settings file in the app's settings folder.
 const SETTINGS_FILE: &str = "updates.json";
 /// Schema version of that file; a file from a newer build is left alone.

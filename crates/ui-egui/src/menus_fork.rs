@@ -337,6 +337,10 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     if crate::lrc_menus::is_coming_soon(id) {
         return Some(false);
     }
+    // a distro package turned updates off (`<PREFIX>_DISABLE_UPDATES`, upstream #4663)
+    if id == "app.checkForUpdates" && lcc_engine::update::disabled_by_env() {
+        return Some(false);
+    }
     crate::module::enabled(app, id)
         .or_else(|| crate::catalog_ui::enabled(app, id))
         .or_else(|| crate::timelapse_ui::enabled(app, id))

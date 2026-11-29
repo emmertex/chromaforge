@@ -1340,8 +1340,9 @@ fn panic_log_path(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<
 /// skipped, as the parser takes them.
 /// Whether the window looks for a newer release at start: only a session that keeps its settings, and not when
 /// `--no-update-check` was given (Settings > General still decides within that).
+/// `<PREFIX>_DISABLE_UPDATES` (a distro package) turns it off too (adapted from upstream #4663).
 fn startup_update_check(keeps_settings: bool, no_update_check: bool) -> bool {
-    keeps_settings && !no_update_check
+    keeps_settings && !no_update_check && !lcc_engine::update::disabled_by_env()
 }
 
 fn in_memory_session(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
@@ -2693,7 +2694,7 @@ mod config_path_tests {
     /// that keeps its settings looks.
     #[test]
     fn no_update_check_flag_disables_the_startup_check() {
-        assert!(startup_update_check(true, false));
+        assert_eq!(startup_update_check(true, false), !lcc_engine::update::disabled_by_env());
         assert!(!startup_update_check(true, true));
         assert!(!startup_update_check(false, false));
     }

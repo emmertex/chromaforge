@@ -132,6 +132,9 @@ pub fn native_menu_structure(bar: &[(String, Vec<MenuNode>)], keymap: &crate::sh
 
 /// The Library module's menus in order (the macOS app menu is added by the host); [`menus`] gives
 /// the module on screen's.
+/// Hover text of Help ▸ Check for Updates… when `<PREFIX>_DISABLE_UPDATES` turned it off.
+const UPDATES_DISABLED_HINT: &str = "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.";
+
 pub const MENUS: &[&str] = &["File", "Edit", "Library", "Photo", "Metadata", "View", "Window", "Help"];
 
 /// Order inside submenus whose items come from the registry: (menu, submenu, ids and `---`).
@@ -1600,6 +1603,10 @@ pub(crate) fn nodes_ui(
                 // a Classic item still to build: greyed, and says so on hover
                 if crate::lrc_menus::is_coming_soon(id) {
                     r = r.on_disabled_hover_text(crate::i18n::tr(crate::lrc_menus::COMING_SOON_HINT));
+                }
+                // Check for Updates turned off by the environment says why (upstream #4663)
+                if id == "app.checkForUpdates" && lcc_engine::update::disabled_by_env() {
+                    r = r.on_disabled_hover_text(crate::i18n::tr(UPDATES_DISABLED_HINT));
                 }
                 crate::widgets::register(ui.ctx(), format!("menuitem:{id}"), r.rect);
                 if *checked == Some(true) {
