@@ -537,7 +537,12 @@ fn faces_person_sorts_the_confirmed_faces_its_sort_asks_for() {
             .filter(|p| p.in_library())
             .flat_map(|p| {
                 let id = p.id;
-                p.meta.regions.iter().enumerate().filter(|(_, r)| r.name.as_deref() == Some("Ann")).map(move |(i, _)| (p.file_name.to_lowercase(), id.0, i as u64))
+                p.meta
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.name.as_deref() == Some("Ann"))
+                    .map(move |(i, _)| (p.file_name.to_lowercase(), id.0, i as u64))
             })
             .collect();
         rows.sort();

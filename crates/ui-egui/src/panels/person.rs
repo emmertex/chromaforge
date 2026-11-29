@@ -91,10 +91,7 @@ fn page_for(app: &mut LccApp, name: &str, now: f64) -> Arc<PersonPage> {
     {
         return page.clone();
     }
-    let v = app
-        .session
-        .execute("faces.person", &json!({"name": name, "scope": "filter", "sort": sort.id()}))
-        .unwrap_or(Value::Null);
+    let v = app.session.execute("faces.person", &json!({"name": name, "scope": "filter", "sort": sort.id()})).unwrap_or(Value::Null);
     let page = Arc::new(parse(&v));
     app.caches.person_page = Some((name.to_string(), rev, indexed, now, sort, page.clone()));
     page
@@ -330,10 +327,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
                 let _ = app.run("view.photoGrid", json!({}));
             }
             // the faces' order (issue #1691): picking one asks for the page again with `faces.person`'s `sort`
-            let combo = crate::widgets::combo_box("person:sort")
-                .selected_text(crate::i18n::tr(app.ui.person_sort.title()))
-                .width(130.0)
-                .show_ui(ui, |ui| {
+            let combo =
+                crate::widgets::combo_box("person:sort").selected_text(crate::i18n::tr(app.ui.person_sort.title())).width(130.0).show_ui(ui, |ui| {
                     for s in crate::state::PersonSort::ALL {
                         let r = ui.selectable_value(&mut app.ui.person_sort, s, crate::i18n::tr(s.title()));
                         register(ui.ctx(), format!("person:sort:{}", s.id()), r.rect);

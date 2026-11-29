@@ -66,9 +66,9 @@ pub mod eye_prep;
 pub mod eye_store;
 pub mod eyes;
 pub mod face_download;
-pub mod face_thumbs;
 #[cfg(not(target_arch = "wasm32"))]
 mod face_suggestions;
+pub mod face_thumbs;
 pub mod face_tiles;
 #[cfg(not(target_arch = "wasm32"))]
 mod faces_index;
@@ -2982,10 +2982,10 @@ mod tests_face_models;
 mod tests_face_recognize;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
-mod tests_face_tiles;
+mod tests_face_thumbs;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
-mod tests_face_thumbs;
+mod tests_face_tiles;
 #[cfg(test)]
 mod tests_facets;
 #[cfg(test)]

@@ -1837,18 +1837,7 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         h.step();
         h.step();
-        let at = |h: &Headless| {
-            h.app
-                .caches
-                .person_page
-                .as_ref()
-                .unwrap()
-                .5
-                .confirmed
-                .iter()
-                .map(|f| f.photo)
-                .collect::<Vec<_>>()
-        };
+        let at = |h: &Headless| h.app.caches.person_page.as_ref().unwrap().5.confirmed.iter().map(|f| f.photo).collect::<Vec<_>>();
         assert_eq!(at(&h), vec![ids[0].0, ids[1].0], "the import order by default");
         let widgets = h.request("ui.widgets", json!({}), t).to_string();
         assert!(widgets.contains("\"combo:personSort\""), "the picker is there: {widgets}");
@@ -1921,8 +1910,14 @@ mod tests {
             pending: 0,
         };
         let set_page = |h: &mut Headless| {
-            h.app.caches.person_page =
-                Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.caches.faces_indexed, 0.0, crate::state::PersonSort::default(), Arc::new(page.clone())));
+            h.app.caches.person_page = Some((
+                "Jane Doe".into(),
+                h.app.session.catalog.revision,
+                h.app.caches.faces_indexed,
+                0.0,
+                crate::state::PersonSort::default(),
+                Arc::new(page.clone()),
+            ));
             h.step();
         };
         h.app.ui.dismissed_faces.insert((ids[4].0, 0));

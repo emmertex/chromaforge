@@ -173,7 +173,10 @@ pub fn build(s: &mut Session, p: &Value) -> Result<Value> {
             let mut handles = Vec::new();
             for lane in lanes {
                 let (cancel, count) = (&run.cancel, count.clone());
-                let job = { let lane = lane.clone(); move || build_lane(lane, cancel, &count, |_| ()) };
+                let job = {
+                    let lane = lane.clone();
+                    move || build_lane(lane, cancel, &count, |_| ())
+                };
                 match std::thread::Builder::new().name("face-thumbs".into()).spawn_scoped(sc, job) {
                     Ok(h) => handles.push(h),
                     Err(_) => inline.push(lane),

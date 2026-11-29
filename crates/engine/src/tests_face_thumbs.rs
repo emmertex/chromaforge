@@ -63,7 +63,11 @@ fn a_run_started_in_the_background_reports_itself_and_finishes() {
     for _ in 0..1200 {
         let st = s.execute("faces.buildThumbnails", &json!({"status": true})).unwrap();
         if st["done"] == true {
-            assert_eq!((st["total"].clone(), st["failed"].clone(), st["cancelled"].clone(), st["edge"].clone()), (json!(96), json!(0), json!(false), json!(256)), "{st}");
+            assert_eq!(
+                (st["total"].clone(), st["failed"].clone(), st["cancelled"].clone(), st["edge"].clone()),
+                (json!(96), json!(0), json!(false), json!(256)),
+                "{st}"
+            );
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
