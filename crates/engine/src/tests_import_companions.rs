@@ -60,7 +60,7 @@ fn a_jpeg_beside_its_raw_imports_as_the_raws_companion() {
     let p = s.catalog.photo(lcc_catalog::PhotoId(id)).unwrap();
     assert_eq!(p.companion_jpeg.as_deref().map(|c| c.replace('\\', "/")), Some(jpg.to_string_lossy().replace('\\', "/")));
     assert!(!s.catalog.photos().any(|p| p.file_name.eq_ignore_ascii_case("IMG_0001.JPG")), "the JPEG is no photo");
-    assert_eq!(raw.is_file() && jpg.is_file(), true, "added where they are, both files stay");
+    assert!(raw.is_file() && jpg.is_file(), "added where they are, both files stay");
 
     // the pair stays one: importing the folder again adds nothing — the raw is a duplicate by
     // path, and the JPEG beside it is reported as that photo's companion again
@@ -93,7 +93,7 @@ fn companions_off_imports_the_jpeg_as_its_own_photo() {
 fn a_jpeg_without_a_raw_beside_it_is_its_own_photo() {
     let src = temp_dir("lone");
     let (_, _jpg) = write_pair(&src, "IMG_0003", 3);
-    std::fs::remove_file(&src.join("IMG_0003.DNG")).unwrap();
+    std::fs::remove_file(src.join("IMG_0003.DNG")).unwrap();
     let mut s = Session::new().with_fs();
     let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
