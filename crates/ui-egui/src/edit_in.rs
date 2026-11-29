@@ -328,6 +328,15 @@ fn run_choice(
         return crate::menus::edit_in(app, ctx, &json!({}), photocraft);
     }
     let tool = editor_for(app, photocraft);
+    // the command makes the copies before it returns: a missing editor has to say so first, or
+    // the failure leaves a copy nobody can open behind (issue #1315)
+    if let Some(check) = app.services.check_editor.as_ref()
+        && let Err(e) = check(&tool)
+    {
+        let e = e.to_string();
+        app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e));
+        return Err(e);
+    }
     let mut results = Vec::new();
     for id in ids {
         let mut p = json!({"id": id.0, "mode": mode});
@@ -367,7 +376,29 @@ pub(crate) fn after_command(app: &mut LccApp, id: &str, r: &Value) {
         }
         // (a host that can't open files, e.g. tests and headless runs, starts no programs either)
         if app.services.open_with.is_some() && !tool.is_empty() && (editor::is_photocraft(&tool) || args.iter().any(|a| a == "--wait")) {
-            start_editor(app, tool, args, label, PathBuf::from(path));
+            // `photocraft` names where its installer put it, not a program on the PATH (#1315):
+            // the host resolves it first. What it can't start as a plain process (the Flatpak)
+            // goes through the host opener instead — no `--wait` there, the mtime poll sees its
+            // saves. A host without the lookup starts the name as it is, as before.
+            let start = match app.services.resolve_editor.as_ref() {
+                Some(f) => f(&tool),
+                None => Some(tool.clone()),
+            };
+            match start {
+                Some(start) => start_editor(app, start, args, label, PathBuf::from(path)),
+                None => {
+                    if let Some(f) = app.services.open_with.as_mut()
+                        && let Err(e) = f(path, &tool)
+                    {
+                        let now = app.last_time;
+                        app.ui.show_toast(crate::Toast::new(
+                            crate::ToastKind::Error,
+                            crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e),
+                            now,
+                        ));
+                    }
+                }
+            }
             return;
         }
     }
@@ -1411,6 +1442,64 @@ mod tests {
         assert!(toast.contains("Couldn't open the editor") && toast.contains("no such editor"), "{toast:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// #1315: `photocraft` names where its installer put it, not a program on the PATH. The
+    /// editor is started at the program the host resolved, not at the bare name.
+    #[test]
+    fn after_command_starts_the_resolved_program() {
+        let rec = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
+        let services = crate::Services {
+            open_with: Some(Box::new(|_, _| Ok(()))),
+            resolve_editor: Some(Box::new(|app: &str| (app.eq_ignore_ascii_case("photocraft")).then(|| "/found/photocraft".to_string()))),
+            ..Default::default()
+        };
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), services);
+        app.session.desktop = rec.clone();
+        let result = json!({
+            "path": "/tmp/out-edit.tif", "id": 1, "original": 1, "opened": null,
+            "openWith": {"path": "/tmp/out-edit.tif", "app": "photocraft", "args": [], "reload": [1], "preset": "", "control": null},
+        });
+        after_command(&mut app, "photo.editIn", &result);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(lcc_engine::desktop::Request::Launch(line)) = rec.requests().last() {
+                assert_eq!(line.first().map(String::as_str), Some("/found/photocraft"), "started where the host found it, not at the bare name");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no launch recorded: {:?}", rec.requests());
+    }
+
+    /// #1315: the copies are made by the command, so a missing editor is checked first — the
+    /// failure leaves no copy behind.
+    #[test]
+    fn a_failed_editor_check_makes_no_copy() {
+        let dir = temp("check-first");
+        let src = dir.join("a.png");
+        png(&src, 20, 12, 1);
+        let services = crate::Services {
+            check_editor: Some(Box::new(|_| {
+                Err("PhotoCraft isn't installed. Install it, or give where it is in Settings ▸ External Editing.".into())
+            })),
+            ..Default::default()
+        };
+        let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), services);
+        app.session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(Some(dir.join("settings")));
+        app.ui.settings.external_editor = "photocraft".into();
+        let r = app.session.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let id = r["imported"].get(0).and_then(Value::as_u64).unwrap();
+        app.session.selection = lcc_engine::Selection::single(lcc_catalog::PhotoId(id));
+        let ctx = egui::Context::default();
+        let before = app.session.catalog.len();
+        let e = run_choice(&mut app, &ctx, &json!({}), Some(false), "copy", &[lcc_catalog::PhotoId(id)]).unwrap_err();
+        assert!(e.contains("isn't installed"), "{e}");
+        assert_eq!(app.session.catalog.len(), before, "no copy was made");
+        let edits: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().to_string_lossy().to_string()).collect();
+        assert!(!edits.iter().any(|n| n.contains("-Edit")), "no -Edit copy on disk: {edits:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A launch that fails on the editor's worker thread is reported as a toast, not only in the status line.
     #[test]
     fn worker_launch_failure_shows_an_error_toast() {

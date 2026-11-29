@@ -16,7 +16,8 @@ editor, with Lightroom's three choices:
 
 A new file (default naming `{name}-Edit`; characters no file system takes become `_`, and leading or trailing dots and
 spaces are dropped, as in an export's name) is added to the library, stacked on the original and selected; the desktop app
-opens it in the preset's editor and reloads the photo when it regains focus. Each **Edit In preset** names an application and its
+opens it in the preset's editor and reloads the photo when it regains focus. The editor is checked before anything is
+made: a missing editor reports why and leaves no copy behind. Each **Edit In preset** names an application and its
 arguments (`{file}` marks where the path goes), the format, colour space (sRGB, Adobe RGB, Display P3, ProPhoto) and
 bit depth. Built-in presets: *External Editor* (the editor set in Settings → General, or the system default) and
 *PhotoCraft*. Add your own with `editIn.savePreset`; `editIn.presets` lists them.
