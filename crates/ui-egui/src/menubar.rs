@@ -130,11 +130,11 @@ pub fn native_menu_structure(bar: &[(String, Vec<MenuNode>)], keymap: &crate::sh
     s
 }
 
-/// The Library module's menus in order (the macOS app menu is added by the host); [`menus`] gives
-/// the module on screen's.
 /// Hover text of Help ▸ Check for Updates… when `<PREFIX>_DISABLE_UPDATES` turned it off.
 const UPDATES_DISABLED_HINT: &str = "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.";
 
+/// The Library module's menus in order (the macOS app menu is added by the host); [`menus`] gives
+/// the module on screen's.
 pub const MENUS: &[&str] = &["File", "Edit", "Library", "Photo", "Metadata", "View", "Window", "Help"];
 
 /// Order inside submenus whose items come from the registry: (menu, submenu, ids and `---`).

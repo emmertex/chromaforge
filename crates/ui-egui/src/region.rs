@@ -1109,7 +1109,6 @@ mod tests {
         assert_eq!(d.scale(drag, false, None, 0.0), Some(1.0));
     }
 
-    /// One whole drag of `drag` at full size whose drafts all take `ms` to show, ending at `now`.
     // Given a mask edit on the photo (a gradient's handle or pin dragged), its drafts are full size
     // even on the CPU, after slow drags, and when they are far over budget: the photo stays sharp
     // (upstream #4444)
@@ -1132,6 +1131,7 @@ mod tests {
         assert_eq!(d.scale(Some((PhotoId(1), "Exposure")), false, None, 10.0), Some(CPU_DRAFT_SCALE));
     }
 
+    /// One whole drag of `drag` at full size whose drafts all take `ms` to show, ending at `now`.
     fn timed_drag(d: &mut DragScale, drag: Option<(lcc_catalog::PhotoId, &str)>, ms: f64, now: f64) -> Option<f32> {
         let scale = d.scale(drag, true, None, now);
         for key in 1..=6 {
