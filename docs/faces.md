@@ -405,6 +405,12 @@ The unnamed faces follow the sidebar: pick a year, a folder or an album and only
 same goes for their faces and the **More** suggestions (`faces.person {scope: "filter"}`), so you can go through one year
 at a time; their faces anywhere still teach the match, and the face count in the header stays the whole library's.
 
+A person's page has a **sort picker** next to its title (kept across restarts, `person.sort` for scripts): **Import
+Order**, the order the photos came into the library; **Oldest First** and **Newest First**, by capture time (to see
+someone grow up or age; photos without a capture time come last either way); **Folder**, path and then file name; and
+**Largest Face**, the biggest close-up first, to pick a good portrait (`faces.person {sort}` orders the faces the same
+ways).
+
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and
 every matching face is stored with the exact new spelling, so a change of capitalization alone updates them all. The
@@ -528,11 +534,19 @@ profiles, so an edit, another square or a new renderer makes a new picture, and 
 without reading the originals. Tile sizes are rounded up to a multiple of 16 px, so moving the thumbnail slider
 reuses the pictures of its step instead of rendering every face again.
 
+**Library ▸ Faces ▸ Build Face Thumbnails** (`faces.buildThumbnails`) renders a tile of every face in the library
+(the ignored ones aside) at one tile edge ahead of the scrolling that would otherwise build them one by one — on a
+library with hundreds of people, the slow part of People. `edge` is the size the tiles are asked for now (the app
+passes what the People view is showing; the CLI's default is 256); tiles in the cache already cost a lookup. It runs
+in the background on two lanes (a cancellable row in the activity stack), `wait: true` runs it where the call is,
+`status` reports the last run (`{active, done, total, built, failed, cancelled, edge}`) and `cancel` stops it;
+`lanes` 1..8 chooses how many build side by side with `wait`.
+
 ## Commands
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.maintain {mode?, scope?, ids?, folder?, folders?, album?, albums?, includeSubfolders?, minScore?, behavior?}`, `faces.scanStatus`, `faces.reset {confirmed: true}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?}` (a person's faces and the unnamed faces that look like them), `faces.unnamed {limit?, bySuggestion?, budgetMs?}` (every unnamed face, look-alikes together, with suggested names found across the whole library; `scan` says how far that comparison is), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step), `faces.confirmSuggestions {faces}` and `faces.rejectSuggestions {faces}` (the Suggested category's decisions: name the faces what is suggested for them now, one undo step; or keep them unknown and suggest that person no more), `faces.undoSuggestionDecision {faces}` (forget a decision, so the suggestion is back) and `faces.suggestionDecisions {photo?}` (what was decided, a page at a time), and `faces.evaluate`. `faces.unnamed {bySuggestion: true}` also answers `groups`: the suggested faces under the person suggested, the most faces first. Neither a confirmation nor a rejection writes to a photo's sidecar: a confirmation is a name on a face region (catalog only, undoable), a rejection is a line in `people.json`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.maintain {mode?, scope?, ids?, folder?, folders?, album?, albums?, includeSubfolders?, minScore?, behavior?}`, `faces.scanStatus`, `faces.reset {confirmed: true}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, sort?, scope?}` (a person's faces and the unnamed faces that look like them; `sort` orders the faces shown: `photo` (import order, the default), `oldest`/`newest` (capture time), `folder` or `faceSize`), `faces.unnamed {limit?, bySuggestion?, budgetMs?}` (every unnamed face, look-alikes together, with suggested names found across the whole library; `scan` says how far that comparison is), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step), `faces.confirmSuggestions {faces}` and `faces.rejectSuggestions {faces}` (the Suggested category's decisions: name the faces what is suggested for them now, one undo step; or keep them unknown and suggest that person no more), `faces.undoSuggestionDecision {faces}` (forget a decision, so the suggestion is back) and `faces.suggestionDecisions {photo?}` (what was decided, a page at a time), and `faces.evaluate`, and `faces.buildThumbnails {edge?, lanes?, wait?, status?, cancel?}` (build every face tile into the thumbnail cache ahead of People, see above). `faces.unnamed {bySuggestion: true}` also answers `groups`: the suggested faces under the person suggested, the most faces first. Neither a confirmation nor a rejection writes to a photo's sidecar: a confirmation is a name on a face region (catalog only, undoable), a rejection is a line in `people.json`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 
