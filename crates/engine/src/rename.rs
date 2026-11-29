@@ -52,10 +52,31 @@ pub fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
+/// A file or folder name every file system takes, from a name built out of a template and
+/// metadata. The one rule for every name the app makes (export, Rename Photos, import folders,
+/// Edit In): path separators, the characters Windows forbids (`: * ? " < > |`) and control
+/// characters become `replacement`; leading and trailing dots and spaces go (a leading dot hides the
+/// file on macOS and Linux, Windows drops trailing ones); a device name Windows reserves (`CON`,
+/// `NUL`, `COM1`…, also before a dot) gets `replacement` after it so it names a file. Empty when
+/// nothing is left; the caller chooses the fallback. (Issue #2140.)
+pub fn portable_name(name: &str, replacement: char) -> String {
+    let mapped: String = name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { replacement } else { c })
+        .collect();
+    let mut s = mapped.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    let device = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered =
+        device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| ('1'..='9').contains(&c));
+    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered {
+        s.insert(device.len(), replacement);
+    }
+    s
+}
+
+/// Rename Photos and import folder levels replace a forbidden character with `-`.
 fn sanitize(s: &str) -> String {
-    let t: String =
-        s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '-' } else { c }).collect();
-    t.trim().trim_matches('.').trim().to_string()
+    portable_name(s, '-')
 }
 
 /// `%Y%m%d`-style formatting of an ISO local time. `%B` / `%b` are the English month name
@@ -1556,6 +1577,70 @@ pub(crate) mod tests_listed {
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// Every name the app builds from a template (an export's file, Rename Photos, an import folder
+    /// level, an Edit In copy) is `portable_name` of the expansion, each with its own replacement
+    /// character and fallback: no forbidden or control character, no leading or trailing dot or
+    /// space (a leading dot would hide the file), no reserved Windows device name.
+    #[test]
+    fn every_name_the_app_builds_follows_one_rule() {
+        let mut p = sample_photo();
+        p.file_name = "IMG_1.NEF".into();
+        for title in [
+            ".hidden",
+            "..",
+            "...",
+            "a/b",
+            "..\\..\\x",
+            "What?",
+            "\"Best\" <of> a|b*c",
+            " lead",
+            "trail. ",
+            "tab\there",
+            "CON",
+            "nul.tar",
+            "com7",
+            "COM0",
+            "Console",
+            "LPT9.x",
+            "é:ü",
+            "",
+            "  .  ",
+            ". .hidden. .",
+            "C:\\Windows",
+        ] {
+            p.meta.title = title.into();
+            for (rep, built) in [('_', "export"), ('-', "rename"), ('-', "folder"), ('_', "edit")] {
+                let want = portable_name(title, rep);
+                // what nothing is left of falls back as each place always did
+                let want = match (want.is_empty(), built) {
+                    (false, _) => want,
+                    (true, "folder") => "unknown".into(),
+                    (true, "edit") => "IMG_1-Edit".into(),
+                    (true, _) => "IMG_1".into(),
+                };
+                let got = match built {
+                    "export" => crate::export::ExportOptions { naming: "{title}".into(), ..Default::default() }
+                        .file_name_for(&p, 1)
+                        .trim_end_matches(".jpg")
+                        .to_string(),
+                    "rename" => expand("{title}", &p, 1).trim_end_matches(".NEF").to_string(),
+                    "folder" => expand_folder("{title}", &p, 1).join("/"),
+                    _ => crate::cmd::edit_in::edit_stem("{title}", &p),
+                };
+                assert_eq!(got, want, "{built} of {title:?}");
+                let device = got.split('.').next().unwrap_or("").to_ascii_uppercase();
+                assert!(
+                    !got.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+                        && !got.chars().any(char::is_control)
+                        && !got.starts_with(['.', ' '])
+                        && !got.ends_with(['.', ' '])
+                        && !matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM7" | "LPT9"),
+                    "{built} of {title:?} gave {got:?}"
+                );
+            }
+        }
+    }
 
     /// A token repeated many times with a long value is cut at the expansion cap, not multiplied into gigabytes.
     #[test]

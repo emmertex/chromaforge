@@ -887,7 +887,8 @@ users to expect the question. They install it by hand, see both fingerprints, an
 ## Updates
 
 A plug-in can name an **update feed** in its manifest, `"updateUrl": "https://…"` (host feature
-`updates`). The app finds a newer version there and shows it in the Plug-in Manager; the user
+`updates`). The app finds a newer version there (by the same precedence as installing: the
+installed version with other build metadata is not newer) and shows it in the Plug-in Manager; the user
 installs it. Nothing installs by itself from a feed. (A plug-in the
 [marketplace](#marketplace) lists is also updated from there, whether or not it has a feed, and
 can be set to update automatically.)
