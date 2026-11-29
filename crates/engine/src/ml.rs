@@ -1216,8 +1216,7 @@ impl Session {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 bad(C, e.to_string())
             })?;
-            let _ = std::fs::remove_dir_all(&dst_dir);
-            std::fs::rename(&tmp_dir, &dst_dir).map_err(|e| {
+            replace_model_dir(&tmp_dir, &dst_dir).map_err(|e| {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 bad(C, format!("cannot install model to {}: {e}", dst_dir.display()))
             })?;
@@ -1395,6 +1394,35 @@ fn start_model_download(downloads: &mut Downloads, spec: Download, models_dir: &
     Ok(())
 }
 
+/// Put the verified model folder `new` in place at `dest` (a reinstall or an update of a model
+/// already there): the installed folder is renamed aside first, the new one renamed in, and only
+/// then the previous one deleted. When the new one can't be renamed in, the previous one is put
+/// back, so a failed reinstall leaves the model that was installed, not none or half of one.
+pub(crate) fn replace_model_dir(new: &Path, dest: &Path) -> std::io::Result<()> {
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let aside = dest.with_file_name(format!(".{name}.previous-{}", std::process::id()));
+    let had = match std::fs::symlink_metadata(dest) {
+        Ok(_) => {
+            // (a leftover of an earlier attempt of this process, never the installed model)
+            let _ = std::fs::remove_dir_all(&aside);
+            std::fs::rename(dest, &aside)?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = std::fs::rename(new, dest) {
+        if had && let Err(back) = std::fs::rename(&aside, dest) {
+            log::warn!("ml: the previous model could not be put back ({back}); it is at {}", aside.display());
+        }
+        return Err(e);
+    }
+    if had && let Err(e) = std::fs::remove_dir_all(&aside) {
+        log::warn!("ml: could not delete the previous model at {}: {e}", aside.display());
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn run_model_download(spec: &Download, staging_dir: &Path, models_dir: &Path, shared: &DownloadShared) {
     let total = spec.manifest.total_bytes();
@@ -1425,8 +1453,7 @@ fn run_model_download(spec: &Download, staging_dir: &Path, models_dir: &Path, sh
                 return;
             }
             let final_dir = models_dir.join(&spec.manifest.id);
-            let _ = std::fs::remove_dir_all(&final_dir);
-            if let Err(e) = std::fs::rename(staging_dir, &final_dir) {
+            if let Err(e) = replace_model_dir(staging_dir, &final_dir) {
                 shared.set(DownloadState::Failed(format!("cannot move verified model into place: {e}")));
                 return;
             }
