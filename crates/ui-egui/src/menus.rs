@@ -15,6 +15,7 @@ pub type UiCommand = (&'static str, &'static str, Option<&'static str>, &'static
 /// The fork's UI commands and their dispatch (fork-owned).
 #[path = "menus_fork.rs"]
 mod fork;
+pub(crate) use fork::updates_disabled_by_env;
 
 /// The "Edit → Language" entries, one per language in [`crate::i18n::Locale::ALL`], so a language
 /// has a matching menu command (also listed through the control channel). Tests check coverage.

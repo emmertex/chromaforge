@@ -1609,7 +1609,7 @@ pub(crate) fn nodes_ui(
                     r = r.on_disabled_hover_text(crate::i18n::tr(crate::lrc_menus::COMING_SOON_HINT));
                 }
                 // Check for Updates turned off by the environment says why (upstream #4663)
-                if id == "app.checkForUpdates" && lcc_engine::update::disabled_by_env() {
+                if id == "app.checkForUpdates" && crate::menus::updates_disabled_by_env() {
                     r = r.on_disabled_hover_text(crate::i18n::tr(UPDATES_DISABLED_HINT));
                 }
                 crate::widgets::register(ui.ctx(), format!("menuitem:{id}"), r.rect);
