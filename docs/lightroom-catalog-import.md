@@ -368,9 +368,24 @@ Capture One 16.9.0 on Windows (catalog format 160906).
     only approximates Capture One's (the result window says so, with the photo count); a rendered file's white
     balance is not imported.
   - **Brightness** (`ZBRIGHTNESS`, −50..50, often fractional) → Brightness doubled, not rounded: the app's slider has
-    Capture One's effect on twice the range (checked against Capture One's exports to 0.2 of an 8-bit level). The
-    other tone sliders (Contrast, Saturation, the High Dynamic Range sliders, Clarity and Structure) are named in the
-    result window until their scales are measured the same way.
+    Capture One's effect on twice the range (checked against Capture One's exports to 0.2 of an 8-bit level).
+  - **Highlight, Shadow** (`ZHIGHLIGHTRECOVERY`, `ZSHADOWRECOVERY`, −100..100, the sliders' own numbers; the variant's
+    effective value, as for Brightness). A *negative* Highlight → Highlights one to one; the result window counts these
+    photos as approximate (strong values stay lighter than in Capture One in very bright areas). A *negative* Shadow →
+    Shadows times 1.2, held to −100, with no warning. Positive Highlight and positive Shadow are not imported: Capture
+    One's reach further than the app's sliders can follow, and the window names them ("Highlight (positive values)",
+    "Shadow (positive values)") with their photo counts.
+  - **Saturation** (`ZSATURATION`, −100..100). A *negative* value → Saturation one to one (a rendered file is counted as
+    approximate: the most saturated colours don't darken as much as in Capture One). A *positive* value on a raw →
+    Vibrance, because Capture One's positive Saturation leaves strongly saturated colours alone and lifts the rest, as
+    Vibrance does and Saturation does not: +25 → 45, +50 → 80, +100 → 100, linear between these and from 0 at 0. That is
+    approximate (the result window counts the photos): skin tones stay less saturated than in Capture One, and strongly
+    saturated colours are boosted a little less. A positive value on a rendered file is not imported and is named with
+    its photo count. Capture One and the app both apply Saturation before Brightness, Levels and the curve, so
+    combinations keep Capture One's order.
+  - Not imported yet, named in the result window: Contrast (Capture One's curve pivots around a much darker level than
+    the app's, so no factor reproduces it), White and Black (they act locally in Capture One, per pixel in the app),
+    Clarity and Structure, and the settings listed at the end of this section.
   - **Curves** (`ZGRADATIONCURVE`, `…RED`, `…GREEN`, `…BLUE`, `x,y;x,y;…` in 0..1 or 0..255) → the Tone Curve's
     point curves; the luma curve (`…Y`) is reported.
   - **Levels** (`ZLEVELSSHADOW` and `ZLEVELSHIGHLIGHT`: the black and white points; `ZLEVELSTARGETSHADOW` and
@@ -389,7 +404,9 @@ Capture One 16.9.0 on Windows (catalog format 160906).
     (`<Camera>-Auto.fcrv`); the import uses only that name. Its stem names a base curve file in the app's own format:
     `<Camera>-Auto.fcrv` becomes the base curve `base:<Camera>-Auto`. Curve files are user-provided, in the base curve
     folder; nothing is bundled, and no file of Capture One's is read. A photo that gets a curve is also set to the
-    app's own colour (Built-in), and its white balance is converted for that colour. The import checks that the curve
+    app's own colour (Built-in), and its white balance is converted for that colour, through the camera database alone
+    (a camera profile of the user's, which would otherwise be that camera's default, is not used for these photos).
+    The import checks that the curve
     file is installed (it scans the folder once more when a missing curve's file is there): a curve whose file isn't
     installed sets no id, the photo keeps the default base tone and colour, and the result window names the missing
     curves with the photo count. After adding the file, import the catalog again: photos you haven't edited here pick

@@ -24,7 +24,12 @@ fn columns_belong_to_the_tool_with_the_longest_prefix() {
     assert_eq!(tool_of("ZGRADATIONCURVEY"), Some("Luma curve"));
     assert_eq!(tool_of("ZGRADATIONCURVERED"), Some("Curve"));
     assert_eq!(tool_of("ZBWLIGHTTONEHUE"), Some("Black & White"));
-    assert_eq!(tool_of("ZCLARITYSTRUCTURE"), Some("Clarity"));
+    assert_eq!(tool_of("ZCLARITYSTRUCTURE"), Some("Structure"));
+    assert_eq!((tool_of("ZCLARITY"), tool_of("ZCLARITYMETHOD")), (Some("Clarity"), Some("Clarity method")));
+    assert_eq!(
+        ["ZHIGHLIGHTRECOVERY", "ZSHADOWRECOVERY", "ZWHITERECOVERY", "ZBLACKRECOVERY"].map(tool_of),
+        [Some("Highlight"), Some("Shadow"), Some("White"), Some("Black")]
+    );
     // imported, computed by Capture One, bookkeeping, the ICC profile: never reported
     for column in ["ZEXPOSURE", "ZCROP", "ZCALCULATEDDEHAZECOLOR", "ZLENSDEFAULTCHROMABR", "ZNAME", "ZICCPROFILE", "ZBRUSHSIZE"] {
         assert_eq!(tool_of(column), None, "{column}");
@@ -226,26 +231,130 @@ fn applied(d: &CaptureOneDevelop) -> (lcc_develop::DevelopSettings, Vec<String>)
     (lcc_develop::apply_partial(&lcc_develop::DevelopSettings::default(), &p, 1.0), skipped)
 }
 
-/// Only Brightness has a measured scale; the other tone sliders are reported until theirs is (no guessed factor).
+fn tone_defaults() -> Value {
+    json!({"ZCONTRAST": 0, "ZBRIGHTNESS": 0, "ZSATURATION": 0, "ZHIGHLIGHTRECOVERY": 0, "ZSHADOWRECOVERY": 0,
+           "ZWHITERECOVERY": 0, "ZBLACKRECOVERY": 0, "ZCLARITY": 0, "ZCLARITYSTRUCTURE": 0, "ZCLARITYMETHOD": 1})
+}
+
+/// Brightness, a negative Highlight, Shadow and Saturation have measured scales; the others are reported (no guessed
+/// factor): Contrast, White, Black, Clarity, Structure and the positive Highlight and Shadow.
 #[test]
-fn brightness_comes_across_on_the_apps_scale_and_the_unmeasured_sliders_are_reported() {
+fn measured_sliders_come_across_on_the_apps_scale_and_the_others_are_reported() {
     let l = layers(
-        json!({"ZCONTRAST": 20, "ZBRIGHTNESS": "-10", "ZSATURATION": 15, "ZHIGHLIGHTRECOVERY": -60, "ZSHADOWRECOVERY": 40,
+        json!({"ZCONTRAST": 20, "ZBRIGHTNESS": "-10", "ZSATURATION": 15, "ZHIGHLIGHTRECOVERY": -60, "ZSHADOWRECOVERY": -40,
                "ZWHITERECOVERY": -10, "ZBLACKRECOVERY": 10, "ZCLARITY": 30, "ZCLARITYSTRUCTURE": -25, "ZCLARITYMETHOD": 2}),
-        json!({"ZCONTRAST": 0, "ZBRIGHTNESS": 0, "ZSATURATION": 0, "ZHIGHLIGHTRECOVERY": 0, "ZSHADOWRECOVERY": 0,
-               "ZWHITERECOVERY": 0, "ZBLACKRECOVERY": 0, "ZCLARITY": 0, "ZCLARITYSTRUCTURE": 0, "ZCLARITYMETHOD": 1}),
+        tone_defaults(),
     );
     let d = develop_of(&l, [6000.0, 4000.0], ("", ""));
-    assert_eq!(d.not_imported, vec!["Clarity", "Clarity method", "Contrast", "High Dynamic Range", "Saturation"]);
-    assert_eq!(d.sliders.keys().collect::<Vec<_>>(), ["light.brightness"]);
+    assert_eq!(d.not_imported, vec!["Black", "Clarity", "Clarity method", "Contrast", "Structure", "White"]);
+    assert_eq!(d.sliders.keys().collect::<Vec<_>>(), ["light.brightness", "light.highlights", "light.shadows"]);
+    assert_eq!(d.saturation, Some(15.0));
     assert!(!d.is_empty());
     let (s, skipped) = applied(&d);
     assert_eq!(skipped, d.not_imported);
     assert_eq!(s.light.brightness, -20.0, "Capture One's ±50 doubled; a number written as text is read");
-    // nothing else moved: the unmeasured sliders have no factor yet
-    let others = (s.light.contrast, s.color.saturation, s.light.highlights, s.light.shadows, s.light.whites, s.light.blacks);
-    assert_eq!(others, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
-    assert_eq!((s.effects.clarity, s.effects.texture), (0.0, 0.0));
+    assert_eq!(s.light.highlights, -60.0, "a negative Highlight is taken as it is");
+    assert_eq!(s.light.shadows, -48.0, "a negative Shadow needs a fifth more");
+    assert_eq!((s.color.saturation, s.color.vibrance), (0.0, 27.0), "a positive Saturation on a raw becomes Vibrance by the table");
+    // nothing else moved: the unmeasured sliders have no factor
+    let others = (s.light.contrast, s.light.whites, s.light.blacks, s.effects.clarity, s.effects.texture);
+    assert_eq!(others, (0.0, 0.0, 0.0, 0.0, 0.0));
+}
+
+/// A negative Highlight is imported one to one, a negative Shadow 1.2 times (held to the range); positive Highlight and
+/// Shadow reach further in Capture One than the app's sliders can and are reported, whatever the file.
+#[test]
+fn highlight_and_shadow_are_imported_by_sign() {
+    let cases = [
+        // (Highlight, Shadow) -> (app Highlights, app Shadows)
+        ((-100.0, -100.0), (Some(-100.0), Some(-100.0))),
+        ((-50.0, -25.0), (Some(-50.0), Some(-30.0))),
+        ((-1.0, -90.0), (Some(-1.0), Some(-100.0))),
+        ((60.0, 40.0), (None, None)),
+        ((87.0, 100.0), (None, None)),
+    ];
+    for ((highlight, shadow), (want_h, want_s)) in cases {
+        let l = layers(json!({"ZHIGHLIGHTRECOVERY": highlight, "ZSHADOWRECOVERY": shadow}), tone_defaults());
+        let d = develop_of(&l, [6000.0, 4000.0], ("EXAMPLE CORP", "EXAMPLE X1"));
+        for rendered in [false, true] {
+            let (p, skipped) = partial_for(&d, crate::crs::Target::RawAbsolute, None, rendered);
+            let got = |name: &str| p["light"].get(name).and_then(Value::as_f64);
+            assert_eq!((got("highlights"), got("shadows")), (want_h, want_s), "{highlight}/{shadow} rendered {rendered}");
+            let mut expected = Vec::new();
+            if want_h.is_none() {
+                expected.push("Highlight (positive values)");
+            }
+            if want_s.is_none() {
+                expected.push("Shadow (positive values)");
+            }
+            assert_eq!(skipped, expected, "{highlight}/{shadow}");
+        }
+        assert_eq!(approximate(&d, false).highlight, want_h.is_some());
+    }
+    // a sign change at zero: a tiny value is no setting
+    let l = layers(json!({"ZHIGHLIGHTRECOVERY": 0.0005, "ZSHADOWRECOVERY": -0.0005}), tone_defaults());
+    assert!(develop_of(&l, [6000.0, 4000.0], ("", "")).is_empty());
+}
+
+/// Capture One's positive Saturation is the app's Vibrance on a raw (a table through the fits, linear between its
+/// points and from 0 at 0) and nothing on a rendered file; its negative Saturation is the app's, one to one.
+#[test]
+fn saturation_is_imported_by_sign_and_file() {
+    // the table: its points, between them, at the ends
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    for (saturation, vibrance) in [(0.0, 0.0), (12.5, 22.5), (25.0, 45.0), (37.5, 62.5), (50.0, 80.0), (75.0, 90.0), (100.0, 100.0), (150.0, 100.0)] {
+        assert!(near(vibrance_for_saturation(saturation), vibrance), "{saturation}");
+    }
+    let table: Vec<f64> = (0..=100).map(|s| vibrance_for_saturation(f64::from(s))).collect();
+    assert!(table.windows(2).all(|w| w[1] > w[0] || (w[1] == 100.0 && w[0] == 100.0)), "monotone");
+    for (stored, raw, rendered) in [
+        (-100.0, (Some(("saturation", -100.0)), vec![]), (Some(("saturation", -100.0)), vec![])),
+        (-50.0, (Some(("saturation", -50.0)), vec![]), (Some(("saturation", -50.0)), vec![])),
+        (25.0, (Some(("vibrance", 45.0)), vec![]), (None, vec!["Saturation (positive values)"])),
+        (50.0, (Some(("vibrance", 80.0)), vec![]), (None, vec!["Saturation (positive values)"])),
+        (100.0, (Some(("vibrance", 100.0)), vec![]), (None, vec!["Saturation (positive values)"])),
+    ] {
+        let l = layers(json!({"ZSATURATION": stored}), tone_defaults());
+        let d = develop_of(&l, [6000.0, 4000.0], ("", ""));
+        assert_eq!(d.saturation, Some(stored));
+        assert!(d.not_imported.is_empty(), "the file decides, not the reader: {d:?}");
+        for (rendered_file, (want, want_skipped)) in [(false, &raw), (true, &rendered)] {
+            let (p, skipped) = partial_for(&d, crate::crs::Target::RawAbsolute, None, rendered_file);
+            let color = p.get("color").and_then(Value::as_object);
+            match want {
+                Some((name, value)) => {
+                    let m = color.expect("a colour group");
+                    assert_eq!(m.len(), 1, "only the one slider: {p}");
+                    assert!(near(m[*name].as_f64().unwrap(), *value), "{stored} rendered {rendered_file}: {p}");
+                }
+                None => assert!(color.is_none(), "nothing for a positive Saturation on a rendered file: {p}"),
+            }
+            assert_eq!(skipped, *want_skipped, "{stored} rendered {rendered_file}");
+        }
+    }
+    // what is approximate: positive on a raw (as Vibrance), negative on a rendered file
+    let at = |v: f64, rendered: bool| {
+        let d = develop_of(&layers(json!({"ZSATURATION": v}), tone_defaults()), [6000.0, 4000.0], ("", ""));
+        let a = approximate(&d, rendered);
+        (a.saturation_as_vibrance, a.saturation_rendered)
+    };
+    assert_eq!((at(30.0, false), at(30.0, true)), ((true, false), (false, false)));
+    assert_eq!((at(-30.0, false), at(-30.0, true)), ((false, false), (false, true)));
+}
+
+/// Capture One can save these sliders as the camera's defaults: the effective value applies, as for Brightness.
+#[test]
+fn highlight_shadow_and_saturation_defaults_of_the_camera_apply() {
+    let l = layers(json!({}), json!({"ZHIGHLIGHTRECOVERY": -30, "ZSHADOWRECOVERY": -20, "ZSATURATION": -10}));
+    let d = develop_of(&l, [6000.0, 4000.0], ("", ""));
+    let (p, _) = partial_for(&d, crate::crs::Target::RawAbsolute, None, false);
+    assert_eq!(
+        (p["light"]["highlights"].as_f64(), p["light"]["shadows"].as_f64(), p["color"]["saturation"].as_f64()),
+        (Some(-30.0), Some(-24.0), Some(-10.0))
+    );
+    assert!(default_applies(&row(json!({"ZHIGHLIGHTRECOVERY": -30}))) && default_applies(&row(json!({"ZSHADOWRECOVERY": 5}))));
+    assert!(default_applies(&row(json!({"ZSATURATION": 7}))));
+    assert!(!default_applies(&row(json!({"ZHIGHLIGHTRECOVERY": 0, "ZSHADOWRECOVERY": 0, "ZSATURATION": 0, "ZCONTRAST": 20}))));
 }
 
 #[test]

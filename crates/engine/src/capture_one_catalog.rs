@@ -1374,7 +1374,7 @@ mod tests {
         // all of them fit the result window's eight warnings
         assert!(warnings.len() <= 8, "{warnings:?}");
         for line in [
-            "Capture One High Dynamic Range: used on 3 photo(s)",
+            "Capture One Highlight (positive values): used on 3 photo(s)",
             "Capture One LCC: used on 2 photo(s)",
             "Capture One Local adjustment layers: used on 1 photo(s)",
             "Capture One White Balance: approximate on 5 photo(s)",
@@ -1666,6 +1666,72 @@ mod tests {
         let line = "Capture One Exposure: approximate on 2 photo(s); on a rendered file the exposure is converted, and above +0.5 EV Capture One's \
                     highlight shoulder isn't reproduced";
         assert!(warnings.contains(&line), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Highlight, Shadow and Saturation come across by their mappings: a negative Highlight one to one (approximate), a
+    /// negative Shadow 1.2 times (held to the range), the positive ones of both not at all; Saturation one to one when
+    /// negative, as Vibrance on a raw (approximate) and not at all on a rendered file when positive. Contrast, White and
+    /// Black are reported. The result window says what is approximate and what isn't imported, with the photo counts.
+    #[test]
+    fn highlight_shadow_and_saturation_are_imported_by_their_mappings_and_counted() {
+        let dir = std::env::temp_dir().join(format!("c1-tone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let offline = json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"});
+        let zero = json!({"ZHIGHLIGHTRECOVERY": 0, "ZSHADOWRECOVERY": 0, "ZSATURATION": 0, "ZCONTRAST": 0, "ZWHITERECOVERY": 0, "ZBLACKRECOVERY": 0});
+        let own = |variant: i64, set: Value| vec![layer(variant * 2 - 1, 18, variant, zero.clone()), layer(variant * 2, 17, variant, set)];
+        let layers: Vec<Value> = [
+            // a: a raw: strong Highlight, a negative Shadow, a positive Saturation (-> Vibrance 80)
+            (7, json!({"ZHIGHLIGHTRECOVERY": -50, "ZSHADOWRECOVERY": -25, "ZSATURATION": 50})),
+            // b: a rendered file: Highlight at its limit, a negative Saturation
+            (8, json!({"ZHIGHLIGHTRECOVERY": -100, "ZSATURATION": -40})),
+            // c: a rendered file: a positive Saturation and a positive Shadow, neither imported
+            (9, json!({"ZSATURATION": 50, "ZSHADOWRECOVERY": 60})),
+            // d: a raw: Contrast, White and Black, none imported
+            (10, json!({"ZCONTRAST": 20, "ZWHITERECOVERY": -10, "ZBLACKRECOVERY": 5})),
+            // e: a raw: a negative Saturation, nothing approximate
+            (11, json!({"ZSATURATION": -60})),
+            // f: a raw: a Shadow that goes past the range once scaled
+            (12, json!({"ZSHADOWRECOVERY": -90})),
+            // g: a raw: a positive Highlight, not imported
+            (13, json!({"ZHIGHLIGHTRECOVERY": 30})),
+        ]
+        .iter()
+        .flat_map(|(v, set)| own(*v, set.clone()))
+        .collect();
+        std::fs::write(&db, curve_catalog(layers, &["a.NEF", "b.TIF", "c.JPG", "d.NEF", "e.NEF", "f.NEF", "g.NEF"], offline)).unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let develop = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().develop.clone();
+        let [a, b, c, d, e, f, g] = ["a.NEF", "b.TIF", "c.JPG", "d.NEF", "e.NEF", "f.NEF", "g.NEF"].map(develop);
+        assert_eq!((a.light.highlights, a.light.shadows, a.color.vibrance, a.color.saturation), (-50.0, -30.0, 80.0, 0.0));
+        assert_eq!((b.light.highlights, b.color.saturation, b.color.vibrance), (-100.0, -40.0, 0.0));
+        assert_eq!((c.color.saturation, c.color.vibrance, c.light.shadows), (0.0, 0.0, 0.0), "positive values on a rendered file");
+        assert_eq!((d.light.contrast, d.light.whites, d.light.blacks), (0.0, 0.0, 0.0));
+        assert_eq!((e.color.saturation, e.color.vibrance), (-60.0, 0.0));
+        assert_eq!(f.light.shadows, -100.0, "held to the app's range");
+        assert_eq!(g.light.highlights, 0.0, "a positive Highlight is not imported");
+        for line in [
+            "Capture One Highlight: approximate on 2 photo(s); strong negative values stay lighter than in Capture One in very bright areas",
+            "Capture One Saturation: positive values on 1 photo(s) are imported as Vibrance, which is approximate; skin tones stay less saturated \
+             than in Capture One, and strongly saturated colours are boosted a little less",
+            "Capture One Saturation: approximate on 1 rendered file(s); negative values are imported one to one, and the most saturated colours \
+             don't darken as much as in Capture One",
+            "Capture One Saturation (positive values): used on 1 rendered file(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Shadow (positive values): used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Highlight (positive values): used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Contrast: used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One White: used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Black: used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+        ] {
+            assert!(warnings.contains(&line), "{line}: {warnings:#?}");
+        }
+        // nothing approximate is said about the negative Saturation on a raw, or about a Shadow
+        assert!(!warnings.iter().any(|w| w.contains("Saturation") && w.contains("e.NEF")), "{warnings:?}");
+        assert_eq!(warnings.iter().filter(|w| w.starts_with("Capture One Saturation: ")).count(), 2, "{warnings:#?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

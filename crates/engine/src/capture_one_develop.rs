@@ -10,10 +10,12 @@
 //! the default.
 //!
 //! Imported so far: exposure, brightness, levels (per channel, input and output), the curves (RGB, red, green,
-//! blue), the orientation and straighten angle, the crop and its aspect, flips and white balance. Every other
-//! setting a variant uses, and any of those whose stored value can't be read, is named in the import report as not
-//! imported (Contrast, Saturation, High Dynamic Range and Clarity come back once their scales are measured against
-//! Capture One's own exports). Local adjustment layers are not imported. A raw's film curve (`ZFILMCURVE`, the
+//! blue), negative Highlight, Shadow (negative; Capture One's positive Shadow reaches further than the app's), Saturation
+//! (see [`vibrance_for_saturation`]), the orientation and straighten angle, the crop and its aspect, flips and white
+//! balance. Every other setting a variant uses, and any of those whose stored value can't be read, is named in the
+//! import report as not imported (Contrast, White, Black, Clarity and Structure, positive Highlight and Shadow, and
+//! positive Saturation on a rendered file: their scales differ from the app's by more than a factor can bridge). Local
+//! adjustment layers are not imported. A raw's film curve (`ZFILMCURVE`, the
 //! effective value) is kept as the stem of its file name: the import turns it into the base curve of that name when
 //! the file is installed (see `crate::lightroom_catalog`). The ICC profile choice is left out on purpose: photos get
 //! the app's standard camera colour, except that a raw given a base curve gets the app's own (Built-in) colour.
@@ -28,6 +30,8 @@
 //! - `ZWHITEBALANCE` `r;g;b`: the gains on the camera's raw channels (green 1).
 //! - `ZEXPOSURE` EV.
 //! - `ZBRIGHTNESS` −50..50 (fractions are common; the app's slider runs −100..100 with the same effect: doubled).
+//! - `ZHIGHLIGHTRECOVERY`, `ZSHADOWRECOVERY`, `ZSATURATION` −100..100, stored as the slider shows them (Highlight and
+//!   Shadow are the High Dynamic Range tool's, with `ZWHITERECOVERY` and `ZBLACKRECOVERY`).
 //! - `ZGRADATIONCURVE[RED|GREEN|BLUE]` `x,y;x,y;…`: curve points, 0..1 (0..255 accepted); `…Y` (the luma curve) has
 //!   no equivalent.
 //! - Levels, one text per column with four slots `red;green;blue;master`: `ZLEVELSSHADOW` and `ZLEVELSHIGHLIGHT`
@@ -78,10 +82,14 @@ pub struct CaptureOneDevelop {
     /// White balance through the camera's matrices, when the variant's differs from as shot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub white: Option<White>,
-    /// Sliders brought across one to one, by the app's name (`light.contrast`, `effects.clarity`, …), on the app's
-    /// scale.
+    /// Sliders brought across by a factor, by the app's name (`light.brightness`, `light.highlights`, …), on the
+    /// app's scale.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sliders: BTreeMap<String, f64>,
+    /// Saturation as Capture One stores it (−100..100), when set: the app's Saturation or Vibrance, or nothing,
+    /// depending on the sign and the file ([`partial_for`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>,
     /// Point curves (0..1, `[in, out]`) by the app's channel name (`master`, `red`, `green`, `blue`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub curves: BTreeMap<String, Vec<[f64; 2]>>,
@@ -132,11 +140,15 @@ const TOOLS: &[(&str, &[&str])] = &[
     ("Brightness", &["ZBRIGHTNESS"]),
     ("Contrast", &["ZCONTRAST"]),
     ("Saturation", &["ZSATURATION"]),
-    ("High Dynamic Range", &["ZHIGHLIGHTRECOVERY", "ZSHADOWRECOVERY", "ZWHITERECOVERY", "ZBLACKRECOVERY"]),
+    ("Highlight", &["ZHIGHLIGHTRECOVERY"]),
+    ("Shadow", &["ZSHADOWRECOVERY"]),
+    ("White", &["ZWHITERECOVERY"]),
+    ("Black", &["ZBLACKRECOVERY"]),
     ("Levels", &["ZLEVELSHIGHLIGHT", "ZLEVELSSHADOW", "ZMIDTONE", "ZLEVELSTARGETHIGHLIGHT", "ZLEVELSTARGETSHADOW"]),
     ("Curve", &["ZGRADATIONCURVE"]),
     ("Base Characteristics curve", &["ZFILMCURVE"]),
     ("Clarity", &["ZCLARITY"]),
+    ("Structure", &["ZCLARITYSTRUCTURE"]),
     ("Clarity method", &["ZCLARITYMETHOD"]),
     ("Luma curve", &["ZGRADATIONCURVEY"]),
     ("Dehaze", &["ZDEHAZEAMOUNT", "ZDEHAZECOLOR"]),
@@ -189,11 +201,56 @@ const TOOLS: &[(&str, &[&str])] = &[
 /// Columns this import reads for itself.
 const IMPORTED: &[&str] = &["ZEXPOSURE", "ZROTATION", "ZFLIP", "ZCROP", "ZCROPASPECTRATIONAME", "ZWHITEBALANCE", "ZLEVELSTARGETENABLE"];
 
-/// Sliders read one to one: column, the app's group and name, factor onto the app's scale. Only Brightness is here:
-/// its scale was measured against Capture One's own exports (the app's slider has the same effect on twice the
-/// range, to 0.2 of an 8-bit level). Contrast, Saturation, the High Dynamic Range sliders, Clarity and Structure
-/// stay in the report until their scales (and signs) are measured the same way; no guessed factor is applied.
-const SLIDERS: &[(&str, &str, &str, f64)] = &[("ZBRIGHTNESS", "light", "brightness", 2.0)];
+/// A slider read from one column, with a factor onto the app's scale for each sign.
+struct Slider {
+    column: &'static str,
+    /// The app's group and name.
+    group: &'static str,
+    name: &'static str,
+    negative: f64,
+    /// `None`: positive values aren't imported (the report names them as `positive_name`).
+    positive: Option<f64>,
+    positive_name: &'static str,
+}
+
+/// Sliders imported with a factor, each measured against Capture One's own exports: Brightness has the same effect on
+/// twice the range (to 0.2 of an 8-bit level); a negative Highlight is close to the app's own (strong values stay
+/// lighter in very bright areas); a negative Shadow needs a little more than the app's (1.2 times), and Capture One's
+/// positive Shadow and Highlight reach further than the app's slider can, so those aren't imported. Saturation
+/// depends on the file ([`partial_for`]). Contrast, White, Black, Clarity and Structure stay in the report; no guessed
+/// factor is applied.
+const SLIDERS: &[Slider] = &[
+    Slider { column: "ZBRIGHTNESS", group: "light", name: "brightness", negative: 2.0, positive: Some(2.0), positive_name: "" },
+    Slider {
+        column: "ZHIGHLIGHTRECOVERY",
+        group: "light",
+        name: "highlights",
+        negative: 1.0,
+        positive: None,
+        positive_name: "Highlight (positive values)",
+    },
+    Slider { column: "ZSHADOWRECOVERY", group: "light", name: "shadows", negative: 1.2, positive: None, positive_name: "Shadow (positive values)" },
+];
+
+/// What Capture One's Saturation is worth in the app. Negative values go one to one: they desaturate evenly in both
+/// (the app doesn't darken the most saturated colours as Capture One does). Capture One's positive Saturation leaves
+/// strongly saturated colours alone and lifts the rest, like the app's Vibrance and unlike its Saturation, so on a raw
+/// it becomes Vibrance by this table (Capture One's value, the app's Vibrance), linear between the points and from 0
+/// at 0: it comes from the fits of one scene with large near-neutral areas, one with strong colours and a colour chart.
+const VIBRANCE_FOR_SATURATION: [(f64, f64); 3] = [(25.0, 45.0), (50.0, 80.0), (100.0, 100.0)];
+
+/// The app's Vibrance for a positive Capture One Saturation on a raw ([`VIBRANCE_FOR_SATURATION`]).
+pub fn vibrance_for_saturation(saturation: f64) -> f64 {
+    let s = saturation.clamp(0.0, 100.0);
+    let mut from = (0.0, 0.0);
+    for point in VIBRANCE_FOR_SATURATION {
+        if s <= point.0 {
+            return from.1 + (point.1 - from.1) * (s - from.0) / (point.0 - from.0);
+        }
+        from = point;
+    }
+    from.1
+}
 
 /// An exposure this close to 0 EV (a thousandth, finer than the slider's 0.01 step) is none: Capture One's catalogs
 /// hold float noise such as 1e-8 where an exposure was set back to 0.
@@ -212,6 +269,9 @@ const TONE_DEFAULTS: &[&str] = &[
     "ZFILMCURVE",
     "ZEXPOSURE",
     "ZBRIGHTNESS",
+    "ZHIGHLIGHTRECOVERY",
+    "ZSHADOWRECOVERY",
+    "ZSATURATION",
     "ZLEVELSSHADOW",
     "ZLEVELSHIGHLIGHT",
     "ZMIDTONE",
@@ -382,7 +442,8 @@ fn default_applies(row: &Row) -> bool {
     let number = |column: &str| row.get(column).and_then(number_of);
     row.get("ZFILMCURVE").is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
         || number("ZEXPOSURE").is_some_and(exposure_is_set)
-        || SLIDERS.iter().any(|(column, ..)| number(column).is_some_and(slider_is_set))
+        || SLIDERS.iter().any(|s| number(s.column).is_some_and(slider_is_set))
+        || number("ZSATURATION").is_some_and(slider_is_set)
         || uses_levels(row)
 }
 
@@ -545,13 +606,28 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
     }
     // the columns brought across: never reported
     let mut handled: HashSet<&str> = HashSet::new();
-    for (column, group, name, factor) in SLIDERS {
-        if let Some(v) = layers.effective(column).and_then(number_of) {
+    for s in SLIDERS {
+        if let Some(v) = layers.effective(s.column).and_then(number_of) {
             if slider_is_set(v) {
-                d.sliders.insert(format!("{group}.{name}"), (v * factor).clamp(-100.0, 100.0));
+                match (v < 0.0, s.positive) {
+                    (true, _) => {
+                        d.sliders.insert(format!("{}.{}", s.group, s.name), (v * s.negative).clamp(-100.0, 100.0));
+                    }
+                    (false, Some(factor)) => {
+                        d.sliders.insert(format!("{}.{}", s.group, s.name), (v * factor).clamp(-100.0, 100.0));
+                    }
+                    (false, None) => {
+                        not_imported.insert(s.positive_name, ());
+                    }
+                }
             }
-            handled.insert(column);
+            handled.insert(s.column);
         }
+    }
+    // Saturation: what it becomes depends on the file ([`partial_for`]), so the value is kept as stored
+    if let Some(v) = layers.effective("ZSATURATION").and_then(number_of) {
+        d.saturation = Some(v.clamp(-100.0, 100.0)).filter(|v| slider_is_set(*v));
+        handled.insert("ZSATURATION");
     }
     // the film curve of a raw (its file name is the stem of the base curve file); a rendered file has none, and its
     // column stays in the report when the variant changes it
@@ -611,6 +687,7 @@ impl CaptureOneDevelop {
     pub fn is_empty(&self) -> bool {
         self.exposure.is_none()
             && self.sliders.is_empty()
+            && self.saturation.is_none()
             && self.curves.is_empty()
             && self.levels.is_empty()
             && self.flip.is_none()
@@ -636,6 +713,29 @@ pub fn exposure_is_approximate(ev: f64) -> bool {
     ev.is_finite() && ev > EXPOSURE_SHOULDER_EV
 }
 
+/// What the report names for a positive Saturation that isn't imported (on a rendered file).
+pub const SATURATION_POSITIVE_RENDERED: &str = "Saturation (positive values)";
+
+/// Which of a variant's imported settings are only approximate, for the import report's counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Approximate {
+    /// A negative Highlight: close to the app's own, but strong values stay lighter in very bright areas.
+    pub highlight: bool,
+    /// A positive Saturation on a raw, imported as Vibrance.
+    pub saturation_as_vibrance: bool,
+    /// A negative Saturation on a rendered file: the most saturated colours don't darken as they do in Capture One.
+    pub saturation_rendered: bool,
+}
+
+/// What of `d` is approximate on a file that is (`rendered`) or isn't a rendered file ([`partial_for`]).
+pub fn approximate(d: &CaptureOneDevelop, rendered: bool) -> Approximate {
+    Approximate {
+        highlight: d.sliders.contains_key("light.highlights"),
+        saturation_as_vibrance: !rendered && d.saturation.is_some_and(|v| v > 0.0),
+        saturation_rendered: rendered && d.saturation.is_some_and(|v| v < 0.0),
+    }
+}
+
 /// The partial develop settings (the app's names) for `d` on a photo developed for `target`, whose as-shot white
 /// balance the app read from the file (`as_shot`, Kelvin and tint, when known), with what couldn't be applied.
 pub fn partial(d: &CaptureOneDevelop, target: crate::crs::Target, as_shot: Option<(f64, f64)>) -> (Value, Vec<String>) {
@@ -656,6 +756,22 @@ pub fn partial_for(d: &CaptureOneDevelop, target: crate::crs::Target, as_shot: O
         let v = if v.is_finite() { v.clamp(-100.0, 100.0) } else { continue };
         if let Some(m) = group(&mut out, g) {
             m.insert(name.to_string(), json!(v));
+        }
+    }
+    // Saturation: negative one to one; positive as Vibrance on a raw, and not imported on a rendered file
+    if let Some(v) = d.saturation.filter(|v| v.is_finite()) {
+        let mapped = match (v < 0.0, rendered) {
+            (true, _) => Some(("saturation", v.max(-100.0))),
+            (false, false) => Some(("vibrance", vibrance_for_saturation(v))),
+            (false, true) => None,
+        };
+        match mapped {
+            Some((name, value)) => {
+                if let Some(m) = group(&mut out, "color") {
+                    m.insert(name.to_string(), json!(value));
+                }
+            }
+            None => skipped.push(SATURATION_POSITIVE_RENDERED.into()),
         }
     }
     for (channel, points) in &d.curves {

@@ -2060,6 +2060,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut capture_one_wb_approximate = 0usize;
     // Capture One exposures on rendered files above its highlight shoulder's start (`crate::capture_one_develop`): approximate
     let mut capture_one_exposure_approximate = 0usize;
+    // Capture One tone settings that are only approximate (`crate::capture_one_develop::approximate`): a negative
+    // Highlight, a positive Saturation on a raw (as Vibrance), a negative Saturation on a rendered file
+    let mut capture_one_highlight_approximate = 0usize;
+    let mut capture_one_saturation_as_vibrance = 0usize;
+    let mut capture_one_saturation_rendered = 0usize;
+    // a positive Saturation on a rendered file, which isn't imported
+    let mut capture_one_saturation_unimported = 0usize;
     // Capture One film curves whose base curve file isn't installed, by file stem, with the photos using each
     let mut capture_one_missing_curves: BTreeMap<String, usize> = BTreeMap::new();
     // (the curve folder is scanned again once per import, when a curve is missing but its file is in the folder)
@@ -2356,6 +2363,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             if rendered && c1.exposure.is_some_and(crate::capture_one_develop::exposure_is_approximate) {
                 capture_one_exposure_approximate = capture_one_exposure_approximate.saturating_add(1);
             }
+            let approximate = crate::capture_one_develop::approximate(c1, rendered);
+            capture_one_highlight_approximate = capture_one_highlight_approximate.saturating_add(usize::from(approximate.highlight));
+            capture_one_saturation_as_vibrance = capture_one_saturation_as_vibrance.saturating_add(usize::from(approximate.saturation_as_vibrance));
+            capture_one_saturation_rendered = capture_one_saturation_rendered.saturating_add(usize::from(approximate.saturation_rendered));
+            if unknown.iter().any(|u| u == crate::capture_one_develop::SATURATION_POSITIVE_RENDERED) {
+                capture_one_saturation_unimported = capture_one_saturation_unimported.saturating_add(1);
+            }
             if let Some(id) = &curve {
                 let profile = serde_json::json!({"profile": {"camera": "lc", "base_curve": id}});
                 if fresh || !p.is_edited() {
@@ -2479,6 +2493,26 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         warnings.push(format!(
             "Capture One Exposure: approximate on {capture_one_exposure_approximate} photo(s); on a rendered file the exposure is converted, and above +{} EV Capture One's highlight shoulder isn't reproduced",
             crate::capture_one_develop::EXPOSURE_SHOULDER_EV
+        ));
+    }
+    if capture_one_highlight_approximate > 0 {
+        warnings.push(format!(
+            "Capture One Highlight: approximate on {capture_one_highlight_approximate} photo(s); strong negative values stay lighter than in Capture One in very bright areas"
+        ));
+    }
+    if capture_one_saturation_as_vibrance > 0 {
+        warnings.push(format!(
+            "Capture One Saturation: positive values on {capture_one_saturation_as_vibrance} photo(s) are imported as Vibrance, which is approximate; skin tones stay less saturated than in Capture One, and strongly saturated colours are boosted a little less"
+        ));
+    }
+    if capture_one_saturation_rendered > 0 {
+        warnings.push(format!(
+            "Capture One Saturation: approximate on {capture_one_saturation_rendered} rendered file(s); negative values are imported one to one, and the most saturated colours don't darken as much as in Capture One"
+        ));
+    }
+    if capture_one_saturation_unimported > 0 {
+        warnings.push(format!(
+            "Capture One Saturation (positive values): used on {capture_one_saturation_unimported} rendered file(s), not imported yet (the photos keep the rest of their settings)"
         ));
     }
     if capture_one_wb_approximate > 0 {
