@@ -1978,3 +1978,6 @@ mod tests_v4;
 mod tests_video;
 #[cfg(test)]
 mod tests_volume_key;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_writer_guards;
