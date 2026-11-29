@@ -2268,6 +2268,28 @@ pub(crate) mod tests {
         // a bare {seq} is padded to the caller's width
         assert_eq!(expand_tokens("{seq}|{seq:2}", &p, 7, 3), "007|07");
     }
+
+    /// `{seq:N}` pads to at most 9 digits whatever N a template asks for (a template can come from a preset file, a
+    /// script or MCP): at, just below and just above the cap, a caller width past it, and widths that would need
+    /// gigabytes. The huge widths come last, so an uncapped width fails on the small ones before allocating.
+    #[test]
+    fn a_sequence_width_is_capped_at_nine_digits() {
+        let p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "IMG_0042.CR2", "CR2", 1, 1, "2026-01-01T00:00:00");
+        for tok in ["seq", "n", "SEQ"] {
+            assert_eq!(expand_tokens(&format!("{{{tok}:8}}"), &p, 7, 1), "00000007", "{tok}: below the cap");
+            assert_eq!(expand_tokens(&format!("{{{tok}:9}}"), &p, 7, 1), "000000007", "{tok}: at the cap");
+            assert_eq!(expand_tokens(&format!("{{{tok}:10}}"), &p, 7, 1), "000000007", "{tok}: above the cap");
+            assert_eq!(expand_tokens(&format!("{{{tok}}}"), &p, 7, 12), "000000007", "{tok}: the caller's width is capped too");
+            // a number wider than the cap is written whole, never cut
+            assert_eq!(expand_tokens(&format!("{{{tok}:10}}"), &p, 12_345_678_901, 1), "12345678901", "{tok}: a long number");
+            for huge in ["1000", "4000000000", "18446744073709551615"] {
+                assert_eq!(expand_tokens(&format!("{{{tok}:{huge}}}"), &p, 7, 1), "000000007", "{tok}:{huge}");
+            }
+        }
+        // repeated, the token still stays within the cap per use
+        let many = "{seq:4000000000}".repeat(1000);
+        assert_eq!(expand_tokens(&many, &p, 7, 1), "000000007".repeat(1000));
+    }
 }
 
 #[cfg(all(test, unix))]
