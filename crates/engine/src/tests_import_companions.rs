@@ -21,7 +21,13 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 fn write_pair(dir: &Path, stem: &str, seed: u8) -> (PathBuf, PathBuf) {
     let dng = crate::tests_xmp::synthetic_dng_with(None, lcc_meta::Metadata { title: Some(format!("pair {seed}")), ..Default::default() });
     let pixels = [100u8.saturating_add(seed); 12];
-    let jpeg = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::new(2, 2, 3, lcc_codecs::Samples::U8(&pixels)), 90, Default::default(), &Default::default()).unwrap();
+    let jpeg = lcc_codecs::encode_jpeg(
+        &lcc_codecs::EncodeImage::new(2, 2, 3, lcc_codecs::Samples::U8(&pixels)),
+        90,
+        Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
     let (raw, jpg) = (dir.join(format!("{stem}.DNG")), dir.join(format!("{stem}.JPG")));
     std::fs::write(&raw, dng).unwrap();
     std::fs::write(&jpg, jpeg).unwrap();
