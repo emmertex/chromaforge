@@ -1,5 +1,9 @@
 //! `http://` and `https://` URLs: just enough parsing to connect, send a request line and follow
 //! redirects. Hostile input never panics; anything odd is a [`NetError::BadUrl`].
+//!
+//! Dot segments in the path are removed and a redirect's `Location` is resolved as RFC 3986 says
+//! (a query-only or empty reference, `..`, another scheme), translated from `crates/fetch`'s `Url`,
+//! which did this first; a test runs both on the same inputs.
 
 use crate::NetError;
 
@@ -67,13 +71,8 @@ impl Url {
         if !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':')) {
             return Err(bad("host has unsupported characters (use the punycode form)"));
         }
-        let path = if path.starts_with('?') {
-            format!("/{path}")
-        } else if path.is_empty() {
-            "/".to_string()
-        } else {
-            path.to_string()
-        };
+        let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+        let path = remove_dot_segments(&path);
         Ok(Url { tls, host: host.to_ascii_lowercase(), port, path })
     }
 
@@ -92,24 +91,38 @@ impl Url {
         format!("{}://{}", if self.tls { "https" } else { "http" }, self.host_header())
     }
 
-    /// Resolve a `Location` header against this URL.
+    /// Resolve a `Location` header against this URL (RFC 3986 section 5.2). Another scheme
+    /// (`ftp:`, `file:`, `data:`, …) is an error; whether an `https` → `http` redirect is followed is
+    /// the client's call.
     pub fn join(&self, location: &str) -> Result<Url, NetError> {
         let l = location.trim();
         let lower = l.get(..8).unwrap_or(l).to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
             return Url::parse(l);
         }
+        if let Some((scheme, _)) = l.split_once(':')
+            && !scheme.is_empty()
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return Err(NetError::BadUrl(format!("redirect to an unsupported location `{scheme}:`")));
+        }
         if let Some(rest) = l.strip_prefix("//") {
             return Url::parse(&format!("{}://{rest}", if self.tls { "https" } else { "http" }));
         }
-        let path = if l.starts_with('/') {
-            l.to_string()
-        } else {
-            let base = self.path.split('?').next().unwrap_or("/");
-            let dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            format!("{dir}/{l}")
-        };
-        Url::parse(&format!("{}{path}", self.origin()))
+        if l.starts_with('/') {
+            return Url::parse(&format!("{}{l}", self.origin()));
+        }
+        // empty or fragment-only: the same document
+        if l.is_empty() || l.starts_with('#') {
+            return Ok(self.clone());
+        }
+        let base = self.path.split('?').next().unwrap_or("/");
+        // a query-only reference keeps the whole path, file name included (RFC 3986 section 5.2.2)
+        if l.starts_with('?') {
+            return Url::parse(&format!("{}{base}{l}", self.origin()));
+        }
+        let dir = base.rsplit_once('/').map_or("", |(d, _)| d);
+        Url::parse(&format!("{}{dir}/{l}", self.origin()))
     }
 }
 
@@ -119,9 +132,41 @@ impl std::fmt::Display for Url {
     }
 }
 
+/// Remove `.` and `..` segments from the path part of `path` (RFC 3986 section 5.2.4); the query is
+/// kept as is.
+fn remove_dot_segments(path: &str) -> String {
+    let (p, query) = match path.find('?') {
+        Some(i) => (path.get(..i).unwrap_or_default(), path.get(i..).unwrap_or_default()),
+        None => (path, ""),
+    };
+    let mut out: Vec<&str> = Vec::new();
+    let mut segments = p.split('/').skip(1).peekable();
+    let mut trailing_slash = false;
+    while let Some(seg) = segments.next() {
+        let last = segments.peek().is_none();
+        match seg {
+            "." => trailing_slash = last,
+            ".." => {
+                out.pop();
+                trailing_slash = last;
+            }
+            _ => {
+                out.push(seg);
+                trailing_slash = false;
+            }
+        }
+    }
+    let mut result = format!("/{}", out.join("/"));
+    if trailing_slash && !result.ends_with('/') {
+        result.push('/');
+    }
+    result.push_str(query);
+    result
+}
+
 fn parse_port(p: &str) -> Result<u16, NetError> {
-    match p.parse::<u16>() {
-        Ok(n) if n > 0 => Ok(n),
+    match crate::http::decimal::<u16>(p) {
+        Some(n) if n > 0 => Ok(n),
         _ => Err(NetError::BadUrl(format!("bad port {p:?}"))),
     }
 }
