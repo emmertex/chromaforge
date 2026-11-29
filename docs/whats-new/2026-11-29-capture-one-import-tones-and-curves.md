@@ -1,0 +1,7 @@
+### Capture One import: film curves, tones and virtual copies
+- A raw's Capture One film curve now comes across as its base curve, with the Built-in colour. The curve files are yours, in the base curve folder (the app reads only the curve's name from the catalog); a missing one is named in the result window. Importing again gives the curve to photos that have nothing else imported, and photos that got other Capture One settings keep theirs.
+- Highlight (below zero), Shadow and Saturation are converted to the app's sliders from measurements against Capture One's own exports. All three are approximate and the result window says so: strong Highlight cuts stay lighter in very bright areas, a strong Shadow lift stays darker, and a positive Saturation on a raw becomes Vibrance, which leaves skin tones less saturated. A positive Highlight is not imported.
+- Contrast, White, Black, Clarity and Structure are not imported: their results differ too much from Capture One's to convert by one factor. The result window lists them with the photo count.
+- A virtual copy now starts from the camera's defaults and carries only its own settings, no longer its master's exposure, Brightness, Levels or crop.
+- A Capture One import reads no XMP sidecar: the catalog is the only source for settings, ratings and metadata.
+- The result window names Capture One where it said Lightroom, and no longer lists missing edit times for a Capture One catalog.

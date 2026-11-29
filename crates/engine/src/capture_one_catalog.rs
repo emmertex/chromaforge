@@ -1308,8 +1308,15 @@ mod tests {
             if v <= 5 {
                 own["ZBRIGHTNESS"] = json!(12);
             }
-            if v >= 6 {
-                own["ZHIGHLIGHTRECOVERY"] = json!(40);
+            match v {
+                4 => own["ZSATURATION"] = json!(30),
+                5 => {
+                    own["ZSHADOWRECOVERY"] = json!(20);
+                    own["ZCONTRAST"] = json!(15);
+                }
+                7 => own["ZHIGHLIGHTRECOVERY"] = json!(-50),
+                _ if v >= 6 => own["ZHIGHLIGHTRECOVERY"] = json!(40),
+                _ => {}
             }
             add(17, v, own);
         }
@@ -1346,8 +1353,9 @@ mod tests {
     }
 
     /// The manual's screenshot fixture is what [`manual_shot_fixture`] makes, and its import shows what the shot is
-    /// for: the settings not imported yet with their photo counts, and the white balance marked approximate. When the
-    /// generator changes, the test writes the new files to the temp folder and says where, to copy over.
+    /// for: the settings not imported yet with their photo counts, and the lines for the approximate Highlight, Shadow,
+    /// Saturation and white balance. When the generator changes, the test writes the new files to the temp folder and
+    /// says where, to copy over.
     #[test]
     fn the_manual_shot_fixture_is_synthetic_and_current() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manual-site/scripts/fixtures/capture-one");
@@ -1374,9 +1382,13 @@ mod tests {
         // all of them fit the result window's eight warnings
         assert!(warnings.len() <= 8, "{warnings:?}");
         for line in [
-            "Capture One Highlight (positive values): used on 3 photo(s)",
+            "Capture One Highlight (positive values): used on 2 photo(s)",
             "Capture One LCC: used on 2 photo(s)",
+            "Capture One Contrast: used on 1 photo(s)",
             "Capture One Local adjustment layers: used on 1 photo(s)",
+            "Capture One Highlight: approximate on 1 photo(s)",
+            "Capture One Shadow: approximate on 1 photo(s)",
+            "Capture One Saturation: positive values on 1 photo(s)",
             "Capture One White Balance: approximate on 5 photo(s)",
         ] {
             assert!(warnings.iter().any(|w| w.starts_with(line)), "{line}: {warnings:?}");
