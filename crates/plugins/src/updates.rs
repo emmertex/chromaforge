@@ -90,7 +90,7 @@ pub fn read_feed(feed: &[u8], id: &str, installed: &str, log: &mut Vec<String>) 
     let installed = parse_version(installed).map_err(|e| format!("the installed version: {e}"))?;
     match read_entry(entry) {
         Ok(offer) => match parse_version(&offer.version) {
-            Ok(v) if v > installed => Ok(Some(offer)),
+            Ok(v) if crate::manifest::version_order(&v, &installed) == std::cmp::Ordering::Greater => Ok(Some(offer)),
             Ok(_) => Ok(None),
             Err(e) => {
                 log.push(format!("update feed: the entry for {id:?} is ignored: {e}"));
@@ -266,6 +266,18 @@ mod tests {
         // the key alone is no match
         let (offer, _) = read(&json!({"org.x.geo": {"version": "2.0.0"}}), "1.0.0");
         assert_eq!(offer, Ok(None));
+    }
+
+    /// Build metadata doesn't make a version newer: the installed version with another `+build`
+    /// is the same version, and nothing is offered (it would install as a repair).
+    #[test]
+    fn the_installed_version_with_other_build_metadata_is_not_offered() {
+        for (offered, installed) in [("1.3.0+rebuild", "1.3.0"), ("1.3.0+b.2", "1.3.0+b.1"), ("1.3.0", "1.3.0+b.1")] {
+            let (offer, log) = read(&json!({"e": entry(offered)}), installed);
+            assert_eq!(offer, Ok(None), "{offered} offered over {installed}; log {log:?}");
+        }
+        let (offer, _) = read(&json!({"e": entry("1.3.1+b.1")}), "1.3.0+b.9");
+        assert!(offer.is_ok_and(|o| o.is_some()), "1.3.1+b.1 is newer than 1.3.0+b.9");
     }
 
     /// AC-7: only a version above the installed one is offered; a stale or replayed feed offers

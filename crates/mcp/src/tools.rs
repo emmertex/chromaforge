@@ -240,7 +240,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "resize": {"type": "object", "description": "Full Resize options; alternatively use the size helpers below"},
                     "subfolder": {"type": "string", "description": "One folder name created inside the destination folder (no `..`, `/`, `\\`)"},
                     "conflict": {"type": "string", "enum": ["unique", "overwrite", "skip"], "description": "Applies to path and dir, including sidecars: unique (default) picks the next free numbered name, skip leaves the existing file, overwrite replaces it"},
-                    "tiffCompression": {"type": "string", "enum": ["none", "lzw", "zip"]},
+                    "tiffCompression": {"type": "string", "enum": ["none", "lzw", "zip", "packBits"]},
                     "dngCompression": {"type": "string", "enum": ["lossless", "deflate", "uncompressed", "lossy"]},
                     "format": {"type": "string", "enum": ["jpeg", "png", "tiff", "psd", "webp", "avif", "jxl", "exr", "original", "dng", "rendereddng"], "description": "psd = a flat PSD (no layers); exr = scene-linear OpenEXR (bitDepth 16 half, default, or 32 float; exrPrimaries); rendereddng = Render to DNG, a linear 16-bit float DNG of the rendered photo with the edit baked in; original = the file as is + an XMP sidecar with the edits; dng = raw photos as DNG with the edits embedded"},
                     "longEdge": {"type": "integer", "description": "Output long edge in px. When no size param is given: 3000; 0 = full size (cropped, native resolution)"},

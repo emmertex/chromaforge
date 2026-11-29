@@ -660,7 +660,7 @@ impl Reservation {
     /// entries with a `path`; skipped and failed ones are left out), or why there is nothing to do.
     fn take(&mut self, files: &[Value], cancelled: bool) -> Result<(Arc<ImportJob>, Vec<String>), Value> {
         let Some(job) = self.job.take() else { return Err(json!({"error": "this import was already handed its files"})) };
-        let paths: Vec<String> = files.iter().filter_map(|f| f.get("path").and_then(Value::as_str)).map(absolute).collect();
+        let paths = written_paths(files);
         let skipped = if cancelled {
             Some("the export was cancelled")
         } else if paths.is_empty() {
@@ -715,6 +715,11 @@ impl Drop for Reservation {
 }
 
 /// `path` made absolute against the working directory (export folders may be given relative).
+/// The absolute paths of the files the export results `files` say were written.
+pub(crate) fn written_paths(files: &[Value]) -> Vec<String> {
+    files.iter().filter_map(crate::export::FileOutcome::written_path).map(absolute).collect()
+}
+
 fn absolute(path: &str) -> String {
     let p = std::path::Path::new(path);
     if p.is_absolute() {
