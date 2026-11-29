@@ -63,7 +63,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
             match super::export_preset_files::parse_bytes(&f, &bytes) {
                 Some(Ok(list)) => {
-                    export_found.extend(list);
+                    super::export_preset_files::gather(&mut export_found, list, &f, &mut failed);
                     other_kind = true;
                 }
                 Some(Err(e)) => {
