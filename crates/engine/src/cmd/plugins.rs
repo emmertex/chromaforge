@@ -1131,10 +1131,15 @@ pub struct ExportHooks {
     calls: Vec<(String, Option<String>, std::result::Result<(Value, Vec<PathBuf>), lcc_plugins::Error>)>,
 }
 
+/// The results of `files` that wrote a file: what plug-in export hooks are given.
+pub(crate) fn written_files(files: &[Value]) -> Vec<Value> {
+    files.iter().filter(|f| crate::export::FileOutcome::written_path(f).is_some()).cloned().collect()
+}
+
 /// The plug-in calls after an export of `files` to `destination` from a session with `library`
 /// open ([`Session::plugin_library`], see [`after_export`]); `None` when there are none.
 pub fn export_hooks(library: &str, files: &[Value], destination: Option<&Value>) -> Option<ExportHooks> {
-    let files: Vec<Value> = files.iter().filter(|f| f.get("path").and_then(Value::as_str).is_some()).cloned().collect();
+    let files = written_files(files);
     let destination = destination.filter(|d| d.is_object());
     if files.is_empty() {
         return None;
