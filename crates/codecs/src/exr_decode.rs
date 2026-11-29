@@ -24,7 +24,7 @@ fn malformed(e: impl std::fmt::Display) -> Error {
 
 /// (width, height, sample bits) of the first layer, from the header alone.
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
-    let meta = MetaData::read_from_buffered(&mut Cursor::new(bytes), true).map_err(|e| malformed(e))?;
+    let meta = MetaData::read_from_buffered(&mut Cursor::new(bytes), true).map_err(malformed)?;
     let h = meta.headers.first().ok_or_else(|| malformed("the file has no layer"))?;
     let (w, h) = dims(h.layer_size.0, h.layer_size.1)?;
     Ok((w, h, sample_bits(&meta)))
@@ -34,7 +34,7 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
 /// linear. The `exr` crate reads the header again before the pixels, so a hostile size is
 /// refused before the storage is made.
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
-    let meta = MetaData::read_from_buffered(&mut Cursor::new(bytes), true).map_err(|e| malformed(e))?;
+    let meta = MetaData::read_from_buffered(&mut Cursor::new(bytes), true).map_err(malformed)?;
     let hdr = meta.headers.first().ok_or_else(|| malformed("the file has no layer"))?;
     let (w, h) = dims(hdr.layer_size.0, hdr.layer_size.1)?;
     check_size(F, u64::from(w), u64::from(h), opts)?;
@@ -58,15 +58,15 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         .first_valid_layer()
         .all_attributes()
         .from_buffered(Cursor::new(bytes))
-        .map_err(|e| malformed(e))?;
+        .map_err(malformed)?;
     let px = image.layer_data.channel_data.pixels;
     if px.len() < total.saturating_mul(4) {
         return Err(malformed("the image data is short"));
     }
 
     // the reader hands straight (unassociated) alpha in the fourth sample
-    let alpha = has_alpha.then(|| Plane { width: w as usize, height: h as usize, data: px.chunks_exact(4).map(|c| c[3]).collect() });
-    let rgb = px.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect();
+    let alpha = has_alpha.then(|| Plane { width: w as usize, height: h as usize, data: px.as_chunks::<4>().0.iter().map(|c| c[3]).collect() });
+    let rgb = px.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
     Ok(Decoded {
         format: F,
         image: Rgb32f { width: w as usize, height: h as usize, data: rgb },
@@ -160,10 +160,9 @@ mod tests {
     /// Hostile input: truncated and garbage files are errors, never a panic.
     #[test]
     fn hostile_bytes_are_errors() {
-        let mut good = Vec::new();
         let px: Vec<[f32; 3]> = vec![[0.1, 0.2, 0.3]; 9];
         let options = crate::ExrOptions { half: false, primaries: lcc_color::REC2020 };
-        good = crate::encode_exr(3, 3, 3, bytemuck::cast_slice(&px), &options).unwrap();
+        let good = crate::encode_exr(3, 3, 3, bytemuck::cast_slice(&px), &options).unwrap();
         for cut in [0, 4, 40, good.len() / 2, good.len() - 1] {
             assert!(decode(&good[..cut.min(good.len())], &DecodeOptions::fit(64, 64)).is_err(), "cut at {cut}");
             let _ = header(&good[..cut.min(good.len())]);
