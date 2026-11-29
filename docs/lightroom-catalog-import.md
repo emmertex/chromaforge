@@ -453,6 +453,24 @@ Capture One 16.9.0 on Windows (catalog format 160906).
   photos went from 5.6–10.4 to 1.9–5.0. The rest of the difference includes settings not imported yet and the
   camera colour. A camera that gets an entry in the camera database moves to the Kelvin scale; the import reads
   the same database, so it follows.
+  - **How the tone mappings were decided, and what is left.** Each slider was measured on Capture One's own exports of
+    raws, one slider per export from a fresh variant, against what the app renders with exactly what the import gives
+    the photo plus that one slider, as a change from each image's own baseline (so the two renderers' baseline colour
+    gap drops out), on luminance masks. A rule fixed in advance decided each slider and sign: a mapping that stays
+    within 4 levels (rms, 8-bit) and ΔE00 3 on every measured raw imports without a warning; one that fails that but
+    halves the "not imported" error on every raw and is never worse on any mask imports as approximate with a
+    result-window line; anything else is reported only. Two outcomes are decisions that depart from the rule: a
+    positive Saturation on a raw is imported as Vibrance by a table (it halves the error on the real scenes but not on
+    the colour chart, where skin tones are worst, because the app's Vibrance protects them and Capture One's
+    Saturation does not), and a positive Shadow is imported at twice its value held to 100 (at +100 it misses the
+    halving). Contrast stays not imported by decision: Capture One's curve pivots near sRGB 87, the app's near 118.
+  - **Known limits and follow-ups.** Raw Exposure has no highlight shoulder like Capture One's (above about +1 EV the
+    highlights differ; the value itself is carried over). Positive Highlight, White, Black, Clarity and Structure are
+    not imported (not reproducible or not measured). Possible later: skin protection in Vibrance as an option; a
+    negative Saturation that darkens the most saturated colours; a second positive-Shadow point below +50. A re-import
+    cannot give a curve added later to photos that got other settings, because the import cannot tell its own earlier
+    settings from the user's; storing a fingerprint of what the import wrote on the photo (a catalog format change)
+    would allow a safe rebuild.
 - The import's activity row, messages, result window, destination window and undo step say Capture One.
 
 ## Historical local validation
