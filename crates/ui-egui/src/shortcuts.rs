@@ -893,9 +893,10 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                         }
                         continue;
                     }
-                    R::Crop if app.ui.tool == "guidedUpright" => {
+                    R::Crop | R::Edit if app.ui.tool == "guidedUpright" => {
                         // Delete removes the selected guide alone; with none selected it removes
-                        // nothing (the photo itself is never deleted while the tool is open)
+                        // nothing (the photo itself is never deleted while the tool is open, over the
+                        // Crop panel or the Edit panel's Transform section, issue #1684)
                         if let (Some((photo, i)), Some(active)) = (app.ui.selected_guide, app.session.active()) {
                             if photo == active.0
                                 && let Some(d) = app.session.develop_of(active)

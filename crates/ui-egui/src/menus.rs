@@ -2110,7 +2110,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "tool.done" => {
             // Return commits a tool panel (crop, remove, red eye, masking): back to Edit
             use RightPanel::*;
-            if app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
+            let no_dialog = app.ui.dialog.is_none();
+            if no_dialog && matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
                 app.end_midi_interaction();
                 let _ = app.session.end_interaction();
                 app.ui.tool.clear();
@@ -2119,6 +2120,12 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
                 // back to the panel shown before the tool (hidden if it was)
                 app.ui.right = app.ui.leave_tool();
+            } else if no_dialog && app.ui.right == Edit && app.ui.tool == "guidedUpright" {
+                // armed from the Edit panel's Transform section (issue #1684): Done only puts the tool
+                // down, the section stays where it is
+                app.end_midi_interaction();
+                let _ = app.session.end_interaction();
+                app.ui.tool.clear();
             }
             Ok(Value::Null)
         }
