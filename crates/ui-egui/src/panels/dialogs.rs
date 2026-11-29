@@ -3167,6 +3167,30 @@ pub(crate) fn start_export(
     app.run("app.export", p)
 }
 
+/// `app.exportDialogFolder {dir?}`: put `dir` in the open Export dialog's Folder field; without
+/// `dir`, ask for one (off the UI thread where the host can) and come back with it.
+pub(crate) fn export_dialog_folder(app: &mut LccApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let Some(d) = p.get("dir").and_then(serde_json::Value::as_str) else {
+        let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose Export Folder"));
+        return match crate::pick::ask(app, "app.exportDialogFolder", p, "dir", req, |s| s.pick_folder.as_mut().map(|f| f().into_iter().collect())) {
+            crate::pick::Picked::Now(v) => match v.into_iter().next() {
+                Some(d) => export_dialog_folder(app, &json!({"dir": d})),
+                None => Ok(serde_json::Value::Null),
+            },
+            crate::pick::Picked::Later => Ok(serde_json::Value::Null),
+            crate::pick::Picked::Unavailable => Err("no folder dialog here: pass `dir`".into()),
+        };
+    };
+    match app.ui.dialog.as_mut() {
+        Some(Dialog::Export { dir, .. }) => {
+            *dir = d.to_string();
+            Ok(json!({"dir": d}))
+        }
+        // the dialog was closed while the chooser was up: nothing to fill
+        _ => Ok(serde_json::Value::Null),
+    }
+}
+
 /// The Export dialog's choices as `app.export` params (without the folder).
 pub(crate) fn export_dialog_params(
     opts: &lcc_engine::export::ExportOptions,
@@ -3760,12 +3784,20 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             D::SpecificFolder => {
                 field(ui, "Folder", |ui| {
                     trailing_button_row(ui, |ui| {
-                        if app.services.pick_folder.is_some()
+                        if (app.services.pick_folder.is_some() || app.services.picker.is_some())
                             && crate::widgets::text_button(ui, "exportChooseFolder", crate::i18n::tr("Choose…"), false).clicked()
-                            && let Some(pick) = app.services.pick_folder.as_mut()
-                            && let Some(d) = pick()
                         {
-                            *dir = d;
+                            // off the UI thread where the host can (a modal chooser inside the frame crashed
+                            // the macOS app); the field is filled when it closes (`app.exportDialogFolder`)
+                            let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose Export Folder"));
+                            let picked = crate::pick::ask(app, "app.exportDialogFolder", &json!({}), "dir", req, |s| {
+                                s.pick_folder.as_mut().map(|f| f().into_iter().collect())
+                            });
+                            if let crate::pick::Picked::Now(v) = picked
+                                && let Some(d) = v.into_iter().next()
+                            {
+                                *dir = d;
+                            }
                         }
                         crate::widgets::named(ui.add(egui::TextEdit::singleline(dir).desired_width(ui.available_width())), crate::i18n::tr("Folder"));
                     });
