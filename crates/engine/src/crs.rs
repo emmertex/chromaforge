@@ -42,9 +42,14 @@ impl Target {
     /// `fileFormat` name) shot on `camera` (Exif make and model as the catalog keeps them, or
     /// empty when unknown); `preview_only` for a raw that can't be decoded yet.
     pub fn for_file(kind: lcc_catalog::MediaKind, format: &str, preview_only: bool, camera: &str) -> Target {
+        Target::for_file_as(kind, format, preview_only, camera, "")
+    }
+    /// [`Target::for_file`] for a photo whose camera-profile choice (`profile.camera`) is `choice`: the choice decides
+    /// whether the raw is developed in Kelvin or relative to its as-shot look ([`lcc_catalog::relative_wb_camera_as`]).
+    pub fn for_file_as(kind: lcc_catalog::MediaKind, format: &str, preview_only: bool, camera: &str, choice: &str) -> Target {
         if kind != lcc_catalog::MediaKind::Raw || preview_only {
             Target::Rendered
-        } else if lcc_catalog::relative_wb_camera(format, camera) {
+        } else if lcc_catalog::relative_wb_camera_as(format, camera, choice) {
             Target::RawRelative
         } else {
             Target::RawAbsolute
@@ -53,6 +58,10 @@ impl Target {
     /// The target for a photo in the catalog.
     pub fn for_photo(p: &lcc_catalog::Photo) -> Target {
         Target::for_file(p.kind, &p.format, p.preview_only.is_some(), &p.meta.camera)
+    }
+    /// The target for a photo in the catalog once its camera-profile choice is `choice`.
+    pub fn for_photo_as(p: &lcc_catalog::Photo, choice: &str) -> Target {
+        Target::for_file_as(p.kind, &p.format, p.preview_only.is_some(), &p.meta.camera, choice)
     }
 }
 
