@@ -482,6 +482,7 @@ pub(crate) fn checked_files(files: &Map<String, Value>) -> std::result::Result<V
 }
 
 /// The arguments with `{tmpDir}` replaced by `dir`, or why they can't be passed.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn expand_args(args: &Value, dir: &Path) -> std::result::Result<Vec<String>, String> {
     let list = match args {
         Value::Null => return Ok(Vec::new()),

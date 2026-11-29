@@ -3,10 +3,12 @@
 //! can't be read or decoded is an error the command reports, never a panic.
 
 /// The largest plate file read (a logo is kilobytes; this bounds a hostile choice).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MAX_FILE: u64 = 8 << 20;
 /// The plate's pixel height before display scaling (the bar is 44 px; 2× for sharp HiDPI).
 pub const PIXEL_HEIGHT: u32 = 64;
 /// The widest plate, in pixels (a banner logo is clipped to this).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MAX_WIDTH: u32 = 1024;
 
 /// Decode `path` into premultiplied RGBA pixels `PIXEL_HEIGHT` tall (or smaller), keeping its aspect.

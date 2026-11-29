@@ -125,8 +125,14 @@ pub struct LoadReport {
     pub replayed: usize,
     /// Records skipped because the snapshot already contained them.
     pub stale: usize,
-    /// Records whose op failed to apply (should never happen; reported, not fatal).
+    /// Records whose op failed to apply (should never happen; reported, not fatal), and the
+    /// [`Self::unreadable`] ones.
     pub failed: usize,
+    /// Records in the v4 store (`catalog.redb`) that could not be decoded: left out of the
+    /// catalog and left as they are in the store. While there are any, nothing that rewrites the
+    /// store from the catalog in memory runs (Optimise; the whole rewrite after another writer
+    /// changed the store): it would delete them.
+    pub unreadable: usize,
     /// Bytes of a torn final record that were dropped.
     pub torn_bytes: u64,
     /// Partial records left mid-log by a failed append that was retried (written by builds that
@@ -450,6 +456,15 @@ fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
 /// as before streaming. Fills in the serialise / write+sync times and the size.
 fn write_snapshot(store: &mut dyn Store, seq: u64, catalog: &Catalog) -> std::io::Result<SnapshotTiming> {
     let t0 = web_time::Instant::now();
+    // a NaN or infinity would be written as `null`, and the snapshot (which replaces the old one and empties the
+    // log) would then not open at all: refused, nothing written ([`crate::Catalog::apply`] refuses such values, so
+    // this is only met by one that got in another way)
+    if let Some(field) = crate::finite::non_finite_field(catalog) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the catalog holds a value that can't be saved (`{field}` is not a finite number); the snapshot was not written"),
+        ));
+    }
     let mut serialize_ms = 0.0;
     let bytes = store.write_atomic_with(SNAPSHOT, &mut |w| {
         use std::io::Write;
@@ -737,7 +752,18 @@ impl Journal {
                 j.store.truncate(LOG, good_end as u64).map_err(io)?;
                 j.log_bytes = good_end as u64;
             } else if needs_newline {
+                // Written and synced before anything is appended after the record, and checked: natively the log
+                // is written by a thread of its own, whose failed write would show only later, after this byte was
+                // counted as written. The next record would then be glued to this one (`…}{"seq":…`), and the
+                // next open would drop both.
                 j.store.append(LOG, b"\n").map_err(io)?;
+                j.store.flush(LOG).map_err(io)?;
+                if let Some(why) = j.store.log_progress(LOG).and_then(|p| p.failed) {
+                    return Err(CatalogError::Io(format!(
+                        "{LOG}: its last record can't be ended with a newline ({why}); nothing was changed. Check that \
+                         the drive has free space and can be written to, then open the library again"
+                    )));
+                }
                 j.log_bytes = good_end as u64 + 1;
             } else {
                 j.log_bytes = good_end as u64;

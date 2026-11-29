@@ -6,11 +6,10 @@ members = ["crates/*", "apps/*", "xtask"]
 exclude = ["vendor", "sdk"]
 
 [workspace.package]
-version = "26.48.2"
+version = "26.49.0"
 edition = "2024"
 license = "MIT OR GPL-3.0-or-later"
 rust-version = "1.95"
-repository = "https://example.invalid/repo"
 
 [workspace.dependencies]
 craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "4dc543cb449cc232e4c3d58f78a05c1ab169db9e", features = ["serde"] }
@@ -162,7 +161,6 @@ pollster = "1"
 egui = "0.36"
 # control-surface icons in Settings > Controls and the readout (pure Rust; no text, no raster images)
 resvg = { version = "0.45", default-features = false }
-egui_extras = { version = "0.36", default-features = false }
 eframe = { version = "0.36", default-features = false }
 egui_kittest = "0.36"
 rfd = "0.17"

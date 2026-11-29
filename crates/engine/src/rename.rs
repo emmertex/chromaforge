@@ -5,9 +5,13 @@
 //! without extension), `{num}` (the number at the end of the name: `IMG_0042` → `0042`), `{seq}` /
 //! `{seq:3}` (sequence number, zero-padded to 3 digits), `{date}` / `{date:%Y%m%d}` (capture date;
 //! `%Y %y %m %B %b %d %H %M %S`), `{folder}` (the original's folder name), `{camera}`, `{lens}`, `{iso}`,
-//! `{rating}`, `{title}`, `{creator}`, `{ext}` (extension, without the dot). Unknown tokens stay as
-//! typed. Characters that aren't allowed in file names become `-`. The original extension is always
-//! kept.
+//! `{rating}`, `{title}`, `{creator}`, `{ext}` (extension, without the dot), and the metadata fields
+//! the library stores (`{caption}`, `{headline}`, `{category}`, `{keywords}`, `{copyright}`,
+//! `{job_title}`, `{location}`, `{city}`, `{state}`, `{country}`, `{serial}`, `{alt_text}`,
+//! `{extended_description}`, `{description_writer}`, `{shutter}`, `{aperture}`, `{focal}`; issue
+//! #1584: freely usable metadata fields as file-name tags, for markers other apps don't use).
+//! Unknown tokens stay as typed. Characters that aren't allowed in file names become `-`. The
+//! original extension is always kept.
 //!
 //! Safety:
 //! - a target that exists on disk, or that another photo in the batch gets, receives a `-1`, `-2`…
@@ -52,10 +56,31 @@ pub fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
+/// A file or folder name every file system takes, from a name built out of a template and
+/// metadata. The one rule for every name the app makes (export, Rename Photos, import folders,
+/// Edit In): path separators, the characters Windows forbids (`: * ? " < > |`) and control
+/// characters become `replacement`; leading and trailing dots and spaces go (a leading dot hides the
+/// file on macOS and Linux, Windows drops trailing ones); a device name Windows reserves (`CON`,
+/// `NUL`, `COM1`…, also before a dot) gets `replacement` after it so it names a file. Empty when
+/// nothing is left; the caller chooses the fallback. (Issue #2140.)
+pub fn portable_name(name: &str, replacement: char) -> String {
+    let mapped: String = name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { replacement } else { c })
+        .collect();
+    let mut s = mapped.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    let device = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered =
+        device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| ('1'..='9').contains(&c));
+    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered {
+        s.insert(device.len(), replacement);
+    }
+    s
+}
+
+/// Rename Photos and import folder levels replace a forbidden character with `-`.
 fn sanitize(s: &str) -> String {
-    let t: String =
-        s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '-' } else { c }).collect();
-    t.trim().trim_matches('.').trim().to_string()
+    portable_name(s, '-')
 }
 
 /// `%Y%m%d`-style formatting of an ISO local time. `%B` / `%b` are the English month name
@@ -118,6 +143,23 @@ pub const TOKENS: &[TokenHelp] = &[
     TokenHelp { tag: "{rating}", aliases: &[], meaning: "Star rating (0–5)" },
     TokenHelp { tag: "{title}", aliases: &[], meaning: "Title metadata" },
     TokenHelp { tag: "{creator}", aliases: &[], meaning: "Creator metadata" },
+    TokenHelp { tag: "{caption}", aliases: &[], meaning: "Caption metadata" },
+    TokenHelp { tag: "{headline}", aliases: &[], meaning: "Headline metadata" },
+    TokenHelp { tag: "{category}", aliases: &[], meaning: "Category metadata" },
+    TokenHelp { tag: "{keywords}", aliases: &[], meaning: "Keywords, separated by spaces" },
+    TokenHelp { tag: "{copyright}", aliases: &[], meaning: "Copyright notice metadata" },
+    TokenHelp { tag: "{job_title}", aliases: &[], meaning: "Creator's job title" },
+    TokenHelp { tag: "{location}", aliases: &[], meaning: "Location (sublocation)" },
+    TokenHelp { tag: "{city}", aliases: &[], meaning: "City" },
+    TokenHelp { tag: "{state}", aliases: &[], meaning: "State or province" },
+    TokenHelp { tag: "{country}", aliases: &[], meaning: "Country" },
+    TokenHelp { tag: "{serial}", aliases: &[], meaning: "Camera body serial number" },
+    TokenHelp { tag: "{alt_text}", aliases: &[], meaning: "Alt text (accessibility)" },
+    TokenHelp { tag: "{extended_description}", aliases: &[], meaning: "Long description (accessibility)" },
+    TokenHelp { tag: "{description_writer}", aliases: &[], meaning: "Caption writer metadata" },
+    TokenHelp { tag: "{shutter}", aliases: &[], meaning: "Shutter speed (1/250)" },
+    TokenHelp { tag: "{aperture}", aliases: &[], meaning: "f-number, number only (8, 2.8)" },
+    TokenHelp { tag: "{focal}", aliases: &[], meaning: "Focal length (24mm)" },
     TokenHelp { tag: "{ext}", aliases: &[], meaning: "Original extension without the dot" },
     TokenHelp {
         tag: "{text:Couple initials}",
@@ -246,6 +288,23 @@ pub fn sample_photo() -> Photo {
     p.meta.iso = Some(400);
     p.meta.title = "Harbour".into();
     p.meta.creator = "Ann Lee".into();
+    p.meta.caption = "The ferry leaves at dawn.".into();
+    p.meta.headline = "First light on the pier".into();
+    p.meta.category = "TRA".into();
+    p.meta.keywords = vec!["harbour".into(), "dawn".into()];
+    p.meta.copyright = "© 2026 Ann Lee".into();
+    p.meta.contact.job_title = "Photographer".into();
+    p.meta.location = "South Pier".into();
+    p.meta.city = "Fleetwood".into();
+    p.meta.state = "Lancashire".into();
+    p.meta.country = "England".into();
+    p.meta.camera_serial = "0123456789".into();
+    p.meta.alt_text = "A fishing boat at the pier at dawn".into();
+    p.meta.extended_description = "A red-hulled fishing boat moored at South Pier, Fleetwood, in first light.".into();
+    p.meta.description_writer = "A. Lee".into();
+    p.meta.shutter = "1/250".into();
+    p.meta.aperture = Some(8.0);
+    p.meta.focal_mm = Some(24.0);
     p
 }
 
@@ -410,6 +469,24 @@ pub fn expand_tokens_with(
                 "rating" => p.rating.to_string(),
                 "title" => p.meta.title.clone(),
                 "creator" => p.meta.creator.clone(),
+                "caption" => p.meta.caption.clone(),
+                "headline" => p.meta.headline.clone(),
+                "category" => p.meta.category.clone(),
+                "keywords" => p.meta.keywords.join(" "),
+                "copyright" => p.meta.copyright.clone(),
+                "job_title" => p.meta.contact.job_title.clone(),
+                "location" => p.meta.location.clone(),
+                "city" => p.meta.city.clone(),
+                "state" => p.meta.state.clone(),
+                "country" => p.meta.country.clone(),
+                "serial" => p.meta.camera_serial.clone(),
+                "alt_text" => p.meta.alt_text.clone(),
+                "extended_description" => p.meta.extended_description.clone(),
+                "description_writer" => p.meta.description_writer.clone(),
+                "shutter" => p.meta.shutter.trim().to_string(),
+                // the number only: "f/2.8" would lose its slash in a file name
+                "aperture" => p.meta.aperture.filter(|a| a.is_finite() && *a > 0.0).map(|a| format!("{a:.1}").replace(".0", "")).unwrap_or_default(),
+                "focal" => p.meta.focal_mm.filter(|f| f.is_finite() && *f > 0.0).map(|f| format!("{f:.0}mm")).unwrap_or_default(),
                 "ext" => ext.to_string(),
                 // (a text not filled in by `fill_texts`: nothing)
                 "text" if arg.is_some() => String::new(),
@@ -1557,6 +1634,70 @@ pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    /// Every name the app builds from a template (an export's file, Rename Photos, an import folder
+    /// level, an Edit In copy) is `portable_name` of the expansion, each with its own replacement
+    /// character and fallback: no forbidden or control character, no leading or trailing dot or
+    /// space (a leading dot would hide the file), no reserved Windows device name.
+    #[test]
+    fn every_name_the_app_builds_follows_one_rule() {
+        let mut p = sample_photo();
+        p.file_name = "IMG_1.NEF".into();
+        for title in [
+            ".hidden",
+            "..",
+            "...",
+            "a/b",
+            "..\\..\\x",
+            "What?",
+            "\"Best\" <of> a|b*c",
+            " lead",
+            "trail. ",
+            "tab\there",
+            "CON",
+            "nul.tar",
+            "com7",
+            "COM0",
+            "Console",
+            "LPT9.x",
+            "é:ü",
+            "",
+            "  .  ",
+            ". .hidden. .",
+            "C:\\Windows",
+        ] {
+            p.meta.title = title.into();
+            for (rep, built) in [('_', "export"), ('-', "rename"), ('-', "folder"), ('_', "edit")] {
+                let want = portable_name(title, rep);
+                // what nothing is left of falls back as each place always did
+                let want = match (want.is_empty(), built) {
+                    (false, _) => want,
+                    (true, "folder") => "unknown".into(),
+                    (true, "edit") => "IMG_1-Edit".into(),
+                    (true, _) => "IMG_1".into(),
+                };
+                let got = match built {
+                    "export" => crate::export::ExportOptions { naming: "{title}".into(), ..Default::default() }
+                        .file_name_for(&p, 1)
+                        .trim_end_matches(".jpg")
+                        .to_string(),
+                    "rename" => expand("{title}", &p, 1).trim_end_matches(".NEF").to_string(),
+                    "folder" => expand_folder("{title}", &p, 1).join("/"),
+                    _ => crate::cmd::edit_in::edit_stem("{title}", &p),
+                };
+                assert_eq!(got, want, "{built} of {title:?}");
+                let device = got.split('.').next().unwrap_or("").to_ascii_uppercase();
+                assert!(
+                    !got.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+                        && !got.chars().any(char::is_control)
+                        && !got.starts_with(['.', ' '])
+                        && !got.ends_with(['.', ' '])
+                        && !matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM7" | "LPT9"),
+                    "{built} of {title:?} gave {got:?}"
+                );
+            }
+        }
+    }
+
     /// A token repeated many times with a long value is cut at the expansion cap, not multiplied into gigabytes.
     #[test]
     fn token_expansion_stops_at_the_output_cap() {
@@ -2182,6 +2323,57 @@ pub(crate) mod tests {
         assert_eq!(expand("{folder}{name}{num}", &p, 1), "beach.NEF");
         // a bare {seq} is padded to the caller's width
         assert_eq!(expand_tokens("{seq}|{seq:2}", &p, 7, 3), "007|07");
+    }
+
+    /// The metadata fields the library stores are file-name tags (issue #1584): every new token
+    /// expands from its field, the technical ones name files (no slash), and a missing field
+    /// leaves an empty gap.
+    #[test]
+    fn metadata_tokens_name_files_from_the_stored_fields() {
+        let p = sample_photo();
+        assert_eq!(expand_tokens("{caption}|{headline}|{category}", &p, 1, 1), "The ferry leaves at dawn.|First light on the pier|TRA");
+        assert_eq!(expand_tokens("{keywords}", &p, 1, 1), "harbour dawn");
+        assert_eq!(expand_tokens("{copyright}|{job_title}", &p, 1, 1), "© 2026 Ann Lee|Photographer");
+        assert_eq!(expand_tokens("{location}|{city}|{state}|{country}", &p, 1, 1), "South Pier|Fleetwood|Lancashire|England");
+        assert_eq!(expand_tokens("{serial}", &p, 1, 1), "0123456789");
+        assert_eq!(
+            expand_tokens("{alt_text}|{extended_description}|{description_writer}", &p, 1, 1),
+            "A fishing boat at the pier at dawn|A red-hulled fishing boat moored at South Pier, Fleetwood, in first light.|A. Lee"
+        );
+        // the technical tokens keep file names usable (an f/ would become a - in every name)
+        assert_eq!(expand_tokens("{shutter}|{aperture}|{focal}", &p, 1, 1), "1/250|8|24mm");
+        let mut q = sample_photo();
+        q.meta.aperture = Some(2.8);
+        q.meta.focal_mm = Some(24.5);
+        assert_eq!(expand_tokens("{aperture}|{focal}", &q, 1, 1), "2.8|24mm");
+        assert_eq!(expand("SKU-{keywords}", &q, 1), "SKU-harbour dawn.CR3");
+        // a field the photo doesn't have leaves an empty gap, and empty keeps the name
+        let mut empty = sample_photo();
+        empty.meta = Default::default();
+        assert_eq!(expand_tokens("{caption}|{serial}|{aperture}|{focal}", &empty, 1, 1), "|||");
+        assert_eq!(expand("{caption}", &empty, 1), "IMG_0042.CR3");
+    }
+
+    /// `{seq:N}` pads to at most 9 digits whatever N a template asks for (a template can come from a preset file, a
+    /// script or MCP): at, just below and just above the cap, a caller width past it, and widths that would need
+    /// gigabytes. The huge widths come last, so an uncapped width fails on the small ones before allocating.
+    #[test]
+    fn a_sequence_width_is_capped_at_nine_digits() {
+        let p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "IMG_0042.CR2", "CR2", 1, 1, "2026-01-01T00:00:00");
+        for tok in ["seq", "n", "SEQ"] {
+            assert_eq!(expand_tokens(&format!("{{{tok}:8}}"), &p, 7, 1), "00000007", "{tok}: below the cap");
+            assert_eq!(expand_tokens(&format!("{{{tok}:9}}"), &p, 7, 1), "000000007", "{tok}: at the cap");
+            assert_eq!(expand_tokens(&format!("{{{tok}:10}}"), &p, 7, 1), "000000007", "{tok}: above the cap");
+            assert_eq!(expand_tokens(&format!("{{{tok}}}"), &p, 7, 12), "000000007", "{tok}: the caller's width is capped too");
+            // a number wider than the cap is written whole, never cut
+            assert_eq!(expand_tokens(&format!("{{{tok}:10}}"), &p, 12_345_678_901, 1), "12345678901", "{tok}: a long number");
+            for huge in ["1000", "4000000000", "18446744073709551615"] {
+                assert_eq!(expand_tokens(&format!("{{{tok}:{huge}}}"), &p, 7, 1), "000000007", "{tok}:{huge}");
+            }
+        }
+        // repeated, the token still stays within the cap per use
+        let many = "{seq:4000000000}".repeat(1000);
+        assert_eq!(expand_tokens(&many, &p, 7, 1), "000000007".repeat(1000));
     }
 }
 

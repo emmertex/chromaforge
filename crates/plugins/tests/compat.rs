@@ -230,6 +230,43 @@ fn a_downgrade_needs_confirming() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every place that compares plug-in versions agrees with `version_order`: the update feed offers
+/// only a newer one, the marketplace calls only a newer one an update, and the install check calls
+/// only an older one a downgrade. Build metadata never counts; a pre-release comes before its release.
+#[test]
+fn every_version_comparison_agrees_on_the_same_table() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let table = [
+        ("1.3.0", "1.3.0", Equal),
+        ("1.3.0+rebuild", "1.3.0", Equal),
+        ("1.3.0", "1.3.0+rebuild", Equal),
+        ("1.3.0+b.2", "1.3.0+b.1", Equal),
+        ("1.3.0+b.1", "1.3.0+b.2", Equal),
+        ("1.3.1", "1.3.0+b.9", Greater),
+        ("1.3.0+b.9", "1.3.1", Less),
+        ("1.3.0", "1.3.0-beta.1", Greater),
+        ("1.3.0-beta.1", "1.3.0", Less),
+        ("1.3.0-beta.2+x", "1.3.0-beta.2", Equal),
+        ("1.3.0-beta.10", "1.3.0-beta.2", Greater),
+        ("2.0.0", "1.99.99", Greater),
+        ("1.2.9", "1.3.0", Less),
+    ];
+    for (offered, installed, order) in table {
+        let (o, i) = (lcc_plugins::manifest::parse_version(offered).unwrap(), lcc_plugins::manifest::parse_version(installed).unwrap());
+        assert_eq!(lcc_plugins::manifest::version_order(&o, &i), order, "{offered} vs {installed}");
+        assert_eq!(lcc_plugins::marketplace::newer(offered, installed), order == Greater, "marketplace: {offered} over {installed}");
+        let feed = json!({"e": {"id": "t.v", "version": offered, "url": "https://feed.test/v.wasm", "sha256": "0".repeat(64)}});
+        let mut log = Vec::new();
+        let offer = lcc_plugins::updates::read_feed(feed.to_string().as_bytes(), "t.v", installed, &mut log).unwrap();
+        assert_eq!(offer.is_some(), order == Greater, "update feed: {offered} over {installed}; log {log:?}");
+        let mut m = Manager::in_memory();
+        m.install_bytes(&plugin("t.v", installed, &[], false), None, false).unwrap();
+        let man = Manifest::parse(json!({"id": "t.v", "name": "V", "version": offered}).to_string().as_bytes()).unwrap();
+        let (_, _, downgrade) = m.install_check(&man);
+        assert_eq!(downgrade.is_some(), order == Less, "install check: {offered} over {installed}");
+    }
+}
+
 #[test]
 fn the_install_check_reports_what_would_stop_an_install() {
     let mut m = Manager::in_memory();

@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use lcc_catalog::{Filter, Op};
+use lcc_catalog::{Filter, Op, PhotoId};
 
 use crate::view::{Browse, LibrarySource, Selection};
 use crate::{Session, UndoEntry};
@@ -39,7 +39,36 @@ pub(crate) struct ViewStep {
     pub typing: bool,
 }
 
+/// The selection an edit was made on: what Undo puts back (`restore`), and what the opposite stack's entry
+/// puts back (`other`), so Undo shows the photos the edit changed even when the view moved on since.
+#[derive(Clone, Debug)]
+pub(crate) struct SelectionMemo {
+    pub restore: Arc<Selection>,
+    pub other: Arc<Selection>,
+}
+
+impl SelectionMemo {
+    #[cfg(test)]
+    pub(crate) fn new(restore: Selection, other: Selection) -> Self {
+        SelectionMemo { restore: Arc::new(restore), other: Arc::new(other) }
+    }
+
+    pub(crate) fn reversed(&self) -> Self {
+        SelectionMemo { restore: self.other.clone(), other: self.restore.clone() }
+    }
+
+    fn weight(&self) -> usize {
+        self.restore.ids.len().saturating_add(self.other.ids.len())
+    }
+}
+
 impl UndoEntry {
+    /// Selected photos this step keeps in memory, for the navigation budget.
+    pub(crate) fn held_ids(&self) -> usize {
+        let view = self.view.as_ref().map_or(0, ViewStep::weight);
+        view.saturating_add(self.selection.as_ref().map_or(0, SelectionMemo::weight))
+    }
+
     /// Whether this step only moves the view (a source, filter, selection or module): it changes nothing in the catalog.
     pub fn is_navigation(&self) -> bool {
         self.view.is_some()
@@ -129,6 +158,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             view: Some(step),
+            selection: None,
         });
         self.trim_view_steps();
         // navigation is the cheap part of the history: past the cap it goes before the person's edits do
@@ -208,22 +238,63 @@ impl Session {
     }
 
     fn trim_view_steps(&mut self) {
-        let mut total: usize = self.undo.iter().filter_map(|e| e.view.as_ref()).map(ViewStep::weight).fold(0, usize::saturating_add);
+        let mut total: usize = self.undo.iter().map(UndoEntry::held_ids).fold(0, usize::saturating_add);
         if total <= VIEW_ID_BUDGET {
             return;
         }
-        // the newest step always stays: it is what the person just did
+        // the newest step always stays: it is what the person just did. A navigation step goes whole; an edit stays,
+        // and only forgets the selection it was made on
         let mut i = 0;
         while total > VIEW_ID_BUDGET && i + 1 < self.undo.len() {
-            match self.undo.get(i).and_then(|e| e.view.as_ref()).map(ViewStep::weight) {
-                Some(w) => {
-                    self.undo.remove(i);
-                    self.undo_dropped = self.undo_dropped.wrapping_add(1);
-                    total = total.saturating_sub(w);
-                }
-                None => i += 1,
+            let Some(e) = self.undo.get_mut(i) else { break };
+            let w = e.held_ids();
+            if e.view.is_some() {
+                self.undo.remove(i);
+                self.undo_dropped = self.undo_dropped.wrapping_add(1);
+                total = total.saturating_sub(w);
+            } else {
+                e.selection = None;
+                total = total.saturating_sub(w);
+                i += 1;
             }
         }
+    }
+
+    /// The command that ran at `mark` of the history left new edits on it: each remembers `before`, the selection it
+    /// was made on, and the selection it ended with (what Redo shows).
+    pub(crate) fn remember_selection(&mut self, before: &Selection, mark: u64) {
+        let new = self.undo_mark().wrapping_sub(mark);
+        let Ok(new) = usize::try_from(new) else { return };
+        if new == 0 || new > self.undo.len() {
+            return;
+        }
+        let (before, after) = (Arc::new(before.clone()), Arc::new(self.selection.clone()));
+        let from = self.undo.len() - new;
+        for e in self.undo.iter_mut().skip(from).filter(|e| e.view.is_none() && e.selection.is_none()) {
+            e.selection = Some(SelectionMemo { restore: before.clone(), other: after.clone() });
+        }
+        self.trim_view_steps();
+    }
+
+    /// Put back the selection a taken step remembers: the photos still in the library and in the view (what the step
+    /// brought back is in it again), the active one among them. Returns false when there is nothing to put back, so
+    /// the caller shows the photo the step changed instead.
+    pub(crate) fn restore_selection(&mut self, memo: Option<&SelectionMemo>, changed: Option<PhotoId>) -> bool {
+        let Some(memo) = memo else { return false };
+        let visible: std::collections::HashSet<_> = self.visible().iter().copied().collect();
+        let catalog = &self.catalog;
+        let ids: Vec<_> = memo.restore.ids.iter().copied().filter(|id| visible.contains(id) && catalog.photo(*id).is_some()).collect();
+        // an edit made on a photo that wasn't selected (a command given its ids, a menu on another photo) shows that photo
+        if ids.is_empty() || changed.is_some_and(|p| !ids.contains(&p)) {
+            return false;
+        }
+        let active = memo.restore.active.filter(|a| ids.contains(a)).or_else(|| ids.first().copied());
+        if self.selection.active != active {
+            self.active_mask = None;
+            self.active_spot = None;
+        }
+        self.selection = Selection { ids, active };
+        true
     }
 }
 
