@@ -103,6 +103,8 @@ pub(crate) fn copy_threads() -> Vec<std::thread::ThreadId> {
 
 /// What a copy into a held folder does (tests only, [`hold_copies_into`]).
 #[cfg(test)]
+// (the tests that hold copies are Unix only)
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone)]
 pub(crate) enum Hold {
     /// Wait, once its bytes are written and before the flush, until the gate opens.
@@ -119,12 +121,16 @@ static HOLDS: std::sync::Mutex<Vec<(PathBuf, Hold)>> = std::sync::Mutex::new(Vec
 /// Copies into `dir` (any thread) hold as `hold` says until [`release_copies_into`] (tests only):
 /// a fake hung or failing destination for real copies.
 #[cfg(test)]
+// (the tests that hold copies are Unix only)
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn hold_copies_into(dir: &Path, hold: Hold) {
     HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((dir.to_path_buf(), hold));
 }
 
 /// Copies into `dir` go on: a waiting copy resumes, later ones run as usual (tests only).
 #[cfg(test)]
+// (the tests that hold copies are Unix only)
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn release_copies_into(dir: &Path) {
     let mut holds = HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for (_, h) in holds.iter().filter(|(d, _)| d == dir) {

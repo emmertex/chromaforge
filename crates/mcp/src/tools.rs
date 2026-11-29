@@ -261,7 +261,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "sharpen": {"type": "string", "enum": ["none", "screen", "matte", "glossy"]},
                     "sharpenAmount": {"type": "string", "enum": ["low", "standard", "high"]},
                     "texts": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Answers to the naming template's {text:Label} tags, by label (asked of the user in the app)"},
-                    "naming": {"type": "string", "description": "File-name template, e.g. {name}-{seq} or {date:%Y-%m-%d}_{title}_{seq:2} (tokens: {name} {num} {seq} {seq:N} {date} {date:%…} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext})"},
+                    "naming": {"type": "string", "description": "File-name template, e.g. {name}-{seq} or {date:%Y-%m-%d}_{title}_{seq:2} (tokens: {name} {num} {seq} {seq:N} {date} {date:%…} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each)"},
                     "startNumber": {"type": "integer", "description": "First {seq} value (default 1)"},
                     "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "copyrightContact", "none"]},
                     "removeLocation": {"type": "boolean"},

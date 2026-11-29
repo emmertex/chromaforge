@@ -405,6 +405,18 @@ pub(crate) fn is_stamp(name: &str) -> bool {
     suffix_ok && chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H%M%S").is_ok()
 }
 
+/// A [`stamp`] name's time and number (`2026-10-10 153005` is 1, `2026-10-10 153005-2` is 2), the order
+/// backups of one library were made in; `None` for any other name.
+pub(crate) fn stamp_order(name: &str) -> Option<(&str, u32)> {
+    const LEN: usize = "2026-10-10 153005".len();
+    if !is_stamp(name) {
+        return None;
+    }
+    let (time, rest) = (name.get(..LEN)?, name.get(LEN..)?);
+    let n = if rest.is_empty() { 1 } else { rest.strip_prefix('-')?.parse().ok()? };
+    Some((time, n))
+}
+
 /// The library id a backup folder's copy of the catalog settings names (`None`: none, or the file is
 /// missing, too large to be ours, or unreadable).
 fn backup_library_id(folder: &Path) -> Option<String> {
@@ -955,8 +967,18 @@ impl Journal {
 
 /// A new folder `root/<time>` (or `<time>-2`, … when taken: two libraries can share a backup
 /// folder, and one library can be backed up twice in a second). Never an existing folder.
+/// Past every name already used for `time` (another library's, or one pruned and named again), so a
+/// newer backup never takes a name that sorts before an older one's ([`stamp_order`]).
 fn new_backup_folder(root: &Path, time: &str) -> Result<PathBuf> {
-    for n in 1..1000u32 {
+    let first = std::fs::read_dir(root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .take(MAX_BACKUP_SCAN)
+        .filter_map(|e| e.ok().and_then(|e| e.file_name().to_str().and_then(stamp_order).filter(|(t, _)| *t == time).map(|(_, n)| n)))
+        .max()
+        .map_or(1, |n| n.saturating_add(1));
+    for n in first..first.saturating_add(1000) {
         let dest = root.join(if n == 1 { time.to_string() } else { format!("{time}-{n}") });
         match std::fs::create_dir(&dest) {
             Ok(()) => return Ok(dest),
@@ -978,7 +1000,8 @@ fn prune_backups(root: &Path, keep: usize, id: &str, own_root: bool) {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| backup_folder(p, Some(id), own_root) == Some(BackupFolder::Scheduled))
         .collect();
-    dirs.sort();
+    // oldest first: by time, then by the `-<n>` of backups made in one second (`-10` after `-9`)
+    dirs.sort_by_cached_key(|p| p.file_name().and_then(|n| n.to_str()).and_then(stamp_order).map(|(t, n)| (t.to_string(), n)));
     let excess = dirs.len().saturating_sub(keep);
     for d in dirs.into_iter().take(excess) {
         if let Err(e) = std::fs::remove_dir_all(&d) {
