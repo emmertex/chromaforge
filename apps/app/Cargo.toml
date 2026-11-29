@@ -38,6 +38,8 @@ libraw = ["lcc-engine/libraw", "lcc-cli/libraw"]
 # the command-line tool, run when the program is started as `<cli>` (`main`); its features follow
 # the app's, so a build without HEIF leaves it out of the CLI too
 lcc-cli = { path = "../cli", default-features = false }
+# photos macOS hands the app from Finder, the Dock or Open With (a no-op elsewhere)
+lcc-opendocs = { workspace = true }
 # reading the Logi plugin package's version (`logi_plugin`) and the control-surface e2e test
 lcc-surface = { workspace = true }
 lcc-brand = { workspace = true }

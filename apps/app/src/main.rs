@@ -169,6 +169,8 @@ impl eframe::App for App {
     }
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.0.raw_input_hook(raw);
+        // after the hook, which replaces `dropped_files` with the control channel's drops
+        raw.dropped_files.extend(opened_as_dropped(lcc_opendocs::take()));
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.0.perf.host_frame_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1000.0);
@@ -1246,6 +1248,25 @@ fn launch_imports(args: &[String]) -> LaunchArgs {
     launch_imports_in(args, cwd.as_deref(), home.as_deref())
 }
 
+/// A file the system asked the app to open (`lcc_opendocs`; macOS: Finder, the Dock, Open With),
+/// handed to the UI as a file dropped on the window: imported like a drop, or held while no library
+/// is open yet (`library_problem::hold_dropped`). Adapted from upstream #1204.
+#[derive(Debug)]
+struct OpenedFile(std::path::PathBuf);
+
+impl egui::DroppedFile for OpenedFile {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+fn opened_as_dropped(paths: Vec<String>) -> impl Iterator<Item = egui::DroppedFileHandle> {
+    paths.into_iter().map(|p| std::sync::Arc::new(OpenedFile(p.into())) as egui::DroppedFileHandle)
+}
+
 /// What the launch arguments ask for: files and folders to import, a library to open (a library's `catalog.snap`
 /// or folder, double-clicked in the file manager), and a notice for each argument
 /// left alone.
@@ -1645,11 +1666,17 @@ fn run() -> eframe::Result {
             b.with_x11();
         }));
     }
+    // macOS hands photos opened from Finder, the Dock or Open With to the running app, not as
+    // arguments; installed before the event loop exists, so the ones it was launched with arrive too
+    lcc_opendocs::install();
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             lcc_brand::DISPLAY_NAME,
             options,
             Box::new(move |cc| {
+                // opened files that arrive from now on wake the window, which takes them as drops
+                let opened_ctx = cc.egui_ctx.clone();
+                lcc_opendocs::set_waker(move || opened_ctx.request_repaint());
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1866,7 +1893,7 @@ fn run() -> eframe::Result {
     let started = started.unwrap_or_else(|_| Err(eframe::Error::AppCreation("the window's renderer panicked while starting".into())));
     if let Err(e) = &started {
         // the renderer never came up: start again, which tries the next one in the chain
-        if window_gpu::relaunch_after_failure(&win_files) {
+        if window_gpu::relaunch_after_failure(&win_files, lcc_opendocs::take()) {
             log::error!("{} could not open its window with {}: {e}; trying the next renderer", lcc_brand::DISPLAY_NAME, window_renderer.name());
             return Ok(());
         }
@@ -1925,6 +1952,16 @@ fn startup_failed(error: &str, log_file: Option<&std::path::Path>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Files the system asks the app to open (macOS, `lcc_opendocs`) reach the UI as dropped files,
+    /// path for path and in order.
+    #[test]
+    fn opened_files_are_handed_over_as_drops() {
+        let dropped: Vec<_> = opened_as_dropped(vec!["/tmp/a b.arw".into(), "/tmp/c.heic".into()]).collect();
+        let paths: Vec<_> = dropped.iter().map(|f| f.path().to_path_buf()).collect();
+        assert_eq!(paths, [std::path::PathBuf::from("/tmp/a b.arw"), std::path::PathBuf::from("/tmp/c.heic")]);
+        assert_eq!(opened_as_dropped(Vec::new()).count(), 0);
+    }
 
     fn os(args: &[&str]) -> Vec<std::ffi::OsString> {
         args.iter().map(std::ffi::OsString::from).collect()
