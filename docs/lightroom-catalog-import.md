@@ -403,6 +403,12 @@ Capture One 16.9.0 on Windows (catalog format 160906).
     whatever its extension; a photo with a film curve that the app does not develop as a raw (a file it cannot develop
     yet, or one that could not be read) gets no curve or colour and is counted on its own line of the result window. A
     value that is not a file name is reported ("base curve: values could not be read") and sets no curve.
+  - **Variants:** an image's first variant is its photo, each further variant a virtual copy ("Variant N") of it. Every
+    variant has settings, rating, colour label and keywords of its own, and a copy starts from the camera's defaults
+    (with the camera's own curve and the app's colour as its baseline, like any photo), never from its master's edits,
+    edit date, history or keywords; only its own variant's settings go on top. Catalog images that point to the same
+    original file share that file's one record: the record keeps the settings of the last of them, and the result window
+    counts the others.
   - The rest of the ICC profile choice is left out on purpose: photos get the app's camera colour.
 
   Every other setting a photo uses is named in the result window, by Capture One tool (Color Editor, Dehaze, Luma

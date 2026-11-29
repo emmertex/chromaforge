@@ -1668,4 +1668,157 @@ mod tests {
         assert!(warnings.contains(&line), "{warnings:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A catalog of one image `a.NEF` (a raw on a drive that isn't there) with the variants, their metadata and layers
+    /// given. A variant row names its metadata layer in `ZADJUSTMENTLAYER`.
+    fn variants_catalog(variants: Vec<Value>, metadata: Vec<Value>, layers: Vec<Value>) -> Vec<u8> {
+        sqlite(&[
+            ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"})]),
+            (
+                "ZIMAGE",
+                vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                    "ZCAMERA_MAKE": "EXAMPLE CORP", "ZCAMERA_MODEL": "EXAMPLE X1"})],
+            ),
+            ("ZVARIANT", variants),
+            ("ZVARIANTMETADATA", metadata),
+            (
+                "ZENTITIES",
+                vec![
+                    json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}),
+                    json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"}),
+                    json!({"Z_ENT": 19, "ZNAME": "VariantStyleLayer"}),
+                    json!({"Z_ENT": 23, "ZNAME": "LocalAdjustmentsLayer"}),
+                ],
+            ),
+            ("ZVARIANTLAYER", layers),
+        ])
+    }
+
+    /// A further variant of an image is a photo of its own: it starts from the camera's defaults and its own variant's
+    /// settings, not from its master's edits, edit date, rating, label or keywords.
+    #[test]
+    fn a_further_variant_does_not_inherit_its_masters_settings() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        base_curve::install_library(vec![("base:Example-Auto".to_string(), curve, hash)]);
+        let dir = std::env::temp_dir().join(format!("c1-variants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let default = |pk: i64, variant: i64| layer(pk, 18, variant, json!({"ZEXPOSURE": 0, "ZBRIGHTNESS": 0, "ZFILMCURVE": "Example-Auto.fcrv"}));
+        let variant =
+            |pk: i64, metadata_layer: i64| json!({"Z_PK": pk, "ZIMAGE": 1, "ZVARIANTUUID": format!("v{pk}"), "ZADJUSTMENTLAYER": metadata_layer});
+        std::fs::write(
+            &db,
+            variants_catalog(
+                // 7 is the master, 8 a variant with nothing of its own, 9 one with a Brightness edit of its own
+                vec![variant(7, 101), variant(8, 102), variant(9, 103)],
+                vec![
+                    json!({"Z_PK": 1, "ZLAYER": 101, "ZBASIC_RATING": 5, "ZCOLOR_TAG_INDEX": 1, "ZCONTENT_KEYWORDS": "Master|Keyword"}),
+                    json!({"Z_PK": 2, "ZLAYER": 102, "ZBASIC_RATING": 2, "ZCOLOR_TAG_INDEX": 4}),
+                    json!({"Z_PK": 3, "ZLAYER": 103, "ZBASIC_RATING": 0, "ZCONTENT_KEYWORDS": "Own"}),
+                ],
+                vec![
+                    default(1, 7),
+                    layer(2, 17, 7, json!({"ZEXPOSURE": 2.0, "ZBRIGHTNESS": 10})),
+                    default(3, 8),
+                    default(4, 9),
+                    layer(5, 17, 9, json!({"ZBRIGHTNESS": 5})),
+                ],
+            ),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let by_id = |id: i64| {
+            let pk = report["mapping"][id.to_string()].as_u64().unwrap();
+            s.catalog.photo(lcc_catalog::PhotoId(pk)).unwrap().clone()
+        };
+        let (master, plain, edited) = (by_id(7), by_id(8), by_id(9));
+        assert!(master.copy_of.is_none() && plain.copy_of == Some(master.id) && edited.copy_of == Some(master.id));
+        // the master: its own edits and metadata
+        assert_eq!((master.develop.light.exposure, master.develop.light.brightness), (2.0, 20.0));
+        assert!(master.is_edited() && master.edited.is_some());
+        assert_eq!((master.rating, master.label), (5, Some(lcc_catalog::ColorLabel::Red)));
+        assert_eq!(master.meta.keywords, ["Master|Keyword"]);
+        // a variant with nothing of its own: the camera's own curve and colour as its baseline, no edit, no exposure
+        assert_eq!((plain.develop.light.exposure, plain.develop.light.brightness), (0.0, 0.0), "the master's edits stay with the master");
+        assert_eq!((plain.develop.profile.camera.as_str(), plain.develop.profile.base_curve.as_str()), ("lc", "base:Example-Auto"));
+        assert!(!plain.is_edited(), "a curve-only copy is unedited, like a curve-only master");
+        assert_eq!(plain.import_look.as_deref(), Some(&*plain.develop));
+        assert!(plain.history.is_empty() && plain.versions.is_empty());
+        assert_eq!((plain.rating, plain.label), (2, Some(lcc_catalog::ColorLabel::Green)), "its own rating and label");
+        assert!(plain.meta.keywords.is_empty(), "the master's keywords are the master's: {:?}", plain.meta.keywords);
+        // a variant with an edit of its own: only that edit, on the same baseline
+        assert_eq!((edited.develop.light.exposure, edited.develop.light.brightness), (0.0, 10.0));
+        assert!(edited.is_edited());
+        assert_eq!(edited.develop.profile.base_curve, "base:Example-Auto");
+        assert_eq!((edited.rating, edited.label), (0, None));
+        assert_eq!(edited.meta.keywords, ["Own"]);
+        base_curve::install_library(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two catalog images that point to the same original share one record: the line says so, and the record keeps
+    /// the settings of the last of them.
+    #[test]
+    fn images_that_share_an_original_are_reported() {
+        let dir = std::env::temp_dir().join(format!("c1-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Originals")).unwrap();
+        std::fs::write(dir.join("Originals").join("a.NEF"), b"original").unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let photo = |pk: i64| {
+            json!({"Z_PK": pk, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                "ZCAMERA_MAKE": "EXAMPLE CORP", "ZCAMERA_MODEL": "EXAMPLE X1"})
+        };
+        std::fs::write(
+            &db,
+            sqlite(&[
+                ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZISRELATIVE": 1, "ZRELATIVEPATH": "./Originals"})]),
+                ("ZIMAGE", vec![photo(1), photo(2)]),
+                ("ZVARIANT", vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "a"}), json!({"Z_PK": 8, "ZIMAGE": 2, "ZVARIANTUUID": "b"})]),
+                (
+                    "ZENTITIES",
+                    vec![
+                        json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}),
+                        json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"}),
+                        json!({"Z_ENT": 19, "ZNAME": "VariantStyleLayer"}),
+                        json!({"Z_ENT": 23, "ZNAME": "LocalAdjustmentsLayer"}),
+                    ],
+                ),
+                (
+                    "ZVARIANTLAYER",
+                    vec![
+                        layer(1, 18, 7, json!({"ZBRIGHTNESS": 0})),
+                        layer(2, 17, 7, json!({"ZBRIGHTNESS": 10})),
+                        layer(3, 18, 8, json!({"ZBRIGHTNESS": 0})),
+                        layer(4, 17, 8, json!({"ZBRIGHTNESS": 20})),
+                    ],
+                ),
+            ]),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(std::sync::Arc::new(|_: &str| {
+            Ok(crate::media::ProbeInfo {
+                format: "NEF".into(),
+                width: 20,
+                height: 10,
+                file_size: 8,
+                content_hash: Some("hash".into()),
+                kind: lcc_catalog::MediaKind::Raw,
+                ..Default::default()
+            })
+        }));
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(s.catalog.photos().count(), 1, "one original, one record");
+        assert_eq!(s.catalog.photos().next().unwrap().develop.light.brightness, 40.0, "the last image's settings");
+        let line = "Capture One: 1 catalog image(s) point to the same original as an earlier image and were put on its record; the record keeps the \
+                    settings of the last image that points to it";
+        assert!(warnings.contains(&line), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

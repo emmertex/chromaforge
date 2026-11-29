@@ -2066,6 +2066,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut capture_one_rescanned = false;
     // Capture One photos with a film curve that weren't developed as raws (a file the app can't develop, or not read)
     let mut capture_one_not_raw = 0usize;
+    // Capture One images that share their original with an earlier image of the import, and so its record
+    let mut capture_one_shared_originals = 0usize;
+    let mut records_seen: HashSet<PhotoId> = HashSet::new();
     let mut preserved = 0;
     let mut history_imported = 0usize;
     let mut snapshots_imported = 0usize;
@@ -2077,6 +2080,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+    // A Capture One variant is its own photo: a further variant of an image (a virtual copy) starts from its master's
+    // record as it was before the master's catalog data was applied, and with no develop settings, import look or edit
+    // date of the master's. (A Lightroom virtual copy's own settings replace its master's, so it keeps starting from
+    // the master as it is.)
+    let is_capture_one = crate::capture_one_catalog::is_capture_one(Path::new(&data.source));
+    let mut unmerged_masters: HashMap<PhotoId, Photo> = HashMap::new();
     // diagnostics (issue #1363): the per-photo loop as one step, how far it has got, and each photo's time in aggregate
     // `done` counts the photos finished before the current one (a hang in photo k shows done=k-1); an error passed up
     // with `?` ends the stage `abandoned`, and the enclosing `lightroom_commit` records the error
@@ -2105,19 +2114,39 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             .filter(|id| !created.contains(id));
         let existing_id =
             indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None }).filter(|id| !created.contains(id));
+        // (a Capture One image whose original another image of this import already has: the two share one record)
+        if is_capture_one
+            && master == 0
+            && let Some(id) = existing_id
+            && !records_seen.insert(id)
+        {
+            capture_one_shared_originals = capture_one_shared_originals.saturating_add(1);
+        }
         // a record made here from the catalog alone: an original that is missing, or not read yet (issue #1303)
         let mut catalog_only = false;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             (**id).clone()
         } else if master != 0 {
             let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
-            let mut p = planned
-                .get(&master_id)
+            let from = if is_capture_one { unmerged_masters.get(&master_id) } else { planned.get(&master_id) };
+            let mut p = from
                 .cloned()
                 .or_else(|| s.catalog.photo(master_id).map(|p| (**p).clone()))
                 .ok_or_else(|| error("virtual copy master is unavailable"))?;
             p.id = s.catalog.alloc_photo_id();
             p.copy_of = Some(master_id);
+            if is_capture_one {
+                // nothing of the master's own edits comes along: the copy has the camera's defaults, and only its own
+                // variant's settings go on top
+                p.develop = Arc::new(p.camera_defaults());
+                p.import_look = None;
+                p.import_state = None;
+                p.before = None;
+                p.edited = None;
+                p.history.clear();
+                p.history_cursor = None;
+                p.versions.clear();
+            }
             p
         } else if let Some(duplicate) = duplicates.get(&key(&src.path)).and_then(|id| s.catalog.photo(*id)) {
             // Catalogs can contain distinct originals with identical bytes and independent edits.
@@ -2159,9 +2188,15 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         }
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
+        if is_capture_one && copy_masters.contains(&src.source_id) {
+            unmerged_masters.insert(p.id, p.clone());
+        }
         // A record this import added, or a Local one untouched since browsing (an offline original
         // never reaches the add step, so it is judged here), holds no edits of the library's own.
-        let fresh = catalog_only || existing_id.is_some_and(|id| added.contains(&id) || s.catalog.photo(id).is_some_and(|q| q.untouched_local()));
+        let new_variant_copy = is_capture_one && master != 0 && existing_id.is_none();
+        let fresh = catalog_only
+            || new_variant_copy
+            || existing_id.is_some_and(|id| added.contains(&id) || s.catalog.photo(id).is_some_and(|q| q.untouched_local()));
         // Every photo Lightroom has carries its edit date (below), so a date alone doesn't say the library edited it:
         // its settings or its History do.
         let library_edits = existing_id.is_some() && !fresh && p.edited.is_some() && (p.is_edited() || !p.history.is_empty());
@@ -2461,6 +2496,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
              their settings",
             if n == 1 { "" } else { "s" },
             named.join(", ")
+        ));
+    }
+    if capture_one_shared_originals > 0 {
+        warnings.push(format!(
+            "Capture One: {capture_one_shared_originals} catalog image(s) point to the same original as an earlier image and were put on its record; the record keeps the settings of the last image that points to it"
         ));
     }
     if capture_one_not_raw > 0 {
@@ -3374,6 +3414,22 @@ pub(crate) mod tests {
         let r = apply(&mut s, data, false).unwrap_or_else(|e| panic!("{e:?}"));
         assert_only_the_sample_imported(&s, &r, true);
         assert!(s.catalog.photos().all(|p| p.copy_name.as_deref() != Some("Far copy")), "the refused original's copy became a record: {r}");
+    }
+
+    /// A Lightroom virtual copy still starts from its master's record: what its own settings text doesn't say
+    /// (here the master's Contrast), its edit history and its keywords come from the master, as before Capture One
+    /// variants were given their own start.
+    #[test]
+    fn a_lightroom_virtual_copy_still_starts_from_its_master() {
+        let mut s = crate::Session::new();
+        apply(&mut s, sample(), false).unwrap();
+        let master = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap().clone();
+        let copy = s.catalog.photos().find(|p| p.copy_of == Some(master.id)).unwrap().clone();
+        assert_eq!((master.develop.light.exposure, master.develop.light.contrast), (1.25, 17.0));
+        assert_eq!(copy.develop.light.exposure, -0.5, "its own setting");
+        assert_eq!(copy.develop.light.contrast, 17.0, "the master's, which the copy's settings don't mention");
+        assert_eq!(copy.meta.keywords, master.meta.keywords);
+        assert_eq!((master.rating, copy.rating), (5, 2), "each has its own rating");
     }
 
     #[test]
