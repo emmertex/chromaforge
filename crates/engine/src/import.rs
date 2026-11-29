@@ -745,9 +745,12 @@ fn expand_report_noting(
     subfolders: bool,
 ) -> Expansion {
     let mut out = Expansion::default();
+    // canonical folders walked so far: overlapping roots (an alias, a folder inside another) are walked once
+    let mut seen_dirs = std::collections::HashSet::new();
+    let skipped = skip.and_then(|p| std::fs::canonicalize(p).ok());
     for p in paths {
         let p = Path::new(p);
-        if skip.is_some_and(|s| p == s) {
+        if skip.is_some_and(|s| p == s) || skipped.as_ref().is_some_and(|s| std::fs::canonicalize(p).as_ref().ok() == Some(s)) {
             continue;
         }
         if p.is_dir() {
@@ -761,9 +764,12 @@ fn expand_report_noting(
                 }
                 keep
             };
+            // one root can't overlap another: it is walked without asking for canonical paths
             let w = match note.as_mut() {
-                Some(note) => crate::walk::files_in_noting(p, skip, walk_limits, keep, &mut **note),
-                None => crate::walk::files_in(p, skip, walk_limits, keep),
+                Some(note) if paths.len() < 2 => crate::walk::files_in_noting(p, skip, walk_limits, keep, &mut **note),
+                None if paths.len() < 2 => crate::walk::files_in(p, skip, walk_limits, keep),
+                Some(note) => crate::walk::files_in_with_seen(p, skip, walk_limits, keep, Some(&mut **note), &mut seen_dirs),
+                None => crate::walk::files_in_with_seen(p, skip, walk_limits, keep, None, &mut seen_dirs),
             };
             let truncated = if subfolders { w.truncated } else { w.entries >= limits.max_entries };
             if truncated {
@@ -787,6 +793,37 @@ fn expand_report_noting(
     let mut seen = std::collections::HashSet::new();
     out.files.retain(|p| seen.insert(p.clone()));
     out
+}
+
+/// The string used for an absolute folder in Local browse: trailing separators trimmed, except on a
+/// filesystem root (`/`, `C:\`, a UNC share), which keeps its own (adapted from upstream #4628).
+pub fn browse_folder_string(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if path.parent().is_none() { text.into_owned() } else { text.trim_end_matches(['/', '\\']).to_string() }
+}
+
+#[cfg(test)]
+mod browse_folder_tests {
+    use super::{Path, browse_folder_string};
+
+    #[test]
+    fn browse_folder_string_keeps_filesystem_roots() {
+        #[cfg(windows)]
+        {
+            assert_eq!(browse_folder_string(Path::new(r"C:\")), r"C:\");
+            assert_eq!(browse_folder_string(Path::new(r"\\server\share\")), r"\\server\share\");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(browse_folder_string(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn browse_folder_string_removes_trailing_separators_from_other_folders() {
+        #[cfg(windows)]
+        assert_eq!(browse_folder_string(Path::new(r"C:\photos\")), r"C:\photos");
+        #[cfg(not(windows))]
+        assert_eq!(browse_folder_string(Path::new("/photos/")), "/photos");
+    }
 }
 
 /// What a path given on the command line at launch becomes ([`launch_path`]).
@@ -2803,10 +2840,14 @@ fn apply_settings(s: &Session, p: &mut Photo, opts: &ImportOptions, now: &str) {
     if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
-    for k in &opts.keywords {
-        let k = lcc_catalog::keywords::clean(k);
-        if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
-            p.meta.keywords.push(k);
+    // Most imports add no keywords: don't index the file's existing keywords then.
+    if !opts.keywords.is_empty() {
+        let mut seen: std::collections::HashSet<String> = p.meta.keywords.iter().map(|k| k.to_lowercase()).collect();
+        for k in &opts.keywords {
+            let k = lcc_catalog::keywords::clean(k);
+            if !k.is_empty() && seen.insert(k.to_lowercase()) {
+                p.meta.keywords.push(k);
+            }
         }
     }
     // the camera profile before the presets: a preset doesn't take it away unless the import says so

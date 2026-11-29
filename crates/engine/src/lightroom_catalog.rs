@@ -1560,6 +1560,14 @@ fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel
     Ok(out)
 }
 
+/// A video the catalog lists with the format `VIDEO` and a video extension. It becomes a video record
+/// by reference, so the import never runs an image probe on it (adapted from upstream #4741).
+pub(crate) fn is_catalog_video(p: &CatalogPhoto) -> bool {
+    const EXTENSIONS: [&str; 12] = ["mp4", "mov", "m4v", "avi", "mts", "m2ts", "3gp", "mkv", "webm", "wmv", "mpg", "mpeg"];
+    text(&p.image, "fileFormat").eq_ignore_ascii_case("VIDEO")
+        && Path::new(&p.path).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 /// How many of the images left out of an import (no file, folder or root record) the warnings name one by one.
 const LEFT_OUT_NAMED: usize = 20;
 /// Drop the virtual copies whose master was skipped, adding them to the skipped images: a copy has
@@ -2970,11 +2978,11 @@ pub(crate) mod tests {
         dropped.sort();
         let mapped = PUBLIC_CRS_FIELDS.len() - dropped.len();
         eprintln!("crs coverage: {mapped} of {} public fields map; dropped: {dropped:?}", PUBLIC_CRS_FIELDS.len());
-        // No equivalent in the app: Lightroom's algorithm / tool bookkeeping (auto white version,
+        // No equivalent in the app: Lightroom's tool bookkeeping (auto white version is quiet since upstream #4747;
         // Upright's preview, centre mode and focal length: ours computes its own) and the pre-2012
         // single Defringe switch. Reported as unmapped and kept in the archive. (Lens profile setup
         // is bookkeeping the import ignores, `crs::IGNORED`: not reported.)
-        let expected = ["AutoWhiteVersion", "Defringe", "UprightCenterMode", "UprightFocalLength35mm", "UprightPreview"];
+        let expected = ["Defringe", "UprightCenterMode", "UprightFocalLength35mm", "UprightPreview"];
         assert_eq!(dropped, expected, "{mapped} mapped");
     }
 
@@ -5101,6 +5109,31 @@ pub(crate) mod tests {
         s.execute("edit.redo", &json!({})).unwrap();
         s.execute("library.filter", &json!({"kind": "video"})).unwrap();
         assert_eq!(s.visible(), &[id]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_catalog_links_present_video_without_an_image_probe_failure() {
+        let dir = std::env::temp_dir().join(format!("app-lrcat-video-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let path = dir.join("videos.lrcat");
+        let clip = dir.join("Photos").join("clip.MOV");
+        std::fs::write(&clip, b"opaque movie bytes").unwrap();
+        let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+        tables[2].2[2] = SqlValue::Text("clip.MOV".into());
+        tables[3].2[3] = SqlValue::Text("VIDEO".into());
+        std::fs::write(&path, native_catalog(&tables)).unwrap();
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(Arc::new(|_| Err("unsupported image format".into())));
+
+        let imported = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+
+        assert_eq!(imported["failed"], json!([]));
+        assert_eq!(imported["missing"], json!([]));
+        let id = PhotoId(imported["mapping"]["1"].as_u64().unwrap());
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.kind, lcc_catalog::MediaKind::Video);
+        assert_eq!(photo.source, Source::File { path: clip.to_str().unwrap().into() });
         std::fs::remove_dir_all(dir).unwrap();
     }
 

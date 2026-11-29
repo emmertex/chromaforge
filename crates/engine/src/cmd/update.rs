@@ -23,6 +23,10 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("feed").is_some() {
         return Err(bad(C, "`feed` is not a parameter: the app reads only its own release feed"));
     }
+    if crate::update::disabled_by_env() {
+        let var = lcc_brand::env_var(crate::update::DISABLE_ENV);
+        return Err(bad(C, format!("updates are disabled ({var} is set); your package manager handles updates")));
+    }
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
     if wait && !s.updater.checking() {
         s.updater.check_now();
