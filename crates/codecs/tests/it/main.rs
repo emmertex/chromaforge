@@ -8,6 +8,7 @@ mod fuzz;
 mod header;
 #[cfg(feature = "heif")]
 mod heif;
+mod jpeg_segment_caps;
 #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
 mod jxl_streaming;
 mod rgbi;
