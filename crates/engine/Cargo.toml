@@ -137,6 +137,8 @@ test-support = []
 libraw = ["dep:lcc-libraw"]
 
 [dev-dependencies]
+# tests/net_fetch_parity.rs runs both HTTP stacks on the same inputs
+lcc-net = { workspace = true }
 # EXR export tests read the files back
 exr = { workspace = true }
 lcc-fuzzkit = { workspace = true }

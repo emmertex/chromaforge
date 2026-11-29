@@ -1,20 +1,39 @@
 # CI and landing changes
 
-> **Last updated:** 2026-11-28 · **Change:** major (PRs to `staging` run the fast gate only, no tests; the full suite gates the batch PR `staging` → `main`; Brand on batch PRs only; Windows ARM64 weekly + dispatch; Immich and Print nightly only); patch (the nightly Report job also runs on dispatches on `main`, so a green dispatch closes the failure issue); minor (2026-11-24: `cargo xtask bench` runs the probes and gates on budgets); patch (dependency updates: the hand-held `windows` 0.62.2 lockfile pin); minor (PRs run the tests of the changed crates and their dependents; the nightly full run covers macOS and Windows, files an issue when red, and a red nightly blocks `release.yml`); minor (nightly `Fuzz` runs all targets in parallel in one job); minor (nightly `Fuzz` workflow: every pure-Rust fuzz target for 30 minutes, crash inputs as artifacts); minor (nightly workflow: corpus + fonts full run with a skip gate, GPU equivalence on lavapipe and WARP); minor (timing probes and benchmarks run with `<PREFIX>_PROBES=1` and otherwise record a `probe` skip); minor (generated demo photos are kept on disk across test processes); minor (the fast gate checks that the fork catalogs are sorted); minor (the full run also checks the x86_64 Android target); major (no repeated runs: a push to main skips a tree its PR run tested, no CI on pushes to `release`, Brand only on PRs and built in the runner cache, Windows ARM64 only when packaging inputs change, sccache, one cargo run per target for the fast gate's wasm/Android checks); minor (release jobs upload straight to the draft release, not via Actions artifacts); major (every workflow on self-hosted runners, containers on gpu0, fork PRs approved after review); minor (test retries, flaky reports and the test quarantine for the full run); major (fast PR gate; full test runs only before a release); major (created: PR-only main, self-hosted runner, local status)
+> **Last updated:** 2026-11-29 · **Change:** major (`main`, `staging` and `release` are permanent: rulesets name them, fixes go to `main` and come back to `staging` through a `sync/` branch, a PR to `release` must carry `main`'s tree); major (PRs to `staging` run the fast gate only, no tests; the full suite gates the batch PR `staging` → `main`; Brand on batch PRs only; Windows ARM64 weekly + dispatch; Immich and Print nightly only); patch (the nightly Report job also runs on dispatches on `main`, so a green dispatch closes the failure issue); minor (2026-11-24: `cargo xtask bench` runs the probes and gates on budgets); patch (dependency updates: the hand-held `windows` 0.62.2 lockfile pin); minor (PRs run the tests of the changed crates and their dependents; the nightly full run covers macOS and Windows, files an issue when red, and a red nightly blocks `release.yml`); minor (nightly `Fuzz` runs all targets in parallel in one job); minor (nightly `Fuzz` workflow: every pure-Rust fuzz target for 30 minutes, crash inputs as artifacts); minor (nightly workflow: corpus + fonts full run with a skip gate, GPU equivalence on lavapipe and WARP); minor (timing probes and benchmarks run with `<PREFIX>_PROBES=1` and otherwise record a `probe` skip); minor (generated demo photos are kept on disk across test processes); minor (the fast gate checks that the fork catalogs are sorted); minor (the full run also checks the x86_64 Android target); major (no repeated runs: a push to main skips a tree its PR run tested, no CI on pushes to `release`, Brand only on PRs and built in the runner cache, Windows ARM64 only when packaging inputs change, sccache, one cargo run per target for the fast gate's wasm/Android checks); minor (release jobs upload straight to the draft release, not via Actions artifacts); major (every workflow on self-hosted runners, containers on gpu0, fork PRs approved after review); minor (test retries, flaky reports and the test quarantine for the full run); major (fast PR gate; full test runs only before a release); major (created: PR-only main, self-hosted runner, local status)
 
 ## How changes land: `staging`, then batched into `main`
 
 PRs target **`staging`** (the default branch). Every change goes on a branch, opens a PR against `staging`
 and is set to auto-merge (`gh pr merge <n> --repo <owner>/<repo> --auto --merge`); it lands when the fast
-check passes. `staging` carries no protection and runs no tests — it is the integration branch that absorbs
-the backlog, so unreviewed churn never occupies the machines and never reaches `main` untested.
+check passes. `staging` runs no tests — it is the integration branch that absorbs the backlog, so unreviewed
+churn never occupies the machines and never reaches `main` untested.
 
-`main` receives work only through the periodic batch PR and stays protected by two rulesets:
+`main` receives work only through the periodic batch PR (and a fix the full gate asks for, below). Two
+rulesets protect `main` and `staging`, and they name both branches (`refs/heads/main`, `refs/heads/staging`):
 
 - **No force-push, no deletion** — nobody bypasses this.
 - **Pull request required** (0 approvals, merge commits only) and the **"Linux (cargo xtask ci)"** check must be
-  green. The batch PR itself provides that check: its run is the full gate (below). Repository admins can
-  bypass it for emergencies only.
+  green. On a PR to `staging` that check is the fast gate — it is what auto-merge waits for; on the batch PR
+  it is the full gate (below). Repository admins can bypass it for emergencies only.
+
+Never point a ruleset at `~DEFAULT_BRANCH`: when the default branch became `staging`, the rulesets written
+that way left `main` without a word, and on 2026-11-28 the merge of a PR with head `main` ("Bring staging up
+to main") deleted it, because the repository deletes a merged PR's head branch. Hence:
+
+- **`staging`, `main` and `release` are permanent.** None is ever a PR's head, except `staging` in the batch
+  PR. Never `--delete-branch` on such a PR.
+- **A fix the full gate asks for** is a PR to `main` from a `fix/…` branch cut from `main`; the full gate
+  runs on it. Then bring `main` back into `staging` through a throwaway branch:
+
+  ```
+  git fetch origin && git switch -c sync/main-to-staging-<date> origin/main
+  git push -u origin HEAD && gh pr create --repo <owner>/<repo> --base staging --fill
+  ```
+
+- **Nothing is fixed on `release`.** It takes only what `main` has tested: the **Release source** workflow
+  (`release-source.yml`) fails a PR to `release` whose merged tree differs from `main`'s tip. A release that
+  needs a fix gets it on `main` first.
 
 When it is time to batch (roughly a day's worth, or before a release), collect `staging` into `main`:
 

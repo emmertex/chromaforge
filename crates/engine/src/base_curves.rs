@@ -3,7 +3,8 @@
 //! The folder is `$<PREFIX>_BASE_CURVES`, else `<config>/base-curves` (portable mode and `<PREFIX>_CONFIG_DIR`
 //! apply, as for the camera profiles). Each `<stem>.json` is one curve with the id `base:<stem>`. The files are read
 //! with a size bound, a damaged or hostile one is skipped with a warning, and the result is installed into
-//! `lcc_develop::base_curve`'s library, which the pipeline reads. Nothing is bundled with the app.
+//! `lcc_develop::base_curve`'s library, which the pipeline reads. Two curves are bundled with the app ([`BUNDLED`]); a
+//! file in the folder with the same name replaces the bundled one.
 
 use lcc_develop::base_curve;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,34 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 /// Where base curve files are read from.
 pub fn dir() -> Option<PathBuf> {
     lcc_brand::env_os("BASE_CURVES").map(PathBuf::from).or_else(|| crate::config::config_dir().map(|d| d.join("base-curves")))
+}
+
+/// The curves that ship with the app, as `(stem, file)`: **Linear** (the identity) and **Soft shoulder** (a gentle toe and
+/// a shoulder with headroom above the sensor's white). They are ordinary curve files (`docs/base-curve-format.md`,
+/// "Bundled curves"), installed before the folder's: a folder file with the same stem replaces them.
+pub const BUNDLED: [(&str, &str); 2] =
+    [("Linear", include_str!("../data/base-curves/linear.json")), ("Soft shoulder", include_str!("../data/base-curves/soft-shoulder.json"))];
+
+/// The bundled curves as installed entries: `(id, curve, content hash)`.
+pub fn bundled_curves() -> Vec<(String, base_curve::BaseCurve, u64)> {
+    BUNDLED
+        .iter()
+        .filter_map(|(stem, text)| match base_curve::parse(text.as_bytes()) {
+            Ok(c) => Some((base_curve::id_for(stem), c, base_curve::hash_bytes(text.as_bytes()))),
+            Err(e) => {
+                log::error!("bundled base curve {stem}: {e}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// The bundled curves together with the folder's: a folder curve replaces the bundled one of its id; in id order.
+pub fn with_bundled(mut folder: Vec<(String, base_curve::BaseCurve, u64)>) -> Vec<(String, base_curve::BaseCurve, u64)> {
+    let mut all: Vec<_> = bundled_curves().into_iter().filter(|(id, _, _)| !folder.iter().any(|(f, _, _)| f == id)).collect();
+    all.append(&mut folder);
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
 }
 
 /// What a scan of a folder found.
@@ -73,7 +102,7 @@ pub fn refresh() -> Vec<String> {
         log::info!("base curves: {} in the folder", scan.curves.len());
     }
     let warnings = scan.warnings.clone();
-    base_curve::install_library(scan.curves);
+    base_curve::install_library(with_bundled(scan.curves));
     *last_warnings().lock().unwrap_or_else(PoisonError::into_inner) = scan.warnings;
     warnings
 }
@@ -103,6 +132,14 @@ pub struct Listed {
     pub unsupported: Option<&'static str>,
     /// The camera model the file says it is for (empty: any).
     pub camera: String,
+    /// One of the curves that ship with the app (not replaced by a file of the same name).
+    pub bundled: bool,
+}
+
+/// Whether the installed curve `id` with content hash `hash` is the bundled one of that id (not a folder file that
+/// replaced it).
+pub fn is_bundled(id: &str, hash: u64) -> bool {
+    BUNDLED.iter().any(|(s, text)| base_curve::id_for(s) == id && base_curve::hash_bytes(text.as_bytes()) == hash)
 }
 
 /// The installed curves in id order.
@@ -112,7 +149,8 @@ pub fn list() -> Vec<Listed> {
         .map(|e| {
             let stem = e.id.strip_prefix(base_curve::ID_PREFIX).unwrap_or(&e.id).to_string();
             let name = if e.curve.name.is_empty() { stem.clone() } else { e.curve.name.clone() };
-            Listed { id: e.id.clone(), stem, name, unsupported: e.curve.unsupported(), camera: e.curve.camera.clone() }
+            let bundled = is_bundled(&e.id, e.hash);
+            Listed { id: e.id.clone(), stem, name, unsupported: e.curve.unsupported(), camera: e.curve.camera.clone(), bundled }
         })
         .collect()
 }
@@ -252,5 +290,79 @@ mod tests {
         let all: Vec<String> = list_for("").into_iter().map(|l| l.id).collect();
         assert_eq!(all, ["base:A-any", "base:B-other", "base:C-mine", "base:D-mine"], "no camera: id order");
         base_curve::install_library(vec![]);
+    }
+
+    /// The two curves that ship with the app are valid files with the ids and names the selector shows.
+    #[test]
+    fn the_bundled_curves_are_valid_and_named() {
+        let b = bundled_curves();
+        assert_eq!(b.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["base:Linear", "base:Soft shoulder"], "both parse");
+        for (id, c, _) in &b {
+            assert!(base_curve::is_valid_id(id) && c.unsupported().is_none() && c.camera.is_empty(), "{id}");
+        }
+        assert_eq!(b[0].1.name, "Linear");
+        assert_eq!(b[1].1.name, "Soft shoulder");
+    }
+
+    /// Linear is the identity; Soft shoulder is `y = S(G v) / S(G V)` with `S(u) = u^n / (u^n + 1)`, n = 1.5, G = 4.5 and
+    /// V = 3 (docs/base-curve-format.md, "Bundled curves"): 33 points at x = (i / 32)^2, the input gain 1 / V, the roll-off
+    /// extension, no channel share; and it is monotone, 0 to 1, with mid-grey (0.18) about 0.43.
+    #[test]
+    fn the_bundled_curves_are_what_the_documentation_says() {
+        let doc = |stem: &str| -> serde_json::Value {
+            let text = BUNDLED.iter().find(|(s, _)| *s == stem).expect("bundled").1;
+            serde_json::from_str(text).expect("json")
+        };
+        let lin = doc("Linear");
+        assert_eq!(lin["curves"]["a"]["interpolation"], "linear");
+        assert_eq!(lin["curves"]["a"]["points"], json!([[0, 0], [1, 1]]));
+        assert!(lin.get("input").is_none() && lin.get("channel_share").is_none(), "no gain, no per-channel share");
+
+        let soft = doc("Soft shoulder");
+        let (n, g, v) = (1.5f64, 4.5f64, 3.0f64);
+        let s = |u: f64| u.powf(n) / (u.powf(n) + 1.0);
+        let formula = |vv: f64| s(g * vv) / s(g * v);
+        assert_eq!(soft["curves"]["a"]["interpolation"], "monotone-cubic");
+        assert_eq!(soft["extension"], "rolloff");
+        assert!(soft.get("channel_share").is_none());
+        assert!((soft["input"]["gain"].as_f64().expect("gain") - 1.0 / v).abs() < 1e-6, "input gain 1 / V");
+        let pts = soft["curves"]["a"]["points"].as_array().expect("points");
+        assert_eq!(pts.len(), 33);
+        let mut prev = (-1.0f64, -1.0f64);
+        for (i, p) in pts.iter().enumerate() {
+            let (x, y) = (p[0].as_f64().expect("x"), p[1].as_f64().expect("y"));
+            let want_x = (i as f64 / 32.0).powi(2);
+            assert!((x - want_x).abs() < 1e-6, "x of point {i}: {x} vs {want_x}");
+            assert!((y - formula(v * want_x)).abs() < 1e-6, "y of point {i}: {y} vs {}", formula(v * want_x));
+            assert!(x > prev.0 && y >= prev.1, "monotone at point {i}");
+            prev = (x, y);
+        }
+        assert_eq!(pts[0], json!([0.0, 0.0]));
+        assert!((pts[32][1].as_f64().expect("y") - 1.0).abs() < 1e-6 && pts[32][0].as_f64() == Some(1.0));
+        // mid-grey lands about where the default raw rendering puts it, and 3x the sensor's white is 1
+        assert!((formula(0.18) - 0.43).abs() < 0.005, "{}", formula(0.18));
+        assert!((formula(3.0) - 1.0).abs() < 1e-12);
+    }
+
+    /// A file in the folder with a bundled curve's name replaces it (and is not listed as built in); the others stay, in id
+    /// order; a bundled curve is built in only while its own content is installed.
+    #[test]
+    fn a_folder_file_with_a_bundled_name_replaces_it() {
+        let d = tmp("override");
+        std::fs::write(d.join("Linear.json"), good(0.7)).expect("write");
+        std::fs::write(d.join("Alpha.json"), good(0.6)).expect("write");
+        let folder = scan_in(&d).curves;
+        let all = with_bundled(folder);
+        assert_eq!(all.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["base:Alpha", "base:Linear", "base:Soft shoulder"]);
+        let hash_of = |id: &str| all.iter().find(|c| c.0 == id).map(|c| c.2).expect("installed");
+        assert!(!is_bundled("base:Linear", hash_of("base:Linear")), "the folder's Linear is the person's");
+        assert_eq!(all.iter().find(|c| c.0 == "base:Linear").map(|c| c.1.name.as_str()), Some("synthetic"));
+        assert!(is_bundled("base:Soft shoulder", hash_of("base:Soft shoulder")));
+        assert!(!is_bundled("base:Alpha", hash_of("base:Alpha")));
+        // an empty folder: just the two that ship with the app, both built in
+        let none = with_bundled(vec![]);
+        assert_eq!(none.len(), 2);
+        assert!(none.iter().all(|c| is_bundled(&c.0, c.2)));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

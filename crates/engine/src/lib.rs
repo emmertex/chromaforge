@@ -270,6 +270,8 @@ pub struct UndoEntry {
     /// A navigation step (a new source, filter or selection): the view to put back, and the one
     /// that undoes that. `op` is then empty: nothing in the catalog changes ([`view_undo`]).
     pub(crate) view: Option<view_undo::ViewStep>,
+    /// The selection an edit was made on, put back by its Undo ([`view_undo::SelectionMemo`]).
+    pub(crate) selection: Option<view_undo::SelectionMemo>,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -1158,7 +1160,11 @@ impl Session {
         }
         if self.depth == 0 && was_active.is_some() && self.active() != was_active {
             self.previous_active = was_active;
-            if let Some(left) = was_active {
+            // Undo and Redo change only what they take back: showing the photos they changed (a whole range, one after another)
+            // must not write an automatic version of the photo they leave
+            if let Some(left) = was_active
+                && !matches!(id, "edit.undo" | "edit.redo")
+            {
                 self.auto_version(left);
             }
         }
@@ -1180,6 +1186,12 @@ impl Session {
         if self.depth == 0 {
             // whatever the command changed, and however it ended: the view points at what is there
             self.reconcile_view();
+            // an edit remembers the selection it was made on, which its Undo shows again
+            if let Some((view, undone, _)) = &navigating
+                && !matches!(id, "edit.undo" | "edit.redo")
+            {
+                self.remember_selection(&view.selection, *undone);
+            }
             if let Some((view, undone, redone)) = navigating
                 && self.commits == commits_before
                 && (self.undo_mark(), self.redo.len()) == (undone, redone)
@@ -1317,6 +1329,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             view: None,
+            selection: None,
         });
         self.commits = self.commits.wrapping_add(1);
         if self.hold_stepped && !self.in_run_step {
@@ -1565,6 +1578,11 @@ impl Session {
             return;
         }
         let (moves, tail): (Vec<_>, Vec<_>) = self.undo.split_off(self.undo.len() - n).into_iter().partition(UndoEntry::is_navigation);
+        // the folded step puts back the selection the first of them was made on, and Redo the last one's
+        let selection = match (tail.first().and_then(|e| e.selection.as_ref()), tail.last().and_then(|e| e.selection.as_ref())) {
+            (Some(first), Some(last)) => Some(view_undo::SelectionMemo { restore: first.restore.clone(), other: last.other.clone() }),
+            _ => None,
+        };
         let ops = tail.into_iter().rev().map(|e| e.op).collect();
         self.undo.push(UndoEntry {
             label: label.to_string(),
@@ -1574,6 +1592,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             view: None,
+            selection,
         });
         self.undo.extend(moves);
     }
@@ -1623,7 +1642,9 @@ impl Session {
             }
         };
         self.drop_gone_from_selection();
-        self.show_undone(&e.op);
+        if !self.restore_selection(e.selection.as_ref(), single_photo(&e.op, 0)) {
+            self.show_undone(&e.op);
+        }
         self.reconcile_view();
         let applied = e.op.clone();
         // AI masks still computing for what was undone stop
@@ -1637,6 +1658,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             view: None,
+            selection: e.selection.as_ref().map(view_undo::SelectionMemo::reversed),
         });
         // a step that brings back Smooth Skin without its skin gets it again (kept for the session: no model runs)
         self.skin_after(&applied);
@@ -1674,7 +1696,9 @@ impl Session {
             }
         };
         self.drop_gone_from_selection();
-        self.show_undone(&e.op);
+        if !self.restore_selection(e.selection.as_ref(), single_photo(&e.op, 0)) {
+            self.show_undone(&e.op);
+        }
         self.reconcile_view();
         let applied = e.op.clone();
         // a redone preset or paste computes the AI masks it brings again
@@ -1690,6 +1714,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             view: None,
+            selection: e.selection.as_ref().map(view_undo::SelectionMemo::reversed),
         });
         // a step that brings back Smooth Skin without its skin gets it again (kept for the session: no model runs)
         self.skin_after(&applied);
@@ -2934,10 +2959,16 @@ mod tests_expand;
 #[cfg(test)]
 mod tests_export;
 #[cfg(test)]
+mod tests_export_batch;
+#[cfg(test)]
 mod tests_export_binning;
+#[cfg(test)]
+mod tests_export_new_files;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_export_video;
+#[cfg(test)]
+mod tests_exported_contents;
 #[cfg(test)]
 mod tests_eye_store;
 #[cfg(test)]
@@ -2990,6 +3021,8 @@ mod tests_import_local;
 mod tests_import_move;
 #[cfg(test)]
 mod tests_import_tab;
+#[cfg(test)]
+mod tests_keyword_export;
 #[cfg(test)]
 mod tests_keyword_list;
 #[cfg(test)]
@@ -3105,6 +3138,9 @@ mod tests_target_params;
 mod tests_timelapse;
 #[cfg(test)]
 mod tests_upright_jobs;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_video_outputs;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_video_posters;

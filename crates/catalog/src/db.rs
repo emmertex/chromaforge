@@ -26,6 +26,7 @@
 //! without loading the catalog), for tools and the paging grid.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -205,7 +206,70 @@ fn open_database(path: &Path, create: bool) -> Result<Database> {
     let mut b = Database::builder();
     // redb's own page cache (default 1 GiB): the catalog lives in RAM already
     b.set_cache_size(64 << 20);
-    if create { b.create(path) } else { b.open(path) }.map_err(dberr)
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(create).truncate(false).open(path).map_err(dberr)?;
+    // (as redb's own `open`: an empty file is not a store, and only a create makes one in it)
+    if !create && file.metadata().map_err(dberr)?.len() == 0 {
+        return Err(dberr(std::io::Error::new(std::io::ErrorKind::InvalidData, "the file is empty, not a store")));
+    }
+    b.create_with_backend(SyncedFile::new(file).map_err(dberr)?).map_err(dberr)
+}
+
+/// The store file as redb's storage: redb's own file backend (its reads, writes and locks), with
+/// each flush made by [`crate::safe_file::sync_file`]. redb flushes on every commit and every
+/// writable open; macOS makes that a full flush (`F_FULLFSYNC`), which an SMB share refuses while a
+/// plain `fsync` works there (issue #1407), so without the fallback a library on such a share could
+/// not be created, opened or saved.
+#[derive(Debug)]
+struct SyncedFile {
+    inner: redb::backends::FileBackend,
+    /// The same file, for the flush (a flush is of the file, whichever handle asks).
+    file: std::fs::File,
+}
+
+impl SyncedFile {
+    fn new(file: std::fs::File) -> std::result::Result<SyncedFile, redb::DatabaseError> {
+        let handle = file.try_clone()?;
+        Ok(SyncedFile { inner: redb::backends::FileBackend::new(file)?, file: handle })
+    }
+}
+
+impl redb::StorageBackend for SyncedFile {
+    fn len(&self) -> std::io::Result<u64> {
+        self.inner.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read(offset, out)
+    }
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> std::io::Result<()> {
+        crate::safe_file::sync_file(&self.file, true)
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.inner.write(offset, data)
+    }
+    fn close(&self) -> std::io::Result<()> {
+        self.inner.close()
+    }
+    fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> std::result::Result<bool, redb::BackendError> {
+        self.inner.try_lock_range(start, end)
+    }
+    fn try_lock_shared_range(&self, start: Bound<u64>, end: Bound<u64>) -> std::result::Result<bool, redb::BackendError> {
+        self.inner.try_lock_shared_range(start, end)
+    }
+    fn lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> std::result::Result<(), redb::BackendError> {
+        self.inner.lock_range(start, end)
+    }
+    fn lock_shared_range(&self, start: Bound<u64>, end: Bound<u64>) -> std::result::Result<(), redb::BackendError> {
+        self.inner.lock_shared_range(start, end)
+    }
+    fn unlock_range(&self, start: Bound<u64>, end: Bound<u64>) -> std::result::Result<(), redb::BackendError> {
+        self.inner.unlock_range(start, end)
+    }
+    fn query_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> std::result::Result<bool, redb::BackendError> {
+        self.inner.query_lock_range(start, end)
+    }
 }
 
 /// The largest store [`CatalogDb::load`] reads into memory first; a larger one is read from the
@@ -610,13 +674,27 @@ impl CatalogDb {
         let chunks: Vec<&[&Arc<Photo>]> = photos.chunks(chunk).collect();
         let parts = par_map(&chunks, 2, |c| {
             settings_ref::encode_scope(is_known.clone(), || {
-                c.iter().map(|p| serde_json::to_vec(p.as_ref()).map(|j| (p.id.0, j))).collect::<std::result::Result<Vec<_>, _>>()
+                c.iter()
+                    .map(|p| {
+                        // a NaN or infinity is written as `null`, which the next load can't read: the photo
+                        // would be skipped (and with it its edits), so the checkpoint is refused instead. (In
+                        // this scope develop settings are references: each distinct one is checked once, as it
+                        // is first written, by `settings_ref`.)
+                        if let Some(field) = crate::finite::non_finite_field(p.as_ref()) {
+                            return Err(CatalogError::Invalid(format!(
+                                "photo {} holds a value that can't be saved (`{field}` is not a finite number); nothing was written",
+                                p.id.0
+                            )));
+                        }
+                        serde_json::to_vec(p.as_ref()).map(|j| (p.id.0, j)).map_err(|e| CatalogError::Io(format!("encode photo: {e}")))
+                    })
+                    .collect::<Result<Vec<_>>>()
             })
         })?;
         let mut records = Vec::with_capacity(photos.len());
         let mut settings = HashMap::new();
         for (recs, new) in parts {
-            records.extend(recs.map_err(|e| CatalogError::Io(format!("encode photo: {e}")))?);
+            records.extend(recs?);
             settings.extend(new);
         }
         Ok((records, settings))
@@ -687,6 +765,12 @@ impl CatalogDb {
             meta.insert("generation", generation.to_string().as_bytes()).map_err(dberr)?;
             let head = Head::of(cat);
             if full || head != self.base.head {
+                // (a head record the load can't read refuses the whole library)
+                if let Some(field) = crate::finite::non_finite_field(&head) {
+                    return Err(CatalogError::Invalid(format!(
+                        "the catalog holds a value that can't be saved (`{field}` is not a finite number); nothing was written"
+                    )));
+                }
                 let j = serde_json::to_vec(&head).map_err(|e| CatalogError::Io(e.to_string()))?;
                 meta.insert("head", j.as_slice()).map_err(dberr)?;
             }

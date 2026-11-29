@@ -252,6 +252,7 @@
   "Waiting to export {total} photo{}": "Menunggu untuk mengekspor {total} foto{:.0}",
   "What {name} does with it:": "Apa yang dilakukan {name} dengannya:",
   "Where should the Capture One catalog “{catalog}” go?": "Ke mana katalog Capture One “{catalog}” diimpor?",
+  "Your own curve files go in {folder}": "Letakkan berkas kurva Anda sendiri di {folder}",
   "about {} hours": "sekitar {} jam",
   "about {} minutes": "sekitar {} menit",
   "about {} seconds": "sekitar {} detik",

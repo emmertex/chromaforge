@@ -20,6 +20,9 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod avif;
+// Its only consumer (`encode_avif_gain_map`) runs where AVIF encoding does; on wasm32 nothing
+// inside is reached.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod avif_gainmap;
 mod convert;
 pub mod display;

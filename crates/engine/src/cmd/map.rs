@@ -444,6 +444,7 @@ fn apply_given(s: &mut crate::Session, p: &Value) -> Result<Value> {
 }
 
 pub fn specs() -> Vec<CommandSpec> {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut v = vec![
         cmd!(query "map.pins", "Map Pins", [], None, "{zoom?: 0–20 (3), cellPx?: cluster cell in screen px (48), filter?: all|visible|tagged|untagged|location:<name> (visible: the same pins as tagged)} → {tagged, untagged, clusters: [{lat, lon, count, ids}], fit: {lat, lon, zoom}}: the photos in view (current source and filter) as map pins, grid-clustered for the zoom", always, pins),
         cmd!(

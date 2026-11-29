@@ -1825,8 +1825,8 @@ fn saved_presets_with_unknown_keys_still_export() {
 }
 
 /// Undo and redo bring the photo they change on screen (issue #293): after editing one photo and
-/// moving on, Undo makes it the active photo again; a step that changes several photos leaves the
-/// selection alone.
+/// moving on, Undo makes it the active photo again; a step that changes several photos puts back the
+/// selection it was made on.
 #[test]
 fn undo_and_redo_show_the_photo_they_change() {
     {
@@ -1846,13 +1846,13 @@ fn undo_and_redo_show_the_photo_they_change() {
         s.selection = crate::Selection::single(b);
         s.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(s.active(), Some(a), "so does redo");
-        // rating both selected photos is one step over two photos: undoing it leaves the selection
+        // rating both selected photos is one step over two photos: undoing it puts the selection it was made on back
         s.execute("library.select", &json!({"ids": [a.0, b.0], "active": b.0})).unwrap();
+        let made_on = s.selection.clone();
         s.execute("photo.rate", &json!({"rating": 3})).unwrap();
         s.selection = crate::Selection { ids: vec![a, b], active: Some(a) };
-        let before = s.selection.clone();
         s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.selection, before, "a step over several photos keeps the selection");
+        assert_eq!(s.selection, made_on, "a step over several photos shows the selection it was made on");
     }
     // Undoing a step that created photos (here a virtual copy) never leaves them in the selection.
     {
@@ -2044,14 +2044,22 @@ fn presets_validate_groups_on_create_and_update() {
 
 /// A Heal or Remove spot whose size (from a sidecar, which isn't held to the slider's range) is far past the photo
 /// made the render's radius infinite: its heal blur and the source it reads went with it, overflowing the blur's box
-/// radii and the bilinear sampler (issue #1519). Such spots render, quickly, as a spot over the whole frame.
+/// radii and the bilinear sampler (issue #1519). Such spots render, quickly, as a spot over the whole frame. A size
+/// that isn't a finite number can't be stored at all (the catalog refuses the edit; the renderer's own handling of
+/// one is tested in `lcc_pipeline::spots`).
 #[test]
 fn oversized_spots_render() {
     use lcc_develop::{Spot, SpotMode};
     let mut s = demo();
     let id = s.active().unwrap();
     let base = (*s.develop_of(id).unwrap_or_default()).clone();
-    for size in [10.0, 1e30, f64::MAX, f64::INFINITY, f64::NAN] {
+    for size in [f64::INFINITY, f64::NAN] {
+        let mut dd = base.clone();
+        dd.spots.push(Spot { mode: SpotMode::Heal, points: vec![lcc_geom::Point::new(0.5, 0.5)], size, ..Default::default() });
+        assert!(s.set_develop(id, dd, "Remove").is_err(), "{size}");
+        assert_eq!(*s.develop_of(id).unwrap_or_default(), base, "{size}: the photo is as it was");
+    }
+    for size in [10.0, 1e30, f64::MAX] {
         for mode in [SpotMode::Heal, SpotMode::Remove, SpotMode::Clone] {
             let mut dd = base.clone();
             dd.spots.push(Spot { mode, points: vec![lcc_geom::Point::new(0.5, 0.5)], size, ..Default::default() });

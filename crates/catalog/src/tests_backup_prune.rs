@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::db::DB_FILE;
-use crate::library::{self, BACKUPS_DIR, CatalogSettings, SETTINGS_FILE, is_stamp};
+use crate::library::{self, BACKUPS_DIR, CatalogSettings, SETTINGS_FILE, is_stamp, stamp_order};
 use crate::tests_v4::{Scratch, fill, older_store};
 use crate::*;
 
@@ -165,4 +165,47 @@ fn a_backup_name_is_a_stamp_with_an_optional_number() {
     ] {
         assert!(!is_stamp(not), "{not:?}");
     }
+}
+
+/// A scheduled backup is on disk whole (each file flushed and read back, then its folder) before older ones are pruned
+/// on its strength: one whose copy can't be flushed fails, is removed, and leaves the older backup, the restore hint
+/// and the "changed since the last backup" mark as they were.
+#[test]
+fn a_backup_that_cannot_be_flushed_never_prunes_the_older_ones() {
+    use crate::upgrade_backup::{FAULT, Fault};
+    let s = Scratch::new("prune-unflushed");
+    let lib = s.path().join("lib");
+    let (mut j, mut c) = library(&lib);
+    let root = CatalogSettings::load(&lib).backup_root(&lib);
+    assert_eq!(root, lib.join(BACKUPS_DIR));
+    let first = j.backup(&c, &root, 1).unwrap();
+    let mark = CatalogSettings::load(&lib).backup_mark;
+    let id = c.photos().map(|p| p.id).next().unwrap();
+    let rate = Op::SetRating { id, rating: 3 };
+    c.apply(rate.clone()).unwrap();
+    j.append(&[rate]).unwrap();
+    FAULT.with(|f| f.set(Some(Fault::FlushFails)));
+    let failed = j.backup(&c, &root, 1);
+    FAULT.with(|f| f.set(None));
+    let e = failed.expect_err("a backup that can't be flushed fails");
+    assert!(e.to_string().contains("flushed"), "{e}");
+    assert_eq!(folders(&root), vec![first.clone()], "the older backup is kept, the failed one removed");
+    assert_eq!(CatalogSettings::load(&lib).backup_mark, mark, "the mark is not moved");
+    assert_eq!(library::latest_backup(&lib), Some(first), "the hint still names the older backup");
+    // the next one is made, and then the older one goes
+    let second = j.backup(&c, &root, 1).unwrap();
+    assert_eq!(folders(&root), vec![second]);
+}
+
+/// Backups made in one second are ordered by their number, not their name: `-10` comes after `-9`, and the bare
+/// name is the first.
+#[test]
+fn backups_of_one_second_are_ordered_by_their_number() {
+    let t = "2026-11-29 121649";
+    let names = [t.to_string(), format!("{t}-2"), format!("{t}-9"), format!("{t}-10")];
+    let order: Vec<_> = names.iter().map(|n| stamp_order(n)).collect();
+    assert!(order.iter().all(Option::is_some), "{order:?}");
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    assert_eq!(stamp_order("2026-11-29 121649-x"), None);
+    assert_eq!(stamp_order("2000 Wedding"), None);
 }

@@ -107,6 +107,12 @@ fast (below), not about leaving photos on disk.
   and reads them off in order, so no query sorts. Ops that change a sort key bump an epoch that retires the stale
   orders; capture-date, import-date and random orders survive everything but added or removed photos and capture-time
   changes, so rating, flagging and editing never re-sort them;
+- **no NaN or infinity is saved** (`finite.rs`): JSON has neither, and `serde_json` writes them as `null`, which a
+  number field can't read back (the photo record would be skipped at the next open, a JSON snapshot wouldn't open).
+  `Catalog::apply` refuses an op holding one before it changes anything; the checkpoint (each photo, each distinct
+  develop settings value as `settings_ref` first writes it, the head record) and the JSON snapshot refuse to write one
+  that got in another way, and nothing is written. A non-finite number directly in an optional field (an aperture of
+  0/0) is let through: it is written as `null` and reads back as "not known", as before;
 - redb panics on some damaged files: every call into it is wrapped (`guarded`), so a damaged store is an error
   ("restore it from a backup"), never a crash (`tests_v4::damaged_or_missing_store_is_an_error_not_a_crash` flips and
   truncates bytes).
@@ -119,7 +125,10 @@ snapshot is rewritten in this build's format, and the store's `meta.version` is 
 records stay as the older build wrote them, since newer builds read every older format). From then on the older build
 refuses the library instead of opening it and dropping fields it doesn't know. If the store can't be marked (a full
 disk, a store file that can't be written), the open is refused and the library left unchanged, as it is when the log
-holds a record of a newer build; `LoadReport::upgraded_from` names the format it was upgraded from.
+holds a record of a newer build; `LoadReport::upgraded_from` names the format it was upgraded from. The open keeps
+what it loaded as the baseline the first checkpoint compares against (the store isn't reopened after the copy), so
+photos, albums and stacks deleted after an upgrading open, or by the log it replays, are removed from the store like
+any other deletion.
 
 ### Tables
 

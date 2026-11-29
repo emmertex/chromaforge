@@ -61,6 +61,7 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("xtask/src/main.rs", &["lcc-raw"]),
     ("crates/ui-egui/src/menus.rs", &["xtask"]),
     ("crates/gpu/src/wgsl/finish.wgsl", &["lcc-pipeline"]),
+    ("crates/engine/data/base-curves/", &["lcc-gpu"]),
 ];
 
 /// The packages that compile in `path` from outside their own directory.

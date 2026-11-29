@@ -220,7 +220,7 @@ fn prepare_upgrade_inner(dir: &Path) -> Result<bool> {
     crate::progress::phase(MigrationPhase::Finishing, 0, 0);
     db.mark_version().map_err(|e| match e {
         CatalogError::Io(e) => CatalogError::Io(format!(
-            "can't upgrade {} from catalog format v{stored} to v{} ({e}). The catalog was left unchanged: free some disk space (or make it writable), then try again",
+            "can't upgrade {} from catalog format v{stored} to v{} ({e}). The catalog was left unchanged: make sure the library's folder can be written to and has free space, then try again",
             db_path.display(),
             crate::journal::VERSION
         )),
@@ -306,15 +306,17 @@ impl Journal {
         if stored < crate::journal::VERSION {
             crate::journal::refuse_newer_records(log.as_deref().unwrap_or_default())?;
             // copy first: the store, its log and stub as the older build left them, checked, before
-            // anything of the library is written (the store is closed meanwhile, so the copy is
-            // the file as it is on disk)
-            drop(db);
+            // anything of the library is written (`CatalogDb` holds the file open only for each
+            // operation, so the copy is the file as it is on disk). The loaded `db` is kept, not
+            // reopened: its baseline is what the first checkpoint compares against (a reopened one
+            // has none, so nothing deleted from now on would be removed from the store), and it
+            // knows which records the load skipped. A store changed meanwhile is still caught: its
+            // generation no longer matches, and the next checkpoint treats it as changed.
             let kept = crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &[DB_FILE, LOG, SNAPSHOT])?;
             report.upgrade_backup = Some(kept);
-            db = CatalogDb::open(&db_path)?;
             db.mark_version().map_err(|e| match e {
                 CatalogError::Io(e) => CatalogError::Io(format!(
-                    "can't upgrade {} from catalog format v{stored} to v{} ({e}). The catalog was left unchanged: free some disk space (or make it writable), then try again",
+                    "can't upgrade {} from catalog format v{stored} to v{} ({e}). The catalog was left unchanged: make sure the library's folder can be written to and has free space, then try again",
                     db_path.display(),
                     crate::journal::VERSION
                 )),
@@ -401,6 +403,18 @@ pub(crate) fn is_stamp(name: &str) -> bool {
     let (Some(time), Some(rest)) = (name.get(..LEN), name.get(LEN..)) else { return false };
     let suffix_ok = rest.is_empty() || rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     suffix_ok && chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H%M%S").is_ok()
+}
+
+/// A [`stamp`] name's time and number (`2026-10-10 153005` is 1, `2026-10-10 153005-2` is 2), the order
+/// backups of one library were made in; `None` for any other name.
+pub(crate) fn stamp_order(name: &str) -> Option<(&str, u32)> {
+    const LEN: usize = "2026-10-10 153005".len();
+    if !is_stamp(name) {
+        return None;
+    }
+    let (time, rest) = (name.get(..LEN)?, name.get(LEN..)?);
+    let n = if rest.is_empty() { 1 } else { rest.strip_prefix('-')?.parse().ok()? };
+    Some((time, n))
 }
 
 /// The library id a backup folder's copy of the catalog settings names (`None`: none, or the file is
@@ -866,17 +880,23 @@ impl Journal {
         if let Some(e) = find_entry(&dir).and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned())) {
             files.push(e);
         }
-        for f in files {
-            let src = dir.join(&f);
-            if src.exists() {
-                std::fs::copy(&src, dest.join(&f)).map_err(|e| CatalogError::Io(format!("backup of {f}: {e}")))?;
+        // each file synced and read back, and the folder synced: older backups are pruned, and the
+        // restore hint names this one, only once it is on disk whole. A backup that fails is removed,
+        // so it is never taken for the newest.
+        let made = crate::upgrade_backup::copy_synced(&dir, &dest, &files).map_err(|e| CatalogError::Io(e.to_string())).and_then(|()| {
+            let mut copy = CatalogDb::open(&dest.join(DB_FILE))?;
+            if !copy.check_integrity()? {
+                return Err(CatalogError::Corrupt(format!("the backup in {} failed its integrity test", dest.display())));
             }
+            Ok(())
+        });
+        if let Err(e) = made {
+            if let Err(rm) = std::fs::remove_dir_all(&dest) {
+                log::warn!("catalog: can't remove the failed backup {}: {rm}", dest.display());
+            }
+            return Err(e);
         }
-        let mut copy = CatalogDb::open(&dest.join(DB_FILE))?;
-        if !copy.check_integrity()? {
-            return Err(CatalogError::Corrupt(format!("the backup in {} failed its integrity test", dest.display())));
-        }
-        drop(copy);
+        crate::safe_file::sync_dir(root);
         let mut settings = CatalogSettings::load(&dir);
         settings.last_backup = Some(now_secs());
         settings.backup_mark = mark;
@@ -917,8 +937,18 @@ impl Journal {
 
 /// A new folder `root/<time>` (or `<time>-2`, … when taken: two libraries can share a backup
 /// folder, and one library can be backed up twice in a second). Never an existing folder.
+/// Past every name already used for `time` (another library's, or one pruned and named again), so a
+/// newer backup never takes a name that sorts before an older one's ([`stamp_order`]).
 fn new_backup_folder(root: &Path, time: &str) -> Result<PathBuf> {
-    for n in 1..1000u32 {
+    let first = std::fs::read_dir(root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .take(MAX_BACKUP_SCAN)
+        .filter_map(|e| e.ok().and_then(|e| e.file_name().to_str().and_then(stamp_order).filter(|(t, _)| *t == time).map(|(_, n)| n)))
+        .max()
+        .map_or(1, |n| n.saturating_add(1));
+    for n in first..first.saturating_add(1000) {
         let dest = root.join(if n == 1 { time.to_string() } else { format!("{time}-{n}") });
         match std::fs::create_dir(&dest) {
             Ok(()) => return Ok(dest),
@@ -940,7 +970,8 @@ fn prune_backups(root: &Path, keep: usize, id: &str, own_root: bool) {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| backup_folder(p, Some(id), own_root) == Some(BackupFolder::Scheduled))
         .collect();
-    dirs.sort();
+    // oldest first: by time, then by the `-<n>` of backups made in one second (`-10` after `-9`)
+    dirs.sort_by_cached_key(|p| p.file_name().and_then(|n| n.to_str()).and_then(stamp_order).map(|(t, n)| (t.to_string(), n)));
     let excess = dirs.len().saturating_sub(keep);
     for d in dirs.into_iter().take(excess) {
         if let Err(e) = std::fs::remove_dir_all(&d) {

@@ -242,6 +242,7 @@
   "Waiting to export {total} photo{}": "Čeká export {total} fotografií{:.0}",
   "What {name} does with it:": "Co s tím {name} dělá:",
   "Where should the Capture One catalog “{catalog}” go?": "Kam má jít katalog Capture One „{catalog}“?",
+  "Your own curve files go in {folder}": "Vlastní soubory křivek patří do {folder}",
   "about {} hours": "asi {} h",
   "about {} minutes": "asi {} min",
   "about {} seconds": "asi {} s",
