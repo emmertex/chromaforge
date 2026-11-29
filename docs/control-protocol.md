@@ -1,9 +1,6 @@
 # Control protocol
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
-`<binary> --control 7980` (or `<PREFIX>_CONTROL_PORT=7980`) starts a JSON-lines server on
+`chromaforge --control 7980` (or `CHROMAFORGE_CONTROL_PORT=7980`) starts a JSON-lines server on
 `127.0.0.1:7980` (loopback only). One request per line, one reply per line, in order. The first request
 on every connection authenticates (see [Authentication](#authentication)). The example assumes exactly one photo is selected:
 
@@ -25,15 +22,15 @@ or wrong token, or a line that isn't a request gets one error reply (`authentica
 `wrong control token`; it never contains the token) and is closed.
 
 - **The token:** 64 hex digits (32 random bytes). The app makes a fresh one each run, or uses
-  `--control-token HEX` / `<PREFIX>_CONTROL_TOKEN=HEX` when given (handy for scripts that start the
+  `--control-token HEX` / `CHROMAFORGE_CONTROL_TOKEN=HEX` when given (handy for scripts that start the
   app themselves).
 - **Where clients find it:** the app writes it to `control-token-<port>` in its settings folder
-  (`<settings_dir>` in the platform's settings location, beside the program in portable mode, or
-  `<PREFIX>_CONFIG_DIR`); on Unix only you can read it. A page in
+  (`Chromaforge` in the platform's settings location, beside the program in portable mode, or
+  `CHROMAFORGE_CONFIG_DIR`); on Unix only you can read it. A page in
   a browser can't read files, and the HTTP request line it must send first is refused anyway.
-  Without a settings folder (`<PREFIX>_CONFIG_DIR` set empty) a fresh token is printed on stderr.
-- **Clients:** `<cli> run --connect` and `<cli> mcp --connect` send
-  `<PREFIX>_CONTROL_TOKEN` if set, else the token in that file for the port they connect to, and
+  Without a settings folder (`CHROMAFORGE_CONFIG_DIR` set empty) a fresh token is printed on stderr.
+- **Clients:** `chromaforge-cli run --connect` and `chromaforge-cli mcp --connect` send
+  `CHROMAFORGE_CONTROL_TOKEN` if set, else the token in that file for the port they connect to, and
   report a refused token as such. [`docs/showcase/run.py`](showcase/run.py) does the same.
   Implementation: `crates/engine/src/control_auth.rs`.
 
@@ -82,13 +79,13 @@ mode ([mcp.md](mcp.md)) is a thin layer over this channel. Implementation:
 
 ## Isolated automation profiles
 
-Set `<PREFIX>_CONFIG_DIR` to a fresh directory to isolate UI preferences, app logs, the emergency
+Set `CHROMAFORGE_CONFIG_DIR` to a fresh directory to isolate UI preferences, app logs, the emergency
 panic log, the GPU initialization marker, camera profiles and default model folders. The nonempty
 value is used as the complete settings directory. Unset retains the normal platform paths; an explicit
 empty value disables the settings directory, while the emergency panic log retains its system-temp path.
 Explicit model-directory environment variables still take precedence over their defaults.
 Also pass `--library DIR` with a separate scratch library: the configuration override does not change
-the default photo-library location. Do not use `--memory` or `<PREFIX>_NO_PREFS` when testing persistence.
+the default photo-library location. Do not use `--memory` or `CHROMAFORGE_NO_PREFS` when testing persistence.
 
 A native acceptance run must reject the stderr message `rendering headlessly`: `ui.screenshot`
 automatically uses the CPU fallback after two seconds without a presented frame. That fallback is useful
@@ -160,7 +157,7 @@ raws with colour matrices — in the file (DNG) or measured for the camera model
 reads the file's as-shot white; rendered files and raws without matrices use a relative scale
 whose 6500 K / 0 is the as-shot look (the Edit panel shows it as −100..+100). The stored `wb` of such a Kelvin raw
 says `"scale": "kelvin"`; a partial settings JSON given to `develop.merge`, to a preset's `wb`, or to
-`<cli> render --settings` and which sets `temp` / `tint` **without** `scale` keeps the relative meaning it
+`chromaforge-cli render --settings` and which sets `temp` / `tint` **without** `scale` keeps the relative meaning it
 always had (6500 = as shot) on every raw, so agents that mean Kelvin on a Kelvin raw pass `"scale": "kelvin"` or use
 `develop.set` / `develop.wb`. A partial that names only one of `temp` / `tint` is resolved against the photo
 (issue #2910): the photo's white balance is first brought onto the partial's scale with the photo's own as-shot
@@ -238,8 +235,8 @@ after an update; `done`/`total` are bytes in its `backup` phase and photos in `w
 
 With Settings ▸ General ▸ At launch set to Ask me (`ui.set {"settings": {"atLaunch": "ask"}}`; `"last"`, the
 default, opens the last library), or Alt/Option held during the first 2 s after the window appears, the desktop app
-shows a window listing the recent libraries (issue #1290). `--library` and `<PREFIX>_LIBRARY` skip it, and so does
-`--memory`; `<cli>` never shows it. `ui.inspect` → `libraryProblem.chooser` is `{libraries: [{path,
+shows a window listing the recent libraries (issue #1290). `--library` and `CHROMAFORGE_LIBRARY` skip it, and so does
+`--memory`; `chromaforge-cli` never shows it. `ui.inspect` → `libraryProblem.chooser` is `{libraries: [{path,
 lastOpened, available, checking, reason}], selected, libraryOpen}` (else `null`; `libraryOpen: true` when it was opened
 over the last library with Alt). Each library is checked read-only on a worker thread of its own, never on the UI
 thread (the folder and its catalog file are looked at, never locked or written, so a library another program has
@@ -364,8 +361,8 @@ lcc-cli run --connect 127.0.0.1:7980 develop.adjust control=light.exposure delta
 
 For MCP, use `lcc-cli mcp --connect 127.0.0.1:7980`: `run_command` reaches the commands above,
 `list_controls` / `set_develop` provide slider helpers, and `resources/read` polls
-`<scheme>://library`, `<scheme>://photo/active`, `<scheme>://develop/active` and
-`<scheme>://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine
+`chromaforge://library`, `chromaforge://photo/active`, `chromaforge://develop/active` and
+`chromaforge://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine
 session; use connect mode for feedback from edits in the desktop app.
 
 ## Headless rendering (no window, no GPU)
@@ -377,15 +374,15 @@ scissor clipping as egui's GPU backends, so the image matches the window (minus 
 - **In the running app:** `{"method": "ui.screenshot", "params": {"path": "a.png", "headless": true}}`.
   The UI is drawn into an offscreen context from the app's logic tick, which keeps running when the
   window is occluded or the display sleeps/locks. Windowed screenshots fall back to this after 2 s.
-- **Without any app window:** `<cli> snapshot` runs a whole app session headlessly.
+- **Without any app window:** `chromaforge-cli snapshot` runs a whole app session headlessly.
   Photo development also defaults to the CPU, so the initial frames do not discover a GPU adapter
-  or load a graphics driver. `<PREFIX>_GPU=1` does not opt snapshots back into GPU rendering.
+  or load a graphics driver. `CHROMAFORGE_GPU=1` does not opt snapshots back into GPU rendering.
   This applies only to the snapshot session: even `--library DIR` leaves the desktop app's saved
   `ui.json` preferences untouched. It answers the same control requests (same handler) from a JSON-lines script:
 
 ```text
-<cli> snapshot --demo -o grid.png --size 1600x1000 [--scale 2]
-<cli> snapshot --library DIR --script tour.jsonl -o shot.png
+chromaforge-cli snapshot --demo -o grid.png --size 1600x1000 [--scale 2]
+chromaforge-cli snapshot --library DIR --script tour.jsonl -o shot.png
 ```
 
 Headless screenshot dimensions must be finite and at least one logical point, with a finite,

@@ -81,7 +81,7 @@ Upstream may still want our generic fixes. That is optional now and doesn't depe
   upstream doesn't read: on the upstream branch, move its lines into upstream's `docs/whats-new.md` by hand.
 - **`cargo xtask shared-check [--strict]`** lists commits since the last merge that change shared paths without an
   `UPSTREAM-PR:` line. It is no longer a `ci` step (most fork changes now stay in the fork); run it when choosing
-  what to offer upstream. [`upstream-candidates.md`](upstream-candidates.md) lists earlier candidates.
+  what to offer upstream.
 
 ## Notes
 

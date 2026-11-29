@@ -35,7 +35,7 @@ issue. A checklist row with no issue is named in the PR title instead.
 - **One task id per commit**, with the docs it moves (parity-checklist rows, gaps entry, ROADMAP/target-app-parity
   numbers) in the same commit.
 - **Manual:** a user-visible change (feature, menu item, setting, shortcut, default, platform, screenshot) updates the
-  matching page in `docs/manual-site/src/content/docs/` and/or `docs/manual/` in the same commit; see
+  matching page in `docs/manual-site/src/content/docs/` in the same commit; see
   [`docs/manual-site/AUTHORING.md`](docs/manual-site/AUTHORING.md). The PR says which pages, or "none".
 - **Release notes:** user-visible changes add `docs/whats-new/<date>-<slug>.md` (+ `docs/changelog/unreleased/…`);
   the READMEs there say how.
@@ -43,7 +43,7 @@ issue. A checklist row with no issue is named in the PR title instead.
   What may be read: [`AGENTS.md`](AGENTS.md) → third-party policy.
 - **Assets:** every image/icon/font gets an [`assets/ATTRIBUTION.md`](assets/ATTRIBUTION.md) entry in the same
   commit. New fonts go to [craft-fonts](https://github.com/storytold/craft-fonts), not here.
-- **Licence:** contributions are offered under the licence of the code you change — `MIT OR GPL-3.0-or-later`
+- **Licence:** contributions are offered under the licence of the code you change — `GPL-3.0-or-later OR MIT`
   (default; GPL-3.0-or-later share-alike welcome, [`LICENSE-GPL-3.0.txt`](LICENSE-GPL-3.0.txt)); `crates/segment` +
   `crates/fetch` also offer Apache-2.0.
 - CI is maintainer-run; a fork PR's result can come back hours after push.

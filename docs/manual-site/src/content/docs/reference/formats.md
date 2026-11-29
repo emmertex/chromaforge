@@ -34,4 +34,4 @@ sidebar:
 - **Preview only** (embedded JPEG): Phase One IIQ, Sigma X3F, some CR3 variants, NEF lossy-after-split, a few older bodies. The grid marks them; reload re-checks them after an update.
 - **Colour**: each raw starts from a fit to its own camera JPEG, a bundled profile (11 so far), spectral matrices or the public dcraw matrices (about 550 older models) and LibRaw matrices for about 400 newer ones. Measured camera calibration is still partial; see [What is not built yet](../not-built/).
 - **Lenses**: corrections from the file (DNG opcodes, Panasonic and Leica, several Sony and Nikon) and a user-supplied lensfun-format database. No bundled lens database yet.
-- **Your own profiles**: import `.dcp` camera profiles you own; `<cli> camdb show MAKE MODEL` prints the entry a camera uses.
+- **Your own profiles**: import `.dcp` camera profiles you own; `chromaforge-cli camdb show MAKE MODEL` prints the entry a camera uses.

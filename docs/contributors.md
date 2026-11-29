@@ -1,8 +1,5 @@
 # Contributor credits
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 The contributor records credit everyone who contributed to the app, and the AI models named in
 `Co-Authored-By` trailers. This page is the decision.
 
@@ -19,7 +16,7 @@ The contributor records credit everyone who contributed to the app, and the AI m
 
 ## In the app
 
-- Since 2026-11-15 the app no longer shows these lists: Help ▸ About <app> shows only the app's
+- Since 2026-11-15 the app no longer shows these lists: Help ▸ About Chromaforge shows only the app's
   name, version, licences and links. The files are kept up to date for the repository's own
   credits.
 

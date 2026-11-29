@@ -251,10 +251,10 @@ fn is_rendered_doc(root: &Path, path: &str) -> bool {
     path.ends_with(".md") && root.join(format!("{path}.in")).is_file()
 }
 
-/// Markdown docs may name the product by its display name (maintainer decision 2026-10-25: docs say the
-/// fork's name literally); binary names, the env prefix and legacy names stay out of them.
+/// Markdown docs may name the product by its current names (display name 2026-10-25; binary, CLI and env prefix
+/// 2026-11-30: docs write them literally, no placeholders); legacy names stay out of them.
 fn doc_may_name(path: &str, what: &str) -> bool {
-    (path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".md.in")) && what == "display_name"
+    (path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".md.in")) && matches!(what, "display_name" | "binary" | "env_prefix")
 }
 
 pub fn is_allowed(path: &str) -> bool {
@@ -649,11 +649,12 @@ settings_dirs = ["A", "B"]
     }
 
     #[test]
-    fn docs_may_use_the_display_name_only() {
+    fn docs_may_use_current_names_only() {
         assert!(doc_may_name("docs/pipeline.md", "display_name"));
         assert!(doc_may_name("README.md", "display_name"));
         assert!(doc_may_name("README.md.in", "display_name"));
-        assert!(!doc_may_name("docs/pipeline.md", "binary"));
+        assert!(doc_may_name("docs/pipeline.md", "binary"));
+        assert!(doc_may_name("docs/pipeline.md", "env_prefix"));
         assert!(!doc_may_name("docs/pipeline.md", "legacy name"));
         assert!(!doc_may_name("crates/engine/src/lib.rs", "display_name"));
         assert!(!doc_may_name("crates/ui-egui/i18n/en.ftl", "display_name"));

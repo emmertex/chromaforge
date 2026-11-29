@@ -111,7 +111,7 @@ comparison of the services needs the user's keys and test crops.
 
 1. Create an API key in your account with the provider (Settings ▸ Generative Fill ▸ *Get an API key*).
 2. Paste it in Settings ▸ Generative Fill and click **Save Key**. Or set
-   `<PREFIX>_GENFILL_<PROVIDER>_KEY` (e.g. `<PREFIX>_GENFILL_OPENAI_KEY`) before starting Chromaforge.
+   `CHROMAFORGE_GENFILL_<PROVIDER>_KEY` (e.g. `CHROMAFORGE_GENFILL_OPENAI_KEY`) before starting Chromaforge.
 3. The first Generate with a provider opens a short dialog: the crop that will be uploaded (the
    area to fill lightly tinted), its size and the cost ("About $0.20, billed to your OpenAI
    account"), with **Generate** and **Cancel**. What the provider does with uploads, its
@@ -162,7 +162,7 @@ part of its data, so a slow upload could repeat bytes inside an encrypted record
 The sockets are non-blocking now (a send that can't go out sends nothing), tested against a local TLS server
 that reads slowly.
 
-Keys are kept in `genfill-keys.json` in Chromaforge's settings folder (`<settings_dir>` (per OS) on
+Keys are kept in `genfill-keys.json` in Chromaforge's settings folder (`Chromaforge` (per OS) on
 Windows, macOS and Linux),
 written with owner-only permissions on macOS and Linux. They are never in the catalog, XMP, exports
 or logs, never returned by a command (`genfill.providers` shows where a key comes from and its last
@@ -261,9 +261,9 @@ genfill_check` with `GENFILL_REAL=1` repeats such a test (each run is a paid req
 
 ### Trying it without an account
 
-`<cli> genfill-mock --port 18510` serves the four providers' request and response shapes on
+`chromaforge-cli genfill-mock --port 18510` serves the four providers' request and response shapes on
 127.0.0.1 and fills holes with Chromaforge's own content-aware fill. Start Chromaforge with
-`<PREFIX>_GENFILL_MOCK=http://127.0.0.1:18510`, save any key, and Generate goes to the mock. Only
+`CHROMAFORGE_GENFILL_MOCK=http://127.0.0.1:18510`, save any key, and Generate goes to the mock. Only
 loopback addresses are accepted there, so a key can't be sent elsewhere by mistake.
 
 ## Commands

@@ -249,7 +249,7 @@ An intake PR merges when it is reviewed and its checks are green, in any order w
 for a release, as the last merge before the changelog is gathered; in practice every round merged within hours, and
 a round takes long enough that other work always lands meanwhile.) The full CI run before a release covers whatever
 rounds have landed since the last one, and the release notes name their upstream PRs
-([`docs/releasing.md`](releasing.md), step 2). Each merge into `main` leaves an open intake PR behind (branches must be
+([`docs/release-process.md`](release-process.md), step 2). Each merge into `main` leaves an open intake PR behind (branches must be
 up to date): merge `origin/main` into it when it is next to merge and re-run the fast checks; never rebase a shared
 branch.
 

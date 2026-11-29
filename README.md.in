@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-blue"></a>
+  <a href="LICENSE-GPL-3.0.txt"><img alt="Licence: GPL-3.0-or-later or MIT" src="https://img.shields.io/badge/licence-GPL--3.0--or--later%20%7C%20MIT-blue"></a>
   <img alt="Rust" src="https://img.shields.io/badge/built_with-Rust-orange">
   <img alt="Platforms: macOS, Windows, Linux, web, Android" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20web%20%7C%20Android-lightgrey">
 </p>
@@ -19,7 +19,7 @@
   <a href="{{website}}download/"><b>Download</b></a> ·
   <a href="#features">Features</a> ·
   <a href="#install">Install</a> ·
-  <a href="docs/manual/README.md">Manual</a> ·
+  <a href="{{website}}">Manual</a> ·
   <a href="ROADMAP.md">Roadmap</a> ·
   <a href="#licence-and-credits">Licence</a>
 </p>
@@ -41,7 +41,7 @@ UI, the CLI, a control channel and an MCP server all share.
 - **Local-first:** no account, no cloud, no telemetry, no subscription. The network is used only for things you turn on.
 - **Non-destructive:** originals are never touched; edits live in the catalog and, if you like, in XMP sidecars.
 - **Drivable end to end by AI agents** over MCP, with undo for everything they do.
-- **Open source** (MIT). Chromaforge is a fork of an open-source project; its copyright notices are kept in [NOTICE](NOTICE)
+- **Open source** (GPL-3.0-or-later, or MIT at your option). Chromaforge is a fork of an open-source project; its copyright notices are kept in [NOTICE](NOTICE)
   and [LICENSE](LICENSE).
 
 ## Contents
@@ -49,8 +49,7 @@ UI, the CLI, a control channel and an MCP server all share.
 - [Features](#features): [modules](#seven-modules-one-catalog) · [editing](#editing) · [masking](#masking) ·
   [library & culling](#library-and-culling) · [video](#video) · [beyond the darkroom](#beyond-the-darkroom)
 - [Install](#install) · [Keyboard](#keyboard) · [Licence and credits](#licence-and-credits)
-- [Manual](docs/manual/README.md): [building from source and contributing](docs/manual/build-and-contribute.md) ·
-  [agents, MCP, performance and feature status](docs/manual/agents-and-status.md) ·
+- [Manual]({{website}}): [contributing](CONTRIBUTING.md) ·
   [roadmap](ROADMAP.md)
 
 # Features
@@ -147,7 +146,7 @@ Clips live in the same library as your photos. MP4, MOV, MKV, WebM, MPEG-TS and 
 ProRes, DNxHR, APV or MPEG-2 decode in pure Rust. Play a clip in the loupe (<kbd>Space</kbd>, <kbd>←</kbd> /
 <kbd>→</kbd> for single frames), drag the trim handles, pick the poster frame the grid shows, and capture any frame as
 a photo. The Light and Color controls (and presets that use only them) grade every frame. Export writes H.264 MP4 or
-ProRes MOV with the trim, the grade and the sound (graded on the GPU for H.264); `<cli> render clip.mov -o out.mp4 --trim 2,8` does the same from
+ProRes MOV with the trim, the grade and the sound (graded on the GPU for H.264); `chromaforge-cli render clip.mov -o out.mp4 --trim 2,8` does the same from
 the command line. Interlaced H.264 (AVCHD 1080i) is deinterlaced. Masks, spot removal, lens corrections and crop don't apply to video.
 See [docs/video.md](docs/video.md).
 
@@ -171,19 +170,19 @@ See [docs/video.md](docs/video.md).
 
 Not sure which file you need? The [Download page]({{website}}download/) picks the right
 one for your computer. Release builds are listed on the project's releases page. `<ver>` in the file names is the version number,
-`<binary>`/`<cli>` are the brand binary names, and `SHA256SUMS.txt` lists a checksum for every file. Build them yourself
+`chromaforge`/`chromaforge-cli` are the brand binary names, and `SHA256SUMS.txt` lists a checksum for every file. Build them yourself
 with `cargo xtask package`.
 
 ### Windows
 
 | Build | Installer | Portable |
 |---|---|---|
-| x64 (64-bit Intel/AMD) | `<binary>-<ver>-windows-x64.msi` | `<binary>-<ver>-windows-x64-portable.zip` |
-| arm64 (Snapdragon and other ARM PCs) | `<binary>-<ver>-windows-arm64.msi` | `<binary>-<ver>-windows-arm64-portable.zip` |
+| x64 (64-bit Intel/AMD) | `chromaforge-<ver>-windows-x64.msi` | `chromaforge-<ver>-windows-x64-portable.zip` |
+| arm64 (Snapdragon and other ARM PCs) | `chromaforge-<ver>-windows-arm64.msi` | `chromaforge-<ver>-windows-arm64-portable.zip` |
 
-The installers and executables are not code-signed, so Windows SmartScreen may warn the first time you run them (More info ▸ Run anyway). The installer asks where to install (`C:\Program Files\<app>` by
+The installers and executables are not code-signed, so Windows SmartScreen may warn the first time you run them (More info ▸ Run anyway). The installer asks where to install (`C:\Program Files\Chromaforge` by
 default; upgrades stay in the folder you chose) and ends on a page confirming the app was installed, with an
-option to start it. For unattended installs: `msiexec /i <binary>-<ver>-windows-x64.msi /qn INSTALLFOLDER="D:\Apps\<app>\"`.
+option to start it. For unattended installs: `msiexec /i chromaforge-<ver>-windows-x64.msi /qn INSTALLFOLDER="D:\Apps\Chromaforge\"`.
 
 **Update or uninstall asks for an old `.msi`, or stops with error 1612 or 1714?** Windows removes the installed version
 with its own cached copy of that version's installer; if the copy is gone, it asks for the original file and stops
@@ -197,19 +196,19 @@ message.
 
 | Build | File | Notes |
 |---|---|---|
-| App, Apple silicon | `<binary>-<ver>-macos-arm64.dmg` | Not signed or notarized: macOS asks you to allow it on first open ([how](docs/manual/getting-started.md#install)) |
-| App, Intel | `<binary>-<ver>-macos-x64.dmg` | As above |
-| Command-line tool | inside the app: `<app>.app/Contents/MacOS/<cli>` | Updates with the app; to run it from Terminal, link it onto `PATH` ([how](docs/manual/getting-started.md#install)) |
+| App, Apple silicon | `chromaforge-<ver>-macos-arm64.dmg` | Not signed or notarized: macOS asks you to allow it on first open ([how]({{website}}start/install/)) |
+| App, Intel | `chromaforge-<ver>-macos-x64.dmg` | As above |
+| Command-line tool | inside the app: `Chromaforge.app/Contents/MacOS/chromaforge-cli` | Updates with the app; to run it from Terminal, link it onto `PATH` ([how]({{website}}start/install/)) |
 
 ### Linux
 
 | Format | x86_64 | Notes |
 |---|---|---|
-| AppImage | `<binary>-<ver>-linux-x86_64.AppImage` | Runs anywhere; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
-| Flatpak | `<binary>-<ver>-linux-x86_64.flatpak` | Sandboxed; `flatpak install --user <file>` |
-| Debian/Ubuntu | `<binary>-<ver>-linux-x86_64.deb` | |
-| Fedora/RHEL/openSUSE | `<binary>-<ver>-linux-x86_64.rpm` | |
-| Tarball | `<binary>-<ver>-linux-x86_64.tar.gz` | Unpack anywhere |
+| AppImage | `chromaforge-<ver>-linux-x86_64.AppImage` | Runs anywhere; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
+| Flatpak | `chromaforge-<ver>-linux-x86_64.flatpak` | Sandboxed; `flatpak install --user <file>` |
+| Debian/Ubuntu | `chromaforge-<ver>-linux-x86_64.deb` | |
+| Fedora/RHEL/openSUSE | `chromaforge-<ver>-linux-x86_64.rpm` | |
+| Tarball | `chromaforge-<ver>-linux-x86_64.tar.gz` | Unpack anywhere |
 
 Linux ARM64 (aarch64) builds are paused; `packaging/linux/package.sh aarch64` still builds one locally.
 
@@ -246,9 +245,9 @@ Install from the release's APKs:
 
 | Build | File | Notes |
 |---|---|---|
-| Phones and tablets (arm64) | `<binary>-<ver>-android-arm64-v8a.apk` | Sideload: allow installs from your browser or file manager, then open the file |
-| Emulator and Chromebooks (x86_64) | `<binary>-<ver>-android-x86_64.apk` | |
-| Play Store bundle | `<binary>-<ver>-android-arm64-v8a-x86_64.aab` | For Play Console uploads, not for installing |
+| Phones and tablets (arm64) | `chromaforge-<ver>-android-arm64-v8a.apk` | Sideload: allow installs from your browser or file manager, then open the file |
+| Emulator and Chromebooks (x86_64) | `chromaforge-<ver>-android-x86_64.apk` | |
+| Play Store bundle | `chromaforge-<ver>-android-arm64-v8a-x86_64.aab` | For Play Console uploads, not for installing |
 
 Android 9 or newer. Until a release signing key is set up, the APKs carry a test signature: they install, but a
 build signed with the release key later will need the test build uninstalled first.
@@ -257,7 +256,7 @@ build signed with the release key later will need the test build uninstalled fir
 
 | Build | File | Notes |
 |---|---|---|
-| Static site | `<binary>-web-<ver>.zip` | Runs in a modern browser; host it on any static server |
+| Static site | `chromaforge-web-<ver>.zip` | Runs in a modern browser; host it on any static server |
 
 
 ## Keyboard
@@ -280,8 +279,8 @@ Settings → Shortcuts → Keymap switches to the *Alternative* set.
 
 ## Licence and credits
 
-The app is licensed under the [MIT License](LICENSE), except `crates/segment` and `crates/fetch`, which are
-Apache-2.0 only. It is a fork of an open-source project; that project's copyright notices and required
+The app is licensed under the [GNU GPL v3 or later](LICENSE-GPL-3.0.txt), or, at your option, the [MIT License](LICENSE).
+`crates/segment` and `crates/fetch` are also available under Apache-2.0. It is a fork of an open-source project; that project's copyright notices and required
 third-party notices are in [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 Privacy: the app collects no data; see [PRIVACY.md](PRIVACY.md).

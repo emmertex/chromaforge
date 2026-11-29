@@ -1,15 +1,15 @@
 # Diagnostics recorder
 
 `crates/diag` (`lcc-diag`, layer L0) answers one question: *what was this process doing when it hung, was killed,
-ran out of memory or panicked?* It is off unless `<PREFIX>_DIAG` is set, writes only to a local folder, and sends
+ran out of memory or panicked?* It is off unless `CHROMAFORGE_DIAG` is set, writes only to a local folder, and sends
 nothing anywhere (issue #1363).
 
 ## Turning it on
 
 | Variable | Meaning |
 |---|---|
-| `<PREFIX>_DIAG` | Levels to record. A bare level sets every subsystem, `name=level` overrides one; order doesn't matter and the last entry for a subsystem wins. Words are not case-sensitive. `1`, `on`, `true` and `yes` mean `normal`; `0`, `off`, `false` and `no` mean off; unset, empty, or a list that records nothing (`off`, `off,probe=0`) leaves the recorder off. |
-| `<PREFIX>_DIAG_DIR` | Where the files go. Default: `diag/` in the settings folder (the one `<PREFIX>_CONFIG_DIR` and portable mode choose). Set but empty: no folder. |
+| `CHROMAFORGE_DIAG` | Levels to record. A bare level sets every subsystem, `name=level` overrides one; order doesn't matter and the last entry for a subsystem wins. Words are not case-sensitive. `1`, `on`, `true` and `yes` mean `normal`; `0`, `off`, `false` and `no` mean off; unset, empty, or a list that records nothing (`off`, `off,probe=0`) leaves the recorder off. |
+| `CHROMAFORGE_DIAG_DIR` | Where the files go. Default: `diag/` in the settings folder (the one `CHROMAFORGE_CONFIG_DIR` and portable mode choose). Set but empty: no folder. |
 
 Levels, least verbose first: `critical` (a step that runs once per user action and matters after a kill, and panics:
 written to disk at once), `normal` (stages and per-batch steps), `detail` (work that runs after every command),
@@ -21,7 +21,7 @@ Subsystems: `app` (the recorder itself: start, panics, configuration), `import` 
 `probe` (reading files before an import, a reload, a recheck or reading originals), `commit` (a Lightroom catalog
 import's commit and its stages), `catalog` (writing the library after a command).
 
-A run that keeps no settings (`--memory`, `--demo`, `<PREFIX>_NO_PREFS`) records only when `<PREFIX>_DIAG_DIR` names a
+A run that keeps no settings (`--memory`, `--demo`, `CHROMAFORGE_NO_PREFS`) records only when `CHROMAFORGE_DIAG_DIR` names a
 folder. `--version` and `--help` record nothing. The app and the CLI log where they record, or why they don't
 (no folder, a folder that can't be created).
 

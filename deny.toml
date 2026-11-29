@@ -1,8 +1,8 @@
 # `cargo deny check licenses` (run by `cargo xtask ci` and the CI workflow): only licences the project accepts may
 # reach the build (licence policy in AGENTS.md, maintainer decisions 2026-11-05 and 2026-11-10): anything that allows
 # derivatives, redistribution and commercial use — permissive licences and GPL/LGPL/AGPL share-alike alike. MPL and
-# CC BY-NC/ND ("non-commercial", "no derivatives") stay out. The workspace crates are MIT OR GPL-3.0-or-later;
-# crates/segment and crates/fetch are Apache-2.0 OR GPL-3.0-or-later (all allowed below).
+# CC BY-NC/ND ("non-commercial", "no derivatives") stay out. The workspace crates are GPL-3.0-or-later OR MIT;
+# crates/segment and crates/fetch are GPL-3.0-or-later OR Apache-2.0 (all allowed below).
 
 [graph]
 all-features = true

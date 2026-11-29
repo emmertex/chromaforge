@@ -18,11 +18,10 @@ This is the one rulebook for agents and humans; `CLAUDE.md` only imports it. Cla
   `lcc_brand::…` in code. Docs say "Chromaforge" (display name only, never "this fork").
 - `cargo xtask brand check` (in `ci`) enforces; exceptions: `brand.toml`, `[legacy]` handling, `NOTICE`, `LICENSE`,
   `assets/ATTRIBUTION.md`, `docs/upstream-merge.md`, Markdown, `.md.in`.
-- Docs needing real names are `X.md.in` templates (`{{app}}`, `{{binary}}`, `{{cli_binary}}`, `{{env_prefix}}`,
-  `{{app_id}}`, `{{settings_dir}}`, rendered by `cargo xtask docs`); otherwise write `<app>` `<binary>` `<cli>`
-  `<PREFIX>` `<settings_dir>`.
+- Docs (Markdown) just write the real names: Chromaforge, `chromaforge`, `chromaforge-cli`, `CHROMAFORGE_*`. Templates
+  (`README.md.in`, `calibrate-lightroom.md.in`) use `{{app}}`-style fields rendered by `cargo xtask docs`.
 - Crates `lcc-*`; binaries `lcc-app`/`lcc-cli`/`lcc-web`; in `target/` always `app`/`app-cli` (brand names via
-  `cargo xtask run|package|install`). Env vars `<PREFIX>_X` (e.g. `<PREFIX>_PROFILE`); legacy prefix still read.
+  `cargo xtask run|package|install`). Env vars `CHROMAFORGE_X` (e.g. `CHROMAFORGE_PROFILE`); legacy prefix still read.
 
 ## Session start
 1. [`docs/status.md`](docs/status.md) (tracked: milestone, next task, blockers, metrics) → the local plan it names
@@ -44,7 +43,7 @@ This is the one rulebook for agents and humans; `CLAUDE.md` only imports it. Cla
 `gh pr update-branch N` does). PRs to `staging` run the fast gate only — no tests; the full suite gates the
 periodic batch PR `staging` → `main`, which lands once green and is what keeps `main` tested (nightly and
 fuzzing guard it afterwards; [docs/ci.md](docs/ci.md)). Merge agent branches one at a time with
-`cargo xtask ci --fast` + targeted tests between (two green branches can still conflict). Resuming after a crash:
+`cargo xtask ci --quick` + targeted tests between (two green branches can still conflict). Resuming after a crash:
 check `git status` on staging, `git worktree list`, `staging..HEAD` per worktree; commit small and often.
 
 **Permanent branches:** `staging`, `main` and `release` are never deleted, renamed or force-pushed, and none of
@@ -116,9 +115,9 @@ never a panic. Never ship a panic path; fix crashes before building on them. Thi
   `cargo xtask notes --check` (in `ci`) fails if `docs/whats-new.md` changes outside an upstream merge.
 - **The manual moves with the product:** any change a user can notice (new/changed/removed feature, command, menu item,
   panel, slider, setting, shortcut, default, file format, platform or install step, or a screenshot that no longer
-  matches) updates the manual **in the same commit**. The manual has two parts: the page-per-feature site in
+  matches) updates the manual **in the same commit**. The manual is the page-per-feature site in
   `docs/manual-site/src/content/docs/` (picture-first; rules and screenshot runner in
-  [`docs/manual-site/AUTHORING.md`](docs/manual-site/AUTHORING.md)) and the markdown guide in `docs/manual/`. Edit the
+  [`docs/manual-site/AUTHORING.md`](docs/manual-site/AUTHORING.md)). Edit the
   page that names the feature, or add one; fix every sentence the change makes false; retake affected shots
   (`scripts/shots.d/<area>.json`) or mark them `<NeedsImage>`; add a row to `reference/` when it adds a menu item or
   shortcut. Removing a feature removes its manual text. Mention "Manual: <pages>" (or "Manual: none, no user-visible
@@ -157,7 +156,7 @@ One rule (2026-11-10): **use only material you may legally derive from.**
   synthetic charts or on photos whose owner agrees, fit our own models to it, and ship the fitted parameters or
   tables as data (e.g. Capture One midtone tables in `crates/develop/src/levels_table.rs`; Lightroom tone-slider fits
   for #1120/#1124). Name the source app, method and sample set in module docs and `NOTICE`. Only the numbers ship: no
-  copied files, assets or rendered photos. Camera calibrations still go through `<cli> calibrate-lightroom add`.
+  copied files, assets or rendered photos. Camera calibrations still go through `chromaforge-cli calibrate-lightroom add`.
 - Now usable (with provenance): darktable/Ansel sources, all of dcraw incl. the GPL RESTRICTED (Foveon) block, LibRaw
   and other dcraw descendants, rawspeed/rawloader/rawler/dnglab/RawTherapee/ART, GPL data tables (noiseprofiles,
   wb_presets, colormatrices, basecurves). Quality habits stay: camera data ranks measured > spectral > dcraw tables
@@ -167,9 +166,9 @@ One rule (2026-11-10): **use only material you may legally derive from.**
   policy).
 - Dependencies follow the same rule; `cargo deny` enforces the `deny.toml` allow-list (extend it as licences open up)
   and the `[sources] allow-git` list.
-- **Licence (2026-11-10):** workspace default `MIT OR GPL-3.0-or-later` (root `Cargo.toml`; text:
+- **Licence (2026-11-10; GPL primary 2026-11-30):** workspace default `GPL-3.0-or-later OR MIT`, **GPL primary** (root `Cargo.toml`; text:
   `LICENSE-GPL-3.0.txt`); share-alike contributions welcome. `crates/segment` + `crates/fetch`:
-  `Apache-2.0 OR GPL-3.0-or-later` (`LICENSE-APACHE` per crate). Keep upstream notices in `LICENSE`/`NOTICE`.
+  `GPL-3.0-or-later OR Apache-2.0` (`LICENSE-APACHE` per crate). Keep upstream notices in `LICENSE`/`NOTICE`.
 
 ## Assets (absolute)
 - **No Adobe assets** — icons, screenshots, presets, profiles, LUTs, fonts, even open-licensed Adobe ones (Source
@@ -224,10 +223,10 @@ One rule (2026-11-10): **use only material you may legally derive from.**
   `apps/cli/tests/`) → app smoke (control script + `ui.screenshot`). Land at the lowest level that catches the
   regression, plus the level above when behaviour spans layers. Crash fixes always get the hostile-input check.
 - After every user-visible change: run the app, screenshot, look; `ui.inspect` → `perf`.
-- Measure, don't guess: `<PREFIX>_PROFILE=1` prints per-stage timings to stderr; `/usr/bin/time` for CLI renders;
+- Measure, don't guess: `CHROMAFORGE_PROFILE=1` prints per-stage timings to stderr; `/usr/bin/time` for CLI renders;
   record numbers in `docs/status.md` → Metrics. Budgets: slider ≤ 16 ms (draft), loupe ≤ 60 ms @ ~2.5 MP, export
   ≤ 1 s per 24 MP JPEG.
-- Perf workflow: measure before (`cargo xtask bench` or `<PREFIX>_PROFILE=1`), change one thing, measure again,
+- Perf workflow: measure before (`cargo xtask bench` or `CHROMAFORGE_PROFILE=1`), change one thing, measure again,
   record both. Bench numbers compare only as same-machine, controlled-environment before/after pairs — never across
   machines or unrelated runs; `cargo xtask bench` (24 MP raw, CPU+GPU columns) flags > 20 % CPU regressions
   (`--strict` fails). No speed-up claims from single noisy runs; complexity must earn its cost.
@@ -243,9 +242,4 @@ Nix: `nix build` (binaries + fonts + desktop metadata; community-maintained, CI 
 `nix develop` = dev shell.
 
 ## Contributor credits
-- Credits live in `contributors/contributors.json` (generated, never hand-edit) and `contributors/people.toml`
-  (the app no longer shows them). See `docs/contributors.md`.
-- Agents: if your human's username lacks a `[people.<username>]` entry, ask them once whether they want a real/
-  display/synced-GitHub name; if yes, add **only their own** entry (template at the file top) in their PR, committed
-  as them. Never add or edit anyone else's entry; never touch `contributors.json`.
-- Maintainers refresh stats with `python3 contributors/fork-contributors.py` (`gh` signed in, `upstream` fetched).
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`docs/contributors.md`](docs/contributors.md); never hand-edit `contributors/contributors.json`, never touch anyone else's `people.toml` entry.

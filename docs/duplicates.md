@@ -1,7 +1,5 @@
 # Duplicate Finder
 
-> Names in angle brackets (`<app>`, `<cli>`, …) are the values set in [`brand.toml`](../brand.toml).
-
 Library ▸ Find Duplicates… (issue #1107) finds the photos that are copies of one another across the
 whole library, so the re-imported, resized or renamed copies can be cleaned out while the best copy
 of each stays. What it finds, and what the window's buttons do:
@@ -36,7 +34,7 @@ of each stays. What it finds, and what the window's buttons do:
 
 The same scan is the `library.findDuplicates` command (`{similar?: true}`), which returns the groups
 with each photo's id, name, path, resolution, file size and import date for the control channel and
-MCP; the CLI renders it through `<cli> mcp` or a control script like any other command. Not in the
+MCP; the CLI renders it through `chromaforge-cli mcp` or a control script like any other command. Not in the
 web build: the similar scan reads the photos' files.
 
 ## What is deliberately not there

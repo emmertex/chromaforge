@@ -24,7 +24,6 @@ mod package_size;
 mod parity;
 mod quarantine;
 mod rename;
-mod shortcuts;
 mod skip_gate;
 mod stats;
 mod update_key;
@@ -85,7 +84,6 @@ commands:
                   every egui window in crates/ui-egui/src is listed in crates/ui-egui/windows.json as a
                   modal or an exception with its reason, and every entry still has its window (in ci)
   deny            cargo deny check licenses sources (deny.toml), skipped with a message if cargo-deny is missing
-  shortcuts       regenerate docs/manual/keyboard-shortcuts.md from the command registry (builds lcc-cli)
   docs [--check]  render README.md.in and docs/**/*.md.in ({{app}}, {{binary}}, … from brand.toml) into
                   the .md next to each; --check fails when one is out of date
   install [--prefix DIR] [--skip-build]
@@ -166,7 +164,7 @@ commands:
                   nothing else): new writes a private key to FILE (outside the repository) and prints
                   the public key for brand.toml [updates]; sign writes FOLDER/SHA256SUMS.txt.sig (key
                   from FILE or $UPDATE_SIGNING_KEY); verify checks it and the files present against
-                  brand.toml (docs/releasing.md)
+                  brand.toml (docs/release-process.md)
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
   raw-frame [--json] FILE…
                   measure where each raw's embedded camera JPEG sits in its sensor data, which edge bands hold no
@@ -218,7 +216,6 @@ fn main() -> ExitCode {
         Some("shared-check") => upstream::shared_check(&root(), &rest, false),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("update-key") => update_key::run(&root(), &rest),
-        Some("shortcuts") => shortcuts::run(&root()),
         Some("raw-frame") => cmd_raw_frame(&rest),
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");

@@ -82,10 +82,10 @@ import { Aside } from '@astrojs/starlight/components';
 ## From a script
 
 ```sh
-<cli> quality-scan --library ~/Pictures/MyLibrary --accepted 75 --rejected 20 --apply-flags
-<cli> quality-scan --library ~/Pictures/MyLibrary --auto-rate --auto-flag --overwrite-metadata
-<cli> quality-scan --connect --scope selection --rescan --star-breaks 15,35,50,65,80
-<cli> run --library ~/Pictures/MyLibrary photo.qualityScan '{"scope": "catalog", "wait": true, "autoRate": true}'
+chromaforge-cli quality-scan --library ~/Pictures/MyLibrary --accepted 75 --rejected 20 --apply-flags
+chromaforge-cli quality-scan --library ~/Pictures/MyLibrary --auto-rate --auto-flag --overwrite-metadata
+chromaforge-cli quality-scan --connect --scope selection --rescan --star-breaks 15,35,50,65,80
+chromaforge-cli run --library ~/Pictures/MyLibrary photo.qualityScan '{"scope": "catalog", "wait": true, "autoRate": true}'
 ```
 
 - **`photo.qualityScan`** takes `scope` (`selected`, `view`, `folder` with `path`, or `catalog`), `ids`, `accepted`, `rejected`, `applyFlags`, `rescan`, `weights`, `autoRate`, `overwriteMetadata`, `starBreaks` (five numbers, 0–100, not decreasing), `wait`, `cancel` and `status`.
