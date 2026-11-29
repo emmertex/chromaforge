@@ -311,7 +311,11 @@ impl Updater {
             error: None,
             job: None,
             appimage: lcc_updater::runs_from_appimage(),
-            package_managed: package_managed(std::env::var_os("APPIMAGE").as_deref(), std::env::current_exe().ok().as_deref()),
+            // ($APPIMAGE only when this copy runs from it: it is inherited by what an AppImage starts)
+            package_managed: package_managed(
+                std::env::var_os("APPIMAGE").filter(|_| lcc_updater::runs_from_appimage()).as_deref(),
+                std::env::current_exe().ok().as_deref(),
+            ),
         }
     }
 
@@ -816,8 +820,9 @@ fn stage_for(dir: Option<&Path>) -> PathBuf {
 
 /// Tidy up after an update, once per app start, on a thread of its own so the start never waits
 /// for it: log why the last AppImage swap did not happen, if it didn't, and delete the previous
-/// AppImage (`<file>.old` beside `$APPIMAGE`) or the previous files of a Windows zip copy
-/// (`<file>.update-old`) a successful one left. Nothing to do on other installs. Never fails: what
+/// AppImage (`<file>.old` beside `$APPIMAGE`), the previous macOS app (`.<name>.app.old` beside
+/// the bundle) or the previous files of a Windows zip copy (`<file>.update-old`) a successful one
+/// left. Nothing to do on other installs. Never fails: what
 /// it can't do is logged.
 pub fn clean_up_after_update() {
     let stage = stage_for(crate::config::config_dir().as_deref());
