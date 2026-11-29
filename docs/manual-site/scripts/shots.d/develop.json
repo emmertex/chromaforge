@@ -188,10 +188,30 @@
     "method": "ui.scroll",
     "params": {
      "dx": 0,
-     "dy": -900
+     "dy": -6000
     },
     "only": [
      "classic",
+     "compact"
+    ]
+   },
+   {
+    "method": "ui.scroll",
+    "params": {
+     "dx": 0,
+     "dy": 330
+    },
+    "only": [
+     "classic"
+    ]
+   },
+   {
+    "method": "ui.scroll",
+    "params": {
+     "dx": 0,
+     "dy": 390
+    },
+    "only": [
      "compact"
     ]
    }
