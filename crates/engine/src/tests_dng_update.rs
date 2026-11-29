@@ -325,3 +325,42 @@ fn the_catalog_describes_the_rewritten_file() {
     let _ = s.execute("edit.undo", &json!({}));
     assert_eq!(s.catalog.photo(id).unwrap().file_size, size_now, "an undo put back the old file's size");
 }
+
+/// Only a DNG on disk is updated: a JPEG beside it is reported skipped as "not a DNG" and never read or rewritten,
+/// the extension is matched in any case, and a selection with no DNG is refused before anything runs.
+#[test]
+fn a_photo_that_is_not_a_dng_is_skipped_and_left_alone() {
+    let pixels = [96u8; 12];
+    let jpeg = lcc_codecs::encode_jpeg(
+        &lcc_codecs::EncodeImage::new(2, 2, 3, lcc_codecs::Samples::U8(&pixels)),
+        90,
+        Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    let dng = synthetic_dng_with(None, lcc_meta::Metadata::default());
+    let dir = temp_dir("dng-update-not-dng");
+    let (jpg_file, dng_file) = (dir.join("beside.jpg"), dir.join("SHOT.DNG"));
+    std::fs::write(&jpg_file, &jpeg).unwrap();
+    std::fs::write(&dng_file, &dng).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [jpg_file.to_string_lossy(), dng_file.to_string_lossy()]})).unwrap();
+    let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).map(|p| p.id.0).unwrap();
+    let (jpg_id, dng_id) = (id_of(&s, "beside.jpg"), id_of(&s, "SHOT.DNG"));
+
+    // the JPEG alone: refused, nothing read or written
+    let e = s.execute("photo.updateDngPreview", &json!({"ids": [jpg_id]})).unwrap_err().to_string();
+    assert!(e.contains("none of the selected photos is a DNG"), "{e}");
+    assert_eq!(std::fs::read(&jpg_file).unwrap(), jpeg);
+
+    // both: the DNG (upper-case extension) is updated, the JPEG skipped as not a DNG, not failed
+    let r = s.execute("photo.updateDngPreview", &json!({"ids": [jpg_id, dng_id]})).unwrap();
+    let ids = |k: &str| r[k].as_array().map(|a| a.iter().filter_map(|v| v["id"].as_u64()).collect::<Vec<_>>()).unwrap_or_default();
+    assert_eq!(ids("updated"), vec![dng_id], "{r}");
+    assert_eq!(ids("skipped"), vec![jpg_id], "{r}");
+    assert_eq!(ids("failed"), Vec::<u64>::new(), "{r}");
+    assert!(r["skipped"][0]["reason"].as_str().is_some_and(|m| m.contains("not a DNG")), "{r}");
+    assert_eq!(std::fs::read(&jpg_file).unwrap(), jpeg, "the JPEG is left byte for byte");
+    assert_ne!(std::fs::read(&dng_file).unwrap(), dng, "the DNG was rewritten");
+    let _ = std::fs::remove_dir_all(&dir);
+}
