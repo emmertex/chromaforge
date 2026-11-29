@@ -801,17 +801,22 @@ const ORIENTATION_SPAN: u64 = 1 << 20;
 /// The sidecar packet for a photo; the colour label is written by its name in `cat` (custom
 /// label names included, as other editors do).
 pub fn sidecar_packet(p: &Photo, cat: &lcc_catalog::Catalog) -> String {
-    sidecar_packet_with(p, cat, false)
+    sidecar_packet_with(p, cat, false, crate::export::MetadataPolicy::All)
 }
 
-/// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
-/// `remove_location` is set (an export with "Remove location info").
-pub fn sidecar_packet_with(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool) -> String {
-    packet(p, cat, remove_location, true)
+/// [`sidecar_packet`] for an export: only the metadata `policy` includes, and without any location
+/// (GPS, sublocation, city, state, country) when `remove_location` is set ("Remove location info").
+/// The edits and the flag are always written: they are what the packet is for. (Adapted from upstream #1704.)
+pub fn sidecar_packet_with(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, policy: crate::export::MetadataPolicy) -> String {
+    packet_for(p, cat, remove_location, true, policy)
 }
 
 /// [`sidecar_packet_with`]; the GPS position is left out unless `gps` is set.
 fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: bool) -> String {
+    packet_for(p, cat, remove_location, gps, crate::export::MetadataPolicy::All)
+}
+
+fn packet_for(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: bool, policy: crate::export::MetadataPolicy) -> String {
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
     let keywords = lcc_catalog::keywords::to_file(&p.meta.keywords);
@@ -846,7 +851,8 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
         gps: p.meta.gps.filter(|_| gps).map(|(latitude, longitude)| lcc_meta::Gps { latitude, longitude, altitude: None }),
         ..Default::default()
     };
-    let mut meta = meta;
+    let mut meta = policy.restrict(&meta);
+    let remove_location = remove_location || !policy.includes_location();
     if remove_location {
         (meta.sublocation, meta.city, meta.state, meta.country, meta.country_code, meta.gps) = (None, None, None, None, None, None);
     }
