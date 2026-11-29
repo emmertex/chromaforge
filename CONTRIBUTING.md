@@ -8,9 +8,9 @@ Questions/ideas: [the Discord](https://discord.gg/c3dfYATzsQ), [project channel]
 - [`docs/gaps.md`](docs/gaps.md) (impact-ranked; `B` = beta blocker), [`docs/parity-checklist.md`](docs/parity-checklist.md)
   (one row per feature/menu item/shortcut), or a GitHub issue.
 - **Check nobody has it:** claims live in issue comments; search open PRs for the issue number and checklist id.
-- **Upstream:** no longer merged or ported. It is a reference for ideas and observed behaviour only; do not copy
-  code or open intake PRs. New work is original, or derives from a source whose licence and provenance are
-  recorded in `NOTICE`.
+- **Upstream:** no PRs or commits are taken. Use it for ideas and observed behaviour, then rewrite; do not copy
+  code or open intake PRs. The one exception is exact GPL-3.0-compatible files, with provenance in `NOTICE`
+  ([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md)).
 
 ## Claim it
 

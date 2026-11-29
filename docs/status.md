@@ -38,9 +38,9 @@ estimated, not measured; gap 2, CR3 variants; gap 10 B, per-model verification).
 
 ## Upstream
 
-Upstream is a reference only since 2026-11-30: no commits or pull requests are merged, ported or imported.
-Ideas and observed behaviour may inform original work; adopted material keeps its original licence and
-`NOTICE` entry. The historical intake/merge pages are retired and kept for provenance.
+Upstream is ideas-only since 2026-11-30: no commits or pull requests are merged, ported or imported. Ideas and
+observed behaviour may inform original work; exact GPL-3.0-compatible files are the one exception, with provenance
+in `NOTICE`. Adopted material keeps its original licence. The historical merge page is retired.
 
 ## Metrics
 

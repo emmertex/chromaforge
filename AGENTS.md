@@ -2,9 +2,10 @@
 
 Chromaforge: clean-room, Rust-first photo library + non-destructive raw developer, targeting Lightroom parity.
 Native macOS/Windows/Linux, web via WASM. Fork of an upstream project (`NOTICE`); "Lightroom" parity target only.
-Upstream is a **reference only** (2026-11-30): no upstream commits or pull requests are merged, ported or
-imported. Use it for ideas and observed behaviour, then write original work. Adopted third-party material keeps
-its original licence and `NOTICE` entry. Chromaforge's rules diverge from upstream's (2026-11-27): Rust-first
+Upstream is **ideas-only** (2026-11-30): no upstream commits or pull requests are merged, ported or imported.
+Use it for ideas and observed behaviour, then write original work. The one exception is exact files that are
+GPL-3.0-compatible, with provenance in `NOTICE` ([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md)).
+Adopted third-party material keeps its original licence and `NOTICE` entry. Chromaforge's rules diverge from upstream's (2026-11-27): Rust-first
 instead of pure Rust, and black-box measurement of other apps (Lightroom included) may ship as fitted data.
 There is no upstream outbound lane; all work is Chromaforge-only.
 
@@ -140,8 +141,8 @@ One rule (2026-11-10): **use only material you may legally derive from.**
   and share-alike (GPL, LGPL, AGPL, CC BY, CC BY-SA, CC0/public domain), open source or not. Read, port, bundle, ship.
 - **Out:** CC BY-NC, CC BY-ND, "research only"/"non-commercial", no licence, Adobe's own files (DCP/LCP, presets,
   assets — proprietary).
-- Share-alike code in a distributed binary puts the binary under those terms; our dual licence already offers
-  GPL-3.0-or-later; `NOTICE` says what shipped.
+- Share-alike code in a distributed binary puts the binary under those terms; our GPL-3.0-or-later licence and
+  `NOTICE` say what shipped.
 - **Provenance:** every port names its source — commit **Sources:** line, module docs saying "translated from"/"read
   as a reference" (never "no code copied" when structure follows a source), `NOTICE` credit + licence text next to the
   material.

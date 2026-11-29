@@ -1,8 +1,8 @@
 # Upstream (LightCraft): historical review/port notes
 
-> **Retired 2026-11-30.** Upstream is no longer merged or ported; it is a reference for ideas only. This page
-> is kept for provenance and must not be used as a workflow. Adopted material keeps its original licence and
-> `NOTICE` entry.
+> **Retired 2026-11-30.** Upstream is ideas-only: no PRs or commits are taken. The one exception is exact
+> GPL-3.0-compatible files, with provenance in `NOTICE` (see
+> [`docs/upstream-pr-intake.md`](upstream-pr-intake.md)). This page is provenance only; do not use it as a workflow.
 
 This repository is a fork of LightCraft. **Since 2026-10-25 it no longer merges upstream.** The last merge
 (PR #486, 281 upstream commits, 88 conflicted files) showed where the cost is: the fork's UI (the Modern layout, the
@@ -14,10 +14,8 @@ cherry-picked what helped and skipped the rest. Merging was not merely inconveni
 round meant conflict resolutions quietly brought upstream behaviour back in, which is where the unintended
 degradation came from.
 
-> **The primary path is PR intake:** [`docs/upstream-pr-intake.md`](upstream-pr-intake.md) covers open, closed and
-> merged pull requests, the local ledger, and the single fork PR per round.
-> This page keeps the commit-level lane (upstream commits that never had a PR), the cherry-pick mechanics, and the
-> outbound lane (historically, our fixes offered upstream). `cargo xtask upstream-merge` is retired: do not use it.
+> **No intake:** [`docs/upstream-pr-intake.md`](upstream-pr-intake.md) states the current policy — no PRs or
+> commits, ideas-and-rewrite only, with a narrow GPL exception. This page is historical.
 
 The fork point is tagged `fork-base`; the last merge is `9601cbbc6` (upstream commit `38f8d2508`). The last upstream
 commit reviewed since then is recorded in [`upstream-reviewed.txt`](../upstream-reviewed.txt).
