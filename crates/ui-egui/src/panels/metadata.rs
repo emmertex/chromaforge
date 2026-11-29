@@ -559,10 +559,9 @@ fn file_name(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if crate::widgets::icon_button(ui, "infoCompanion", Icon::Folder, vec2(20.0, 20.0), false, true, crate::menus::reveal_label())
                         .clicked()
+                        && let Some(reveal) = app.services.reveal.as_mut()
                     {
-                        if let Some(reveal) = app.services.reveal.as_mut() {
-                            let _ = reveal(c);
-                        }
+                        let _ = reveal(c);
                     }
                 });
             }

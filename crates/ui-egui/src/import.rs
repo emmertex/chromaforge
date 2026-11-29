@@ -1648,8 +1648,11 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
         if trashed > 0 {
             ui.label(egui::RichText::new(crate::i18n::tr_format!("· {trashed} in Recently Deleted", trashed = trashed)).color(t.text_dim));
         }
-        let companions =
-            d.companions.then(|| d.candidates.iter().filter(|c| c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some()).count()).unwrap_or(0);
+        let companions = if d.companions {
+            d.candidates.iter().filter(|c| c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some()).count()
+        } else {
+            0
+        };
         if companions > 0 {
             ui.label(egui::RichText::new(crate::i18n::tr_format!("· {companions} kept with their RAWs", companions = companions)).color(t.text_dim))
                 .on_hover_text(crate::i18n::tr(
