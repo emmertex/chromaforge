@@ -151,6 +151,9 @@ jobs:
     runs-on: ${{ fromJSON(matrix.runner) }}
     timeout-minutes: 240
     steps:
+      # this repository first (the runners keep their work folder: without it the job lints the tree
+      # an earlier run left there), then the fonts into a folder inside it
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: storytold/craft-fonts
