@@ -42,12 +42,17 @@ use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// How many [`full_sync_unsupported`] guards are alive (for tests). Process-wide, so the flushes
+/// made by the catalog's log thread and by the store fail as they would on the share.
+static NO_FULL_SYNC: AtomicUsize = AtomicUsize::new(0);
+/// Every plain `fsync` fallback [`sync_file`] made, on any thread (for tests).
+static PLAIN_FSYNCS_ALL: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static FAIL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     static SYNCS: Cell<u64> = const { Cell::new(0) };
-    static NO_FULL_SYNC: Cell<bool> = const { Cell::new(false) };
     static PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
     static SPOIL: Cell<bool> = const { Cell::new(false) };
 }
@@ -69,7 +74,7 @@ fn counted_sync(f: &File) -> io::Result<()> {
 /// On macOS both are `F_FULLFSYNC`, which an SMB share refuses with ENOTSUP (issue #1407) while a
 /// plain `fsync` works there: that is the fallback. If it fails too, the write fails.
 pub fn sync_file(f: &File, data_only: bool) -> io::Result<()> {
-    let r = if NO_FULL_SYNC.with(Cell::get) {
+    let r = if NO_FULL_SYNC.load(Ordering::Relaxed) > 0 {
         Err(enotsup())
     } else if data_only {
         f.sync_data()
@@ -79,6 +84,7 @@ pub fn sync_file(f: &File, data_only: bool) -> io::Result<()> {
     match r {
         Err(e) if flush_unsupported(&e) => {
             PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+            PLAIN_FSYNCS_ALL.fetch_add(1, Ordering::Relaxed);
             lcc_sysmem::fsync(f)
         }
         r => r,
@@ -102,11 +108,19 @@ pub fn plain_fsyncs_on_this_thread() -> u64 {
     PLAIN_FSYNCS.with(Cell::get)
 }
 
-/// For tests (in any crate): while the guard lives, every full flush [`sync_file`] asks for on
-/// the calling thread fails as on an SMB share mounted by macOS (issue #1407).
+/// How many plain `fsync` fallbacks [`sync_file`] made on any thread (for tests: the log thread's
+/// and the store's flushes are not on the test's thread).
+#[doc(hidden)]
+pub fn plain_fsyncs_in_process() -> u64 {
+    PLAIN_FSYNCS_ALL.load(Ordering::Relaxed)
+}
+
+/// For tests (in any crate): while the guard lives, every full flush [`sync_file`] asks for, on
+/// any thread, fails as on an SMB share mounted by macOS (issue #1407). Other tests running at the
+/// same time get a plain `fsync` too, which is still a flush.
 #[doc(hidden)]
 pub fn full_sync_unsupported() -> NoFullSync {
-    NO_FULL_SYNC.with(|c| c.set(true));
+    NO_FULL_SYNC.fetch_add(1, Ordering::Relaxed);
     NoFullSync(())
 }
 
@@ -116,7 +130,7 @@ pub struct NoFullSync(());
 
 impl Drop for NoFullSync {
     fn drop(&mut self) {
-        NO_FULL_SYNC.with(|c| c.set(false));
+        NO_FULL_SYNC.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
