@@ -3791,6 +3791,7 @@
   "Update this one automatically": "Perbarui yang ini secara otomatis",
   "Update to Current Process Version": "Perbarui ke versi proses terbaru",
   "Update with Current Settings…": "Perbarui dengan pengaturan saat ini…",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "Pembaruan dimatikan ({env}_DISABLE_UPDATES disetel); pengelola paket Anda yang menangani pembaruan.",
   "Updates the installed version": "Memperbarui versi yang terinstal",
   "Updates…": "Pembaruan…",
   "Updating the DNG previews stopped unexpectedly": "Pembaruan pratinjau DNG berhenti tanpa diduga",
