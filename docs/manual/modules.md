@@ -25,7 +25,9 @@ text, the shot-info strip with the pixel size included), `G` returns to the grid
   clears the exported badge; Metadata → Update DNG Preview & Metadata refreshes a DNG's preview and XMP.
 - **Culling suggestions:** Assisted Culling suggests 1–5 stars and Pick / Reject for photos you have not rated or flagged;
   the smart-collection field Suggested Stars filters on them.
-- **Folders:** Show Parent Folder (right-click) adds a parent to the list; a folder that cannot be read shows the reason.
+- **Folders:** Show Parent Folder (right-click) adds a parent to the list; a folder that cannot be read shows the reason;
+  a folder shown as its own photos alone (nothing below it, or Show Photos in Subfolders off) can be put in **Custom Order**
+  from the sort menu, photos dragged in the grid or along the filmstrip as in a collection.
 
 ## Develop
 
