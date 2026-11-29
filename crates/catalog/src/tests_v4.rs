@@ -372,6 +372,37 @@ fn damaged_or_missing_store_is_an_error_not_a_crash() {
     assert!(matches!(Journal::open(Box::new(FsStore::open(s3.path()).unwrap())), Err(CatalogError::Corrupt(_))));
 }
 
+/// A v4 library on an SMB share mounted by macOS (upstream issue 1407): the store's own flushes
+/// (on every commit and every writable open) fall back to a plain `fsync`, as the library's other
+/// files do, so the store is created, saved and opened there.
+#[test]
+fn the_store_flushes_with_the_fsync_fallback_without_a_full_flush() {
+    let s = Scratch::new("store-no-full-flush");
+    let path = s.path().join(DB_FILE);
+    let before = crate::safe_file::plain_fsyncs_on_this_thread();
+    {
+        let _smb = crate::safe_file::full_sync_unsupported();
+        drop(crate::db::CatalogDb::create(&path).unwrap());
+        let mid = crate::safe_file::plain_fsyncs_on_this_thread();
+        assert!(mid > before, "the new store's commit fell back to fsync");
+        drop(crate::db::CatalogDb::open(&path).unwrap());
+    }
+    assert!(crate::db::CatalogDb::open(&path).is_ok());
+}
+
+/// An empty store file is an error (as redb's own open says), never made into a new, empty catalog.
+#[test]
+fn an_empty_store_file_is_an_error_and_stays_empty() {
+    let s = Scratch::new("empty-store");
+    let path = s.path().join(DB_FILE);
+    std::fs::write(&path, b"").unwrap();
+    assert!(crate::db::CatalogDb::open(&path).is_err());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "nothing was written into it");
+    std::fs::remove_file(&path).unwrap();
+    assert!(crate::db::CatalogDb::open(&path).is_err(), "a missing store is an error too");
+    assert!(!path.exists(), "and isn't created");
+}
+
 #[test]
 fn loading_reads_the_store_from_memory() {
     use redb::StorageBackend;

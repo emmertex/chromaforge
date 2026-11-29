@@ -656,6 +656,30 @@ fn a_volume_without_a_full_flush_still_gets_its_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same share for the log's appends, which its own thread writes and flushes: they fall back to
+/// a plain `fsync` too (the flush failure is simulated for every thread, not just the test's).
+#[test]
+fn the_log_thread_flushes_with_the_fsync_fallback_without_a_full_flush() {
+    let dir = std::env::temp_dir().join(format!("lcc-journal-nofullsync-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (all, mine) = (crate::safe_file::plain_fsyncs_in_process(), crate::safe_file::plain_fsyncs_on_this_thread());
+    {
+        let _smb = crate::safe_file::full_sync_unsupported();
+        let (mut j, mut c, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        let id = c.alloc_photo_id();
+        let add = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 1, 1, "t")) };
+        c.apply(add.clone()).unwrap();
+        j.append(&[add]).unwrap();
+        // (the log thread writes and flushes what it was handed before it stops)
+        drop(j);
+    }
+    let elsewhere = (crate::safe_file::plain_fsyncs_in_process() - all) - (crate::safe_file::plain_fsyncs_on_this_thread() - mine);
+    assert!(elsewhere >= 1, "the log thread's flush fell back to fsync");
+    let (_, c2, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+    assert_eq!(c2.photos().count(), 1, "the append is there");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The streamed snapshot is byte-for-byte the format written before streaming (issue #37), so
 /// existing libraries load and older builds can read new snapshots; FsStore and MemStore agree.
 #[test]
