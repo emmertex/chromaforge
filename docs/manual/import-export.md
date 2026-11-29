@@ -14,6 +14,11 @@ File → Import Photos… (`Cmd+Shift+I`) or Import from Folder… (`library.imp
   each), optionally convert raws to DNG while copying. A raw Copy as DNG couldn't convert (Cancel while it waited,
   memory held by a drive that stopped responding, a failed conversion) is imported as its raw copy and listed by
   reason in File → More Imports → Import Warnings…; Convert Photo to DNG… converts it later.
+- **RAW + JPEG companions** (Treat JPEGs next to raw files as companions, on by default): a JPEG with a raw's name
+  beside it is not a photo of its own but the raw's companion — one thumbnail, one face scan, one set of metadata.
+  The review shows it attached to its raw and counts it; the pair travels together through Copy / Move and Rename;
+  the Info panel names the companion JPEG. A raw the library already has is pointed at the JPEG when it arrives
+  later. Uncheck the option (in the import options or Catalog Settings) to import JPEGs as separate photos.
 - Apply a develop preset, a metadata preset, keywords, and add the photos to a collection.
 - Files on several drives, cards or shares are read side by side. Each drive starts with as many readers as before
   and then finds its own number: it gets more while more readers read it faster (an SSD, a RAID or a fast card), fewer

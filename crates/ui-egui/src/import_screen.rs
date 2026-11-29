@@ -626,6 +626,25 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
             register(ui.ctx(), "check:importDng", r.rect);
         }
     }
+    // companions (issue #1692): JPEGs beside raws stay attached to their raw, one photo per pair.
+    // The library's setting is the starting point (once per session: the tab's options persist).
+    if !d.companions_touched {
+        d.companions = app.session.catalog_settings().raw_jpeg_companions;
+        d.companions_touched = true;
+    }
+    let comp = crate::dialog_frame::checkbox(ui, &mut d.companions, crate::i18n::tr("Treat JPEGs next to raw files as companions"));
+    register(ui.ctx(), "check:importCompanions", comp.rect);
+    if comp.changed() {
+        // only the companions' checks follow the switch: the rest of the selection stays
+        for (i, c) in d.candidates.iter().enumerate() {
+            if c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some() {
+                let importable = d.importable(i);
+                if let Some(on) = d.checked.get_mut(i) {
+                    *on = !d.companions && importable;
+                }
+            }
+        }
+    }
     if tab {
         apply_rows(app, ui, d, tab);
         return;

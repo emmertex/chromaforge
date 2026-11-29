@@ -512,7 +512,27 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let name = ph.file_name.clone();
-        plans.push(crate::rename::RenamePlan { id: id.0, from: name.clone(), to: name, from_path: Some(path.clone()), to_path: Some(to_s) });
+        // the raw's companion JPEG (issue #1692) moves with it, keeping its own name
+        let companion = match ph.companion_jpeg.as_deref() {
+            Some(from) => {
+                let Some(c_file) = Path::new(from).file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+                let c_to = dir.join(&c_file).to_string_lossy().to_string();
+                if Path::new(from) != Path::new(&c_to) && (Path::new(&c_to).exists() || !taken.insert(c_to.to_lowercase())) {
+                    clashes.push(format!("{c_file} (the companion JPEG of {})", file.to_string_lossy()));
+                    continue;
+                }
+                Some((from.to_string(), c_to))
+            }
+            None => None,
+        };
+        plans.push(crate::rename::RenamePlan {
+            id: id.0,
+            from: name.clone(),
+            to: name,
+            from_path: Some(path.clone()),
+            to_path: Some(to_s),
+            companion,
+        });
     }
     if !clashes.is_empty() {
         let s_ = if clashes.len() == 1 { "" } else { "s" };

@@ -3016,6 +3016,8 @@ mod tests_immich;
 #[cfg(test)]
 mod tests_import;
 #[cfg(test)]
+mod tests_import_companions;
+#[cfg(test)]
 mod tests_import_local;
 #[cfg(test)]
 mod tests_import_move;

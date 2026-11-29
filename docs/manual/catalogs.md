@@ -35,7 +35,8 @@ upgrade happens there first, with the bytes of its safety copy as progress, so a
 ## Backups and maintenance
 
 Edit → Catalog Settings… sets the backup schedule (never, every exit, daily, weekly — the default — or monthly), the
-backup folder, how many backups to keep, and whether to test integrity and optimize when backing up.
+backup folder, how many backups to keep, whether to test integrity and optimize when backing up, and whether to treat
+JPEGs next to raw files as companions of the raw (on by default; see [Import](import-export.md)).
 
 - File → Libraries → Back Up Catalog: copy the catalog now and test the copy (`catalog.backup`).
 - File → Libraries → Test Catalog Integrity (`catalog.checkIntegrity`) and Optimize Catalog (`library.compact`);

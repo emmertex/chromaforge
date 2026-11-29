@@ -377,6 +377,13 @@ pub struct Photo {
     /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// A raw imported with "treat JPEGs next to raw files as companions" (issue #1692): the JPEG
+    /// twin the import found beside it (same name, same folder). The companion is not a photo of
+    /// its own — no separate thumbnail, no second face scan, one set of metadata (this photo's) —
+    /// and travels with the raw through Copy / Move and Rename. `None` for every other photo.
+    /// Catalog format 23.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_jpeg: Option<String>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -746,6 +753,7 @@ impl Photo {
             duration: None,
             as_shot_wb: None,
             content_hash: None,
+            companion_jpeg: None,
             embedded_lens: None,
             copy_of: None,
             copy_name: None,

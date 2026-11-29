@@ -104,6 +104,7 @@ fn describe(item: &PreparedItem, root: &str) -> String {
         PreparedItem::Copying(path) => format!("copying {path}"),
         PreparedItem::Kept(k) => format!("kept {} {}", k.path, k.reason),
         PreparedItem::Ready(r) => format!("ready {} -> {} {} placed={}", r.path, r.stored, r.info.format, r.placed.is_some()),
+        PreparedItem::Companion { path, .. } => format!("companion {path}"),
     };
     s.replace(root, "<root>")
 }

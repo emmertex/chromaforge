@@ -710,6 +710,18 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
         crate::widgets::register(ui.ctx(), widget, r.rect);
         s[key] = json!(b);
     }
+    ui.separator();
+    ui.label(egui::RichText::new(crate::i18n::tr("Library")).strong());
+    {
+        let mut b = s["rawJpegCompanions"].as_bool().unwrap_or(true);
+        let r = ui
+            .checkbox(&mut b, crate::i18n::tr("Treat JPEGs next to raw files as companions"))
+            .on_hover_text(crate::i18n::tr(
+                "At import, a JPEG with a raw's name beside it is not a photo of its own but the raw's companion: one thumbnail, one face scan, one set of metadata. It travels with the raw when copied, moved or renamed.",
+            ));
+        crate::widgets::register(ui.ctx(), "check:catalogCompanions", r.rect);
+        s["rawJpegCompanions"] = json!(b);
+    }
     if let Some(last) = s["lastBackup"].as_i64() {
         let when = lcc_catalog::dates::local(last).unwrap_or_else(|| lcc_catalog::dates::civil(last));
         let when = when.get(..19).unwrap_or(&when).replace('T', " ");
@@ -750,6 +762,7 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
             "catalog.settings".into(),
             json!({
                 "backup": s["backup"], "backupDir": s["backupDir"], "testIntegrity": s["testIntegrity"], "optimize": s["optimize"],
+                "rawJpegCompanions": s["rawJpegCompanions"],
                 "previews": {"standardEdge": p["standardEdge"], "discardFull": p["discardFull"], "atImport": p["atImport"]},
             }),
         ));

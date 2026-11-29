@@ -148,6 +148,12 @@ pub struct ImportOptions {
     /// Import Suspected Duplicates" unchecked). A file at a path the library already lists, or one
     /// in Recently Deleted, is still handled as a duplicate.
     pub import_duplicates: bool,
+    /// Treat JPEGs next to raw files as companions of the raw (issue #1692): a JPEG with a raw's
+    /// name beside it (same folder) is not imported as a photo of its own but kept attached to the
+    /// raw (one thumbnail, one face scan, one set of metadata), and travels with it through Copy /
+    /// Move. `None` = the library's setting ([`lcc_catalog::CatalogSettings::raw_jpeg_companions`],
+    /// on by default, as Lightroom Classic's default).
+    pub companions: Option<bool>,
     /// The plug-ins' `beforeImport` hook is asked about each file (the default). Off for a
     /// plug-in's own output (`library.add`), so a hook never re-asks about it.
     pub plugin_hooks: bool,
@@ -230,6 +236,10 @@ pub struct ImportCandidate {
     /// A raw's camera (`Make Model`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub camera: String,
+    /// A JPEG beside its raw (companions on, issue #1692): the raw beside it (its path), whose
+    /// companion it is instead of a photo of its own. The review shows it attached to the raw.
+    #[serde(rename = "companionOf", skip_serializing_if = "Option::is_none")]
+    pub companion_of: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -242,6 +252,16 @@ pub struct Duplicate {
     /// That photo is in Recently Deleted (see [`OnDeleted`]).
     #[serde(rename = "existingDeleted", skip_serializing_if = "std::ops::Not::not")]
     pub existing_deleted: bool,
+}
+
+/// A JPEG imported as its raw's companion, not a photo of its own (issue #1692).
+#[derive(Clone, Debug, Serialize)]
+pub struct CompanionPair {
+    /// The JPEG's own path (its source; a Move or Copy kept it beside its raw).
+    pub path: String,
+    /// The raw that keeps it, when its import succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<u64>,
 }
 
 /// Files an import's folder walk left out ([`Expansion::unreadable`], [`Expansion::unsupported`]).
@@ -266,6 +286,10 @@ pub struct ImportReport {
     #[serde(skip)]
     pub promoted_changed: Vec<u64>,
     pub duplicates: Vec<Duplicate>,
+    /// JPEGs imported as their raw's companion (issue #1692): each with the raw that keeps it
+    /// (its photo id; `None` when that raw's own import failed — the JPEG stays unimported).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub companions: Vec<CompanionPair>,
     /// [`OnDeleted::Restore`]: photos brought back from Recently Deleted instead of imported.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restored: Vec<u64>,
@@ -1149,6 +1173,9 @@ pub struct ScanInput {
     /// ([`library_hashes`]), on the scan's thread.
     library: std::sync::Arc<lcc_catalog::Catalog>,
     cache: HashMap<String, ProbeInfo>,
+    /// Whether JPEGs beside raws are companions of the raw (issue #1692): the scan marks them
+    /// ([`ImportCandidate::companion_of`]) so the review shows them attached to their raw.
+    companions: bool,
 }
 
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
@@ -1250,7 +1277,13 @@ impl ScanInput {
         // (no table of the library here: this is the session's thread, and the library may hold
         // millions of photos. The scan looks up what it finds)
         let library = std::sync::Arc::new(s.catalog.clone());
-        let input = ScanInput { probe: s.media.file_probe.clone(), skip, library, cache: std::mem::take(&mut s.import_probes) };
+        let input = ScanInput {
+            probe: s.media.file_probe.clone(),
+            skip,
+            library,
+            cache: std::mem::take(&mut s.import_probes),
+            companions: s.catalog_settings().raw_jpeg_companions,
+        };
         (input, paths.to_vec())
     }
 
@@ -1444,6 +1477,36 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         }
         out.push(c);
     }
+    // the JPEGs beside raws (companions on, issue #1692): marked with the raw beside them, so the
+    // review shows them attached to their raw instead of as photos of their own. One the library
+    // already has stays a duplicate: it is its own photo there.
+    if input.companions {
+        let mut raws: HashMap<(String, String), String> = HashMap::new();
+        for c in &out {
+            if (c.kind == MediaKind::Raw || is_raw_pair_name(&c.path))
+                && let Some(path) = (c.error.is_none() && c.duplicate.is_none()).then(|| c.path.clone())
+            {
+                raws.insert(companion_key(&path), path);
+            }
+        }
+        if !raws.is_empty() {
+            for p in input.library.photos().filter(|p| !p.deleted && !p.local && p.copy_of.is_none()) {
+                let Some(path) = crate::sidecar::file_path(p) else { continue };
+                if is_raw_pair_name(path) || p.kind == MediaKind::Raw {
+                    raws.entry(companion_key(path)).or_insert(path.to_string());
+                }
+            }
+            for c in &mut out {
+                if c.error.is_none()
+                    && c.duplicate.is_none()
+                    && is_jpeg_pair_name(&c.path)
+                    && let Some(raw) = raws.get(&companion_key(&c.path))
+                {
+                    c.companion_of = Some(raw.clone());
+                }
+            }
+        }
+    }
     // (the walks' diagnostics are [`scan_with`]'s: these files were found already)
     ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, unsupported: 0 }
 }
@@ -1507,6 +1570,26 @@ pub struct ImportJob {
     cache: HashMap<String, ProbeInfo>,
     naming: crate::sidecar::SidecarNaming,
     now: String,
+    /// Whether JPEGs beside raws are companions of the raw (issue #1692): [`ImportOptions::companions`],
+    /// resolved against the library's setting.
+    companions: bool,
+    /// The companion JPEGs a planned raw has claimed (their paths), so two raws sharing a stem
+    /// don't both attach the same file.
+    claimed_companions: std::collections::HashSet<String>,
+    /// The files of this import that carry a Local (browsed) record and follow or join it: they
+    /// are never companions ([`companion_pairs`], [`ImportJob::claim_companion`]).
+    following: std::collections::HashSet<String>,
+    /// The library's file paths ([`normalize_import_path`]): a companion JPEG one of them points
+    /// at is that record's own photo ([`ImportJob::claim_companion`]).
+    library_paths: std::collections::HashSet<String>,
+    /// One listing per folder of the raws planned so far: the JPEG files beside them
+    /// ([`folder_jpegs`]), for [`ImportJob::claim_companion`]. `None`: not listable.
+    folder_jpegs: HashMap<PathBuf, Option<Vec<(String, String)>>>,
+    /// The companion pairing ([`companion_plan`]) of the whole import, computed once over every
+    /// file, so a pair split across two batches of a streamed import still comes out as one photo.
+    companion_plan: HashMap<String, CompanionOf>,
+    /// Whether [`ImportJob::companion_plan`] was computed (the first file list is the whole one).
+    companion_planned: bool,
     /// Next rename number; `None` once the final representable value has been reserved.
     seq: Option<usize>,
     /// Files found so far (folders expanded) and handled so far, for progress.
@@ -1555,6 +1638,21 @@ enum PreparedItem {
     Copying(String),
     Kept(Kept),
     Ready(Box<ReadyFile>),
+    /// A JPEG beside its raw (companions on, issue #1692): not a photo of its own. The report
+    /// says so ([`ImportReport::companions`]); a raw already in the library is pointed at it.
+    Companion {
+        path: String,
+        raw: CompanionOf,
+    },
+}
+
+/// What a companion JPEG (issue #1692) belongs to, decided when a batch is planned.
+#[derive(Clone, Debug)]
+pub(crate) enum CompanionOf {
+    /// A raw this import adds; matched to its record by the raw's own path at commit.
+    Batch(String),
+    /// A raw the library already has: its record gets the companion.
+    Library(PhotoId),
 }
 
 #[derive(Debug)]
@@ -1569,6 +1667,12 @@ struct ReadyFile {
     promote: Option<PhotoId>,
     /// Copy as DNG was asked for and not made: why (one of the `Dng…` codes).
     dng_not_made: Option<ImportWarningCode>,
+    /// The companion JPEG the record points at (issue #1692): its path as the record holds it —
+    /// the file itself when added where it is, the copy beside the raw's copy. `None`: none.
+    companion: Option<String>,
+    /// A Copy's companion that wasn't copied: (its source, why) — [`ImportReport::kept`]. The
+    /// raw is imported all the same.
+    companion_failed: Option<(String, String)>,
 }
 
 impl Prepared {
@@ -1612,7 +1716,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, promote, dng_not_made } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, promote, dng_not_made, companion, companion_failed } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(crate::sync::base_hash(hash)).map(|(_, id)| *id));
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -1626,7 +1730,17 @@ impl Prepared {
                     hash: info.content_hash,
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, promote, dng_not_made })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile {
+                    path,
+                    stored,
+                    info,
+                    sidecar,
+                    placed,
+                    promote,
+                    dng_not_made,
+                    companion,
+                    companion_failed,
+                })));
             }
         }
         self.items = items;
@@ -1664,6 +1778,9 @@ impl ImportJob {
             return Err(crate::EngineError::Other("copying or moving needs a destination folder or an open catalog".into()));
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
+        // browsing a folder shows its files (Local records for every one of them): no companions
+        // there, the pairing is for what joins the library
+        let companions = !opts.local && opts.companions.unwrap_or_else(|| s.catalog_settings().raw_jpeg_companions);
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,
@@ -1678,6 +1795,13 @@ impl ImportJob {
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
             now: (s.clock)(),
+            companions,
+            claimed_companions: Default::default(),
+            following: Default::default(),
+            library_paths: Default::default(),
+            folder_jpegs: Default::default(),
+            companion_plan: Default::default(),
+            companion_planned: false,
             total: Default::default(),
             done: Default::default(),
             before_import: None,
@@ -1747,6 +1871,11 @@ impl ImportJob {
                 continue;
             }
             if let Source::File { path } = &p.source {
+                // companions on: a file a record already points at is its own photo, never a
+                // raw's companion ([`ImportJob::claim_companion`])
+                if self.companions {
+                    self.library_paths.insert(normalize_import_path(path));
+                }
                 self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
             }
             // importing suspected duplicates: only a trashed photo's content still matches
@@ -1802,6 +1931,13 @@ impl ImportJob {
         let probed = probe_all_cached(self.probe.as_ref(), &todo, cached, keep_import_probe, &self.read_done, cancel);
         crate::memory::release();
         let stems = import_stems(library.as_ref(), &todo, &probed);
+        // the JPEGs beside raws (companions on, issue #1692): not photos of their own, skipped
+        // here. The pairing is the whole import's ([`ImportJob::companion_plan`], computed once by
+        // the streamed planner, or over this call's files when this call is the whole import)
+        if !self.companion_planned {
+            self.companion_plan = if self.companions { companion_plan(library.as_ref(), &todo) } else { Default::default() };
+            self.companion_planned = true;
+        }
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
         // copies or moves — the slow part, reading and writing every byte and verifying it — are
         // collected and run on several threads (issue #367), then their outcomes take their places.
@@ -1812,6 +1948,17 @@ impl ImportJob {
             if cancel.load(Relaxed) {
                 out.cut_short = true;
                 break;
+            }
+            // a JPEG beside its raw: the report says so, and the raw already in the library is
+            // pointed at it (a raw this import adds claims it when it is planned). Not one: a
+            // file the library has a photo at (a duplicate here), or one with a Local record
+            if !self.by_path.contains_key(&path)
+                && !self.following.contains(&path)
+                && let Some(raw) = self.companion_plan.get(&path)
+            {
+                self.done.fetch_add(1, Relaxed);
+                out.items.push(PreparedItem::Companion { path, raw: raw.clone() });
+                continue;
             }
             let info = match info {
                 Ok(i) => i,
@@ -1939,6 +2086,7 @@ impl ImportJob {
             Known::New => Sorted::Todo(f),
             Known::Follows { id, hash } => {
                 self.by_path.insert(f.clone(), (id, false, hash));
+                self.following.insert(f.clone());
                 follow.insert(f.clone(), id);
                 Sorted::Todo(f)
             }
@@ -1953,7 +2101,8 @@ impl ImportJob {
                     self.by_hash.insert(h.clone(), Some(id));
                 }
                 // a file that was only browsed (Local) joins the library when it is imported for real
-                self.by_path.insert(f, (id, false, hash));
+                self.by_path.insert(f.clone(), (id, false, hash));
+                self.following.insert(f);
                 self.done.fetch_add(1, Relaxed);
                 Sorted::Item(PreparedItem::Promote(id))
             }
@@ -2012,6 +2161,10 @@ impl ImportJob {
         // found keeps precedence even when it can't be read, as on a manual reread
         // (`sidecar::read_packet`): the embedded values don't apply (upstream #3607).
         let raw = info.kind == MediaKind::Raw;
+        // a raw's companion JPEG (issue #1692): the file beside it with the same name, not becoming
+        // a photo of this import and not taken by another raw of it. A Copy or Move carries it to
+        // the raw's copy ([`run_transfer`]); added where it is, the record points at it directly.
+        let companion = if self.companions && (raw || is_raw_pair_name(&path)) { self.claim_companion(&path) } else { None };
         let packet = match crate::sidecar::find_sidecar_for_import(stems, self.naming, &path, listing) {
             Some(f) => std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok(),
             None => info.xmp.clone(),
@@ -2079,7 +2232,7 @@ impl ImportJob {
                 };
                 // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
                 let dng = self.opts.convert_dng && mode == ImportMode::Copy && raw && !info.format.eq_ignore_ascii_case("DNG");
-                return Planned { kept, next: Next::Transfer(Box::new(Transfer { path, info, sidecar, dir, how, dng, promote, family })) };
+                return Planned { kept, next: Next::Transfer(Box::new(Transfer { path, info, sidecar, dir, how, dng, promote, family, companion })) };
             }
             (ImportMode::Move, _) => {
                 let reason = "already inside the destination or the library: added where it is";
@@ -2099,9 +2252,44 @@ impl ImportJob {
             next: Next::Item(match promote {
                 // (planned for a transfer that turned out not to need one: joins where it is)
                 Some(id) => PreparedItem::Promote(id),
-                None => PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed: None, promote: None, dng_not_made: None })),
+                None => PreparedItem::Ready(Box::new(ReadyFile {
+                    path,
+                    stored,
+                    info,
+                    sidecar,
+                    placed: None,
+                    promote: None,
+                    dng_not_made: None,
+                    companion,
+                    companion_failed: None,
+                })),
             }),
         }
+    }
+
+    /// The raw's companion JPEG (issue #1692): the file beside it with the same name and a JPEG
+    /// extension ([`folder_jpegs`], one listing per folder) that is not becoming a photo of this
+    /// import (a Local record's, or one the library has) and that no other planned raw took. The
+    /// first raw of a name keeps the file.
+    fn claim_companion(&mut self, raw: &str) -> Option<String> {
+        let dir = Path::new(raw).parent()?.to_path_buf();
+        let stem = Path::new(raw).file_stem()?.to_string_lossy().to_lowercase();
+        let jpegs = self.folder_jpegs.entry(dir.clone()).or_insert_with(|| folder_jpegs(&dir));
+        let (Some(jpegs), stem) = (jpegs.as_ref(), stem) else { return None };
+        for (s, path) in jpegs {
+            if *s == stem {
+                let p = path.clone();
+                if self.by_path.contains_key(&p)
+                    || self.following.contains(&p)
+                    || self.library_paths.contains(&normalize_import_path(&p))
+                    || !self.claimed_companions.insert(p.clone())
+                {
+                    continue;
+                }
+                return Some(p);
+            }
+        }
+        None
     }
 
     /// A transfer's outcome, as it arrives: a copy that is ready makes its content a duplicate for
@@ -2203,6 +2391,120 @@ fn import_stems<E>(library: Option<&lcc_catalog::Catalog>, todo: &[String], prob
     )
 }
 
+/// Whether a file name is a JPEG that can be a raw's companion (issue #1692). Only JPEGs pair,
+/// as in Lightroom Classic; a PNG or TIFF beside a raw stays its own photo.
+fn is_jpeg_pair_name(name: &str) -> bool {
+    matches!(Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(), Some("jpg" | "jpeg"))
+}
+
+/// Whether a file name is a raw file a companion JPEG can belong to (issue #1692): the raw
+/// extensions import discovers. A probe that read the file ([`MediaKind::Raw`]) says it more
+/// reliably; this is the name-only answer.
+fn is_raw_pair_name(name: &str) -> bool {
+    matches!(
+        Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(),
+        Some(
+            "dng"
+                | "cr2"
+                | "cr3"
+                | "nef"
+                | "nefx"
+                | "nrw"
+                | "arw"
+                | "sr2"
+                | "srf"
+                | "raf"
+                | "orf"
+                | "rw2"
+                | "rwl"
+                | "raw"
+                | "pef"
+                | "srw"
+                | "iiq"
+                | "crw"
+                | "mrw"
+                | "x3f"
+                | "kdc"
+                | "mos"
+                | "erf"
+                | "3fr"
+                | "fff"
+                | "mef"
+                | "gpr"
+        )
+    )
+}
+
+/// The folder and lower-cased name without extension a companion pair is matched by
+/// ([`companion_pairs`]): two files of a folder with the same name belong together, whatever
+/// their extensions' letter case (as on the case-insensitive volumes most photos come from).
+fn companion_key(path: &str) -> (String, String) {
+    let p = Path::new(path);
+    let dir = p.parent().map(|d| d.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    (dir, stem)
+}
+
+/// The JPEG files of `dir`, as (name without extension, lower-cased, exact path). `None`: the
+/// folder can't be listed. One listing per folder ([`ImportJob::claim_companion`]'s cache).
+fn folder_jpegs(dir: &Path) -> Option<Vec<(String, String)>> {
+    let rd = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }).ok()?;
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some((stem, ext)) = name.rsplit_once('.') else { continue };
+        if !matches!(ext.to_lowercase().as_str(), "jpg" | "jpeg") || !e.path().is_file() {
+            continue;
+        }
+        out.push((stem.to_lowercase(), e.path().to_string_lossy().to_string()));
+    }
+    Some(out)
+}
+
+/// The companion pairing (issue #1692) of a whole import's files: every JPEG whose folder and
+/// name match a raw's — a raw this import adds, or one the library already has at that name
+/// beside it — is not a photo of its own. Name-based and computed once over every file, so a pair
+/// split across two batches of a streamed import still comes out as one photo; that the library
+/// has the JPEG, or that it carries a Local (browsed) record, is asked when the pairing is used
+/// ([`ImportJob::by_path`], [`ImportJob::following`]).
+fn companion_plan(cat: Option<&lcc_catalog::Catalog>, files: &[String]) -> HashMap<String, CompanionOf> {
+    // the raws of this import, then the library's raws beside its JPEG candidates, by folder and
+    // name: the first raw of a name keeps its JPEG (two raws of one name in a folder share
+    // nothing else). A JPEG can pair with a raw that only arrives later in the list (or that the
+    // library already has), so the pairing is worked out over the whole import's files
+    let mut raws: HashMap<(String, String), CompanionOf> = HashMap::new();
+    let mut jpegs: HashMap<(String, String), ()> = HashMap::new();
+    for path in files {
+        if is_raw_pair_name(path) {
+            raws.entry(companion_key(path)).or_insert_with(|| CompanionOf::Batch(path.clone()));
+        } else if is_jpeg_pair_name(path) {
+            jpegs.insert(companion_key(path), ());
+        }
+    }
+    if let Some(cat) = cat
+        && !jpegs.is_empty()
+    {
+        for p in cat.photos().filter(|p| !p.deleted && !p.local && p.copy_of.is_none()) {
+            let Some(path) = crate::sidecar::file_path(p) else { continue };
+            if !is_raw_pair_name(path) && p.kind != MediaKind::Raw {
+                continue;
+            }
+            if jpegs.contains_key(&companion_key(path)) {
+                raws.entry(companion_key(path)).or_insert(CompanionOf::Library(p.id));
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for path in files {
+        if is_jpeg_pair_name(path)
+            && let Some(raw) = raws.get(&companion_key(path))
+        {
+            out.insert(path.clone(), raw.clone());
+        }
+    }
+    out
+}
+
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
 #[derive(Default)]
 struct Plan {
@@ -2230,6 +2532,9 @@ struct Transfer {
     /// The folder (lowercase) and [`name_family`]: transfers of one family can take each other's
     /// names, so they never run at the same time.
     family: (String, String),
+    /// The raw's companion JPEG (issue #1692) at its source: carried to the copy ([`run_transfer`]),
+    /// under the raw copy's name with the JPEG's own extension.
+    companion: Option<String>,
 }
 
 enum How {
@@ -2429,7 +2734,7 @@ fn transfer_ok(item: &PreparedItem) -> bool {
 
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, dir, how, dng, promote, .. } = t;
+    let Transfer { path, mut info, sidecar, dir, how, dng, promote, companion, .. } = t;
     let mut placed = None;
     let mut stored = match how {
         How::Place { name } => match crate::import_move::place(Path::new(&path), &dir, &name) {
@@ -2469,7 +2774,41 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             }
         }
     }
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, promote, dng_not_made }))
+    // the raw's companion JPEG (issue #1692) travels to the copy, named after it with the JPEG's
+    // own extension. A Move carries the pair together: a companion that can't be placed takes the
+    // raw's placement back, and both stay at the source. A Copy leaves a companion that can't be
+    // copied at its source, and the report says so — the raw is imported all the same.
+    let mut companion_stored = None;
+    let mut companion_failed = None;
+    if let Some(src) = companion {
+        let ext = Path::new(&src).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let stem = Path::new(&stored).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        match placed.take() {
+            Some(mut pl) => {
+                if let Err(e) = crate::import_move::place_companion(&mut pl, Path::new(&src)) {
+                    crate::import_move::rollback(&pl);
+                    return PreparedItem::Failed(path, format!("{e} (the raw stays with its companion)"));
+                }
+                companion_stored = pl.companions.last().map(|c| c.dst.to_string_lossy().to_string());
+                placed = Some(pl);
+            }
+            None => match crate::import_move::copy_new(Path::new(&src), &dir, &format!("{stem}{ext}"), None) {
+                Ok(c) => companion_stored = Some(c.to_string_lossy().to_string()),
+                Err(e) => companion_failed = Some((src, e)),
+            },
+        }
+    }
+    PreparedItem::Ready(Box::new(ReadyFile {
+        path,
+        stored,
+        info,
+        sidecar,
+        placed,
+        promote,
+        dng_not_made,
+        companion: companion_stored,
+        companion_failed,
+    }))
 }
 
 /// The warning for a Copy as DNG the work gate refused.
@@ -2518,6 +2857,10 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     let mut plugin_fields: Vec<(PhotoId, Vec<(String, String, String)>)> = Vec::new();
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
+    // this batch's raws by their own path (companions, issue #1692: a skipped JPEG is matched to
+    // the raw beside it, which may be added before or after it)
+    let mut stored_of: HashMap<String, PhotoId> = HashMap::new();
+    let mut pending_companions: Vec<(String, CompanionOf)> = Vec::new();
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
     let mut trash_content: HashMap<String, (bool, PhotoId)> = HashMap::new();
     let mut trash_path: HashMap<String, PhotoId> = HashMap::new();
@@ -2608,21 +2951,29 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
             PreparedItem::Ready(r) if r.promote.is_some_and(|id| s.catalog.photo(id).is_some_and(|p| p.local)) => {
                 // a browsed photo copied or moved: its record follows the file into the library,
                 // keeping its culling and edits
-                let ReadyFile { path, stored, info, placed: pl, promote, dng_not_made, .. } = *r;
+                let ReadyFile { path, stored, info, placed: pl, promote, dng_not_made, companion_failed, .. } = *r;
                 placed.extend(pl);
                 let Some(id) = promote else { continue };
+                if let Some((src, why)) = companion_failed {
+                    report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
+                }
                 report.warnings.extend(dng_warning(&path, id, dng_not_made));
                 let file_name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| stored.clone());
                 let format = s.catalog.photo(id).filter(|p| p.format != info.format).map(|_| info.format.clone());
                 ops.push(Op::Relink { id, file_name, source: Source::File { path: stored.clone() }, format });
                 ops.push(Op::SetLocal { id, local: false });
                 promote_ops(s, id, opts, &now, &mut ops);
+                // the raw this import added: a companion skipped beside it is its (source path)
+                stored_of.insert(path, id);
                 report.imported.push(id.0);
             }
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, dng_not_made, .. } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, dng_not_made, companion, companion_failed, .. } = *r;
                 placed.extend(pl);
                 let id = s.catalog.alloc_photo_id();
+                if let Some((src, why)) = companion_failed {
+                    report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
+                }
                 report.warnings.extend(dng_warning(&path, id, dng_not_made));
                 if let Some(h) = &info.content_hash {
                     new_hash.insert(h.clone(), id);
@@ -2652,6 +3003,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 p.label = info.label_text.as_deref().and_then(|t| s.catalog.label_from_name(t)).or(info.label);
                 p.as_shot_wb = info.as_shot_wb;
                 p.content_hash = info.content_hash;
+                // a raw imported with companions on: the JPEG beside it is not a photo of its own
+                p.companion_jpeg = companion;
                 if opts.import_duplicates
                     && let Some(h) = p.content_hash.clone()
                     && !live_hash.insert(h.clone())
@@ -2750,8 +3103,31 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                     p.set_local_baseline();
                 }
                 ops.push(Op::AddPhoto { photo: Box::new(p) });
+                // the raw this import added: a companion skipped beside it is its (source path)
+                stored_of.insert(path, id);
             }
+            PreparedItem::Companion { path, raw } => pending_companions.push((path, raw)),
         }
+    }
+    // the companions (issue #1692) that were skipped: the raws they belong to are known once the
+    // batch's records exist (a JPEG and its raw may arrive in either order). A raw this import
+    // adds carries its companion on its own record ([`ReadyFile::companion`]); only a raw the
+    // library already has is pointed at the JPEG here.
+    for (path, raw) in pending_companions {
+        let id = match raw {
+            CompanionOf::Library(id) => Some(id),
+            // the raw of this batch: its own record carries the companion ([`ReadyFile::companion`]);
+            // one that sorted out as a duplicate was already the library's — the companion is its
+            CompanionOf::Batch(source) => stored_of.get(&source).copied().or_else(|| {
+                s.catalog.photos().find(|p| !p.deleted && !p.local && matches!(&p.source, Source::File { path } if *path == source)).map(|p| p.id)
+            }),
+        };
+        if let Some(id) = id
+            && s.catalog.photo(id).is_some_and(|p| p.companion_jpeg.as_deref() != Some(path.as_str()))
+        {
+            ops.push(Op::SetCompanion { id, companion: Some(path.clone()) });
+        }
+        report.companions.push(CompanionPair { path, raw: id.map(|i| i.0) });
     }
     // (built against the catalog as it is: one op list for all of them, ahead of the additions)
     if !purge.is_empty() {
@@ -2877,6 +3253,14 @@ fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: 
             Ok(kept) => {
                 let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
                 report.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars });
+                // the raw's companion JPEG went with it (issue #1692): its own entry
+                for c in &p.companions {
+                    report.moved.push(Moved {
+                        from: c.src.to_string_lossy().to_string(),
+                        to: c.dst.to_string_lossy().to_string(),
+                        sidecars: Vec::new(),
+                    });
+                }
                 report.kept.extend(kept.into_iter().map(|(path, reason)| Kept { path, reason }));
             }
             Err(reason) => {
@@ -3085,6 +3469,8 @@ mod prepared_tests {
             placed: None,
             promote: None,
             dng_not_made: None,
+            companion: None,
+            companion_failed: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
@@ -3131,6 +3517,8 @@ mod prepared_tests {
                     placed: None,
                     promote: None,
                     dng_not_made: Some(ImportWarningCode::DngMemoryHeld),
+                    companion: None,
+                    companion_failed: None,
                 })),
             ],
         };
