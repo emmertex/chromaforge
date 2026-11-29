@@ -272,3 +272,157 @@ fn an_edit_after_an_undo_clears_redo() {
     s.execute("photo.rate", &json!({"rating": 5})).unwrap();
     assert!(s.redo.is_empty(), "a new edit ends the Redo chain");
 }
+
+/// Select `ids` (the first is active), change them, then let the app move on by itself, as Auto Advance does.
+fn change_a_selection_and_move_on(s: &mut Session, ids: &[PhotoId], active: PhotoId, move_to: PhotoId) {
+    let raw: Vec<u64> = ids.iter().map(|p| p.0).collect();
+    s.execute("library.select", &json!({"ids": raw, "active": active.0})).unwrap();
+    s.undo.clear();
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    let was = s.record_navigation(false);
+    s.execute("library.select", &json!({"ids": [move_to.0]})).unwrap();
+    s.record_navigation(was);
+}
+
+#[test]
+fn undoing_a_change_to_a_range_selects_the_range_again_with_its_active_photo() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    let range = [vis[0], vis[1], vis[2]];
+    change_a_selection_and_move_on(&mut s, &range, vis[1], vis[5]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(range.iter().all(|p| rating(&s, *p) != 4), "the ratings are back");
+    assert_eq!(s.selection.ids, range, "the range is selected again");
+    assert_eq!(s.selection.active, Some(vis[1]), "and its most-selected photo is the active one");
+    assert!(s.undo.is_empty(), "putting the selection back is no step");
+}
+
+#[test]
+fn redoing_a_change_restores_the_selection_it_ended_with() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    let range = [vis[0], vis[1], vis[2]];
+    change_a_selection_and_move_on(&mut s, &range, vis[1], vis[5]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(range.iter().all(|p| rating(&s, *p) == 4), "the change is made again");
+    assert_eq!(s.selection.ids, range, "Redo shows the photos it changed");
+    assert_eq!(s.selection.active, Some(vis[1]));
+}
+
+#[test]
+fn undoing_a_change_that_took_a_photo_out_of_the_filter_brings_it_back_as_the_active_one() {
+    let mut s = Session::with_demo();
+    s.execute("library.selectAll", &json!({})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 1})).unwrap();
+    s.execute("library.filter", &json!({"rating": 1, "ratingOp": "exactly"})).unwrap();
+    let vis = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [vis[2].0]})).unwrap();
+    s.undo.clear();
+    s.execute("photo.rate", &json!({"rating": 0})).unwrap();
+    assert!(!s.visible_cloned().contains(&vis[2]), "the filter now hides it");
+    assert_ne!(s.selection.active, Some(vis[2]));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(rating(&s, vis[2]), 1);
+    assert_eq!(s.selection.active, Some(vis[2]), "the photo that was changed is the active one, not its neighbour");
+    assert_eq!(s.selection.ids, vec![vis[2]]);
+}
+
+#[test]
+fn photos_that_are_gone_or_hidden_are_left_out_of_the_selection_an_undo_restores() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    change_a_selection_and_move_on(&mut s, &[vis[0], vis[1]], vis[0], vis[5]);
+    let gone = PhotoId(9_999_999);
+    let memo = crate::view_undo::SelectionMemo::new(Selection { ids: vec![gone, vis[1]], active: Some(gone) }, Selection::single(vis[5]));
+    s.undo.last_mut().unwrap().selection = Some(memo);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.selection.ids, vec![vis[1]], "a photo that is not there is dropped");
+    assert_eq!(s.selection.active, Some(vis[1]), "and the active one falls to what is left");
+}
+
+#[test]
+fn when_no_photo_of_the_remembered_selection_remains_the_selection_is_left_alone() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    change_a_selection_and_move_on(&mut s, &[vis[0], vis[1]], vis[0], vis[5]);
+    let gone = PhotoId(9_999_999);
+    let memo = crate::view_undo::SelectionMemo::new(Selection::single(gone), Selection::single(vis[5]));
+    s.undo.last_mut().unwrap().selection = Some(memo);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.selection, Selection::single(vis[5]), "nothing to put back: the selection stays as it was");
+}
+
+#[test]
+fn the_selections_edits_remember_stay_within_the_id_budget() {
+    let mut s = Session::with_demo();
+    let big = Selection { ids: (1..=900_000).map(PhotoId).collect(), active: None };
+    for _ in 0..4 {
+        let mut before = s.view_state();
+        before.selection = big.clone();
+        s.undo.push(crate::UndoEntry {
+            label: "Set Rating".into(),
+            op: lcc_catalog::Op::Batch { ops: Vec::new() },
+            folder: None,
+            profile: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            view: None,
+            selection: Some(crate::view_undo::SelectionMemo::new(big.clone(), big.clone())),
+        });
+        s.view_changed("library.select", before);
+    }
+    let held: usize = s.undo.iter().map(crate::UndoEntry::held_ids).sum();
+    assert!(held <= 2_000_000, "{held} ids held");
+    assert!(s.undo.iter().filter(|e| e.view.is_none()).count() == 4, "no edit is dropped for it");
+}
+
+#[test]
+fn undoing_a_change_to_a_range_that_left_the_filter_brings_the_whole_range_back() {
+    let mut s = Session::with_demo();
+    s.execute("library.selectAll", &json!({})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 1})).unwrap();
+    s.execute("library.filter", &json!({"rating": 1, "ratingOp": "exactly"})).unwrap();
+    let vis = s.visible_cloned();
+    let range = [vis[1], vis[2], vis[3]];
+    s.execute("library.select", &json!({"ids": range.map(|p| p.0), "active": vis[2].0})).unwrap();
+    s.undo.clear();
+    s.execute("photo.rate", &json!({"rating": 0})).unwrap();
+    assert!(range.iter().all(|p| !s.visible_cloned().contains(p)), "the filter hides the range");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.selection.ids, range, "the whole range is selected again, so the next key changes these photos");
+    assert_eq!(s.selection.active, Some(vis[2]));
+}
+
+#[test]
+fn undoing_an_edit_made_on_a_photo_that_was_not_selected_shows_that_photo() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [vis[0].0, vis[1].0], "active": vis[0].0})).unwrap();
+    s.undo.clear();
+    let was = rating(&s, vis[6]);
+    // a command given its photo by id (the CLI, a menu on another photo) while others are selected
+    s.execute("photo.rate", &json!({"rating": 4, "ids": [vis[6].0]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(rating(&s, vis[6]), was);
+    assert_eq!(s.selection.active, Some(vis[6]), "the photo that was changed is on screen, as before");
+}
+
+#[test]
+fn undo_and_redo_save_no_version_of_the_photo_they_leave() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    let (x, y) = (vis[2], vis[6]);
+    s.execute("library.select", &json!({"ids": [x.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    let versions = |s: &Session| s.catalog.photo(x).unwrap().versions.len();
+    let before = versions(&s);
+    // a change to another photo, by id: Undo and Redo show it, and so move off the edited photo
+    s.execute("photo.rate", &json!({"rating": 4, "ids": [y.0]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(y), "Undo moved to the photo it changed");
+    assert_eq!(versions(&s), before, "leaving the edited photo that way writes no automatic version");
+    s.selection = Selection::single(x); // (not a step, which would end Redo)
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(versions(&s), before, "nor does Redo");
+}

@@ -117,3 +117,18 @@ fn auto_advance_in_compare_and_survey_adds_no_step_either() {
         assert_ne!(h.app.session.active(), Some(vis[0]), "{view:?}: Auto Advance still moved on");
     }
 }
+
+#[test]
+fn undo_after_an_auto_advanced_change_to_a_range_selects_the_range_again() {
+    let mut h = library();
+    h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    let vis = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [vis[0].0, vis[1].0, vis[2].0], "active": vis[1].0})).unwrap();
+    h.app.session.undo.clear();
+    flag_with_auto_advance(&mut h);
+    assert_ne!(h.app.session.active(), Some(vis[1]), "Auto Advance moved the active photo on");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.selection.ids, [vis[0], vis[1], vis[2]], "Undo brings the range back");
+    assert_eq!(h.app.session.active(), Some(vis[1]), "with the photo that was most selected");
+}
