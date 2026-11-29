@@ -1485,7 +1485,7 @@
   "Hide this wheel's effect": "Sembunyikan efek roda ini",
   "High Range": "Rentang tinggi",
   "High quality adjustment previews": "Pratinjau penyesuaian berkualitas tinggi",
-  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Keyakinan yang lebih tinggi menemukan lebih sedikit wajah palsu, tetapi mungkin melewatkan wajah asli. Berlaku untuk deteksi berikutnya; pindai ulang untuk memperbarui deteksi yang ada.",
+  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Keyakinan lebih tinggi menemukan lebih sedikit wajah palsu, tetapi dapat melewatkan wajah asli. Berlaku untuk deteksi berikutnya; pindai ulang untuk memperbarui deteksi yang ada.",
   "Highlight Hue": "Hue sorotan",
   "Highlight Luminance": "Luminans sorotan",
   "Highlight Reconstruction": "Rekonstruksi sorotan",

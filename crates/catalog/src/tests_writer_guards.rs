@@ -15,11 +15,8 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::journal::{MAX_CHECKED_LINE, encode_record, refuse_newer_records_in};
-#[cfg(unix)]
 use crate::safe_file;
-#[cfg(unix)]
 use crate::store::{FsStore, Store};
-#[cfg(unix)]
 use crate::tests_v4::Scratch;
 
 /// A CRC-valid log line of exactly `len` bytes holding an op this version doesn't know (what a newer build writes).
@@ -60,25 +57,28 @@ fn the_newer_record_check_holds_lines_up_to_its_cap() {
 
 /// The store's own atomic replace (no log thread for the name) flushes the new file and then its folder, so the
 /// rename is on disk: under a volume without a full flush (an SMB share on macOS), both take the plain `fsync`
-/// fallback on the calling thread. Unix only: Windows can't open a folder to flush it, so `sync_dir` skips it there.
-#[cfg(unix)]
+/// fallback on the calling thread.
 #[test]
 fn the_stores_atomic_replace_flushes_the_file_and_its_folder() {
     let s = Scratch::new("writer-guards-sync");
     let mut store = FsStore::open(s.path()).unwrap();
     let _share = safe_file::full_sync_unsupported();
+    // Unix only for the folder: on Windows a directory cannot be opened, so `sync_dir` has nothing to flush
+    // (NTFS journals the rename itself) and only the file's flush is heard.
+    let file_and_folder = if cfg!(unix) { 2 } else { 1 };
     let before = safe_file::plain_fsyncs_on_this_thread();
     store.write_atomic("catalog.snap", b"{}").unwrap();
-    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, 2, "write_atomic: the file and its folder");
+    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, file_and_folder, "write_atomic: the file and its folder");
     let before = safe_file::plain_fsyncs_on_this_thread();
     store.write_atomic_with("catalog.snap", &mut |w| w.write_all(b"{\"a\":1}")).unwrap();
-    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, 2, "write_atomic_with: the file and its folder");
+    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, file_and_folder, "write_atomic_with: the file and its folder");
     // safe_file's writer, for parity
     let before = safe_file::plain_fsyncs_on_this_thread();
     safe_file::write_atomic(&s.path().join("prefs.json"), b"{}").unwrap();
-    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, 2, "safe_file::write_atomic: the file and its folder");
+    assert_eq!(safe_file::plain_fsyncs_on_this_thread() - before, file_and_folder, "safe_file::write_atomic: the file and its folder");
 }
 
+// the writers side by side: their test checks Unix modes and links, so these are Unix only
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Writer {
@@ -94,9 +94,9 @@ const WRITERS: [Writer; 5] = [Writer::StoreData, Writer::StoreWith, Writer::LogT
 #[cfg(unix)]
 const NAME: &str = "catalog.log";
 
-#[cfg(unix)]
 /// Runs `w` writing `data` as `dir/NAME`; `fail` makes a filling writer fail after its first bytes. The store (and
 /// its log thread) is dropped before returning, so nothing is still being written.
+#[cfg(unix)]
 fn write(w: Writer, dir: &Path, data: &[u8], fail: bool) -> std::io::Result<()> {
     let mut fill = |out: &mut dyn Write| {
         out.write_all(data.get(..2).unwrap_or(data))?;
@@ -129,8 +129,8 @@ fn write(w: Writer, dir: &Path, data: &[u8], fail: bool) -> std::io::Result<()> 
     }
 }
 
-#[cfg(unix)]
 /// The names in `dir`, sorted.
+#[cfg(unix)]
 fn listing(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     v.sort();

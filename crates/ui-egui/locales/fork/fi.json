@@ -1483,7 +1483,7 @@
   "Hide this wheel's effect": "Piilota tämän pyörän vaikutus",
   "High Range": "Ylempi alue",
   "High quality adjustment previews": "Laadukkaat esikatselut säädettäessä",
-  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Suurempi varmuus löytää vähemmän vääriä kasvoja, mutta oikeita kasvoja voi jäädä huomaamatta. Koskee tulevia tunnistuksia; päivitä aiemmat skannaamalla uudelleen.",
+  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Suurempi varmuus löytää vähemmän vääriä kasvoja, mutta voi ohittaa oikeita. Koskee tulevia tunnistuksia; päivitä nykyiset skannaamalla uudelleen.",
   "Highlight Hue": "Huippuvalojen sävy",
   "Highlight Luminance": "Huippuvalojen kirkkaus",
   "Highlight Reconstruction": "Valoalueiden rekonstruktio",

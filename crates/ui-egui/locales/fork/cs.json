@@ -1422,7 +1422,7 @@
   "Hide this wheel's effect": "Skrýt účinek tohoto kola",
   "High Range": "Horní rozsah",
   "High quality adjustment previews": "Náhledy úprav ve vysoké kvalitě",
-  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Vyšší jistota najde méně falešných obličejů, ale může přehlédnout skutečné. Platí pro budoucí detekce; stávající aktualizujete novým skenováním.",
+  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Vyšší jistota najde méně falešných tváří, ale může přehlédnout skutečné. Platí pro budoucí detekce; pro aktualizaci stávajících spusťte nové prohledání.",
   "Highlight Hue": "Odstín světel",
   "Highlight Luminance": "Jas světel",
   "Highlight Reconstruction": "Rekonstrukce světel",

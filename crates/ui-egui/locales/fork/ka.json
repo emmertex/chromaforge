@@ -1572,7 +1572,7 @@
   "Hide this wheel's effect": "ამ ბორბლის ეფექტის დამალვა",
   "High Range": "მაღალი დიაპაზონი",
   "High quality adjustment previews": "მაღალი ხარისხის გადახედვა კორექტირებისას",
-  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "მაღალი სანდოობა ნაკლებ ცრუ სახეს პოულობს, მაგრამ შესაძლოა ნამდვილი სახეები გამორჩეს. ვრცელდება მომავალ აღმოჩენებზე; არსებულის განსაახლებლად ხელახლა დაასკანერეთ.",
+  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "მაღალი სანდოობა ნაკლებ ცრუ სახეს პოულობს, მაგრამ შეიძლება ნამდვილი სახეები გამოტოვოს. ვრცელდება მომავალ აღმოჩენებზე; არსებულის გასაახლებლად ხელახლა დაასკანერეთ.",
   "Highlight Hue": "ღია ტონების ფერის ტონი",
   "Highlight Luminance": "ღია ტონების სიკაშკაშე",
   "Highlight Reconstruction": "ნათელი უბნების აღდგენა",

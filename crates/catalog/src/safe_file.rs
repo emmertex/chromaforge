@@ -937,7 +937,7 @@ mod tests {
             let d = temp(&format!("progress-{len}"));
             let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             let heard = Heard::default();
-            #[cfg(unix)]
+            #[cfg_attr(not(unix), allow(unused_variables))]
             let syncs = syncs_on_this_thread();
             let got = write_new_unique_progress(&mut std::iter::once(d.join("a.dng")), &data, &heard).unwrap();
             assert_eq!(fs::read(&got).unwrap(), data);

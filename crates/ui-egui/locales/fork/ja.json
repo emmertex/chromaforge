@@ -1473,7 +1473,7 @@
   "Hide {app}": "{app}を隠す",
   "High Range": "高レンジ",
   "High quality adjustment previews": "調整中の高画質プレビュー",
-  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "信頼度を高くすると誤検出された顔は減りますが、実際の顔を見逃すことがあります。今後の検出に適用されます。既存の検出を更新するには再スキャンしてください。",
+  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "信頼度を高くすると誤検出の顔は減りますが、実際の顔を見落とすことがあります。今後の検出に適用されます。既存の検出を更新するには再スキャンしてください。",
   "Highlight Hue": "ハイライトの色相",
   "Highlight Luminance": "ハイライトの輝度",
   "Highlight Reconstruction": "ハイライト再構築",

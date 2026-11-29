@@ -1473,7 +1473,7 @@
   "Hide {app}": "隱藏 {app}",
   "High Range": "高範圍",
   "High quality adjustment previews": "高品質調整預覽",
-  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "信賴度越高，誤判的臉孔越少，但可能漏掉真實臉孔。適用於之後的偵測；若要更新既有的偵測結果，請重新掃描。",
+  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "信賴度越高，誤判的人臉越少，但可能漏掉真實人臉。適用於之後的偵測；重新掃描以更新現有偵測結果。",
   "Highlight Hue": "亮部色相",
   "Highlight Luminance": "亮部明度",
   "Highlight Reconstruction": "高光重建",

@@ -1523,7 +1523,7 @@
   "Hide this wheel's effect": "Ukryj działanie tego koła",
   "High Range": "Górny zakres",
   "High quality adjustment previews": "Podgląd korekt w wysokiej jakości",
-  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Wyższa pewność znajduje mniej fałszywych twarzy, ale może pominąć prawdziwe. Dotyczy przyszłych wykryć; aby zaktualizować istniejące, przeskanuj ponownie.",
+  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Wyższa pewność daje mniej fałszywych twarzy, ale może pominąć prawdziwe. Dotyczy przyszłych wykryć; przeskanuj ponownie, aby zaktualizować istniejące.",
   "Highlight Hue": "Odcień świateł",
   "Highlight Luminance": "Luminancja świateł",
   "Highlight Reconstruction": "Rekonstrukcja świateł",

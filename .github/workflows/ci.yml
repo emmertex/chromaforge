@@ -151,8 +151,7 @@ jobs:
     runs-on: ${{ fromJSON(matrix.runner) }}
     timeout-minutes: 240
     steps:
-      # this repository first (the runners keep their work folder: without it the job lints the tree
-      # an earlier run left there), then the fonts into a folder inside it
+      # the tree under test (the runners keep their workspace between jobs, so without this they build an old one)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -1476,7 +1476,7 @@
   "Hide {app}": "Скрыть {app}",
   "High Range": "Верхний диапазон",
   "High quality adjustment previews": "Высококачественный предпросмотр при настройке",
-  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "При более высокой уверенности находится меньше ложных лиц, но настоящие могут быть пропущены. Применяется к будущим обнаружениям; чтобы обновить существующие, выполните повторное сканирование.",
+  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Более высокая уверенность даёт меньше ложных лиц, но может пропустить настоящие. Применяется к будущим обнаружениям; чтобы обновить существующие, выполните повторное сканирование.",
   "Highlight Hue": "Тон светов",
   "Highlight Luminance": "Яркость светов",
   "Highlight Reconstruction": "Восстановление светов",

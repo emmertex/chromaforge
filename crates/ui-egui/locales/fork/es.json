@@ -1469,7 +1469,7 @@
   "Hide {app}": "Ocultar {app}",
   "High Range": "Rango alto",
   "High quality adjustment previews": "Vistas previas de ajustes de alta calidad",
-  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Una confianza mayor encuentra menos caras falsas, pero puede pasar por alto caras reales. Se aplica a las detecciones futuras; vuelva a escanear para actualizar las existentes.",
+  "Higher confidence finds fewer false faces, but may miss real faces. Applies to future detections; rescan to update existing detections.": "Una confianza mayor encuentra menos caras falsas, pero puede pasar por alto caras reales. Se aplica a detecciones futuras; vuelve a escanear para actualizar las existentes.",
   "Highlight Hue": "Tono de iluminaciones",
   "Highlight Luminance": "Luminancia de iluminaciones",
   "Highlight Reconstruction": "Reconstrucción de altas luces",
