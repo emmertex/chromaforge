@@ -1,4 +1,0 @@
-## Develop
-
-- **Alchemy tool profile:** a third built-in tool profile for editing from a base curve. It shows the Base curve row and switches the Tone Equalizer off; every other group stays on, with Primaries and HSL Curves following the grading mode as before. Default and Witchcraft now hide the Base curve row (the `option:baseCurve` option), and a photo that has a base curve set always shows its row, whichever profile is in use.
-- **Bundled base curves:** Linear (the identity) and Soft shoulder (a gentle toe and a soft shoulder with headroom: `y = S(G·v) / S(G·V)`, `S(u) = uⁿ / (uⁿ + 1)`, n = 1.5, G = 4.5, V = 3) are embedded and installed before the base-curves folder, so the selector has them with an empty folder; a file of the same name in the folder replaces them, the selector marks them "built in", shows its filter only for longer lists and says where your own files go. See `docs/base-curve-format.md`.
