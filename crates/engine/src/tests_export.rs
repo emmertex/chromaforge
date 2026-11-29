@@ -2163,6 +2163,7 @@ fn original_psd_export_refuses_embedded_metadata_excluded_by_policy() {
         assert!(export_photo(&mut s, plain_id, &opts(policy, true), 1).is_ok(), "{policy}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn preset_export_rejects_malformed_ids_without_replacing_the_output() {
