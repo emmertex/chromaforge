@@ -1609,19 +1609,17 @@ pub fn open_photo(app: &mut LccApp, id: PhotoId) {
     let _ = app.run(cmd, json!({}));
 }
 
-/// The regular album the library shows: the one whose photos can be put in Custom Order.
-pub fn custom_order_album(app: &LccApp) -> Option<lcc_catalog::AlbumId> {
-    match app.session.source {
-        lcc_engine::LibrarySource::Album(a) if app.session.catalog.has_custom_order(a) => Some(a),
-        _ => None,
-    }
+/// What the library shows whose photos can be put in Custom Order: a regular album, or a folder
+/// of the Folders panel shown on its own (see [`lcc_engine::CustomOrderSource`]).
+pub fn custom_order_source(app: &LccApp) -> Option<lcc_engine::CustomOrderSource> {
+    app.session.custom_order_source()
 }
 
-/// Photos dragged over a thumbnail of a regular album: a line on the side they would land
-/// (before this photo, or after it), and on release they move there in Custom Order (switching the
-/// sort to it, as Lightroom Classic does).
+/// Photos dragged over a thumbnail of a regular album, or of a folder shown on its own: a line on
+/// the side they would land (before this photo, or after it), and on release they move there in
+/// Custom Order (switching the sort to it, as Lightroom Classic does).
 pub(crate) fn reorder_drop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, dragged: &[u64]) {
-    let Some(album) = custom_order_album(app).filter(|_| !dragged.contains(&id.0)) else { return };
+    let Some(source) = custom_order_source(app).filter(|_| !dragged.contains(&id.0)) else { return };
     let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
     let Some(pos) = pos.filter(|p| r.contains(*p) && ui.clip_rect().contains(*p)) else { return };
     let t = Tokens::get(ui.ctx());
@@ -1639,7 +1637,12 @@ pub(crate) fn reorder_drop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: 
         vis.iter().position(|v| *v == id).and_then(|i| vis.get(i + 1).copied())
     };
     app.ui.dragging_photos = None;
-    if let Err(e) = app.run("album.orderPhotos", json!({"album": album.0, "ids": dragged, "before": before.map(|b| b.0)})) {
+    // an album's photos are moved with album.orderPhotos, a folder's own with folder.orderPhotos
+    let (cmd, params) = match &source {
+        lcc_engine::CustomOrderSource::Album(a) => ("album.orderPhotos", json!({"album": a.0, "ids": dragged, "before": before.map(|b| b.0)})),
+        lcc_engine::CustomOrderSource::Folder(path) => ("folder.orderPhotos", json!({"folder": path, "ids": dragged, "before": before.map(|b| b.0)})),
+    };
+    if let Err(e) = app.run(cmd, params) {
         app.toast_error(ui.ctx(), e);
     }
 }
