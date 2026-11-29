@@ -42,6 +42,7 @@ mod midi;
 mod native_dialog;
 #[cfg(target_os = "macos")]
 mod native_menu;
+mod reveal;
 #[cfg(any(target_os = "linux", windows))]
 mod screen_icc;
 #[cfg(target_os = "macos")]
@@ -809,6 +810,10 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
             launch(open_url_command(url))
         })),
         reveal: Some(Box::new(|path: &str| {
+            // Linux/BSD: select the file in the file manager, never waiting for it (upstream #4653)
+            if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+                return reveal::reveal_one(path);
+            }
             let status = if cfg!(target_os = "macos") {
                 std::process::Command::new("open").args(["-R", path]).status()
             } else if cfg!(target_os = "windows") {
@@ -821,6 +826,11 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
                 .map_err(|e| e.to_string())
                 .and_then(|s| if s.success() || cfg!(target_os = "windows") { Ok(()) } else { Err(format!("reveal failed: {s}")) })
         })),
+        reveal_many: if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            Some(Box::new(|paths: &[String]| reveal::reveal_files(paths)))
+        } else {
+            None
+        },
         pick_files: picker!(|| {
             file_dialog()
                 .add_filter_nocase(lcc_ui_egui::i18n::tr("Photos"), lcc_engine::import::EXTENSIONS)
@@ -1361,8 +1371,9 @@ fn panic_log_path(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<
 /// skipped, as the parser takes them.
 /// Whether the window looks for a newer release at start: only a session that keeps its settings, and not when
 /// `--no-update-check` was given (Settings > General still decides within that).
+/// `<PREFIX>_DISABLE_UPDATES` (a distro package) turns it off too (adapted from upstream #4663).
 fn startup_update_check(keeps_settings: bool, no_update_check: bool) -> bool {
-    keeps_settings && !no_update_check
+    keeps_settings && !no_update_check && !lcc_engine::update::disabled_by_env()
 }
 
 fn in_memory_session(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
@@ -2730,7 +2741,7 @@ mod config_path_tests {
     /// that keeps its settings looks.
     #[test]
     fn no_update_check_flag_disables_the_startup_check() {
-        assert!(startup_update_check(true, false));
+        assert_eq!(startup_update_check(true, false), !lcc_engine::update::disabled_by_env());
         assert!(!startup_update_check(true, true));
         assert!(!startup_update_check(false, false));
     }

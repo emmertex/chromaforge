@@ -911,3 +911,14 @@ fn a_package_install_is_sent_to_its_package_manager() {
     assert!(activity.list().is_empty(), "nothing started");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// upstream #4663: `<PREFIX>_DISABLE_UPDATES` values that turn updates off, and those that don't
+#[test]
+fn disable_updates_values() {
+    for on in ["1", "on", "true", "yes", "  yes ", "TRUE"] {
+        assert!(disabled_by_value(Some(on)), "{on:?}");
+    }
+    for off in [None, Some(""), Some("  "), Some("0"), Some("false"), Some("off"), Some("no"), Some("2")] {
+        assert!(!disabled_by_value(off), "{off:?}");
+    }
+}

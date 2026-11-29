@@ -3751,6 +3751,7 @@
   "Update this one automatically": "Päivitä tämä automaattisesti",
   "Update to Current Process Version": "Päivitä nykyiseen prosessiversioon",
   "Update with Current Settings…": "Päivitä nykyisillä asetuksilla…",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "Päivitykset ovat pois päältä ({env}_DISABLE_UPDATES on asetettu); paketinhallinta hoitaa päivitykset.",
   "Updates the installed version": "Päivittää asennetun version",
   "Updates…": "Päivitykset…",
   "Updating the DNG previews stopped unexpectedly": "DNG-esikatselujen päivitys pysähtyi odottamatta",

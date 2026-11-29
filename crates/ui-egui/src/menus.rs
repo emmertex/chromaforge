@@ -3728,7 +3728,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "app.export" => crate::control::export_active(app, p),
         "photo.renderToDng" => return crate::render_dng_task::start(app, p),
         "photo.updateDngPreview" => return crate::dng_update_task::start(app, p),
-        "app.showInFinder" => show_in_finder(app),
+        "app.showInFinder" => show_in_finder(app, p),
         "app.showInFolders" => show_in_folders(app, p.get("id").and_then(Value::as_u64).map(lcc_catalog::PhotoId)),
         "app.openLogFolder" => open_log_folder(app),
         "app.website" | "app.github" | "app.help" | "app.feedback" | "app.discord" => {
@@ -3817,12 +3817,12 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
                 })
         }
         "app.showInFinder" => {
-            app.services.reveal.is_some()
+            (app.services.reveal.is_some() || app.services.reveal_many.is_some())
                 && app
                     .session
-                    .active()
-                    .and_then(|id| app.session.catalog.photo(id))
-                    .is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. }))
+                    .selected()
+                    .iter()
+                    .any(|id| app.session.catalog.photo(*id).is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. })))
         }
         "app.showInFolders" => show_in_folders_enabled(app, None),
         "app.openSamModelFolder" => app.session.segmenter.dir.is_some() && app.services.open_with.is_some(),
@@ -4005,13 +4005,33 @@ fn open_log_folder(app: &mut LccApp) -> Result<Value, String> {
     Ok(json!({"path": path}))
 }
 
-/// Reveal the active photo's original in the system file manager.
-fn show_in_finder(app: &mut LccApp) -> Result<Value, String> {
-    let id = app.session.active().ok_or("no photo selected")?;
-    let path = match app.session.catalog.photo(id).map(|p| p.source.clone()) {
-        Some(lcc_engine::catalog::Source::File { path }) => path,
-        _ => return Err("this photo has no file (demo scene)".into()),
+/// Reveal the selected photos' originals (`ids`/`id`, or the selection) in the system file
+/// manager. Where the host selects several files in one window (`reveal_many`, Linux) every file
+/// is shown; otherwise the active photo, or the first with a file (adapted from upstream #4653).
+fn show_in_finder(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let ids = app.session.targets(p).map_err(|e| e.to_string())?;
+    if ids.is_empty() {
+        return Err("no photo selected".into());
+    }
+    let file_of = |app: &LccApp, id: lcc_catalog::PhotoId| match app.session.catalog.photo(id).map(|photo| &photo.source) {
+        Some(lcc_engine::catalog::Source::File { path }) => Some(path.clone()),
+        _ => None,
     };
+    let paths: Vec<String> = ids.iter().filter_map(|id| file_of(app, *id)).collect();
+    if paths.is_empty() {
+        return Err("this photo has no file (demo scene)".into());
+    }
+    if let Some(reveal_many) = app.services.reveal_many.as_mut() {
+        reveal_many(&paths)?;
+        return Ok(json!({"path": paths.first(), "paths": paths}));
+    }
+    let path = app
+        .session
+        .active()
+        .and_then(|id| file_of(app, id))
+        .filter(|active| paths.contains(active))
+        .or_else(|| paths.into_iter().next())
+        .ok_or("no photo selected")?;
     let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
     reveal(&path)?;
     Ok(json!({"path": path}))

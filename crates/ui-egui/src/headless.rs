@@ -4625,7 +4625,9 @@ mod tests {
         let (g, n) = (gate.clone(), started.clone());
         h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
             n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            while !g.load(std::sync::atomic::Ordering::Relaxed) {
+            // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(lcc_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
@@ -4751,7 +4753,9 @@ mod tests {
         let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let g = gate.clone();
         h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-            while !g.load(std::sync::atomic::Ordering::Relaxed) {
+            // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(lcc_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })

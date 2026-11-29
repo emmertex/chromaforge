@@ -4005,6 +4005,7 @@
   "Update this one automatically": "Tự động cập nhật plugin này",
   "Update to Current Process Version": "Cập nhật lên phiên bản quy trình hiện tại",
   "Update with Current Settings…": "Cập nhật với cài đặt hiện tại…",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "Cập nhật đã bị tắt ({env}_DISABLE_UPDATES được đặt); trình quản lý gói của bạn sẽ lo việc cập nhật.",
   "Updates the installed version": "Cập nhật phiên bản đã cài",
   "Updates…": "Cập nhật…",
   "Updating the DNG previews stopped unexpectedly": "Việc cập nhật bản xem trước DNG đã dừng đột ngột",
