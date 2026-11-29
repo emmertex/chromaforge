@@ -31,6 +31,8 @@ pub struct UnnamedFace {
     pub suggestion_similarity: Option<f32>,
     /// Its look-alike group (#259), once recognition has compared it: faces sharing one can be selected at once.
     pub group: Option<usize>,
+    /// Explicitly kept out of automatic similarity groups.
+    pub split: bool,
 }
 
 /// One person's suggested faces (issue #1050): the faces the named ones recognise as them, most alike first, so one
@@ -42,6 +44,7 @@ pub struct SuggestionGroup {
     /// How many faces the library has for this person within the filter (`faces.len()`, a face never in two), which
     /// can be more than the listed page holds (issue #1365).
     pub total: usize,
+    pub offset: usize,
     pub faces: Vec<UnnamedFace>,
 }
 
@@ -106,6 +109,7 @@ fn face_of(v: &Value, suggested_as: Option<&str>) -> Option<UnnamedFace> {
         similarity,
         suggestion_similarity,
         group: v["group"].as_u64().and_then(|g| usize::try_from(g).ok()),
+        split: v["split"] == true,
     })
 }
 
@@ -135,6 +139,7 @@ pub fn parse(v: &Value) -> Unnamed {
         .unwrap_or_default();
     Unnamed {
         total: count(&v["total"]),
+        offset: count(&v["offset"]),
         faces: v["faces"].as_array().map(|a| a.iter().filter_map(|face| face_of(face, None)).collect()).unwrap_or_default(),
         ordered: v["ordered"] == true,
         ready: v["ready"] == true,
@@ -147,6 +152,8 @@ pub fn parse(v: &Value) -> Unnamed {
 /// How often a listing is read again while the engine is still judging faces for suggestions: the judging goes on
 /// between answers, so a listing that waits for the next catalog change would show a part as though it were the whole.
 const SCANNING_SECS: f64 = 0.3;
+/// The engine supports up to 3,000 faces per listing; previews remain viewport-virtualized.
+pub(super) const PEOPLE_FACE_LIMIT: usize = 3000;
 
 /// The unnamed faces, asked for again only when the catalog changed, or (while the scan runs and learns more faces) at
 /// most every few seconds, since putting look-alikes together looks at every pair. While the engine is still judging
@@ -161,14 +168,15 @@ pub fn faces(app: &mut LccApp, now: f64) -> Arc<Unnamed> {
             return list.clone();
         }
     }
-    let v = app.session.execute("faces.unnamed", &json!({"scope": "filter", "bySuggestion": true})).unwrap_or(Value::Null);
+    let v = app.session.execute("faces.unnamed", &json!({"scope": "filter", "bySuggestion": true, "limit": PEOPLE_FACE_LIMIT, "offset": app.ui.unnamed_page_offset, "clusterOffset": f64::from(app.ui.unnamed_cluster_offset.clamp(-20, 20)) / 100.0})).unwrap_or(Value::Null);
     let list = Arc::new(parse(&v));
+    app.ui.unnamed_page_offset = list.offset;
     // what was selected and has since been named (or removed) is no longer selected; nor is a decision about a face
     // that has left the list (a confirmed one is named by now, and the name is what keeps it out). A suggested face
     // may be under Suggested without being on the listed page, so its decisions are kept by the groups too.
     let present: std::collections::HashSet<(u64, usize)> = list.faces.iter().map(|f| (f.photo, f.index)).collect();
     let suggested: std::collections::HashSet<(u64, usize)> = list.groups.iter().flat_map(|g| g.faces.iter().map(|f| (f.photo, f.index))).collect();
-    app.ui.unnamed_selected.retain(|k| present.contains(k));
+    app.ui.unnamed_selected.retain(|k| present.contains(k) || suggested.contains(k));
     app.ui.confirmed_suggestions.retain(|k| present.contains(k) || suggested.contains(k));
     app.ui.rejected_suggestions.retain(|k| present.contains(k) || suggested.contains(k));
     app.caches.unnamed = Some((rev, indexed, epoch, now, list.clone()));
@@ -205,10 +213,26 @@ fn click(app: &mut LccApp, visible: &[UnnamedFace], i: usize, shift: bool) {
     app.ui.unnamed_focus = !app.ui.unnamed_selected.is_empty();
 }
 
+/// Resolve selection keys to the boxes the user saw, refusing a stale or incomplete listing.
+pub(super) fn selection_snapshot(app: &LccApp, faces: &[(u64, usize)]) -> Result<Vec<Value>, String> {
+    let wanted: std::collections::HashSet<_> = faces.iter().copied().collect();
+    let list = app.caches.unnamed.as_ref().map(|entry| &entry.4)
+        .ok_or_else(|| crate::i18n::tr("Reload the faces and try again").to_string())?;
+    let mut found: Vec<_> = list.faces.iter().chain(list.groups.iter().flat_map(|group| group.faces.iter()))
+        .filter(|face| wanted.contains(&(face.photo, face.index)))
+        .map(|face| (face.photo, face.index, face.rect)).collect();
+    found.sort_by_key(|(photo, index, _)| (*photo, *index));
+    found.dedup_by_key(|(photo, index, _)| (*photo, *index));
+    if found.is_empty() || found.len() != wanted.len() {
+        return Err(crate::i18n::tr("The selection changed. Reload the faces and try again").to_string());
+    }
+    Ok(found.iter().map(|(photo, index, rect)| json!({"photo": photo, "index": index, "rect": rect})).collect())
+}
+
 /// Name `faces` (photo, region) `name`, as one undo step.
-fn name(app: &mut LccApp, faces: &[(u64, usize)], name: &str) {
-    let list: Vec<Value> = faces.iter().map(|(photo, index)| json!({"photo": photo, "index": index})).collect();
-    let _ = app.run("faces.nameFaces", json!({"faces": list, "name": name}));
+fn name(app: &mut LccApp, faces: &[(u64, usize)], name: &str) -> Result<Value, String> {
+    let list = selection_snapshot(app, faces)?;
+    app.run("faces.nameFaces", json!({"faces": list, "name": name}))
 }
 
 /// The bar above the faces while some are selected: how many, a box to name them all, and the people already named.
@@ -235,6 +259,7 @@ pub fn naming_bar(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut submit: Option<String> = None;
     let mut clear = false;
     let mut ignore = false;
+    let mut maintenance = false;
     ui.horizontal(|ui| {
         ui.add_space(super::people::PAD - 4.0);
         let n = selected.len();
@@ -259,10 +284,16 @@ pub fn naming_bar(app: &mut LccApp, ui: &mut egui::Ui) {
         let ig = ui.button(crate::i18n::tr("Ignore")).on_hover_text(crate::i18n::tr("Leave these faces out of People; they are not found again"));
         register(ui.ctx(), "unnamed:ignore", ig.rect);
         ignore = ig.clicked();
+        let m = ui.button(crate::i18n::tr("Face Maintenance…"));
+        register(ui.ctx(), "unnamed:maintenance", m.rect);
+        maintenance = m.clicked();
         let c = ui.button(crate::i18n::tr("Clear"));
         register(ui.ctx(), "unnamed:clear", c.rect);
         clear = c.clicked() || field.cancelled();
     });
+    if maintenance {
+        let _ = app.run("dialog.faceMaintenance", json!({"scope": "people", "mode": "recognize"}));
+    }
     // the people already named, matching what is typed (a click names the faces)
     let typed = app.ui.unnamed_name.trim().to_lowercase();
     if !typed.is_empty() {
@@ -282,16 +313,24 @@ pub fn naming_bar(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     }
     if let Some(who) = submit {
-        name(app, &selected, &who);
-        app.ui.unnamed_selected.clear();
-        app.ui.unnamed_name.clear();
-        app.ui.unnamed_anchor = None;
+        match name(app, &selected, &who) {
+            Ok(_) => {
+                app.ui.unnamed_selected.clear();
+                app.ui.unnamed_name.clear();
+                app.ui.unnamed_anchor = None;
+            }
+            Err(error) => app.toast_error(ui.ctx(), error),
+        }
     } else if ignore {
-        let list: Vec<Value> = selected.iter().map(|(photo, index)| json!({"photo": photo, "index": index})).collect();
-        let _ = app.run("faces.ignore", json!({"faces": list}));
-        app.ui.unnamed_selected.clear();
-        app.ui.unnamed_name.clear();
-        app.ui.unnamed_anchor = None;
+        let result = selection_snapshot(app, &selected).and_then(|faces| app.run("faces.ignore", json!({"faces": faces})));
+        match result {
+            Ok(_) => {
+                app.ui.unnamed_selected.clear();
+                app.ui.unnamed_name.clear();
+                app.ui.unnamed_anchor = None;
+            }
+            Err(error) => app.toast_error(ui.ctx(), error),
+        }
     } else if clear {
         app.ui.unnamed_selected.clear();
         app.ui.unnamed_name.clear();
@@ -314,6 +353,7 @@ pub fn tile(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], i: usi
                 similarity: None,
                 suggestion_similarity: None,
                 group: None,
+                split: false,
             };
             &keep
         }
@@ -359,7 +399,9 @@ pub fn tile(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], i: usi
     if let (Some(a), Some(who)) = (&accept, &f.suggestion)
         && a.clone().on_hover_text(crate::i18n::tr_format!("Name this face {who}", who = who)).clicked()
     {
-        name(app, &[key], who);
+        if let Err(error) = name(app, &[key], who) {
+            app.toast_error(ui.ctx(), error);
+        }
         return resp;
     }
     // hovered: the whole photo, this face marked (#1147)
@@ -392,11 +434,28 @@ pub fn tile(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], i: usi
             app.ui.unnamed_focus = true;
             ui.close();
         }
+        let label = if f.split { "Restore automatic grouping" } else { "Remove from similarity groups" };
+        let b = ui.button(crate::i18n::tr(label));
+        register(ui.ctx(), "unnamedMenu:split", b.rect);
+        if b.clicked() {
+            let faces = json!([{"photo": f.photo, "index": f.index, "rect": f.rect}]);
+            match app.run("faces.splitUnknown", json!({"faces": faces, "split": !f.split})) {
+                Ok(_) => {
+                    app.ui.unnamed_selected.remove(&key);
+                    app.toast_with_action(ui.ctx(), crate::i18n::tr(if f.split { "Automatic grouping restored" } else { "Face removed from similarity groups" }),
+                        crate::i18n::tr("Undo"), "faces.splitUnknown", json!({"faces": faces, "split": f.split}));
+                }
+                Err(error) => app.toast_error(ui.ctx(), error),
+            }
+            ui.close();
+        }
         let b = ui.button(crate::i18n::tr("Ignore this face"));
         register(ui.ctx(), "unnamedMenu:ignore", b.rect);
         if b.clicked() {
-            let _ = app.run("faces.ignore", json!({"faces": [{"photo": f.photo, "index": f.index}]}));
-            app.ui.unnamed_selected.remove(&key);
+            match app.run("faces.ignore", json!({"faces": [{"photo": f.photo, "index": f.index, "rect": f.rect}]})) {
+                Ok(_) => { app.ui.unnamed_selected.remove(&key); }
+                Err(error) => app.toast_error(ui.ctx(), error),
+            }
             ui.close();
         }
     });

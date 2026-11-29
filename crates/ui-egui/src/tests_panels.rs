@@ -3280,3 +3280,16 @@ fn folder_face_scan_menu_payload_prefills_the_maintenance_dialog() {
     assert_eq!(folders, "/pics/trip");
     assert!(*include_subfolders);
 }
+
+#[test]
+fn people_selection_opens_scoped_face_maintenance() {
+    let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
+    app.ui.unnamed_selected.insert((1, 0));
+    let result = crate::menus::run_ui_command(&mut app, "dialog.faceMaintenance", &json!({"mode": "recognize", "scope": "people"}));
+    assert!(matches!(result, Some(Ok(_))));
+    let Some(crate::state::Dialog::FaceMaintenance { mode, scope, .. }) = &app.ui.dialog else {
+        panic!("people selection did not open face maintenance");
+    };
+    assert_eq!(mode, "recognize");
+    assert_eq!(scope, "people");
+}

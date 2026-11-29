@@ -616,6 +616,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     ui.add_space(4.0);
                     let mode_label = match mode.as_str() {
                         "recognize" => "Recognize Existing Faces",
+                        "clear" => "Clear Selected Face Data",
                         "new" => "Scan New Items",
                         "rebuild" => "Rebuild All Embeddings",
                         "rebuildNamed" => "Rebuild Named Faces",
@@ -632,13 +633,16 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                 for (value, label) in [
                                     ("detect", "Detect and Recognize"),
                                     ("recognize", "Recognize Existing Faces"),
+                                    ("clear", "Clear Selected Face Data"),
                                     ("new", "Scan New Items"),
                                     ("rebuild", "Rebuild All Embeddings"),
                                     ("rebuildNamed", "Rebuild Named Faces"),
                                     ("rescan", "Rescan and Merge"),
                                     ("reset", "Reset All Face Data"),
                                 ] {
-                                    let r = ui.selectable_value(mode, value.to_string(), crate::i18n::tr(label));
+                                    let r = ui.add_enabled_ui(!(scope == "people" && value == "rebuildNamed") && !(scope != "people" && value == "clear"), |ui| {
+                                        ui.selectable_value(mode, value.to_string(), crate::i18n::tr(label))
+                                    }).inner;
                                     crate::widgets::register(ui.ctx(), format!("faceMaintenance:mode:{value}"), r.rect);
                                 }
                             });
@@ -661,11 +665,16 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             for (value, label) in [
                                 ("visible", "the photos in view"),
                                 ("selected", "the selected photos"),
+                                ("people", "selected faces in People"),
                                 ("all", "the whole catalog"),
                                 ("folder", "Folder"),
                                 ("album", "Collection"),
                             ] {
-                                let enabled = value != "selected" || selected_count > 0;
+                                let enabled = match value {
+                                    "selected" => selected_count > 0,
+                                    "people" => !app.ui.unnamed_selected.is_empty(),
+                                    _ => true,
+                                };
                                 let r = ui.add_enabled_ui(enabled, |ui| {
                                     ui.radio_value(scope, value.to_string(), crate::i18n::tr(label))
                                 }).inner;
@@ -673,6 +682,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             }
                         });
                         match scope.as_str() {
+                            "people" => {
+                                if matches!(mode.as_str(), "detect" | "new" | "rescan") {
+                                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Detection runs on the entire photos containing the selected faces, including other faces in those photos.")).color(t.caution));
+                                } else if mode == "clear" {
+                                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Clears cached embeddings and suggestions for selected faces. Background indexing may recreate them. Names and decisions are kept.")).color(t.caution));
+                                } else {
+                                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Only the selected faces are processed.")).color(t.text_dim));
+                                }
+                            }
                             "folder" => {
                                 ui.label(egui::RichText::new(crate::i18n::tr("Enter folders, one path per line. Only catalog photos in those folders are scanned.")).color(t.text_dim));
                                 let r = ui.add(egui::TextEdit::multiline(folders).desired_rows(2).hint_text(crate::i18n::tr("Folder")));
@@ -2056,6 +2074,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             || (scope == "folder" && folders.trim().is_empty())
                             || (scope == "album" && album_ids.is_empty() && album_choice.is_none())
                             || (scope == "selected" && app.session.selected().is_empty())
+                            || (mode != "reset" && scope == "people" && (app.ui.unnamed_selected.is_empty() || mode == "rebuildNamed"))
+                            || (mode == "clear" && scope != "people")
                 );
                 let can_confirm = !rename_blocked
                     && !face_maintenance_blocked
@@ -2855,6 +2875,10 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             let mut params = json!({"mode": mode, "minScore": min_score});
             match scope.as_str() {
                 "all" | "visible" | "selected" => *params.field_mut("scope") = json!(scope),
+                "people" => {
+                    let selected: Vec<_> = app.ui.unnamed_selected.iter().copied().collect();
+                    *params.field_mut("faces") = json!(super::unnamed::selection_snapshot(app, &selected)?);
+                }
                 "folder" => {
                     let paths: Vec<&str> = folders.lines().map(str::trim).filter(|path| !path.is_empty()).collect();
                     if paths.is_empty() {

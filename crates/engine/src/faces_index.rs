@@ -706,6 +706,8 @@ pub(crate) struct FaceScanRun {
     pub min_score: f32,
     /// Recognition/gallery-only rebuild: only named face regions are embedded.
     pub named_only: bool,
+    /// Region keys to embed for a face-scoped pass; detection still operates on whole photos.
+    pub selected_regions: Option<HashSet<Key>>,
     /// The subset of `FacesState::in_flight` belonging to this request.
     pub in_flight: HashSet<lcc_catalog::PhotoId>,
     pub total: u64,

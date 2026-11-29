@@ -1632,6 +1632,9 @@ impl LccApp {
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
         }
+        if r.is_ok() && id == "faces.splitUnknown" {
+            self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
+        }
         if let Ok(v) = &r
             && id == "ml.status"
             && (params.get("device").is_some() || params.get("preference").is_some())

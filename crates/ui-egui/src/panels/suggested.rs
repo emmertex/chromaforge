@@ -217,6 +217,19 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     // the filters narrowing the list (a date, a keyword…), removable here
     let chips = lcc_engine::filter_chips(&app.session.filter, &app.session.catalog);
     super::chips::show(app, ui, &chips);
+    if !app.ui.unnamed_selected.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(crate::i18n::tr_format!("{} faces selected", app.ui.unnamed_selected.len()));
+            let maintenance = ui.button(crate::i18n::tr("Face Maintenance…"));
+            register(ui.ctx(), "suggested:maintenance", maintenance.rect);
+            if maintenance.clicked() {
+                let _ = app.run("dialog.faceMaintenance", json!({"scope": "people", "mode": "recognize"}));
+            }
+            if ui.button(crate::i18n::tr("Clear selection")).clicked() {
+                app.ui.unnamed_selected.clear();
+            }
+        });
+    }
     let list = super::unnamed::faces(app, now);
     // while the engine is still comparing the library's faces, keep asking it, so the groups fill in as it goes
     super::unnamed::keep_scanning(ui, &list);
@@ -337,7 +350,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     top + people::SECTION_H + row as f32 * (tile + people::TILE_GAP),
                 );
                 shown += 1;
-                if let Some(verdict) = self::tile(app, ui, group.name, face, Rect::from_min_size(min, vec2(tile, tile)), ppp) {
+                if let Some(verdict) = self::tile(app, ui, group.name, face, &group.faces, Rect::from_min_size(min, vec2(tile, tile)), ppp) {
                     decisions.push(Decision { verdict, person: group.name.to_string(), faces: vec![(*face).clone()] });
                 }
             }
@@ -352,9 +365,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
 
 /// One suggested face: its picture, who it was suggested as along the bottom, and, while it is pointed at, **✓** at the
 /// right, **✗** under it and **−** at the left. Returns what was clicked, if anything.
-fn tile(app: &mut LccApp, ui: &mut egui::Ui, person: &str, f: &UnnamedFace, r: Rect, ppp: f32) -> Option<Verdict> {
+#[allow(clippy::too_many_arguments)]
+fn tile(app: &mut LccApp, ui: &mut egui::Ui, person: &str, f: &UnnamedFace, group: &[&UnnamedFace], r: Rect, ppp: f32) -> Option<Verdict> {
     let t = Tokens::get(ui.ctx());
-    let resp = ui.interact(r, egui::Id::new(("suggested-face", f.photo, f.index)), Sense::hover());
+    let resp = ui.interact(r, egui::Id::new(("suggested-face", f.photo, f.index)), Sense::click());
     crate::widgets::announce(&resp, crate::i18n::tr_format!("Suggested as {}", person));
     register(ui.ctx(), format!("suggested:face:{}:{}", f.photo, f.index), r);
     // the three controls, each found by a script whether it is drawn yet or not (they show while the tile is pointed at)
@@ -381,7 +395,9 @@ fn tile(app: &mut LccApp, ui: &mut egui::Ui, person: &str, f: &UnnamedFace, r: R
     }
     // which face this tile is about, when another shares it (#1147)
     super::face_preview::outline(app, p, r, f.photo, f.view);
-    if hovered {
+    if app.ui.unnamed_selected.contains(&(f.photo, f.index)) {
+        p.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
+    } else if hovered {
         p.rect_stroke(r, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
     }
     // who it was suggested as, along the bottom edge
@@ -421,6 +437,18 @@ fn tile(app: &mut LccApp, ui: &mut egui::Ui, person: &str, f: &UnnamedFace, r: R
         f.view,
         super::face_preview::suggestion_caption(f.suggestion.as_deref().zip(f.suggestion_similarity)),
     );
+    crate::widgets::context_menu(&resp, |ui| {
+        if ui.button(crate::i18n::tr("Select group for maintenance")).clicked() {
+            app.ui.unnamed_selected.extend(group.iter().map(|face| (face.photo, face.index)));
+            ui.close();
+        }
+    });
+    if resp.clicked() {
+        let key = (f.photo, f.index);
+        if !app.ui.unnamed_selected.remove(&key) {
+            app.ui.unnamed_selected.insert(key);
+        }
+    }
     if check_r.clicked() {
         return Some(Verdict::Confirm);
     }
@@ -448,11 +476,12 @@ mod tests {
             similarity: None,
             suggestion_similarity: None,
             group: None,
+            split: false,
         }
     }
 
     fn listing(faces: Vec<UnnamedFace>) -> Unnamed {
-        Unnamed { total: faces.len(), faces, ordered: true, ready: true, groups: Vec::new(), rejected: 0, scan: None }
+        Unnamed { total: faces.len(), offset: 0, faces, ordered: true, ready: true, groups: Vec::new(), rejected: 0, scan: None }
     }
 
     /// Issue #1050: the groups hold the suggested faces under the person suggested, the most faces first and one

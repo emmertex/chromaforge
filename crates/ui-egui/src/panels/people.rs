@@ -296,50 +296,91 @@ pub(super) fn heading_row(ui: &mut egui::Ui) -> Rect {
     ui.allocate_exact_size(vec2(ui.available_width(), SECTION_H), Sense::hover()).0
 }
 
-/// Draws Unknown faces in a flat, virtualized grid with a border around each multi-face similarity cluster. The list
-/// keeps its original ordering and category-wide indices; faces outside the viewport are not requested.
+/// A section contains one similarity group, or the faces without a displayed match. Indices refer to
+/// the original Unknown list so tile selection and Shift-click continue to use the category's ordering.
+#[derive(Debug, PartialEq, Eq)]
+struct UnknownSection {
+    grouped: bool,
+    indices: Vec<usize>,
+}
+
+fn unknown_sections(faces: &[UnnamedFace]) -> Vec<UnknownSection> {
+    let mut sections: Vec<UnknownSection> = Vec::new();
+    for range in unknown_clusters(faces) {
+        if range.len() > 1 {
+            sections.push(UnknownSection { grouped: true, indices: range.collect() });
+        } else if let Some(last) = sections.last_mut().filter(|section| !section.grouped) {
+            last.indices.extend(range);
+        } else {
+            sections.push(UnknownSection { grouped: false, indices: range.collect() });
+        }
+    }
+    sections
+}
+
+/// Draw each similarity group as its own section, like the Suggested category. Only tiles in the
+/// viewport request previews; unmatched and not-yet-embedded faces appear in a separate section.
 pub(super) fn clustered_face_grid(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], viewport: egui::Rect, ppp: f32) {
+    let sections = unknown_sections(visible);
     let tile = tile_edge(app.ui.thumb_size);
     let width = ui.available_width();
     let cols = columns(width, tile);
-    let rows = visible.len().div_ceil(cols);
     let step = tile + GAP;
-    const CLUSTER_INSET: f32 = 4.0;
-    let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * step + PAD + CLUSTER_INSET), Sense::hover());
-    let visible_rect = viewport.translate(area.min.to_vec2());
-    let t = Tokens::get(ui.ctx());
-    // Outline only genuine multi-face groups. Singletons and not-yet-embedded faces stay in the efficient flat grid.
-    for range in unknown_clusters(visible).into_iter().filter(|range| range.len() > 1) {
-        let mut start = range.start;
-        while start < range.end {
-            let row = start / cols;
-            let end = range.end.min(row.saturating_add(1).saturating_mul(cols));
-            let Some(last) = end.checked_sub(1) else { break };
-            let min = pos2(area.left() + PAD + (start % cols) as f32 * step - CLUSTER_INSET, area.top() + row as f32 * step);
-            let max = pos2(
-                area.left() + PAD + (last % cols) as f32 * step + tile + CLUSTER_INSET,
-                area.top() + row as f32 * step + tile + 2.0 * CLUSTER_INSET,
-            );
-            let bounds = Rect::from_min_max(min, max);
-            if bounds.intersects(visible_rect) {
-                ui.painter().rect_stroke(bounds, 5.0, Stroke::new(1.0, t.divider), StrokeKind::Inside);
-            }
-            start = end;
-        }
+    let mut tops = Vec::with_capacity(sections.len());
+    let mut height = 0.0;
+    for section in &sections {
+        tops.push(height);
+        height += SECTION_H + section.indices.len().div_ceil(cols) as f32 * step + PAD;
     }
-    let first = ((viewport.top() - CLUSTER_INSET) / step).floor().max(0.0) as usize;
-    let last = ((viewport.bottom() - CLUSTER_INSET) / step).ceil().max(0.0) as usize;
-    let last = last.min(rows).max(first.min(rows));
+    let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let mut shown = 0usize;
-    for row in first..last {
-        for col in 0..cols {
-            let Some(i) = row.checked_mul(cols).and_then(|n| n.checked_add(col)) else { break };
-            if i >= visible.len() {
-                break;
+    let mut group_number = 0usize;
+    for (number, section) in sections.iter().enumerate() {
+        if section.grouped {
+            group_number += 1;
+        }
+        let top = tops.get(number).copied().unwrap_or_default();
+        let rows = section.indices.len().div_ceil(cols);
+        if top + SECTION_H + rows as f32 * step + PAD < viewport.top() || top > viewport.bottom() {
+            continue;
+        }
+        let selected = section.indices.iter().filter_map(|i| visible.get(*i))
+            .all(|face| app.ui.unnamed_selected.contains(&(face.photo, face.index)));
+        let title = if section.grouped {
+            crate::i18n::tr_format!("Unknown group {}", group_number).to_string()
+        } else {
+            crate::i18n::tr("Other unknown faces").to_string()
+        };
+        let label = crate::i18n::tr(if selected { "Deselect group" } else { "Select group" }).to_string();
+        let note = if section.grouped {
+            crate::i18n::tr("Review these similar faces before naming or ignoring them.").to_string()
+        } else {
+            crate::i18n::tr("Faces without a displayed look-alike group.").to_string()
+        };
+        let rect = Rect::from_min_size(pos2(area.left(), area.top() + top), vec2(width, SECTION_H));
+        let action = Some((label, format!("unnamed:selectGroup:{number}")));
+        if heading(ui, rect, &Heading { title: &title, count: section.indices.len(), note, action }).is_some() {
+            for face in section.indices.iter().filter_map(|i| visible.get(*i)) {
+                let key = (face.photo, face.index);
+                if selected {
+                    app.ui.unnamed_selected.remove(&key);
+                } else {
+                    app.ui.unnamed_selected.insert(key);
+                }
             }
-            let min = area.min + vec2(PAD + col as f32 * step, CLUSTER_INSET + row as f32 * step);
-            super::unnamed::tile_at(app, ui, visible, i, Rect::from_min_size(min, vec2(tile, tile)), ppp);
-            shown = shown.saturating_add(1);
+            app.ui.unnamed_anchor = None;
+            app.ui.unnamed_focus = !selected;
+        }
+        let grid_top = top + SECTION_H;
+        let first = ((viewport.top() - grid_top) / step).floor().max(0.0) as usize;
+        let last = ((viewport.bottom() - grid_top) / step).ceil().max(0.0) as usize;
+        for row in first.min(rows)..last.min(rows) {
+            for col in 0..cols {
+                let Some(index) = row.checked_mul(cols).and_then(|n| n.checked_add(col)).and_then(|n| section.indices.get(n)) else { break };
+                let min = pos2(area.left() + PAD + col as f32 * step, area.top() + grid_top + row as f32 * step);
+                super::unnamed::tile_at(app, ui, visible, *index, Rect::from_min_size(min, vec2(tile, tile)), ppp);
+                shown = shown.saturating_add(1);
+            }
         }
     }
     app.renderer.want_variants(shown);
@@ -474,10 +515,46 @@ fn unknown(app: &mut LccApp, ui: &mut egui::Ui) {
     // the filters narrowing the list (a date, a keyword…), removable here
     let chips = lcc_engine::filter_chips(&app.session.filter, &app.session.catalog);
     super::chips::show(app, ui, &chips);
+    ui.horizontal(|ui| {
+        ui.add_space(PAD - 4.0);
+        ui.label(crate::i18n::tr("Grouping"));
+        for (value, label) in [(-10, "Loose"), (0, "Balanced"), (10, "Strict")] {
+            let response = ui.selectable_value(&mut app.ui.unnamed_cluster_offset, value, crate::i18n::tr(label));
+            register(ui.ctx(), format!("unnamed:grouping:{value}"), response.rect);
+            if response.changed() {
+                app.caches.unnamed = None;
+                app.ui.unnamed_anchor = None;
+            }
+        }
+    });
     // what is selected below, and the box to name it with
     super::unnamed::naming_bar(app, ui);
     let list = super::unnamed::faces(app, now);
     let faces = unknown_faces(&list, &app.ui.rejected_suggestions, &app.ui.confirmed_suggestions);
+    if list.total > super::unnamed::PEOPLE_FACE_LIMIT || list.offset > 0 {
+        ui.horizontal_wrapped(|ui| {
+            let first = if list.faces.is_empty() { 0 } else { list.offset.saturating_add(1) };
+            let last = list.offset.saturating_add(list.faces.len()).min(list.total);
+            ui.label(crate::i18n::tr_format!("Faces {}–{} of {}", first, last, list.total));
+            let previous = ui.add_enabled(list.offset > 0, egui::Button::new(crate::i18n::tr("Previous")));
+            register(ui.ctx(), "unnamed:previousPage", previous.rect);
+            let next = ui.add_enabled(last < list.total, egui::Button::new(crate::i18n::tr("Next")));
+            register(ui.ctx(), "unnamed:nextPage", next.rect);
+            let target = if previous.clicked() {
+                Some(list.offset.saturating_sub(super::unnamed::PEOPLE_FACE_LIMIT))
+            } else if next.clicked() {
+                Some(list.offset.saturating_add(super::unnamed::PEOPLE_FACE_LIMIT))
+            } else { None };
+            if let Some(offset) = target {
+                app.ui.unnamed_page_offset = offset;
+                app.ui.unnamed_selected.clear();
+                app.ui.unnamed_anchor = None;
+                app.caches.unnamed = None;
+                ui.ctx().request_repaint();
+            }
+        });
+        ui.label(crate::i18n::tr("Groups are compared within each page; similar faces on other pages are not included."));
+    }
     // what this category is (and why it is empty), in the UI's language
     let tr = crate::i18n::tr;
     let note = if !list.ready && list.faces.is_empty() {
@@ -487,7 +564,7 @@ fn unknown(app: &mut LccApp, ui: &mut egui::Ui) {
     } else if faces.is_empty() {
         tr("No unknown faces. Faces found in your photos appear here until you name them.").to_string()
     } else if list.ordered {
-        tr("No name and no suggestion. Faces that look alike are next to each other: click to select, Shift-click for a range, then type a name.")
+        tr("Similar unknown faces are grouped below. Select a group, review its faces, then name or ignore them.")
             .to_string()
     } else {
         tr("No name and no suggestion. Click faces to select them, Shift-click for a range, then type a name.").to_string()
@@ -625,11 +702,12 @@ mod tests {
             similarity: None,
             suggestion_similarity: None,
             group: None,
+            split: false,
         }
     }
 
     fn listing(faces: Vec<UnnamedFace>) -> Unnamed {
-        Unnamed { total: faces.len(), faces, ordered: true, ready: true, groups: Vec::new(), rejected: 0, scan: None }
+        Unnamed { total: faces.len(), offset: 0, faces, ordered: true, ready: true, groups: Vec::new(), rejected: 0, scan: None }
     }
 
     #[test]
@@ -642,6 +720,23 @@ mod tests {
         faces[4].group = Some(0);
         assert_eq!(unknown_clusters(&faces), vec![0..2, 2..3, 3..4, 4..5]);
         assert!(unknown_clusters(&[]).is_empty());
+    }
+
+    #[test]
+    fn unknown_sections_put_each_cluster_under_a_heading_and_keep_unmatched_faces() {
+        let mut faces: Vec<_> = (1..=8).map(|id| face(id, 0, None)).collect();
+        faces[0].group = Some(4);
+        faces[1].group = Some(4);
+        faces[4].group = Some(7);
+        faces[5].group = Some(7);
+        faces[6].group = Some(7);
+        assert_eq!(unknown_sections(&faces), vec![
+            UnknownSection { grouped: true, indices: vec![0, 1] },
+            UnknownSection { grouped: false, indices: vec![2, 3] },
+            UnknownSection { grouped: true, indices: vec![4, 5, 6] },
+            UnknownSection { grouped: false, indices: vec![7] },
+        ]);
+        assert!(unknown_sections(&[]).is_empty());
     }
 
     #[test]
