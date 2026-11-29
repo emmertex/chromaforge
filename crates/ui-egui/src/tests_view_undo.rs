@@ -63,3 +63,57 @@ fn the_apps_own_moves_of_the_view_are_not_steps() {
     h.app.run("library.select", json!({"ids": [vis[2].0]})).unwrap();
     assert_eq!(h.app.session.undo.len(), steps + 1, "the person's own selecting is");
 }
+
+fn flag_with_auto_advance(h: &mut Headless) {
+    h.app.ui.auto_advance = true;
+    crate::menubar::run_item(&mut h.app, "photo.cycleFlag", serde_json::Value::Null).unwrap();
+    h.settle(SETTLE);
+}
+
+#[test]
+fn auto_advance_after_a_flag_is_not_a_step_of_its_own() {
+    let mut h = library();
+    h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    let vis = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [vis[0].0]})).unwrap();
+    h.app.session.undo.clear();
+    flag_with_auto_advance(&mut h);
+    assert_eq!(h.app.session.active(), Some(vis[1]), "Auto Advance moved on");
+    assert_eq!(h.app.session.undo.len(), 1, "the flag is the only step");
+    assert_ne!(h.app.session.undo.last().map(|e| e.label.as_str()), Some("Selection"), "Edit reads Undo Set Flag, not Undo Selection");
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(vis[0]), "one Undo takes back the flag and shows the photo it was set on");
+    assert!(h.app.session.undo.is_empty());
+
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.undo.len(), 1, "Redo sets the flag again");
+}
+
+#[test]
+fn a_move_by_hand_after_an_auto_advanced_flag_is_still_a_step() {
+    let mut h = library();
+    h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    let vis = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [vis[0].0]})).unwrap();
+    h.app.session.undo.clear();
+    flag_with_auto_advance(&mut h);
+    h.app.run("library.select", json!({"ids": [vis[3].0]})).unwrap();
+    assert_eq!(h.app.session.undo.len(), 2, "the person's own selecting is a step");
+}
+
+#[test]
+fn auto_advance_in_compare_and_survey_adds_no_step_either() {
+    for view in [crate::state::ViewMode::Compare, crate::state::ViewMode::Survey] {
+        let mut h = library();
+        h.app.ui.view = view;
+        let vis = h.app.session.visible_cloned();
+        h.app.run("library.select", json!({"ids": [vis[0].0, vis[1].0, vis[2].0], "active": vis[0].0})).unwrap();
+        h.app.session.undo.clear();
+        flag_with_auto_advance(&mut h);
+        assert_eq!(h.app.session.undo.len(), 1, "{view:?}: the flag is the only step");
+        assert_ne!(h.app.session.active(), Some(vis[0]), "{view:?}: Auto Advance still moved on");
+    }
+}
