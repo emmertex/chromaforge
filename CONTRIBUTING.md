@@ -24,7 +24,8 @@ issue. A checklist row with no issue is named in the PR title instead.
   target `main` directly — batches of `staging` land there together, see [`docs/ci.md`](docs/ci.md); `staging`,
   `main` and `release` are permanent and never a PR's head). GitHub merges
   only up-to-date branches: when `staging` moves, merge it in, re-run the checks, push.
-- **Template** ([`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)); one change per PR.
+- **Template** ([`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)); a licence conversion uses
+  [`licence-conversion.md`](.github/PULL_REQUEST_TEMPLATE/licence-conversion.md). One change per PR.
 - **Title:** task/checklist id first, as commits do (`LR-IMP-FORMATS: …`), or `Issue #123: …`.
 - **Description:** `Fixes #123` (or `Part of #123`); what you changed and how you checked it (tests, app,
   screenshots for UI).
@@ -47,12 +48,9 @@ issue. A checklist row with no issue is named in the PR title instead.
 - **Licence:** core contributions are offered under `GPL-3.0-or-later` only
   ([`LICENSE-GPL-3.0.txt`](LICENSE-GPL-3.0.txt)). Adopted code must be GPL-3.0-compatible or Apache-2.0; MIT only as
   a complete, isolated module/library or plugin. Adopted code keeps its original licence and `NOTICE` entry.
+  If you contributed your own code before 2026-11-30, you can convert it to `GPL-3.0-or-later`: see
+  [`docs/licence-conversion.md`](docs/licence-conversion.md).
 - CI is maintainer-run; a fork PR's result can come back hours after push.
-
-## Credits
-
-The About window credits everyone by GitHub username; add a real/display name via **your own** entry in
-`contributors/people.toml` ([`docs/contributors.md`](docs/contributors.md)). Only ever change your own entry.
 
 ## Working with an agent
 

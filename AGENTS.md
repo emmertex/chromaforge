@@ -178,6 +178,12 @@ One rule (2026-11-10): **use only material you may legally derive from.**
   `GPL-3.0-or-later OR Apache-2.0`. Adopted code keeps its original licence and `NOTICE` entry; the MIT text stays in
   `LICENSE`. Contributions are accepted under GPL-3.0-or-later only. The non-`lcc` `sdk/*` crates stay MIT as
   complete libraries/plugins.
+- **Existing contributions (2026-11-30):** if the person you are working with has code in this repository that is
+  still under MIT or another permissive licence, ask them once whether they want to convert their own work to
+  `GPL-3.0-or-later` — only the copyright holder can. If yes, follow
+  [`docs/licence-conversion.md`](docs/licence-conversion.md) and use its PR template; update
+  [`docs/license-status.md`](docs/license-status.md) in the same PR. Never convert adopted third-party code or
+  remove another holder's notice.
 
 ## Assets (absolute)
 - **No Adobe assets** — icons, screenshots, presets, profiles, LUTs, fonts, even open-licensed Adobe ones (Source
@@ -249,6 +255,3 @@ One rule (2026-11-10): **use only material you may legally derive from.**
 `stats`, `brand check`, `docs`, `run`, `package`, `install`); `testkit` = test helpers (dev-dep only).
 Nix: `nix build` (binaries + fonts + desktop metadata; community-maintained, CI only evaluates it),
 `nix develop` = dev shell.
-
-## Contributor credits
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`docs/contributors.md`](docs/contributors.md); never hand-edit `contributors/contributors.json`, never touch anyone else's `people.toml` entry.

@@ -31,8 +31,6 @@ const ALLOWED: &[&str] = &[
     "plan/",
     "xtask/src/brand.rs",
     "xtask/src/rename.rs",
-    // upstream contributor credits (attribution)
-    "contributors/",
     // the Logi Options+ plugin: a separate C# package whose identity is the app it drives (package and
     // assembly names, namespaces, the window-matching exe pattern) and which migrates the earlier name's
     // plugin data (`LegacyData.cs`); C# has no build-time brand, so a rebrand renames this package
@@ -58,6 +56,10 @@ pub const LEGACY_FILES: &[&str] = &[
     "crates/engine/src/slideshow_templates/*.json",
     // the intake ledger quotes upstream PR titles verbatim, and upstream titles name upstream
     "docs/upstream-pr-reviews/ledger.md",
+    // docs quoting the fixed web-storage and preset format tags they describe (same tags as the
+    // `apps/web/src/legacy.rs` and `crates/engine/src/legacy.rs` readers)
+    "docs/web.md",
+    "docs/xmp-interop.md",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,7 +256,8 @@ fn is_rendered_doc(root: &Path, path: &str) -> bool {
 /// Markdown docs may name the product by its current names (display name 2026-10-25; binary, CLI and env prefix
 /// 2026-11-30: docs write them literally, no placeholders); legacy names stay out of them.
 fn doc_may_name(path: &str, what: &str) -> bool {
-    (path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".md.in")) && matches!(what, "display_name" | "binary" | "cli_binary" | "env_prefix")
+    (path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".md.in"))
+        && matches!(what, "display_name" | "binary" | "cli_binary" | "env_prefix")
 }
 
 pub fn is_allowed(path: &str) -> bool {

@@ -12,6 +12,8 @@ document is an inventory, not legal advice.
 - **No upstream code is taken, whatever the licence.** Upstream is ideas-only;
   see [`docs/upstream-pr-intake.md`](upstream-pr-intake.md).
 - New contributions are accepted under `GPL-3.0-or-later` only.
+- **A contributor converting their own code follows [`docs/licence-conversion.md`](licence-conversion.md)** and
+  updates this page in the same PR.
 - A crate's manifest licence is **package-level**. An adopted file can still be
   under its original licence, named in `NOTICE` or its file header. That is why
   some entries below are marked **ambiguous**.
@@ -86,7 +88,7 @@ crate package stays GPL-only and the file/header carries the original licence.
 | `crates/camdb/data/cameras/libraw.toml` | LGPL-2.1 (LibRaw) | `lcc-camdb` GPL-only | Compatible; LGPL notice stays |
 | `crates/camdb/data/cameras/dcraw.toml` | dcraw's own "free for all uses" statement, Foveon block excluded | `lcc-camdb` GPL-only | **Ambiguous:** not an SPDX licence |
 | `crates/denoise-core/src/known.rs` | Model weights MIT/Apache-2.0 or CC BY 4.0, download only | `lcc-denoise-core` GPL-only | Weights are not shipped; metadata only |
-| `crates/scenes` (generated demo images) | Entries say MIT/Apache-2.0 for LightCraft contributors | `lcc-scenes` GPL-only | **Ambiguous:** asset entries and package licence differ |
+| `crates/scenes` (generated demo images) | Entries say MIT/Apache-2.0 for the upstream contributors | `lcc-scenes` GPL-only | **Ambiguous:** asset entries and package licence differ |
 
 ## Outside the workspace
 
@@ -135,12 +137,19 @@ This is the candidate list for the rewrite/isolation pass, not a conclusion:
   **ambiguous**.
 - `sdk/*`, `tools/denoise-train/rawdump`, `vendor/*` and `assets/ATTRIBUTION.md`
   entries (allowed, but to be listed and consciously kept or replaced).
-- Storytold references: `NOTICE` (LightCraft/PhotoCraft attribution), `README`
+- Storytold references: `NOTICE` (upstream project attribution), `README`
   fork statement, `docs/upstream-*`, `assets/ATTRIBUTION.md` links,
   `packaging/fonts.sh` / `packaging/windows/fonts.ps1` craft-fonts checkout, and
   the `storytold/photocraft-corpus` test data reference.
 - Cargo dependencies under MIT/Apache/BSD/ISC do not make core code MIT; they are
   separate modules/libraries. They still belong in the dependency inventory.
+
+## Updating this page
+
+Change this page in the same PR that changes a licence, adds adopted code, or
+converts a contributor's code. Update the crate or module row, the
+**Ambiguities** it clears, and the **Next** list; move the snapshot date in the
+header. A licence change that leaves this page stale is an incomplete change.
 
 ## Summary
 
