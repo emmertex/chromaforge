@@ -151,6 +151,8 @@ fn targeted_adjustment_on_curve_and_mixer() {
 /// the Custom Kelvin value that renders the same before applying an edit on top of it.
 #[test]
 fn white_balance_commands_write_kelvin_on_raws_whose_camera_has_matrices() {
+    // the camera develops from its measured matrices, never a calibration another test installed (see the guard)
+    let _profiles = crate::camera_profiles::NoInstalledProfiles::hold();
     use lcc_develop::{DevelopSettings, WbMode, WbScale};
     let mut s = Session::new();
     let add = add_raw;
@@ -254,6 +256,8 @@ fn engine_effective(info: &lcc_pipeline::SourceInfo, d: &lcc_develop::DevelopSet
 /// partial that says `scale: "kelvin"` is read in Kelvin.
 #[test]
 fn one_field_wb_partial_merge_keeps_the_other_field_on_its_scale() {
+    // the camera develops from its measured matrices, never a calibration another test installed (see the guard)
+    let _profiles = crate::camera_profiles::NoInstalledProfiles::hold();
     use lcc_develop::{DevelopSettings, WbMode, WbScale};
     let mut s = Session::new();
     let add = add_raw;
@@ -415,6 +419,8 @@ fn one_field_wb_partial_merge_keeps_the_other_field_on_its_scale() {
 /// `scale` together, and those keep their old path through `Preset::apply` → `apply_partial` unchanged.
 #[test]
 fn one_field_wb_preset_apply_keeps_the_other_field_on_its_scale() {
+    // the camera develops from its measured matrices, never a calibration another test installed (see the guard)
+    let _profiles = crate::camera_profiles::NoInstalledProfiles::hold();
     use lcc_develop::{DevelopSettings, WbMode, WbScale};
     let mut s = Session::new();
     let add = add_raw;

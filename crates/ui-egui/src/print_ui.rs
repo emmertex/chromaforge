@@ -19,6 +19,7 @@
 //! and `printui.trustOnFirstUse {on}`.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::PhotoId;
 use lcc_engine::print::layout::Unit;
@@ -1311,7 +1312,7 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
         heading(ui, "Saved Prints");
         let open = app.print.creation;
         for c in lcc_engine::creations::creations_of(&app.session, Some(lcc_layout::CreationKind::Print)) {
-            let r = ui.selectable_label(open == Some(c.id.0), format!("{} ({})", c.name, c.photos.len()));
+            let r = ui.pick_label(open == Some(c.id.0), format!("{} ({})", c.name, c.photos.len()));
             register(&ctx, format!("print:creation:{}", c.id.0), r.rect);
             if r.clicked() {
                 cmd(app, &ctx, "creation.open", json!({"id": c.id.0}));
@@ -1347,7 +1348,7 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
         ui.horizontal(|ui| {
             ui.label(crate::i18n::tr("Units"));
             for u in [Unit::Inches, Unit::Centimeters, Unit::Millimeters] {
-                let r = ui.selectable_label(g.units == u, u.label());
+                let r = ui.pick_label(g.units == u, u.label());
                 register(&ctx, format!("print:units:{}", u.label()), r.rect);
                 if r.clicked() {
                     g.units = u;
@@ -1563,7 +1564,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
         if let Some(tpl) = &mut o.photo_info {
             egui::ComboBox::from_id_salt("print-photo-info").selected_text(tpl.as_str()).show_ui(ui, |ui| {
                 for tok in ["{Filename}", "{Title}", "{Caption}", "{Date}", "{Exposure}", "{Camera}", "{Filename} · {Exposure}"] {
-                    ui.selectable_value(tpl, tok.to_string(), tok);
+                    ui.pick_value(tpl, tok.to_string(), tok);
                 }
             });
         }
@@ -1572,7 +1573,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
         ui.horizontal(|ui| {
             ui.label(crate::i18n::tr("Print to:"));
             for (d, label) in [(Destination::Printer, "Printer"), (Destination::Pdf, "PDF File"), (Destination::Jpeg, "JPEG File")] {
-                let r = ui.selectable_label(s.destination == d, crate::i18n::tr(label));
+                let r = ui.pick_label(s.destination == d, crate::i18n::tr(label));
                 register(&ctx, format!("print:dest:{label}"), r.rect);
                 if r.clicked() {
                     s.destination = d;
@@ -1594,7 +1595,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                 let cur = levels.iter().find(|l| l.0 == s.job.sharpening).map_or("Standard", |l| l.1);
                 egui::ComboBox::from_id_salt("print-sharpen-amount").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                     for (v, label) in levels {
-                        ui.selectable_value(&mut s.job.sharpening, v, crate::i18n::tr(label));
+                        ui.pick_value(&mut s.job.sharpening, v, crate::i18n::tr(label));
                     }
                 });
             }
@@ -1604,7 +1605,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                 use lcc_print::PrintMedia;
                 ui.label(crate::i18n::tr("Media Type"));
                 for (v, label) in [(PrintMedia::Glossy, "Glossy"), (PrintMedia::Matte, "Matte")] {
-                    let r = ui.selectable_label(s.job.media == v, crate::i18n::tr(label));
+                    let r = ui.pick_label(s.job.media == v, crate::i18n::tr(label));
                     if r.clicked() {
                         s.job.media = v;
                     }
@@ -1630,7 +1631,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
             });
             let printers = app.print.printers.clone();
             for pr in printers {
-                if ui.selectable_label(app.print.printer_uri == pr.uri, format!("{} {}", pr.name, pr.info)).clicked() {
+                if ui.pick_label(app.print.printer_uri == pr.uri, format!("{} {}", pr.name, pr.info)).clicked() {
                     app.print.printer_uri = pr.uri.clone();
                     // offer its paper sizes in Page Setup
                     cmd(app, &ctx, "printui.media", json!({"uri": pr.uri}));
@@ -1715,11 +1716,11 @@ fn printer_options(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
             ui.label(crate::i18n::tr(label));
             let shown = cur.map(|c| pretty(c)).unwrap_or_else(|| default_label(def.map(|v| pretty(v))));
             let r = egui::ComboBox::from_id_salt(("print-driver", key)).selected_text(shown).show_ui(ui, |ui| {
-                if ui.selectable_label(cur.is_none(), default_label(def.map(|v| pretty(v)))).clicked() {
+                if ui.pick_label(cur.is_none(), default_label(def.map(|v| pretty(v)))).clicked() {
                     cmd(app, ctx, "printui.driver", json!({key: null}));
                 }
                 for v in list {
-                    if ui.selectable_label(cur == Some(v), pretty(v)).clicked() {
+                    if ui.pick_label(cur == Some(v), pretty(v)).clicked() {
                         cmd(app, ctx, "printui.driver", json!({key: v}));
                     }
                 }
@@ -1738,11 +1739,11 @@ fn printer_options(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
             let def = default_label(o.quality_default.map(name));
             let shown = d.print_quality.map(name).unwrap_or_else(|| def.clone());
             let r = egui::ComboBox::from_id_salt(("print-driver", "printQuality")).selected_text(shown).show_ui(ui, |ui| {
-                if ui.selectable_label(d.print_quality.is_none(), def.clone()).clicked() {
+                if ui.pick_label(d.print_quality.is_none(), def.clone()).clicked() {
                     cmd(app, ctx, "printui.driver", json!({"printQuality": null}));
                 }
                 for q in &o.qualities {
-                    if ui.selectable_label(d.print_quality == Some(*q), name(*q)).clicked() {
+                    if ui.pick_label(d.print_quality == Some(*q), name(*q)).clicked() {
                         cmd(app, ctx, "printui.driver", json!({"printQuality": q}));
                     }
                 }
@@ -1786,15 +1787,15 @@ fn color_management(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     ui.horizontal(|ui| {
         ui.label(crate::i18n::tr("Profile:"));
         let r = egui::ComboBox::from_id_salt("print-profile").selected_text(current).show_ui(ui, |ui| {
-            if ui.selectable_label(managed, crate::i18n::tr("Managed by Printer")).clicked() {
+            if ui.pick_label(managed, crate::i18n::tr("Managed by Printer")).clicked() {
                 choose = Some(json!({"path": null}));
             }
             if let Some((path, name)) = app.ui.proof_profile.clone()
-                && ui.selectable_label(app.print.settings.job.color.profile.as_deref() == Some(path.as_str()), name).clicked()
+                && ui.pick_label(app.print.settings.job.color.profile.as_deref() == Some(path.as_str()), name).clicked()
             {
                 choose = Some(json!({"path": path}));
             }
-            if ui.selectable_label(false, crate::i18n::tr("Other…")).clicked() {
+            if ui.pick_label(false, crate::i18n::tr("Other…")).clicked() {
                 choose = Some(json!({}));
             }
         });
@@ -1808,7 +1809,7 @@ fn color_management(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.label(crate::i18n::tr("Intent:"));
             for (v, label) in [(PrintIntent::Perceptual, "Perceptual"), (PrintIntent::Relative, "Relative")] {
-                let r = ui.selectable_label(c.intent == v, crate::i18n::tr(label));
+                let r = ui.pick_label(c.intent == v, crate::i18n::tr(label));
                 register(ctx, format!("print:intent:{label}"), r.rect);
                 if r.clicked() {
                     c.intent = v;
@@ -1841,7 +1842,7 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     child.label(crate::i18n::tr("Page Setup:"));
     let resp = egui::ComboBox::from_id_salt("print-paper").selected_text(cur).width(200.0).show_ui(&mut child, |ui| {
         for p in PAPERS {
-            if ui.selectable_label(false, crate::i18n::tr(p.label)).clicked() {
+            if ui.pick_label(false, crate::i18n::tr(p.label)).clicked() {
                 cmd(app, &ctx, "printui.pageSetup", json!({"paper": p.key, "landscape": landscape}));
             }
         }
@@ -1850,7 +1851,7 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
             ui.label(egui::RichText::new(crate::i18n::tr("Printer paper")).small().weak());
             for m in app.print.media.clone() {
                 let label = format!("{}  ({:.2} × {:.2} in)", m.name, m.size.w / 72.0, m.size.h / 72.0);
-                if ui.selectable_label(false, label).clicked() {
+                if ui.pick_label(false, label).clicked() {
                     cmd(app, &ctx, "printui.pageSetup", json!({"media": m.name, "landscape": landscape}));
                 }
             }
@@ -1863,7 +1864,7 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
         ctx.request_repaint();
     }
     for (label, land) in [("Portrait", false), ("Landscape", true)] {
-        let r = child.selectable_label(landscape == land, crate::i18n::tr(label));
+        let r = child.pick_label(landscape == land, crate::i18n::tr(label));
         register(&ctx, format!("print:{}", label.to_lowercase()), r.rect);
         if r.clicked() && landscape != land {
             cmd(app, &ctx, "printui.pageSetup", json!({"landscape": land}));

@@ -209,7 +209,10 @@ rustPlatform.buildRustPackage {
       $out/share/metainfo/${appId}.metainfo.xml
 
     # makeWrapper keeps the program working when the libs above are only dlopen'd.
-    wrapProgram $out/bin/${brand.binary} --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}"
+    # NixOS owns the update flow (the system state updates the software), so the app's own
+    # start-up prompt and manual check are turned off (upstream #4663).
+    wrapProgram $out/bin/${brand.binary} --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}" \
+      --set ${brand.env_prefix}_DISABLE_UPDATES 1
   ''
   # The CLI: a link to the program (its wrapper on Linux, which starts it under the name it was
   # started by), so it runs as the CLI.

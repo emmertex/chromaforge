@@ -1,8 +1,5 @@
 # GPU develop pipeline (M5.2)
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 The CPU pipeline (`crates/pipeline`) is the reference ("oracle"). `lcc-gpu` (`crates/gpu`, L3)
 evaluates the same stages with wgpu compute shaders (WGSL) on Metal / Vulkan / DX12. Everything is
 pure Rust (wgpu, naga); the drivers are the system's. No GL backend is compiled in.
@@ -43,14 +40,14 @@ means to use (`lcc_gpu::backend`), for its compute device *and* for the desktop 
 | Linux / BSD | Vulkan (the window also lists GL, eframe's default; no GL backend is compiled in) |
 
 Overrides (read once at launch):
-- `<PREFIX>_GPU_BACKEND=dx12 | vulkan | metal | gl | auto | off` (comma lists allowed, e.g.
+- `CHROMAFORGE_GPU_BACKEND=dx12 | vulkan | metal | gl | auto | off` (comma lists allowed, e.g.
   `vulkan,dx12`): the backends for both the window and GPU rendering; `off` turns GPU rendering off
   (CPU pipeline) — the window still needs a backend and keeps the platform default. A backend this
   build doesn't contain (`gl`) is ignored with a warning.
 - else `WGPU_BACKEND` (wgpu's own variable, same names) — before #136 only the window honoured it,
   the compute device always used Vulkan + DX12 (+ Metal).
-- `<PREFIX>_GPU=0`: GPU rendering off for the process (the window is unaffected).
-- `<PREFIX>_GPU_ADAPTER=<part of a card's name>` (any case, e.g. `4070`, `radeon`, `"rtx 4070 super"`):
+- `CHROMAFORGE_GPU=0`: GPU rendering off for the process (the window is unaffected).
+- `CHROMAFORGE_GPU_ADAPTER=<part of a card's name>` (any case, e.g. `4070`, `radeon`, `"rtx 4070 super"`):
   the graphics card for GPU rendering, AI Denoise and the face models, on a machine with more than one
   (`backend::pick_adapter`). The first hardware card whose name contains it wins, in wgpu's order;
   software adapters (WARP, llvmpipe) never. A name that matches no card is logged
@@ -58,9 +55,9 @@ Overrides (read once at launch):
   high-performance card is used. The window stays on the card that drives the screen. The log's
   `gpu: GPU_ADAPTER=…: using …` line names the card used. Handy to keep test runs or a long export off
   the card the screens hang on.
-- Both `<PREFIX>_GPU=0` and `<PREFIX>_GPU_BACKEND=off` also keep AI Denoise, the face models
+- Both `CHROMAFORGE_GPU=0` and `CHROMAFORGE_GPU_BACKEND=off` also keep AI Denoise, the face models
   and the AI mask model (SAM 3 on Metal) on the CPU.
-- `<PREFIX>_GPU_INIT_TIMEOUT=<seconds>` (whole seconds, 1–3600; default 30): how long creating a
+- `CHROMAFORGE_GPU_INIT_TIMEOUT=<seconds>` (whole seconds, 1–3600; default 30): how long creating a
   compute device (rendering, AI Denoise, faces) and compiling its kernels may go without building a
   kernel (ten times that in all). See *Device creation time limit* below.
 
@@ -71,7 +68,7 @@ none, so that copy belongs to another program (a Windows SDK, a folder on `PATH`
 `dxil.dll` beside it (e.g. DXC 1.7) warns that the DXIL is unsigned, wgpu treats the warning as a
 compile error, its indirect-validation pipelines fail, the device is lost, and the window never opened
 (`WGPU error: Parent device is lost`). `WGPU_DX12_COMPILER=dxc | auto | fxc` (wgpu's variable) still
-chooses; with `dxc`, put `dxcompiler.dll` *and* `dxil.dll` (DXC ≥ 1.8.2502) next to `<binary>.exe`.
+chooses; with `dxc`, put `dxcompiler.dll` *and* `dxil.dll` (DXC ≥ 1.8.2502) next to `chromaforge.exe`.
 FXC builds the compute kernels somewhat slower than DXC (≈ 9 s vs 7.5 s for the GPU test suite on an
 RTX 4080), off the startup path.
 
@@ -93,7 +90,7 @@ skip when the device cannot build the kernels hides this, so read the skip note 
 **Off the startup path.** The compute device is created on a background thread once the window is
 up (`gpu::warm_up` from the first frame's settings), and never while GPU rendering is off: with
 Settings ▸ Performance ▸ *Use the GPU for rendering* unchecked (applied before the window opens),
-`<PREFIX>_GPU=0` or `<PREFIX>_GPU_BACKEND=off`, no GPU driver is loaded for rendering at all.
+`CHROMAFORGE_GPU=0` or `CHROMAFORGE_GPU_BACKEND=off`, no GPU driver is loaded for rendering at all.
 
 **Device creation time limit (issue #3068).** Creating the wgpu instance, adapter and device calls
 into the driver, which on Linux may first talk to the display server; with one that accepts the
@@ -101,14 +98,14 @@ connection and never answers (a crash-looping WSLg compositor, a stale `WAYLAND_
 calls never returned, and every render waiting for the device, and every test that creates one, hung
 for good. wgpu's native calls are synchronous, so each compute device (rendering, denoise, faces) is
 now created, kernels included, on a thread of its own (`lc-gpu-device`, `crates/gpu/src/init.rs`), and
-the caller waits until `<PREFIX>_GPU_INIT_TIMEOUT` seconds (default 30) pass with no progress. Each
+the caller waits until `CHROMAFORGE_GPU_INIT_TIMEOUT` seconds (default 30) pass with no progress. Each
 module prepared and each kernel built is progress (`init::Progress`, ticked by `ctx::build_kernels`),
 so a first start after an install or a driver update, when the driver's shader cache is empty and
 compiling every kernel takes 30 s on an RTX 4070 SUPER and an RTX 5070 under DX12, still ends on the
 GPU instead of falling back to the CPU; a creation is given up on at ten times the limit in all
 (`did not finish in 300 s (10 times …)`), or a limit after its last kernel (`stopped making progress
 for 30 s … after N kernels`). Past it that device is unavailable for the process, with the
-reason `GPU device creation did not finish in 30 s (<PREFIX>_GPU_INIT_TIMEOUT): …` reported like any
+reason `GPU device creation did not finish in 30 s (CHROMAFORGE_GPU_INIT_TIMEOUT): …` reported like any
 other creation failure (`perf.gpuReason`, the no-GPU notice, the log), and the blocked thread is left
 behind. That thread, not the caller, holds what must last as long as the driver work does: its share
 of the GPU work in flight, so a quit meanwhile finds the GPU busy (`gpu::wait_idle` returns `false` at
@@ -130,18 +127,18 @@ deadline of 2 s covers it all; past it the app quits anyway. A job pool that is 
 hosts, tests) waits for its running jobs the same way (`JobPool::shutdown`, `crates/preview/src/pool.rs`).
 
 **Crash sentinel.** The desktop app writes `gpu-init.marker` into its settings folder (next to
-`ui.json`: `%APPDATA%\<settings_dir>`, `~/Library/Application Support/<settings_dir>`,
-`~/.config/<settings_dir>`) just before the compute device is created and its kernels are compiled (and, on the first
+`ui.json`: `%APPDATA%\Chromaforge`, `~/Library/Application Support/Chromaforge`,
+`~/.config/Chromaforge`) just before the compute device is created and its kernels are compiled (and, on the first
 AI denoise, before that network's kernels are) and removes it as soon as that returns, successfully or
 not (issue #250: Apple's Metal compiler, `MTLCompilerService`, aborting on a kernel on an older Intel
 Mac). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
-(`gpu: rendering on the CPU: …`) and renders stay on the CPU. `<PREFIX>_GPU=0` (or Settings ▸
+(`gpu: rendering on the CPU: …`) and renders stay on the CPU. `CHROMAFORGE_GPU=0` (or Settings ▸
 uncheck *Use the GPU for rendering*) forces the CPU path from the start. If the marker is still there at the next launch, the process died inside
 the driver: the app starts with GPU rendering off (the preference is saved unchecked), removes the
 marker and says so in a notice. The same happens after a quit while a device creation that passed its
 time limit was still inside the driver (above): the driver hung rather than crashed, but it would
 likely hang again, so the next launch starts on the CPU too. Checking *Use the GPU for rendering* again tries the GPU once more
-(and re-arms the sentinel). Not with `<PREFIX>_NO_PREFS` (tests, scripts), and not in a `--memory` session,
+(and re-arms the sentinel). Not with `CHROMAFORGE_NO_PREFS` (tests, scripts), and not in a `--memory` session,
 which writes nothing: it neither arms the sentinel nor removes a marker it finds (it still starts with GPU
 rendering off when one is there, and the next ordinary launch reports and clears it). Quitting the app
 normally removes the marker even when device creation has not returned yet (a launch closed a few
@@ -150,7 +147,7 @@ inside the driver (`backend::release_init_marker_on_quit`, called in `App::on_ex
 the ~0.3 s of device creation, or two instances starting at the same moment, can trip it falsely —
 harmless: rendering is then on the CPU until the box is checked again. The sentinel covers the compute
 device and every kernel build; a crash while the window's renderer starts is avoided by the backend defaults above
-or worked around with `<PREFIX>_GPU_BACKEND`.
+or worked around with `CHROMAFORGE_GPU_BACKEND`.
 
 **The window's renderer and its fallback (Windows).** Before the window opens, each renderer is probed in
 order: Vulkan, DX12, GL, then eframe's OpenGL renderer (glow). A broken Vulkan driver can crash the process before
@@ -167,7 +164,7 @@ as a failed start (no "could not start with its … renderer last time" notice, 
 weaker renderer because of it). That second copy writes no marker while the first holds it, so if its own start
 dies it is not relaunched. A crash or kill releases the lock, so a marker with no live owner (also one an older
 version left) still counts as a failed start; a copy that hangs inside the driver without dying keeps the lock
-until it is ended. An empty or unreadable marker names no failed start. `<PREFIX>_GPU_BACKEND=dx12 | vulkan | gl | glow` (or `WGPU_BACKEND`) forces one; DX12 stays
+until it is ended. An empty or unreadable marker names no failed start. `CHROMAFORGE_GPU_BACKEND=dx12 | vulkan | gl | glow` (or `WGPU_BACKEND`) forces one; DX12 stays
 first because a broken Vulkan driver can crash the process uncatchably (#136). Compute keeps its own
 device and falls back to the CPU as before.
 
@@ -178,7 +175,7 @@ egui-wgpu hook, `on_frame_acquired`, reports each frame that got its texture): a
 frames — 30 over at least 2 s after the GPU reported a lost device, 600 over 20 s otherwise — means the
 device is gone. A single skipped frame, a hidden or resizing window never counts. The renderer is then written
 to `window-lost` in the settings folder (at once, so it survives the process being killed) and dropped from
-`window-renderer-2`; every later start tries it last (unless `<PREFIX>_GPU_BACKEND` forces it). The library and
+`window-renderer-2`; every later start tries it last (unless `CHROMAFORGE_GPU_BACKEND` forces it). The library and
 settings are saved, a native message box says what happened, and the app ends.
 
 **The window's surface: one frame in flight.** The window's wgpu options start from eframe's defaults
@@ -191,7 +188,7 @@ texture uploads; renders run on the compute device), which is what `LOW_LATENCY`
 During a live window resize egui-wgpu still uses three drawables on macOS.
 
 **Troubleshooting a crash at startup (Windows).** Start the app from a `.cmd` file or a terminal
-with `set <PREFIX>_GPU_BACKEND=dx12` (the default since #136), or `=off` to keep the GPU out of
+with `set CHROMAFORGE_GPU_BACKEND=dx12` (the default since #136), or `=off` to keep the GPU out of
 rendering; `set VK_LOADER_DRIVERS_DISABLE=*igvk64*` (Vulkan loader) hides a specific Vulkan driver
 from every program started with it. Help ▸ System Info and `app.gpu` show the adapter and backend in
 use (e.g. `Intel(R) UHD Graphics 630 (Dx12)`).
@@ -199,7 +196,7 @@ use (e.g. `Intel(R) UHD Graphics 630 (Dx12)`).
 **The app stops during an export or a render; the log says "device lost" (Windows, issue #1337).**
 When the graphics driver resets the GPU (the Windows watchdog, a driver hang: DXGI `0x887A0005`, "GPU
 device instance has been suspended"), renders fall back to the CPU, but the window's renderer (egui-wgpu)
-panics on the lost device and the app stops. It says so ("<app> stopped unexpectedly", not "could
+panics on the lost device and the app stops. It says so ("Chromaforge stopped unexpectedly", not "could
 not open its window") and records it in `gpu-lost.marker` in the settings folder: the next start turns
 *Use the GPU for rendering* off and says why once. Turn it back on in Settings ▸ Performance after a
 driver update.
@@ -219,7 +216,7 @@ walks the drive.
   `render_now` (CLI, MCP, control channel renders) and exports render on the GPU when one is
   available; grid/filmstrip thumbnails (many small jobs in parallel) stay on the CPU.
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
-  machines, software-only adapters), `<PREFIX>_GPU=0` or `<PREFIX>_GPU_BACKEND=off` (whole
+  machines, software-only adapters), `CHROMAFORGE_GPU=0` or `CHROMAFORGE_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
   command (runtime preference; `ui.inspect` → `perf.gpu` shows the adapter), a buffer larger than
   the device's storage-buffer limit, or a render the device did not complete correctly (see
@@ -278,12 +275,12 @@ walks the drive.
   the dark channel is recomputed). Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
   thread that dropped them has submitted — allocating and zero-filling fresh 100–300 MB buffers
   per pass cost as much as the passes.
-- `<PREFIX>_PROFILE=1` prints GPU stage timings (each stage is then submitted and waited for).
+- `CHROMAFORGE_PROFILE=1` prints GPU stage timings (each stage is then submitted and waited for).
 
 ## Limits, failures and the CPU fallback
 Issue #78: on an Intel UHD (ICL GT1) iGPU with Mesa/Vulkan, exports from the desktop app came out
-as valid JPEGs that were entirely black, while previews, `<cli> render` and
-`<PREFIX>_GPU=0` were fine — and the GPU export took ~15 s against ~3 s on the CPU. The readback
+as valid JPEGs that were entirely black, while previews, `chromaforge-cli render` and
+`CHROMAFORGE_GPU=0` were fine — and the GPU export took ~15 s against ~3 s on the CPU. The readback
 returned a buffer the per-pixel stage had never written, with no error. The likeliest cause: the
 whole export was recorded as one command submission lasting seconds on that GPU, and the driver
 reset it (GPU hang check / preemption timeout — the app's own window keeps the GPU busy, the CLI
@@ -322,19 +319,19 @@ cannot vouch for:
 | validation / internal error, device lost, readback failure or timeout, incomplete image, panic | CPU | CPU (whole process) |
 
 **Diagnosing.** `ui.inspect` → `perf.gpu` (adapter in use), `perf.gpuReason` (why renders don't use
-the GPU, e.g. `"disabled by <PREFIX>_GPU=0"`, `"software adapter (llvmpipe (LLVM 21.1.8, 256 bits))
+the GPU, e.g. `"disabled by CHROMAFORGE_GPU=0"`, `"software adapter (llvmpipe (LLVM 21.1.8, 256 bits))
 skipped: …"`, `"stopped after a GPU failure: device lost …"`), `perf.gpuFallback` (the latest render
 redone on the CPU and why, e.g. `"6000×4000: the GPU returned an incomplete image (24000000 of
 24000000 pixels unwritten); the GPU is not used again"`). The same in `app.gpu` (`reason`,
-`lastFallback`), Help ▸ System Info and Settings ▸ Performance. `<PREFIX>_PROFILE=1` prints the
+`lastFallback`), Help ▸ System Info and Settings ▸ Performance. `CHROMAFORGE_PROFILE=1` prints the
 fallback with the stage timings; `RUST_LOG=warn` logs it.
 `perf.gpuFallback` is one value for the whole process, overwritten by the latest render on any
 thread. A render's *own* reason comes from `lcc_gpu::try_render` (`Err(Fallback::Failed(why))`;
 `Fallback::NotTried` when the GPU was not used at all), which `lcc_engine::media::develop_reporting`
 passes on as `RenderResult::gpu_fallback`; an export carries it as `Exported::gpu_fallback`, and
 each file of an `app.export` batch result has `gpuFallback` when its render fell back (issue #675).
-**Reproducing a smaller GPU:** `<PREFIX>_GPU_LIMITS=webgpu` (or `downlevel`) creates the device
-with 128 MiB storage bindings / 256 MiB buffers, `<PREFIX>_GPU_LIMITS=<n>` with n MiB / 2n MiB.
+**Reproducing a smaller GPU:** `CHROMAFORGE_GPU_LIMITS=webgpu` (or `downlevel`) creates the device
+with 128 MiB storage bindings / 256 MiB buffers, `CHROMAFORGE_GPU_LIMITS=<n>` with n MiB / 2n MiB.
 Tests inject failures with `lcc_gpu::inject_fault` (`crates/gpu/tests/it/fallback.rs`,
 `export_falls_back_to_the_cpu_when_gpu_work_is_lost`). The fault is thread-local, and so are its
 consequences: a simulated fatal failure stops GPU use on the injecting thread only (`available()`
@@ -383,7 +380,7 @@ Remaining differences come from f32 vs f64 coordinate math, fast-math transcende
 Metal and summation order in the box filters — all far below one 8-bit step.
 
 ## Measurements
-**In the app:** Help ▸ Debug ▸ Frame Rate (`view.frameRate`, `{show?}`; `<PREFIX>_FPS=1`
+**In the app:** Help ▸ Debug ▸ Frame Rate (`view.frameRate`, `{show?}`; `CHROMAFORGE_FPS=1`
 starts with it on, never saved) draws frames per second, each frame's UI CPU time against its
 time spent waiting (for vsync, or for the GPU), the latest whole-frame and zoom-window render
 times, the render queue, renders thrown away as superseded, the GPU adapter and its memory, and a
@@ -392,8 +389,8 @@ numbers (`fps-hud:`), so a scripted drag (`ui.dragWidget`) can be measured from 
 
 **Present mode** (issue #633): the window presents with FIFO (vsync), except with HDR output on
 Wayland with an NVIDIA GPU, where it uses Mailbox when the surface offers it (FIFO there missed
-vblank at idle clocks: ~95 instead of 144 fps). `<PREFIX>_PRESENT=fifo` forces FIFO,
-`<PREFIX>_PRESENT=mailbox` asks for Mailbox anywhere it is offered; a mode the surface doesn't
+vblank at idle clocks: ~95 instead of 144 fps). `CHROMAFORGE_PRESENT=fifo` forces FIFO,
+`CHROMAFORGE_PRESENT=mailbox` asks for Mailbox anywhere it is offered; a mode the surface doesn't
 offer always falls back to FIFO.
 
 `render_bench` on `corpus/raw/arw-sony-a7m3-compressed.arw` (24 MP; loupe = 2560 px preview →
@@ -416,7 +413,7 @@ On Windows (Radeon 780M iGPU, DX12), a full-size JPEG export of the same raw wit
 1.9–2.0 s on the CPU: the horizontal box pass had each thread slide a running sum over 16 pixels, so
 the threads of a workgroup read pixels 16 apart, and it took 9–15× as long as the vertical pass.
 Summing each pixel's window instead (adjacent threads, adjacent pixels): 1.9–2.0 s, with the GPU's
-NR stage 1.5 → 0.4 s and spatial planes 0.89 → 0.29 s (`<PREFIX>_PROFILE`). Per-pass timings come from `<PREFIX>_PROFILE` on
+NR stage 1.5 → 0.4 s and spatial planes 0.89 → 0.29 s (`CHROMAFORGE_PROFILE`). Per-pass timings come from `CHROMAFORGE_PROFILE` on
 `cargo xtask bench` (24 MP source).
 
 GPU timings include the readback of the 8-bit result and the histogram. The histogram (channels, chroma, vectorscope and waveform grids) is binned on the GPU by `hist_k` (`wgsl/hist.wgsl`: workgroup-local atomics for the 1D bins, global atomics for the grids) over the same ~1 MP sample grid as `Histogram::of_srgb8_covered`, the CPU oracle, and read back with the image in one transfer; `gpu_histogram_matches_the_cpu_oracle` checks they agree exactly. At 24 MP it takes the ~7 ms CPU pass off each render (75 → 68 ms on this machine's GPU). Device creation + kernel
@@ -455,7 +452,7 @@ and build time.
   512 rows padded by mirror reflection as the CPU pads its tiles, so seams can't show. The CPU's stays the
   reference: `the_gpu_demosaic_matches_the_cpu` holds every Bayer phase to the CPU's picture but for rounding
   (under 0.5 % of pixels take the other direction's candidate where rounding tips a homogeneity count). No GPU,
-  a device failure or `<PREFIX>_GPU_DEMOSAIC=0` demosaics on the CPU; X-Trans and other patterns always do.
+  a device failure or `CHROMAFORGE_GPU_DEMOSAIC=0` demosaics on the CPU; X-Trans and other patterns always do.
 - The next and previous photos in filmstrip order are prepared in the background once the current
   one is rendered (decoded source kept, view render cached): stepping through photos shows the
   developed image in ~50 ms.
@@ -466,17 +463,17 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   sources, rendered previews) and the GPU renderer's device buffers (allocated, of which pooled
   and retired); `ui.inspect` → `memory` adds the loupe's stage caches (CPU images, GPU buffers)
   and the textures.
-- Heap profile: build `<cli>` with `--features dhat-heap`; `library.memory` then also
-  reports live/peak heap bytes and the run writes `dhat-heap.json` (`<PREFIX>_DHAT_FILE`), whose
+- Heap profile: build `chromaforge-cli` with `--features dhat-heap`; `library.memory` then also
+  reports live/peak heap bytes and the run writes `dhat-heap.json` (`CHROMAFORGE_DHAT_FILE`), whose
   allocation sites at the peak (`t-gmax`) show who holds the memory.
 - Measuring the scenario (import 14 raws from `corpus/raw`, open the loupe, step 12 times):
-  `/usr/bin/time -l <cli> snapshot <files> --script steps.jsonl -o out.png` → "maximum
+  `/usr/bin/time -l chromaforge-cli snapshot <files> --script steps.jsonl -o out.png` → "maximum
   resident set size" and "peak memory footprint". Run it several times: the high-water mark is
   noisy (allocator caching, scheduling). On Apple silicon GPU buffers count in the footprint.
 - Imports read raw headers only (`lcc_raw::probe_info`): no pixel data is decompressed,
   except the first rows a few vendor formats need for facts their headers lack (Nikon NEF: the
   first 128 rows for the masked trailing columns, issue #708).
-- One budget (`memory::budget`, default min(25 % of RAM, 16 GiB); by hand at most 75 % of RAM; `<PREFIX>_MEMORY_MB` or
+- One budget (`memory::budget`, default min(25 % of RAM, 16 GiB); by hand at most 75 % of RAM; `CHROMAFORGE_MEMORY_MB` or
   `app.memoryBudget {mb}`): half for the engine caches (decoded thumbnail / preview / full
   sources and rendered previews, evicted least recently used *across* them; the photo on screen
   stays), a quarter for decodes in flight (`memory::work_gate`: grid thumbnails, neighbour
@@ -514,10 +511,10 @@ always its own. A headless `ui.screenshot` reads a GPU-drawn view back (`lcc_gpu
 
 - Not offered on an HDR window for now: with the renderer on the window's device, turning an
   edit's HDR on stopped the Wayland window drawing (Radeon 8060S / RADV, 2026-11-03; no error
-  logged; fine with a device of its own). `<PREFIX>_GPU_WINDOW=1` offers it anyway.
-- `<PREFIX>_GPU_WINDOW=0`: never offer the window's device (a device of its own, renders read
+  logged; fine with a device of its own). `CHROMAFORGE_GPU_WINDOW=1` offers it anyway.
+- `CHROMAFORGE_GPU_WINDOW=0`: never offer the window's device (a device of its own, renders read
   back): to compare, or for a driver that misbehaves with compute and drawing on one device.
-  `<PREFIX>_GPU_LIMITS` caps the adopted device as it caps one of its own.
+  `CHROMAFORGE_GPU_LIMITS` caps the adopted device as it caps one of its own.
 - `ui.inspect` → `perf.gpuWindowDevice` (renders run on the window's device), `perf.screenTextures`
   (the UI can draw GPU-resident renders), `perf.mainOnGpu` (the loupe shows one now).
 - With the renderer on the window's device, errors the device raises outside a render (the window's
@@ -534,7 +531,7 @@ on the processor, with no wgpu device.)
 
 ## Two graphics cards: who renders batch work
 
-Settings ▸ Performance ▸ Second graphics card (`app.gpu {helper}`; `<PREFIX>_GPU_HELPER` wins) sets
+Settings ▸ Performance ▸ Second graphics card (`app.gpu {helper}`; `CHROMAFORGE_GPU_HELPER` wins) sets
 up a device on another card (`helper.rs`). Thumbnails sent there (`lcc_gpu::prefer_helper`) and AI
 models (`ai_adapter`) use it whenever it is ready. Batch photos (exports, Build Previews, the
 background preparation, the import's previews) take a **turn per photo** on either card
@@ -554,7 +551,7 @@ background preparation, the import's previews) take a **turn per photo** on eith
   (55 % on the editing card).
 - 1:1 Build Previews runs two photos per card (`batch_lanes_hint(2)`); exports' automatic lanes
   grow by the second card's jobs, and a lanes setting made on one card is raised to both cards'
-  turns plus one (`<PREFIX>_EXPORT_LANES` still means exactly that many). The CLI, MCP and tests
+  turns plus one (`CHROMAFORGE_EXPORT_LANES` still means exactly that many). The CLI, MCP and tests
   don't track the interface: there both cards simply share photos by speed.
 - `app.gpu` → `batch.cards`, `batch.rate {editing, helper}`, `batch.renders` (GPU renders so far by
   card and kind of work) and `batch.interfaceBusy` show it working.

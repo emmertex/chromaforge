@@ -159,8 +159,10 @@ pub enum SortKey {
     /// A shuffle fixed by [`Sort::seed`]: the same seed always gives the same order, and photos
     /// added or edited later never reshuffle the others. Pick a new seed to reshuffle.
     Random,
-    /// Custom Order: the order set by hand in a regular album ([`Catalog::album_photo_order`]).
-    /// Anywhere else (no album, a smart album) it sorts by capture date.
+    /// Custom Order: the order set by hand in a regular album ([`Catalog::album_photo_order`]) or
+    /// in one folder of the library shown as its own photos ([`Catalog::folder_photo_order`];
+    /// [`Catalog::folder_view_has_custom_order`]). Anywhere else (no album, a smart album, a
+    /// folder shown with the photos of the folders inside it) it sorts by capture date.
     Custom,
     /// The Image Quality Scanner's score (issue #1313): photos it has not scored go first in
     /// ascending order (and last descending), as they carry no number to sort by.
@@ -190,8 +192,8 @@ impl Sort {
     /// Which of two photos comes first in this order: the order [`Catalog::query`] gives (never `Equal` for two
     /// photos: the id decides last). Photos that tie on the key (one import batch, a burst within a second,
     /// equal ratings) go by file name, the order cameras number frames, so the order doesn't depend on how ids
-    /// were given out. [`SortKey::Custom`] orders as the capture date here, as it does where there is no album's
-    /// own order; an album's Custom Order is the album's, not the photos'.
+    /// were given out. [`SortKey::Custom`] orders as the capture date here, as it does where there is no album's or
+    /// folder's own order; a Custom Order is the album's or the folder's, not the photos'.
     pub fn order(&self, a: &Photo, b: &Photo) -> std::cmp::Ordering {
         let o = match self.key {
             SortKey::CaptureDate | SortKey::Custom => a.captured.as_deref().cmp(&b.captured.as_deref()).then_with(|| a.imported.cmp(&b.imported)),
@@ -1317,8 +1319,8 @@ impl Catalog {
     /// touched photo that was in the list and still matches `within` stays, as `query_keeping` would keep it. What
     /// the query would give, without asking every photo again.
     pub fn follow(&self, was: &[PhotoId], touched: &[PhotoId], filter: &Filter, sort: &Sort, within: Option<&Filter>) -> Vec<PhotoId> {
-        if sort.key == SortKey::Custom && filter.album.is_some_and(|a| self.has_custom_order(a)) {
-            // an album's own order is the album's, not the photos': asked whole, keeping what the list held (the
+        if sort.key == SortKey::Custom && (filter.album.is_some_and(|a| self.has_custom_order(a)) || self.custom_order_folder(filter).is_some()) {
+            // an album's or a folder's own order is not the photos': asked whole, keeping what the list held (the
             // untouched photos still match what they matched, or the ops would not have been followed)
             let keep: std::collections::HashSet<PhotoId> = was.iter().copied().collect();
             return self.query_keeping(filter, sort, &keep, within.unwrap_or(filter));
@@ -1421,7 +1423,29 @@ impl Catalog {
                 }
                 return v.into_iter().map(|(_, id)| id).collect();
             }
-            // no regular album: by capture date
+            if let Some(root) = self.custom_order_folder(filter) {
+                // the folder's own order ranks its photos; the rest (new imports, a photo back in the folder)
+                // follow in the default order, in one pass with the filter
+                let saved = self.folder_saved_order(&root);
+                let rank: std::collections::HashMap<PhotoId, usize> = saved.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+                let mut v: Vec<(usize, PhotoId)> = Vec::new();
+                let mut rest: Vec<&Photo> = Vec::new();
+                for p in self.photos().map(|p| p.as_ref()).filter(keep) {
+                    match rank.get(&p.id) {
+                        Some(r) => v.push((*r, p.id)),
+                        None => rest.push(p),
+                    }
+                }
+                let after = saved.len();
+                rest.sort_unstable_by(|a, b| Sort::default().order(a, b));
+                v.extend(rest.iter().enumerate().map(|(i, p)| (after + i, p.id)));
+                v.sort_unstable();
+                if !sort.ascending {
+                    v.reverse();
+                }
+                return v.into_iter().map(|(_, id)| id).collect();
+            }
+            // no regular album, no folder of its own: by capture date
             return self.query_inner(filter, &Sort { key: SortKey::CaptureDate, ..*sort }, cached, keeping);
         }
         let all: Vec<&Photo> = self.photos().map(|p| p.as_ref()).collect();
@@ -1457,6 +1481,14 @@ impl Catalog {
         self.album(id).is_some_and(|a| !a.folder && a.smart.is_none())
     }
 
+    /// The folder whose Custom Order sorts `filter`'s photos, if any: a library folder whose view
+    /// is its own photos only ([`Catalog::folder_view_has_custom_order`]), as its identity. A path
+    /// that names no folder, and a view with the photos of the folders inside it, have none.
+    pub(crate) fn custom_order_folder(&self, filter: &Filter) -> Option<String> {
+        let root = filter.library_folder.as_deref().and_then(crate::folders::record_key)?;
+        self.folder_view_has_custom_order(&root, !filter.library_folder_only).then_some(root)
+    }
+
     /// The album's photos in Custom Order: [`crate::Album::photo_order`] (members only), then the
     /// photos it doesn't list in the order they were added. Empty for smart albums and folders.
     pub fn album_photo_order(&self, id: AlbumId) -> Vec<PhotoId> {
@@ -1465,6 +1497,35 @@ impl Catalog {
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<PhotoId> = a.photo_order.iter().copied().filter(|p| members.contains(p) && seen.insert(*p)).collect();
         out.extend(a.photos.iter().copied().filter(|p| seen.insert(*p)));
+        out
+    }
+
+    /// [`crate::FolderRecord::photo_order`] of the folder whose identity ([`folder_key`]) is
+    /// `root`, as far as it still goes: the photos the catalog has that are directly in the folder,
+    /// each once. Ones only browsed in Local are not the folder's; deleted ones still are (back
+    /// from Recently Deleted, a photo finds its place again).
+    pub(crate) fn folder_saved_order(&self, root: &str) -> Vec<PhotoId> {
+        let mut seen = std::collections::HashSet::new();
+        self.folder_records
+            .get(root)
+            .into_iter()
+            .flat_map(|r| r.photo_order.iter().copied())
+            .filter(|id| self.photo(*id).is_some_and(|p| !p.local && photo_directly_in(p, root)) && seen.insert(*id))
+            .collect()
+    }
+
+    /// The folder's photos in Custom Order (issue #1583): [`Self::folder_saved_order`] (the order
+    /// set by hand), then the photos directly in the folder it doesn't list, in [`Sort::default`]
+    /// order (capture date), so a photo imported later follows the others. Empty for a path that
+    /// names no folder.
+    pub fn folder_photo_order(&self, path: &str) -> Vec<PhotoId> {
+        let Some(root) = crate::folders::record_key(path) else { return Vec::new() };
+        let mut out = self.folder_saved_order(&root);
+        let seen: std::collections::HashSet<PhotoId> = out.iter().copied().collect();
+        let mut rest: Vec<&Photo> =
+            self.photos().map(|p| p.as_ref()).filter(|p| !p.local && photo_directly_in(p, &root) && !seen.contains(&p.id)).collect();
+        rest.sort_unstable_by(|a, b| Sort::default().order(a, b));
+        out.extend(rest.into_iter().map(|p| p.id));
         out
     }
 
@@ -1655,6 +1716,13 @@ pub fn folder_rest(path: &str, root: &str) -> Option<Vec<String>> {
     Some(split_path(path, false).parts.into_iter().skip(depth).collect())
 }
 
+/// A plain POSIX path: absolute, no `\`, `//`, `.` or `..` component and no trailing separator, so
+/// it is its own [`folder_key`] as it stands (on a platform that doesn't fold case) and can be
+/// matched without building one.
+fn plain_posix(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//") && !path.ends_with('/') && !path.contains('\\') && !path.contains("//") && !path.contains("/.")
+}
+
 /// Whether a library photo (not one only browsed in Local) lies in the folder whose
 /// [`folder_key`] is `root`. A plain POSIX path (no `\`, `.`, `..`, repeated or trailing
 /// separators) is its own identity, so it is read without building a key for it: the check runs
@@ -1664,13 +1732,7 @@ pub(crate) fn photo_in_root(p: &Photo, root: &str) -> bool {
         return false;
     }
     let crate::Source::File { path } = &p.source else { return false };
-    let plain = path.starts_with('/')
-        && !path.starts_with("//")
-        && !path.ends_with('/')
-        && !path.contains(['\\'])
-        && !path.contains("//")
-        && !path.contains("/.");
-    if !cfg!(windows) && plain && root.starts_with('/') && !root.starts_with("//") {
+    if !cfg!(windows) && plain_posix(path) && root.starts_with('/') && !root.starts_with("//") {
         let r = root.trim_end_matches('/');
         return path.strip_prefix(r).is_some_and(|rest| rest.starts_with('/'));
     }
@@ -1678,7 +1740,19 @@ pub(crate) fn photo_in_root(p: &Photo, root: &str) -> bool {
 }
 
 /// Whether `p` lies in the folder `root` itself (a [`folder_key`]), not in a folder inside it.
+/// Read without building a key for a plain POSIX path in a POSIX folder, as [`photo_in_root`] is:
+/// a folder's Custom Order asks it of every photo.
 pub(crate) fn photo_directly_in(p: &Photo, root: &str) -> bool {
+    if let crate::Source::File { path } = &p.source
+        && !cfg!(windows)
+        && plain_posix(path)
+        && root.starts_with('/')
+        && !root.starts_with("//")
+    {
+        // the folder, a separator, then the file's name alone (a disk's key ends in `/`: nothing before it)
+        let r = root.trim_end_matches('/');
+        return path.strip_prefix(r).is_some_and(|rest| rest.strip_prefix('/').is_some_and(|name| !name.contains('/')));
+    }
     crate::local::folder_of(p).is_some_and(|f| f.trim_end_matches('/') == root.trim_end_matches('/'))
 }
 

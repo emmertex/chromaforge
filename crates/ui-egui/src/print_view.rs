@@ -6,6 +6,7 @@
 //! the guides' snapping done by the command. Widgets register under `print:*`, `button:print*`
 //! and `drag:print*` ids for the control channel and the headless tests.
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use lcc_catalog::PhotoId;
 use lcc_engine::export::ExportOptions;
@@ -240,11 +241,11 @@ fn settings(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &Pr
         let shown = pu.folder.clone().unwrap_or_else(|| crate::i18n::tr(default_folder).to_string());
         let c = egui::ComboBox::from_id_salt("printTemplateFolder").width(140.0).selected_text(shown).show_ui(ui, |ui| {
             let picked = pu.folder.clone();
-            if ui.selectable_label(picked.as_deref() == Some(default_folder), crate::i18n::tr(default_folder)).clicked() {
+            if ui.pick_label(picked.as_deref() == Some(default_folder), crate::i18n::tr(default_folder)).clicked() {
                 pu.folder = Some(default_folder.to_string());
             }
             for f in &folders {
-                if ui.selectable_label(picked.as_deref() == Some(f.as_str()), f.as_str()).clicked() {
+                if ui.pick_label(picked.as_deref() == Some(f.as_str()), f.as_str()).clicked() {
                     pu.folder = Some(f.clone());
                 }
             }
@@ -300,7 +301,7 @@ fn settings(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &Pr
                         let targets = std::iter::once((None, crate::i18n::tr(default_folder).to_string()))
                             .chain(folders.iter().map(|f| (Some(f.clone()), f.clone())));
                         for (target, label) in targets {
-                            if ui.selectable_label(*folder == target, label.as_str()).clicked() && *folder != target {
+                            if ui.pick_label(*folder == target, label.as_str()).clicked() && *folder != target {
                                 let to = target.unwrap_or_else(|| default_folder.to_string());
                                 if run(app, &ctx, "print.template.move", json!({"name": name, "folder": to})).is_some() {
                                     app.toast(&ctx, crate::i18n::tr_format!("Moved {name} to {folder}", name = name, folder = to));
@@ -476,7 +477,7 @@ fn settings(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &Pr
         let current = current_paper(&l.page.paper);
         let c = egui::ComboBox::from_id_salt("printPaper").selected_text(paper_label(current)).show_ui(ui, |ui| {
             for name in layout::paper_names().chain(std::iter::once("custom")) {
-                if ui.selectable_label(current == name, paper_label(name)).clicked() {
+                if ui.pick_label(current == name, paper_label(name)).clicked() {
                     patch(app, &ctx, json!({"layout": {"page": {"paper": name}}}));
                 }
             }
@@ -570,17 +571,17 @@ fn print_job_color(app: &mut LccApp, ui: &mut Ui, t: &Tokens, color: &PrintColor
     row(ui, t, "Profile", |ui| {
         let c = egui::ComboBox::from_id_salt("print-profile").width(190.0).selected_text(shown.clone()).show_ui(ui, |ui| {
             for (space, label) in [(ManagedSpace::Srgb, "Managed by Printer (sRGB)"), (ManagedSpace::AdobeRgb, "Managed by Printer (Adobe RGB)")] {
-                let r = ui.selectable_label(color.profile == managed(space), crate::i18n::tr(label));
+                let r = ui.pick_label(color.profile == managed(space), crate::i18n::tr(label));
                 register(ui.ctx(), format!("item:printProfile-{}", to_value(space).as_str().unwrap_or_default()), r.rect);
                 if r.clicked() && color.profile != managed(space) {
                     patch_color(app, &ctx, "profile", to_value(managed(space)));
                 }
             }
             if let PrintProfile::Icc { .. } = &color.profile {
-                let _ = ui.selectable_label(true, shown.as_str());
+                let _ = ui.pick_label(true, shown.as_str());
             }
             if app.services.pick_display_profile.is_some() {
-                let r = ui.selectable_label(false, crate::i18n::tr("Other…"));
+                let r = ui.pick_label(false, crate::i18n::tr("Other…"));
                 register(ui.ctx(), "item:printProfile-other", r.rect);
                 pick |= r.clicked();
             }

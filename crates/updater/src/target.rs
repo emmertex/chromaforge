@@ -1,7 +1,7 @@
 //! Which release artifact belongs to this machine.
 //!
 //! The release pipeline names every artifact `<binary>-<version>-<os>-<arch>[-portable]<ext>`
-//! (see `docs/releasing.md` and `packaging/`). This module turns the running platform into that
+//! (see `docs/release-process.md` and `packaging/`). This module turns the running platform into that
 //! shape and classifies the assets a release offers, so the update check can pick the one file
 //! that applies — and say so in words first ([`Target::describe`]).
 

@@ -20,6 +20,7 @@
 //! ([`super::presets_manager::window_size`]).
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -651,7 +652,7 @@ fn item_row(
                 ui.set_min_width(200.0);
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     for other in look_groups {
-                        if ui.selectable_label(*other == g.name, other.as_str()).clicked() {
+                        if ui.pick_label(*other == g.name, other.as_str()).clicked() {
                             actions.push(("profile.setGroup", json!({"id": id, "group": other})));
                             ui.close();
                         }

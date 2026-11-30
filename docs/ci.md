@@ -1,6 +1,6 @@
 # CI and landing changes
 
-> **Last updated:** 2026-11-29 · **Change:** major (`main`, `staging` and `release` are permanent: rulesets name them, fixes go to `main` and come back to `staging` through a `sync/` branch, a PR to `release` must carry `main`'s tree); major (PRs to `staging` run the fast gate only, no tests; the full suite gates the batch PR `staging` → `main`; Brand on batch PRs only; Windows ARM64 weekly + dispatch; Immich and Print nightly only); patch (the nightly Report job also runs on dispatches on `main`, so a green dispatch closes the failure issue); minor (2026-11-24: `cargo xtask bench` runs the probes and gates on budgets); patch (dependency updates: the hand-held `windows` 0.62.2 lockfile pin); minor (PRs run the tests of the changed crates and their dependents; the nightly full run covers macOS and Windows, files an issue when red, and a red nightly blocks `release.yml`); minor (nightly `Fuzz` runs all targets in parallel in one job); minor (nightly `Fuzz` workflow: every pure-Rust fuzz target for 30 minutes, crash inputs as artifacts); minor (nightly workflow: corpus + fonts full run with a skip gate, GPU equivalence on lavapipe and WARP); minor (timing probes and benchmarks run with `<PREFIX>_PROBES=1` and otherwise record a `probe` skip); minor (generated demo photos are kept on disk across test processes); minor (the fast gate checks that the fork catalogs are sorted); minor (the full run also checks the x86_64 Android target); major (no repeated runs: a push to main skips a tree its PR run tested, no CI on pushes to `release`, Brand only on PRs and built in the runner cache, Windows ARM64 only when packaging inputs change, sccache, one cargo run per target for the fast gate's wasm/Android checks); minor (release jobs upload straight to the draft release, not via Actions artifacts); major (every workflow on self-hosted runners, containers on gpu0, fork PRs approved after review); minor (test retries, flaky reports and the test quarantine for the full run); major (fast PR gate; full test runs only before a release); major (created: PR-only main, self-hosted runner, local status)
+> **Last updated:** 2026-11-29 · **Change:** major (`main`, `staging` and `release` are permanent: rulesets name them, fixes go to `main` and come back to `staging` through a `sync/` branch, a PR to `release` must carry `main`'s tree); major (PRs to `staging` run the fast gate only, no tests; the full suite gates the batch PR `staging` → `main`; Brand on batch PRs only; Windows ARM64 weekly + dispatch; Immich and Print nightly only); patch (the nightly Report job also runs on dispatches on `main`, so a green dispatch closes the failure issue); minor (2026-11-24: `cargo xtask bench` runs the probes and gates on budgets); patch (dependency updates: the hand-held `windows` 0.62.2 lockfile pin); minor (PRs run the tests of the changed crates and their dependents; the nightly full run covers macOS and Windows, files an issue when red, and a red nightly blocks `release.yml`); minor (nightly `Fuzz` runs all targets in parallel in one job); minor (nightly `Fuzz` workflow: every pure-Rust fuzz target for 30 minutes, crash inputs as artifacts); minor (nightly workflow: corpus + fonts full run with a skip gate, GPU equivalence on lavapipe and WARP); minor (timing probes and benchmarks run with `CHROMAFORGE_PROBES=1` and otherwise record a `probe` skip); minor (generated demo photos are kept on disk across test processes); minor (the fast gate checks that the fork catalogs are sorted); minor (the full run also checks the x86_64 Android target); major (no repeated runs: a push to main skips a tree its PR run tested, no CI on pushes to `release`, Brand only on PRs and built in the runner cache, Windows ARM64 only when packaging inputs change, sccache, one cargo run per target for the fast gate's wasm/Android checks); minor (release jobs upload straight to the draft release, not via Actions artifacts); major (every workflow on self-hosted runners, containers on gpu0, fork PRs approved after review); minor (test retries, flaky reports and the test quarantine for the full run); major (fast PR gate; full test runs only before a release); major (created: PR-only main, self-hosted runner, local status)
 
 ## How changes land: `staging`, then batched into `main`
 
@@ -137,7 +137,7 @@ Release platform jobs upload their files straight to the draft GitHub release wi
 Actions artifacts: from these runners `actions/download-artifact` ran at about 0.3 MB/s (the 0.8.2 release
 job spent over an hour downloading), `gh release` at about 11 MB/s. Only a few-byte checksum file per platform
 (and, on a dry run, the Linux tarball for the Flatpak job) still goes through artifacts. See
-[releasing.md](releasing.md).
+[release-process.md](release-process.md).
 
 Jobs run at low priority, since the machines are also used interactively: Linux steps run under
 `nice -n 19` (job `defaults.run.shell`), macOS steps under `nice -n 19` (not `taskpolicy -b`: background QoS confines builds to the efficiency cores), and Windows
@@ -156,7 +156,7 @@ before. `sccache --show-stats` on the runner shows the hit rate; `rm -rf ~/.cach
 Test runs keep generated demo photos on disk. A procedural demo photo costs up to a minute of CPU time to
 generate, and nextest starts one process per test, so every UI test used to generate its own (over 90 % of the
 suite's time). Unit tests of the UI and engine now store them in `tmp/demo-scenes` of the target directory, and
-`cargo xtask ci`, `quarantine` and `sil` set `<PREFIX>_DEMO_SCENE_CACHE` to the same folder for integration tests
+`cargo xtask ci`, `quarantine` and `sil` set `CHROMAFORGE_DEMO_SCENE_CACHE` to the same folder for integration tests
 and the CLI processes they start (`crates/engine/src/scene_disk.rs`). A file is named after a fingerprint of the
 scene's pixels, so a change to a scene makes new files; the folder stops growing at 16 GB and can be deleted at
 any time. The app itself never uses it unless the variable is set.
@@ -295,10 +295,10 @@ allows none since the job has craft-fonts); after a green nightly, tighten them 
 why in the commit.
 
 **Software adapters.** The app never renders on a software adapter (the CPU pipeline is faster).
-`<PREFIX>_GPU_SOFTWARE=1` (CI and tests only) makes the compute device wgpu's fallback adapter instead: lavapipe on
+`CHROMAFORGE_GPU_SOFTWARE=1` (CI and tests only) makes the compute device wgpu's fallback adapter instead: lavapipe on
 Vulkan, WARP on DX12. On it the equivalence tests allow mean |Δ| < 1.0 and max |Δ| ≤ 6 8-bit steps (hardware: 0.5
 and 3), since software rasterizers round transcendentals and fused multiply-adds differently; a wrong kernel still
-moves far more. Locally: `<PREFIX>_GPU_SOFTWARE=1 <PREFIX>_GPU_BACKEND=dx12 cargo test -p lcc-gpu --release --test it
+moves far more. Locally: `CHROMAFORGE_GPU_SOFTWARE=1 CHROMAFORGE_GPU_BACKEND=dx12 cargo test -p lcc-gpu --release --test it
 -- equivalence` (Windows; `vulkan` with Mesa's `mesa-vulkan-drivers` on Linux).
 
 ## Model references
@@ -314,8 +314,8 @@ compares, per output, element count, mean, standard deviation, min, max and the 
 min / max within `rtol` of the output's range, the share within `share_tol`; both stored per model). The job fails if
 any model is skipped. These are regression references for our ports, generated by our own code (no images, no
 upstream outputs); the stage-by-stage comparisons with the upstream implementations (`*_reference.rs`) stay manual.
-Locally: `<PREFIX>_MODEL_REF_DIR=<dir> cargo test -p lcc-segment --release --test model_reference -- --nocapture`;
-after a deliberate change to a model's outputs, regenerate with `<PREFIX>_MODEL_REF_WRITE=1` and review the diff.
+Locally: `CHROMAFORGE_MODEL_REF_DIR=<dir> cargo test -p lcc-segment --release --test model_reference -- --nocapture`;
+after a deliberate change to a model's outputs, regenerate with `CHROMAFORGE_MODEL_REF_WRITE=1` and review the diff.
 
 | Model | Licence of the weights | In the job |
 |---|---|---|
@@ -382,8 +382,8 @@ status is only as trustworthy as the run behind it: post it only from a real, co
 
 A test that can't run here calls `lcc_testkit::skip!(Need, "why")`; `cargo xtask ci` collects the skips in
 `target/ci/report.json` and `summary.md`. Timing probes and benchmarks are not `#[ignore]`d: they start with
-`if !lcc_testkit::probe("what") { return; }`, which records a `probe` skip unless `<PREFIX>_PROBES=1` is set. Run them
-in release, for example `<PREFIX>_PROBES=1 cargo test --release -p lcc-pipeline --lib bench_ -- --nocapture`.
+`if !lcc_testkit::probe("what") { return; }`, which records a `probe` skip unless `CHROMAFORGE_PROBES=1` is set. Run them
+in release, for example `CHROMAFORGE_PROBES=1 cargo test --release -p lcc-pipeline --lib bench_ -- --nocapture`.
 The nightly skip gate (`cargo xtask skips check`) does not count `probe` skips: they are opt-in by design, not a
 missing corpus, font or GPU. `cargo xtask bench` runs the main ones and checks their budgets
 (`--strict` fails on a breach or a > 20 % regression vs this machine's baseline; [`perf.md`](perf.md#budget-gate-cargo-xtask-bench---strict)).

@@ -143,7 +143,7 @@ pub type NoteFolder<'a> = &'a mut dyn FnMut(&Path, Vec<(std::ffi::OsString, Entr
 /// at `limits` (see [`Walked::truncated`]). Unreadable folders are skipped and counted
 /// ([`Walked::unreadable`]), as are the files `keep` refuses ([`Walked::skipped`]).
 pub fn files_in(root: &Path, skip: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool) -> Walked {
-    walk(root, skip, limits, keep, |_| true, None)
+    walk(root, skip, limits, keep, |_| true, None, None)
 }
 
 /// [`files_in`], entering a folder below `root` only when `enter` accepts it: a folder it turns
@@ -156,14 +156,30 @@ pub fn files_in_entering(
     keep: impl FnMut(&Path) -> bool,
     enter: impl FnMut(&Path) -> bool,
 ) -> Walked {
-    walk(root, skip, limits, keep, enter, None)
+    walk(root, skip, limits, keep, enter, None, None)
 }
 
 /// [`files_in`], handing the listing of every folder it reads to `note`: who walks a folder to
 /// find its files has, with that, the answer to "is this name there" for everything in it, and
 /// need not ask the disk again (a round trip for each name on a network share).
 pub fn files_in_noting(root: &Path, skip: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
-    walk(root, skip, limits, keep, |_| true, Some(note))
+    walk(root, skip, limits, keep, |_| true, Some(note), None)
+}
+
+/// [`files_in`] (or [`files_in_noting`] with `note`) sharing canonical folder identities across
+/// the roots of one request in `seen`: a folder already walked from an earlier root (named twice,
+/// inside another root, or reached through a link) is not walked again, and the first spelling of
+/// its path is the one kept. It costs one `canonicalize` per folder (not per entry), which is why
+/// only multi-root requests ask for it. Adapted from upstream #1638.
+pub(crate) fn files_in_with_seen(
+    root: &Path,
+    skip: Option<&Path>,
+    limits: Limits,
+    keep: impl FnMut(&Path) -> bool,
+    note: Option<NoteFolder>,
+    seen: &mut HashSet<PathBuf>,
+) -> Walked {
+    walk(root, skip, limits, keep, |_| true, note, Some(seen))
 }
 
 fn walk(
@@ -173,6 +189,7 @@ fn walk(
     mut keep: impl FnMut(&Path) -> bool,
     mut enter: impl FnMut(&Path) -> bool,
     mut note: Option<NoteFolder>,
+    mut shared: Option<&mut HashSet<PathBuf>>,
 ) -> Walked {
     let mut out = Walked::default();
     // canonical folders reached through a link, so a link loop is walked at most once
@@ -199,6 +216,20 @@ fn walk(
         if depth >= limits.max_depth {
             out.truncated = true;
             continue;
+        }
+        // after the depth check: a folder too deep to be read here was not walked, so a later root
+        // that names it still is
+        if let Some(seen) = shared.as_deref_mut() {
+            // a folder whose canonical path can't be had (some network and virtual drives) is
+            // walked under its own spelling rather than left out
+            let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.len() >= MAX_ENTRIES && !seen.contains(&real) {
+                out.truncated = true;
+                break;
+            }
+            if !seen.insert(real) {
+                continue;
+            }
         }
         let Ok(rd) = std::fs::read_dir(&path) else {
             out.unreadable = out.unreadable.saturating_add(1);
@@ -523,6 +554,25 @@ mod tests {
         assert!(!w.truncated, "{w:?}");
         assert!(w.files.len() <= 2, "{w:?}");
         assert!(w.files.iter().any(|p| p.ends_with("a/b/p.jpg")), "{w:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Roots sharing `seen`: a folder is walked once, but one that an earlier root only passed by
+    /// (too deep for it: an import without subfolders) is still walked when a later root names it.
+    #[test]
+    fn shared_roots_walk_a_folder_once_but_not_one_they_only_passed() {
+        let d = tmp("seen");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("top.jpg"), b"x").unwrap();
+        std::fs::write(d.join("sub/inner.jpg"), b"x").unwrap();
+        let flat = Limits { max_depth: 1, ..Limits::default() };
+        let mut seen = HashSet::new();
+        let top = files_in_with_seen(&d, None, flat, |_| true, None, &mut seen);
+        assert_eq!(top.files, [d.join("top.jpg")]);
+        let sub = files_in_with_seen(&d.join("sub"), None, flat, |_| true, None, &mut seen);
+        assert_eq!(sub.files, [d.join("sub/inner.jpg")], "the subfolder named as a root of its own");
+        let again = files_in_with_seen(&d.join("sub"), None, flat, |_| true, None, &mut seen);
+        assert!(again.files.is_empty(), "walked once: {again:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
