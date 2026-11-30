@@ -390,6 +390,29 @@ const DIGIT_COMMANDS: [(Key, &str); 10] = [
     (Key::Num9, "photo.labelBlue"),
 ];
 
+/// Shift+← / Shift+→ in a grid: the neighbour of the active photo joins the selection and becomes the
+/// active one. At either end of the view the key does nothing.
+fn extend_by_step(app: &mut LccApp, step: i64) {
+    let vis = app.session.visible_cloned();
+    let neighbour = app
+        .session
+        .active()
+        .and_then(|active| vis.iter().position(|p| *p == active))
+        .and_then(|pos| i64::try_from(pos).ok())
+        .and_then(|pos| pos.checked_add(step))
+        .and_then(|pos| usize::try_from(pos).ok())
+        .and_then(|pos| vis.get(pos));
+    if let Some(id) = neighbour {
+        let _ = app.run("library.select", json!({"ids": [id.0], "mode": "add"}));
+    }
+}
+
+/// Shift+↑ / Shift+↓ in a grid's top or bottom row: the grid is laid out and no cell lies above or below
+/// the active photo (`row_distance` is 0 there; None while the grid isn't laid out).
+fn grid_extend_sideways(app: &mut LccApp, f: &str) -> bool {
+    matches!(f, "grid:extend:up" | "grid:extend:down") && crate::panels::grid::row_distance(app, f == "grid:extend:down") == Some(0)
+}
+
 /// The id the culling path takes for a rating or label command (`rate:3:0`, `label:red`).
 fn culling_id(id: &str) -> Option<String> {
     if let Some(n) = id.strip_prefix("photo.rate").filter(|n| n.len() == 1) {
@@ -818,11 +841,15 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             if let Some(id) = edge {
                 let _ = app.run("library.select", json!({"ids": [id.0], "active": id.0}));
             }
+        } else if grid_extend_sideways(app, &f) {
+            // Shift+↑ / Shift+↓ in the top / bottom row: no cell lies above / below, so the key steps
+            // sideways like Shift+← / Shift+→, toward the end of the view
+            extend_by_step(app, if f == "grid:extend:down" { 1 } else { -1 });
         } else if f == "grid:extend:up" || f == "grid:extend:down" {
             // Shift+↑ / Shift+↓ in a grid: every photo from the active one to the cell above / below it
             // (the layout's nearest cell, as plain ↑ / ↓ move to) joins the selection; the cell reached
-            // becomes the active photo. In the top / bottom row, or while the grid isn't laid out for the
-            // photos in view, the key does nothing.
+            // becomes the active photo. While the grid isn't laid out for the photos in view, the key
+            // does nothing.
             let down = f == "grid:extend:down";
             let reach = crate::panels::grid::row_distance(app, down).and_then(|d| usize::try_from(d).ok()).unwrap_or(0);
             let vis = app.session.visible_cloned();
@@ -845,21 +872,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                 let _ = app.run("library.select", json!({"ids": run, "mode": "add"}));
             }
         } else if let Some(step) = f.strip_prefix("grid:extend:") {
-            // Shift+← / Shift+→ in a grid: the neighbour of the active photo joins the selection and
-            // becomes the active one. At either end of the view the key does nothing.
-            let step = step.parse::<i64>().unwrap_or(0);
-            let vis = app.session.visible_cloned();
-            let neighbour = app
-                .session
-                .active()
-                .and_then(|active| vis.iter().position(|p| *p == active))
-                .and_then(|pos| i64::try_from(pos).ok())
-                .and_then(|pos| pos.checked_add(step))
-                .and_then(|pos| usize::try_from(pos).ok())
-                .and_then(|pos| vis.get(pos));
-            if let Some(id) = neighbour {
-                let _ = app.run("library.select", json!({"ids": [id.0], "mode": "add"}));
-            }
+            extend_by_step(app, step.parse::<i64>().unwrap_or(0));
         } else if compare::culling(app) && matches!(f.as_str(), "library.next" | "library.previous" | "library.down" | "library.up") {
             // ↑ / ↓ step like → / ←: run as the grid's Photo Below / Above, they would leave one photo
             // of the survey (or the pair) selected (upstream #3640)

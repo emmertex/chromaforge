@@ -258,6 +258,12 @@ impl ListRead {
 }
 
 impl GridCache {
+    /// The grid as last laid out, for the tests (None until the grid has been drawn).
+    #[cfg(test)]
+    pub(crate) fn laid_out(&self) -> Option<&GridLayout> {
+        self.layout.as_ref().map(|(_, lay)| lay.as_ref())
+    }
+
     /// The date runs of `ids`, reading what has to be read of them (`square`: the cells' shapes
     /// are not wanted).
     fn runs(&mut self, stats: &mut GridStats, cat: &Catalog, ids: &Arc<[PhotoId]>, key: RunsKey, square: bool) -> Arc<Vec<DateRun>> {
