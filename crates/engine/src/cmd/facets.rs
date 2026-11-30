@@ -100,7 +100,7 @@ pub fn chosen(s: &Session, field: &str) -> Vec<String> {
         "rating" if f.rating_op == RatingOp::Exactly && f.rating > 0 => vec![f.rating.to_string()],
         "kind" => f.kind.map(kind_name).map(str::to_string).into_iter().collect(),
         "rating" if f.rating_op == RatingOp::Exactly && f.rating == 0 => vec!["0".to_string()],
-        "year" => f.date.iter().filter(|d| d.len() == 4).cloned().collect(),
+        "year" => f.date.iter().filter(|d| lcc_catalog::dates::valid_date_prefix(d)).cloned().collect(),
         _ => facet(f, field).map(|p| p.values.clone()).unwrap_or_default(),
     };
     if let Some(pk) = facet(f, field) {
@@ -141,6 +141,10 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                     "person" => (s.filter.person, s.filter.people) = (None, Vec::new()),
                     _ => (s.filter.label, s.filter.labels) = (None, Vec::new()),
                 }
+                if on && field == "year" {
+                    s.filter.date = None;
+                    (s.filter.date_from, s.filter.date_to) = (None, None);
+                }
                 match s.filter.facets.iter_mut().find(|p| p.field == field) {
                     Some(pk) => {
                         pk.values.clear();
@@ -151,6 +155,10 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 s.filter.facets.retain(|p| !p.is_empty());
                 return Ok(json!({"field": field, "chosen": chosen(s, field), "none": none_chosen(s, field), "count": s.visible().len()}));
+            }
+            if on && field == "year" {
+                s.filter.date = None;
+                (s.filter.date_from, s.filter.date_to) = (None, None);
             }
             match s.filter.facets.iter_mut().find(|p| p.field == field) {
                 Some(pk) => pk.none = on,
@@ -234,9 +242,10 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         "year" => {
-            if single.as_ref().is_some_and(|y| y.len() != 4 || !y.chars().all(|c| c.is_ascii_digit())) {
-                return Err(bad(C, "year is four digits"));
+            if single.as_ref().is_some_and(|y| !lcc_catalog::dates::valid_date_prefix(y)) {
+                return Err(bad(C, "date is YYYY, YYYY-MM or YYYY-MM-DD"));
             }
+            s.filter.facets.retain(|p| p.field != "year");
             s.filter.date = single;
             (s.filter.date_from, s.filter.date_to) = (None, None);
         }
@@ -315,7 +324,30 @@ fn facets(s: &mut Session, p: &Value) -> Result<Value> {
             rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
         }
         let shown: Vec<Value> = rows.into_iter().take(limit).map(|(value, count)| json!({"value": value, "count": count})).collect();
-        out.insert(field.clone(), json!({"photos": ids.len(), "none": none, "distinct": distinct, "values": shown, "chosen": chosen(s, field), "noneChosen": none_chosen(s, field)}));
+        let mut entry = json!({"photos": ids.len(), "none": none, "distinct": distinct, "values": shown, "chosen": chosen(s, field), "noneChosen": none_chosen(s, field)});
+        if field == "year" {
+            let tree: Vec<Value> = lcc_catalog::date_groups_from(ids.iter().filter_map(|id| s.catalog.photo(*id).map(|p| &**p)))
+                .into_iter()
+                .map(|g| {
+                    let months: Vec<Value> = g
+                        .months
+                        .into_iter()
+                        .map(|(month, count)| {
+                            let days: Vec<Value> = g
+                                .days
+                                .iter()
+                                .filter(|(day, _)| day.starts_with(month.as_str()))
+                                .map(|(day, count)| json!({"day": day, "count": count}))
+                                .collect();
+                            json!({"month": month, "count": count, "days": days})
+                        })
+                        .collect();
+                    json!({"year": g.year, "count": g.count, "months": months})
+                })
+                .collect();
+            entry["tree"] = Value::Array(tree);
+        }
+        out.insert(field.clone(), entry);
     }
     Ok(Value::Object(out))
 }
@@ -327,7 +359,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pick Metadata Value",
             [],
             None,
-            "{field: a library.facets field, value?: a value as library.facets lists it (null: clear the field), none?: true (toggle the photos without a value)} → {field, chosen, none, count}: a Metadata filter column's click: flag, rating (exactly; 0 = unrated), kind and year take the one value, and a second click clears it; the other fields toggle the value among the chosen ones (any matches). `none` adds or removes the photos without a value (no camera, keyword, label, capture date, title…), which any chosen value also lets through",
+            "{field: a library.facets field, value?: a value as library.facets lists it (null: clear the field), none?: true (toggle the photos without a value)} → {field, chosen, none, count}: a Metadata filter column's click: flag, rating (exactly; 0 = unrated), kind and year (YYYY, YYYY-MM or YYYY-MM-DD) take the one value, and a second click clears it; the other fields toggle the value among the chosen ones (any matches). `none` adds or removes the photos without a value (no camera, keyword, label, capture date, title…), which any chosen value also lets through",
             always,
             pick
         ),
@@ -336,7 +368,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Metadata Facets",
         [],
         None,
-        "{fields?: [camera | lens | keyword | person | faces | label | flag | rating | kind | year | iso | focal | format | title | headline | caption | creator | copyright | location | city | country | aspect | preset | ai] (default: all), limit? (values per field, default 200, at most 2000)} → {<field>: {photos, none, distinct, values: [{value, count}], chosen: [the values the filter picked], noneChosen}}. format: the file format (JPG, CR3, TIFF…); aspect: the developed aspect ratio (3:2, 4:5, 16:9…); preset: develop presets applied (from History); ai: AI tools in use (Denoise, Subject mask…); faces: how many face regions a photo has (0 when none). The values each field takes among the photos in view (the source, and the filter without that field's own constraint), with how many photos have each; `none`: photos without one. Counts by most photos first; rating, year, ISO, focal length and face count by value",
+        "{fields?: [camera | lens | keyword | person | faces | label | flag | rating | kind | year | iso | focal | format | title | headline | caption | creator | copyright | location | city | country | aspect | preset | ai] (default: all), limit? (values per field, default 200, at most 2000)} → {<field>: {photos, none, distinct, values: [{value, count}], tree? (year only: [{year, count, months: [{month, count, days: [{day, count}]}]}]), chosen: [the values the filter picked], noneChosen}}. format: the file format (JPG, CR3, TIFF…); aspect: the developed aspect ratio (3:2, 4:5, 16:9…); preset: develop presets applied (from History); ai: AI tools in use (Denoise, Subject mask…); faces: how many face regions a photo has (0 when none). The values each field takes among the photos in view (the source, and the filter without that field's own constraint), with how many photos have each; `none`: photos without one. Counts by most photos first; rating, year, ISO, focal length and face count by value",
             always,
             facets
         ),
