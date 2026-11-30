@@ -7,6 +7,7 @@
 //! Every action is a `slideshow.*` command (listed in `module::SHELL_COMMANDS`). View ▸ Slideshow
 //! (the impromptu slideshow) is unchanged.
 
+use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
@@ -850,7 +851,7 @@ pub fn toolbar(app: &mut LccApp, ui: &mut egui::Ui) {
                 };
                 egui::ComboBox::from_id_salt("slideshow-use").selected_text(crate::i18n::tr(label(cur))).show_ui(ui, |ui| {
                     for u in [UsePhotos::All, UsePhotos::Selected, UsePhotos::Flagged] {
-                        if ui.selectable_label(cur == u, crate::i18n::tr(label(u))).clicked() {
+                        if ui.pick_label(cur == u, crate::i18n::tr(label(u))).clicked() {
                             let _ = app.run("slideshow.set", json!({"usePhotos": u}));
                         }
                     }
@@ -1028,7 +1029,7 @@ fn left_column(app: &mut LccApp, ui: &mut egui::Ui) {
     let count = saved.len();
     let open = app.ui.slides.open_id;
     for (id, name, n) in saved {
-        let r = ui.selectable_label(open == Some(id), format!("{name} ({n})"));
+        let r = ui.pick_label(open == Some(id), format!("{name} ({n})"));
         if r.clicked() {
             let _ = app.run("slideshow.openSaved", json!({"id": id}));
         }
@@ -1085,7 +1086,7 @@ fn anchor_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, a
     let mut changed = false;
     egui::ComboBox::from_id_salt(id).selected_text(name(*a)).show_ui(ui, |ui| {
         for x in ALL {
-            if ui.selectable_label(*a == x, name(x)).clicked() {
+            if ui.pick_label(*a == x, name(x)).clicked() {
                 *a = x;
                 changed = true;
             }
@@ -1141,7 +1142,7 @@ fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
         };
         egui::ComboBox::from_id_salt("slideshow-aspect").selected_text(aspect(s.layout.aspect)).show_ui(ui, |ui| {
             for a in [Aspect::Screen, Aspect::Wide16x9, Aspect::Classic4x3] {
-                if ui.selectable_label(s.layout.aspect == a, aspect(a)).clicked() {
+                if ui.pick_label(s.layout.aspect == a, aspect(a)).clicked() {
                     s.layout.aspect = a;
                     ch = true;
                 }

@@ -113,6 +113,7 @@ pub mod panels;
 pub mod pick;
 pub mod plate;
 mod pointer_repair;
+pub mod popup_typeahead;
 pub mod print_ui;
 pub mod print_view;
 pub mod progress;
@@ -251,6 +252,8 @@ mod tests_dialog_width;
 mod tests_dialogs;
 #[cfg(test)]
 mod tests_drop_import;
+#[cfg(test)]
+mod tests_dropdown_keys;
 #[cfg(test)]
 mod tests_duplicates_ui;
 #[cfg(test)]

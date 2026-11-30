@@ -6,6 +6,7 @@
 //!
 //! The engine does the looking (`faces.person`); this draws it. Only the rows on screen ask for a face render.
 
+use crate::popup_typeahead::PopupItems;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -330,7 +331,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
             let combo =
                 crate::widgets::combo_box("person:sort").selected_text(crate::i18n::tr(app.ui.person_sort.title())).width(130.0).show_ui(ui, |ui| {
                     for s in crate::state::PersonSort::ALL {
-                        let r = ui.selectable_value(&mut app.ui.person_sort, s, crate::i18n::tr(s.title()));
+                        let r = ui.pick_value(&mut app.ui.person_sort, s, crate::i18n::tr(s.title()));
                         register(ui.ctx(), format!("person:sort:{}", s.id()), r.rect);
                     }
                 });

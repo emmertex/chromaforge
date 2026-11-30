@@ -18,6 +18,10 @@ pub enum Owner {
     /// A dialog (Settings included), the shortcuts overlay or another window that waits over the
     /// app ([`modal_open`]): every key but [`PASS_THROUGH`] is its own, or nobody's.
     Modal,
+    /// A dropdown, a menu or another popup is open ([`egui::Popup::is_any_open`]): it takes the
+    /// keyboard, and what [`Owner::Modal`] lets through passes ([`PASS_THROUGH`]) too. A dropdown
+    /// inside a dialog is already the dialog's.
+    Popup,
     /// A widget with the keyboard focus keeps this frame's keys: a text field, a selected slider
     /// (↑ / ↓), a handle on the photo (arrows, Return, Space), a name being edited.
     Widget,
@@ -159,6 +163,8 @@ pub fn owner(app: &LccApp, ctx: &egui::Context) -> Owner {
         Owner::Recorder
     } else if modal_open(app) {
         Owner::Modal
+    } else if egui::Popup::is_any_open(ctx) {
+        Owner::Popup
     } else if app.ui.name_edit.is_some() || crate::shortcuts::keyboard_owned(app, ctx) {
         Owner::Widget
     } else {
@@ -184,7 +190,7 @@ pub fn menu_choice(owner: Owner, command: &str, shortcut: Option<&str>, text_foc
         return MenuChoice::TextField;
     }
     match owner {
-        Owner::Recorder | Owner::Modal if !PASS_THROUGH.contains(&command) => MenuChoice::Drop,
+        Owner::Recorder | Owner::Modal | Owner::Popup if !PASS_THROUGH.contains(&command) => MenuChoice::Drop,
         _ => MenuChoice::Run,
     }
 }
@@ -194,8 +200,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_modal_drops_menu_shortcuts_but_quit_and_text_editing() {
-        for owner in [Owner::Modal, Owner::Recorder] {
+    fn a_modal_or_an_open_popup_drops_menu_shortcuts_but_quit_and_text_editing() {
+        for owner in [Owner::Modal, Owner::Recorder, Owner::Popup] {
             let choice = |command: &str, sc: Option<&str>, focus: bool| menu_choice(owner, command, sc, focus);
             for (command, sc) in [
                 ("view.zoomIn", "Cmd+="),

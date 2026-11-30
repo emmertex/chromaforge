@@ -13,6 +13,7 @@
 //! timing, OSD, plugin colours, tool contexts, Auto Sync, tool switching).
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_surface as ls;
 use ls::{Binding, PageGroup};
@@ -237,7 +238,7 @@ fn top_bar(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         let current = app.surface.settings().profile.clone();
         let r = egui::ComboBox::from_id_salt("surfaceProfile").selected_text(&current).width(140.0).show_ui(ui, |ui| {
             for n in &names {
-                if ui.selectable_label(*n == current, n).clicked() && *n != current {
+                if ui.pick_label(*n == current, n).clicked() && *n != current {
                     let _ = app.run("surface.profile", json!({"profile": n}));
                     app.surface.editor.page = None;
                 }
@@ -405,7 +406,7 @@ fn layout_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
             };
             let r = egui::ComboBox::from_id_salt("surfaceToolPage").selected_text(text).show_ui(ui, |ui| {
                 for p in &tools {
-                    if ui.selectable_label(p.name == page_key, when(&p.name)).clicked() {
+                    if ui.pick_label(p.name == page_key, when(&p.name)).clicked() {
                         app.surface.editor.page = Some(p.name.clone());
                     }
                 }
@@ -504,7 +505,7 @@ fn loupedeck_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32
                 .width(240.0)
                 .show_ui(ui, |ui| {
                     for (i, (name, path)) in found.iter().enumerate() {
-                        if ui.selectable_label(i == pick, name).on_hover_text(path.to_string_lossy()).clicked() {
+                        if ui.pick_label(i == pick, name).on_hover_text(path.to_string_lossy()).clicked() {
                             pick = i;
                         }
                     }
@@ -1080,7 +1081,7 @@ fn editor_panel(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, page: &str, max
             let r = crate::widgets::combo_box("surfacePreset").width(220.0).selected_text(text).show_ui(ui, |ui| {
                 for p in &app.session.presets {
                     let label = if p.group.is_empty() { p.name.clone() } else { format!("{} ▸ {}", p.group, p.name) };
-                    let item = ui.selectable_label(chosen.as_deref() == Some(p.id.as_str()), label);
+                    let item = ui.pick_label(chosen.as_deref() == Some(p.id.as_str()), label);
                     register(ui.ctx(), format!("button:surfacePreset-{}", p.id), item.rect);
                     if item.clicked() {
                         picked = Some(p.id.clone());
@@ -1357,14 +1358,14 @@ fn contexts(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             let r = egui::ComboBox::from_id_salt(format!("surfaceContext-{key}"))
                 .selected_text(current.clone().unwrap_or_else(|| tr("None").to_string()))
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(current.is_none(), tr("None")).clicked() {
+                    if ui.pick_label(current.is_none(), tr("None")).clicked() {
                         let k = key.to_string();
                         edit_profile(app, |p| {
                             p.contexts.remove(&k);
                         });
                     }
                     for pg in &profile.pages {
-                        if ui.selectable_label(current.as_deref() == Some(&pg.name), &pg.name).clicked() {
+                        if ui.pick_label(current.as_deref() == Some(&pg.name), &pg.name).clicked() {
                             let (k, n) = (key.to_string(), pg.name.clone());
                             edit_profile(app, |p| {
                                 p.contexts.insert(k, vec![n]);
@@ -1621,7 +1622,7 @@ fn feel(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     row(ui, t, "Value", |ui| {
         let r = egui::ComboBox::from_id_salt("surfaceTuningTarget").selected_text(label).show_ui(ui, |ui| {
             for s in ls::targets::all_targets() {
-                if ui.selectable_label(s.id == target, format!("{}: {}", tr(s.group), tr(s.label))).clicked() {
+                if ui.pick_label(s.id == target, format!("{}: {}", tr(s.group), tr(s.label))).clicked() {
                     app.surface.editor.tuning_target = s.id.clone();
                 }
             }

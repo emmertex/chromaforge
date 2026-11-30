@@ -5,6 +5,7 @@
 //! a refused query (a typo in a number, an unsupported condition) is an error toast, never a
 //! crash and never a silently empty grid.
 
+use crate::popup_typeahead::PopupItems;
 use egui::RichText;
 
 use crate::dialog_frame;
@@ -365,7 +366,7 @@ fn match_row(ui: &mut egui::Ui, id: &str, value: &mut lcc_catalog::advanced_sear
     dialog_frame::form_row(ui, tr("Find items that"), |ui| {
         egui::ComboBox::from_id_salt(id).width(300.0).selected_text(tr(label(*value))).show_ui(ui, |ui| {
             for m in SearchMatch::ALL {
-                let r = ui.selectable_value(value, m, tr(label(m)));
+                let r = ui.pick_value(value, m, tr(label(m)));
                 crate::widgets::register(ui.ctx(), format!("{id}:{m:?}"), r.rect);
             }
         });
@@ -434,9 +435,9 @@ fn number_choice(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Option<u8
         let name = |n: u8| usize::from(n).checked_sub(1).and_then(|i| names.get(i)).copied();
         let shown = value.and_then(name).unwrap_or_else(|| tr(any));
         egui::ComboBox::from_id_salt(id).width(180.0).selected_text(shown).show_ui(ui, |ui| {
-            ui.selectable_value(value, None, tr(any));
+            ui.pick_value(value, None, tr(any));
             for (n, l) in (1u8..).zip(names) {
-                ui.selectable_value(value, Some(n), *l);
+                ui.pick_value(value, Some(n), *l);
             }
         });
     });
@@ -464,7 +465,7 @@ fn choice(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Option<String>, 
             .unwrap_or_else(|| options.first().map(|(_, l)| tr(l)).unwrap_or(""));
         egui::ComboBox::from_id_salt(id).width(180.0).selected_text(shown).show_ui(ui, |ui| {
             for (k, l) in options {
-                ui.selectable_value(value, k.map(str::to_string), tr(l));
+                ui.pick_value(value, k.map(str::to_string), tr(l));
             }
         });
     });
@@ -477,9 +478,9 @@ fn album_row(ui: &mut egui::Ui, album: &mut Option<u64>, app: &LccApp, sfx: &str
         let shown =
             album.and_then(|id| albums.iter().find(|(_, a)| *a == id).map(|(n, _)| n.clone())).unwrap_or_else(|| tr("Any collection").to_string());
         egui::ComboBox::from_id_salt(format!("field:asAlbum{sfx}")).width(220.0).selected_text(shown).show_ui(ui, |ui| {
-            ui.selectable_value(album, None, tr("Any collection"));
+            ui.pick_value(album, None, tr("Any collection"));
             for (name, id) in &albums {
-                ui.selectable_value(album, Some(*id), name.clone());
+                ui.pick_value(album, Some(*id), name.clone());
             }
         });
     });

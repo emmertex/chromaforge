@@ -1,5 +1,6 @@
 //! The Masking panel: create masks, list them, edit components and local adjustments.
 
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, Stroke, pos2, vec2};
 use lcc_catalog::PhotoId;
 use lcc_develop::{ControlSpec, LocalAdjustments, MaskShape, Section, Track};
@@ -1695,12 +1696,12 @@ fn who_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, comp: usize, 
         ui.add_space(if crate::theme::compact(ui.ctx()) { 4.0 } else { 20.0 });
         ui.label(tr("Who"));
         let r = egui::ComboBox::from_id_salt(("maskWho", comp)).selected_text(current).show_ui(ui, |ui| {
-            if ui.selectable_label(who.is_none() && *person == 0, tr("Everyone")).clicked() {
+            if ui.pick_label(who.is_none() && *person == 0, tr("Everyone")).clicked() {
                 chosen = Some(None);
             }
             for n in &names {
                 let on = matches!(who, Some(lcc_develop::recipe::Who::Name(x)) if x.eq_ignore_ascii_case(n));
-                if ui.selectable_label(on, n).clicked() {
+                if ui.pick_label(on, n).clicked() {
                     chosen = Some(Some(lcc_develop::recipe::Who::Name(n.clone())));
                 }
             }
@@ -1709,7 +1710,7 @@ fn who_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, comp: usize, 
             }
             for r in &roles {
                 let on = matches!(who, Some(lcc_develop::recipe::Who::Role(x)) if x.eq_ignore_ascii_case(r));
-                if ui.selectable_label(on, r).clicked() {
+                if ui.pick_label(on, r).clicked() {
                     chosen = Some(Some(lcc_develop::recipe::Who::Role(r.clone())));
                 }
             }
