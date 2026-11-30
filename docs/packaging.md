@@ -1,13 +1,10 @@
 # Packaging
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<app_id>`) are the values set in
-> [`brand.toml`](../brand.toml). Release procedure and signing: [releasing.md](releasing.md).
-
 ## What exists
 
 `cargo xtask package` renders every packaging template from `brand.toml` into `target/package/` and, without
 `--render-only`, builds release binaries under their brand names with a man page and bash/zsh/fish completions for
-`<cli>` (generated from `<cli> --help`) and the icon set. The platform scripts then build the installers; the
+`chromaforge-cli` (generated from `chromaforge-cli --help`) and the icon set. The platform scripts then build the installers; the
 `release.yml` workflow runs each on its own platform.
 
 | Format | Script | Built by CI | Status / notes |
@@ -36,32 +33,32 @@ is already installed by a package or a launcher tool.
 
 ### One program for the app and the CLI
 
-Every desktop package carries one build of the engine: the app's executable, which is also `<cli>`. The CLI is a
+Every desktop package carries one build of the engine: the app's executable, which is also `chromaforge-cli`. The CLI is a
 library (`apps/cli`, `lcc_cli::main_with`) that the app's `main` runs before anything of the app (no log file, no
-window, no GPU), when the program is started under the CLI's name (`<cli>`, `<cli>.exe`, case aside) or with `--cli`
+window, no GPU), when the program is started under the CLI's name (`chromaforge-cli`, `chromaforge-cli.exe`, case aside) or with `--cli`
 as its first argument. Before this, the CLI was a second program of about the app's size (231 MB next to 239 MB on
 Linux x86_64, 26.46.3).
 
-| Platform | `<cli>` is | Made by |
+| Platform | `chromaforge-cli` is | Made by |
 |---|---|---|
-| Linux tarball, `.deb`, `.rpm`, AppImage | a relative link `usr/bin/<cli>` → `<binary>` | `stage_binaries` (`packaging/env.sh`); `nfpm.yaml.in` (a `symlink` entry) |
-| Flatpak | a link `/app/bin/<cli>` → `<binary>` | both `flatpak/<app_id>*.yml.in` manifests |
-| FreeBSD | a relative link `bin/<cli>` → `<binary>` | `stage_binaries` |
-| macOS | a relative link `Contents/MacOS/<cli>` → the bundle's executable, covered by the bundle's signature (`codesign --verify --strict --deep` accepts it) | `packaging/macos/package.sh` |
-| Windows `.msi` and portable zip | `<cli>.exe`, a console launcher of about half a megabyte that starts `<binary>.exe --cli …` beside it and passes on its standard input, output, error and exit code; the app runs in a job that ends it with the launcher, so a Ctrl+C or a closed console stops both (programs the app started, such as an external editor, keep running) | `apps/cli-launcher`, `crates/winjob`, `packaging/windows/package.ps1` |
-| Nix | a link to the wrapped `<binary>` (the wrapper keeps the name it was started by) | `nix/package.nix` |
+| Linux tarball, `.deb`, `.rpm`, AppImage | a relative link `usr/bin/chromaforge-cli` → `chromaforge` | `stage_binaries` (`packaging/env.sh`); `nfpm.yaml.in` (a `symlink` entry) |
+| Flatpak | a link `/app/bin/chromaforge-cli` → `chromaforge` | both `flatpak/<app_id>*.yml.in` manifests |
+| FreeBSD | a relative link `bin/chromaforge-cli` → `chromaforge` | `stage_binaries` |
+| macOS | a relative link `Contents/MacOS/chromaforge-cli` → the bundle's executable, covered by the bundle's signature (`codesign --verify --strict --deep` accepts it) | `packaging/macos/package.sh` |
+| Windows `.msi` and portable zip | `chromaforge-cli.exe`, a console launcher of about half a megabyte that starts `chromaforge.exe --cli …` beside it and passes on its standard input, output, error and exit code; the app runs in a job that ends it with the launcher, so a Ctrl+C or a closed console stops both (programs the app started, such as an external editor, keep running) | `apps/cli-launcher`, `crates/winjob`, `packaging/windows/package.ps1` |
+| Nix | a link to the wrapped `chromaforge` (the wrapper keeps the name it was started by) | `nix/package.nix` |
 
 - **Windows needs the launcher** because the app is a GUI-subsystem program: a terminal doesn't wait for it and its
   output has no console. The launcher is a console program (`package.ps1` checks both PE subsystems), and the app
   it starts inherits the launcher's standard handles. Ctrl+C in the terminal reaches only the launcher, so the app
   runs in a kill-on-close job object (`crates/winjob`) and ends with it, however the launcher ends. Programs the
   app starts stay out of the job and keep running. Its tests run only on Windows and have not been run yet.
-- **The name decides.** A link of the user's own must keep the name `<cli>`: a link named otherwise starts the app.
-  The macOS manual's `ln -sf …/Contents/MacOS/<cli> ~/.local/bin/<cli>` keeps it.
+- **The name decides.** A link of the user's own must keep the name `chromaforge-cli`: a link named otherwise starts the app.
+  The macOS install page's `ln -sf …/Contents/MacOS/chromaforge-cli ~/.local/bin/chromaforge-cli` keeps it.
 - **Headless machines:** the program hard-links only the C library, `libm`, `libgcc_s` and the loader; X11, Wayland,
-  xkbcommon, EGL, GL and Vulkan are opened at run time, and only by the app's window. Started as `<cli>` it runs
+  xkbcommon, EGL, GL and Vulkan are opened at run time, and only by the app's window. Started as `chromaforge-cli` it runs
   in a bare Ubuntu base chroot with none of them installed (checked 2026-11-21, arm64).
-- **Cost:** none measurable. Started as `<cli>` it runs `--version` in 1.25 ms against 1.21 ms for the old separate
+- **Cost:** none measurable. Started as `chromaforge-cli` it runs `--version` in 1.25 ms against 1.21 ms for the old separate
   CLI, and `commands --json` in 28.2 ms for both, with about 1 MB more peak memory (arm64 Linux, stripped release
   builds, median of 50 runs).
 - **Updates:** the CLI marks its process (`lcc_updater::mark_command_line_tool`), so inside the macOS bundle it
@@ -79,7 +76,7 @@ needs nothing: MSVC builds keep symbols in a separate `.pdb`, which isn't shippe
 
 What's lost is function names in backtraces taken on users' machines: a `RUST_BACKTRACE=1` run of a packaged
 binary shows none. A panic's message and file:line are compiled into the program, not read from symbols, so the
-app's crash log (`<binary>-panics.log`, written by `lcc_engine::guard::install_hook`) still records them.
+app's crash log (`chromaforge-panics.log`, written by `lcc_engine::guard::install_hook`) still records them.
 
 ## Gaps
 
@@ -108,5 +105,5 @@ Nothing here is built or tested by this review beyond `cargo xtask package --ren
    secrets; only the Windows arm64 MSI and the Flatpak/AppImage have install smoke tests.
 7. **Fonts:** releases embed craft-fonts (`CRAFT_FONTS_REQUIRED=1`); local `package.sh` builds without
    `CRAFT_FONTS_DIR` ship without CJK glyphs and don't warn.
-8. **Docs:** the user manual (`docs/manual/`) is not installed by the packages; `share/doc/<binary>` holds the README and
-   licences. Consider shipping it, or pointing Help → `<app>` Help at a hosted copy.
+8. **Docs:** the user manual (`docs/manual-site/`) is not installed by the packages; `share/doc/chromaforge` holds the README and
+   licences. Consider shipping it, or pointing Help → `Chromaforge` Help at a hosted copy.

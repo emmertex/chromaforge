@@ -1,8 +1,5 @@
 # AI Denoise
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 Edit ▸ Detail ▸ **AI Denoise** is a per-photo switch above **Amount** (0–100).
 Turning it on starts at 50, or preserves an already positive Amount. Turning it off
 preserves Amount and mixes none of the cleaned picture. Like the sliders, it follows
@@ -147,7 +144,7 @@ ISO 6400 up.
 ## Models and terms (optional)
 
 **No model weights are bundled** (the built-in denoiser needs none). Models live in the per-user `denoise-models` folder
-(override with `<PREFIX>_DENOISE_MODELS`). Settings provides **Install from file…**
+(override with `CHROMAFORGE_DENOISE_MODELS`). Settings provides **Install from file…**
 for a user-supplied ONNX file with a `denoise-model.json` beside it. The default library build
 offers no model downloads (see the upstream project's own model below). The separate `rawnind-model` Cargo feature enables the
 pinned RawNIND offer only when a release's model policy permits it.
@@ -173,10 +170,10 @@ It is downloaded from two sources, tried in order:
 A source that can't be reached, refuses, or sends a file of another size or SHA-256 is passed over for the next; a
 wrong file is never kept, whichever source sent it, and with both failing the message names each. The pinned size
 (31,091,398 bytes) and SHA-256 (`abd3c4cd…3247dea9`) are checked wherever the file comes from. There is no third
-source: `<PREFIX>_DENOISE_MODEL_URL` (an `https://` address) replaces both with that one address, for maintainers who
+source: `CHROMAFORGE_DENOISE_MODEL_URL` (an `https://` address) replaces both with that one address, for maintainers who
 host the same file themselves.
 
-With the file at hand, `<PREFIX>_TEST_OWN_DENOISE_MODEL=<file> cargo test --release -p lcc-engine --features denoise
+With the file at hand, `CHROMAFORGE_TEST_OWN_DENOISE_MODEL=<file> cargo test --release -p lcc-engine --features denoise
 tests_denoise_own -- --nocapture` runs it for real: a noisy raw developed with it against the best manual Noise
 Reduction (the Rust form of `tools/denoise-train/eval_app.py`), the graphics card against the processor, a damaged copy
 (an error, never a panic), and with `--ignored` a 24 MP timing against the built-in denoiser.
@@ -317,15 +314,15 @@ A laptop can hand tiles to a desktop with a bigger graphics card over a LAN or a
 selected model the way the app does (the card when it can run it, checked against the CPU first; else the CPU):
 
 ```text
-export <PREFIX>_DENOISE_TOKEN='a long random string, at least 16 characters'
+export CHROMAFORGE_DENOISE_TOKEN='a long random string, at least 16 characters'
 lcc-cli denoise-serve --listen 100.101.102.103:7990          # e.g. the machine's Tailscale address
 ```
 
 On the laptop, before the app starts:
 
 ```text
-export <PREFIX>_DENOISE_URL=100.101.102.103:7990
-export <PREFIX>_DENOISE_TOKEN='…the same token…'
+export CHROMAFORGE_DENOISE_URL=100.101.102.103:7990
+export CHROMAFORGE_DENOISE_TOKEN='…the same token…'
 ```
 
 When the laptop first uses the model it greets the server and times a check tile there and back. If that is faster

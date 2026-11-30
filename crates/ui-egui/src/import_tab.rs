@@ -17,6 +17,7 @@
 //! db061a0a7, 437ed003f, 6e4fa44d0, 12d31e4fc.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1122,7 +1123,7 @@ fn preset_row(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
         let combo = crate::widgets::combo_box("import-tab-preset").selected_text(shown).width(ui.available_width().max(120.0)).show_ui(ui, |ui| {
             ui.set_min_width(list_w);
             for (i, n) in names.iter().enumerate() {
-                let r = ui.selectable_label(*n == s.preset_name, n);
+                let r = ui.pick_label(*n == s.preset_name, n);
                 register(ui.ctx(), format!("button:importPreset-{i}"), r.rect);
                 if r.clicked() {
                     chosen = Some(n.clone());

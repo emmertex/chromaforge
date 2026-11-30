@@ -3,6 +3,7 @@
 //! and editing many photos at once — a field whose value differs across the selection shows
 //! `<mixed>` and typing into it sets every selected photo.
 
+use crate::popup_typeahead::PopupItems;
 use std::sync::Arc;
 
 use egui::{Sense, vec2};
@@ -371,7 +372,7 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
         let current = PRESETS.iter().find(|(k, _)| *k == app.ui.lib.metadata_preset).map_or("Default", |(_, l)| *l);
         let r = egui::ComboBox::from_id_salt("metadata-panel-preset").selected_text(crate::i18n::tr(current)).show_ui(ui, |ui| {
             for (k, l) in PRESETS {
-                if ui.selectable_label(k == app.ui.lib.metadata_preset, crate::i18n::tr(l)).clicked() {
+                if ui.pick_label(k == app.ui.lib.metadata_preset, crate::i18n::tr(l)).clicked() {
                     let _ = app.run("metadata.panelPreset", json!({"preset": k}));
                 }
             }
@@ -520,7 +521,7 @@ fn copyright_status(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) 
     let text = if mixed { MIXED.to_string() } else { crate::i18n::tr(current.label()).to_string() };
     let r = egui::ComboBox::from_id_salt("info-copyright-status").selected_text(text).show_ui(ui, |ui| {
         for st in lcc_catalog::CopyrightStatus::ALL {
-            if ui.selectable_label(!mixed && st == current, crate::i18n::tr(st.label())).clicked() && (mixed || st != current) {
+            if ui.pick_label(!mixed && st == current, crate::i18n::tr(st.label())).clicked() && (mixed || st != current) {
                 let _ = app.run("photo.setMeta", json!({"copyrightStatus": st.id()}));
             }
         }

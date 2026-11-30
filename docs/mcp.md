@@ -1,9 +1,6 @@
 # MCP server
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
-`<cli> mcp` exposes the app to AI agents through the
+`chromaforge-cli mcp` exposes the app to AI agents through the
 [Model Context Protocol](https://modelcontextprotocol.io): newline-delimited JSON-RPC 2.0 over
 stdio (protocol revision `2025-06-18`; `2025-03-26` and `2024-11-05` clients are accepted). The
 server lives in `crates/mcp` (`lcc-mcp`, layer L5) and is hand-written: no async runtime,
@@ -13,11 +10,11 @@ It runs in one of two modes:
 
 | Mode | Command | What it drives |
 |---|---|---|
-| **Headless** (default) | `<cli> mcp [--demo] [FILES/FOLDERS…]` | An in-process engine `Session`. Develop, render and export without a window. |
-| **Connect** | `<cli> mcp --connect [127.0.0.1:7980]` | A running desktop app started with `<binary> --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)); it authenticates with the token the app wrote for that port, or `<PREFIX>_CONTROL_TOKEN` ([Authentication](control-protocol.md#authentication)). Adds the UI tools (screenshot, clicks, keys, pointer gestures). |
+| **Headless** (default) | `chromaforge-cli mcp [--demo] [FILES/FOLDERS…]` | An in-process engine `Session`. Develop, render and export without a window. |
+| **Connect** | `chromaforge-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `chromaforge --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)); it authenticates with the token the app wrote for that port, or `CHROMAFORGE_CONTROL_TOKEN` ([Authentication](control-protocol.md#authentication)). Adds the UI tools (screenshot, clicks, keys, pointer gestures). |
 
 Options: `--library DIR` opens (or creates) a persistent library — the same crash-safe
-format the desktop app uses (`~/Pictures/<app> Library` by default there) — so ratings, edits and albums
+format the desktop app uses (`~/Pictures/Chromaforge Library` by default there) — so ratings, edits and albums
 survive between sessions (with `--demo`, a new library is seeded with the demo photos). A library
 is open in one program at a time (`catalog.lock` in the library folder): while the desktop app has
 it open, `--library` on the same folder fails with "This library is already open in the app
@@ -40,7 +37,7 @@ Logs go to stderr; stdout carries only protocol messages.
 
 ## Wiring it into a client
 
-Build once: `cargo build --release -p lcc-cli` (binary: `target/release/<cli>`).
+Build once: `cargo build --release -p lcc-cli` (binary: `target/release/app-cli`).
 
 ### Claude Code
 
@@ -48,7 +45,7 @@ Build once: `cargo build --release -p lcc-cli` (binary: `target/release/<cli>`).
 # headless, with a folder of photos imported at start
 claude mcp add <mcp_server> -- /path/to/repo/target/release/app-cli mcp ~/Pictures/shoot
 
-# or: drive the running desktop app (start it with `<binary> --control 7980`)
+# or: drive the running desktop app (start it with `chromaforge --control 7980`)
 claude mcp add <mcp_server>-app -- /path/to/repo/target/release/app-cli mcp --connect 127.0.0.1:7980
 ```
 
@@ -67,18 +64,18 @@ Or check a project-scoped `.mcp.json` into your repo:
 
 ### Codex
 
-On macOS the CLI is inside the app, `/Applications/<app>.app/Contents/MacOS/<cli>`, so the CLI and
+On macOS the CLI is inside the app, `/Applications/Chromaforge.app/Contents/MacOS/chromaforge-cli`, so the CLI and
 app always come from the same release (verify the download against that release's `SHA256SUMS.txt`).
 
 Register the CLI's stdio server with Codex using its **absolute** installed path:
 
 ```sh
 # Headless: a persistent library whose edits survive MCP restarts.
-codex mcp add <binary> -- "/absolute/path/<cli>" mcp --library "/absolute/path/library"
+codex mcp add chromaforge -- "/absolute/path/chromaforge-cli" mcp --library "/absolute/path/library"
 
 # Live desktop: start the app on the matching loopback port first.
-"/absolute/path/<app>.app/Contents/MacOS/<binary>" --library "/absolute/path/library" --control 7980
-codex mcp add <binary> -- "/absolute/path/<cli>" mcp --connect 127.0.0.1:7980
+"/absolute/path/Chromaforge.app/Contents/MacOS/chromaforge" --library "/absolute/path/library" --control 7980
+codex mcp add chromaforge -- "/absolute/path/chromaforge-cli" mcp --connect 127.0.0.1:7980
 ```
 
 Choose one mode for a library: a headless server cannot open a library already locked by
@@ -96,21 +93,21 @@ expected library before editing. Configuration options are in the
 
 ### From an installed release
 
-The release packages ship `<cli>` alongside the desktop app, so no build is needed:
+The release packages ship `chromaforge-cli` alongside the desktop app, so no build is needed:
 
 | Install | CLI |
 |---|---|
-| Windows (MSI) | `C:\Program Files\<app>\<cli>.exe` by default (wherever you installed it otherwise), not on `PATH` |
-| Linux (deb, rpm) | `/usr/bin/<cli>` |
-| macOS | inside the app: `/Applications/<app>.app/Contents/MacOS/<cli>`, not on `PATH` (the manual's Install page shows how to link it there) |
+| Windows (MSI) | `C:\Program Files\Chromaforge\chromaforge-cli.exe` by default (wherever you installed it otherwise), not on `PATH` |
+| Linux (deb, rpm) | `/usr/bin/chromaforge-cli` |
+| macOS | inside the app: `/Applications/Chromaforge.app/Contents/MacOS/chromaforge-cli`, not on `PATH` (the manual's Install page shows how to link it there) |
 
 ```sh
 # Windows, default install folder
-claude mcp add <binary> -- "C:\Program Files\<app>\<cli>.exe" mcp
+claude mcp add chromaforge -- "C:\Program Files\Chromaforge\chromaforge-cli.exe" mcp
 # Linux, or macOS with the CLI linked onto PATH
-claude mcp add <binary> -- <cli> mcp
+claude mcp add chromaforge -- chromaforge-cli mcp
 # macOS, from inside the app
-claude mcp add <binary> -- /Applications/<app>.app/Contents/MacOS/<cli> mcp
+claude mcp add chromaforge -- /Applications/Chromaforge.app/Contents/MacOS/chromaforge-cli mcp
 ```
 
 ### Other clients (Claude Desktop, Cursor, …)
@@ -166,7 +163,7 @@ serving; backend panics during resource reads or tool listing return an internal
 Reset requires an open library.
 The headless backend owns its session directly, without a session mutex.
 
-`<scheme>://document` and `<scheme>://commands` contain JSON matching `doc_inspect` and
+`chromaforge://document` and `chromaforge://commands` contain JSON matching `doc_inspect` and
 `command_list`. Existing resources remain available. Requests declaring MCP 2026-07-28 in
 per-request `_meta` receive `resultType: complete` and list/read cache hints; reads are not cached.
 
@@ -267,15 +264,15 @@ import can't skip duplicates by content before reading them.
 
 | URI | Content |
 |---|---|
-| `<scheme>://library` | Source, filter, sort, selection, undo/redo labels (`library.state`) |
-| `<scheme>://photos` | Photos in the current view (`catalog.query`) |
-| `<scheme>://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `run_command photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file) |
-| `<scheme>://develop/active` | The active photo's develop settings (`develop.get`) |
-| `<scheme>://controls` | Every develop control with its current value (`develop.controls`) |
+| `chromaforge://library` | Source, filter, sort, selection, undo/redo labels (`library.state`) |
+| `chromaforge://photos` | Photos in the current view (`catalog.query`) |
+| `chromaforge://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `run_command photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file) |
+| `chromaforge://develop/active` | The active photo's develop settings (`develop.get`) |
+| `chromaforge://controls` | Every develop control with its current value (`develop.controls`) |
 
 Read these resources again to poll current state; they are snapshots, and `initialize` advertises
-`resources.subscribe: false`. `<scheme>://photo/active` includes the photo's `id` and `develop`
-settings together; `<scheme>://controls` contains slider values for the active photo at that read.
+`resources.subscribe: false`. `chromaforge://photo/active` includes the photo's `id` and `develop`
+settings together; `chromaforge://controls` contains slider values for the active photo at that read.
 Separate reads can observe different active photos. For controller feedback from GUI edits, use
 connect mode; headless mode owns a separate session. See [External controllers](control-protocol.md#external-controllers)
 for command mapping, live slider values and polling semantics.
@@ -301,7 +298,7 @@ With `--library`, a command whose change can't be written to disk (disk full, �
 `saved in memory but not written to disk: <reason>; the app will retry` — the change is applied in the session and
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
 
-## One-shot commands: `<cli> run`
+## One-shot commands: `chromaforge-cli run`
 
 For agents that prefer a shell over an MCP session: run any chain of commands in one process and read one JSON
 line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). A word without
@@ -310,27 +307,27 @@ JSON object into the params. Quote values with brackets or spaces for your shell
 
 ```sh
 # headless: import, edit, export
-<cli> run --import ~/Pictures/a.dng develop.set control=light.exposure value=0.7 \
+chromaforge-cli run --import ~/Pictures/a.dng develop.set control=light.exposure value=0.7 \
     develop.auto app.export path=/tmp/a.jpg shortEdge=1080 colorSpace=displayP3
 # a persistent library: edits are saved, later invocations see them
-<cli> run --library ~/lc-lib --import ~/Pictures/shoot library.info
-<cli> run --library ~/lc-lib library.select ids=[3] develop.get
+chromaforge-cli run --library ~/lc-lib --import ~/Pictures/shoot library.info
+chromaforge-cli run --library ~/lc-lib library.select ids=[3] develop.get
 # the running app (same commands, plus ui.* methods)
-<cli> run --connect ui.set view=detail ui.screenshot path=/tmp/ui.png
+chromaforge-cli run --connect ui.set view=detail ui.screenshot path=/tmp/ui.png
 # JSON lines from a file or stdin: {"command": id, "params": {…}} or {"method": "ui.inspect"}
-<cli> run --demo --script steps.jsonl --keep-going
+chromaforge-cli run --demo --script steps.jsonl --keep-going
 ```
 
 ## Other CLI subcommands
 
 ```sh
-<cli> render in.dng -o out.tif --opt colorSpace=displayP3 --opt bitDepth=16 --opt percent=50
-<cli> render in.dng -o out.jpg --set light.exposure=0.5 --set light.contrast=20 --size 2048
-<cli> render in.jpg -o out.png --settings look.json --preset <presetId>
-<cli> render in.dng -o out.jpg --opt addToPhotos=true --opt photosAlbum=Trip   # macOS: then into Apple Photos
-<cli> commands [--json]   # the command registry
-<cli> controls [--json]   # develop control ids and ranges
-<cli> calibrate --max 300 ~/Pictures/2026   # camera colour profiles (docs/camera-preview-colour.md)
+chromaforge-cli render in.dng -o out.tif --opt colorSpace=displayP3 --opt bitDepth=16 --opt percent=50
+chromaforge-cli render in.dng -o out.jpg --set light.exposure=0.5 --set light.contrast=20 --size 2048
+chromaforge-cli render in.jpg -o out.png --settings look.json --preset <presetId>
+chromaforge-cli render in.dng -o out.jpg --opt addToPhotos=true --opt photosAlbum=Trip   # macOS: then into Apple Photos
+chromaforge-cli commands [--json]   # the command registry
+chromaforge-cli controls [--json]   # develop control ids and ranges
+chromaforge-cli calibrate --max 300 ~/Pictures/2026   # camera colour profiles (docs/camera-preview-colour.md)
 ```
 
 ## Tests
@@ -338,23 +335,23 @@ JSON object into the params. Quote values with brackets or spaces for your shell
 - `crates/mcp/tests/it/e2e.rs` — M0.9 acceptance: over the stdio framing, set exposure and render;
   checks the decoded PNG gets brighter/darker. Runs headless and through the TCP transport
   (`Remote`) against a stand-in control server; also import → render → JPEG export of a real file.
-- `apps/cli/tests/cli.rs` — spawns `<cli> mcp` with real pipes; `render`;
+- `apps/cli/tests/cli.rs` — spawns `chromaforge-cli mcp` with real pipes; `render`;
   `commands`.
 
 ## Add to Apple Photos (macOS)
 
-`app.export` (MCP `export` tool, `<cli> run`, the desktop app) takes `addToPhotos: true` and
+`app.export` (MCP `export` tool, `chromaforge-cli run`, the desktop app) takes `addToPhotos: true` and
 `photosAlbum` to hand the files it wrote to Apple Photos, into that album (a top-level album of exactly that
 name, made when missing). The result's `applePhotos` is the import job: `{job, running, requested, album}`
 plus `{imported, ids, warning?}`, `{error}` or `{skipped}` (with `cancelled: true` when the export was cancelled) once Photos is done; the files are written either
-way. Headless (this server, `<cli>`) waits for Photos by default; the desktop app (connect mode)
+way. Headless (this server, `chromaforge-cli`) waits for Photos by default; the desktop app (connect mode)
 answers with the running job and `export.photosImports {job}` gives the outcome. `export.addToPhotos {paths,
 album?, wait?}` does the same for files already on disk (`wait` defaults to true headless, false in the desktop
 app, which refuses `wait: true`; with `wait: false` headless, the server waits for the import before it exits at end of input). One import
 runs at a time, and an export adding to Photos reserves it before it writes: another is refused, naming the
 job in the way. On other platforms `addToPhotos: true` is refused before anything is written, and
 `export.addToPhotos` is disabled with the reason. The first time, macOS asks the user to allow the app (or
-the terminal running `<cli>`) to control Photos. After that, any client can add any file the app can
+the terminal running `chromaforge-cli`) to control Photos. After that, any client can add any file the app can
 read to the user's Photos library (and so to iCloud Photos when that is on), not only exported ones: see [Who
 can add what](apple-photos.md#how-it-works).
 
@@ -402,10 +399,10 @@ environment variables is set; put them in the `env` block of the MCP client's co
 
 | Variable | Effect |
 |---|---|
-| `<PREFIX>_MCP_SAFE=1` | Refuses `export.addToPhotos`, `ui.clipboard`, `ui.dropFiles`, `app.quit` and `folder.move`, the `clipboard` tool, an import in `move` mode, and `addToPhotos` in an export |
-| `<PREFIX>_MCP_DENY=a.b,c.*` | Refuses these command ids (exact, or `prefix.*`) and tool names |
-| `<PREFIX>_MCP_ALLOW_TOOLS=x,y` | When set, only these tools are listed and callable |
-| `<PREFIX>_MCP_EXPORT_ROOT=DIR` | Every export `path` / `dir` must resolve inside DIR (no `..`, no symlink out, no `sameAsOriginal`) |
+| `CHROMAFORGE_MCP_SAFE=1` | Refuses `export.addToPhotos`, `ui.clipboard`, `ui.dropFiles`, `app.quit` and `folder.move`, the `clipboard` tool, an import in `move` mode, and `addToPhotos` in an export |
+| `CHROMAFORGE_MCP_DENY=a.b,c.*` | Refuses these command ids (exact, or `prefix.*`) and tool names |
+| `CHROMAFORGE_MCP_ALLOW_TOOLS=x,y` | When set, only these tools are listed and callable |
+| `CHROMAFORGE_MCP_EXPORT_ROOT=DIR` | Every export `path` / `dir` must resolve inside DIR (no `..`, no symlink out, no `sameAsOriginal`) |
 
 The check runs on every `tools/call`, so `run_command`, `command_run`, `command_batch` and the
 `cmd_*` tools cannot get around it; `tools/list` leaves out what a call would be refused. A refusal

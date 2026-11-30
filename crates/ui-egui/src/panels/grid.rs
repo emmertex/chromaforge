@@ -22,6 +22,7 @@ pub(crate) fn exposure_line(m: &lcc_catalog::Meta) -> Option<String> {
 mod header_tests;
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1855,14 +1856,14 @@ pub fn label_items(app: &mut LccApp, ui: &mut egui::Ui, current: Option<ColorLab
         let resp = ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 5.0, label_color(l));
-            ui.selectable_label(current == Some(l), name)
+            ui.pick_label(current == Some(l), name)
         });
         register(ui.ctx(), format!("{widget}:{}", label_param(Some(l))), resp.inner.rect);
         if resp.inner.clicked() {
             chosen = Some(Some(l));
         }
     }
-    let none = ui.selectable_label(current.is_none(), crate::i18n::tr("None"));
+    let none = ui.pick_label(current.is_none(), crate::i18n::tr("None"));
     register(ui.ctx(), format!("{widget}:none"), none.rect);
     if none.clicked() {
         chosen = Some(None);

@@ -6,6 +6,7 @@
 //! view with counts (`library.facets`); a click narrows the view (`library.facetPick`) and the columns cascade.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, vec2};
 use lcc_catalog::{ColorLabel, Flag, MediaKind, RatingOp};
 use serde_json::{Value, json};
@@ -84,6 +85,10 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
     // a stable id: the button's own comes from its place, which moves when the chips row appears after a pick
     let opened = egui::Popup::menu(&r).id(egui::Id::new(("filterPicker", id))).close_behavior(close).show(|ui| {
         let mut query = String::new();
+        if multi {
+            // a pick toggles the value and the list stays open, with the mouse or Enter
+            crate::popup_typeahead::stays_open(ui);
+        }
         if searchable {
             let previous: Option<String> = ui.data(|d| d.get_temp(key));
             let just_opened = previous.is_none();
@@ -117,7 +122,7 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
                 if searchable && !any && !op_row && !needle.is_empty() && !label.to_lowercase().contains(&needle) {
                     continue;
                 }
-                let resp = ui.selectable_label(*sel, if searchable && !any { label.as_str() } else { crate::i18n::tr(label) });
+                let resp = ui.pick_label(*sel, if searchable && !any { label.as_str() } else { crate::i18n::tr(label) });
                 register(ui.ctx(), format!("filterItem:{id}:{n}"), resp.rect);
                 if resp.clicked() {
                     chosen = Some(patch.clone());
@@ -872,7 +877,7 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
                 crate::widgets::dropdown_within(&mut c, &format!("filterColumn{i}"), crate::i18n::tr(title), t.semibold(12.5), t.text, w - 8.0);
             egui::Popup::menu(&head).id(egui::Id::new(("filterColumnField", i))).show(|ui| {
                 for (k, label) in COLUMN_FIELDS {
-                    let resp = ui.selectable_label(k == field, crate::i18n::tr(label));
+                    let resp = ui.pick_label(k == field, crate::i18n::tr(label));
                     register(ui.ctx(), format!("filterColumnField:{i}:{k}"), resp.rect);
                     if resp.clicked() {
                         retitle = Some((i, k));
@@ -926,7 +931,7 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
                         ("All", lcc_catalog::MatchOp::All, "Match all of the chosen values (AND)"),
                     ];
                     for (label, want, tip) in buttons {
-                        let resp = c.selectable_label(op == want, egui::RichText::new(crate::i18n::tr(label)).font(t.font(11.5)));
+                        let resp = c.pick_label(op == want, egui::RichText::new(crate::i18n::tr(label)).font(t.font(11.5)));
                         register(ui.ctx(), format!("filterColumnOp:{i}:{label}"), resp.rect);
                         if resp.clicked() && op != want {
                             op_pick = Some((op_key.clone(), json!(if want == lcc_catalog::MatchOp::All { "all" } else { "any" })));

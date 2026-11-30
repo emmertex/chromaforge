@@ -1486,14 +1486,36 @@ dependencies = [
 [[package]]
 name = "craft-docpath"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=4dc543cb449cc232e4c3d58f78a05c1ab169db9e#4dc543cb449cc232e4c3d58f78a05c1ab169db9e"
+source = "git+https://github.com/storytold/craft-libs?rev=27c2cbf821ccf3842f789484f0234460cfcd07a6#27c2cbf821ccf3842f789484f0234460cfcd07a6"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "craft-media"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=c5a1cbfb5f9049f9270955caffb5bee5997aebf7#c5a1cbfb5f9049f9270955caffb5bee5997aebf7"
+source = "git+https://github.com/storytold/craft-libs?rev=a4db799563c9ccd7217e1731ec34c58f6ba57248#a4db799563c9ccd7217e1731ec34c58f6ba57248"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-time"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=a4db799563c9ccd7217e1731ec34c58f6ba57248#a4db799563c9ccd7217e1731ec34c58f6ba57248"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-timeline"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=a4db799563c9ccd7217e1731ec34c58f6ba57248#a4db799563c9ccd7217e1731ec34c58f6ba57248"
+dependencies = [
+ "craft-time",
+ "serde",
+ "web-time",
 ]
 
 [[package]]
@@ -2525,8 +2547,8 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "filmcraft-aac"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "filmcraft-bitstream",
  "thiserror 2.0.21",
@@ -2534,16 +2556,16 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-ac3"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "filmcraft-apv"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "filmcraft-bitstream",
  "rayon",
@@ -2552,8 +2574,8 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-av1"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "filmcraft-bitstream",
  "rayon",
@@ -2562,24 +2584,24 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-bitstream"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "craft-media",
 ]
 
 [[package]]
 name = "filmcraft-color"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "filmcraft-dnx"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "filmcraft-bitstream",
  "rayon",
@@ -2588,8 +2610,8 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-frame"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "filmcraft-color",
  "filmcraft-time",
@@ -2599,8 +2621,8 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-h264"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "filmcraft-bitstream",
  "rayon",
@@ -2609,8 +2631,8 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-h264enc"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "filmcraft-bitstream",
  "rayon",
@@ -2619,8 +2641,8 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-hevc"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "filmcraft-bitstream",
  "rayon",
@@ -2629,24 +2651,24 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-isobmff"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "craft-media",
 ]
 
 [[package]]
 name = "filmcraft-matroska"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "craft-media",
 ]
 
 [[package]]
 name = "filmcraft-mpeg2v"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "rayon",
  "thiserror 2.0.21",
@@ -2654,29 +2676,29 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-mpegts"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "filmcraft-mxf"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "chrono",
 ]
 
 [[package]]
 name = "filmcraft-opus"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 
 [[package]]
 name = "filmcraft-prores"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "filmcraft-bitstream",
  "rayon",
@@ -2685,16 +2707,17 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-time"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
- "serde",
+ "craft-time",
+ "craft-timeline",
 ]
 
 [[package]]
 name = "filmcraft-vp9"
-version = "0.17.0"
-source = "git+https://github.com/emmertex/filmcraft?rev=3f0cb5f2a906087e5fdc1cd0bb685527da717ba4#3f0cb5f2a906087e5fdc1cd0bb685527da717ba4"
+version = "0.21.0"
+source = "git+https://github.com/emmertex/filmcraft?rev=4b82c5a1337dfad846a4a50e868c57ae4502f06c#4b82c5a1337dfad846a4a50e868c57ae4502f06c"
 dependencies = [
  "filmcraft-bitstream",
  "rayon",
@@ -5328,7 +5351,7 @@ dependencies = [
 
 [[package]]
 name = "lcc-opendocs"
-version = "26.48.2"
+version = "26.49.0"
 dependencies = [
  "block2 0.6.2",
  "log",

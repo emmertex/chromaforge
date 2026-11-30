@@ -18,6 +18,7 @@
 //! window opens at a size that fits the screen, never grows from its content, and keeps the size
 //! the user drags it to (see [`window_size`]).
 
+use crate::popup_typeahead::PopupItems;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -474,7 +475,7 @@ fn confirm_group_delete(
                     let r =
                         crate::widgets::combo_box(("presetsManagerMoveTo", g)).width(200.0).selected_text(label).height(300.0).show_ui(ui, |ui| {
                             for o in others {
-                                if ui.selectable_label(move_to.as_deref() == Some(o.as_str()), o.as_str()).clicked() {
+                                if ui.pick_label(move_to.as_deref() == Some(o.as_str()), o.as_str()).clicked() {
                                     *move_to = Some(o.clone());
                                 }
                             }
@@ -627,7 +628,7 @@ fn preset_row(
             ui.set_min_width(200.0);
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for g in groups {
-                    if ui.selectable_label(*g == p.group, g.as_str()).clicked() {
+                    if ui.pick_label(*g == p.group, g.as_str()).clicked() {
                         actions.push(("preset.move", json!({"id": id, "group": g})));
                         ui.close();
                     }

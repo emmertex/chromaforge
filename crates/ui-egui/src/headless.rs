@@ -1024,6 +1024,9 @@ mod tests {
         assert_eq!(state["selection"], json!(ids[..3]));
         assert_eq!(state["active"], ids[2]);
         h.app.ui.right = crate::state::RightPanel::Crop;
+        // the right-click's menu holds the keys until it closes
+        h.request("ui.key", json!({"key": "Escape"}), t);
+        h.settle(SETTLE);
         h.request("ui.key", json!({"key": "p"}), t);
         h.settle(SETTLE);
         let flag = h.app.session.catalog.photo(lcc_catalog::PhotoId(ids[2])).map(|p| p.flag);
@@ -1806,6 +1809,75 @@ mod tests {
         assert_eq!(h.request("engine.execute", json!({"command": "view.person", "params": {"name": "  "}}), t)["ok"], false);
     }
 
+    /// The person page's sort picker: the faces follow what it picks, the page is asked for again, and a sort nobody
+    /// knows is refused (issue #1691).
+    #[test]
+    fn the_sort_picker_orders_a_persons_faces() {
+        use crate::state::PersonSort;
+        use lcc_catalog::Op;
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+        let face = |x: f64, name: &str| lcc_meta::Region {
+            rect: lcc_geom::Rect { x0: x, y0: 0.2, x1: x + 0.25, y1: 0.6 },
+            kind: lcc_meta::RegionKind::Face,
+            name: Some(name.to_string()),
+            description: None,
+        };
+        for (id, regions) in [(ids[0], vec![face(0.1, "Jane Doe")]), (ids[1], vec![face(0.3, "Jane Doe")])] {
+            let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+            meta.regions = regions;
+            h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        }
+        // the first photo is the newest (2024), the second the oldest (2020)
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[0], captured: Some("2024-05-01T10:00:00".into()) }).unwrap();
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[1], captured: Some("2020-01-01T09:00:00".into()) }).unwrap();
+        h.request("engine.execute", json!({"command": "view.people"}), t);
+        h.app.ui.people_category = crate::state::PeopleCategory::Confirmed;
+        h.settle(SETTLE);
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": "person:Jane Doe"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let at = |h: &Headless| h.app.caches.person_page.as_ref().unwrap().5.confirmed.iter().map(|f| f.photo).collect::<Vec<_>>();
+        assert_eq!(at(&h), vec![ids[0].0, ids[1].0], "the import order by default");
+        let widgets = h.request("ui.widgets", json!({}), t).to_string();
+        assert!(widgets.contains("\"combo:personSort\""), "the picker is there: {widgets}");
+        // oldest first: the page is asked for again with the sort, and shows the older photo first
+        let r = crate::menus::run_ui_command(&mut h.app, "person.sort", &json!({"sort": "oldest"})).unwrap().unwrap();
+        assert_eq!(r["sort"], "oldest");
+        h.step();
+        assert_eq!(h.app.ui.person_sort, PersonSort::Oldest);
+        assert_eq!(at(&h), vec![ids[1].0, ids[0].0], "the older photo's face first");
+        // newest first, then back
+        crate::menus::run_ui_command(&mut h.app, "person.sort", &json!({"sort": "newest"})).unwrap().unwrap();
+        h.step();
+        assert_eq!(at(&h), vec![ids[0].0, ids[1].0], "the newer photo's faces first");
+        crate::menus::run_ui_command(&mut h.app, "person.sort", &json!({"sort": "photo"})).unwrap().unwrap();
+        h.step();
+        assert_eq!(h.app.ui.person_sort, PersonSort::Photo);
+        assert_eq!(at(&h), vec![ids[0].0, ids[1].0]);
+        // a sort nobody knows is refused, and the choice stays
+        let r = crate::menus::run_ui_command(&mut h.app, "person.sort", &json!({"sort": "sharpness"})).unwrap();
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(h.app.ui.person_sort, PersonSort::Photo);
+        // the menu item that starts the pre-build: it runs, at the tiles' size, and finishes
+        let r = crate::menus::run_ui_command(&mut h.app, "people.buildThumbnails", &json!({})).unwrap().unwrap();
+        assert_eq!(r["total"], 2, "{r}");
+        let edge = r["edge"].as_u64().unwrap();
+        assert_eq!(edge % 16, 0, "{r}");
+        assert!((16..=512).contains(&edge), "{r}");
+        for _ in 0..600 {
+            let st = h.app.run("faces.buildThumbnails", json!({"status": true})).unwrap();
+            if st["done"] == true {
+                assert_eq!(st["failed"], 0, "{st}");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// A person's More grid confirms a score-bounded batch through either ↑ or the focused tile's A key. Both
     /// routes use one undo step and leave hidden, lower-score and already named faces alone.
     #[test]
@@ -1841,8 +1913,14 @@ mod tests {
             pending: 0,
         };
         let set_page = |h: &mut Headless| {
-            h.app.caches.person_page =
-                Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.caches.faces_indexed, 0.0, Arc::new(page.clone())));
+            h.app.caches.person_page = Some((
+                "Jane Doe".into(),
+                h.app.session.catalog.revision,
+                h.app.caches.faces_indexed,
+                0.0,
+                crate::state::PersonSort::default(),
+                Arc::new(page.clone()),
+            ));
             h.step();
         };
         h.app.ui.dismissed_faces.insert((ids[4].0, 0));

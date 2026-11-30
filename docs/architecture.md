@@ -77,11 +77,11 @@ build is one `cargo check --target wasm32-unknown-unknown --keep-going` over the
 `gpu_probe` test of `lcc-gpu`, run after the workspace tests so it reuses their build; xtask
 has no wgpu), the corpus and `CRAFT_FONTS_DIR`. Tests
 that need what is missing call `lcc_testkit::skip!(need, reason)`, which appends a JSON line to
-the file `<PREFIX>_SKIP_LOG` names. The run ends with the machine and the skips by need and reason,
+the file `CHROMAFORGE_SKIP_LOG` names. The run ends with the machine and the skips by need and reason,
 and writes `target/ci/report.json` (commit, dirty flag, machine, capabilities, each step's result and
 time, skips) and `target/ci/summary.md` (Markdown for a PR; `--summary-md` prints it). The report holds
 no host name, user name or absolute path, and nothing is uploaded. `--hardware` adds a step that runs
-the `lcc-gpu` tests once per backend with a hardware adapter (`<PREFIX>_GPU_BACKEND`).
+the `lcc-gpu` tests once per backend with a hardware adapter (`CHROMAFORGE_GPU_BACKEND`).
 
 ## Revision history
 

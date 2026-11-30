@@ -10,6 +10,7 @@
 //! one undo step.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lcc_engine::import::{ImportCandidate, ImportWarning, ScanInput, ScanOutput, ScanProgress, scan_with_subfolders};
 use serde::{Deserialize, Serialize};
@@ -1804,7 +1805,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             let cur = opts.iter().find(|o| o.0 == key).map_or(opts[0].1, |o| o.1);
             let combo = crate::widgets::combo_box("import-organize").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                 for (k, label) in opts {
-                    let r = ui.selectable_label(key == k, crate::i18n::tr(label));
+                    let r = ui.pick_label(key == k, crate::i18n::tr(label));
                     register(ui.ctx(), format!("button:importOrganize-{k}"), r.rect);
                     if r.clicked() {
                         d.organize = k.to_string();
@@ -1903,7 +1904,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             let mut pick = None;
             crate::widgets::combo_box("import-on-deleted").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                 for (v, label) in [("restore", "Restore them"), ("fresh", "Import as new"), ("", "Leave them")] {
-                    if ui.selectable_label(d.on_deleted == v, crate::i18n::tr(label)).clicked() {
+                    if ui.pick_label(d.on_deleted == v, crate::i18n::tr(label)).clicked() {
                         pick = Some(v);
                     }
                 }
@@ -1932,12 +1933,12 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
                 .width(ui.available_width())
                 .empty_text(empty)
                 .show_with_choices(ui, |ui| {
-                    let none = ui.selectable_label(d.album.is_none() && d.new_album.is_empty(), crate::i18n::tr("None"));
+                    let none = ui.pick_label(d.album.is_none() && d.new_album.is_empty(), crate::i18n::tr("None"));
                     register(ui.ctx(), "importAlbum:none", none.rect);
                     if none.clicked() {
                         extra = Some(false);
                     }
-                    let new = ui.selectable_label(d.album.is_none() && !d.new_album.is_empty(), crate::i18n::tr("New collection…"));
+                    let new = ui.pick_label(d.album.is_none() && !d.new_album.is_empty(), crate::i18n::tr("New collection…"));
                     register(ui.ctx(), "importAlbum:new", new.rect);
                     if new.clicked() {
                         extra = Some(true);
@@ -2076,14 +2077,14 @@ pub(crate) fn metadata_preset_picker(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
                 d.metadata_preset.clone()
             };
             let combo = crate::widgets::combo_box("import-metadata").selected_text(cur).height(300.0).show_ui(ui, |ui| {
-                let none_btn = ui.selectable_label(!d.creating_meta_preset && d.metadata_preset.is_empty(), crate::i18n::tr("None"));
+                let none_btn = ui.pick_label(!d.creating_meta_preset && d.metadata_preset.is_empty(), crate::i18n::tr("None"));
                 register(ui.ctx(), "button:importMetaNone", none_btn.rect);
                 if none_btn.clicked() {
                     d.metadata_preset.clear();
                     d.creating_meta_preset = false;
                 }
                 for m in &app.session.metadata_presets {
-                    let r = ui.selectable_label(!d.creating_meta_preset && d.metadata_preset == m.name, &m.name);
+                    let r = ui.pick_label(!d.creating_meta_preset && d.metadata_preset == m.name, &m.name);
                     register(ui.ctx(), format!("button:importMetaPreset-{}", m.name), r.rect);
                     if r.clicked() {
                         d.metadata_preset = m.name.clone();
@@ -2091,7 +2092,7 @@ pub(crate) fn metadata_preset_picker(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
                     }
                 }
                 ui.separator();
-                let new_btn = ui.selectable_label(d.creating_meta_preset, crate::i18n::tr("New Preset…"));
+                let new_btn = ui.pick_label(d.creating_meta_preset, crate::i18n::tr("New Preset…"));
                 register(ui.ctx(), "button:importMetaNewPreset", new_btn.rect);
                 if new_btn.clicked() {
                     d.creating_meta_preset = true;
@@ -2497,7 +2498,7 @@ fn profile_combo(ui: &mut egui::Ui, id: &str, options: &[(String, String)], valu
     let combo = crate::widgets::combo_box(id.to_string()).selected_text(cur).width(width).height(300.0).show_ui(ui, |ui| {
         ui.set_min_width(list_w);
         for (o, name) in options {
-            ui.selectable_value(value, o.clone(), name);
+            ui.pick_value(value, o.clone(), name);
         }
     });
     register(ui.ctx(), format!("combo:{id}"), combo.response.rect);

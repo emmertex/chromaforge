@@ -16,14 +16,14 @@ their controllers (Windows gives a port to one program at a time).
 ## Set up
 
 1. Copy an example from [`docs/midi/`](midi/) (for now [`smc-mixer.toml`](midi/smc-mixer.toml), for the
-   M-VAVE SMC-Mixer) to **`midi.toml` in the app's config folder** (`%APPDATA%\<settings_dir>` on Windows,
-   `~/Library/Application Support/<settings_dir>` on macOS; the folder with `models/` and `camera-profiles/`), or
-   point `<PREFIX>_MIDI_MAP` at the file.
+   M-VAVE SMC-Mixer) to **`midi.toml` in the app's config folder** (`%APPDATA%\Chromaforge` on Windows,
+   `~/Library/Application Support/Chromaforge` on macOS; the folder with `models/` and `camera-profiles/`), or
+   point `CHROMAFORGE_MIDI_MAP` at the file.
 2. Restart the app, or after later edits run the **`midi.reload`** command (control channel, MCP or the
    command list). It reports how many bindings it loaded. If the file has a mistake, the message names the
    binding and the map in use stays as it was; at startup a broken map leaves MIDI off, with a notice.
-3. To see what your controller sends, run with `<PREFIX>_LOG=debug`: every message is logged with its port
-   (`MIDI SMC-Mixer: [E0, 00, 7F]`) in the log file (`logs/<binary>.log` in the config folder).
+3. To see what your controller sends, run with `CHROMAFORGE_LOG=debug`: every message is logged with its port
+   (`MIDI SMC-Mixer: [E0, 00, 7F]`) in the log file (`logs/chromaforge.log` in the config folder).
 
 ## The map
 

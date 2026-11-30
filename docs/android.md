@@ -163,7 +163,7 @@ Android is `unix`. Code meant for Linux and the BSDs names them (`target_os = "l
 .github/scripts/install-android-sdk.sh   # JDK 17+ and SDK platform 36 / build-tools 36 (prints JAVA_HOME, ANDROID_HOME)
 rustup target add aarch64-linux-android  # and x86_64-linux-android for the emulator
 cargo xtask android package [--abi arm64] [--abi x86_64] [--split] [--aab] [--store github|play] [--version-code N]
-adb install -r target/android/<binary>-<version>-android-arm64-v8a.apk
+adb install -r target/android/chromaforge-<version>-android-arm64-v8a.apk
 ```
 
 There is no Gradle. The activity is one Java file on the platform's `NativeActivity` (no AndroidX), so xtask

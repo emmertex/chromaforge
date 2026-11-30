@@ -580,7 +580,8 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     let owner = crate::keyboard::owner(app, ctx);
     // A modal (a dialog, Settings, the shortcuts overlay) owns its keys, Esc and text editing
     // included, and so does the keymap editor recording a shortcut: background photo actions wait.
-    if matches!(owner, Owner::Recorder | Owner::Modal) {
+    // An open dropdown or menu takes the keys the same way, until it closes.
+    if matches!(owner, Owner::Recorder | Owner::Modal | Owner::Popup) {
         return;
     }
     if app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
