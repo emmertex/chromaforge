@@ -241,8 +241,8 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     caption(ui, "Flag");
     for (id, icon, flag, tip) in [
         ("pick", Icon::FlagPick, Flag::Pick, "Picked"),
-        ("reject", Icon::FlagReject, Flag::Reject, "Rejected"),
         ("none", Icon::Circle, Flag::None, "Unflagged"),
+        ("reject", Icon::FlagReject, Flag::Reject, "Rejected"),
     ] {
         let on = f.flag == Some(flag);
         let color = match flag {
@@ -807,6 +807,20 @@ fn value_label(field: &str, value: &str) -> String {
     }
 }
 
+/// The rows of a Metadata column, each `(value, count, label)`, in the order shown: numeric fields by value (as
+/// `library.facets` lists them), every other field ascending by the label as shown, case aside, as Lightroom does.
+fn column_rows<'a>(field: &str, values: &'a [Value]) -> Vec<(&'a str, u64, String)> {
+    let mut rows: Vec<_> = values
+        .iter()
+        .filter_map(|v| Some((v["value"].as_str()?, v["count"].as_u64()?)))
+        .map(|(value, count)| (value, count, value_label(field, value)))
+        .collect();
+    if !lcc_catalog::facets::is_numeric(field) {
+        rows.sort_by(|a, b| a.2.to_lowercase().cmp(&b.2.to_lowercase()).then_with(|| a.2.cmp(&b.2)));
+    }
+    rows
+}
+
 /// Whether what a Metadata column's search box holds lets `text` (a value as the column shows it) through.
 /// An empty box lets everything through; case is ignored.
 fn matches(query: &str, text: &str) -> bool {
@@ -1124,9 +1138,9 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
                     // the search box lets through only the rows whose text holds what is typed; a row keeps its place in
                     // the full list, so clicking one picks the same value whatever is typed
                     let mut shown = 0;
-                    for (n, v) in values.iter().enumerate() {
-                        let (Some(value), Some(count)) = (v["value"].as_str(), v["count"].as_u64()) else { continue };
-                        let label = value_label(field, value);
+                    let rows = column_rows(field, values);
+                    let unknown_slot = rows.len() + 1;
+                    for (n, (value, count, label)) in rows.into_iter().enumerate() {
                         if !matches(&query, &label) {
                             continue;
                         }
@@ -1136,7 +1150,7 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
                             picked = Some(json!({"field": field, "value": value}));
                         }
                     }
-                    (shown, values.len() + 1)
+                    (shown, unknown_slot)
                 };
                 if shown == 0 && !query.trim().is_empty() {
                     ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("No matches")).font(t.font(12.0)).color(t.text_dim)));
@@ -1162,5 +1176,29 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     }
     if let Some((column, field)) = retitle {
         let _ = app.run("view.filterColumns", json!({"column": column, "field": field}));
+    }
+}
+
+#[cfg(test)]
+mod column_order_tests {
+    use super::*;
+
+    fn labels(field: &str, rows: &[(&str, u64)]) -> Vec<String> {
+        let values: Vec<Value> = rows.iter().map(|(v, c)| json!({"value": v, "count": c})).collect();
+        column_rows(field, &values).into_iter().map(|r| r.2).collect()
+    }
+
+    #[test]
+    fn text_columns_list_ascending_by_the_label_shown_whatever_the_counts() {
+        // `library.facets` lists by count, most first: Unflagged, Rejected, Picked
+        assert_eq!(labels("flag", &[("none", 50), ("reject", 10), ("pick", 3)]), ["Picked", "Rejected", "Unflagged"]);
+        assert_eq!(labels("kind", &[("image", 9), ("video", 5), ("raw", 1)]), ["Photos", "Raw", "Videos"]);
+        assert_eq!(labels("camera", &[("canon", 9), ("Nikon", 5), ("Fuji", 1)]), ["canon", "Fuji", "Nikon"], "case aside");
+        assert_eq!(labels("keyword", &[("2024", 1), ("10", 9), ("b", 5)]), ["10", "2024", "b"], "a keyword that looks like a number is text");
+    }
+
+    #[test]
+    fn numeric_columns_keep_their_order_by_value() {
+        assert_eq!(labels("iso", &[("100", 1), ("800", 9), ("1600", 5)]), ["100", "800", "1600"]);
     }
 }

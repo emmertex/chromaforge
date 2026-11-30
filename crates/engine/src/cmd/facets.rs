@@ -269,7 +269,7 @@ fn values(s: &Session, field: &str, p: &Photo) -> Vec<String> {
 
 /// Numeric fields sort by value; the rest by count, most first, then by name.
 fn numeric(field: &str) -> bool {
-    matches!(field, "rating" | "year" | "iso" | "focal" | "aperture" | "shutter" | "faces")
+    lcc_catalog::facets::is_numeric(field)
 }
 
 fn facets(s: &mut Session, p: &Value) -> Result<Value> {

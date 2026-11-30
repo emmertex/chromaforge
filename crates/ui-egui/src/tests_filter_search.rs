@@ -498,3 +498,26 @@ fn metadata_date_column_filters_by_year_month_and_day() {
     assert!(h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2027-07-19"), "search expands matching day");
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2028"));
 }
+
+/// The Flag column lists its statuses ascending by the label shown (Picked, Rejected, Unflagged), not by count.
+#[test]
+fn the_flag_column_lists_picked_rejected_unflagged_whatever_the_counts() {
+    use lcc_catalog::Flag;
+    let mut h = filter_bar();
+    // the demo library holds all three; make Unflagged the most numerous and Picked the fewest, the order the engine lists
+    let ids: Vec<_> = h.app.session.visible_cloned();
+    for (n, id) in ids.iter().enumerate() {
+        let flag = match n {
+            0 => "pick",
+            1 | 2 => "reject",
+            _ => "none",
+        };
+        ok(&mut h, "engine.execute", json!({"command": "photo.flag", "params": {"ids": [id.0], "flag": flag}}));
+    }
+    ok(&mut h, "ui.clickWidget", json!({"id": "button:filterColumns"}));
+    ok(&mut h, "engine.execute", json!({"command": "view.filterColumns", "params": {"column": 1, "field": "flag"}}));
+    for (row, want) in [(1, Flag::Pick), (2, Flag::Reject), (3, Flag::None)] {
+        ok(&mut h, "ui.clickWidget", json!({"id": format!("filterValue:1:{row}")}));
+        assert_eq!(h.app.session.filter.flag, Some(want), "row {row} of the Flag column");
+    }
+}
