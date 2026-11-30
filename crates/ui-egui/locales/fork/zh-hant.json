@@ -263,6 +263,7 @@
   "Assign to Someone Else…": "指派給其他人…",
   "Assign to…": "指派給…",
   "At Import": "匯入時",
+  "At import, a JPEG with a raw's name beside it is not a photo of its own but the raw's companion: one thumbnail, one face scan, one set of metadata. It travels with the raw when copied, moved or renamed.": "匯入時,與旁邊 RAW 檔案同名的 JPEG 不是單獨的照片,而是該 RAW 的伴隨檔案:一張縮圖、一次人臉掃描、一組中繼資料。複製、移動或重新命名 RAW 時,它會一同跟隨。",
   "At launch": "啟動時",
   "At most one request per second.": "每秒最多一次請求。",
   "Attribution (shown on the map)": "署名（顯示在地圖上）",

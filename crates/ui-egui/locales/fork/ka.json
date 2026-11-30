@@ -288,6 +288,7 @@
   "Assign to Someone Else…": "სხვისთვის მინიჭება…",
   "Assign to…": "მინიჭება…",
   "At Import": "იმპორტისას",
+  "At import, a JPEG with a raw's name beside it is not a photo of its own but the raw's companion: one thumbnail, one face scan, one set of metadata. It travels with the raw when copied, moved or renamed.": "იმპორტისას raw ფაილის გვერდით იმავე სახელით არსებული JPEG ცალკე ფოტო კი არ არის, არამედ მისი თანმხლები: ერთი მინიატურა, ერთი სახის სკანირება, მეტამონაცემთა ერთი ნაკრები. კოპირებისას, გადატანისას ან გადარქმევისას ის raw ფაილს მიჰყვება.",
   "At launch": "გაშვებისას",
   "At most one request per second.": "წამში მაქსიმუმ ერთი მოთხოვნა.",
   "Attribution (shown on the map)": "ავტორობა (ნაჩვენებია რუკაზე)",

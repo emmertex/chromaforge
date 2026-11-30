@@ -256,6 +256,7 @@
   "Assign to Someone Else…": "Přiřadit někomu jinému…",
   "Assign to…": "Přiřadit k…",
   "At Import": "Při importu",
+  "At import, a JPEG with a raw's name beside it is not a photo of its own but the raw's companion: one thumbnail, one face scan, one set of metadata. It travels with the raw when copied, moved or renamed.": "Při importu není JPEG se stejným názvem jako surový soubor vedle něj samostatnou fotografií, ale jeho doprovodem: jedna miniatura, jedno skenování obličejů, jedna sada metadat. Při kopírování, přesunu či přejmenování putuje se surovým souborem.",
   "At launch": "Při spuštění",
   "At most one request per second.": "Nejvýše jeden požadavek za sekundu.",
   "Attribution (shown on the map)": "Uvedení zdroje (zobrazeno na mapě)",
