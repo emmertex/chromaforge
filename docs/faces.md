@@ -75,7 +75,8 @@ The actions are:
 
 - **Detect and Recognize**: search unsearched photos that have no face regions, then embed existing and newly found
   boxes that do not yet have embeddings.
-- **Recognize Existing Faces**: embed existing face boxes that do not yet have an embedding; does not run the detector.
+- **Recognize Existing Faces**: embed existing face boxes that do not yet have an embedding. No faces are looked for and
+  none are added; the face model still runs, so each face is aligned by its landmarks as the background scan does.
 - **Scan New Items**: process only photos not yet marked as searched: detect faces where a photo has no face region and
   embed any existing face boxes that still need it. Already-searched photos are skipped.
 - **Rebuild All Embeddings** / **Rebuild Named Faces**: forget and recompute the selected model's embeddings for all
@@ -85,7 +86,9 @@ The actions are:
   regions, are preserved in either mode.
 
 A recognition model is needed for every scan action; reset does not require a model. Detection actions also need the face
-detector model. The progress is a cancellable activity task. `faces.scanStatus` reports the scoped pass,
+detector model, and every action that embeds faces uses it, when it is installed, to align them (without it they are cut
+by their boxes; see [How much the alignment matters](#how-much-the-alignment-matters)). The progress is a cancellable
+activity task. `faces.scanStatus` reports the scoped pass,
 `activity.cancel {id: taskId}` stops queued work, and `faces.pause` / `faces.resume` stop or restart new photos from being
 queued; photos already in flight are allowed to finish. The same saved pause setting controls the continuous face scan.
 A cancel may let a small number of already-running photos finish. The CLI and MCP use the
@@ -330,7 +333,7 @@ suggest names for the ones you have not:
   Naming a face also makes it one of the faces the others are compared with, so the suggestions improve as you go.
 - Faces come from the names other apps wrote into your photos (read from XMP), from Library ▸ Detect Faces, or both. A face is
   aligned using the detector's five landmarks (eyes, nose, mouth corners) when it finds the same face, and cut out by its box
-  otherwise. Each face goes through the model twice, as it is and mirrored left to right, and the two results are averaged
+  otherwise, in every scan (the background one and Face Maintenance alike). Each face goes through the model twice, as it is and mirrored left to right, and the two results are averaged
   (issue #1920): the same person then matches more often. On 1,800 LFW pairs with AuraFace v1, at its match bar of 0.40,
   94.3 % of a person's pairs matched instead of 93.1 % (92.9 % instead of 89.3 % for faces 37 pixels wide, 82.4 % instead
   of 76.8 % at 24 pixels), and no pair of two different people matched either way. It doubles the time the model takes per
@@ -499,6 +502,24 @@ shot), so check a model on your own photos before trusting it:
 `faces.evaluate` tests a model on *your* photos: it hides each named face in turn, asks who it looks like from the others
 (ignoring shots taken within a few seconds of it, which would make it too easy) and reports, for each threshold, how many
 suggestions it would make and how many were right.
+
+### How much the alignment matters
+
+Recognition models are trained on faces aligned to their landmarks, and some take a face cut by its box much worse than
+others. Measured with the app's own detector, crops and models on 3,360 public photographs (LFW) of 1,680 people, each
+face cut three ways, mirror averaging off, on the CPU. "Stray" pairs are pairs of two different people that pass the
+model's own bar, out of 5,641,440:
+
+| How the face was cut | SFace: a person's own pairs at 0.55 | SFace: stray pairs | AuraFace v1: a person's own pairs at 0.40 | AuraFace v1: stray pairs |
+| --- | ---: | ---: | ---: | ---: |
+| by the detector's landmarks | 91.5 % | 5 | 93.9 % | 146 |
+| by the detector's own box, 1.5× padded | 63.0 % | 77,472 | 91.0 % | 361 |
+| by a box 1.9× the detector's, 1.5× padded | 88.8 % | 2,847,334 | 72.1 % | 1,005,680 |
+
+The second row is what every scan that only embeds faces did from 26.48.1 to 26.48.2 (issue #1616: the detector was only
+attached when faces were looked for). The third is still what a region gets when no detection overlaps it by 0.3, which a
+box from another tool or one drawn by hand can easily be: such faces look alike to the model, so they match whoever else
+was cut that way, while a person's own aligned faces score low against them.
 
 ## Face pictures in the People view
 

@@ -996,8 +996,12 @@ mod imp {
             })
             .map(|r| r.rect)
             .collect();
-        // Finding faces needs the detector the user may not have downloaded: without it a photo is left unsearched.
-        let detector = (search || redetect).then(|| crate::cmd::face_detect::detector(s).ok()).flatten();
+        // The detector has two jobs here. It finds the faces of photos that have none, which is what `search` and
+        // `redetect` ask for, and it lends its landmarks to every face that is embedded, so each is cut out aligned:
+        // a recognition model matches a face cut by its box far less well (issue #1616: the scans that only embed did
+        // exactly that for a while). It is also what the user may not have downloaded: without it a photo is left
+        // unsearched, and its faces are cut by their boxes.
+        let detector = crate::cmd::face_detect::detector(s).ok();
         let detect = detector.is_some() && (redetect || (search && needs_search(s, &photo)));
         if todo.is_empty() && !detect {
             return None;
@@ -2650,6 +2654,58 @@ mod imp {
                 assert!(!pending(&s, &[], true).contains(&a));
                 let _ = std::fs::remove_dir_all(&d);
             }
+        }
+
+        /// Issue #1616: the scans that only embed (Recognize Existing Faces, Rebuild All Embeddings, `faces.index`) cut
+        /// every face by its box for a while, because the detector was only attached when a scan searched. With the face
+        /// model installed they cut it by the detector's landmarks, as the background scan does, and still find no faces
+        /// of their own. Needs the MediaPipe face model and a photo with a face (`LC_AI_MODELS_TEST_DIR`,
+        /// `LC_RETOUCH_TEST_PHOTO`), as the Retouch test does; skipped without them.
+        #[cfg(feature = "sam")]
+        #[test]
+        fn a_scan_that_only_embeds_cuts_the_face_by_the_detectors_landmarks() {
+            let (Some(_), Some(photo)) = (std::env::var_os("LC_AI_MODELS_TEST_DIR"), std::env::var_os("LC_RETOUCH_TEST_PHOTO")) else {
+                lcc_testkit::skip!(Model, "set LC_AI_MODELS_TEST_DIR and LC_RETOUCH_TEST_PHOTO");
+                return;
+            };
+            let d = temp("aligned");
+            let mut s = Session::new().with_fs();
+            s.face_models_dir = Some(d.join("models"));
+            let model = d.join("tiny64.onnx");
+            std::fs::write(&model, lcc_faces::synthetic::tiny_embedder_model(64)).unwrap();
+            let p = json!({"path": model.to_string_lossy(), "acknowledged": true, "enable": true});
+            s.execute("faces.models.install", &p).unwrap();
+            if !install_face_model(&mut s) {
+                lcc_testkit::skip!(Model, "the face model in LC_AI_MODELS_TEST_DIR could not be loaded");
+                return;
+            }
+            let r = s.execute("library.import", &json!({"paths": [photo.to_string_lossy()]})).unwrap();
+            let id = PhotoId(r["imported"][0].as_u64().unwrap());
+            // where the face is, by the detector's own box, drawn a tenth larger: the photo's one face region
+            let r = s.execute("faces.detect", &json!({"ids": [id.0], "wait": true, "apply": false})).unwrap();
+            let faces = r["photos"][0]["faces"].as_array().cloned().unwrap_or_default();
+            assert!(!faces.is_empty(), "the detector finds the face: {r}");
+            let f = &faces[0]["rect"];
+            let (x0, y0, x1, y1) = (f["x0"].as_f64().unwrap(), f["y0"].as_f64().unwrap(), f["x1"].as_f64().unwrap(), f["y1"].as_f64().unwrap());
+            let grow = |c: f64, half: f64| (c - half * 1.1, c + half * 1.1);
+            let ((rx0, rx1), (ry0, ry1)) = (grow((x0 + x1) / 2.0, (x1 - x0) / 2.0), grow((y0 + y1) / 2.0, (y1 - y0) / 2.0));
+            let rect = Rect { x0: rx0, y0: ry0, x1: rx1, y1: ry1 };
+            set_regions(&mut s, id, vec![Region { rect, ..region(0.0, None) }]);
+            let embedder = current(&mut s, "faces.index").unwrap();
+            // the background scan's job (it searches, so the detector was always attached): the face, aligned
+            let scan = prepare(&mut s, id, true, false, false, crate::faces_worker::REGION_SCORE, false).unwrap();
+            assert!(scan.detector.is_some() && !scan.detect && scan.todo == vec![rect]);
+            let scan = process(scan, &embedder).results.remove(0);
+            assert!(scan.2 != rect, "the detector found the face and lends its landmarks");
+            // the job of a scan that only embeds
+            let job = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).expect("the face still needs embedding");
+            assert!(job.detector.is_some(), "the detector is there to align the face");
+            assert!(!job.detect && job.todo == vec![rect], "it is not asked to find faces");
+            let done = process(job, &embedder);
+            assert!(done.found.is_none(), "nothing was searched for");
+            assert_eq!(done.results[0].2, scan.2, "cut by the detector's landmarks, as the background scan does");
+            assert_eq!(done.results[0].1, scan.1, "and so the same face");
+            let _ = std::fs::remove_dir_all(&d);
         }
 
         #[test]
