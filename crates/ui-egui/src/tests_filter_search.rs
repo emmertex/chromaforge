@@ -442,3 +442,82 @@ fn switching_semantic_search_off_takes_the_ai_button_away() {
     h.step();
     assert!(has_ai(&h), "the button is back");
 }
+
+/// Issue #1708: the Metadata Date column expands Year -> Month -> Day, filters by day, month, or
+/// year, toggles without picking, and searches across months and days.
+#[test]
+fn metadata_date_column_filters_by_year_month_and_day() {
+    let mut h = filter_bar();
+    let all_ids = h.app.session.visible_cloned();
+    assert!(all_ids.len() >= 4);
+    for (id, date) in [
+        (all_ids[0], "2028-03-14T09:00:00"),
+        (all_ids[1], "2028-03-15T11:00:00"),
+        (all_ids[2], "2028-04-02T14:00:00"),
+        (all_ids[3], "2027-07-19T16:00:00"),
+    ] {
+        h.app.session.catalog.apply(lcc_catalog::Op::SetCaptured { id, captured: Some(date.into()) }).unwrap();
+    }
+    h.app.session.refresh_view();
+    let total = h.app.session.visible_cloned().len();
+
+    ok(&mut h, "ui.clickWidget", json!({"id": "button:filterColumns"}));
+    assert_eq!(h.app.ui.filter_columns[0], "year");
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2028"));
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2027"));
+
+    // Expanding 2028 reveals its months; expanding 2028-03 reveals its individual days.
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2028-03"), "multi-year starts collapsed");
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterDateToggle:0:2028"}));
+    assert!(h.app.session.filter.date.is_none(), "clicking the toggle does not pick the year");
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2028-03"));
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterDateToggle:0:2028-03"}));
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2028-03-14"));
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2028-03-15"));
+
+    // Clicking a day filters to that day only; clicking it again clears the filter.
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterDate:0:2028-03-14"}));
+    assert_eq!(h.app.session.filter.date.as_deref(), Some("2028-03-14"));
+    assert_eq!(h.app.session.visible_cloned(), vec![all_ids[0]]);
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterDate:0:2028-03-14"}));
+    assert_eq!(h.app.session.visible_cloned().len(), total);
+
+    // Clicking a month filters to that month.
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterDate:0:2028-03"}));
+    assert_eq!(h.app.session.filter.date.as_deref(), Some("2028-03"));
+    let mut vis = h.app.session.visible_cloned();
+    vis.sort();
+    let mut want = vec![all_ids[0], all_ids[1]];
+    want.sort();
+    assert_eq!(vis, want);
+
+    // Searching in the Date column expands matching months/days across collapsed years.
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterValue:0:0"}));
+    ok(&mut h, "ui.clickWidget", json!({"id": "field:filterColumnSearch:0"}));
+    ok(&mut h, "ui.text", json!({"text": "2027-07-19"}));
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2027-07-19"), "search expands matching day");
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2028"));
+}
+
+/// The Flag column lists its statuses ascending by the label shown (Picked, Rejected, Unflagged), not by count.
+#[test]
+fn the_flag_column_lists_picked_rejected_unflagged_whatever_the_counts() {
+    use lcc_catalog::Flag;
+    let mut h = filter_bar();
+    // the demo library holds all three; make Unflagged the most numerous and Picked the fewest, the order the engine lists
+    let ids: Vec<_> = h.app.session.visible_cloned();
+    for (n, id) in ids.iter().enumerate() {
+        let flag = match n {
+            0 => "pick",
+            1 | 2 => "reject",
+            _ => "none",
+        };
+        ok(&mut h, "engine.execute", json!({"command": "photo.flag", "params": {"ids": [id.0], "flag": flag}}));
+    }
+    ok(&mut h, "ui.clickWidget", json!({"id": "button:filterColumns"}));
+    ok(&mut h, "engine.execute", json!({"command": "view.filterColumns", "params": {"column": 1, "field": "flag"}}));
+    for (row, want) in [(1, Flag::Pick), (2, Flag::Reject), (3, Flag::None)] {
+        ok(&mut h, "ui.clickWidget", json!({"id": format!("filterValue:1:{row}")}));
+        assert_eq!(h.app.session.filter.flag, Some(want), "row {row} of the Flag column");
+    }
+}

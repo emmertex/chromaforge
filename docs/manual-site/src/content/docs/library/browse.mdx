@@ -19,6 +19,7 @@ import { Aside } from '@astrojs/starlight/components';
 - **Reference View** (`Shift+R`): a reference photo beside the active one (**Photo ▸ Set as Reference Photo**).
 - **People** view: faces grouped by person, see [People and faces](../people/).
 - Move with arrows, `Home` / `End`; `Shift` + arrows extend the selection; **Select Only Active Photo** narrows it. With no photo selected, `↑` selects the first photo of the view and `↓` the last.
+- A click on empty space in the grid (below the last row, or in the gap beside a photo) clears the selection, with or without `Shift`, `Ctrl`, `Cmd` or `Option`. A click on a date heading selects that day's photos.
 - The header shows "1 selected" when one photo is selected.
 - Resizing the filmstrip keeps the active photo in place. Moving onto the first or last whole thumbnail in view scrolls the strip to centre it, so the next photo is never half hidden.
 - **Filter** at the right of the filmstrip's header narrows the strip (and the grid) as in Lightroom Classic: flags (picked, unflagged, rejected; click several to show any of them, such as picked and unflagged), then the rating comparison (click it to cycle ≥, =, ≤) and stars, then the colour labels. A second click lifts a flag or star. The toolbar under the photo still rates and flags; the filmstrip only filters.

@@ -1,8 +1,5 @@
 # Photo Merge (HDR, Panorama, HDR Panorama, Focus Stack)
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 `crates/merge` (layer L3, no UI dependencies) implements the algorithms; `crates/engine/src/merge.rs`
 plans, runs and finishes merges in the library; the desktop UI shows a dialog with a live preview.
 All algorithms are our own implementations from published papers (cited in the module docs).
@@ -26,9 +23,9 @@ All algorithms are our own implementations from published papers (cited in the m
   - `merge.hdrPanorama {ids?, bracket=0 (from EXIF), …both sets of options}`
   - `merge.hdrBatch {ids?, align, deghost, autoSettings, stack}` → `{merged: [{id, path, …}], failed: [{photos, error}]}`
   - `merge.focusStack {ids?, align=true, autoSettings=true, stack=false, preview=false, previewPath?}`
-- **CLI:** `<cli> merge hdr|panorama|hdr-panorama|hdr-batch|focus [options] FILES…` (`hdr-batch` finds the brackets
+- **CLI:** `chromaforge-cli merge hdr|panorama|hdr-panorama|hdr-batch|focus [options] FILES…` (`hdr-batch` finds the brackets
   among the files, e.g. a whole folder);
-  `<cli> synth-merge hdr|panorama|focus -o DIR` writes synthetic inputs (procedural scene).
+  `chromaforge-cli synth-merge hdr|panorama|focus -o DIR` writes synthetic inputs (procedural scene).
 
 ## What it does
 
@@ -80,7 +77,7 @@ steps fitted from the overlaps (`vignette.rs`, `compensate_exposure`, `level.rs`
   frame by a membrane (Laplace) solve: gradient-domain stitching (Levin et al. 2004) for the low frequencies only.
 
 Seams: each pixel goes to the image with the highest centre-weighted feather weight; multi-band blending (Laplacian
-pyramids) in log space. `<PREFIX>_PROFILE=1` prints each overlap's brightness levels. Boundary
+pyramids) in log space. `CHROMAFORGE_PROFILE=1` prints each overlap's brightness levels. Boundary
 Warp: a separable stretch of the smoothed valid-area edges to the canvas edges. Auto Crop: the
 largest rectangle of image data (set as the develop crop, so it stays adjustable). Fill Edges:
 push–pull diffusion. Output: 16-bit integer DNG (16-bit float for HDR panoramas).
@@ -215,7 +212,7 @@ scale in `BaselineExposure`; raw sources keep their DNG colour tags (camera RGB)
 
 ## Pixel Shift
 
-*Photo ▸ Photo Merge ▸ Pixel Shift* (`merge.pixelShift`, `<cli> merge pixel-shift`) merges the frames of a Nikon pixel-shift
+*Photo ▸ Photo Merge ▸ Pixel Shift* (`merge.pixelShift`, `chromaforge-cli merge pixel-shift`) merges the frames of a Nikon pixel-shift
 series on the raw mosaics into `<name>-PixelShift.dng`, stacked on its frames, registered by default (`method=registered|plain`; *Pixel
-Shift, Plain Merge*, `<cli> merge pixel-shift --plain`); `merge.deleteSources` deletes the frames other than frame 01
+Shift, Plain Merge*, `chromaforge-cli merge pixel-shift --plain`); `merge.deleteSources` deletes the frames other than frame 01
 afterwards. See [pixel-shift.md](pixel-shift.md).

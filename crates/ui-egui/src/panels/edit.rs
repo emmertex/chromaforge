@@ -2,6 +2,7 @@
 //! sections, built from the engine's control specs.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::epaint::{Mesh, Vertex};
 use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lcc_catalog::PhotoId;
@@ -463,7 +464,7 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                         let r = crate::widgets::combo_box("sensor.highlightMode").selected_text(name(current)).show_ui(ui, |ui| {
                             let mut chosen = None;
                             for i in 0..modes.len() {
-                                if ui.selectable_label(i == current, name(i)).clicked() && i != current {
+                                if ui.pick_label(i == current, name(i)).clicked() && i != current {
                                     chosen = Some(i);
                                 }
                             }
@@ -689,7 +690,7 @@ fn tool_profile_row(app: &mut LccApp, ui: &mut egui::Ui) {
                 let all: Vec<(String, String)> = app.ui.settings.tool_profiles.all().map(|p| (p.id.clone(), p.label())).collect();
                 let mut pick = None;
                 for (pid, label) in &all {
-                    let r = ui.selectable_label(*pid == active, label);
+                    let r = ui.pick_label(*pid == active, label);
                     register(ui.ctx(), format!("toolProfileMenu:{pid}"), r.rect);
                     if r.clicked() {
                         pick = Some(pid.clone());
@@ -939,7 +940,7 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
                 } else {
                     filter.clear();
                 }
-                if ui.selectable_label(current.is_empty(), crate::i18n::tr("Default")).clicked() {
+                if ui.pick_label(current.is_empty(), crate::i18n::tr("Default")).clicked() {
                     picked = Some(String::new());
                 }
                 let f = filter.to_lowercase();
@@ -952,7 +953,7 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
                     if c.bundled {
                         label = format!("{label} · {}", crate::i18n::tr("built in"));
                     }
-                    if ui.selectable_label(c.id == current, label).clicked() {
+                    if ui.pick_label(c.id == current, label).clicked() {
                         picked = Some(c.id.clone());
                     }
                 }
@@ -1630,12 +1631,12 @@ fn second_histogram_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let cur = HistogramMode::parse(&app.ui.histogram_second);
     ui.label(RichText::new(crate::i18n::tr("Second Histogram")).color(t.text_label));
-    if ui.selectable_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
+    if ui.pick_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
         let _ = app.run("view.histogram.second", json!({"mode": "off"}));
         ui.close();
     }
     for m in HistogramMode::ALL {
-        if ui.selectable_label(cur == Some(m), crate::i18n::tr(m.label())).clicked() {
+        if ui.pick_label(cur == Some(m), crate::i18n::tr(m.label())).clicked() {
             let _ = app.run("view.histogram.second", json!({"mode": m.name()}));
             ui.close();
         }
@@ -1648,7 +1649,7 @@ fn histogram_display_menu(app: &mut LccApp, ui: &mut egui::Ui, mode: HistogramMo
     let t = Tokens::get(ui.ctx());
     ui.label(RichText::new(crate::i18n::tr("Histogram Mode")).color(t.text_label));
     for m in HistogramMode::ALL {
-        if ui.selectable_label(mode == m, crate::i18n::tr(m.label())).clicked() {
+        if ui.pick_label(mode == m, crate::i18n::tr(m.label())).clicked() {
             let _ = app.run("view.histogram.mode", json!({"mode": m.name()}));
             ui.close();
         }
@@ -1656,7 +1657,7 @@ fn histogram_display_menu(app: &mut LccApp, ui: &mut egui::Ui, mode: HistogramMo
     ui.separator();
     ui.label(RichText::new(crate::i18n::tr("Scale")).color(t.text_label));
     for s in HistogramScale::ALL {
-        if ui.selectable_label(scale == s, crate::i18n::tr(s.label())).clicked() {
+        if ui.pick_label(scale == s, crate::i18n::tr(s.label())).clicked() {
             let _ = app.run("view.histogram.scale", json!({"scale": s.name()}));
             ui.close();
         }
@@ -1696,14 +1697,14 @@ fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let mut pick = false;
             crate::widgets::combo_box("proof-space").width(170.0).selected_text(shown).show_ui(ui, |ui| {
                 for s in OutputSpace::ALL {
-                    if ui.selectable_label(device.is_none() && cur == s, s.label()).clicked() {
+                    if ui.pick_label(device.is_none() && cur == s, s.label()).clicked() {
                         let _ = app.run("view.softProof", json!({"space": s}));
                     }
                 }
                 if let Some(n) = &device {
-                    let _ = ui.selectable_label(true, n);
+                    let _ = ui.pick_label(true, n);
                 }
-                if app.services.pick_display_profile.is_some() && ui.selectable_label(false, crate::i18n::tr("Other…")).clicked() {
+                if app.services.pick_display_profile.is_some() && ui.pick_label(false, crate::i18n::tr("Other…")).clicked() {
                     pick = true;
                 }
             });
@@ -1719,7 +1720,7 @@ fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 ui.label(RichText::new(crate::i18n::tr("Intent:")).color(t.text_label));
                 use lcc_engine::proof::ProofIntent;
                 for (i, label) in [(ProofIntent::Perceptual, "Perceptual"), (ProofIntent::Relative, "Relative")] {
-                    let r = ui.selectable_label(app.ui.proof_intent == i, crate::i18n::tr(label));
+                    let r = ui.pick_label(app.ui.proof_intent == i, crate::i18n::tr(label));
                     register(ui.ctx(), format!("button:proofIntent-{}", i.name()), r.rect);
                     if r.clicked() && app.ui.proof_intent != i {
                         let _ = app.run("view.softProof", json!({"intent": i.name()}));
@@ -2394,7 +2395,7 @@ fn curve_footer(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, target
                         user_seen = true;
                         ui.separator();
                     }
-                    let r = ui.selectable_label(current.as_deref() == Some(p.name.as_str()), crate::i18n::builtin_label(&p.name, p.builtin));
+                    let r = ui.pick_label(current.as_deref() == Some(p.name.as_str()), crate::i18n::builtin_label(&p.name, p.builtin));
                     register(ui.ctx(), target.widget(&format!("Preset:{}", p.name)), r.rect);
                     if r.clicked() {
                         let _ = app.run("curve.applyPreset", target.params(json!({"name": p.name})));
@@ -2843,7 +2844,7 @@ fn wb_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, raw: bool) 
                             .on_hover_text(crate::i18n::tr("Sample size: the square of pixels the selector averages"));
                         egui::Popup::menu(&r).show(|ui| {
                             for s in crate::panels::detail::WB_SAMPLES {
-                                if ui.selectable_label(n == s, format!("{s}×{s}")).clicked() {
+                                if ui.pick_label(n == s, format!("{s}×{s}")).clicked() {
                                     app.ui.wb_sample = s;
                                 }
                             }
@@ -2862,7 +2863,7 @@ fn wb_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, raw: bool) 
                             if m == WbMode::Custom {
                                 continue;
                             }
-                            if ui.selectable_label(d.wb.mode == m, crate::i18n::tr(m.label())).clicked() {
+                            if ui.pick_label(d.wb.mode == m, crate::i18n::tr(m.label())).clicked() {
                                 let mode = serde_json::to_value(m).unwrap_or_default();
                                 let _ = app.run("develop.wb", json!({"mode": mode}));
                             }
@@ -3884,7 +3885,7 @@ fn lens_picker(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, d:
     egui::Grid::new("lens-picker").num_columns(2).spacing([6.0, 4.0]).show(ui, |ui| {
         ui.label(egui::RichText::new(tr("Make")).size(11.5).color(t.text_dim));
         let r = crate::widgets::combo_box("lens-make").width(150.0).selected_text(make.clone().unwrap_or_else(|| auto.clone())).show_ui(ui, |ui| {
-            if ui.selectable_label(picked.is_none() && make.is_none(), &auto).clicked() {
+            if ui.pick_label(picked.is_none() && make.is_none(), &auto).clicked() {
                 app.ui.lens_pick_make = None;
                 action = Some(serde_json::Value::Null);
             }
@@ -3892,7 +3893,7 @@ fn lens_picker(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, d:
             makers.sort_unstable_by_key(|m| m.to_lowercase());
             makers.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             for m in makers {
-                if ui.selectable_label(make.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(m)), m).clicked() {
+                if ui.pick_label(make.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(m)), m).clicked() {
                     app.ui.lens_pick_make = Some(m.to_string());
                 }
             }
@@ -3915,7 +3916,7 @@ fn lens_picker(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, d:
                     models.dedup();
                     for m in models {
                         let on = picked.as_ref().is_some_and(|l| l.model.eq_ignore_ascii_case(m));
-                        if ui.selectable_label(on, m).clicked() {
+                        if ui.pick_label(on, m).clicked() {
                             let focal = picked.as_ref().and_then(|l| l.focal);
                             action = Some(json!({"maker": mk, "model": m, "focal": focal}));
                         }

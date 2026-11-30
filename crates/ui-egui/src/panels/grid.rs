@@ -22,6 +22,7 @@ pub(crate) fn exposure_line(m: &lcc_catalog::Meta) -> Option<String> {
 mod header_tests;
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -447,6 +448,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let counted = super::chips::count_text(ids.len(), total, !chips.is_empty());
     let cnt = if sel_n > 0 { crate::i18n::tr_format!("{sel_n} selected · {counted}", counted = counted, sel_n = sel_n) } else { counted };
     match app.session.browse.clone().filter(|_| app.session.source == lcc_engine::LibrarySource::Folder) {
+        Some(_) if crate::import_tab::showing(app) => {}
         Some(b) => {
             let local = app.caches.grid.local(&app.session.catalog, &ids, generation);
             folder_header(app, ui, &b, &ids, local, &cnt);
@@ -609,6 +611,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         egui::scroll_area::ScrollBarVisibility::AlwaysVisible
     });
     let mut viewport_seen = Rect::NOTHING;
+    // a click on the grid's empty space (below the last row, or beside a photo) clears the selection
+    let mut empty_click = false;
     if scroll_to.is_none()
         && let Some(y) = handle_to.or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay)))
     {
@@ -633,7 +637,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
             };
             ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
         }
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::hover());
+        // the content's background comes before the cells and headers, which sit above it, so only a
+        // click on empty space reaches it
+        let (area, area_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::click());
+        empty_click = area_resp.clicked();
         let origin = area.min;
         app.grid_scroll = Some(viewport.top());
         if let Some(r) = scroll_to {
@@ -684,6 +691,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
             group_header(app, ui, run, &ids, hr, true);
         }
     });
+    if empty_click {
+        // no photo selected and no active photo (the active photo goes too, as B-C9D3 decides for Cmd+D)
+        let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+    }
     // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls
     scroll_position_label(app, ui, scroll_rect, viewport_seen, total_h, &ids, &lay);
     // the Modern layout's fast-scroll handle: where the view is, how far it may go, how tall the shoot is
@@ -1609,19 +1620,17 @@ pub fn open_photo(app: &mut LccApp, id: PhotoId) {
     let _ = app.run(cmd, json!({}));
 }
 
-/// The regular album the library shows: the one whose photos can be put in Custom Order.
-pub fn custom_order_album(app: &LccApp) -> Option<lcc_catalog::AlbumId> {
-    match app.session.source {
-        lcc_engine::LibrarySource::Album(a) if app.session.catalog.has_custom_order(a) => Some(a),
-        _ => None,
-    }
+/// What the library shows whose photos can be put in Custom Order: a regular album, or a folder
+/// of the Folders panel shown on its own (see [`lcc_engine::CustomOrderSource`]).
+pub fn custom_order_source(app: &LccApp) -> Option<lcc_engine::CustomOrderSource> {
+    app.session.custom_order_source()
 }
 
-/// Photos dragged over a thumbnail of a regular album: a line on the side they would land
-/// (before this photo, or after it), and on release they move there in Custom Order (switching the
-/// sort to it, as Lightroom Classic does).
+/// Photos dragged over a thumbnail of a regular album, or of a folder shown on its own: a line on
+/// the side they would land (before this photo, or after it), and on release they move there in
+/// Custom Order (switching the sort to it, as Lightroom Classic does).
 pub(crate) fn reorder_drop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, dragged: &[u64]) {
-    let Some(album) = custom_order_album(app).filter(|_| !dragged.contains(&id.0)) else { return };
+    let Some(source) = custom_order_source(app).filter(|_| !dragged.contains(&id.0)) else { return };
     let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
     let Some(pos) = pos.filter(|p| r.contains(*p) && ui.clip_rect().contains(*p)) else { return };
     let t = Tokens::get(ui.ctx());
@@ -1639,7 +1648,12 @@ pub(crate) fn reorder_drop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: 
         vis.iter().position(|v| *v == id).and_then(|i| vis.get(i + 1).copied())
     };
     app.ui.dragging_photos = None;
-    if let Err(e) = app.run("album.orderPhotos", json!({"album": album.0, "ids": dragged, "before": before.map(|b| b.0)})) {
+    // an album's photos are moved with album.orderPhotos, a folder's own with folder.orderPhotos
+    let (cmd, params) = match &source {
+        lcc_engine::CustomOrderSource::Album(a) => ("album.orderPhotos", json!({"album": a.0, "ids": dragged, "before": before.map(|b| b.0)})),
+        lcc_engine::CustomOrderSource::Folder(path) => ("folder.orderPhotos", json!({"folder": path, "ids": dragged, "before": before.map(|b| b.0)})),
+    };
+    if let Err(e) = app.run(cmd, params) {
         app.toast_error(ui.ctx(), e);
     }
 }
@@ -1852,14 +1866,14 @@ pub fn label_items(app: &mut LccApp, ui: &mut egui::Ui, current: Option<ColorLab
         let resp = ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 5.0, label_color(l));
-            ui.selectable_label(current == Some(l), name)
+            ui.pick_label(current == Some(l), name)
         });
         register(ui.ctx(), format!("{widget}:{}", label_param(Some(l))), resp.inner.rect);
         if resp.inner.clicked() {
             chosen = Some(Some(l));
         }
     }
-    let none = ui.selectable_label(current.is_none(), crate::i18n::tr("None"));
+    let none = ui.pick_label(current.is_none(), crate::i18n::tr("None"));
     register(ui.ctx(), format!("{widget}:none"), none.rect);
     if none.clicked() {
         chosen = Some(None);
@@ -1940,6 +1954,9 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
             if ui.button(crate::i18n::tr("Edit in Other Editor")).clicked() {
                 let _ = app.run("photo.editInExternal", json!({}));
+            }
+            if ui.button(crate::i18n::tr("Edit in Default Editor")).clicked() {
+                let _ = app.run("photo.editInDefault", json!({}));
             }
             // the raw itself, unrendered: for a raw developer set as the other editor
             if ui

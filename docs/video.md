@@ -34,7 +34,7 @@ used as git dependencies pinned to one full revision of our fork [emmertex/filmc
   Masks, spot removal, red eye, lens corrections, denoise and crop are greyed out ("Not available for video").
 - **Export**: put clips in an export batch; the dialog's Video section picks H.264 (MP4) or ProRes (MOV), quality and
   long edge. The movie keeps the trim, the grade and the sound.
-- **CLI**: `<cli> render clip.mov -o out.mp4 --trim 2,8` (seconds; `--trim 2,` = to the end). MCP agents use the
+- **CLI**: `chromaforge-cli render clip.mov -o out.mp4 --trim 2,8` (seconds; `--trim 2,` = to the end). MCP agents use the
   `video.*` commands and `export`.
 
 ## `crates/video` (`lcc-video`, L3, native only)
@@ -190,7 +190,7 @@ moved into place in batch order (`Exported::video_file`, `Exported::save`); a sk
 leaves nothing behind. `set_video_hooks(items, &VideoHooks { cancel, progress })` gives clips the batch's
 activity-row flag (checked once per frame) and a per-clip progress callback: the desktop background export and the
 headless MCP export show it as the row's detail (`clip.mp4 42%`). The Export dialog shows a Video section (format,
-quality, long edge) when the selection holds clips. CLI: `<cli> render clip.mp4 -o out.mp4` (or `.mov`), `--trim IN,OUT` (seconds; OUT empty = to the end) exports a range.
+quality, long edge) when the selection holds clips. CLI: `chromaforge-cli render clip.mp4 -o out.mp4` (or `.mov`), `--trim IN,OUT` (seconds; OUT empty = to the end) exports a range.
 **Speed.** `export_clip` runs decode (one thread, in order), grading (`ceil(cores/8)` threads, 1–4, each frame's grade
 is itself parallel) and encode + mux (the calling thread, which reorders frames by index) as a pipeline joined by
 bounded queues (4 frames each), so memory stays at ~a dozen frames. Cancel is checked between frames in every stage;
@@ -205,9 +205,9 @@ other builds, load 30–110, so numbers are noisy):
 |---|---|---|
 | before (sequential, CPU) | 243 s | 343 s |
 | pipelined, GPU grade (H.264) | 45–52 s | 55 s |
-| pipelined, `<PREFIX>_GPU=0`, load ~110 | 232 s | 397 s |
+| pipelined, `CHROMAFORGE_GPU=0`, load ~110 | 232 s | 397 s |
 
-**Stage profile** (`<PREFIX>_PROFILE=1` prints per-frame busy time per stage). The Y'CbCr conversion and plane
+**Stage profile** (`CHROMAFORGE_PROFILE=1` prints per-frame busy time per stage). The Y'CbCr conversion and plane
 packing used to run on the encoder thread; they now run on the grade workers, and ProRes frames (intra-only, the
 encoder keeps no state between frames) are encoded there too, in parallel, and muxed in index order. Both encoders
 are already slice-parallel (filmcraft `threads` feature, on by default). Output is byte-identical to before (same
@@ -402,7 +402,7 @@ Draft rows take the full-size frame and resample it; playback should decode at d
 | 1920×1080 | Full | 664 ms | 41 ms (24 fps) | 38 ms (27 fps) |
 | 3840×2160 | Draft (960 wide) | 530 ms | 177 ms | 70 ms |
 | 3840×2160 | Full | 1515 ms | 157 ms (6 fps) | 99 ms (10 fps) |
-`<PREFIX>_PROFILE=1` on the 1080p CPU draft: sample 60–110 ms, white balance 15–25 ms, log luminance 12–40 ms,
+`CHROMAFORGE_PROFILE=1` on the 1080p CPU draft: sample 60–110 ms, white balance 15–25 ms, log luminance 12–40 ms,
 the edge-aware Highlights/Shadows base 175–275 ms, finish 46–60 ms. The CPU pipeline is far from 30 fps, so playback
 uses a baked LUT:
 **3D LUT playback path** (`lcc_pipeline::grade::GradeLut`): `GradeLut::bake(&settings)` evaluates the video

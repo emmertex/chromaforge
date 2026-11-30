@@ -9,6 +9,7 @@
 //! Connect hands it to the secret store; it is never shown again, logged or saved in settings.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -1963,7 +1964,7 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
                 ui,
                 |ui| {
                     for (k, l) in DIRECTIONS {
-                        ui.selectable_value(&mut d2, k.to_string(), crate::i18n::tr(l));
+                        ui.pick_value(&mut d2, k.to_string(), crate::i18n::tr(l));
                     }
                 },
             );
@@ -1971,7 +1972,7 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
                 ui,
                 |ui| {
                     for (k, l) in POLICIES {
-                        ui.selectable_value(&mut p2, k.to_string(), crate::i18n::tr(l));
+                        ui.pick_value(&mut p2, k.to_string(), crate::i18n::tr(l));
                     }
                 },
             );
@@ -1993,8 +1994,8 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
             .width(90.0)
             .selected_text(crate::i18n::tr(if fav == "fiveStars" { "5 stars" } else { "Pick" }))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut fav, "pick".to_string(), crate::i18n::tr("Pick"));
-                ui.selectable_value(&mut fav, "fiveStars".to_string(), crate::i18n::tr("5 stars"));
+                ui.pick_value(&mut fav, "pick".to_string(), crate::i18n::tr("Pick"));
+                ui.pick_value(&mut fav, "fiveStars".to_string(), crate::i18n::tr("5 stars"));
             });
         if fav != before {
             cfg_patch.insert("favorite".into(), json!(fav));

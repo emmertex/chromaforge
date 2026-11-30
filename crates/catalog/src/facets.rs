@@ -147,6 +147,11 @@ pub fn shutter_label(secs: f64) -> Option<String> {
     lcc_meta::format_exposure_time(secs).map(|text| format!("{text} s"))
 }
 
+/// Whether `field`'s values list by their number rather than by their text.
+pub fn is_numeric(field: &str) -> bool {
+    matches!(field, "rating" | "year" | "iso" | "focal" | "aperture" | "shutter" | "faces")
+}
+
 /// The number a numeric Metadata column's value sorts by: the value itself, an aperture's f-number, a
 /// shutter speed's seconds. `None` when it isn't one.
 pub fn sort_key(field: &str, value: &str) -> Option<f64> {

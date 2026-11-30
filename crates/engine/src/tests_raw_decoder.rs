@@ -119,6 +119,40 @@ fn auto_hands_libraw_only_the_variants_lcc_raw_refuses() {
     assert_eq!(fake.calls(), before);
 }
 
+/// A 16-bit unsigned FITS colour filter array (issue #1604), 16 × 8 pixels; with `axes` more than two, a data cube.
+fn fits(axes: usize) -> Vec<u8> {
+    let kw = |name: &str, value: i32| format!("{:<80}", format!("{name:<8}= {value:>20}"));
+    let mut cards = vec![format!("{:<80}", "SIMPLE  =                    T"), kw("BITPIX", 16), kw("NAXIS", axes as i32)];
+    let lengths = [16usize, 8, 2, 2];
+    cards.extend(lengths.iter().enumerate().take(axes).map(|(i, n)| kw(&format!("NAXIS{}", i + 1), *n as i32)));
+    cards.extend([kw("BZERO", 32768), format!("{:<80}", "BAYERPAT= 'RGGB    '")]);
+    let mut out: Vec<u8> = cards.iter().flat_map(|c| c.as_bytes().iter().copied()).collect();
+    out.extend_from_slice(b"END");
+    out.resize(2880, b' ');
+    out.extend((0..lengths.iter().take(axes).product::<usize>()).flat_map(|i| (((i * 997 % 60000 + 500) as i32 - 32768) as i16).to_be_bytes()));
+    out
+}
+
+/// FITS is not a format LibRaw reads: Auto never hands it one (lcc-raw decodes the file), and with LibRaw chosen for
+/// the camera the file comes back to lcc-raw, as it does where no LibRaw exists (web, Android).
+#[test]
+fn fits_is_read_by_lcc_raw_whatever_the_choice() {
+    let bytes = fits(2);
+    let fake = Fake::new(Err("unsupported file format".into()));
+    let (raw, used) = decode_as(&bytes, Decoder::Auto, Some(&fake)).unwrap();
+    assert_eq!((used, fake.calls()), (Used::Lcc, 0));
+    assert_eq!(raw, lcc_raw::decode(&bytes).unwrap());
+    let (raw, used) = decode_as(&bytes, Decoder::Libraw, Some(&fake)).unwrap();
+    assert_eq!((used, fake.calls()), (Used::Lcc, 1));
+    assert_eq!((raw.format, raw.width, raw.height), (lcc_raw::RawFormat::Fits, 16, 8));
+    let (raw, used) = decode_as(&bytes, Decoder::Libraw, None).unwrap();
+    assert_eq!((used, raw.format), (Used::Lcc, lcc_raw::RawFormat::Fits));
+    // a variant lcc-raw refuses is handed to LibRaw, which cannot read FITS either: the refusal names the reason
+    let err = decode_as(&fits(4), Decoder::Auto, Some(&fake)).unwrap_err();
+    assert!(matches!(&err, lcc_raw::RawError::Unsupported(m) if m.contains("4 axes")), "{err}");
+    assert_eq!(fake.calls(), 2);
+}
+
 #[test]
 fn a_frame_without_app_headers_takes_libraws_matrix_and_the_whole_image_area() {
     let raw = frame().into_raw_image(&unsupported()).unwrap();

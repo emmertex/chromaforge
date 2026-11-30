@@ -1,8 +1,5 @@
 # The app in the browser
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 `apps/web` runs the same egui UI as the desktop app (`crates/ui-egui`) in the browser,
 compiled to WebAssembly and drawn with WebGL2 (eframe's `glow` backend).
 
@@ -60,7 +57,7 @@ gzip size (5.25 MB). `wasm-opt -Oz`, when installed, shrinks it further.
 input (`CRAFT_FONTS_DIR=../craft-fonts cargo xtask web`; release builds always set it). On wasm32
 `crates/engine/build.rs` embeds BIZ UDPGothic Regular (UI and watermark fallback) and Noto Sans
 Thai Regular (~214 KiB, for Thai file and folder names in every UI language). The web
-bundle also ships Noto Sans CJK SC Regular as `<binary>_zh_hans.otf` and loads it before the UI
+bundle also ships Noto Sans CJK SC Regular as `app_zh_hans.otf` and loads it before the UI
 starts. Keeping the 16 MB Chinese face separate leaves the module under Cloudflare's 25 MiB
 per-file limit (the older Japanese-only module measured 21.8 MB). Without `CRAFT_FONTS_DIR`, the
 web build still works, but Chinese and Japanese text lack glyphs.
@@ -133,7 +130,7 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     thumbnails instead of deleting them as unindexed.
   - A picked or dropped photo whose bytes can't be stored is not added (it would be gone after
     a reload); a notice says why.
-  - One tab at a time: the page holds a Web Lock (`navigator.locks`, `<binary>-library`); a
+  - One tab at a time: the page holds a Web Lock (`navigator.locks`, `lightcraft-library`); a
     second tab or window shows "the app is already open in another tab" instead of loading
     its own copy (two copies would overwrite each other's saves). Browsers without Web Locks, or
     that refuse the lock request, aren't protected: the app starts without the guard.
@@ -170,7 +167,7 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   its result as a JSON value (an object, an array, `null`, …), as VectorCraft's `window.vectorcraft` and PhotoCraft's
   `window.photocraft` do, so an agent or a host app drives the page with the commands it sends the
   desktop app. Errors reject with an `Error`.
-- **The page title names the open photo**: `<file name> — <app>`, with ` •` after the name while
+- **The page title names the open photo**: `<file name>: Chromaforge`, with ` •` after the name while
   changes are not yet written to browser storage (`LccApp::page_title`). eframe's web runner
   ignores the window title the desktop app sets, and a host that embeds the page reads this title to
   tell which photo a drop opened and whether it is saved (issue #2397).
@@ -207,7 +204,7 @@ Open `http://127.0.0.1:8080/?bench` to run a scripted measurement. It always run
 The page then logs one console line:
 
 ```
-<binary>-bench {"first_frame_ms":…,"thumbs_done_ms":…,"slider_draft_ms":[…],"slider_draft_median_ms":…,"slider_job_ms":[…],"release_full_ms":…}
+app-bench {"first_frame_ms":…,"thumbs_done_ms":…,"slider_draft_ms":[…],"slider_draft_median_ms":…,"slider_job_ms":[…],"release_full_ms":…}
 ```
 
 - `slider_draft_ms`: time from the `develop.set` command until the new loupe texture is ready.

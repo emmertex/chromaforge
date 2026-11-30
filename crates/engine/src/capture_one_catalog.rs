@@ -310,6 +310,9 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     let layers = crate::capture_one_develop::read_layers(&reader, &entities, cancel).map_err(|e| e.replace("Lightroom", "Capture One"))?;
     done.fetch_add(1, Ordering::Relaxed);
     let mut not_imported: BTreeMap<String, usize> = BTreeMap::new();
+    let mut levels_too_close = 0usize;
+    let mut levels_unreadable = 0usize;
+    let mut film_curve_unreadable = 0usize;
     let mut keyword_names: HashMap<String, Vec<i64>> = HashMap::new();
     for (pk, k) in &keyword_tree {
         keyword_names.entry(text(k, "ZNAME").trim().to_lowercase()).or_default().push(*pk);
@@ -421,10 +424,19 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
             let develop = layers
                 .get(&variant_pk)
                 .map(|l| crate::capture_one_develop::develop_of(l, [width as f64, height as f64], (camera_make, camera_model)))
-                .filter(|d| !d.is_empty() || !d.not_imported.is_empty());
+                .filter(|d| !d.is_empty() || !d.not_imported.is_empty() || d.levels_unreadable || d.film_curve_unreadable);
             for tool in develop.iter().flat_map(|d| &d.not_imported) {
                 let count = not_imported.entry(tool.clone()).or_default();
                 *count = count.saturating_add(1);
+            }
+            if develop.as_ref().is_some_and(|d| d.levels_too_close) {
+                levels_too_close = levels_too_close.saturating_add(1);
+            }
+            if develop.as_ref().is_some_and(|d| d.film_curve_unreadable) {
+                film_curve_unreadable = film_curve_unreadable.saturating_add(1);
+            }
+            if develop.as_ref().is_some_and(|d| d.levels_unreadable) {
+                levels_unreadable = levels_unreadable.saturating_add(1);
             }
             photos.push(CatalogPhoto {
                 source_id: variant_pk,
@@ -463,6 +475,19 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     not_imported.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     for (tool, count) in not_imported {
         warnings.push(format!("Capture One {tool}: used on {count} photo(s), not imported yet (the photos keep the rest of their settings)"));
+    }
+    if film_curve_unreadable > 0 {
+        warnings
+            .push(format!("Capture One base curve: values could not be read on {film_curve_unreadable} photo(s); no curve was set for these photos"));
+    }
+    if levels_unreadable > 0 {
+        warnings.push(format!("Capture One Levels: values could not be read on {levels_unreadable} photo(s); Levels skipped for these photos"));
+    }
+    if levels_too_close > 0 {
+        warnings.push(format!(
+            "Capture One Levels: black and white points closer than {} levels on {levels_too_close} photo(s); they were moved apart",
+            lcc_develop::LEVELS_MIN_GAP
+        ));
     }
 
     // ---- albums, with the projects and groups that hold them
@@ -597,6 +622,7 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lcc_develop::base_curve;
 
     /// A SQLite file with these tables, one leaf page each; a table's columns are its rows' keys.
     fn sqlite(tables: &[(&str, Vec<Value>)]) -> Vec<u8> {
@@ -813,15 +839,17 @@ mod tests {
         let read = read_with_progress(&db, &cancel, &AtomicUsize::new(0), &AtomicUsize::new(0)).unwrap();
         let c1 = read.photos[0].capture_one.as_deref().expect("variant 7 has settings");
         assert_eq!(c1.not_imported, vec!["LCC", "Local adjustment layers"], "Brightness is imported");
+        assert_eq!(c1.sliders.get("light.brightness"), Some(&25.0), "Capture One's 12.5 doubled");
         assert!(read.photos[1].capture_one.is_none(), "an untouched variant has nothing to import");
         let warnings = read.warnings.join("\n");
         assert!(warnings.contains("Capture One LCC: used on 1 photo(s), not imported yet"), "{warnings}");
+        assert!(!warnings.contains("Capture One Brightness"), "Brightness is imported now: {warnings}");
         let mut s = crate::Session::new();
         let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
         let photo = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
         let a = photo("a.NEF");
         assert_eq!(a.develop.light.exposure, 0.75);
-        assert_eq!(a.develop.light.brightness, 25.0, "Capture One's Brightness doubled onto the app's scale");
+        assert_eq!(a.develop.light.brightness, 25.0, "Capture One's Brightness doubled onto the app's scale, unrounded");
         assert_eq!(a.develop.orientation, lcc_geom::Orientation::from_parts(false, 1));
         let g = a.develop.crop.geometry.rect;
         // the centre (3000, 2000) of the 6000 × 4000 stored image is the centre shown; 2000 × 3000 of 4000 × 6000
@@ -839,6 +867,100 @@ mod tests {
         let b = photo("b.NEF");
         assert_eq!((b.develop.light.exposure, b.develop.orientation), (0.0, lcc_geom::Orientation::Normal));
         assert!(report["unmapped"].get("8").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Brightness and the global Levels land in the photo's settings; Levels on a local adjustment layer are named
+    /// next to the generic local-layers line, and points the Levels tool would have to move apart are said so.
+    #[test]
+    fn brightness_and_global_levels_import_and_local_levels_are_named() {
+        let dir = std::env::temp_dir().join(format!("c1-levels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let defaults = json!({"ZBRIGHTNESS": 0, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.000", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000",
+            "ZMIDTONE": "0.000;0.000;0.000;0.000", "ZLEVELSTARGETSHADOW": "0.000;0.000;0.000;0.000",
+            "ZLEVELSTARGETHIGHLIGHT": "1.000;1.000;1.000;1.000", "ZLEVELSTARGETENABLE": 1});
+        std::fs::write(
+            &db,
+            develop_catalog(vec![
+                layer(1, 18, 7, defaults.clone()),
+                layer(
+                    2,
+                    17,
+                    7,
+                    json!({"ZBRIGHTNESS": 20.5, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.750", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.250",
+                        "ZMIDTONE": "0.000;0.000;0.000;0.500", "ZLEVELSTARGETENABLE": 1}),
+                ),
+                // a local layer with Levels of its own, and one without
+                layer(3, 23, 7, json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.600", "ZLEVELSTARGETENABLE": 1})),
+                layer(4, 23, 7, json!({"ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000", "ZLEVELSTARGETENABLE": 1})),
+                layer(5, 18, 8, defaults),
+                layer(6, 17, 8, json!({"ZLEVELSSHADOW": "0.000;0.000;0.000;0.500", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.502"})),
+            ]),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let photo = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        let a = photo("a.NEF");
+        assert_eq!(a.develop.light.brightness, 41.0);
+        let m = a.develop.levels.master;
+        assert_eq!((m.black, m.white, m.midtone), (191.25, 63.75, 0.5), "inverted, as stored");
+        assert!(a.develop.levels.red.is_default() && a.develop.levels.green.is_default() && a.develop.levels.blue.is_default());
+        // black 127.5 and white 128.01: the tool keeps them at least 2 levels apart
+        let b = photo("b.NEF").develop.levels.master;
+        assert!((b.white - b.black).abs() >= lcc_develop::LEVELS_MIN_GAP, "{b:?}");
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for line in [
+            "Capture One Levels (local adjustments): used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Local adjustment layers: used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Levels: black and white points closer than 2 levels on 1 photo(s); they were moved apart",
+        ] {
+            assert!(warnings.contains(&line), "{line}: {warnings:?}");
+        }
+        assert!(!warnings.iter().any(|w| w.starts_with("Capture One Brightness")), "{warnings:?}");
+        let unmapped =
+            |id: &str| report["unmapped"].get(id).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+        assert_eq!(unmapped("7"), Some(vec!["Levels (local adjustments)", "Local adjustment layers"]));
+        assert_eq!(unmapped("8"), None, "the second variant's Levels are all imported");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Capture One can save Exposure, Brightness and Levels as the camera's defaults: a variant that keeps them has
+    /// them imported, even with no adjustment layer of its own; a neutral default alone imports nothing.
+    #[test]
+    fn a_default_layer_with_exposure_brightness_and_levels_is_imported_without_edits() {
+        let dir = std::env::temp_dir().join(format!("c1-defaults-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let neutral =
+            json!({"ZEXPOSURE": 0, "ZBRIGHTNESS": 0, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.000", "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;1.000"});
+        let saved = json!({"ZEXPOSURE": 0.5, "ZBRIGHTNESS": 10, "ZLEVELSSHADOW": "0.000;0.000;0.000;0.100",
+            "ZLEVELSHIGHLIGHT": "1.000;1.000;1.000;0.800"});
+        std::fs::write(
+            &db,
+            develop_catalog(vec![
+                // variant 7: a saved default and no layer of the user's; variant 8: a neutral default, nothing else
+                layer(1, 18, 7, saved),
+                layer(2, 18, 8, neutral),
+            ]),
+        )
+        .unwrap();
+        let read = read_with_progress(&db, &AtomicBool::new(false), &AtomicUsize::new(0), &AtomicUsize::new(0)).unwrap();
+        assert!(read.photos[0].capture_one.is_some(), "the saved default is imported");
+        assert!(read.photos[1].capture_one.is_none(), "a neutral default has nothing to import");
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let photo = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        let a = photo("a.NEF");
+        assert_eq!((a.develop.light.exposure, a.develop.light.brightness), (0.5, 20.0));
+        assert_eq!((a.develop.levels.master.black, a.develop.levels.master.white), (25.5, 204.0));
+        let b = photo("b.NEF");
+        assert_eq!((b.develop.light.exposure, b.develop.light.brightness), (0.0, 0.0));
+        assert!(b.develop.levels.master.is_default());
+        assert!(report["unmapped"].get("7").is_none() && report["unmapped"].get("8").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1186,8 +1308,15 @@ mod tests {
             if v <= 5 {
                 own["ZBRIGHTNESS"] = json!(12);
             }
-            if v >= 6 {
-                own["ZHIGHLIGHTRECOVERY"] = json!(40);
+            match v {
+                4 => own["ZSATURATION"] = json!(30),
+                5 => {
+                    own["ZSHADOWRECOVERY"] = json!(20);
+                    own["ZCONTRAST"] = json!(15);
+                }
+                7 => own["ZHIGHLIGHTRECOVERY"] = json!(-50),
+                _ if v >= 6 => own["ZHIGHLIGHTRECOVERY"] = json!(40),
+                _ => {}
             }
             add(17, v, own);
         }
@@ -1224,8 +1353,9 @@ mod tests {
     }
 
     /// The manual's screenshot fixture is what [`manual_shot_fixture`] makes, and its import shows what the shot is
-    /// for: the settings not imported yet with their photo counts, and the white balance marked approximate. When the
-    /// generator changes, the test writes the new files to the temp folder and says where, to copy over.
+    /// for: the settings not imported yet with their photo counts, and the lines for the approximate Highlight, Shadow,
+    /// Saturation and white balance. When the generator changes, the test writes the new files to the temp folder and
+    /// says where, to copy over.
     #[test]
     fn the_manual_shot_fixture_is_synthetic_and_current() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manual-site/scripts/fixtures/capture-one");
@@ -1252,11 +1382,684 @@ mod tests {
         // all of them fit the result window's eight warnings
         assert!(warnings.len() <= 8, "{warnings:?}");
         for line in [
+            "Capture One Highlight (positive values): used on 2 photo(s)",
             "Capture One LCC: used on 2 photo(s)",
+            "Capture One Contrast: used on 1 photo(s)",
             "Capture One Local adjustment layers: used on 1 photo(s)",
+            "Capture One Highlight: approximate on 1 photo(s)",
+            "Capture One Shadow: approximate on 1 photo(s)",
+            "Capture One Saturation: positive values on 1 photo(s)",
             "Capture One White Balance: approximate on 5 photo(s)",
         ] {
             assert!(warnings.iter().any(|w| w.starts_with(line)), "{line}: {warnings:?}");
         }
+        // Brightness and Levels are imported now: the shot's list of what is not imported lost two lines
+        assert!(!warnings.iter().any(|w| w.starts_with("Capture One Brightness") || w.starts_with("Capture One Levels")), "{warnings:?}");
+    }
+
+    /// A catalog of photos shot on one (synthetic) camera, in `location`, with the layers given. The photo at index `i`
+    /// (from 0) is image `i + 1`; its variant is `7 + i`.
+    fn curve_catalog(layers: Vec<Value>, names: &[&str], location: Value) -> Vec<u8> {
+        let photo = |pk: i64, name: &str| {
+            json!({"Z_PK": pk, "ZIMAGEFILENAME": name, "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                "ZCAMERA_MAKE": "EXAMPLE CORP", "ZCAMERA_MODEL": "EXAMPLE X1"})
+        };
+        let n = names.len() as i64;
+        sqlite(&[
+            ("ZPATHLOCATION", vec![location]),
+            ("ZIMAGE", names.iter().enumerate().map(|(i, name)| photo(i as i64 + 1, name)).collect()),
+            ("ZVARIANT", (1..=n).map(|i| json!({"Z_PK": 6 + i, "ZIMAGE": i, "ZVARIANTUUID": format!("v{i}")})).collect()),
+            (
+                "ZENTITIES",
+                vec![
+                    json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}),
+                    json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"}),
+                    json!({"Z_ENT": 19, "ZNAME": "VariantStyleLayer"}),
+                    json!({"Z_ENT": 23, "ZNAME": "LocalAdjustmentsLayer"}),
+                ],
+            ),
+            ("ZVARIANTLAYER", layers),
+        ])
+    }
+
+    /// A synthetic base curve file (the same as the base curve folder's tests use).
+    fn synthetic_curve() -> (base_curve::BaseCurve, u64) {
+        let bytes = json!({
+            "format": "base-curve", "version": 1, "name": "synthetic",
+            "curves": { "a": { "interpolation": "linear", "points": [[0, 0], [0.5, 0.6], [1, 1]] } },
+            "apply": [ { "op": "curve", "curve": "a", "on": "luminance" } ]
+        })
+        .to_string()
+        .into_bytes();
+        (base_curve::parse(&bytes).expect("valid"), base_curve::hash_bytes(&bytes))
+    }
+
+    /// A raw's film curve becomes the base curve of the same name, with the app's own colour; one whose file isn't
+    /// installed keeps the default base tone and is reported once, and importing again after the file is added gives
+    /// it to the photos nothing else was imported for. The camera's own curve is the photo's baseline, not an edit; a
+    /// curve of the variant's own choosing, or any other imported setting, is.
+    #[test]
+    fn a_raws_film_curve_becomes_its_base_curve_and_a_missing_file_is_reported() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        base_curve::install_library(vec![("base:Example-Auto".to_string(), curve.clone(), hash)]);
+        let dir = std::env::temp_dir().join(format!("c1-film-curve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let defaults = |curve: &str| json!({"ZBRIGHTNESS": 0, "ZFILMCURVE": curve});
+        let offline = json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"});
+        std::fs::write(
+            &db,
+            curve_catalog(
+                vec![
+                    // a: the installed curve as the camera's default, nothing edited
+                    layer(1, 18, 7, defaults("Example-Auto.fcrv")),
+                    // b: a curve that isn't installed, and a Brightness edit
+                    layer(2, 18, 8, defaults("Example-Missing.fcrv")),
+                    layer(3, 17, 8, json!({"ZBRIGHTNESS": 10})),
+                    // c: the default is installed, the user's own choice is not
+                    layer(4, 18, 9, defaults("Example-Auto.fcrv")),
+                    layer(5, 17, 9, json!({"ZFILMCURVE": "Example-Other.fcrv"})),
+                    // d: a value that is not a file name
+                    layer(6, 18, 10, json!({"ZBRIGHTNESS": 0, "ZFILMCURVE": 12})),
+                    // e: the installed default curve and a Brightness edit
+                    layer(7, 18, 11, defaults("Example-Auto.fcrv")),
+                    layer(8, 17, 11, json!({"ZBRIGHTNESS": 5})),
+                    // f: the camera's own curve isn't installed, the user's own choice is
+                    layer(9, 18, 12, defaults("Example-Gone.fcrv")),
+                    layer(10, 17, 12, json!({"ZFILMCURVE": "Example-Auto.fcrv"})),
+                    // g: an offline raw with an extension nothing lists, its default curve installed
+                    layer(11, 18, 13, defaults("Example-Auto.fcrv")),
+                    // h: a JPEG with a camera model, whose curve is a rendered format's
+                    layer(12, 18, 14, defaults("FileSystemJpeg-Auto.fcrv")),
+                ],
+                &["a.NEF", "b.NEF", "c.NEF", "d.NEF", "e.NEF", "f.NEF", "g.X3F", "h.JPG"],
+                offline,
+            ),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let photo = |s: &crate::Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        let a = photo(&s, "a.NEF");
+        assert_eq!((a.develop.profile.camera.as_str(), a.develop.profile.base_curve.as_str()), ("lc", "base:Example-Auto"));
+        // the camera's own curve, with the app's colour, is what an unedited raw has: no edit, and Reset returns to it
+        assert!(!a.is_edited() && a.edited.is_none(), "a photo with nothing but its default curve is not edited");
+        assert_eq!(a.import_look.as_deref(), Some(&*a.develop));
+        assert!(photo(&s, "b.NEF").is_edited(), "a real edit still counts");
+        let e = photo(&s, "e.NEF");
+        assert!(
+            e.is_edited() && e.develop.profile.base_curve == "base:Example-Auto" && e.develop.light.brightness == 10.0,
+            "the curve and a real edit"
+        );
+        for name in ["b.NEF", "c.NEF", "d.NEF"] {
+            let p = photo(&s, name);
+            assert_eq!((p.develop.profile.camera.as_str(), p.develop.profile.base_curve.as_str()), ("", ""), "{name}");
+        }
+        assert_eq!(photo(&s, "b.NEF").develop.light.brightness, 20.0, "the rest of its settings still come across");
+        // f: the own curve is installed, the camera's isn't: the baseline has the colour only, the own curve is an edit
+        let f = photo(&s, "f.NEF");
+        assert_eq!((f.develop.profile.camera.as_str(), f.develop.profile.base_curve.as_str()), ("lc", "base:Example-Auto"));
+        let look = f.import_look.as_deref().expect("a baseline");
+        assert_eq!((look.profile.camera.as_str(), look.profile.base_curve.as_str()), ("lc", ""));
+        assert!(f.is_edited());
+        // g and h: a raw of a kind nothing lists is one when Capture One gives it a camera's curve; a JPEG is not
+        let g = photo(&s, "g.X3F");
+        assert_eq!(g.kind, lcc_catalog::MediaKind::Raw);
+        assert_eq!(g.develop.profile.base_curve, "base:Example-Auto");
+        assert!(!g.is_edited());
+        let h = photo(&s, "h.JPG");
+        assert_ne!(h.kind, lcc_catalog::MediaKind::Raw);
+        assert_eq!((h.develop.profile.camera.as_str(), h.develop.profile.base_curve.as_str()), ("", ""));
+        assert!(!warnings.iter().any(|w| w.contains("not set up as raws")), "{warnings:?}");
+        let missing = "Capture One base curve: 2 photo(s) use a curve file that isn't installed (2 curves, e.g. Example-Missing, Example-Other); \
+                       they use the default base tone. After adding the file, import the catalog again: photos with nothing else imported pick \
+                       the curve up; photos that got other Capture One settings keep theirs. To give them the curve, import into a new library \
+                       with the file in place";
+        assert!(warnings.contains(&missing), "{warnings:?}");
+        assert!(
+            warnings.contains(&"Capture One base curve: values could not be read on 1 photo(s); no curve was set for these photos"),
+            "{warnings:?}"
+        );
+        assert!(!warnings.iter().any(|w| w.starts_with("Capture One Base Characteristics curve")), "{warnings:?}");
+
+        // what the user did with c in the library since the first import: a rating, a flag, a colour label, a keyword,
+        // an album and a stack with another photo
+        let (c0, a0) = (photo(&s, "c.NEF"), photo(&s, "a.NEF"));
+        let mut meta = c0.meta.clone();
+        meta.keywords.push("my keyword".into());
+        // (b, which the import does not replace, gets the same, to see what the import itself keeps)
+        let b0 = photo(&s, "b.NEF");
+        let mut b_meta = b0.meta.clone();
+        b_meta.keywords.push("my keyword".into());
+        let (album, stack) = (s.catalog.alloc_album_id(), s.catalog.alloc_stack_id());
+        let mut mine = lcc_catalog::Album::new(album, "Mine");
+        mine.photos = vec![c0.id, a0.id];
+        s.commit(
+            "Organise",
+            lcc_catalog::Op::Batch {
+                ops: vec![
+                    lcc_catalog::Op::SetRating { id: c0.id, rating: 4 },
+                    lcc_catalog::Op::SetRating { id: b0.id, rating: 4 },
+                    lcc_catalog::Op::SetFlag { id: b0.id, flag: lcc_catalog::Flag::Pick },
+                    lcc_catalog::Op::SetLabel { id: b0.id, label: Some(lcc_catalog::ColorLabel::Green) },
+                    lcc_catalog::Op::SetMeta { id: b0.id, meta: Box::new(b_meta) },
+                    lcc_catalog::Op::SetFlag { id: c0.id, flag: lcc_catalog::Flag::Pick },
+                    lcc_catalog::Op::SetLabel { id: c0.id, label: Some(lcc_catalog::ColorLabel::Green) },
+                    lcc_catalog::Op::SetMeta { id: c0.id, meta: Box::new(meta) },
+                    lcc_catalog::Op::AddAlbum { album: mine },
+                    lcc_catalog::Op::AddStack { stack: lcc_catalog::Stack { id: stack, photos: vec![a0.id, c0.id], collapsed: false } },
+                ],
+            },
+        )
+        .unwrap();
+        let c0 = photo(&s, "c.NEF");
+
+        // the missing files are added: importing again gives the curve to c (nothing else was imported for it), not to b
+        // (its Brightness made it an edited photo here)
+        base_curve::install_library(vec![
+            ("base:Example-Auto".to_string(), curve.clone(), hash),
+            ("base:Example-Missing".to_string(), curve.clone(), hash),
+            ("base:Example-Other".to_string(), curve, hash),
+        ]);
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!warnings.iter().any(|w| w.contains("isn't installed")), "{warnings:?}");
+        // c: Reset returns to the camera's base look (its own curve and colour), the own curve is the edit on top
+        let c = photo(&s, "c.NEF");
+        assert_eq!(c.develop.profile.base_curve, "base:Example-Other");
+        assert!(c.is_edited(), "a curve of the variant's own choosing is an edit");
+        let look = c.import_look.as_deref().expect("a baseline");
+        assert_eq!((look.profile.camera.as_str(), look.profile.base_curve.as_str()), ("lc", "base:Example-Auto"));
+        // the photo was replaced to carry its new import look, and kept everything else that belongs to it: its id and
+        // dates, rating, flag, label, keywords, album and stack, and the other photo's
+        assert_eq!((c.id, &c.imported, &c.captured, &c.file_name), (c0.id, &c0.imported, &c0.captured, &c0.file_name));
+        // (the import itself writes the catalog's rating, flag and label, so b, which is not replaced, is the yardstick)
+        let b = photo(&s, "b.NEF");
+        assert_eq!((c.rating, c.flag, c.label), (b.rating, b.flag, b.label), "the replacement loses nothing the import keeps");
+        assert!(c.meta.keywords.contains(&"my keyword".to_string()), "{:?}", c.meta.keywords);
+        assert_eq!(c.meta.keywords, b.meta.keywords);
+        assert_eq!(s.catalog.album(album).unwrap().photos, vec![c0.id, a0.id]);
+        assert_eq!(s.catalog.stack_of(c0.id).map(|st| st.photos.clone()), Some(vec![a0.id, c0.id]));
+        assert!(!photo(&s, "a.NEF").is_edited());
+        assert_eq!(photo(&s, "b.NEF").develop.profile.base_curve, "", "an edited photo keeps its settings");
+        base_curve::install_library(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A film curve on a file the app doesn't develop as a raw (here: a raw it can't decode, and a file that reads as an
+    /// image) sets no curve and no colour, and is reported on its own line.
+    #[test]
+    fn a_film_curve_on_a_file_that_is_not_developed_as_a_raw_is_reported() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        base_curve::install_library(vec![("base:Example-Auto".to_string(), curve, hash)]);
+        let dir = std::env::temp_dir().join(format!("c1-film-curve-not-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Originals")).unwrap();
+        for name in ["a.NEF", "b.NEF", "c.NEF"] {
+            std::fs::write(dir.join("Originals").join(name), b"original").unwrap();
+        }
+        let db = dir.join("Test.cocatalogdb");
+        let defaults = json!({"ZBRIGHTNESS": 0, "ZFILMCURVE": "Example-Auto.fcrv"});
+        std::fs::write(
+            &db,
+            curve_catalog(
+                vec![layer(1, 18, 7, defaults.clone()), layer(2, 18, 8, defaults.clone()), layer(3, 18, 9, defaults)],
+                &["a.NEF", "b.NEF", "c.NEF"],
+                json!({"Z_PK": 1, "ZISRELATIVE": 1, "ZRELATIVEPATH": "./Originals"}),
+            ),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        // the originals are read: a is an image to the app, b a raw it can't decode yet, c a raw
+        s.media.file_probe = Some(std::sync::Arc::new(|path: &str| {
+            let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let (kind, preview_only) = match name.as_str() {
+                "a.NEF" => (lcc_catalog::MediaKind::Image, None),
+                "b.NEF" => (lcc_catalog::MediaKind::Raw, Some("unsupported".to_string())),
+                _ => (lcc_catalog::MediaKind::Raw, None),
+            };
+            Ok(crate::media::ProbeInfo {
+                format: "NEF".into(),
+                width: 20,
+                height: 10,
+                file_size: 8,
+                content_hash: Some(format!("hash-{name}")),
+                kind,
+                preview_only,
+                ..Default::default()
+            })
+        }));
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let photo = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        for name in ["a.NEF", "b.NEF"] {
+            let p = photo(name);
+            assert_eq!((p.develop.profile.camera.as_str(), p.develop.profile.base_curve.as_str()), ("", ""), "{name}");
+        }
+        assert_eq!(photo("c.NEF").develop.profile.base_curve, "base:Example-Auto");
+        let line = "Capture One base curve: 2 photo(s) have a film curve but were not set up as raws (a file the app can't develop yet, or one that \
+                    couldn't be read); no curve or colour was set for them";
+        assert!(warnings.contains(&line), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("isn't installed")), "{warnings:?}");
+        base_curve::install_library(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rendered file's exposure is converted (1.17 times Capture One's), a raw's is taken as it is, and an exposure above
+    /// half a stop is reported as approximate whatever the file.
+    #[test]
+    fn a_rendered_files_exposure_is_converted_and_big_exposures_are_reported() {
+        let dir = std::env::temp_dir().join(format!("c1-exposure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let offline = json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"});
+        let ev = |variant: i64, pk: i64, ev: f64| {
+            vec![layer(pk * 2 - 1, 18, variant, json!({"ZEXPOSURE": 0})), layer(pk * 2, 17, variant, json!({"ZEXPOSURE": ev}))]
+        };
+        let layers: Vec<Value> =
+            [(7, 1, 1.0), (8, 2, 1.0), (9, 3, 0.4), (10, 4, -2.0), (11, 5, 4.5)].iter().flat_map(|(v, pk, e)| ev(*v, *pk, *e)).collect();
+        std::fs::write(&db, curve_catalog(layers, &["a.NEF", "b.TIF", "c.TIF", "d.JPG", "e.TIF"], offline)).unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let exposure = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().develop.light.exposure;
+        assert_eq!(exposure("a.NEF"), 1.0, "a raw's exposure is taken as it is");
+        assert!((exposure("b.TIF") - 1.17).abs() < 1e-9);
+        assert!((exposure("c.TIF") - 0.468).abs() < 1e-9);
+        assert!((exposure("d.JPG") + 2.34).abs() < 1e-9);
+        assert_eq!(exposure("e.TIF"), 5.0, "held to the app's range");
+        // two of the rendered files are above half a stop (the raw above it is not counted)
+        let line = "Capture One Exposure: approximate on 2 photo(s); on a rendered file the exposure is converted, and above +0.5 EV Capture One's \
+                    highlight shoulder isn't reproduced";
+        assert!(warnings.contains(&line), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Highlight, Shadow and Saturation come across by their mappings: a negative Highlight one to one (approximate), a
+    /// negative Shadow 1.2 times and a positive one twice (approximate, held to the range), a positive Highlight not at
+    /// all; Saturation one to one when negative, as Vibrance on a raw (approximate) and not at all on a rendered file
+    /// when positive. Contrast, White and Black are reported. The result window says what is approximate and what isn't
+    /// imported, with the photo counts.
+    #[test]
+    fn highlight_shadow_and_saturation_are_imported_by_their_mappings_and_counted() {
+        let dir = std::env::temp_dir().join(format!("c1-tone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let offline = json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"});
+        let zero = json!({"ZHIGHLIGHTRECOVERY": 0, "ZSHADOWRECOVERY": 0, "ZSATURATION": 0, "ZCONTRAST": 0, "ZWHITERECOVERY": 0, "ZBLACKRECOVERY": 0});
+        let own = |variant: i64, set: Value| vec![layer(variant * 2 - 1, 18, variant, zero.clone()), layer(variant * 2, 17, variant, set)];
+        let layers: Vec<Value> = [
+            // a: a raw: strong Highlight, a negative Shadow, a positive Saturation (-> Vibrance 80)
+            (7, json!({"ZHIGHLIGHTRECOVERY": -50, "ZSHADOWRECOVERY": -25, "ZSATURATION": 50})),
+            // b: a rendered file: Highlight at its limit, a negative Saturation
+            (8, json!({"ZHIGHLIGHTRECOVERY": -100, "ZSATURATION": -40})),
+            // c: a rendered file: a positive Saturation (not imported) and a positive Shadow (twice, held to the range)
+            (9, json!({"ZSATURATION": 50, "ZSHADOWRECOVERY": 60})),
+            // d: a raw: Contrast, White and Black, none imported
+            (10, json!({"ZCONTRAST": 20, "ZWHITERECOVERY": -10, "ZBLACKRECOVERY": 5})),
+            // e: a raw: a negative Saturation, nothing approximate
+            (11, json!({"ZSATURATION": -60})),
+            // f: a raw: a Shadow that goes past the range once scaled
+            (12, json!({"ZSHADOWRECOVERY": -90})),
+            // g: a raw: a positive Highlight, not imported
+            (13, json!({"ZHIGHLIGHTRECOVERY": 30})),
+            // h, i: raws: a positive Shadow below and at the top of the range
+            (14, json!({"ZSHADOWRECOVERY": 20})),
+            (15, json!({"ZSHADOWRECOVERY": 100})),
+        ]
+        .iter()
+        .flat_map(|(v, set)| own(*v, set.clone()))
+        .collect();
+        std::fs::write(&db, curve_catalog(layers, &["a.NEF", "b.TIF", "c.JPG", "d.NEF", "e.NEF", "f.NEF", "g.NEF", "h.NEF", "i.NEF"], offline))
+            .unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let develop = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().develop.clone();
+        let [a, b, c, d, e, f, g, h, i] = ["a.NEF", "b.TIF", "c.JPG", "d.NEF", "e.NEF", "f.NEF", "g.NEF", "h.NEF", "i.NEF"].map(develop);
+        assert_eq!((h.light.shadows, i.light.shadows), (40.0, 100.0), "a positive Shadow twice, held to the range");
+        assert_eq!((a.light.highlights, a.light.shadows, a.color.vibrance, a.color.saturation), (-50.0, -30.0, 80.0, 0.0));
+        assert_eq!((b.light.highlights, b.color.saturation, b.color.vibrance), (-100.0, -40.0, 0.0));
+        assert_eq!((c.color.saturation, c.color.vibrance), (0.0, 0.0), "a positive Saturation on a rendered file is not imported");
+        assert_eq!(c.light.shadows, 100.0, "a positive Shadow is imported on a rendered file too");
+        assert_eq!((d.light.contrast, d.light.whites, d.light.blacks), (0.0, 0.0, 0.0));
+        assert_eq!((e.color.saturation, e.color.vibrance), (-60.0, 0.0));
+        assert_eq!(f.light.shadows, -100.0, "held to the app's range");
+        assert_eq!(g.light.highlights, 0.0, "a positive Highlight is not imported");
+        for line in [
+            "Capture One Highlight: approximate on 2 photo(s); strong negative values stay lighter than in Capture One in very bright areas",
+            "Capture One Saturation: positive values on 1 photo(s) are imported as Vibrance, which is approximate; skin tones stay less saturated \
+             than in Capture One, and strongly saturated colours are boosted a little less",
+            "Capture One Saturation: approximate on 1 rendered file(s); negative values are imported one to one, and the most saturated colours \
+             don't darken as much as in Capture One",
+            "Capture One Saturation (positive values): used on 1 rendered file(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Shadow: approximate on 3 photo(s); positive values are imported at twice their value, held to the app's 100, and strong \
+             lifts stay darker than in Capture One",
+            "Capture One Highlight (positive values): used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Contrast: used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One White: used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+            "Capture One Black: used on 1 photo(s), not imported yet (the photos keep the rest of their settings)",
+        ] {
+            assert!(warnings.contains(&line), "{line}: {warnings:#?}");
+        }
+        // the two Saturation lines are the Vibrance one and the rendered one (a negative Saturation on a raw says nothing), and a
+        // positive Shadow is no longer reported as not imported
+        assert!(!warnings.iter().any(|w| w.starts_with("Capture One Shadow (positive values)")), "{warnings:?}");
+        assert_eq!(warnings.iter().filter(|w| w.starts_with("Capture One Saturation: ")).count(), 2, "{warnings:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A raw that gets a base curve has its Capture One white balance converted through the camera database alone: the
+    /// as-shot white the app may have read from the file (under a camera profile of the user's, say) is not the reference.
+    #[test]
+    fn a_curve_photos_white_balance_does_not_depend_on_the_as_shot_white_the_app_read() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        base_curve::install_library(vec![("base:Example-Auto".to_string(), curve, hash)]);
+        // a camera with matrices: its raws are developed in Kelvin
+        let camera = lcc_camdb::entries().into_iter().find(|e| lcc_raw::color::has_matrix(&e.color_data())).expect("a camera with matrices");
+        let dir = std::env::temp_dir().join(format!("c1-asshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let offline = json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"});
+        let catalog = |white: Option<&str>| {
+            let mut layers =
+                vec![layer(1, 18, 7, json!({"ZBRIGHTNESS": 0, "ZFILMCURVE": "Example-Auto.fcrv", "ZWHITEBALANCE": "2.000;1.000;1.400"}))];
+            if let Some(w) = white {
+                layers.push(layer(2, 17, 7, json!({"ZWHITEBALANCE": w})));
+            }
+            sqlite(&[
+                ("ZPATHLOCATION", vec![offline.clone()]),
+                (
+                    "ZIMAGE",
+                    vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                        "ZCAMERA_MAKE": camera.make, "ZCAMERA_MODEL": camera.model})],
+                ),
+                ("ZVARIANT", vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "v1"})]),
+                (
+                    "ZENTITIES",
+                    vec![
+                        json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}),
+                        json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"}),
+                        json!({"Z_ENT": 19, "ZNAME": "VariantStyleLayer"}),
+                        json!({"Z_ENT": 23, "ZNAME": "LocalAdjustmentsLayer"}),
+                    ],
+                ),
+                ("ZVARIANTLAYER", layers),
+            ])
+        };
+        // the photo first, with nothing but its camera's curve: unedited
+        std::fs::write(&db, catalog(None)).unwrap();
+        let mut s = crate::Session::new();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        use crate::capture_one_develop::kelvin;
+        assert!(!s.catalog.photo(id).unwrap().is_edited());
+        // the app then reads the file's white balance under another reference (a profile of the user's gives another Kelvin)
+        s.apply_system(lcc_catalog::Op::SetAsShotWb { id, wb: Some((3100.0, -20.0)) }).unwrap();
+        // Capture One's white balance is set, and the catalog imported again
+        std::fs::write(&db, catalog(Some("2.200;1.000;1.200"))).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let wb = s.catalog.photo(id).unwrap().develop.wb;
+        let make = Some(camera.make.as_str()).filter(|m| !m.is_empty());
+        let entry = lcc_camdb::find(make, &camera.model).unwrap();
+        let (temp, tint) = kelvin(Some(&entry), [2.2, 1.0, 1.2]).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().develop.profile.camera, "lc");
+        assert!((wb.temp - temp).abs() < 1e-6 && (wb.tint - tint).abs() < 1e-9, "{wb:?} against {temp} {tint}");
+        base_curve::install_library(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Capture One catalog has no edit time for its images (the column is empty in catalogs written by Capture One): the
+    /// import dates a photo with settings at the import and says nothing about it, where a Lightroom import names the
+    /// images whose time it can't read. A date the column does hold is used.
+    #[test]
+    fn a_capture_one_import_makes_no_edit_time_line() {
+        let dir = std::env::temp_dir().join(format!("c1-edit-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let offline = json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"});
+        let zero = json!({"ZBRIGHTNESS": 0});
+        let layers: Vec<Value> =
+            (7..=9).flat_map(|v| vec![layer(v * 2 - 1, 18, v, zero.clone()), layer(v * 2, 17, v, json!({"ZBRIGHTNESS": 10}))]).collect();
+        std::fs::write(&db, curve_catalog(layers, &["a.NEF", "b.NEF", "c.NEF"], offline)).unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!warnings.iter().any(|w| w.contains("edit time") || w.contains("Lightroom")), "{warnings:?}");
+        assert!(s.catalog.photos().all(|p| p.edited.is_some() && p.develop.light.brightness == 20.0), "dated at the import, with its settings");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Capture One catalog is the only source of its photos: a sidecar next to an original (another editor's rating,
+    /// title and develop settings) reaches nothing, however the catalog is imported, and no line about sidecars that
+    /// differ from the catalog is made.
+    #[test]
+    fn a_capture_one_import_reads_no_xmp_sidecar() {
+        let dir = std::env::temp_dir().join(format!("c1-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Originals")).unwrap();
+        std::fs::write(dir.join("Originals").join("a.NEF"), b"original").unwrap();
+        // what another editor wrote: a rating, a title and a creator, and develop settings
+        std::fs::write(
+            dir.join("Originals").join("a.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""
+ xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+ xmp:Rating="5" crs:Exposure2012="+1.50" crs:HasSettings="True"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">Sidecar title</rdf:li></rdf:Alt></dc:title>
+ <dc:creator><rdf:Seq><rdf:li>Sidecar creator</rdf:li></rdf:Seq></dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(
+            &db,
+            sqlite(&[
+                ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZISRELATIVE": 1, "ZRELATIVEPATH": "./Originals"})]),
+                (
+                    "ZIMAGE",
+                    vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                        "ZCAMERA_MAKE": "EXAMPLE CORP", "ZCAMERA_MODEL": "EXAMPLE X1"})],
+                ),
+                ("ZVARIANT", vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "a", "ZADJUSTMENTLAYER": 101})]),
+                ("ZVARIANTMETADATA", vec![json!({"Z_PK": 1, "ZLAYER": 101, "ZBASIC_RATING": 2})]),
+                (
+                    "ZENTITIES",
+                    vec![
+                        json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}),
+                        json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"}),
+                        json!({"Z_ENT": 19, "ZNAME": "VariantStyleLayer"}),
+                        json!({"Z_ENT": 23, "ZNAME": "LocalAdjustmentsLayer"}),
+                    ],
+                ),
+                ("ZVARIANTLAYER", vec![layer(1, 18, 7, json!({"ZBRIGHTNESS": 0})), layer(2, 17, 7, json!({"ZBRIGHTNESS": 10}))]),
+            ]),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(std::sync::Arc::new(|_: &str| {
+            Ok(crate::media::ProbeInfo {
+                format: "NEF".into(),
+                width: 20,
+                height: 10,
+                file_size: 8,
+                content_hash: Some("hash".into()),
+                kind: lcc_catalog::MediaKind::Raw,
+                ..Default::default()
+            })
+        }));
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let p = s.catalog.photos().next().unwrap();
+        assert_eq!(p.rating, 2, "the catalog's rating, not the sidecar's");
+        assert_eq!((p.develop.light.exposure, p.develop.light.brightness), (0.0, 20.0), "the catalog's settings only");
+        let meta = serde_json::to_string(&p.meta).unwrap();
+        assert!(!meta.contains("Sidecar title") && !meta.contains("Sidecar creator"), "{meta}");
+        assert_eq!(report["sidecarsDisagree"], 0, "{report}");
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!warnings.iter().any(|w| w.contains("sidecar") || w.contains("edit time")), "{warnings:?}");
+        assert!(p.edited.is_some(), "a photo with settings is dated at the import");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A catalog of one image `a.NEF` (a raw on a drive that isn't there) with the variants, their metadata and layers
+    /// given. A variant row names its metadata layer in `ZADJUSTMENTLAYER`.
+    fn variants_catalog(variants: Vec<Value>, metadata: Vec<Value>, layers: Vec<Value>) -> Vec<u8> {
+        sqlite(&[
+            ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"})]),
+            (
+                "ZIMAGE",
+                vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                    "ZCAMERA_MAKE": "EXAMPLE CORP", "ZCAMERA_MODEL": "EXAMPLE X1"})],
+            ),
+            ("ZVARIANT", variants),
+            ("ZVARIANTMETADATA", metadata),
+            (
+                "ZENTITIES",
+                vec![
+                    json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}),
+                    json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"}),
+                    json!({"Z_ENT": 19, "ZNAME": "VariantStyleLayer"}),
+                    json!({"Z_ENT": 23, "ZNAME": "LocalAdjustmentsLayer"}),
+                ],
+            ),
+            ("ZVARIANTLAYER", layers),
+        ])
+    }
+
+    /// A further variant of an image is a photo of its own: it starts from the camera's defaults and its own variant's
+    /// settings, not from its master's edits, edit date, rating, label or keywords.
+    #[test]
+    fn a_further_variant_does_not_inherit_its_masters_settings() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        base_curve::install_library(vec![("base:Example-Auto".to_string(), curve, hash)]);
+        let dir = std::env::temp_dir().join(format!("c1-variants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let default = |pk: i64, variant: i64| layer(pk, 18, variant, json!({"ZEXPOSURE": 0, "ZBRIGHTNESS": 0, "ZFILMCURVE": "Example-Auto.fcrv"}));
+        let variant =
+            |pk: i64, metadata_layer: i64| json!({"Z_PK": pk, "ZIMAGE": 1, "ZVARIANTUUID": format!("v{pk}"), "ZADJUSTMENTLAYER": metadata_layer});
+        std::fs::write(
+            &db,
+            variants_catalog(
+                // 7 is the master, 8 a variant with nothing of its own, 9 one with a Brightness edit of its own
+                vec![variant(7, 101), variant(8, 102), variant(9, 103)],
+                vec![
+                    json!({"Z_PK": 1, "ZLAYER": 101, "ZBASIC_RATING": 5, "ZCOLOR_TAG_INDEX": 1, "ZCONTENT_KEYWORDS": "Master|Keyword"}),
+                    json!({"Z_PK": 2, "ZLAYER": 102, "ZBASIC_RATING": 2, "ZCOLOR_TAG_INDEX": 4}),
+                    json!({"Z_PK": 3, "ZLAYER": 103, "ZBASIC_RATING": 0, "ZCONTENT_KEYWORDS": "Own"}),
+                ],
+                vec![
+                    default(1, 7),
+                    layer(2, 17, 7, json!({"ZEXPOSURE": 2.0, "ZBRIGHTNESS": 10})),
+                    default(3, 8),
+                    default(4, 9),
+                    layer(5, 17, 9, json!({"ZBRIGHTNESS": 5})),
+                ],
+            ),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let by_id = |id: i64| {
+            let pk = report["mapping"][id.to_string()].as_u64().unwrap();
+            s.catalog.photo(lcc_catalog::PhotoId(pk)).unwrap().clone()
+        };
+        let (master, plain, edited) = (by_id(7), by_id(8), by_id(9));
+        assert!(master.copy_of.is_none() && plain.copy_of == Some(master.id) && edited.copy_of == Some(master.id));
+        // the master: its own edits and metadata
+        assert_eq!((master.develop.light.exposure, master.develop.light.brightness), (2.0, 20.0));
+        assert!(master.is_edited() && master.edited.is_some());
+        assert_eq!((master.rating, master.label), (5, Some(lcc_catalog::ColorLabel::Red)));
+        assert_eq!(master.meta.keywords, ["Master|Keyword"]);
+        // a variant with nothing of its own: the camera's own curve and colour as its baseline, no edit, no exposure
+        assert_eq!((plain.develop.light.exposure, plain.develop.light.brightness), (0.0, 0.0), "the master's edits stay with the master");
+        assert_eq!((plain.develop.profile.camera.as_str(), plain.develop.profile.base_curve.as_str()), ("lc", "base:Example-Auto"));
+        assert!(!plain.is_edited(), "a curve-only copy is unedited, like a curve-only master");
+        assert_eq!(plain.import_look.as_deref(), Some(&*plain.develop));
+        assert!(plain.history.is_empty() && plain.versions.is_empty());
+        assert_eq!((plain.rating, plain.label), (2, Some(lcc_catalog::ColorLabel::Green)), "its own rating and label");
+        assert!(plain.meta.keywords.is_empty(), "the master's keywords are the master's: {:?}", plain.meta.keywords);
+        // a variant with an edit of its own: only that edit, on the same baseline
+        assert_eq!((edited.develop.light.exposure, edited.develop.light.brightness), (0.0, 10.0));
+        assert!(edited.is_edited());
+        assert_eq!(edited.develop.profile.base_curve, "base:Example-Auto");
+        assert_eq!((edited.rating, edited.label), (0, None));
+        assert_eq!(edited.meta.keywords, ["Own"]);
+        base_curve::install_library(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two catalog images that point to the same original share one record: the line says so, and the record keeps
+    /// the settings of the last of them.
+    #[test]
+    fn images_that_share_an_original_are_reported() {
+        let dir = std::env::temp_dir().join(format!("c1-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Originals")).unwrap();
+        std::fs::write(dir.join("Originals").join("a.NEF"), b"original").unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let photo = |pk: i64| {
+            json!({"Z_PK": pk, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                "ZCAMERA_MAKE": "EXAMPLE CORP", "ZCAMERA_MODEL": "EXAMPLE X1"})
+        };
+        std::fs::write(
+            &db,
+            sqlite(&[
+                ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZISRELATIVE": 1, "ZRELATIVEPATH": "./Originals"})]),
+                ("ZIMAGE", vec![photo(1), photo(2)]),
+                ("ZVARIANT", vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "a"}), json!({"Z_PK": 8, "ZIMAGE": 2, "ZVARIANTUUID": "b"})]),
+                (
+                    "ZENTITIES",
+                    vec![
+                        json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}),
+                        json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"}),
+                        json!({"Z_ENT": 19, "ZNAME": "VariantStyleLayer"}),
+                        json!({"Z_ENT": 23, "ZNAME": "LocalAdjustmentsLayer"}),
+                    ],
+                ),
+                (
+                    "ZVARIANTLAYER",
+                    vec![
+                        layer(1, 18, 7, json!({"ZBRIGHTNESS": 0})),
+                        layer(2, 17, 7, json!({"ZBRIGHTNESS": 10})),
+                        layer(3, 18, 8, json!({"ZBRIGHTNESS": 0})),
+                        layer(4, 17, 8, json!({"ZBRIGHTNESS": 20})),
+                    ],
+                ),
+            ]),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(std::sync::Arc::new(|_: &str| {
+            Ok(crate::media::ProbeInfo {
+                format: "NEF".into(),
+                width: 20,
+                height: 10,
+                file_size: 8,
+                content_hash: Some("hash".into()),
+                kind: lcc_catalog::MediaKind::Raw,
+                ..Default::default()
+            })
+        }));
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings: Vec<&str> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(s.catalog.photos().count(), 1, "one original, one record");
+        assert_eq!(s.catalog.photos().next().unwrap().develop.light.brightness, 40.0, "the last image's settings");
+        let line = "Capture One: 1 catalog image(s) point to the same original as an earlier image and were put on its record; the record keeps the \
+                    settings of the last image that points to it";
+        assert!(warnings.contains(&line), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,7 +26,7 @@ Fixes #
 
 ## How it was checked
 
-- [ ] `cargo xtask ci --fast`, `cargo xtask sil` and `cargo test -p` for the touched crates pass on this branch, up to
+- [ ] `cargo xtask ci --quick`, `cargo xtask sil` and `cargo test -p` for the touched crates pass on this branch, up to
       date with `staging` (merged in, not rebased)
 - [ ] A test that fails without this change (for a crash fix: a hostile-input check that the bad input gives an
       error, not a panic)
@@ -67,7 +67,7 @@ Fixes #
       free in `docs/library-shortcuts.md`
 - [ ] The feature's rows in `docs/parity-checklist.md` and its entry in `docs/gaps.md` are updated, honestly (🟡 when
       it is partial), in the same commit
-- [ ] User-visible change: the manual is updated in the same commit (`docs/manual-site/`, `docs/manual/`; pages: ______),
+- [ ] User-visible change: the manual is updated in the same commit (`docs/manual-site/`; pages: ______),
       and screenshots it made stale are retaken or marked `<NeedsImage>` — or this changes nothing a user sees
 - [ ] New code has a caller: no command, module or setting that nothing reaches yet
 - [ ] Every new image, icon or other asset has its entry in `assets/ATTRIBUTION.md`; no font or media files added

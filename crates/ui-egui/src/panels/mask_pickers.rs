@@ -4,6 +4,7 @@
 //!
 //! Behaviour ported from OneSlips' fork (`smart_people.rs`), drawn in the app's own widgets.
 
+use crate::popup_typeahead::PopupItems;
 use lcc_catalog::PhotoId;
 use serde_json::json;
 
@@ -56,7 +57,7 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     };
     let mut names: Vec<Option<String>> = Vec::new();
     ui.horizontal_wrapped(|ui| {
-        let r = ui.selectable_label(person == 0, tr("Everyone"));
+        let r = ui.pick_label(person == 0, tr("Everyone"));
         register(ui.ctx(), "maskPeople:person:0", r.rect);
         if r.clicked() {
             person = 0;
@@ -76,7 +77,7 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
                 Some(name) => name,
                 None => crate::i18n::tr_format!("Person {n}", n = n),
             };
-            let r = ui.selectable_label(person == k, label);
+            let r = ui.pick_label(person == k, label);
             register(ui.ctx(), format!("maskPeople:person:{n}"), r.rect);
             if r.clicked() {
                 person = k;

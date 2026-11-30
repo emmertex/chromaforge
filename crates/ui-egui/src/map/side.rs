@@ -2,6 +2,7 @@
 //! geocoding, tile cache); the background jobs they start.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Rect, RichText};
 use serde_json::{Value, json};
 
@@ -236,7 +237,7 @@ pub fn bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let current = app.map.filter.clone();
     for (key, label) in [("visible", "Visible on Map"), ("tagged", "Tagged"), ("untagged", "Untagged"), ("all", "None")] {
         let on = current.key() == key;
-        let b = ui.selectable_label(on, tr(label));
+        let b = ui.pick_label(on, tr(label));
         register(ui.ctx(), format!("map:filter:{key}"), b.rect);
         if b.clicked() {
             let _ = app.run("map.filter", json!({"filter": key}));
@@ -249,7 +250,7 @@ pub fn bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     };
     egui::ComboBox::from_id_salt("map-filter-location").selected_text(shown).width(130.0).show_ui(ui, |ui| {
         for n in &names {
-            if ui.selectable_label(current == LocationFilter::Location(n.clone()), n).clicked() {
+            if ui.pick_label(current == LocationFilter::Location(n.clone()), n).clicked() {
                 let _ = app.run("map.filter", json!({"filter": format!("location:{n}")}));
             }
         }
@@ -311,7 +312,7 @@ fn location_matches(app: &mut LccApp, ui: &mut egui::Ui, search: Rect) {
                 egui::ScrollArea::vertical().min_scrolled_height(tall).max_height(tall).show(ui, |ui| {
                     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                         for name in &names {
-                            let b = ui.selectable_label(false, name);
+                            let b = ui.pick_label(false, name);
                             register(ui.ctx(), format!("map:searchMatch:{name}"), b.rect);
                             if b.clicked() {
                                 go_to_location(app, name);
@@ -321,7 +322,7 @@ fn location_matches(app: &mut LccApp, ui: &mut egui::Ui, search: Rect) {
                         if app.map.prefs.online_consent {
                             ui.separator();
                             let q = app.map.search.trim().to_string();
-                            let b = ui.selectable_label(false, crate::i18n::tr_format!("Search online for “{q}”…", q = q));
+                            let b = ui.pick_label(false, crate::i18n::tr_format!("Search online for “{q}”…", q = q));
                             register(ui.ctx(), "map:searchOnline", b.rect);
                             if b.clicked()
                                 && let Err(e) = search_online(app, &q)
@@ -421,7 +422,7 @@ fn style_section(app: &mut LccApp, ui: &mut egui::Ui) {
         let cur = app.map.server();
         egui::ComboBox::from_id_salt("map-style").selected_text(cur.name.clone()).width(240.0).show_ui(ui, |ui| {
             for s in &servers {
-                if ui.selectable_label(s.id == cur.id, &s.name).clicked() {
+                if ui.pick_label(s.id == cur.id, &s.name).clicked() {
                     let _ = app.run("map.style", json!({"id": s.id}));
                 }
             }
