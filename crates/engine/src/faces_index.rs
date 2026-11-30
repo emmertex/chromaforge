@@ -773,6 +773,8 @@ pub(crate) struct FacesState {
     /// What the named faces suggest for the library's unnamed faces, judged across the whole library rather than the
     /// page `faces.unnamed` lists (issue #1365).
     pub suggestions: crate::face_suggestions::Scan,
+    /// Cached catalog-wide unknown-face grouping.
+    pub clusters: crate::faces_cluster::Clusters,
 }
 
 impl FacesState {
@@ -799,6 +801,7 @@ impl FacesState {
         self.task = None;
         self.peak = 0;
         self.suggestions = Default::default();
+        self.clusters = Default::default();
         self.epoch = self.epoch.wrapping_add(1);
     }
 

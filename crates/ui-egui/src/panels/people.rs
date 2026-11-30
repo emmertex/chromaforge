@@ -307,7 +307,7 @@ struct UnknownSection {
 fn unknown_sections(faces: &[UnnamedFace]) -> Vec<UnknownSection> {
     let mut sections: Vec<UnknownSection> = Vec::new();
     for range in unknown_clusters(faces) {
-        if range.len() > 1 {
+        if faces.get(range.start).is_some_and(|face| face.group.is_some()) {
             sections.push(UnknownSection { grouped: true, indices: range.collect() });
         } else if let Some(last) = sections.last_mut().filter(|section| !section.grouped) {
             last.indices.extend(range);
@@ -344,7 +344,12 @@ pub(super) fn clustered_face_grid(app: &mut LccApp, ui: &mut egui::Ui, visible: 
         if top + SECTION_H + rows as f32 * step + PAD < viewport.top() || top > viewport.bottom() {
             continue;
         }
-        let selected = section.indices.iter().filter_map(|i| visible.get(*i)).all(|face| app.ui.unnamed_selected.contains(&(face.photo, face.index)));
+        let keys = if section.grouped {
+            section.indices.first().and_then(|i| visible.get(*i)).map(|face| super::unnamed::group_keys(app, visible, face)).unwrap_or_default()
+        } else {
+            section.indices.iter().filter_map(|i| visible.get(*i)).map(|face| (face.photo, face.index)).collect()
+        };
+        let selected = !keys.is_empty() && keys.iter().all(|key| app.ui.unnamed_selected.contains(key));
         let title = if section.grouped {
             crate::i18n::tr_format!("Unknown group {}", group_number).to_string()
         } else {
@@ -358,9 +363,8 @@ pub(super) fn clustered_face_grid(app: &mut LccApp, ui: &mut egui::Ui, visible: 
         };
         let rect = Rect::from_min_size(pos2(area.left(), area.top() + top), vec2(width, SECTION_H));
         let action = Some((label, format!("unnamed:selectGroup:{number}")));
-        if heading(ui, rect, &Heading { title: &title, count: section.indices.len(), note, action }).is_some() {
-            for face in section.indices.iter().filter_map(|i| visible.get(*i)) {
-                let key = (face.photo, face.index);
+        if heading(ui, rect, &Heading { title: &title, count: keys.len(), note, action }).is_some() {
+            for key in keys {
                 if selected {
                     app.ui.unnamed_selected.remove(&key);
                 } else {
@@ -521,7 +525,7 @@ fn unknown(app: &mut LccApp, ui: &mut egui::Ui) {
             let response = ui.selectable_value(&mut app.ui.unnamed_cluster_offset, value, crate::i18n::tr(label));
             register(ui.ctx(), format!("unnamed:grouping:{value}"), response.rect);
             if response.changed() {
-                app.caches.unnamed = None;
+                super::unnamed::invalidate(app);
                 app.ui.unnamed_anchor = None;
             }
         }
@@ -548,17 +552,18 @@ fn unknown(app: &mut LccApp, ui: &mut egui::Ui) {
             };
             if let Some(offset) = target {
                 app.ui.unnamed_page_offset = offset;
-                app.ui.unnamed_selected.clear();
                 app.ui.unnamed_anchor = None;
-                app.caches.unnamed = None;
+                super::unnamed::invalidate(app);
                 ui.ctx().request_repaint();
             }
         });
-        ui.label(crate::i18n::tr("Groups are compared within each page; similar faces on other pages are not included."));
+        ui.label(crate::i18n::tr("Groups use faces across the current library filter; selecting a group includes its faces on other pages."));
     }
     // what this category is (and why it is empty), in the UI's language
     let tr = crate::i18n::tr;
-    let note = if !list.ready && list.faces.is_empty() {
+    let note = if list.clustering {
+        tr("Grouping faces across the library in the background…").to_string()
+    } else if !list.ready && list.faces.is_empty() {
         tr("Turn on face recognition in Settings ▸ Faces to find the faces in your photos.").to_string()
     } else if faces.is_empty() && list.total > 0 {
         tr("No face here is unknown: the rest are named or suggested as someone (see Suggested).").to_string()
@@ -707,7 +712,18 @@ mod tests {
     }
 
     fn listing(faces: Vec<UnnamedFace>) -> Unnamed {
-        Unnamed { total: faces.len(), offset: 0, faces, ordered: true, ready: true, groups: Vec::new(), rejected: 0, scan: None }
+        Unnamed {
+            total: faces.len(),
+            offset: 0,
+            clustering: false,
+            cluster_members: Vec::new(),
+            faces,
+            ordered: true,
+            ready: true,
+            groups: Vec::new(),
+            rejected: 0,
+            scan: None,
+        }
     }
 
     #[test]

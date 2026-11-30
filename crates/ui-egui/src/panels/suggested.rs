@@ -481,7 +481,18 @@ mod tests {
     }
 
     fn listing(faces: Vec<UnnamedFace>) -> Unnamed {
-        Unnamed { total: faces.len(), offset: 0, faces, ordered: true, ready: true, groups: Vec::new(), rejected: 0, scan: None }
+        Unnamed {
+            total: faces.len(),
+            offset: 0,
+            clustering: false,
+            cluster_members: Vec::new(),
+            faces,
+            ordered: true,
+            ready: true,
+            groups: Vec::new(),
+            rejected: 0,
+            scan: None,
+        }
     }
 
     /// Issue #1050: the groups hold the suggested faces under the person suggested, the most faces first and one

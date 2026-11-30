@@ -44,7 +44,6 @@ pub struct SuggestionGroup {
     /// How many faces the library has for this person within the filter (`faces.len()`, a face never in two), which
     /// can be more than the listed page holds (issue #1365).
     pub total: usize,
-    pub offset: usize,
     pub faces: Vec<UnnamedFace>,
 }
 
@@ -65,6 +64,11 @@ pub struct Scan {
 pub struct Unnamed {
     /// Unnamed faces in the library (more than are listed when the list was cut).
     pub total: usize,
+    pub offset: usize,
+    /// Whether the catalog-wide grouping worker is still running.
+    pub clustering: bool,
+    /// Complete members of the groups represented on this page.
+    pub cluster_members: Vec<UnnamedFace>,
     pub faces: Vec<UnnamedFace>,
     /// Look-alikes are next to each other.
     pub ordered: bool,
@@ -140,6 +144,8 @@ pub fn parse(v: &Value) -> Unnamed {
     Unnamed {
         total: count(&v["total"]),
         offset: count(&v["offset"]),
+        clustering: v["clustering"] == true,
+        cluster_members: v["clusterMembers"].as_array().map(|a| a.iter().filter_map(|f| face_of(f, None)).collect()).unwrap_or_default(),
         faces: v["faces"].as_array().map(|a| a.iter().filter_map(|face| face_of(face, None)).collect()).unwrap_or_default(),
         ordered: v["ordered"] == true,
         ready: v["ready"] == true,
@@ -155,6 +161,13 @@ const SCANNING_SECS: f64 = 0.3;
 /// The engine supports up to 3,000 faces per listing; previews remain viewport-virtualized.
 pub(super) const PEOPLE_FACE_LIMIT: usize = 3000;
 
+/// Force a refresh without throwing away the boxes of faces selected on another page.
+pub(crate) fn invalidate(app: &mut LccApp) {
+    if let Some(entry) = app.caches.unnamed.as_mut() {
+        entry.0 = !app.session.catalog.revision;
+    }
+}
+
 /// The unnamed faces, asked for again only when the catalog changed, or (while the scan runs and learns more faces) at
 /// most every few seconds, since putting look-alikes together looks at every pair. While the engine is still judging
 /// the library for suggestions it is asked again every [`SCANNING_SECS`], so the Suggested faces fill in as it goes.
@@ -163,20 +176,32 @@ pub fn faces(app: &mut LccApp, now: f64) -> Arc<Unnamed> {
     let (rev, indexed, epoch) = (app.session.catalog.revision, app.caches.faces_indexed, app.caches.faces_epoch);
     if let Some((r, i, e, at, list)) = &app.caches.unnamed {
         // while the engine is still judging, its answer changes without the catalog or the index changing
-        let anyway = if list.scan.is_some_and(|s| !s.complete) { now - *at < SCANNING_SECS } else { *i == indexed || now - *at < 3.0 };
+        let anyway =
+            if list.clustering || list.scan.is_some_and(|s| !s.complete) { now - *at < SCANNING_SECS } else { *i == indexed || now - *at < 3.0 };
         if *r == rev && *e == epoch && anyway {
             return list.clone();
         }
     }
-    let v = app.session.execute("faces.unnamed", &json!({"scope": "filter", "bySuggestion": true, "limit": PEOPLE_FACE_LIMIT, "offset": app.ui.unnamed_page_offset, "clusterOffset": f64::from(app.ui.unnamed_cluster_offset.clamp(-20, 20)) / 100.0})).unwrap_or(Value::Null);
+    let selected: Vec<_> = app.ui.unnamed_selected.iter().copied().collect();
+    let retained = selection_snapshot(app, &selected).unwrap_or_default();
+    let v = app.session.execute("faces.unnamed", &json!({"scope": "filter", "bySuggestion": true, "limit": PEOPLE_FACE_LIMIT, "offset": app.ui.unnamed_page_offset, "retainFaces": retained, "clusterOffset": f64::from(app.ui.unnamed_cluster_offset.clamp(-20, 20)) / 100.0})).unwrap_or(Value::Null);
     let list = Arc::new(parse(&v));
     app.ui.unnamed_page_offset = list.offset;
     // what was selected and has since been named (or removed) is no longer selected; nor is a decision about a face
     // that has left the list (a confirmed one is named by now, and the name is what keeps it out). A suggested face
     // may be under Suggested without being on the listed page, so its decisions are kept by the groups too.
-    let present: std::collections::HashSet<(u64, usize)> = list.faces.iter().map(|f| (f.photo, f.index)).collect();
+    let present: std::collections::HashSet<(u64, usize)> = list.faces.iter().chain(&list.cluster_members).map(|f| (f.photo, f.index)).collect();
     let suggested: std::collections::HashSet<(u64, usize)> = list.groups.iter().flat_map(|g| g.faces.iter().map(|f| (f.photo, f.index))).collect();
-    app.ui.unnamed_selected.retain(|k| present.contains(k) || suggested.contains(k));
+    let snapshots: std::collections::HashMap<(u64, usize), lcc_geom::Rect> =
+        retained.iter().filter_map(|v| Some(((v["photo"].as_u64()?, usize::try_from(v["index"].as_u64()?).ok()?), rect_of(&v["rect"])?))).collect();
+    let current: std::collections::HashMap<(u64, usize), lcc_geom::Rect> = list
+        .faces
+        .iter()
+        .chain(&list.cluster_members)
+        .chain(list.groups.iter().flat_map(|group| group.faces.iter()))
+        .map(|face| ((face.photo, face.index), face.rect))
+        .collect();
+    app.ui.unnamed_selected.retain(|key| snapshots.get(key).is_some_and(|rect| current.get(key) == Some(rect)));
     app.ui.confirmed_suggestions.retain(|k| present.contains(k) || suggested.contains(k));
     app.ui.rejected_suggestions.retain(|k| present.contains(k) || suggested.contains(k));
     app.caches.unnamed = Some((rev, indexed, epoch, now, list.clone()));
@@ -186,7 +211,7 @@ pub fn faces(app: &mut LccApp, now: f64) -> Arc<Unnamed> {
 /// The engine is still judging faces for suggestions: ask for a frame soon, so [`faces`] asks it again and the
 /// Suggested faces (and the progress beside them) catch up while it works.
 pub fn keep_scanning(ui: &egui::Ui, list: &Unnamed) {
-    if list.scan.is_some_and(|s| !s.complete) {
+    if list.clustering || list.scan.is_some_and(|s| !s.complete) {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(SCANNING_SECS));
     }
 }
@@ -220,6 +245,7 @@ pub(super) fn selection_snapshot(app: &LccApp, faces: &[(u64, usize)]) -> Result
     let mut found: Vec<_> = list
         .faces
         .iter()
+        .chain(list.cluster_members.iter())
         .chain(list.groups.iter().flat_map(|group| group.faces.iter()))
         .filter(|face| wanted.contains(&(face.photo, face.index)))
         .map(|face| (face.photo, face.index, face.rect))
@@ -426,7 +452,7 @@ pub fn tile(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], i: usi
         click(app, visible, i, shift);
     }
     // its look-alikes, selected at once to be named or ignored together (#259); or this face, ignored
-    let alikes = look_alikes(visible, f);
+    let alikes = group_keys(app, visible, f);
     crate::widgets::context_menu(&resp, |ui| {
         let n = alikes.len();
         let label = crate::i18n::tr_format!("Select {n} look-alikes", n = n);
@@ -475,6 +501,29 @@ pub fn tile(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], i: usi
 /// selection) in place of the whole unnamed list.
 pub fn tile_at(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], i: usize, r: Rect, ppp: f32) {
     let _ = tile(app, ui, visible, i, r, ppp);
+}
+
+/// Resolve the complete group snapshot, including faces outside the current display page.
+pub(super) fn group_keys(app: &LccApp, visible: &[UnnamedFace], face: &UnnamedFace) -> Vec<(u64, usize)> {
+    if let Some(group) = face.group
+        && let Some((_, _, _, _, list)) = &app.caches.unnamed
+    {
+        let mut members: Vec<_> = list
+            .cluster_members
+            .iter()
+            .filter(|f| f.group == Some(group))
+            .map(|f| (f.photo, f.index))
+            .filter(|key| !app.ui.confirmed_suggestions.contains(key))
+            .collect();
+        let key = (face.photo, face.index);
+        if !members.is_empty() {
+            if !members.contains(&key) {
+                members.push(key);
+            }
+            return members;
+        }
+    }
+    look_alikes(visible, face)
 }
 
 /// The faces in `f`'s look-alike group (`f` among them), or just `f` when it has none yet.

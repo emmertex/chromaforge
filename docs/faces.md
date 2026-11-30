@@ -401,7 +401,7 @@ does a person's page.
 
 - **Unknown**: every face nobody has named and no name is suggested for, as cropped pictures. With recognition running,
   faces that look alike appear under numbered **Unknown group** headings, each with a face count and a **Select group**
-  button (put in order by looking at every pair, for up to the first 3,000 embedded faces). Faces without a displayed
+  button. The current library filter is grouped in the background using all available embeddings. Faces without a displayed
   match appear under **Other unknown faces**. To name a group: select it, then click any outliers to deselect them
   (Shift-click selects a range, **Select all** takes every face listed),
   type a name in the bar that appears (people already named complete as you type), press Enter: all of them are named at
@@ -410,8 +410,9 @@ does a person's page.
   deselect them before naming or ignoring. **Remove from similarity groups** keeps an outlier separate across sessions;
   use **Restore automatic grouping** on that face or the Undo toast to reverse the decision. **Loose / Balanced / Strict** adjusts the grouping threshold relative to the
   active recognition model by −0.10 / 0 / +0.10; it does not change recognition's suggestion threshold. Grouping is a
-  preview, not a permanent identity decision. The list pages through up to 3,000 unnamed faces at a time in catalog order;
-  groups compare only faces within the current page, so a group and its selection do not include similar faces on other pages.
+  preview, not a permanent identity decision. The list displays up to 3,000 faces per page, but groups and group selection
+  include matching faces on other pages. Review all group members before naming or ignoring them. Grouping compares each
+  face with group representatives, not every possible pair; it is heuristic and can take time on a very large library.
 - **Suggested**: the faces recognition has matched to a person, each person's faces under their own name, so one person's
   suggestions are reviewed together. See [Suggested faces](#suggested-faces).
 - **Confirmed**: a card for each named person (their face, with the number of photos they are in on the picture).

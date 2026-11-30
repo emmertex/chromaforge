@@ -70,6 +70,8 @@ pub mod face_download;
 mod face_suggestions;
 pub mod face_tiles;
 #[cfg(not(target_arch = "wasm32"))]
+mod faces_cluster;
+#[cfg(not(target_arch = "wasm32"))]
 mod faces_index;
 #[cfg(not(target_arch = "wasm32"))]
 mod faces_worker;

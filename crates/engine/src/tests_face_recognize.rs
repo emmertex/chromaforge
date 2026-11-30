@@ -217,7 +217,7 @@ fn naming_one_face_or_many_is_one_undo_step_and_makes_them_yours() {
         json!({"faces": [{"photo": 987_654, "index": 0}], "name": "x"}),
         json!({"faces": [{"photo": a.0, "index": 0}], "name": 7}),
         json!({"faces": [{"photo": a.0, "index": 0}], "name": "bad\u{7}name"}),
-        json!({"faces": vec![json!({"photo": a.0, "index": 0}); 5001], "name": "x"}),
+        json!({"faces": vec![json!({"photo": a.0, "index": 0}); 100_001], "name": "x"}),
     ] {
         assert!(s.execute("faces.nameFaces", &bad).is_err(), "{bad}");
     }
@@ -489,6 +489,19 @@ fn unit64(parts: &[(usize, f32)]) -> Vec<f32> {
     v.iter().map(|x| x / n).collect()
 }
 
+/// Wait for the background grouping worker; queries may initially return an ungrouped page.
+fn clustered(s: &mut Session, params: Value) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let result = s.execute("faces.unnamed", &params).unwrap();
+        if result["clustering"] != true {
+            return result;
+        }
+        assert!(std::time::Instant::now() < deadline, "grouping did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_suggest() {
     let d = temp("unnamed");
@@ -507,7 +520,7 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     put(&mut s, b, 0.5, unit64(&[(1, 0.98), (2, 0.2)])); // like Bob
     put(&mut s, c, 0.3, unit64(&[(0, 0.95), (3, 0.3)])); // like Ann
     // (a's last face, at 0.7, is not embedded yet)
-    let r = s.execute("faces.unnamed", &json!({})).unwrap();
+    let r = clustered(&mut s, json!({}));
     assert_eq!((r["total"].clone(), r["ordered"].clone(), r["ready"].clone()), (json!(5), json!(true), json!(true)), "{r}");
     let faces = r["faces"].as_array().unwrap();
     let at = |f: &Value| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap());
@@ -951,7 +964,7 @@ fn face_review_queue_and_actions_remain_accessible_when_background_scan_is_off()
 
     // 5. Unnamed faces list and loupe hints (`faces.suggest {budgetMs: 0}`) still provide suggestions without loading ONNX
     s.execute("edit.undo", &json!({})).unwrap(); // restore ignored face
-    let unnamed_res = s.execute("faces.unnamed", &json!({})).unwrap();
+    let unnamed_res = clustered(&mut s, json!({}));
     assert_eq!(unnamed_res["ready"], true);
     assert_eq!(unnamed_res["ordered"], true);
     let suggestion = unnamed_res["faces"].as_array().unwrap().iter().find(|f| f["photo"] == b.0 && f["index"] == 0).unwrap();
@@ -1395,11 +1408,39 @@ fn grouping_includes_embedded_faces_beyond_the_old_limit() {
     for face in &regions {
         s.faces.index.insert(id.0, &face.rect, vector.clone());
     }
-    let result = s.execute("faces.unnamed", &json!({"limit": 3000})).unwrap();
+    let result = clustered(&mut s, json!({"limit": 3000}));
     let faces = result["faces"].as_array().unwrap();
     assert_eq!(faces.len(), 1501);
     let group = faces[0]["group"].as_u64().unwrap();
     assert!(faces.iter().all(|face| face["group"] == group), "all embedded faces belong to the same group");
+}
+
+#[test]
+fn grouping_and_group_selection_include_members_beyond_the_page() {
+    let d = temp("cluster-cross-page");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (id, _) = two_photos(&s);
+    let regions: Vec<_> = (0..650).map(|i| region(i as f64 / 10_000.0, None)).collect();
+    set_regions(&mut s, id, regions.clone());
+    for face in &regions {
+        s.faces.index.insert(id.0, &face.rect, unit64(&[(0, 1.0)]));
+    }
+    let first = clustered(&mut s, json!({"limit": 600}));
+    let second = clustered(&mut s, json!({"limit": 600, "offset": 600}));
+    assert_eq!(first["faces"].as_array().unwrap().len(), 600);
+    assert_eq!(second["faces"].as_array().unwrap().len(), 50);
+    assert_eq!(first["faces"][0]["group"], second["faces"][0]["group"]);
+    let members = first["clusterMembers"].as_array().unwrap();
+    assert_eq!(members.len(), 650);
+    assert!(members.iter().any(|face| face["index"] == 649));
+    let retained = json!([members[0].clone()]);
+    let next = clustered(&mut s, json!({"limit": 600, "offset": 600, "retainFaces": retained}));
+    assert!(next["clusterMembers"].as_array().unwrap().iter().any(|face| face["index"] == 0));
+    s.execute("faces.nameFaces", &json!({"faces": members, "name": "Alex"})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.regions.iter().all(|face| face.name.as_deref() == Some("Alex")));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.regions.iter().all(|face| face.name.is_none()));
 }
 
 #[test]
@@ -1484,15 +1525,15 @@ fn split_outlier_is_removed_from_group_and_can_be_restored() {
         s.faces.index.insert(id.0, &region.rect, unit64(&[(0, 1.0)]));
     }
     let selected = json!([{ "photo": id.0, "index": 1, "rect": b.rect }]);
-    let initial = s.execute("faces.unnamed", &json!({})).unwrap();
+    let initial = clustered(&mut s, json!({}));
     assert_eq!(initial["faces"][0]["group"], initial["faces"][1]["group"]);
     assert!(initial["faces"][0]["group"].is_number());
     s.execute("faces.splitUnknown", &json!({"faces": selected})).unwrap();
-    let split = s.execute("faces.unnamed", &json!({})).unwrap();
+    let split = clustered(&mut s, json!({}));
     let outlier = split["faces"].as_array().unwrap().iter().find(|f| f["index"] == 1).unwrap();
     assert_eq!(outlier["split"], true);
     assert!(outlier["group"].is_null());
     s.execute("faces.splitUnknown", &json!({"faces": selected, "split": false})).unwrap();
-    let again = s.execute("faces.unnamed", &json!({})).unwrap();
+    let again = clustered(&mut s, json!({}));
     assert_eq!(again["faces"][0]["group"], again["faces"][1]["group"]);
 }
