@@ -81,10 +81,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let mut cancel = false;
     let mut go = false;
-    if !egui::Popup::is_any_open(ctx)
-        && !ctx.egui_wants_keyboard_input()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
+    if crate::dialog_frame::esc_closes(false, app.text_focus, ctx) {
         cancel = true;
     }
     let t = Tokens::get(ctx);

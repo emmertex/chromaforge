@@ -265,6 +265,8 @@ mod tests_enhance_dialog;
 #[cfg(test)]
 mod tests_error_kinds;
 #[cfg(test)]
+mod tests_esc_in_fields;
+#[cfg(test)]
 mod tests_export_preview;
 #[cfg(test)]
 mod tests_filmstrip;
