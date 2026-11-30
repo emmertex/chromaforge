@@ -809,6 +809,7 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
                 .unwrap_or_default()
         }),
         detect_editors: Some(Box::new(editors::detect_editors)),
+        resolve_editor: Some(Box::new(editors::resolve)),
         storage_access: None,
         camera_roll: None,
         save_to_gallery: None,

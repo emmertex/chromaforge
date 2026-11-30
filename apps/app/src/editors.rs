@@ -28,6 +28,19 @@ pub fn check(app: &str) -> Result<(), String> {
     launcher(app).map(|_| ())
 }
 
+/// The program `app` names, as a plain command line the engine's launcher can start (issue
+/// #1315): PhotoCraft found where its installer put it, a named program as it is, a macOS
+/// application name kept for `open -a` (which takes the arguments with it). `None` = not a plain
+/// program for this host: the system default, the Flatpak (the host opener forwards its files) or
+/// PhotoCraft, which isn't there — [`open_with`] reports that.
+pub fn resolve(app: &str) -> Option<String> {
+    match launcher(app) {
+        Ok(Launcher::Program(p)) => Some(p.to_string_lossy().to_string()),
+        Ok(Launcher::MacApp(n)) => Some(n),
+        _ => None,
+    }
+}
+
 /// Open `path` in `app` (see [`check`]). Spawned, never waited for: the editor runs alongside.
 pub fn open_with(path: &str, app: &str) -> Result<(), String> {
     let mut c = match launcher(app)? {
@@ -654,6 +667,25 @@ mod tests {
             assert_eq!(named, Launcher::MacApp("/usr/bin/gimp".into()));
         } else {
             assert_eq!(named, Launcher::Program("/usr/bin/gimp".into()));
+        }
+    }
+
+    /// A named program resolves to what a plain command line starts (issue #1315): the program
+    /// itself, a macOS application name for `open -a`; the system default and the Flatpak are
+    /// None (the host opener starts those), and PhotoCraft resolves only when it is installed.
+    #[test]
+    fn resolve_names_a_startable_command() {
+        assert_eq!(resolve(""), None);
+        let gimp = resolve("/usr/bin/gimp");
+        if cfg!(target_os = "macos") {
+            assert_eq!(gimp.as_deref(), Some("/usr/bin/gimp"), "open -a takes the path");
+        } else {
+            assert_eq!(gimp.as_deref(), Some("/usr/bin/gimp"));
+        }
+        // PhotoCraft is found where its installer put it, or not at all; either way it never
+        // resolves to the bare name that a PATH-less start would need to find itself
+        if let Some(found) = resolve("photocraft") {
+            assert!(found != "photocraft", "{found}");
         }
     }
 }
