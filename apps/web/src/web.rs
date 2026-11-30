@@ -249,6 +249,8 @@ fn services(originals: Originals, backend: Option<Backend>, files: Files, frozen
         open_all_with: None,
         open_preset: None,
         check_editor: None,
+        pick_executable: None,
+        detect_editors: None,
         storage_access: None,
         camera_roll: None,
         save_to_gallery: None,
