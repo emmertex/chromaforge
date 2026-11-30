@@ -626,8 +626,13 @@ impl Painter {
             fn drop(&mut self) {
                 // Only submit an empty command buffer array if no commands were
                 // explicitly submitted.
-                if !self.commands_submitted {
-                    self.queue.submit([]);
+                if !self.commands_submitted
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.queue.submit([]);
+                    }))
+                    .is_err()
+                {
+                    log::error!("Queue::submit([]) panicked during RendererQueueGuard drop (device lost)");
                 }
             }
         }
@@ -737,6 +742,9 @@ impl Painter {
                 frame
             }
             other => {
+                if matches!(other, wgpu::CurrentSurfaceTexture::Lost) {
+                    render_queue_guard.commands_submitted = true;
+                }
                 match (*self.config.on_surface_status)(&other) {
                     SurfaceErrorAction::Reconfigure => {
                         Self::configure_surface(surface_state, render_state, &self.config.surface);
@@ -856,10 +864,20 @@ impl Painter {
             profiling::scope!("Queue::submit");
             // wgpu doesn't document where vsync can happen. Maybe here?
             let start = web_time::Instant::now();
-            render_state
-                .queue
-                .submit(core::iter::chain(user_cmd_bufs, [encoded]));
+            let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render_state
+                    .queue
+                    .submit(core::iter::chain(user_cmd_bufs, [encoded]));
+            }));
             vsync_sec += start.elapsed().as_secs_f32();
+            if submitted.is_err() {
+                log::error!("Queue::submit panicked (device lost)");
+                render_queue_guard.commands_submitted = true;
+                let _ = (*self.config.on_surface_status)(&wgpu::CurrentSurfaceTexture::Lost);
+                surface_state.needs_recreate = true;
+                self.context.request_repaint_of(viewport_id);
+                return vsync_sec;
+            }
         };
 
         // Ensure that the queue guard does not do unnecessary work when dropped
