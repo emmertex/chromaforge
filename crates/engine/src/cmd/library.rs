@@ -1504,8 +1504,12 @@ pub fn specs() -> Vec<CommandSpec> {
             select_by
         ),
         cmd!("library.selectNone", "Deselect All", ["Edit"], Some("Cmd+Shift+A"), "{}", always, |s, _| {
-            let a = s.selection.active;
-            s.selection = Selection { ids: a.into_iter().collect(), active: a };
+            // nothing selected and no active photo: the arrows then start again from the view's ends (F-66C0)
+            s.end_interaction()?;
+            s.selection = Selection::default();
+            s.all_selected = None;
+            s.active_mask = None;
+            s.active_spot = None;
             ok()
         }),
         cmd!(
