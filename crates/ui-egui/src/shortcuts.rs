@@ -1312,6 +1312,14 @@ mod tests {
     }
 
     #[test]
+    fn select_none_is_listed_as_cmd_d_in_the_classic_set() {
+        super::set_active(super::KeymapSet::Classic);
+        let h = library();
+        // the Edit menu's "Select None" item shows the key that works: Cmd+D, not the engine's declared Cmd+Shift+A
+        assert_eq!(super::shortcut_of(&h.app.ui.settings.keymap, "library.selectNone"), Some("Cmd+D"));
+    }
+
+    #[test]
     fn library_rating_labels_flags_and_undo() {
         use lcc_catalog::{ColorLabel, Flag, PhotoId};
         for view in [crate::state::ViewMode::PhotoGrid, crate::state::ViewMode::SquareGrid] {
