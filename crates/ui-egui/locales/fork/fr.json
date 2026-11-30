@@ -3397,6 +3397,7 @@
   "Update this one automatically": "Mettre à jour celui-ci automatiquement",
   "Update to Current Process Version": "Mettre à jour vers la version de traitement actuelle",
   "Update with Current Settings…": "Mettre à jour avec les réglages actuels…",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "Les mises à jour sont désactivées ({env}_DISABLE_UPDATES est défini) ; votre gestionnaire de paquets s’en charge.",
   "Updates the installed version": "Met à jour la version installée",
   "Updates…": "Mises à jour…",
   "Updating the DNG previews stopped unexpectedly": "La mise à jour des aperçus DNG s'est arrêtée de façon inattendue",

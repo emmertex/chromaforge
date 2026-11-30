@@ -3861,6 +3861,7 @@
   "Update this one automatically": "Uppdatera det här automatiskt",
   "Update to Current Process Version": "Uppdatera till aktuell processversion",
   "Update with Current Settings…": "Uppdatera med aktuella inställningar…",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "Uppdateringar är avstängda ({env}_DISABLE_UPDATES är satt); din pakethanterare sköter uppdateringar.",
   "Updates the installed version": "Uppdaterar den installerade versionen",
   "Updates…": "Uppdateringar…",
   "Updating the DNG previews stopped unexpectedly": "Uppdateringen av DNG-förhandsvisningarna avbröts oväntat",

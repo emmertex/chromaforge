@@ -381,7 +381,7 @@ pub struct Photo {
     /// twin the import found beside it (same name, same folder). The companion is not a photo of
     /// its own — no separate thumbnail, no second face scan, one set of metadata (this photo's) —
     /// and travels with the raw through Copy / Move and Rename. `None` for every other photo.
-    /// Catalog format 23.
+    /// Catalog format 24.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_jpeg: Option<String>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when

@@ -3598,6 +3598,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out);
     }
 
+    /// Custom Order in a folder of the Folders panel (issue #1583): dragging a thumbnail onto the left half
+    /// of another one moves it there and the sort becomes Custom Order, as in an album; the order is saved
+    /// with the folder. It works with Show Photos in Subfolders on (the default) while nothing is below the
+    /// folder; once a photo in a folder inside it is shown with it, the same drag is no reorder.
+    #[test]
+    fn drag_photos_to_reorder_a_folder() {
+        let mut h = demo([1300.0, 900.0]);
+        let t = Duration::from_secs(10);
+        let add = |h: &mut Headless, path: &str, captured: &str| {
+            let id = h.app.session.catalog.alloc_photo_id();
+            let mut p = lcc_catalog::Photo::new(
+                id,
+                lcc_catalog::Source::File { path: path.into() },
+                path.rsplit('/').next().unwrap_or("x.jpg"),
+                "JPEG",
+                60,
+                40,
+                "2026-01-01",
+            );
+            p.captured = Some(captured.into());
+            h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            id.0
+        };
+        let ids: Vec<u64> = (0..4).map(|i| add(&mut h, &format!("/pics/trip/{i}.jpg"), &format!("2026-01-0{}T10:00:00", i + 1))).collect();
+        assert!(h.app.session.folder_subfolders, "shown with the photos of the folders inside it, the default");
+        h.request("engine.execute", json!({"command": "library.source", "params": {"kind": "libraryFolder", "path": "/pics/trip"}}), t);
+        h.request("engine.execute", json!({"command": "library.sort", "params": {"key": "fileName", "ascending": true}}), t);
+        h.settle(SETTLE);
+        let listed: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(listed, ids, "the folder's own photos, by file name");
+        let rect = |h: &mut Headless, id: &str| {
+            let w = h.request("ui.widgets", json!({"filter": id}), t);
+            let r = w["result"]
+                .as_array()
+                .and_then(|a| a.iter().find(|x| x["id"] == id))
+                .map(|x| x["rect"].clone())
+                .unwrap_or_else(|| panic!("{id}: {w}"));
+            let f = |i: usize| r[i].as_f64().unwrap();
+            (f(0), f(1), f(2), f(3))
+        };
+        let (x, y, w, hh) = rect(&mut h, &format!("thumb:{}", ids[3]));
+        let (tx, ty, _, th) = rect(&mut h, &format!("thumb:{}", ids[1]));
+        let r = h.request("ui.drag", json!({"x": x + w / 2.0, "y": y + hh / 2.0, "toX": tx + 6.0, "toY": ty + th / 2.0, "steps": 12}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(h.app.session.sort.key, lcc_catalog::SortKey::Custom);
+        let want = vec![ids[0], ids[3], ids[1], ids[2]];
+        let now: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(now, want);
+        let saved: Vec<u64> = h.app.session.catalog.folder_photo_order("/pics/trip").iter().map(|p| p.0).collect();
+        assert_eq!(saved, want, "saved with the folder");
+        assert!(h.app.ui.dragging_photos.is_none(), "the drag ended");
+
+        // a photo in a folder inside it, shown with the folder (the default): the photos of two folders
+        // have no one order, and the same drag rearranges nothing
+        add(&mut h, "/pics/trip/inside/9.jpg", "2020-01-01T10:00:00");
+        h.settle(SETTLE);
+        let with_subfolders: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(with_subfolders.len(), 5, "the folder's four and the one inside it");
+        let (x, y, w, hh) = rect(&mut h, &format!("thumb:{}", with_subfolders[4]));
+        let (tx, ty, _, th) = rect(&mut h, &format!("thumb:{}", with_subfolders[0]));
+        let r = h.request("ui.drag", json!({"x": x + w / 2.0, "y": y + hh / 2.0, "toX": tx + 6.0, "toY": ty + th / 2.0, "steps": 12}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let after: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(after, with_subfolders, "no one order for the photos of several folders");
+        let saved: Vec<u64> = h.app.session.catalog.folder_photo_order("/pics/trip").iter().map(|p| p.0).collect();
+        assert_eq!(saved, want, "the folder's own order is untouched");
+    }
+
     /// Issue #10: a raw shown from its embedded JPEG (an undecodable raw variant) says so — a badge
     /// on its grid thumbnail, a pill on the loupe, a notice in Edit and Info — and other photos
     /// show none of it.
@@ -4625,7 +4695,9 @@ mod tests {
         let (g, n) = (gate.clone(), started.clone());
         h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
             n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            while !g.load(std::sync::atomic::Ordering::Relaxed) {
+            // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(lcc_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
@@ -4751,7 +4823,9 @@ mod tests {
         let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let g = gate.clone();
         h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-            while !g.load(std::sync::atomic::Ordering::Relaxed) {
+            // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(lcc_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })

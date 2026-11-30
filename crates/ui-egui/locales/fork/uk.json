@@ -3567,6 +3567,7 @@
   "Update to Current Process": "Оновити до поточного процесу",
   "Update to Current Process Version": "Оновити до поточної версії обробки",
   "Update with Current Settings…": "Оновити поточними налаштуваннями…",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "Оновлення вимкнено (задано змінну {env}_DISABLE_UPDATES); оновленнями опікується менеджер пакетів.",
   "Updates the installed version": "Оновлює встановлену версію",
   "Updates…": "Оновлення…",
   "Updating the DNG previews stopped unexpectedly": "Оновлення попередніх переглядів DNG несподівано зупинилося",

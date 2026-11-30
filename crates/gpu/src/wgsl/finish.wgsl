@@ -1230,17 +1230,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t = sstep(start, start + pf(F_VIG_WIDTH), dist);
         if (t > 0.0) {
             let lum = clamp(lum2020(d), 0.0, 1.0);
-            if (amount < 0.0) {
+            let style = pu(F_VIG_STYLE);
+            if (style == 2u) {
+                // Paint: a flat overlay toward black (negative) or white (positive), as the CPU's
+                // finish.rs; in HDR it never pulls highlights down to SDR white
+                let w = abs(amount) * t;
+                if (amount < 0.0) {
+                    d = d * (1.0 - w);
+                } else if (hdr) {
+                    d = max(d, d * (1.0 - w) + vec3<f32>(w));
+                } else {
+                    d = d * (1.0 - w) + vec3<f32>(w);
+                }
+            } else if (amount < 0.0) {
                 var f = 1.0 + amount * t;
-                let style = pu(F_VIG_STYLE);
                 if (style == 1u) {
                     f += (1.0 - f) * pf(F_VIG_HL) * sstep(0.4, 1.0, lum);
                 }
-                if (style == 2u) {
-                    d = d * (1.0 - (-amount) * t) + 0.0;
-                } else {
-                    d = d * f;
-                }
+                d = d * f;
             } else if (hdr) {
                 // lighten towards SDR white; never pull HDR highlights down to it
                 d = d + max(vec3<f32>(1.0) - d, vec3<f32>(0.0)) * amount * t * 0.85;

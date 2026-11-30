@@ -458,7 +458,11 @@ impl ImportPlan {
         }
         for (folder, r) in &other.folder_records {
             if cat.folder_record(folder).is_none() {
-                ops.push(Op::SetFolderRecord { folder: folder.clone(), record: Some(r.clone()) });
+                let mut r = r.clone();
+                // the folder's Custom Order names the other catalog's photos: this library's ids for
+                // them (the photos it doesn't take are left out of the order)
+                r.photo_order = r.photo_order.iter().filter_map(|p| map.get(p).copied()).collect();
+                ops.push(Op::SetFolderRecord { folder: folder.clone(), record: Some(r) });
             }
         }
         // stacks made only of new photos

@@ -43,7 +43,9 @@ pub const EXTENSIONS: &[&str] = &[
     // Decoded when built with the codecs' `heif` feature; otherwise the import reports them as
     // failed with the reason ("HEIC/HEIF support isn't included in this build").
     "heic", "heif", "avif", // a HEIC without the `heif` feature is reported as failed
-    "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef", "gpr", // video clips (MediaKind::Video; see VIDEO_EXTENSIONS)
+    "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef", "gpr",
+    // FITS, the format of astrophotography cameras and software (issue #1604)
+    "fits", "fit", "fts", // video clips (MediaKind::Video; see VIDEO_EXTENSIONS)
     "mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf",
 ];
 
@@ -133,6 +135,10 @@ pub struct ImportOptions {
     /// Keep what each new photo's sidecar said, as it was merged ([`ImportReport::sidecars_read`]): a Lightroom
     /// catalog import puts the catalog's values over it and then compares the two (issue #1312). Off by default.
     pub keep_sidecars: bool,
+    /// Read neither a sidecar nor the XMP embedded in a file: the import's other source (a Capture One catalog, which
+    /// holds the photo's settings and metadata itself) is the only one, so nothing a file or a sidecar says reaches the
+    /// photo. Off by default.
+    pub ignore_xmp: bool,
     /// A batch-edit recipe: develop control id / value pairs (e.g. `light.exposure` → 0.5),
     /// applied to every imported photo *after* its XMP sidecar, camera default and import preset,
     /// as one more History step (`Import adjustments`). Only the named controls change; the recipe
@@ -769,9 +775,12 @@ fn expand_report_noting(
     subfolders: bool,
 ) -> Expansion {
     let mut out = Expansion::default();
+    // canonical folders walked so far: overlapping roots (an alias, a folder inside another) are walked once
+    let mut seen_dirs = std::collections::HashSet::new();
+    let skipped = skip.and_then(|p| std::fs::canonicalize(p).ok());
     for p in paths {
         let p = Path::new(p);
-        if skip.is_some_and(|s| p == s) {
+        if skip.is_some_and(|s| p == s) || skipped.as_ref().is_some_and(|s| std::fs::canonicalize(p).as_ref().ok() == Some(s)) {
             continue;
         }
         if p.is_dir() {
@@ -785,9 +794,12 @@ fn expand_report_noting(
                 }
                 keep
             };
+            // one root can't overlap another: it is walked without asking for canonical paths
             let w = match note.as_mut() {
-                Some(note) => crate::walk::files_in_noting(p, skip, walk_limits, keep, &mut **note),
-                None => crate::walk::files_in(p, skip, walk_limits, keep),
+                Some(note) if paths.len() < 2 => crate::walk::files_in_noting(p, skip, walk_limits, keep, &mut **note),
+                None if paths.len() < 2 => crate::walk::files_in(p, skip, walk_limits, keep),
+                Some(note) => crate::walk::files_in_with_seen(p, skip, walk_limits, keep, Some(&mut **note), &mut seen_dirs),
+                None => crate::walk::files_in_with_seen(p, skip, walk_limits, keep, None, &mut seen_dirs),
             };
             let truncated = if subfolders { w.truncated } else { w.entries >= limits.max_entries };
             if truncated {
@@ -811,6 +823,37 @@ fn expand_report_noting(
     let mut seen = std::collections::HashSet::new();
     out.files.retain(|p| seen.insert(p.clone()));
     out
+}
+
+/// The string used for an absolute folder in Local browse: trailing separators trimmed, except on a
+/// filesystem root (`/`, `C:\`, a UNC share), which keeps its own (adapted from upstream #4628).
+pub fn browse_folder_string(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if path.parent().is_none() { text.into_owned() } else { text.trim_end_matches(['/', '\\']).to_string() }
+}
+
+#[cfg(test)]
+mod browse_folder_tests {
+    use super::{Path, browse_folder_string};
+
+    #[test]
+    fn browse_folder_string_keeps_filesystem_roots() {
+        #[cfg(windows)]
+        {
+            assert_eq!(browse_folder_string(Path::new(r"C:\")), r"C:\");
+            assert_eq!(browse_folder_string(Path::new(r"\\server\share\")), r"\\server\share\");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(browse_folder_string(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn browse_folder_string_removes_trailing_separators_from_other_folders() {
+        #[cfg(windows)]
+        assert_eq!(browse_folder_string(Path::new(r"C:\photos\")), r"C:\photos");
+        #[cfg(not(windows))]
+        assert_eq!(browse_folder_string(Path::new("/photos/")), "/photos");
+    }
 }
 
 /// What a path given on the command line at launch becomes ([`launch_path`]).
@@ -2165,8 +2208,9 @@ impl ImportJob {
         // a photo of this import and not taken by another raw of it. A Copy or Move carries it to
         // the raw's copy ([`run_transfer`]); added where it is, the record points at it directly.
         let companion = if self.companions && (raw || is_raw_pair_name(&path)) { self.claim_companion(&path) } else { None };
-        let packet = match crate::sidecar::find_sidecar_for_import(stems, self.naming, &path, listing) {
+        let packet = match crate::sidecar::find_sidecar_for_import(stems, self.naming, &path, listing).filter(|_| !self.opts.ignore_xmp) {
             Some(f) => std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok(),
+            None if self.opts.ignore_xmp => None,
             None => info.xmp.clone(),
         };
         let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
@@ -3179,10 +3223,14 @@ fn apply_settings(s: &Session, p: &mut Photo, opts: &ImportOptions, now: &str) {
     if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
-    for k in &opts.keywords {
-        let k = lcc_catalog::keywords::clean(k);
-        if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
-            p.meta.keywords.push(k);
+    // Most imports add no keywords: don't index the file's existing keywords then.
+    if !opts.keywords.is_empty() {
+        let mut seen: std::collections::HashSet<String> = p.meta.keywords.iter().map(|k| k.to_lowercase()).collect();
+        for k in &opts.keywords {
+            let k = lcc_catalog::keywords::clean(k);
+            if !k.is_empty() && seen.insert(k.to_lowercase()) {
+                p.meta.keywords.push(k);
+            }
         }
     }
     // the camera profile before the presets: a preset doesn't take it away unless the import says so

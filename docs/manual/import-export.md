@@ -20,6 +20,9 @@ File → Import Photos… (`Cmd+Shift+I`) or Import from Folder… (`library.imp
   the Info panel names the companion JPEG. A raw the library already has is pointed at the JPEG when it arrives
   later. Uncheck the option (in the import options or Catalog Settings) to import JPEGs as separate photos.
 - Apply a develop preset, a metadata preset, keywords, and add the photos to a collection.
+- On macOS, photos opened from Finder (Open With, a drop on the Dock icon) or another app arrive like files dropped
+  on the window, at launch or while the app runs. The app is offered for camera raws and the image types it imports,
+  never as their default app.
 - Files on several drives, cards or shares are read side by side. Each drive starts with as many readers as before
   and then finds its own number: it gets more while more readers read it faster (an SSD, a RAID or a fast card), fewer
   when they slow it down (a hard drive seeking between files), one drive trying a change at a time, never fewer than

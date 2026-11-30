@@ -180,6 +180,9 @@ fn probe_check_cmd(args: &[String]) -> Result<(), String> {
     let (Some(probes), Some(exports)) = (probes, exports) else {
         return Err("probe-check needs --probes DIR (from `probe`) and --exports DIR (Lightroom's exports of them)".into());
     };
+    // the app's side of the comparison is its default render, so the camera's calibration and the
+    // installed profiles apply as they do in a render (they are installed by a session, and none is made here)
+    lcc_engine::camera_profiles::install_dcps();
     let report = lcc_colourfit::probe::check(&probes, &exports).map_err(|e| e.to_string())?;
     if let Some(path) = &out {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;

@@ -24,11 +24,11 @@
 //! two rows. Each row is still consistent: choosing it shows exactly the photos it counts.
 //!
 //! A folder is otherwise only where photos are, but the library can also keep a
-//! [`FolderRecord`] about it (its colour label), stored under the folder's identity
-//! ([`crate::query::folder_key`]). A record follows its folder when the folder is renamed or moved
-//! here ([`Catalog::folder_records_follow`]), or found again somewhere else on disk
-//! ([`Catalog::folder_records_relocate`]); one about a folder that no longer holds a photo is
-//! kept (undo can bring the photos back) and shows again when the folder does.
+//! [`FolderRecord`] about it (its colour label, and the Custom Order of its photos), stored under
+//! the folder's identity ([`crate::query::folder_key`]). A record follows its folder when the
+//! folder is renamed or moved here ([`Catalog::folder_records_follow`]), or found again somewhere
+//! else on disk ([`Catalog::folder_records_relocate`]); one about a folder that no longer holds a
+//! photo is kept (undo can bring the photos back) and shows again when the folder does.
 //!
 //! This is the library's own view of its photos; browsing any folder on disk without importing
 //! is Local's job (see [`crate::local`]).
@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::query::{folder_key, folder_rest, folder_within, key_within, photo_in_root, split_path};
-use crate::{Catalog, ColorLabel, Op, Source};
+use crate::{Catalog, ColorLabel, Op, PhotoId, Source};
 
 /// Folder levels kept per photo. No real path comes near it; a deeper one is counted at its
 /// ancestor this many levels down, which bounds the tree's depth (and so every walk of it)
@@ -78,13 +78,27 @@ pub struct FolderRecord {
     /// A colour label, as a photo has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<ColorLabel>,
+    /// The folder's Custom Order (issue #1583): its photos in the order the user set by hand
+    /// ([`crate::SortKey::Custom`], format version 23). Only the photos directly in the folder
+    /// count; the ones the order doesn't list follow. A photo taken out of the folder is left out
+    /// while it is away and finds its place again when it comes back, until the order is saved
+    /// anew without it. Read it through [`Catalog::folder_photo_order`], which leaves out what the
+    /// folder no longer holds. Empty: no custom order yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub photo_order: Vec<PhotoId>,
 }
 
 impl FolderRecord {
     /// Whether the record says nothing (and so is not kept).
     pub fn is_empty(&self) -> bool {
-        self.label.is_none()
+        self.label.is_none() && self.photo_order.is_empty()
     }
+}
+
+/// Whether `path` names a folder whose photos can be put in Custom Order: any absolute folder,
+/// however it is spelled; not `.`, a relative path or nothing.
+pub fn folder_has_custom_order(path: &str) -> bool {
+    record_key(path).is_some()
 }
 
 /// The identity a folder's record is kept under: its [`folder_key`]; `None` for a path that
@@ -510,6 +524,24 @@ impl Catalog {
         let mut record = self.folder_record(path).cloned().unwrap_or_default();
         record.label = label;
         Op::SetFolderRecord { folder: path.to_string(), record: Some(record) }
+    }
+
+    /// The op that puts the photos of folder `path` in the Custom Order `order` (see
+    /// [`FolderRecord::photo_order`]; empty clears it), keeping the rest of its record. Applying
+    /// it checks the path.
+    pub fn folder_photo_order_op(&self, path: &str, order: Vec<PhotoId>) -> Op {
+        let mut record = self.folder_record(path).cloned().unwrap_or_default();
+        record.photo_order = order;
+        Op::SetFolderRecord { folder: path.to_string(), record: Some(record) }
+    }
+
+    /// Whether a view of the library folder `path` is sorted by the folder's Custom Order
+    /// ([`crate::SortKey::Custom`]): one shown without the photos of the folders inside it
+    /// (`subfolders` false), or one holding no photo below it — the view is the folder's own photos
+    /// either way. With the photos of the folders inside it shown as well there is no one order to
+    /// go by. `false` for a path that names no folder.
+    pub fn folder_view_has_custom_order(&self, path: &str, subfolders: bool) -> bool {
+        record_key(path).is_some_and(|root| !subfolders || !self.holds_photos_below(&root))
     }
 
     /// The ops that carry the records of folder `from` and the folders inside it over to `to`

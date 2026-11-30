@@ -3715,6 +3715,7 @@
   "Update to Current Process": "更新至目前處理版本",
   "Update to Current Process Version": "更新至目前處理版本",
   "Update with Current Settings…": "以目前設定更新…",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "更新已關閉（已設定 {env}_DISABLE_UPDATES）；更新由套件管理員負責。",
   "Updates the installed version": "更新已安裝的版本",
   "Updates…": "更新…",
   "Updating the DNG previews stopped unexpectedly": "更新 DNG 預覽意外停止",
