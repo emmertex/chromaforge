@@ -332,6 +332,168 @@ fn mdfind_app(output: &str) -> Option<PathBuf> {
     output.lines().map(str::trim).find(|l| l.ends_with(".app")).map(PathBuf::from)
 }
 
+// --------------------------------------------------------------------------------------------- detected editors
+
+/// How an application's name says it edits photos. A hint only: the combo's Browse… picks any
+/// program, and a program the list misses still works once it is named.
+const EDITOR_WORDS: &[&str] = &[
+    "photoshop",
+    "affinity",
+    "gimp",
+    "darktable",
+    "rawtherapee",
+    "ansel",
+    "photoflare",
+    "pinta",
+    "krita",
+    "digikam",
+    "pixelmator",
+    "acorn",
+    "corel",
+    "paintshop",
+    "paint",
+    "aftershot",
+    "dxo",
+    "photolab",
+    "pureraw",
+    "capture one",
+    "captureone",
+    "lightroom",
+    "luminar",
+    "topaz",
+    "photoline",
+    "zoner",
+    "helicon",
+    "luminance",
+    "ramka",
+    "foto",
+    "image",
+    "picture",
+    "photo",
+];
+
+/// Whether an application's name (or its desktop entry's types) says it edits photos.
+fn name_says_editor(name: &str, mime_types: &str) -> bool {
+    let lower = name.to_lowercase();
+    if mime_types.split([';', ',']).any(|m| m.trim().to_lowercase().starts_with("image/")) {
+        return true;
+    }
+    EDITOR_WORDS.iter().any(|w| lower.contains(w))
+}
+
+/// The photo editors installed on this machine, for Settings ▸ External Editing's Application
+/// combo: the desktop entries that open images (Linux), the registry's App Paths entries and the
+/// usual names on the PATH (Windows), the application folders by name (macOS). Sorted by name,
+/// one entry per application, deduplicated by how the app would start.
+pub fn detect_editors() -> Vec<lcc_ui_egui::DetectedEditor> {
+    let mut out = detect_for_this_os();
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.app.cmp(&b.app)));
+    out.dedup_by(|a, b| a.app == b.app);
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
+    let mut out = Vec::new();
+    for dir in ["/Applications", &format!("{}/Applications", std::env::var("HOME").unwrap_or_default())] {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten() {
+            let Some(stem) = e.path().file_stem() else { continue };
+            let name = stem.to_string_lossy().to_string();
+            if e.path().extension().is_some_and(|x| x == "app") && name_says_editor(&name, "") {
+                out.push(lcc_ui_egui::DetectedEditor { name: name.clone(), app: name });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
+    let mut out = Vec::new();
+    for hive in [r"HKLM\Software\Microsoft\Windows\CurrentVersion\App Paths", r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths"] {
+        for key in reg_subkeys(hive) {
+            let Some(name) = key.rsplit(['\\']).next().map(|n| n.trim_end_matches(".exe").to_string()) else { continue };
+            if !name_says_editor(&name, "") {
+                continue;
+            }
+            if let Some(path) = reg_query(&key, None) {
+                out.push(lcc_ui_egui::DetectedEditor { name, app: path });
+            }
+        }
+    }
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for name in ["gimp", "darktable", "RawTherapee", "ansel", "photoflare", "krita"] {
+        if let Some(p) = resolve_program(Path::new(name), &path_dirs) {
+            out.push(lcc_ui_egui::DetectedEditor { name: capitalize(name), app: p.to_string_lossy().to_string() });
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
+    let mut out = Vec::new();
+    let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().to_string());
+    let path_dirs: Vec<PathBuf> = env("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    for dir in desktop_entry_dirs(env) {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten().take(2048) {
+            let Some((name, program, mime)) = desktop_entry_info(&e.path()) else { continue };
+            if !name_says_editor(&name, &mime) {
+                continue;
+            }
+            // a wrapper (`Exec=env VAR=1 /opt/ed/ed %F`) can't be started with the photo alone
+            let Some(app) = resolve_program(&program, &path_dirs) else { continue };
+            if seen.insert(app.to_string_lossy().to_string()) {
+                out.push(lcc_ui_egui::DetectedEditor { name, app: app.to_string_lossy().to_string() });
+            }
+        }
+    }
+    out
+}
+
+/// A desktop entry's `Name=`, the program its `Exec=` starts, and its `MimeType=` types.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn desktop_entry_info(path: &Path) -> Option<(String, PathBuf, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if !text.lines().any(|l| l.trim() == "[Desktop Entry]" || l.trim() == "[Desktop Action]") {
+        return None;
+    }
+    let field = |prefix: &str| text.lines().find_map(|l| l.strip_prefix(prefix).map(|v| v.trim().to_string()));
+    let name = field("Name=")?;
+    let exec = field("Exec=")?;
+    let mime = field("MimeType=").unwrap_or_default();
+    let program = desktop_exec(&exec)?;
+    Some((name, program, mime))
+}
+
+/// A Windows registry key's subkeys (`reg query <key>` lists them one per line).
+#[cfg(windows)]
+fn reg_subkeys(key: &str) -> Vec<String> {
+    let mut c = Command::new("reg");
+    c.args(["query", key]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Some(out) = c.output().ok().filter(|o| o.status.success()) else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim()).filter(|l| l.starts_with("HKEY_")).map(str::to_string).collect()
+}
+
+/// `Gimp` from `gimp` (the PATH fallbacks' display name).
+#[cfg(windows)]
+fn capitalize(name: &str) -> String {
+    let mut c = name.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,164 +658,3 @@ mod tests {
     }
 }
 
-// --------------------------------------------------------------------------------------------- detected editors
-
-/// How an application's name says it edits photos. A hint only: the combo's Browse… picks any
-/// program, and a program the list misses still works once it is named.
-const EDITOR_WORDS: &[&str] = &[
-    "photoshop",
-    "affinity",
-    "gimp",
-    "darktable",
-    "rawtherapee",
-    "ansel",
-    "photoflare",
-    "pinta",
-    "krita",
-    "digikam",
-    "pixelmator",
-    "acorn",
-    "corel",
-    "paintshop",
-    "paint",
-    "aftershot",
-    "dxo",
-    "photolab",
-    "pureraw",
-    "capture one",
-    "captureone",
-    "lightroom",
-    "luminar",
-    "topaz",
-    "photoline",
-    "zoner",
-    "helicon",
-    "luminance",
-    "ramka",
-    "foto",
-    "image",
-    "picture",
-    "photo",
-];
-
-/// Whether an application's name (or its desktop entry's types) says it edits photos.
-fn name_says_editor(name: &str, mime_types: &str) -> bool {
-    let lower = name.to_lowercase();
-    if mime_types.split([';', ',']).any(|m| m.trim().to_lowercase().starts_with("image/")) {
-        return true;
-    }
-    EDITOR_WORDS.iter().any(|w| lower.contains(w))
-}
-
-/// The photo editors installed on this machine, for Settings ▸ External Editing's Application
-/// combo: the desktop entries that open images (Linux), the registry's App Paths entries and the
-/// usual names on the PATH (Windows), the application folders by name (macOS). Sorted by name,
-/// one entry per application, deduplicated by how the app would start.
-pub fn detect_editors() -> Vec<lcc_ui_egui::DetectedEditor> {
-    let mut out = detect_for_this_os();
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.app.cmp(&b.app)));
-    out.dedup_by(|a, b| a.app == b.app);
-    out
-}
-
-#[cfg(target_os = "macos")]
-fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
-    let mut out = Vec::new();
-    for dir in ["/Applications", &format!("{}/Applications", std::env::var("HOME").unwrap_or_default())] {
-        let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        for e in rd.flatten() {
-            let Some(stem) = e.path().file_stem() else { continue };
-            let name = stem.to_string_lossy().to_string();
-            if e.path().extension().is_some_and(|x| x == "app") && name_says_editor(&name, "") {
-                out.push(lcc_ui_egui::DetectedEditor { name: name.clone(), app: name });
-            }
-        }
-    }
-    out
-}
-
-#[cfg(windows)]
-fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
-    let mut out = Vec::new();
-    for hive in [r"HKLM\Software\Microsoft\Windows\CurrentVersion\App Paths", r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths"] {
-        for key in reg_subkeys(hive) {
-            let Some(name) = key.rsplit(['\\']).next().map(|n| n.trim_end_matches(".exe").to_string()) else { continue };
-            if !name_says_editor(&name, "") {
-                continue;
-            }
-            if let Some(path) = reg_query(&key, None) {
-                out.push(lcc_ui_egui::DetectedEditor { name, app: path });
-            }
-        }
-    }
-    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    for name in ["gimp", "darktable", "RawTherapee", "ansel", "photoflare", "krita"] {
-        if let Some(p) = resolve_program(Path::new(name), &path_dirs) {
-            out.push(lcc_ui_egui::DetectedEditor { name: capitalize(name), app: p.to_string_lossy().to_string() });
-        }
-    }
-    out
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
-    let mut out = Vec::new();
-    let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().to_string());
-    let path_dirs: Vec<PathBuf> = env("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    let mut seen = std::collections::HashSet::new();
-    for dir in desktop_entry_dirs(env) {
-        let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        for e in rd.flatten().take(2048) {
-            let Some((name, program, mime)) = desktop_entry_info(&e.path()) else { continue };
-            if !name_says_editor(&name, &mime) {
-                continue;
-            }
-            // a wrapper (`Exec=env VAR=1 /opt/ed/ed %F`) can't be started with the photo alone
-            let Some(app) = resolve_program(&program, &path_dirs) else { continue };
-            if seen.insert(app.to_string_lossy().to_string()) {
-                out.push(lcc_ui_egui::DetectedEditor { name, app: app.to_string_lossy().to_string() });
-            }
-        }
-    }
-    out
-}
-
-/// A desktop entry's `Name=`, the program its `Exec=` starts, and its `MimeType=` types.
-#[cfg(not(any(target_os = "macos", windows)))]
-fn desktop_entry_info(path: &Path) -> Option<(String, PathBuf, String)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    if !text.lines().any(|l| l.trim() == "[Desktop Entry]" || l.trim() == "[Desktop Action]") {
-        return None;
-    }
-    let field = |prefix: &str| text.lines().find_map(|l| l.strip_prefix(prefix).map(|v| v.trim().to_string()));
-    let name = field("Name=")?;
-    let exec = field("Exec=")?;
-    let mime = field("MimeType=").unwrap_or_default();
-    let program = desktop_exec(&exec)?;
-    Some((name, program, mime))
-}
-
-/// A Windows registry key's subkeys (`reg query <key>` lists them one per line).
-#[cfg(windows)]
-fn reg_subkeys(key: &str) -> Vec<String> {
-    let mut c = Command::new("reg");
-    c.args(["query", key]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
-    let Some(out) = c.output().ok().filter(|o| o.status.success()) else { return Vec::new() };
-    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim()).filter(|l| l.starts_with("HKEY_")).map(str::to_string).collect()
-}
-
-/// `Gimp` from `gimp` (the PATH fallbacks' display name).
-#[cfg(windows)]
-fn capitalize(name: &str) -> String {
-    let mut c = name.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
-}
