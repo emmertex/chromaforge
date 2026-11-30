@@ -3613,6 +3613,7 @@
   "Zoomed Page View": "Gezoomte Seitenansicht",
   "`lcc-cli --library` given a library's own file (`catalog.snap`) opens its folder instead of failing with": "`lcc-cli --library` öffnet bei Angabe der Bibliotheksdatei selbst (`catalog.snap`) deren Ordner, statt fehlzuschlagen mit",
   "`lcc-cli run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`lcc-cli run --import <folder>` (und die MCP-Werkzeuge, die Ordner annehmen) erfasst jetzt HEIC, HEIF und Nikon NRW",
+  "a copy of the original": "eine Kopie des Originals",
   "a copy of the original, with an XMP sidecar": "eine Kopie des Originals, mit einer XMP-Seitendatei",
   "a photo matches any group": "ein Foto passt zu einer beliebigen Gruppe",
   "a photo matches every group": "ein Foto passt zu jeder Gruppe",

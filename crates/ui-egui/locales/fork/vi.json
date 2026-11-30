@@ -4242,6 +4242,7 @@
   "`{cli} --library` given a library's own file (`catalog.snap`) opens its folder instead of failing with": "`{cli} --library` khi nhận chính tệp của thư viện (`catalog.snap`) sẽ mở thư mục của nó thay vì báo lỗi",
   "`{cli} run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`{cli} run --import <folder>` (và các công cụ MCP nhận thư mục) giờ nhận cả HEIC, HEIF và Nikon NRW",
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` cũng ghi cảnh báo ra stderr (issue #168); `{env}_LOG` hoặc `RUST_LOG` chọn mức khác.",
+  "a copy of the original": "bản sao của bản gốc",
   "a copy of the original, with an XMP sidecar": "bản sao của bản gốc, kèm tệp sidecar XMP",
   "a photo matches any group": "ảnh khớp với nhóm bất kỳ",
   "a photo matches every group": "ảnh khớp với mọi nhóm",

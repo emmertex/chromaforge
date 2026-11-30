@@ -3887,6 +3887,7 @@
   "`{cli} --library` given a library's own file (`catalog.snap`) opens its folder instead of failing with": "`{cli} --library` recebendo o próprio arquivo de uma biblioteca (`catalog.snap`) abre a pasta dela em vez de falhar com",
   "`{cli} run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`{cli} run --import <folder>` (e as ferramentas MCP que recebem pastas) agora encontra HEIC, HEIF e Nikon NRW",
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` também registra avisos no stderr (issue #168); `{env}_LOG` ou `RUST_LOG` escolhe outro nível.",
+  "a copy of the original": "uma cópia do original",
   "a copy of the original, with an XMP sidecar": "uma cópia do original, com um sidecar XMP",
   "a full drive) no longer counts as built and Build Smart Previews replaces it.": "uma unidade cheia) não conta mais como criada e Criar prévias inteligentes a substitui.",
   "a photo matches any group": "uma foto corresponde a qualquer grupo",

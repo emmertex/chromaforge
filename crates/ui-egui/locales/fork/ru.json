@@ -3863,6 +3863,7 @@
   "`{cli} --library` given a library's own file (`catalog.snap`) opens its folder instead of failing with": "`{cli} --library`, получив собственный файл библиотеки (`catalog.snap`), открывает её папку, а не завершается с",
   "`{cli} run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`{cli} run --import <folder>` (и инструменты MCP, принимающие папки) теперь подхватывает HEIC, HEIF и Nikon NRW",
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` тоже выводит предупреждения в stderr (issue #168); `{env}_LOG` или `RUST_LOG` задаёт другой уровень.",
+  "a copy of the original": "копия оригинала",
   "a copy of the original, with an XMP sidecar": "копия оригинала с XMP-сайдкаром",
   "a full drive) no longer counts as built and Build Smart Previews replaces it.": "заполнения диска) больше не считается созданным, и Создать смарт-превью заменяет его.",
   "a literal %": "символ %",

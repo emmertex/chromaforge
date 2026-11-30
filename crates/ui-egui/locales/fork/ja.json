@@ -3890,6 +3890,7 @@
   "`{cli} --library` given a library's own file (`catalog.snap`) opens its folder instead of failing with": "`{cli} --library` にライブラリ自体のファイル（`catalog.snap`）を指定すると、エラーで失敗せずにそのフォルダーを開くようになりました：",
   "`{cli} run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`{cli} run --import <folder>`（およびフォルダーを受け取る MCP ツール）で、HEIC、HEIF、ニコン NRW も読み込むようになりました",
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` は警告も stderr に出力します（issue #168）。`{env}_LOG` または `RUST_LOG` で別のレベルを選べます。",
+  "a copy of the original": "オリジナルのコピー",
   "a copy of the original, with an XMP sidecar": "オリジナルのコピー (XMP サイドカー付き)",
   "a full drive) no longer counts as built and Build Smart Previews replaces it.": "ドライブがいっぱい)は作成済みとみなされず、スマートプレビューを作成で置き換えられます。",
   "a photo matches any group": "写真がいずれかのグループに一致",

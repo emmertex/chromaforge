@@ -105,7 +105,7 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         );
     });
 
-    heading_help(ui, t, "Editors", "externalEditors");
+    heading_help(ui, t, "Editors", "externalEditing");
     hint(
         ui,
         t,
@@ -194,7 +194,7 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     hint(ui, t, "adds an editor; click its row to name it and choose its program and file");
 
-    heading_help(ui, t, "Other editor", "externalEditor");
+    heading_help(ui, t, "Other editor", "externalEditing");
     row(ui, t, "Application", |ui| {
         crate::text_field::TextField::singleline("field:externalEditor", &mut app.ui.settings.external_editor)
             .hint(tr("System default"))

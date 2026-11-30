@@ -3972,6 +3972,7 @@
   "`{cli} --library` given a library's own file (`catalog.snap`) opens its folder instead of failing with": "`{cli} --library`, jolle annetaan kirjaston oma tiedosto (`catalog.snap`), avaa sen kansion sen sijaan, että epäonnistuisi virheellä",
   "`{cli} run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`{cli} run --import <folder>` (ja kansioita ottavat MCP-työkalut) poimii nyt HEIC-, HEIF- ja Nikon NRW",
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` kirjaa varoitukset myös stderriin (issue #168); `{env}_LOG` tai `RUST_LOG` valitsee toisen tason.",
+  "a copy of the original": "kopio alkuperäisestä",
   "a copy of the original, with an XMP sidecar": "kopio alkuperäisestä, XMP-sivutiedostolla",
   "a photo matches any group": "kuva vastaa mitä tahansa ryhmää",
   "a photo matches every group": "kuva vastaa jokaista ryhmää",

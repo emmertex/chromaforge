@@ -4026,6 +4026,7 @@
   "`{cli} --library` given a library's own file (`catalog.snap`) opens its folder instead of failing with": "`{cli} --library` z plikiem samej biblioteki (`catalog.snap`) otwiera jej folder zamiast kończyć się błędem",
   "`{cli} run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`{cli} run --import <folder>` (i narzędzia MCP przyjmujące foldery) wykrywa teraz HEIC, HEIF i Nikon NRW",
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` zapisuje ostrzeżenia także na stderr (zgłoszenie #168); `{env}_LOG` lub `RUST_LOG` wybiera inny poziom.",
+  "a copy of the original": "kopia oryginału",
   "a copy of the original, with an XMP sidecar": "kopia oryginału, z plikiem sidecar XMP",
   "a photo matches any group": "zdjęcie pasuje do dowolnej grupy",
   "a photo matches every group": "zdjęcie pasuje do każdej grupy",

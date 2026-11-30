@@ -3887,6 +3887,7 @@
   "`{cli} --library` given a library's own file (`catalog.snap`) opens its folder instead of failing with": "`{cli} --library` 若指定照片庫本身的檔案（`catalog.snap`），現在會開啟其資料夾，而不是失敗並顯示",
   "`{cli} run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`{cli} run --import <folder>`（以及接受資料夾的 MCP 工具）現在會納入 HEIC、HEIF 和 Nikon NRW",
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` 也會在 stderr 記錄警告（issue #168）；`{env}_LOG` 或 `RUST_LOG` 可選擇其他層級。",
+  "a copy of the original": "原始檔的副本",
   "a copy of the original, with an XMP sidecar": "原始檔的副本,附 XMP 邊車檔案",
   "a full drive) no longer counts as built and Build Smart Previews replaces it.": "磁碟已滿）不再被視為已生成，“生成智能預覽”會替換它。",
   "a photo matches any group": "相片符合任一群組",

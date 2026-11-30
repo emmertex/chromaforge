@@ -3985,6 +3985,7 @@
   "`{cli} --library` given a library's own file (`catalog.snap`) opens its folder instead of failing with": "`{cli} --library` yang diberi file pustaka itu sendiri (`catalog.snap`) kini membuka foldernya alih-alih gagal dengan",
   "`{cli} run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`{cli} run --import <folder>` (dan alat MCP yang menerima folder) kini mengambil HEIC, HEIF, dan Nikon NRW",
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` juga mencatat peringatan di stderr (issue #168); `{env}_LOG` atau `RUST_LOG` memilih tingkat lain.",
+  "a copy of the original": "salinan asli",
   "a copy of the original, with an XMP sidecar": "salinan asli, dengan sidecar XMP",
   "a photo matches any group": "foto cocok dengan grup mana pun",
   "a photo matches every group": "foto cocok dengan setiap grup",
