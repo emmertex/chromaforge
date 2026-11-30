@@ -69,8 +69,28 @@ impl FacetPick {
         if self.is_empty() {
             return true;
         }
-        let have = values(p, cat, &self.field);
+        let have = pick_tokens(p, cat, &self.field);
         (self.none && have.is_empty()) || have.iter().any(|h| self.values.iter().any(|v| v.eq_ignore_ascii_case(h)))
+    }
+}
+
+/// What a column pick on `field` is matched against: [`values`], except that a Date pick matches by prefix at any
+/// level (the capture time as `YYYY`, `YYYY-MM` and `YYYY-MM-DD`) and a File Type pick also matches the photo's
+/// merged kind (`hdr`, `panorama`, `hdrPanorama`, `focusStack`, as the Type menu lists them). `values` itself is
+/// what `library.facets` counts, so it stays as it is.
+fn pick_tokens(p: &Photo, cat: &Catalog, field: &str) -> Vec<String> {
+    match field {
+        "year" => {
+            let Some(c) = p.captured.as_deref().filter(|c| !c.trim().is_empty()) else { return Vec::new() };
+            let start = crate::dates::capture_start(c);
+            [4, 7, 10].into_iter().filter_map(|n| start.get(..n)).map(str::to_string).collect()
+        }
+        "kind" => {
+            let mut v = values(p, cat, field);
+            v.extend(crate::query::merged_kind(&p.file_name).map(str::to_string));
+            v
+        }
+        _ => values(p, cat, field),
     }
 }
 
