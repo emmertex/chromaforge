@@ -129,6 +129,16 @@ pub struct ImportDialog {
     /// "Don't Import Suspected Duplicates" unchecked: files whose content the library already has
     /// can be checked and come in as new photos (the `importDuplicates` param).
     pub import_duplicates: bool,
+    /// Treat JPEGs next to raw files as companions of the raw (issue #1692): the review shows
+    /// them attached to their raw and the import is asked to attach them. Not persisted: the
+    /// library setting (`catalog.settings`' `rawJpegCompanions`) is the starting point of every
+    /// session ([`ImportDialog::companions_touched`]).
+    #[serde(skip)]
+    pub companions: bool,
+    /// Whether [`ImportDialog::companions`] was already given the library setting's value in
+    /// this session (the Import tab's options persist; their starting point is the setting).
+    #[serde(skip)]
+    pub companions_touched: bool,
     /// The candidate clicked last: where a Shift-click range starts ([`ImportDialog::click`]).
     #[serde(skip)]
     pub last_clicked: Option<usize>,
@@ -221,13 +231,19 @@ impl ImportDialog {
     pub fn is_browsed(&self, i: usize) -> bool {
         self.candidates.get(i).is_some_and(|c| c.error.is_none() && c.duplicate.is_none() && c.local)
     }
+    /// Candidate `i` is a JPEG the companions setting takes as its raw's (`companionOf`): the
+    /// review shows it attached to the raw, not as a photo of its own.
+    pub fn is_companion(&self, i: usize) -> bool {
+        self.companions && self.candidates.get(i).is_some_and(|c| c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some())
+    }
     /// Candidate `i` can be checked: a readable file the library doesn't have, or one whose photo
     /// is in Recently Deleted — even with "Leave them", a click picks it (issue #1285). A browsed
     /// photo can't be copied or moved: the engine would add it in place, so copying leaves it out.
     pub fn importable(&self, i: usize) -> bool {
-        self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
-            && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
-            || (self.import_duplicates && self.is_suspected_duplicate(i))
+        !self.is_companion(i)
+            && (self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
+                && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
+                || (self.import_duplicates && self.is_suspected_duplicate(i)))
     }
     /// Candidate `i` has the same content as a photo the library has (not in Recently Deleted) or
     /// as a file earlier in the list: Lightroom's "suspected duplicate".
@@ -339,6 +355,7 @@ impl ImportDialog {
         if self.import_duplicates {
             *params.field_mut("importDuplicates") = json!(true);
         }
+        *params.field_mut("companions") = json!(self.companions);
         if !self.preset.is_empty() {
             *params.field_mut("preset") = json!(self.preset);
         }
@@ -1632,6 +1649,17 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
         if trashed > 0 {
             ui.label(egui::RichText::new(crate::i18n::tr_format!("· {trashed} in Recently Deleted", trashed = trashed)).color(t.text_dim));
         }
+        let companions = if d.companions {
+            d.candidates.iter().filter(|c| c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some()).count()
+        } else {
+            0
+        };
+        if companions > 0 {
+            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {companions} kept with their RAWs", companions = companions)).color(t.text_dim))
+                .on_hover_text(crate::i18n::tr(
+                    "A JPEG with a raw's name beside it is the raw's companion: one photo, one face scan, one set of metadata. Uncheck the companions option to import JPEGs as photos of their own.",
+                ));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if crate::widgets::text_button(ui, "importNone", crate::i18n::tr("Uncheck All"), false).clicked() {
                 d.checked.iter_mut().for_each(|c| *c = false);
@@ -2183,6 +2211,7 @@ pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
         (Some(_), _) if in_trash && on => Some(if d.on_deleted == "fresh" { "Will be replaced" } else { "Will be restored" }),
         (Some(_), _) if in_trash => Some("In Recently Deleted"),
         (Some(r), _) if r == "path" => Some("In catalog"),
+        (None, None) if d.is_companion(i) => Some("Companion"),
         (None, None) if d.copy && d.is_browsed(i) => Some("In catalog"),
         (Some(_), _) if on => Some("Will be copied"),
         (Some(_), _) => Some("Duplicate"),
@@ -2213,7 +2242,13 @@ pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
             ))
             .unwrap_or_default()
     );
-    let resp = resp.on_hover_text(tip);
+    let resp = resp.on_hover_text(if let Some(raw) = &c.companion_of {
+        // the JPEG is shown as its raw's companion (issue #1692): the raw is named
+        let name = std::path::Path::new(raw).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| raw.clone());
+        format!("{}\n\n{}", crate::i18n::tr_format!("Kept with {raw} as its companion: not a photo of its own.", raw = name), tip)
+    } else {
+        tip
+    });
     if resp.clicked() && ok {
         let shift = ui.input(|input| input.modifiers.shift);
         d.click(i, shift);

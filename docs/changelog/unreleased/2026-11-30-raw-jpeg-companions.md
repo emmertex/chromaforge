@@ -1,0 +1,3 @@
+## Library
+
+- **RAW + JPEG companions:** at import, a JPEG with a raw's name beside it (same folder) is not a photo of its own any more but the raw's companion — one thumbnail, one face scan, one set of metadata — and travels with the raw through Copy / Move and Rename (#1692). The grid badge marks the pair and the Info panel names the companion JPEG; a raw the library already has is pointed at the JPEG when it arrives later. The behaviour is the library setting Treat JPEGs next to raw files as companions (Catalog Settings, on by default, as Lightroom Classic) and the same option in the import options; unchecked, JPEGs import as separate photos as before.

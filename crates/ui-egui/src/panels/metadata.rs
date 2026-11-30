@@ -547,6 +547,28 @@ fn file_name(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     {
         ui.label(egui::RichText::new(format!("{} {n}", crate::i18n::tr("Copy Name:"))).size(11.5).color(t.text_label));
     }
+    // the companion JPEG beside this raw (issue #1692): named, and shown where it lives
+    if let [p] = photos
+        && let Some(c) = &p.companion_jpeg
+    {
+        ui.horizontal(|ui| {
+            let name = std::path::Path::new(c).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| c.clone());
+            let r = ui
+                .label(egui::RichText::new(format!("{} {name}", crate::i18n::tr("Companion JPEG:"))).size(11.5).color(t.text_label))
+                .on_hover_text(crate::i18n::tr("The JPEG beside this raw's file, kept with it: not a photo of its own."));
+            if app.services.reveal.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::widgets::icon_button(ui, "infoCompanion", Icon::Folder, vec2(20.0, 20.0), false, true, crate::menus::reveal_label())
+                        .clicked()
+                        && let Some(reveal) = app.services.reveal.as_mut()
+                    {
+                        let _ = reveal(c);
+                    }
+                });
+            }
+            r
+        });
+    }
     ui.add_space(4.0);
 }
 
