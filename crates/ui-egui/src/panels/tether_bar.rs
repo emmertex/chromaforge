@@ -9,6 +9,7 @@
 //! supports it.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use serde_json::{Value, json};
 
 use crate::LccApp;
@@ -145,7 +146,7 @@ fn camera_controls(app: &mut LccApp, ui: &mut egui::Ui, cam: &Value, st: &Value)
         let mut picked = None;
         let resp = egui::ComboBox::from_id_salt(("tether-readout", name.as_str())).selected_text(label.clone()).width(72.0).show_ui(ui, |ui| {
             for c in &choices {
-                if ui.selectable_label(*c == label, c).clicked() {
+                if ui.pick_label(*c == label, c).clicked() {
                     picked = Some(c.clone());
                 }
             }
@@ -344,9 +345,9 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
                     let none = crate::i18n::tr("None (studio capture: watch a folder)").to_string();
                     let shown = list.iter().find(|(id, _)| *id == form.device).map(|(_, n)| n.clone()).unwrap_or_else(|| none.clone());
                     let r = egui::ComboBox::from_id_salt("tether-device").selected_text(shown).width(260.0).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut form.device, String::new(), none.clone());
+                        ui.pick_value(&mut form.device, String::new(), none.clone());
                         for (id, name) in &list {
-                            ui.selectable_value(&mut form.device, id.clone(), name);
+                            ui.pick_value(&mut form.device, id.clone(), name);
                         }
                     });
                     register(ui.ctx(), "tetherDevice", r.response.rect);
@@ -402,7 +403,7 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
                         .width(260.0)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_value(&mut form.preset, String::new(), crate::i18n::tr("None")).clicked() {
+                            if ui.pick_value(&mut form.preset, String::new(), crate::i18n::tr("None")).clicked() {
                                 ui.close();
                             }
                             if let Some(id) = crate::panels::presets::picker_rows(ui, "tether-preset", &app.session, Some(&form.preset)) {
@@ -414,9 +415,9 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
                     let metas: Vec<String> = app.session.metadata_presets.iter().map(|m| m.name.clone()).collect();
                     let shown = if form.metadata_preset.is_empty() { crate::i18n::tr("None").to_string() } else { form.metadata_preset.clone() };
                     egui::ComboBox::from_id_salt("tether-meta").selected_text(shown).width(260.0).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut form.metadata_preset, String::new(), crate::i18n::tr("None"));
+                        ui.pick_value(&mut form.metadata_preset, String::new(), crate::i18n::tr("None"));
                         for name in &metas {
-                            ui.selectable_value(&mut form.metadata_preset, name.clone(), name);
+                            ui.pick_value(&mut form.metadata_preset, name.clone(), name);
                         }
                     });
                     ui.end_row();

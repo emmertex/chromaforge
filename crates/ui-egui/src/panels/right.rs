@@ -2,6 +2,7 @@
 //! Keywords, Versions, Activity.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use lcc_catalog::PhotoId;
 use serde_json::json;
@@ -1062,7 +1063,7 @@ pub(crate) fn tool_overlay_options(app: &mut LccApp, ui: &mut egui::Ui) {
             .on_hover_text(crate::i18n::tr("When pins show on the photo (Shift+H cycles)"));
         egui::Popup::menu(&r).show(|ui| {
             for m in ToolOverlay::ALL {
-                let item = ui.selectable_label(m == current, crate::i18n::tr(m.label()));
+                let item = ui.pick_label(m == current, crate::i18n::tr(m.label()));
                 register(ui.ctx(), format!("toolOverlay:{}", m.name()), item.rect);
                 if item.clicked() {
                     let _ = app.run("view.toolOverlay", json!({"mode": m.name()}));
@@ -1417,7 +1418,7 @@ fn keyword_set(app: &mut LccApp, ui: &mut egui::Ui) {
             .show_ui(ui, |ui| {
                 for set in sets.field("sets").as_array().into_iter().flatten() {
                     let name = set["name"].as_str().unwrap_or_default();
-                    if ui.selectable_label(name == current, crate::i18n::builtin_label(name, name == lcc_engine::cmd::keywords::RECENT)).clicked() {
+                    if ui.pick_label(name == current, crate::i18n::builtin_label(name, name == lcc_engine::cmd::keywords::RECENT)).clicked() {
                         let _ = app.run("keyword.useSet", json!({"name": name}));
                     }
                 }

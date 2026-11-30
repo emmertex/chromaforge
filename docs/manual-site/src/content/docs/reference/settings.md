@@ -6,6 +6,7 @@ sidebar:
 ---
 
 - **Edit ▸ Settings…** (`Cmd/Ctrl+,`). Changes apply at once; there is no OK or Cancel.
+- **Esc** with the cursor in a text box (the search field or a setting's box) leaves the box, and in most of them also takes back what you typed since you entered it; Settings stays open. Esc again closes Settings. With a list open, Esc closes the list first. In the Modern layout, Back does the same.
 - The **?** beside a group or a setting opens this manual at the part about it.
 - **App settings** (layout, theme, GPU, shortcuts…) are this computer's. **Catalog settings** (import defaults, XMP
   sidecars, thumbnail cache, slideshow playback) travel with the catalog.

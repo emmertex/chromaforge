@@ -8,6 +8,8 @@
 //! - [`parse_iptc`] — IPTC-IIM record 2 datasets.
 //! - [`parse_gpx`] — GPS track logs (GPX) for geotagging by capture time.
 //! - [`extract`] — all of the above for a whole file (JPEG, PNG, WebP, TIFF/DNG/raw, PSD/PSB, Canon CR3, HEIF/HEIC/AVIF).
+//! - [`fits`] — FITS headers (astrophotography cameras and software): the cards that state the capture time,
+//!   exposure, camera and target, and where the image's data is.
 //! - [`cr3`] — the Canon CR3 container (metadata blocks, XMP, the JPEG and raw tracks).
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -16,6 +18,7 @@ mod container;
 pub mod cr3;
 mod datetime;
 mod exif;
+pub mod fits;
 pub mod focus;
 mod focus_canon;
 mod focus_read;
@@ -470,7 +473,11 @@ pub fn exposure_display_of(t: f64) -> Option<String> {
 
 /// Read everything we understand from a whole file (JPEG, PNG, WebP, TIFF-based incl. DNG/raw).
 /// Precedence: EXIF, then IPTC fills gaps, then XMP overrides user fields and fills the rest.
+/// A FITS file (astrophotography) has no Exif: its header cards are read directly ([`fits::metadata`]).
 pub fn extract(bytes: &[u8]) -> Metadata {
+    if let Some(m) = fits::metadata(bytes) {
+        return m;
+    }
     let e = embedded(bytes);
     let exif = with_cr3_focus(bytes, e.exif.as_deref().map(read_exif).unwrap_or_default());
     let xmp = e.xmp.as_deref().and_then(|xmp| parse_xmp(xmp).ok());
@@ -480,6 +487,9 @@ pub fn extract(bytes: &[u8]) -> Metadata {
 /// Read metadata while reporting malformed PSD/PSB containers, embedded EXIF, or embedded XMP instead of treating
 /// them as empty. Other container formats retain [`extract`]'s best-effort behavior.
 pub fn try_extract(bytes: &[u8]) -> Result<Metadata, ExtractError> {
+    if fits::is_fits(bytes) {
+        return Ok(fits::metadata(bytes).unwrap_or_default());
+    }
     let e = container::try_embedded(bytes)?;
     let is_psd = bytes.starts_with(b"8BPS");
     let exif = match e.exif.as_deref() {

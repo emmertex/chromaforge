@@ -19,7 +19,7 @@ Status: ✅ met · ❌ missed in owned code · ❌ᵘ missed in shared (upstream
 | Slider update, draft preview, 24 MP | ≤ 16 ms | GPU 4.7–8.7 ms (exposure, highlights, clarity); CPU 34–47 ms; NR drag GPU 27 ms / CPU 297 ms | GPU 1.8–1.9 ms (highlights, clarity); CPU 6.3–7.1 ms; NR drag GPU 9.2 ms / CPU 22.8 ms | ✅ GPU, ✅ CPU, 🟡 CPU NR drag 15.7–16.0 ms after U3 fix (load ~25) |
 | Loupe update (1920×1280) | ≤ 60 ms | GPU 8.6 ms; CPU 72 ms | exposure drag GPU 2.5 ms / CPU 16.4 ms; NR drag GPU 28.5 / CPU 54.7 ms; cold GPU 35 / CPU 69 ms | ✅ |
 | 1:1 tile (1024², `Session::region_job`) | ≤ 100 ms | 530–1140 ms per window, every window | first 528 ms, same window 496 ms, pan 493 ms, after exposure 486 ms, after NR 497 ms (probe artefact, see U1); with the source kept as the app keeps it: first 372–468 ms (decode), same window 1.7 / 5.0 ms, pan 5.9 / 15.1 ms, after exposure 1.3 / 6.0 ms, after NR 12.9 / 18.5 ms (GPU / CPU) | ✅ (first tile pays the decode) |
-| Export 24 MP JPEG | ≤ 1 s | GPU render 865 ms + encode 386 ms = 1.25 s; CPU 2.8 s + 0.4 s | GPU render 361 ms + encode 68 ms = **0.43 s**; CPU 477 + 68 ms = 0.55 s; whole `<cli> render` process (decode, GPU init, write) 846 ms | ✅ |
+| Export 24 MP JPEG | ≤ 1 s | GPU render 865 ms + encode 386 ms = 1.25 s; CPU 2.8 s + 0.4 s | GPU render 361 ms + encode 68 ms = **0.43 s**; CPU 477 + 68 ms = 0.55 s; whole `chromaforge-cli render` process (decode, GPU init, write) 846 ms | ✅ |
 | Import 1,000 raws + standard previews | < 2 min | import 16 s + previews 354 s = **370 s** | import ~4 s + previews 172 s = **176 s**; after U2 fix (load ~25, same session A/B): previews 239 s → **75 s**, import + previews **78.5 s** | ✅ after U2 fix |
 | Catalog at 1M photos | interactive | v3: open 20.7 s, filter ≤ 98 ms, 7.7 GB peak RSS; v4: open 13.2 s, filter ≤ 339 ms, 1.9 GB peak, first snapshot 44 s | v3: open 14.2 s, filter ≤ 75 ms, 7.7 GB peak; v4: open 1.4 s, filter ≤ 48 ms, 1.9 GB peak, first snapshot 10.3 s (9.8–19.5), snapshot after edits 338 ms | ✅ v4 (first full snapshot 10 s runs off the UI path); v3 open 14 s ❌ᵘ |
 | Map, 50k geotagged photos | frame ≤ 16 ms | frame 6–15 ms (noisy), cached pins 4.0 ms → **0.8 µs** (fixed); re-cluster on zoom step 6–49 ms | frame 3.3–5.9 ms, cached pins 0.7 µs, re-cluster on zoom step 4.4–11.0 ms; Library grid 0.97 ms | ✅ |
@@ -35,7 +35,7 @@ CPU slider path and export (both now met); the import miss and the 1:1 tile miss
 ```sh
 cargo xtask corpus --download                    # CC0 raws into corpus/
 cargo xtask bench                                # all probes + budget table (see Budget gate)
-<PREFIX>_PROFILE=1 cargo run --release -p lcc-cli -- render corpus/raw/arw-sony-a7m3-compressed.arw -o /tmp/o.jpg --size 2048
+CHROMAFORGE_PROFILE=1 cargo run --release -p lcc-cli -- render corpus/raw/arw-sony-a7m3-compressed.arw -o /tmp/o.jpg --size 2048
 ONLY=source N=3 cargo run --release -p lcc-engine --example render_bench -- corpus/raw/arw-sony-a7m3-compressed.arw
 cargo run --release -p lcc-engine --example perf_tile -- $PWD/corpus/raw/arw-sony-a7m3-compressed.arw   # 1:1 tile
 cargo xtask bench-catalog --photos 100000,1000000 [--backend v4]
@@ -47,15 +47,15 @@ Import / previews / publish / print: 1,000 unique raws are made as reflink copie
 appended (so their content hashes differ), then driven headless with the CLI:
 
 ```sh
-<cli> run --library L --import DIR library.buildPreviews size=standard wait=true
-<cli> run --library L --script publish.jsonl   # publish.createService (dir, export {jpeg, longEdge 2048}), library.selectAll,
+chromaforge-cli run --library L --import DIR library.buildPreviews size=standard wait=true
+chromaforge-cli run --library L --script publish.jsonl   # publish.createService (dir, export {jpeg, longEdge 2048}), library.selectAll,
                                                # publish.createCollection {addSelected}, publish.run {service}
-<cli> run --library L --script pages.jsonl     # print.render / book.render with the built-in templates at 300 dpi
+chromaforge-cli run --library L --script pages.jsonl     # print.render / book.render with the built-in templates at 300 dpi
 ```
 
 ## Budget gate (`cargo xtask bench --strict`)
 
-`cargo xtask bench` runs every probe in `PROBES` (`xtask/src/bench.rs`) with `<PREFIX>_PROBES=1`, release build:
+`cargo xtask bench` runs every probe in `PROBES` (`xtask/src/bench.rs`) with `CHROMAFORGE_PROBES=1`, release build:
 
 | Probe | What runs |
 |---|---|
@@ -135,7 +135,7 @@ export render 6000×4000:               cpu: 476.8 ms wall, 11506.1 ms cpu |  gp
 export JPEG encode:                    68.3 ms wall
 ```
 
-`<PREFIX>_PROFILE=1 <cli> render` (full size): develop 226 ms, highlights 43 ms, colour 135 ms, fit 18 ms; GPU sample
+`CHROMAFORGE_PROFILE=1 chromaforge-cli render` (full size): develop 226 ms, highlights 43 ms, colour 135 ms, fit 18 ms; GPU sample
 35 ms, wb/nr 89 ms, planes 38 ms, finish + readback 23 ms. Whole process: 846 ms full size, 216 ms at 2048 px.
 
 Source stages, idle (median of 3): raw decode 5.0 ms, normalize 8.0 ms, demosaic AHD 190 ms (5.0 s CPU),
@@ -193,10 +193,10 @@ px; on a zone plate 0.96–0.998 binned by 2, against 0.64–0.80 for the old bo
 `target/bench/bin-sharpness/`.
 
 Step 3 of #1377: a Bayer raw's full-size AHD runs on the GPU (`lcc_gpu::demosaic`, `docs/gpu-pipeline.md`). On this
-container's software Vulkan (lavapipe, `<PREFIX>_GPU_SOFTWARE=1`) it is bit-identical to the CPU's in every Bayer phase
+container's software Vulkan (lavapipe, `CHROMAFORGE_GPU_SOFTWARE=1`) it is bit-identical to the CPU's in every Bayer phase
 and across strip seams, and the export path takes it (`gpu` column 17 % busy, 2 photos at full size). That machine's
 "GPU" is the same 4 cores, so the time there (demosaic stage 2.84 s against 1.65 s on the CPU) says nothing about a
-real card; `<PREFIX>_GPU_DEMOSAIC=0` against the default on a machine with one is the comparison to make.
+real card; `CHROMAFORGE_GPU_DEMOSAIC=0` against the default on a machine with one is the comparison to make.
 
 ## Start-up (`cargo xtask bench`, `startup_bench`; plan item 4.1, #979)
 
@@ -349,7 +349,7 @@ app's render queue accepts every result's source (`ui-egui` `render.rs`), so its
 With the probe fixed: same window 1.7 ms, pan 5.9 ms, after exposure 1.3 ms, after NR 12.9 ms (GPU; CPU 5–18.5 ms);
 only the first tile pays the ~0.4 s decode. Original analysis, kept for reference: (`crates/engine/src/media.rs`, `crates/pipeline`).** Every
 `Session::region_job` window, even the same window twice, loads and develops the full 6000×4000 source
-(`<PREFIX>_PROFILE`: develop 226–292 ms, highlights 50–57 ms, colour 138–161 ms, then the GPU window ~60 ms), so a
+(`CHROMAFORGE_PROFILE`: develop 226–292 ms, highlights 50–57 ms, colour 138–161 ms, then the GPU window ~60 ms), so a
 1:1 tile costs 530–1140 ms against a 100 ms budget, with a `StageCache` attached as the loupe does. The GPU part alone
 would fit. Proposal: keep the developed full-resolution source (per photo + develop-source key) across region jobs, as
 the whole-frame loupe path keeps its preview-level source, so a pan or a slider change re-runs only the window.
@@ -359,7 +359,7 @@ Expected: ~60–100 ms per tile.
 lanes (2 for 1:1), (b) the thumbnail renders from the view's decoded source (one decode per photo instead of two),
 plus a cheaper hue/saturation table path in `lcc-raw` (`HsvTable::apply`: no sRGB round trip for a unit value scale, no
 `fmodf`; 2048 px render 16.4 → 15.1 G instructions single-thread). 1,000 ARWs, same binaries A/B minutes apart, load
-average ~25: previews 239.3 s → **75.0 s** (CPU 34m06 → 26m59), whole `<cli> run --import … buildPreviews` 243.5 s →
+average ~25: previews 239.3 s → **75.0 s** (CPU 34m06 → 26m59), whole `chromaforge-cli run --import … buildPreviews` 243.5 s →
 **78.5 s**; 100 ARWs 20.7 s → 8.4 s. (c) (embedded JPEG as the standard preview) not needed for the budget.
 Original analysis: **`library.buildPreviews` builds one photo at a time (`crates/engine/src/cmd/previews.rs`, `run_all`).**
 1,000 24 MP raws: 354 s of previews after a 16 s import (idle machine: 172 s after ~4 s, median of 3, still over) (budget: 2 min in total). A single 2048 px render takes ~320 ms

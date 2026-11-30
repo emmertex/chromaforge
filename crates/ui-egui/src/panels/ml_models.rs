@@ -2,6 +2,7 @@
 
 use crate::i18n::{tr, tr_format};
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::RichText;
 use serde_json::{Value, json};
 
@@ -174,16 +175,16 @@ pub fn ml_device_selector(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, statu
     let mut selected = normalized_before.clone();
     super::settings::row(ui, t, crate::i18n::tr("AI embedding device"), |ui| {
         let combo = crate::widgets::combo_box("settingsMlDevice").selected_text(current).width(260.0).show_ui(ui, |ui| {
-            let r = ui.selectable_value(&mut selected, String::new(), auto.as_str());
+            let r = ui.pick_value(&mut selected, String::new(), auto.as_str());
             register(ui.ctx(), "button:settingsMlDevice-auto", r.rect);
-            let r = ui.selectable_value(&mut selected, "cpu".to_string(), cpu.as_str());
+            let r = ui.pick_value(&mut selected, "cpu".to_string(), cpu.as_str());
             register(ui.ctx(), "button:settingsMlDevice-cpu", r.rect);
             for (i, d) in gpu_cards.iter().enumerate() {
                 let id = d["id"].as_str().unwrap_or("");
                 let name = d["name"].as_str().unwrap_or(id);
                 let usable = d["usable"].as_bool().unwrap_or(true);
                 let why_not = d["whyNot"].as_str();
-                let r = ui.add_enabled_ui(usable, |ui| ui.selectable_value(&mut selected, id.to_string(), name)).inner;
+                let r = ui.add_enabled_ui(usable, |ui| ui.pick_value(&mut selected, id.to_string(), name)).inner;
                 let r = match why_not {
                     Some(why) => r.on_disabled_hover_text(why),
                     None => r,

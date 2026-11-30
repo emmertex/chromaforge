@@ -16,7 +16,7 @@ can't use; **Connect** stores the key and starts a link pass. Several servers an
   (macOS and Windows until a safe backend exists, or a Linux session without a Secret Service), connecting reports it;
   a passphrase-protected key file is not wired into the UI yet.
 - Accounts (URL, user, version, permissions, a confirmed certificate fingerprint, path mappings, link progress) live in
-  `<settings_dir>/connections.json`.
+  `Chromaforge/connections.json`.
 - Servers older than 3.0 are refused with an upgrade message.
 - A self-signed certificate (common on home servers) is shown with its SHA-256 fingerprint; *Trust This Certificate*
   pins it for that account (trust on first use). A changed certificate is refused again.

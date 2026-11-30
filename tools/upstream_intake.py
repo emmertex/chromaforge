@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """List upstream pull requests for one intake round and validate the intake ledger.
 
-The procedure is docs/upstream-pr-intake.md. This script only reads: it asks `gh` for the upstream
+Retired 2026-11-30: upstream is reference-only; this tool is kept for provenance.
+The historical procedure is docs/upstream-pr-intake.md. This script only reads: it asks `gh` for the upstream
 repository's pull requests, marks the files that touch fork-owned paths, and cross-references
 docs/upstream-pr-reviews/ledger.md. It never decides, writes to the repository or pushes.
 

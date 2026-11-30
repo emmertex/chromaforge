@@ -1,17 +1,15 @@
 # SIL testing (software in the loop)
 
-> Names in angle brackets (`<app>`, `<cli>`, `<PREFIX>`) are the values set in [`brand.toml`](../brand.toml).
-
 The SIL harness drives the **real app** through what a photographer does in Lightroom Classic, and checks
 invariants after every step. It doesn't compare images or exact outputs: rendering quality is known to be imperfect
 and is judged elsewhere. What it checks is that nothing crashes, hangs, loses work or contradicts itself.
 
 ## How it works
 
-`apps/cli/tests/sil.rs` starts `<cli> snapshot --library DIR --script -` as a child process. That is the whole
+`apps/cli/tests/sil.rs` starts `app-cli snapshot --library DIR --script -` as a child process. That is the whole
 desktop app (UI, engine, catalog, files on disk) running headless on the CPU, with no window, and answering
 [control-protocol](control-protocol.md) requests one line at a time on stdin/stdout. No OS-level input is ever sent.
-The library is a fresh temporary folder, the settings folder is isolated through `<PREFIX>_CONFIG_DIR`, and the
+The library is a fresh temporary folder, the settings folder is isolated through `CHROMAFORGE_CONFIG_DIR`, and the
 photos are procedural JPEGs from `lcc-scenes`, plus a few raws from `corpus/raw` when it exists. "Reopen" means
 the process quits (EOF) and a new one opens the same library.
 
@@ -80,7 +78,7 @@ goldens in the repository (`crates/pipeline/tests/it/fidelity.rs`, measures in `
 - **Tools:** the unedited render and each of Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance,
   Saturation, Temp, Texture, Clarity, Dehaze, Sharpening and Luminance NR pushed to a telling value, each under
   **every process version**.
-- **References:** stored locally in `fidelity-refs/` (gitignored; `--refs DIR` or `<PREFIX>_FIDELITY_REFS` names
+- **References:** stored locally in `fidelity-refs/` (gitignored; `--refs DIR` or `CHROMAFORGE_FIDELITY_REFS` names
   another folder), one small file per tool, process and input. They never get committed.
 - **Measure:** per render, mean and 95th-percentile CIEDE2000 (sRGB → L\*a\*b\* D50) and SSIM of the luma; per tool,
   the mean of the means, the worst 95th percentile and the lowest SSIM. Only these aggregates are committed, as the
@@ -125,7 +123,7 @@ The panic message names the broken invariant and shows the last steps. It also g
 - for the monkey, `reproduce: SIL_SEED=… cargo xtask sil monkey`.
 
 To replay by hand, take the part of `replay.jsonl` up to the first `# --- quit` and run
-`<cli> snapshot --library NEW_DIR --script part.jsonl` (repeat with the next part on the same library to replay a
+`chromaforge-cli snapshot --library NEW_DIR --script part.jsonl` (repeat with the next part on the same library to replay a
 reopen). The import paths in the script point at the kept shoot folder. Shrink the script by deleting lines until
 the failure goes away. The smallest version that still fails becomes the regression test, either as an engine unit
 test or as a scenario step.

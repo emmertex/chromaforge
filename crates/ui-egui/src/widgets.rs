@@ -1699,8 +1699,9 @@ pub fn shared_width(room: f32, n: usize, gap: f32) -> f32 {
     ((room - gap * (n - 1.0)) / n).floor().max(0.0)
 }
 
-/// A segmented control: `labels` share the available width equally, `per_row` per row. Each segment is
-/// addressable as `button:{id}-{key}` (keys parallel to labels). Returns the clicked index.
+/// A segmented control: `labels` share the available width equally, `per_row` per row, the rows `gap`
+/// apart as the segments in a row are (one even gap over a grid of several rows, issue #1684). Each
+/// segment is addressable as `button:{id}-{key}` (keys parallel to labels). Returns the clicked index.
 pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<usize>, per_row: usize) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
     let finger = crate::dialog_frame::finger_sized(ui);
@@ -1713,7 +1714,12 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
     let w = ui.available_width();
     let seg_w = ((w - gap * (per_row as f32 - 1.0)) / per_row as f32).max(24.0);
     let mut clicked = None;
+    let rows = items.chunks(per_row).count();
+    let outer_y = ui.spacing().item_spacing.y;
     for (row_i, row) in items.chunks(per_row).enumerate() {
+        // (a row is followed by the spacing in force when it is placed: `gap` before the next row, the
+        // panel's own again under the last)
+        ui.spacing_mut().item_spacing.y = if row_i + 1 < rows { gap } else { outer_y };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (j, (label, key)) in row.iter().enumerate() {

@@ -1,19 +1,21 @@
-# Upstream (LightCraft): review and port, no more merges
+# Upstream (LightCraft): historical review/port notes
+
+> **Retired 2026-11-30.** Upstream is ideas-only: no upstream code is taken, ever, whatever the licence. This page
+> is provenance only; do not use it as a workflow. Adopted code from other sources follows
+> [`docs/upstream-pr-intake.md`](upstream-pr-intake.md).
 
 This repository is a fork of LightCraft. **Since 2026-10-25 it no longer merges upstream.** The last merge
 (PR #486, 281 upstream commits, 88 conflicted files) showed where the cost is: the fork's UI (the Modern layout, the
 full-window Settings, Import and Export screens, the dialog cards) replaced upstream's, so every merge conflicts
 there and brings in upstream UI changes, tests and translations that have to be undone or rewritten. What upstream
 still offers that helps us is mostly in the engine, raw decoding, the pipeline, the GPU, the catalog and security
-fixes, and those port cleanly as single commits. So upstream is now **reviewed weekly and ported by hand**: we
-cherry-pick what helps and skip the rest. Merging was not merely inconvenient — 281 commits and 88 conflicts per
+fixes, and those port cleanly as single commits. So upstream was **reviewed weekly and ported by hand** through 2026-11-30: we
+cherry-picked what helped and skipped the rest. Merging was not merely inconvenient — 281 commits and 88 conflicts per
 round meant conflict resolutions quietly brought upstream behaviour back in, which is where the unintended
 degradation came from.
 
-> **The primary path is PR intake:** [`docs/upstream-pr-intake.md`](upstream-pr-intake.md) covers open, closed and
-> merged pull requests, the local ledger, and the single fork PR per round.
-> This page keeps the commit-level lane (upstream commits that never had a PR), the cherry-pick mechanics, and the
-> outbound lane (our fixes offered upstream). `cargo xtask upstream-merge` is retired: do not use it.
+> **No intake:** [`docs/upstream-pr-intake.md`](upstream-pr-intake.md) states the current policy — no PRs or
+> commits, ideas-and-rewrite only, with a narrow GPL exception. This page is historical.
 
 The fork point is tagged `fork-base`; the last merge is `9601cbbc6` (upstream commit `38f8d2508`). The last upstream
 commit reviewed since then is recorded in [`upstream-reviewed.txt`](../upstream-reviewed.txt).
@@ -81,7 +83,7 @@ Upstream may still want our generic fixes. That is optional now and doesn't depe
   upstream doesn't read: on the upstream branch, move its lines into upstream's `docs/whats-new.md` by hand.
 - **`cargo xtask shared-check [--strict]`** lists commits since the last merge that change shared paths without an
   `UPSTREAM-PR:` line. It is no longer a `ci` step (most fork changes now stay in the fork); run it when choosing
-  what to offer upstream. [`upstream-candidates.md`](upstream-candidates.md) lists earlier candidates.
+  what to offer upstream.
 
 ## Notes
 

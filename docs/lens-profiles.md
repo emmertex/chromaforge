@@ -23,7 +23,7 @@ files were last updated) and offers:
 The folder is an app setting (`lens-profiles.json` in the settings folder), shared by every library, the CLI and the
 MCP server. A change takes effect at once, without a restart: the database is reloaded and the photo open in Develop
 is looked up again (other photos when they are next opened in Develop, or with `lens.db.refresh`).
-`<PREFIX>_LENSFUN_DIR` still works and overrides the folder chosen in Settings (the section says so).
+`CHROMAFORGE_LENSFUN_DIR` still works and overrides the folder chosen in Settings (the section says so).
 
 Develop ▸ Optics says why **Enable Lens Corrections** has nothing to apply to a raw without its own correction: no
 lens database (a link to the Settings section), no lens named in the photo's metadata, or no profile for its lens.
@@ -31,7 +31,7 @@ lens database (a link to the Settings section), no lens named in the photo's met
 Commands: `lens.db.status`, `lens.db.setDir {dir}`, `lens.db.download {wait?}`, `lens.db.downloadCancel`,
 `lens.db.remove`, `lens.db.refresh {ids}`, `lens.db.photo {id, lens?}`, `lens.db.list {mount?, crop?, query?, limit?,
 offset?}`; `app.settings {section: "lensProfiles"}` opens the section. Invalid files are skipped with a warning in the
-log. Each read logs the folder, whether it is the Settings folder or `<PREFIX>_LENSFUN_DIR`, and how many lenses and
+log. Each read logs the folder, whether it is the Settings folder or `CHROMAFORGE_LENSFUN_DIR`, and how many lenses and
 cameras it holds; a folder that is missing or holds no lenses is logged as a warning.
 
 ## Which correction applies

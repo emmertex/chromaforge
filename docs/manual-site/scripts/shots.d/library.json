@@ -366,6 +366,13 @@
     "only": [
      "modern"
     ]
+   },
+   {
+    "method": "ui.scroll",
+    "params": {
+     "dx": 0,
+     "dy": -600
+    }
    }
   ]
  },

@@ -237,10 +237,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     let wide = roomy || app.modern_sheets.settings.wide;
     let mut go_back = false;
     // Esc: Back (a popup or a text field being edited takes it first)
-    if !egui::Popup::is_any_open(ctx)
-        && !ctx.egui_wants_keyboard_input()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
+    if crate::dialog_frame::esc_closes(false, app.text_focus, ctx) {
         go_back = true;
     }
     let t = Tokens::get(ctx);
@@ -352,9 +349,7 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     let screen = ctx.content_rect();
     let mut tab = crate::panels::settings::window_tab(asked).to_string();
     // Esc: Close (a popup or a text field being edited takes it first)
-    let mut closing = !egui::Popup::is_any_open(ctx)
-        && !ctx.egui_wants_keyboard_input()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let mut closing = crate::dialog_frame::esc_closes(false, app.text_focus, ctx);
     // the backdrop: an area below the window
     egui::Area::new(Id::new("settings-dim")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(false).show(ctx, |ui| {
         ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));

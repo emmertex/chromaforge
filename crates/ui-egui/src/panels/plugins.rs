@@ -43,6 +43,7 @@
 //! [`take_drop`].
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -791,12 +792,12 @@ pub fn export_destination_ui(ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(tr("Then send to"));
         let r = egui::ComboBox::from_id_salt("export-plugin-destination").selected_text(text).show_ui(ui, |ui| {
-            if ui.selectable_label(current.is_none(), tr("None")).clicked() {
+            if ui.pick_label(current.is_none(), tr("None")).clicked() {
                 chosen = None;
             }
             for (plugin, d) in &offered {
                 let on = current.is_some_and(|(p, cd)| p == plugin && cd.id == d.id);
-                if ui.selectable_label(on, &d.name).clicked() && !on {
+                if ui.pick_label(on, &d.name).clicked() && !on {
                     // the values it last ran with
                     let values = lcc_engine::cmd::plugins::manager().as_ref().map(|m| m.destination_values(plugin, &d.id)).unwrap_or_default();
                     chosen = Some((plugin.clone(), d.id.clone(), Value::Object(values)));
@@ -916,11 +917,11 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
                     &cur
                 };
                 let r = egui::ComboBox::from_id_salt(("plugin-meta", plugin, key)).selected_text(shown).show_ui(ui, |ui| {
-                    if ui.selectable_label(cur.is_empty() && !mixed, crate::i18n::tr("None")).clicked() && (mixed || !cur.is_empty()) {
+                    if ui.pick_label(cur.is_empty() && !mixed, crate::i18n::tr("None")).clicked() && (mixed || !cur.is_empty()) {
                         out = Some(Value::Null);
                     }
                     for o in f["options"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        if ui.selectable_label(cur == o && !mixed, o).clicked() && (mixed || cur != o) {
+                        if ui.pick_label(cur == o && !mixed, o).clicked() && (mixed || cur != o) {
                             out = Some(json!(o));
                         }
                     }
@@ -2492,7 +2493,7 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> bo
                 let mut cur = was.clone();
                 let r = egui::ComboBox::from_id_salt(("plugin-field", scope, k)).selected_text(cur.clone()).show_ui(ui, |ui| {
                     for o in f["options"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        ui.selectable_value(&mut cur, o.to_string(), o);
+                        ui.pick_value(&mut cur, o.to_string(), o);
                     }
                 });
                 crate::widgets::register(ui.ctx(), format!("pluginChoice:{scope}:{k}"), r.response.rect);

@@ -24,6 +24,7 @@
 //! The windows' state is per UI thread (the app has one), so no shared app state is touched.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
@@ -610,7 +611,7 @@ fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, choices: 
     let shown = choices.iter().find(|(v, _)| v == value).map(|(_, l)| tr(l)).unwrap_or(value.as_str()).to_string();
     egui::ComboBox::from_id_salt(id).selected_text(shown).show_ui(ui, |ui| {
         for (v, l) in choices {
-            ui.selectable_value(value, v.to_string(), tr(l));
+            ui.pick_value(value, v.to_string(), tr(l));
         }
     });
     ui.end_row();
@@ -635,7 +636,7 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                     for p in list.as_ref().and_then(|l| l[kind].as_array()).into_iter().flatten() {
                         let name = p["name"].as_str().unwrap_or_default();
                         let label = if builtin { format!("{name} ({})", tr("built-in")) } else { name.to_string() };
-                        if ui.selectable_label(st.draft.name == name, label).clicked() {
+                        if ui.pick_label(st.draft.name == name, label).clicked() {
                             st.draft = Draft::from_preset(p);
                             if builtin {
                                 // a built-in is a starting point: saving makes a copy
@@ -1072,7 +1073,7 @@ fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                     ui.horizontal(|ui| {
                         let sc = a["shortcut"].as_str().map(|s| format!("  {s}")).unwrap_or_default();
                         let text = format!("{name}  ·  {} {}{sc}", a["steps"].as_u64().unwrap_or(0), tr("steps"));
-                        if ui.selectable_label(st.selected.as_deref() == Some(&name), text).clicked() {
+                        if ui.pick_label(st.selected.as_deref() == Some(&name), text).clicked() {
                             st.shortcut = a["shortcut"].as_str().unwrap_or_default().to_string();
                             st.selected = Some(name.clone());
                         }

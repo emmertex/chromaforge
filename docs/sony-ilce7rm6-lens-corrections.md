@@ -124,7 +124,7 @@ points in a scan of knot spacing 340–380 px and unit 15000–17800:
 | Half diagonal / 10 = 360.56 px, unit 15000 (the ILCE-6700's), as rendered | 0.45–2.18 px: the 16 mm photos over-corrected by about 9 % |
 | Sensor-fixed 400 px, unit 16384 | 0.43–3.21 px |
 | **Half diagonal / 10 = 360.56 px, unit 16384** (exact table) | **0.27–0.61 px** |
-| The same as rendered (`<cli> render`, Enable Lens Corrections on, fitted polynomial) | **0.26–0.64 px** (median residual 0.07–0.36 px) |
+| The same as rendered (`chromaforge-cli render`, Enable Lens Corrections on, fitted polynomial) | **0.26–0.64 px** (median residual 0.07–0.36 px) |
 
 At 360.56 px every unit from 16300 to 17000 lands within 0.60–0.64 px worst (the measurement's floor on these scenes);
 spacing and unit trade off along a ridge, so the body keeps the crop-based spacing and takes its own unit, 16384, in
@@ -293,7 +293,7 @@ corrected and uncorrected renders differ on all 54; by default each gets the one
 
 ## Performance
 
-`<PREFIX>_PROFILE=1` renders of the full-frame lossless file and the full-frame Compressed HQ file (corpus
+`CHROMAFORGE_PROFILE=1` renders of the full-frame lossless file and the full-frame Compressed HQ file (corpus
 `arw-sony-ilce7rm6-ff-land-lossless.arw`, `arw6-sony-ilce7rm6-ff-land-hq.arw`), on a 4-core laptop shared with other
 builds (so absolute times are high); the fastest of 3–5 runs. The warp runs in the `sample` stage:
 

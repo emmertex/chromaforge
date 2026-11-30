@@ -15,6 +15,7 @@
 //!   so they travel with the library.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::RichText;
 use serde_json::{Value, json};
 
@@ -629,7 +630,7 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         let combo = egui::ComboBox::from_id_salt("settingsLanguage").selected_text(current).width(220.0).height(420.0).show_ui(ui, |ui| {
             // English first, then by each language's own name (as Edit ▸ Language lists them)
             for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
-                let r = ui.selectable_value(&mut app.ui.language, language, language_label(ui.ctx(), language));
+                let r = ui.pick_value(&mut app.ui.language, language, language_label(ui.ctx(), language));
                 register(ui.ctx(), format!("button:settingsLanguage-{i}"), r.rect);
             }
         });
@@ -763,7 +764,7 @@ fn preset_combo(app: &LccApp, ui: &mut egui::Ui, id: &str, current: Option<&str>
     let r = crate::widgets::combo_box(id).width(240.0).selected_text(text).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(
         ui,
         |ui| {
-            if ui.selectable_label(current.is_none(), crate::i18n::tr(none_label)).clicked() {
+            if ui.pick_label(current.is_none(), crate::i18n::tr(none_label)).clicked() {
                 out = Some(None);
                 ui.close();
             }
@@ -953,11 +954,11 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                         .selected_text(label)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(current == Some(RAW_DEFAULT), crate::i18n::tr("Same as raw default")).clicked() {
+                            if ui.pick_label(current == Some(RAW_DEFAULT), crate::i18n::tr("Same as raw default")).clicked() {
                                 pick = Some(json!({"camera": cam, "remove": true}));
                                 ui.close();
                             }
-                            if ui.selectable_label(current.is_none(), crate::i18n::tr("{app} Default")).clicked() {
+                            if ui.pick_label(current.is_none(), crate::i18n::tr("{app} Default")).clicked() {
                                 pick = Some(json!({"camera": cam, "preset": null}));
                                 ui.close();
                             }
@@ -1006,11 +1007,11 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         };
         let mut pick: Option<Option<String>> = None;
         let r = crate::widgets::combo_box(&id).width(240.0).selected_text(shown).show_ui(ui, |ui| {
-            if ui.selectable_label(current.is_none(), &none_label).clicked() {
+            if ui.pick_label(current.is_none(), &none_label).clicked() {
                 pick = Some(None);
             }
             for (pid, name) in profile_options(&camera) {
-                if ui.selectable_label(current == Some(&pid), &name).clicked() {
+                if ui.pick_label(current == Some(&pid), &name).clicked() {
                     pick = Some(Some(pid));
                 }
             }
@@ -1071,11 +1072,11 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             .width(240.0)
             .selected_text(cur.clone().unwrap_or_else(|| crate::i18n::tr("None").into()))
             .show_ui(ui, |ui| {
-                if ui.selectable_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
+                if ui.pick_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
                     pick = Some(String::new());
                 }
                 for m in &app.session.metadata_presets {
-                    if ui.selectable_label(cur.as_deref() == Some(m.name.as_str()), &m.name).clicked() {
+                    if ui.pick_label(cur.as_deref() == Some(m.name.as_str()), &m.name).clicked() {
                         pick = Some(m.name.clone());
                     }
                 }
@@ -1239,11 +1240,11 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                     .width(240.0)
                     .selected_text(cur.clone().unwrap_or_else(|| crate::i18n::tr("None").into()))
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
+                        if ui.pick_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
                             pick = Some(String::new());
                         }
                         for m in &app.session.metadata_presets {
-                            if ui.selectable_label(cur.as_deref() == Some(m.name.as_str()), &m.name).clicked() {
+                            if ui.pick_label(cur.as_deref() == Some(m.name.as_str()), &m.name).clicked() {
                                 pick = Some(m.name.clone());
                             }
                         }
@@ -1451,10 +1452,10 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     row(ui, t, crate::i18n::tr("Graphics card for editing"), |ui| {
         let current = name_of(&app.ui.settings.gpu_card).unwrap_or_else(|| auto.clone());
         let combo = crate::widgets::combo_box("settingsGpuCard").selected_text(current).width(260.0).show_ui(ui, |ui| {
-            let r = ui.selectable_value(&mut app.ui.settings.gpu_card, String::new(), auto.as_str());
+            let r = ui.pick_value(&mut app.ui.settings.gpu_card, String::new(), auto.as_str());
             register(ui.ctx(), "button:settingsGpuCard-auto", r.rect);
             for (i, e) in cards.iter().enumerate() {
-                let r = ui.add_enabled_ui(e.usable, |ui| ui.selectable_value(&mut app.ui.settings.gpu_card, e.key.to_string(), label(e))).inner;
+                let r = ui.add_enabled_ui(e.usable, |ui| ui.pick_value(&mut app.ui.settings.gpu_card, e.key.to_string(), label(e))).inner;
                 let r = match &e.why_not {
                     Some(why) => r.on_disabled_hover_text(why),
                     None => r,
@@ -1487,12 +1488,12 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             k => name_of(k).unwrap_or_else(|| auto.clone()),
         };
         let combo = crate::widgets::combo_box("settingsGpuHelper").selected_text(current).width(260.0).show_ui(ui, |ui| {
-            let r = ui.selectable_value(&mut app.ui.settings.gpu_helper, String::new(), auto_now.as_str());
+            let r = ui.pick_value(&mut app.ui.settings.gpu_helper, String::new(), auto_now.as_str());
             register(ui.ctx(), "button:settingsGpuHelper-auto", r.rect);
-            let r = ui.selectable_value(&mut app.ui.settings.gpu_helper, "off".to_string(), off.as_str());
+            let r = ui.pick_value(&mut app.ui.settings.gpu_helper, "off".to_string(), off.as_str());
             register(ui.ctx(), "button:settingsGpuHelper-off", r.rect);
             for (i, e) in &others {
-                let r = ui.selectable_value(&mut app.ui.settings.gpu_helper, e.key.to_string(), label(e));
+                let r = ui.pick_value(&mut app.ui.settings.gpu_helper, e.key.to_string(), label(e));
                 register(ui.ctx(), format!("button:settingsGpuHelper-{i}"), r.rect);
             }
         });
@@ -2173,7 +2174,7 @@ pub(super) fn view_options(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             let r = crate::widgets::combo_box(&id).width(220.0).selected_text(crate::i18n::tr(line.label())).show_ui(ui, |ui| {
                 for f in F::ALL {
                     let key = serde_json::to_value(f).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-                    let r = ui.selectable_label(line == f, crate::i18n::tr(f.label()));
+                    let r = ui.pick_label(line == f, crate::i18n::tr(f.label()));
                     register(ui.ctx(), format!("button:{id}-{key}"), r.rect);
                     if r.clicked() {
                         *line = *f;

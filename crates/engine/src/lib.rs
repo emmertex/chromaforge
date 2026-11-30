@@ -68,6 +68,7 @@ pub mod eyes;
 pub mod face_download;
 #[cfg(not(target_arch = "wasm32"))]
 mod face_suggestions;
+pub mod face_thumbs;
 pub mod face_tiles;
 #[cfg(not(target_arch = "wasm32"))]
 mod faces_index;
@@ -191,7 +192,7 @@ use lcc_develop::DevelopSettings;
 pub use lcc_filters::analysis_status as plugin_analysis_status;
 pub use media::{RenderJob, SourceLevel};
 use serde_json::Value;
-pub use view::{Browse, FilterChip, LibrarySource, Selection, SelectionState, filter_chips};
+pub use view::{Browse, CustomOrderSource, FilterChip, LibrarySource, Selection, SelectionState, filter_chips};
 pub use {lcc_catalog as catalog, lcc_develop as develop, lcc_gpu as gpu, lcc_pipeline as pipeline};
 
 /// [`Session::before_step`]: the commit count and the length of the queue of ops not yet written to the library's log.
@@ -707,6 +708,8 @@ pub struct Session {
     pub(crate) face_detect_results: Vec<(PhotoId, std::result::Result<Vec<lcc_faces::yunet::Face>, String>)>,
     /// The last `eyes.analyze` run in the background.
     pub(crate) eye_prep: Option<Arc<eye_prep::EyePrep>>,
+    /// The last `faces.buildThumbnails` run in the background.
+    pub(crate) face_thumbs: Option<Arc<face_thumbs::FaceThumbs>>,
     /// Look-alike signatures by content key (Find Similar).
     pub signatures: std::collections::HashMap<String, [f32; 64]>,
     /// Imported `.cube` LUT profiles.
@@ -1048,6 +1051,7 @@ impl Session {
             face_detect: None,
             face_detect_results: Vec::new(),
             eye_prep: None,
+            face_thumbs: None,
             signatures: Default::default(),
             lut_profiles: Vec::new(),
             target_album: None,
@@ -2374,12 +2378,16 @@ impl Session {
                     self.view_filter(self.source, &Filter::default())
                 }
             });
-            // Views whose order or photos are not the query's alone are worked out whole each time: an album in
-            // its own order, a semantic search (ordered by similarity rank), Recently Added (how far back it
-            // reaches moves with every import), Missing Photos.
-            let own_order = matches!(self.source, LibrarySource::Album(a) if self.sort.key == lcc_catalog::SortKey::Custom
+            // Views whose order or photos are not the query's alone are worked out whole each time: an album or
+            // a folder in its own order, a semantic search (ordered by similarity rank), Recently Added (how far
+            // back it reaches moves with every import), Missing Photos.
+            let own_order = self.sort.key == lcc_catalog::SortKey::Custom
                 && self.filter == Filter::default()
-                && self.catalog.album(a).is_some_and(|al| !al.is_smart()));
+                && match &self.source {
+                    LibrarySource::Album(a) => self.catalog.album(*a).is_some_and(|al| !al.is_smart()),
+                    LibrarySource::LibraryFolder => self.custom_order_source().is_some(),
+                    _ => false,
+                };
             let whole = own_order || self.filter.semantic.is_some() || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
@@ -2577,6 +2585,23 @@ impl Session {
             }
         }
         f
+    }
+
+    /// The album or folder the library shows whose photos can be put in Custom Order
+    /// ([`CustomOrderSource`]), if any: what `library.sort {key: custom}` sorts by here and what
+    /// a drag in the grid rearranges. A folder shown with the photos of the folders inside it has
+    /// no one order (unless nothing is below it: the view is its own photos then), and neither
+    /// does a folder only browsed in Local.
+    pub fn custom_order_source(&self) -> Option<CustomOrderSource> {
+        match &self.source {
+            LibrarySource::Album(a) if self.catalog.has_custom_order(*a) => Some(CustomOrderSource::Album(*a)),
+            LibrarySource::LibraryFolder => self
+                .library_folder
+                .as_deref()
+                .filter(|p| self.catalog.folder_view_has_custom_order(p, self.folder_subfolders))
+                .map(|p| CustomOrderSource::Folder(p.to_string())),
+            _ => None,
+        }
     }
 
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).
@@ -2976,6 +3001,9 @@ mod tests_face_models;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_face_recognize;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_face_thumbs;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_face_tiles;
