@@ -1299,6 +1299,40 @@ pub fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
     a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
 }
 
+/// Year → month → day counts for `photos` (newest first).
+pub fn date_groups_from<'a>(photos: impl IntoIterator<Item = &'a Photo>) -> Vec<DateGroup> {
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
+    let mut years: BTreeMap<Cow<str>, (BTreeMap<Cow<str>, usize>, BTreeMap<Cow<str>, usize>)> = BTreeMap::new();
+    for p in photos {
+        let Some(d) = p.captured.as_deref().map(crate::dates::capture_start) else { continue };
+        // `get`, not `[..]`: a corrupt or foreign `captured` (a Lightroom catalog's
+        // captureTime is copied verbatim) may not be ASCII, and slicing it on a byte index
+        // would panic. A partial time (`1983-04`) counts at the start of its period, so only
+        // it owns its keys.
+        let part = |n: usize| match &d {
+            Cow::Borrowed(d) => d.get(..n).map(Cow::Borrowed),
+            Cow::Owned(d) => d.get(..n).map(|k| Cow::Owned(k.to_string())),
+        };
+        if let (Some(year), Some(month), Some(day)) = (part(4), part(7), part(10)) {
+            let (months, days) = years.entry(year).or_default();
+            *months.entry(month).or_default() += 1;
+            *days.entry(day).or_default() += 1;
+        }
+    }
+    let newest_first = |m: BTreeMap<Cow<str>, usize>| m.into_iter().rev().map(|(k, n)| (k.to_string(), n)).collect::<Vec<_>>();
+    years
+        .into_iter()
+        .rev()
+        .map(|(year, (months, days))| DateGroup {
+            year: year.to_string(),
+            count: months.values().sum(),
+            months: newest_first(months),
+            days: newest_first(days),
+        })
+        .collect()
+}
+
 impl Catalog {
     /// Photos matching `filter`, in `sort` order (ties broken by file name, then id).
     pub fn query(&self, filter: &Filter, sort: &Sort) -> Vec<PhotoId> {
@@ -1531,36 +1565,7 @@ impl Catalog {
 
     /// Year → month → day counts for the "By Date" section (newest first).
     pub fn date_groups(&self) -> Vec<DateGroup> {
-        use std::borrow::Cow;
-        use std::collections::BTreeMap;
-        let mut years: BTreeMap<Cow<str>, (BTreeMap<Cow<str>, usize>, BTreeMap<Cow<str>, usize>)> = BTreeMap::new();
-        for p in self.photos().filter(|p| p.in_library()) {
-            let Some(d) = p.captured.as_deref().map(crate::dates::capture_start) else { continue };
-            // `get`, not `[..]`: a corrupt or foreign `captured` (a Lightroom catalog's
-            // captureTime is copied verbatim) may not be ASCII, and slicing it on a byte index
-            // would panic. A partial time (`1983-04`) counts at the start of its period, so only
-            // it owns its keys.
-            let part = |n: usize| match &d {
-                Cow::Borrowed(d) => d.get(..n).map(Cow::Borrowed),
-                Cow::Owned(d) => d.get(..n).map(|k| Cow::Owned(k.to_string())),
-            };
-            if let (Some(year), Some(month), Some(day)) = (part(4), part(7), part(10)) {
-                let (months, days) = years.entry(year).or_default();
-                *months.entry(month).or_default() += 1;
-                *days.entry(day).or_default() += 1;
-            }
-        }
-        let newest_first = |m: BTreeMap<Cow<str>, usize>| m.into_iter().rev().map(|(k, n)| (k.to_string(), n)).collect::<Vec<_>>();
-        years
-            .into_iter()
-            .rev()
-            .map(|(year, (months, days))| DateGroup {
-                year: year.to_string(),
-                count: months.values().sum(),
-                months: newest_first(months),
-                days: newest_first(days),
-            })
-            .collect()
+        date_groups_from(self.photos().filter(|p| p.in_library()).map(|p| &**p))
     }
 
     /// All keywords with usage counts, sorted by name.
