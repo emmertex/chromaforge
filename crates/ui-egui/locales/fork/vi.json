@@ -292,6 +292,7 @@
   "Assign to Someone Else…": "Giao cho người khác…",
   "Assign to…": "Giao cho…",
   "At Import": "Khi nhập",
+  "At import, a JPEG with a raw's name beside it is not a photo of its own but the raw's companion: one thumbnail, one face scan, one set of metadata. It travels with the raw when copied, moved or renamed.": "Khi nhập, JPEG có cùng tên với tệp raw bên cạnh không phải là ảnh riêng mà là ảnh đồng hành của tệp raw: một ảnh thu nhỏ, một lần quét khuôn mặt, một bộ siêu dữ liệu. Ảnh này đi cùng tệp raw khi sao chép, di chuyển hoặc đổi tên.",
   "At launch": "Khi khởi động",
   "At most one request per second.": "Tối đa một yêu cầu mỗi giây.",
   "Attribution (shown on the map)": "Ghi công (hiện trên bản đồ)",

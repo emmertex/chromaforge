@@ -115,7 +115,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.person", "Show Person", None, ""),
     ("people.category", "Face Category", None, ""),
     ("person.sort", "Person Sort", None, ""),
-    ("people.buildThumbnails", "Build Face Thumbnails", None, ""),
+    ("people.buildThumbnails", "Build Face Thumbnails", None, "Library>Faces"),
     ("view.faceBoxes", "Face Boxes", None, "View>Loupe Info"),
     ("view.focusPoint", "Show Focus Point", Some("Alt+F"), "View>Loupe Info"),
     ("view.zoomToFocus", "Zoom to Focus Point", None, "View>Loupe Info"),

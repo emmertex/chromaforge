@@ -273,6 +273,7 @@
   "Assign to Someone Else…": "Määritä jollekulle muulle…",
   "Assign to…": "Määritä…",
   "At Import": "Tuonnin yhteydessä",
+  "At import, a JPEG with a raw's name beside it is not a photo of its own but the raw's companion: one thumbnail, one face scan, one set of metadata. It travels with the raw when copied, moved or renamed.": "Tuonnissa raakatiedoston vieressä samalla nimellä oleva JPEG ei ole oma kuvansa vaan sen mukana kulkeva kuva: yksi pikkukuva, yksi kasvojen tunnistus, yksi metadatajoukko. Se kulkee raakatiedoston mukana kopioitaessa, siirrettäessä tai nimettäessä uudelleen.",
   "At launch": "Käynnistettäessä",
   "At most one request per second.": "Enintään yksi pyyntö sekunnissa.",
   "Attribution (shown on the map)": "Lähdemaininta (näytetään kartalla)",

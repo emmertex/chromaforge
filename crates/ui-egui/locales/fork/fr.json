@@ -241,6 +241,7 @@
   "Assign to Someone Else…": "Attribuer à quelqu’un d’autre…",
   "Assign to…": "Attribuer à…",
   "At Import": "À l'importation",
+  "At import, a JPEG with a raw's name beside it is not a photo of its own but the raw's companion: one thumbnail, one face scan, one set of metadata. It travels with the raw when copied, moved or renamed.": "À l'import, un JPEG portant le nom d'un raw voisin n'est pas une photo à part mais son compagnon : une vignette, une analyse des visages, un jeu de métadonnées. Il suit le raw quand celui-ci est copié, déplacé ou renommé.",
   "At most one request per second.": "Au plus une requête par seconde.",
   "Attribution (shown on the map)": "Attribution (affichée sur la carte)",
   "Audio": "Audio",

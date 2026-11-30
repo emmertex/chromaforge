@@ -262,6 +262,7 @@
   "Assign to Someone Else…": "別の人物に割り当て…",
   "Assign to…": "割り当て先…",
   "At Import": "読み込み時",
+  "At import, a JPEG with a raw's name beside it is not a photo of its own but the raw's companion: one thumbnail, one face scan, one set of metadata. It travels with the raw when copied, moved or renamed.": "読み込み時、RAW ファイルの隣にある同一名の JPEG は個別の写真ではなく、その RAW のコンパニオンになります。サムネイルは 1 枚、顔検出は 1 回、メタデータは 1 組だけです。RAW のコピー、移動、名前変更にも一緒に付いていきます。",
   "At launch": "起動時",
   "At most one request per second.": "リクエストは最大で毎秒 1 回です。",
   "Attribution (shown on the map)": "帰属表示（地図に表示）",
