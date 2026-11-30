@@ -611,6 +611,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         egui::scroll_area::ScrollBarVisibility::AlwaysVisible
     });
     let mut viewport_seen = Rect::NOTHING;
+    // a click on the grid's empty space (below the last row, or beside a photo) clears the selection
+    let mut empty_click = false;
     if scroll_to.is_none()
         && let Some(y) = handle_to.or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay)))
     {
@@ -635,7 +637,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
             };
             ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
         }
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::hover());
+        // the content's background comes before the cells and headers, which sit above it, so only a
+        // click on empty space reaches it
+        let (area, area_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::click());
+        empty_click = area_resp.clicked();
         let origin = area.min;
         app.grid_scroll = Some(viewport.top());
         if let Some(r) = scroll_to {
@@ -686,6 +691,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
             group_header(app, ui, run, &ids, hr, true);
         }
     });
+    if empty_click {
+        // no photo selected and no active photo (the active photo goes too, as B-C9D3 decides for Cmd+D)
+        let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+    }
     // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls
     scroll_position_label(app, ui, scroll_rect, viewport_seen, total_h, &ids, &lay);
     // the Modern layout's fast-scroll handle: where the view is, how far it may go, how tall the shoot is
