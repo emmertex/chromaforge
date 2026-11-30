@@ -1,6 +1,6 @@
 # Status
 
-> **Last updated:** 2026-11-30 · **Change:** major (lcc crates GPL-first, adopted code keeps its original option; upstream is reference-only); patch (checklist 91.9% of 637 rows: Generative expand in scope, #861); patch (checklist 92.0% of 636 rows after the feature-freeze parity pass); patch (checklist 631 rows after Glow); patch (Metrics: first `cargo xtask bench` budget run, 4.4); patch (Metrics: 100k-grid wheel-scroll frame, plan 4.8); major (created: tracked replacement for the gitignored `plan/STATUS.md`); minor (Metrics: draft NR drag, task 4.5); minor (Metrics: CPU-only stages, plan 4.6)
+> **Last updated:** 2026-11-30 · **Change:** major (core GPL-only; adopted code GPL/Apache, MIT only as a complete module/library or plugin; no upstream code ever); patch (checklist 91.9% of 637 rows: Generative expand in scope, #861); patch (checklist 92.0% of 636 rows after the feature-freeze parity pass); patch (checklist 631 rows after Glow); patch (Metrics: first `cargo xtask bench` budget run, 4.4); patch (Metrics: 100k-grid wheel-scroll frame, plan 4.8); major (created: tracked replacement for the gitignored `plan/STATUS.md`); minor (Metrics: draft NR drag, task 4.5); minor (Metrics: CPU-only stages, plan 4.6)
 
 The one tracked place for where Chromaforge stands right now. Agents read it first (see `AGENTS.md`, *Session start*)
 and update it in the commit that changes what it says. The detailed phased plan lives in the gitignored
@@ -38,9 +38,10 @@ estimated, not measured; gap 2, CR3 variants; gap 10 B, per-model verification).
 
 ## Upstream
 
-Upstream is ideas-only since 2026-11-30: no commits or pull requests are merged, ported or imported. Ideas and
-observed behaviour may inform original work; exact GPL-3.0-compatible files are the one exception, with provenance
-in `NOTICE`. Adopted material keeps its original licence. The historical merge page is retired.
+Upstream is ideas-only since 2026-11-30: no code is taken, ever — no commits, pull requests, patches or merges,
+whatever the licence. Ideas and observed behaviour may inform original work. Adopted code from other sources must
+be GPL-3.0-compatible or Apache-2.0; MIT only as a complete module/library or plugin. The historical merge page is
+retired.
 
 ## Metrics
 

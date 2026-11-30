@@ -8,8 +8,9 @@ Questions/ideas: [the Discord](https://discord.gg/c3dfYATzsQ), [project channel]
 - [`docs/gaps.md`](docs/gaps.md) (impact-ranked; `B` = beta blocker), [`docs/parity-checklist.md`](docs/parity-checklist.md)
   (one row per feature/menu item/shortcut), or a GitHub issue.
 - **Check nobody has it:** claims live in issue comments; search open PRs for the issue number and checklist id.
-- **Upstream:** no PRs or commits are taken. Use it for ideas and observed behaviour, then rewrite; do not copy
-  code or open intake PRs. The one exception is exact GPL-3.0-compatible files, with provenance in `NOTICE`
+- **Upstream:** no code is taken, ever — no PRs, commits, patches or merges, whatever the licence. Use it for ideas
+  and observed behaviour, then rewrite; do not copy code or open intake PRs. Adopted code from other sources must
+  be GPL-3.0-compatible or Apache-2.0; MIT only as a complete, isolated module/library or plugin
   ([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md)).
 
 ## Claim it
@@ -43,9 +44,9 @@ issue. A checklist row with no issue is named in the PR title instead.
   What may be read: [`AGENTS.md`](AGENTS.md) → third-party policy.
 - **Assets:** every image/icon/font gets an [`assets/ATTRIBUTION.md`](assets/ATTRIBUTION.md) entry in the same
   commit. New fonts go to [craft-fonts](https://github.com/storytold/craft-fonts), not here.
-- **Licence:** contributions are offered under `GPL-3.0-or-later`
-  ([`LICENSE-GPL-3.0.txt`](LICENSE-GPL-3.0.txt)). Adopted MIT/Apache code keeps its original licence and
-  `NOTICE` entry; a crate holding it carries GPL plus that original option.
+- **Licence:** core contributions are offered under `GPL-3.0-or-later` only
+  ([`LICENSE-GPL-3.0.txt`](LICENSE-GPL-3.0.txt)). Adopted code must be GPL-3.0-compatible or Apache-2.0; MIT only as
+  a complete, isolated module/library or plugin. Adopted code keeps its original licence and `NOTICE` entry.
 - CI is maintainer-run; a fork PR's result can come back hours after push.
 
 ## Credits

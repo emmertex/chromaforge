@@ -2,10 +2,10 @@
 
 Chromaforge: clean-room, Rust-first photo library + non-destructive raw developer, targeting Lightroom parity.
 Native macOS/Windows/Linux, web via WASM. Fork of an upstream project (`NOTICE`); "Lightroom" parity target only.
-Upstream is **ideas-only** (2026-11-30): no upstream commits or pull requests are merged, ported or imported.
-Use it for ideas and observed behaviour, then write original work. The one exception is exact files that are
-GPL-3.0-compatible, with provenance in `NOTICE` ([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md)).
-Adopted third-party material keeps its original licence and `NOTICE` entry. Chromaforge's rules diverge from upstream's (2026-11-27): Rust-first
+Upstream is **ideas-only** (2026-11-30): no upstream code is taken — no pull requests, commits, patches or merges,
+ever, whatever the licence. Use it for ideas and observed behaviour, then write original work. Adopted code from
+other sources follows the licence rules below; adopted third-party material keeps its original licence and
+`NOTICE` entry. Chromaforge's rules diverge from upstream's (2026-11-27): Rust-first
 instead of pure Rust, and black-box measurement of other apps (Lightroom included) may ship as fitted data.
 There is no upstream outbound lane; all work is Chromaforge-only.
 
@@ -137,8 +137,11 @@ never a panic. Never ship a panic path; fix crashes before building on them. Thi
 
 ## Third-party sources: licence and derivation policy
 One rule (2026-11-10): **use only material you may legally derive from.**
-- **In:** licences allowing derivatives + sharing + commercial use — permissive (MIT, BSD, Apache-2.0, ISC, Zlib, …)
-  and share-alike (GPL, LGPL, AGPL, CC BY, CC BY-SA, CC0/public domain), open source or not. Read, port, bundle, ship.
+- **In, external dependencies:** licences allowing derivatives + sharing + commercial use — GPL, LGPL, AGPL,
+  Apache-2.0, MIT, BSD, ISC, Zlib, CC BY, CC BY-SA, CC0/public domain. Dependencies are complete modules/libraries.
+- **In, code copied into this repository:** adopted code must be GPL-3.0-compatible GPL or Apache-2.0. MIT is
+  allowed only as a complete, isolated module/library or a plugin; never merged into core. Core code is
+  `GPL-3.0-or-later` only.
 - **Out:** CC BY-NC, CC BY-ND, "research only"/"non-commercial", no licence, Adobe's own files (DCP/LCP, presets,
   assets — proprietary).
 - Share-alike code in a distributed binary puts the binary under those terms; our GPL-3.0-or-later licence and
@@ -168,12 +171,13 @@ One rule (2026-11-10): **use only material you may legally derive from.**
   `NOTICE`.
 - Dependencies follow the same rule; `cargo deny` enforces the `deny.toml` allow-list (extend it as licences open up)
   and the `[sources] allow-git` list.
-- **Licence (2026-11-10; GPL-first for lcc crates 2026-11-30):** workspace default and every project-only `lcc-*`
-  crate are `GPL-3.0-or-later` (root `Cargo.toml`; text: `LICENSE-GPL-3.0.txt`). A crate holding adopted MIT/Apache
-  code also carries that original option: `lcc-camprof` is `GPL-3.0-or-later OR MIT OR Apache-2.0`; `lcc-fetch`,
-  `lcc-segment` and `lcc-tflite` are `GPL-3.0-or-later OR Apache-2.0`. Adopted code keeps its original licence and
-  `NOTICE` entry; the MIT text stays in `LICENSE`. Contributions are accepted under GPL-3.0-or-later. The non-`lcc`
-  `sdk/*` crates stay MIT.
+- **Licence (2026-11-10; GPL core 2026-11-30):** core code (workspace default and every project-only `lcc-*` crate)
+  is `GPL-3.0-or-later` only (root `Cargo.toml`; text: `LICENSE-GPL-3.0.txt`). Adopted code must be GPL-3.0-compatible
+  or Apache-2.0; MIT is allowed only as a complete, isolated module/library or plugin. Crates carrying adopted code:
+  `lcc-camprof` is `GPL-3.0-or-later OR MIT OR Apache-2.0`; `lcc-fetch`, `lcc-segment` and `lcc-tflite` are
+  `GPL-3.0-or-later OR Apache-2.0`. Adopted code keeps its original licence and `NOTICE` entry; the MIT text stays in
+  `LICENSE`. Contributions are accepted under GPL-3.0-or-later only. The non-`lcc` `sdk/*` crates stay MIT as
+  complete libraries/plugins.
 
 ## Assets (absolute)
 - **No Adobe assets** — icons, screenshots, presets, profiles, LUTs, fonts, even open-licensed Adobe ones (Source

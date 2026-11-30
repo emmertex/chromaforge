@@ -1,8 +1,8 @@
 # Upstream (LightCraft): historical review/port notes
 
-> **Retired 2026-11-30.** Upstream is ideas-only: no PRs or commits are taken. The one exception is exact
-> GPL-3.0-compatible files, with provenance in `NOTICE` (see
-> [`docs/upstream-pr-intake.md`](upstream-pr-intake.md)). This page is provenance only; do not use it as a workflow.
+> **Retired 2026-11-30.** Upstream is ideas-only: no upstream code is taken, ever, whatever the licence. This page
+> is provenance only; do not use it as a workflow. Adopted code from other sources follows
+> [`docs/upstream-pr-intake.md`](upstream-pr-intake.md).
 
 This repository is a fork of LightCraft. **Since 2026-10-25 it no longer merges upstream.** The last merge
 (PR #486, 281 upstream commits, 88 conflicted files) showed where the cost is: the fork's UI (the Modern layout, the

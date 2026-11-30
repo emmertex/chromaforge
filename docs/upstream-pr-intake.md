@@ -1,7 +1,7 @@
-# Upstream: ideas only, no PRs or commits
+# Upstream: ideas only, no code ever
 
-> **Policy from 2026-11-30.** Never take an upstream pull request, commit, patch or merge — not whole, not
-> cherry-picked, not "ported by hand". Upstream is read for ideas and learnings only, and the result is rewritten
+> **Policy from 2026-11-30.** Never take upstream code — no pull request, commit, patch, merge, cherry-pick or
+> "port by hand", whatever its licence. Upstream is read for ideas and learnings only, and the result is rewritten
 > as Chromaforge's own code. The old intake runbook is retired.
 
 ## Allowed
@@ -12,18 +12,14 @@
 - When the inspiration matters, say so in the commit or module docs ("idea from upstream #<n>") **without** implying
   code was taken. The clean-room rules in [`AGENTS.md`](../AGENTS.md) still apply.
 
-## The one exception: GPL-licensed material
+## No upstream code, whatever the licence
 
-Exact upstream material may be used when **the files themselves** are licensed under a GPL-3.0-compatible GPL
-licence. "The project is GPL" is not enough — check the files and their headers, not the repository label.
-
-- GPL-3.0-or-later is compatible with this project's GPL-3.0-or-later work. GPL-2.0-only is not.
-- Record the exact source (repository, commit, files), copyright and licence in the module docs and `NOTICE`.
-- Keep the GPL notice with the material; do not relicense someone else's GPL code as MIT or Apache-2.0.
-- It still has to pass the normal gates: brand, never-crash, layering, hostile-input tests, docs and manual.
-- MIT, Apache-2.0, BSD and other permissive upstream code is **not** an exception: ideas only, rewrite.
-
-If the licence or provenance is unclear, treat it as unavailable. Ask before taking anything.
+- No upstream code enters this repository: not GPL, not Apache-2.0, not MIT.
+- If an idea cannot be rewritten independently, it stays out.
+- Adopted code from sources **other than upstream** follows [`AGENTS.md`](../AGENTS.md): it must be
+  GPL-3.0-compatible or Apache-2.0, with provenance in `NOTICE`. MIT is allowed only as a complete, isolated
+  module/library or a plugin, never merged into core.
+- Core Chromaforge code is `GPL-3.0-or-later` only.
 
 ## Material adopted before this policy
 

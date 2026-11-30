@@ -1,9 +1,9 @@
 The lcc crates and this application are licensed under the GNU General Public License version 3 or
-later (LICENSE-GPL-3.0.txt) (maintainer decisions 2026-11-10 and 2026-11-30). Code adopted from
-upstream or third parties remains under its original licence, as stated below (the MIT text is in
-LICENSE, Apache texts sit beside the relevant crates). Those crates also carry the original option:
-lcc-camprof is GPL-3.0-or-later OR MIT OR Apache-2.0; lcc-fetch, lcc-segment and lcc-tflite are
-GPL-3.0-or-later OR Apache-2.0.
+later (LICENSE-GPL-3.0.txt) (maintainer decisions 2026-11-10 and 2026-11-30). Core code is GPL-only.
+Adopted code must be GPL-3.0-compatible or Apache-2.0; MIT is allowed only as a complete, isolated module/library
+or plugin. Adopted code keeps its original licence, as stated below (the MIT text is in LICENSE, Apache texts sit
+beside the relevant crates). Those crates also carry the original option: lcc-camprof is
+GPL-3.0-or-later OR MIT OR Apache-2.0; lcc-fetch, lcc-segment and lcc-tflite are GPL-3.0-or-later OR Apache-2.0.
 
 Upstream attribution
 
