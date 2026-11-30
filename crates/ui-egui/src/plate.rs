@@ -2,6 +2,7 @@
 //! fitted to the module bar's height. Loaded once per path and kept as a texture; a file that
 //! can't be read or decoded is an error the command reports, never a panic.
 
+use crate::popup_typeahead::PopupItems;
 /// The largest plate file read (a logo is kilobytes; this bounds a hostile choice).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MAX_FILE: u64 = 8 << 20;
@@ -184,10 +185,10 @@ pub fn show_setup(app: &mut crate::LccApp, ctx: &egui::Context) {
                 ui.label(crate::i18n::tr("Identity Plate:"));
                 let current = if setup.personalized { crate::i18n::tr("Personalized").to_string() } else { lcc_brand::DISPLAY_NAME.to_string() };
                 let r = egui::ComboBox::from_id_salt("identityPlateKind").selected_text(current).width(180.0).show_ui(ui, |ui| {
-                    if ui.selectable_label(!setup.personalized, lcc_brand::DISPLAY_NAME).clicked() {
+                    if ui.pick_label(!setup.personalized, lcc_brand::DISPLAY_NAME).clicked() {
                         actions.push(("dialog.identityPlateSetup", json!({"personalized": false})));
                     }
-                    if ui.selectable_label(setup.personalized, crate::i18n::tr("Personalized")).clicked() {
+                    if ui.pick_label(setup.personalized, crate::i18n::tr("Personalized")).clicked() {
                         actions.push(("dialog.identityPlateSetup", json!({"personalized": true})));
                     }
                 });

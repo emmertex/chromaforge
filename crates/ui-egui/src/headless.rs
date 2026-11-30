@@ -1024,6 +1024,9 @@ mod tests {
         assert_eq!(state["selection"], json!(ids[..3]));
         assert_eq!(state["active"], ids[2]);
         h.app.ui.right = crate::state::RightPanel::Crop;
+        // the right-click's menu holds the keys until it closes
+        h.request("ui.key", json!({"key": "Escape"}), t);
+        h.settle(SETTLE);
         h.request("ui.key", json!({"key": "p"}), t);
         h.settle(SETTLE);
         let flag = h.app.session.catalog.photo(lcc_catalog::PhotoId(ids[2])).map(|p| p.flag);

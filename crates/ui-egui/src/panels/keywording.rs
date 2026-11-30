@@ -2,6 +2,7 @@
 //! not only the active one's, as Lightroom Classic shows them. A keyword only some of the selected
 //! photos have is marked as such.
 
+use crate::popup_typeahead::PopupItems;
 use lcc_catalog::{Catalog, PhotoId};
 use serde_json::json;
 
@@ -17,7 +18,7 @@ pub fn view_switch(app: &mut LccApp, ui: &mut egui::Ui) {
         for (view, id, label) in
             [(V::Keywords, "keywords", "Keywords"), (V::Containing, "containing", "& Containing"), (V::WillExport, "willExport", "Will Export")]
         {
-            let r = ui.selectable_label(app.ui.keywording_view == view, crate::i18n::tr(label));
+            let r = ui.pick_label(app.ui.keywording_view == view, crate::i18n::tr(label));
             register(ui.ctx(), format!("keywordView:{id}"), r.rect);
             if r.clicked() {
                 app.ui.keywording_view = view;
