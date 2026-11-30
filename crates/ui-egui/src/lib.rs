@@ -607,6 +607,19 @@ pub type MidiReload = Box<dyn FnMut() -> Result<String, String>>;
 /// Whether an external editor can be started (its name as in [`Services::open_with`]); the
 /// error says why not and what to do (e.g. PhotoCraft isn't installed).
 pub type CheckEditorFn = Box<dyn Fn(&str) -> Result<(), String>>;
+/// Open dialog for an editor's program (Settings ▸ External Editing ▸ Browse…; desktop only).
+pub type PickExecutable = Box<dyn FnMut() -> Vec<String>>;
+/// One photo editor found on this machine (Settings ▸ External Editing's Application combo).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetectedEditor {
+    /// What it calls itself (`GIMP`, `Affinity Photo 2`).
+    pub name: String,
+    /// The application: a program path, or an application name on macOS.
+    pub app: String,
+}
+/// The photo editors installed on this machine, as [`DetectedEditor`]s. None: the host looks
+/// nothing up (the web, tests) — the combo then offers Browse… only.
+pub type DetectEditorsFn = Box<dyn Fn() -> Vec<DetectedEditor>>;
 /// Where an editor's application name starts a program, as the engine's launcher runs it
 /// (`photocraft` → the installed copy's path; issue #1315). `None` = not a plain program: the
 /// system default, a macOS `open -a` name is kept as is, the Flatpak or nothing found — the host
@@ -774,6 +787,11 @@ pub struct Services {
     /// Checked before Edit In renders a copy, so a missing editor leaves no copy behind (none =
     /// assume it can).
     pub check_editor: Option<CheckEditorFn>,
+    /// Open dialog for an editor's program (Settings ▸ External Editing ▸ Browse…; desktop only).
+    pub pick_executable: Option<PickExecutable>,
+    /// The photo editors installed on this machine (Settings ▸ External Editing's Application
+    /// combo; none: the host looks nothing up).
+    pub detect_editors: Option<DetectEditorsFn>,
     /// Where an editor's application name starts a program (the installed PhotoCraft's path;
     /// issue #1315). None with the name kept as it is: the host has no lookup (the web, tests).
     pub resolve_editor: Option<ResolveEditorFn>,

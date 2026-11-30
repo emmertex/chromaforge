@@ -43,10 +43,16 @@ sidebar:
 - **Close a dialog by clicking outside it**.
 
 ### External editing
+Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, in one list.
+
 - **Edit In**: ask which file to edit, or always edit a copy with adjustments, a copy, or the original.
-- **PhotoCraft** and **Other editor**: where each is, and the copy's file type (PSD or TIFF), bit depth and colour space.
-  See [Edit In and actions](../../automate/actions/).
-- **More editors**: Photo ▸ Edit In ▸ Edit In Presets… saves them, each with its own items in the Edit In menu. See [Stacks](../../library/stacks/).
+- **Default editor**: the operating system's application for the file type; the file it gets (PSD or TIFF, bit depth,
+  colour space) is what **Edit in Default Editor** renders. See [Edit In and actions](../../automate/actions/).
+- **PhotoCraft** and **Other editor**: where each is, and the copy's file type, bit depth and colour space.
+- **The saved editors**: **Add Editor** makes a row; clicking it opens the form (name, application with the photo
+  editors found on this machine or Browse…, launch options, and the file it hands over: format, bit level, colour
+  space, or the original with an XMP sidecar). Photo ▸ Edit In lists them all; the Edit In Presets dialog edits the
+  same list. See [Stacks](../../library/stacks/).
 
 ## Import
 

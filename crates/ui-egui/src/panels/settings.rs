@@ -33,6 +33,7 @@ pub const SECTIONS: &[(&str, &str)] = &[("lensProfiles", "import"), ("autoImport
 /// under More at the end of the row.
 pub const TABS: &[(&str, &str)] = &[
     ("general", "General"),
+    ("external", "External Editing"),
     ("import", "Import"),
     ("folders", "Folders"),
     ("performance", "Performance"),
@@ -360,6 +361,7 @@ pub(crate) fn tab_body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, tab: &st
 
 fn tab_body_page(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, tab: &str) {
     match tab {
+        "external" => super::settings_external::settings_tab(app, ui, t),
         "import" => import_tab(app, ui, t),
         "folders" => super::settings_folders::settings_tab(app, ui, t),
         "performance" => performance_tab(app, ui, t),
@@ -715,52 +717,6 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     check(ui, "settings.askBeforeMove", &mut app.ui.settings.ask_before_move, "Confirm before moving photos to another folder on disk");
     heading(ui, t, crate::i18n::tr("Dialogs"));
     check(ui, "settings.closeDialogsOutside", &mut app.ui.settings.close_dialogs_outside, "Close a dialog by clicking outside it");
-    heading_help(ui, t, crate::i18n::tr("External Editing"), "externalEditing");
-    // Photo ▸ Edit In (#616): the window that asks which file to edit, or the remembered choice
-    row(ui, t, crate::i18n::tr("Edit In"), |ui| {
-        use crate::state::EditInMode;
-        choices(
-            ui,
-            "settingsEditInMode",
-            &[
-                (EditInMode::Ask, "Ask"),
-                (EditInMode::CopyWithAdjustments, "Edit a Copy with Adjustments"),
-                (EditInMode::Copy, "Edit a Copy"),
-                (EditInMode::Original, "Edit Original"),
-            ],
-            &mut app.ui.settings.edit_in_mode,
-        );
-    });
-    row(ui, t, crate::i18n::tr("PhotoCraft"), |ui| {
-        crate::text_field::TextField::singleline("field:photocraftPath", &mut app.ui.settings.photocraft_path)
-            .hint(crate::i18n::tr("Found automatically"))
-            .width(220.0)
-            .show(ui);
-    });
-    edit_file_rows(ui, t, "photocraftFile", &mut app.ui.settings.photocraft_file);
-    hint(
-        ui,
-        t,
-        crate::i18n::tr(
-            "Photo ▸ Edit In ▸ Edit in PhotoCraft (⇧⌘E, or right-click a photo) renders a copy with your edits, stacks it with the original and opens it in PhotoCraft. Save there and the copy updates here. As PSD, PhotoCraft saves straight back to it. Leave the location empty unless you use a portable copy.",
-        ),
-    );
-    row(ui, t, crate::i18n::tr("Other editor"), |ui| {
-        crate::text_field::TextField::singleline("field:externalEditor", &mut app.ui.settings.external_editor)
-            .hint(crate::i18n::tr("System default"))
-            .width(220.0)
-            .show(ui);
-    });
-    edit_file_rows(ui, t, "externalFile", &mut app.ui.settings.external_file);
-    hint(ui, t, crate::i18n::tr("Edit in Other Editor (⌥⌘E) opens the copy in this application (an app name on macOS, a program path elsewhere)."));
-    hint(
-        ui,
-        t,
-        crate::i18n::tr(
-            "To hand this editor the original file itself instead (the raw, without a copy: DxO PhotoLab, for example), right-click a photo → Edit In → Open Original in Other Editor (RAW, no copy).",
-        ),
-    );
-    hint(ui, t, crate::i18n::tr("For more editors, each with its own items in Photo → Edit In, use Photo → Edit In → Edit In Presets…."));
 }
 
 /// A language's name as the picker shows it: its own name (`Deutsch`), or, when no loaded font
@@ -789,24 +745,6 @@ pub(crate) fn language_label(ctx: &egui::Context, language: crate::i18n::Locale)
         _ => language.code(),
     };
     english.to_string()
-}
-
-/// The file Edit In hands an editor: format, colour space and bit depth (`button:{id}Format-…`).
-fn edit_file_rows(ui: &mut egui::Ui, t: &Tokens, id: &str, file: &mut crate::state::EditFile) {
-    use crate::state::{EditFormat, EditSpace};
-    row(ui, t, "", |ui| {
-        choices(ui, &format!("{id}Format"), &[(EditFormat::Psd, "PSD"), (EditFormat::Tiff, "TIFF")], &mut file.format);
-        ui.separator();
-        choices(ui, &format!("{id}Depth"), &[(16u8, "16-bit"), (8, "8-bit")], &mut file.bit_depth);
-    });
-    row(ui, t, "", |ui| {
-        choices(
-            ui,
-            &format!("{id}Space"),
-            &[(EditSpace::AdobeRgb, "Adobe RGB"), (EditSpace::ProPhoto, "ProPhoto"), (EditSpace::DisplayP3, "P3"), (EditSpace::Srgb, "sRGB")],
-            &mut file.color_space,
-        );
-    });
 }
 
 // -------------------------------------------------------------------------------------- Import

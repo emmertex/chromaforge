@@ -376,6 +376,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.contactSheet", "Contact Sheet PDF…", None, "File>More Exports"),
     ("app.contactSheet", "Export Contact Sheet PDF", None, ""),
     ("photo.editInPhotoCraft", "Edit in PhotoCraft", Some("Cmd+Shift+E"), "Photo>Edit In"),
+    ("photo.editInDefault", "Edit in Default Editor", None, "Photo>Edit In"),
     ("photo.editInExternal", "Edit in Other Editor", Some("Cmd+Alt+E"), "Photo>Edit In"),
     ("dialog.editInPresets", "Edit In Presets…", None, "Photo>Edit In"),
     // {preset, mode?, action?}: one item of a saved Edit In preset's menu (Photo ▸ Edit In ▸ the
@@ -2729,6 +2730,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             edit_in(app, &ctx, p, photocraft)
         }
+        "photo.editInDefault" => edit_in_default(app, &ctx, p),
         "photo.openOriginalInExternal" => open_original_in(app, &ctx, p),
         "photo.editInPreset" => crate::edit_in::run_preset(app, &ctx, p),
         "dialog.qualityScan" => {
@@ -3832,7 +3834,7 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
             app.session.active().is_some()
         }
         "photo.tagFromTracklog" => app.session.active().is_some() && app.services.pick_tracklog.is_some(),
-        "photo.editInPhotoCraft" | "photo.editInExternal" | "photo.editInPreset" => {
+        "photo.editInPhotoCraft" | "photo.editInExternal" | "photo.editInDefault" | "photo.editInPreset" => {
             app.session.active().is_some() && app.services.open_with.is_some()
         }
         "app.exportPrevious" => app.session.active().is_some() && app.session.last_export.is_some(),
@@ -4115,10 +4117,6 @@ fn show_in_folders(app: &mut LccApp, id: Option<lcc_catalog::PhotoId>) -> Result
 /// is reported in the result's `failed` (and a toast), not as an error.
 pub(crate) fn edit_in(app: &mut LccApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
     // every way in (menu, shortcut, context menu, the control channel) says why nothing opened
-    edit_in_inner(app, ctx, p, photocraft).inspect_err(|e| app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)))
-}
-
-fn edit_in_inner(app: &mut LccApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
     let settings = &app.ui.settings;
     let (file, configured) = if photocraft {
         let path = settings.photocraft_path.trim();
@@ -4126,6 +4124,20 @@ fn edit_in_inner(app: &mut LccApp, ctx: &egui::Context, p: &Value, photocraft: b
     } else {
         (settings.external_file, settings.external_editor.clone())
     };
+    edit_in_inner(app, ctx, p, configured, file)
+        .inspect_err(|e| app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)))
+}
+
+/// Photo ▸ Edit In ▸ Edit in Default Editor: the rendered copy goes to the operating system's
+/// application for its file type (no program named), as Settings ▸ External Editing ▸ Default
+/// editor's file choices say.
+fn edit_in_default(app: &mut LccApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
+    let file = app.ui.settings.default_file;
+    edit_in_inner(app, ctx, p, String::new(), file)
+        .inspect_err(|e| app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)))
+}
+
+fn edit_in_inner(app: &mut LccApp, ctx: &egui::Context, p: &Value, configured: String, file: crate::state::EditFile) -> Result<Value, String> {
     let editor = p.get("app").and_then(Value::as_str).map_or(configured, str::to_string);
     if let Some(check) = app.services.check_editor.as_ref() {
         check(&editor)?;

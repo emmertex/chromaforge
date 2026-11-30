@@ -662,6 +662,9 @@ pub struct AppSettings {
     pub photocraft_path: String,
     /// The file Edit in PhotoCraft hands over.
     pub photocraft_file: EditFile,
+    /// Edit in Default Editor: the file handed to the operating system's application for its
+    /// file type (Photo ▸ Edit In ▸ Edit in Default Editor).
+    pub default_file: EditFile,
     /// Memory the caches may hold together, in MB (0 = automatic; `app.memoryBudget`).
     pub memory_mb: u32,
     /// Photos an export renders side by side (0 = automatic; `app.exportTuning`, "Test my machine").
@@ -916,6 +919,7 @@ impl Default for AppSettings {
             external_file: EditFile::default(),
             photocraft_path: String::new(),
             photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },
+            default_file: EditFile::default(),
             memory_mb: 0,
             export_lanes: 0,
             export_cpu_only: false,

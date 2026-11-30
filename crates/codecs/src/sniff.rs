@@ -20,6 +20,8 @@ pub enum Format {
     Bmp,
     /// Photoshop PSD / PSB (merged composite).
     Psd,
+    /// OpenEXR (scene-linear RGB(A), half or float).
+    Exr,
     /// TIFF-structured camera raw (DNG, CR2, NEF, ARW, PEF, ORF, RW2, SRW, 3FR, IIQ, ERF, …):
     /// route to `lcc-raw`.
     RawTiffLike,
@@ -41,6 +43,7 @@ impl Format {
             Format::Gif => "gif",
             Format::Bmp => "bmp",
             Format::Psd => "psd",
+            Format::Exr => "exr",
             Format::RawTiffLike => "dng",
             Format::RawOther => "raw",
         }
@@ -58,6 +61,7 @@ impl Format {
             Format::Gif => "image/gif",
             Format::Bmp => "image/bmp",
             Format::Psd => "image/vnd.adobe.photoshop",
+            Format::Exr => "image/x-exr",
             Format::RawTiffLike | Format::RawOther => "image/x-raw",
         }
     }
@@ -99,6 +103,9 @@ pub fn sniff(b: &[u8]) -> Option<Format> {
     }
     if b.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(Format::Png);
+    }
+    if b.starts_with(&[0x76, 0x2f, 0x31, 0x01]) {
+        return Some(Format::Exr);
     }
     if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
         return Some(Format::Gif);

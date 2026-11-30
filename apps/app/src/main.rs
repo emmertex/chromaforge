@@ -801,6 +801,14 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         open_all_with: Some(Box::new(editors::open_all_with)),
         open_preset: Some(Box::new(editors::open_preset)),
         check_editor: Some(Box::new(editors::check)),
+        pick_executable: picker!(|| {
+            file_dialog()
+                .set_title(lcc_ui_egui::i18n::tr("Choose the Editor's Program"))
+                .pick_file()
+                .map(|p| vec![p.to_string_lossy().to_string()])
+                .unwrap_or_default()
+        }),
+        detect_editors: Some(Box::new(editors::detect_editors)),
         resolve_editor: Some(Box::new(editors::resolve)),
         storage_access: None,
         camera_roll: None,

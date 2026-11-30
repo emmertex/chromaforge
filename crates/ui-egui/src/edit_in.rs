@@ -42,8 +42,21 @@ pub const ACTIONS_PANEL: &str = "panel.actions";
 /// One item of a saved preset's menu under Photo ▸ Edit In ([`menu_items`]): `{preset, mode?, action?}`.
 pub const PRESET_COMMAND: &str = "photo.editInPreset";
 
-const FORMATS: &[&str] = &["tiff", "psd"];
-const SPACES: &[&str] = &["adobeRgb", "proPhoto", "displayP3", "srgb"];
+/// The formats a rendered copy takes, with their labels. A DNG copy keeps a raw's data (a raw
+/// only); OpenEXR is scene-linear Rec. 2020, so its colour space and bit depth don't apply.
+const FORMATS: &[(&str, &str)] = &[("tiff", "TIFF"), ("psd", "PSD (layered)"), ("png", "PNG"), ("exr", "OpenEXR"), ("dng", "DNG (+XMP)")];
+const SPACES: &[(&str, &str)] =
+    &[("adobeRgb", "Adobe RGB"), ("proPhoto", "ProPhoto RGB"), ("displayP3", "Display P3"), ("srgb", "sRGB"), ("rec2020", "Rec. 2020")];
+/// The bit-depth labels a format's depths show (see
+/// [`lcc_engine::cmd::edit_in::Format::bit_depths`]).
+fn depth_label(format: &str, depth: u8) -> &'static str {
+    match (format, depth) {
+        ("exr", 16) => "16-bit half float",
+        (_, 32) => "32-bit float",
+        (_, 16) => "16-bit",
+        _ => "8-bit",
+    }
+}
 const MODES: &[(&str, &str)] = &[
     ("copyWithAdjustments", "Edit a Copy with Adjustments"),
     ("copy", "Edit a Copy"),
@@ -69,6 +82,9 @@ pub struct Draft {
     pub mode: String,
     pub naming: String,
     pub stack: bool,
+    /// A copy-of/original hand-over also writes an XMP sidecar (a raw developer that reads
+    /// Lightroom-style sidecars).
+    pub xmp: bool,
     /// The preset's menu style (see [`MENUS`]).
     pub menu: String,
     /// The items of an `actions` menu: their labels, and their arguments separated by spaces.
@@ -93,6 +109,7 @@ impl Default for Draft {
             mode: "copyWithAdjustments".into(),
             naming: "{name}-Edit".into(),
             stack: true,
+            xmp: false,
             menu: "choices".into(),
             actions: FIRST_ITEMS.iter().map(|l| ActionDraft { label: (*l).into(), args: String::new() }).collect(),
         }
@@ -100,7 +117,7 @@ impl Default for Draft {
 }
 
 impl Draft {
-    fn from_preset(p: &Value) -> Self {
+    pub(crate) fn from_preset(p: &Value) -> Self {
         let s = |k: &str, d: &str| p[k].as_str().unwrap_or(d).to_string();
         Draft {
             name: s("name", ""),
@@ -112,6 +129,7 @@ impl Draft {
             mode: s("mode", "copyWithAdjustments"),
             naming: s("naming", "{name}-Edit"),
             stack: p["stack"].as_bool().unwrap_or(true),
+            xmp: p["xmp"].as_bool().unwrap_or(false),
             menu: s("menu", "choices"),
             actions: p["actions"]
                 .as_array()
@@ -141,6 +159,11 @@ impl Draft {
             "stack": self.stack,
             "menu": self.menu,
         });
+        if self.xmp
+            && let Some(o) = v.as_object_mut()
+        {
+            o.insert("xmp".into(), json!(true));
+        }
         if self.menu == "actions"
             && let Some(o) = v.as_object_mut()
         {
@@ -669,27 +692,26 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 crate::access::label(&r, "Arguments");
                 ui.end_row();
                 combo(ui, "ei-mode", "Mode", &mut st.draft.mode, MODES);
-                let formats: Vec<(&str, &str)> = FORMATS.iter().map(|f| (*f, if *f == "psd" { "PSD (layered)" } else { "TIFF" })).collect();
-                combo(ui, "ei-format", "File Format", &mut st.draft.format, &formats);
-                let spaces: Vec<(&str, &str)> = SPACES
-                    .iter()
-                    .map(|c| {
-                        (
-                            *c,
-                            match *c {
-                                "adobeRgb" => "Adobe RGB (1998)",
-                                "proPhoto" => "ProPhoto RGB",
-                                "displayP3" => "Display P3",
-                                _ => "sRGB",
-                            },
-                        )
-                    })
-                    .collect();
-                combo(ui, "ei-space", "Color Space", &mut st.draft.color_space, &spaces);
+                combo(ui, "ei-format", "File Format", &mut st.draft.format, FORMATS);
+                if matches!(st.draft.format.as_str(), "exr" | "dng") {
+                    // no choice: an OpenEXR copy is scene-linear Rec. 2020, a DNG keeps the raw data
+                    ui.label(tr("Color Space"));
+                    ui.label(egui::RichText::new(tr("scene-linear Rec. 2020")).weak());
+                    ui.end_row();
+                } else {
+                    combo(ui, "ei-space", "Color Space", &mut st.draft.color_space, SPACES);
+                }
                 ui.label(tr("Bit Depth"));
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut st.draft.bit_depth, 8, tr("8 bits/component"));
-                    ui.radio_value(&mut st.draft.bit_depth, 16, tr("16 bits/component"));
+                    let depths = lcc_engine::cmd::edit_in::Format::bit_depths(
+                        lcc_engine::cmd::edit_in::Format::parse(&st.draft.format).unwrap_or_default(),
+                    );
+                    if !depths.contains(&st.draft.bit_depth) {
+                        st.draft.bit_depth = depths.first().copied().unwrap_or(16);
+                    }
+                    for d in depths {
+                        ui.radio_value(&mut st.draft.bit_depth, *d, tr(depth_label(&st.draft.format, *d)));
+                    }
                 });
                 ui.end_row();
                 ui.label(tr("File Name"));
@@ -697,7 +719,12 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 crate::access::label(&r, "File Name");
                 ui.end_row();
                 ui.label("");
-                ui.checkbox(&mut st.draft.stack, tr("Stack With Original"));
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut st.draft.stack, tr("Stack With Original"));
+                    if matches!(st.draft.mode.as_str(), "copy" | "original") {
+                        ui.checkbox(&mut st.draft.xmp, tr("XMP Sidecar"));
+                    }
+                });
                 ui.end_row();
             });
             egui::Grid::new("edit-in-grid-menu").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| combo(ui, "ei-menu", "Edit In Menu", &mut st.draft.menu, MENUS));
