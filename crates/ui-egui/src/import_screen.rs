@@ -13,6 +13,7 @@
 //!
 //! Own design.
 
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use serde_json::json;
 
@@ -80,10 +81,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let mut cancel = false;
     let mut go = false;
-    if !egui::Popup::is_any_open(ctx)
-        && !ctx.egui_wants_keyboard_input()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
+    if crate::dialog_frame::esc_closes(false, app.text_focus, ctx) {
         cancel = true;
     }
     let t = Tokens::get(ctx);
@@ -569,7 +567,7 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
             let cur = opts.iter().find(|o| o.0 == key).map_or(opts[0].1, |o| o.1);
             let combo = crate::widgets::combo_box("import-organize").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                 for (k, label) in opts {
-                    let r = ui.selectable_label(key == k, crate::i18n::tr(label));
+                    let r = ui.pick_label(key == k, crate::i18n::tr(label));
                     register(ui.ctx(), format!("button:importOrganize-{k}"), r.rect);
                     if r.clicked() {
                         d.organize = k.to_string();
@@ -688,12 +686,12 @@ fn apply_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bo
                 .width(ui.available_width())
                 .empty_text(empty)
                 .show_with_choices(ui, |ui| {
-                    let none = ui.selectable_label(d.album.is_none() && d.new_album.is_empty(), crate::i18n::tr("None"));
+                    let none = ui.pick_label(d.album.is_none() && d.new_album.is_empty(), crate::i18n::tr("None"));
                     register(ui.ctx(), "importAlbum:none", none.rect);
                     if none.clicked() {
                         extra = Some(false);
                     }
-                    let new = ui.selectable_label(d.album.is_none() && !d.new_album.is_empty(), crate::i18n::tr("New collection…"));
+                    let new = ui.pick_label(d.album.is_none() && !d.new_album.is_empty(), crate::i18n::tr("New collection…"));
                     register(ui.ctx(), "importAlbum:new", new.rect);
                     if new.clicked() {
                         extra = Some(true);

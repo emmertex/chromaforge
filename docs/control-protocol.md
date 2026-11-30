@@ -1,9 +1,6 @@
 # Control protocol
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
-`<binary> --control 7980` (or `<PREFIX>_CONTROL_PORT=7980`) starts a JSON-lines server on
+`chromaforge --control 7980` (or `CHROMAFORGE_CONTROL_PORT=7980`) starts a JSON-lines server on
 `127.0.0.1:7980` (loopback only). One request per line, one reply per line, in order. The first request
 on every connection authenticates (see [Authentication](#authentication)). The example assumes exactly one photo is selected:
 
@@ -25,15 +22,15 @@ or wrong token, or a line that isn't a request gets one error reply (`authentica
 `wrong control token`; it never contains the token) and is closed.
 
 - **The token:** 64 hex digits (32 random bytes). The app makes a fresh one each run, or uses
-  `--control-token HEX` / `<PREFIX>_CONTROL_TOKEN=HEX` when given (handy for scripts that start the
+  `--control-token HEX` / `CHROMAFORGE_CONTROL_TOKEN=HEX` when given (handy for scripts that start the
   app themselves).
 - **Where clients find it:** the app writes it to `control-token-<port>` in its settings folder
-  (`<settings_dir>` in the platform's settings location, beside the program in portable mode, or
-  `<PREFIX>_CONFIG_DIR`); on Unix only you can read it. A page in
+  (`Chromaforge` in the platform's settings location, beside the program in portable mode, or
+  `CHROMAFORGE_CONFIG_DIR`); on Unix only you can read it. A page in
   a browser can't read files, and the HTTP request line it must send first is refused anyway.
-  Without a settings folder (`<PREFIX>_CONFIG_DIR` set empty) a fresh token is printed on stderr.
-- **Clients:** `<cli> run --connect` and `<cli> mcp --connect` send
-  `<PREFIX>_CONTROL_TOKEN` if set, else the token in that file for the port they connect to, and
+  Without a settings folder (`CHROMAFORGE_CONFIG_DIR` set empty) a fresh token is printed on stderr.
+- **Clients:** `chromaforge-cli run --connect` and `chromaforge-cli mcp --connect` send
+  `CHROMAFORGE_CONTROL_TOKEN` if set, else the token in that file for the port they connect to, and
   report a refused token as such. [`docs/showcase/run.py`](showcase/run.py) does the same.
   Implementation: `crates/engine/src/control_auth.rs`.
 
@@ -82,13 +79,13 @@ mode ([mcp.md](mcp.md)) is a thin layer over this channel. Implementation:
 
 ## Isolated automation profiles
 
-Set `<PREFIX>_CONFIG_DIR` to a fresh directory to isolate UI preferences, app logs, the emergency
+Set `CHROMAFORGE_CONFIG_DIR` to a fresh directory to isolate UI preferences, app logs, the emergency
 panic log, the GPU initialization marker, camera profiles and default model folders. The nonempty
 value is used as the complete settings directory. Unset retains the normal platform paths; an explicit
 empty value disables the settings directory, while the emergency panic log retains its system-temp path.
 Explicit model-directory environment variables still take precedence over their defaults.
 Also pass `--library DIR` with a separate scratch library: the configuration override does not change
-the default photo-library location. Do not use `--memory` or `<PREFIX>_NO_PREFS` when testing persistence.
+the default photo-library location. Do not use `--memory` or `CHROMAFORGE_NO_PREFS` when testing persistence.
 
 A native acceptance run must reject the stderr message `rendering headlessly`: `ui.screenshot`
 automatically uses the CPU fallback after two seconds without a presented frame. That fallback is useful
@@ -120,7 +117,7 @@ filmstrip is visible.
 | `ui.inspect` | — | UI state, window, `loupe` (`source`, `pending`, `failed` = why its render failed, else `null`, and `region: {full, window, pending}` when a zoomed view also renders the window on screen at no more than 100 % — `full` is the frame it is cut from, `window` its `[x, y, w, h]` — and `regionBefore` for the Before side of a Before/After view), canvas/image rects, `scroll: {grid, filmstrip}` (scroll offsets in points, `null` until drawn), active photo, selection, perf (`frameMs` = layout, `logicMs` = per-frame logic before it, `updateMs` = both, `maxUpdateMs`, `frameGaps: {hostFrameMs, gapMs, maxGapMs, maxGapHostMs}` = wall time between frames while the window had work to show (renders on their way, input), the longest since start and the host's frame time before it — a long gap with a short host frame waited outside the UI thread, e.g. presenting behind GPU work, `fps`, render queue …, `gpu` = adapter in use, `gpuReason` = why renders don't use the GPU, `gpuFallback` = latest render redone on the CPU and why, `gpuWindowDevice` / `screenTextures` / `mainOnGpu` = renders run on the window's device / can be drawn from the GPU / the loupe shows one now — see `docs/gpu-pipeline.md`, `adjustQuality` = what a slider drag renders with high quality adjustment previews on: `idle` (no drag, or the setting is off), `full`, `draft` (too slow at full quality and the slider is moving) or `settled` (too slow, but the slider holds still) — see `docs/high-quality-adjustment-previews.md`; `loupeSteps` = how the loupe showed each photo it was stepped to, measured on the frames it drew: `{steps: [{photo, anyMs, anySource, fullMs, fullSource, sharpMs, dwellMs}], current}` — ms from the step to the first frame with anything of the photo, with a full-size picture (`embedded` camera JPEG, `last` / `draft` / `cached` or `render`), and with the app's own render; `dwellMs` is how long it stayed, the latest 256 steps), status, memory (bytes per cache, see `library.memory`; plus stage caches — `budgetBytes`, `trimmed`, `sharedSourceBytes` (the one device copy of a big original) — and textures), `export: {running: {total, done, current} \| null, last}`, `notices` (warnings waiting to be shown, e.g. a damaged settings file; OK = `button:noticeOk`), `quitPrompt` (why quitting was stopped: tasks that would be cut short are running — `button:quitAnyway` cancels them and quits, `button:quitCancel` keeps working — or unsaved changes: `button:quitRetry` / `button:quitAnyway` / `button:quitCancel`), `import: {done, total, imported, cancelled} \| null` (an import runs on a worker thread), `tasks` (other background work: `Find Missing Photos`, `Auto Import`), `activity` (every long-running task in flight as the activity stack shows it, same shape as `activity.list`; a task shows once it is 0.5 s old. Classic: in the module bar in the identity plate's place, `activity:plate`, with ✕ = `activity:cancel:<id>` for a single task and thin bars `activity:bar:<id>` for several; a click there or `view.activityList` opens the list `activity:list` with rows `activity:row:<id>` and their ✕. Modern: a floating card of rows `activity:row:<id>`, `activity:more` expands past 3. Compact: as Classic; see `docs/background-tasks.md`), `activityList` (Classic and Compact: the list of tasks is open), `fileDialogs` (commands waiting on a native file dialog, which runs off the UI thread; they run again with the answer when it closes), `copied` (the text the UI last put on the clipboard, `null` until something is copied), `toasts` (the messages at the bottom centre still showing, oldest first: `{text, kind, secsLeft}`; `kind` is `message`, `error`, `action` or `sticky`; a sticky one has a `key` and no `secsLeft`), `toastAction` (the message with a button: `{text, button, command, secsLeft}`, else `null`), `osd` (the on-screen overlay pill, as `osd.state` returns it: `settings`, `shown` = `{title, value, caption, icon, ageS}` or `null`, `held`)) |
 | `ui.widgets` | `{filter?}` | On-screen widgets `{id, rect: [x, y, w, h]}` (screen points) |
 | `ui.clickWidget` / `ui.dragWidget` / `ui.hoverWidget` | `{id, count?, button?, fx?, fy?}` (`button: "right"` right-clicks) / `{id, toX?, toY?, dx?, dy?, steps?}` / `{id, fx?, fy?}` | Real egui input on a widget (hover: the pointer rests on it, e.g. for preset/profile previews) |
-| `ui.move` / `ui.click` / `ui.drag` | `{x, y, count?, button?}` / `{x, y, toX, toY, steps?}` | Raw pointer input, screen points. In every pointer and scroll gesture (also `ui.clickWidget`, `ui.dragWidget`, `ui.hoverWidget`, `ui.pointer`, `ui.scroll`) a number other than `count` and `steps` must lie between −1,000,000 and 1,000,000, or the request is refused and queues nothing |
+| `ui.move` / `ui.click` / `ui.drag` | `{x, y, count?, button?}` / `{x, y, toX, toY, steps?}` | Raw pointer input, screen points. In every pointer and scroll gesture (also `ui.clickWidget`, `ui.dragWidget`, `ui.hoverWidget`, `ui.pointer`, `ui.scroll`) a number other than `count` and `steps` must lie between −1,000,000 and 1,000,000, or the request is refused and queues nothing. At most 4096 synthetic events (pointer, key, text, scroll, zoom) wait for the frames that take them; a request that would queue past that is refused (wait and retry), except one lone release (`ui.pointer` `up`, `ui.key` `up`) so a held button or key is never left down |
 | `ui.pointer` | `{events: [{kind: down\|drag\|up, x, y}], alt?, shift?, cmd?}` | Gesture in normalized image coordinates (Detail view) |
 | `ui.key` | `{key, action?: press\|down\|repeat\|up, cmd?, shift?, alt?, ctrl?}` | Key press (default), or the key going `down` and staying held until an `up` (Space held over a `ui.pointer` drag); `repeat` is an auto-repeat while held (Space's are ignored: it is a modifier) |
 | `ui.text` | `{text}` | Text input |
@@ -136,7 +133,7 @@ filmstrip is visible.
 | `ui.dropFiles` | `{paths: [..], hover?}` | Files dragged from the file manager. `hover: true` makes every following frame report `paths` as hovered over the window (the drop card appears, `ui.widgets` lists `dropOverlay`) until another `ui.dropFiles` replaces them; `{paths: [], hover: true}` ends the hover. Without `hover` the files are dropped: the hover ends and the next frame receives them as dropped files, exactly as an OS drop arrives (photos and folders open the import review, or import at once with Settings ▸ Import ▸ Import dropped files without review). An empty path stands for a file whose path the platform doesn't tell |
 | `ui.zoomFactor` | `{factor}` | Set the interface scale (0.5–3; egui's zoom keys are off, Cmd+= / Cmd+- zoom the photo) |
 | `ui.screenshot` | `{path?, headless?}` | `{path, width, height}` once the frame (with finished renders) is captured. `headless: true` draws the UI on the CPU (no compositor needed); a windowed capture that gets no frame within 2 s falls back to headless automatically. While the loupe still waits for a render, `ui.widgets {filter: "loupe:rendering"}` lists its "Rendering…" pill; `loupe:renderFailed` is the pill saying a render failed behind a stand-in; Compare and Reference panes have their own (`compare:rendering:<pane>`, `compare:renderFailed:<pane>`) |
-| `engine.execute {command: "app.export", params}` | export params (see `docs/mcp.md`), plus `preset`, `dir` / `path`, `ids`, `background`; `destinationMode: "sameAsOriginal"` writes each photo into its original's folder (+ `subfolder`) instead of `dir`; `destinationMode: "chooseLater"` without `dir` opens the folder dialog and exports once a folder is chosen (nothing when it is cancelled; an error where there is no folder dialog) | Writes the files and returns `{files}` (one `{path, width, height, bytes, sidecars}` per file, plus `gpuFallback` — why that render fell back from the GPU to the CPU — when it did; see `docs/gpu-pipeline.md` — and `quality`, the JPEG quality a `limitKb` file-size limit settled on, when a limit was set); with `background: true` (what the Export dialog and menus use) it returns `{background: true, total}` at once and the batch runs on a worker thread — poll `ui.inspect` → `export` |
+| `engine.execute {command: "app.export", params}` | export params (see `docs/mcp.md`), plus `preset`, `dir` / `path`, `ids`, `background`; `destinationMode: "sameAsOriginal"` writes each photo into its original's folder (+ `subfolder`) instead of `dir`; `destinationMode: "chooseLater"` without `dir` opens the folder dialog and exports once a folder is chosen (nothing when it is cancelled; an error where there is no folder dialog) | Writes the files and returns `{files}` (one `{path, width, height, bytes, sidecars}` per file, plus `gpuFallback` — why that render fell back from the GPU to the CPU — when it did; see `docs/gpu-pipeline.md` — and `quality`, the JPEG quality a `limitKb` file-size limit settled on, when a limit was set). A headless batch continues after a failed photo and lists it as `{photo, file, error}` in `files`; a failed single-photo export is an error. With `background: true` (what the Export dialog and menus use) it returns `{background: true, total}` at once and the batch runs on a worker thread — poll `ui.inspect` → `export` |
 | `engine.execute {command: "activity.list"}` | — | The long-running tasks in flight (imports, exports, preview builds, downloads, the face scan…), oldest first: `{tasks: [{id, kind, label, done, total, unit, detail, cancellable, cancelling, ageMs}]}`; `total` 0 = not known yet; `unit` is `count`, `bytes` or `percent`; `label` is English (the app shows it translated) |
 | `engine.execute {command: "activity.cancel"}` | `{id}` or `{all: true}` | Asks the task (or every cancellable one) to stop at its next file or photo → `{cancelled: n}`; an unknown id (it may have just finished) or a task that can't be cancelled is an error |
 | `ui.render` | `{id?, size?, path?, inline?}` | Render a photo (PNG to `path`), `{width, height}`; `inline: true` without `path` puts the PNG in the reply as base64 `png` (for a client on another machine) |
@@ -160,7 +157,7 @@ raws with colour matrices — in the file (DNG) or measured for the camera model
 reads the file's as-shot white; rendered files and raws without matrices use a relative scale
 whose 6500 K / 0 is the as-shot look (the Edit panel shows it as −100..+100). The stored `wb` of such a Kelvin raw
 says `"scale": "kelvin"`; a partial settings JSON given to `develop.merge`, to a preset's `wb`, or to
-`<cli> render --settings` and which sets `temp` / `tint` **without** `scale` keeps the relative meaning it
+`chromaforge-cli render --settings` and which sets `temp` / `tint` **without** `scale` keeps the relative meaning it
 always had (6500 = as shot) on every raw, so agents that mean Kelvin on a Kelvin raw pass `"scale": "kelvin"` or use
 `develop.set` / `develop.wb`. A partial that names only one of `temp` / `tint` is resolved against the photo
 (issue #2910): the photo's white balance is first brought onto the partial's scale with the photo's own as-shot
@@ -238,8 +235,8 @@ after an update; `done`/`total` are bytes in its `backup` phase and photos in `w
 
 With Settings ▸ General ▸ At launch set to Ask me (`ui.set {"settings": {"atLaunch": "ask"}}`; `"last"`, the
 default, opens the last library), or Alt/Option held during the first 2 s after the window appears, the desktop app
-shows a window listing the recent libraries (issue #1290). `--library` and `<PREFIX>_LIBRARY` skip it, and so does
-`--memory`; `<cli>` never shows it. `ui.inspect` → `libraryProblem.chooser` is `{libraries: [{path,
+shows a window listing the recent libraries (issue #1290). `--library` and `CHROMAFORGE_LIBRARY` skip it, and so does
+`--memory`; `chromaforge-cli` never shows it. `ui.inspect` → `libraryProblem.chooser` is `{libraries: [{path,
 lastOpened, available, checking, reason}], selected, libraryOpen}` (else `null`; `libraryOpen: true` when it was opened
 over the last library with Alt). Each library is checked read-only on a worker thread of its own, never on the UI
 thread (the folder and its catalog file are looked at, never locked or written, so a library another program has
@@ -364,8 +361,8 @@ lcc-cli run --connect 127.0.0.1:7980 develop.adjust control=light.exposure delta
 
 For MCP, use `lcc-cli mcp --connect 127.0.0.1:7980`: `run_command` reaches the commands above,
 `list_controls` / `set_develop` provide slider helpers, and `resources/read` polls
-`<scheme>://library`, `<scheme>://photo/active`, `<scheme>://develop/active` and
-`<scheme>://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine
+`chromaforge://library`, `chromaforge://photo/active`, `chromaforge://develop/active` and
+`chromaforge://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine
 session; use connect mode for feedback from edits in the desktop app.
 
 ## Headless rendering (no window, no GPU)
@@ -377,15 +374,15 @@ scissor clipping as egui's GPU backends, so the image matches the window (minus 
 - **In the running app:** `{"method": "ui.screenshot", "params": {"path": "a.png", "headless": true}}`.
   The UI is drawn into an offscreen context from the app's logic tick, which keeps running when the
   window is occluded or the display sleeps/locks. Windowed screenshots fall back to this after 2 s.
-- **Without any app window:** `<cli> snapshot` runs a whole app session headlessly.
+- **Without any app window:** `chromaforge-cli snapshot` runs a whole app session headlessly.
   Photo development also defaults to the CPU, so the initial frames do not discover a GPU adapter
-  or load a graphics driver. `<PREFIX>_GPU=1` does not opt snapshots back into GPU rendering.
+  or load a graphics driver. `CHROMAFORGE_GPU=1` does not opt snapshots back into GPU rendering.
   This applies only to the snapshot session: even `--library DIR` leaves the desktop app's saved
   `ui.json` preferences untouched. It answers the same control requests (same handler) from a JSON-lines script:
 
 ```text
-<cli> snapshot --demo -o grid.png --size 1600x1000 [--scale 2]
-<cli> snapshot --library DIR --script tour.jsonl -o shot.png
+chromaforge-cli snapshot --demo -o grid.png --size 1600x1000 [--scale 2]
+chromaforge-cli snapshot --library DIR --script tour.jsonl -o shot.png
 ```
 
 Headless screenshot dimensions must be finite and at least one logical point, with a finite,

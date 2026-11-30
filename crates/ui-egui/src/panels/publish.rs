@@ -7,6 +7,7 @@
 //! sends on a worker thread.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Sense, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -369,7 +370,7 @@ fn setup_form(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form) {
         let r = egui::ComboBox::from_id_salt("publishSetUpKind").selected_text(kind_label(&form.kind, &form.plugins)).show_ui(ui, |ui| {
             for k in &kinds {
                 let label = kind_label(k, &form.plugins);
-                ui.selectable_value(&mut form.kind, k.clone(), label);
+                ui.pick_value(&mut form.kind, k.clone(), label);
             }
         });
         register(ui.ctx(), "publishSetUpKind", r.response.rect);
@@ -391,9 +392,9 @@ fn setup_form(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form) {
             let shown = if form.sftp_saved.is_empty() { other.clone() } else { form.sftp_saved.clone() };
             let r = egui::ComboBox::from_id_salt("publishSetUpServer").selected_text(shown).show_ui(ui, |ui| {
                 for s in &form.servers {
-                    ui.selectable_value(&mut form.sftp_saved, s.clone(), s);
+                    ui.pick_value(&mut form.sftp_saved, s.clone(), s);
                 }
-                ui.selectable_value(&mut form.sftp_saved, String::new(), other);
+                ui.pick_value(&mut form.sftp_saved, String::new(), other);
             });
             register(ui.ctx(), "publishSetUpServer", r.response.rect);
             if form.sftp_saved.is_empty() {
@@ -432,7 +433,7 @@ fn setup_form(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form) {
                 let shown = form.accounts.iter().find(|(id, _)| *id == form.immich_account).map(|(_, l)| l.clone()).unwrap_or_default();
                 let r = egui::ComboBox::from_id_salt("publishSetUpAccount").selected_text(shown).show_ui(ui, |ui| {
                     for (id, label) in &form.accounts {
-                        ui.selectable_value(&mut form.immich_account, id.clone(), label);
+                        ui.pick_value(&mut form.immich_account, id.clone(), label);
                     }
                 });
                 register(ui.ctx(), "publishSetUpAccount", r.response.rect);
@@ -441,7 +442,7 @@ fn setup_form(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form) {
             let shown = sends.iter().find(|(k, _)| *k == form.immich_send).map(|(_, l)| crate::i18n::tr(l)).unwrap_or_default();
             let r = egui::ComboBox::from_id_salt("publishSetUpSend").selected_text(shown).show_ui(ui, |ui| {
                 for (k, l) in sends {
-                    ui.selectable_value(&mut form.immich_send, k.to_string(), crate::i18n::tr(l));
+                    ui.pick_value(&mut form.immich_send, k.to_string(), crate::i18n::tr(l));
                 }
             });
             register(ui.ctx(), "publishSetUpSend", r.response.rect);

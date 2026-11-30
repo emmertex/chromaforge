@@ -2,7 +2,7 @@
 
 Choose **Edit → Language → ქართული** or **Settings → General → Language**. The choice applies at once
 and is saved for the next launch (`language: "ka"` in `ui.json`); the control command is
-`app.language.georgian`. `<PREFIX>_LANGUAGE` selects it for headless runs and accepts `ka`, `ka-GE`
+`app.language.georgian`. `CHROMAFORGE_LANGUAGE` selects it for headless runs and accepts `ka`, `ka-GE`
 and `ka_GE.UTF-8`; the saved value is always `ka`. The app does not follow the system language,
 for Georgian as for every other language.
 
@@ -70,7 +70,7 @@ the placeholders at build time. Strings not yet in the plain catalog show in Eng
 
 ```sh
 cargo test -p lcc-ui-egui i18n::tests -- --nocapture
-<PREFIX>_LANGUAGE=ka <cli> snapshot --demo -o georgian.png --size 1600x1000
+CHROMAFORGE_LANGUAGE=ka chromaforge-cli snapshot --demo -o georgian.png --size 1600x1000
 ```
 
 The tests check placeholders, switching language by menu and control channel, saving, the `ka`

@@ -1,5 +1,6 @@
 //! The top bar: sidebar toggle, back/forward, search, filter, and the right-hand icons.
 
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
@@ -371,7 +372,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                         ui.separator();
                     }
                     for kind in group {
-                        let r = ui.selectable_label(app.ui.settings.theme(app.system_theme(ui.ctx())) == *kind, crate::i18n::tr(kind.label()));
+                        let r = ui.pick_label(app.ui.settings.theme(app.system_theme(ui.ctx())) == *kind, crate::i18n::tr(kind.label()));
                         register(ui.ctx(), format!("menu:themeFavorite-{}", kind.id()), r.rect);
                         if r.clicked() {
                             let _ = app.run("view.theme", json!({"theme": kind.id()}));

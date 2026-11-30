@@ -8,6 +8,7 @@
 //! `*.moveTemplate` commands are one-liners over it.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::RichText;
 use lcc_engine::template_folders::{self as folders, DEFAULT_FOLDER, Foldered};
 use serde_json::{Value, json};
@@ -61,7 +62,7 @@ fn dim(ui: &egui::Ui, text: &str) -> RichText {
 }
 
 fn row_ui(ui: &mut egui::Ui, ids: &Ids, r: &Row, current: Option<&str>, listed: &[String], out: &mut Vec<Action>) {
-    let resp = ui.selectable_label(current == Some(r.name.as_str()), r.shown.as_str());
+    let resp = ui.pick_label(current == Some(r.name.as_str()), r.shown.as_str());
     register(ui.ctx(), format!("{}{}", ids.template, r.name), resp.rect);
     if resp.clicked() {
         out.push(Action::Apply(r.name.clone()));

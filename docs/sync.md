@@ -126,7 +126,7 @@ travel (`↑` this device is ahead, `↓` another is, none in step). The arrow p
 
 ## Files on disk
 
-- `<settings_dir>/sync/peers.json`: this device's identity and its paired devices.
+- `Chromaforge/sync/peers.json`: this device's identity and its paired devices.
 - `<catalogue>/sync/replica.json`: the replica of the catalog (group, collections, records).
 - `<catalogue>/Synced/`: originals and previews that came from other devices.
 

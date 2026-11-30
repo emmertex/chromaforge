@@ -4,6 +4,7 @@
 //! comments (Hard Drive, SFTP) says so. Fork-owned.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use chrono::DateTime;
 use egui::{RichText, vec2};
 use lcc_engine::cmd::publish::{CommentsReview, comments_job};
@@ -171,7 +172,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let selected = all.iter().find(|c| Some(c.album) == current).map(|c| c.label.clone()).unwrap_or_default();
                     let r = egui::ComboBox::from_id_salt("reviewCommentsCollection").selected_text(selected).width(320.0).show_ui(ui, |ui| {
                         for c in &all {
-                            if ui.selectable_label(Some(c.album) == current, &c.label).clicked() {
+                            if ui.pick_label(Some(c.album) == current, &c.label).clicked() {
                                 chosen = Some(c.album);
                             }
                         }

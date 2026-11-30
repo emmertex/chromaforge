@@ -294,7 +294,13 @@ impl LightroomJob {
     /// Snapshot session state only.  This constructor performs no filesystem work.
     pub fn new(s: &mut crate::Session, path: PathBuf, update_existing: bool) -> crate::Result<Self> {
         // a photo deleted here stays deleted: the catalog's record is matched, not restored
-        let opts = ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, ..ImportOptions::default() };
+        let opts = ImportOptions {
+            mode: ImportMode::Add,
+            on_deleted: crate::import::OnDeleted::Skip,
+            // a Capture One catalog holds the settings and metadata itself: no sidecar or embedded XMP reaches its photos
+            ignore_xmp: crate::capture_one_catalog::is_capture_one(&path),
+            ..ImportOptions::default()
+        };
         let import = ImportJob::new(s, opts)?;
         let archive_dir = s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join("Interop"));
         let progress = LightroomProgress {
@@ -407,8 +413,13 @@ fn commit_prepared_inner(s: &mut crate::Session, mut prepared: PreparedLightroom
     let undo0 = s.undo.len();
     prepared.normal.revalidate_add(s);
     // (each photo's sidecar is kept, to compare with the catalog's values once they are applied)
-    let options =
-        ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, keep_sidecars: true, ..ImportOptions::default() };
+    let options = ImportOptions {
+        mode: ImportMode::Add,
+        on_deleted: crate::import::OnDeleted::Skip,
+        keep_sidecars: true,
+        ignore_xmp: crate::capture_one_catalog::is_capture_one(Path::new(&prepared.data.source)),
+        ..ImportOptions::default()
+    };
     let now = prepared.now.clone();
     let before = s.before_step();
     let files = crate::import::commit_prepared(s, &options, &now, prepared.normal)?;
@@ -483,10 +494,12 @@ fn original_paths(data: &CatalogImport, cancel: &AtomicBool) -> crate::Result<(V
         if !seen.insert(key.clone()) {
             continue;
         }
-        if photo.original_is_file() {
-            paths.push(photo.path.clone());
-        } else {
+        if !photo.original_is_file() {
             missing.insert(key);
+        } else if !lightroom_catalog::is_catalog_video(photo) {
+            // Catalog videos are references. The image probe reads the entire
+            // file before rejecting it, even though its catalog entry is added.
+            paths.push(photo.path.clone());
         }
     }
     Ok((paths, missing))

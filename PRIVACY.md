@@ -13,7 +13,7 @@ catalog, edits, keywords, faces and settings stay on your device. The developers
 
 The app works offline. It only connects to the network for the features below. None of these requests carries
 personal data beyond what any web request reveals to the server it goes to: your IP address, the time, and a
-User-Agent of the form `<binary>/<version>`. No identifier for you or your device is sent.
+User-Agent of the form `chromaforge/<version>`. No identifier for you or your device is sent.
 
 | Feature | Server | What is sent | When | How to avoid it |
 |---|---|---|---|---|

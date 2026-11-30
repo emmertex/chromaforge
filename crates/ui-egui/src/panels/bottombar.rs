@@ -1,5 +1,6 @@
 //! The bottom bar: view modes, sort, rating/flags pill, copy/paste settings, zoom and view toggles.
 
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::Flag;
 use serde_json::json;
@@ -98,7 +99,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                         );
                         egui::Popup::menu(&more).show(|ui| {
                             for &(id, _, mode, label) in VIEW_MODES {
-                                if ui.selectable_label(app.ui.view == mode, crate::i18n::tr(label)).clicked() {
+                                if ui.pick_label(app.ui.view == mode, crate::i18n::tr(label)).clicked() {
                                     let _ = app.run(&format!("view.{id}"), json!({}));
                                     ui.close();
                                 }
@@ -365,7 +366,7 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: boo
                 ("200%", Zoom::Percent(200.0)),
                 ("400%", Zoom::Percent(400.0)),
             ] {
-                if ui.selectable_label(app.ui.zoom == z, crate::i18n::tr(label)).clicked() {
+                if ui.pick_label(app.ui.zoom == z, crate::i18n::tr(label)).clicked() {
                     app.ui.zoom = z;
                     app.ui.pan = (0.5, 0.5);
                 }
@@ -482,7 +483,7 @@ fn thumb_slider(app: &mut LccApp, child: &mut egui::Ui, t: &Tokens) {
 
 fn click_zoom_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     for pct in crate::state::CLICK_ZOOMS {
-        if ui.selectable_label(app.ui.click_zoom == pct, format!("{pct}%")).clicked() {
+        if ui.pick_label(app.ui.click_zoom == pct, format!("{pct}%")).clicked() {
             let _ = app.run("view.clickZoom", json!({"ratio": pct / 100}));
         }
     }
@@ -503,14 +504,15 @@ fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
         ("Random", Random, "random"),
         ("Quality", Quality, "quality"),
     ] {
-        if ui.selectable_label(cur.key == key, crate::i18n::tr(label)).clicked() {
+        if ui.pick_label(cur.key == key, crate::i18n::tr(label)).clicked() {
             let _ = app.run("library.sort", json!({"key": k}));
         }
     }
-    // Custom Order: the order set by hand in a regular album (drag photos in the grid)
-    let in_album = crate::panels::grid::custom_order_album(app).is_some();
-    ui.add_enabled_ui(in_album, |ui| {
-        if ui.selectable_label(cur.key == Custom && in_album, crate::i18n::tr("Custom Order")).clicked() {
+    // Custom Order: the order set by hand in a regular album or in a folder of the Folders panel shown on its
+    // own (drag photos in the grid)
+    let can_custom = crate::panels::grid::custom_order_source(app).is_some();
+    ui.add_enabled_ui(can_custom, |ui| {
+        if ui.pick_label(cur.key == Custom && can_custom, crate::i18n::tr("Custom Order")).clicked() {
             let _ = app.run("library.sort", json!({"key": "custom"}));
         }
     });
@@ -528,10 +530,10 @@ fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     ui.separator();
     // a shuffle has no direction worth choosing
     ui.add_enabled_ui(cur.key != Random, |ui| {
-        if ui.selectable_label(cur.key != Random && cur.ascending, crate::i18n::tr("Ascending")).clicked() {
+        if ui.pick_label(cur.key != Random && cur.ascending, crate::i18n::tr("Ascending")).clicked() {
             let _ = app.run("library.sort", json!({"ascending": true}));
         }
-        if ui.selectable_label(cur.key != Random && !cur.ascending, crate::i18n::tr("Descending")).clicked() {
+        if ui.pick_label(cur.key != Random && !cur.ascending, crate::i18n::tr("Descending")).clicked() {
             let _ = app.run("library.sort", json!({"ascending": false}));
         }
     });
@@ -544,7 +546,7 @@ fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
         ("Year", GroupBy::Year, "year"),
         ("None", GroupBy::None, "none"),
     ] {
-        if ui.selectable_label(cur.group == g, crate::i18n::tr(label)).clicked() {
+        if ui.pick_label(cur.group == g, crate::i18n::tr(label)).clicked() {
             let _ = app.run("library.sort", json!({"group": k}));
         }
     }

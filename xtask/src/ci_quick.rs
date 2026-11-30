@@ -53,7 +53,6 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("assets/fonts/", &["lcc-engine", "lcc-ui-egui", "lcc-pdf", "lcc-text"]),
     ("assets/surface-icons/", &["lcc-surface"]),
     ("brand.toml", &["lcc-brand"]),
-    ("contributors/", &["lcc-ui-egui"]),
     ("docs/whats-new.md", &["lcc-ui-egui"]),
     ("docs/midi/smc-mixer.toml", &["lcc-engine", "lcc-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lcc-raw"]),
@@ -61,6 +60,7 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("xtask/src/main.rs", &["lcc-raw"]),
     ("crates/ui-egui/src/menus.rs", &["xtask"]),
     ("crates/gpu/src/wgsl/finish.wgsl", &["lcc-pipeline"]),
+    ("crates/engine/data/base-curves/", &["lcc-gpu"]),
 ];
 
 /// The packages that compile in `path` from outside their own directory.
@@ -441,7 +441,7 @@ mod tests {
                     continue;
                 }
                 checked += 1;
-                // a directory (`rerun-if-changed=../../contributors`) needs a `dir/` entry
+                // a directory (`rerun-if-changed=../../assets/fonts`) needs a `dir/` entry
                 let rel = if root.join(&rel).is_dir() { format!("{rel}/") } else { rel };
                 if !embedders(&rel).any(|p| p == name) {
                     missing.push(format!("{rel} (compiled into {name} by {})", file.display()));
