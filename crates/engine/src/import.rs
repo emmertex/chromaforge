@@ -1325,7 +1325,7 @@ impl ScanInput {
             skip,
             library,
             cache: std::mem::take(&mut s.import_probes),
-            companions: s.catalog_settings().raw_jpeg_companions,
+            companions: s.raw_jpeg_companions(),
         };
         (input, paths.to_vec())
     }
@@ -1823,7 +1823,7 @@ impl ImportJob {
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         // browsing a folder shows its files (Local records for every one of them): no companions
         // there, the pairing is for what joins the library
-        let companions = !opts.local && opts.companions.unwrap_or_else(|| s.catalog_settings().raw_jpeg_companions);
+        let companions = !opts.local && opts.companions.unwrap_or_else(|| s.raw_jpeg_companions());
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,

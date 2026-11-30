@@ -627,7 +627,7 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
     // companions (issue #1692): JPEGs beside raws stay attached to their raw, one photo per pair.
     // The library's setting is the starting point (once per session: the tab's options persist).
     if !d.companions_touched {
-        d.companions = app.session.catalog_settings().raw_jpeg_companions;
+        d.companions = app.session.raw_jpeg_companions();
         d.companions_touched = true;
     }
     let comp = crate::dialog_frame::checkbox(ui, &mut d.companions, crate::i18n::tr("Treat JPEGs next to raw files as companions"));
