@@ -140,7 +140,7 @@ pub const MENUS: &[&str] = &["File", "Edit", "Library", "Photo", "Metadata", "Vi
 /// Order inside submenus whose items come from the registry: (menu, submenu, ids and `---`).
 /// Items not listed follow in registry order, dialogs (labels ending in `…`) last.
 const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
-    ("Library", "Faces", &["faces.detect=Find Faces Again…", "faces.clearAndRescan", "---", "dialog.faceMaintenance"]),
+    ("Library", "Faces", &["faces.detect=Find Faces Again…", "faces.clearAndRescan", "people.buildThumbnails", "---", "dialog.faceMaintenance"]),
     (
         "Photo",
         "Develop Settings",
@@ -1681,7 +1681,7 @@ mod tests {
         else {
             panic!("Library ▸ Faces submenu")
         };
-        let actions = ["faces.detect", "faces.clearAndRescan", "dialog.faceMaintenance"];
+        let actions = ["faces.detect", "faces.clearAndRescan", "people.buildThumbnails", "dialog.faceMaintenance"];
         for id in actions {
             assert!(find(children, id).is_some(), "{id} is in Library ▸ Faces");
         }

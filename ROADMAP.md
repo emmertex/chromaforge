@@ -1,6 +1,6 @@
 # Roadmap
 
-*Last updated 2026-11-28 (version 0.8.2). Revision history: [Log](#log).*
+*Last updated 2026-11-30 (version 0.8.2). Revision history: [Log](#log).*
 
 Milestones toward full Adobe Lightroom Classic parity, with the Classic shell and output modules (Map, Book, Slideshow,
 Print, Web, publish) and Immich integration as Chromaforge's own focus on top of the upstream engine. Estimates are for
@@ -213,6 +213,8 @@ X-Trans, 14/16-bit real-file verification), RW2 / Leica RWL / Panasonic RAW in e
 packed formats 2, 5 and 7, the 16-bit words of the 2005–2007 bodies; all recovered by black-box analysis of 178 CC0 files from
 118 bodies, `crates/raw/src/vendor/rw2.rs`), PEF (uncompressed and Huffman), ORF uncompressed (16-bit and 12-bit packed) and compressed (every Olympus / OM body since ~2008). Supported containers yield their embedded JPEG preview when present (including CR3). The engine uses it for RAW variants it cannot decode yet; HEVC-only CR3 previews are not decoded.
 
+FITS (astrophotography; beyond Lightroom's formats, issue #1604): `.fits`, `.fit` and `.fts` files from astro cameras and stacking software open as raw photos: 8-, 16- and 32-bit integer and 32- and 64-bit floating-point samples, a monochrome frame or a colour filter array (`BAYERPAT`, with `XBAYOFF` / `YBAYOFF`), or red, green and blue planes (`crates/raw/src/vendor/fits.rs`, headers by `crates/meta/src/fits.rs`). A FITS file states no white balance and no colour matrix: As Shot is D65 and colour is the neutral model, and white is the top of the sample type's range. Checked on synthetic files only (no CC0 sample on raw.pixls.us); 64-bit integers, data cubes, `ZIMAGE` tile compression and random-groups records are refused, saying why.
+
 Not decoded yet — preview only (no permissively licensed description; black-box analysis incomplete):
 - **Canon CR3 unverified CRX variants** (M11.1), **Canon sRAW/mRAW**.
 
@@ -234,6 +236,8 @@ history/snapshots remain source data, and smart collections import current membe
 database is read-only; the app owns subsequent edits. See `docs/lightroom-catalog-import.md`.
 
 ## Log
+- 2026-11-30: FITS, the format of astrophotography cameras and software, decodes (#1604; beyond the Lightroom target: no
+  row moves, the numbers are unchanged).
 - 2026-11-25: adaptive presets (plan 7.8; LR-PRE-ADAPTIVE, LR-MASK-ADAPTIVE): 90.6% of 630 rows, P2 81.2%.
 - 2026-11-25: plan 7.5 OpenEXR scene-linear export (gap 42 narrows; beyond the Lightroom target, numbers unchanged):
   half / float, linear Rec. 2020 or ACEScg, primaries in the `chromaticities` attribute (`exr` crate, BSD-3-Clause).
