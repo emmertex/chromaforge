@@ -36,11 +36,15 @@ fn open(h: &mut Headless) -> bool {
 }
 
 fn settings(modern: bool) -> Headless {
+    settings_tab(modern, "general")
+}
+
+fn settings_tab(modern: bool, page: &str) -> Headless {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
     if modern {
         req(&mut h, "engine.execute", json!({"command": "view.modernLayout", "params": {"on": true}}));
     }
-    req(&mut h, "engine.execute", json!({"command": "app.settings", "params": {"tab": "general"}}));
+    req(&mut h, "engine.execute", json!({"command": "app.settings", "params": {"tab": page}}));
     h.settle(T);
     assert!(matches!(h.app.ui.dialog, Some(Dialog::Settings { .. })), "Settings is open");
     h
@@ -88,7 +92,7 @@ fn the_first_esc_in_a_field_of_each_container() {
     let rows: [Row; 6] = [
         ("Settings window: search", || settings(false), "settingsSearch", First::LeavesTheField),
         ("Settings sheet: search", || settings(true), "settingsSearch", First::LeavesTheField),
-        ("Settings page: a General field", || settings(false), "field:photocraftPath", First::LeavesTheField),
+        ("Settings page: an External Editing field", || settings_tab(false, "external"), "field:externalEditor", First::LeavesTheField),
         ("Import: keywords", import_review, "field:importKeywords", First::LeavesTheField),
         ("Export: folder", export_screen, "field:exportFolder", First::LeavesTheField),
         ("New Collection (a dialog form)", new_collection, "field:albumName", First::ClosesTheDialog),
