@@ -11,7 +11,7 @@
 //!
 //! | table | key → value |
 //! |---|---|
-//! | `meta` | `format`, `version`, `seq`, `head` (ids counters, label names, browse times) |
+//! | `meta` | `format`, `version`, `seq`, `head` (ids counters, label names, browse times, the folders' records: colour labels and Custom Orders) |
 //! | `photos` | photo id → photo JSON, develop settings as references ([`crate::settings_ref`]) |
 //! | `develop_settings` | settings hash → settings JSON (develop, History steps, Versions; shared) |
 //! | `collections` | album id → album JSON (albums, smart albums, folders of albums) |
@@ -84,7 +84,8 @@ struct Head {
     /// Keywords listed on their own or given attributes (format version 5).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     keyword_list: BTreeMap<String, crate::keywords::ListedKeyword>,
-    /// What the library keeps about its folders (format version 5).
+    /// What the library keeps about its folders (format version 5): colour labels, and from
+    /// format version 23 the Custom Order of each folder's photos, which can run to many ids.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     folder_records: BTreeMap<String, crate::FolderRecord>,
     /// The Map module's saved locations (format version 6).

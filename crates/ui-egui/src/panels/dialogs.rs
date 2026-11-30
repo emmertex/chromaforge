@@ -1383,7 +1383,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let n = app.session.selected().len();
                     ui.label(crate::i18n::tr_format!("{n} selected photos · {pages} pages", n = n, pages = n.div_ceil(options.columns * options.rows)));
                     field(ui, "Paper", |ui| {
-                        crate::widgets::combo_box("contactSheetPaper").selected_text(&options.paper).show_ui(ui, |ui| {
+                        let shown = if options.paper == "letter" { crate::i18n::tr("Letter") } else { "A4" };
+                        crate::widgets::combo_box("contactSheetPaper").selected_text(shown).show_ui(ui, |ui| {
                             ui.selectable_value(&mut options.paper, "a4".into(), "A4");
                             ui.selectable_value(&mut options.paper, "letter".into(), crate::i18n::tr("Letter"));
                         });

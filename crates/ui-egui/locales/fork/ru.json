@@ -3695,6 +3695,7 @@
   "Update to Current Process Version": "Обновить до текущей версии обработки",
   "Update with Current Settings…": "Обновить текущими настройками…",
   "Updated the edits saved in the external editor": "Обновлены правки, сохранённые во внешнем редакторе",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "Обновления отключены (задана переменная {env}_DISABLE_UPDATES); обновлениями занимается менеджер пакетов.",
   "Updates the installed version": "Обновляет установленную версию",
   "Updates…": "Обновления…",
   "Updating the DNG previews stopped unexpectedly": "Обновление превью DNG неожиданно остановилось",

@@ -3717,6 +3717,7 @@
   "Update to Current Process": "Actualizar al proceso actual",
   "Update to Current Process Version": "Actualizar a la versión de proceso actual",
   "Update with Current Settings…": "Actualizar con la configuración actual…",
+  "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.": "Las actualizaciones están desactivadas ({env}_DISABLE_UPDATES está definida); su gestor de paquetes se encarga de ellas.",
   "Updates the installed version": "Actualiza la versión instalada",
   "Updates…": "Actualizaciones…",
   "Updating the DNG previews stopped unexpectedly": "La actualización de las vistas previas DNG se detuvo inesperadamente",

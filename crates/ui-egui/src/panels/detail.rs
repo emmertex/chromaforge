@@ -5006,7 +5006,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 app.ui.tool.clear();
             }
             if resp.drag_started() && d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).is_some() {
-                let _ = app.run("develop.beginInteraction", json!({"label": "Edit Mask"}));
+                let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
                 if let Some(original_shape) = current_shape(app, mid, ci)
                     .or_else(|| d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).map(|c| c.shape.clone()))
                 {
@@ -5191,7 +5191,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 let _ = app.run("mask.select", json!({"id": mask}));
             }
             app.ui.active_mask_component = Some(comp);
-            let _ = app.run("develop.beginInteraction", json!({"label": "Edit Mask"}));
+            let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
             // (read after it begins: an old mask is on the photo from then on, in its coordinates)
             if let Some(original_shape) = current_shape(app, mask, comp)
                 .or_else(|| d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).map(|c| c.shape.clone()))
@@ -5450,7 +5450,7 @@ fn mask_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSe
         if app.session.active_mask != Some(mid) {
             let _ = app.run("mask.select", json!({"id": mid}));
         }
-        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Mask"}));
+        let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
         // (read after it begins: an old mask is on the photo from then on, in its coordinates)
         let (shape, map) = match (current_shape(app, mid, ci), current_on_photo(app, mid)) {
             (Some(s), Some(on)) => (s, map.for_mask(on)),
@@ -6797,8 +6797,9 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 }
                 // in the Map module photos are dragged from the strip onto the map to geotag them
                 let map = app.ui.module == crate::module::ModuleId::Map;
-                // in a regular album they are dragged along the strip to put them in Custom Order
-                let reorder = !map && super::grid::custom_order_album(app).is_some();
+                // in a regular album, or in a folder of the Folders panel shown on its own, they are dragged along
+                // the strip to put them in Custom Order
+                let reorder = !map && super::grid::custom_order_source(app).is_some();
                 // cells drawn ahead of the scroll (off view, under the side panels) take no clicks or
                 // keyboard focus: Tab never lands on a thumbnail nobody can see
                 let sense = if !local.intersects(vp) {

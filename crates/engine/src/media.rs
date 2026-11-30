@@ -4278,6 +4278,8 @@ mod tests {
     /// and the panel then reads As Shot in Kelvin while the stored settings keep their look.
     #[test]
     fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_as_shot_white() {
+        // a fitted-look camera with measured matrices: no calibration (#1670 bundles one) or `.dcp` installed
+        let _profiles = crate::camera_profiles::NoInstalledProfiles::hold();
         use lcc_develop::{WbMode, WbScale};
         let mut s = crate::Session::new();
         let id = s.catalog.alloc_photo_id();
