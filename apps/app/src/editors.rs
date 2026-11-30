@@ -411,7 +411,8 @@ fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
     for dir in ["/Applications", &format!("{}/Applications", std::env::var("HOME").unwrap_or_default())] {
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
         for e in rd.flatten() {
-            let Some(stem) = e.path().file_stem() else { continue };
+            let path = e.path();
+            let Some(stem) = path.file_stem() else { continue };
             let name = stem.to_string_lossy().to_string();
             if e.path().extension().is_some_and(|x| x == "app") && name_says_editor(&name, "") {
                 out.push(lcc_ui_egui::DetectedEditor { name: name.clone(), app: name });
