@@ -263,6 +263,8 @@ mod tests_empty_library;
 #[cfg(test)]
 mod tests_enhance_dialog;
 #[cfg(test)]
+mod tests_enter_in_dialog_fields;
+#[cfg(test)]
 mod tests_error_kinds;
 #[cfg(test)]
 mod tests_esc_in_fields;
