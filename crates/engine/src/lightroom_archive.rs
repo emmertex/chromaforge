@@ -128,6 +128,8 @@ const NAME_PREFIX: &str = "lightroom-import-";
 const NAME_SUFFIX: &str = ".lca";
 const MAX_SCAN: usize = 1024;
 const IO_BUFFER: usize = 16 * 1024;
+/// JSON gathered before each compressor call when writing an archive.
+const JSON_BUFFER: usize = 1024 * 1024;
 
 /// Store compact source data below `directory` and return its managed archive.
 ///
@@ -346,7 +348,14 @@ fn write_archive(path: &Path, data: &CatalogImport, settings: bool, limit: u64) 
         let mut bounded = BoundedWriter { inner: raw, total: 0, limit };
         bounded.write_all(HEADER)?;
         let mut compressor = ZlibWriter::new(&mut bounded, limit.saturating_mul(MAX_JSON_PER_DISK_BYTE));
-        serde_json::to_writer(&mut compressor, &ArchiveRef(data, settings)).map_err(json_io)?;
+        // serde_json writes each token on its own: gather them, so the compressor works on large blocks (as the
+        // journal's snapshot writer does).
+        let mut buffered = io::BufWriter::with_capacity(JSON_BUFFER, &mut compressor);
+        let written = serde_json::to_writer(&mut buffered, &ArchiveRef(data, settings)).map_err(json_io).and_then(|()| buffered.flush());
+        // Taken apart rather than dropped: after an error (the archive too big), dropping would flush the rest
+        // into the compressor that refused it.
+        let _ = buffered.into_parts();
+        written?;
         compressor.finish()?;
         Ok(())
     })
