@@ -1,8 +1,8 @@
 # `cargo deny check licenses` (run by `cargo xtask ci` and the CI workflow): only licences the project accepts may
 # reach the build (licence policy in AGENTS.md, maintainer decisions 2026-11-05 and 2026-11-10): anything that allows
 # derivatives, redistribution and commercial use — permissive licences and GPL/LGPL/AGPL share-alike alike. MPL and
-# CC BY-NC/ND ("non-commercial", "no derivatives") stay out. The lcc-* crates are GPL-3.0-or-later;
-# adopted code inside them keeps its original licence and NOTICE entry (all allowed below).
+# CC BY-NC/ND ("non-commercial", "no derivatives") stay out. Project-only lcc-* crates are
+# GPL-3.0-or-later; crates holding adopted code also carry the original option (all allowed below).
 
 [graph]
 all-features = true

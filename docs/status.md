@@ -1,6 +1,6 @@
 # Status
 
-> **Last updated:** 2026-11-30 · **Change:** major (lcc crates GPL-3.0-or-later; upstream is reference-only); patch (checklist 91.9% of 637 rows: Generative expand in scope, #861); patch (checklist 92.0% of 636 rows after the feature-freeze parity pass); patch (checklist 631 rows after Glow); patch (Metrics: first `cargo xtask bench` budget run, 4.4); patch (Metrics: 100k-grid wheel-scroll frame, plan 4.8); major (created: tracked replacement for the gitignored `plan/STATUS.md`); minor (Metrics: draft NR drag, task 4.5); minor (Metrics: CPU-only stages, plan 4.6)
+> **Last updated:** 2026-11-30 · **Change:** major (lcc crates GPL-first, adopted code keeps its original option; upstream is reference-only); patch (checklist 91.9% of 637 rows: Generative expand in scope, #861); patch (checklist 92.0% of 636 rows after the feature-freeze parity pass); patch (checklist 631 rows after Glow); patch (Metrics: first `cargo xtask bench` budget run, 4.4); patch (Metrics: 100k-grid wheel-scroll frame, plan 4.8); major (created: tracked replacement for the gitignored `plan/STATUS.md`); minor (Metrics: draft NR drag, task 4.5); minor (Metrics: CPU-only stages, plan 4.6)
 
 The one tracked place for where Chromaforge stands right now. Agents read it first (see `AGENTS.md`, *Session start*)
 and update it in the commit that changes what it says. The detailed phased plan lives in the gitignored

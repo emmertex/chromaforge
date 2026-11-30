@@ -3,7 +3,7 @@ name = "lcc-fetch"
 version.workspace = true
 edition.workspace = true
 # The project distribution is GPL-3.0-or-later; Apache-2.0 portions keep their notices (NOTICE).
-license = "GPL-3.0-or-later"
+license = "GPL-3.0-or-later OR Apache-2.0"
 description = "Model downloads: mirrors, resume, pinned SHA-256, over HTTPS in pure Rust (L0)"
 
 [lints]

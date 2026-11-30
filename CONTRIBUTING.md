@@ -44,8 +44,8 @@ issue. A checklist row with no issue is named in the PR title instead.
 - **Assets:** every image/icon/font gets an [`assets/ATTRIBUTION.md`](assets/ATTRIBUTION.md) entry in the same
   commit. New fonts go to [craft-fonts](https://github.com/storytold/craft-fonts), not here.
 - **Licence:** contributions are offered under `GPL-3.0-or-later`
-  ([`LICENSE-GPL-3.0.txt`](LICENSE-GPL-3.0.txt)). Adopted third-party code keeps its original licence and
-  `NOTICE` entry.
+  ([`LICENSE-GPL-3.0.txt`](LICENSE-GPL-3.0.txt)). Adopted MIT/Apache code keeps its original licence and
+  `NOTICE` entry; a crate holding it carries GPL plus that original option.
 - CI is maintainer-run; a fork PR's result can come back hours after push.
 
 ## Credits

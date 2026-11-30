@@ -168,10 +168,12 @@ One rule (2026-11-10): **use only material you may legally derive from.**
   `NOTICE`.
 - Dependencies follow the same rule; `cargo deny` enforces the `deny.toml` allow-list (extend it as licences open up)
   and the `[sources] allow-git` list.
-- **Licence (2026-11-10; GPL-only for lcc crates 2026-11-30):** workspace default and every `lcc-*` crate are
-  `GPL-3.0-or-later` (root `Cargo.toml`; text: `LICENSE-GPL-3.0.txt`). Adopted code keeps its original licence
-  and `NOTICE` entry; the MIT text stays in `LICENSE` for adopted MIT portions. Contributions are accepted under
-  GPL-3.0-or-later. The non-`lcc` `sdk/*` crates stay MIT.
+- **Licence (2026-11-10; GPL-first for lcc crates 2026-11-30):** workspace default and every project-only `lcc-*`
+  crate are `GPL-3.0-or-later` (root `Cargo.toml`; text: `LICENSE-GPL-3.0.txt`). A crate holding adopted MIT/Apache
+  code also carries that original option: `lcc-camprof` is `GPL-3.0-or-later OR MIT OR Apache-2.0`; `lcc-fetch`,
+  `lcc-segment` and `lcc-tflite` are `GPL-3.0-or-later OR Apache-2.0`. Adopted code keeps its original licence and
+  `NOTICE` entry; the MIT text stays in `LICENSE`. Contributions are accepted under GPL-3.0-or-later. The non-`lcc`
+  `sdk/*` crates stay MIT.
 
 ## Assets (absolute)
 - **No Adobe assets** — icons, screenshots, presets, profiles, LUTs, fonts, even open-licensed Adobe ones (Source
