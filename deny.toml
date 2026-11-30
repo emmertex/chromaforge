@@ -9,6 +9,9 @@ all-features = true
 
 [licenses]
 version = 2
+# This is a policy allow-list, not a list of licences currently in the graph: a licence the project accepts stays
+# listed when no dependency uses it (AGENTS.md, "Third-party sources"). Unused entries are therefore not warnings.
+unused-allowed-license = "allow"
 # Everything not listed here is denied, GPL, LGPL, AGPL and MPL included.
 allow = [
     "MIT",
