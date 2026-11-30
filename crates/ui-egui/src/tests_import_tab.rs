@@ -910,3 +910,60 @@ fn export_from_a_browsed_photo_writes_a_file() {
     assert!(h.app.session.catalog.photos().all(|p| !p.in_library()), "nothing was imported");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #1730: the Import tab defaults to taking Selected (so selecting photos enables the
+/// Import button immediately without needing to flag them with P first), and hides the grid's
+/// duplicate Local folder header (`Add N to My Photos`).
+#[test]
+fn default_take_is_selected_and_hides_duplicate_folder_header() {
+    let mut h = app([1400.0, 900.0], "classic");
+    assert_eq!(h.app.ui.settings.import_tab.take(), crate::import_tab::Take::Selected);
+    let dir = folder("default-selected", 3);
+    exec(&mut h, "library.browse", json!({"path": dir.to_string_lossy()}));
+    assert_eq!(h.app.ui.tab, Tab::Import);
+    assert!(has_widget(&mut h, "importGo"));
+    assert!(!has_widget(&mut h, "grid:folderHeader"), "no duplicate grid folder header in Import tab");
+    assert!(!has_widget(&mut h, "button:addToLibrary"), "no competing Add to My Photos button in Import tab");
+
+    let ids = h.app.session.visible_cloned();
+    assert_eq!(ids.len(), 3);
+    exec(&mut h, "library.select", json!({"ids": [ids[1].0]}));
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "importGo"}), T)["ok"], true);
+    h.step_until(SETTLE, |h| h.app.import.is_none());
+    assert_eq!(h.app.ui.tab, Tab::Library);
+    assert!(!h.app.session.catalog.photo(ids[1]).unwrap().local, "selected photo was imported");
+    assert!(h.app.session.catalog.photo(ids[0]).unwrap().local, "unselected photo stayed local");
+    assert!(h.app.session.catalog.photo(ids[2]).unwrap().local, "unselected photo stayed local");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When the active Take mode matches zero photos (e.g. Picks with 0 picks, or Selected with an
+/// empty selection), the Import button stays disabled and `import.start` returns the reason,
+/// while switching to a matching mode enables importing.
+#[test]
+fn empty_take_disables_import_button_until_matching_mode_selected() {
+    let mut h = app([1400.0, 900.0], "classic");
+    let dir = folder("empty-take", 2);
+    exec(&mut h, "library.browse", json!({"path": dir.to_string_lossy()}));
+
+    exec(&mut h, "import.configure", json!({"take": "picks", "previews": "none"}));
+    let r = try_exec(&mut h, "import.start", json!({}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap_or("").contains("picks"), "{r}");
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "importGo"}), T)["ok"], true);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.tab, Tab::Import, "disabled Import button did not start an import");
+
+    exec(&mut h, "import.configure", json!({"take": "selected"}));
+    exec(&mut h, "library.select", json!({"ids": []}));
+    let r = try_exec(&mut h, "import.start", json!({}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap_or("").contains("selected"), "{r}");
+
+    exec(&mut h, "import.configure", json!({"take": "all"}));
+    let r = exec(&mut h, "import.start", json!({}));
+    assert_eq!(r["importing"], 2, "{r}");
+    h.step_until(SETTLE, |h| h.app.import.is_none());
+    assert_eq!(h.app.session.catalog.photos().filter(|p| p.in_library()).count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
