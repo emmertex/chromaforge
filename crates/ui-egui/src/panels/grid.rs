@@ -448,6 +448,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let counted = super::chips::count_text(ids.len(), total, !chips.is_empty());
     let cnt = if sel_n > 0 { crate::i18n::tr_format!("{sel_n} selected · {counted}", counted = counted, sel_n = sel_n) } else { counted };
     match app.session.browse.clone().filter(|_| app.session.source == lcc_engine::LibrarySource::Folder) {
+        Some(_) if crate::import_tab::showing(app) => {}
         Some(b) => {
             let local = app.caches.grid.local(&app.session.catalog, &ids, generation);
             folder_header(app, ui, &b, &ids, local, &cnt);

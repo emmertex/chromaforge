@@ -3969,6 +3969,7 @@ mod tests {
     fn browse_a_local_folder() {
         let dir = lcc_testkit::TempDir::new("lc-ui-browse");
         let mut h = demo([1300.0, 900.0]);
+        h.app.ui.settings.import_as_tab = false;
         let t = Duration::from_secs(10);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("inner")).unwrap();
