@@ -494,7 +494,7 @@ fn reg_subkeys(key: &str) -> Vec<String> {
         c.creation_flags(CREATE_NO_WINDOW);
     }
     let Some(out) = c.output().ok().filter(|o| o.status.success()) else { return Vec::new() };
-    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim()).filter(|l| l.starts_with("HKEY_")).map(str::to_string).collect()
+    String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| l.starts_with("HKEY_")).map(str::to_string).collect()
 }
 
 /// `Gimp` from `gimp` (the PATH fallbacks' display name).
