@@ -12,15 +12,15 @@ workspace = true
 lcc-brand = { workspace = true }
 lcc-raster = { workspace = true }
 lcc-video = { workspace = true }
-filmcraft-color = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }
-filmcraft-isobmff = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }
-filmcraft-h264enc = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }
-filmcraft-aac = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }
-filmcraft-prores = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }
+filmcraft-color = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-isobmff = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-h264enc = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-aac = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-prores = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
 thiserror = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-filmcraft-matroska = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }
+filmcraft-matroska = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
 lcc-testkit = { workspace = true }
 
 # Never `filmcraft-codecs` / `-media` / `-export`: they pull symphonia (MPL-2.0).
