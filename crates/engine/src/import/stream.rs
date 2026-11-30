@@ -29,7 +29,8 @@ use lcc_catalog::PhotoId;
 use lcc_catalog::folders::VolumeKey;
 
 use super::{
-    How, ImportJob, Next, Planned, Prepared, PreparedItem, Sorted, Transfer, import_stems, probe_outcome, transfer_ok, transfer_outcome, workers,
+    How, ImportJob, Next, Planned, Prepared, PreparedItem, Sorted, Transfer, companion_plan, import_stems, probe_outcome, transfer_ok,
+    transfer_outcome, workers,
 };
 use crate::io_sched::pool::Stream;
 use crate::io_sched::{IoContext, JobOutcome};
@@ -277,6 +278,12 @@ impl ImportJob {
         }
         // the library as it was, for the first batch's stem sidecars (as prepare_files gives it)
         let mut library = self.look_up_library();
+        // the companion pairing (issue #1692) is the whole import's: computed once over every
+        // file, so a JPEG and its raw in different batches still come out as one photo
+        if !self.companion_planned {
+            self.companion_plan = if self.companions { companion_plan(library.as_ref(), &files) } else { Default::default() };
+            self.companion_planned = true;
+        }
         let mut run = Run::new(ctx, look.checked(), cancel, files, self.file_bytes.clone());
         let chunks = run.files.len().div_ceil(run.look.batch);
         for k in 0..chunks {
@@ -362,6 +369,17 @@ impl ImportJob {
             if run.stop.is_some() {
                 out.cut_short = true;
                 break;
+            }
+            // a JPEG beside its raw (companions on, issue #1692): not a photo of its own; the raw
+            // already in the library is pointed at it. Not one: a file the library has a photo at
+            // (a duplicate here), or one with a Local record ([`ImportJob::companion_plan`])
+            if !self.by_path.contains_key(&path)
+                && !self.following.contains(&path)
+                && let Some(raw) = self.companion_plan.get(&path).cloned()
+            {
+                out.items.push(PreparedItem::Companion { path, raw });
+                run.release(pos);
+                continue;
             }
             let info = match info {
                 Ok(i) => i,

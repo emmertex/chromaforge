@@ -33,6 +33,15 @@ pub(crate) struct Placed {
     pub src: PathBuf,
     pub dst: PathBuf,
     pub sidecars: Vec<PlacedSidecar>,
+    /// A raw's companion JPEG (issue #1692) placed beside it, sources untouched like the raw's.
+    pub companions: Vec<PlacedCompanion>,
+}
+
+/// A companion JPEG put beside its raw by [`place_companion`].
+#[derive(Clone, Debug)]
+pub(crate) struct PlacedCompanion {
+    pub src: PathBuf,
+    pub dst: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -236,7 +245,7 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
         }
     }
     let Some(dst) = dst else { return Err(format!("move {}: no free name in {}", src.display(), dir.display())) };
-    let mut placed = Placed { src: src.to_path_buf(), dst, sidecars: Vec::new() };
+    let mut placed = Placed { src: src.to_path_buf(), dst, sidecars: Vec::new(), companions: Vec::new() };
     on(Side::Source);
     let sidecars = sidecars_of(src);
     on(Side::Dest);
@@ -305,15 +314,29 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lcc_pr
     Err(format!("copy {}: no free name in {}", src.display(), dir.display()))
 }
 
+/// Put a raw's companion JPEG (issue #1692) beside a placed raw, under the raw's new name with
+/// the JPEG's own extension (`IMG_0001.CR2` placed as `Trip-1.CR2` puts `IMG_0001.JPG` at
+/// `Trip-1.JPG`), with its own sidecars, leaving the source untouched. On failure nothing of the
+/// companion is left: the caller takes the raw's placement back (the pair moves together).
+pub(crate) fn place_companion(placed: &mut Placed, src: &Path) -> Result<(), String> {
+    let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let stem = placed.dst.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let dir = placed.dst.parent().map(Path::to_path_buf).unwrap_or_default();
+    let c = place(src, &dir, &format!("{stem}{ext}"))?;
+    placed.companions.push(PlacedCompanion { src: c.src, dst: c.dst });
+    Ok(())
+}
+
 /// Undo a [`place`]: remove what it created at the destination (the sources were never touched).
 pub(crate) fn rollback(p: &Placed) {
     for sc in p.sidecars.iter().filter(|s| s.created) {
         let _ = fs::remove_file(&sc.dst);
     }
+    for c in &p.companions {
+        let _ = fs::remove_file(&c.dst);
+    }
     let _ = fs::remove_file(&p.dst);
 }
-
-/// Remove a placed photo's source (its catalog record is committed and saved): only when the
 /// destination is still there with the same bytes. Then its sidecars, unless another photo still
 /// uses a shared one. `Err` = the source was kept (why); `Ok` lists sidecars kept (path, why).
 pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
@@ -349,6 +372,18 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
         }
         if let Err(e) = fs::remove_file(&sc.src) {
             kept.push((path, format!("could not remove the sidecar ({e})")));
+        }
+    }
+    // the companions move with their raw: their destinations were verified with its, their
+    // sources go once its did (a companion whose copy changed stays at the source)
+    for c in &p.companions {
+        let path = c.src.to_string_lossy().to_string();
+        if !same_bytes(&c.src, &c.dst).unwrap_or(false) {
+            kept.push((path, format!("{} is missing or changed: the companion is kept", c.dst.display())));
+            continue;
+        }
+        if let Err(e) = fs::remove_file(&c.src) {
+            kept.push((path, format!("could not remove the companion ({e})")));
         }
     }
     Ok(kept)

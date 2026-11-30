@@ -7,6 +7,7 @@
 //! `metadata.panelPreset`); painting itself dispatches the engine's ordinary commands
 //! (`photo.setMeta`, `photo.label`, …), one undo step per photo.
 
+use crate::popup_typeahead::PopupItems;
 use std::collections::HashSet;
 
 use lcc_catalog::{ColorLabel, Flag, Photo, PhotoId};
@@ -376,7 +377,7 @@ pub fn painter_bar(app: &mut LccApp, ui: &mut egui::Ui) {
             let mut next: Option<(PaintKind, String)> = None;
             let combo = egui::ComboBox::from_id_salt("painter-kind").selected_text(crate::i18n::tr(painter.kind.label())).show_ui(ui, |ui| {
                 for k in PaintKind::ALL {
-                    if ui.selectable_label(k == painter.kind, crate::i18n::tr(k.label())).clicked() && k != painter.kind {
+                    if ui.pick_label(k == painter.kind, crate::i18n::tr(k.label())).clicked() && k != painter.kind {
                         let v = match k {
                             PaintKind::MetadataPreset => app.session.metadata_presets.first().map(|m| m.name.clone()).unwrap_or_default(),
                             PaintKind::Settings => app.session.presets.first().map(|m| m.id.clone()).unwrap_or_default(),
@@ -411,7 +412,7 @@ fn value_editor(app: &mut LccApp, ui: &mut egui::Ui, painter: &Painter, next: &m
         let current = items.iter().find(|(v, _)| *v == painter.value).map(|(_, l)| l.clone()).unwrap_or_else(|| painter.value.clone());
         let r = egui::ComboBox::from_id_salt("painter-value").selected_text(current).show_ui(ui, |ui| {
             for (v, l) in items {
-                if ui.selectable_label(v == painter.value, l).clicked() {
+                if ui.pick_label(v == painter.value, l).clicked() {
                     *next = Some((kind, v));
                 }
             }

@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use crate::query::{photo_directly_in, photo_in_root};
 use crate::{AlbumId, Catalog, Op, Photo, PhotoId, Source, StackId};
 
 #[derive(Default)]
@@ -364,6 +365,24 @@ impl Catalog {
     /// builds the index in one pass over the library.
     pub fn photos_in_folder_any_case(&self, folder_key: &str) -> Vec<PhotoId> {
         sorted(self.index.folders.get_or_init(|| self.file_index(photo_folder_index_key)).get(folder_key))
+    }
+
+    /// Whether the library holds a photo in a folder inside the folder whose identity
+    /// ([`crate::query::folder_key`]) is `root`, not directly in it. Read from the folder index: a
+    /// look at each folder the catalog knows, then at the photos in the ones inside `root` until one
+    /// counts. Photos in Recently Deleted or only browsed in Local don't (a folder is never shown
+    /// with them), and each candidate is asked about its own path: the index groups folders without
+    /// regard to letter case.
+    pub(crate) fn holds_photos_below(&self, root: &str) -> bool {
+        let lower = root.to_lowercase();
+        let own = lower.trim_end_matches('/');
+        self.index
+            .folders
+            .get_or_init(|| self.file_index(photo_folder_index_key))
+            .iter()
+            .filter(|(k, _)| crate::query::key_within(k, &lower) && k.trim_end_matches('/') != own)
+            .flat_map(|(_, ids)| ids)
+            .any(|id| self.photos.get(id).is_some_and(|p| p.in_library() && photo_in_root(p, root) && !photo_directly_in(p, root)))
     }
 
     /// The photos whose file is named `name_lower` (lower-cased, as [`file_name_index_key`] gives),

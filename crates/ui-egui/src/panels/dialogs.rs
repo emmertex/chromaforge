@@ -1,6 +1,7 @@
 //! Modal dialogs (new album, rename, create preset, choose settings to copy, export, about, shortcuts).
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use lcc_develop::{ControlSpec, Section, SettingsGroup, SettingsPick, Track};
 use serde_json::json;
 
@@ -640,9 +641,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     ("rescan", "Rescan and Merge"),
                                     ("reset", "Reset All Face Data"),
                                 ] {
-                                    let r = ui.add_enabled_ui(!(scope == "people" && value == "rebuildNamed") && !(scope != "people" && value == "clear"), |ui| {
-                                        ui.selectable_value(mode, value.to_string(), crate::i18n::tr(label))
-                                    }).inner;
+                                    let r = ui
+                                        .add_enabled_ui(!(scope == "people" && value == "rebuildNamed") && !(scope != "people" && value == "clear"), |ui| {
+                                            ui.pick_value(mode, value.to_string(), crate::i18n::tr(label))
+                                        })
+                                        .inner;
                                     crate::widgets::register(ui.ctx(), format!("faceMaintenance:mode:{value}"), r.rect);
                                 }
                             });
@@ -1318,10 +1321,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         } else {
                             let combo = egui::ComboBox::from_id_salt("presetGroupCombo").selected_text(group.as_str()).width(ui.available_width()).show_ui(ui, |ui| {
                                 for g in &known_groups {
-                                    ui.selectable_value(group, g.clone(), g.as_str());
+                                    ui.pick_value(group, g.clone(), g.as_str());
                                 }
                                 ui.separator();
-                                if ui.selectable_label(false, crate::i18n::tr("New Group…")).clicked() {
+                                if ui.pick_label(false, crate::i18n::tr("New Group…")).clicked() {
                                     group.clear();
                                 }
                             });
@@ -1401,9 +1404,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let n = app.session.selected().len();
                     ui.label(crate::i18n::tr_format!("{n} selected photos · {pages} pages", n = n, pages = n.div_ceil(options.columns * options.rows)));
                     field(ui, "Paper", |ui| {
-                        crate::widgets::combo_box("contactSheetPaper").selected_text(&options.paper).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut options.paper, "a4".into(), "A4");
-                            ui.selectable_value(&mut options.paper, "letter".into(), crate::i18n::tr("Letter"));
+                        let shown = if options.paper == "letter" { crate::i18n::tr("Letter") } else { "A4" };
+                        crate::widgets::combo_box("contactSheetPaper").selected_text(shown).show_ui(ui, |ui| {
+                            ui.pick_value(&mut options.paper, "a4".into(), "A4");
+                            ui.pick_value(&mut options.paper, "letter".into(), crate::i18n::tr("Letter"));
                         });
                     });
                     crate::dialog_frame::checkbox(ui, &mut options.landscape, crate::i18n::tr("Landscape"));
@@ -1430,7 +1434,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         let shown = crate::timelapse_ui::SIZES.iter().find(|s| s.0 == size.as_str()).map_or(size.as_str(), |s| s.1).to_string();
                         let c = egui::ComboBox::from_id_salt("timelapseSize").selected_text(shown).show_ui(ui, |ui| {
                             for (v, l) in crate::timelapse_ui::SIZES {
-                                ui.selectable_value(size, v.to_string(), *l);
+                                ui.pick_value(size, v.to_string(), *l);
                             }
                         });
                         crate::widgets::register(ui.ctx(), "combo:timelapseSize", c.response.rect);
@@ -1802,7 +1806,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             for (p, b) in app.session.all_export_presets() {
                                 let o = lcc_engine::export::ExportOptions::from_json(&p.params);
                                 if let Some(w) = o.watermark
-                                    && ui.selectable_label(preset_name == &p.name, crate::i18n::builtin_label(&p.name, b)).clicked()
+                                    && ui.pick_label(preset_name == &p.name, crate::i18n::builtin_label(&p.name, b)).clicked()
                                 {
                                     chosen_wm = Some(w);
                                     chosen_name = Some(p.name);
@@ -3504,9 +3508,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let roomy = screen.width() >= crate::settings_screen::ROOMY;
-    let mut cancel = !egui::Popup::is_any_open(ctx)
-        && !ctx.egui_wants_keyboard_input()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let mut cancel = crate::dialog_frame::esc_closes(false, app.text_focus, ctx);
     let mut go = false;
     let n = export_targets(app).len().max(1);
     // last frame's section tops, for the rail's highlight
@@ -3758,7 +3760,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                         ui.separator();
                     }
                     builtin = b;
-                    if ui.selectable_label(cur_picked.eq_ignore_ascii_case(&p.name), crate::i18n::builtin_label(&p.name, b)).clicked() {
+                    if ui.pick_label(cur_picked.eq_ignore_ascii_case(&p.name), crate::i18n::builtin_label(&p.name, b)).clicked() {
                         chosen = Some(p.name);
                     }
                 }
@@ -3798,7 +3800,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                     .selected_text(label_of(&PLACES, opts.destination_mode))
                     .show_ui(ui, |ui| {
                         for (m, l) in PLACES {
-                            ui.selectable_value(&mut opts.destination_mode, m, crate::i18n::tr(l));
+                            ui.pick_value(&mut opts.destination_mode, m, crate::i18n::tr(l));
                         }
                     });
                 crate::widgets::register(ui.ctx(), "combo:exportDestinationMode", c.response.rect);
@@ -3823,7 +3825,11 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                                 *dir = d;
                             }
                         }
-                        crate::widgets::named(ui.add(egui::TextEdit::singleline(dir).desired_width(ui.available_width())), crate::i18n::tr("Folder"));
+                        let r = crate::widgets::named(
+                            ui.add(egui::TextEdit::singleline(dir).desired_width(ui.available_width())),
+                            crate::i18n::tr("Folder"),
+                        );
+                        crate::widgets::register(ui.ctx(), "field:exportFolder", r.rect);
                     });
                 });
             }
@@ -3856,7 +3862,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         field(ui, "Template", |ui| {
             egui::ComboBox::from_id_salt("exportNamingTemplate").selected_text(crate::i18n::tr(current)).show_ui(ui, |ui| {
                 for (t, l) in EXPORT_NAMING_TEMPLATES {
-                    if ui.selectable_label(opts.naming == *t, crate::i18n::tr(l)).clicked() {
+                    if ui.pick_label(opts.naming == *t, crate::i18n::tr(l)).clicked() {
                         opts.naming = (*t).to_string();
                     }
                 }
@@ -4695,7 +4701,7 @@ fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lcc_engine::export::R
             let before = r.mode;
             let c = crate::widgets::combo_box("exportResizeMode").width(150.0).selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                 for (m, l) in MODES {
-                    ui.selectable_value(&mut r.mode, m, crate::i18n::tr(l));
+                    ui.pick_value(&mut r.mode, m, crate::i18n::tr(l));
                 }
             });
             crate::widgets::register(ui.ctx(), "combo:exportResizeMode", c.response.rect);

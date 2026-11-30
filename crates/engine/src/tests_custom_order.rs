@@ -1,10 +1,13 @@
 //! Custom Order: `album.orderPhotos`, `album.setPhotoOrder` and `library.sort {key: custom}` —
-//! one undo step each, kept across reopening the library, and followed by Rename `{seq}`.
+//! one undo step each, kept across reopening the library, and followed by Rename `{seq}`. The
+//! same for the photos of one folder of the Folders panel (issue #1583): `folder.orderPhotos`
+//! and `folder.setPhotoOrder`.
 
-use lcc_catalog::{AlbumId, PhotoId, SortKey};
+use lcc_catalog::{AlbumId, Op, Photo, PhotoId, SortKey, Source};
 use serde_json::{Value, json};
+use std::path::Path;
 
-use crate::{Selection, Session};
+use crate::{Browse, CustomOrderSource, LibrarySource, Selection, Session};
 
 /// A demo session showing a new album with the first five demo photos.
 fn album(s: &mut Session) -> (u64, Vec<u64>) {
@@ -166,4 +169,217 @@ fn dropping_in_a_descending_custom_order_lands_where_the_grid_shows_it() {
     assert_eq!(shown(&mut s), want, "the grid shows the photo before the one it was dropped on");
     assert_eq!(order(&r), want.iter().rev().copied().collect::<Vec<_>>(), "saved in forward order");
     assert!(!s.sort.ascending, "the view stays descending");
+}
+
+/// A photo of the library at `path`, captured at `captured`: its id.
+fn add(s: &mut Session, path: &str, captured: &str) -> u64 {
+    let id = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: path.into() }, "x.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    p.captured = Some(captured.into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    id.0
+}
+
+/// [`add`], through the journal: the photo is still there when the library is reopened.
+fn import(s: &mut Session, path: &str, captured: &str) -> u64 {
+    let id = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: path.into() }, "x.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    p.captured = Some(captured.into());
+    s.commit("Import", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    id.0
+}
+
+/// A session whose library holds three photos in `/pics/trip` (one per day) and one in
+/// `/pics/home`, nothing below either: `/pics/trip`'s ids, and `/pics/home`'s. A folder is chosen
+/// with the photos of the folders inside it shown (the default), which for a folder that holds
+/// nothing below it is the folder's own photos.
+fn folders() -> (Session, Vec<u64>, u64) {
+    let mut s = Session::new();
+    assert!(s.folder_subfolders, "shown with the photos of the folders inside it, the default");
+    let trip: Vec<u64> = (1..=3).map(|day| add(&mut s, &format!("/pics/trip/day{day}.jpg"), &format!("2026-01-0{day}T10:00:00"))).collect();
+    let home = add(&mut s, "/pics/home/c.jpg", "2025-01-01T10:00:00");
+    (s, trip, home)
+}
+
+/// Show the library folder `path`.
+fn show(s: &mut Session, path: &str) {
+    s.execute("library.source", &json!({"kind": "libraryFolder", "path": path})).unwrap();
+}
+
+fn show_trip(s: &mut Session) {
+    show(s, "/pics/trip");
+}
+
+/// The Custom Order of the photos of folder `path`.
+fn order_of(s: &Session, path: &str) -> Vec<u64> {
+    s.catalog.folder_photo_order(path).iter().map(|p| p.0).collect()
+}
+
+#[test]
+fn a_folder_shown_on_its_own_sorts_by_custom_order_and_a_move_switches_to_it() {
+    let (mut s, trip, _) = folders();
+    show_trip(&mut s);
+    assert_eq!(shown(&mut s), trip, "capture date, the folder's own photos");
+    assert_eq!(s.custom_order_source(), Some(CustomOrderSource::Folder("/pics/trip".into())));
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    assert_eq!((s.sort.key, s.sort.ascending), (SortKey::Custom, true));
+    assert_eq!(shown(&mut s), trip, "it starts from the order shown");
+    assert_eq!(order_of(&s, "/pics/trip"), trip);
+
+    // the move a drag in the grid makes: the last photo before the second
+    let r = s.execute("folder.orderPhotos", &json!({"ids": [trip[2]], "before": trip[1]})).unwrap();
+    assert_eq!(order(&r), vec![trip[0], trip[2], trip[1]]);
+    assert_eq!(shown(&mut s), vec![trip[0], trip[2], trip[1]]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&mut s), trip, "one undo step per move");
+
+    // moving a photo while another sort is shown switches the folder to Custom Order
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    let o = shown(&mut s);
+    s.execute("folder.orderPhotos", &json!({"folder": "/pics/trip", "ids": [o[0]]})).unwrap();
+    assert_eq!(s.sort.key, SortKey::Custom);
+    assert_eq!(shown(&mut s), vec![o[1], o[2], o[0]]);
+    // a photo imported later follows, whenever it was captured
+    let late = add(&mut s, "/pics/trip/day0.jpg", "2020-01-01T10:00:00");
+    assert_eq!(shown(&mut s), vec![o[1], o[2], o[0], late]);
+}
+
+#[test]
+fn a_folder_photo_order_lists_the_rest_after_and_is_kept_across_reopening() {
+    let dir = std::env::temp_dir().join(format!("lc-folder-custom-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    s.open_library(&dir, true).unwrap();
+    let trip: Vec<u64> = (1..=3).map(|day| import(&mut s, &format!("/pics/trip/day{day}.jpg"), &format!("2026-01-0{day}T10:00:00"))).collect();
+    let r = s.execute("folder.setPhotoOrder", &json!({"folder": "/pics/trip", "ids": [trip[2], trip[0], trip[2]]})).unwrap();
+    assert_eq!(order(&r), vec![trip[2], trip[0], trip[1]], "repeats ignored, the rest after");
+    drop(s);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    show_trip(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    assert_eq!(shown(&mut s), vec![trip[2], trip[0], trip[1]], "kept across reopening");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dropping_in_a_descending_folder_order_lands_where_the_grid_shows_it() {
+    let (mut s, trip, _) = folders();
+    show_trip(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    s.execute("library.sort", &json!({"key": "custom", "ascending": false})).unwrap();
+    let grid = shown(&mut s);
+    assert_eq!(grid, trip.iter().rev().copied().collect::<Vec<u64>>(), "descending shows the order reversed");
+    // the last photo of the grid onto the left side of the first
+    let r = s.execute("folder.orderPhotos", &json!({"ids": [grid[2]], "before": grid[0]})).unwrap();
+    assert_eq!(shown(&mut s), vec![grid[2], grid[0], grid[1]], "where the grid shows it landing");
+    assert_eq!(order(&r), vec![grid[1], grid[0], grid[2]], "saved in forward order");
+    assert!(!s.sort.ascending, "the view stays descending");
+}
+
+#[test]
+fn a_folder_shown_with_the_photos_of_the_folders_inside_it_has_no_one_order() {
+    let (mut s, trip, home) = folders();
+    assert!(s.execute("library.sort", &json!({"key": "custom"})).is_err(), "All Photos has no custom order");
+    assert_eq!(s.sort.key, SortKey::CaptureDate);
+    // a folder only browsed in Local: its files aren't the library's
+    s.source = LibrarySource::Folder;
+    s.browse = Some(Browse { path: "/pics/trip".into(), ..Default::default() });
+    assert_eq!(s.custom_order_source(), None);
+    assert!(s.execute("library.sort", &json!({"key": "custom"})).is_err());
+    s.browse = None;
+    show_trip(&mut s);
+    // nothing below the folder: its view is its own photos, shown with the folders inside it or without
+    assert_eq!(s.custom_order_source(), Some(CustomOrderSource::Folder("/pics/trip".into())));
+    // a photo in a folder inside it is taken in: the photos of two folders have no one order
+    let inside = add(&mut s, "/pics/trip/inside/d.jpg", "2024-01-01T10:00:00");
+    assert_eq!(shown(&mut s), vec![inside, trip[0], trip[1], trip[2]]);
+    assert_eq!(s.custom_order_source(), None);
+    let e = s.execute("library.sort", &json!({"key": "custom"})).unwrap_err().to_string();
+    assert!(e.contains("showSubfolderPhotos"), "the refusal says how to show the folder on its own: {e}");
+    assert!(s.execute("folder.orderPhotos", &json!({"ids": [trip[0]]})).is_err());
+    s.execute("library.showSubfolderPhotos", &json!({"on": false})).unwrap();
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    assert_eq!(shown(&mut s), trip, "on its own");
+    // with the folders inside it again, Custom Order falls back to capture date, as it does elsewhere
+    s.execute("library.showSubfolderPhotos", &json!({"on": true})).unwrap();
+    assert_eq!((s.sort.key, shown(&mut s)), (SortKey::Custom, vec![inside, trip[0], trip[1], trip[2]]));
+    s.execute("library.showSubfolderPhotos", &json!({"on": false})).unwrap();
+    assert_eq!(shown(&mut s), trip, "and back in the folder's own order");
+    assert_eq!(s.custom_order_source(), Some(CustomOrderSource::Folder("/pics/trip".into())));
+    // folders that name none, that hold no photo of their own directly, or the wrong type
+    for bad in [
+        json!({"folder": ".", "ids": [trip[0]]}),
+        json!({"folder": "relative/x", "ids": [trip[0]]}),
+        json!({"folder": 5, "ids": [trip[0]]}),
+        json!({"folder": "/pics", "ids": [trip[0]]}),
+    ] {
+        assert!(s.execute("folder.orderPhotos", &bad).is_err(), "{bad}");
+    }
+    assert!(s.execute("folder.setPhotoOrder", &json!({"folder": "/pics", "ids": []})).is_err(), "no photo directly in it");
+    assert!(s.execute("folder.setPhotoOrder", &json!({"ids": [trip[0]]})).is_err(), "setPhotoOrder names its folder");
+    assert!(s.execute("folder.setPhotoOrder", &json!({"folder": 5, "ids": []})).is_err());
+    // photos of another folder, of a folder inside, strangers, not ids, none at all; a `before` from elsewhere
+    let before = shown(&mut s);
+    for bad in [
+        json!({"ids": [home]}),
+        json!({"ids": [inside]}),
+        json!({"ids": [999_999]}),
+        json!({"ids": ["x"]}),
+        json!({"ids": []}),
+        json!({"ids": [trip[0]], "before": home}),
+        json!({"ids": [trip[0]], "before": inside}),
+        json!({"ids": [trip[0]], "before": "x"}),
+        json!({"ids": [trip[0], 999_999]}),
+    ] {
+        assert!(s.execute("folder.orderPhotos", &bad).is_err(), "{bad}");
+    }
+    for bad in
+        [json!({"ids": [home]}), json!({"ids": [inside]}), json!({"ids": [999_999]}), json!({"ids": ["x"]}), json!({"ids": [trip[0], 999_999]})]
+    {
+        assert!(s.execute("folder.setPhotoOrder", &bad).is_err(), "{bad}");
+    }
+    assert_eq!((shown(&mut s), order_of(&s, "/pics/trip")), (before.clone(), before), "a refused command changes nothing");
+    // the collection commands don't take a folder for a collection
+    assert!(s.execute("album.orderPhotos", &json!({"ids": [trip[0]]})).is_err(), "a folder is shown, no collection");
+    assert_eq!(s.custom_order_source(), Some(CustomOrderSource::Folder("/pics/trip".into())));
+}
+
+#[test]
+fn rename_numbers_a_folder_selection_in_custom_order() {
+    let (mut s, trip, _) = folders();
+    show_trip(&mut s);
+    s.execute("folder.setPhotoOrder", &json!({"folder": "/pics/trip", "ids": [trip[2], trip[0]]})).unwrap();
+    // selected out of grid order: numbered in grid order all the same
+    s.selection = Selection { ids: vec![PhotoId(trip[0]), PhotoId(trip[2])], active: Some(PhotoId(trip[0])) };
+    let plans = s.execute("photo.renamePreview", &json!({"template": "Trip-{seq}"})).unwrap();
+    let got: Vec<(u64, String)> =
+        plans.as_array().unwrap().iter().map(|p| (p["id"].as_u64().unwrap(), p["to"].as_str().unwrap().to_string())).collect();
+    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), vec![trip[2], trip[0]]);
+    assert!(got[0].1.starts_with("Trip-1.") && got[1].1.starts_with("Trip-2."), "{got:?}");
+}
+
+#[test]
+fn a_folder_order_follows_a_renamed_folder_and_undo_brings_it_back() {
+    let dir = std::env::temp_dir().join(format!("lc-folder-custom-order-rename-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let trip = dir.join("trip").to_string_lossy().to_string();
+    let holiday = dir.join("holiday").to_string_lossy().to_string();
+    let mut s = Session::new();
+    let ids: Vec<u64> =
+        ["a", "b", "c"].iter().enumerate().map(|(i, n)| add(&mut s, &format!("{trip}/{n}.jpg"), &format!("2026-01-0{}T10:00:00", i + 1))).collect();
+    show(&mut s, &trip);
+    s.execute("folder.setPhotoOrder", &json!({"folder": trip, "ids": [ids[2], ids[0], ids[1]]})).unwrap();
+    s.execute("folder.rename", &json!({"path": trip, "name": "holiday"})).unwrap();
+    assert!(Path::new(&holiday).is_dir());
+    assert_eq!(order_of(&s, &holiday), vec![ids[2], ids[0], ids[1]], "the order is the folder's, wherever the folder is");
+    assert!(s.catalog.folder_record(&trip).is_none(), "nothing stays behind");
+    show(&mut s, &holiday);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    assert_eq!(shown(&mut s), vec![ids[2], ids[0], ids[1]]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(order_of(&s, &trip), vec![ids[2], ids[0], ids[1]], "undo moves the order back with the folder");
+    assert!(s.catalog.folder_record(&holiday).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }

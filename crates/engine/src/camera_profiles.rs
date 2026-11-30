@@ -340,6 +340,46 @@ pub(crate) fn test_library_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The decoder's profile registries emptied for a test: no active `.dcp`, imported or calibrated profiles (not even
+/// the bundled calibrations) until it drops, when what was installed comes back. A test whose camera must develop
+/// from its own matrices or its fitted look holds this; the registries are per process, so otherwise the answer
+/// would depend on whether some other test in the process had installed the bundled calibrations
+/// ([`install_dcps`]) or a profile of its own. Holds the [`test_library_lock`] for its life.
+#[cfg(test)]
+pub(crate) struct NoInstalledProfiles {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    active: Vec<lcc_raw::dcp::Dcp>,
+    library: Vec<(String, lcc_raw::dcp::Dcp)>,
+    calibrated: Vec<lcc_raw::dcp::Calibrated>,
+}
+
+#[cfg(test)]
+impl NoInstalledProfiles {
+    pub(crate) fn hold() -> NoInstalledProfiles {
+        // (the lock runs `install_dcps` first, so its one-time install never lands inside the empty window)
+        let lock = test_library_lock();
+        let saved = NoInstalledProfiles {
+            _lock: lock,
+            active: lcc_raw::dcp::installed().iter().map(|d| (**d).clone()).collect(),
+            library: lcc_raw::dcp::library().into_iter().map(|(id, d)| (id, (*d).clone())).collect(),
+            calibrated: lcc_raw::dcp::calibrated().iter().map(|c| (**c).clone()).collect(),
+        };
+        lcc_raw::dcp::install(Vec::new());
+        lcc_raw::dcp::install_library(Vec::new());
+        lcc_raw::dcp::install_calibrated(Vec::new());
+        saved
+    }
+}
+
+#[cfg(test)]
+impl Drop for NoInstalledProfiles {
+    fn drop(&mut self) {
+        lcc_raw::dcp::install(std::mem::take(&mut self.active));
+        lcc_raw::dcp::install_library(std::mem::take(&mut self.library));
+        lcc_raw::dcp::install_calibrated(std::mem::take(&mut self.calibrated));
+    }
+}
+
 /// Folder of calibration files under development (debug and test builds only): `{ENV_PREFIX}_CAMERA_CALIBRATIONS`.
 fn dev_calibrations_dir() -> Option<PathBuf> {
     if cfg!(debug_assertions) { lcc_brand::env_os("CAMERA_CALIBRATIONS").map(PathBuf::from) } else { None }

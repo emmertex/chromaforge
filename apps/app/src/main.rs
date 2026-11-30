@@ -42,6 +42,7 @@ mod midi;
 mod native_dialog;
 #[cfg(target_os = "macos")]
 mod native_menu;
+mod reveal;
 #[cfg(any(target_os = "linux", windows))]
 mod screen_icc;
 #[cfg(target_os = "macos")]
@@ -169,6 +170,8 @@ impl eframe::App for App {
     }
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.0.raw_input_hook(raw);
+        // after the hook, which replaces `dropped_files` with the control channel's drops
+        raw.dropped_files.extend(opened_as_dropped(lcc_opendocs::take()));
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.0.perf.host_frame_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1000.0);
@@ -798,6 +801,15 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         open_all_with: Some(Box::new(editors::open_all_with)),
         open_preset: Some(Box::new(editors::open_preset)),
         check_editor: Some(Box::new(editors::check)),
+        pick_executable: picker!(|| {
+            file_dialog()
+                .set_title(lcc_ui_egui::i18n::tr("Choose the Editor's Program"))
+                .pick_file()
+                .map(|p| vec![p.to_string_lossy().to_string()])
+                .unwrap_or_default()
+        }),
+        detect_editors: Some(Box::new(editors::detect_editors)),
+        resolve_editor: Some(Box::new(editors::resolve)),
         storage_access: None,
         camera_roll: None,
         save_to_gallery: None,
@@ -807,6 +819,10 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
             launch(open_url_command(url))
         })),
         reveal: Some(Box::new(|path: &str| {
+            // Linux/BSD: select the file in the file manager, never waiting for it (upstream #4653)
+            if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+                return reveal::reveal_one(path);
+            }
             let status = if cfg!(target_os = "macos") {
                 std::process::Command::new("open").args(["-R", path]).status()
             } else if cfg!(target_os = "windows") {
@@ -819,6 +835,11 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
                 .map_err(|e| e.to_string())
                 .and_then(|s| if s.success() || cfg!(target_os = "windows") { Ok(()) } else { Err(format!("reveal failed: {s}")) })
         })),
+        reveal_many: if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            Some(Box::new(|paths: &[String]| reveal::reveal_files(paths)))
+        } else {
+            None
+        },
         pick_files: picker!(|| {
             file_dialog()
                 .add_filter_nocase(lcc_ui_egui::i18n::tr("Photos"), lcc_engine::import::EXTENSIONS)
@@ -1247,6 +1268,25 @@ fn launch_imports(args: &[String]) -> LaunchArgs {
     launch_imports_in(args, cwd.as_deref(), home.as_deref())
 }
 
+/// A file the system asked the app to open (`lcc_opendocs`; macOS: Finder, the Dock, Open With),
+/// handed to the UI as a file dropped on the window: imported like a drop, or held while no library
+/// is open yet (`library_problem::hold_dropped`). Adapted from upstream #1204.
+#[derive(Debug)]
+struct OpenedFile(std::path::PathBuf);
+
+impl egui::DroppedFile for OpenedFile {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+fn opened_as_dropped(paths: Vec<String>) -> impl Iterator<Item = egui::DroppedFileHandle> {
+    paths.into_iter().map(|p| std::sync::Arc::new(OpenedFile(p.into())) as egui::DroppedFileHandle)
+}
+
 /// What the launch arguments ask for: files and folders to import, a library to open (a library's `catalog.snap`
 /// or folder, double-clicked in the file manager), and a notice for each argument
 /// left alone.
@@ -1341,8 +1381,9 @@ fn panic_log_path(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<
 /// skipped, as the parser takes them.
 /// Whether the window looks for a newer release at start: only a session that keeps its settings, and not when
 /// `--no-update-check` was given (Settings > General still decides within that).
+/// `<PREFIX>_DISABLE_UPDATES` (a distro package) turns it off too (adapted from upstream #4663).
 fn startup_update_check(keeps_settings: bool, no_update_check: bool) -> bool {
-    keeps_settings && !no_update_check
+    keeps_settings && !no_update_check && !lcc_engine::update::disabled_by_env()
 }
 
 fn in_memory_session(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
@@ -1646,11 +1687,17 @@ fn run() -> eframe::Result {
             b.with_x11();
         }));
     }
+    // macOS hands photos opened from Finder, the Dock or Open With to the running app, not as
+    // arguments; installed before the event loop exists, so the ones it was launched with arrive too
+    lcc_opendocs::install();
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             lcc_brand::DISPLAY_NAME,
             options,
             Box::new(move |cc| {
+                // opened files that arrive from now on wake the window, which takes them as drops
+                let opened_ctx = cc.egui_ctx.clone();
+                lcc_opendocs::set_waker(move || opened_ctx.request_repaint());
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1867,7 +1914,7 @@ fn run() -> eframe::Result {
     let started = started.unwrap_or_else(|_| Err(eframe::Error::AppCreation("the window's renderer panicked while starting".into())));
     if let Err(e) = &started {
         // the renderer never came up: start again, which tries the next one in the chain
-        if window_gpu::relaunch_after_failure(&win_files) {
+        if window_gpu::relaunch_after_failure(&win_files, lcc_opendocs::take()) {
             log::error!("{} could not open its window with {}: {e}; trying the next renderer", lcc_brand::DISPLAY_NAME, window_renderer.name());
             return Ok(());
         }
@@ -1926,6 +1973,16 @@ fn startup_failed(error: &str, log_file: Option<&std::path::Path>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Files the system asks the app to open (macOS, `lcc_opendocs`) reach the UI as dropped files,
+    /// path for path and in order.
+    #[test]
+    fn opened_files_are_handed_over_as_drops() {
+        let dropped: Vec<_> = opened_as_dropped(vec!["/tmp/a b.arw".into(), "/tmp/c.heic".into()]).collect();
+        let paths: Vec<_> = dropped.iter().map(|f| f.path().to_path_buf()).collect();
+        assert_eq!(paths, [std::path::PathBuf::from("/tmp/a b.arw"), std::path::PathBuf::from("/tmp/c.heic")]);
+        assert_eq!(opened_as_dropped(Vec::new()).count(), 0);
+    }
 
     fn os(args: &[&str]) -> Vec<std::ffi::OsString> {
         args.iter().map(std::ffi::OsString::from).collect()
@@ -2694,7 +2751,7 @@ mod config_path_tests {
     /// that keeps its settings looks.
     #[test]
     fn no_update_check_flag_disables_the_startup_check() {
-        assert!(startup_update_check(true, false));
+        assert_eq!(startup_update_check(true, false), !lcc_engine::update::disabled_by_env());
         assert!(!startup_update_check(true, true));
         assert!(!startup_update_check(false, false));
     }

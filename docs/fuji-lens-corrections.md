@@ -162,4 +162,4 @@ before demosaicing would be needed.
 - `crates/raw/src/vendor/raf.rs`: a synthetic RAF through header and full decode, only for validated models, and a DNG
   round trip.
 - `crates/raw/tests/it/corpus.rs` `fuji_embedded_lens_tables_follow_the_validated_models`: the corpus' `raf-fuji-*` files,
-  or any folder of RAFs in `<PREFIX>_FUJI` (the pixls set: 129 decoded, 88 warps, 98 vignette gains).
+  or any folder of RAFs in `CHROMAFORGE_FUJI` (the pixls set: 129 decoded, 88 warps, 98 vignette gains).

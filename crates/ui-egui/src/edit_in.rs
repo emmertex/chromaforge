@@ -24,6 +24,7 @@
 //! The windows' state is per UI thread (the app has one), so no shared app state is touched.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
@@ -41,8 +42,21 @@ pub const ACTIONS_PANEL: &str = "panel.actions";
 /// One item of a saved preset's menu under Photo ▸ Edit In ([`menu_items`]): `{preset, mode?, action?}`.
 pub const PRESET_COMMAND: &str = "photo.editInPreset";
 
-const FORMATS: &[&str] = &["tiff", "psd"];
-const SPACES: &[&str] = &["adobeRgb", "proPhoto", "displayP3", "srgb"];
+/// The formats a rendered copy takes, with their labels. A DNG copy keeps a raw's data (a raw
+/// only); OpenEXR is scene-linear Rec. 2020, so its colour space and bit depth don't apply.
+const FORMATS: &[(&str, &str)] = &[("tiff", "TIFF"), ("psd", "PSD (layered)"), ("png", "PNG"), ("exr", "OpenEXR"), ("dng", "DNG (+XMP)")];
+const SPACES: &[(&str, &str)] =
+    &[("adobeRgb", "Adobe RGB"), ("proPhoto", "ProPhoto RGB"), ("displayP3", "Display P3"), ("srgb", "sRGB"), ("rec2020", "Rec. 2020")];
+/// The bit-depth labels a format's depths show (see
+/// [`lcc_engine::cmd::edit_in::Format::bit_depths`]).
+fn depth_label(format: &str, depth: u8) -> &'static str {
+    match (format, depth) {
+        ("exr", 16) => "16-bit half float",
+        (_, 32) => "32-bit float",
+        (_, 16) => "16-bit",
+        _ => "8-bit",
+    }
+}
 const MODES: &[(&str, &str)] = &[
     ("copyWithAdjustments", "Edit a Copy with Adjustments"),
     ("copy", "Edit a Copy"),
@@ -68,6 +82,9 @@ pub struct Draft {
     pub mode: String,
     pub naming: String,
     pub stack: bool,
+    /// A copy-of/original hand-over also writes an XMP sidecar (a raw developer that reads
+    /// Lightroom-style sidecars).
+    pub xmp: bool,
     /// The preset's menu style (see [`MENUS`]).
     pub menu: String,
     /// The items of an `actions` menu: their labels, and their arguments separated by spaces.
@@ -92,6 +109,7 @@ impl Default for Draft {
             mode: "copyWithAdjustments".into(),
             naming: "{name}-Edit".into(),
             stack: true,
+            xmp: false,
             menu: "choices".into(),
             actions: FIRST_ITEMS.iter().map(|l| ActionDraft { label: (*l).into(), args: String::new() }).collect(),
         }
@@ -99,7 +117,7 @@ impl Default for Draft {
 }
 
 impl Draft {
-    fn from_preset(p: &Value) -> Self {
+    pub(crate) fn from_preset(p: &Value) -> Self {
         let s = |k: &str, d: &str| p[k].as_str().unwrap_or(d).to_string();
         Draft {
             name: s("name", ""),
@@ -111,6 +129,7 @@ impl Draft {
             mode: s("mode", "copyWithAdjustments"),
             naming: s("naming", "{name}-Edit"),
             stack: p["stack"].as_bool().unwrap_or(true),
+            xmp: p["xmp"].as_bool().unwrap_or(false),
             menu: s("menu", "choices"),
             actions: p["actions"]
                 .as_array()
@@ -140,6 +159,11 @@ impl Draft {
             "stack": self.stack,
             "menu": self.menu,
         });
+        if self.xmp
+            && let Some(o) = v.as_object_mut()
+        {
+            o.insert("xmp".into(), json!(true));
+        }
         if self.menu == "actions"
             && let Some(o) = v.as_object_mut()
         {
@@ -328,6 +352,15 @@ fn run_choice(
         return crate::menus::edit_in(app, ctx, &json!({}), photocraft);
     }
     let tool = editor_for(app, photocraft);
+    // the command makes the copies before it returns: a missing editor has to say so first, or
+    // the failure leaves a copy nobody can open behind (issue #1315)
+    if let Some(check) = app.services.check_editor.as_ref()
+        && let Err(e) = check(&tool)
+    {
+        let e = e.to_string();
+        app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e));
+        return Err(e);
+    }
     let mut results = Vec::new();
     for id in ids {
         let mut p = json!({"id": id.0, "mode": mode});
@@ -367,7 +400,29 @@ pub(crate) fn after_command(app: &mut LccApp, id: &str, r: &Value) {
         }
         // (a host that can't open files, e.g. tests and headless runs, starts no programs either)
         if app.services.open_with.is_some() && !tool.is_empty() && (editor::is_photocraft(&tool) || args.iter().any(|a| a == "--wait")) {
-            start_editor(app, tool, args, label, PathBuf::from(path));
+            // `photocraft` names where its installer put it, not a program on the PATH (#1315):
+            // the host resolves it first. What it can't start as a plain process (the Flatpak)
+            // goes through the host opener instead — no `--wait` there, the mtime poll sees its
+            // saves. A host without the lookup starts the name as it is, as before.
+            let start = match app.services.resolve_editor.as_ref() {
+                Some(f) => f(&tool),
+                None => Some(tool.clone()),
+            };
+            match start {
+                Some(start) => start_editor(app, start, args, label, PathBuf::from(path)),
+                None => {
+                    if let Some(f) = app.services.open_with.as_mut()
+                        && let Err(e) = f(path, &tool)
+                    {
+                        let now = app.last_time;
+                        app.ui.show_toast(crate::Toast::new(
+                            crate::ToastKind::Error,
+                            crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e),
+                            now,
+                        ));
+                    }
+                }
+            }
             return;
         }
     }
@@ -587,7 +642,7 @@ fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, choices: 
     let shown = choices.iter().find(|(v, _)| v == value).map(|(_, l)| tr(l)).unwrap_or(value.as_str()).to_string();
     egui::ComboBox::from_id_salt(id).selected_text(shown).show_ui(ui, |ui| {
         for (v, l) in choices {
-            ui.selectable_value(value, v.to_string(), tr(l));
+            ui.pick_value(value, v.to_string(), tr(l));
         }
     });
     ui.end_row();
@@ -612,7 +667,7 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                     for p in list.as_ref().and_then(|l| l[kind].as_array()).into_iter().flatten() {
                         let name = p["name"].as_str().unwrap_or_default();
                         let label = if builtin { format!("{name} ({})", tr("built-in")) } else { name.to_string() };
-                        if ui.selectable_label(st.draft.name == name, label).clicked() {
+                        if ui.pick_label(st.draft.name == name, label).clicked() {
                             st.draft = Draft::from_preset(p);
                             if builtin {
                                 // a built-in is a starting point: saving makes a copy
@@ -637,27 +692,26 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 crate::access::label(&r, "Arguments");
                 ui.end_row();
                 combo(ui, "ei-mode", "Mode", &mut st.draft.mode, MODES);
-                let formats: Vec<(&str, &str)> = FORMATS.iter().map(|f| (*f, if *f == "psd" { "PSD (layered)" } else { "TIFF" })).collect();
-                combo(ui, "ei-format", "File Format", &mut st.draft.format, &formats);
-                let spaces: Vec<(&str, &str)> = SPACES
-                    .iter()
-                    .map(|c| {
-                        (
-                            *c,
-                            match *c {
-                                "adobeRgb" => "Adobe RGB (1998)",
-                                "proPhoto" => "ProPhoto RGB",
-                                "displayP3" => "Display P3",
-                                _ => "sRGB",
-                            },
-                        )
-                    })
-                    .collect();
-                combo(ui, "ei-space", "Color Space", &mut st.draft.color_space, &spaces);
+                combo(ui, "ei-format", "File Format", &mut st.draft.format, FORMATS);
+                if matches!(st.draft.format.as_str(), "exr" | "dng") {
+                    // no choice: an OpenEXR copy is scene-linear Rec. 2020, a DNG keeps the raw data
+                    ui.label(tr("Color Space"));
+                    ui.label(egui::RichText::new(tr("scene-linear Rec. 2020")).weak());
+                    ui.end_row();
+                } else {
+                    combo(ui, "ei-space", "Color Space", &mut st.draft.color_space, SPACES);
+                }
                 ui.label(tr("Bit Depth"));
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut st.draft.bit_depth, 8, tr("8 bits/component"));
-                    ui.radio_value(&mut st.draft.bit_depth, 16, tr("16 bits/component"));
+                    let depths = lcc_engine::cmd::edit_in::Format::bit_depths(
+                        lcc_engine::cmd::edit_in::Format::parse(&st.draft.format).unwrap_or_default(),
+                    );
+                    if !depths.contains(&st.draft.bit_depth) {
+                        st.draft.bit_depth = depths.first().copied().unwrap_or(16);
+                    }
+                    for d in depths {
+                        ui.radio_value(&mut st.draft.bit_depth, *d, tr(depth_label(&st.draft.format, *d)));
+                    }
                 });
                 ui.end_row();
                 ui.label(tr("File Name"));
@@ -665,7 +719,12 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 crate::access::label(&r, "File Name");
                 ui.end_row();
                 ui.label("");
-                ui.checkbox(&mut st.draft.stack, tr("Stack With Original"));
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut st.draft.stack, tr("Stack With Original"));
+                    if matches!(st.draft.mode.as_str(), "copy" | "original") {
+                        ui.checkbox(&mut st.draft.xmp, tr("XMP Sidecar"));
+                    }
+                });
                 ui.end_row();
             });
             egui::Grid::new("edit-in-grid-menu").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| combo(ui, "ei-menu", "Edit In Menu", &mut st.draft.menu, MENUS));
@@ -1045,7 +1104,7 @@ fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                     ui.horizontal(|ui| {
                         let sc = a["shortcut"].as_str().map(|s| format!("  {s}")).unwrap_or_default();
                         let text = format!("{name}  ·  {} {}{sc}", a["steps"].as_u64().unwrap_or(0), tr("steps"));
-                        if ui.selectable_label(st.selected.as_deref() == Some(&name), text).clicked() {
+                        if ui.pick_label(st.selected.as_deref() == Some(&name), text).clicked() {
                             st.shortcut = a["shortcut"].as_str().unwrap_or_default().to_string();
                             st.selected = Some(name.clone());
                         }
@@ -1411,6 +1470,64 @@ mod tests {
         assert!(toast.contains("Couldn't open the editor") && toast.contains("no such editor"), "{toast:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// #1315: `photocraft` names where its installer put it, not a program on the PATH. The
+    /// editor is started at the program the host resolved, not at the bare name.
+    #[test]
+    fn after_command_starts_the_resolved_program() {
+        let rec = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
+        let services = crate::Services {
+            open_with: Some(Box::new(|_, _| Ok(()))),
+            resolve_editor: Some(Box::new(|app: &str| (app.eq_ignore_ascii_case("photocraft")).then(|| "/found/photocraft".to_string()))),
+            ..Default::default()
+        };
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), services);
+        app.session.desktop = rec.clone();
+        let result = json!({
+            "path": "/tmp/out-edit.tif", "id": 1, "original": 1, "opened": null,
+            "openWith": {"path": "/tmp/out-edit.tif", "app": "photocraft", "args": [], "reload": [1], "preset": "", "control": null},
+        });
+        after_command(&mut app, "photo.editIn", &result);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(lcc_engine::desktop::Request::Launch(line)) = rec.requests().last() {
+                assert_eq!(line.first().map(String::as_str), Some("/found/photocraft"), "started where the host found it, not at the bare name");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no launch recorded: {:?}", rec.requests());
+    }
+
+    /// #1315: the copies are made by the command, so a missing editor is checked first — the
+    /// failure leaves no copy behind.
+    #[test]
+    fn a_failed_editor_check_makes_no_copy() {
+        let dir = temp("check-first");
+        let src = dir.join("a.png");
+        png(&src, 20, 12, 1);
+        let services = crate::Services {
+            check_editor: Some(Box::new(|_| {
+                Err("PhotoCraft isn't installed. Install it, or give where it is in Settings ▸ External Editing.".into())
+            })),
+            ..Default::default()
+        };
+        let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), services);
+        app.session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(Some(dir.join("settings")));
+        app.ui.settings.external_editor = "photocraft".into();
+        let r = app.session.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let id = r["imported"].get(0).and_then(Value::as_u64).unwrap();
+        app.session.selection = lcc_engine::Selection::single(lcc_catalog::PhotoId(id));
+        let ctx = egui::Context::default();
+        let before = app.session.catalog.len();
+        let e = run_choice(&mut app, &ctx, &json!({}), Some(false), "copy", &[lcc_catalog::PhotoId(id)]).unwrap_err();
+        assert!(e.contains("isn't installed"), "{e}");
+        assert_eq!(app.session.catalog.len(), before, "no copy was made");
+        let edits: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().to_string_lossy().to_string()).collect();
+        assert!(!edits.iter().any(|n| n.contains("-Edit")), "no -Edit copy on disk: {edits:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A launch that fails on the editor's worker thread is reported as a toast, not only in the status line.
     #[test]
     fn worker_launch_failure_shows_an_error_toast() {

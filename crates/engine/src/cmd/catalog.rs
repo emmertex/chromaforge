@@ -46,6 +46,7 @@ fn settings_json(s: &Session, c: &CatalogSettings) -> Value {
         "lastBackup": c.last_backup,
         "testIntegrity": c.test_integrity,
         "optimize": c.optimize,
+        "rawJpegCompanions": c.raw_jpeg_companions,
         "previews": s.preview_prefs.json(),
         "backupDue": c.backup_due(lcc_catalog::library::now_secs()),
     })
@@ -82,6 +83,9 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(b) = p.get("optimize").and_then(Value::as_bool) {
         c.optimize = b;
+    }
+    if let Some(b) = p.get("rawJpegCompanions").and_then(Value::as_bool) {
+        c.raw_jpeg_companions = b;
     }
     if c != before {
         s.set_catalog_settings(&c)?;
@@ -191,7 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Catalog Settings",
             [],
             None,
-            "{backup?: never|everyExit|daily|weekly|monthly, backupDir?: path (\"\" = backups/ in the catalog), keepBackups?: n (0 = all), testIntegrity?: bool, optimize?: bool, previews?: library.previewSettings params} → the settings (saved in the catalog's catalog-settings.json)",
+            "{backup?: never|everyExit|daily|weekly|monthly, backupDir?: path (\"\" = backups/ in the catalog), keepBackups?: n (0 = all), testIntegrity?: bool, optimize?: bool, rawJpegCompanions?: bool (treat JPEGs next to raw files as companions of the raw: one photo per pair; issue #1692), previews?: library.previewSettings params} → the settings (saved in the catalog's catalog-settings.json)",
             on_disk,
             settings
         ),

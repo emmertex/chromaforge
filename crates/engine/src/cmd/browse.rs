@@ -17,7 +17,7 @@ use lcc_catalog::{Op, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
-use crate::import::{ImportMode, ImportOptions, import_with, is_supported};
+use crate::import::{ImportMode, ImportOptions, browse_folder_string, import_with, is_supported};
 use crate::{Browse, LibrarySource, Result, Session};
 
 fn browse(s: &mut Session, p: &Value) -> Result<Value> {
@@ -27,7 +27,7 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     if !dir.is_dir() {
         return Err(bad(C, format!("{path}: not a folder")));
     }
-    let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+    let dir_s = browse_folder_string(&dir);
     // subfolders: given, it wins; left out, a re-browse of the same folder keeps the choice and a
     // new folder starts with subfolders in (the Import tab's browse applies the same rule)
     let subfolders = bool_or(p, "subfolders", s.browse.as_ref().is_none_or(|b| b.path != dir_s || b.subfolders));
@@ -143,8 +143,7 @@ const RESTAMP_SECS: i64 = 3600;
 fn stamp_browsed(s: &mut Session, root: &str, files: &[String]) {
     let now = (s.clock)();
     let now_s = lcc_catalog::stacks::iso_seconds(&now);
-    let mut folders: std::collections::BTreeSet<String> =
-        files.iter().filter_map(|f| Path::new(f).parent().map(|d| d.to_string_lossy().trim_end_matches(['/', '\\']).to_string())).collect();
+    let mut folders: std::collections::BTreeSet<String> = files.iter().filter_map(|f| Path::new(f).parent().map(browse_folder_string)).collect();
     folders.insert(root.to_string());
     let ops: Vec<Op> = folders
         .into_iter()
@@ -512,7 +511,27 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let name = ph.file_name.clone();
-        plans.push(crate::rename::RenamePlan { id: id.0, from: name.clone(), to: name, from_path: Some(path.clone()), to_path: Some(to_s) });
+        // the raw's companion JPEG (issue #1692) moves with it, keeping its own name
+        let companion = match ph.companion_jpeg.as_deref() {
+            Some(from) => {
+                let Some(c_file) = Path::new(from).file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+                let c_to = dir.join(&c_file).to_string_lossy().to_string();
+                if Path::new(from) != Path::new(&c_to) && (Path::new(&c_to).exists() || !taken.insert(c_to.to_lowercase())) {
+                    clashes.push(format!("{c_file} (the companion JPEG of {})", file.to_string_lossy()));
+                    continue;
+                }
+                Some((from.to_string(), c_to))
+            }
+            None => None,
+        };
+        plans.push(crate::rename::RenamePlan {
+            id: id.0,
+            from: name.clone(),
+            to: name,
+            from_path: Some(path.clone()),
+            to_path: Some(to_s),
+            companion,
+        });
     }
     if !clashes.is_empty() {
         let s_ = if clashes.len() == 1 { "" } else { "s" };

@@ -3,6 +3,7 @@
 //! its triangle picks it).
 //! A click or drag pans the loupe (and opens it from the grids), like Lightroom Classic.
 
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
@@ -116,7 +117,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             triangle(ui.painter(), pos2(r.right() - 6.0, r.center().y), true, col);
             egui::Popup::menu(ar).show(|ui| {
                 for (i, (name, _)) in ZOOM_LEVELS.iter().enumerate() {
-                    if ui.selectable_label(*name == custom, level_label(name)).clicked() {
+                    if ui.pick_label(*name == custom, level_label(name)).clicked() {
                         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("navigator-custom"), i));
                         if app.ui.view != ViewMode::Detail {
                             let _ = app.run("view.loupe", json!({}));

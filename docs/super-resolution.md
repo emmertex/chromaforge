@@ -69,7 +69,7 @@ is the back-projection Super Resolution, which writes a linear DNG. The work run
 activity stack (cancellable); `wait: true` runs it to the end before answering (scripts, CLI, MCP).
 
 ```sh
-<PREFIX>_DENOISE_MODELS=<models> <cli> run --library <dir> --import photo.jpg \
+CHROMAFORGE_DENOISE_MODELS=<models> chromaforge-cli run --library <dir> --import photo.jpg \
   denoise.models.install '{"path": "realesr-general-x4v3.onnx", "acknowledged": true}' \
   enhance.superResolution '{"method": "ai", "wait": true}'
 ```
