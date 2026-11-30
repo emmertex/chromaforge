@@ -1,8 +1,5 @@
 # Lightroom Classic catalog import
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 File → Import Lightroom or Capture One Catalog… opens `.lrcat` directly. Lightroom, Python, DNG conversion
 and a C SQLite runtime are not required. The source database is read-only, including committed
 `-wal` pages; a catalog that changes during the read is rejected when the change is
@@ -17,7 +14,7 @@ File → Open Catalog… given a Lightroom catalog folder (or an `.lrdata` / `.l
 doesn't make a library of the app there: it offers this import instead, with the catalog found
 (`crates/engine/src/lightroom_folder.rs`, issue #891), and then asks where the catalog goes as described next
 (unless the question is turned off, below).
-`<cli> --library` refuses those places too.
+`chromaforge-cli --library` refuses those places too.
 
 **Where the catalog goes.** Before the import starts, the desktop app asks where the catalog goes (issue #2672),
 unless Settings says to always merge (*Turning the question off*, below):
@@ -44,7 +41,7 @@ A session with no library on disk (in memory, e.g. after Continue Without Saving
 next to: the catalog merges into it without asking, as before.
 
 **Scripts and agents.** The app command `file.importLightroom {path?, into?, name?, location?}` (control channel,
-`<cli> mcp --connect`) chooses without the window: `into: "open"` merges, `into: "new"` creates the library
+`chromaforge-cli mcp --connect`) chooses without the window: `into: "open"` merges, `into: "new"` creates the library
 `name` (default: the catalog's name) in the folder `location` (default: the open library's parent folder; a full
 path), opens it and imports. Without `into` it shows the window (and returns `{asking: true, path, into}`, `into`
 being the choice the window opens with) or merges when the setting says so. A catalog path that doesn't exist is
@@ -54,11 +51,11 @@ open now.
 Equivalent commands:
 
 ```text
-<cli> run --library "<app> Library" library.inspectLightroom path="Lightroom Catalog.lrcat"
-<cli> run --library "<app> Library" library.importLightroom path="Lightroom Catalog.lrcat"
+chromaforge-cli run --library "Chromaforge Library" library.inspectLightroom path="Lightroom Catalog.lrcat"
+chromaforge-cli run --library "Chromaforge Library" library.importLightroom path="Lightroom Catalog.lrcat"
 ```
 
-The import itself (`library.importLightroom`, `<cli> run`) adds records to the currently open
+The import itself (`library.importLightroom`, `chromaforge-cli run`) adds records to the currently open
 library; only the desktop window above can make a new library for it first. The desktop result stays open until dismissed and
 shows the destination library, the number of records added, missing originals and warnings.
 **Show in Library** opens All Photos, clears filters and selects an imported record. Errors stay
@@ -176,7 +173,7 @@ charged as it is kept against one memory budget for the whole read, three quarte
 free when the import starts (half the computer's memory when that can't be told, never less than
 1 GiB). A catalog that needs more stops with an error saying how much was read and what the limit
 was, and nothing is imported; it is never skipped table by table, so no photo comes in without what
-a table holds. `<PREFIX>_LIGHTROOM_IMPORT_MEMORY=<GiB>` sets the budget instead (more on a computer
+a table holds. `CHROMAFORGE_LIGHTROOM_IMPORT_MEMORY=<GiB>` sets the budget instead (more on a computer
 whose other apps can wait, less to keep room for them). Of each `AgLibraryFile` row only its folder
 and file name are kept, and of `Adobe_AdditionalMetadata` only the XMP packet, which each photo then
 takes over rather than copies. The import is committed and saved 20,000 changes at a time and the parts fold into one undo step, so the session never holds a second copy of the whole import waiting to be saved; a failure takes every part back. If the app stops partway (a crash, power loss), the parts already saved stay in the library and importing the catalog again adds the rest, though virtual copies saved before the stop may come in twice, because the import index is written when the import ends. These bounds limit work and decoded data: a catalog within the
@@ -443,7 +440,7 @@ Capture One 16.9.0 on Windows (catalog format 160906).
   and the result window says nothing about it (a date the column does hold is used). Lightroom keeps a touch time for
   every image, and its catalogs report the images where it is missing or not a date.
 
-  Checked against Capture One's own exports of the same raws (`<cli> compare`, aligned, 1000 px renders; 12 photos
+  Checked against Capture One's own exports of the same raws (`chromaforge-cli compare`, aligned, 1000 px renders; 12 photos
   for geometry, 8 for white balance): straightened and turned photos (−18.9° to +2.4°, camera portraits at +2° and
   +13.9°, user quarter and half turns) aligned at 0.968–1.003 scale, 10 of 12 with no shift and 2 within 6 px of
   512. White balance is an approximation. With the app's standard colour (no camera profile installed) it lowered
