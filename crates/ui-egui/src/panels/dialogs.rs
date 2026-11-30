@@ -3481,9 +3481,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let roomy = screen.width() >= crate::settings_screen::ROOMY;
-    let mut cancel = !egui::Popup::is_any_open(ctx)
-        && !ctx.egui_wants_keyboard_input()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let mut cancel = crate::dialog_frame::esc_closes(false, app.text_focus, ctx);
     let mut go = false;
     let n = export_targets(app).len().max(1);
     // last frame's section tops, for the rail's highlight
@@ -3800,7 +3798,11 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                                 *dir = d;
                             }
                         }
-                        crate::widgets::named(ui.add(egui::TextEdit::singleline(dir).desired_width(ui.available_width())), crate::i18n::tr("Folder"));
+                        let r = crate::widgets::named(
+                            ui.add(egui::TextEdit::singleline(dir).desired_width(ui.available_width())),
+                            crate::i18n::tr("Folder"),
+                        );
+                        crate::widgets::register(ui.ctx(), "field:exportFolder", r.rect);
                     });
                 });
             }
