@@ -50,7 +50,7 @@ upstream #1348, where the same method is upstream's process V6.
 The GPU runs the filter in horizontal bands, each with a halo of `2 · Σ delta + max delta + 10` rows, so every band
 sees the whole reach of the pixels it writes. The bands share a memory budget: half the device's memory as its
 backend reports it (`lcc_gpumem`, `Gpu::vram`), less the renderer's own buffers in use and 384 MB for each render in
-flight; 2 GB where the backend reports nothing. `<PREFIX>_NR_GPU_BAND_MB` overrides the budget. When not even a band
+flight; 2 GB where the backend reports nothing. `CHROMAFORGE_NR_GPU_BAND_MB` overrides the budget. When not even a band
 of a few rows fits, the GPU hands the image to the CPU filter, so the result is the same either way
 (`joint_colour_nr_bands_match_one_piece_and_the_cpu`).
 
@@ -60,10 +60,10 @@ of a few rows fits, the GPU hands the image to the CPU filter, so the result is 
 cargo test --release -p lcc-pipeline --lib nrc_joint
 cargo test --release -p lcc-pipeline --lib probe_nrc -- --ignored --nocapture
 cargo test --release -p lcc-gpu --test it equivalence
-<PREFIX>_GPU=0 <cli> render INPUT.ARW -o OUTPUT.png --set detail.nrColor=100
+CHROMAFORGE_GPU=0 chromaforge-cli render INPUT.ARW -o OUTPUT.png --set detail.nrColor=100
 ```
 
-`<PREFIX>_PROFILE=1` prints the filter's steps and times, the GPU band budget and the fitted Y/R-Y/B-Y model.
+`CHROMAFORGE_PROFILE=1` prints the filter's steps and times, the GPU band budget and the fitted Y/R-Y/B-Y model.
 
 The regression tests cover signed dark means, luminance, chroma-noise reduction, leaf/black and isoluminant edges, a
 two-pixel isoluminant line, structured highlights, spatially correlated noise, the speck brake (specks removed, stars

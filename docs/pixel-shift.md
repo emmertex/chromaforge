@@ -1,7 +1,5 @@
 # Pixel Shift Merge (Nikon)
 
-> Names in angle brackets (`<app>`, `<cli>`, …) are the values set in [`brand.toml`](../brand.toml); see the README.
-
 Merges the frames of a Nikon pixel-shift series into one image with full colour at every pixel, without NX Studio.
 The merge runs on the raw mosaics, **before** demosaicing, and writes a LinearRaw DNG that is then developed like any
 raw. By default the frames are **registered**: their positions are measured on the data and the image is reconstructed
@@ -47,7 +45,7 @@ are recognised and refused by name); other bodies and shot counts are refused un
   nothing; no series between ISO 64 and 3200 has been measured, so it is a hint, not a rule.
 - **Command:** `merge.pixelShift {ids?, method=registered|plain, autoSettings=false, stack=true, outputDir?}`; the result
   carries `method`, `registration` (verdict, reason, gains, tiles) and, when the series was not registered, `fallback`
-  (`reason` code and `message`). **CLI:** `<cli> merge pixel-shift [--plain] [--output-dir DIR] FILES…` (registered unless
+  (`reason` code and `message`). **CLI:** `chromaforge-cli merge pixel-shift [--plain] [--output-dir DIR] FILES…` (registered unless
   `--plain`; a fallback is noted on stderr).
 
 ## How a series is recognised

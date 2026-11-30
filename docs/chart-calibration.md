@@ -1,6 +1,6 @@
 # Calibrating a camera with a colour chart
 
-`<cli> calibrate-chart` measures a camera's colour from raw photos of an **X-Rite ColorChecker Classic** (the 24-patch
+`chromaforge-cli calibrate-chart` measures a camera's colour from raw photos of an **X-Rite ColorChecker Classic** (the 24-patch
 chart, also sold as Calibrite ColorChecker Classic). The result is measured colour for that camera model. The app
 then uses it before any estimate: the camera-JPEG fit, the spectral table and dcraw's matrices.
 
@@ -21,7 +21,7 @@ the picture's width and height. For example, a corner patch 1200 px from the lef
 `0.2`. Give them in any order round the chart; the tool works out which corner is which.
 
 ```
-<cli> calibrate-chart \
+chromaforge-cli calibrate-chart \
   --shot DSC_0001.NEF --corners "0.21,0.30 0.78,0.29 0.79,0.70 0.20,0.71" --light daylight \
   --shot DSC_0002.NEF --corners "0.22,0.31 0.77,0.30 0.78,0.69 0.21,0.70" --light tungsten \
   --preview chart-check --dcp my-camera.dcp

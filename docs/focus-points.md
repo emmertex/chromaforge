@@ -17,7 +17,7 @@ zooms to it, so checking whether the subject is sharp takes one key while cullin
   centres on the active photo's point; per-pane focus zoom is a follow-up.
 - **Info panel**: a *Focus* row says how the camera focused, e.g. `AF-C · Wide · Animal Eye Tracking` (focus mode,
   the AF area set on the camera, and what it tracked when the camera says).
-- **Agents**: `photo.inspect` (and the MCP `<scheme>://photo/active` resource) returns it as `meta.focus`:
+- **Agents**: `photo.inspect` (and the MCP `chromaforge://photo/active` resource) returns it as `meta.focus`:
   `{rect: {x0, y0, x1, y1}, mode?, area?, tracking?}`, the box normalized to the upright (EXIF-oriented) photo, y down.
   Photos without one have no `focus` key. `view.zoomToggle` replies `{focus: [x, y]}` (the pan it centred on) when it
   zoomed to one.
@@ -129,11 +129,11 @@ DMF (AF, then manual touch-up) keeps its point.
 ## Code
 
 - `crates/meta/src/focus.rs`: the decoder (bounded; hostile values give no point, never a panic) and its tests,
-  including an opt-in test over real files (`<PREFIX>_FOCUS_SAMPLES=<photo folder>`).
+  including an opt-in test over real files (`CHROMAFORGE_FOCUS_SAMPLES=<photo folder>`).
 - `crates/meta/src/focus_read.rs`: the header-only read; its tests check it against the whole-file read on intact,
   truncated and corrupted files and count what it reads.
 - `crates/engine/src/focus_scan.rs`: the background job (`photo.readFocusPoints`, `focus.pump`) and
   `crates/engine/src/tests_focus_scan.rs`, with an opt-in comparison over real files
-  (`<PREFIX>_FOCUS_FILES=<a list of paths>`); `crates/ui-egui/src/focus_scan.rs` drives it from the frame loop.
+  (`CHROMAFORGE_FOCUS_FILES=<a list of paths>`); `crates/ui-egui/src/focus_scan.rs` drives it from the frame loop.
 - `crates/ui-egui/src/panels/detail.rs` (`focus_box`, `focus_pan`, `draw_focus_point`): mapping through the user's
   rotation and crop, the overlay, and the zoom target; `crates/ui-egui/src/tests_focus_point.rs`.

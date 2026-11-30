@@ -1,8 +1,5 @@
 # Faces
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 The app reads the face names other apps (Lightroom, digiKam…) write into your photos, shows them in the loupe
 (boxes you can switch off, resize and remove) and groups photos by person in the People view. This page is about the
 *models* that find and recognise faces by themselves.
@@ -98,8 +95,8 @@ A cancel may let a small number of already-running photos finish. The CLI and MC
 same engine commands. For example:
 
 ```sh
-<cli> run --library DIR faces.maintain mode=detect folder=/Photos/Trip includeSubfolders=true
-<cli> run --library DIR faces.scanStatus
+chromaforge-cli run --library DIR faces.maintain mode=detect folder=/Photos/Trip includeSubfolders=true
+chromaforge-cli run --library DIR faces.scanStatus
 ```
 
 MCP clients can use `cmd_faces_maintain`, `cmd_faces_scanStatus`, `cmd_faces_reset`, or `command_run`.
@@ -176,8 +173,8 @@ vector per face. A bad entry is reported in Settings ▸ Faces and skipped; the 
 (Add a model file…) is recognised by its hash and gets the terms you wrote. Models you cannot or do not want to list can
 still be added by file; non-commercial models are never offered by the built-in list.
 
-The models folder is `<config>/models` (`%APPDATA%\<settings_dir>\models` on Windows, `~/Library/Application Support/<settings_dir>/models`
-on macOS, `~/.config/<settings_dir>/models` on Linux), or `$<PREFIX>_FACE_MODELS`. The desktop app, the CLI and the MCP
+The models folder is `<config>/models` (`%APPDATA%\Chromaforge\models` on Windows, `~/Library/Application Support/Chromaforge/models`
+on macOS, `~/.config/Chromaforge/models` on Linux), or `$CHROMAFORGE_FACE_MODELS`. The desktop app, the CLI and the MCP
 server share it.
 
 ## What is known about the models the app recognises
@@ -239,7 +236,7 @@ The CPU interpreter remains the reference. After a model loads, a background che
 the GPU for faces") runs a 1-probe output check against the CPU (`1e-3` relative tolerance in FP32, `1e-2` in FP16)
 and, when not yet cached for `(driver/adapter, program fingerprint, precision)` in the on-disk plan cache
 (`face-models/.gpu-cache/plan-*.bin`), benchmarks an 8-face batch against the CPU. Until the check succeeds, and
-whenever the GPU is switched off (`<PREFIX>_GPU=0`, `<PREFIX>_GPU_BACKEND=off`, the GPU preference, or **Settings ▸
+whenever the GPU is switched off (`CHROMAFORGE_GPU=0`, `CHROMAFORGE_GPU_BACKEND=off`, the GPU preference, or **Settings ▸
 Faces ▸ Face models device: CPU**), missing, wrong or slower, the model runs on the CPU. The first GPU error, or a
 result of the wrong size or with non-finite values, drops it for that model. Settings ▸ Faces shows which device and
 precision each model runs on (`faces.gpu`, with `card`: `second` or `editing`). When a multi-GPU card stops working,
@@ -374,10 +371,10 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   when light (2 threads).
 - **Memory** limits the number of photos at once as much as the processor does: a photo in progress holds about 180 MB
   (peak memory grew by that much per extra worker), so at most half of the memory budget (a quarter of the RAM, at most
-  16 GiB, unless `<PREFIX>_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
+  16 GiB, unless `CHROMAFORGE_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
   smaller) is given to them: about four photos per 1.5 GiB of budget,
   whatever the core count. Eight at once was not much faster and needed about twice the memory (a 2.0 GB peak against
-  1.1 GB). `<PREFIX>_FACE_THREADS` replaces these limits with a number of your own. A couple more photos wait behind
+  1.1 GB). `CHROMAFORGE_FACE_THREADS` replaces these limits with a number of your own. A couple more photos wait behind
   the running ones, so a worker that finishes has its next photo at once.
 - **Earlier scan speed (a different runner).** A mixed raw and JPEG library of 184 photos (the raws read through their embedded previews, 73 photos searched
   for faces) took about 29 seconds on that machine at full pace: roughly 6 photos a second, so the first scan of 10,000 photos

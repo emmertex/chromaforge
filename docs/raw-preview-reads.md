@@ -35,7 +35,7 @@ planner cannot describe keeps the whole-file path, so nothing regresses: `previe
 not fit or a file that changes underneath us ends in the same fallback — the user's preview is never
 lost to a damaged header.
 
-`<PREFIX>_PROFILE=1` prints what each preview cost:
+`CHROMAFORGE_PROFILE=1` prints what each preview cost:
 
 ```
 [profile] preview …/DSCF9492.RAF: read 5857257 of 59277632 bytes (header 5857257, window 5857109)
@@ -80,7 +80,7 @@ does not describe them (the first four say so; an SRW plans to the whole file, a
 then keeps the whole-file read), and the ARWs, CR2s, CR3s and DNGs that declared Adobe RGB (these take
 the plan route since #1440; the counts here are from before) or whose plan wants more than that budget. Across the whole corpus the plan handed on **the same preview as
 the whole file, every time** — and wrote it down: `cargo test -p lcc-raw --release --test
-sparse_corpus -- --nocapture` prints these numbers. `<PREFIX>_PROFILE=1` says which route answered:
+sparse_corpus -- --nocapture` prints these numbers. `CHROMAFORGE_PROFILE=1` says which route answered:
 
 ```
 [profile] preview …/arw-sony-a7rm4a-compressed.arw: read 688128 of 61832192 bytes (plan, window 483441)

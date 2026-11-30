@@ -609,7 +609,7 @@ rustup target add wasm32-unknown-unknown
 cd sdk/examples/catalog-tools
 cargo build --release --target wasm32-unknown-unknown
 # install target/wasm32-unknown-unknown/release/catalog_tools.wasm:
-#   File ▸ Plug-ins ▸ Plug-in Manager…, or  <cli> commands plugin.install '{"path": "…"}'
+#   File ▸ Plug-ins ▸ Plug-in Manager…, or  chromaforge-cli commands plugin.install '{"path": "…"}'
 ```
 
 `lcc-plugins`' test suite (`crates/plugins/tests/example.rs`) builds every example to wasm32 and
@@ -751,7 +751,7 @@ The manifest fields:
 
 - Unit-test your logic natively (`cargo test`; the host calls answer "no host" off wasm).
 - Build `--release --target wasm32-unknown-unknown`, then install from File ▸ Plug-ins ▸ Plug-in Manager…
-  (*Install…* lists what it may ask for) or `<cli> commands plugin.install`.
+  (*Install…* lists what it may ask for) or `chromaforge-cli commands plugin.install`.
 - Drive it without the UI: `plugin.run`, `plugin.exportTo`, `plugin.setField`, `plugin.log` from
   the CLI, the control channel or MCP.
 - Raise `version` with every release you hand out, and list in `requires` each host feature you
@@ -1050,7 +1050,7 @@ Engine commands (they work headless too: the CLI, the control channel and MCP):
 Removing is `plugin.uninstall`. The window's own commands: `plugins.marketplace {open?, query?,
 id?}` (toggles the window, optionally with a search typed and an entry selected) and
 `plugins.marketplaceLink {id?, link}` (opens an entry's `homepage`, `repository` or `changelog`,
-or without `id` the marketplace's own page, in the browser). `<PREFIX>_MARKETPLACE` names another
+or without `id` the marketplace's own page, in the browser). `CHROMAFORGE_MARKETPLACE` names another
 `https://` index for one run, to try a fork of the marketplace.
 
 The choices (community shown, automatic updates) and the last index are kept in
@@ -1154,7 +1154,7 @@ it shows the current fields and values, keeping what the user typed and hasn't s
 can be dragged narrower or wider; a page's text wraps to it. The footer names the plug-ins folder,
 with *Show Folder* to open it.
 
-The window's own commands, for the control channel and `<cli> mcp --connect` (they exist only
+The window's own commands, for the control channel and `chromaforge-cli mcp --connect` (they exist only
 while the app runs): `plugins.manager {open?}` (toggles the window), `plugins.install {path?}` (the
 install dialog for `path`, or the file picker without one: `{pending: path}`, or `{installed: id,
 message}` when that module is already installed; an error while another install waits), `plugins.page {id, tab?, open?}` (the
@@ -1181,7 +1181,7 @@ is still busy with the export refuses other calls until it's done ("busy"). The 
 toast and to `ui.inspect` → `export.last.plugins` when they finish. An export run synchronously
 (`app.export` without `background`, the CLI, MCP) runs them before it returns, as before.
 
-Plug-ins are installed per user in `<settings_dir>/plugins`, or in `<PREFIX>_PLUGINS` if that
+Plug-ins are installed per user in `Chromaforge/plugins`, or in `CHROMAFORGE_PLUGINS` if that
 is set. That folder holds `marketplace.json` ([Marketplace](#marketplace)), `<id>.wasm`, `plugins.json` (enabled state, grants, the pinned signer, whether its update check is on and the last check's result) and
 `data/<id>.json` (the plug-in's namespace: `{"format": 2, "libraries": {<library id>: {<photo id>:
 {…}}}}`; a file written before namespaces were kept per library is claimed whole by the first
@@ -1196,10 +1196,10 @@ disabled and with no permissions granted.
 
 ## Pixel filters (PhotoCraft ABI)
 
-Besides the plug-ins above, <app> runs **pixel filters** written for PhotoCraft's plug-in ABI v1
+Besides the plug-ins above, Chromaforge runs **pixel filters** written for PhotoCraft's plug-in ABI v1
 (the `lcc-filters` crate, `crates/filters/README.md`): a module with no imports exporting
 `memory`, `pc_abi_version`, `pc_manifest`, `pc_alloc` and `pc_filter`. They install the same way
-(File ▸ Plug-ins ▸ Plug-in Manager…, or `<cli> commands plugin.install '{"path": "film.wasm"}'`): the host
+(File ▸ Plug-ins ▸ Plug-in Manager…, or `chromaforge-cli commands plugin.install '{"path": "film.wasm"}'`): the host
 sniffs the exports and keeps filter modules in the same folder, in a registry of their own.
 `plugin.list` shows each as `{id, name, version, kind: "filter", params, moduleHash, size, analyze, merge, sections, shortcut, icon, header}`
 (`params` is the manifest's spec); `plugin.uninstall` removes one. Filters ask for no permissions.

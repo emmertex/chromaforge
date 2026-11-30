@@ -1,9 +1,9 @@
 # Interfaz en español
 
-> `<PREFIX>`, `<cli>`, `<binary>`: [`brand.toml`](../brand.toml).
+> `CHROMAFORGE`, `chromaforge-cli`, `chromaforge`: [`brand.toml`](../brand.toml).
 
 Elegir **Editar → Idioma → Español** o **Ajustes → General → Idioma**. El cambio se aplica al
-momento y se conserva para el próximo inicio (`language: "es"` en `ui.json`). `<PREFIX>_LANGUAGE`
+momento y se conserva para el próximo inicio (`language: "es"` en `ui.json`). `CHROMAFORGE_LANGUAGE`
 acepta cualquier variante del español (`es`, `es-ES`, `es_MX.UTF-8`, `es-419`…).
 
 El catálogo en español cubre los menús, los métodos abreviados de teclado, la biblioteca, el
@@ -47,5 +47,5 @@ comprueba los marcadores al compilar. Las terminaciones de plural del inglés se
 
 ```sh
 cargo test -p lcc-ui-egui i18n::tests -- --nocapture
-<PREFIX>_LANGUAGE=es <cli> snapshot --demo -o espanol.png --size 1600x1000
+CHROMAFORGE_LANGUAGE=es chromaforge-cli snapshot --demo -o espanol.png --size 1600x1000
 ```
