@@ -225,11 +225,14 @@ fn split_unknown(s: &mut Session, p: &Value) -> Result<Value> {
         store.cluster_exclusions.retain(|entry| !keys.contains(&(entry.photo, entry.index)));
         if split {
             store.cluster_exclusions.extend(faces.iter().map(|(photo, index, rect)| crate::people_store::ClusterExclusion {
-                photo: *photo, index: *index, rect: *rect,
+                photo: *photo,
+                index: *index,
+                rect: *rect,
             }));
             store.cluster_exclusions.sort_by_key(|entry| (entry.photo, entry.index));
         }
-    }).map_err(crate::EngineError::Other)?;
+    })
+    .map_err(crate::EngineError::Other)?;
     Ok(json!({"split": split, "faces": faces.len()}))
 }
 
@@ -651,7 +654,9 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     let cluster_offset = match p.get("clusterOffset") {
         None => 0.0,
         Some(v) => {
-            let n = v.as_f64().filter(|n| n.is_finite() && (-0.2..=0.2).contains(n))
+            let n = v
+                .as_f64()
+                .filter(|n| n.is_finite() && (-0.2..=0.2).contains(n))
                 .ok_or_else(|| bad(C, "`clusterOffset` must be a number from -0.2 to 0.2"))?;
             n as f32
         }
@@ -671,8 +676,7 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     let total = all.len();
     let offset = match p.get("offset") {
         None => 0,
-        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| bad(C, "`offset` must be a non-negative integer"))?,
+        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(C, "`offset` must be a non-negative integer"))?,
     };
     // A catalog or filter change can shrink the list while a later page is open.
     let offset = offset.min(total.saturating_sub(1) / limit * limit);
@@ -682,10 +686,10 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     let progress = imp::scan_suggestions(s, budget, &all);
     // Bound quadratic grouping work to one page; the catalog-order offset makes every face reachable.
     all = all.into_iter().skip(offset).take(limit).collect();
-    let exclusions: std::collections::HashMap<_, _> = s.people_store().cluster_exclusions.iter()
-        .map(|entry| ((entry.photo, entry.index), entry.rect)).collect();
-    let split: std::collections::HashSet<_> = all.iter().filter(|(photo, index, rect)| exclusions.get(&(*photo, *index)) == Some(rect))
-        .map(|(photo, index, _)| (*photo, *index)).collect();
+    let exclusions: std::collections::HashMap<_, _> =
+        s.people_store().cluster_exclusions.iter().map(|entry| ((entry.photo, entry.index), entry.rect)).collect();
+    let split: std::collections::HashSet<_> =
+        all.iter().filter(|(photo, index, rect)| exclusions.get(&(*photo, *index)) == Some(rect)).map(|(photo, index, _)| (*photo, *index)).collect();
     let arranged = imp::arrange_unnamed(s, &mut all, limit, &people, cluster_offset, &split);
     all.truncate(limit);
     let faces: Vec<Value> = all
@@ -719,8 +723,7 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
             map.insert("suggestion".into(), Value::Null);
         }
     }
-    let mut out =
-        json!({"total": total, "offset": offset, "faces": faces, "ordered": arranged.ordered, "ready": arranged.ready, "rejected": rejected, "scan": progress.json()});
+    let mut out = json!({"total": total, "offset": offset, "faces": faces, "ordered": arranged.ordered, "ready": arranged.ready, "rejected": rejected, "scan": progress.json()});
     if by_suggestion && let Value::Object(map) = &mut out {
         // every suggestion the library holds within the scope, not only those of the faces this page lists (#1365)
         map.insert("groups".into(), imp::suggestion_groups(s, &scope, &people));
@@ -1059,12 +1062,18 @@ mod imp {
             let current_job = d.epoch == s.faces.epoch && d.tag == s.faces.index.tag;
             let maintenance = s.faces.maintenance.as_mut().is_some_and(|run| run.in_flight.remove(&id));
             let (done_embeddings, failed_embeddings) = ingest(s, d);
-            if maintenance && let Some(regions) = s.faces.maintenance.as_ref().and_then(|run| run.selected_regions.as_ref())
+            if maintenance
+                && let Some(regions) = s.faces.maintenance.as_ref().and_then(|run| run.selected_regions.as_ref())
                 && let Some(photo) = s.catalog.photo(id)
             {
-                let keys: Vec<_> = photo.meta.regions.iter().enumerate()
+                let keys: Vec<_> = photo
+                    .meta
+                    .regions
+                    .iter()
+                    .enumerate()
                     .filter(|(_, region)| regions.contains(&(id.0, crate::faces_index::region_key(&region.rect))))
-                    .map(|(index, _)| (id.0, index)).collect();
+                    .map(|(index, _)| (id.0, index))
+                    .collect();
                 for key in keys {
                     s.faces.suggestions.judged.remove(&key);
                     s.faces.suggestions.suggestions.remove(&key);
@@ -1385,9 +1394,8 @@ mod imp {
         if selected_faces.is_some() && mode == FaceScanMode::RebuildNamed {
             return Err(bad(C, "selected faces are unnamed; choose rebuild instead"));
         }
-        let selected_regions: Option<std::collections::HashSet<_>> = selected_faces.as_ref().map(|faces| {
-            faces.iter().map(|(photo, _, rect)| (*photo, crate::faces_index::region_key(rect))).collect()
-        });
+        let selected_regions: Option<std::collections::HashSet<_>> =
+            selected_faces.as_ref().map(|faces| faces.iter().map(|(photo, _, rect)| (*photo, crate::faces_index::region_key(rect))).collect());
         if mode.detects() {
             // A deliberate user run retries photos the continuous indexer could not read earlier in this session.
             for id in &scope_ids {
@@ -1594,7 +1602,13 @@ mod imp {
                 && let Some(regions) = &run.selected_regions
                 && let Some(photo) = s.catalog.photo(item.photo)
             {
-                let rects: Vec<_> = photo.meta.regions.iter().filter(|region| regions.contains(&(item.photo.0, crate::faces_index::region_key(&region.rect)))).map(|region| region.rect).collect();
+                let rects: Vec<_> = photo
+                    .meta
+                    .regions
+                    .iter()
+                    .filter(|region| regions.contains(&(item.photo.0, crate::faces_index::region_key(&region.rect))))
+                    .map(|region| region.rect)
+                    .collect();
                 for rect in rects {
                     s.faces.index.forget_region(item.photo.0, &rect);
                 }
@@ -3101,9 +3115,13 @@ mod imp {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
-            "faces.splitUnknown", "Split Unknown Faces", [], None,
+            "faces.splitUnknown",
+            "Split Unknown Faces",
+            [],
+            None,
             "{faces: [{photo, index, rect?}], split?: true}: exclude unnamed faces from automatic grouping, or restore them with split: false; reversible and stored locally",
-            super::always, split_unknown
+            super::always,
+            split_unknown
         ),
         cmd!(
             "faces.ignore",

@@ -344,8 +344,7 @@ pub(super) fn clustered_face_grid(app: &mut LccApp, ui: &mut egui::Ui, visible: 
         if top + SECTION_H + rows as f32 * step + PAD < viewport.top() || top > viewport.bottom() {
             continue;
         }
-        let selected = section.indices.iter().filter_map(|i| visible.get(*i))
-            .all(|face| app.ui.unnamed_selected.contains(&(face.photo, face.index)));
+        let selected = section.indices.iter().filter_map(|i| visible.get(*i)).all(|face| app.ui.unnamed_selected.contains(&(face.photo, face.index)));
         let title = if section.grouped {
             crate::i18n::tr_format!("Unknown group {}", group_number).to_string()
         } else {
@@ -544,7 +543,9 @@ fn unknown(app: &mut LccApp, ui: &mut egui::Ui) {
                 Some(list.offset.saturating_sub(super::unnamed::PEOPLE_FACE_LIMIT))
             } else if next.clicked() {
                 Some(list.offset.saturating_add(super::unnamed::PEOPLE_FACE_LIMIT))
-            } else { None };
+            } else {
+                None
+            };
             if let Some(offset) = target {
                 app.ui.unnamed_page_offset = offset;
                 app.ui.unnamed_selected.clear();
@@ -564,8 +565,7 @@ fn unknown(app: &mut LccApp, ui: &mut egui::Ui) {
     } else if faces.is_empty() {
         tr("No unknown faces. Faces found in your photos appear here until you name them.").to_string()
     } else if list.ordered {
-        tr("Similar unknown faces are grouped below. Select a group, review its faces, then name or ignore them.")
-            .to_string()
+        tr("Similar unknown faces are grouped below. Select a group, review its faces, then name or ignore them.").to_string()
     } else {
         tr("No name and no suggestion. Click faces to select them, Shift-click for a range, then type a name.").to_string()
     };
@@ -730,12 +730,15 @@ mod tests {
         faces[4].group = Some(7);
         faces[5].group = Some(7);
         faces[6].group = Some(7);
-        assert_eq!(unknown_sections(&faces), vec![
-            UnknownSection { grouped: true, indices: vec![0, 1] },
-            UnknownSection { grouped: false, indices: vec![2, 3] },
-            UnknownSection { grouped: true, indices: vec![4, 5, 6] },
-            UnknownSection { grouped: false, indices: vec![7] },
-        ]);
+        assert_eq!(
+            unknown_sections(&faces),
+            vec![
+                UnknownSection { grouped: true, indices: vec![0, 1] },
+                UnknownSection { grouped: false, indices: vec![2, 3] },
+                UnknownSection { grouped: true, indices: vec![4, 5, 6] },
+                UnknownSection { grouped: false, indices: vec![7] },
+            ]
+        );
         assert!(unknown_sections(&[]).is_empty());
     }
 

@@ -216,11 +216,14 @@ fn click(app: &mut LccApp, visible: &[UnnamedFace], i: usize, shift: bool) {
 /// Resolve selection keys to the boxes the user saw, refusing a stale or incomplete listing.
 pub(super) fn selection_snapshot(app: &LccApp, faces: &[(u64, usize)]) -> Result<Vec<Value>, String> {
     let wanted: std::collections::HashSet<_> = faces.iter().copied().collect();
-    let list = app.caches.unnamed.as_ref().map(|entry| &entry.4)
-        .ok_or_else(|| crate::i18n::tr("Reload the faces and try again").to_string())?;
-    let mut found: Vec<_> = list.faces.iter().chain(list.groups.iter().flat_map(|group| group.faces.iter()))
+    let list = app.caches.unnamed.as_ref().map(|entry| &entry.4).ok_or_else(|| crate::i18n::tr("Reload the faces and try again").to_string())?;
+    let mut found: Vec<_> = list
+        .faces
+        .iter()
+        .chain(list.groups.iter().flat_map(|group| group.faces.iter()))
         .filter(|face| wanted.contains(&(face.photo, face.index)))
-        .map(|face| (face.photo, face.index, face.rect)).collect();
+        .map(|face| (face.photo, face.index, face.rect))
+        .collect();
     found.sort_by_key(|(photo, index, _)| (*photo, *index));
     found.dedup_by_key(|(photo, index, _)| (*photo, *index));
     if found.is_empty() || found.len() != wanted.len() {
@@ -442,8 +445,13 @@ pub fn tile(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], i: usi
             match app.run("faces.splitUnknown", json!({"faces": faces, "split": !f.split})) {
                 Ok(_) => {
                     app.ui.unnamed_selected.remove(&key);
-                    app.toast_with_action(ui.ctx(), crate::i18n::tr(if f.split { "Automatic grouping restored" } else { "Face removed from similarity groups" }),
-                        crate::i18n::tr("Undo"), "faces.splitUnknown", json!({"faces": faces, "split": f.split}));
+                    app.toast_with_action(
+                        ui.ctx(),
+                        crate::i18n::tr(if f.split { "Automatic grouping restored" } else { "Face removed from similarity groups" }),
+                        crate::i18n::tr("Undo"),
+                        "faces.splitUnknown",
+                        json!({"faces": faces, "split": f.split}),
+                    );
                 }
                 Err(error) => app.toast_error(ui.ctx(), error),
             }
@@ -453,7 +461,9 @@ pub fn tile(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], i: usi
         register(ui.ctx(), "unnamedMenu:ignore", b.rect);
         if b.clicked() {
             match app.run("faces.ignore", json!({"faces": [{"photo": f.photo, "index": f.index, "rect": f.rect}]})) {
-                Ok(_) => { app.ui.unnamed_selected.remove(&key); }
+                Ok(_) => {
+                    app.ui.unnamed_selected.remove(&key);
+                }
                 Err(error) => app.toast_error(ui.ctx(), error),
             }
             ui.close();

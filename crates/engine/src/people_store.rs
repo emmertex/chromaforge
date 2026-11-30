@@ -179,8 +179,9 @@ impl PeopleStore {
         let mut s: PeopleStore = serde_json::from_slice(bytes).map_err(|e| format!("{FILE} is damaged: {e}"))?;
         s.roles.truncate(MAX_ROLES);
         s.cluster_exclusions.truncate(MAX_DECISIONS);
-        s.cluster_exclusions.retain(|entry| entry.index < MAX_DECISION_INDEX
-            && [entry.rect.x0, entry.rect.y0, entry.rect.x1, entry.rect.y1].iter().all(|v| v.is_finite()));
+        s.cluster_exclusions.retain(|entry| {
+            entry.index < MAX_DECISION_INDEX && [entry.rect.x0, entry.rect.y0, entry.rect.x1, entry.rect.y1].iter().all(|v| v.is_finite())
+        });
         s.cluster_exclusions.sort_by_key(|entry| (entry.photo, entry.index));
         s.cluster_exclusions.dedup_by_key(|entry| (entry.photo, entry.index));
         let n = s.decisions.len();
