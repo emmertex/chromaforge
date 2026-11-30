@@ -607,6 +607,11 @@ pub type MidiReload = Box<dyn FnMut() -> Result<String, String>>;
 /// Whether an external editor can be started (its name as in [`Services::open_with`]); the
 /// error says why not and what to do (e.g. PhotoCraft isn't installed).
 pub type CheckEditorFn = Box<dyn Fn(&str) -> Result<(), String>>;
+/// Where an editor's application name starts a program, as the engine's launcher runs it
+/// (`photocraft` → the installed copy's path; issue #1315). `None` = not a plain program: the
+/// system default, a macOS `open -a` name is kept as is, the Flatpak or nothing found — the host
+/// opener ([`Services::open_with`]) starts those itself.
+pub type ResolveEditorFn = Box<dyn Fn(&str) -> Option<String>>;
 /// Something the host does with the session (web: back up or restore the library in browser
 /// storage); the work may finish asynchronously.
 pub type HostAction = Box<dyn FnMut(&mut Session) -> Result<Value, String>>;
@@ -769,6 +774,9 @@ pub struct Services {
     /// Checked before Edit In renders a copy, so a missing editor leaves no copy behind (none =
     /// assume it can).
     pub check_editor: Option<CheckEditorFn>,
+    /// Where an editor's application name starts a program (the installed PhotoCraft's path;
+    /// issue #1315). None with the name kept as it is: the host has no lookup (the web, tests).
+    pub resolve_editor: Option<ResolveEditorFn>,
     /// File ▸ Back Up Library…: save the whole library (catalog and originals) as one file the
     /// user keeps (web only: there the library lives in browser storage, which the browser may
     /// clear; on the desktop it is a folder backed up like any other).

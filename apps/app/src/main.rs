@@ -801,6 +801,7 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         open_all_with: Some(Box::new(editors::open_all_with)),
         open_preset: Some(Box::new(editors::open_preset)),
         check_editor: Some(Box::new(editors::check)),
+        resolve_editor: Some(Box::new(editors::resolve)),
         storage_access: None,
         camera_roll: None,
         save_to_gallery: None,
