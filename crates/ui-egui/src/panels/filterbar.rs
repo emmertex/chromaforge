@@ -842,6 +842,164 @@ fn value_row(ui: &mut egui::Ui, widget: String, text: String, count: u64, on: bo
     clickable && resp.clicked()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DateRowOutcome {
+    None,
+    Pick,
+    Toggle,
+}
+
+/// One row of the Date Metadata column (year, month, or day) with an optional disclosure chevron.
+#[allow(clippy::too_many_arguments)]
+fn date_tree_row(
+    ui: &mut egui::Ui,
+    col: usize,
+    row_idx: usize,
+    key: &str,
+    label: String,
+    count: u64,
+    indent: f32,
+    expandable: bool,
+    open: bool,
+    on: bool,
+) -> DateRowOutcome {
+    let t = Tokens::get(ui.ctx());
+    let (rr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::click());
+    register(ui.ctx(), format!("filterValue:{col}:{row_idx}"), rr);
+    register(ui.ctx(), format!("filterDate:{col}:{key}"), rr);
+    crate::widgets::announce_selected(&resp, label.clone(), on);
+    let tri_resp = if expandable {
+        let tri_rect = Rect::from_center_size(egui::pos2(rr.left() + 8.0 + indent, rr.center().y), vec2(14.0, 16.0));
+        register(ui.ctx(), format!("filterDateToggle:{col}:{key}"), tri_rect);
+        Some((tri_rect, ui.interact(tri_rect, ui.id().with(("filterDateToggle", col, key)), Sense::click())))
+    } else {
+        None
+    };
+    let tri_hovered = tri_resp.as_ref().is_some_and(|(_, r)| r.hovered());
+    let tri_clicked = tri_resp.as_ref().is_some_and(|(_, r)| r.clicked());
+    if on {
+        ui.painter().rect_filled(rr, 3.0, t.tool_active);
+    } else if resp.hovered() || tri_hovered {
+        ui.painter().rect_filled(rr, 3.0, t.hover);
+    }
+    if let Some((tri_rect, _)) = tri_resp {
+        let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+        let col = if tri_hovered { t.text } else { t.text_dim };
+        paint(ui.painter(), Rect::from_center_size(tri_rect.center(), vec2(12.0, 12.0)), icon, col);
+    }
+    let color = if on { t.text } else { t.text_label };
+    let text_left = rr.left() + 16.0 + indent;
+    let cg = ui.painter().layout_no_wrap(count.to_string(), t.font(11.5), t.text_dim);
+    let room = (rr.right() - 4.0 - cg.size().x - 6.0 - text_left).max(10.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(label, t.font(12.0), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    let g = ui.painter().layout_job(job);
+    ui.painter().galley(egui::pos2(text_left, rr.center().y - g.size().y / 2.0), g, color);
+    ui.painter().galley(egui::pos2(rr.right() - 4.0 - cg.size().x, rr.center().y - cg.size().y / 2.0), cg, t.text_dim);
+    if tri_clicked {
+        DateRowOutcome::Toggle
+    } else if resp.clicked() {
+        DateRowOutcome::Pick
+    } else {
+        DateRowOutcome::None
+    }
+}
+
+fn date_matches(query: &str, key: &str, label: &str) -> bool {
+    matches(query, label) || matches(query, key)
+}
+
+/// Renders the Year → Month → Day hierarchy in the Date Metadata column.
+/// Returns `(rows_shown, total_tree_rows, picked_value)`.
+fn date_column_rows(ui: &mut egui::Ui, col: usize, tree: &[Value], query: &str, chosen: &[&str]) -> (usize, usize, Option<Value>) {
+    let searching = !query.trim().is_empty();
+    let mut shown = 0usize;
+    let mut row_idx = 1usize;
+    let mut picked: Option<Value> = None;
+    for y in tree {
+        let (Some(year), Some(y_count)) = (y["year"].as_str(), y["count"].as_u64()) else { continue };
+        let y_label = crate::i18n::date_group_label(year, true);
+        let y_self = date_matches(query, year, &y_label);
+        let months = y["months"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let has_matching_descendant = searching
+            && months.iter().any(|m| {
+                let Some(month) = m["month"].as_str() else { return false };
+                let m_label = crate::i18n::date_group_label(month, true);
+                let days = m["days"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                date_matches(query, month, &m_label)
+                    || days.iter().any(|d| d["day"].as_str().is_some_and(|day| date_matches(query, day, &crate::i18n::date_group_label(day, true))))
+            });
+        if searching && !y_self && !has_matching_descendant {
+            continue;
+        }
+        let y_open_id = egui::Id::new(("filterDateOpen", col, year));
+        let y_stored: Option<bool> = ui.ctx().data(|d| d.get_temp(y_open_id));
+        let y_open = if searching {
+            has_matching_descendant || y_stored.unwrap_or(tree.len() == 1)
+        } else {
+            y_stored.unwrap_or_else(|| tree.len() == 1 || chosen.iter().any(|c| c.len() > 4 && c.starts_with(year)))
+        };
+        let y_on = chosen.iter().any(|c| c.eq_ignore_ascii_case(year));
+        shown += 1;
+        match date_tree_row(ui, col, row_idx, year, y_label, y_count, 0.0, !months.is_empty(), y_open, y_on) {
+            DateRowOutcome::Pick => picked = Some(json!({"field": "year", "value": year})),
+            DateRowOutcome::Toggle => ui.ctx().data_mut(|d| {
+                d.insert_temp(y_open_id, !y_open);
+            }),
+            DateRowOutcome::None => {}
+        }
+        row_idx += 1;
+        if !y_open {
+            continue;
+        }
+        for m in months {
+            let (Some(month), Some(m_count)) = (m["month"].as_str(), m["count"].as_u64()) else { continue };
+            let m_label = crate::i18n::date_group_label(month, true);
+            let m_self = date_matches(query, month, &m_label);
+            let days = m["days"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let has_matching_day = searching
+                && days.iter().any(|d| d["day"].as_str().is_some_and(|day| date_matches(query, day, &crate::i18n::date_group_label(day, true))));
+            if searching && !y_self && !m_self && !has_matching_day {
+                continue;
+            }
+            let m_open_id = egui::Id::new(("filterDateOpen", col, month));
+            let m_stored: Option<bool> = ui.ctx().data(|d| d.get_temp(m_open_id));
+            let m_open = if searching {
+                has_matching_day || m_stored.unwrap_or(months.len() == 1)
+            } else {
+                m_stored.unwrap_or_else(|| months.len() == 1 || chosen.iter().any(|c| c.len() > 7 && c.starts_with(month)))
+            };
+            let m_on = chosen.iter().any(|c| c.eq_ignore_ascii_case(month));
+            shown += 1;
+            match date_tree_row(ui, col, row_idx, month, m_label, m_count, 10.0, !days.is_empty(), m_open, m_on) {
+                DateRowOutcome::Pick => picked = Some(json!({"field": "year", "value": month})),
+                DateRowOutcome::Toggle => ui.ctx().data_mut(|d| {
+                    d.insert_temp(m_open_id, !m_open);
+                }),
+                DateRowOutcome::None => {}
+            }
+            row_idx += 1;
+            if !m_open {
+                continue;
+            }
+            for d in days {
+                let (Some(day), Some(d_count)) = (d["day"].as_str(), d["count"].as_u64()) else { continue };
+                let d_label = crate::i18n::date_group_label(day, true);
+                if searching && !y_self && !m_self && !date_matches(query, day, &d_label) {
+                    continue;
+                }
+                let d_on = chosen.iter().any(|c| c.eq_ignore_ascii_case(day));
+                shown += 1;
+                if date_tree_row(ui, col, row_idx, day, d_label, d_count, 20.0, false, false, d_on) == DateRowOutcome::Pick {
+                    picked = Some(json!({"field": "year", "value": day}));
+                }
+                row_idx += 1;
+            }
+        }
+    }
+    (shown, row_idx - 1, picked)
+}
+
 /// The Metadata columns (issue #218): each lists one field's values among the photos in view with how many photos
 /// have each; a click narrows the view (`library.facetPick`), and the columns after it count only what is left.
 fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
@@ -954,28 +1112,39 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
             }
             egui::ScrollArea::vertical().id_salt(("filterColumnRows", i)).auto_shrink([false, false]).show(&mut c, |ui| {
                 let values = data["values"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                // the search box lets through only the rows whose text holds what is typed; a row keeps its place in
-                // the full list, so clicking one picks the same value whatever is typed
-                let mut shown = 0;
-                for (n, v) in values.iter().enumerate() {
-                    let (Some(value), Some(count)) = (v["value"].as_str(), v["count"].as_u64()) else { continue };
-                    let label = value_label(field, value);
-                    if !matches(&query, &label) {
-                        continue;
+                let (shown, unknown_slot) = if field == "year"
+                    && let Some(tree) = data["tree"].as_array()
+                {
+                    let (shown, count, date_pick) = date_column_rows(ui, i, tree, &query, &chosen);
+                    if let Some(pick) = date_pick {
+                        picked = Some(pick);
                     }
-                    shown += 1;
-                    let on = chosen.iter().any(|c| c.eq_ignore_ascii_case(value));
-                    if value_row(ui, format!("filterValue:{i}:{}", n + 1), label, count, on, true) {
-                        picked = Some(json!({"field": field, "value": value}));
+                    (shown, count + 1)
+                } else {
+                    // the search box lets through only the rows whose text holds what is typed; a row keeps its place in
+                    // the full list, so clicking one picks the same value whatever is typed
+                    let mut shown = 0;
+                    for (n, v) in values.iter().enumerate() {
+                        let (Some(value), Some(count)) = (v["value"].as_str(), v["count"].as_u64()) else { continue };
+                        let label = value_label(field, value);
+                        if !matches(&query, &label) {
+                            continue;
+                        }
+                        shown += 1;
+                        let on = chosen.iter().any(|c| c.eq_ignore_ascii_case(value));
+                        if value_row(ui, format!("filterValue:{i}:{}", n + 1), label, count, on, true) {
+                            picked = Some(json!({"field": field, "value": value}));
+                        }
                     }
-                }
+                    (shown, values.len() + 1)
+                };
                 if shown == 0 && !query.trim().is_empty() {
                     ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("No matches")).font(t.font(12.0)).color(t.text_dim)));
                 }
                 let none = data["none"].as_u64().unwrap_or(0);
                 // photos without a value (no keyword, no capture date, no title…) can be picked too (issue #777)
                 if (none > 0 || none_on)
-                    && value_row(ui, format!("filterValue:{i}:{}", values.len() + 1), crate::i18n::tr("Unknown").to_string(), none, none_on, true)
+                    && value_row(ui, format!("filterValue:{i}:{unknown_slot}"), crate::i18n::tr("Unknown").to_string(), none, none_on, true)
                 {
                     picked = Some(json!({"field": field, "none": true}));
                 }

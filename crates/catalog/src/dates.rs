@@ -172,6 +172,26 @@ pub fn capture_start(c: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Whether `s` is a valid calendar prefix (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`).
+pub fn valid_date_prefix(s: &str) -> bool {
+    let part = |range: std::ops::Range<usize>| -> Option<u32> {
+        let sub = s.get(range)?;
+        sub.bytes().all(|c| c.is_ascii_digit()).then(|| sub.parse().ok()).flatten()
+    };
+    match s.len() {
+        4 => part(0..4).is_some(),
+        7 if s.as_bytes().get(4) == Some(&b'-') => {
+            let (Some(y), Some(m)) = (part(0..4), part(5..7)) else { return false };
+            chrono::NaiveDate::from_ymd_opt(y as i32, m, 1).is_some()
+        }
+        10 if s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') => {
+            let (Some(y), Some(m), Some(d)) = (part(0..4), part(5..7), part(8..10)) else { return false };
+            chrono::NaiveDate::from_ymd_opt(y as i32, m, d).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// Whether the library can hold `c` as a capture time: a time [`iso_seconds`] reads, or a
 /// [`partial_capture`]. (`Op::SetCaptured` refuses anything else.)
 pub fn is_capture_time(c: &str) -> bool {
@@ -848,5 +868,16 @@ mod tests {
             ids.push(id);
         }
         assert!(c.auto_stack_groups(&ids, 60.0).is_empty());
+    }
+
+    #[test]
+    fn valid_date_prefix_checks_calendar_and_shape() {
+        for ok in ["2026", "0000", "2026-01", "2026-12", "2026-11-30", "2024-02-29"] {
+            assert!(valid_date_prefix(ok), "{ok}");
+        }
+        for bad in ["", "202", "20265", "20x6", "é202", "2026-00", "2026-13", "2026/05", "2025-02-29", "2026-02-30", "2026-1-1", "2026-11-30T10:00"]
+        {
+            assert!(!valid_date_prefix(bad), "{bad}");
+        }
     }
 }
