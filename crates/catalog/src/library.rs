@@ -672,7 +672,7 @@ impl BackupSchedule {
 }
 
 /// The catalog's own settings (`catalog-settings.json`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CatalogSettings {
     pub backup: BackupSchedule,
@@ -690,6 +690,11 @@ pub struct CatalogSettings {
     pub test_integrity: bool,
     /// Optimise after a backup.
     pub optimize: bool,
+    /// Treat JPEGs next to raw files as companions of the raw (issue #1692): at import, a JPEG
+    /// with a raw's name beside it is not a photo of its own but the raw's companion (one
+    /// thumbnail, one face scan, one set of metadata). Unchecked, JPEGs import as separate
+    /// photos. As Lightroom Classic's default (its option is phrased the other way round).
+    pub raw_jpeg_companions: bool,
     /// The preview store's settings (standard size, 1:1 discard, previews at import). Owned by
     /// the engine (`library.previewSettings`); kept opaque here so the catalog needn't know them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -700,7 +705,32 @@ pub struct CatalogSettings {
     pub library_id: Option<String>,
 }
 
+impl Default for CatalogSettings {
+    /// The defaults a library without a settings file (or without a field in it, via the serde
+    /// `default` on the container) stands in with. `raw_jpeg_companions` is on: JPEGs beside
+    /// raws are companions of the raw (issue #1692), as Lightroom Classic defaults to.
+    fn default() -> Self {
+        CatalogSettings { raw_jpeg_companions: true, ..CatalogSettings::empty() }
+    }
+}
+
 impl CatalogSettings {
+    /// Every setting off/absent ([`Default`] turns the ones on that should be).
+    fn empty() -> Self {
+        CatalogSettings {
+            backup: BackupSchedule::default(),
+            backup_dir: None,
+            keep_backups: 0,
+            last_backup: None,
+            backup_mark: None,
+            test_integrity: false,
+            optimize: false,
+            previews: None,
+            library_id: None,
+            raw_jpeg_companions: false,
+        }
+    }
+
     /// The settings in `dir`; [`CatalogSettings::new_library`] when there are none or the file
     /// can't be used (logged). Changes nothing on disk: opening the library
     /// ([`CatalogSettings::load_checked`]) is what moves a damaged file aside and tells the user,
@@ -717,7 +747,7 @@ impl CatalogSettings {
 
     /// The settings a new library starts with: backups kept (10) and tested.
     pub fn new_library() -> CatalogSettings {
-        CatalogSettings { keep_backups: 10, test_integrity: true, ..CatalogSettings::default() }
+        CatalogSettings { keep_backups: 10, test_integrity: true, raw_jpeg_companions: true, ..CatalogSettings::default() }
     }
 
     /// The settings in `dir`, and what was wrong with its file, to tell the user. A missing file
