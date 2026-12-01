@@ -88,7 +88,10 @@ on 2026-10-08; this work extends its fix with library culling bindings and tests
 ## Grid thumbnail size
 
 `=` makes the grid thumbnails larger and `-` smaller (`+` also enlarges), as in Lightroom Classic. Each
-press moves the bottom-bar slider by 30 pt within its 90–480 pt range and stops at either end. The keys
+press moves the bottom-bar slider within the range it shows (90–480 pt) and stops at either end. In Square Grid a
+press adds or takes away one column; in Photo Grid it goes to the next size at which a row changes (the last
+row of each group grows alone with the size and is not a step, so the keys and the slider end where only
+those rows would still grow); People moves 30 pt. The keys
 work in Photo Grid, Square Grid and People (the views with the slider), and in the loupe, where they first
 switch to the grid last shown and resize it (as in Lightroom). They do nothing in Compare, Survey and
 Reference, and leave text fields alone, so the search box still types `-` and `=`. `⌘=` / `⌘−` are Zoom In / Out
