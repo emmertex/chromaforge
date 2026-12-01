@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::manifest::{Field, Manifest};
+use crate::manifest::{Field, FieldKind, Manifest};
+use crate::permissions::{FsRoot, Permissions};
 use crate::{Error, Result};
 
 /// Largest settings file (serialized) a plug-in may keep.
@@ -96,11 +97,59 @@ impl SettingsStore {
         }
     }
 
-    /// The value of every setting in `fields`: the stored one when the field takes it, else its default.
+    /// The value of every setting in `fields`: the stored one when the field takes it, else its
+    /// default; a folder's as its path ([`Field::shown`]). Secrets are left out: they are never
+    /// settings.
     pub fn values(&self, fields: &[Field]) -> Map<String, Value> {
         fields
             .iter()
-            .map(|f| (f.key.clone(), self.settings.get(&f.key).and_then(|v| f.coerce(v).ok()).unwrap_or_else(|| f.default_value())))
+            .filter(|f| !matches!(f.kind, FieldKind::Secret))
+            .map(|f| {
+                let v = self.settings.get(&f.key).and_then(|v| f.coerce(v).ok()).map(|v| f.shown(v));
+                (f.key.clone(), v.unwrap_or_else(|| f.default_value()))
+            })
+            .collect()
+    }
+
+    /// What the user chose in `fields`' `folder` and `host` settings, as permissions: each chosen
+    /// folder a root (written to when the field asks and the folder was picked for writing), each
+    /// host a network host. Stored values only: nothing is granted by a default.
+    pub fn chosen(&self, fields: &[Field]) -> Permissions {
+        let mut out = Permissions::default();
+        for f in fields {
+            let Some(v) = self.settings.get(&f.key).and_then(|v| f.coerce(v).ok()) else { continue };
+            match f.kind {
+                FieldKind::Folder { .. } => {
+                    if let Some(path) = v.get("path").and_then(Value::as_str)
+                        && !out.fs.iter().any(|r| r.path == path)
+                    {
+                        out.fs.push(FsRoot { path: path.to_string(), write: v.get("write").and_then(Value::as_bool) == Some(true) });
+                    }
+                }
+                FieldKind::Host => {
+                    if let Some(h) = v.as_str()
+                        && !out.network.iter().any(|n| n == h)
+                    {
+                        out.network.push(h.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The `folder` / `host` settings of `fields` whose chosen value is `value` (a folder's path, a
+    /// host), or every one of `group` when `value` is `None`.
+    pub fn chosen_keys(&self, fields: &[Field], group: crate::Group, value: Option<&str>) -> Vec<String> {
+        fields
+            .iter()
+            .filter(|f| matches!((group, &f.kind), (crate::Group::Fs, FieldKind::Folder { .. }) | (crate::Group::Network, FieldKind::Host)))
+            .filter(|f| {
+                let shown = self.settings.get(&f.key).and_then(|v| f.coerce(v).ok()).map(|v| f.shown(v));
+                shown.as_ref().and_then(Value::as_str).is_some_and(|s| value.is_none_or(|want| s == want))
+            })
+            .map(|f| f.key.clone())
             .collect()
     }
 

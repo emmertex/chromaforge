@@ -44,6 +44,11 @@ pub struct Permissions {
     /// photo's file, with its own settings, stacked with it. One History step.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub virtual_copy: bool,
+    /// Read and keep the plug-in's own secrets (`secrets.get`, `secrets.set`, `secrets.delete`):
+    /// API keys, passwords and tokens in the app's secret store (the system keychain or the
+    /// encrypted credentials file), never in its settings file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secrets: bool,
     /// Hosts the plug-in may send HTTP(S) requests to: `api.example.com`, or `*.example.com` for
     /// any sub-domain (not the bare domain).
     #[serde(default)]
@@ -108,6 +113,7 @@ impl Permissions {
             pixels: self.pixels && other.pixels,
             crop: self.crop && other.crop,
             virtual_copy: self.virtual_copy && other.virtual_copy,
+            secrets: self.secrets && other.secrets,
             network: self.network.iter().filter(|h| other.network.contains(h)).cloned().collect(),
             fs: self
                 .fs
@@ -129,9 +135,29 @@ impl Permissions {
             && !self.pixels
             && !self.crop
             && !self.virtual_copy
+            && !self.secrets
             && self.network.is_empty()
             && self.fs.is_empty()
             && self.programs.is_empty()
+    }
+
+    /// This set with `other`'s hosts and folders added (a folder in both: written to when either
+    /// may): what the user chose in a plug-in's `folder` and `host` settings
+    /// ([`crate::settings::chosen`]) on top of its grant.
+    pub fn with_chosen(&self, other: &Permissions) -> Permissions {
+        let mut out = self.clone();
+        for h in &other.network {
+            if !out.network.contains(h) {
+                out.network.push(h.clone());
+            }
+        }
+        for r in &other.fs {
+            match out.fs.iter_mut().find(|f| f.path == r.path) {
+                Some(f) => f.write |= r.write,
+                None => out.fs.push(r.clone()),
+            }
+        }
+        out
     }
 
     /// May the plug-in talk to `host`? Matching ignores ASCII case.
@@ -199,6 +225,7 @@ pub enum Group {
     Pixels,
     Crop,
     VirtualCopy,
+    Secrets,
     Network,
     Fs,
     Programs,
@@ -206,7 +233,7 @@ pub enum Group {
 
 impl Group {
     /// Every group, in the order the Plug-in Manager lists them.
-    pub const ALL: [Group; 10] = [
+    pub const ALL: [Group; 11] = [
         Group::Catalog,
         Group::MetadataWrite,
         Group::LibraryAdd,
@@ -214,6 +241,7 @@ impl Group {
         Group::Pixels,
         Group::Crop,
         Group::VirtualCopy,
+        Group::Secrets,
         Group::Network,
         Group::Fs,
         Group::Programs,
@@ -229,6 +257,7 @@ impl Group {
             Group::Pixels => "pixels",
             Group::Crop => "crop",
             Group::VirtualCopy => "virtualCopy",
+            Group::Secrets => "secrets",
             Group::Network => "network",
             Group::Fs => "fs",
             Group::Programs => "programs",
@@ -292,6 +321,7 @@ impl Permissions {
             (self.pixels, Group::Pixels),
             (self.crop, Group::Crop),
             (self.virtual_copy, Group::VirtualCopy),
+            (self.secrets, Group::Secrets),
         ];
         let mut out: Vec<Request> = flags.into_iter().filter(|(on, _)| *on).map(|(_, g)| Request::group(g)).collect();
         out.extend(self.network.iter().map(|h| Request::value(Group::Network, h.clone())));
@@ -311,6 +341,7 @@ impl Permissions {
             Group::Pixels => self.pixels,
             Group::Crop => self.crop,
             Group::VirtualCopy => self.virtual_copy,
+            Group::Secrets => self.secrets,
             Group::Network => v.map_or(!self.network.is_empty(), |v| self.network.iter().any(|h| h == v)),
             Group::Fs => v.map_or(!self.fs.is_empty(), |v| self.fs.iter().any(|f| f.path == v)),
             Group::Programs => v.map_or(!self.programs.is_empty(), |v| self.programs.iter().any(|p| p.id == v)),
@@ -330,6 +361,7 @@ impl Permissions {
             Group::Pixels => out.pixels = requested.pixels,
             Group::Crop => out.crop = requested.crop,
             Group::VirtualCopy => out.virtual_copy = requested.virtual_copy,
+            Group::Secrets => out.secrets = requested.secrets,
             Group::Network => out.network.extend(requested.network.iter().filter(|h| v.is_none_or(|v| *h == v)).cloned()),
             Group::Fs => out.fs.extend(requested.fs.iter().filter(|f| v.is_none_or(|v| f.path == v)).cloned()),
             Group::Programs => out.programs.extend(requested.programs.iter().filter(|p| v.is_none_or(|v| p.id == v)).cloned()),
@@ -349,6 +381,7 @@ impl Permissions {
             Group::Pixels => out.pixels = false,
             Group::Crop => out.crop = false,
             Group::VirtualCopy => out.virtual_copy = false,
+            Group::Secrets => out.secrets = false,
             Group::Network => out.network.retain(|h| v.is_some_and(|v| h != v)),
             Group::Fs => out.fs.retain(|f| v.is_some_and(|v| f.path != v)),
             Group::Programs => out.programs.retain(|p| v.is_some_and(|v| p.id != v)),
@@ -367,6 +400,7 @@ impl Permissions {
             (self.pixels && !granted.pixels, Group::Pixels),
             (self.crop && !granted.crop, Group::Crop),
             (self.virtual_copy && !granted.virtual_copy, Group::VirtualCopy),
+            (self.secrets && !granted.secrets, Group::Secrets),
         ];
         if let Some((_, g)) = flags.into_iter().find(|(more, _)| *more) {
             return Some(Request::group(g));
@@ -460,12 +494,13 @@ mod tests {
             pixels: true,
             crop: true,
             virtual_copy: true,
+            secrets: true,
             network: vec!["a.com".into(), "b.com".into()],
             fs: vec![FsRoot { path: "/x".into(), write: false }],
             programs: vec![],
         };
         let e = grant.intersect(&req);
-        assert!(e.catalog && !e.metadata_write && !e.library_add && !e.pixels && !e.crop && !e.virtual_copy);
+        assert!(e.catalog && !e.metadata_write && !e.library_add && !e.pixels && !e.crop && !e.virtual_copy && !e.secrets);
         assert_eq!(e.network, vec!["a.com".to_string()]);
         assert_eq!(e.fs, vec![FsRoot { path: "/x".into(), write: false }]);
     }

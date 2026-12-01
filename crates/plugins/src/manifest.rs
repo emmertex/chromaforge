@@ -80,6 +80,15 @@ pub const HOST_FEATURES: &[&str] = &[
     // `fs.rename`, chunked writes (`fs.writeBegin` / `fs.writeChunk` / `fs.writeEnd`) and
     // `fs.copy` (a verified copy by the host, no size cap, its time outside the call's budget)
     "fsFiles",
+    // `folder` and `host` settings: the folder (`{"type": "folder", "write": true}`) or host the
+    // user picks in the plug-in's Settings is granted to it (an fs root / a network host) while
+    // it is chosen, and listed with its permissions; `settings.get` gives the folder's path or
+    // the host, and only the user sets either
+    "folderSettings",
+    // `secrets` in the permissions, `secret` settings (typed by the user, kept in the app's
+    // secret store, never in the settings file or `settings.get`) and the `secrets.get` /
+    // `secrets.set` / `secrets.delete` host calls; the plug-in's log hides secret values it handled
+    "secrets",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.
@@ -337,6 +346,50 @@ pub enum FieldKind {
         #[serde(default)]
         default: Option<String>,
     },
+    /// A folder the user picks (settings only; `"folderSettings"` in `requires`): while chosen it
+    /// is granted to the plug-in as a folder it may read (with `write`, also write) below. It has
+    /// no default: nothing is granted until the user picks one. Stored as `{path, write}` (the
+    /// `write` the field had when the user picked it: a later version asking to write needs the
+    /// folder picked again); `settings.get` gives the path, `""` while none is chosen.
+    Folder {
+        #[serde(default)]
+        write: bool,
+    },
+    /// A host name the user types (settings only; `"folderSettings"` in `requires`): while set it
+    /// is granted to the plug-in as a network host. No default; `""` while none is set.
+    Host,
+    /// A secret the user types (settings only; `"secrets"` in `requires` and `secrets` in the
+    /// permissions): kept in the app's secret store under the field's key, never in the settings
+    /// file, never shown, left out of `settings.get`; the plug-in reads it with `secrets.get`.
+    Secret,
+}
+
+/// Longest folder path a `folder` setting takes, in bytes.
+pub const MAX_FOLDER_BYTES: usize = 4096;
+
+/// The host a `host` setting takes for `v`: a DNS name (letters, digits, `-` and `.`; upper case
+/// folded), no wildcard, no port, at most 253 bytes.
+pub fn host_setting(v: &str) -> Option<String> {
+    let h = v.trim().to_ascii_lowercase();
+    let ok = !h.is_empty()
+        && h.len() <= 253
+        && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && !h.starts_with(['.', '-'])
+        && !h.ends_with(['.', '-'])
+        && !h.contains("..");
+    ok.then_some(h)
+}
+
+/// The folder a `folder` setting takes for `v`: an absolute path without `..` or NUL, at most
+/// [`MAX_FOLDER_BYTES`].
+pub fn folder_setting(v: &str) -> Option<String> {
+    let p = std::path::Path::new(v);
+    let ok = !v.is_empty()
+        && v.len() <= MAX_FOLDER_BYTES
+        && !v.contains('\0')
+        && p.is_absolute()
+        && !p.components().any(|c| matches!(c, std::path::Component::ParentDir));
+    ok.then(|| v.to_string())
 }
 
 /// A plug-in version as semver (`MAJOR.MINOR.PATCH`, optionally `-pre` and `+build`), or why it isn't one.
@@ -561,6 +614,9 @@ impl Manifest {
             }
             for f in &c.dialog {
                 f.validate(c.prepare).map_err(|e| Error::Manifest(format!("command {:?}: {e}", c.id)))?;
+                if f.settings_only() {
+                    return bad(format!("command {:?}: field {:?}: folder, host and secret fields are for settings only", c.id, short(&f.key)));
+                }
                 if f.prepare {
                     return bad(format!("command {:?}: field {:?}: `prepare` is for settings fields (a command takes `prepare: true`)", c.id, f.key));
                 }
@@ -590,6 +646,13 @@ impl Manifest {
             }
             for f in &d.dialog {
                 f.validate(false).map_err(|e| Error::Manifest(format!("export destination {:?}: {e}", d.id)))?;
+                if f.settings_only() {
+                    return bad(format!(
+                        "export destination {:?}: field {:?}: folder, host and secret fields are for settings only",
+                        d.id,
+                        short(&f.key)
+                    ));
+                }
                 if f.prepare {
                     return bad(format!("export destination {:?}: field {:?}: `prepare` is for settings fields", d.id, f.key));
                 }
@@ -604,6 +667,9 @@ impl Manifest {
                 return bad(format!("metadata field {:?}: needs a unique key and a label", f.key));
             }
             f.as_field().validate(false).map_err(|e| Error::Manifest(format!("metadata field: {e}")))?;
+            if f.as_field().settings_only() {
+                return bad(format!("metadata field {:?}: folder, host and secret fields are for settings only", short(&f.key)));
+            }
         }
         if self.settings.len() > MAX_FIELDS {
             return bad(format!("at most {MAX_FIELDS} settings"));
@@ -614,6 +680,22 @@ impl Manifest {
                 return bad(format!("setting {:?}: needs a unique key and a label", short(&f.key)));
             }
             f.validate(f.prepare).map_err(|e| Error::Manifest(format!("setting: {e}")))?;
+            let requires = |feature: &str| self.requires.iter().any(|r| r == feature);
+            match f.kind {
+                _ if f.settings_only() && f.prepare => {
+                    return bad(format!("setting {:?}: a folder, host or secret setting can't be `prepare`d", short(&f.key)));
+                }
+                FieldKind::Folder { .. } | FieldKind::Host if !requires("folderSettings") => {
+                    return bad(format!("setting {:?}: folder and host settings need \"folderSettings\" in `requires`", short(&f.key)));
+                }
+                FieldKind::Secret if !requires("secrets") || !self.permissions.secrets => {
+                    return bad(format!(
+                        "setting {:?}: a secret setting needs \"secrets\" in `requires` and `secrets: true` in the permissions",
+                        short(&f.key)
+                    ));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -666,6 +748,12 @@ impl Field {
         }
     }
 
+    /// A folder, host or secret field: for a plug-in's settings only, never `prepare`d, and set by
+    /// the user only.
+    pub fn settings_only(&self) -> bool {
+        matches!(self.kind, FieldKind::Folder { .. } | FieldKind::Host | FieldKind::Secret)
+    }
+
     /// A choice whose options the plug-in gives at run time (it declares none).
     pub fn options_at_run_time(&self) -> bool {
         matches!(&self.kind, FieldKind::Choice { options, .. } if options.is_empty())
@@ -714,6 +802,9 @@ impl Field {
                 FieldKind::Number { default, .. } => *default = v.as_f64().unwrap_or(*default),
                 FieldKind::Bool { default } => *default = v.as_bool().unwrap_or(*default),
                 FieldKind::Choice { default, .. } => *default = v.as_str().map(str::to_string),
+                FieldKind::Folder { .. } | FieldKind::Host | FieldKind::Secret => {
+                    return Err(format!("`{}`: a folder, host or secret setting has no default", self.key));
+                }
             }
         }
         Ok(f)
@@ -725,6 +816,9 @@ impl Field {
             FieldKind::Number { default, .. } => Value::from(*default),
             FieldKind::Bool { default } => Value::from(*default),
             FieldKind::Choice { options, default } => Value::from(default.clone().or_else(|| options.first().cloned()).unwrap_or_default()),
+            // nothing chosen
+            FieldKind::Folder { .. } | FieldKind::Host => Value::from(""),
+            FieldKind::Secret => Value::Null,
         }
     }
 
@@ -756,6 +850,27 @@ impl Field {
                 v.as_str().filter(|s| !s.is_empty() && s.len() <= MAX_OPTION_BYTES).map(Value::from).ok_or_else(wrong)
             }
             FieldKind::Choice { options, .. } => v.as_str().filter(|s| options.iter().any(|o| o == s)).map(Value::from).ok_or_else(wrong),
+            // as stored: `{path, write}`, `write` no more than the field asks for now
+            FieldKind::Folder { write } => {
+                let path = v.get("path").and_then(Value::as_str).and_then(folder_setting).ok_or_else(wrong)?;
+                let chosen_write = match v.get("write") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err(wrong()),
+                };
+                Ok(json!({"path": path, "write": chosen_write && *write}))
+            }
+            FieldKind::Host => v.as_str().and_then(host_setting).map(Value::from).ok_or_else(wrong),
+            FieldKind::Secret => Err(format!("`{}` is a secret: it is kept in the secret store, never as a setting", self.key)),
+        }
+    }
+
+    /// What `settings.get` and the Settings page show for stored value `v` (checked with
+    /// [`Field::coerce`]): a folder's path, else `v` itself.
+    pub fn shown(&self, v: Value) -> Value {
+        match self.kind {
+            FieldKind::Folder { .. } => v.get("path").cloned().unwrap_or_else(|| Value::from("")),
+            _ => v,
         }
     }
 
@@ -765,6 +880,9 @@ impl Field {
             FieldKind::Number { .. } => "a number",
             FieldKind::Bool { .. } => "true or false",
             FieldKind::Choice { .. } => "one of the options",
+            FieldKind::Folder { .. } => "a folder {path: an absolute path without `..`, write}",
+            FieldKind::Host => "a host name (letters, digits, `-` and `.`)",
+            FieldKind::Secret => "a secret",
         }
     }
 }

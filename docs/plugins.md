@@ -88,7 +88,8 @@ the plug-in sees them. A dialog opens with the values it last ran with (see belo
 These need the host feature **`settings`**: a plug-in that uses any of them says
 `"requires": ["settings"]` (see [Compatibility](#compatibility-requires-and-version)).
 
-- **Settings** (`settings: [{key, label, type, …}]`, at most 32, the same field types as dialogs)
+- **Settings** (`settings: [{key, label, type, …}]`, at most 32, the same field types as dialogs,
+  plus `folder`, `host` and `secret`: [below](#folder-host-and-secret-settings))
   are the plug-in's own options, kept for the whole app (not per library). The plug-in's page in
   the Plug-in Manager has a Settings tab with the fields, *Save* and *Revert*; a save that fails
   keeps the values typed and says why. The plug-in reads them with `settings.get` (every key; the default
@@ -113,7 +114,7 @@ These need the host feature **`settings`**: a plug-in that uses any of them says
 
   A prepare step **can only read**, whatever the plug-in is granted: there, `metadata.setStandard`,
   `ns.set`, `settings.set`, `fs.writeText`, `fs.writeBytes`, `fs.remove`, `fs.mkdir`, `fs.rename`,
-  `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd`, `fs.copy`, `program.start` and any
+  `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd`, `fs.copy`, `secrets.set`, `secrets.delete`, `program.start` and any
   `http.request` other than `GET` or `HEAD` fail with "a prepare step can only read". The command
   itself may write as usual.
 
@@ -131,6 +132,60 @@ These need the host feature **`settings`**: a plug-in that uses any of them says
   otherwise `args` are checked against the fields as prepared (as declared after a `run` answer).
   The UI asks the prepare step once to decide what to show, and `plugin.run` asks it again, so a
   prepare step should be cheap and give the same answer for the same selection.
+
+### Folder, host and secret settings
+
+Three more setting types let the user give a plug-in what its manifest can't name in advance: the
+folder it archives to, the server it talks to, the password or API key it signs in with. They are
+for `settings` only (never a command's or destination's dialog, nor a metadata field), have no
+default, can't be `prepare`d, and only the user sets them, on the plug-in's Settings tab, each with
+buttons of its own (Save and Revert leave them alone):
+
+| Type | Needs | The user | The plug-in gets |
+|---|---|---|---|
+| `{"type": "folder", "write"?: true}` | `"folderSettings"` in `requires` | picks a folder (*Choose…*, *Clear*) | `settings.get` → the folder's path (`""` while none is chosen); the folder is **granted** as an `fs` root (written to with `write`) while it is chosen |
+| `{"type": "host"}` | `"folderSettings"` in `requires` | types a host name and presses *Allow* (*Clear* takes it back) | `settings.get` → the host (`""` while none is set); the host is **granted** as a `network` host while it is set |
+| `{"type": "secret"}` | `"secrets"` in `requires` and `"secrets": true` in the permissions | types the secret and presses *Save* (*Remove* deletes it); the tab shows only whether one is kept | nothing in `settings.get`; `secrets.get {name: <key>}` gives the value ([Secrets](#secrets)) |
+
+What is chosen in a folder or host setting is the user's grant: the Permissions tab lists it after
+the manifest's requests, marked "chosen in Settings", with *Revoke* (which clears the setting), and
+`plugin.list` → `requests` gives it as `{group, value, write?, setting: <key>, state}`.
+`plugin.revoke {id, group: "fs" | "network", value}` clears it too. A chosen folder is checked like a
+manifest's root: absolute, no `..`, and never one holding the app's settings or plug-ins (refused
+with the reason). A host is a plain DNS name (letters, digits, `-` and `.`, folded to lower case):
+no wildcard, port or scheme. The folder is kept with the `write` its field had when it was picked:
+if a later version asks to write where an earlier one only read, it is granted for reading until
+the user picks it again. Neither the plug-in (`settings.set`) nor a command (`plugin.setSettings`,
+whoever calls it) can choose one: both may only clear a folder or host (`null`), and refuse a
+secret setting outright. The control channel's clicks on these buttons change nothing and say so.
+
+### Secrets
+
+With `"secrets"` in `requires` and `"secrets": true` in the permissions (permission group
+`secrets`, asked for and allowed like any other), a plug-in keeps API keys, passwords and tokens in
+the app's secret store: the system keychain where there is one, else the encrypted credentials
+file (Settings ▸ Connections), under the service `plugin:<id>`. Secrets never go in the plug-in's
+settings file, its log, `settings.get` or `plugin.settings`.
+
+| Call | Returns |
+|---|---|
+| `secrets.get {name}` | the value, or `null` when none is kept |
+| `secrets.set {name, value}` | `null`; keeps `value` (1 byte to 16 KiB of text) under `name`, replacing one kept before |
+| `secrets.delete {name}` | whether one was kept |
+
+`name` is 1-64 characters of `A-Z a-z 0-9 . _ -`: a `secret` setting's key (what the user typed
+there) or a name of the plug-in's own (a refreshed token, say). A plug-in reaches only its own
+secrets. `secrets.set` and `secrets.delete` are writes, refused in a prepare step; all three work in
+jobs and hooks. A store that is locked or not set up fails the call with what to do ("the system
+keychain is locked; unlock it and try again", "unlock the encrypted key file with its passphrase
+(Settings → Connections)"). Every value a plug-in reads or keeps (and every value the user types for
+it) is hidden in its log as `[secret]` for the rest of the session, in the lines it logs and in the
+error a call ends with. Removing a plug-in with its data deletes the secrets of its `secret`
+settings; `keepData` keeps them.
+
+The SDK wraps them: `host::secret(name)` → `Option<String>`, `host::secret_set(name, value)`,
+`host::secret_delete(name)`; and `host::chosen_folder(key)` / `host::chosen_host(key)` read a
+folder or host setting (`None` while none is chosen).
 
 ## Permissions
 
@@ -183,6 +238,11 @@ reason. A plug-in with such a root would be able to rewrite its own grant or ano
 | `network: ["api.example.com", "*.example.org"]` | `http.request` to those hosts only. Redirects are not followed: the plug-in has to request the new URL itself, and that request is checked again. A binary body goes as `bodyBase64` (with `contentType`) instead of `body`. |
 | `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed; the file a `beforeImport` hook is asked about is lent for reading only. A program run's folder is lent to its `program.end` call for reading. With the `fsFiles` host feature, the same roots also allow `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy` ([Files](#files-fsfiles)). |
 | `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?}]` | `program.start` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission. |
+| `secrets: true` | `secrets.get {name}`, `secrets.set {name, value}`, `secrets.delete {name}`: the plug-in's own secrets in the app's secret store (see [Secrets](#secrets)). Requires `secrets`. |
+
+Besides what the manifest asks for, a plug-in gets the folders and hosts the user chose in its
+`folder` and `host` settings ([Folder, host and secret settings](#folder-host-and-secret-settings)),
+for as long as they are chosen.
 
 Every plug-in can always use its own **metadata namespace** (`ns.get {photo}`,
 `ns.set {photo, key, value}`, `ns.photos`). The namespace is stored next to the module, never in
@@ -542,7 +602,7 @@ hook that's never called, a host call that fails as an unknown method).
 
 - **The host's list** is `lcc_plugins::HOST_FEATURES`, and `plugin.list` returns it as
   `host: {abi, features}`. Everything the host had when `requires` arrived is the baseline and
-  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)). Every manifest field, permission group or host call added
+  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)). Every manifest field, permission group or host call added
   from then on gets a name there in the change that adds it, and its documentation here says
   which name to require.
 - **Names** are `[A-Za-z0-9._-]{1,64}`, at most 64, none repeated; anything else is a manifest
@@ -772,6 +832,8 @@ The manifest fields:
 | `host::program_list()` | `program.list` | nothing |
 | `host::program_start(program, args, files, bundle_id)` | `program.start` → `{run, tmpDir}` | the program in `programs` (granted by the user) |
 | `host::settings()`, `host::setting(key)`, `host::set_setting(key, value)` | `settings.get`, `settings.set {key, value}` | nothing (own settings) |
+| `host::chosen_folder(key)`, `host::chosen_host(key)` | `settings.get` (a `folder` or `host` setting) | `"folderSettings"` in `requires`; the user chooses |
+| `host::secret(name)`, `host::secret_set(name, value)`, `host::secret_delete(name)` | `secrets.get`, `secrets.set`, `secrets.delete` ([Secrets](#secrets)) | `"secrets"` in `requires`; `secrets` |
 | `host::log(line)` | `host.log` | nothing; Plug-in Manager ▸ Log |
 | `job::progress`, `job::progress_in`, `job::detail`, `job::item_done`, `job::item_failed`, `job::cancelled` | `job.*` ([Jobs](#jobs-long-commands-with-progress)) | a command with `job: true` |
 | `lcc_plugin_sdk::base64::{encode, decode}` | | |
@@ -984,7 +1046,7 @@ its key is free, such as a folder name:
 | `url` | the `.wasm` to download, `https://` only |
 | `sha256` | the file's SHA-256 in hex; a download that doesn't match isn't installed |
 | `requires` | the host features that version needs, as its manifest names them (there is no separate minimum app version); an update needing one this app lacks is shown with what's missing, and can't be installed |
-| `permissions` | the permission groups that version asks for (`catalog`, `metadataWrite`, `libraryAdd`, `pixels`, `crop`, `virtualCopy`, `network`, `fs`, `programs`), shown before the download, marked as declared by the feed |
+| `permissions` | the permission groups that version asks for (`catalog`, `metadataWrite`, `libraryAdd`, `libraryRemove`, `pixels`, `crop`, `virtualCopy`, `secrets`, `network`, `fs`, `programs`), shown before the download, marked as declared by the feed |
 | `changelog` | optional `https://` link, shown next to the note |
 | `notes` | optional short note on what's new: plain text, at most 280 characters (cut on a word boundary with "…"); markup and links show as the text they are |
 

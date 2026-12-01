@@ -465,3 +465,59 @@ fn hostile_fs_files_requests_never_panic() {
     assert!(stray.is_empty(), "{stray:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A store answering the `secrets.*` calls from memory.
+#[derive(Default)]
+struct MemorySecrets(std::collections::BTreeMap<String, String>);
+
+impl lcc_plugins::HostApi for MemorySecrets {
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<serde_json::Value, String> {
+        Ok(match &req.op {
+            lcc_plugins::SecretOp::Get => self.0.get(&req.name).map_or(serde_json::Value::Null, |v| json!(v)),
+            lcc_plugins::SecretOp::Set(v) => {
+                self.0.insert(req.name.clone(), v.clone());
+                serde_json::Value::Null
+            }
+            lcc_plugins::SecretOp::Delete => json!(self.0.remove(&req.name).is_some()),
+        })
+    }
+}
+
+/// Hostile `secrets.*` and `settings.*` requests (mutated names, values and keys of folder, host
+/// and secret settings) are errors or answers, never a panic, and never choose a folder or host.
+#[test]
+fn hostile_secrets_and_settings_requests_never_panic() {
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["secrets", "folderSettings", "settings"],
+        "permissions": {"secrets": true},
+        "settings": [{"key": "archive", "label": "Archive", "type": "folder", "write": true}, {"key": "server", "label": "Server", "type": "host"},
+            {"key": "password", "label": "Password", "type": "secret"}],
+        "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let seeds: Vec<String> = [
+        json!({"method": "secrets.get", "params": {"name": "token"}}),
+        json!({"method": "secrets.set", "params": {"name": "token", "value": "abcd1234"}}),
+        json!({"method": "secrets.delete", "params": {"name": "token"}}),
+        json!({"method": "settings.set", "params": {"key": "archive", "value": {"path": "/", "write": true}}}),
+        json!({"method": "settings.set", "params": {"key": "server", "value": "example.com"}}),
+        json!({"method": "settings.set", "params": {"key": "password", "value": "x"}}),
+        json!({"method": "settings.get"}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect();
+    let seeds: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    lcc_fuzzkit::run_json("plugins.secrets", &seeds, 300, |req| {
+        if req.len() > 4000 {
+            return;
+        }
+        let mut m = Manager::in_memory();
+        m.set_limits(limits());
+        let grant = Permissions { secrets: true, ..Default::default() };
+        if m.install_bytes_by_user(&forwarding(&manifest, req), Some(grant), false).is_err() {
+            return;
+        }
+        let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut MemorySecrets::default());
+        let p = m.get("test.plugin").unwrap().effective();
+        assert!(p.fs.is_empty() && p.network.is_empty(), "a plug-in chose for itself: {p:?}");
+    });
+}

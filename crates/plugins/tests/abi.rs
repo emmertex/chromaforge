@@ -1066,3 +1066,262 @@ fn fs_copy_in_a_job_reports_bytes_and_stops_on_cancel() {
     assert!(!root.join("b.bin").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A secret store in memory, keyed by (service, name), for the `secrets.*` calls; `fail`: every
+/// call fails as a locked keychain does.
+#[derive(Default)]
+struct Secrets {
+    kept: std::collections::BTreeMap<(String, String), String>,
+    calls: usize,
+    fail: bool,
+}
+
+impl lcc_plugins::HostApi for Secrets {
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<Value, String> {
+        self.calls += 1;
+        if self.fail {
+            return Err("the system keychain is locked; unlock it and try again".into());
+        }
+        let k = (req.service(), req.name.clone());
+        Ok(match &req.op {
+            lcc_plugins::SecretOp::Get => self.kept.get(&k).map_or(Value::Null, |v| json!(v)),
+            lcc_plugins::SecretOp::Set(v) => {
+                self.kept.insert(k, v.clone());
+                Value::Null
+            }
+            lcc_plugins::SecretOp::Delete => json!(self.kept.remove(&k).is_some()),
+        })
+    }
+}
+
+/// A plug-in asking for `secrets` (and `extra` manifest fields), whose command sends `requests`
+/// and logs each reply.
+fn secrets_plugin(extra: Value, requests: &[Value]) -> Vec<u8> {
+    let mut manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["secrets", "folderSettings", "fsFiles"],
+        "permissions": {"secrets": true}, "commands": [{"id": "go", "label": "Go"}]});
+    if let (Some(m), Some(e)) = (manifest.as_object_mut(), extra.as_object()) {
+        m.extend(e.clone());
+    }
+    fs_module(&manifest.to_string(), requests)
+}
+
+/// The replies the plug-in logged, in order.
+fn replies(m: &Manager) -> Vec<Value> {
+    m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn secrets_grant() -> Permissions {
+    Permissions { secrets: true, ..Default::default() }
+}
+
+/// secrets.set / get / delete reach the store under the plug-in's own service, and no value it
+/// handled shows in its log.
+#[test]
+fn secrets_are_kept_in_the_store_and_hidden_in_the_log() {
+    let mut m = Manager::in_memory();
+    let calls = [
+        json!({"method": "secrets.set", "params": {"name": "token", "value": "s3cr3t-value"}}),
+        json!({"method": "secrets.get", "params": {"name": "token"}}),
+        json!({"method": "secrets.get", "params": {"name": "other"}}),
+        json!({"method": "secrets.delete", "params": {"name": "token"}}),
+        json!({"method": "secrets.delete", "params": {"name": "token"}}),
+        json!({"method": "secrets.get", "params": {"name": "token"}}),
+    ];
+    m.install_bytes_by_user(&secrets_plugin(json!({}), &calls), Some(secrets_grant()), false).unwrap();
+    let mut store = Secrets::default();
+    store.kept.insert(("plugin:another.plugin".into(), "token".into()), "theirs".into());
+    m.run_command("test.plugin", "go", &json!({}), &[], &mut store).unwrap();
+    let r = replies(&m);
+    assert_eq!(r.len(), 6, "{r:?}");
+    assert_eq!(r[0]["ok"], Value::Null);
+    assert_eq!(r[1]["ok"], "[secret]", "the value it read is hidden in its log");
+    assert_eq!(r[2]["ok"], Value::Null, "never set");
+    assert_eq!((&r[3]["ok"], &r[4]["ok"], &r[5]["ok"]), (&json!(true), &json!(false), &Value::Null));
+    let log = m.get("test.plugin").unwrap().log.iter().cloned().collect::<Vec<_>>().join("\n");
+    assert!(!log.contains("s3cr3t-value"), "{log}");
+    assert_eq!(store.kept.len(), 1, "another plug-in's secret is untouched: {:?}", store.kept.keys());
+}
+
+/// Without the `secrets` grant nothing reaches the store; a store that can't answer is an error
+/// saying what to do.
+#[test]
+fn secrets_need_the_grant_and_a_reachable_store() {
+    let calls = [json!({"method": "secrets.get", "params": {"name": "token"}})];
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&secrets_plugin(json!({}), &calls), None, false).unwrap();
+    let mut store = Secrets::default();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut store);
+    let r = replies(&m);
+    assert!(r[0]["error"].as_str().is_some_and(|e| e.contains("secrets")), "{r:?}");
+    assert_eq!(store.calls, 0);
+
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&secrets_plugin(json!({}), &calls), Some(secrets_grant()), false).unwrap();
+    let mut locked = Secrets { fail: true, ..Default::default() };
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut locked);
+    let r = replies(&m);
+    assert!(r[0]["error"].as_str().is_some_and(|e| e.contains("secrets.get token") && e.contains("unlock")), "{r:?}");
+}
+
+/// Hostile `secrets.*` requests are errors before the store is asked.
+#[test]
+fn hostile_secrets_requests_are_errors() {
+    let long = "n".repeat(65);
+    let cases = [
+        json!({"method": "secrets.get", "params": {}}),
+        json!({"method": "secrets.get", "params": {"name": ""}}),
+        json!({"method": "secrets.get", "params": {"name": "../etc"}}),
+        json!({"method": "secrets.get", "params": {"name": long}}),
+        json!({"method": "secrets.get", "params": {"name": 7}}),
+        json!({"method": "secrets.get", "params": "token"}),
+        json!({"method": "secrets.set", "params": {"name": "t"}}),
+        json!({"method": "secrets.set", "params": {"name": "t", "value": ""}}),
+        json!({"method": "secrets.set", "params": {"name": "t", "value": 12}}),
+        json!({"method": "secrets.set", "params": {"name": "t", "value": null}}),
+        json!({"method": "secrets.delete", "params": {"name": "a b"}}),
+    ];
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&secrets_plugin(json!({}), &cases), Some(secrets_grant()), false).unwrap();
+    let mut store = Secrets::default();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut store);
+    let r = replies(&m);
+    assert_eq!(r.len(), cases.len(), "{r:?}");
+    assert!(r.iter().all(|r| r["error"].is_string()), "{r:?}");
+    assert_eq!(store.calls, 0);
+    // a value past the cap, from a module of its own (it doesn't fit the test slots)
+    let big = json!({"method": "secrets.set", "params": {"name": "t", "value": "x".repeat(lcc_plugins::MAX_SECRET_BYTES + 1)}}).to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["secrets"],
+        "permissions": {"secrets": true}, "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let handle = format!(
+        "(local.set $n (call $call (i32.const 8192) (i32.const {len})))
+         (call $response (i32.const 65536))
+         (i64.or (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 32)) (i64.const 65536))",
+        len = big.len()
+    );
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&module(&manifest, 1, &handle, "", &big), Some(secrets_grant()), false).unwrap();
+    let e = m.run_command("test.plugin", "go", &json!({}), &[], &mut store).unwrap_err();
+    assert!(e.to_string().contains("at most"), "{e}");
+    assert_eq!(store.calls, 0);
+}
+
+/// A folder the user picks in a `folder` setting is granted while chosen: the plug-in reads and
+/// writes in it, `settings.get` gives its path, the Permissions list shows it, and revoking it
+/// clears the choice. The plug-in can't choose one itself.
+#[test]
+fn a_chosen_folder_is_granted_while_chosen() {
+    let root = fs_root("chosen");
+    std::fs::write(root.join("in.txt"), b"hello").unwrap();
+    let f = path_in(&root, "in.txt");
+    let calls = [
+        json!({"method": "fs.readText", "params": {"path": f}}),
+        json!({"method": "fs.writeText", "params": {"path": path_in(&root, "out.txt"), "text": "x"}}),
+        json!({"method": "settings.get"}),
+        json!({"method": "settings.set", "params": {"key": "archive", "value": {"path": "/", "write": true}}}),
+        json!({"method": "settings.set", "params": {"key": "archive", "value": "/"}}),
+        json!({"method": "settings.set", "params": {"key": "server", "value": "evil.example"}}),
+        json!({"method": "settings.set", "params": {"key": "password", "value": "x"}}),
+    ];
+    let settings = json!({"settings": [
+        {"key": "archive", "label": "Archive", "type": "folder", "write": true},
+        {"key": "server", "label": "Server", "type": "host"},
+        {"key": "password", "label": "Password", "type": "secret"}]});
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&secrets_plugin(settings, &calls), None, false).unwrap();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+    let before = replies(&m);
+    assert_eq!(before.len(), calls.len(), "{before:?}");
+    assert!(before[0]["error"].is_string() && before[1]["error"].is_string(), "nothing chosen, nothing granted: {before:?}");
+    assert_eq!(before[2]["ok"], json!({"archive": "", "server": ""}), "a secret is never a setting");
+    assert!(before[3..].iter().all(|r| r["error"].is_string()), "only the user chooses: {before:?}");
+
+    // the user picks the folder and a host
+    let g = m.set_chosen_by_user("test.plugin", "archive", Some(&root.display().to_string())).unwrap();
+    assert_eq!(g.fs, vec![lcc_plugins::FsRoot { path: root.display().to_string(), write: true }]);
+    let g = m.set_chosen_by_user("test.plugin", "server", Some("API.Example.com")).unwrap();
+    assert_eq!(g.network, vec!["api.example.com".to_string()]);
+    let rows = m.get("test.plugin").unwrap().requests();
+    assert!(rows.iter().any(|r| r["setting"] == "archive" && r["state"] == "allowed" && r["write"] == true), "{rows:?}");
+    assert!(rows.iter().any(|r| r["setting"] == "server" && r["value"] == "api.example.com"), "{rows:?}");
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+    let after = replies(&m).split_off(before.len());
+    assert_eq!(after[0]["ok"], "hello", "{after:?}");
+    assert_eq!(after[1]["ok"], Value::Null, "{after:?}");
+    assert_eq!(after[2]["ok"], json!({"archive": root.display().to_string(), "server": "api.example.com"}));
+    assert!(after[3..].iter().all(|r| r["error"].is_string()), "{after:?}");
+    assert_eq!(std::fs::read(root.join("out.txt")).unwrap(), b"x");
+
+    // revoking the folder clears the choice; clearing the host takes it back too
+    let g = m.revoke("test.plugin", &lcc_plugins::Request::value(lcc_plugins::Group::Fs, root.display().to_string())).unwrap();
+    assert!(g.fs.is_empty() && g.network == vec!["api.example.com".to_string()], "{g:?}");
+    assert_eq!(m.set_chosen_by_user("test.plugin", "server", None).unwrap(), Permissions::default());
+    assert!(m.get("test.plugin").unwrap().requests().iter().all(|r| r.get("setting").is_none()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What the user picks is checked: a folder must be absolute without `..` and may not hold the
+/// app's settings or plug-ins; a host is a plain host name; only folder and host settings take one.
+#[test]
+fn hostile_choices_are_refused() {
+    let settings = json!({"settings": [
+        {"key": "archive", "label": "Archive", "type": "folder"},
+        {"key": "server", "label": "Server", "type": "host"},
+        {"key": "password", "label": "Password", "type": "secret"},
+        {"key": "name", "label": "Name", "type": "text"}]});
+    let dir = std::env::temp_dir().join(format!("lcc-plugins-choices-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("settings")).unwrap();
+    let mut m = Manager::open(&dir.join("plugins")).unwrap();
+    m.set_protected(vec![dir.join("settings")]);
+    m.install_bytes_by_user(&secrets_plugin(settings, &[]), None, false).unwrap();
+    let bad: Vec<(&str, String)> = vec![
+        ("archive", "relative/dir".into()),
+        ("archive", format!("{}/../x", dir.display())),
+        ("archive", dir.display().to_string()),
+        ("archive", dir.join("plugins").join("x").display().to_string()),
+        ("archive", format!("/{}", "a".repeat(5000))),
+        ("archive", "/a\u{0}b".into()),
+        ("server", "*.example.com".into()),
+        ("server", "example.com:443".into()),
+        ("server", "https://example.com".into()),
+        ("server", "a..b".into()),
+        ("server", "x".repeat(300)),
+        ("password", "/tmp".into()),
+        ("name", "/tmp".into()),
+        ("nothing", "/tmp".into()),
+    ];
+    for (k, v) in &bad {
+        assert!(m.set_chosen_by_user("test.plugin", k, Some(v)).is_err(), "{k} = {v:?}");
+    }
+    assert_eq!(m.get("test.plugin").unwrap().effective(), Permissions::default());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Folder, host and secret fields are for settings only, need their host features (and a secret
+/// the `secrets` permission), and are never `prepare`d.
+#[test]
+fn settings_kinds_are_checked_in_the_manifest() {
+    let base = |requires: Value, permissions: Value, extra: Value| {
+        let mut m = json!({"id": "t.kinds", "name": "Kinds", "version": "1.0.0", "requires": requires, "permissions": permissions});
+        if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        lcc_plugins::Manifest::parse(m.to_string().as_bytes())
+    };
+    let all = json!(["folderSettings", "secrets", "settings"]);
+    let ok = json!({"settings": [{"key": "f", "label": "F", "type": "folder", "write": true}, {"key": "h", "label": "H", "type": "host"},
+        {"key": "s", "label": "S", "type": "secret"}]});
+    assert!(base(all.clone(), json!({"secrets": true}), ok.clone()).is_ok());
+    assert!(base(json!(["secrets"]), json!({"secrets": true}), ok.clone()).is_err(), "folder needs folderSettings");
+    assert!(base(json!(["folderSettings"]), json!({"secrets": true}), ok.clone()).is_err(), "secret needs secrets");
+    assert!(base(all.clone(), json!({}), ok).is_err(), "secret needs the permission");
+    for bad in [
+        json!({"settings": [{"key": "f", "label": "F", "type": "folder", "prepare": true}]}),
+        json!({"commands": [{"id": "go", "label": "Go", "dialog": [{"key": "f", "label": "F", "type": "folder"}]}]}),
+        json!({"exportDestinations": [{"id": "d", "name": "D", "dialog": [{"key": "h", "label": "H", "type": "host"}]}]}),
+        json!({"metadataFields": [{"key": "s", "label": "S", "type": "secret"}]}),
+    ] {
+        assert!(base(all.clone(), json!({"secrets": true}), bad.clone()).is_err(), "{bad}");
+    }
+}

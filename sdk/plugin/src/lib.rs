@@ -391,6 +391,36 @@ pub mod host {
         call("settings.set", json!({"key": key, "value": value}))
     }
 
+    /// The folder the user chose in `folder` setting `key` (needs `"folderSettings"` in `requires`),
+    /// `None` while none is chosen. The folder is granted to this plug-in while it is chosen.
+    pub fn chosen_folder(key: &str) -> Option<String> {
+        setting(key).as_str().filter(|s| !s.is_empty()).map(str::to_string)
+    }
+
+    /// The host the user chose in `host` setting `key` (`"folderSettings"`), `None` while none is
+    /// set. The host is granted to this plug-in while it is chosen.
+    pub fn chosen_host(key: &str) -> Option<String> {
+        chosen_folder(key)
+    }
+
+    /// This plug-in's secret `name` (a `secret` setting's key, or a name it keeps one under with
+    /// [`secret_set`]), `None` when none is kept. Needs `"secrets"` in `requires` and
+    /// `"secrets": true` in the permissions; the host hides the value in this plug-in's log.
+    pub fn secret(name: &str) -> Result<Option<String>, String> {
+        call("secrets.get", json!({"name": name})).map(|v| v.as_str().map(str::to_string))
+    }
+
+    /// Keeps secret `name` (a refreshed token, say) in the app's secret store, replacing one kept
+    /// before. At most 16 KiB.
+    pub fn secret_set(name: &str, value: &str) -> Result<(), String> {
+        call("secrets.set", json!({"name": name, "value": value})).map(|_| ())
+    }
+
+    /// Deletes secret `name`; `true` when one was kept.
+    pub fn secret_delete(name: &str) -> Result<bool, String> {
+        call("secrets.delete", json!({"name": name})).map(|v| v.as_bool().unwrap_or(false))
+    }
+
     pub fn read_text(path: &str) -> Result<String, String> {
         call("fs.readText", json!({"path": path})).map(|v| v.as_str().unwrap_or_default().to_string())
     }

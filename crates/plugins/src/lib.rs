@@ -44,7 +44,10 @@ mod store;
 pub mod updates;
 
 pub use about::About;
-pub use context::{COPY_TICK, CopyRequest, HostApi, JobReporter, JobUnit, NoHost, PIXELS_DEFAULT_EDGE, PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, Unwatched};
+pub use context::{
+    COPY_TICK, CopyRequest, HostApi, JobReporter, JobUnit, MAX_SECRET_BYTES, NoHost, PIXELS_DEFAULT_EDGE, PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, SecretOp,
+    SecretRequest, Unwatched, secret_service,
+};
 pub use manager::{
     Begun, Denial, Failed, Installed, LastCheck, Manager, PendingCall, Pin, Prepared, RequestState, SettingsView, SignerAnswer, UpdateCheck,
     duplicate_error, read_module,
@@ -114,6 +117,20 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// `text` with each of `secrets` (values a plug-in handled) replaced by `[secret]`, longest first so
+/// one secret inside another doesn't leave a piece showing.
+pub fn redact(text: &str, secrets: &[String]) -> String {
+    let mut sorted: Vec<&String> = secrets.iter().filter(|s| !s.is_empty()).collect();
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut out = text.to_string();
+    for s in sorted {
+        if out.contains(s.as_str()) {
+            out = out.replace(s.as_str(), "[secret]");
+        }
+    }
+    out
+}
 
 /// "needs `a` and `b`, which this version of the app doesn't have".
 fn missing_message(missing: &[String]) -> String {

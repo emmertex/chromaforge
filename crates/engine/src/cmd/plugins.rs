@@ -190,10 +190,41 @@ impl HostApi for SessionHost<'_> {
     fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> std::result::Result<u64, String> {
         super::plugin_fs::copy_file(req, tick)
     }
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> std::result::Result<Value, String> {
+        super::plugin_secrets::run(self.0, req)
+    }
 }
 
 pub(crate) fn plugin_err(cmd: &str, e: lcc_plugins::Error) -> crate::EngineError {
     bad(cmd, e.to_string())
+}
+
+/// The keys of plug-in `id`'s `secret` settings.
+pub(super) fn secret_keys(id: &str) -> Vec<String> {
+    with_manager(|m| Ok(m.secret_keys(id))).unwrap_or_default()
+}
+
+/// Adds `line` to plug-in `id`'s log.
+pub(super) fn plugin_log(id: &str, line: &str) {
+    let _ = with_manager(|m| {
+        m.log_line(id, line.to_string());
+        Ok(())
+    });
+}
+
+/// Notes a secret the user typed for plug-in `id`: its log hides it.
+pub(super) fn note_secret(id: &str, value: &str) {
+    let _ = with_manager(|m| {
+        m.note_secret(id, value);
+        Ok(())
+    });
+}
+
+/// The user's choice for plug-in `id`'s `folder` / `host` setting `key` ([`Manager::set_chosen_by_user`]).
+pub(super) fn choose(id: &str, key: &str, value: Option<&str>) -> std::result::Result<Permissions, lcc_plugins::Error> {
+    let mut g = manager();
+    let m = g.get_or_insert_with(Manager::in_memory);
+    m.set_chosen_by_user(id, key, value)
 }
 
 fn id_param<'a>(p: &'a Value, cmd: &str) -> Result<&'a str> {
@@ -666,7 +697,7 @@ fn uninstall(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let lib = s.plugin_library.clone();
     let filter_files = crate::filter_plugins::sources();
-    with_library(&lib, |m| {
+    let secrets = with_library(&lib, |m| {
         // a pixel filter's module fails to load here too: it's only removed through the filter registry
         if m.failed.iter().any(|f| f.id == id && filter_files.contains(&f.file)) {
             return Err(bad(C, format!("{id:?} is a pixel filter module, not a plug-in; remove it by its filter id")));
@@ -679,8 +710,11 @@ fn uninstall(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(f) = filter_row {
             return Err(bad(C, format!("{} is a pixel filter module with the id {id:?}; remove that file first (by `file`)", f.file)));
         }
-        m.uninstall_with(id, keep_data).map(|_| Value::Null).map_err(|e| plugin_err(C, e))
+        // its secrets go with its data (the store isn't the plug-in folder: removed here)
+        let secrets = if keep_data { Vec::new() } else { m.secret_keys(id) };
+        m.uninstall_with(id, keep_data).map(|_| secrets).map_err(|e| plugin_err(C, e))
     })?;
+    super::plugin_secrets::forget(s, id, &secrets);
     sync_fields(s);
     Ok(Value::Null)
 }
@@ -923,10 +957,31 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     let id = id_param(p, C)?;
     let lib = s.plugin_library.clone();
     let mut host = SessionHost(s);
-    with_library(&lib, |m| {
+    let mut v = with_library(&lib, |m| {
         let lcc_plugins::SettingsView { fields, values, error } = m.settings(id, &mut host).map_err(|e| plugin_err(C, e))?;
         Ok(json!({"id": id, "fields": fields_with_values(&fields, &values), "values": values, "error": error}))
-    })
+    })?;
+    // a secret setting says whether one is kept, never what it is
+    let keys: Vec<String> = v["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["type"] == "secret")
+        .filter_map(|f| f["key"].as_str().map(str::to_string))
+        .collect();
+    if !keys.is_empty() {
+        let stored = super::plugin_secrets::stored(s, id, &keys);
+        for f in v["fields"].as_array_mut().into_iter().flatten().filter(|f| f["type"] == "secret") {
+            match &stored {
+                Ok(m) => f["stored"] = m.get(f["key"].as_str().unwrap_or_default()).cloned().unwrap_or(Value::Null),
+                Err(e) => {
+                    f["stored"] = Value::Null;
+                    f["storeError"] = json!(e);
+                }
+            }
+        }
+    }
+    Ok(v)
 }
 
 fn set_settings(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1483,6 +1538,9 @@ pub(super) enum Relayed {
     /// starts it ([`super::plugin_programs::start`]) and answers at once (the run is watched on
     /// its own thread; `program.end` comes there later).
     StartProgram(std::sync::Arc<std::sync::Mutex<Option<lcc_plugins::StartRequest>>>),
+    /// `secrets.get` / `secrets.set` / `secrets.delete`, already checked: the session's secret
+    /// store ([`super::plugin_secrets::run`]). Not tied to the library open.
+    Secret(lcc_plugins::SecretRequest),
 }
 
 /// [`Relayed::Pixels`]'s parameters, and back.
@@ -1536,6 +1594,11 @@ impl HostRequest {
         if self.state.compare_exchange(WAITING, TAKEN, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
+        // secrets are the plug-in's, whatever library is open
+        if let Relayed::Secret(req) = &self.method {
+            let _ = self.reply.send(super::plugin_secrets::run(s, req));
+            return;
+        }
         if self.library != s.library_generation() {
             // another library was opened since the plug-in's call began: the same numbers name
             // other photos there, so nothing is read or written
@@ -1558,6 +1621,7 @@ impl HostRequest {
                     None => Err("program.start: already answered".into()),
                 }
             }
+            Relayed::Secret(req) => host.secret(req),
         };
         let _ = self.reply.send(r);
     }
@@ -1676,6 +1740,9 @@ impl HostApi for RelayHost {
     fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> std::result::Result<u64, String> {
         super::plugin_fs::copy_file(req, tick)
     }
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> std::result::Result<Value, String> {
+        self.ask(Relayed::Secret(req.clone()), &Value::Null)
+    }
 }
 
 /// A host for plug-in calls of session `s` on a worker, and where its requests arrive for the
@@ -1737,6 +1804,9 @@ impl HostApi for HookSession<'_> {
     }
     fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> std::result::Result<u64, String> {
         self.0.copy_file(req, tick)
+    }
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> std::result::Result<Value, String> {
+        self.0.secret(req)
     }
 }
 
@@ -1950,14 +2020,14 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "plugin.update", "Update Plug-in", [], None, "{id, acceptUndeclared?: bool = false}: downloads the version the last check found (plugin.list → updates.offer) and installs it as plugin.install does (its grant kept, cut back to what it asks for; new permissions not granted; the version replaced kept for plugin.rollback). Refused, installing nothing: no update found, one needing host features this version lacks, a file over the install size limit, whose SHA-256 isn't the feed's, that isn't stamped, is another plug-in or version than offered, or isn't signed by the pinned author key. A file whose manifest asks for permission groups the feed didn't declare installs nothing and gives {updated: false, reason, undeclared: [groups], requests: [{group, value?}]: what it asks for that the installed version doesn't}, until called again with acceptUndeclared: true. It waits for the download (at most 5 minutes); the Plug-in Manager runs it on a worker → {updated: true, plugin}", always, update),
         cmd!(query "plugin.enable", "Enable Plug-in", [], None, "{id, enabled?: bool = true}", always, enable),
         cmd!(query "plugin.grant", "Set Plug-in Permissions", [], None, "{id, grant}: replaces the grant with one that may repeat or leave out what is granted (revoking what it leaves out), never add to it: a permission, host, folder (or its write), program or wider program entry the plug-in doesn't have is an error and changes nothing. Only the user allows, when the plug-in asks or in the Plug-in Manager → granted", always, set_grant),
-        cmd!(query "plugin.revoke", "Revoke Plug-in Permission", [], None, "{id, group: catalog|metadataWrite|libraryAdd|pixels|crop|virtualCopy|network|fs|programs, value?: the host, folder or program id (none: all of the group)}: takes back one permission; the plug-in may ask for it again → granted", always, revoke),
+        cmd!(query "plugin.revoke", "Revoke Plug-in Permission", [], None, "{id, group: catalog|metadataWrite|libraryAdd|libraryRemove|pixels|crop|virtualCopy|secrets|network|fs|programs, value?: the host, folder or program id (none: all of the group)}: takes back one permission; the plug-in may ask for it again. A folder or host chosen in one of its settings is cleared there → granted", always, revoke),
         cmd!(query "plugin.picture", "Plug-in Picture", [], None, "{id, picture?: header|icon (header), theme?: dark|light (dark)}: a plug-in's or pixel filter's own picture: its header for that interface theme, or its icon (the manifest's `header` and `icon`) → {svg: SVG text | null}", always, picture),
         cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [lines]", always, log),
         cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),
         cmd!(query "plugin.prepare", "Prepare Plug-in Command", [], None, "{plugin, command, ids?, source?: {kind: album|smartAlbum|folder|allPhotos|other, id?, name?, path?} (default: the Library source shown)}: asks a command with `prepare` how to run on ids / the selection (others: their dialog as declared) → {dialog: [field + value], error: why the plug-in's own options are missing | null} | {run: args} | {message}; runs nothing", always, prepare),
         cmd!(query "plugin.run", "Run Plug-in Command", [], None, "{plugin, command, args?: dialog values, ids?, source?: as plugin.prepare, wait?: a job runs to its end}: runs a plug-in menu command on ids / the selection, telling it the Library source it was started from (`source`, default: the one shown) → its result; args given are remembered for its dialog. A command with `prepare` is asked first: a message → {message, ran: false} and nothing runs; its own args are used when `args` is missing; args are checked against its dialog as prepared. A job (a command with `job`) runs on a worker with a row in the activity stack and returns at once → {job: its activity id (activity.list, activity.cancel), running: true, plugin, command}; with `wait: true` it runs here to its end → its result (a cancelled job is an error). Headless sessions answer a job's catalog reads only with `wait`", always, run),
-        cmd!(query "plugin.settings", "Plug-in Settings", [], None, "{id} → {id, fields: [field + value], values: {key: value}, error: why the plug-in's own options are missing | null}; kept for the whole app, defaults for what was never set", always, settings),
-        cmd!(query "plugin.setSettings", "Set Plug-in Settings", [], None, "{id, values: {key: value (null: the default)}}: each value checked against its field (numbers clamped); an unknown key or a value that doesn't fit changes nothing → {id, values}", always, set_settings),
+        cmd!(query "plugin.settings", "Plug-in Settings", [], None, "{id} → {id, fields: [field + value], values: {key: value}, error: why the plug-in's own options are missing | null}; kept for the whole app, defaults for what was never set. A folder setting's value is its path, a host setting's the host (\"\": none chosen); a secret setting has no value, only stored: whether one is kept (null with storeError when the secret store can't say)", always, settings),
+        cmd!(query "plugin.setSettings", "Set Plug-in Settings", [], None, "{id, values: {key: value (null: the default)}}: each value checked against its field (numbers clamped); an unknown key or a value that doesn't fit changes nothing. Folder and host settings are chosen by the user on the plug-in's Settings page (null clears one), secrets are typed there → {id, values}", always, set_settings),
         cmd!(query "plugin.suggestMetadata", "Suggest Metadata (Plug-ins)", [], None, "{ids?}: asks metadata providers about the photos → [{plugin, ok: {suggestions}} | {plugin, error}]; writes nothing", always, suggest),
         cmd!(query "plugin.postExport", "Run Export Hooks", [], None, "{files: [{path, photo?}]}: runs plug-in export post-process hooks on exported files → [{plugin, ok|error}]", always, post_export),
         cmd!(query "plugin.exportDestinations", "Plug-in Export Destinations", [], None, "{} → [{plugin, pluginName, destination, name, dialog, values: what its dialog opens with}] of enabled plug-ins; pass one as app.export {pluginDestination: {plugin, destination, args}} (args are remembered)", always, destinations),

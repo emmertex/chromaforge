@@ -20,6 +20,7 @@
 //! | `fs.mkdir`, `fs.rename` | a writable root (never a lent file) | std::fs                         |
 //! | `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd` | as `fs.writeText` | [`crate::safe_io::ChunkedWrite`] |
 //! | `fs.copy`             | `from` as `fs.readText`, `to` as `fs.writeText` | [`HostApi::copy_file`] |
+//! | `secrets.get`, `secrets.set`, `secrets.delete` | `secrets` | [`HostApi::secret`], the plug-in's own secrets only |
 //! | `http.request`        | the URL's host in `network` | `lcc-net` (native only)                 |
 //! | `program.list`        | none (declared programs only) | [`HostApi::find_program`]             |
 //! | `program.start`       | the program in `programs`   | [`HostApi::start_program`] (native only; not in a job) |
@@ -56,6 +57,69 @@ pub const MAX_COPY_NAME: usize = 256;
 pub const MAX_OPEN_WRITES: usize = 16;
 /// How often `fs.copy` reports its bytes to the job's row and looks at its cancel.
 pub const COPY_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+/// Longest secret value `secrets.set` keeps, in bytes.
+pub const MAX_SECRET_BYTES: usize = 16 * 1024;
+/// Most secret values a plug-in's log hides ([`crate::redact`]); the oldest goes first.
+pub const MAX_SEEN_SECRETS: usize = 64;
+/// Shortest secret value its log hides: a shorter one would hide ordinary words.
+pub const MIN_REDACTED_BYTES: usize = 4;
+
+/// What a `secrets.*` call asks of the app's secret store ([`HostApi::secret`]).
+#[derive(Clone, PartialEq, Eq)]
+pub enum SecretOp {
+    Get,
+    Set(String),
+    Delete,
+}
+
+/// A `secrets.*` call: plug-in `plugin`'s secret `name` (checked: 1-64 characters of
+/// `A-Z a-z 0-9 . _ -`), kept under the store key `("plugin:<plugin>", name)`
+/// ([`SecretRequest::service`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretRequest {
+    pub plugin: String,
+    pub name: String,
+    pub op: SecretOp,
+}
+
+impl SecretRequest {
+    /// The service the store keeps the plug-in's secrets under: `plugin:<id>`.
+    pub fn service(&self) -> String {
+        secret_service(&self.plugin)
+    }
+}
+
+/// The service plug-in `id`'s secrets are kept under in the app's secret store: `plugin:<id>`.
+pub fn secret_service(id: &str) -> String {
+    format!("plugin:{id}")
+}
+
+// never shows the value
+impl std::fmt::Debug for SecretRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let op = match self.op {
+            SecretOp::Get => "get",
+            SecretOp::Set(_) => "set",
+            SecretOp::Delete => "delete",
+        };
+        write!(f, "SecretRequest({op} {}/{})", self.plugin, self.name)
+    }
+}
+
+/// Notes `value` in a plug-in's secrets seen ([`MAX_SEEN_SECRETS`], from [`MIN_REDACTED_BYTES`]).
+pub(crate) fn remember_secret(seen: &Mutex<Vec<String>>, value: &str) {
+    if value.len() < MIN_REDACTED_BYTES {
+        return;
+    }
+    let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    if seen.iter().any(|s| s == value) {
+        return;
+    }
+    if seen.len() >= MAX_SEEN_SECRETS {
+        seen.remove(0);
+    }
+    seen.push(value.to_string());
+}
 
 /// What `fs.copy` asks the host to copy ([`HostApi::copy_file`]); both paths are checked against the
 /// plug-in's roots already, `from` is a regular file and `to` is free (or `overwrite`).
@@ -147,6 +211,15 @@ pub trait HostApi {
     fn copy_file(&mut self, req: &CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
         let _ = (req, tick);
         Err("fs.copy: not available here".into())
+    }
+
+    /// The plug-in's secret store, for `secrets.*` ([`SecretRequest`], already checked): `Get` →
+    /// the value, or null when none is kept; `Set` → null; `Delete` → whether one was there. A
+    /// store that is locked or missing is an error saying what to do (unlock it, or set up the
+    /// encrypted credentials file in Settings).
+    fn secret(&mut self, req: &SecretRequest) -> Result<Value, String> {
+        let _ = req;
+        Err("secrets: no secret store is available here".into())
     }
 }
 
@@ -240,6 +313,8 @@ pub(crate) struct CallContext<'a> {
     /// Time spent in host work that doesn't count against the call's wall-clock budget (`fs.copy`)
     /// since the runtime last took it.
     pub paused: std::time::Duration,
+    /// Secret values the plug-in handled ([`remember_secret`]): its log hides them.
+    pub seen_secrets: &'a Mutex<Vec<String>>,
 }
 
 /// Whether host call `method` with `p` changes something: refused in a read-only call.
@@ -261,6 +336,8 @@ fn writes(method: &str, p: &Value) -> bool {
         | "fs.writeChunk"
         | "fs.writeEnd"
         | "fs.copy"
+        | "secrets.set"
+        | "secrets.delete"
         | "program.start" => true,
         // a request that may change something on the server
         "http.request" => {
@@ -486,6 +563,10 @@ impl CallContext<'_> {
             "settings.set" => {
                 let key = str_arg(p, "key")?;
                 let f = self.fields.iter().find(|f| f.key == key).ok_or_else(|| format!("no setting {key:?} in the manifest"))?;
+                // a chosen folder or host is granted: only the user chooses one (clearing is fine)
+                if f.settings_only() && (p.get("value").is_some_and(|v| !v.is_null()) || f.kind == crate::FieldKind::Secret) {
+                    return Err(format!("settings.set: {key:?} is {}", crate::manager::user_only(f)));
+                }
                 let v = match p.get("value") {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(f.coerce(v)?),
@@ -549,6 +630,7 @@ impl CallContext<'_> {
                 self.fs_files(method, p)
             }
             "fs.copy" => self.fs_copy(p),
+            "secrets.get" | "secrets.set" | "secrets.delete" => self.secrets(method, p),
             "http.request" => self.http(p),
             "program.list" => Ok(self.program_list()),
             "program.start" => {
@@ -663,6 +745,36 @@ impl CallContext<'_> {
             }
             _ => Err(format!("unknown host method {method:?}")),
         }
+    }
+
+    /// `secrets.get {name}` → the value or null, `secrets.set {name, value}`, `secrets.delete
+    /// {name}` → whether one was kept: the plug-in's own secrets in the app's secret store.
+    fn secrets(&mut self, method: &str, p: &Value) -> Result<Value, String> {
+        if !self.perms.secrets {
+            return Err(self.refuse(Request::group(Group::Secrets)));
+        }
+        let name = match p.get("name") {
+            Some(Value::String(n)) if crate::manifest::valid_id(n) => n.clone(),
+            _ => return Err(format!("{method}: `name` must be 1-64 characters of A-Z a-z 0-9 . _ -")),
+        };
+        let op = match method {
+            "secrets.get" => SecretOp::Get,
+            "secrets.delete" => SecretOp::Delete,
+            _ => match p.get("value") {
+                Some(Value::String(v)) if !v.is_empty() && v.len() <= MAX_SECRET_BYTES => SecretOp::Set(v.clone()),
+                Some(Value::String(v)) if v.is_empty() => return Err("secrets.set: `value` is empty; use secrets.delete to remove a secret".into()),
+                _ => return Err(format!("secrets.set: `value` must be text of at most {MAX_SECRET_BYTES} bytes")),
+            },
+        };
+        if let SecretOp::Set(v) = &op {
+            remember_secret(self.seen_secrets, v);
+        }
+        let req = SecretRequest { plugin: self.plugin.to_string(), name, op };
+        let r = self.host.secret(&req).map_err(|e| format!("{method} {}: {e}", req.name))?;
+        if let Some(v) = r.as_str().filter(|_| req.op == SecretOp::Get) {
+            remember_secret(self.seen_secrets, v);
+        }
+        Ok(r)
     }
 
     /// Where open write `handle` is in [`CallContext::writes`].
