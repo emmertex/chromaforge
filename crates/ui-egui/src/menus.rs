@@ -2073,7 +2073,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "panel.keywords" => {
-            panel(app, &ctx, RightPanel::Keywords, "Keywords");
+            // ⌘K puts the cursor in the Add keyword box (as Lightroom Classic does) instead of
+            // toggling the side panel on and off — which in the Library full column made the pinned
+            // histogram and the other panels appear and disappear beneath it
+            crate::panels::right::focus_add_keyword(app, &ctx);
             Ok(Value::Null)
         }
         "panel.versions" => {

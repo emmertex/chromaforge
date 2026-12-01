@@ -71,7 +71,7 @@ sidebar:
 | `Ctrl+Up` | Increase Flag Status |
 | `=` | Increase Grid Thumbnail Size |
 | `I` | Info |
-| `Ctrl+K` | Keywords |
+| `Ctrl+K` | Focus the Add Keyword box |
 | `Ctrl+Alt+O` | Layout Image |
 | `E` | Loupe |
 | `Alt+0` | Next Keyword Set |

@@ -360,6 +360,56 @@ fn the_sections_fold_by_their_titles() {
     assert!(has(&h, "field:keyword") && has(&h, "field:keywordFilter") && has(&h, "keywordChip:beach"));
 }
 
+// ⌘K (panel.keywords) puts the cursor in the Add keyword box, as Lightroom Classic's does, unfolding
+// Keywording first if it was folded away.
+#[test]
+fn cmd_k_focuses_the_add_keyword_box_and_opens_keywording() {
+    let (mut h, _) = two_selected();
+    ask(&mut h, "ui.clickWidget", json!({"id": "section:keywording"}));
+    assert!(!has(&h, "field:keyword"), "Keywording is shut");
+    h.app.run("panel.keywords", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(has(&h, "field:keyword"), "⌘K reopened Keywording");
+    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "⌘K focuses the Add keyword box");
+}
+
+// Keywording is a Library action: in Develop ⌘K does nothing.
+#[test]
+fn cmd_k_does_nothing_in_develop() {
+    let (mut h, _) = two_selected();
+    ask(&mut h, "engine.execute", json!({"command": "module.develop"}));
+    assert!(matches!(h.app.ui.module, crate::module::ModuleId::Develop));
+    let right = h.app.ui.right;
+    h.app.run("panel.keywords", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.right, right, "the panel is unchanged");
+    assert!(!h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "no cursor taken");
+    assert!(!has(&h, "field:keyword"), "the box isn't drawn");
+}
+
+// Tab hides both sidebars; ⌘K brings the right one back so the box is on screen to focus.
+#[test]
+fn cmd_k_brings_the_right_side_back_after_tab_hides_it() {
+    let (mut h, _) = two_selected();
+    ask(&mut h, "ui.set", json!({"view": "photoGrid", "right": "none"}));
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::None);
+    assert!(h.app.ui.right_edge, "the column is up");
+    assert!(has(&h, "field:keyword"), "the Keywording box is drawn");
+    assert_eq!(h.request("ui.key", json!({"key": "Tab"}), T)["ok"], true);
+    h.step();
+    h.step();
+    assert!(!h.app.ui.right_edge, "Tab hid the right side");
+    assert!(!has(&h, "field:keyword"), "the box is gone with the column");
+    h.app.run("panel.keywords", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.app.ui.right_edge, "⌘K restored the right side");
+    assert!(has(&h, "field:keyword"), "⌘K redrew the Add keyword box");
+    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "⌘K focuses the Add keyword box");
+}
+
 // Given the grouped box, the suggestions say only the keyword's own name (its whole path when two
 // of them have the same name; `suggestion_names`) and still give the whole keyword. Grouped or not,
 // they sit in three equal columns (issue #222).
