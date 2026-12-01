@@ -8,7 +8,7 @@
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, vec2};
-use lcc_catalog::{ColorLabel, Flag, MediaKind, RatingOp};
+use lcc_catalog::{ColorLabel, Flag, RatingOp};
 use serde_json::{Value, json};
 
 use crate::LccApp;
@@ -78,7 +78,7 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
     let mut chosen = None;
     let searchable = matches!(id, "camera" | "lens" | "keyword");
     // the metadata pickers take several values (issue #213): a click toggles one and the list stays open
-    let multi = searchable;
+    let multi = searchable || id == "kind";
     // the search text of this picker alone; `None` until the dropdown opens, cleared when it closes
     let key = egui::Id::new(("filterSearch", id));
     let close = if multi { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
@@ -114,10 +114,15 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
                 // the "Any …" row (a patch that only clears: nulls and empty lists) always stays, and so does the
                 // column's operator toggle (a patch with an `…Op` key)
                 // (its operator, if any, back to OR; a row that only sets the operator is not it)
-                let any = patch.as_object().is_none_or(|o| {
-                    o.keys().any(|k| !k.ends_with("Op"))
-                        && o.iter().all(|(k, v)| v.is_null() || v.as_array().is_some_and(Vec::is_empty) || (k.ends_with("Op") && v == "any"))
+                // a `library.facetPick` that replaces with no values ("All types") is one too
+                let pick_clears = patch.get("facetPick").is_some_and(|p| {
+                    p.get("mode").is_some_and(|m| m == "replace") && p.get("values").and_then(Value::as_array).is_some_and(Vec::is_empty)
                 });
+                let any = pick_clears
+                    || patch.as_object().is_none_or(|o| {
+                        o.keys().any(|k| !k.ends_with("Op"))
+                            && o.iter().all(|(k, v)| v.is_null() || v.as_array().is_some_and(Vec::is_empty) || (k.ends_with("Op") && v == "any"))
+                    });
                 let op_row = !any && patch.as_object().is_some_and(|o| o.keys().any(|k| k.ends_with("Op")));
                 if searchable && !any && !op_row && !needle.is_empty() && !label.to_lowercase().contains(&needle) {
                     continue;
@@ -138,8 +143,26 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
         ui.data_mut(|d| d.remove::<String>(key));
     }
     if let Some(p) = chosen {
-        filter(app, p);
+        // a row that is a `library.facetPick` call (the Type menu) rather than a filter patch
+        match p.get("facetPick") {
+            Some(args) => {
+                let _ = app.run("library.facetPick", args.clone());
+            }
+            None => filter(app, p),
+        }
     }
+}
+
+/// The Type choice as `library.facetPick` lists it: `image`, `raw`, `video`, `hdr`… (the single `kind` or `merged`
+/// set elsewhere, or the list of a `kind` pick).
+fn chosen_types(f: &lcc_catalog::Filter) -> Vec<String> {
+    let mut out: Vec<String> = f.kind.map(|k| lcc_catalog::facets::kind_name(k).to_string()).into_iter().chain(f.merged.clone()).collect();
+    for v in f.facets.iter().filter(|p| p.field == "kind").flat_map(|p| p.values.iter()) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(v)) {
+            out.push(v.clone());
+        }
+    }
+    out
 }
 
 /// The values a metadata picker has chosen: its multi-select list, and the single value (set from elsewhere)
@@ -233,18 +256,21 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
             .collect()
     });
     if let Some(r) = crate::rating::Rating::new("filter", f.rating).automation_ids("filter:star").show(ui) {
-        filter(app, json!({"rating": r}));
+        // the stars take over from a Rating column choice of several ratings
+        let others: Vec<&lcc_catalog::FacetPick> = f.facets.iter().filter(|p| p.field != "rating").collect();
+        filter(app, json!({"rating": r, "facets": others}));
     }
     ui.add_space(14.0);
 
-    // flags (one at a time; click again to clear)
+    // flags: a click chooses one (again to clear it), ⌘/Ctrl-click adds or removes it, as in the Flag column
     caption(ui, "Flag");
+    let lit = f.flags_shown().unwrap_or_default();
     for (id, icon, flag, tip) in [
         ("pick", Icon::FlagPick, Flag::Pick, "Picked"),
-        ("reject", Icon::FlagReject, Flag::Reject, "Rejected"),
         ("none", Icon::Circle, Flag::None, "Unflagged"),
+        ("reject", Icon::FlagReject, Flag::Reject, "Rejected"),
     ] {
-        let on = f.flag == Some(flag);
+        let on = lit.contains(&flag);
         let color = match flag {
             Flag::Pick if on => t.pick,
             Flag::Reject if on => t.reject,
@@ -254,7 +280,14 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         let resp = toggle(ui, id, on, tip, |p, r, c| paint(p, r, icon, if color == Color32::TRANSPARENT { c } else { color }));
         count(ui, &format!("filter:count:{id}"), tally.flag(flag));
         if resp.clicked() {
-            filter(app, json!({"flag": if on { Value::Null } else { json!(id) }}));
+            let args = if ui.input(|i| i.modifiers.command) {
+                json!({"field": "flag", "mode": "toggle", "values": [id]})
+            } else if on && lit.len() == 1 {
+                json!({"field": "flag", "mode": "replace", "values": []})
+            } else {
+                json!({"field": "flag", "mode": "replace", "values": [id]})
+            };
+            let _ = app.run("library.facetPick", args);
         }
     }
     ui.add_space(14.0);
@@ -294,36 +327,29 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     }
     ui.add_space(14.0);
 
-    // kind + edited
-    let kind_label = match f.kind {
-        None => "All types",
-        Some(MediaKind::Image) => "Photos",
-        Some(MediaKind::Raw) => "Raw",
-        Some(MediaKind::Video) => "Videos",
+    // kind + edited: the Type menu takes several values, as the Camera menu does: a click toggles one, any of them matches
+    const TYPES: [(&str, &str); 7] = [
+        ("Photos", "image"),
+        ("Raw", "raw"),
+        ("Videos", "video"),
+        ("HDR", "hdr"),
+        ("Panoramas", "panorama"),
+        ("HDR Panoramas", "hdrPanorama"),
+        ("Focus Stacks", "focusStack"),
+    ];
+    let types = chosen_types(&f);
+    let type_names: Vec<&str> = types.iter().filter_map(|t| TYPES.iter().find(|(_, k)| k == t).map(|(l, _)| *l)).collect();
+    let kind_label = match type_names.as_slice() {
+        [] => "All types".to_string(),
+        [one] => crate::i18n::tr(one).to_string(),
+        [first, rest @ ..] => format!("{} +{}", crate::i18n::tr(first), rest.len()),
     };
-    let kind_label = match f.merged.as_deref() {
-        Some("hdr") => "HDR",
-        Some("panorama") => "Panoramas",
-        Some("hdrPanorama") => "HDR Panoramas",
-        Some("focusStack") => "Focus Stacks",
-        Some(_) => "Merged",
-        None => kind_label,
-    };
-    picker(app, ui, "kind", kind_label, f.kind.is_some() || f.merged.is_some(), |_| {
-        [
-            ("All types", Value::Null, None),
-            ("Photos", json!("image"), Some(MediaKind::Image)),
-            ("Raw", json!("raw"), Some(MediaKind::Raw)),
-            ("Videos", json!("video"), Some(MediaKind::Video)),
-        ]
-        .into_iter()
-        .map(|(l, v, k)| (l.to_string(), json!({"kind": v, "merged": null}), f.kind == k && f.merged.is_none()))
-        .chain(
-            [("HDR", "hdr"), ("Panoramas", "panorama"), ("HDR Panoramas", "hdrPanorama"), ("Focus Stacks", "focusStack")]
-                .into_iter()
-                .map(|(l, m)| (l.to_string(), json!({"kind": null, "merged": m}), f.merged.as_deref() == Some(m))),
-        )
-        .collect()
+    picker(app, ui, "kind", &kind_label, !types.is_empty(), |_| {
+        std::iter::once(("All types".to_string(), json!({"facetPick": {"field": "kind", "mode": "replace", "values": []}}), types.is_empty()))
+            .chain(TYPES.iter().map(|(l, k)| {
+                (l.to_string(), json!({"facetPick": {"field": "kind", "mode": "toggle", "values": [k]}}), types.iter().any(|t| t == k))
+            }))
+            .collect()
     });
     let edited_label = match f.edited {
         None => "Edited or not",
@@ -807,6 +833,44 @@ fn value_label(field: &str, value: &str) -> String {
     }
 }
 
+/// The rows of a Metadata column, each `(value, count, label)`, in the order shown: numeric fields by value (as
+/// `library.facets` lists them), every other field ascending by the label as shown, case aside, as Lightroom does.
+fn column_rows<'a>(field: &str, values: &'a [Value]) -> Vec<(&'a str, u64, String)> {
+    let mut rows: Vec<_> = values
+        .iter()
+        .filter_map(|v| Some((v["value"].as_str()?, v["count"].as_u64()?)))
+        .map(|(value, count)| (value, count, value_label(field, value)))
+        .collect();
+    if !lcc_catalog::facets::is_numeric(field) {
+        rows.sort_by(|a, b| a.2.to_lowercase().cmp(&b.2.to_lowercase()).then_with(|| a.2.cmp(&b.2)));
+    }
+    rows
+}
+
+/// The `library.facetPick` a click on `value` in a Metadata column asks for, as Lightroom Classic reads the click: a plain
+/// click chooses that value alone, ⌘/Ctrl-click adds it to the choice or takes it off, and ⇧-click chooses the run from
+/// the last clicked value (else the first chosen one, else the top row) to it in `order`, the rows as listed.
+fn pick_args(ui: &egui::Ui, col: usize, field: &str, value: &str, order: &[&str], chosen: &[&str]) -> Value {
+    let m = ui.input(|i| i.modifiers);
+    let anchor_id = egui::Id::new(("filterAnchor", col, field));
+    let pos = |v: &str| order.iter().position(|o| o.eq_ignore_ascii_case(v));
+    if m.shift
+        && let Some(to) = pos(value)
+    {
+        let stored: Option<String> = ui.ctx().data(|d| d.get_temp(anchor_id));
+        let from = stored.as_deref().and_then(pos).or_else(|| chosen.iter().find_map(|c| pos(c))).unwrap_or(0);
+        if let Some(run) = order.get(from.min(to)..=from.max(to)) {
+            return json!({"field": field, "mode": "replace", "values": run});
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(anchor_id, value.to_string()));
+    // A plain click on the one chosen value clears it, as it always has.
+    if !m.command && matches!(chosen, [only] if only.eq_ignore_ascii_case(value)) {
+        return json!({"field": field, "mode": "replace", "values": []});
+    }
+    json!({"field": field, "mode": if m.command { "toggle" } else { "replace" }, "values": [value]})
+}
+
 /// Whether what a Metadata column's search box holds lets `text` (a value as the column shows it) through.
 /// An empty box lets everything through; case is ignored.
 fn matches(query: &str, text: &str) -> bool {
@@ -840,6 +904,172 @@ fn value_row(ui: &mut egui::Ui, widget: String, text: String, count: u64, on: bo
     ui.painter().galley(egui::pos2(rr.left() + 4.0, rr.center().y - g.size().y / 2.0), g, color);
     ui.painter().galley(egui::pos2(rr.right() - 4.0 - cg.size().x, rr.center().y - cg.size().y / 2.0), cg, t.text_dim);
     clickable && resp.clicked()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DateRowOutcome {
+    None,
+    Pick,
+    Toggle,
+}
+
+/// One row of the Date Metadata column (year, month, or day) with an optional disclosure chevron.
+#[allow(clippy::too_many_arguments)]
+fn date_tree_row(
+    ui: &mut egui::Ui,
+    col: usize,
+    row_idx: usize,
+    key: &str,
+    label: String,
+    count: u64,
+    indent: f32,
+    expandable: bool,
+    open: bool,
+    on: bool,
+) -> DateRowOutcome {
+    let t = Tokens::get(ui.ctx());
+    let (rr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::click());
+    register(ui.ctx(), format!("filterValue:{col}:{row_idx}"), rr);
+    register(ui.ctx(), format!("filterDate:{col}:{key}"), rr);
+    crate::widgets::announce_selected(&resp, label.clone(), on);
+    let tri_resp = if expandable {
+        let tri_rect = Rect::from_center_size(egui::pos2(rr.left() + 8.0 + indent, rr.center().y), vec2(14.0, 16.0));
+        register(ui.ctx(), format!("filterDateToggle:{col}:{key}"), tri_rect);
+        Some((tri_rect, ui.interact(tri_rect, ui.id().with(("filterDateToggle", col, key)), Sense::click())))
+    } else {
+        None
+    };
+    let tri_hovered = tri_resp.as_ref().is_some_and(|(_, r)| r.hovered());
+    let tri_clicked = tri_resp.as_ref().is_some_and(|(_, r)| r.clicked());
+    if on {
+        ui.painter().rect_filled(rr, 3.0, t.tool_active);
+    } else if resp.hovered() || tri_hovered {
+        ui.painter().rect_filled(rr, 3.0, t.hover);
+    }
+    if let Some((tri_rect, _)) = tri_resp {
+        let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+        let col = if tri_hovered { t.text } else { t.text_dim };
+        paint(ui.painter(), Rect::from_center_size(tri_rect.center(), vec2(12.0, 12.0)), icon, col);
+    }
+    let color = if on { t.text } else { t.text_label };
+    let text_left = rr.left() + 16.0 + indent;
+    let cg = ui.painter().layout_no_wrap(count.to_string(), t.font(11.5), t.text_dim);
+    let room = (rr.right() - 4.0 - cg.size().x - 6.0 - text_left).max(10.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(label, t.font(12.0), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    let g = ui.painter().layout_job(job);
+    ui.painter().galley(egui::pos2(text_left, rr.center().y - g.size().y / 2.0), g, color);
+    ui.painter().galley(egui::pos2(rr.right() - 4.0 - cg.size().x, rr.center().y - cg.size().y / 2.0), cg, t.text_dim);
+    if tri_clicked {
+        DateRowOutcome::Toggle
+    } else if resp.clicked() {
+        DateRowOutcome::Pick
+    } else {
+        DateRowOutcome::None
+    }
+}
+
+fn date_matches(query: &str, key: &str, label: &str) -> bool {
+    matches(query, label) || matches(query, key)
+}
+
+/// Renders the Year → Month → Day hierarchy in the Date Metadata column.
+/// Returns `(rows_shown, total_tree_rows, picked_value)`.
+fn date_column_rows(ui: &mut egui::Ui, col: usize, tree: &[Value], query: &str, chosen: &[&str]) -> (usize, usize, Option<Value>) {
+    let searching = !query.trim().is_empty();
+    let mut shown = 0usize;
+    let mut row_idx = 1usize;
+    let mut picked: Option<Value> = None;
+    // a ⇧-click runs over sibling rows only: the years, the months of one year, the days of one month
+    let sibling = |rows: &[Value], key: &str| -> Vec<String> { rows.iter().filter_map(|r| r[key].as_str().map(str::to_string)).collect() };
+    let years = sibling(tree, "year");
+    let years: Vec<&str> = years.iter().map(String::as_str).collect();
+    for y in tree {
+        let (Some(year), Some(y_count)) = (y["year"].as_str(), y["count"].as_u64()) else { continue };
+        let y_label = crate::i18n::date_group_label(year, true);
+        let y_self = date_matches(query, year, &y_label);
+        let months = y["months"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let has_matching_descendant = searching
+            && months.iter().any(|m| {
+                let Some(month) = m["month"].as_str() else { return false };
+                let m_label = crate::i18n::date_group_label(month, true);
+                let days = m["days"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                date_matches(query, month, &m_label)
+                    || days.iter().any(|d| d["day"].as_str().is_some_and(|day| date_matches(query, day, &crate::i18n::date_group_label(day, true))))
+            });
+        if searching && !y_self && !has_matching_descendant {
+            continue;
+        }
+        let y_open_id = egui::Id::new(("filterDateOpen", col, year));
+        let y_stored: Option<bool> = ui.ctx().data(|d| d.get_temp(y_open_id));
+        let y_open = if searching {
+            has_matching_descendant || y_stored.unwrap_or(tree.len() == 1)
+        } else {
+            y_stored.unwrap_or_else(|| tree.len() == 1 || chosen.iter().any(|c| c.len() > 4 && c.starts_with(year)))
+        };
+        let y_on = chosen.iter().any(|c| c.eq_ignore_ascii_case(year));
+        shown += 1;
+        match date_tree_row(ui, col, row_idx, year, y_label, y_count, 0.0, !months.is_empty(), y_open, y_on) {
+            DateRowOutcome::Pick => picked = Some(pick_args(ui, col, "year", year, &years, chosen)),
+            DateRowOutcome::Toggle => ui.ctx().data_mut(|d| {
+                d.insert_temp(y_open_id, !y_open);
+            }),
+            DateRowOutcome::None => {}
+        }
+        row_idx += 1;
+        if !y_open {
+            continue;
+        }
+        let month_keys = sibling(months, "month");
+        let month_keys: Vec<&str> = month_keys.iter().map(String::as_str).collect();
+        for m in months {
+            let (Some(month), Some(m_count)) = (m["month"].as_str(), m["count"].as_u64()) else { continue };
+            let m_label = crate::i18n::date_group_label(month, true);
+            let m_self = date_matches(query, month, &m_label);
+            let days = m["days"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let has_matching_day = searching
+                && days.iter().any(|d| d["day"].as_str().is_some_and(|day| date_matches(query, day, &crate::i18n::date_group_label(day, true))));
+            if searching && !y_self && !m_self && !has_matching_day {
+                continue;
+            }
+            let m_open_id = egui::Id::new(("filterDateOpen", col, month));
+            let m_stored: Option<bool> = ui.ctx().data(|d| d.get_temp(m_open_id));
+            let m_open = if searching {
+                has_matching_day || m_stored.unwrap_or(months.len() == 1)
+            } else {
+                m_stored.unwrap_or_else(|| months.len() == 1 || chosen.iter().any(|c| c.len() > 7 && c.starts_with(month)))
+            };
+            let m_on = chosen.iter().any(|c| c.eq_ignore_ascii_case(month));
+            shown += 1;
+            match date_tree_row(ui, col, row_idx, month, m_label, m_count, 10.0, !days.is_empty(), m_open, m_on) {
+                DateRowOutcome::Pick => picked = Some(pick_args(ui, col, "year", month, &month_keys, chosen)),
+                DateRowOutcome::Toggle => ui.ctx().data_mut(|d| {
+                    d.insert_temp(m_open_id, !m_open);
+                }),
+                DateRowOutcome::None => {}
+            }
+            row_idx += 1;
+            if !m_open {
+                continue;
+            }
+            let day_keys = sibling(days, "day");
+            let day_keys: Vec<&str> = day_keys.iter().map(String::as_str).collect();
+            for d in days {
+                let (Some(day), Some(d_count)) = (d["day"].as_str(), d["count"].as_u64()) else { continue };
+                let d_label = crate::i18n::date_group_label(day, true);
+                if searching && !y_self && !m_self && !date_matches(query, day, &d_label) {
+                    continue;
+                }
+                let d_on = chosen.iter().any(|c| c.eq_ignore_ascii_case(day));
+                shown += 1;
+                if date_tree_row(ui, col, row_idx, day, d_label, d_count, 20.0, false, false, d_on) == DateRowOutcome::Pick {
+                    picked = Some(pick_args(ui, col, "year", day, &day_keys, chosen));
+                }
+                row_idx += 1;
+            }
+        }
+    }
+    (shown, row_idx - 1, picked)
 }
 
 /// The Metadata columns (issue #218): each lists one field's values among the photos in view with how many photos
@@ -954,30 +1184,42 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
             }
             egui::ScrollArea::vertical().id_salt(("filterColumnRows", i)).auto_shrink([false, false]).show(&mut c, |ui| {
                 let values = data["values"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                // the search box lets through only the rows whose text holds what is typed; a row keeps its place in
-                // the full list, so clicking one picks the same value whatever is typed
-                let mut shown = 0;
-                for (n, v) in values.iter().enumerate() {
-                    let (Some(value), Some(count)) = (v["value"].as_str(), v["count"].as_u64()) else { continue };
-                    let label = value_label(field, value);
-                    if !matches(&query, &label) {
-                        continue;
+                let (shown, unknown_slot) = if field == "year"
+                    && let Some(tree) = data["tree"].as_array()
+                {
+                    let (shown, count, date_pick) = date_column_rows(ui, i, tree, &query, &chosen);
+                    if let Some(pick) = date_pick {
+                        picked = Some(pick);
                     }
-                    shown += 1;
-                    let on = chosen.iter().any(|c| c.eq_ignore_ascii_case(value));
-                    if value_row(ui, format!("filterValue:{i}:{}", n + 1), label, count, on, true) {
-                        picked = Some(json!({"field": field, "value": value}));
+                    (shown, count + 1)
+                } else {
+                    // the search box lets through only the rows whose text holds what is typed; a row keeps its place in
+                    // the full list, so clicking one picks the same value whatever is typed
+                    let mut shown = 0;
+                    let rows: Vec<_> = column_rows(field, values).into_iter().filter(|r| matches(&query, &r.2)).collect();
+                    let unknown_slot = rows.len() + 1;
+                    let order: Vec<&str> = rows.iter().map(|r| r.0).collect();
+                    for (n, (value, count, label)) in rows.iter().enumerate() {
+                        shown += 1;
+                        let on = chosen.iter().any(|c| c.eq_ignore_ascii_case(value));
+                        if value_row(ui, format!("filterValue:{i}:{}", n + 1), label.clone(), *count, on, true) {
+                            picked = Some(pick_args(ui, i, field, value, &order, &chosen));
+                        }
                     }
-                }
+                    (shown, unknown_slot)
+                };
                 if shown == 0 && !query.trim().is_empty() {
                     ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("No matches")).font(t.font(12.0)).color(t.text_dim)));
                 }
                 let none = data["none"].as_u64().unwrap_or(0);
                 // photos without a value (no keyword, no capture date, no title…) can be picked too (issue #777)
                 if (none > 0 || none_on)
-                    && value_row(ui, format!("filterValue:{i}:{}", values.len() + 1), crate::i18n::tr("Unknown").to_string(), none, none_on, true)
+                    && value_row(ui, format!("filterValue:{i}:{unknown_slot}"), crate::i18n::tr("Unknown").to_string(), none, none_on, true)
                 {
-                    picked = Some(json!({"field": field, "none": true}));
+                    let mode = if ui.input(|i| i.modifiers.command) { "toggle" } else { "replace" };
+                    // a plain click on "Unknown" when it is the whole choice clears it
+                    let only = none_on && chosen.is_empty();
+                    picked = Some(json!({"field": field, "mode": mode, "values": [], "none": !(only && mode == "replace")}));
                 }
             });
         }
@@ -993,5 +1235,29 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     }
     if let Some((column, field)) = retitle {
         let _ = app.run("view.filterColumns", json!({"column": column, "field": field}));
+    }
+}
+
+#[cfg(test)]
+mod column_order_tests {
+    use super::*;
+
+    fn labels(field: &str, rows: &[(&str, u64)]) -> Vec<String> {
+        let values: Vec<Value> = rows.iter().map(|(v, c)| json!({"value": v, "count": c})).collect();
+        column_rows(field, &values).into_iter().map(|r| r.2).collect()
+    }
+
+    #[test]
+    fn text_columns_list_ascending_by_the_label_shown_whatever_the_counts() {
+        // `library.facets` lists by count, most first: Unflagged, Rejected, Picked
+        assert_eq!(labels("flag", &[("none", 50), ("reject", 10), ("pick", 3)]), ["Picked", "Rejected", "Unflagged"]);
+        assert_eq!(labels("kind", &[("image", 9), ("video", 5), ("raw", 1)]), ["Photos", "Raw", "Videos"]);
+        assert_eq!(labels("camera", &[("canon", 9), ("Nikon", 5), ("Fuji", 1)]), ["canon", "Fuji", "Nikon"], "case aside");
+        assert_eq!(labels("keyword", &[("2024", 1), ("10", 9), ("b", 5)]), ["10", "2024", "b"], "a keyword that looks like a number is text");
+    }
+
+    #[test]
+    fn numeric_columns_keep_their_order_by_value() {
+        assert_eq!(labels("iso", &[("100", 1), ("800", 9), ("1600", 5)]), ["100", "800", "1600"]);
     }
 }

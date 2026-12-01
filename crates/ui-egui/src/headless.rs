@@ -3969,6 +3969,7 @@ mod tests {
     fn browse_a_local_folder() {
         let dir = lcc_testkit::TempDir::new("lc-ui-browse");
         let mut h = demo([1300.0, 900.0]);
+        h.app.ui.settings.import_as_tab = false;
         let t = Duration::from_secs(10);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("inner")).unwrap();
@@ -6793,6 +6794,9 @@ mod tests {
         use crate::state::Zoom;
         let mut h = demo([1000.0, 700.0]);
         let t = Duration::from_secs(10);
+        // zoom steps are the loupe's; in a grid Cmd+= opens the loupe at Fit (#1761)
+        h.app.run("view.loupe", json!({})).unwrap();
+        h.app.ui.zoom = Zoom::Fit;
         assert_eq!(serde_json::from_value::<Zoom>(json!({"percent": 100})).unwrap(), Zoom::Percent(100.0));
         for factor in [json!(0), json!(-1), json!(1e308), json!("big"), Value::Null] {
             let r = h.request("ui.zoom", json!({"factor": factor}), t);

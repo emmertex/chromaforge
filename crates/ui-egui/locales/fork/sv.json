@@ -278,6 +278,7 @@
   "Assign to Someone Else…": "Tilldela till någon annan…",
   "Assign to…": "Tilldela till…",
   "At Import": "Vid import",
+  "At import, a JPEG with a raw's name beside it is not a photo of its own but the raw's companion: one thumbnail, one face scan, one set of metadata. It travels with the raw when copied, moved or renamed.": "Vid import är en JPEG med en raw-fils namn bredvid sig inte ett eget foto utan rawfilens tillhörande bild: en miniatyr, en ansiktssökning, en uppsättning metadata. Den följer med rawfilen när den kopieras, flyttas eller byter namn.",
   "At launch": "Vid start",
   "At most one request per second.": "Högst en begäran per sekund.",
   "Attribution (shown on the map)": "Tillskrivning (visas på kartan)",

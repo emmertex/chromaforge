@@ -3010,6 +3010,8 @@ mod tests_face_thumbs;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_face_tiles;
 #[cfg(test)]
+mod tests_facet_multi;
+#[cfg(test)]
 mod tests_facets;
 #[cfg(test)]
 mod tests_filesystem_history;

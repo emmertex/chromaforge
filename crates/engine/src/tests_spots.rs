@@ -21,6 +21,36 @@ fn up_and_down_move_by_rows_and_stop_at_the_ends() {
     assert_eq!(s.selection.active, vis.last().copied(), "hostile counts clamp, never overflow");
 }
 
+/// F-66C0: with no photo active (none selected, or the state Cmd+D leaves), ↑ selects the first photo of the view and
+/// ↓ the last, each made active; with a photo active they step from it as before.
+#[test]
+fn with_no_photo_active_up_takes_the_first_and_down_the_last() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    assert!(vis.len() >= 6);
+    // AC-1: nothing selected, ↑ selects the first photo and makes it active
+    s.selection = crate::Selection { ids: vec![], active: None };
+    s.execute("library.up", &json!({})).unwrap();
+    assert_eq!((s.selection.active, s.selection.ids.clone()), (Some(vis[0]), vec![vis[0]]));
+    // AC-2: nothing selected, ↓ selects the last photo and makes it active
+    s.selection = crate::Selection { ids: vec![], active: None };
+    s.execute("library.down", &json!({})).unwrap();
+    assert_eq!((s.selection.active, s.selection.ids.clone()), (vis.last().copied(), vec![*vis.last().unwrap()]));
+    // AC-4: a selection with no active photo behaves the same, whatever the row distance
+    s.selection = crate::Selection { ids: vec![vis[2], vis[3]], active: None };
+    s.execute("library.down", &json!({"rows": 3})).unwrap();
+    assert_eq!(s.selection.active, vis.last().copied());
+    s.selection = crate::Selection { ids: vec![vis[2], vis[3]], active: None };
+    s.execute("library.up", &json!({"rows": 3})).unwrap();
+    assert_eq!(s.selection.active, Some(vis[0]));
+    // AC-3: with a photo active, ↑ and ↓ still step from it
+    s.selection = crate::Selection::single(vis[3]);
+    s.execute("library.down", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(vis[4]));
+    s.execute("library.up", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(vis[3]));
+}
+
 fn spots(s: &Session) -> Vec<lcc_develop::Spot> {
     s.develop_of(s.active().unwrap()).unwrap().spots.clone()
 }

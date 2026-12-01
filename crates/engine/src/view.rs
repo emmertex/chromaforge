@@ -324,6 +324,37 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         };
         add(format!("Type: {n}"), json!({"merged": Null}));
     }
+    // several Rating, Type or Date values chosen in a Metadata column (or the Type menu): one chip, "Date: 1995 or
+    // March 1996"; its × takes that entry out of `Filter::facets` and keeps the others
+    for pk in f.facets.iter().filter(|p| matches!(p.field.as_str(), "rating" | "kind" | "year") && !p.is_empty()) {
+        let mut names: Vec<String> = pk
+            .values
+            .iter()
+            .map(|v| match (pk.field.as_str(), v.as_str()) {
+                ("rating", "0") => "Unrated".to_string(),
+                ("rating", n) => format!("{n}★"),
+                ("kind", "image") => "Photos".to_string(),
+                ("kind", "raw") => "Raw".to_string(),
+                ("kind", "video") => "Videos".to_string(),
+                ("kind", "hdr") => "HDR".to_string(),
+                ("kind", "panorama") => "Panoramas".to_string(),
+                ("kind", "hdrPanorama") => "HDR panoramas".to_string(),
+                ("kind", "focusStack") => "Focus stacks".to_string(),
+                ("year", d) => date_label(d),
+                (_, other) => other.to_string(),
+            })
+            .collect();
+        if pk.none {
+            names.push("Unknown".to_string());
+        }
+        let name = match pk.field.as_str() {
+            "rating" => "Rating =",
+            "kind" => "Type:",
+            _ => "Date:",
+        };
+        let rest: Vec<&lcc_catalog::FacetPick> = f.facets.iter().filter(|p| p.field != pk.field).collect();
+        add(format!("{name} {}", names.join(" or ")), json!({"facets": rest}));
+    }
     if let Some(e) = f.edited {
         add(if e { "Edited".into() } else { "Unedited".into() }, json!({"edited": Null}));
     }

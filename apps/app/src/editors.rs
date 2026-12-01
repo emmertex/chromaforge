@@ -411,9 +411,10 @@ fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
     for dir in ["/Applications", &format!("{}/Applications", std::env::var("HOME").unwrap_or_default())] {
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
         for e in rd.flatten() {
-            let Some(stem) = e.path().file_stem() else { continue };
+            let path = e.path();
+            let Some(stem) = path.file_stem() else { continue };
             let name = stem.to_string_lossy().to_string();
-            if e.path().extension().is_some_and(|x| x == "app") && name_says_editor(&name, "") {
+            if path.extension().is_some_and(|x| x == "app") && name_says_editor(&name, "") {
                 out.push(lcc_ui_egui::DetectedEditor { name: name.clone(), app: name });
             }
         }
@@ -494,7 +495,7 @@ fn reg_subkeys(key: &str) -> Vec<String> {
         c.creation_flags(CREATE_NO_WINDOW);
     }
     let Some(out) = c.output().ok().filter(|o| o.status.success()) else { return Vec::new() };
-    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim()).filter(|l| l.starts_with("HKEY_")).map(str::to_string).collect()
+    String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| l.starts_with("HKEY_")).map(str::to_string).collect()
 }
 
 /// `Gimp` from `gimp` (the PATH fallbacks' display name).

@@ -49,8 +49,11 @@ fn without(field: &str, f: &Filter) -> Filter {
             f.flag = None;
             f.flags.clear();
         }
-        "rating" => f.rating = 0,
-        "kind" => f.kind = None,
+        "rating" => {
+            f.rating = 0;
+            f.rating_op = Default::default();
+        }
+        "kind" => (f.kind, f.merged) = (None, None),
         "year" => {
             f.date = None;
             f.date_from = None;
@@ -96,11 +99,16 @@ pub fn chosen(s: &Session, field: &str) -> Vec<String> {
             v.extend(f.label.filter(|l| !f.labels.contains(l)));
             v.into_iter().map(|l| s.catalog.label_name(l)).collect()
         }
-        "flag" => f.flag.map(flag_name).map(str::to_string).into_iter().collect(),
+        "flag" => f.flag.into_iter().chain(f.flags.iter().copied()).map(flag_name).map(str::to_string).fold(Vec::new(), |mut v, n| {
+            if !v.contains(&n) {
+                v.push(n);
+            }
+            v
+        }),
         "rating" if f.rating_op == RatingOp::Exactly && f.rating > 0 => vec![f.rating.to_string()],
-        "kind" => f.kind.map(kind_name).map(str::to_string).into_iter().collect(),
+        "kind" => f.kind.map(kind_name).map(str::to_string).into_iter().chain(f.merged.clone()).collect(),
         "rating" if f.rating_op == RatingOp::Exactly && f.rating == 0 => vec!["0".to_string()],
-        "year" => f.date.iter().filter(|d| d.len() == 4).cloned().collect(),
+        "year" => f.date.iter().filter(|d| lcc_catalog::dates::valid_date_prefix(d)).cloned().collect(),
         _ => facet(f, field).map(|p| p.values.clone()).unwrap_or_default(),
     };
     if let Some(pk) = facet(f, field) {
@@ -113,144 +121,214 @@ pub fn chosen(s: &Session, field: &str) -> Vec<String> {
     out
 }
 
-/// `library.facetPick`: a click on a Metadata column's value. Fields that take several values (camera, lens,
-/// keyword, person, label) toggle it among the chosen ones, any of which matches; the others hold one value, which
-/// a second click clears. No value clears the field. `none: true` toggles the photos without a value instead
-/// (the column's "no value" row), which combine with the chosen values (any matches).
+/// `library.facetPick`: a click on a Metadata column's value. `values` with a `mode` sets the choice: `replace`
+/// chooses exactly those values, `toggle` adds each one or removes it when it is chosen (⌘-click); a ⇧-click's run
+/// is the explicit list the caller worked out. Any of the chosen values matches. The older `value` form toggles a
+/// value of the fields that take several (camera, lens, keyword, person, label and the facet fields) and sets or
+/// clears the one value of flag, rating, kind and year; no value clears the field. `none: true` toggles the photos
+/// without a value instead (the column's "no value" row), which combine with the chosen values (any matches).
 fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.facetPick";
     let Some(field) = p.get("field").and_then(Value::as_str).filter(|f| lcc_catalog::facets::is_field(f)) else {
         return Err(bad(C, format!("field is one of {}", fields().join(", "))));
     };
-    match p.get("none") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => {
-            if matches!(field, "flag" | "rating" | "kind" | "faces") {
-                return Err(bad(C, format!("every photo has a {field}: pick its value (flag none, rating 0, faces 0) instead")));
-            }
-            let on = !none_chosen(s, field);
-            // turning the no-value row on unites it with values picked before: they move from the
-            // dedicated fields into the `Filter::facets` entry (the union), the dedicated fields
-            // would AND with it and the column would come out empty
-            if on && matches!(field, "camera" | "lens" | "keyword" | "person" | "label") {
-                let mut values = chosen(s, field);
-                match field {
-                    "camera" => (s.filter.camera, s.filter.cameras) = (None, Vec::new()),
-                    "lens" => (s.filter.lens, s.filter.lenses) = (None, Vec::new()),
-                    "keyword" => (s.filter.keyword, s.filter.keywords) = (None, Vec::new()),
-                    "person" => (s.filter.person, s.filter.people) = (None, Vec::new()),
-                    _ => (s.filter.label, s.filter.labels) = (None, Vec::new()),
-                }
-                match s.filter.facets.iter_mut().find(|p| p.field == field) {
-                    Some(pk) => {
-                        pk.values.clear();
-                        pk.values.append(&mut values);
-                        pk.none = true;
-                    }
-                    None => s.filter.facets.push(FacetPick { field: field.to_string(), values, none: true }),
-                }
-                s.filter.facets.retain(|p| !p.is_empty());
-                return Ok(json!({"field": field, "chosen": chosen(s, field), "none": none_chosen(s, field), "count": s.visible().len()}));
-            }
-            match s.filter.facets.iter_mut().find(|p| p.field == field) {
-                Some(pk) => pk.none = on,
-                None => s.filter.facets.push(FacetPick { field: field.to_string(), values: Vec::new(), none: on }),
-            }
-            s.filter.facets.retain(|p| !p.is_empty());
-            return Ok(json!({"field": field, "chosen": chosen(s, field), "none": none_chosen(s, field), "count": s.visible().len()}));
-        }
+    let none_arg = match p.get("none") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
         Some(_) => return Err(bad(C, "none is true or false")),
+    };
+    let done = |s: &mut Session| Ok(json!({"field": field, "chosen": chosen(s, field), "none": none_chosen(s, field), "count": s.visible().len()}));
+    if let Some(list) = p.get("values") {
+        let Some(list) = list.as_array() else { return Err(bad(C, "values is a list of strings")) };
+        let mut given = Vec::new();
+        for v in list {
+            given.push(v.as_str().ok_or_else(|| bad(C, "values is a list of strings"))?.to_string());
+        }
+        let (before, none_before) = (chosen(s, field), none_chosen(s, field));
+        let (next, none) = match p.get("mode").and_then(Value::as_str) {
+            Some("replace") => (given, none_arg.unwrap_or(false)),
+            Some("toggle") => {
+                let mut next = before;
+                for v in given {
+                    match next.iter().position(|b| b.eq_ignore_ascii_case(&v)) {
+                        Some(i) => {
+                            next.remove(i);
+                        }
+                        None => next.push(v),
+                    }
+                }
+                (next, if none_arg == Some(true) { !none_before } else { none_before })
+            }
+            _ => return Err(bad(C, "mode is replace or toggle")),
+        };
+        set_choice(s, field, next, none)?;
+        return done(s);
+    }
+    if none_arg == Some(true) {
+        let (before, none_before) = (chosen(s, field), none_chosen(s, field));
+        set_choice(s, field, before, !none_before)?;
+        return done(s);
     }
     let value = match p.get("value") {
         None | Some(Value::Null) => None,
         Some(Value::String(v)) if !v.trim().is_empty() => Some(v.trim().to_string()),
         Some(_) => return Err(bad(C, "value is a non-empty string (or null to clear the field)")),
     };
-    let before = chosen(s, field);
-    let on = value.as_ref().is_some_and(|v| before.iter().any(|b| b.eq_ignore_ascii_case(v)));
-    // the chosen values once the click is done
-    let next: Vec<String> = match &value {
-        None => Vec::new(),
-        Some(v) if on => before.iter().filter(|b| !b.eq_ignore_ascii_case(v)).cloned().collect(),
-        Some(v) => before.iter().cloned().chain([v.clone()]).collect(),
+    let Some(value) = value else {
+        set_choice(s, field, Vec::new(), false)?;
+        return done(s);
     };
-    // a single-valued field keeps only the last value clicked; clicking it again clears it
-    let single = if on { None } else { value.clone() };
-    if value.is_none() {
-        s.filter.facets.retain(|p| p.field != field);
-    }
-    match field {
-        // with the column's no-value row picked, the values go into the `Filter::facets` entry
-        // (which unites them with the photos without a value): the dedicated fields would AND
-        // with it and the union would come out empty
-        "camera" | "lens" | "keyword" | "person" | "label" if none_chosen(s, field) => {
-            let none = none_chosen(s, field);
-            s.filter.facets.retain(|p| p.field != field);
-            let pk = FacetPick { field: field.to_string(), values: next, none };
-            if !pk.is_empty() {
-                s.filter.facets.push(pk);
-            }
+    let before = chosen(s, field);
+    let on = before.iter().any(|b| b.eq_ignore_ascii_case(&value));
+    let (next, none) = if matches!(field, "flag" | "rating" | "kind" | "year") {
+        // one value: a second click clears it
+        (if on { Vec::new() } else { vec![value] }, false)
+    } else if on {
+        (before.into_iter().filter(|b| !b.eq_ignore_ascii_case(&value)).collect(), none_chosen(s, field))
+    } else {
+        (before.into_iter().chain([value]).collect(), none_chosen(s, field))
+    };
+    set_choice(s, field, next, none)?;
+    done(s)
+}
+
+/// Writes the choice on `field`: no value and no `none` clears it; one value goes in the dedicated field (`flag`,
+/// `rating` exactly, `kind` or `merged`, `date`, the single list of camera, lens…), as the filter bar's other
+/// controls read it; several go in `Filter::flags` (flag) or a `Filter::facets` entry (rating, kind, year, the facet
+/// fields), with every other form cleared: the dedicated field would AND with the list. A camera, lens, keyword,
+/// person or label pick with the no-value row keeps its values in the `Filter::facets` entry (the union).
+fn set_choice(s: &mut Session, field: &str, values: Vec<String>, none: bool) -> Result<()> {
+    const C: &str = "library.facetPick";
+    let mut vals: Vec<String> = Vec::new();
+    for v in values {
+        let v = v.trim().to_string();
+        if !v.is_empty() && !vals.iter().any(|o| o.eq_ignore_ascii_case(&v)) {
+            vals.push(v);
         }
-        "camera" => (s.filter.camera, s.filter.cameras) = (None, next),
-        "lens" => (s.filter.lens, s.filter.lenses) = (None, next),
-        "keyword" => (s.filter.keyword, s.filter.keywords) = (None, next),
-        "person" => (s.filter.person, s.filter.people) = (None, next),
-        "label" => {
+    }
+    if none && matches!(field, "flag" | "rating" | "kind" | "faces") {
+        return Err(bad(C, format!("every photo has a {field}: pick its value (flag none, rating 0, faces 0) instead")));
+    }
+    let put = |f: &mut Filter, field: &str, values: Vec<String>, none: bool| {
+        f.facets.retain(|p| p.field != field);
+        let pk = FacetPick { field: field.to_string(), values, none };
+        if !pk.is_empty() {
+            f.facets.push(pk);
+        }
+    };
+    match field {
+        "camera" | "lens" | "keyword" | "person" | "label" => {
             let mut labels = Vec::new();
-            for name in &next {
-                let Some(l) = ColorLabel::ALL.into_iter().find(|l| s.catalog.label_name(*l).eq_ignore_ascii_case(name)) else {
-                    return Err(bad(C, format!("no colour label is named `{name}`")));
-                };
-                labels.push(l);
+            if field == "label" {
+                for name in &vals {
+                    let Some(l) = ColorLabel::ALL.into_iter().find(|l| s.catalog.label_name(*l).eq_ignore_ascii_case(name)) else {
+                        return Err(bad(C, format!("no colour label is named `{name}`")));
+                    };
+                    labels.push(l);
+                }
+                labels.sort();
+                labels.dedup();
             }
-            labels.sort();
-            labels.dedup();
-            (s.filter.label, s.filter.labels) = (None, labels);
+            let f = &mut s.filter;
+            match field {
+                "camera" => (f.camera, f.cameras) = (None, Vec::new()),
+                "lens" => (f.lens, f.lenses) = (None, Vec::new()),
+                "keyword" => (f.keyword, f.keywords) = (None, Vec::new()),
+                "person" => (f.person, f.people) = (None, Vec::new()),
+                _ => (f.label, f.labels) = (None, Vec::new()),
+            }
+            if none {
+                put(f, field, vals, true);
+            } else {
+                put(f, field, Vec::new(), false);
+                match field {
+                    "camera" => f.cameras = vals,
+                    "lens" => f.lenses = vals,
+                    "keyword" => f.keywords = vals,
+                    "person" => f.people = vals,
+                    _ => f.labels = labels,
+                }
+            }
         }
         "flag" => {
-            s.filter.flag = match single.as_deref() {
-                None => None,
-                Some("pick") => Some(Flag::Pick),
-                Some("reject") => Some(Flag::Reject),
-                Some("none") => Some(Flag::None),
-                Some(other) => return Err(bad(C, format!("flag `{other}` is pick, reject or none"))),
+            let mut flags = Vec::new();
+            for v in &vals {
+                flags.push(match v.to_ascii_lowercase().as_str() {
+                    "pick" => Flag::Pick,
+                    "reject" => Flag::Reject,
+                    "none" => Flag::None,
+                    other => return Err(bad(C, format!("flag `{other}` is pick, reject or none"))),
+                });
+            }
+            // the filmstrip's order: Picked, Unflagged, Rejected
+            flags.sort_by_key(|f| match f {
+                Flag::Pick => 0,
+                Flag::None => 1,
+                Flag::Reject => 2,
+            });
+            let f = &mut s.filter;
+            (f.flag, f.flags) = if flags.len() == 1 { (flags.first().copied(), Vec::new()) } else { (None, flags) };
+        }
+        "rating" => {
+            let mut ratings = Vec::new();
+            for v in &vals {
+                // 0: exactly unrated
+                ratings.push(v.parse::<u8>().ok().filter(|r| *r <= 5).ok_or_else(|| bad(C, format!("rating `{v}` is 0 (unrated) to 5")))?);
+            }
+            ratings.sort_unstable();
+            let f = &mut s.filter;
+            f.facets.retain(|p| p.field != "rating");
+            match ratings.as_slice() {
+                [] => (f.rating, f.rating_op) = (0, RatingOp::AtLeast),
+                [r] => (f.rating, f.rating_op) = (*r, RatingOp::Exactly),
+                _ => {
+                    (f.rating, f.rating_op) = (0, RatingOp::AtLeast);
+                    put(f, "rating", ratings.iter().map(u8::to_string).collect(), false);
+                }
             }
         }
-        "rating" => match single {
-            None => (s.filter.rating, s.filter.rating_op) = (0, RatingOp::AtLeast),
-            Some(r) => {
-                // 0: exactly unrated
-                let r: u8 = r.parse().ok().filter(|r| *r <= 5).ok_or_else(|| bad(C, format!("rating `{r}` is 0 (unrated) to 5")))?;
-                (s.filter.rating, s.filter.rating_op) = (r, RatingOp::Exactly);
-            }
-        },
         "kind" => {
-            s.filter.kind = match single.as_deref() {
-                None => None,
-                Some("image") => Some(MediaKind::Image),
-                Some("raw") => Some(MediaKind::Raw),
-                Some("video") => Some(MediaKind::Video),
-                Some(other) => return Err(bad(C, format!("kind `{other}` is image, raw or video"))),
+            let mut kinds = Vec::new();
+            for v in &vals {
+                let known = ["image", "raw", "video", "hdr", "panorama", "hdrPanorama", "focusStack"];
+                let Some(k) = known.into_iter().find(|k| k.eq_ignore_ascii_case(v)) else {
+                    return Err(bad(C, format!("kind `{v}` is image, raw, video, hdr, panorama, hdrPanorama or focusStack")));
+                };
+                kinds.push(k.to_string());
+            }
+            let f = &mut s.filter;
+            (f.kind, f.merged) = (None, None);
+            f.facets.retain(|p| p.field != "kind");
+            match kinds.as_slice() {
+                [] => {}
+                [k] => match k.as_str() {
+                    "image" => f.kind = Some(MediaKind::Image),
+                    "raw" => f.kind = Some(MediaKind::Raw),
+                    "video" => f.kind = Some(MediaKind::Video),
+                    merged => f.merged = Some(merged.to_string()),
+                },
+                _ => put(f, "kind", kinds, false),
             }
         }
         "year" => {
-            if single.as_ref().is_some_and(|y| y.len() != 4 || !y.chars().all(|c| c.is_ascii_digit())) {
-                return Err(bad(C, "year is four digits"));
+            if let Some(bad_date) = vals.iter().find(|y| !lcc_catalog::dates::valid_date_prefix(y)) {
+                return Err(bad(C, format!("date `{bad_date}` is YYYY, YYYY-MM or YYYY-MM-DD")));
             }
-            s.filter.date = single;
-            (s.filter.date_from, s.filter.date_to) = (None, None);
+            vals.sort();
+            let f = &mut s.filter;
+            f.date = None;
+            (f.date_from, f.date_to) = (None, None);
+            f.facets.retain(|p| p.field != "year");
+            if none || vals.len() > 1 {
+                put(f, "year", vals, none);
+            } else {
+                f.date = vals.pop();
+            }
         }
         // the fields picked through `Filter::facets`: several values, any of which matches
-        _ => {
-            let none = none_chosen(s, field);
-            s.filter.facets.retain(|p| p.field != field);
-            let pk = FacetPick { field: field.to_string(), values: next, none };
-            if !pk.is_empty() {
-                s.filter.facets.push(pk);
-            }
-        }
+        _ => put(&mut s.filter, field, vals, none),
     }
-    Ok(json!({"field": field, "chosen": chosen(s, field), "none": none_chosen(s, field), "count": s.visible().len()}))
+    Ok(())
 }
 
 /// The values `field` takes for photo `p` (several for keywords and people; none when it has no value).
@@ -260,7 +338,7 @@ fn values(s: &Session, field: &str, p: &Photo) -> Vec<String> {
 
 /// Numeric fields sort by value; the rest by count, most first, then by name.
 fn numeric(field: &str) -> bool {
-    matches!(field, "rating" | "year" | "iso" | "focal" | "aperture" | "shutter" | "faces")
+    lcc_catalog::facets::is_numeric(field)
 }
 
 fn facets(s: &mut Session, p: &Value) -> Result<Value> {
@@ -315,7 +393,30 @@ fn facets(s: &mut Session, p: &Value) -> Result<Value> {
             rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
         }
         let shown: Vec<Value> = rows.into_iter().take(limit).map(|(value, count)| json!({"value": value, "count": count})).collect();
-        out.insert(field.clone(), json!({"photos": ids.len(), "none": none, "distinct": distinct, "values": shown, "chosen": chosen(s, field), "noneChosen": none_chosen(s, field)}));
+        let mut entry = json!({"photos": ids.len(), "none": none, "distinct": distinct, "values": shown, "chosen": chosen(s, field), "noneChosen": none_chosen(s, field)});
+        if field == "year" {
+            let tree: Vec<Value> = lcc_catalog::date_groups_from(ids.iter().filter_map(|id| s.catalog.photo(*id).map(|p| &**p)))
+                .into_iter()
+                .map(|g| {
+                    let months: Vec<Value> = g
+                        .months
+                        .into_iter()
+                        .map(|(month, count)| {
+                            let days: Vec<Value> = g
+                                .days
+                                .iter()
+                                .filter(|(day, _)| day.starts_with(month.as_str()))
+                                .map(|(day, count)| json!({"day": day, "count": count}))
+                                .collect();
+                            json!({"month": month, "count": count, "days": days})
+                        })
+                        .collect();
+                    json!({"year": g.year, "count": g.count, "months": months})
+                })
+                .collect();
+            entry["tree"] = Value::Array(tree);
+        }
+        out.insert(field.clone(), entry);
     }
     Ok(Value::Object(out))
 }
@@ -327,7 +428,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pick Metadata Value",
             [],
             None,
-            "{field: a library.facets field, value?: a value as library.facets lists it (null: clear the field), none?: true (toggle the photos without a value)} → {field, chosen, none, count}: a Metadata filter column's click: flag, rating (exactly; 0 = unrated), kind and year take the one value, and a second click clears it; the other fields toggle the value among the chosen ones (any matches). `none` adds or removes the photos without a value (no camera, keyword, label, capture date, title…), which any chosen value also lets through",
+            "{field: a library.facets field, values?: [values as library.facets lists them], mode?: \"replace\" (choose exactly these) | \"toggle\" (add each, or remove it when chosen), value?: a value as library.facets lists it (null: clear the field), none?: true (toggle the photos without a value)} → {field, chosen, none, count}: a Metadata filter column's click: flag, rating (exactly; 0 = unrated), kind and year (YYYY, YYYY-MM or YYYY-MM-DD) take the one value, and a second click clears it; the other fields toggle the value among the chosen ones (any matches). `none` adds or removes the photos without a value (no camera, keyword, label, capture date, title…), which any chosen value also lets through",
             always,
             pick
         ),
@@ -336,7 +437,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Metadata Facets",
         [],
         None,
-        "{fields?: [camera | lens | keyword | person | faces | label | flag | rating | kind | year | iso | focal | format | title | headline | caption | creator | copyright | location | city | country | aspect | preset | ai] (default: all), limit? (values per field, default 200, at most 2000)} → {<field>: {photos, none, distinct, values: [{value, count}], chosen: [the values the filter picked], noneChosen}}. format: the file format (JPG, CR3, TIFF…); aspect: the developed aspect ratio (3:2, 4:5, 16:9…); preset: develop presets applied (from History); ai: AI tools in use (Denoise, Subject mask…); faces: how many face regions a photo has (0 when none). The values each field takes among the photos in view (the source, and the filter without that field's own constraint), with how many photos have each; `none`: photos without one. Counts by most photos first; rating, year, ISO, focal length and face count by value",
+        "{fields?: [camera | lens | keyword | person | faces | label | flag | rating | kind | year | iso | focal | format | title | headline | caption | creator | copyright | location | city | country | aspect | preset | ai] (default: all), limit? (values per field, default 200, at most 2000)} → {<field>: {photos, none, distinct, values: [{value, count}], tree? (year only: [{year, count, months: [{month, count, days: [{day, count}]}]}]), chosen: [the values the filter picked], noneChosen}}. format: the file format (JPG, CR3, TIFF…); aspect: the developed aspect ratio (3:2, 4:5, 16:9…); preset: develop presets applied (from History); ai: AI tools in use (Denoise, Subject mask…); faces: how many face regions a photo has (0 when none). The values each field takes among the photos in view (the source, and the filter without that field's own constraint), with how many photos have each; `none`: photos without one. Counts by most photos first; rating, year, ISO, focal length and face count by value",
             always,
             facets
         ),
