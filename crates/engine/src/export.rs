@@ -3496,6 +3496,19 @@ fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
     if durable { write_atomic(p, bytes) } else { write_atomic_nosync(p, bytes) }.map_err(|e| format!("{path}: {e}"))
 }
 
+/// Whether the folder of the exported file `main` holds another file of its stem (any case, not an `.xmp`): `IMG_1.NEF`
+/// beside `IMG_1.jpg`. A folder that can't be listed (not a local one) answers no.
+fn another_file_of_its_stem(main: &str) -> bool {
+    let (folder, stem, _) = split_file_name(main);
+    let own = &main[folder.len()..];
+    let Ok(listing) = std::fs::read_dir(if folder.is_empty() { "." } else { folder }) else { return false };
+    listing.flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        let (_, their_stem, ext) = split_file_name(&name);
+        their_stem.eq_ignore_ascii_case(stem) && !name.eq_ignore_ascii_case(own) && !ext.is_some_and(|x| x.eq_ignore_ascii_case("xmp"))
+    })
+}
+
 /// The path of the sidecar with extension `ext` of the exported file `main`.
 fn sidecar_path(main: &str, ext: &str) -> String {
     let (folder, stem, _) = split_file_name(main);
@@ -4322,11 +4335,21 @@ impl<'a> Placer<'a> {
         let busy = |main: &str| {
             group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p) || guard.claims(std::path::Path::new(p)))
         };
-        let unique = || {
+        // the first of `stem-2`, `stem-3`… that `ok` accepts
+        let next_name = |ok: &dyn Fn(&str) -> bool| {
             // keep the requested folder and basename, split as the sidecars' names are
             let (folder, stem, ext) = split_file_name(&requested);
             let name = |n: usize| ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
-            (2..1_000_000).map(name).find(|p| !busy(p)).ok_or_else(|| format!("{requested}: no free file name"))
+            (2..1_000_000).map(name).find(|p| ok(p)).ok_or_else(|| format!("{requested}: no free file name"))
+        };
+        let unique = || next_name(&|p| !busy(p));
+        // Overwrite replaces an earlier export: a sidecar name that is there while the file it goes with isn't, beside
+        // another file of that stem (another program's `IMG_1.NEF` and its `IMG_1.xmp`), is that file's sidecar, which
+        // an earlier export of this one would not have left, so it is not Overwrite's to replace (FX-183). A sidecar
+        // with no file of its stem beside it is replaced, as asked (issue #93).
+        let replaceable = |main: &str| {
+            let theirs = !exists(main) && group(main).iter().skip(1).any(|p| exists(p)) && another_file_of_its_stem(main);
+            !theirs && !group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || guard.claims(std::path::Path::new(p)))
         };
         let path = if let Err(err) = refused {
             Err(err)
@@ -4337,6 +4360,9 @@ impl<'a> Placer<'a> {
                 // Overwrite replaces files from earlier runs, never another photo of this
                 // same batch: a name already written by this batch gets the next free one
                 Conflict::Overwrite if group(&requested).iter().any(|p| taken.contains(p)) => unique(),
+                Conflict::Overwrite if !replaceable(&requested) && !group(&requested).iter().any(|p| guard.claims(std::path::Path::new(p))) => {
+                    next_name(&replaceable)
+                }
                 Conflict::Overwrite => Ok(requested.clone()),
                 Conflict::Skip => {
                     self.out.push(json!({"photo": photo.0, "skipped": requested}));

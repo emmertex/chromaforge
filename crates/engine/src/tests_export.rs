@@ -659,6 +659,37 @@ fn export_never_overwrites_an_original() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FX-183: an Original export's stem-named sidecar (`IMG_1.xmp`) never replaces another program's sidecar of that stem
+/// under Overwrite. With `IMG_1.NEF` and its `IMG_1.xmp` in the folder but no `IMG_1.jpg`, the export goes to the next
+/// name; a second Overwrite run replaces that earlier export of its own (file and sidecar both there), not a third name.
+/// (A sidecar with no file of its stem beside it is still replaced: `explicit_export_paths_follow_the_conflict_policy`.)
+#[test]
+fn an_original_export_never_takes_over_another_programs_sidecar() {
+    use crate::export::{Conflict, Destination};
+    let (mut s, id, dir, src, original) = library_with_jpeg("export-foreign-sidecar");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("IMG_1.NEF"), b"another program's raw").unwrap();
+    std::fs::write(out.join("IMG_1.xmp"), b"another program's edits").unwrap();
+    let to = Destination { dir: out.to_string_lossy().into(), exact: None, ..Default::default() };
+    let o = ExportOptions { format: ExportFormat::Original, naming: "{name}".into(), conflict: Conflict::Overwrite, ..Default::default() };
+    for run in 1..=2 {
+        let files = disk_batch(&mut s, id, &o, &to).unwrap();
+        assert!(files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1-2.jpg")), "run {run}: {files:?}");
+        assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"another program's edits", "run {run}");
+        assert_eq!(std::fs::read(out.join("IMG_1-2.jpg")).unwrap(), original, "run {run}");
+        assert!(out.join("IMG_1-2.xmp").exists(), "run {run}: the export's own sidecar");
+        assert!(!out.join("IMG_1-3.jpg").exists(), "run {run}: Overwrite replaced its own earlier export");
+    }
+    // a pair this export left (file and sidecar both there) is Overwrite's to replace, as before
+    std::fs::write(out.join("IMG_1.jpg"), b"an earlier export").unwrap();
+    let files = disk_batch(&mut s, id, &o, &to).unwrap();
+    assert!(files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1.jpg")), "{files:?}");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), original);
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// FX-185: a catalogued original that is missing keeps its path. A render exported there in the original's format
 /// would be read back as the photo's original (edits applied twice, a later Original export copying the render):
 /// Overwrite refuses it, Unique moves past it and Skip skips it, as for an original that is there.
