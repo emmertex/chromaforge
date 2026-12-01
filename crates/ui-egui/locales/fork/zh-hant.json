@@ -2277,6 +2277,7 @@
   "Offset Luminance": "Offset 明亮度",
   "Offset Saturation": "Offset 飽和度",
   "Oldest First": "由舊到新",
+  "On This Day": "歷史上的今天",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "對於掃描的負片或正片：尋找並修復底片上的灰塵、毛髮與刮痕。掃描器的紅外線通道（VueScan 或 SilverFast 的 RGBI 檔案）指出它們的位置；否則在影像的平滑區域中搜尋",
   "On photo": "在照片上",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "在擁有收藏集的裝置上選擇其他裝置可取得的內容；在其他裝置上選擇此裝置取得的內容。",
@@ -2311,6 +2312,7 @@
   "Open Catalog…": "開啟目錄…",
   "Open Help Topic": "開啟說明主題",
   "Open Marketplace Link": "開啟市集連結",
+  "Open On This Day Memories": "開啟今日回憶",
   "Open Original in Other Editor (RAW, no copy)": "在其他編輯器中開啟原始檔（RAW，不建立副本）",
   "Open Plug-in Link": "開啟增效模組連結",
   "Open Recent": "開啟最近使用的",
@@ -4178,7 +4180,5 @@
   "↑ This device has changes still to send": "↑ 此裝置仍有變更待傳送",
   "↓ Another device has changes still to fetch": "↓ 另一台裝置仍有變更待取得",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘ 拖動以拉直，⇧G 引導式垂直，變換時顯示格線。",
-  "★ Favorites": "★ 喜好項目",
-  "On This Day": "歷史上的今天",
-  "Open On This Day Memories": "開啟今日回憶"
+  "★ Favorites": "★ 喜好項目"
 }

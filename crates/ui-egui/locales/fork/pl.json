@@ -2361,6 +2361,7 @@
   "Offset Saturation": "Nasycenie offset",
   "Oldest First": "Najstarsze najpierw",
   "On": "Wł.",
+  "On This Day": "Tego dnia",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "Na zeskanowanym negatywie lub slajdzie: znajdź i napraw drobiny kurzu, włosy i rysy na filmie. Przebieg skanera w podczerwieni (plik RGBI z VueScan lub SilverFast) mówi, gdzie są; w przeciwnym razie przeszukiwane są gładkie obszary obrazu",
   "On photo": "Na zdjęciu",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "Na urządzeniu, do którego należy kolekcja, wybierz, co mogą mieć inne; na innych wybierz, co bierze to urządzenie.",
@@ -2397,6 +2398,7 @@
   "Open Catalog…": "Otwórz katalog…",
   "Open Help Topic": "Otwórz temat pomocy",
   "Open Marketplace Link": "Otwórz łącze marketplace",
+  "Open On This Day Memories": "Otwórz wspomnienia z tego dnia",
   "Open Plug-in Link": "Otwórz łącze wtyczki",
   "Open Recent": "Otwórz ostatnie",
   "Open Recent Catalog": "Otwórz ostatni katalog",
@@ -4207,7 +4209,5 @@
   "↑ Apply This and All Above": "↑ Zastosuj do tej i wszystkich powyżej",
   "↑ This device has changes still to send": "↑ To urządzenie ma jeszcze zmiany do wysłania",
   "↓ Another device has changes still to fetch": "↓ Inne urządzenie ma jeszcze zmiany do pobrania",
-  "★ Favorites": "★ Ulubione",
-  "On This Day": "Tego dnia",
-  "Open On This Day Memories": "Otwórz wspomnienia z tego dnia"
+  "★ Favorites": "★ Ulubione"
 }

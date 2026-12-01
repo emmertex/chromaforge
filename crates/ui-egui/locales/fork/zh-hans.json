@@ -2240,6 +2240,7 @@
   "Offset Luminance": "Offset 明亮度",
   "Offset Saturation": "Offset 饱和度",
   "Oldest First": "从旧到新",
+  "On This Day": "历史上的今天",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "对于扫描的底片或正片：查找并修复胶片上的灰尘、毛发和划痕。扫描仪的红外通道（VueScan 或 SilverFast 的 RGBI 文件）给出它们的位置；否则在图像的平滑区域中查找",
   "On photo": "在照片上",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "在拥有收藏夹的设备上选择其他设备可获得的内容；在其他设备上选择此设备获取的内容。",
@@ -2273,6 +2274,7 @@
   "Open Catalog…": "打开目录…",
   "Open Help Topic": "打开帮助主题",
   "Open Marketplace Link": "打开市场链接",
+  "Open On This Day Memories": "打开今日回忆",
   "Open Original in Other Editor (RAW, no copy)": "在其他编辑器中打开原始文件（RAW，不复制）",
   "Open Plug-in Link": "打开增效工具链接",
   "Open Recent": "打开最近使用的",
@@ -4100,7 +4102,5 @@
   "↑ This device has changes still to send": "↑ 此设备仍有更改待发送",
   "↓ Another device has changes still to fetch": "↓ 另一台设备仍有更改待获取",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘ 拖动以拉直，⇧G 引导式垂直，变换时显示网格。",
-  "★ Favorites": "★ 收藏",
-  "On This Day": "历史上的今天",
-  "Open On This Day Memories": "打开今日回忆"
+  "★ Favorites": "★ 收藏"
 }

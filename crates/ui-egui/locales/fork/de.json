@@ -2119,6 +2119,7 @@
   "Offset Luminance": "Offset-Helligkeit",
   "Offset Saturation": "Offset-Sättigung",
   "Oldest First": "Älteste zuerst",
+  "On This Day": "An diesem Tag",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "Bei einem gescannten Negativ oder Dia: Staubkörner, Haare und Kratzer auf dem Film finden und reparieren. Der Infrarotdurchgang des Scanners (eine RGBI-Datei aus VueScan oder SilverFast) sagt, wo sie sind; sonst werden die glatten Flächen des Bildes durchsucht",
   "On photo": "Auf dem Foto",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "Auf dem Gerät, dem eine Sammlung gehört, wählen, was die anderen haben dürfen; auf den anderen wählen, was dieses Gerät übernimmt.",
@@ -2152,6 +2153,7 @@
   "Open Catalog…": "Katalog öffnen…",
   "Open Help Topic": "Hilfethema öffnen",
   "Open Marketplace Link": "Marktplatz-Link öffnen",
+  "Open On This Day Memories": "Erinnerungen von diesem Tag öffnen",
   "Open Plug-in Link": "Zusatzmodul-Link öffnen",
   "Open Recent": "Zuletzt geöffnet",
   "Open Recent Catalog": "Letzten Katalog öffnen",
@@ -3819,7 +3821,5 @@
   "‹ Library": "‹ Bibliothek",
   "↑ Apply This and All Above": "↑ Diese und alle darüber anwenden",
   "↑ This device has changes still to send": "↑ Dieses Gerät hat noch Änderungen zu senden",
-  "↓ Another device has changes still to fetch": "↓ Ein anderes Gerät hat noch Änderungen zum Abrufen",
-  "On This Day": "An diesem Tag",
-  "Open On This Day Memories": "Erinnerungen von diesem Tag öffnen"
+  "↓ Another device has changes still to fetch": "↓ Ein anderes Gerät hat noch Änderungen zum Abrufen"
 }

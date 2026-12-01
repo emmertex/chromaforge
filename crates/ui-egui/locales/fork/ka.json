@@ -2437,6 +2437,7 @@
   "Offset Saturation": "Offset-ის გაჯერება",
   "Oldest First": "ჯერ უძველესი",
   "On": "ჩართული",
+  "On This Day": "ამ დღეს",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "დასკანერებულ ნეგატივზე ან სლაიდზე: ფირზე მტვრის, თმისა და ნაკაწრების პოვნა და გასწორება. სკანერის ინფრაწითელი გავლა (VueScan-ის ან SilverFast-ის RGBI ფაილი) ამბობს, სად არიან; სხვა შემთხვევაში სურათის გლუვი უბნები იძებნება",
   "On photo": "ფოტოზე",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "კოლექციის მფლობელ მოწყობილობაზე აირჩიეთ, რა შეიძლება ჰქონდეთ სხვებს; სხვებზე აირჩიეთ, რას იღებს ეს მოწყობილობა.",
@@ -2476,6 +2477,7 @@
   "Open Catalog…": "კატალოგის გახსნა…",
   "Open Help Topic": "დახმარების თემის გახსნა",
   "Open Marketplace Link": "მარკეტპლეისის ბმულის გახსნა",
+  "Open On This Day Memories": "ამ დღის მოგონებების გახსნა",
   "Open Plug-in Link": "დანამატის ბმულის გახსნა",
   "Open Recent": "ბოლოდროინდელის გახსნა",
   "Open Recent Catalog": "ბოლო კატალოგის გახსნა",
@@ -4369,7 +4371,5 @@
   "↑ Apply This and All Above": "↑ ამაზე და ზემოთ ყველაზე გამოყენება",
   "↑ This device has changes still to send": "↑ ამ მოწყობილობას ჯერ კიდევ აქვს გასაგზავნი ცვლილებები",
   "↓ Another device has changes still to fetch": "↓ სხვა მოწყობილობას ჯერ კიდევ აქვს ჩამოსატვირთი ცვლილებები",
-  "★ Favorites": "★ რჩეულები",
-  "On This Day": "ამ დღეს",
-  "Open On This Day Memories": "ამ დღის მოგონებების გახსნა"
+  "★ Favorites": "★ რჩეულები"
 }

@@ -2178,6 +2178,7 @@
   "Offset Luminance": "Яскравість offset",
   "Offset Saturation": "Насиченість offset",
   "Oldest First": "Спочатку старі",
+  "On This Day": "Цього дня",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "На відсканованому негативі чи слайді: знайти й виправити порошинки, волосинки та подряпини на плівці. Інфрачервоний прохід сканера (файл RGBI з VueScan або SilverFast) каже, де вони; інакше переглядаються гладкі ділянки зображення",
   "On photo": "На фото",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "На пристрої-власнику колекції виберіть, що можуть мати інші; на інших виберіть, що бере цей пристрій.",
@@ -2211,6 +2212,7 @@
   "Open Catalog…": "Відкрити каталог…",
   "Open Help Topic": "Відкрити розділ довідки",
   "Open Marketplace Link": "Відкрити посилання маркетплейсу",
+  "Open On This Day Memories": "Відкрити спогади цього дня",
   "Open Original in Other Editor (RAW, no copy)": "Відкрити оригінал в іншому редакторі (RAW, без копії)",
   "Open Plug-in Link": "Відкрити посилання плагіна",
   "Open Recent": "Відкрити нещодавні",
@@ -3929,7 +3931,5 @@
   "↑ Apply This and All Above": "↑ Застосувати до цієї та всіх вище",
   "↑ This device has changes still to send": "↑ Цей пристрій має ще не надіслані зміни",
   "↓ Another device has changes still to fetch": "↓ Інший пристрій має зміни для завантаження",
-  "★ Favorites": "★ Улюблені",
-  "On This Day": "Цього дня",
-  "Open On This Day Memories": "Відкрити спогади цього дня"
+  "★ Favorites": "★ Улюблені"
 }

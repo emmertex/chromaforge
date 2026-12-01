@@ -2211,6 +2211,7 @@
   "Offset Saturation": "Sytost offset",
   "Oldest First": "Nejstarší první",
   "On": "Zapnuto",
+  "On This Day": "V tento den",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "U naskenovaného negativu nebo diapozitivu: najde a vyretušuje prachová zrnka, vlasy a škrábance na filmu. Infračervený průchod skeneru (soubor RGBI z VueScanu nebo SilverFastu) říká, kde jsou; jinak se prohledávají hladké plochy obrazu",
   "On photo": "Na fotografii",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "Na zařízení, které kolekci vlastní, zvolte, co mohou mít ostatní; na ostatních zvolte, co si toto zařízení bere.",
@@ -2245,6 +2246,7 @@
   "Open Catalog…": "Otevřít katalog…",
   "Open Help Topic": "Otevřít téma nápovědy",
   "Open Marketplace Link": "Otevřít odkaz tržiště",
+  "Open On This Day Memories": "Otevřít vzpomínky z tohoto dne",
   "Open Plug-in Link": "Otevřít odkaz zásuvného modulu",
   "Open Recent": "Otevřít nedávné",
   "Open Recent Catalog": "Otevřít nedávný katalog",
@@ -3930,7 +3932,5 @@
   "‹ Library": "‹ Knihovna",
   "↑ Apply This and All Above": "↑ Použít na tuto a všechny výše",
   "↑ This device has changes still to send": "↑ Toto zařízení má ještě změny k odeslání",
-  "↓ Another device has changes still to fetch": "↓ Jiné zařízení má ještě změny ke stažení",
-  "On This Day": "V tento den",
-  "Open On This Day Memories": "Otevřít vzpomínky z tohoto dne"
+  "↓ Another device has changes still to fetch": "↓ Jiné zařízení má ještě změny ke stažení"
 }

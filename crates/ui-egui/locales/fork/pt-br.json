@@ -2277,6 +2277,7 @@
   "Offset Luminance": "Luminância do offset",
   "Offset Saturation": "Saturação do offset",
   "Oldest First": "Mais antigos primeiro",
+  "On This Day": "Neste dia",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "Em um negativo ou slide digitalizado: encontra e corrige grãos de poeira, fios e riscos no filme. A passagem infravermelha do scanner (um arquivo RGBI do VueScan ou SilverFast) diz onde estão; caso contrário, as áreas lisas da imagem são examinadas",
   "On photo": "Na foto",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "No dispositivo dono de uma coleção, escolha o que os outros podem ter; nos outros, escolha o que este dispositivo recebe.",
@@ -2311,6 +2312,7 @@
   "Open Catalog…": "Abrir catálogo…",
   "Open Help Topic": "Abrir tópico de ajuda",
   "Open Marketplace Link": "Abrir link do marketplace",
+  "Open On This Day Memories": "Abrir lembranças deste dia",
   "Open Original in Other Editor (RAW, no copy)": "Abrir original em outro editor (RAW, sem cópia)",
   "Open Plug-in Link": "Abrir link do plug-in",
   "Open Recent": "Abrir recente",
@@ -4177,7 +4179,5 @@
   "↑ This device has changes still to send": "↑ Este dispositivo ainda tem alterações a enviar",
   "↓ Another device has changes still to fetch": "↓ Outro dispositivo ainda tem alterações a buscar",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-arrastar para endireitar, ⇧G Upright guiado, uma grade ao transformar.",
-  "★ Favorites": "★ Favoritos",
-  "On This Day": "Neste dia",
-  "Open On This Day Memories": "Abrir lembranças deste dia"
+  "★ Favorites": "★ Favoritos"
 }

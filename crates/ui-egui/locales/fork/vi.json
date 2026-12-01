@@ -2465,6 +2465,7 @@
   "Offset Saturation": "Độ bão hòa offset",
   "Oldest First": "Cũ nhất trước",
   "On": "Bật",
+  "On This Day": "Vào ngày này",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "Trên âm bản hoặc phim dương đã quét: tìm và sửa hạt bụi, sợi tóc và vết xước trên phim. Lượt quét hồng ngoại của máy quét (tệp RGBI từ VueScan hoặc SilverFast) cho biết chúng ở đâu; nếu không, các vùng phẳng của ảnh sẽ được dò tìm",
   "On photo": "Trên ảnh",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "Trên thiết bị sở hữu bộ sưu tập, chọn những gì thiết bị khác được có; trên các thiết bị khác, chọn những gì thiết bị này nhận.",
@@ -2504,6 +2505,7 @@
   "Open Catalog…": "Mở catalog…",
   "Open Help Topic": "Mở chủ đề trợ giúp",
   "Open Marketplace Link": "Mở liên kết của chợ",
+  "Open On This Day Memories": "Mở kỷ niệm ngày này",
   "Open Plug-in Link": "Mở liên kết plugin",
   "Open Recent": "Mở gần đây",
   "Open Recent Catalog": "Mở catalog gần đây",
@@ -4425,7 +4427,5 @@
   "↑ Apply This and All Above": "↑ Áp dụng cho nhóm này và tất cả ở trên",
   "↑ This device has changes still to send": "↑ Thiết bị này còn thay đổi cần gửi",
   "↓ Another device has changes still to fetch": "↓ Một thiết bị khác còn thay đổi cần tải về",
-  "★ Favorites": "★ Yêu thích",
-  "On This Day": "Vào ngày này",
-  "Open On This Day Memories": "Mở kỷ niệm ngày này"
+  "★ Favorites": "★ Yêu thích"
 }

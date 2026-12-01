@@ -2361,6 +2361,7 @@
   "Offset Saturation": "Offset-mättnad",
   "Oldest First": "Äldst först",
   "On": "På",
+  "On This Day": "Den här dagen",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "På ett skannat negativ eller en diabild: hitta och laga dammkorn, hårstrån och repor på filmen. Skannerns infraröda pass (en RGBI-fil från VueScan eller SilverFast) säger var de finns; annars söks bildens släta ytor igenom",
   "On photo": "På fotot",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "På enheten som äger en samling väljer du vad de andra får ha; på de andra väljer du vad den här enheten tar.",
@@ -2399,6 +2400,7 @@
   "Open Catalog…": "Öppna katalog…",
   "Open Help Topic": "Öppna hjälpavsnitt",
   "Open Marketplace Link": "Öppna marknadslänk",
+  "Open On This Day Memories": "Öppna minnen från den här dagen",
   "Open Original in Other Editor (RAW, no copy)": "Öppna original i annan redigerare (RAW, ingen kopia)",
   "Open Plug-in Link": "Öppna tilläggets länk",
   "Open Recent": "Öppna senaste",
@@ -4231,7 +4233,5 @@
   "‹ Library": "‹ Bibliotek",
   "↑ Apply This and All Above": "↑ Tillämpa på den här och alla ovanför",
   "↑ This device has changes still to send": "↑ Den här enheten har ändringar kvar att skicka",
-  "↓ Another device has changes still to fetch": "↓ En annan enhet har ändringar kvar att hämta",
-  "On This Day": "Den här dagen",
-  "Open On This Day Memories": "Öppna minnen från den här dagen"
+  "↓ Another device has changes still to fetch": "↓ En annan enhet har ändringar kvar att hämta"
 }

@@ -2304,6 +2304,7 @@
   "Offset Saturation": "Offset-kylläisyys",
   "Oldest First": "Vanhimmat ensin",
   "On": "Päällä",
+  "On This Day": "Tänä päivänä",
   "On a scanned negative or slide: find and heal dust specks, hairs and scratches on the film. A scanner's infrared pass (a VueScan or SilverFast RGBI file) says where they are; otherwise the picture's smooth areas are searched": "Skannatulla negatiivilla tai dialla: etsi ja korjaa filmin pölyhiukkaset, hiukset ja naarmut. Skannerin infrapunakuva (VueScanin tai SilverFastin RGBI-tiedosto) kertoo, missä ne ovat; muuten etsitään kuvan tasaisilta alueilta",
   "On photo": "Kuvassa",
   "On the device that owns a collection, choose what the others may have; on the others, choose what this device takes.": "Kokoelman omistavalla laitteella valitse, mitä muut saavat; muilla valitse, mitä tämä laite ottaa.",
@@ -2341,6 +2342,7 @@
   "Open Catalog…": "Avaa katalogi…",
   "Open Help Topic": "Avaa ohjeaihe",
   "Open Marketplace Link": "Avaa kauppapaikan linkki",
+  "Open On This Day Memories": "Avaa tämän päivän muistot",
   "Open Plug-in Link": "Avaa laajennuksen linkki",
   "Open Recent": "Avaa viimeisin",
   "Open Recent Catalog": "Avaa viimeisin katalogi",
@@ -4170,7 +4172,5 @@
   "↑ This device has changes still to send": "↑ Tällä laitteella on vielä lähetettäviä muutoksia",
   "↓ Another device has changes still to fetch": "↓ Toisella laitteella on vielä haettavia muutoksia",
   "日本語": "日本語",
-  "繁體中文（台灣）": "繁體中文（台灣）",
-  "On This Day": "Tänä päivänä",
-  "Open On This Day Memories": "Avaa tämän päivän muistot"
+  "繁體中文（台灣）": "繁體中文（台灣）"
 }
