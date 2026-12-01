@@ -1,6 +1,6 @@
 //! What a rendered export's file carries: the capture time the photo states (never the import's file-date guess), the
-//! watermark the user chose (or no file at all), and every metadata field its format can hold (AVIF says what it
-//! can't).
+//! watermark the user chose (or no file at all), and every metadata field its format can hold (AVIF and OpenEXR say
+//! what they can't).
 
 use std::path::Path;
 
@@ -80,7 +80,8 @@ fn an_unreadable_watermark_graphic_refuses_the_export() {
 }
 
 /// Per rendered format, what the file carries of a photo's metadata under "All": every format that can hold XMP has the
-/// title and keywords; AVIF (the app writes Exif only) has the Exif part and says per file what it left out.
+/// title and keywords; AVIF (the app writes Exif only) has the Exif part and says per file what it left out; a TIFF
+/// has the Exif part in its own IFDs as well as the XMP (FX-188); OpenEXR holds none and says so.
 #[test]
 fn every_format_carries_the_metadata_or_says_what_it_left_out() {
     let mut s = Session::with_demo();
@@ -90,13 +91,28 @@ fn every_format_carries_the_metadata_or_says_what_it_left_out() {
     meta.keywords = vec!["contentskw".into()];
     meta.copyright = "ContentsCopyright".into();
     s.catalog.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
-    let mut formats = vec![ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Webp];
+    let mut formats = vec![ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Webp, ExportFormat::Psd, ExportFormat::Exr];
     if cfg!(not(target_arch = "wasm32")) {
         formats.extend([ExportFormat::Jxl, ExportFormat::Avif]);
     }
     for format in formats {
         let o = ExportOptions { format, metadata: MetadataPolicy::All, resize: Some(crate::export::Resize::long_edge(64)), ..Default::default() };
         let e = export_photo(&mut s, id, &o, 1).unwrap();
+        if format == ExportFormat::Exr {
+            let w = e.warnings.join("\n");
+            assert!(
+                ["OpenEXR", "copyright", "title", "keywords"].iter().all(|word| w.contains(word)),
+                "{format:?}: no word of what was left out: {w:?}"
+            );
+            continue;
+        }
+        if format == ExportFormat::Tiff {
+            // the Exif part in the TIFF's own IFDs (not only in its XMP), which readers that look at Exif only see
+            let tiff = lcc_tiff::Tiff::parse(&e.bytes).unwrap();
+            let ifd0 = &tiff.ifds[0];
+            assert_eq!(ifd0.string(lcc_tiff::tags::COPYRIGHT).as_deref(), Some("ContentsCopyright"), "{format:?}: the Exif copyright");
+            assert!(ifd0.exif.is_some(), "{format:?}: an Exif IFD");
+        }
         let back = lcc_meta::extract(&e.bytes);
         assert_eq!(back.copyright.as_deref(), Some("ContentsCopyright"), "{format:?}: the copyright");
         if format == ExportFormat::Avif {
@@ -118,4 +134,13 @@ fn every_format_carries_the_metadata_or_says_what_it_left_out() {
         let e = export_photo(&mut s, id, &o, 1).unwrap();
         assert!(e.warnings.is_empty(), "{:?}", e.warnings);
     }
+    // an OpenEXR with no metadata asked for says nothing
+    let o = ExportOptions {
+        format: ExportFormat::Exr,
+        metadata: MetadataPolicy::None,
+        resize: Some(crate::export::Resize::long_edge(64)),
+        ..Default::default()
+    };
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    assert!(e.warnings.is_empty(), "{:?}", e.warnings);
 }

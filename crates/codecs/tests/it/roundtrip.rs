@@ -244,6 +244,79 @@ fn tiff_depths_and_compressions() {
     }
 }
 
+/// A TIFF carries the Exif block it is given (FX-188): IFD0 has the camera, creator, copyright and date, and points at
+/// an Exif IFD (capture settings, lens) and a GPS IFD, for every sample type, with or without alpha and compression.
+/// The image, ICC profile and XMP are unchanged; without a block there is no Exif IFD; a block that doesn't read is
+/// an error, not a TIFF without it.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn tiff_carries_the_exif_block() {
+    let m = lcc_meta::Metadata {
+        make: Some("Synthetic".into()),
+        model: Some("X2".into()),
+        artist: Some("A. Person".into()),
+        copyright: Some("© 2026 Ünï Person".into()),
+        caption: Some("A caption".into()),
+        capture_time: lcc_meta::DateTime::parse_iso("2026-09-20T05:40:00.250+02:00"),
+        exposure_time: Some(1.0 / 250.0),
+        f_number: Some(2.8),
+        iso: Some(400),
+        lens_model: Some("35mm F2".into()),
+        exposure_bias: Some(-0.7),
+        gps: Some(lcc_meta::Gps { latitude: 43.7904, longitude: -110.6818, altitude: Some(2000.0) }),
+        ..Default::default()
+    };
+    let block = lcc_meta::write_exif(&m).unwrap();
+    let (w, h) = (24u32, 16u32);
+    let n = (w * h) as usize;
+    let u8s: Vec<u8> = (0..n * 3).map(|i| (i * 7 % 256) as u8).collect();
+    let u16s: Vec<u16> = (0..n * 4).map(|i| (i * 977 % 65536) as u16).collect();
+    let f32s: Vec<f32> = (0..n * 3).map(|i| i as f32 / 100.0 - 3.0).collect();
+    let icc = write_named(NamedSpace::AdobeRgb);
+    let meta = EncodeMeta { icc: Some(&icc), exif: Some(&block), xmp: Some("<x/>"), ppi: Some(300) };
+    for comp in [TiffCompression::None, TiffCompression::Deflate] {
+        for (label, img) in [
+            ("8-bit", EncodeImage::new(w, h, 3, Samples::U8(&u8s))),
+            ("16-bit with alpha", EncodeImage::new(w, h, 4, Samples::U16(&u16s))),
+            ("float", EncodeImage::new(w, h, 3, Samples::F32(&f32s))),
+        ] {
+            for associated in [false, true] {
+                let at = format!("{label}, {comp:?}, associated {associated}");
+                let file = if associated { encode_tiff_associated(&img, comp, &meta) } else { encode_tiff(&img, comp, &meta) }.unwrap();
+                let back = lcc_meta::read_exif(&file);
+                assert_eq!((back.make.as_deref(), back.model.as_deref()), (Some("Synthetic"), Some("X2")), "{at}");
+                assert_eq!((back.artist.as_deref(), back.copyright.as_deref()), (Some("A. Person"), m.copyright.as_deref()), "{at}");
+                assert_eq!(back.caption.as_deref(), Some("A caption"), "{at}");
+                assert_eq!(back.capture_time, m.capture_time, "{at}: date, offset and sub-seconds from the Exif IFD");
+                assert_eq!((back.iso, back.lens_model.as_deref()), (Some(400), Some("35mm F2")), "{at}");
+                assert!(back.f_number.is_some_and(|f| (f - 2.8).abs() < 1e-6), "{at}: {:?}", back.f_number);
+                assert!(back.exposure_time.is_some_and(|t| (t - 0.004).abs() < 1e-9), "{at}: {:?}", back.exposure_time);
+                assert!(back.exposure_bias.is_some_and(|b| (b + 0.7).abs() < 1e-3), "{at}: {:?}", back.exposure_bias);
+                let g = back.gps.unwrap_or_else(|| panic!("{at}: no GPS IFD"));
+                assert!((g.latitude - 43.7904).abs() < 1e-5 && (g.longitude + 110.6818).abs() < 1e-5, "{at}: {g:?}");
+                assert!(g.altitude.is_some_and(|a| (a - 2000.0).abs() < 1e-3), "{at}: {g:?}");
+                // the Exif and GPS IFDs are the file's own, pointed at from IFD0
+                let t = lcc_tiff::Tiff::parse(&file).unwrap();
+                let ifd0 = &t.ifds[0];
+                assert!(ifd0.exif.is_some() && ifd0.gps.is_some(), "{at}");
+                assert_eq!(ifd0.u32(lcc_tiff::tags::IMAGE_WIDTH), Some(w), "{at}: the block's IFD0 replaced the image's layout");
+                // the image and the rest of the metadata are as before
+                let d = decode(&file, DecodeOptions::default()).unwrap();
+                assert_eq!((d.width, d.height), (w, h), "{at}");
+                assert_eq!(d.space.named, Some(NamedSpace::AdobeRgb), "{at}");
+                assert_eq!(d.xmp.as_deref(), Some("<x/>"), "{at}");
+            }
+        }
+    }
+    // no block, no Exif IFD
+    let plain = encode_tiff(&EncodeImage::new(w, h, 3, Samples::U8(&u8s)), TiffCompression::None, &EncodeMeta::default()).unwrap();
+    let t = lcc_tiff::Tiff::parse(&plain).unwrap();
+    assert!(t.ifds[0].exif.is_none() && t.ifds[0].gps.is_none());
+    // a block that doesn't read is an error, not a TIFF without the metadata
+    let bad = EncodeMeta { exif: Some(b"not a TIFF stream"), ..Default::default() };
+    assert!(matches!(encode_tiff(&EncodeImage::new(w, h, 3, Samples::U8(&u8s)), TiffCompression::None, &bad), Err(Error::Encode(_))));
+}
+
 #[test]
 fn tiff_cmyk_and_orientation() {
     use tiff::encoder::{TiffEncoder, colortype};

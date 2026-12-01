@@ -1,6 +1,6 @@
 # File format parity
 
-> **Last updated:** 2026-11-25 · **Change:** minor (OpenEXR scene-linear export, plan 7.5); minor (HDR gain map export for AVIF and JPEG XL, `hdrMode: gainMap`; readiness unchanged); minor (AVIF import; Render to DNG command and export format; lossy DNG export; HEIC / HEIF and AVIF metadata read from the container, #693) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
+> **Last updated:** 2026-12-01 · **Change:** patch (TIFF export writes EXIF; OpenEXR export says what metadata it left out); minor (OpenEXR scene-linear export, plan 7.5); minor (HDR gain map export for AVIF and JPEG XL, `hdrMode: gainMap`; readiness unchanged); minor (AVIF import; Render to DNG command and export format; lossy DNG export; HEIC / HEIF and AVIF metadata read from the container, #693) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
 
 Every format Lightroom reads or writes, with our support, fidelity and tests. Camera raw formats are
 deep enough to have their own document: [raw-parity.md](raw-parity.md).
@@ -16,7 +16,7 @@ import and export formats. Ours come from `crates/codecs/src/sniff.rs`, `crates/
 | Format | Target reads | Target writes | The app reads | The app writes | Notes / tests |
 |---|---|---|---|---|---|
 | JPEG | ✅ | ✅ | ✅ (parallel decoder, ICC, EXIF orientation) | ✅ quality, size limit, ICC, metadata; Huffman tables optimized per image (issue #1373) | `crates/codecs/src/jpeg.rs`, `crates/codecs/src/jpeg_par.rs`, export tests |
-| TIFF | ✅ 8/16/32-bit | ✅ 8/16-bit, LZW/ZIP | ✅ 1–64-bit integer, 16–64-bit float, bilevel, CCITT fax, WhiteIsZero | ✅ 8/16-bit, 32-bit float linear, none / LZW / ZIP | `crates/tiff`, `crates/codecs/src/tiff_codec.rs` |
+| TIFF | ✅ 8/16/32-bit | ✅ 8/16-bit, LZW/ZIP | ✅ 1–64-bit integer, 16–64-bit float, bilevel, CCITT fax, WhiteIsZero | ✅ 8/16-bit, 32-bit float linear, none / LZW / ZIP; ICC, XMP and EXIF (IFD0 tags, Exif and GPS IFDs) | `crates/tiff`, `crates/codecs/src/tiff_codec.rs`, `crates/codecs/src/tiff_exif.rs` |
 | PNG | ✅ | ✅ | ✅ | ✅ | |
 | PSD / PSB | ✅ (maximized-compatibility composite) | ✅ (Classic: PSD export, edit-in round trip) | ✅ merged composite | ⬜ (external-editor round trip writes 16-bit TIFF) | `crates/codecs/src/psd.rs` |
 | HEIC / HEIF | ✅ | ⬜ (Classic) / HDR only | ✅ in every release build (`crates/heif`, heic-rs) | ⬜ | `heif` feature on by packaging scripts; EXIF and XMP read from the container in every build (`crates/meta/src/heif.rs`, #693) |
@@ -24,7 +24,7 @@ import and export formats. Ours come from `crates/codecs/src/sniff.rs`, `crates/
 | JPEG XL | ✅ | ✅ | ✅ (`jxl-oxide`) incl. DNG 1.7 JXL tiles | ✅ lossy / lossless, 8/16-bit, PQ HDR, gain map HDR (`hdrMode: gainMap`: `jhgm` box, libjxl's layout) (`jixel`, native only; ⬜ web) | `crates/engine/src/tests_export.rs` |
 | WebP | not in its document types | ⬜ | ✅ | ✅ | beyond target |
 | GIF, BMP | ⬜ | ⬜ | ✅ | ⬜ | beyond target |
-| OpenEXR | ⬜ | ⬜ | ⬜ | ✅ scene-linear half / float, linear Rec. 2020 or ACEScg, `chromaticities` attribute (`exr`, pure Rust) | beyond target; `crates/codecs/src/exr_encode.rs`, `crates/engine/src/export.rs` |
+| OpenEXR | ⬜ | ⬜ | ⬜ | ✅ scene-linear half / float, linear Rec. 2020 or ACEScg, `chromaticities` attribute (`exr`, pure Rust); no metadata (the export says what it left out) | beyond target; `crates/codecs/src/exr_encode.rs`, `crates/engine/src/export.rs` |
 | DNG (from raw) | ✅ | ✅ incl. lossy, embedded original | ✅ | ✅ uncompressed, LJ92, Deflate or lossy (JPEG tiles, optional long edge); ⬜ embedded original | `crates/raw/src/dngwrite.rs` |
 | Render to DNG (15.5) | — | ✅ | — | ✅ Photo ▸ File ▸ Render to DNG (stacked with the original) and the "Rendered DNG" export (linear float DNG, edit baked in) | `crates/raw/src/dngwrite.rs` (`write_rendered_dng`), `crates/engine/src/render_dng.rs` |
 | Original + sidecar | — | ✅ | — | ✅ | |
@@ -88,5 +88,6 @@ Remaining: **11–17 h** (HLG 3–5 h; catalog import depth 8–12 h).
 | 2026-10-13 | minor | AVIF import (`crates/codecs/src/avif.rs`, `filmcraft-av1`, native builds) |
 | 2026-10-13 | patch | JPEG write (#1373): Huffman tables made for each image, 12–14 % smaller files at the same pixels; statuses unchanged |
 | 2026-11-25 | minor | OpenEXR export (plan 7.5): scene-linear half / float, linear Rec. 2020 or ACEScg; beyond target |
+| 2026-12-01 | patch | TIFF export writes EXIF (IFD0 tags, Exif and GPS IFDs) as well as XMP; OpenEXR export says per file which metadata it left out (FX-188); statuses unchanged |
 
 Known difference from `avifenc` in the gain map AVIFs we write (open, 2026-11-25): the `tmap` item's `colr` box describes the alternate (HDR) image as linear light, because that is what our gain map rebuilds; `avifenc` writes PQ there, the convention of gain map JPEGs. libavif 1.4.2 reads ours and applies the gain map; how other viewers treat that field is untested. Revisit if a viewer shows the highlights wrong.

@@ -1897,20 +1897,17 @@ pub(crate) fn exif_block(meta: Option<&Metadata>) -> Result<Option<Vec<u8>>, Str
         .map_err(|e| format!("the photo's Exif metadata could not be written ({e}); export with Metadata set to None to leave it out"))
 }
 
-/// The warning for an AVIF file `name` written without metadata the policy included (`meta`): the AVIF writer embeds
-/// Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file. `None` for other formats, or
-/// when nothing was left out.
-fn avif_leaves_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
-    if o.format != ExportFormat::Avif {
-        return None;
-    }
-    let left = lcc_meta::exif_leaves_out(meta?);
-    (!left.is_empty()).then(|| {
-        format!(
-            "{name}: AVIF files hold no XMP metadata, so it was written without its {}; export as JPEG, TIFF, PNG, WebP or JPEG XL to keep them",
-            left.join(", ")
-        )
-    })
+/// The warning for a file `name` written without metadata the policy included (`meta`), for the formats that can't hold
+/// all of it: AVIF embeds Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file;
+/// OpenEXR holds none ([`lcc_meta::metadata_fields`], FX-188). `None` for other formats, or when nothing was left out.
+fn metadata_left_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
+    let meta = meta?;
+    let (left, format, keep) = match o.format {
+        ExportFormat::Avif => (lcc_meta::exif_leaves_out(meta), "AVIF files hold no XMP metadata", "JPEG, TIFF, PNG, WebP or JPEG XL"),
+        ExportFormat::Exr => (lcc_meta::metadata_fields(meta), "OpenEXR files hold no metadata", "a 32-bit float TIFF (which keeps the HDR values)"),
+        _ => return None,
+    };
+    (!left.is_empty()).then(|| format!("{name}: {format}, so it was written without its {}; export as {keep} to keep them", left.join(", ")))
 }
 
 /// Apply the same file-size policy to ordinary JPEGs and complete HDR gain map JPEGs: `encode(q)`
@@ -3086,7 +3083,7 @@ impl PreparedExport {
                 };
                 lap("encode", &mut t);
                 let mut warnings = r.warnings.clone();
-                warnings.extend(avif_leaves_out(&opts, meta.as_ref(), &file_name));
+                warnings.extend(metadata_left_out(&opts, meta.as_ref(), &file_name));
                 Ok(Exported {
                     file_name,
                     bytes,

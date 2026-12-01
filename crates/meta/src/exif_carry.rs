@@ -96,6 +96,36 @@ pub fn exif_leaves_out(m: &Metadata) -> Vec<&'static str> {
     found.into_iter().filter(|(_, set)| *set).map(|(name, _)| name).collect()
 }
 
+/// Every set field of `m` that an export's Exif block or XMP packet carries, as short names (each once, the Exif
+/// block's first, then [`exif_leaves_out`]'s): what a file that holds no metadata at all (OpenEXR) leaves out. The
+/// program's name in Software and the orientation (an export's pixels are upright) are not counted (FX-188).
+pub fn metadata_fields(m: &Metadata) -> Vec<&'static str> {
+    let text = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let exif: [(&'static str, bool); 6] = [
+        ("caption", text(&m.caption)),
+        ("creator", text(&m.artist)),
+        ("copyright", text(&m.copyright)),
+        ("capture time", m.capture_time.is_some()),
+        ("location", m.gps.is_some()),
+        (
+            "camera details",
+            [&m.make, &m.model, &m.lens_make, &m.lens_model].into_iter().any(text)
+                || m.exposure_time.is_some()
+                || m.f_number.is_some()
+                || m.iso.is_some()
+                || m.focal_length.is_some()
+                || m.exposure_bias.is_some(),
+        ),
+    ];
+    let mut out: Vec<&'static str> = exif.into_iter().filter(|(_, set)| *set).map(|(name, _)| name).collect();
+    for name in exif_leaves_out(m) {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +180,28 @@ mod tests {
         // blank text and a zero rating are not set
         let blank = Metadata { title: Some("  ".into()), keywords: vec![" ".into()], rating: Some(0), ..Default::default() };
         assert!(exif_leaves_out(&blank).is_empty());
+    }
+
+    /// A file with no metadata at all names every field it was given, each once: the Exif block's, then the rest.
+    #[test]
+    fn metadata_fields_names_the_exif_part_and_the_rest() {
+        assert!(metadata_fields(&Metadata::default()).is_empty());
+        // the program's name and the orientation are not the photo's metadata
+        let app = Metadata { software: Some("App".into()), orientation: Some(crate::Orientation::Normal), ..Default::default() };
+        assert!(metadata_fields(&app).is_empty(), "{:?}", metadata_fields(&app));
+        let m = Metadata {
+            copyright: Some("© Me".into()),
+            artist: Some("Me".into()),
+            iso: Some(100),
+            gps: Some(crate::Gps { latitude: 1.0, longitude: 2.0, altitude: None }),
+            city: Some("Porto".into()),
+            serial_number: Some("123".into()),
+            title: Some("T".into()),
+            ..Default::default()
+        };
+        assert_eq!(metadata_fields(&m), ["creator", "copyright", "location", "camera details", "title"]);
+        // blank text is not set
+        assert!(metadata_fields(&Metadata { copyright: Some(" ".into()), ..Default::default() }).is_empty());
     }
 
     /// The Exif side of the list is true: each field said to be in the Exif block reads back from it.
