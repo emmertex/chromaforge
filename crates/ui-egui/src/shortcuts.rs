@@ -1246,12 +1246,104 @@ mod tests {
     #[test]
     fn select_only_active_without_active_photo_does_not_change_selection() {
         let mut h = library();
-        // Deselect All keeps the active photo selected, so clear the whole selection state instead.
+        // a fresh state with no selection and no active photo (Cmd+D leaves the same one)
         h.app.session.selection = Default::default();
         assert!(!crate::menus::ui_enabled(&h.app, "library.selectOnlyActive"));
         assert!(h.app.run("library.selectOnlyActive", json!({})).is_err());
         select_only_active_chord(&mut h);
         assert!(h.app.session.selection.ids.is_empty());
+    }
+
+    /// Press the Select None chord (Cmd+D, the secondary binding; see `ALIASES`).
+    fn select_none_chord(h: &mut crate::headless::Headless) {
+        let r = h.request("ui.key", json!({"key": "D", "cmd": true}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    #[test]
+    fn select_none_clears_every_selected_photo_and_the_active_photo() {
+        use lcc_catalog::PhotoId;
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2, 3], "active": 2})).unwrap();
+        select_none_chord(&mut h);
+        assert!(h.app.session.selection.ids.is_empty(), "no photo stays selected: {:?}", h.app.session.selection.ids);
+        assert_eq!(h.app.session.active(), None, "no photo is active afterwards");
+        assert!(!h.app.session.selection.contains(PhotoId(2)));
+    }
+
+    #[test]
+    fn select_none_with_one_photo_selected_leaves_nothing_selected() {
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [3]})).unwrap();
+        select_none_chord(&mut h);
+        assert!(h.app.session.selection.ids.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.session.active(), None);
+    }
+
+    #[test]
+    fn select_none_with_nothing_selected_does_nothing_and_raises_no_error() {
+        let mut h = library();
+        h.app.session.selection = Default::default();
+        select_none_chord(&mut h);
+        assert!(h.app.session.selection.ids.is_empty());
+        assert_eq!(h.app.session.active(), None);
+    }
+
+    #[test]
+    fn select_only_active_still_keeps_only_the_active_photo() {
+        use lcc_catalog::PhotoId;
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2, 3], "active": 2})).unwrap();
+        select_only_active_chord(&mut h);
+        assert_eq!(h.app.session.selection.ids, vec![PhotoId(2)]);
+        assert_eq!(h.app.session.active(), Some(PhotoId(2)));
+    }
+
+    #[test]
+    fn select_none_stays_cleared_across_settled_frames() {
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+        select_none_chord(&mut h);
+        // a few frames later the grid and filmstrip still draw nothing selected
+        for _ in 0..3 {
+            h.settle(std::time::Duration::from_secs(5));
+        }
+        assert!(h.app.session.selection.ids.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.session.active(), None);
+    }
+
+    #[test]
+    fn after_select_none_the_down_arrow_takes_the_last_photo_of_the_view() {
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+        select_none_chord(&mut h);
+        let last = *h.app.session.visible_cloned().last().expect("the view has photos");
+        let r = h.request("ui.key", json!({"key": "down"}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(last), "↓ after Cmd+D starts from the last photo (F-66C0)");
+        assert_eq!(h.app.session.selection.ids, vec![last]);
+    }
+
+    #[test]
+    fn after_select_none_the_up_arrow_takes_the_first_photo_of_the_view() {
+        let mut h = library();
+        // a photo well down the view, so a step up from it (the old behaviour) would not land on the first
+        let vis = h.app.session.visible_cloned();
+        let (first, active) = (vis[0], vis[vis.len() - 1]);
+        h.app.session.execute("library.select", &json!({"ids": [active.0], "active": active.0})).unwrap();
+        select_none_chord(&mut h);
+        let r = h.request("ui.key", json!({"key": "up"}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(first), "↑ after Cmd+D starts from the first photo (F-66C0)");
+        assert_eq!(h.app.session.selection.ids, vec![first]);
+    }
+
+    #[test]
+    fn select_none_is_listed_as_cmd_d_in_the_classic_set() {
+        super::set_active(super::KeymapSet::Classic);
+        let h = library();
+        // the Edit menu's "Select None" item shows the key that works: Cmd+D, not the engine's declared Cmd+Shift+A
+        assert_eq!(super::shortcut_of(&h.app.ui.settings.keymap, "library.selectNone"), Some("Cmd+D"));
     }
 
     #[test]

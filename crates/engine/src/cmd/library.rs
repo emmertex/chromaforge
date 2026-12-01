@@ -1504,8 +1504,12 @@ pub fn specs() -> Vec<CommandSpec> {
             select_by
         ),
         cmd!("library.selectNone", "Deselect All", ["Edit"], Some("Cmd+Shift+A"), "{}", always, |s, _| {
-            let a = s.selection.active;
-            s.selection = Selection { ids: a.into_iter().collect(), active: a };
+            // nothing selected and no active photo: the arrows then start again from the view's ends (F-66C0)
+            s.end_interaction()?;
+            s.selection = Selection::default();
+            s.all_selected = None;
+            s.active_mask = None;
+            s.active_spot = None;
             ok()
         }),
         cmd!(
@@ -1555,15 +1559,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "Deselect Unflagged Photos",
             ["Edit"],
             None,
-            "{}: keeps only the flagged (picked) photos of the selection selected; with none flagged it acts as Deselect All (the active photo stays) → {selected}",
+            "{}: keeps only the flagged (picked) photos of the selection selected; with none flagged it deselects everything, the active photo included → {selected}",
             always,
             |s, _| {
                 let keep: Vec<PhotoId> =
                     s.selection.ids.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.flag == Flag::Pick)).collect();
                 if keep.is_empty() {
-                    let a = s.selection.active;
-                    s.selection = Selection { ids: a.into_iter().collect(), active: a };
+                    s.end_interaction()?;
+                    s.selection = Selection::default();
                     s.all_selected = None;
+                    s.active_mask = None;
+                    s.active_spot = None;
                     return Ok(json!({"selected": s.selection.ids.len()}));
                 }
                 let active = s.selection.active.filter(|a| keep.contains(a)).or(keep.first().copied());
