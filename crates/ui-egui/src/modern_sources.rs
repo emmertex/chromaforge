@@ -112,6 +112,7 @@ fn items(app: &LccApp) -> Vec<Item> {
     let fixed = [
         ("all", LibrarySource::All, "All Photographs"),
         ("picks", LibrarySource::Picks, "Picks"),
+        ("memories", LibrarySource::Memories, "On This Day"),
         ("recentlyAdded", LibrarySource::RecentlyAdded, "Recently Added"),
         ("recentlyDeleted", LibrarySource::RecentlyDeleted, "Recently Deleted"),
     ];

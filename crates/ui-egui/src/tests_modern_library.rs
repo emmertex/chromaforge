@@ -80,6 +80,20 @@ fn the_info_card_writes_to_every_selected_photo_and_leaves_mixed_values_alone() 
 }
 
 #[test]
+fn memories_are_available_from_view_and_the_modern_date_controls_step_days() {
+    let mut h = library();
+    let command = crate::menus::menu_entries(&h.app).into_iter().find(|entry| entry.id == "library.memories").expect("the View command");
+    assert_eq!(command.menu, vec!["View".to_string()]);
+    assert_eq!(command.label, "Open On This Day Memories");
+
+    assert_eq!(exec(&mut h, "library.memories", json!({"day": "09-30"}))["ok"], true);
+    ask(&mut h, "ui.widgets", json!({}));
+    assert!(has(&h, "button:memoriesPrevious") && has(&h, "memories:date") && has(&h, "button:memoriesNext") && has(&h, "button:memoriesSlideshow"));
+    assert_eq!(ask(&mut h, "ui.clickWidget", json!({"id": "button:memoriesNext"}))["ok"], true);
+    assert_eq!(h.app.session.memories_day(), "10-01");
+}
+
+#[test]
 fn the_search_pill_narrows_the_grid_and_takes_any_text() {
     let mut h = library();
     let all = h.app.session.visible_cloned().len();

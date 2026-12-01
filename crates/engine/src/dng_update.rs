@@ -48,8 +48,8 @@ struct Item {
     export: Option<PreparedExport>,
     /// What the preview JPEG is encoded with.
     jpeg: ExportOptions,
-    /// The photo's XMP as the app writes it (merged with the packet in the file when it runs).
-    xmp: String,
+    /// The photo's XMP as the app writes it (merged with the packet in the file when it runs); `None` when skipped.
+    xmp: Option<crate::sidecar::SavePacket>,
     skipped: Option<String>,
 }
 
@@ -134,15 +134,8 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<UpdateJob> {
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| bad(format!("no photo {}", id.0)))?;
         let name = ph.file_name.clone();
-        let skip = |why: String| Item {
-            id,
-            name: name.clone(),
-            path: String::new(),
-            export: None,
-            jpeg: jpeg.clone(),
-            xmp: String::new(),
-            skipped: Some(why),
-        };
+        let skip =
+            |why: String| Item { id, name: name.clone(), path: String::new(), export: None, jpeg: jpeg.clone(), xmp: None, skipped: Some(why) };
         // a virtual copy's edits live only in the catalog: its file is the master's, which must not get the copy's
         // metadata and render (every other writer of files refuses copies too)
         if ph.copy_of.is_some() {
@@ -161,7 +154,7 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<UpdateJob> {
             continue;
         }
         seen.insert(path.clone(), id);
-        let xmp = crate::sidecar::sidecar_packet(ph, &s.catalog);
+        let xmp = Some(crate::sidecar::SavePacket::of(ph, &s.catalog));
         let export = crate::export::prepare_export(s, id, &opts, 1).map_err(bad)?;
         items.push(Item { id, name, path, export: Some(export), jpeg: jpeg.clone(), xmp, skipped: None });
     }
@@ -201,14 +194,14 @@ impl UpdateJob {
     }
 }
 
-/// Merge the app's packet into the one the file has: another writer's data in it stays; a packet that
-/// cannot be read is a refusal, never a silent replacement.
-fn merged_xmp(existing: Option<Vec<u8>>, fresh: &str) -> std::result::Result<String, String> {
+/// Merge the app's packet into the one the file has, by the rules a sidecar save follows: another writer's data in
+/// it stays; a packet that cannot be read is a refusal, never a silent replacement.
+fn merged_xmp(existing: Option<Vec<u8>>, fresh: &crate::sidecar::SavePacket) -> std::result::Result<String, String> {
     match existing {
-        None => Ok(fresh.to_string()),
+        None => Ok(fresh.packets.with_gps.clone()),
         Some(bytes) => {
             let text = String::from_utf8(bytes).map_err(|_| "its embedded XMP is not text this can read".to_string())?;
-            crate::sidecar::merge_packet(&text, fresh).map_err(|e| format!("its embedded XMP could not be read ({e})"))
+            fresh.merge_into(&text).map_err(|e| format!("its embedded XMP could not be read ({e})"))
         }
     }
 }
@@ -227,7 +220,7 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
     // refuse before rendering anything
     lcc_raw::dngupdate::check(&file).map_err(|e| e.to_string())?;
     let existing = lcc_raw::dngupdate::embedded_xmp(&file).map_err(|e| e.to_string())?;
-    let xmp = merged_xmp(existing, &item.xmp)?;
+    let xmp = merged_xmp(existing, item.xmp.as_ref().ok_or("no packet was prepared")?)?;
     let export = item.export.ok_or("no preview was prepared")?;
     let upright = export.run()?;
     #[cfg(test)]

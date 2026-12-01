@@ -70,6 +70,14 @@ one or more collections. Folder scope includes subfolders by default and can be 
 applies only to filesystem folders. Collection sets always include nested collections, and selecting multiple regular or
 smart collections unions their photos. Only photos already in the catalog are included, and folder membership follows
 each photo's current source path.
+In People ▸ Unknown, select faces (or right-click a face and select its look-alikes), then choose **Face Maintenance…**.
+In Suggested, click faces or right-click one to select its whole suggestion group. **Recognize Existing Faces** re-judges
+those faces against the current named gallery and embeds only selected boxes that need it; **Rebuild All Embeddings**
+rebuilds selected boxes. **Clear Selected Face Data** removes only their cached embeddings and suggestions, without
+changing names or decisions; background indexing may recreate the cache. Detection actions run on the entire photos
+containing the selection and may affect other faces.
+Reset remains a separate, explicitly confirmed catalog-wide operation. Continuous background indexing can also process
+other faces independently of the maintenance pass.
 
 The actions are:
 
@@ -392,10 +400,19 @@ does a person's page.
 **People** has three categories, picked in the row at the top of the view (each shows its count):
 
 - **Unknown**: every face nobody has named and no name is suggested for, as cropped pictures. With recognition running,
-  faces that look alike are next to each other (put in order by looking at every pair, for up to the first 1,500 embedded
-  faces). To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed),
+  faces that look alike appear under numbered **Unknown group** headings, each with a face count and a **Select group**
+  button. The current library filter is grouped in the background using all available embeddings. Faces without a displayed
+  match appear under **Other unknown faces**. To name a group: select it, then click any outliers to deselect them
+  (Shift-click selects a range, **Select all** takes every face listed),
   type a name in the bar that appears (people already named complete as you type), press Enter: all of them are named at
   once, as one undo step. Selecting names nothing.
+  Right-click a face and choose **Select look-alikes** to select its displayed group, then click any outliers to
+  deselect them before naming or ignoring. **Remove from similarity groups** keeps an outlier separate across sessions;
+  use **Restore automatic grouping** on that face or the Undo toast to reverse the decision. **Loose / Balanced / Strict** adjusts the grouping threshold relative to the
+  active recognition model by −0.10 / 0 / +0.10; it does not change recognition's suggestion threshold. Grouping is a
+  preview, not a permanent identity decision. The list displays up to 3,000 faces per page, but groups and group selection
+  include matching faces on other pages. Review all group members before naming or ignoring them. Grouping compares each
+  face with group representatives, not every possible pair; it is heuristic and can take time on a very large library.
 - **Suggested**: the faces recognition has matched to a person, each person's faces under their own name, so one person's
   suggestions are reviewed together. See [Suggested faces](#suggested-faces).
 - **Confirmed**: a card for each named person (their face, with the number of photos they are in on the picture).
@@ -564,7 +581,7 @@ in the background on two lanes (a cancellable row in the activity stack), `wait:
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.maintain {mode?, scope?, ids?, folder?, folders?, album?, albums?, includeSubfolders?, minScore?, behavior?}`, `faces.scanStatus`, `faces.reset {confirmed: true}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, sort?, scope?}` (a person's faces and the unnamed faces that look like them; `sort` orders the faces shown: `photo` (import order, the default), `oldest`/`newest` (capture time), `folder` or `faceSize`), `faces.unnamed {limit?, bySuggestion?, budgetMs?}` (every unnamed face, look-alikes together, with suggested names found across the whole library; `scan` says how far that comparison is), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step), `faces.confirmSuggestions {faces}` and `faces.rejectSuggestions {faces}` (the Suggested category's decisions: name the faces what is suggested for them now, one undo step; or keep them unknown and suggest that person no more), `faces.undoSuggestionDecision {faces}` (forget a decision, so the suggestion is back) and `faces.suggestionDecisions {photo?}` (what was decided, a page at a time), and `faces.evaluate`, and `faces.buildThumbnails {edge?, lanes?, wait?, status?, cancel?}` (build every face tile into the thumbnail cache ahead of People, see above). `faces.unnamed {bySuggestion: true}` also answers `groups`: the suggested faces under the person suggested, the most faces first. Neither a confirmation nor a rejection writes to a photo's sidecar: a confirmation is a name on a face region (catalog only, undoable), a rejection is a line in `people.json`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.maintain {mode?, scope?, faces?, ids?, folder?, folders?, album?, albums?, includeSubfolders?, minScore?, behavior?}`, `faces.scanStatus`, `faces.reset {confirmed: true}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, sort?, scope?}` (a person's faces and the unnamed faces that look like them; `sort` orders the faces shown: `photo` (import order, the default), `oldest`/`newest` (capture time), `folder` or `faceSize`), `faces.unnamed {limit?, offset?, bySuggestion?, budgetMs?, clusterOffset?}` (every unnamed face, look-alikes together, with suggested names found across the whole library; `scan` says how far that comparison is), `faces.splitUnknown {faces, split?}` (remove unnamed faces from automatic groups or restore them), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step), `faces.confirmSuggestions {faces}` and `faces.rejectSuggestions {faces}` (the Suggested category's decisions: name the faces what is suggested for them now, one undo step; or keep them unknown and suggest that person no more), `faces.undoSuggestionDecision {faces}` (forget a decision, so the suggestion is back) and `faces.suggestionDecisions {photo?}` (what was decided, a page at a time), and `faces.evaluate`, and `faces.buildThumbnails {edge?, lanes?, wait?, status?, cancel?}` (build every face tile into the thumbnail cache ahead of People, see above). `faces.unnamed {bySuggestion: true}` also answers `groups`: the suggested faces under the person suggested, the most faces first. Neither a confirmation nor a rejection writes to a photo's sidecar: a confirmation is a name on a face region (catalog only, undoable), a rejection is a line in `people.json`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

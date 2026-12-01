@@ -116,8 +116,13 @@ fn name_faces(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.nameFaces";
     let name = name_param(p, C)?;
     let list = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(C, "missing `faces`"))?;
-    if list.len() > 5000 {
-        return Err(bad(C, "at most 5000 faces at a time"));
+    if list.len() > 100_000 {
+        return Err(bad(C, "at most 100000 faces at a time"));
+    }
+    // A UI selection includes boxes: validate the complete snapshot before writing any names, so a
+    // changed or reordered region is never silently named as the face the user saw.
+    if list.iter().any(|face| face.get("rect").is_some()) {
+        unnamed_faces_param(s, C, p)?;
     }
     let mut by_photo: std::collections::BTreeMap<u64, Vec<usize>> = std::collections::BTreeMap::new();
     for f in list {
@@ -170,11 +175,11 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The faces a decision command was given, as `(photo, region index, the face's box)`, checked before anything changes:
 /// each must be an unnamed Face region of a photo in the library (a stale list changes nothing). Reads nothing but the
-/// catalog, and refuses more than 5,000 at a time.
+/// catalog, and refuses more than 100,000 at a time.
 fn unnamed_faces_param(s: &Session, cmd: &str, p: &Value) -> Result<Vec<(u64, usize, lcc_geom::Rect)>> {
     let list = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(cmd, "missing `faces`"))?;
-    if list.is_empty() || list.len() > 5000 {
-        return Err(bad(cmd, "select between 1 and 5000 faces"));
+    if list.is_empty() || list.len() > 100_000 {
+        return Err(bad(cmd, "select between 1 and 100000 faces"));
     }
     let mut out = Vec::with_capacity(list.len());
     let mut seen = std::collections::HashSet::new();
@@ -199,6 +204,36 @@ fn unnamed_faces_param(s: &Session, cmd: &str, p: &Value) -> Result<Vec<(u64, us
         out.push((id.0, index, region.rect));
     }
     Ok(out)
+}
+
+/// Split an unnamed face out of automatic grouping, or restore it. This is a reversible local
+/// People decision rather than a photo edit; its box prevents a changed region inheriting it.
+fn split_unknown(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "faces.splitUnknown";
+    let faces = unnamed_faces_param(s, C, p)?;
+    let split = match p.get("split") {
+        None => true,
+        Some(value) => value.as_bool().ok_or_else(|| bad(C, "`split` must be true or false"))?,
+    };
+    let keys: std::collections::HashSet<_> = faces.iter().map(|(photo, index, _)| (*photo, *index)).collect();
+    let store = s.people_store();
+    let remaining = store.cluster_exclusions.iter().filter(|entry| !keys.contains(&(entry.photo, entry.index))).count();
+    if split && remaining.saturating_add(faces.len()) > crate::people_store::MAX_DECISIONS {
+        return Err(bad(C, "too many excluded faces"));
+    }
+    s.with_people(|store| {
+        store.cluster_exclusions.retain(|entry| !keys.contains(&(entry.photo, entry.index)));
+        if split {
+            store.cluster_exclusions.extend(faces.iter().map(|(photo, index, rect)| crate::people_store::ClusterExclusion {
+                photo: *photo,
+                index: *index,
+                rect: *rect,
+            }));
+            store.cluster_exclusions.sort_by_key(|entry| (entry.photo, entry.index));
+        }
+    })
+    .map_err(crate::EngineError::Other)?;
+    Ok(json!({"split": split, "faces": faces.len()}))
 }
 
 /// Today, as `people.json` writes the day of a decision (`YYYY-MM-DD`, the day it is where the user is).
@@ -509,6 +544,8 @@ impl Progress {
 struct Arranged {
     /// Faces that look alike are next to each other (only the ones already embedded can be).
     ordered: bool,
+    /// Catalog-wide grouping is running in the background.
+    clustering: bool,
     /// A recognition model is chosen and its face index is available.
     ready: bool,
     /// A name for some faces, when the faces already named say so with confidence: `(photo, index)` to `(name, score)`.
@@ -616,6 +653,16 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "`bySuggestion` must be true or false"))?,
     };
+    let cluster_offset = match p.get("clusterOffset") {
+        None => 0.0,
+        Some(v) => {
+            let n = v
+                .as_f64()
+                .filter(|n| n.is_finite() && (-0.2..=0.2).contains(n))
+                .ok_or_else(|| bad(C, "`clusterOffset` must be a number from -0.2 to 0.2"))?;
+            n as f32
+        }
+    };
     // how long this call may spend judging faces; zero only asks how far the judging is
     let budget = std::time::Duration::from_millis(p.get("budgetMs").and_then(Value::as_u64).unwrap_or(15).min(250));
     let scope = scope_of(s, C, p)?;
@@ -629,12 +676,24 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     }
     all.sort_by_key(|(photo, index, _)| (*photo, *index));
     let total = all.len();
+    let offset = match p.get("offset") {
+        None => 0,
+        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(C, "`offset` must be a non-negative integer"))?,
+    };
+    // A catalog or filter change can shrink the list while a later page is open.
+    let offset = offset.min(total.saturating_sub(1) / limit * limit);
     // the library is judged a slice at a time, this page's faces first, so that a suggestion never depends on which
     // page a face falls on (issue #1365)
     let people = current_people(s);
     let progress = imp::scan_suggestions(s, budget, &all);
-    let arranged = imp::arrange_unnamed(s, &mut all, limit, &people);
-    all.truncate(limit);
+    let exclusions: std::collections::HashMap<_, _> =
+        s.people_store().cluster_exclusions.iter().map(|entry| ((entry.photo, entry.index), entry.rect)).collect();
+    let split: std::collections::HashSet<_> =
+        all.iter().filter(|(photo, index, rect)| exclusions.get(&(*photo, *index)) == Some(rect)).map(|(photo, index, _)| (*photo, *index)).collect();
+    let count = all.len();
+    let arranged = imp::arrange_unnamed(s, &mut all, count, &people, cluster_offset, &split);
+    let catalog_faces = all;
+    let all: Vec<_> = catalog_faces.iter().skip(offset).take(limit).copied().collect();
     let faces: Vec<Value> = all
         .iter()
         .map(|(photo, index, rect)| {
@@ -642,7 +701,7 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
             let suggestion = arranged.suggestions.get(&(*photo, *index)).map(|(name, score)| json!({"name": name, "score": score}));
             let similarity = arranged.similarities.get(&(*photo, *index)).map(|(name, score)| json!({"name": name, "score": score}));
             let alike = arranged.groups.get(&(*photo, *index));
-            json!({"photo": photo, "index": index, "rect": rect_json(rect), "view": rect_json(&view), "suggestion": suggestion, "similarity": similarity, "group": alike})
+            json!({"photo": photo, "index": index, "rect": rect_json(rect), "view": rect_json(&view), "suggestion": suggestion, "similarity": similarity, "group": alike, "split": split.contains(&(*photo, *index))})
         })
         .collect();
     // what the user said about a face's suggestion holds: a face rejected as the person it was suggested as is not put
@@ -666,8 +725,51 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
             map.insert("suggestion".into(), Value::Null);
         }
     }
-    let mut out =
-        json!({"total": total, "faces": faces, "ordered": arranged.ordered, "ready": arranged.ready, "rejected": rejected, "scan": progress.json()});
+    // Keep selected snapshots across page changes, but never retain a face whose box changed.
+    let retained: std::collections::HashMap<(u64, usize), lcc_geom::Rect> = match p.get("retainFaces") {
+        None | Some(Value::Null) => Default::default(),
+        Some(value) => {
+            let items = value
+                .as_array()
+                .filter(|items| items.len() <= 100_000)
+                .ok_or_else(|| bad(C, "`retainFaces` must be an array of at most 100000 faces"))?;
+            let mut retained = std::collections::HashMap::new();
+            for item in items {
+                let photo = item.get("photo").and_then(Value::as_u64).ok_or_else(|| bad(C, "invalid retained photo"))?;
+                let index = item
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| bad(C, "invalid retained index"))?;
+                let rect = serde_json::from_value(item.get("rect").cloned().unwrap_or(Value::Null)).map_err(|_| bad(C, "invalid retained rect"))?;
+                retained.insert((photo, index), rect);
+            }
+            retained
+        }
+    };
+    // Include complete snapshots of represented groups and selected faces beyond the page.
+    let page_groups: std::collections::HashSet<usize> =
+        all.iter().filter_map(|(photo, index, _)| arranged.groups.get(&(*photo, *index)).copied()).collect();
+    let cluster_members: Vec<Value> = catalog_faces
+        .iter()
+        .filter_map(|(photo, index, rect)| {
+            let key = (*photo, *index);
+            let group = arranged.groups.get(&key).copied();
+            let selected = retained.get(&key) == Some(rect);
+            if !selected && !group.is_some_and(|group| page_groups.contains(&group)) {
+                return None;
+            }
+            if !selected
+                && let Some((name, _)) = arranged.suggestions.get(&key)
+                && !s.people_store().rejected_as(*photo, *index, *rect, name)
+            {
+                return None;
+            }
+            let view = s.face_view(lcc_catalog::PhotoId(*photo), *rect);
+            Some(json!({"photo": photo, "index": index, "rect": rect_json(rect), "view": rect_json(&view), "group": group}))
+        })
+        .collect();
+    let mut out = json!({"total": total, "offset": offset, "faces": faces, "ordered": arranged.ordered, "clustering": arranged.clustering, "clusterMembers": cluster_members, "ready": arranged.ready, "rejected": rejected, "scan": progress.json()});
     if by_suggestion && let Value::Object(map) = &mut out {
         // every suggestion the library holds within the scope, not only those of the faces this page lists (#1365)
         map.insert("groups".into(), imp::suggestion_groups(s, &scope, &people));
@@ -1119,6 +1221,25 @@ mod imp {
             let current_job = d.epoch == s.faces.epoch && d.tag == s.faces.index.tag;
             let maintenance = s.faces.maintenance.as_mut().is_some_and(|run| run.in_flight.remove(&id));
             let (done_embeddings, failed_embeddings) = ingest(s, d);
+            if maintenance
+                && let Some(regions) = s.faces.maintenance.as_ref().and_then(|run| run.selected_regions.as_ref())
+                && let Some(photo) = s.catalog.photo(id)
+            {
+                let keys: Vec<_> = photo
+                    .meta
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, region)| regions.contains(&(id.0, crate::faces_index::region_key(&region.rect))))
+                    .map(|(index, _)| (id.0, index))
+                    .collect();
+                for key in keys {
+                    s.faces.suggestions.judged.remove(&key);
+                    s.faces.suggestions.suggestions.remove(&key);
+                    s.faces.suggestions.similarities.remove(&key);
+                }
+                s.faces.suggestions.complete = false;
+            }
             embedded += done_embeddings;
             failed += failed_embeddings;
             if !maintenance {
@@ -1382,12 +1503,58 @@ mod imp {
         if s.faces.maintenance.is_some() {
             return Err(bad(C, "a face maintenance scan is already running"));
         }
+        // Clearing is deliberately face-only and never removes catalog regions, names, or decisions.
+        // Refuse an in-flight job for these photos: otherwise it could restore the just-cleared data.
+        if p.get("mode").and_then(Value::as_str) == Some("clear") {
+            if ["ids", "scope", "folder", "folders", "album", "albums"].iter().any(|key| p.get(*key).is_some()) {
+                return Err(bad(C, "`clear` requires selected faces and cannot be combined with photo scopes"));
+            }
+            let faces = super::unnamed_faces_param(s, C, p)?;
+            if faces.iter().any(|(photo, _, _)| s.faces.in_flight.contains(&PhotoId(*photo))) {
+                return Err(bad(C, "a selected photo is being scanned; wait for it to finish and try again"));
+            }
+            current_manifest(s, C, true)?;
+            for (photo, index, rect) in &faces {
+                s.faces.index.forget_region(*photo, rect);
+                let key = (*photo, *index);
+                s.faces.suggestions.judged.remove(&key);
+                s.faces.suggestions.suggestions.remove(&key);
+                s.faces.suggestions.similarities.remove(&key);
+            }
+            s.faces.suggestions.complete = false;
+            s.faces.suggestions.indexed = usize::MAX;
+            s.faces.queue_stamp = None;
+            s.faces.index.save().map_err(|e| bad(C, format!("could not save the cleared face cache: {e}")))?;
+            return Ok(json!({"state": "complete", "mode": "clear", "scope": "selected faces", "cleared": faces.len()}));
+        }
         let mode = parse_scan_mode(p)?;
         current_with(s, C, true)?;
         if mode.detects() {
             super::super::face_detect::detector(s).map_err(|e| e.into_error(C))?;
         }
-        let (scope_ids, scope) = maintenance_scope(s, p)?;
+        // Face selectors are exclusive: accidentally unioning them with a catalog or photo scope could
+        // rebuild unrelated embeddings. Detection actions intentionally operate on their containing photos.
+        let selected_faces = if p.get("faces").is_some() {
+            if ["ids", "scope", "folder", "folders", "album", "albums"].iter().any(|key| p.get(*key).is_some()) {
+                return Err(bad(C, "`faces` cannot be combined with photo scope selectors"));
+            }
+            Some(super::unnamed_faces_param(s, C, p)?)
+        } else {
+            None
+        };
+        let (scope_ids, scope) = if let Some(faces) = &selected_faces {
+            let mut ids: Vec<_> = faces.iter().map(|(photo, _, _)| PhotoId(*photo)).collect();
+            ids.sort_by_key(|id| id.0);
+            ids.dedup();
+            (ids, "selected faces".to_string())
+        } else {
+            maintenance_scope(s, p)?
+        };
+        if selected_faces.is_some() && mode == FaceScanMode::RebuildNamed {
+            return Err(bad(C, "selected faces are unnamed; choose rebuild instead"));
+        }
+        let selected_regions: Option<std::collections::HashSet<_>> =
+            selected_faces.as_ref().map(|faces| faces.iter().map(|(photo, _, rect)| (*photo, crate::faces_index::region_key(rect))).collect());
         if mode.detects() {
             // A deliberate user run retries photos the continuous indexer could not read earlier in this session.
             for id in &scope_ids {
@@ -1422,12 +1589,36 @@ mod imp {
             return Err(bad(C, "`behavior` and `replaceDetections` apply only to `mode: rescan`"));
         }
 
+        // Re-judge only the requested faces, even when their embeddings already exist. Rebuild also
+        // invalidates old suggestions before replacing their vectors.
+        if let Some(faces) = &selected_faces {
+            for (photo, index, rect) in faces {
+                let key = (*photo, *index);
+                s.faces.suggestions.judged.remove(&key);
+                s.faces.suggestions.suggestions.remove(&key);
+                s.faces.suggestions.similarities.remove(&key);
+                if mode == FaceScanMode::Rebuild {
+                    s.faces.index.forget_region(*photo, rect);
+                }
+            }
+            s.faces.suggestions.complete = false;
+            s.faces.suggestions.indexed = usize::MAX;
+        }
         let mut queue = std::collections::VecDeque::new();
         for id in &scope_ids {
-            if !mode_needs_photo(s, mode, *id) {
+            let needs = if let Some(faces) = &selected_faces {
+                if mode == FaceScanMode::Recognize {
+                    faces.iter().any(|(photo, _, rect)| *photo == id.0 && s.faces.index.needs(*photo, rect))
+                } else {
+                    mode_needs_photo(s, mode, *id)
+                }
+            } else {
+                mode_needs_photo(s, mode, *id)
+            };
+            if !needs {
                 continue;
             }
-            if mode == FaceScanMode::Rebuild {
+            if mode == FaceScanMode::Rebuild && selected_faces.is_none() {
                 s.faces.index.forget_photo(id.0);
             } else if mode == FaceScanMode::RebuildNamed
                 && let Some(photo) = s.catalog.photo(*id)
@@ -1465,6 +1656,7 @@ mod imp {
             queue,
             min_score,
             named_only: mode.named_only(),
+            selected_regions: if mode.detects() { None } else { selected_regions },
             in_flight: std::collections::HashSet::new(),
             total,
             done: 0,
@@ -1562,15 +1754,42 @@ mod imp {
                 }
                 continue;
             }
+            // A continuous indexing job may have been in flight when this rebuild was requested.
+            // Drop the selected vectors again after that job drains, immediately before preparing ours.
+            if let Some(run) = s.faces.maintenance.as_ref()
+                && run.mode == FaceScanMode::Rebuild
+                && let Some(regions) = &run.selected_regions
+                && let Some(photo) = s.catalog.photo(item.photo)
+            {
+                let rects: Vec<_> = photo
+                    .meta
+                    .regions
+                    .iter()
+                    .filter(|region| regions.contains(&(item.photo.0, crate::faces_index::region_key(&region.rect))))
+                    .map(|region| region.rect)
+                    .collect();
+                for rect in rects {
+                    s.faces.index.forget_region(item.photo.0, &rect);
+                }
+            }
             let (min_score, named_only) =
                 s.faces.maintenance.as_ref().map_or((crate::faces_worker::REGION_SCORE, false), |run| (run.min_score, run.named_only));
             let needs_work = scan_item_needs_work(s, item, named_only);
-            let Some(job) = prepare(s, item.photo, item.search, item.redetect, item.replace_detections, min_score, named_only) else {
+            let Some(mut job) = prepare(s, item.photo, item.search, item.redetect, item.replace_detections, min_score, named_only) else {
                 if let Some(run) = s.faces.maintenance.as_mut() {
                     finish_scan_photo(run, item.photo, needs_work, "photo could not be prepared for scanning");
                 }
                 continue;
             };
+            if let Some(regions) = s.faces.maintenance.as_ref().and_then(|run| run.selected_regions.as_ref()) {
+                job.todo.retain(|rect| regions.contains(&(item.photo.0, crate::faces_index::region_key(rect))));
+                if job.todo.is_empty() && !job.detect {
+                    if let Some(run) = s.faces.maintenance.as_mut() {
+                        finish_scan_photo(run, item.photo, false, "");
+                    }
+                    continue;
+                }
+            }
             let detail = s.catalog.photo(item.photo).map(|photo| photo.file_name.clone()).unwrap_or_else(|| item.photo.0.to_string());
             if let Some(run) = s.faces.maintenance.as_ref() {
                 run.task.detail(&detail);
@@ -2169,38 +2388,6 @@ mod imp {
     /// next page (after a face is named) checks the next ones.
     const RIVAL_CHECKS: usize = 4;
 
-    /// Most faces put in order of likeness (the order is a pass over every pair of them).
-    const MAX_ARRANGED: usize = 1500;
-
-    /// Faces in an order that puts look-alikes together: start anywhere, then always go to the closest face not yet placed.
-    fn nearest_chain(embeddings: &[&[f32]]) -> Vec<usize> {
-        let n = embeddings.len();
-        let (mut placed, mut order) = (vec![false; n], Vec::with_capacity(n));
-        let mut current = 0;
-        if n == 0 {
-            return order;
-        }
-        placed[0] = true;
-        order.push(0);
-        for _ in 1..n {
-            let mut best: Option<(usize, f32)> = None;
-            for (j, e) in embeddings.iter().enumerate() {
-                if placed[j] {
-                    continue;
-                }
-                let c = matching::cosine(embeddings[current], e).unwrap_or(-1.0);
-                if best.is_none_or(|(_, b)| c > b) {
-                    best = Some((j, c));
-                }
-            }
-            let Some((j, _)) = best else { break };
-            placed[j] = true;
-            order.push(j);
-            current = j;
-        }
-        order
-    }
-
     /// How many faces one chunk of the judging covers: they are scored in parallel, and the clock is looked at between
     /// chunks, so a call overshoots its budget by about one chunk rather than by the library.
     const JUDGE_CHUNK: usize = 16;
@@ -2375,18 +2562,20 @@ mod imp {
     }
 
     /// Put the unnamed faces `all` in order of likeness (the ones already embedded; the rest follow in photo order) and
-    /// give the page's faces what the named faces recognise them as, as the library-wide scan found it.
+    /// give the faces what the named faces recognise them as, as the library-wide scan found it.
     ///
-    /// The scan ([`scan_suggestions`]) has already judged the library, so which faces carry a suggestion no longer
-    /// depends on their place in this order or on `limit` (issue #1365): that is only how many are listed.
+    /// Grouping runs in a worker across this scope before pagination; suggestions are supplied by the library-wide scan.
     pub fn arrange_unnamed(
         s: &mut Session,
-        all: &mut Vec<(u64, usize, Rect)>,
+        all: &mut [(u64, usize, Rect)],
         limit: usize,
         people: &std::collections::HashSet<String>,
+        cluster_offset: f32,
+        split: &std::collections::HashSet<(u64, usize)>,
     ) -> super::Arranged {
         let none = super::Arranged {
             ordered: false,
+            clustering: false,
             ready: false,
             suggestions: Default::default(),
             similarities: Default::default(),
@@ -2394,22 +2583,32 @@ mod imp {
         };
         let Some(_) = s.face_models_dir.clone() else { return none };
         let Ok(manifest) = current_manifest(s, "faces.unnamed", false) else { return none };
-        let (mut embedded, mut plain) = (Vec::new(), Vec::new());
-        for f in all.drain(..) {
-            match s.faces.index.get(f.0, &f.2) {
-                Some(e) => embedded.push((f, e.clone())),
-                None => plain.push(f),
+        use std::hash::{Hash, Hasher};
+        let threshold = (manifest.thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD) + cluster_offset).clamp(0.0, 1.0);
+        let mut stamp = std::collections::hash_map::DefaultHasher::new();
+        s.faces.epoch.hash(&mut stamp);
+        s.faces.index.tag.hash(&mut stamp);
+        threshold.to_bits().hash(&mut stamp);
+        let mut embedded = Vec::new();
+        for (photo, index, rect) in all.iter() {
+            if split.contains(&(*photo, *index)) {
+                continue;
+            }
+            if let Some(e) = s.faces.index.get(*photo, rect) {
+                photo.hash(&mut stamp);
+                index.hash(&mut stamp);
+                (Arc::as_ptr(e) as *const f32 as usize).hash(&mut stamp);
+                embedded.push(((*photo, *index), Arc::clone(e)));
             }
         }
-        let beyond = embedded.split_off(embedded.len().min(MAX_ARRANGED));
-        let order = nearest_chain(&embedded.iter().map(|(_, e)| &e[..]).collect::<Vec<_>>());
-        let ordered: Vec<((u64, usize, Rect), Arc<[f32]>)> = order.into_iter().filter_map(|i| embedded.get(i).cloned()).collect();
-        let threshold = manifest.thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD);
-        let groups = look_alike_groups(ordered.iter().map(|((photo, index, _), e)| ((*photo, *index), &e[..])), threshold);
-        let grouped = !ordered.is_empty();
-        all.extend(ordered.into_iter().map(|(f, _)| f));
-        all.extend(beyond.into_iter().map(|(f, _)| f));
-        all.extend(plain);
+        let answer = s.faces.clusters.get(stamp.finish(), embedded, threshold, &s.activity);
+        let clustering = answer.is_none();
+        let mut groups = std::collections::HashMap::new();
+        if let Some(answer) = answer {
+            all.sort_by_key(|(photo, index, _)| answer.order.get(&(*photo, *index)).copied().unwrap_or(usize::MAX));
+            groups.clone_from(&answer.groups);
+        }
+        let grouped = answer.is_some_and(|answer| !answer.order.is_empty());
         // a suggestion naming someone since renamed or removed is not shown: the judging has still to reach this face
         let known = |v: &(String, f32)| people.contains(&v.0.trim().to_lowercase());
         let (mut suggestions, mut similarities) = (std::collections::HashMap::new(), std::collections::HashMap::new());
@@ -2421,11 +2620,13 @@ mod imp {
                 suggestions.insert((*photo, *index), v.clone());
             }
         }
-        super::Arranged { ordered: grouped, ready: true, suggestions, similarities, groups }
+        super::Arranged { ordered: grouped, clustering, ready: true, suggestions, similarities, groups }
     }
 
-    /// Number the runs of `chain` (faces in order of likeness) whose neighbours are at least `threshold` alike: each
-    /// run is one look-alike group. A pair that cannot be compared starts a new group.
+    /// Group consecutive neighbours that also resemble the first face in the group. The anchor check prevents
+    /// a long chain of small changes from silently joining faces that are very different from one another.
+    /// A pair that cannot be compared starts a new group.
+    #[cfg(test)]
     pub(super) fn look_alike_groups<'a>(
         chain: impl Iterator<Item = ((u64, usize), &'a [f32])>,
         threshold: f32,
@@ -2433,13 +2634,18 @@ mod imp {
         let mut groups = std::collections::HashMap::new();
         let mut group = 0usize;
         let mut prev: Option<&[f32]> = None;
+        let mut anchor: Option<&[f32]> = None;
         for (key, e) in chain {
-            if let Some(p) = prev
-                && !matching::cosine(p, e).is_some_and(|c| c >= threshold)
+            if prev.is_some_and(|p| !matching::cosine(p, e).is_some_and(|c| c >= threshold))
+                || anchor.is_some_and(|a| !matching::cosine(a, e).is_some_and(|c| c >= threshold))
             {
                 group = group.saturating_add(1);
+                anchor = None;
             }
             groups.insert(key, group);
+            if anchor.is_none() {
+                anchor = Some(e);
+            }
             prev = Some(e);
         }
         groups
@@ -2545,6 +2751,21 @@ mod imp {
             assert_ne!(g[&(3, 0)], g[&(4, 0)]);
             assert_ne!(g[&(4, 0)], g[&(5, 0)]);
             assert!(look_alike_groups(std::iter::empty(), 0.5).is_empty());
+        }
+
+        #[test]
+        fn grouping_threshold_and_anchor_prevent_chain_drift() {
+            let a = vec![1.0, 0.0];
+            let b = vec![0.8, 0.6];
+            let c = vec![0.28, 0.96];
+            let chain = [((1, 0), &a), ((2, 0), &b), ((3, 0), &c)];
+            let groups = look_alike_groups(chain.iter().map(|(key, e)| (*key, &e[..])), 0.75);
+            assert_eq!(groups[&(1, 0)], groups[&(2, 0)]);
+            assert_ne!(groups[&(1, 0)], groups[&(3, 0)]);
+            let strict = look_alike_groups(chain.iter().map(|(key, e)| (*key, &e[..])), 0.9);
+            assert_ne!(strict[&(1, 0)], strict[&(2, 0)]);
+            let loose = look_alike_groups(chain.iter().map(|(key, e)| (*key, &e[..])), 0.2);
+            assert_eq!(loose[&(1, 0)], loose[&(3, 0)]);
         }
 
         fn unit(parts: &[(usize, f32)]) -> Vec<f32> {
@@ -3061,12 +3282,15 @@ mod imp {
 
     pub fn arrange_unnamed(
         _: &mut Session,
-        _: &mut Vec<(u64, usize, lcc_geom::Rect)>,
+        _: &mut [(u64, usize, lcc_geom::Rect)],
         _: usize,
         _: &std::collections::HashSet<String>,
+        _: f32,
+        _: &std::collections::HashSet<(u64, usize)>,
     ) -> super::Arranged {
         super::Arranged {
             ordered: false,
+            clustering: false,
             ready: false,
             suggestions: Default::default(),
             similarities: Default::default(),
@@ -3077,6 +3301,15 @@ mod imp {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(
+            "faces.splitUnknown",
+            "Split Unknown Faces",
+            [],
+            None,
+            "{faces: [{photo, index, rect?}], split?: true}: exclude unnamed faces from automatic grouping, or restore them with split: false; reversible and stored locally",
+            super::always,
+            split_unknown
+        ),
         cmd!(
             "faces.ignore",
             "Ignore Faces",
@@ -3102,7 +3335,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Maintain Face Index",
             [],
             None,
-            "{mode?: detect | recognize | new | rebuild | rebuildNamed | rescan, scope?: all | visible | selected, ids?, folder?, folders?, album?, albums?, includeSubfolders?: bool (filesystem folders only; collection sets include nested collections), minScore?: 0..1, behavior?: merge | replace} → {state, mode, scope, done, total, pendingPhotos, failed, taskId}: start a cancellable background maintenance pass. `detect` finds and embeds missing faces; `recognize` embeds existing boxes only; `new` skips indexed/searched photos; `rebuild` re-embeds existing boxes; `rebuildNamed` rebuilds the named-face gallery; `rescan` runs detection again and merges, or replaces earlier automatic detections with `behavior: replace`. Select folders/albums/ids, or the whole library by default. Pause with `faces.pause`, cancel its `taskId` with `activity.cancel`, and poll `faces.scanStatus`",
+            "{mode?: detect | recognize | new | rebuild | rebuildNamed | rescan | clear, scope?: all | visible | selected, faces?: [{photo, index, rect?}], ids?, folder?, folders?, album?, albums?, includeSubfolders?: bool (filesystem folders only; collection sets include nested collections), minScore?: 0..1, behavior?: merge | replace} → {state, mode, scope, done, total, pendingPhotos, failed, taskId}: start a cancellable background maintenance pass. `detect` finds and embeds missing faces; `recognize` embeds existing boxes only; `new` skips indexed/searched photos; `rebuild` re-embeds existing boxes; `rebuildNamed` rebuilds the named-face gallery; `rescan` runs detection again and merges, or replaces earlier automatic detections with `behavior: replace`. Select faces (exclusive of photo selectors), folders/albums/ids, or the whole library by default. Recognition and rebuilding are face-scoped; detection uses the containing photos. `clear` forgets the selected unnamed faces’ cached embeddings and suggestions; background indexing may recreate them. Pause with `faces.pause`, cancel its `taskId` with `activity.cancel`, and poll `faces.scanStatus`",
             super::always,
             imp::maintain
         ),
@@ -3210,7 +3443,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unnamed Faces",
             [],
             None,
-            "{limit?: 600, scope?: \"filter\", bySuggestion?: false, budgetMs?: 15} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null, similarity: {name, score} | null}], ordered, ready, rejected, scan: {total, judged, complete}, groups?}: the faces nobody has named (with `scope: \"filter\"`, only in the photos the library shows: the sidebar's source and the filter, any person filter aside); with a recognition model chosen, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. `similarity` is the best confirmed-person match, including below-threshold matches. Every unnamed face with an embedding is judged against the named ones, `budgetMs` of that per call at most, so a suggestion does not depend on the page a face falls on: `scan` says how many of the library's faces were judged, and whether all of them were (`budgetMs: 0` only reports). With `bySuggestion: true`, `groups` lists every suggested face in the scope under the person suggested ([{name, total, faces: [{photo, index, rect, view, score}]}], the most faces first), not only the listed page's. `view` is the box to show the face by. Name them with `faces.nameFaces`, ignore them with `faces.ignore`",
+            "{limit?: 600, offset?: 0, scope?: \"filter\", bySuggestion?: false, budgetMs?: 15, clusterOffset?: -0.2..0.2, retainFaces?: [{photo, index, rect}]} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null, similarity: {name, score} | null}], ordered, ready, rejected, scan: {total, judged, complete}, groups?}: the faces nobody has named (with `scope: \"filter\"`, only in the photos the library shows: the sidebar's source and the filter, any person filter aside); with a recognition model chosen, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. `similarity` is the best confirmed-person match, including below-threshold matches. Every unnamed face with an embedding is judged against the named ones, `budgetMs` of that per call at most, so a suggestion does not depend on the page a face falls on: `scan` says how many of the library's faces were judged, and whether all of them were (`budgetMs: 0` only reports). With `bySuggestion: true`, `groups` lists every suggested face in the scope under the person suggested ([{name, total, faces: [{photo, index, rect, view, score}]}], the most faces first), not only the listed page's. `view` is the box to show the face by. Name them with `faces.nameFaces`, ignore them with `faces.ignore`",
             super::always,
             unnamed
         ),

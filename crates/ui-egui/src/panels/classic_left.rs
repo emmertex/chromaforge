@@ -275,6 +275,7 @@ pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize,
         ("previousImport", Icon::Clock, "Previous Import", None, LibrarySource::PreviousImport),
         ("recentlyAdded", Icon::Clock, "Recently Added", None, LibrarySource::RecentlyAdded),
         ("picks", Icon::FlagPick, "Picks", Some(picks), LibrarySource::Picks),
+        ("memories", Icon::Clock, "On This Day", None, LibrarySource::Memories),
     ] {
         if super::row(app, ui, id, icon, label, count, src == s, 0.0).clicked() {
             let _ = app.run("library.source", json!({"kind": id}));

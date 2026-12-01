@@ -900,6 +900,13 @@ fn photo_cut(prev: Option<&GridStep>, shapes: &[f32], avail_w: f32, footer: f32,
     let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.count)).collect();
     let full = |size: f32| row_geoms(&layout_with_footer(shapes, &spans, avail_w, size, false, footer), &spans);
     let top = full(crate::state::THUMB_SIZE_MAX);
+    // Rows that end a group grow alone and are left out of the comparison. When every row is one
+    // (a photo per group, say a library with one photo per day) nothing constrains the size: the
+    // search below would then "hold" everywhere and hand back the smallest size, collapsing the
+    // slider and, with `Auto` grouping, the granularity with it.
+    if top.iter().all(|row| row.2 == 0) {
+        return crate::state::THUMB_SIZE_MAX;
+    }
     let room = (crate::state::THUMB_SIZE_MAX - crate::state::THUMB_SIZE_MIN).floor() as u32;
     crate::state::THUMB_SIZE_MAX - last_true(room, |k| full(crate::state::THUMB_SIZE_MAX - k as f32) == top) as f32
 }
@@ -2591,6 +2598,24 @@ mod tests {
         assert_eq!(resolve_group(GroupBy::Auto, 90.0), GroupBy::Year);
         assert_eq!(resolve_group(GroupBy::None, 220.0), GroupBy::None);
         assert_eq!(resolve_group(GroupBy::Year, 400.0), GroupBy::Year);
+    }
+
+    /// With one photo per group every row ends its group, so nothing constrains the thumbnail size:
+    /// the cut-off stays at the top instead of collapsing to the smallest size (which, with `Auto`
+    /// grouping, would also drop the granularity to months or years).
+    #[test]
+    fn a_grid_of_one_photo_per_group_has_no_cut_off() {
+        let runs = Arc::new(vec![
+            DateRun { key: "2026-03-01".into(), label: String::new(), start: 0, count: 1 },
+            DateRun { key: "2026-03-09".into(), label: String::new(), start: 1, count: 1 },
+            DateRun { key: "2026-03-17".into(), label: String::new(), start: 2, count: 1 },
+        ]);
+        let cut = photo_cut(None, &[1.5, 1.5, 1.5], 1000.0, 0.0, &runs);
+        assert_eq!(cut, crate::state::THUMB_SIZE_MAX);
+        // a group with more than one row still constrains the size
+        let shared = Arc::new(vec![DateRun { key: "2026-03".into(), label: String::new(), start: 0, count: 3 }]);
+        let cut = photo_cut(None, &[1.5, 1.5, 1.5], 1000.0, 0.0, &shared);
+        assert!(cut < crate::state::THUMB_SIZE_MAX, "{cut}");
     }
 
     /// The Compact strip under the thumbnails adds the same height to every cell and keeps the

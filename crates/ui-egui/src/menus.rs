@@ -2131,7 +2131,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "panel.keywords" => {
-            panel(app, &ctx, RightPanel::Keywords, "Keywords");
+            // ⌘K puts the cursor in the Add keyword box (as Lightroom Classic does) instead of
+            // toggling the side panel on and off — which in the Library full column made the pinned
+            // histogram and the other panels appear and disappear beneath it
+            crate::panels::right::focus_add_keyword(app, &ctx);
             Ok(Value::Null)
         }
         "panel.versions" => {
@@ -2785,6 +2788,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 if let Some(value) = p.get("mode").and_then(Value::as_str) {
                     *mode = match value.trim().to_ascii_lowercase().as_str() {
                         "recognize" | "recognition" => "recognize",
+                        "clear" => "clear",
                         "new" | "newitems" | "new-only" => "new",
                         "rebuild" | "all" => "rebuild",
                         "rebuildnamed" | "named" | "confirmed" => "rebuildNamed",
@@ -2795,7 +2799,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     .to_string();
                 }
                 if let Some(value) = p.get("scope").and_then(Value::as_str)
-                    && matches!(value, "all" | "visible" | "selected" | "folder" | "album")
+                    && matches!(value, "all" | "visible" | "selected" | "people" | "folder" | "album")
                 {
                     *scope = value.to_string();
                 }

@@ -11,14 +11,14 @@ import { Aside } from '@astrojs/starlight/components';
 
 <Shot name="lib-grid" alt="Library grid with the catalog, collections and filter bar" />
 
-- **Photo Grid** and **Square Grid**: thumbnails with badges (flag, stars, edited, GPS position, keywords, stack count, virtual copy). A click on the GPS badge (a map marker) opens the Map on that photo; the filmstrip shows the marker with its marks too. Size slider in the bottom bar, or `=` / `-`: each press adds or takes away one column in Square Grid, and goes to the next size at which a row changes in Photo Grid.
+- **Photo Grid** and **Square Grid**: thumbnails with badges (flag, stars, edited, GPS position, keywords, stack count, virtual copy). A click on the GPS badge (a map marker) opens the Map on that photo; the filmstrip shows the marker with its marks too. Size slider in the bottom bar, or `=` / `-`: each press adds or takes away one column in Square Grid, and goes to the next size at which a row changes in Photo Grid. In Photo Grid the largest size is where full rows stop changing; a view where every photo sits in a group of its own (one photo per day, say) has no such limit, so the slider and the keys always reach the full range.
 - **Grid View Style** (**View** menu): compact or expanded cells, index numbers, badges, caption (file name, exposure, capture date). **Grid Info** toggles the info overlay.
 - **Loupe** (**Detail View**, `D`, or Enter on a photo): one photo with the Navigator, zoom (Fit, Fill, 100%) and filmstrip. In a grid, `⌘=` opens the active photo here at Fit; in the loupe, `=` / `-` go back to the grid and make its thumbnails one step larger or smaller.
 - **Compare** (`Shift+C`): two photos side by side, *Select* and *Candidate*, zoom linked. **Swap** and **Make Select** in the bar.
 - **Survey** (`N`): the selection together, one cell each.
 - **Reference View** (`Shift+R`): a reference photo beside the active one (**Photo ▸ Set as Reference Photo**).
 - **People** view: faces grouped by person, see [People and faces](../people/).
-- Move with arrows, `Home` / `End`; `Shift` + arrows extend the selection; **Select Only Active Photo** narrows it. With no photo selected, `↑` selects the first photo of the view and `↓` the last. In the top or bottom row, `Shift` + `↑` / `↓` extend the selection toward the first or last photo of the view, as `Shift` + `←` / `→` do.
+- Move with arrows, `Home` / `End`; `Shift` + arrows extend the selection; **Select Only Active Photo** narrows it. With no photo selected, `←` and `↑` select the first photo of the view and `→` and `↓` the last. In the top or bottom row, `Shift` + `↑` / `↓` extend the selection toward the first or last photo of the view, as `Shift` + `←` / `→` do.
 - A click on empty space in the grid (below the last row, or in the gap beside a photo) clears the selection, with or without `Shift`, `Ctrl`, `Cmd` or `Option`. A click on a date heading selects that day's photos.
 - The header shows "1 selected" when one photo is selected.
 - Resizing the filmstrip keeps the active photo in place. Moving onto the first or last whole thumbnail in view scrolls the strip to centre it, so the next photo is never half hidden.
