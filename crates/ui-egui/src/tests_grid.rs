@@ -769,3 +769,44 @@ fn arrows_with_no_photo_active_take_the_first_or_last_of_the_view() {
     assert!(below != vis[10] && below != first && below != last, "↓ steps from the active photo: {below:?}");
     assert_eq!(h.app.session.selection.ids, vec![below]);
 }
+
+/// With no photo active, ← selects the view's first photo and → its last, each made active;
+/// the same arrows with a photo selected step from it.
+#[test]
+fn left_and_right_with_no_photo_active_take_the_first_or_last_of_the_view() {
+    let mut h = grid(ViewMode::PhotoGrid);
+    let vis = h.app.session.visible().to_vec();
+    let (first, last) = (vis[0], *vis.last().unwrap());
+    let nothing = |h: &mut Headless| h.app.session.selection = lcc_engine::Selection { ids: vec![], active: None };
+    let key = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k}), T);
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        h.settle(SETTLE);
+    };
+
+    // AC-1: nothing selected, ← selects the first photo of the view and makes it active
+    nothing(&mut h);
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection.active, Some(first), "← with no photo: the first");
+    assert_eq!(h.app.session.selection.ids, vec![first]);
+
+    // AC-2: nothing selected, → selects the last photo of the view and makes it active
+    nothing(&mut h);
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.session.selection.active, Some(last), "→ with no photo: the last");
+    assert_eq!(h.app.session.selection.ids, vec![last]);
+
+    // AC-4: several photos selected but none active acts the same
+    h.app.session.selection = lcc_engine::Selection { ids: vec![vis[5], vis[6]], active: None };
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.session.selection.active, Some(last), "→ with no active photo: the last");
+    h.app.session.selection = lcc_engine::Selection { ids: vec![vis[5], vis[6]], active: None };
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection.active, Some(first), "← with no active photo: the first");
+
+    // AC-3: with a photo selected, → moves from it to the next photo
+    select(&mut h, vis[10]);
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.session.selection.active, Some(vis[11]), "→ steps from the active photo");
+    assert_eq!(h.app.session.selection.ids, vec![vis[11]]);
+}
