@@ -9,7 +9,7 @@
 
 | Format | Script | Built by CI | Status / notes |
 |---|---|---|---|
-| AppImage (+ `.zsync`) | `packaging/linux/package.sh` | release.yml (Ubuntu 22.04, glibc 2.35) | runs `--version` and checks update info in CI |
+| AppImage (+ `.zsync`) | `packaging/linux/package.sh` | release.yml (Ubuntu 22.04, glibc 2.35) | runs `--version` and checks update info in CI; bundles libxkbcommon, libxkbcommon-x11 and libxcb-xkb in `usr/lib/chromaforge/`, found through the executable's `$ORIGIN` RPATH (`apps/app/build.rs`) |
 | `.deb`, `.rpm` | `packaging/linux/package.sh` + `nfpm.yaml.in` | release.yml | needs `nfpm`; runtime deps (Vulkan/EGL, X11/Wayland) as depends/recommends |
 | `.tar.gz` (FHS tree) | `packaging/linux/package.sh` | release.yml | input for the Flatpak bundle |
 | Flatpak bundle | `packaging/linux/flatpak-bundle.sh`, `flatpak/<app_id>.yml.in` (source build), `.bundle.yml.in` (from the tarball) | release.yml | installed and smoke-tested in CI; not on Flathub |

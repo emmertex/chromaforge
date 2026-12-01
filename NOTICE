@@ -335,3 +335,11 @@ from RawTherapee's rtengine/rcd_demosaic.cc (https://github.com/Beep6581/RawTher
 Luis Sanz Rodríguez and the RawTherapee developers, licensed under the GNU General Public License version 3
 or later (text: LICENSE-GPL-3.0.txt). Modified by the Chromaforge contributors (2026): no tiling or SIMD,
 mirror-reflected borders, guarded divisions.
+
+Linux AppImage: keyboard libraries
+----------------------------------
+The Linux AppImage bundles libxkbcommon and libxkbcommon-x11 (https://xkbcommon.org, MIT
+and X11-style licences) and libxcb-xkb (https://xcb.freedesktop.org, X11 licence), unmodified,
+as Ubuntu 22.04 builds them, in usr/lib/chromaforge/, with their copyright files beside them as
+LICENSE-libxkbcommon.txt and LICENSE-libxcb.txt. winit opens them at run time for the keyboard;
+the AppImage carries them for desktops that do not have them installed.
