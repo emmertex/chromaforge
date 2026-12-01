@@ -137,19 +137,35 @@ impl OriginalGuard {
     }
 
     /// A new file with a sidecar's name in that sidecar's folder would be read back as the
-    /// photo's edits. The folders are compared by identity, so `sub/../` or a link counts.
+    /// photo's edits; one at the path of an original that is missing would be read as that photo
+    /// (a render in place of its raw, FX-185). The folders are compared by identity, so `sub/../` or
+    /// a link counts; a folder that isn't there yet (the original's folder went with it) by its path.
     fn check_new(&self, target: &Path) -> Result<(), String> {
-        if !is_xmp(target) {
-            return Ok(());
-        }
         let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Ok(()) };
         for (p, what) in self.by_name.get(&name).into_iter().flatten() {
-            if same_file(folder_of(p), folder_of(target)) {
+            if same_folder(folder_of(p), folder_of(target)) {
                 return Err(format!("{} would become {what} in the library (choose another folder or file name)", target.display()));
             }
         }
         Ok(())
     }
+
+    /// Whether a file written at `target`, where nothing is now, would become a catalogued photo's
+    /// original or sidecar ([`OriginalGuard::check`] refuses it). Exports count such a name as taken,
+    /// so Unique moves past it and Skip skips it, as for an original that is there.
+    pub fn claims(&self, target: &Path) -> bool {
+        std::fs::symlink_metadata(target).is_err() && self.check_new(target).is_err()
+    }
+}
+
+/// Whether folders `a` and `b` are the same: by identity when both are there, by path when one is
+/// missing (a missing original's folder may be created by the write itself).
+fn same_folder(a: &Path, b: &Path) -> bool {
+    if a.exists() && b.exists() {
+        return same_file(a, b);
+    }
+    let norm = |p: &Path| p.components().filter(|c| *c != std::path::Component::CurDir).collect::<PathBuf>();
+    norm(a) == norm(b)
 }
 
 fn is_xmp(path: &Path) -> bool {
@@ -179,14 +195,19 @@ impl crate::Session {
     }
 
     /// `Err` when writing `path` would replace a catalogued photo's original or sidecar, or
-    /// create one of its sidecars. A free path that isn't an `.xmp` (the usual case) is answered
-    /// without building the guard over the whole library.
+    /// create one of its sidecars or a missing original. A free path that isn't an `.xmp` and that
+    /// no photo's original is named (the usual case) is answered without building the guard over
+    /// the whole library.
     pub fn check_write_target(&self, path: &str) -> Result<(), String> {
         let path = Path::new(path);
         if std::fs::symlink_metadata(path).is_err() {
             unresolvable_dot_dot(path)?;
-            if !is_xmp(path) {
-                return Ok(()); // nothing there to replace, and no sidecar to create
+            let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            let an_originals_name = |n: &str| {
+                self.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if Path::new(path).file_name().is_some_and(|f| f.to_string_lossy().to_lowercase() == n)))
+            };
+            if !is_xmp(path) && !name.as_deref().is_some_and(an_originals_name) {
+                return Ok(()); // nothing there to replace, and no sidecar or missing original to create
             }
         }
         self.original_guard().check(path)
