@@ -4690,7 +4690,17 @@ const SIZE_W: ControlSpec = spec("export.sizeW", "Width (px)", 16.0, 20_000.0, 2
 const SIZE_H: ControlSpec = spec("export.sizeH", "Height (px)", 16.0, 20_000.0, 2048.0, 1.0);
 const SIZE_MP: ControlSpec = ControlSpec { decimals: 1, ..spec("export.sizeMp", "Megapixels", 0.1, 100.0, 12.0, 0.1) };
 const SIZE_PCT: ControlSpec = spec("export.sizePercent", "Percent", 1.0, 400.0, 50.0, 1.0);
-const START_NUMBER: ControlSpec = spec("export.startNumber", "Start number", 1.0, 9999.0, 1.0, 1.0);
+// the accepted ranges are the engine's (`lcc_engine::export::*_RANGE`, FX-238): the start number takes all of them (typed;
+// 0 names from 1 as 1 does), the sliders of the other options span the part of theirs a drag can use (a test keeps
+// them inside, so the dialog never writes what `app.export` refuses)
+const START_NUMBER: ControlSpec = spec(
+    "export.startNumber",
+    "Start number",
+    lcc_engine::export::START_NUMBER_RANGE.0 as f64,
+    lcc_engine::export::START_NUMBER_RANGE.1 as f64,
+    1.0,
+    1.0,
+);
 const PPI: ControlSpec = spec("export.ppi", "Resolution (ppi)", 1.0, 1200.0, 240.0, 1.0);
 
 /// Image Sizing: full size, or a resize mode and its value(s), don't enlarge, ppi.
@@ -5552,5 +5562,33 @@ mod size_limit_note_tests {
         assert!(!size_limit_is_tight_for(0, true, &Resize::default(), &photos));
         assert!(!size_limit_is_tight_for(1000, true, &Resize::default(), &[]));
         assert!(!size_limit_is_tight_for(1000, false, &Resize { value: f32::NAN, ..Resize::default() }, &[(0, 0)]));
+    }
+}
+
+#[cfg(test)]
+mod export_range_tests {
+    use super::*;
+    use lcc_engine::export::{LIMIT_KB_RANGE, PPI_RANGE, RESIZE_VALUE_RANGE, START_NUMBER_RANGE};
+
+    /// The Export dialog's numeric sliders stay inside the ranges `app.export` accepts, and the start number is the
+    /// whole accepted range (FX-238): a value the dialog writes is never refused when the preset is run again.
+    #[test]
+    fn the_export_dialog_ranges_sit_inside_the_accepted_ones() {
+        assert_eq!((START_NUMBER.min, START_NUMBER.max), (f64::from(START_NUMBER_RANGE.0), f64::from(START_NUMBER_RANGE.1)));
+        let inside = |s: &ControlSpec, lo: f64, hi: f64| {
+            assert!(s.min >= lo && s.max <= hi && s.min <= s.default && s.default <= s.max, "{}: {}..{} (default {})", s.id, s.min, s.max, s.default);
+        };
+        inside(&PPI, f64::from(PPI_RANGE.0), f64::from(PPI_RANGE.1));
+        inside(&LIMIT_KB, f64::from(LIMIT_KB_RANGE.0), f64::from(LIMIT_KB_RANGE.1));
+        for s in [&SIZE_PX, &SIZE_W, &SIZE_H, &SIZE_MP, &SIZE_PCT] {
+            inside(s, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1);
+        }
+        // and what the dialog can write at either end passes the validator
+        for (key, spec) in [("ppi", &PPI), ("limitKb", &LIMIT_KB), ("startNumber", &START_NUMBER)] {
+            for v in [spec.min, spec.default, spec.max] {
+                let params = serde_json::json!({ key: v as u64 });
+                assert!(lcc_engine::export::ExportOptions::validate("app.export", &params).is_ok(), "{key} {v}");
+            }
+        }
     }
 }

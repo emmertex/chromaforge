@@ -622,3 +622,25 @@ fn unreadable_privacy_options_fail_closed() {
     let o = read(json!({"removeLocation": false, "removePersonInfo": null}));
     assert!(!o.remove_location && !o.remove_person_info);
 }
+
+/// A Lightroom export preset's start number is carried over from 0 to the top of the accepted range (FX-238); one past
+/// it is dropped and the Export dialog's default stays.
+#[test]
+fn a_lightroom_start_number_is_taken_across_the_accepted_range() {
+    let dir = temp_dir("export-lr-start-number");
+    let template = |n: usize, name: &str, start: u32| {
+        let text = format!(
+            "s = {{\n\tid = \"3A1B0C55-0000-0000-0000-00000000020{n}\",\n\tinternalName = \"{name}\",\n\ttitle = \"{name}\",\n\ttype = \"Export\",\n\tvalue = {{\n\t\texportServiceProvider = \"com.adobe.ag.export.file\",\n\t\tformat = \"JPEG\",\n\t\tinitialSequenceNumber = {start},\n\t\trenamingTokensOn = true,\n\t\ttokens = \"{{{{naming_sequenceNumber_3Digits}}}}\",\n\t}},\n\tversion = 0,\n}}\n"
+        );
+        write(&dir.join(format!("{name}.lrtemplate")), &text)
+    };
+    let top = crate::export::START_NUMBER_RANGE.1;
+    let paths = [template(0, "Zero", 0), template(1, "Top", top), template(2, "Past", top + 1)];
+    let mut s = Session::new();
+    s.execute("preset.import", &json!({"paths": paths})).unwrap();
+    let start = |name: &str| ExportOptions::from_params(&s.export_params(&json!({"preset": name})).unwrap()).unwrap().start_number;
+    assert_eq!(start("Zero"), 0, "0 is accepted");
+    assert_eq!(start("Top"), top);
+    assert_eq!(start("Past"), 1, "past the range: the default start");
+    let _ = std::fs::remove_dir_all(&dir);
+}

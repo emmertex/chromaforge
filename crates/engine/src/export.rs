@@ -1099,6 +1099,19 @@ pub const WATERMARK_INSET_RANGE: (f32, f32) = (0.0, 0.4);
 /// A graphic's width as a fraction of the photo's width.
 pub const WATERMARK_IMAGE_WIDTH_RANGE: (f32, f32) = (0.01, 1.0);
 
+/// First `{seq}` value ([`ExportOptions::start_number`]): `0` is accepted (the Lightroom importer passes it) and names
+/// from 1 like `1` does. The accepted ranges of the numeric options are one set for [`ExportOptions::validate`],
+/// [`ExportOptions::from_json`], the Lightroom preset importer and the Export dialog (whose sliders stay inside them;
+/// a test checks), as the watermark's are (FX-238).
+pub const START_NUMBER_RANGE: (u32, u32) = (0, 999_999);
+/// Resolution written into the file (pixels per inch); the file's own field is 16 bits.
+pub const PPI_RANGE: (u32, u32) = (1, u16::MAX as u32);
+/// JPEG file-size limit in KB; `0` is no limit.
+pub const LIMIT_KB_RANGE: (u32, u32) = (0, u32::MAX);
+/// An output size value (`longEdge`, `shortEdge`, `width`, `height`, `megapixels`, `percent`): the size an export
+/// actually gets is bounded by [`Resize::scale`] (65,535 px an edge, 512 megapixels).
+pub const RESIZE_VALUE_RANGE: (f64, f64) = (0.0, 1.0e9);
+
 /// Levenshtein distance, for "did you mean" on a misspelled key (both inputs are short).
 fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
@@ -1281,13 +1294,13 @@ impl ExportOptions {
                     }
                 }
                 "ppi" => {
-                    int(k, v, 1, u16::MAX as i64)?;
+                    int(k, v, i64::from(PPI_RANGE.0), i64::from(PPI_RANGE.1))?;
                 }
                 "limitKb" => {
-                    int(k, v, 0, u32::MAX as i64)?;
+                    int(k, v, i64::from(LIMIT_KB_RANGE.0), i64::from(LIMIT_KB_RANGE.1))?;
                 }
                 "startNumber" => {
-                    int(k, v, 0, 999_999)?;
+                    int(k, v, i64::from(START_NUMBER_RANGE.0), i64::from(START_NUMBER_RANGE.1))?;
                 }
                 "bitDepth" => {
                     if !matches!(whole(v), Some(8 | 10 | 16 | 32)) {
@@ -1295,7 +1308,7 @@ impl ExportOptions {
                     }
                 }
                 "longEdge" | "shortEdge" | "width" | "height" | "megapixels" | "percent" => {
-                    num(k, v, 0.0, 1.0e9)?;
+                    num(k, v, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1)?;
                 }
                 "fit" => parses(k, v, |s| fit_bounds_each_edge(s).is_some(), &["dimensions", "widthHeight"])?,
                 "resize" => {
@@ -1490,12 +1503,12 @@ impl ExportOptions {
             format: s("format").and_then(ExportFormat::parse).unwrap_or(d.format),
             quality: u("quality").map_or(d.quality, |q| q.clamp(1, 100) as u8),
             resize: Self::resize_from_json(p),
-            ppi: u("ppi").filter(|v| *v > 0).map_or(d.ppi, |v| v.min(u16::MAX as u64) as u16),
-            limit_kb: u("limitKb").filter(|v| *v > 0).map(|v| v.min(u32::MAX as u64) as u32),
+            ppi: u("ppi").filter(|v| *v > 0).map_or(d.ppi, |v| v.min(u64::from(PPI_RANGE.1)) as u16),
+            limit_kb: u("limitKb").filter(|v| *v > 0).map(|v| v.min(u64::from(LIMIT_KB_RANGE.1)) as u32),
             sharpen: s("sharpen").and_then(SharpenFor::parse).unwrap_or(d.sharpen),
             sharpen_amount: s("sharpenAmount").and_then(SharpenAmount::parse).unwrap_or(d.sharpen_amount),
             naming: s("naming").map_or(d.naming, str::to_string),
-            start_number: u("startNumber").map_or(d.start_number, |v| v.min(999_999) as u32),
+            start_number: u("startNumber").map_or(d.start_number, |v| v.min(u64::from(START_NUMBER_RANGE.1)) as u32),
             custom_text: s("customText").map_or(d.custom_text, str::to_string),
             texts: p
                 .get("texts")
@@ -6017,6 +6030,36 @@ mod tests {
         for format in [ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Original] {
             assert_eq!(webp_size_refusal(&o(format, false), (60_000, 60_000)), None, "{format:?}");
         }
+    }
+
+    /// The accepted ranges of the numeric options are one set: `validate` takes each end and refuses one past it,
+    /// `from_json` clamps to it, and a start number of 0 names from 1 like 1 does (the Lightroom importer passes it)
+    /// (FX-238). Pinned at, below and above each end.
+    #[test]
+    fn the_numeric_export_options_share_their_accepted_ranges() {
+        let ok = |p: serde_json::Value| ExportOptions::validate("app.export", &p).is_ok();
+        for (key, (lo, hi)) in [("startNumber", START_NUMBER_RANGE), ("ppi", PPI_RANGE), ("limitKb", LIMIT_KB_RANGE)] {
+            assert!(ok(json!({ key: lo })) && ok(json!({ key: hi })), "{key}: the ends");
+            assert!(ok(json!({ key: lo + 1 })) && ok(json!({ key: hi - 1 })), "{key}: just inside");
+            assert!(!ok(json!({ key: u64::from(hi) + 1 })), "{key}: above");
+            assert!(!ok(json!({ key: i64::from(lo) - 1 })), "{key}: below");
+        }
+        assert_eq!(START_NUMBER_RANGE, (0, 999_999));
+        assert_eq!(ExportOptions::from_json(&json!({"startNumber": 5_000_000})).start_number, START_NUMBER_RANGE.1);
+        assert_eq!(ExportOptions::from_json(&json!({"ppi": 70_000})).ppi, PPI_RANGE.1 as u16);
+        assert_eq!(ExportOptions::from_json(&json!({"limitKb": 1u64 << 40})).limit_kb, Some(LIMIT_KB_RANGE.1));
+        let size = |v: f64| ok(json!({ "longEdge": v }));
+        assert!(size(RESIZE_VALUE_RANGE.0) && size(RESIZE_VALUE_RANGE.1) && !size(RESIZE_VALUE_RANGE.1 * 2.0) && !size(-1.0));
+        // start number 0 is accepted and names like 1: the first and second files get the same names as with 1
+        let p = named("a.jpg");
+        let o = |start_number| ExportOptions { naming: "{seq}".into(), start_number, ..Default::default() };
+        for seq in [1, 2, 3] {
+            assert_eq!(o(0).file_name_for(&p, seq), o(1).file_name_for(&p, seq), "seq {seq}");
+        }
+        assert_eq!(
+            (o(0).file_name_for(&p, 1), o(0).file_name_for(&p, 2), o(2).file_name_for(&p, 1)),
+            ("001.jpg".into(), "002.jpg".into(), "002.jpg".into())
+        );
     }
 
     #[test]

@@ -22,7 +22,7 @@ import { Aside } from '@astrojs/starlight/components';
 - Quick presets: **Original name**, **Date - Name**, **Title - Number**, **Custom Text - Number**, **+ Number**; **Save as Preset…** keeps your own.
 - The same template language is used by **Library ▸ Rename Photos** and import renaming.
 - Every name a template builds (an export, **Rename Photos**, an import folder, **Edit In**) is made safe for every file system the same way: path separators, `: * ? " < > |` and control characters are replaced (`_` in exports and Edit In, `-` in Rename Photos and import folders), leading and trailing dots and spaces are dropped (a title such as `.hidden` doesn't make a hidden file), and a Windows device name such as `CON` gets the replacement character after it. A name longer than the file system takes (255 bytes, with a little left for a number after a name clash and for the sidecar) is cut at a whole character, so a very long title, creator or folder name still gives a file; an export says which photo's name was cut. Rename Photos and import folders cut the same way, and show the cut name in their preview.
-- Sequence numbers follow the selection order.
+- Sequence numbers follow the selection order. **Start number** (shown when the template has `{seq}`) takes 0 to 999,999; 0 numbers from 1, as 1 does (a Lightroom preset that starts at 0 imports as 0).
 
 <Aside type="note" title="Modern layout">
   **☰ ▸ Shortcuts ▸ Export…**.
