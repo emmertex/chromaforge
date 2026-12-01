@@ -1,0 +1,2 @@
+## Import, export and formats
+- **Cut-short exports keep their files on record:** a scripted (control channel) export stopped by a failed photo, and an MCP export cancelled part-way, now report the files written before the stop, mark those photos exported and pass them to plug-in export hooks; the result's `stopped` (`failed` or `cancelled`) says so. Export with Several Presets also counts a cancel that arrives just as a photo starts.
