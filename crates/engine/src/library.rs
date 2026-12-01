@@ -999,11 +999,8 @@ impl Session {
         // view state
         if let Some(v) = settings.read::<ViewFile>(files.as_mut(), "view.json") {
             self.source = v.source;
-            self.memories_day = if crate::cmd::library::valid_memories_day(&v.memories_day) {
-                v.memories_day
-            } else {
-                crate::cmd::library::today_month_day(self)
-            };
+            self.memories_day =
+                if crate::cmd::library::valid_memories_day(&v.memories_day) { v.memories_day } else { crate::cmd::library::today_month_day(self) };
             self.browse = v.browse;
             self.library_folder = v.library_folder.filter(|f| !f.trim().is_empty());
             self.folder_subfolders = !v.folder_direct;

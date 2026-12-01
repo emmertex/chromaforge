@@ -100,9 +100,7 @@ fn memories_toolbar(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
 fn step_memories_day(app: &mut LccApp, ctx: &egui::Context, delta: i64) {
     let current = app.session.memories_day().to_string();
     let date = chrono::NaiveDate::parse_from_str(&format!("2000-{current}"), "%Y-%m-%d");
-    let next = date.ok().and_then(|d| {
-        if delta < 0 { d.checked_sub_days(chrono::Days::new(1)) } else { d.checked_add_days(chrono::Days::new(1)) }
-    });
+    let next = date.ok().and_then(|d| if delta < 0 { d.checked_sub_days(chrono::Days::new(1)) } else { d.checked_add_days(chrono::Days::new(1)) });
     if let Some(day) = next.map(|d| d.format("%m-%d").to_string()) {
         let result = app.run("library.memories", json!({"day": day}));
         app.report(ctx, result);

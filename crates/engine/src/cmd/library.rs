@@ -826,12 +826,7 @@ pub(crate) fn valid_memories_day(day: &str) -> bool {
 }
 
 pub(crate) fn today_month_day(s: &Session) -> String {
-    s.clock
-        .as_ref()()
-        .get(5..10)
-        .filter(|day| valid_memories_day(day))
-        .unwrap_or("01-01")
-        .to_string()
+    s.clock.as_ref()().get(5..10).filter(|day| valid_memories_day(day)).unwrap_or("01-01").to_string()
 }
 
 /// `library.source`: show the source `p` names (the part of it that is not Go Back's bookkeeping).

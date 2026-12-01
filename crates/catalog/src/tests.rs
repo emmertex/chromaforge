@@ -56,11 +56,7 @@ fn memories_match_the_calendar_day_only_in_past_years() {
     let this_year = photo(&mut c, "today.jpg", "2026-11-30T10:00:00");
     let other_day = photo(&mut c, "yesterday.jpg", "2025-11-29T10:00:00");
     let partial = photo(&mut c, "partial.jpg", "2025-11");
-    let filter = Filter {
-        capture_month_day: Some("11-30".into()),
-        capture_before_year: Some(2026),
-        ..Default::default()
-    };
+    let filter = Filter { capture_month_day: Some("11-30".into()), capture_before_year: Some(2026), ..Default::default() };
     let got = c.query(&filter, &Sort { ascending: true, ..Default::default() });
     assert_eq!(got, vec![old, newer]);
     assert!(!got.contains(&this_year));

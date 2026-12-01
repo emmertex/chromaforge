@@ -2337,7 +2337,10 @@ impl Session {
         self.reconcile_view();
         let mut key = (
             self.catalog.revision,
-            format!("{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}", self.source, self.filter, self.sort, self.browse, self.library_folder, self.folder_subfolders, self.memories_day),
+            format!(
+                "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+                self.source, self.filter, self.sort, self.browse, self.library_folder, self.folder_subfolders, self.memories_day
+            ),
         );
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
         // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are

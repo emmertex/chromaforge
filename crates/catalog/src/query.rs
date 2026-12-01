@@ -1241,9 +1241,7 @@ impl Filter {
             let Some(date) = captured.get(..10).and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) else {
                 return false;
             };
-            if date.format("%m-%d").to_string() != day
-                || self.capture_before_year.is_some_and(|year| date.year() >= year)
-            {
+            if date.format("%m-%d").to_string() != day || self.capture_before_year.is_some_and(|year| date.year() >= year) {
                 return false;
             }
         }
