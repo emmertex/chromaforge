@@ -217,7 +217,7 @@ fn naming_one_face_or_many_is_one_undo_step_and_makes_them_yours() {
         json!({"faces": [{"photo": 987_654, "index": 0}], "name": "x"}),
         json!({"faces": [{"photo": a.0, "index": 0}], "name": 7}),
         json!({"faces": [{"photo": a.0, "index": 0}], "name": "bad\u{7}name"}),
-        json!({"faces": vec![json!({"photo": a.0, "index": 0}); 5001], "name": "x"}),
+        json!({"faces": vec![json!({"photo": a.0, "index": 0}); 100_001], "name": "x"}),
     ] {
         assert!(s.execute("faces.nameFaces", &bad).is_err(), "{bad}");
     }
@@ -489,6 +489,19 @@ fn unit64(parts: &[(usize, f32)]) -> Vec<f32> {
     v.iter().map(|x| x / n).collect()
 }
 
+/// Wait for the background grouping worker; queries may initially return an ungrouped page.
+fn clustered(s: &mut Session, params: Value) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let result = s.execute("faces.unnamed", &params).unwrap();
+        if result["clustering"] != true {
+            return result;
+        }
+        assert!(std::time::Instant::now() < deadline, "grouping did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn faces_person_sorts_the_confirmed_faces_its_sort_asks_for() {
     let d = temp("person-sort");
@@ -573,7 +586,7 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     put(&mut s, b, 0.5, unit64(&[(1, 0.98), (2, 0.2)])); // like Bob
     put(&mut s, c, 0.3, unit64(&[(0, 0.95), (3, 0.3)])); // like Ann
     // (a's last face, at 0.7, is not embedded yet)
-    let r = s.execute("faces.unnamed", &json!({})).unwrap();
+    let r = clustered(&mut s, json!({}));
     assert_eq!((r["total"].clone(), r["ordered"].clone(), r["ready"].clone()), (json!(5), json!(true), json!(true)), "{r}");
     let faces = r["faces"].as_array().unwrap();
     let at = |f: &Value| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap());
@@ -1017,7 +1030,7 @@ fn face_review_queue_and_actions_remain_accessible_when_background_scan_is_off()
 
     // 5. Unnamed faces list and loupe hints (`faces.suggest {budgetMs: 0}`) still provide suggestions without loading ONNX
     s.execute("edit.undo", &json!({})).unwrap(); // restore ignored face
-    let unnamed_res = s.execute("faces.unnamed", &json!({})).unwrap();
+    let unnamed_res = clustered(&mut s, json!({}));
     assert_eq!(unnamed_res["ready"], true);
     assert_eq!(unnamed_res["ordered"], true);
     let suggestion = unnamed_res["faces"].as_array().unwrap().iter().find(|f| f["photo"] == b.0 && f["index"] == 0).unwrap();
@@ -1383,4 +1396,210 @@ fn naming_someone_judges_the_library_again_for_suggestions() {
     let robert = r["groups"].as_array().unwrap().iter().find(|g| g["name"] == "Robert").unwrap();
     assert_eq!((robert["faces"][0]["photo"].clone(), robert["faces"][0]["index"].clone()), (json!(b.0), json!(1)), "{r}");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn selected_face_rebuild_does_not_forget_other_faces_on_the_photo() {
+    let d = temp("maintenance-selected-faces");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, _) = two_photos(&s);
+    let first = region(0.1, None);
+    let second = region(0.5, None);
+    set_regions(&mut s, a, vec![first.clone(), second.clone()]);
+    s.faces.index.insert(a.0, &first.rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(a.0, &second.rect, unit64(&[(1, 1.0)]));
+    let selection = json!([{ "photo": a.0, "index": 0, "rect": first.rect }]);
+    assert!(s.execute("faces.maintain", &json!({"mode": "rebuild", "faces": selection, "scope": "all"})).is_err());
+    assert!(s.faces.index.contains(a.0, &first.rect));
+    let r = s.execute("faces.maintain", &json!({"mode": "rebuild", "faces": selection})).unwrap();
+    assert_eq!(r["scope"], "selected faces");
+    assert!(!s.faces.index.contains(a.0, &first.rect));
+    assert!(s.faces.index.contains(a.0, &second.rect));
+}
+
+#[test]
+fn unnamed_cluster_offset_is_validated() {
+    let mut s = Session::with_demo();
+    for bad in [json!(0.21), json!(-0.21), json!("strict"), json!(null)] {
+        assert!(s.execute("faces.unnamed", &json!({"clusterOffset": bad})).is_err());
+    }
+    for good in [-0.2, 0.0, 0.2] {
+        assert!(s.execute("faces.unnamed", &json!({"clusterOffset": good})).is_ok());
+    }
+}
+
+#[test]
+fn selected_face_recognition_invalidates_only_its_suggestion() {
+    let d = temp("maintenance-selected-recognize");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, _) = two_photos(&s);
+    let first = region(0.1, None);
+    let second = region(0.5, None);
+    set_regions(&mut s, a, vec![first.clone(), second.clone()]);
+    s.faces.index.insert(a.0, &first.rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(a.0, &second.rect, unit64(&[(1, 1.0)]));
+    for index in [0, 1] {
+        s.faces.suggestions.judge((a.0, index), Some(("Ann".into(), 0.9)), Some(("Ann".into(), 0.9)));
+    }
+    s.execute("faces.maintain", &json!({"mode": "recognize", "faces": [{"photo": a.0, "index": 0, "rect": first.rect}]})).unwrap();
+    assert!(!s.faces.suggestions.judged.contains(&(a.0, 0)));
+    assert!(s.faces.suggestions.judged.contains(&(a.0, 1)));
+    assert!(s.faces.index.contains(a.0, &first.rect));
+    assert!(s.faces.index.contains(a.0, &second.rect));
+}
+
+#[test]
+fn unnamed_listing_can_request_more_than_the_default_page() {
+    let mut s = Session::with_demo();
+    let (id, _) = two_photos(&s);
+    set_regions(&mut s, id, (0..650).map(|_| region(0.1, None)).collect());
+    let default = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(default["total"], 650);
+    assert_eq!(default["faces"].as_array().unwrap().len(), 600);
+    let expanded = s.execute("faces.unnamed", &json!({"limit": 3000})).unwrap();
+    assert_eq!(expanded["faces"].as_array().unwrap().len(), 650);
+}
+
+#[test]
+fn grouping_includes_embedded_faces_beyond_the_old_limit() {
+    let d = temp("grouping-over-1500");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (id, _) = two_photos(&s);
+    let regions: Vec<_> = (0..1501).map(|i| region(i as f64 / 10_000.0, None)).collect();
+    set_regions(&mut s, id, regions.clone());
+    let vector = unit64(&[(0, 1.0)]);
+    for face in &regions {
+        s.faces.index.insert(id.0, &face.rect, vector.clone());
+    }
+    let result = clustered(&mut s, json!({"limit": 3000}));
+    let faces = result["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), 1501);
+    let group = faces[0]["group"].as_u64().unwrap();
+    assert!(faces.iter().all(|face| face["group"] == group), "all embedded faces belong to the same group");
+}
+
+#[test]
+fn grouping_and_group_selection_include_members_beyond_the_page() {
+    let d = temp("cluster-cross-page");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (id, _) = two_photos(&s);
+    let regions: Vec<_> = (0..650).map(|i| region(i as f64 / 10_000.0, None)).collect();
+    set_regions(&mut s, id, regions.clone());
+    for face in &regions {
+        s.faces.index.insert(id.0, &face.rect, unit64(&[(0, 1.0)]));
+    }
+    let first = clustered(&mut s, json!({"limit": 600}));
+    let second = clustered(&mut s, json!({"limit": 600, "offset": 600}));
+    assert_eq!(first["faces"].as_array().unwrap().len(), 600);
+    assert_eq!(second["faces"].as_array().unwrap().len(), 50);
+    assert_eq!(first["faces"][0]["group"], second["faces"][0]["group"]);
+    let members = first["clusterMembers"].as_array().unwrap();
+    assert_eq!(members.len(), 650);
+    assert!(members.iter().any(|face| face["index"] == 649));
+    let retained = json!([members[0].clone()]);
+    let next = clustered(&mut s, json!({"limit": 600, "offset": 600, "retainFaces": retained}));
+    assert!(next["clusterMembers"].as_array().unwrap().iter().any(|face| face["index"] == 0));
+    s.execute("faces.nameFaces", &json!({"faces": members, "name": "Alex"})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.regions.iter().all(|face| face.name.as_deref() == Some("Alex")));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.regions.iter().all(|face| face.name.is_none()));
+}
+
+#[test]
+fn naming_a_stale_face_snapshot_does_not_change_any_face() {
+    let mut s = Session::with_demo();
+    let (id, _) = two_photos(&s);
+    let first = region(0.1, None);
+    let second = region(0.5, None);
+    set_regions(&mut s, id, vec![first.clone(), second.clone()]);
+    let selection = json!([
+        {"photo": id.0, "index": 0, "rect": first.rect},
+        {"photo": id.0, "index": 1, "rect": first.rect}
+    ]);
+    assert!(s.execute("faces.nameFaces", &json!({"faces": selection, "name": "Alex"})).is_err());
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.meta.regions.iter().all(|region| region.name.is_none()));
+}
+
+#[test]
+fn selected_face_clear_does_not_touch_the_other_face() {
+    let d = temp("maintenance-clear-selected");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (id, _) = two_photos(&s);
+    let a = region(0.1, None);
+    let b = region(0.5, None);
+    set_regions(&mut s, id, vec![a.clone(), b.clone()]);
+    s.faces.index.insert(id.0, &a.rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(id.0, &b.rect, unit64(&[(1, 1.0)]));
+    s.faces.suggestions.judge((id.0, 0), None, Some(("Ann".into(), 0.9)));
+    s.faces.suggestions.judge((id.0, 1), None, Some(("Ann".into(), 0.9)));
+    let selected = json!([{ "photo": id.0, "index": 0, "rect": a.rect }]);
+    let out = s.execute("faces.maintain", &json!({"mode": "clear", "faces": selected})).unwrap();
+    assert_eq!(out["cleared"], 1);
+    assert!(!s.faces.index.contains(id.0, &a.rect));
+    assert!(s.faces.index.contains(id.0, &b.rect));
+    assert!(!s.faces.suggestions.suggestions.contains_key(&(id.0, 0)));
+    assert!(s.faces.suggestions.suggestions.contains_key(&(id.0, 1)));
+    assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), 2);
+}
+
+#[test]
+fn splitting_a_face_is_persistent_reversible_and_box_specific() {
+    let mut s = Session::with_demo();
+    let (id, _) = two_photos(&s);
+    let a = region(0.1, None);
+    set_regions(&mut s, id, vec![a.clone()]);
+    let faces = json!([{ "photo": id.0, "index": 0, "rect": a.rect }]);
+    s.execute("faces.splitUnknown", &json!({"faces": faces})).unwrap();
+    let saved = s.people_store().to_bytes();
+    let restored = crate::people_store::PeopleStore::from_bytes(&saved).unwrap();
+    assert_eq!(restored.cluster_exclusions.len(), 1);
+    assert_eq!(s.execute("faces.unnamed", &json!({})).unwrap()["faces"][0]["split"], true);
+    s.execute("faces.splitUnknown", &json!({"faces": faces, "split": false})).unwrap();
+    assert!(s.people_store().cluster_exclusions.is_empty());
+}
+
+#[test]
+fn unnamed_listing_pages_are_disjoint_and_reach_the_end() {
+    let mut s = Session::with_demo();
+    let (id, _) = two_photos(&s);
+    set_regions(&mut s, id, (0..650).map(|i| region(i as f64 / 10_000.0, None)).collect());
+    let first = s.execute("faces.unnamed", &json!({"limit": 600})).unwrap();
+    let last = s.execute("faces.unnamed", &json!({"limit": 600, "offset": 600})).unwrap();
+    assert_eq!(first["faces"].as_array().unwrap().len(), 600);
+    assert_eq!(last["offset"], 600);
+    assert_eq!(last["faces"].as_array().unwrap().len(), 50);
+    assert_eq!(last["faces"][0]["index"], 600);
+    assert!(s.execute("faces.unnamed", &json!({"offset": "bad"})).is_err());
+}
+
+#[test]
+fn split_outlier_is_removed_from_group_and_can_be_restored() {
+    let d = temp("split-group");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (id, _) = two_photos(&s);
+    let a = region(0.1, None);
+    let b = region(0.5, None);
+    set_regions(&mut s, id, vec![a.clone(), b.clone()]);
+    for region in [&a, &b] {
+        s.faces.index.insert(id.0, &region.rect, unit64(&[(0, 1.0)]));
+    }
+    let selected = json!([{ "photo": id.0, "index": 1, "rect": b.rect }]);
+    let initial = clustered(&mut s, json!({}));
+    assert_eq!(initial["faces"][0]["group"], initial["faces"][1]["group"]);
+    assert!(initial["faces"][0]["group"].is_number());
+    s.execute("faces.splitUnknown", &json!({"faces": selected})).unwrap();
+    let split = clustered(&mut s, json!({}));
+    let outlier = split["faces"].as_array().unwrap().iter().find(|f| f["index"] == 1).unwrap();
+    assert_eq!(outlier["split"], true);
+    assert!(outlier["group"].is_null());
+    s.execute("faces.splitUnknown", &json!({"faces": selected, "split": false})).unwrap();
+    let again = clustered(&mut s, json!({}));
+    assert_eq!(again["faces"][0]["group"], again["faces"][1]["group"]);
 }

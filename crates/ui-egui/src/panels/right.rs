@@ -1155,6 +1155,34 @@ fn red_eye(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
+/// `panel.keywords` (⌘K): put the cursor in the Keywording panel's Add keyword box, as Lightroom
+/// Classic's ⌘K does. Keywording is the Library module's panel, so this does nothing elsewhere.
+/// Where the box isn't on screen yet (both sides hidden by `Tab`, the right side folded away, a
+/// different docked panel standing alone, the section folded) the right side and the Keywords panel
+/// are brought back first. The column's layout is otherwise left as it is: the pinned histogram and
+/// the other panels stay put; the command no longer toggles the side panel on and off.
+pub fn focus_add_keyword(app: &mut LccApp, ctx: &egui::Context) {
+    if app.ui.module != crate::module::ModuleId::Library {
+        return;
+    }
+    // a docked panel other than Keywords standing alone: switch it to Keywords
+    if !matches!(app.ui.right, RightPanel::None | RightPanel::Keywords) {
+        app.ui.right = RightPanel::Keywords;
+    }
+    // bring the right side back (Tab, the top bar's button, or a tool may have hidden it)
+    if !app.ui.right_edge || app.ui.right_collapsed {
+        app.ui.right_edge = true;
+        app.ui.right_collapsed = false;
+    }
+    app.ui.hidden_panels.retain(|h| h.right_panel() != Some(RightPanel::Keywords));
+    // the box is drawn by keywording(); unfold it in whichever view is showing (a no-op in the other)
+    crate::panels::classic::set_open(app, crate::module::PanelId::Keywording, true);
+    if app.ui.section_folded("keywording") {
+        app.ui.toggle_folded("keywording");
+    }
+    ctx.memory_mut(|m| m.request_focus(crate::text_field::id("field:keyword")));
+}
+
 fn keywords(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     // (the box is the selection's: the active photo only says that there is one)
     if app.session.catalog.photo(id).is_none() {
