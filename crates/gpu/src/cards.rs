@@ -162,9 +162,22 @@ impl ScreenCard {
     }
 }
 
+/// Whether `a` and `b` are enumerations of the same physical built-in (integrated) GPU.
+/// Unlike identical discrete cards, a system has at most one physical integrated GPU of a given
+/// vendor/device/name, so enumerating it twice (e.g. DX12 twice or DX12 + Vulkan) does not yield
+/// a separate second card.
+pub(crate) fn same_physical_builtin(a: &AdapterEntry, b: &AdapterEntry) -> bool {
+    a.kind == AdapterKind::BuiltIn
+        && b.kind == AdapterKind::BuiltIn
+        && a.key.vendor == b.key.vendor
+        && a.key.device == b.key.device
+        && a.key.name == b.key.name
+}
+
 /// The settings' list from wgpu's adapters, in its order: (adapter info, its storage buffers per
-/// shader stage, its memory). Identical cards get `#1`, `#2` …; the screen's card is the first of
-/// its model.
+/// shader stage, its memory). Identical discrete cards get `#1`, `#2` … and the screen's card is
+/// the first of its model; duplicate enumerations of the same built-in GPU all mark
+/// `drives_screen`.
 pub fn entries_from(adapters: &[(wgpu::AdapterInfo, u32, Option<u64>)], screen: Option<&ScreenCard>) -> Vec<AdapterEntry> {
     let mut out: Vec<AdapterEntry> = Vec::with_capacity(adapters.len());
     let mut screen_taken = false;
@@ -179,8 +192,11 @@ pub fn entries_from(adapters: &[(wgpu::AdapterInfo, u32, Option<u64>)], screen: 
         } else {
             None
         };
-        let drives_screen = !screen_taken && screen.is_some_and(|s| s.is(&key));
-        screen_taken |= drives_screen;
+        let matches_screen = screen.is_some_and(|s| s.is(&key));
+        let drives_screen = matches_screen && (kind == AdapterKind::BuiltIn || !screen_taken);
+        if kind != AdapterKind::BuiltIn {
+            screen_taken |= drives_screen;
+        }
         out.push(AdapterEntry {
             name: key.name.clone(),
             key,
@@ -307,7 +323,9 @@ impl HelperChoice {
 /// means no helper (agents test on one card and must leave the other alone); a helper named
 /// outright still counts.
 pub fn resolve_helper(entries: &[AdapterEntry], primary: Option<usize>, choice: &HelperChoice, variable_pins: bool) -> Option<usize> {
-    let other = |i: &usize| Some(*i) != primary;
+    let other = |i: &usize| {
+        Some(*i) != primary && !primary.and_then(|p| entries.get(p)).zip(entries.get(*i)).is_some_and(|(p, e)| same_physical_builtin(p, e))
+    };
     match choice {
         HelperChoice::Off => None,
         HelperChoice::Same => primary.filter(|i| entries.get(*i).is_some_and(|e| e.usable)),
@@ -397,8 +415,11 @@ pub(crate) fn set_screen(card: ScreenCard) {
     if let Some(l) = s.listed.as_mut() {
         let mut taken = false;
         for e in l.iter_mut() {
-            e.drives_screen = !taken && card.is(&e.key);
-            taken |= e.drives_screen;
+            let matches = card.is(&e.key);
+            e.drives_screen = matches && (e.kind == AdapterKind::BuiltIn || !taken);
+            if e.kind != AdapterKind::BuiltIn {
+                taken |= e.drives_screen;
+            }
         }
     }
 }
@@ -575,5 +596,39 @@ mod tests {
         assert_eq!(HelperChoice::parse_variable("same"), Some(HelperChoice::Same));
         assert_eq!(HelperChoice::parse_variable("4070"), Some(HelperChoice::Named("4070".into())));
         assert_eq!(HelperChoice::parse_variable("OFF"), Some(HelperChoice::Off));
+    }
+
+    /// Issue #1735: DX12 (or multiple backends) enumerating the same physical integrated GPU twice
+    /// must not treat the second enumeration as a separate second card.
+    #[test]
+    fn duplicate_integrated_gpu_is_not_treated_as_a_second_card() {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        let mut vulkan = info("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu);
+        vulkan.backend = wgpu::Backend::Vulkan;
+        let dup_igpu = [
+            (info("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+            (info("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+            (vulkan, 64, None),
+            (info("Microsoft Basic Render Driver", 0x1414, 0x8c, wgpu::DeviceType::Cpu), 64, None),
+        ];
+        let screen = ScreenCard { vendor: 0x1002, device: 0x15e7, name: "AMD Radeon(TM) Graphics".into() };
+        let e = entries_from(&dup_igpu, Some(&screen));
+        assert!(e[0].drives_screen && e[1].drives_screen && e[2].drives_screen, "all enumerations of the built-in screen GPU mark drives_screen");
+        assert!(same_physical_builtin(&e[0], &e[1]) && same_physical_builtin(&e[0], &e[2]));
+        assert_eq!(resolve_helper(&e, Some(0), &HelperChoice::Auto, false), None);
+        assert_eq!(resolve_helper(&e, Some(0), &HelperChoice::Card(e[1].key.clone()), false), None);
+        assert_eq!(resolve_helper(&e, Some(0), &HelperChoice::Named("Radeon".into()), false), None);
+        assert_eq!(resolve_helper(&e, Some(0), &HelperChoice::Same, false), Some(0));
+
+        // Identical discrete GPUs remain distinct cards.
+        let dual_dgpu = [
+            (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+            (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+        ];
+        let d_screen = ScreenCard { vendor: 0x10de, device: 0x2684, name: "NVIDIA GeForce RTX 4090".into() };
+        let de = entries_from(&dual_dgpu, Some(&d_screen));
+        assert!(de[0].drives_screen && !de[1].drives_screen);
+        assert!(!same_physical_builtin(&de[0], &de[1]));
+        assert_eq!(resolve_helper(&de, Some(0), &HelperChoice::Auto, false), Some(1));
     }
 }
