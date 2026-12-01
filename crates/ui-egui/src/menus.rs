@@ -1008,7 +1008,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "view.loupeToggle" => {
             app.leave_fullscreen_preview();
             if app.ui.module == crate::module::ModuleId::Library && app.ui.view == ViewMode::Detail {
-                app.ui.view = if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid };
+                app.ui.view = grid_to_return_to(app);
                 Ok(Value::Null)
             } else {
                 app.run("view.loupe", json!({}))
@@ -1605,6 +1605,22 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             Ok(json!({"ratio": app.ui.click_zoom / 100}))
         }
+        "view.zoomIn" | "view.zoomOut" if app.ui.view.is_grid() && (id == "view.zoomOut" || app.session.active().is_some()) => {
+            // as in Lightroom: in a grid Cmd+= opens the active photo in the loupe at Fit, and Cmd+- does nothing.
+            // With no active photo Cmd+= keeps the loupe's zoom step, silently (below).
+            if id == "view.zoomOut" {
+                Ok(Value::Null)
+            } else {
+                // the grid this came from is the one a + / − in the loupe returns to
+                let grid = app.ui.view;
+                let opened = app.run("view.loupe", json!({}));
+                if opened.is_ok() {
+                    app.ui.grid_style = grid;
+                    app.ui.zoom = Zoom::Fit;
+                }
+                opened
+            }
+        }
         "view.zoomIn" | "view.zoomOut" => {
             // the fixed levels 1:4 … 11:1 (state::ZOOM_LEVELS); out of the first one is Fit
             let cur = match app.ui.zoom {
@@ -1620,7 +1636,12 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "view.thumbSizeUp" | "view.thumbSizeDown" => {
             // the bottom-bar slider's range, one `THUMB_SIZE_STEP` per call; {} → {size}
             if !thumb_size_view(app) {
-                return Some(Err(format!("{id}: only in Photo Grid, Square Grid or People")));
+                return Some(Err(format!("{id}: only in Photo Grid, Square Grid, People or the Library loupe")));
+            }
+            // from the loupe the keys first go back to the grid last shown, so the change is seen at once
+            if app.ui.view == ViewMode::Detail {
+                app.leave_fullscreen_preview();
+                app.ui.view = grid_to_return_to(app);
             }
             let step = if id == "view.thumbSizeUp" { crate::state::THUMB_SIZE_STEP } else { -crate::state::THUMB_SIZE_STEP };
             app.ui.thumb_size = (app.ui.thumb_size + step).clamp(crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
@@ -3792,9 +3813,16 @@ fn chosen_library_folder(app: &LccApp) -> Result<String, String> {
     }
 }
 
-/// Views whose bottom bar has the thumbnail-size slider and that draw tiles of that size.
+/// Views whose bottom bar has the thumbnail-size slider and that draw tiles of that size, and the
+/// Library loupe, where the size keys switch to the grid first.
 fn thumb_size_view(app: &LccApp) -> bool {
     matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::People)
+        || (app.ui.module == crate::module::ModuleId::Library && app.ui.view == ViewMode::Detail)
+}
+
+/// The grid a loupe returns to: the grid shown last (View ▸ Grid, the loupe toggle), else Photo Grid.
+fn grid_to_return_to(app: &LccApp) -> ViewMode {
+    if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid }
 }
 
 pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
