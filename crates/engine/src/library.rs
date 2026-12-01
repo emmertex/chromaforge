@@ -1692,6 +1692,22 @@ impl Session {
 }
 
 /// Catalog-level operations (native: a catalog is a folder with a v4 store).
+impl Session {
+    /// Whether JPEGs beside raws import as the raw's companions (issue #1692): the open
+    /// catalog's setting (`CatalogSettings::raw_jpeg_companions`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn raw_jpeg_companions(&self) -> bool {
+        self.catalog_settings().raw_jpeg_companions
+    }
+
+    /// Whether JPEGs beside raws import as the raw's companions (issue #1692). The browser keeps
+    /// no catalog settings file, so it is what a library without one has: on.
+    #[cfg(target_arch = "wasm32")]
+    pub fn raw_jpeg_companions(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Session {
     /// The open catalog's folder, when it is one on disk with a v4 store (backup, integrity

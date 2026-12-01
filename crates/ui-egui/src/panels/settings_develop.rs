@@ -4,6 +4,7 @@
 //! profiles (Default, Witchcraft) show what they hold but can't be changed. Every change runs
 //! `view.toolProfile` / `view.toolProfileEdit`, so agents and the CLI can do the same.
 
+use crate::popup_typeahead::PopupItems;
 use serde_json::{Value, json};
 
 use super::settings::{check, heading, hint, row};
@@ -34,7 +35,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         let mut chosen = profile.id.clone();
         let combo = crate::widgets::combo_box("toolProfileSettings").width(220.0).selected_text(profile.label()).show_ui(ui, |ui| {
             for (id, label) in &all {
-                let r = ui.selectable_value(&mut chosen, id.clone(), label);
+                let r = ui.pick_value(&mut chosen, id.clone(), label);
                 register(ui.ctx(), format!("toolProfileSettings:{id}"), r.rect);
             }
         });
@@ -152,7 +153,7 @@ fn custom_group(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, profile: &crate
                     }
                     ui.label(egui::RichText::new(crate::i18n::tr(title)).small().weak());
                     for s in sliders {
-                        let r = ui.selectable_label(false, crate::i18n::tr(s.label));
+                        let r = ui.pick_label(false, crate::i18n::tr(s.label));
                         register(ui.ctx(), format!("toolCustomAdd:{}", s.id), r.rect);
                         if r.clicked() {
                             add = Some(s.id.to_string());

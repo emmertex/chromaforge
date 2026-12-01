@@ -295,13 +295,18 @@ fn watch() -> std::sync::MutexGuard<'static, LossWatch> {
     WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn is_device_lost_status(status: &wgpu::CurrentSurfaceTexture, engine_lost: bool) -> bool {
+    engine_lost || matches!(status, wgpu::CurrentSurfaceTexture::Lost)
+}
+
 /// Watch the window's frames (see [`LossWatch`]); `which` is recorded in `files` when its device
 /// is judged lost. egui-wgpu's own handling of each dropped frame is kept.
 pub fn watch_device_loss(options: &mut WgpuConfiguration, files: std::sync::Arc<Files>, which: WindowRenderer) {
     let inner = options.on_surface_status.clone();
     options.on_surface_status = std::sync::Arc::new(move |status| {
         let action = inner(status);
-        if counts_as_failure(status) && watch().dropped(std::time::Instant::now(), lcc_engine::gpu::last_loss().is_some()) {
+        let device_lost = is_device_lost_status(status, lcc_engine::gpu::last_loss().is_some());
+        if counts_as_failure(status) && watch().dropped(std::time::Instant::now(), device_lost) {
             log::error!("window: the {} renderer has drawn nothing since its GPU device was lost ({status:?}); ending the run", which.name());
             // on disk now: the process may yet be ended by hand
             files.record_lost(which);
@@ -464,7 +469,7 @@ pub fn check_pipeline(device: &wgpu::Device, build: impl FnOnce(&wgpu::Device)) 
 /// The start failed (error or panic) before the window's renderer came up: start the app again,
 /// which then tries the next renderer. `false`: not relaunched (it came up, nothing written to
 /// disk, or the retries are used up).
-pub fn relaunch_after_failure(files: &Files) -> bool {
+pub fn relaunch_after_failure(files: &Files, opened: Vec<String>) -> bool {
     if !files.armed() {
         return false;
     }
@@ -479,6 +484,8 @@ pub fn relaunch_after_failure(files: &Files) -> bool {
     log::warn!("window: the renderer failed to start; starting again with the next one");
     std::process::Command::new(exe)
         .args(std::env::args_os().skip(1))
+        // files the system handed this launch (macOS: opened from Finder), so the next one imports them
+        .args(opened)
         .env(lcc_brand::env_var(RETRY_VAR), (tries + 1).to_string())
         .spawn()
         .map_err(|e| log::error!("window: could not start again: {e}"))
@@ -543,7 +550,7 @@ mod tests {
         // nothing written without a settings folder
         let none = Files::new(None);
         none.arm(dx);
-        assert!(!none.armed() && !relaunch_after_failure(&none));
+        assert!(!none.armed() && !relaunch_after_failure(&none, Vec::new()));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -633,7 +640,7 @@ mod tests {
         let f = Files::new(Some(d.clone()));
         assert_eq!(f.take_failed(), None);
         f.arm(WindowRenderer::Glow);
-        assert!(!f.armed() && !relaunch_after_failure(&f));
+        assert!(!f.armed() && !relaunch_after_failure(&f, Vec::new()));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -679,6 +686,9 @@ mod tests {
         assert!(!counts_as_failure(&wgpu::CurrentSurfaceTexture::Timeout));
         assert!(counts_as_failure(&wgpu::CurrentSurfaceTexture::Validation));
         assert!(counts_as_failure(&wgpu::CurrentSurfaceTexture::Lost));
+        assert!(is_device_lost_status(&wgpu::CurrentSurfaceTexture::Lost, false));
+        assert!(!is_device_lost_status(&wgpu::CurrentSurfaceTexture::Validation, false));
+        assert!(is_device_lost_status(&wgpu::CurrentSurfaceTexture::Validation, true));
     }
 
     /// #1194: the renderer that lost its device is kept on disk, stops being the remembered one and

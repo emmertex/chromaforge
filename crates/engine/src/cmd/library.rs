@@ -6,7 +6,7 @@ use lcc_develop::DevelopSettings;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, has_active, has_library_selection, has_selection, ok, str_param};
-use crate::{LibrarySource, Result, Selection, Session};
+use crate::{CustomOrderSource, LibrarySource, Result, Selection, Session};
 
 /// The selection after photos left the view (deleted, or rated, flagged or labelled out of it).
 /// Its callers end an open edit (a slider drag) before their own change, as moving to the next
@@ -169,8 +169,10 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         local: bool_or(p, "local", false),
         preset_profile: bool_or(p, "presetProfile", false),
         keep_sidecars: false,
+        ignore_xmp: false,
         recipe: super::recipe_param(p, "library.import")?,
         import_duplicates: bool_or(p, "importDuplicates", false),
+        companions: p.get("companions").and_then(Value::as_bool),
         plugin_hooks: bool_or(p, "pluginHooks", true),
     };
     let album_name = str_param(p, "albumName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
@@ -264,18 +266,42 @@ fn strs(p: &Value, key: &str) -> Vec<String> {
 }
 
 /// The regular album the library shows, if any (the one Custom Order sorts).
-fn custom_album(s: &Session) -> Option<AlbumId> {
-    match s.source {
-        crate::LibrarySource::Album(a) if s.catalog.has_custom_order(a) => Some(a),
+fn shown_album(s: &Session) -> Option<AlbumId> {
+    match s.custom_order_source() {
+        Some(CustomOrderSource::Album(a)) => Some(a),
         _ => None,
     }
 }
 
-/// The album's photos in the order the user sees them: its Custom Order, or — while the album is
-/// shown in another sort — the shown photos first, in the grid's order, then the rest.
-fn shown_order(s: &mut Session, a: AlbumId) -> Vec<PhotoId> {
-    let saved = s.catalog.album_photo_order(a);
-    if custom_album(s) != Some(a) || s.sort.key == SortKey::Custom {
+/// `t`'s photos in the Custom Order it has now, shown or not: the ones set by hand, then the rest.
+fn saved_order(s: &Session, t: &CustomOrderSource) -> Vec<PhotoId> {
+    match t {
+        CustomOrderSource::Album(a) => s.catalog.album_photo_order(*a),
+        CustomOrderSource::Folder(path) => s.catalog.folder_photo_order(path),
+    }
+}
+
+/// Whether `t` has a Custom Order of its own yet: one set by hand.
+fn has_own_order(s: &Session, t: &CustomOrderSource) -> bool {
+    match t {
+        CustomOrderSource::Album(a) => s.catalog.album(*a).is_some_and(|al| !al.photo_order.is_empty()),
+        CustomOrderSource::Folder(path) => s.catalog.folder_record(path).is_some_and(|r| !r.photo_order.is_empty()),
+    }
+}
+
+/// The op that gives `t` the Custom Order `order`.
+fn order_op(s: &Session, t: &CustomOrderSource, order: Vec<PhotoId>) -> Op {
+    match t {
+        CustomOrderSource::Album(a) => Op::SetAlbumPhotoOrder { id: *a, order },
+        CustomOrderSource::Folder(path) => s.catalog.folder_photo_order_op(path, order),
+    }
+}
+
+/// The album's or the folder's photos in the order the user sees them: its Custom Order, or —
+/// while it is shown in another sort — the shown photos first, in the grid's order, then the rest.
+fn shown_order(s: &mut Session, t: &CustomOrderSource) -> Vec<PhotoId> {
+    let saved = saved_order(s, t);
+    if s.custom_order_source().as_ref() != Some(t) || s.sort.key == SortKey::Custom {
         return saved;
     }
     let members: std::collections::HashSet<PhotoId> = saved.iter().copied().collect();
@@ -285,17 +311,17 @@ fn shown_order(s: &mut Session, a: AlbumId) -> Vec<PhotoId> {
     out
 }
 
-/// `ids` for an ordering command: album members, repeats dropped; an id not in the album is an error.
-fn order_ids(s: &Session, a: AlbumId, p: &Value, c: &str) -> Result<Vec<PhotoId>> {
+/// `ids` for an ordering command: photos of the album or the folder, repeats dropped; any other
+/// id is an error.
+fn order_ids(s: &Session, t: &CustomOrderSource, p: &Value, c: &str) -> Result<Vec<PhotoId>> {
     let Some(raw) = p.get("ids").and_then(Value::as_array) else { return Err(bad(c, "missing `ids` (an array of photo ids)")) };
-    let al = s.catalog.album(a).ok_or_else(|| bad(c, "no such collection"))?;
-    let members: std::collections::HashSet<PhotoId> = al.photos.iter().copied().collect();
+    let members: std::collections::HashSet<PhotoId> = saved_order(s, t).into_iter().collect();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for v in raw {
         let id = v.as_u64().map(PhotoId).ok_or_else(|| bad(c, "`ids` must be photo ids"))?;
         if !members.contains(&id) {
-            return Err(bad(c, format!("photo {} is not in the collection", id.0)));
+            return Err(bad(c, format!("photo {} is not in the {}", id.0, t.noun())));
         }
         if seen.insert(id) {
             out.push(id);
@@ -304,15 +330,105 @@ fn order_ids(s: &Session, a: AlbumId, p: &Value, c: &str) -> Result<Vec<PhotoId>
     Ok(out)
 }
 
-/// Saves the album's Custom Order (one undo step) and sorts the view by it when it's shown.
-fn set_custom_order(s: &mut Session, a: AlbumId, order: Vec<PhotoId>, label: &str) -> Result<Value> {
-    if s.catalog.album(a).is_some_and(|al| al.photo_order != order) {
-        s.commit(label, Op::SetAlbumPhotoOrder { id: a, order: order.clone() })?;
+/// Saves the album's or the folder's Custom Order (one undo step) and sorts the view by it when
+/// it's shown.
+fn set_custom_order(s: &mut Session, t: &CustomOrderSource, order: Vec<PhotoId>, label: &str) -> Result<Value> {
+    // the album's order as it is kept against the new one; a folder's as it stands (what it would
+    // show), so an id of a photo the folder no longer holds isn't a change of its own
+    let changed = match t {
+        CustomOrderSource::Album(a) => s.catalog.album(*a).is_some_and(|al| al.photo_order != order),
+        CustomOrderSource::Folder(_) => saved_order(s, t) != order,
+    };
+    if changed {
+        s.commit(label, order_op(s, t, order.clone()))?;
     }
-    if custom_album(s) == Some(a) && s.sort.key != SortKey::Custom {
+    if s.custom_order_source().as_ref() == Some(t) && s.sort.key != SortKey::Custom {
         s.sort = Sort { key: SortKey::Custom, ascending: true, ..s.sort };
     }
     Ok(json!({"order": order.iter().map(|x| x.0).collect::<Vec<_>>()}))
+}
+
+/// `folder` for a folder's ordering command: the path given, or the folder shown that can have a
+/// Custom Order.
+fn folder_order_param(s: &Session, p: &Value, c: &str) -> Result<String> {
+    let path = match p.get("folder") {
+        Some(Value::String(path)) => path.clone(),
+        None | Some(Value::Null) => match s.custom_order_source() {
+            Some(CustomOrderSource::Folder(path)) => path,
+            Some(CustomOrderSource::Album(_)) => return Err(bad(c, "missing `folder` (a collection is shown, not a folder)")),
+            None if s.source == LibrarySource::LibraryFolder && s.folder_subfolders => {
+                return Err(bad(
+                    c,
+                    "missing `folder`: the folder shown takes in the photos of the folders inside it, which have no one order (show it on its own: library.showSubfolderPhotos {on: false})",
+                ));
+            }
+            None => return Err(bad(c, "missing `folder` (no folder is shown)")),
+        },
+        Some(_) => return Err(bad(c, "`folder` must be the path of a folder (as library.folders lists it)")),
+    };
+    // it names a folder, and the library holds photos directly in it
+    check_folder_order(s, &path, c)?;
+    Ok(path)
+}
+
+/// The folder `path` can have its photos put in Custom Order: it names a folder, and the library
+/// holds photos directly in it (the folders inside it are folders of their own).
+fn check_folder_order(s: &Session, path: &str, c: &str) -> Result<()> {
+    if !lcc_catalog::folders::folder_has_custom_order(path) {
+        return Err(bad(c, format!("{path:?} is not a folder (give the path of a folder from library.folders)")));
+    }
+    if s.catalog.folder_photo_order(path).is_empty() {
+        return Err(bad(c, format!("{path}: no photo in the catalog was imported directly from it")));
+    }
+    Ok(())
+}
+
+/// The body of `album.orderPhotos` and `folder.orderPhotos`: the photos `ids` names, in their
+/// order, before `before` (to the end without it) in `t`'s Custom Order.
+fn order_photos(s: &mut Session, p: &Value, c: &str, t: &CustomOrderSource) -> Result<Value> {
+    // `before` means "left of it in the grid": a descending Custom Order shows the saved order
+    // reversed, so the drop is worked out on the shown list and saved back in forward order
+    let shown = s.custom_order_source().as_ref() == Some(t);
+    let reversed = shown && s.sort.key == SortKey::Custom && !s.sort.ascending;
+    let mut base = shown_order(s, t);
+    if reversed {
+        base.reverse();
+    }
+    let moved = order_ids(s, t, p, c)?;
+    if moved.is_empty() {
+        return Err(bad(c, "missing `ids`"));
+    }
+    let before = match p.get("before") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let b = v.as_u64().map(PhotoId).ok_or_else(|| bad(c, "`before` must be a photo id or null"))?;
+            if !base.contains(&b) {
+                return Err(bad(c, format!("photo {} is not in the {}", b.0, t.noun())));
+            }
+            Some(b)
+        }
+    };
+    // the moved photos keep their order among themselves
+    let moving: std::collections::HashSet<PhotoId> = moved.iter().copied().collect();
+    let in_order: Vec<PhotoId> = base.iter().copied().filter(|x| moving.contains(x)).collect();
+    // dropping before one of the moved photos: before the first photo after it that stays
+    let anchor = before.and_then(|b| base.iter().skip_while(|x| **x != b).find(|x| !moving.contains(x)).copied());
+    let mut order: Vec<PhotoId> = base.iter().copied().filter(|x| !moving.contains(x)).collect();
+    let at = anchor.and_then(|b| order.iter().position(|x| *x == b)).unwrap_or(order.len());
+    order.splice(at..at, in_order);
+    if reversed {
+        order.reverse();
+    }
+    set_custom_order(s, t, order, "Move in Custom Order")
+}
+
+/// The body of `album.setPhotoOrder` and `folder.setPhotoOrder`: `ids` as the Custom Order, the
+/// photos they don't name following in the order they have now.
+fn set_photo_order(s: &mut Session, p: &Value, c: &str, t: &CustomOrderSource) -> Result<Value> {
+    let mut order = order_ids(s, t, p, c)?;
+    let listed: std::collections::HashSet<PhotoId> = order.iter().copied().collect();
+    order.extend(saved_order(s, t).into_iter().filter(|x| !listed.contains(x)));
+    set_custom_order(s, t, order, "Set Custom Order")
 }
 
 /// The targets an album can hold and how many were browsed (Local) photos, which album views
@@ -472,6 +588,17 @@ fn step(s: &mut Session, d: isize) -> Result<Value> {
 /// NOTES-1028 note 16): in the view's order, the selection kept, wrapping round; the photos between are skipped.
 /// ↑ / ↓ and Auto Advance step through the view.
 fn step_in(s: &mut Session, d: isize, within: bool) -> Result<Value> {
+    step_from(s, d, within, false)
+}
+
+/// ↑ / ↓ (`library.up` / `library.down`): a step with no photo active takes the view's last photo for a downward step
+/// and its first for an upward one (F-66C0), whatever the row distance.
+fn step_vertical(s: &mut Session, d: isize) -> Result<Value> {
+    step_from(s, d, false, d > 0)
+}
+
+/// [`step_in`]; `from_end` (only with no photo active) lands on the view's last photo rather than its first.
+fn step_from(s: &mut Session, d: isize, within: bool, from_end: bool) -> Result<Value> {
     let vis = s.visible_cloned();
     if vis.is_empty() {
         return ok();
@@ -499,6 +626,7 @@ fn step_in(s: &mut Session, d: isize, within: bool) -> Result<Value> {
     }
     let next = match cur {
         Some(i) => (i as isize + d).clamp(0, vis.len() as isize - 1) as usize,
+        None if from_end => vis.len().saturating_sub(1),
         None => 0,
     };
     s.end_interaction()?;
@@ -1123,7 +1251,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort",
             ["View", "Sort"],
             None,
-            "{key?: captureDate|importDate|editDate|fileName|rating|fileSize|random|custom (Custom Order: a regular album's order set by hand)|quality (the Image Quality Scanner's score; unscanned photos first ascending, last descending), ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
+            "{key?: captureDate|importDate|editDate|fileName|rating|fileSize|random|custom (Custom Order: the order set by hand in a regular collection, or in one folder of the Folders panel shown as its own photos: nothing below it, or Show Photos in Subfolders off)|quality (the Image Quality Scanner's score; unscanned photos first ascending, last descending), ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
                 let key: SortKey = match p.get("key") {
@@ -1138,13 +1266,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 let explicit = p.get("seed").is_some_and(|v| !v.is_null());
                 let mut ascending = bool_or(p, "ascending", s.sort.ascending);
                 if key == SortKey::Custom && s.sort.key != SortKey::Custom {
-                    let Some(a) = custom_album(s) else {
-                        return Err(bad("library.sort", "Custom Order sorts a regular collection: open one first"));
+                    let Some(t) = s.custom_order_source() else {
+                        return Err(bad(
+                            "library.sort",
+                            if s.source == LibrarySource::LibraryFolder && s.folder_subfolders {
+                                "Custom Order sorts a folder's own photos, and the folder shown takes in the photos of the folders inside it: show it on its own (library.showSubfolderPhotos {on: false})"
+                            } else {
+                                "Custom Order sorts a regular collection or one folder of the Folders panel: open one first"
+                            },
+                        ));
                     };
                     // no order of its own yet: it starts from what is shown now
-                    if s.catalog.album(a).is_some_and(|al| al.photo_order.is_empty()) {
-                        let order = shown_order(s, a);
-                        s.commit("Custom Order", Op::SetAlbumPhotoOrder { id: a, order })?;
+                    if !has_own_order(s, &t) {
+                        let order = shown_order(s, &t);
+                        s.commit("Custom Order", order_op(s, &t, order))?;
                     }
                     ascending = bool_or(p, "ascending", true);
                 }
@@ -1369,8 +1504,12 @@ pub fn specs() -> Vec<CommandSpec> {
             select_by
         ),
         cmd!("library.selectNone", "Deselect All", ["Edit"], Some("Cmd+Shift+A"), "{}", always, |s, _| {
-            let a = s.selection.active;
-            s.selection = Selection { ids: a.into_iter().collect(), active: a };
+            // nothing selected and no active photo: the arrows then start again from the view's ends (F-66C0)
+            s.end_interaction()?;
+            s.selection = Selection::default();
+            s.all_selected = None;
+            s.active_mask = None;
+            s.active_spot = None;
             ok()
         }),
         cmd!(
@@ -1420,15 +1559,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "Deselect Unflagged Photos",
             ["Edit"],
             None,
-            "{}: keeps only the flagged (picked) photos of the selection selected; with none flagged it acts as Deselect All (the active photo stays) → {selected}",
+            "{}: keeps only the flagged (picked) photos of the selection selected; with none flagged it deselects everything, the active photo included → {selected}",
             always,
             |s, _| {
                 let keep: Vec<PhotoId> =
                     s.selection.ids.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.flag == Flag::Pick)).collect();
                 if keep.is_empty() {
-                    let a = s.selection.active;
-                    s.selection = Selection { ids: a.into_iter().collect(), active: a };
+                    s.end_interaction()?;
+                    s.selection = Selection::default();
                     s.all_selected = None;
+                    s.active_mask = None;
+                    s.active_spot = None;
                     return Ok(json!({"selected": s.selection.ids.len()}));
                 }
                 let active = s.selection.active.filter(|a| keep.contains(a)).or(keep.first().copied());
@@ -1481,7 +1622,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Down"),
             "{rows?: n (photos to move forward; default 1, the grid passes the distance to the cell below)}",
             always,
-            |s, p| { step(s, row_step(p)) }
+            |s, p| { step_vertical(s, row_step(p)) }
         ),
         cmd!(
             "library.up",
@@ -1490,7 +1631,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Up"),
             "{rows?: n (photos to move back; default 1, the grid passes the distance to the cell above)}",
             always,
-            |s, p| { step(s, -row_step(p)) }
+            |s, p| { step_vertical(s, -row_step(p)) }
         ),
         // ---- rating / flags / labels
         cmd!(
@@ -2374,44 +2515,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 const C: &str = "album.orderPhotos";
                 let a = match opt_album_param(p, "album", C)? {
                     Some(a) => a,
-                    None => custom_album(s).ok_or_else(|| bad(C, "missing `album` (no album is shown)"))?,
+                    None => shown_album(s).ok_or_else(|| bad(C, "missing `album` (no album is shown)"))?,
                 };
                 if !s.catalog.has_custom_order(a) {
                     return Err(bad(C, "only regular collections have a custom order"));
                 }
-                // `before` means "left of it in the grid": a descending Custom Order shows the saved order
-                // reversed, so the drop is worked out on the shown list and saved back in forward order
-                let reversed = custom_album(s) == Some(a) && s.sort.key == SortKey::Custom && !s.sort.ascending;
-                let mut base = shown_order(s, a);
-                if reversed {
-                    base.reverse();
-                }
-                let moved = order_ids(s, a, p, C)?;
-                if moved.is_empty() {
-                    return Err(bad(C, "missing `ids`"));
-                }
-                let before = match p.get("before") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => {
-                        let b = v.as_u64().map(PhotoId).ok_or_else(|| bad(C, "`before` must be a photo id or null"))?;
-                        if !base.contains(&b) {
-                            return Err(bad(C, format!("photo {} is not in the collection", b.0)));
-                        }
-                        Some(b)
-                    }
-                };
-                // the moved photos keep their order among themselves
-                let moving: std::collections::HashSet<PhotoId> = moved.iter().copied().collect();
-                let in_order: Vec<PhotoId> = base.iter().copied().filter(|x| moving.contains(x)).collect();
-                // dropping before one of the moved photos: before the first photo after it that stays
-                let anchor = before.and_then(|b| base.iter().skip_while(|x| **x != b).find(|x| !moving.contains(x)).copied());
-                let mut order: Vec<PhotoId> = base.iter().copied().filter(|x| !moving.contains(x)).collect();
-                let at = anchor.and_then(|b| order.iter().position(|x| *x == b)).unwrap_or(order.len());
-                order.splice(at..at, in_order);
-                if reversed {
-                    order.reverse();
-                }
-                set_custom_order(s, a, order, "Move in Custom Order")
+                order_photos(s, p, C, &CustomOrderSource::Album(a))
             }
         ),
         cmd!(
@@ -2427,10 +2536,37 @@ pub fn specs() -> Vec<CommandSpec> {
                 if !s.catalog.has_custom_order(a) {
                     return Err(bad(C, "only regular collections have a custom order"));
                 }
-                let mut order = order_ids(s, a, p, C)?;
-                let listed: std::collections::HashSet<PhotoId> = order.iter().copied().collect();
-                order.extend(s.catalog.album_photo_order(a).into_iter().filter(|x| !listed.contains(x)));
-                set_custom_order(s, a, order, "Set Custom Order")
+                set_photo_order(s, p, C, &CustomOrderSource::Album(a))
+            }
+        ),
+        cmd!(
+            "folder.orderPhotos",
+            "Move in Custom Order",
+            [],
+            None,
+            "{folder?: path (default: the folder shown), ids: [photoIds], before?: photoId (default: to the end)}: moves the photos, in their current order, before `before` in the Custom Order of the folder's own photos (issue #1583: the photos the library holds directly in it, see library.folders; the order follows the folder when it is renamed or moved); sorts the view by Custom Order when that folder is shown on its own. A folder shown with the photos of the folders inside it has no one order: library.showSubfolderPhotos {on: false} shows it on its own → {order}",
+            always,
+            |s, p| {
+                const C: &str = "folder.orderPhotos";
+                let folder = folder_order_param(s, p, C)?;
+                order_photos(s, p, C, &CustomOrderSource::Folder(folder))
+            }
+        ),
+        cmd!(
+            "folder.setPhotoOrder",
+            "Set Custom Order",
+            [],
+            None,
+            "{folder: path, ids: [photoIds]}: the Custom Order of the folder's own photos (issue #1583; repeats ignored, the photos not listed follow in their current order); one undo step. The order is kept with the folder and follows it when it is renamed or moved → {order}",
+            always,
+            |s, p| {
+                const C: &str = "folder.setPhotoOrder";
+                let folder = match p.get("folder") {
+                    Some(Value::String(path)) => path.clone(),
+                    _ => return Err(bad(C, "missing `folder` (the path of a folder from library.folders)")),
+                };
+                check_folder_order(s, &folder, C)?;
+                set_photo_order(s, p, C, &CustomOrderSource::Folder(folder))
             }
         ),
         cmd!(
@@ -2783,7 +2919,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Review Import",
             [],
             None,
-            "{paths: [file or folder (recursive)]} → {candidates: [{path, name, format, kind, width, height, fileSize, captured, duplicate?: path|content, existing?, error?, previewOnly?: why a raw can only be shown from its embedded preview}], duplicates, scanned, scanLimited: bool (the folder walk stopped at its scan limit: there may be more photos), skipped: {unreadable (folders that could not be listed), unsupported (files in the folders that are not a supported photo type, XMP sidecars not counted; a file named in paths is always tried)}}: nothing is added",
+            "{paths: [file or folder (recursive)]} → {candidates: [{path, name, format, kind, width, height, fileSize, captured, duplicate?: path|content, existing?, error?, previewOnly?: why a raw can only be shown from its embedded preview, companionOf?: the raw beside it (a JPEG the setting takes as its raw's companion: shown with the raw, not as a photo of its own)}], duplicates, scanned, scanLimited: bool (the folder walk stopped at its scan limit: there may be more photos), skipped: {unreadable (folders that could not be listed), unsupported (files in the folders that are not a supported photo type, XMP sidecars not counted; a file named in paths is always tried)}}: nothing is added",
             always,
             |s, p| {
                 let paths = strs(p, "paths");
@@ -2806,7 +2942,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone; skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone; skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
             always,
             |s, p| {
                 let req = import_params(s, p)?;

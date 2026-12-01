@@ -15,6 +15,7 @@ pub type UiCommand = (&'static str, &'static str, Option<&'static str>, &'static
 /// The fork's UI commands and their dispatch (fork-owned).
 #[path = "menus_fork.rs"]
 mod fork;
+pub(crate) use fork::updates_disabled_by_env;
 
 /// The "Edit → Language" entries, one per language in [`crate::i18n::Locale::ALL`], so a language
 /// has a matching menu command (also listed through the control channel). Tests check coverage.
@@ -113,6 +114,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.people", "People", None, "View"),
     ("view.person", "Show Person", None, ""),
     ("people.category", "Face Category", None, ""),
+    ("person.sort", "Person Sort", None, ""),
+    ("people.buildThumbnails", "Build Face Thumbnails", None, "Library>Faces"),
     ("view.faceBoxes", "Face Boxes", None, "View>Loupe Info"),
     ("view.focusPoint", "Show Focus Point", Some("Alt+F"), "View>Loupe Info"),
     ("view.zoomToFocus", "Zoom to Focus Point", None, "View>Loupe Info"),
@@ -373,6 +376,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.contactSheet", "Contact Sheet PDF…", None, "File>More Exports"),
     ("app.contactSheet", "Export Contact Sheet PDF", None, ""),
     ("photo.editInPhotoCraft", "Edit in PhotoCraft", Some("Cmd+Shift+E"), "Photo>Edit In"),
+    ("photo.editInDefault", "Edit in Default Editor", None, "Photo>Edit In"),
     ("photo.editInExternal", "Edit in Other Editor", Some("Cmd+Alt+E"), "Photo>Edit In"),
     ("dialog.editInPresets", "Edit In Presets…", None, "Photo>Edit In"),
     // {preset, mode?, action?}: one item of a saved Edit In preset's menu (Photo ▸ Edit In ▸ the
@@ -1004,7 +1008,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "view.loupeToggle" => {
             app.leave_fullscreen_preview();
             if app.ui.module == crate::module::ModuleId::Library && app.ui.view == ViewMode::Detail {
-                app.ui.view = if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid };
+                app.ui.view = grid_to_return_to(app);
                 Ok(Value::Null)
             } else {
                 app.run("view.loupe", json!({}))
@@ -1146,6 +1150,31 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.person_from = None;
             app.ui.person_page = Some(name.to_string());
             Ok(json!({"person": name}))
+        }
+        "person.sort" => {
+            // {sort}: how a person's page orders their faces (issue #1691), for a control surface or a script
+            let Some(sort) = p.get("sort").and_then(Value::as_str).and_then(crate::state::PersonSort::parse) else {
+                return Some(Err("person.sort: `sort` must be photo, oldest, newest, folder or faceSize".into()));
+            };
+            app.ui.person_sort = sort;
+            app.caches.person_page = None;
+            Ok(json!({"sort": sort.id()}))
+        }
+        "people.buildThumbnails" => {
+            // {edge?}: the People view's tiles (or, on the Confirmed category, the person cards') at
+            // their current size, so the run fills the cache keys that view asks for; else the
+            // engine's own default (256), when no window says what a point is
+            let ppp = app.tasks.repaint.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point());
+            let points = if app.ui.view == ViewMode::People
+                && app.ui.person_page.is_none()
+                && app.ui.people_category == crate::state::PeopleCategory::Confirmed
+            {
+                crate::panels::people::card_edge(app.ui.thumb_size)
+            } else {
+                crate::panels::people::tile_edge(app.ui.thumb_size)
+            };
+            let edge = p.get("edge").and_then(Value::as_u64).unwrap_or_else(|| ((points * ppp).ceil() as u64).max(1));
+            app.run("faces.buildThumbnails", json!({"edge": edge}))
         }
         "view.survey" => {
             app.leave_fullscreen_preview();
@@ -1576,6 +1605,22 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             Ok(json!({"ratio": app.ui.click_zoom / 100}))
         }
+        "view.zoomIn" | "view.zoomOut" if app.ui.view.is_grid() && (id == "view.zoomOut" || app.session.active().is_some()) => {
+            // as in Lightroom: in a grid Cmd+= opens the active photo in the loupe at Fit, and Cmd+- does nothing.
+            // With no active photo Cmd+= keeps the loupe's zoom step, silently (below).
+            if id == "view.zoomOut" {
+                Ok(Value::Null)
+            } else {
+                // the grid this came from is the one a + / − in the loupe returns to
+                let grid = app.ui.view;
+                let opened = app.run("view.loupe", json!({}));
+                if opened.is_ok() {
+                    app.ui.grid_style = grid;
+                    app.ui.zoom = Zoom::Fit;
+                }
+                opened
+            }
+        }
         "view.zoomIn" | "view.zoomOut" => {
             // the fixed levels 1:4 … 11:1 (state::ZOOM_LEVELS); out of the first one is Fit
             let cur = match app.ui.zoom {
@@ -1589,11 +1634,24 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "view.thumbSizeUp" | "view.thumbSizeDown" => {
-            // the bottom-bar slider's range, one `THUMB_SIZE_STEP` per call; {} → {size}
+            // the grids step by column or by row change (`next_thumb_size`), People by `THUMB_SIZE_STEP`; {} → {size}
             if !thumb_size_view(app) {
-                return Some(Err(format!("{id}: only in Photo Grid, Square Grid or People")));
+                return Some(Err(format!("{id}: only in Photo Grid, Square Grid, People or the Library loupe")));
             }
-            let step = if id == "view.thumbSizeUp" { crate::state::THUMB_SIZE_STEP } else { -crate::state::THUMB_SIZE_STEP };
+            // from the loupe the keys first go back to the grid last shown, so the change is seen at once
+            if app.ui.view == ViewMode::Detail {
+                app.leave_fullscreen_preview();
+                app.ui.view = grid_to_return_to(app);
+            }
+            let up = id == "view.thumbSizeUp";
+            if matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
+                // a grid step: one column in Square Grid, the next rearrangement in Photo Grid (`next_thumb_size`)
+                if let Some(size) = crate::panels::grid::next_thumb_size(app, up) {
+                    app.ui.thumb_size = size;
+                }
+                return Some(Ok(json!({"size": app.ui.thumb_size})));
+            }
+            let step = if up { crate::state::THUMB_SIZE_STEP } else { -crate::state::THUMB_SIZE_STEP };
             app.ui.thumb_size = (app.ui.thumb_size + step).clamp(crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
             Ok(json!({"size": app.ui.thumb_size}))
         }
@@ -1962,7 +2020,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "local.addRoot" => {
             // a folder kept in Local's sidebar (saved with the UI state); nothing on disk changes
             let Some(path) = p.get("path").and_then(Value::as_str) else { return Some(Err("local.addRoot needs a path".into())) };
-            let abs = std::path::absolute(path).map(|a| a.to_string_lossy().trim_end_matches(['/', '\\']).to_string()).unwrap_or(path.into());
+            let abs = std::path::absolute(path).map(|a| lcc_engine::import::browse_folder_string(&a)).unwrap_or(path.into());
             let abs = if abs.is_empty() { path.to_string() } else { abs };
             if !std::path::Path::new(&abs).is_dir() {
                 return Some(Err(format!("{path}: not a folder")));
@@ -2113,7 +2171,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "tool.done" => {
             // Return commits a tool panel (crop, remove, red eye, masking): back to Edit
             use RightPanel::*;
-            if app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
+            let no_dialog = app.ui.dialog.is_none();
+            if no_dialog && matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
                 app.end_midi_interaction();
                 let _ = app.session.end_interaction();
                 app.ui.tool.clear();
@@ -2122,6 +2181,12 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
                 // back to the panel shown before the tool (hidden if it was)
                 app.ui.right = app.ui.leave_tool();
+            } else if no_dialog && app.ui.right == Edit && app.ui.tool == "guidedUpright" {
+                // armed from the Edit panel's Transform section (issue #1684): Done only puts the tool
+                // down, the section stays where it is
+                app.end_midi_interaction();
+                let _ = app.session.end_interaction();
+                app.ui.tool.clear();
             }
             Ok(Value::Null)
         }
@@ -2697,6 +2762,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             edit_in(app, &ctx, p, photocraft)
         }
+        "photo.editInDefault" => edit_in_default(app, &ctx, p),
         "photo.openOriginalInExternal" => open_original_in(app, &ctx, p),
         "photo.editInPreset" => crate::edit_in::run_preset(app, &ctx, p),
         "dialog.qualityScan" => {
@@ -3734,7 +3800,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "app.export" => crate::control::export_active(app, p),
         "photo.renderToDng" => return crate::render_dng_task::start(app, p),
         "photo.updateDngPreview" => return crate::dng_update_task::start(app, p),
-        "app.showInFinder" => show_in_finder(app),
+        "app.showInFinder" => show_in_finder(app, p),
         "app.showInFolders" => show_in_folders(app, p.get("id").and_then(Value::as_u64).map(lcc_catalog::PhotoId)),
         "app.openLogFolder" => open_log_folder(app),
         "app.website" | "app.github" | "app.help" | "app.feedback" | "app.discord" => {
@@ -3758,9 +3824,16 @@ fn chosen_library_folder(app: &LccApp) -> Result<String, String> {
     }
 }
 
-/// Views whose bottom bar has the thumbnail-size slider and that draw tiles of that size.
+/// Views whose bottom bar has the thumbnail-size slider and that draw tiles of that size, and the
+/// Library loupe, where the size keys switch to the grid first.
 fn thumb_size_view(app: &LccApp) -> bool {
     matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::People)
+        || (app.ui.module == crate::module::ModuleId::Library && app.ui.view == ViewMode::Detail)
+}
+
+/// The grid a loupe returns to: the grid shown last (View ▸ Grid, the loupe toggle), else Photo Grid.
+fn grid_to_return_to(app: &LccApp) -> ViewMode {
+    if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid }
 }
 
 pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
@@ -3800,7 +3873,7 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
             app.session.active().is_some()
         }
         "photo.tagFromTracklog" => app.session.active().is_some() && app.services.pick_tracklog.is_some(),
-        "photo.editInPhotoCraft" | "photo.editInExternal" | "photo.editInPreset" => {
+        "photo.editInPhotoCraft" | "photo.editInExternal" | "photo.editInDefault" | "photo.editInPreset" => {
             app.session.active().is_some() && app.services.open_with.is_some()
         }
         "app.exportPrevious" => app.session.active().is_some() && app.session.last_export.is_some(),
@@ -3823,12 +3896,12 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
                 })
         }
         "app.showInFinder" => {
-            app.services.reveal.is_some()
+            (app.services.reveal.is_some() || app.services.reveal_many.is_some())
                 && app
                     .session
-                    .active()
-                    .and_then(|id| app.session.catalog.photo(id))
-                    .is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. }))
+                    .selected()
+                    .iter()
+                    .any(|id| app.session.catalog.photo(*id).is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. })))
         }
         "app.showInFolders" => show_in_folders_enabled(app, None),
         "app.openSamModelFolder" => app.session.segmenter.dir.is_some() && app.services.open_with.is_some(),
@@ -4011,13 +4084,33 @@ fn open_log_folder(app: &mut LccApp) -> Result<Value, String> {
     Ok(json!({"path": path}))
 }
 
-/// Reveal the active photo's original in the system file manager.
-fn show_in_finder(app: &mut LccApp) -> Result<Value, String> {
-    let id = app.session.active().ok_or("no photo selected")?;
-    let path = match app.session.catalog.photo(id).map(|p| p.source.clone()) {
-        Some(lcc_engine::catalog::Source::File { path }) => path,
-        _ => return Err("this photo has no file (demo scene)".into()),
+/// Reveal the selected photos' originals (`ids`/`id`, or the selection) in the system file
+/// manager. Where the host selects several files in one window (`reveal_many`, Linux) every file
+/// is shown; otherwise the active photo, or the first with a file (adapted from upstream #4653).
+fn show_in_finder(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let ids = app.session.targets(p).map_err(|e| e.to_string())?;
+    if ids.is_empty() {
+        return Err("no photo selected".into());
+    }
+    let file_of = |app: &LccApp, id: lcc_catalog::PhotoId| match app.session.catalog.photo(id).map(|photo| &photo.source) {
+        Some(lcc_engine::catalog::Source::File { path }) => Some(path.clone()),
+        _ => None,
     };
+    let paths: Vec<String> = ids.iter().filter_map(|id| file_of(app, *id)).collect();
+    if paths.is_empty() {
+        return Err("this photo has no file (demo scene)".into());
+    }
+    if let Some(reveal_many) = app.services.reveal_many.as_mut() {
+        reveal_many(&paths)?;
+        return Ok(json!({"path": paths.first(), "paths": paths}));
+    }
+    let path = app
+        .session
+        .active()
+        .and_then(|id| file_of(app, id))
+        .filter(|active| paths.contains(active))
+        .or_else(|| paths.into_iter().next())
+        .ok_or("no photo selected")?;
     let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
     reveal(&path)?;
     Ok(json!({"path": path}))
@@ -4063,10 +4156,6 @@ fn show_in_folders(app: &mut LccApp, id: Option<lcc_catalog::PhotoId>) -> Result
 /// is reported in the result's `failed` (and a toast), not as an error.
 pub(crate) fn edit_in(app: &mut LccApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
     // every way in (menu, shortcut, context menu, the control channel) says why nothing opened
-    edit_in_inner(app, ctx, p, photocraft).inspect_err(|e| app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)))
-}
-
-fn edit_in_inner(app: &mut LccApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
     let settings = &app.ui.settings;
     let (file, configured) = if photocraft {
         let path = settings.photocraft_path.trim();
@@ -4074,6 +4163,20 @@ fn edit_in_inner(app: &mut LccApp, ctx: &egui::Context, p: &Value, photocraft: b
     } else {
         (settings.external_file, settings.external_editor.clone())
     };
+    edit_in_inner(app, ctx, p, configured, file)
+        .inspect_err(|e| app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)))
+}
+
+/// Photo ▸ Edit In ▸ Edit in Default Editor: the rendered copy goes to the operating system's
+/// application for its file type (no program named), as Settings ▸ External Editing ▸ Default
+/// editor's file choices say.
+fn edit_in_default(app: &mut LccApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
+    let file = app.ui.settings.default_file;
+    edit_in_inner(app, ctx, p, String::new(), file)
+        .inspect_err(|e| app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)))
+}
+
+fn edit_in_inner(app: &mut LccApp, ctx: &egui::Context, p: &Value, configured: String, file: crate::state::EditFile) -> Result<Value, String> {
     let editor = p.get("app").and_then(Value::as_str).map_or(configured, str::to_string);
     if let Some(check) = app.services.check_editor.as_ref() {
         check(&editor)?;

@@ -2,6 +2,7 @@
 //! camera profile, and the way to the Profile Manager (`panels::profile_manager`).
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use serde_json::{Value, json};
 
 use super::settings::{heading, hint, row};
@@ -43,7 +44,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             let mut chosen = current.clone();
             let combo = crate::widgets::combo_box(format!("bodyProfile{i}")).width(240.0).selected_text(shown).show_ui(ui, |ui| {
                 for (id, name) in &options {
-                    ui.selectable_value(&mut chosen, id.clone(), name);
+                    ui.pick_value(&mut chosen, id.clone(), name);
                 }
             });
             register(ui.ctx(), format!("combo:bodyProfile:{key}"), combo.response.rect);

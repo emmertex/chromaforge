@@ -11,7 +11,7 @@
 //! face, so every face is shown equally close however loosely or tightly its own region was drawn (a Lightroom box, an
 //! older tool's box), else the region's own box.
 //!
-//! Layout (little-endian): `"LCFE"`, version `2`, tag length `u16`, the tag (`<model id>@<sha256>`), dimension `u32`,
+//! Layout (little-endian): `"LCFE"`, version `3`, tag length `u16`, the tag (`<model id>@<sha256>`), dimension `u32`,
 //! then records of `photo u64`, four `i32` (the region's box in ten-thousandths), four `i32` (the view box likewise), and
 //! `dim` `f32`.
 
@@ -24,7 +24,10 @@ use std::sync::Arc;
 use lcc_geom::Rect;
 
 const MAGIC: &[u8; 4] = b"LCFE";
-const VERSION: u8 = 2;
+/// Version 3 holds the same records as 2 and does not read a file written as 2: versions 26.48.1 and 26.48.2 cut faces
+/// by their box in the scans that only embed (issue #1616), and nothing in a record says which way its face was cut, so
+/// every face is embedded once more rather than leave those among the aligned ones.
+const VERSION: u8 = 3;
 /// Ends the tag of a cache whose faces are each averaged with their mirror image
 /// ([`lcc_faces::runtime::Embedder::embed_faces`]); a cache made the other way has another tag, so it is not read and
 /// its faces are embedded again rather than mixed with the new ones.
@@ -446,6 +449,33 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// Issue #1616: a cache written before every scan aligned the faces it embedded may hold faces cut by their box,
+    /// so it is not read; the file is written anew, with the new version, at the first save.
+    #[test]
+    fn a_cache_from_before_faces_were_always_aligned_is_embedded_again() {
+        let path = temp("oldversion");
+        let _ = std::fs::remove_file(&path);
+        let mut a = Index::default();
+        a.reset("m@abc+mirror", 3, Some(path.clone()));
+        a.insert(1, &rect(0.1), vec![1.0, 0.0, 0.0]);
+        a.save().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], b"LCFE", "the file starts with its magic");
+        bytes[4] = 2;
+        std::fs::write(&path, &bytes).unwrap();
+        let mut b = Index::default();
+        b.reset("m@abc+mirror", 3, Some(path.clone()));
+        assert_eq!(b.len(), 0, "nothing of the old file is used");
+        assert!(b.needs(1, &rect(0.1)), "so its one face is to be embedded again");
+        b.insert(2, &rect(0.3), vec![0.0, 1.0, 0.0]);
+        b.save().unwrap();
+        let mut again = Index::default();
+        again.reset("m@abc+mirror", 3, Some(path.clone()));
+        assert_eq!(again.len(), 1, "written fresh: the new face only, not appended after the old records");
+        assert!(again.contains(2, &rect(0.3)) && again.needs(1, &rect(0.1)));
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn another_model_a_damaged_file_or_a_torn_tail_are_handled() {
         let path = temp("other");
@@ -619,7 +649,8 @@ mod tests {
 pub(crate) enum FaceScanMode {
     /// Find faces only in photos without existing boxes, then embed the known boxes.
     Detect,
-    /// Embed existing face boxes without running the detector.
+    /// Embed existing face boxes that have no embedding yet. No faces are looked for; the detector still lends its
+    /// landmarks, so they are aligned.
     Recognize,
     /// Work only on new or unindexed photos within the selected scope.
     New,

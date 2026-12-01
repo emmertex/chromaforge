@@ -346,6 +346,7 @@ impl Op {
             | Op::SetBefore { id, .. }
             | Op::SetExported { id, .. }
             | Op::SetMergeSources { id, .. }
+            | Op::SetCompanion { id, .. }
             | Op::SetCaptured { id, .. }
             | Op::SetAnalysis { id, .. }
             | Op::SetFile { id, .. }

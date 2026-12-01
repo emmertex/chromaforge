@@ -390,6 +390,29 @@ const DIGIT_COMMANDS: [(Key, &str); 10] = [
     (Key::Num9, "photo.labelBlue"),
 ];
 
+/// Shift+← / Shift+→ in a grid: the neighbour of the active photo joins the selection and becomes the
+/// active one. At either end of the view the key does nothing.
+fn extend_by_step(app: &mut LccApp, step: i64) {
+    let vis = app.session.visible_cloned();
+    let neighbour = app
+        .session
+        .active()
+        .and_then(|active| vis.iter().position(|p| *p == active))
+        .and_then(|pos| i64::try_from(pos).ok())
+        .and_then(|pos| pos.checked_add(step))
+        .and_then(|pos| usize::try_from(pos).ok())
+        .and_then(|pos| vis.get(pos));
+    if let Some(id) = neighbour {
+        let _ = app.run("library.select", json!({"ids": [id.0], "mode": "add"}));
+    }
+}
+
+/// Shift+↑ / Shift+↓ in a grid's top or bottom row: the grid is laid out and no cell lies above or below
+/// the active photo (`row_distance` is 0 there; None while the grid isn't laid out).
+fn grid_extend_sideways(app: &mut LccApp, f: &str) -> bool {
+    matches!(f, "grid:extend:up" | "grid:extend:down") && crate::panels::grid::row_distance(app, f == "grid:extend:down") == Some(0)
+}
+
 /// The id the culling path takes for a rating or label command (`rate:3:0`, `label:red`).
 fn culling_id(id: &str) -> Option<String> {
     if let Some(n) = id.strip_prefix("photo.rate").filter(|n| n.len() == 1) {
@@ -580,7 +603,8 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     let owner = crate::keyboard::owner(app, ctx);
     // A modal (a dialog, Settings, the shortcuts overlay) owns its keys, Esc and text editing
     // included, and so does the keymap editor recording a shortcut: background photo actions wait.
-    if matches!(owner, Owner::Recorder | Owner::Modal) {
+    // An open dropdown or menu takes the keys the same way, until it closes.
+    if matches!(owner, Owner::Recorder | Owner::Modal | Owner::Popup) {
         return;
     }
     if app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
@@ -817,11 +841,15 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             if let Some(id) = edge {
                 let _ = app.run("library.select", json!({"ids": [id.0], "active": id.0}));
             }
+        } else if grid_extend_sideways(app, &f) {
+            // Shift+↑ / Shift+↓ in the top / bottom row: no cell lies above / below, so the key steps
+            // sideways like Shift+← / Shift+→, toward the end of the view
+            extend_by_step(app, if f == "grid:extend:down" { 1 } else { -1 });
         } else if f == "grid:extend:up" || f == "grid:extend:down" {
             // Shift+↑ / Shift+↓ in a grid: every photo from the active one to the cell above / below it
             // (the layout's nearest cell, as plain ↑ / ↓ move to) joins the selection; the cell reached
-            // becomes the active photo. In the top / bottom row, or while the grid isn't laid out for the
-            // photos in view, the key does nothing.
+            // becomes the active photo. While the grid isn't laid out for the photos in view, the key
+            // does nothing.
             let down = f == "grid:extend:down";
             let reach = crate::panels::grid::row_distance(app, down).and_then(|d| usize::try_from(d).ok()).unwrap_or(0);
             let vis = app.session.visible_cloned();
@@ -844,21 +872,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                 let _ = app.run("library.select", json!({"ids": run, "mode": "add"}));
             }
         } else if let Some(step) = f.strip_prefix("grid:extend:") {
-            // Shift+← / Shift+→ in a grid: the neighbour of the active photo joins the selection and
-            // becomes the active one. At either end of the view the key does nothing.
-            let step = step.parse::<i64>().unwrap_or(0);
-            let vis = app.session.visible_cloned();
-            let neighbour = app
-                .session
-                .active()
-                .and_then(|active| vis.iter().position(|p| *p == active))
-                .and_then(|pos| i64::try_from(pos).ok())
-                .and_then(|pos| pos.checked_add(step))
-                .and_then(|pos| usize::try_from(pos).ok())
-                .and_then(|pos| vis.get(pos));
-            if let Some(id) = neighbour {
-                let _ = app.run("library.select", json!({"ids": [id.0], "mode": "add"}));
-            }
+            extend_by_step(app, step.parse::<i64>().unwrap_or(0));
         } else if compare::culling(app) && matches!(f.as_str(), "library.next" | "library.previous" | "library.down" | "library.up") {
             // ↑ / ↓ step like → / ←: run as the grid's Photo Below / Above, they would leave one photo
             // of the survey (or the pair) selected (upstream #3640)
@@ -893,9 +907,10 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                         }
                         continue;
                     }
-                    R::Crop if app.ui.tool == "guidedUpright" => {
+                    R::Crop | R::Edit if app.ui.tool == "guidedUpright" => {
                         // Delete removes the selected guide alone; with none selected it removes
-                        // nothing (the photo itself is never deleted while the tool is open)
+                        // nothing (the photo itself is never deleted while the tool is open, over the
+                        // Crop panel or the Edit panel's Transform section, issue #1684)
                         if let (Some((photo, i)), Some(active)) = (app.ui.selected_guide, app.session.active()) {
                             if photo == active.0
                                 && let Some(d) = app.session.develop_of(active)
@@ -1231,12 +1246,104 @@ mod tests {
     #[test]
     fn select_only_active_without_active_photo_does_not_change_selection() {
         let mut h = library();
-        // Deselect All keeps the active photo selected, so clear the whole selection state instead.
+        // a fresh state with no selection and no active photo (Cmd+D leaves the same one)
         h.app.session.selection = Default::default();
         assert!(!crate::menus::ui_enabled(&h.app, "library.selectOnlyActive"));
         assert!(h.app.run("library.selectOnlyActive", json!({})).is_err());
         select_only_active_chord(&mut h);
         assert!(h.app.session.selection.ids.is_empty());
+    }
+
+    /// Press the Select None chord (Cmd+D, the secondary binding; see `ALIASES`).
+    fn select_none_chord(h: &mut crate::headless::Headless) {
+        let r = h.request("ui.key", json!({"key": "D", "cmd": true}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    #[test]
+    fn select_none_clears_every_selected_photo_and_the_active_photo() {
+        use lcc_catalog::PhotoId;
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2, 3], "active": 2})).unwrap();
+        select_none_chord(&mut h);
+        assert!(h.app.session.selection.ids.is_empty(), "no photo stays selected: {:?}", h.app.session.selection.ids);
+        assert_eq!(h.app.session.active(), None, "no photo is active afterwards");
+        assert!(!h.app.session.selection.contains(PhotoId(2)));
+    }
+
+    #[test]
+    fn select_none_with_one_photo_selected_leaves_nothing_selected() {
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [3]})).unwrap();
+        select_none_chord(&mut h);
+        assert!(h.app.session.selection.ids.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.session.active(), None);
+    }
+
+    #[test]
+    fn select_none_with_nothing_selected_does_nothing_and_raises_no_error() {
+        let mut h = library();
+        h.app.session.selection = Default::default();
+        select_none_chord(&mut h);
+        assert!(h.app.session.selection.ids.is_empty());
+        assert_eq!(h.app.session.active(), None);
+    }
+
+    #[test]
+    fn select_only_active_still_keeps_only_the_active_photo() {
+        use lcc_catalog::PhotoId;
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2, 3], "active": 2})).unwrap();
+        select_only_active_chord(&mut h);
+        assert_eq!(h.app.session.selection.ids, vec![PhotoId(2)]);
+        assert_eq!(h.app.session.active(), Some(PhotoId(2)));
+    }
+
+    #[test]
+    fn select_none_stays_cleared_across_settled_frames() {
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+        select_none_chord(&mut h);
+        // a few frames later the grid and filmstrip still draw nothing selected
+        for _ in 0..3 {
+            h.settle(std::time::Duration::from_secs(5));
+        }
+        assert!(h.app.session.selection.ids.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.session.active(), None);
+    }
+
+    #[test]
+    fn after_select_none_the_down_arrow_takes_the_last_photo_of_the_view() {
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+        select_none_chord(&mut h);
+        let last = *h.app.session.visible_cloned().last().expect("the view has photos");
+        let r = h.request("ui.key", json!({"key": "down"}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(last), "↓ after Cmd+D starts from the last photo (F-66C0)");
+        assert_eq!(h.app.session.selection.ids, vec![last]);
+    }
+
+    #[test]
+    fn after_select_none_the_up_arrow_takes_the_first_photo_of_the_view() {
+        let mut h = library();
+        // a photo well down the view, so a step up from it (the old behaviour) would not land on the first
+        let vis = h.app.session.visible_cloned();
+        let (first, active) = (vis[0], vis[vis.len() - 1]);
+        h.app.session.execute("library.select", &json!({"ids": [active.0], "active": active.0})).unwrap();
+        select_none_chord(&mut h);
+        let r = h.request("ui.key", json!({"key": "up"}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(first), "↑ after Cmd+D starts from the first photo (F-66C0)");
+        assert_eq!(h.app.session.selection.ids, vec![first]);
+    }
+
+    #[test]
+    fn select_none_is_listed_as_cmd_d_in_the_classic_set() {
+        super::set_active(super::KeymapSet::Classic);
+        let h = library();
+        // the Edit menu's "Select None" item shows the key that works: Cmd+D, not the engine's declared Cmd+Shift+A
+        assert_eq!(super::shortcut_of(&h.app.ui.settings.keymap, "library.selectNone"), Some("Cmd+D"));
     }
 
     #[test]

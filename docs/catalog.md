@@ -1,7 +1,5 @@
 # Catalog storage and scale
 
-> Names in angle brackets (`<app>`, `<catalog_ext>`, …) are the values set in [`brand.toml`](../brand.toml).
-
 ## Benchmark
 
 `cargo xtask bench-catalog --photos 250000,1000000 [--backend v3|v4]` builds a synthetic library (camera, lens,
@@ -159,7 +157,7 @@ A catalog is a folder (`crates/catalog/src/library.rs`):
 
 ```text
 My Catalog/
-  My Catalog.<catalog_ext>   entry point (JSON: magic, version, store)
+  My Catalog.chromacat   entry point (JSON: magic, version, store)
   catalog.redb               the store
   catalog.log                the op log
   catalog.snap               stub that makes builds before v4 refuse the folder untouched
@@ -238,8 +236,8 @@ both). Photos match by file path and virtual-copy name, so a photo whose origina
   twice). Its startup default (`default`) is not carried over: At launch decides. A file it can't parse is skipped
   with a log line and set aside; one it can't read is logged and kept for the next start.
 - **First start** (`catalog.welcome`): when there is no catalog of this app to open (no `--library` /
-  `<PREFIX>_LIBRARY`, nothing remembered, no catalog at the default location) the welcome dialog asks: create a
-  library (name, location — default `~/Pictures/<library_default>` — and sample photos only if ticked; `catalog.new
+  `CHROMAFORGE_LIBRARY`, nothing remembered, no catalog at the default location) the welcome dialog asks: create a
+  library (name, location — default `~/Pictures/Chromaforge Library` — and sample photos only if ticked; `catalog.new
   {parent, name, demo}`) or open one. Its "Check for updates when the app starts" box (unticked at first) travels with the
   action as `checkAtStartup: true` when ticked (`catalog.new`, `catalog.open`, `catalog.openRecent`), and turns the
   start-up check on through `update.prefs` only once that action has opened a library; while Open Catalog…'s folder

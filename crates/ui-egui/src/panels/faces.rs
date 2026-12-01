@@ -9,6 +9,7 @@
 //! take a long time). "Open page" opens the model's own page in the browser for anything else.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::RichText;
 use serde_json::{Value, json};
 
@@ -255,16 +256,16 @@ fn gpu_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, gpu: &Value) {
     let mut selected_dev = dev_before.clone();
     super::settings::row(ui, t, crate::i18n::tr("Face models device"), |ui| {
         let combo = crate::widgets::combo_box("settingsFacesDevice").selected_text(current_dev).width(260.0).show_ui(ui, |ui| {
-            let r = ui.selectable_value(&mut selected_dev, "auto".to_string(), auto.as_str());
+            let r = ui.pick_value(&mut selected_dev, "auto".to_string(), auto.as_str());
             register(ui.ctx(), "button:settingsFacesDevice-auto", r.rect);
-            let r = ui.selectable_value(&mut selected_dev, "cpu".to_string(), cpu.as_str());
+            let r = ui.pick_value(&mut selected_dev, "cpu".to_string(), cpu.as_str());
             register(ui.ctx(), "button:settingsFacesDevice-cpu", r.rect);
             for (i, d) in gpu_cards.iter().enumerate() {
                 let id = d["id"].as_str().unwrap_or("");
                 let name = d["name"].as_str().unwrap_or(id);
                 let usable = d["usable"].as_bool().unwrap_or(true);
                 let why_not = d["whyNot"].as_str();
-                let r = ui.add_enabled_ui(usable, |ui| ui.selectable_value(&mut selected_dev, id.to_string(), name)).inner;
+                let r = ui.add_enabled_ui(usable, |ui| ui.pick_value(&mut selected_dev, id.to_string(), name)).inner;
                 let r = match why_not {
                     Some(why) => r.on_disabled_hover_text(why),
                     None => r,
@@ -298,11 +299,11 @@ fn gpu_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, gpu: &Value) {
     super::settings::row(ui, t, crate::i18n::tr("GPU precision"), |ui| {
         ui.add_enabled_ui(dev_before != "cpu", |ui| {
             let combo = crate::widgets::combo_box("settingsFacesPrecision").selected_text(current_prec).width(260.0).show_ui(ui, |ui| {
-                let r = ui.selectable_value(&mut selected_prec, "auto".to_string(), prec_auto);
+                let r = ui.pick_value(&mut selected_prec, "auto".to_string(), prec_auto);
                 register(ui.ctx(), "button:settingsFacesPrecision-auto", r.rect);
-                let r = ui.selectable_value(&mut selected_prec, "fp16".to_string(), prec_fp16);
+                let r = ui.pick_value(&mut selected_prec, "fp16".to_string(), prec_fp16);
                 register(ui.ctx(), "button:settingsFacesPrecision-fp16", r.rect);
-                let r = ui.selectable_value(&mut selected_prec, "fp32".to_string(), prec_fp32);
+                let r = ui.pick_value(&mut selected_prec, "fp32".to_string(), prec_fp32);
                 register(ui.ctx(), "button:settingsFacesPrecision-fp32", r.rect);
             });
             register(ui.ctx(), "combo:settingsFacesPrecision", combo.response.rect);

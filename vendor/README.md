@@ -21,6 +21,13 @@ failed upload is logged (1st, 2nd, 4th… time) and leaves its slices empty, and
 when slices are missing: the frame is skipped instead of the app crashing. Marked
 `Patch (no panic on a lost device)`.
 
+Patch: no panic on a lost queue submit (issue #1735). `Queue::submit` panics inside `wgpu-core`
+once the device is lost. `RendererQueueGuard::drop`'s empty submit and the main frame submit in
+`winit.rs` run under `catch_unwind` (a panicked main submit reports `CurrentSurfaceTexture::Lost`
+to `on_surface_status` and requests a surface recreate), and a `Lost` surface texture sets
+`commands_submitted` so the guard skips its empty submit. Three hunks, each marked
+`Patch (no panic on a lost queue submit)`.
+
 Patch: unconfigured surface. wgpu attaches the device's error sink to a surface only when a
 `Surface::configure` succeeds, and `get_current_texture` on a surface without one panics ("Surface
 is not configured for presentation"); inside winit's callbacks that panic can't unwind, so the app

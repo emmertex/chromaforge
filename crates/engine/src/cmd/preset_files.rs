@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::mask_effect_files as mef;
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::preset_import::{group_from_dir, read_presets};
-use crate::presets::{LCPRESET_EXT, expand_preset_paths, to_lcpreset};
+use crate::presets::{LCPRESET_EXT, expand_preset_paths_with_seen, to_lcpreset};
 use crate::{Result, Session};
 
 fn strings(p: &Value, key: &str) -> Option<Vec<String>> {
@@ -28,9 +28,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut export_found = Vec::new();
     // every file's presets, added in one go below (adding one at a time indexed the library each time)
     let mut pending: Vec<(lcc_develop::Preset, Value)> = Vec::new();
+    let mut seen_dirs = std::collections::HashSet::new();
     for top in &paths {
         let from_dir = std::path::Path::new(top).is_dir();
-        for f in expand_preset_paths(std::slice::from_ref(top)) {
+        for f in expand_preset_paths_with_seen(std::slice::from_ref(top), &mut seen_dirs) {
             // presets in a folder go to a group named after it (unless the file names its own)
             // the path from the imported folder (inclusive) to the file's folder
             let base = std::path::Path::new(top).parent().unwrap_or(std::path::Path::new(""));
@@ -136,13 +137,18 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if path.extension().is_none() {
         path.set_extension(LCPRESET_EXT);
     }
-    let ids = strings(p, "ids");
+    let invalid_ids = || bad("preset.export", "`ids` must be an array of preset IDs");
+    let ids = match p.get("ids") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(ids)) => Some(ids.iter().map(|id| id.as_str().ok_or_else(invalid_ids)).collect::<Result<Vec<_>>>()?),
+        Some(_) => return Err(invalid_ids()),
+    };
     let group = str_param(p, "group");
     let chosen: Vec<_> = s
         .presets
         .iter()
         .filter(|x| match (&ids, group) {
-            (Some(ids), _) => ids.contains(&x.id),
+            (Some(ids), _) => ids.contains(&x.id.as_str()),
             (None, Some(g)) => x.group == g,
             (None, None) => !x.builtin,
         })

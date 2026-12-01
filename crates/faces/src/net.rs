@@ -130,6 +130,11 @@ pub trait Accelerator: Send + Sync {
     fn plan_cached(&self, _program_fingerprint: u64) -> bool {
         false
     }
+    /// Cached benchmark verdict (`Some(true)` faster than CPU, `Some(false)` slower than CPU,
+    /// `None` not measured).
+    fn cached_plan(&self, program_fingerprint: u64) -> Option<bool> {
+        self.plan_cached(program_fingerprint).then_some(true)
+    }
     /// Persist the outcome of benchmarking `program_fingerprint` on this accelerator.
     fn record_plan(&self, _program_fingerprint: u64, _faster: bool, _fast_ms: f64, _cpu_ms: f64) {}
 }
@@ -173,6 +178,10 @@ impl Net {
         self.detach();
         let cpu = self.run(probe.clone()).map_err(|e| e.to_string())?;
         let prog_fp = self.program(&probe.shape).ok().flatten().map(|p| p.fingerprint());
+        let cached = prog_fp.and_then(|fp| accelerator.cached_plan(fp));
+        if require_faster && cached == Some(false) {
+            return Err("the device was previously measured slower than the CPU for this model".into());
+        }
         let acc = accelerator.clone();
         *self.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Some(accelerator);
         // the first run also uploads the weights and builds the kernels: time a second one
@@ -183,7 +192,7 @@ impl Net {
             Ok(_) if self.accelerator().is_none() => Err("the device failed on the test input".into()),
             Ok(fast) => agree(&cpu, &fast, eff_tol),
         };
-        if verdict.is_ok() && require_faster && !prog_fp.is_some_and(|fp| acc.plan_cached(fp)) {
+        if verdict.is_ok() && require_faster && cached != Some(true) {
             // Measure batch throughput rather than single-face driver launch latency.
             // Face recognition in production batches faces (up to 16 per dispatch).
             const BENCH_BATCH: usize = 8;
@@ -849,6 +858,7 @@ mod tests {
     struct ProgramFake {
         calls: std::sync::atomic::AtomicUsize,
         poison: bool,
+        cached: Option<bool>,
     }
 
     fn run_steps(p: &program::Program, input: &[f32]) -> Vec<Vec<f32>> {
@@ -977,6 +987,9 @@ mod tests {
             }
             Ok(Some(out))
         }
+        fn cached_plan(&self, _program_fingerprint: u64) -> Option<bool> {
+            self.cached
+        }
     }
 
     fn every_operator_input(seed: usize) -> Tensor {
@@ -988,7 +1001,7 @@ mod tests {
         let net = Net::new(crate::synthetic::every_operator_graph()).unwrap();
         let x = every_operator_input(0);
         let cpu = net.run(x.clone()).unwrap();
-        let fake = Arc::new(ProgramFake { calls: 0.into(), poison: false });
+        let fake = Arc::new(ProgramFake { calls: 0.into(), poison: false, cached: None });
         net.attach_checked(fake.clone(), &x, 1e-5, false).unwrap();
         let calls = fake.calls.load(std::sync::atomic::Ordering::Relaxed);
         assert!(calls > 0, "the whole network ran as one program");
@@ -1009,7 +1022,7 @@ mod tests {
         let net = Net::new(crate::synthetic::every_operator_graph()).unwrap();
         let x = every_operator_input(1);
         let cpu = net.run(x.clone()).unwrap();
-        assert!(net.attach_checked(Arc::new(ProgramFake { calls: 0.into(), poison: true }), &x, 1e-5, false).is_err());
+        assert!(net.attach_checked(Arc::new(ProgramFake { calls: 0.into(), poison: true, cached: None }), &x, 1e-5, false).is_err());
         assert!(net.accelerator().is_none());
         assert_eq!(net.run(x).unwrap(), cpu);
     }
@@ -1043,6 +1056,25 @@ mod tests {
         ] {
             assert!(run(g, x.clone()).is_err(), "{what}");
         }
+    }
+
+    #[test]
+    fn attach_checked_respects_cached_slower_and_faster_verdicts() {
+        let net = Net::new(crate::synthetic::every_operator_graph()).unwrap();
+        let x = every_operator_input(2);
+
+        // Cached slower (`Some(false)`) with `require_faster = true`: skips GPU completely.
+        let slower = Arc::new(ProgramFake { calls: 0.into(), poison: false, cached: Some(false) });
+        let err = net.attach_checked(slower.clone(), &x, 1e-5, true).unwrap_err();
+        assert!(err.contains("slower"), "{err}");
+        assert_eq!(slower.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(net.accelerator().is_none());
+
+        // Cached faster (`Some(true)`): runs only the single probe check, skips the 8-input benchmark.
+        let faster = Arc::new(ProgramFake { calls: 0.into(), poison: false, cached: Some(true) });
+        net.attach_checked(faster.clone(), &x, 1e-5, true).unwrap();
+        assert_eq!(faster.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(net.accelerator().is_some());
     }
 }
 

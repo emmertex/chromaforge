@@ -1560,6 +1560,14 @@ fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel
     Ok(out)
 }
 
+/// A video the catalog lists with the format `VIDEO` and a video extension. It becomes a video record
+/// by reference, so the import never runs an image probe on it (adapted from upstream #4741).
+pub(crate) fn is_catalog_video(p: &CatalogPhoto) -> bool {
+    const EXTENSIONS: [&str; 12] = ["mp4", "mov", "m4v", "avi", "mts", "m2ts", "3gp", "mkv", "webm", "wmv", "mpg", "mpeg"];
+    text(&p.image, "fileFormat").eq_ignore_ascii_case("VIDEO")
+        && Path::new(&p.path).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 /// How many of the images left out of an import (no file, folder or root record) the warnings name one by one.
 const LEFT_OUT_NAMED: usize = 20;
 /// Drop the virtual copies whose master was skipped, adding them to the skipped images: a copy has
@@ -1775,6 +1783,26 @@ fn custom_as_shot(reader: &Reader, develops: &HashMap<i64, String>, cancel: &Ato
     found
 }
 
+/// The id of the installed base curve whose file stem is `stem` (a Capture One film curve's file name), or `None`
+/// when no such curve file is installed. The folder is read when nothing is installed yet, and once more per import
+/// when a curve is missing but its file is in the folder (it was added since the last scan).
+fn capture_one_curve_installed(stem: &str, rescanned: &mut bool) -> Option<String> {
+    use lcc_develop::base_curve;
+    if base_curve::library().is_empty() {
+        crate::base_curves::install_once();
+    }
+    let id = base_curve::id_for(stem);
+    if base_curve::get(&id).is_some() {
+        return Some(id);
+    }
+    if !*rescanned && crate::base_curves::dir().is_some_and(|d| d.join(format!("{stem}.json")).is_file()) {
+        *rescanned = true;
+        crate::base_curves::refresh();
+        return base_curve::get(&id).map(|_| id);
+    }
+    None
+}
+
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
 /// land in the displayed photo, naming the displayed corners A, B, C, D clockwise from the top left
 /// (`AB` upright, `BC` a quarter turn clockwise, `DA` a quarter turn counter-clockwise, `BA` mirrored).
@@ -1917,7 +1945,12 @@ fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> 
         .collect();
     let missing_sources: HashSet<String> =
         data.photos.iter().filter(|p| number(&p.image, "masterImage") == 0).filter(|p| !p.original_is_file()).map(|p| key(&p.path)).collect();
-    let opts = crate::import::ImportOptions { mode: crate::import::ImportMode::Add, keep_sidecars: true, ..Default::default() };
+    let opts = crate::import::ImportOptions {
+        mode: crate::import::ImportMode::Add,
+        keep_sidecars: true,
+        ignore_xmp: crate::capture_one_catalog::is_capture_one(Path::new(&data.source)),
+        ..Default::default()
+    };
     let files = crate::import::import_with(s, &paths, &opts)?;
     let applied = match apply_prepared(
         s,
@@ -2038,6 +2071,25 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut unmapped = BTreeMap::new();
     // Capture One white balances applied on the relative scale (`crate::capture_one_develop`): approximate
     let mut capture_one_wb_approximate = 0usize;
+    // Capture One exposures on rendered files above its highlight shoulder's start (`crate::capture_one_develop`): approximate
+    let mut capture_one_exposure_approximate = 0usize;
+    // Capture One tone settings that are only approximate (`crate::capture_one_develop::approximate`): a negative
+    // Highlight, a positive Shadow, a positive Saturation on a raw (as Vibrance), a negative Saturation on a rendered file
+    let mut capture_one_highlight_approximate = 0usize;
+    let mut capture_one_shadow_approximate = 0usize;
+    let mut capture_one_saturation_as_vibrance = 0usize;
+    let mut capture_one_saturation_rendered = 0usize;
+    // a positive Saturation on a rendered file, which isn't imported
+    let mut capture_one_saturation_unimported = 0usize;
+    // Capture One film curves whose base curve file isn't installed, by file stem, with the photos using each
+    let mut capture_one_missing_curves: BTreeMap<String, usize> = BTreeMap::new();
+    // (the curve folder is scanned again once per import, when a curve is missing but its file is in the folder)
+    let mut capture_one_rescanned = false;
+    // Capture One photos with a film curve that weren't developed as raws (a file the app can't develop, or not read)
+    let mut capture_one_not_raw = 0usize;
+    // Capture One images that share their original with an earlier image of the import, and so its record
+    let mut capture_one_shared_originals = 0usize;
+    let mut records_seen: HashSet<PhotoId> = HashSet::new();
     let mut preserved = 0;
     let mut history_imported = 0usize;
     let mut snapshots_imported = 0usize;
@@ -2049,6 +2101,14 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+    // A Capture One variant is its own photo: a further variant of an image (a virtual copy) starts from its master's
+    // record as it was before the master's catalog data was applied, and with no develop settings, import look or edit
+    // date of the master's. (A Lightroom virtual copy's own settings replace its master's, so it keeps starting from
+    // the master as it is.)
+    let is_capture_one = crate::capture_one_catalog::is_capture_one(Path::new(&data.source));
+    // (for the lines of the result window that name the program the catalog came from)
+    let source_name = if is_capture_one { "Capture One" } else { "Lightroom" };
+    let mut unmerged_masters: HashMap<PhotoId, Photo> = HashMap::new();
     // diagnostics (issue #1363): the per-photo loop as one step, how far it has got, and each photo's time in aggregate
     // `done` counts the photos finished before the current one (a hang in photo k shows done=k-1); an error passed up
     // with `?` ends the stage `abandoned`, and the enclosing `lightroom_commit` records the error
@@ -2077,19 +2137,39 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             .filter(|id| !created.contains(id));
         let existing_id =
             indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None }).filter(|id| !created.contains(id));
+        // (a Capture One image whose original another image of this import already has: the two share one record)
+        if is_capture_one
+            && master == 0
+            && let Some(id) = existing_id
+            && !records_seen.insert(id)
+        {
+            capture_one_shared_originals = capture_one_shared_originals.saturating_add(1);
+        }
         // a record made here from the catalog alone: an original that is missing, or not read yet (issue #1303)
         let mut catalog_only = false;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             (**id).clone()
         } else if master != 0 {
             let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
-            let mut p = planned
-                .get(&master_id)
+            let from = if is_capture_one { unmerged_masters.get(&master_id) } else { planned.get(&master_id) };
+            let mut p = from
                 .cloned()
                 .or_else(|| s.catalog.photo(master_id).map(|p| (**p).clone()))
                 .ok_or_else(|| error("virtual copy master is unavailable"))?;
             p.id = s.catalog.alloc_photo_id();
             p.copy_of = Some(master_id);
+            if is_capture_one {
+                // nothing of the master's own edits comes along: the copy has the camera's defaults, and only its own
+                // variant's settings go on top
+                p.develop = Arc::new(p.camera_defaults());
+                p.import_look = None;
+                p.import_state = None;
+                p.before = None;
+                p.edited = None;
+                p.history.clear();
+                p.history_cursor = None;
+                p.versions.clear();
+            }
             p
         } else if let Some(duplicate) = duplicates.get(&key(&src.path)).and_then(|id| s.catalog.photo(*id)) {
             // Catalogs can contain distinct originals with identical bytes and independent edits.
@@ -2108,7 +2188,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             let turned = lightroom_orientation(text(&src.image, "orientation")).is_some_and(|o| o.swaps_axes());
             let (upright_w, upright_h) = if turned { (h, w) } else { (w, h) };
             let mut p = Photo::new(id, Source::File { path: src.path.clone() }, &name, text(&src.image, "fileFormat"), upright_w, upright_h, &now);
-            if ["RAW", "DNG", "ARW", "CR2", "CR3", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
+            // (a Capture One variant with a camera model and a film curve of a raw is one, whatever its extension)
+            let c1_raw = src.capture_one.as_deref().is_some_and(|c| c.film_curve.is_some());
+            if c1_raw || ["RAW", "DNG", "ARW", "CR2", "CR3", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
                 p.kind = lcc_catalog::MediaKind::Raw;
             }
             catalog_only = true;
@@ -2129,9 +2211,15 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         }
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
+        if is_capture_one && copy_masters.contains(&src.source_id) {
+            unmerged_masters.insert(p.id, p.clone());
+        }
         // A record this import added, or a Local one untouched since browsing (an offline original
         // never reaches the add step, so it is judged here), holds no edits of the library's own.
-        let fresh = catalog_only || existing_id.is_some_and(|id| added.contains(&id) || s.catalog.photo(id).is_some_and(|q| q.untouched_local()));
+        let new_variant_copy = is_capture_one && master != 0 && existing_id.is_none();
+        let fresh = catalog_only
+            || new_variant_copy
+            || existing_id.is_some_and(|id| added.contains(&id) || s.catalog.photo(id).is_some_and(|q| q.untouched_local()));
         // Every photo Lightroom has carries its edit date (below), so a date alone doesn't say the library edited it:
         // its settings or its History do.
         let library_edits = existing_id.is_some() && !fresh && p.edited.is_some() && (p.is_edited() || !p.history.is_empty());
@@ -2162,9 +2250,29 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         {
             p.develop = Arc::new(p.camera_defaults());
         }
+        // a raw's Capture One film curve becomes the base curve of the same name when that file is installed, and the
+        // raw is then developed with the app's own colour; otherwise it keeps the default base tone and colour, and the
+        // curve is reported (a photo that isn't developed as a raw is reported on its own line)
+        let curve = match src.capture_one.as_deref() {
+            Some(c1) if src.settings.is_empty() && !keep_develop && !p.develops_raw() && c1.film_curve.is_some() => {
+                capture_one_not_raw = capture_one_not_raw.saturating_add(1);
+                None
+            }
+            Some(c1) if src.settings.is_empty() && !keep_develop && p.develops_raw() => c1.film_curve.as_deref().and_then(|stem| {
+                let found = capture_one_curve_installed(stem, &mut capture_one_rescanned);
+                if found.is_none() {
+                    let count = capture_one_missing_curves.entry(stem.to_string()).or_default();
+                    *count = count.saturating_add(1);
+                }
+                found
+            }),
+            _ => None,
+        };
         // a Capture One variant's settings (partial: what it uses) start from the camera's defaults too
         if fresh && src.settings.is_empty() && src.capture_one.as_deref().is_some_and(|c| !c.is_empty()) {
-            p.develop = Arc::new(p.camera_defaults());
+            let relative =
+                curve.is_none() && p.relative_wb() || curve.is_some() && lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc");
+            p.develop = Arc::new(p.camera_defaults_as(relative));
         }
         if !src.xmp.is_empty() {
             match lcc_meta::parse_xmp(&src.xmp).map(|mut d| {
@@ -2259,8 +2367,57 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             && !keep_develop
         {
             // what the variant uses that isn't imported is reported for it, settings applied or not
-            let target = crate::crs::Target::for_photo(&p);
-            let (partial, unknown) = crate::capture_one_develop::partial(c1, target, p.as_shot_wb);
+            let target = if curve.is_some() { crate::crs::Target::for_photo_as(&p, "lc") } else { crate::crs::Target::for_photo(&p) };
+            // (a rendered file's exposure is converted: Capture One's acts on its encoded values; a raw's, even one shown from
+            // its preview, is taken as it is)
+            let rendered = p.kind == lcc_catalog::MediaKind::Image;
+            // (a photo that gets a curve is developed as the app's own colour, not through a profile of the user's: its
+            // white balance is converted through the camera database alone, not measured against an as-shot white the
+            // app may have read under such a profile)
+            let as_shot = if curve.is_some() { None } else { p.as_shot_wb };
+            let (mut partial, unknown) = crate::capture_one_develop::partial_for(c1, target, as_shot, rendered);
+            if rendered && c1.exposure.is_some_and(crate::capture_one_develop::exposure_is_approximate) {
+                capture_one_exposure_approximate = capture_one_exposure_approximate.saturating_add(1);
+            }
+            let approximate = crate::capture_one_develop::approximate(c1, rendered);
+            capture_one_highlight_approximate = capture_one_highlight_approximate.saturating_add(usize::from(approximate.highlight));
+            capture_one_shadow_approximate = capture_one_shadow_approximate.saturating_add(usize::from(approximate.shadow));
+            capture_one_saturation_as_vibrance = capture_one_saturation_as_vibrance.saturating_add(usize::from(approximate.saturation_as_vibrance));
+            capture_one_saturation_rendered = capture_one_saturation_rendered.saturating_add(usize::from(approximate.saturation_rendered));
+            if unknown.iter().any(|u| u == crate::capture_one_develop::SATURATION_POSITIVE_RENDERED) {
+                capture_one_saturation_unimported = capture_one_saturation_unimported.saturating_add(1);
+            }
+            if let Some(id) = &curve {
+                let profile = serde_json::json!({"profile": {"camera": "lc", "base_curve": id}});
+                if fresh || !p.is_edited() {
+                    // Capture One's base look for a raw, the camera's own curve with the app's colour (and the as-shot
+                    // white balance that goes with it), is the photo's baseline, not an edit: Reset returns to it, and
+                    // a photo with nothing else imported stays unedited. A curve the variant chose itself goes on top
+                    // of it as an edit; when the camera's own curve isn't installed the baseline has the colour only.
+                    let baseline = if c1.film_curve_own {
+                        c1.film_curve_default.as_deref().and_then(|stem| capture_one_curve_installed(stem, &mut capture_one_rescanned))
+                    } else {
+                        Some(id.clone())
+                    };
+                    let mut base_profile = serde_json::json!({"camera": "lc"});
+                    if let (Some(base), Some(m)) = (&baseline, base_profile.as_object_mut()) {
+                        m.insert("base_curve".into(), base.clone().into());
+                    }
+                    let relative = lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc");
+                    let look =
+                        Arc::new(lcc_develop::apply_partial(&p.camera_defaults_as(relative), &serde_json::json!({"profile": base_profile}), 1.0));
+                    p.import_look = Some(look.clone());
+                    p.develop = look;
+                    if baseline.as_ref() != Some(id)
+                        && let Some(map) = partial.as_object_mut()
+                    {
+                        map.insert("profile".into(), serde_json::json!({"base_curve": id}));
+                    }
+                } else if let (Some(map), Some(extra)) = (partial.as_object_mut(), profile.as_object()) {
+                    // a photo edited here that is updated: the curve and colour are applied as edits
+                    map.extend(extra.clone());
+                }
+            }
             if target == crate::crs::Target::RawRelative && partial.get("wb").is_some() {
                 capture_one_wb_approximate = capture_one_wb_approximate.saturating_add(1);
             }
@@ -2298,13 +2455,15 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             planned.insert(photo_id, p.clone());
         }
         if let Some(old) = s.catalog.photo(p.id) {
-            if old.kind != p.kind || old.copy_name != p.copy_name {
-                // Repair older imports, and bring a changed Copy Name across (no op sets one), with existing
-                // reversible operations. Removing just the record leaves album/stack membership intact; the
-                // enclosing batch is atomic. The record's cached previews go with it, so they render again.
+            if old.kind != p.kind || old.copy_name != p.copy_name || old.import_look != p.import_look {
+                // Repair older imports, bring a changed Copy Name across, and give a photo the import look that is
+                // Capture One's base look (no op sets these), with existing reversible operations. Removing just the
+                // record leaves album/stack membership intact; the enclosing batch is atomic. The record's cached
+                // previews go with it, so they render again.
                 let mut repaired = (**old).clone();
                 repaired.kind = p.kind;
                 repaired.copy_name = p.copy_name.clone();
+                repaired.import_look = p.import_look.clone();
                 ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
             }
             if was_local && promoted.insert(p.id) {
@@ -2326,7 +2485,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 ops.push(Op::SetCaptured { id: p.id, captured: p.captured.clone() });
             } else if let (Some(stored), true) = (&stored, p.captured != stored) {
                 warnings.push(format!(
-                    "image {}: the library's capture time “{stored}” is not a date, so Lightroom's was not applied (undoing the import could not restore it)",
+                    "image {}: the library's capture time “{stored}” is not a date, so {source_name}'s was not applied (undoing the import could not restore it)",
                     src.source_id
                 ));
             }
@@ -2347,13 +2506,72 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             commit_part(s, step, &mut ops, undo0)?;
         }
     }
+    if capture_one_exposure_approximate > 0 {
+        warnings.push(format!(
+            "Capture One Exposure: approximate on {capture_one_exposure_approximate} photo(s); on a rendered file the exposure is converted, and above +{} EV Capture One's highlight shoulder isn't reproduced",
+            crate::capture_one_develop::EXPOSURE_SHOULDER_EV
+        ));
+    }
+    if capture_one_highlight_approximate > 0 {
+        warnings.push(format!(
+            "Capture One Highlight: approximate on {capture_one_highlight_approximate} photo(s); strong negative values stay lighter than in Capture One in very bright areas"
+        ));
+    }
+    if capture_one_shadow_approximate > 0 {
+        warnings.push(format!(
+            "Capture One Shadow: approximate on {capture_one_shadow_approximate} photo(s); positive values are imported at twice their value, held to the app's 100, and strong lifts stay darker than in Capture One"
+        ));
+    }
+    if capture_one_saturation_as_vibrance > 0 {
+        warnings.push(format!(
+            "Capture One Saturation: positive values on {capture_one_saturation_as_vibrance} photo(s) are imported as Vibrance, which is approximate; skin tones stay less saturated than in Capture One, and strongly saturated colours are boosted a little less"
+        ));
+    }
+    if capture_one_saturation_rendered > 0 {
+        warnings.push(format!(
+            "Capture One Saturation: approximate on {capture_one_saturation_rendered} rendered file(s); negative values are imported one to one, and the most saturated colours don't darken as much as in Capture One"
+        ));
+    }
+    if capture_one_saturation_unimported > 0 {
+        warnings.push(format!(
+            "Capture One Saturation (positive values): used on {capture_one_saturation_unimported} rendered file(s), not imported yet (the photos keep the rest of their settings)"
+        ));
+    }
     if capture_one_wb_approximate > 0 {
         warnings.push(format!(
             "Capture One White Balance: approximate on {capture_one_wb_approximate} photo(s); their raws are edited on the \
              relative white balance scale, where Capture One's change can only be approximated"
         ));
     }
-    if let Some(first) = untimed.first() {
+    if !capture_one_missing_curves.is_empty() {
+        let photos = capture_one_missing_curves.values().fold(0usize, |a, n| a.saturating_add(*n));
+        // the most used first
+        let mut by_use: Vec<(&String, &usize)> = capture_one_missing_curves.iter().collect();
+        by_use.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let named: Vec<&str> = by_use.iter().take(3).map(|(stem, _)| stem.as_str()).collect();
+        let n = by_use.len();
+        warnings.push(format!(
+            "Capture One base curve: {photos} photo(s) use a curve file that isn't installed ({n} curve{}, e.g. {}); they use the default \
+             base tone. After adding the file, import the catalog again: photos with nothing else imported pick the curve up; photos that got \
+             other Capture One settings keep theirs. To give them the curve, import into a new library with the file in place",
+            if n == 1 { "" } else { "s" },
+            named.join(", ")
+        ));
+    }
+    if capture_one_shared_originals > 0 {
+        warnings.push(format!(
+            "Capture One: {capture_one_shared_originals} catalog image(s) point to the same original as an earlier image and were put on its record; the record keeps the settings of the last image that points to it"
+        ));
+    }
+    if capture_one_not_raw > 0 {
+        warnings.push(format!(
+            "Capture One base curve: {capture_one_not_raw} photo(s) have a film curve but were not set up as raws (a file the app can't develop \
+             yet, or one that couldn't be read); no curve or colour was set for them"
+        ));
+    }
+    // (a Capture One catalog has no usable edit time for an image: its photos with settings are dated at the import and the line would
+    // only repeat that for nearly every photo)
+    if let Some(first) = untimed.first().filter(|_| !is_capture_one) {
         let named: Vec<String> = untimed.iter().take(LEFT_OUT_NAMED).map(i64::to_string).collect();
         let more = untimed.len() - named.len();
         let more = if more > 0 { format!(" and {more} more") } else { String::new() };
@@ -2568,7 +2786,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 {
                     album.parent = None;
                     warnings.push(format!(
-                        "{}: its collection set could not be created first; imported at the top level (Lightroom collection {})",
+                        "{}: its collection set could not be created first; imported at the top level ({source_name} collection {})",
                         album.name,
                         number(collection, "id_local")
                     ));
@@ -2591,7 +2809,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                         (None, None) => "at the top level".to_string(),
                     };
                     // the Lightroom id tells apart collections that share a name (#2165)
-                    warnings.push(format!("{}: {why}; imported {to} (Lightroom collection {})", album.name, number(collection, "id_local")));
+                    warnings.push(format!("{}: {why}; imported {to} ({source_name} collection {})", album.name, number(collection, "id_local")));
                 }
                 if album.folder {
                     added_folders.insert(id);
@@ -2970,11 +3188,11 @@ pub(crate) mod tests {
         dropped.sort();
         let mapped = PUBLIC_CRS_FIELDS.len() - dropped.len();
         eprintln!("crs coverage: {mapped} of {} public fields map; dropped: {dropped:?}", PUBLIC_CRS_FIELDS.len());
-        // No equivalent in the app: Lightroom's algorithm / tool bookkeeping (auto white version,
+        // No equivalent in the app: Lightroom's tool bookkeeping (auto white version is quiet since upstream #4747;
         // Upright's preview, centre mode and focal length: ours computes its own) and the pre-2012
         // single Defringe switch. Reported as unmapped and kept in the archive. (Lens profile setup
         // is bookkeeping the import ignores, `crs::IGNORED`: not reported.)
-        let expected = ["AutoWhiteVersion", "Defringe", "UprightCenterMode", "UprightFocalLength35mm", "UprightPreview"];
+        let expected = ["Defringe", "UprightCenterMode", "UprightFocalLength35mm", "UprightPreview"];
         assert_eq!(dropped, expected, "{mapped} mapped");
     }
 
@@ -3258,6 +3476,22 @@ pub(crate) mod tests {
         let r = apply(&mut s, data, false).unwrap_or_else(|e| panic!("{e:?}"));
         assert_only_the_sample_imported(&s, &r, true);
         assert!(s.catalog.photos().all(|p| p.copy_name.as_deref() != Some("Far copy")), "the refused original's copy became a record: {r}");
+    }
+
+    /// A Lightroom virtual copy still starts from its master's record: what its own settings text doesn't say
+    /// (here the master's Contrast), its edit history and its keywords come from the master, as before Capture One
+    /// variants were given their own start.
+    #[test]
+    fn a_lightroom_virtual_copy_still_starts_from_its_master() {
+        let mut s = crate::Session::new();
+        apply(&mut s, sample(), false).unwrap();
+        let master = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap().clone();
+        let copy = s.catalog.photos().find(|p| p.copy_of == Some(master.id)).unwrap().clone();
+        assert_eq!((master.develop.light.exposure, master.develop.light.contrast), (1.25, 17.0));
+        assert_eq!(copy.develop.light.exposure, -0.5, "its own setting");
+        assert_eq!(copy.develop.light.contrast, 17.0, "the master's, which the copy's settings don't mention");
+        assert_eq!(copy.meta.keywords, master.meta.keywords);
+        assert_eq!((master.rating, copy.rating), (5, 2), "each has its own rating");
     }
 
     #[test]
@@ -5101,6 +5335,31 @@ pub(crate) mod tests {
         s.execute("edit.redo", &json!({})).unwrap();
         s.execute("library.filter", &json!({"kind": "video"})).unwrap();
         assert_eq!(s.visible(), &[id]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_catalog_links_present_video_without_an_image_probe_failure() {
+        let dir = std::env::temp_dir().join(format!("app-lrcat-video-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let path = dir.join("videos.lrcat");
+        let clip = dir.join("Photos").join("clip.MOV");
+        std::fs::write(&clip, b"opaque movie bytes").unwrap();
+        let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+        tables[2].2[2] = SqlValue::Text("clip.MOV".into());
+        tables[3].2[3] = SqlValue::Text("VIDEO".into());
+        std::fs::write(&path, native_catalog(&tables)).unwrap();
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(Arc::new(|_| Err("unsupported image format".into())));
+
+        let imported = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+
+        assert_eq!(imported["failed"], json!([]));
+        assert_eq!(imported["missing"], json!([]));
+        let id = PhotoId(imported["mapping"]["1"].as_u64().unwrap());
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.kind, lcc_catalog::MediaKind::Video);
+        assert_eq!(photo.source, Source::File { path: clip.to_str().unwrap().into() });
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -2,12 +2,12 @@
 
 Chromaforge: clean-room, Rust-first photo library + non-destructive raw developer, targeting Lightroom parity.
 Native macOS/Windows/Linux, web via WASM. Fork of an upstream project (`NOTICE`); "Lightroom" parity target only.
-Upstream is **not merged**: each upstream
-PR/commit is reviewed on its own and ported by hand; one intake round = one fork PR
-([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md), mechanics: [`docs/upstream-merge.md`](docs/upstream-merge.md)).
-Chromaforge's rules diverge from upstream's (2026-11-27): Rust-first instead of pure Rust, and black-box measurement
-of other apps (Lightroom included) may ship as fitted data. Work that relies on either is Chromaforge-only, never
-offered upstream.
+Upstream is **ideas-only** (2026-11-30): no upstream code is taken — no pull requests, commits, patches or merges,
+ever, whatever the licence. Use it for ideas and observed behaviour, then write original work. Adopted code from
+other sources follows the licence rules below; adopted third-party material keeps its original licence and
+`NOTICE` entry. Chromaforge's rules diverge from upstream's (2026-11-27): Rust-first
+instead of pure Rust, and black-box measurement of other apps (Lightroom included) may ship as fitted data.
+There is no upstream outbound lane; all work is Chromaforge-only.
 
 This is the one rulebook for agents and humans; `CLAUDE.md` only imports it. Claiming issues / opening PRs:
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
@@ -18,11 +18,11 @@ This is the one rulebook for agents and humans; `CLAUDE.md` only imports it. Cla
   `lcc_brand::…` in code. Docs say "Chromaforge" (display name only, never "this fork").
 - `cargo xtask brand check` (in `ci`) enforces; exceptions: `brand.toml`, `[legacy]` handling, `NOTICE`, `LICENSE`,
   `assets/ATTRIBUTION.md`, `docs/upstream-merge.md`, Markdown, `.md.in`.
-- Docs needing real names are `X.md.in` templates (`{{app}}`, `{{binary}}`, `{{cli_binary}}`, `{{env_prefix}}`,
-  `{{app_id}}`, `{{settings_dir}}`, rendered by `cargo xtask docs`); otherwise write `<app>` `<binary>` `<cli>`
-  `<PREFIX>` `<settings_dir>`.
+- Docs (Markdown) just write the real names: Chromaforge, `chromaforge`, `chromaforge-cli`, `CHROMAFORGE_*`. Templates
+  (`README.md.in`, `calibrate-lightroom.md.in`) use `{{…}}` fields where a value must be rendered (`{{website}}`,
+  `{{cli_binary}}`, …), rendered by `cargo xtask docs`.
 - Crates `lcc-*`; binaries `lcc-app`/`lcc-cli`/`lcc-web`; in `target/` always `app`/`app-cli` (brand names via
-  `cargo xtask run|package|install`). Env vars `<PREFIX>_X` (e.g. `<PREFIX>_PROFILE`); legacy prefix still read.
+  `cargo xtask run|package|install`). Env vars `CHROMAFORGE_X` (e.g. `CHROMAFORGE_PROFILE`); legacy prefix still read.
 
 ## Session start
 1. [`docs/status.md`](docs/status.md) (tracked: milestone, next task, blockers, metrics) → the local plan it names
@@ -44,7 +44,7 @@ This is the one rulebook for agents and humans; `CLAUDE.md` only imports it. Cla
 `gh pr update-branch N` does). PRs to `staging` run the fast gate only — no tests; the full suite gates the
 periodic batch PR `staging` → `main`, which lands once green and is what keeps `main` tested (nightly and
 fuzzing guard it afterwards; [docs/ci.md](docs/ci.md)). Merge agent branches one at a time with
-`cargo xtask ci --fast` + targeted tests between (two green branches can still conflict). Resuming after a crash:
+`cargo xtask ci --quick` + targeted tests between (two green branches can still conflict). Resuming after a crash:
 check `git status` on staging, `git worktree list`, `staging..HEAD` per worktree; commit small and often.
 
 **Permanent branches:** `staging`, `main` and `release` are never deleted, renamed or force-pushed, and none of
@@ -71,7 +71,8 @@ never a panic. Never ship a panic path; fix crashes before building on them. Thi
   (JNI VM/activity adoption), `crates/winspool` (Win32 print spooler), `crates/winmsi` (`MsiEnumClientsW` +
   `MsiGetComponentPathW` for the updater), `crates/winjob` (a kill-on-close job object, so the Windows CLI
   launcher's app ends with it), `crates/firstclick` (macOS: replaces `acceptsFirstMouse:` on winit's window view,
-  for the background-click setting), `crates/libraw` (FFI into its C shim over LibRaw, opt-in, see Non-negotiables), and `apps/android`'s `#[unsafe(no_mangle)] android_main`. Every other
+  for the background-click setting), `crates/opendocs` (macOS: adds `application:openURLs:` to winit's application
+  delegate, so photos opened from Finder, the Dock or Open With reach the app), `crates/libraw` (FFI into its C shim over LibRaw, opt-in, see Non-negotiables), and `apps/android`'s `#[unsafe(no_mangle)] android_main`. Every other
   production crate root has `#![forbid(unsafe_code)]`. New unsafe need → isolated, well-tested helper crate:
   `// SAFETY:` everywhere, safe API, safe fallback, and a line here naming it.
 - Input-derived numbers are hostile: `get()` not `[i]`/`[a..b]`; checked/saturating math; no division by zero,
@@ -113,12 +114,12 @@ never a panic. Never ship a panic path; fix crashes before building on them. Thi
 - **Release notes:** one file per change: `docs/whats-new/<YYYY-MM-DD>-<slug>.md` (one `### Title` + bullets) and,
   if the changelog should mention it, `docs/changelog/unreleased/<YYYY-MM-DD>-<slug>.md` (one `## Section` + bullets);
   READMEs there say how. Never touch `docs/whats-new.md` (frozen) or released `docs/changelog/<version>.md`;
-  `cargo xtask notes --check` (in `ci`) fails if `docs/whats-new.md` changes outside an upstream merge.
+  `cargo xtask notes --check` (in `ci`) fails if `docs/whats-new.md` changes.
 - **The manual moves with the product:** any change a user can notice (new/changed/removed feature, command, menu item,
   panel, slider, setting, shortcut, default, file format, platform or install step, or a screenshot that no longer
-  matches) updates the manual **in the same commit**. The manual has two parts: the page-per-feature site in
+  matches) updates the manual **in the same commit**. The manual is the page-per-feature site in
   `docs/manual-site/src/content/docs/` (picture-first; rules and screenshot runner in
-  [`docs/manual-site/AUTHORING.md`](docs/manual-site/AUTHORING.md)) and the markdown guide in `docs/manual/`. Edit the
+  [`docs/manual-site/AUTHORING.md`](docs/manual-site/AUTHORING.md)). Edit the
   page that names the feature, or add one; fix every sentence the change makes false; retake affected shots
   (`scripts/shots.d/<area>.json`) or mark them `<NeedsImage>`; add a row to `reference/` when it adds a menu item or
   shortcut. Removing a feature removes its manual text. Mention "Manual: <pages>" (or "Manual: none, no user-visible
@@ -136,12 +137,15 @@ never a panic. Never ship a panic path; fix crashes before building on them. Thi
 
 ## Third-party sources: licence and derivation policy
 One rule (2026-11-10): **use only material you may legally derive from.**
-- **In:** licences allowing derivatives + sharing + commercial use — permissive (MIT, BSD, Apache-2.0, ISC, Zlib, …)
-  and share-alike (GPL, LGPL, AGPL, CC BY, CC BY-SA, CC0/public domain), open source or not. Read, port, bundle, ship.
+- **In, external dependencies:** licences allowing derivatives + sharing + commercial use — GPL, LGPL, AGPL,
+  Apache-2.0, MIT, BSD, ISC, Zlib, CC BY, CC BY-SA, CC0/public domain. Dependencies are complete modules/libraries.
+- **In, code copied into this repository:** adopted code must be GPL-3.0-compatible GPL or Apache-2.0. MIT is
+  allowed only as a complete, isolated module/library or a plugin; never merged into core. Core code is
+  `GPL-3.0-or-later` only.
 - **Out:** CC BY-NC, CC BY-ND, "research only"/"non-commercial", no licence, Adobe's own files (DCP/LCP, presets,
   assets — proprietary).
-- Share-alike code in a distributed binary puts the binary under those terms; our dual licence already offers
-  GPL-3.0-or-later; `NOTICE` says what shipped.
+- Share-alike code in a distributed binary puts the binary under those terms; our GPL-3.0-or-later licence and
+  `NOTICE` say what shipped.
 - **Provenance:** every port names its source — commit **Sources:** line, module docs saying "translated from"/"read
   as a reference" (never "no code copied" when structure follows a source), `NOTICE` credit + licence text next to the
   material.
@@ -157,19 +161,29 @@ One rule (2026-11-10): **use only material you may legally derive from.**
   synthetic charts or on photos whose owner agrees, fit our own models to it, and ship the fitted parameters or
   tables as data (e.g. Capture One midtone tables in `crates/develop/src/levels_table.rs`; Lightroom tone-slider fits
   for #1120/#1124). Name the source app, method and sample set in module docs and `NOTICE`. Only the numbers ship: no
-  copied files, assets or rendered photos. Camera calibrations still go through `<cli> calibrate-lightroom add`.
+  copied files, assets or rendered photos. Camera calibrations still go through `chromaforge-cli calibrate-lightroom add`.
 - Now usable (with provenance): darktable/Ansel sources, all of dcraw incl. the GPL RESTRICTED (Foveon) block, LibRaw
   and other dcraw descendants, rawspeed/rawloader/rawler/dnglab/RawTherapee/ART, GPL data tables (noiseprofiles,
   wb_presets, colormatrices, basecurves). Quality habits stay: camera data ranks measured > spectral > dcraw tables
   (`lcc_camdb::Source::Dcraw` via `tools/dcraw_adobe_coeff.py`); decoder layouts verified on CC0 samples; dcraw 1.478
   (2018) predates CR3/Nikon HE/ARQ — no readable reference for those.
-- Ports built on share-alike sources are Chromaforge-only, never offered upstream (upstream doesn't share this
-  policy).
+- Ports built on share-alike sources stay Chromaforge-only; record the source and licence in the module and
+  `NOTICE`.
 - Dependencies follow the same rule; `cargo deny` enforces the `deny.toml` allow-list (extend it as licences open up)
   and the `[sources] allow-git` list.
-- **Licence (2026-11-10):** workspace default `MIT OR GPL-3.0-or-later` (root `Cargo.toml`; text:
-  `LICENSE-GPL-3.0.txt`); share-alike contributions welcome. `crates/segment` + `crates/fetch`:
-  `Apache-2.0 OR GPL-3.0-or-later` (`LICENSE-APACHE` per crate). Keep upstream notices in `LICENSE`/`NOTICE`.
+- **Licence (2026-11-10; GPL core 2026-11-30):** core code (workspace default and every project-only `lcc-*` crate)
+  is `GPL-3.0-or-later` only (root `Cargo.toml`; text: `LICENSE-GPL-3.0.txt`). Adopted code must be GPL-3.0-compatible
+  or Apache-2.0; MIT is allowed only as a complete, isolated module/library or plugin. Crates carrying adopted code:
+  `lcc-camprof` is `GPL-3.0-or-later OR MIT OR Apache-2.0`; `lcc-fetch`, `lcc-segment` and `lcc-tflite` are
+  `GPL-3.0-or-later OR Apache-2.0`. Adopted code keeps its original licence and `NOTICE` entry; the MIT text stays in
+  `LICENSE`. Contributions are accepted under GPL-3.0-or-later only. The non-`lcc` `sdk/*` crates stay MIT as
+  complete libraries/plugins.
+- **Existing contributions (2026-11-30):** if the person you are working with has code in this repository that is
+  still under MIT or another permissive licence, ask them once whether they want to convert their own work to
+  `GPL-3.0-or-later` — only the copyright holder can. If yes, follow
+  [`docs/licence-conversion.md`](docs/licence-conversion.md) and use its PR template; update
+  [`docs/license-status.md`](docs/license-status.md) in the same PR. Never convert adopted third-party code or
+  remove another holder's notice.
 
 ## Assets (absolute)
 - **No Adobe assets** — icons, screenshots, presets, profiles, LUTs, fonts, even open-licensed Adobe ones (Source
@@ -224,10 +238,10 @@ One rule (2026-11-10): **use only material you may legally derive from.**
   `apps/cli/tests/`) → app smoke (control script + `ui.screenshot`). Land at the lowest level that catches the
   regression, plus the level above when behaviour spans layers. Crash fixes always get the hostile-input check.
 - After every user-visible change: run the app, screenshot, look; `ui.inspect` → `perf`.
-- Measure, don't guess: `<PREFIX>_PROFILE=1` prints per-stage timings to stderr; `/usr/bin/time` for CLI renders;
+- Measure, don't guess: `CHROMAFORGE_PROFILE=1` prints per-stage timings to stderr; `/usr/bin/time` for CLI renders;
   record numbers in `docs/status.md` → Metrics. Budgets: slider ≤ 16 ms (draft), loupe ≤ 60 ms @ ~2.5 MP, export
   ≤ 1 s per 24 MP JPEG.
-- Perf workflow: measure before (`cargo xtask bench` or `<PREFIX>_PROFILE=1`), change one thing, measure again,
+- Perf workflow: measure before (`cargo xtask bench` or `CHROMAFORGE_PROFILE=1`), change one thing, measure again,
   record both. Bench numbers compare only as same-machine, controlled-environment before/after pairs — never across
   machines or unrelated runs; `cargo xtask bench` (24 MP raw, CPU+GPU columns) flags > 20 % CPU regressions
   (`--strict` fails). No speed-up claims from single noisy runs; complexity must earn its cost.
@@ -241,11 +255,3 @@ One rule (2026-11-10): **use only material you may legally derive from.**
 `stats`, `brand check`, `docs`, `run`, `package`, `install`); `testkit` = test helpers (dev-dep only).
 Nix: `nix build` (binaries + fonts + desktop metadata; community-maintained, CI only evaluates it),
 `nix develop` = dev shell.
-
-## Contributor credits
-- Credits live in `contributors/contributors.json` (generated, never hand-edit) and `contributors/people.toml`
-  (the app no longer shows them). See `docs/contributors.md`.
-- Agents: if your human's username lacks a `[people.<username>]` entry, ask them once whether they want a real/
-  display/synced-GitHub name; if yes, add **only their own** entry (template at the file top) in their PR, committed
-  as them. Never add or edit anyone else's entry; never touch `contributors.json`.
-- Maintainers refresh stats with `python3 contributors/fork-contributors.py` (`gh` signed in, `upstream` fetched).

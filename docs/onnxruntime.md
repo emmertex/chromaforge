@@ -46,7 +46,7 @@ libraries and their licence files. The packaging scripts call it:
 | Package | Where | Platforms |
 |---|---|---|
 | Windows MSI and portable zip | beside the executable | x64, ARM64 (x86: none) |
-| Linux AppImage, deb, rpm, tar.gz, Flatpak | `usr/lib/<binary>/` (`/app/lib/<binary>/` in the Flatpak) | x86-64, aarch64 (riscv64: none) |
+| Linux AppImage, deb, rpm, tar.gz, Flatpak | `usr/lib/chromaforge/` (`/app/lib/chromaforge/` in the Flatpak) | x86-64, aarch64 (riscv64: none) |
 | macOS DMG | `Contents/Frameworks/`, signed with the app's identity | Apple silicon (Intel Macs run without) |
 
 Not shipped: Microsoft's closed-source `DirectML.dll` (decided 2026-11-27: the open WebGPU plug-in instead). A
@@ -56,16 +56,16 @@ The plug-in stays on 0.5.0 (tested 2026-11-27 on Windows 11, RTX 4090): the 0.6.
 DirectX 12 Agility SDK. Without it, ONNX Runtime ends the process while it builds a WebGPU session (a fast-fail that
 `catch_unwind` can't catch); with it, DXC fails to compile Dawn's shaders even with Developer Mode on. Before moving
 the pin, run the GPU test on a Windows machine with a graphics card: `cargo xtask onnxruntime fetch --dest target/ort`,
-then `<PREFIX>_ONNXRUNTIME=<absolute path>/target/ort <PREFIX>_ONNXRUNTIME_WEBGPU_UNTESTED=1 cargo test -p lcc-onnxrt --features lcc-onnxrt/ort` (it must
+then `CHROMAFORGE_ONNXRUNTIME=<absolute path>/target/ort CHROMAFORGE_ONNXRUNTIME_WEBGPU_UNTESTED=1 cargo test -p lcc-onnxrt --features lcc-onnxrt/ort` (it must
 report `the_gpu_is_tried_and_says_why_not ... ok`, not skip it or end the test process). Because that crash can't be caught,
 the app refuses a Windows plug-in built from an ONNX Runtime newer than the tested one (its DLL's file version, read
 without loading it: 1.31 for plug-in 0.5.0; `WEBGPU_TESTED_WINDOWS` in `crates/onnxrt`) and says why in `ml.status`,
-unless `<PREFIX>_ONNXRUNTIME_WEBGPU_UNTESTED=1` is set. Moving the pin moves that constant too.
+unless `CHROMAFORGE_ONNXRUNTIME_WEBGPU_UNTESTED=1` is set. Moving the pin moves that constant too.
 
-At run time the library is looked for in this order: `<PREFIX>_ONNXRUNTIME` (a file or a folder; `off` switches ONNX
-Runtime off), beside the executable, its `lib/`, `../lib/<binary>/`, `../lib/`, `../Frameworks/`, then (not on
+At run time the library is looked for in this order: `CHROMAFORGE_ONNXRUNTIME` (a file or a folder; `off` switches ONNX
+Runtime off), beside the executable, its `lib/`, `../lib/chromaforge/`, `../lib/`, `../Frameworks/`, then (not on
 Windows) the system's loader by bare name, so a distribution's own `libonnxruntime.so` works. The library must be ONNX
-Runtime 1.24 or newer. The WebGPU plug-in is looked for beside the library, or named by `<PREFIX>_ONNXRUNTIME_WEBGPU`;
+Runtime 1.24 or newer. The WebGPU plug-in is looked for beside the library, or named by `CHROMAFORGE_ONNXRUNTIME_WEBGPU`;
 on Linux it needs the Vulkan loader (`libvulkan.so.1`).
 
 ## Licences
@@ -79,7 +79,7 @@ ship beside them.
 
 `crates/onnxrt/src/tests.rs` builds a tiny ONNX model in bytes (`Mul` + `Relu`) and covers shapes, the library
 search, hostile model files (garbage, truncated, flipped bytes), wrong inputs, threads and the GPU provider. The tests
-that need the library call `lcc_testkit::skip!` without it; point `<PREFIX>_ONNXRUNTIME` at one (for example from
+that need the library call `lcc_testkit::skip!` without it; point `CHROMAFORGE_ONNXRUNTIME` at one (for example from
 `cargo xtask onnxruntime fetch --dest target/ort`) to run them. `crates/denoise/src/ort.rs` checks that ONNX Runtime
 and our CPU runner agree on a synthetic U-Net.
 

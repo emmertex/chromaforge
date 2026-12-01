@@ -213,6 +213,29 @@ fn export_tool_forwards_its_advertised_options() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// JPEG XL options reach the export command in both selection and explicit-photo calls.
+#[test]
+fn export_tool_forwards_jpeg_xl_options() {
+    for (lossless, effort, progressive) in [(true, "fast", true), (false, "normal", false)] {
+        for id in [None, Some(17)] {
+            let params = json!({"path": "out.jxl", "format": "jxl", "jxlLossless": lossless, "jxlEffort": effort, "jxlProgressive": progressive});
+            let mut args = params.clone();
+            if let Some(id) = id {
+                args["id"] = json!(id);
+            }
+            let mut b = Recorder(vec![]);
+            let result = call_tool(&mut b, "export", &args);
+            assert!(!result.is_error, "{result:?}");
+            let mut calls = vec![];
+            if let Some(id) = id {
+                calls.push(("engine.execute".to_string(), json!({"command": "library.select", "params": {"ids": [id], "active": id}})));
+            }
+            calls.push(("engine.execute".to_string(), json!({"command": "app.export", "params": params})));
+            assert_eq!(b.0, calls, "{args}");
+        }
+    }
+}
+
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP
 /// `export` tool, `lcc-cli run`): the files written go to Photos and the result says how
 /// it went; where Photos isn't (not macOS), it is refused before anything is written. A fake
@@ -842,4 +865,33 @@ fn a_relative_save_path_is_checked_as_the_absolute_path_that_is_written() {
     let path = checked.1["params"]["path"].as_str().unwrap();
     assert!(std::path::Path::new(path).is_absolute(), "{path}");
     assert!(path.ends_with("x.png"));
+}
+
+/// Issue #4496: the Gemini API takes only string `enum`s in a tool's parameters and refuses the whole tool list
+/// (400) for one integer enum, so no helper tool declares one.
+#[test]
+fn every_enum_in_the_helper_tools_is_a_list_of_strings() {
+    fn check(at: &str, v: &Value, bad: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(e) = m.get("enum")
+                    && !e.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
+                {
+                    bad.push(format!("{at}: {e}"));
+                }
+                for (k, x) in m {
+                    check(&format!("{at}.{k}"), x, bad);
+                }
+            }
+            Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| check(&format!("{at}[{i}]"), x, bad)),
+            _ => {}
+        }
+    }
+    let mut bad = Vec::new();
+    for has_ui in [false, true] {
+        for t in crate::tools::helper_tools(has_ui) {
+            check(t["name"].as_str().unwrap_or("?"), &t["inputSchema"], &mut bad);
+        }
+    }
+    assert!(bad.is_empty(), "non-string enums: {bad:?}");
 }

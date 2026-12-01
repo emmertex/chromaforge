@@ -47,6 +47,10 @@ pub struct RenamePlan {
     pub from_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_path: Option<String>,
+    /// The raw's companion JPEG (issue #1692) follows the rename, keeping its own extension:
+    /// (old path, new path). The record is pointed at the new path in the same step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companion: Option<(String, String)>,
 }
 
 pub fn split_ext(name: &str) -> (&str, &str) {
@@ -1357,7 +1361,32 @@ fn plan_rename_core(
             Source::File { path } => Some(path.clone()),
             _ => None,
         };
-        out.push(RenamePlan { id: p.id.0, from: p.file_name.clone(), to, from_path, to_path });
+        // the companion JPEG (issue #1692) follows the photo's new name, keeping its own
+        // extension: `Trip-1.CR2` puts `Trip-1.JPG` beside it (a taken name gets -1, -2…, of its
+        // own, so the pair's names can drift apart only when something else is in the way)
+        let companion = match (&p.source, p.companion_jpeg.as_deref()) {
+            (Source::File { path }, Some(from)) if folded_path(from) != folded_path(path) => {
+                let ext = Path::new(from).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                let (to_stem, _) = split_ext(&to);
+                let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
+                let mut k = 0;
+                let c_to = loop {
+                    let name = if k == 0 { format!("{to_stem}{ext}") } else { format!("{to_stem}-{k}{ext}") };
+                    let cp = dir.join(&name).to_string_lossy().to_string();
+                    let key = folded_path(&cp);
+                    let same = key == folded_path(from) && exists(Path::new(&cp)) && same_file(Path::new(from), Path::new(&cp));
+                    // free: not claimed in this batch and not on disk (unless it is this very file)
+                    if !taken.contains(&key) && (same || !exists(Path::new(&cp))) {
+                        taken.insert(key);
+                        break cp;
+                    }
+                    k += 1;
+                };
+                Some((from.to_string(), c_to))
+            }
+            _ => None,
+        };
+        out.push(RenamePlan { id: p.id.0, from: p.file_name.clone(), to, from_path, to_path, companion });
     }
     out
 }
@@ -1464,6 +1493,12 @@ impl Session {
             if plan.to != p.file_name || source != p.source {
                 ops.push(Op::SetFile { id: p.id, file_name: plan.to.clone(), source });
             }
+            // the companion's record follows its file, in the same undo step
+            if let Some((from, to)) = &plan.companion
+                && folded_path(from) != folded_path(to)
+            {
+                ops.push(Op::SetCompanion { id: p.id, companion: Some(to.clone()) });
+            }
         }
         let n = ops.len();
         let op = Op::Batch { ops };
@@ -1473,6 +1508,9 @@ impl Session {
                 (Some(a), Some(b)) if Path::new(a) != Path::new(b) => Some((a.clone(), b.clone())),
                 _ => None,
             })
+            .chain(
+                plans.iter().filter_map(|pl| pl.companion.as_ref().and_then(|(a, b)| (Path::new(a) != Path::new(b)).then(|| (a.clone(), b.clone())))),
+            )
             .collect();
         if let Err(e) = move_all(fs, &moves) {
             return Err(EngineError::Other(self.follow_stuck(&op, e, true).0));
@@ -1545,25 +1583,36 @@ impl Session {
         let mut pending = vec![op];
         let mut order = Vec::new();
         let mut targets = HashMap::new();
+        // companions (issue #1692): their own moves, in op order after the photos'
+        let mut companions = Vec::new();
         while let Some(op) = pending.pop() {
             match op {
                 Op::Batch { ops } => pending.extend(ops.iter().rev()),
                 Op::SetFile { id, source, .. } if targets.insert(*id, source).is_none() => {
                     order.push(*id);
                 }
+                Op::SetCompanion { id, companion: Some(c) } => companions.push((*id, c.clone())),
                 _ => {}
             }
         }
         // Virtual copies share one physical move, keeping the original batch order.
         let mut seen = HashSet::new();
-        order
+        let mut out: Vec<(String, String)> = order
             .into_iter()
             .filter_map(|id| {
                 let Source::File { path: to } = targets.get(&id).copied()? else { return None };
                 let Source::File { path: from } = &self.catalog.photo(id)?.source else { return None };
                 (Path::new(from) != Path::new(to) && seen.insert(from)).then(|| (from.clone(), to.clone()))
             })
-            .collect()
+            .collect();
+        for (id, to) in companions {
+            let Some(p) = self.catalog.photo(id) else { continue };
+            let Some(from) = &p.companion_jpeg else { continue };
+            if Path::new(from) != Path::new(&to) {
+                out.push((from.clone(), to));
+            }
+        }
+        out
     }
 }
 

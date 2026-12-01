@@ -1,6 +1,6 @@
 # 简体中文界面
 
-> `<PREFIX>`, `<cli>`, `<binary>`: [`brand.toml`](../brand.toml).
+> `CHROMAFORGE`, `chromaforge-cli`, `chromaforge`: [`brand.toml`](../brand.toml).
 
 本应用的界面支持英语、简体中文、繁体中文（台湾）和日语。语言设置保存在 `ui.json` 的 `language` 字段中。
 
@@ -14,7 +14,7 @@
   `cargo::warning` 提示这一点。
 - 翻译只发生在显示层：命令 ID、照片文件名、用户输入的元数据都不做改动。
 - 尚未翻译的技术性错误、补充说明和发行说明仍以英文显示。
-- 网页版将 Noto Sans CJK SC 作为独立的 `<binary>_zh_hans.otf` 文件随站点分发，页面启动时加载；
+- 网页版将 Noto Sans CJK SC 作为独立的 `app_zh_hans.otf` 文件随站点分发，页面启动时加载；
   这样可显示简体中文，也避免把约 16 MB 字体放进受单文件大小限制的 WASM。部署时需上传整个
   `target/web-site/` 目录。未指定 `CRAFT_FONTS_DIR` 的开发构建仍缺少中文字体。
 - 日期分组标题与拍摄时间按中文格式显示（如 `2026年9月20日 星期日`）。
@@ -36,7 +36,7 @@
 - `format!` 不允许未使用的参数：英文用来表示单复数的那个参数（`"s"` / `""`）在中文里写成
   `{:.0}`（精度为 0 的字符串不输出任何内容）。
 
-`<PREFIX>_LANGUAGE=zh-hans <cli> snapshot ...` 可以渲染中文界面用于检查。
+`CHROMAFORGE_LANGUAGE=zh-hans chromaforge-cli snapshot ...` 可以渲染中文界面用于检查。
 
 两种目录的占位符是否一致、字形是否齐全，由
 `cargo test -p lcc-ui-egui i18n::tests` 验证（字形检查只在指定 `CRAFT_FONTS_DIR` 时实际执行）。

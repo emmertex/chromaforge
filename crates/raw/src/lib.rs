@@ -17,7 +17,9 @@
 //! `jxl` feature, on by default), tiled/stripped, CFA and LinearRaw),
 //! Canon CR2 / CR3 (lossless CRX Bayer and version 0x100/0x200 C-RAW), Nikon NEF/NRW (uncompressed, Huffman lossless / lossy compressed), Sony ARW (uncompressed, ARW2, lossless), Fujifilm RAF (uncompressed Bayer
 //! and X-Trans, lossless and lossy compressed), Panasonic RW2 / Leica RWL / Panasonic RAW (every raw format: compressed 4 and 6, the prefix-coded strips of 8,
-//! packed 2/5/7, the 16-bit words of the oldest bodies), Pentax PEF (uncompressed, Huffman), Olympus ORF (uncompressed: 16-bit words, 12-bit XZ-2 words, 12-bit 16-byte blocks of the E-300/E-330/E-500).
+//! packed 2/5/7, the 16-bit words of the oldest bodies), Pentax PEF (uncompressed, Huffman), Olympus ORF (uncompressed: 16-bit words, 12-bit XZ-2 words, 12-bit 16-byte blocks of the E-300/E-330/E-500),
+//! Minolta MRW, Canon CRW, Epson ERF, Mamiya MEF, Kodak DCS, and FITS (astrophotography: integer and floating-point
+//! monochrome, colour-filter-array and red / green / blue images, [`vendor::fits`]).
 //! [`embedded_preview`] covers these containers' JPEG previews. Variants we can't decode yet (compressed ORF, CR3 unverified marker families / C-RAW configurations) return [`RawError::Unsupported`]; each vendor module documents its sources
 //! (public specifications, tag-name documentation, black-box analysis of CC0 samples) and gaps. Non-DNG files carry no
 //! colour matrix: [`spectral`] has matrices fitted to measured spectral sensitivities for 52 models, and
@@ -157,6 +159,9 @@ pub enum RawFormat {
     Erf,
     /// Mamiya MEF: an uncompressed 12-bit packed CFA sub-IFD (`vendor::mef`).
     Mef,
+    /// FITS, the format of astrophotography cameras and software: 2880-byte blocks of ASCII cards, then big-endian
+    /// samples (`vendor::fits`).
+    Fits,
     /// Another TIFF-based raw (3FR, IIQ, ERF, KDC, DCR, MOS, …).
     OtherTiff,
 }
@@ -182,6 +187,7 @@ impl RawFormat {
                 | RawFormat::Erf
                 | RawFormat::Mef
                 | RawFormat::Crw
+                | RawFormat::Fits
         )
     }
 }
@@ -205,6 +211,10 @@ pub fn probe(bytes: &[u8]) -> Option<RawFormat> {
     }
     if bytes.starts_with(b"FOVb") {
         return Some(RawFormat::X3f);
+    }
+    // a FITS file's first card (even `SIMPLE = F`: the decoder says why it can't be read)
+    if lcc_meta::fits::is_fits(bytes) {
+        return Some(RawFormat::Fits);
     }
     if bytes.len() >= 14 && bytes.starts_with(b"II") && &bytes[6..14] == b"HEAPCCDR" {
         return Some(RawFormat::Crw);
@@ -455,6 +465,7 @@ fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         RawFormat::Mrw => vendor::mrw::decode(bytes, mode),
         RawFormat::Erf => vendor::erf::decode(bytes, mode),
         RawFormat::Mef => vendor::mef::decode(bytes, mode),
+        RawFormat::Fits => vendor::fits::decode(bytes, mode),
         RawFormat::Crw => vendor::crw::decode(bytes, mode),
         RawFormat::OtherTiff => Err(RawError::Unsupported(other_tiff_reason(bytes))),
         other => Err(RawError::Unsupported(format!("{other:?} files are not decoded yet"))),
@@ -1374,6 +1385,10 @@ mod tests {
         assert_eq!(probe(b"II\x1a\0\0\0HEAPCCDR\0\0"), Some(RawFormat::Crw));
         assert_eq!(probe(b"\0MRM\0\x01\0\0"), Some(RawFormat::Mrw));
         assert_eq!(probe(b"FOVb\x02\0\x02\0"), Some(RawFormat::X3f));
+        // FITS: the `SIMPLE` card, recognised before any TIFF structure is looked for
+        assert_eq!(probe(b"SIMPLE  =                    T"), Some(RawFormat::Fits));
+        assert!(RawFormat::Fits.is_supported());
+        assert!(matches!(decode(b"SIMPLE  =                    T"), Err(RawError::Corrupt(_))));
         assert!(!RawFormat::X3f.is_supported());
         assert!(RawFormat::Crw.is_supported());
         assert!(RawFormat::Mrw.is_supported());

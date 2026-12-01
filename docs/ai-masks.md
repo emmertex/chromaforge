@@ -1,8 +1,5 @@
 # AI masks (Object and Describe)
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 The app selects objects with **SAM 3** (Segment Anything with Concepts, Meta 2025), run in
 pure Rust by `crates/segment` on [candle](https://github.com/huggingface/candle): on the GPU
 through Metal on macOS, on the CPU elsewhere (for now). If the Mac's GPU can't run it, it runs on
@@ -99,8 +96,8 @@ same blue as the sky (0.60–0.67). Real photos need a CC0 set with hand-made re
 `ZhengPeng7/BiRefNet_lite`) in pure Rust on candle. Like SAM 3 it is optional and downloaded only
 on request: `segment.subject.download {"acknowledged": true}` fetches `model.safetensors`
 (177,634,392 bytes, SHA-256 `4417d897…0815`, from the author's Hugging Face repository at a pinned
-revision; `<PREFIX>_BIREFNET_MIRRORS` adds mirrors) into `<settings_dir>/models/birefnet`
-(`<PREFIX>_BIREFNET_DIR` overrides it); `segment.subject.status` reports it and puts a finished
+revision; `CHROMAFORGE_BIREFNET_MIRRORS` adds mirrors) into `Chromaforge/models/birefnet`
+(`CHROMAFORGE_BIREFNET_DIR` overrides it); `segment.subject.status` reports it and puts a finished
 download to use. The weights are never committed or shipped.
 
 Once installed, the engine registers it as the pipeline's subject model
@@ -156,7 +153,7 @@ still open, and the analysis above runs.
 
 ### SAM 3 mirror
 
-The mirror mechanism is finished in code: `<PREFIX>_SAM3_MIRRORS`, the `sam3-mirrors.txt`
+The mirror mechanism is finished in code: `CHROMAFORGE_SAM3_MIRRORS`, the `sam3-mirrors.txt`
 file, and the built-in `DEFAULT_MIRRORS`, with size + SHA-256 pinning of all three files (checked
 against the official checkpoint on 2026-10-13). What's missing isn't code but a
 host. Someone has to redistribute Meta's SAM Materials under the SAM License (with the licence
@@ -176,12 +173,12 @@ path is unchanged) and its own multi-threaded CPU kernels (`sam2_kernels.rs`). I
   model with its size and licence and a Download button each; `ai.models.download {"id": "sam2",
   "acknowledged": true}` does the same. The files (`config.json`, `model.safetensors`, 156 MB) come
   from `facebook/sam2.1-hiera-tiny` on Hugging Face at a pinned commit, each checked against its size
-  and SHA-256, into `<settings_dir>/models/sam2.1-hiera-tiny`. `<PREFIX>_SAM2_MIRRORS` or
+  and SHA-256, into `Chromaforge/models/sam2.1-hiera-tiny`. `CHROMAFORGE_SAM2_MIRRORS` or
   `sam2.1-hiera-tiny-mirrors.txt` add mirrors.
 - **Which model clicks use:** `ai.models.setObjectModel {"model": "auto" | "sam3" | "sam2"}`, or
   the segmented control in the AI Models dialog. **Automatic** (the default) keeps SAM 3 when it is
   installed, as before, and otherwise uses SAM 2.1 when that is installed. The choice is saved in
-  `<settings_dir>/models/ai-models.json`. **Describe** (text) always needs SAM 3.
+  `Chromaforge/models/ai-models.json`. **Describe** (text) always needs SAM 3.
 - With SAM 2.1 chosen and not installed, an Object mask fails with `ModelMissing(Sam2)` and the app
   opens the AI Models dialog. A damaged download is an error, not a crash.
 - **Depth Anything V2 Small** (Apache-2.0, `depth-anything/Depth-Anything-V2-Small-hf`, 99 MB) is in
@@ -193,7 +190,7 @@ path is unchanged) and its own multi-threaded CPU kernels (`sam2_kernels.rs`). I
   BlazeFace full range, 1 MB, fetched with it from its own address) are Google's Apache-2.0 models from
   `storage.googleapis.com/mediapipe-models` / `mediapipe-assets`, pinned by size and SHA-256 (`lcc_tflite::models`) and run
   on the pure-Rust TFLite interpreter (`crates/tflite`, `lcc_segment::people`). The dialog offers both
-  (`ai.models.download {"id": "people" | "face"}`, mirrors via `<PREFIX>_PEOPLE_MIRRORS` / `<PREFIX>_FACE_MIRRORS`); they
+  (`ai.models.download {"id": "people" | "face"}`, mirrors via `CHROMAFORGE_PEOPLE_MIRRORS` / `CHROMAFORGE_FACE_MIRRORS`); they
   back Retouch (Smooth Skin, Find Blemishes) and Detect Faces ([faces.md](faces.md)). Without them those fail with
   `ModelMissing(People)` / `ModelMissing(FaceDetector)` and the app opens the AI Models dialog; nothing is downloaded
   without the person's go-ahead.
@@ -202,7 +199,7 @@ path is unchanged) and its own multi-threaded CPU kernels (`sam2_kernels.rs`). I
   selections instead of the photo analysis. It is the person's choice: the AI Models dialog's
   "Sky, Landscape and People masks use" control, or `ai.models.setSceneModel {"model": "analysis" | "eomt"}`
   (saved in `ai-models.json`). The default stays the photo analysis; EoMT is used only once it is chosen
-  and installed (`ai.models.download {"id": "scene"}`, mirrors via `<PREFIX>_SCENE_MIRRORS`). It runs
+  and installed (`ai.models.download {"id": "scene"}`, mirrors via `CHROMAFORGE_SCENE_MIRRORS`). It runs
   once per photo at 640 px, with an activity row; a failure falls back to the analysis. Embedded
   sky mattes (HEIC) still win over it. The model was trained on COCO, whose annotations are
   CC BY 4.0: the dialog and `NOTICE` credit it (maintainer decision 2026-11-03). Switching
@@ -218,9 +215,9 @@ path is unchanged) and its own multi-threaded CPU kernels (`sam2_kernels.rs`). I
 
 Tests: `cargo test -p lcc-segment` (kernels against candle, preprocessing, the registry);
 `tests/sam2_reference.rs` compares against Hugging Face `transformers` stage by stage when
-`<PREFIX>_SAM2_DIR` and `<PREFIX>_SAM2_REF` are set (skipped otherwise). `tests/scene_reference.rs`
-runs the real EoMT weights (`<PREFIX>_SCENE_DIR`): sky above a drawn meadow, and damaged copies of
-the checkpoint as errors, not panics; with `<PREFIX>_SCENE_REF` also the stage-by-stage comparison.
+`CHROMAFORGE_SAM2_DIR` and `CHROMAFORGE_SAM2_REF` are set (skipped otherwise). `tests/scene_reference.rs`
+runs the real EoMT weights (`CHROMAFORGE_SCENE_DIR`): sky above a drawn meadow, and damaged copies of
+the checkpoint as errors, not panics; with `CHROMAFORGE_SCENE_REF` also the stage-by-stage comparison.
 
 ## Remote Metal inference
 
@@ -230,17 +227,17 @@ as described below, then run:
 
 ```sh
 cargo build --release --locked -p lcc-segment --bin sam3-worker
-export <PREFIX>_SAM3_WORKER_TOKEN="$(openssl rand -hex 16)"   # or any secret of 16+ characters
-target/release/sam3-worker "$HOME/Library/Application Support/<settings_dir>/models/sam3" 127.0.0.1:8793
+export CHROMAFORGE_SAM3_WORKER_TOKEN="$(openssl rand -hex 16)"   # or any secret of 16+ characters
+target/release/sam3-worker "$HOME/Library/Application Support/Chromaforge/models/sam3" 127.0.0.1:8793
 ```
 
-Without `<PREFIX>_SAM3_WORKER_TOKEN` the worker makes up a token for the run and prints it. On the
+Without `CHROMAFORGE_SAM3_WORKER_TOKEN` the worker makes up a token for the run and prints it. On the
 editing computer, start an SSH tunnel in one terminal and the app in another, with the same
 token:
 
 ```sh
 ssh -N -T -o ExitOnForwardFailure=yes -L 127.0.0.1:8793:127.0.0.1:8793 user@your-mac
-<PREFIX>_SAM3_WORKER_TOKEN=<the token> <PREFIX>_SAM3_REMOTE=127.0.0.1:8793 <binary>
+CHROMAFORGE_SAM3_WORKER_TOKEN=<the token> CHROMAFORGE_SAM3_REMOTE=127.0.0.1:8793 chromaforge
 ```
 
 Object clicks, Describe prompts, and detail refinement use the remote worker. Only the
@@ -260,7 +257,7 @@ the token as private as an SSH key; don't expose the worker through a public pro
 
 No local weights are required in remote mode. An unavailable worker produces an explicit
 error, not a silent CPU fallback. Restore the tunnel and retry. Unset
-`<PREFIX>_SAM3_REMOTE` to use the local model again. This offloads segmentation only,
+`CHROMAFORGE_SAM3_REMOTE` to use the local model again. This offloads segmentation only,
 not RAW development, denoising, or upscaling. The model licence below still applies.
 
 ## Getting the model
@@ -282,7 +279,7 @@ when complete and verified — `model.safetensors` must have the exact size and 
 official checkpoint; a file that doesn't match is deleted, never used. If no location works, the
 dialog says why and the app carries on without the model.
 
-Agents and scripts use the same commands (control channel, `<cli> mcp --connect`):
+Agents and scripts use the same commands (control channel, `chromaforge-cli mcp --connect`):
 `segment.model.status`, `segment.model.download {"acknowledged": true}` (refused without the
 explicit `acknowledged`: pass it only after the user agreed to the download and the licence),
 `segment.model.cancel`.
@@ -292,14 +289,14 @@ explicit `acknowledged`: pass it only after the user agreed to the download and 
 The model is fetched from an ordered list of mirrors: base URLs where `<base>/model.safetensors`,
 `<base>/vocab.json` and `<base>/merges.txt` live. The list is, in order:
 
-1. `<PREFIX>_SAM3_MIRRORS` (environment variable; URLs separated by commas or spaces);
+1. `CHROMAFORGE_SAM3_MIRRORS` (environment variable; URLs separated by commas or spaces);
 2. the file `models/sam3-mirrors.txt` in the app's settings folder (one URL per line, `#`
-   comments) — `~/Library/Application Support/<settings_dir>/` (macOS), `%APPDATA%\<settings_dir>\`
-   (Windows), `~/.config/<settings_dir>/` (Linux);
+   comments) — `~/Library/Application Support/Chromaforge/` (macOS), `%APPDATA%\Chromaforge\`
+   (Windows), `~/.config/Chromaforge/` (Linux);
 3. the built-in list, `DEFAULT_MIRRORS` in `crates/segment/src/fetch/mod.rs`.
 
 A mirror can also be a **local folder** holding the three files: an absolute path or a
-`file://` URL (`<PREFIX>_SAM3_MIRRORS=/data/sam3` or `file:///data/sam3`; on Windows
+`file://` URL (`CHROMAFORGE_SAM3_MIRRORS=/data/sam3` or `file:///data/sam3`; on Windows
 `file:///C:/data/sam3`). The files are copied into the model folder with the same checks as a
 download (exact size and SHA-256, `.part` file, progress in the activity stack, cancellable); a
 copy that doesn't match is deleted. Use this when you already have the checkpoint (for example
@@ -316,11 +313,11 @@ licence there, wait for approval and download with their own token). Someone wit
 use it as their mirror:
 
 ```sh
-<PREFIX>_SAM3_MIRRORS=https://huggingface.co/facebook/sam3/resolve/main \
-<PREFIX>_SAM3_TOKEN=hf_... <binary>
+CHROMAFORGE_SAM3_MIRRORS=https://huggingface.co/facebook/sam3/resolve/main \
+CHROMAFORGE_SAM3_TOKEN=hf_... chromaforge
 ```
 
-(`<PREFIX>_SAM3_TOKEN` is sent as a bearer token only over https, and only to the mirror's own
+(`CHROMAFORGE_SAM3_TOKEN` is sent as a bearer token only over https, and only to the mirror's own
 host — not to the storage host it redirects to.)
 
 The download is plain HTTP/1.1 over TLS in pure Rust (rustls with the RustCrypto provider and
@@ -330,7 +327,7 @@ the Mozilla root certificates; no OpenSSL, `ring` or `aws-lc`, nothing compiled 
 ### By hand
 
 Put `model.safetensors`, `vocab.json` and `merges.txt` from `facebook/sam3` in the model folder:
-`models/sam3/` in the settings folder above, or the folder `<PREFIX>_SAM3_DIR` names. It must be
+`models/sam3/` in the settings folder above, or the folder `CHROMAFORGE_SAM3_DIR` names. It must be
 the Hugging Face format (3,439,938,512 bytes): `sam3.safetensors` from community mirrors, renamed, is
 Meta's original checkpoint, and the app says so instead of loading it. Developers
 can use the installer scripts, which download from Hugging Face with your token and verify the
@@ -347,8 +344,8 @@ $env:HF_TOKEN = "hf_..."; .\tools\install-sam3.ps1   # Windows
 
 ## Licence of the model
 
-The app's code is MIT; `crates/segment` (a port of Apache-2.0 code) is
-Apache-2.0. **The SAM 3 weights are neither**: they are Meta's, released under the **SAM
+The app's own code is GPL-3.0-or-later; `crates/segment` is licensed under GPL-3.0-or-later OR
+Apache-2.0, not MIT. **The SAM 3 weights are neither**: they are Meta's, released under the **SAM
 License** (<https://github.com/facebookresearch/sam3/blob/main/LICENSE>), a custom licence that
 is not an OSI open-source licence. It grants a non-exclusive, worldwide, non-transferable,
 royalty-free licence to use, reproduce, distribute, copy, modify and create derivative works of
@@ -405,7 +402,7 @@ the mask is made without the model. Without the model, the AI kinds fail with an
 In the desktop app the commands don't wait for the model: `mask.objectPoint` returns
 `{pending: true}` and the selection is applied when it's computed (one undo step per settled
 selection); `mask.add {kind: "prompt"}` returns `{pending: true}` and the mask appears when
-something is found (or a message says nothing was). `<cli>` and the headless MCP server
+something is found (or a message says nothing was). `chromaforge-cli` and the headless MCP server
 wait and return the result (when built with the `sam` feature; the default CLI has no AI masks).
 
 ## Implementation notes
@@ -427,10 +424,10 @@ wait and return the result (when built with the `sam` feature; the default CLI h
   error and the model is reloaded on the next request; busy counters are reset by drop guards.
 - GPU fallback (issue #1974): a job that fails on the GPU (a panic or a candle error, e.g. an
   AMD GPU in an Intel Mac whose Metal compiler crashes on a matmul kernel) frees the model and runs
-  once more on the CPU. If that works, the model stays on the CPU until <app> restarts and
+  once more on the CPU. If that works, the model stays on the CPU until Chromaforge restarts and
   the user is told once ("The GPU couldn't run the AI mask model…"); if the CPU fails too, the
   error is reported and the next job tries the GPU again. Missing or damaged model files and
-  remote-worker errors are not retried. `<PREFIX>_GPU=0` or `<PREFIX>_GPU_BACKEND=off` keep
+  remote-worker errors are not retried. `CHROMAFORGE_GPU=0` or `CHROMAFORGE_GPU_BACKEND=off` keep
   the model on the CPU from the start.
 - Hostile documents: a selection keeps at most 4 detail patches (when read and when rendered),
   each at most 1024² logits; more than 64 clicks are never sent to the model.
@@ -458,5 +455,5 @@ wait and return the result (when built with the `sam` feature; the default CLI h
 ```sh
 python3 -m venv .venv-sam3 && .venv-sam3/bin/pip install -r tools/requirements-sam3-reference.txt
 .venv-sam3/bin/python tools/sam3_reference.py photo.jpg ref.safetensors
-<PREFIX>_SAM3_DIR=<model dir> <PREFIX>_SAM3_REF=ref.safetensors cargo test -p lcc-segment --release -- --nocapture
+CHROMAFORGE_SAM3_DIR=<model dir> CHROMAFORGE_SAM3_REF=ref.safetensors cargo test -p lcc-segment --release -- --nocapture
 ```

@@ -10,6 +10,7 @@ use lcc_engine::Session;
 use serde_json::json;
 
 use crate::headless::Headless;
+use crate::panels::grid::vertical_neighbor;
 use crate::state::ViewMode;
 use crate::{LccApp, Services};
 
@@ -641,4 +642,130 @@ fn panel_resizes_and_filter_toggles_keep_the_selected_photo_in_place() {
         let now = y(&h).unwrap_or_else(|| panic!("filter bar: photo scrolled away, grid at {:?}", h.app.grid_scroll));
         assert!((now - before).abs() < 2.0, "filter bar: moved from {before} to {now}");
     }
+}
+
+/// Shift+↑ / Shift+↓ in the top or bottom row extend the selection toward the ends of the view, the way
+/// Shift+← / Shift+→ do; away from those rows they still run to the cell above / below (B-F3A3).
+#[test]
+fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
+    let mut h = grid(ViewMode::PhotoGrid);
+    let vis = h.app.session.visible().to_vec();
+    let lay = h.app.caches.grid.laid_out().expect("grid laid out").clone();
+    let rows = lay.rows.clone();
+    assert!(rows.len() >= 3, "a grid of {N} photos has more than two rows, got {}", rows.len());
+    let top = rows[0].end - 1; // the last photo of the top row
+    let bottom = rows[rows.len() - 1].start; // the first photo of the bottom row
+    assert!(top >= 1 && bottom + 1 < vis.len(), "the top row has a photo before {top}, the bottom row one after {bottom}");
+    let shift = |h: &mut Headless, k: &str, cmd: bool| {
+        let r = h.request("ui.key", json!({"key": k, "shift": true, "cmd": cmd}), T);
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        h.settle(SETTLE);
+    };
+    // the selected photos and the active one, as a set
+    let sel = |h: &Headless| (h.app.session.selection.ids.clone(), h.app.session.selection.active);
+
+    // AC-1 (and AC-5 with Cmd): the top row, not the first photo: Shift+↑ adds the previous photo and makes it active
+    for cmd in [false, true] {
+        select(&mut h, vis[top]);
+        shift(&mut h, "ArrowUp", cmd);
+        let (ids, active) = sel(&h);
+        assert_eq!(active, Some(vis[top - 1]), "Shift+↑ in the top row (cmd {cmd}): the previous photo is active");
+        assert!(ids.len() == 2 && ids.contains(&vis[top]) && ids.contains(&vis[top - 1]), "Shift+↑ adds it (cmd {cmd}): {ids:?}");
+    }
+
+    // AC-2 (and AC-5 with Cmd): the bottom row, not the last photo: Shift+↓ adds the next photo and makes it active
+    for cmd in [false, true] {
+        select(&mut h, vis[bottom]);
+        shift(&mut h, "ArrowDown", cmd);
+        let (ids, active) = sel(&h);
+        assert_eq!(active, Some(vis[bottom + 1]), "Shift+↓ in the bottom row (cmd {cmd}): the next photo is active");
+        assert!(ids.len() == 2 && ids.contains(&vis[bottom]) && ids.contains(&vis[bottom + 1]), "Shift+↓ adds it (cmd {cmd}): {ids:?}");
+    }
+
+    // AC-5, Ctrl: the binding is Cmd+Shift on macOS and Ctrl+Shift elsewhere (egui's `command`), so Ctrl+Shift+↑
+    // extends the selection off macOS and does nothing on it
+    let mac = cfg!(target_os = "macos");
+    select(&mut h, vis[top]);
+    let r = h.request("ui.key", json!({"key": "ArrowUp", "shift": true, "ctrl": true, "cmd": !mac}), T);
+    assert_eq!(r["ok"], true, "Ctrl+Shift+↑: {r}");
+    h.settle(SETTLE);
+    if mac {
+        assert_eq!(sel(&h), (vec![vis[top]], Some(vis[top])), "Ctrl+Shift+↑ is not bound on macOS");
+    } else {
+        assert_eq!(sel(&h).1, Some(vis[top - 1]), "Ctrl+Shift+↑ in the top row extends like Cmd+Shift+↑");
+    }
+    select(&mut h, vis[bottom]);
+    let r = h.request("ui.key", json!({"key": "ArrowDown", "shift": true, "ctrl": true, "cmd": !mac}), T);
+    assert_eq!(r["ok"], true, "Ctrl+Shift+↓: {r}");
+    h.settle(SETTLE);
+    if mac {
+        assert_eq!(sel(&h), (vec![vis[bottom]], Some(vis[bottom])), "Ctrl+Shift+↓ is not bound on macOS");
+    } else {
+        assert_eq!(sel(&h).1, Some(vis[bottom + 1]), "Ctrl+Shift+↓ in the bottom row extends like Cmd+Shift+↓");
+    }
+
+    // AC-3: at the first photo Shift+↑ does nothing, and at the last photo Shift+↓ does nothing
+    select(&mut h, vis[0]);
+    shift(&mut h, "ArrowUp", false);
+    assert_eq!(sel(&h), (vec![vis[0]], Some(vis[0])), "Shift+↑ at the first photo of the view");
+    select(&mut h, *vis.last().expect("photos"));
+    shift(&mut h, "ArrowDown", false);
+    assert_eq!(sel(&h), (vec![*vis.last().expect("photos")], vis.last().copied()), "Shift+↓ at the last photo of the view");
+
+    // AC-4: away from the top and bottom rows, every photo up to the cell above / below joins the selection
+    let mid = rows[1].start;
+    let below = vertical_neighbor(&lay, mid, true).expect("a row below");
+    select(&mut h, vis[mid]);
+    shift(&mut h, "ArrowDown", false);
+    let (ids, active) = sel(&h);
+    assert_eq!(active, Some(vis[below]), "Shift+↓ from the second row reaches the cell below");
+    assert_eq!(ids.len(), below - mid + 1, "Shift+↓ selects every photo down to the cell below: {ids:?}");
+    let above = vertical_neighbor(&lay, mid, false).expect("a row above");
+    select(&mut h, vis[mid]);
+    shift(&mut h, "ArrowUp", false);
+    let (ids, active) = sel(&h);
+    assert_eq!(active, Some(vis[above]), "Shift+↑ from the second row reaches the cell above");
+    assert_eq!(ids.len(), mid - above + 1, "Shift+↑ selects every photo up to the cell above: {ids:?}");
+}
+
+/// F-66C0 (AC-1 to AC-5): with no photo active, ↑ selects the view's first photo and ↓ its last, each made active;
+/// with a photo selected the arrows step from it. Cmd+D leaves no active photo (B-C9D3), so that state is set here.
+#[test]
+fn arrows_with_no_photo_active_take_the_first_or_last_of_the_view() {
+    let mut h = grid(ViewMode::PhotoGrid);
+    let vis = h.app.session.visible().to_vec();
+    let (first, last) = (vis[0], *vis.last().unwrap());
+    let nothing = |h: &mut Headless| h.app.session.selection = lcc_engine::Selection { ids: vec![], active: None };
+    let key = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k}), T);
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        h.settle(SETTLE);
+    };
+
+    // AC-1: nothing selected, ↑ selects the first photo of the view and makes it active
+    nothing(&mut h);
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.session.selection.active, Some(first), "↑ with no photo: the first");
+    assert_eq!(h.app.session.selection.ids, vec![first]);
+
+    // AC-2: nothing selected, ↓ selects the last photo of the view and makes it active
+    nothing(&mut h);
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.session.selection.active, Some(last), "↓ with no photo: the last");
+    assert_eq!(h.app.session.selection.ids, vec![last]);
+
+    // AC-4: several photos selected but none active (the state Cmd+D leaves) acts the same
+    h.app.session.selection = lcc_engine::Selection { ids: vec![vis[5], vis[6]], active: None };
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.session.selection.active, Some(last), "↓ with no active photo: the last");
+    h.app.session.selection = lcc_engine::Selection { ids: vec![vis[5], vis[6]], active: None };
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.session.selection.active, Some(first), "↑ with no active photo: the first");
+
+    // AC-3: with a photo selected, ↓ moves from it to the cell below, not to an edge
+    select(&mut h, vis[10]);
+    key(&mut h, "ArrowDown");
+    let below = h.app.session.selection.active.expect("active");
+    assert!(below != vis[10] && below != first && below != last, "↓ steps from the active photo: {below:?}");
+    assert_eq!(h.app.session.selection.ids, vec![below]);
 }

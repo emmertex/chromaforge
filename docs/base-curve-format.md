@@ -10,8 +10,8 @@ base curve is the base tone itself.
 
 ## Where the files go
 
-- The folder `base-curves` inside the settings folder (`%APPDATA%\<app>\base-curves` on Windows;
-  `<exe folder>\<app>Data\base-curves` in a portable install), or the folder named by `<PREFIX>_BASE_CURVES`.
+- The folder `base-curves` inside the settings folder (`%APPDATA%\Chromaforge\base-curves` on Windows;
+  `<exe folder>\ChromaforgeData\base-curves` in a portable install), or the folder named by `CHROMAFORGE_BASE_CURVES`.
 - One curve per file, `<name>.json`. The photo stores the id `base:<name>` (the file name without `.json`).
 - Files over 1 MB, files that are not valid, and files with a newer format version are ignored with a warning. A
   photo whose selected curve is not in the folder keeps the id, renders with the default base tone and shows a
