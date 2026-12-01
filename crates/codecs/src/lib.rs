@@ -47,6 +47,7 @@ mod psd;
 mod sniff;
 pub mod space;
 mod tiff_codec;
+mod tiff_exif;
 pub mod video;
 mod webp;
 

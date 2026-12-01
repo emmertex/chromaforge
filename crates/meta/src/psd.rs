@@ -123,7 +123,7 @@ mod tests {
     }
 
     fn dated_image(version: u16) -> Vec<u8> {
-        let exif = crate::write_exif(&dated_metadata());
+        let exif = crate::write_exif(&dated_metadata()).unwrap();
         image(version, &[], &resource(1058, b"", &exif))
     }
 
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn psd_normalizes_the_optional_exif_resource_prefix() {
         let mut exif = b"Exif\0\0".to_vec();
-        exif.extend(crate::write_exif(&dated_metadata()));
+        exif.extend(crate::write_exif(&dated_metadata()).unwrap());
         let file = image(1, &[], &resource(1058, b"", &exif));
         assert_eq!(crate::extract(&file).capture_time, dated_metadata().capture_time);
     }
@@ -246,8 +246,8 @@ mod tests {
     fn try_extract_rejects_duplicate_psd_exif_and_xmp_resources() {
         let gps = dated_metadata();
         let no_gps = Metadata::default();
-        let gps_exif = crate::write_exif(&gps);
-        let no_gps_exif = crate::write_exif(&no_gps);
+        let gps_exif = crate::write_exif(&gps).unwrap();
+        let no_gps_exif = crate::write_exif(&no_gps).unwrap();
         let gps_xmp = crate::write_xmp(&gps, None);
         let no_gps_xmp = crate::write_xmp(&no_gps, None);
 
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn psd_skips_unknown_resources_with_pascal_name_and_payload_padding() {
-        let exif = crate::write_exif(&dated_metadata());
+        let exif = crate::write_exif(&dated_metadata()).unwrap();
         let mut resources = resource(4000, b"xy", &[1, 2, 3]);
         resources.extend(resource(1058, b"", &exif));
         let file = image(1, &[8, 7, 6], &resources);

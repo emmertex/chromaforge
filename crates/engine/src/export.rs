@@ -1873,7 +1873,7 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
     let img = finish_8bit(img, o);
     let space = o.effective_space();
     let profile = icc::write_named(named_space(space));
-    let exif = meta.map(lcc_meta::write_exif);
+    let exif = exif_block(meta)?;
     let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
     let meta = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
     // Opaque photo exports need no alpha channel (#1670). Keep real transparency for
@@ -1906,20 +1906,25 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
     r.map(|bytes| (bytes, None)).map_err(|e| e.to_string())
 }
 
-/// The warning for an AVIF file `name` written without metadata the policy included (`meta`): the AVIF writer embeds
-/// Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file. `None` for other formats, or
-/// when nothing was left out.
-fn avif_leaves_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
-    if o.format != ExportFormat::Avif {
-        return None;
-    }
-    let left = lcc_meta::exif_leaves_out(meta?);
-    (!left.is_empty()).then(|| {
-        format!(
-            "{name}: AVIF files hold no XMP metadata, so it was written without its {}; export as JPEG, TIFF, PNG, WebP or JPEG XL to keep them",
-            left.join(", ")
-        )
-    })
+/// The Exif block of `meta` for an encoder, or the export's error when it can't be serialised: a file is never written
+/// with an empty block in its place (FX-189).
+pub(crate) fn exif_block(meta: Option<&Metadata>) -> Result<Option<Vec<u8>>, String> {
+    meta.map(lcc_meta::write_exif)
+        .transpose()
+        .map_err(|e| format!("the photo's Exif metadata could not be written ({e}); export with Metadata set to None to leave it out"))
+}
+
+/// The warning for a file `name` written without metadata the policy included (`meta`), for the formats that can't hold
+/// all of it: AVIF embeds Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file;
+/// OpenEXR holds none ([`lcc_meta::metadata_fields`], FX-188). `None` for other formats, or when nothing was left out.
+fn metadata_left_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
+    let meta = meta?;
+    let (left, format, keep) = match o.format {
+        ExportFormat::Avif => (lcc_meta::exif_leaves_out(meta), "AVIF files hold no XMP metadata", "JPEG, TIFF, PNG, WebP or JPEG XL"),
+        ExportFormat::Exr => (lcc_meta::metadata_fields(meta), "OpenEXR files hold no metadata", "a 32-bit float TIFF (which keeps the HDR values)"),
+        _ => return None,
+    };
+    (!left.is_empty()).then(|| format!("{name}: {format}, so it was written without its {}; export as {keep} to keep them", left.join(", ")))
 }
 
 /// Apply the same file-size policy to ordinary JPEGs and complete HDR gain map JPEGs: `encode(q)`
@@ -2109,7 +2114,7 @@ fn encode_gain_map_file(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: O
             drop(sdr_lin);
             lap("gain map: compute", &mut t);
             let profile = icc::write_named(named_space(space));
-            let exif = meta.map(lcc_meta::write_exif);
+            let exif = exif_block(meta)?;
             let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
             let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
             let e = EncodeImage::rgba8(&base);
@@ -2156,7 +2161,7 @@ fn encode_gain_map_with_quality(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions,
     drop(sdr_lin);
     lap("gain map: compute", &mut t);
     let profile = icc::write_named(named_space(space));
-    let exif = meta.map(lcc_meta::write_exif);
+    let exif = exif_block(meta)?;
     let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
     let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
@@ -2265,7 +2270,7 @@ fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOpti
         DeepSamples::F32(_) => icc::write_matrix_trc(&img.space.rgb_space(), &lcc_codecs::Trc::Linear),
         DeepSamples::U16(_) => icc::write_named(named_space(img.space)),
     };
-    let exif = meta.map(lcc_meta::write_exif);
+    let exif = exif_block(meta)?;
     let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
     let meta = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
     let (w, h) = (img.width as u32, img.height as u32);
@@ -3131,7 +3136,7 @@ impl PreparedExport {
                 };
                 lap("encode", &mut t);
                 let mut warnings = r.warnings.clone();
-                warnings.extend(avif_leaves_out(&opts, meta.as_ref(), &file_name));
+                warnings.extend(metadata_left_out(&opts, meta.as_ref(), &file_name));
                 Ok(Exported {
                     file_name,
                     bytes,
@@ -5138,7 +5143,7 @@ mod tests {
         let logo = Rgba8::from_fn(40, 20, |x, _| if x < 20 { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
         for orientation in [2, 6] {
             let meta = Metadata { orientation: Some(lcc_geom::Orientation::from_exif(orientation)), ..Default::default() };
-            let exif = lcc_meta::write_exif(&meta);
+            let exif = lcc_meta::write_exif(&meta).unwrap();
             let bytes = lcc_codecs::encode_jpeg(
                 &EncodeImage::rgba8(&logo),
                 100,
@@ -5371,7 +5376,7 @@ mod tests {
             let props = lcc_meta::parse_xmp(&xmp).unwrap().properties;
             assert_eq!(props.get("photoshop:DateCreated"), Some(&vec![captured.to_string()]), "{xmp}");
             assert_eq!(props.contains_key("exif:DateTimeOriginal"), full, "{xmp}");
-            let exif = lcc_meta::read_exif(&lcc_meta::write_exif(&m));
+            let exif = lcc_meta::read_exif(&lcc_meta::write_exif(&m).unwrap());
             assert_eq!(exif.capture_time.is_some(), full, "{captured}: Exif dates");
             let jpg = encode_with_metadata(&test_image(), &ExportOptions::default(), Some(&m)).unwrap();
             assert_eq!(lcc_meta::extract(&jpg).capture_time.map(|d| d.to_iso()).as_deref(), Some(captured), "the exported file reads back as stated");

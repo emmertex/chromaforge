@@ -1,7 +1,8 @@
 //! JPEG XL encode via `jixel` (pure Rust, BSD-3-Clause OR Apache-2.0; native targets with the `jxl`
 //! feature: it spawns threads of its own). Lossy files are VarDCT in XYB, tagged with an enum colour
 //! encoding the decoder renders back to; lossless files are Modular and keep their samples as they
-//! are, tagged with the ICC profile when one is given. EXIF and XMP go in `Exif` / `xml ` boxes.
+//! are, tagged with the ICC profile when one is given (HDR ones with the PQ enum encoding, whatever profile is given).
+//! EXIF and XMP go in `Exif` / `xml ` boxes.
 
 use crate::encode::{EncodeImage, EncodeMeta};
 #[cfg(not(target_arch = "wasm32"))]
@@ -69,7 +70,7 @@ impl Default for JxlOptions {
 
 /// Encode JPEG XL from 8- or 16-bit samples (float samples only with [`JxlColour::Rec2020Pq`]).
 /// Gray is widened to RGB; alpha is kept only when some pixel is not opaque. The ICC profile in
-/// `meta` is embedded in lossless files (lossy ones carry the enum encoding of `o.colour`); `ppi`
+/// `meta` is embedded in lossless SDR files (lossy and HDR ones carry the enum encoding of `o.colour`); `ppi`
 /// has no place in the format. Returns [`Error::Encode`] on wasm32 or without the `jxl` feature.
 pub fn encode_jxl(img: &EncodeImage, o: &JxlOptions, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
@@ -271,7 +272,11 @@ fn run(px: &Pixels, w: usize, h: usize, o: &JxlOptions, meta: &EncodeMeta, gain:
     if let Some(gain) = gain {
         c = c.with_gain_map(gain);
     }
+    // An HDR file's samples are PQ (this encoder writes them so): it says so with the enum encoding, as a lossy one does.
+    // A profile handed in describes the samples it was made for (the float TIFF's linear one), not these, and jixel
+    // signals an ICC instead of the enum (FX-195).
     if o.lossless
+        && o.colour != JxlColour::Rec2020Pq
         && let Some(icc) = meta.icc
     {
         c = c.with_icc_profile(icc.to_vec());
