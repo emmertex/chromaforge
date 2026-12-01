@@ -278,8 +278,10 @@ pub enum Conflict {
     /// Add `-2`, `-3`, … to the name.
     #[default]
     Unique,
+    /// Replace a file from before the export; a name the export itself wrote gets a number.
     Overwrite,
-    /// Leave the existing file and skip the photo.
+    /// Leave the existing file and skip the photo; a name the export itself wrote gets a number (and is skipped
+    /// when a file from before has that one).
     Skip,
 }
 
@@ -3596,7 +3598,8 @@ fn exact_target_refusal(requested: &str, guard: &crate::originals::OriginalGuard
 /// Run prepared exports in order: pick each one's path, and hand the bytes (and sidecars) to
 /// `write`. `exists` tells whether a path is taken. The conflict policy applies to a file and its
 /// sidecars as one: with Unique both get the same free name, with Skip the photo is skipped when
-/// either is taken. A path that is a catalogued original (or its sidecar) is refused whatever the
+/// either is taken by a file from before the export (a name the batch itself wrote is numbered, as
+/// under Overwrite). A path that is a catalogued original (or its sidecar) is refused whatever the
 /// policy. `progress(done, next file)` is called before each photo; returning false cancels the
 /// rest. Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
 /// `{skipped: path}` or `{photo, file, error}`; with `stop_on_error` the first failure ends the batch and is
@@ -4411,12 +4414,12 @@ impl<'a> Placer<'a> {
         // `exists` looked): never replaced under Unique and Skip, see `write_new` below
         let appeared = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
         let busy = |main: &str| group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p));
-        let unique = || {
-            // keep the requested folder and basename, split as the sidecars' names are
-            let (folder, stem, ext) = split_file_name(&requested);
-            let name = |n: usize| ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
-            (2..1_000_000).map(name).find(|p| !busy(p)).ok_or_else(|| format!("{requested}: no free file name"))
-        };
+        // the requested name numbered `-2`, `-3`, …, keeping its folder and basename, split as the sidecars' names are
+        let (folder, stem, ext) = split_file_name(&requested);
+        let numbered = |n: usize| ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
+        let unique = || (2..1_000_000).map(numbered).find(|p| !busy(p)).ok_or_else(|| format!("{requested}: no free file name"));
+        // a file this run wrote has the name (or a sidecar's)
+        let ours = |main: &str| group(main).iter().any(|p| taken.contains(p));
         let path = if let Err(err) = refused {
             Err(err)
         } else if !busy(&requested) {
@@ -4425,8 +4428,19 @@ impl<'a> Placer<'a> {
             match o.conflict {
                 // Overwrite replaces files from earlier runs, never another photo of this
                 // same batch: a name already written by this batch gets the next free one
-                Conflict::Overwrite if group(&requested).iter().any(|p| taken.contains(p)) => unique(),
+                Conflict::Overwrite if ours(&requested) => unique(),
                 Conflict::Overwrite => Ok(requested.clone()),
+                // Skip skips for a file from before the export, never for one this run wrote: the photo takes
+                // the first number the run hasn't written either, and is skipped only when a file from before
+                // has that name, so running the export again skips it there (FX-190)
+                Conflict::Skip if ours(&requested) => match (2..1_000_000).map(numbered).find(|p| !ours(p)) {
+                    Some(p) if busy(&p) => {
+                        self.out.push(json!({"photo": photo.0, "skipped": p}));
+                        return Ok(());
+                    }
+                    Some(p) => Ok(p),
+                    None => Err(format!("{requested}: no free file name")),
+                },
                 Conflict::Skip => {
                     self.out.push(json!({"photo": photo.0, "skipped": requested}));
                     return Ok(());
