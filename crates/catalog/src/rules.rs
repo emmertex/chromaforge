@@ -86,6 +86,7 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("captureDate", "Capture Date", Kind::Date),
     ("importDate", "Import Date", Kind::Date),
     ("editDate", "Edit Date", Kind::Date),
+    ("lastExported", "Last Exported", Kind::Date),
     ("captureMonth", "Capture Month", Kind::Number),
     ("captureDay", "Capture Day", Kind::Number),
     // Keywords & People
@@ -98,6 +99,10 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("title", "Title", Kind::Text),
     ("caption", "Caption", Kind::Text),
     ("altText", "Alt Text", Kind::Text),
+    ("extendedDescription", "Extended Description", Kind::Text),
+    ("labelText", "Label Text", Kind::Text),
+    ("iptcText", "Any Searchable IPTC", Kind::Text),
+    ("exifText", "Any Searchable EXIF", Kind::Text),
     ("creator", "Creator", Kind::Text),
     ("copyright", "Copyright", Kind::Text),
     ("usageTerms", "Rights Usage Terms", Kind::Text),
@@ -134,6 +139,8 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     // Develop
     ("edited", "Has Edits", Kind::Bool),
     ("cropped", "Cropped", Kind::Bool),
+    ("hasSnapshots", "Has Snapshots", Kind::Bool),
+    ("smartPreview", "Has Smart Preview", Kind::Bool),
     ("treatment", "Treatment", Kind::Choice(&[("color", "In Color"), ("monochrome", "Black & White")])),
     ("processVersion", "Process Version", Kind::Number),
     ("vignettingReference", "Vignetting Reference", Kind::Choice(&[("reference", "Reference"), ("none", "Not a Reference")])),
@@ -162,13 +169,28 @@ pub const TOP_LEVEL_FIELDS: &[&str] = &["rating", "flag", "label", "text"];
 pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ("Source", &["album", "virtualCopy", "copyName", "stacked", "immich"]),
     ("File", &["fileName", "extension", "filePath", "folder", "kind", "format", "duration", "fileSize", "sameContent"]),
-    ("Date", &["captureDate", "importDate", "editDate", "captureMonth", "captureDay"]),
+    ("Date", &["captureDate", "importDate", "editDate", "lastExported", "captureMonth", "captureDay"]),
     ("Keywords & People", &["keywords", "keywordCount", "person", "personCount", "faceCount"]),
-    ("Description", &["title", "caption", "altText", "creator", "copyright", "usageTerms", "copyrightStatus"]),
+    (
+        "Description",
+        &[
+            "title",
+            "caption",
+            "altText",
+            "extendedDescription",
+            "labelText",
+            "iptcText",
+            "exifText",
+            "creator",
+            "copyright",
+            "usageTerms",
+            "copyrightStatus",
+        ],
+    ),
     ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso", "flash", "exposureBias", "cameraSerial"]),
     ("Location", &["location", "sublocation", "city", "state", "country", "countryCode", "hasGps"]),
     ("Size", &["longEdge", "shortEdge", "width", "height", "aspect", "megapixels"]),
-    ("Develop", &["edited", "cropped", "treatment", "processVersion", "vignettingReference"]),
+    ("Develop", &["edited", "cropped", "hasSnapshots", "smartPreview", "treatment", "processVersion", "vignettingReference"]),
     ("Assisted Culling", &["sharpness", "bestOfGroup", "clipped", "eyesOpen", "aesthetic", "cullScore", "suggestedStars"]),
     ("Image Quality", &["qualityScore", "qualitySharpness", "qualityNoise", "qualityExposure", "qualityCompression", "qualityVerdict"]),
 ];
@@ -839,6 +861,37 @@ pub(crate) fn rule_text_of(p: &Photo) -> String {
     .to_lowercase()
 }
 
+/// The IPTC fields of `p` joined, for Any Searchable IPTC.
+fn iptc_text_of(p: &Photo) -> String {
+    let m = &p.meta;
+    [
+        m.title.as_str(),
+        &m.caption,
+        &m.headline,
+        &m.extended_description,
+        &m.alt_text,
+        &m.creator,
+        &m.copyright,
+        &m.usage_terms,
+        &m.location,
+        &m.city,
+        &m.state,
+        &m.country,
+        &m.country_code,
+        &m.category,
+        &m.supplemental_categories.join(" "),
+        &m.subject_code.join(" "),
+        &m.keywords.join(" "),
+    ]
+    .join(" ")
+}
+
+/// The EXIF fields of `p` joined, for Any Searchable EXIF.
+fn exif_text_of(p: &Photo) -> String {
+    let m = &p.meta;
+    [m.camera.as_str(), &m.lens, &m.camera_serial].join(" ")
+}
+
 fn text_op(op: &str, have: &str, want: &str) -> bool {
     text_op_lowered(op, &have.trim().to_lowercase(), want)
 }
@@ -1098,6 +1151,13 @@ impl Rule {
             "title" => text(&m.title),
             "caption" => text(&m.caption),
             "altText" => text(&m.alt_text),
+            "extendedDescription" => text(&m.extended_description),
+            // the standard name (`red`), not a name the person gave the label
+            "labelText" => text(p.label.map_or("", label_colour)),
+            "iptcText" => text(&iptc_text_of(p)),
+            "exifText" => text(&exif_text_of(p)),
+            "hasSnapshots" => yes(p.versions.iter().any(|v| !v.auto)),
+            "smartPreview" => yes(cat.has_smart_preview(p.id)),
             "city" => text(&m.city),
             "state" => text(&m.state),
             "country" => text(&m.country),
@@ -1134,6 +1194,11 @@ impl Rule {
             "captureDate" => date_op(op, p.captured.as_deref().map(crate::dates::capture_start).as_deref(), value),
             "importDate" => date_op(op, Some(&p.imported), value),
             "editDate" => date_op(op, p.edited.as_deref(), value),
+            // a photo never exported (or reset) has no date, so no date rule matches it, "isn't in the last" included
+            "lastExported" => match p.exported.as_deref() {
+                Some(at) => date_op(op, Some(at), value),
+                None => op == "isEmpty",
+            },
             // the month and the day of the month a photo was taken, whatever the year (issue #1135: "on this day")
             "captureMonth" => num_op(op, capture_part(p, 5..7), value),
             "captureDay" => num_op(op, capture_part(p, 8..10), value),
@@ -1664,6 +1729,56 @@ mod tests {
         p.meta.shutter = "2\"".into();
         assert!(m(&p, "gte", json!("1")) && m(&p, "is", json!(2)));
         assert_eq!(field_group("shutterSpeed"), Some("Camera Info"));
+    }
+
+    /// The status and metadata fields (Has Snapshots, Has Smart Preview, Label Text, Extended Description, Any
+    /// Searchable IPTC / EXIF, Last Exported).
+    #[test]
+    fn status_and_metadata_fields() {
+        let mut cat = Catalog::new();
+        let mut p = photo(1);
+        p.label = None;
+        let one = |cat: &Catalog, p: &Photo, field: &str, op: &str, value: serde_json::Value| {
+            rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, cat)
+        };
+        // Has Snapshots counts the versions a person saved, not the ones Cf made by itself
+        let version = |auto| crate::Version { name: "v".into(), created: "2026-11-01T10:00:00".into(), settings: Default::default(), auto };
+        assert!(one(&cat, &p, "hasSnapshots", "is", json!(false)) && !one(&cat, &p, "hasSnapshots", "is", json!(true)));
+        p.versions.push(version(true));
+        assert!(!one(&cat, &p, "hasSnapshots", "is", json!(true)), "an automatic version is no snapshot");
+        p.versions.push(version(false));
+        assert!(one(&cat, &p, "hasSnapshots", "is", json!(true)) && !one(&cat, &p, "hasSnapshots", "is", json!(false)));
+        // Has Smart Preview follows what the engine last listed
+        assert!(one(&cat, &p, "smartPreview", "is", json!(false)), "nothing listed yet");
+        cat.set_smart_previews([p.id].into_iter().collect());
+        assert!(one(&cat, &p, "smartPreview", "is", json!(true)) && !one(&cat, &p, "smartPreview", "is", json!(false)));
+        assert!(!one(&cat, &photo(2), "smartPreview", "is", json!(true)), "only the listed photos");
+        // Label Text is the standard name, whatever the label was renamed to; empty with no label
+        assert!(one(&cat, &p, "labelText", "isEmpty", json!(null)));
+        p.label = Some(crate::ColorLabel::Red);
+        cat.apply(crate::Op::SetLabelName { label: crate::ColorLabel::Red, name: Some("Hero".into()) }).unwrap();
+        assert!(one(&cat, &p, "labelText", "is", json!("Red")) && !one(&cat, &p, "labelText", "is", json!("Hero")));
+        assert!(one(&cat, &p, "labelText", "isNotEmpty", json!(null)) && one(&cat, &p, "labelText", "isNot", json!("Blue")));
+        // Extended Description, and the searches over the IPTC and the EXIF fields
+        p.meta.extended_description = "A long walk at dusk".into();
+        p.meta.camera = "Canon EOS R8".into();
+        p.meta.caption = "Sunset over the bay".into();
+        assert!(one(&cat, &p, "extendedDescription", "contains", json!("dusk")));
+        assert!(one(&cat, &p, "iptcText", "contains", json!("sunset")) && !one(&cat, &p, "iptcText", "contains", json!("canon")));
+        assert!(one(&cat, &p, "exifText", "contains", json!("canon eos")) && !one(&cat, &p, "exifText", "contains", json!("sunset")));
+        // Last Exported matches by date, and a photo never exported (or reset) matches no date rule
+        let at = |p: &Photo, op: &str, value: serde_json::Value| one(&cat, p, "lastExported", op, value);
+        for (op, value) in
+            [("is", json!("2026-11-10")), ("inLast", json!(1)), ("notInLast", json!(1)), ("before", json!("2030-01-01")), ("today", json!(null))]
+        {
+            assert!(!at(&p, op, value.clone()), "never exported: {op}");
+        }
+        assert!(at(&p, "isEmpty", json!(null)));
+        p.exported = Some("2026-11-10T08:00:00".into());
+        assert!(at(&p, "is", json!("2026-11-10")) && at(&p, "after", json!("2026-11-01")) && at(&p, "before", json!("2026-12-01")));
+        assert!(at(&p, "between", json!(["2026-11-01", "2026-11-30"])) && !at(&p, "after", json!("2026-11-10")) && !at(&p, "isEmpty", json!(null)));
+        assert_eq!(field_group("lastExported"), Some("Date"));
+        assert_eq!(field_group("hasSnapshots"), Some("Develop"));
     }
 
     #[test]
