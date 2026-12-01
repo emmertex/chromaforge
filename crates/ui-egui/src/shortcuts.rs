@@ -1287,7 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn select_none_stays_cleared_while_the_view_settles() {
+    fn select_none_stays_cleared_across_settled_frames() {
         let mut h = library();
         h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
         select_none_chord(&mut h);
