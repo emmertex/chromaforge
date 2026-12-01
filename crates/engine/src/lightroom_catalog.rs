@@ -1641,12 +1641,14 @@ pub(crate) fn ensure_read_active(cancel: &AtomicBool) -> Result<(), String> {
 /// counted. When the newest step doesn't match `current` (Lightroom records the state after the
 /// last step separately), a final "Lightroom catalog" entry holds it, so History ends where the
 /// photo is. A step whose settings the develop engine rejects is skipped and counted the same way.
+/// Past [`lcc_catalog::HISTORY_LIMIT`] the oldest entries are left out; the third value counts them,
+/// so the caller can say so (the report's `historySteps` counts only what was kept).
 fn history_steps(
     rows: &[Row],
     base: &Arc<lcc_develop::DevelopSettings>,
     current: &Arc<lcc_develop::DevelopSettings>,
     map: impl Fn(&str) -> Result<(Value, Vec<String>), String>,
-) -> (Vec<lcc_catalog::HistoryStep>, usize) {
+) -> (Vec<lcc_catalog::HistoryStep>, usize, usize) {
     let rows: Vec<&Row> = rows.iter().filter(|r| !r.contains_key(OVER_DECODE_BUDGET)).collect();
     let mut ordered: Vec<&Row> = rows.iter().copied().filter(|r| !text(r, "text").is_empty()).collect();
     let skipped_empty = rows.len() - ordered.len();
@@ -1673,11 +1675,9 @@ fn history_steps(
     if !steps.is_empty() && steps.last().is_some_and(|l| l.settings != *current) {
         steps.push(lcc_catalog::HistoryStep { label: "Lightroom catalog".into(), settings: current.clone(), batch: None });
     }
-    if steps.len() > lcc_catalog::HISTORY_LIMIT {
-        let n = steps.len() - lcc_catalog::HISTORY_LIMIT;
-        steps.drain(..n);
-    }
-    (steps, skipped)
+    let left_out = steps.len().saturating_sub(lcc_catalog::HISTORY_LIMIT);
+    steps.drain(..left_out);
+    (steps, skipped, left_out)
 }
 
 /// Lightroom's snapshots (named full settings tables) → Versions, in Lightroom's order (by
@@ -2365,10 +2365,18 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 }
                 Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
             }
-            let (steps, skipped) = history_steps(&src.history, &base, &p.develop, |t| mapped_settings(t, target, aspect, orientation, stored_aspect));
+            let (steps, skipped, left_out) =
+                history_steps(&src.history, &base, &p.develop, |t| mapped_settings(t, target, aspect, orientation, stored_aspect));
             if skipped > 0 {
                 warnings
                     .push(format!("image {}: {skipped} Lightroom history step(s) could not be read or applied; left out of History", src.source_id));
+            }
+            if left_out > 0 {
+                warnings.push(format!(
+                    "image {}: History keeps the newest {} steps; the oldest {left_out} Lightroom step(s) were left out",
+                    src.source_id,
+                    lcc_catalog::HISTORY_LIMIT
+                ));
             }
             if !steps.is_empty() {
                 history_imported += steps.len();
@@ -3338,10 +3346,67 @@ pub(crate) mod tests {
         let steps = (1..=4).map(|id| fixture::history_step(id, 1, id as f64, "Step", Field::Blob(fixture::compressed(&big)))).collect();
         let (rows, _) = steps_within_one_mib("history-budget-count", steps);
         let base = Arc::new(lcc_develop::DevelopSettings::default());
-        let (history, skipped) = history_steps(&rows, &base, &base, |_| Ok((json!({}), Vec::new())));
+        let (history, skipped, _) = history_steps(&rows, &base, &base, |_| Ok((json!({}), Vec::new())));
         assert_eq!((history.len(), skipped), (2, 0), "the two steps within the budget import; the rest aren't unreadable");
         let (versions, skipped) = snapshot_versions(&rows, &base, "now", |_| Ok((json!({}), Vec::new())));
         assert_eq!((versions.len(), skipped), (2, 0), "the same for snapshots");
+    }
+
+    /// `n` readable history rows, oldest first, named `Step 0`..
+    fn numbered_steps(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| {
+                serde_json::from_value(json!({"id_local": i + 10, "name": format!("Step {i}"), "dateCreated": i as f64, "text": format!("step {i}")}))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// History keeps the newest `HISTORY_LIMIT` entries and counts the ones it leaves out, so the import can say so
+    /// (FX-17): at the limit nothing is left out, one past it leaves out exactly the oldest one.
+    #[test]
+    fn history_past_the_limit_is_counted_and_keeps_the_newest() {
+        let limit = lcc_catalog::HISTORY_LIMIT;
+        let base = Arc::new(lcc_develop::DevelopSettings::default());
+        let same = |_: &str| Ok((json!({}), Vec::new()));
+        for (rows, kept, left_out) in [(limit - 1, limit - 1, 0), (limit, limit, 0), (limit + 1, limit, 1), (limit + 50, limit, 50)] {
+            let (steps, skipped, out) = history_steps(&numbered_steps(rows), &base, &base, same);
+            assert_eq!((steps.len(), skipped, out), (kept, 0, left_out), "{rows} rows");
+            assert_eq!(steps.first().map(|s| s.label.clone()), Some(format!("Step {left_out}")), "the oldest go first ({rows} rows)");
+        }
+        // the final "Lightroom catalog" entry takes a slot too, and is never the one left out
+        let current = Arc::new(lcc_develop::apply_partial(&base, &json!({"light": {"exposure": 1.0}}), 1.0));
+        let (steps, _, out) = history_steps(&numbered_steps(limit), &base, &current, same);
+        assert_eq!((steps.len(), out), (limit, 1));
+        assert_eq!(steps.last().map(|s| s.label.as_str()), Some("Lightroom catalog"));
+    }
+
+    /// A photo with more Lightroom steps than History keeps imports the newest ones and says how many oldest ones were
+    /// left out; the report counts only what was kept. At exactly the limit nothing is left out or warned about (FX-17).
+    /// (In memory: the SQLite fixture writes one page per table, too small for 250 steps.)
+    #[test]
+    fn history_past_the_limit_is_reported_when_imported() {
+        let limit = lcc_catalog::HISTORY_LIMIT;
+        for (older, left_out) in [(limit - 1, 0), (limit + 49, 50)] {
+            let mut data = sample();
+            data.photos.retain(|p| p.source_id == 1);
+            let current = data.photos[0].settings.clone();
+            let mut history: Vec<Row> = (0..older)
+                .map(|i| row(json!({"id_local": i + 10, "name": format!("Step {i}"), "dateCreated": i as f64, "text": "s = { Exposure2012 = 0.5 }"})))
+                .collect();
+            history.push(row(json!({"id_local": 5000, "name": "Last", "dateCreated": 5000.0, "text": current})));
+            data.photos[0].history = history;
+            let mut s = crate::Session::new();
+            let r = apply(&mut s, data, false).unwrap();
+            let photo = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+            assert_eq!(photo.history.len(), limit, "{older} older steps: {r}");
+            assert_eq!(photo.history.first().map(|h| h.label.clone()), Some(format!("Step {left_out}")), "the oldest go first");
+            assert_eq!(photo.history.last().map(|h| h.label.as_str()), Some("Last"), "History still ends where the photo is");
+            assert_eq!(r["historySteps"], json!(limit), "{r}");
+            let warned: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("left out")).collect();
+            let expected = format!("image 1: History keeps the newest {limit} steps; the oldest {left_out} Lightroom step(s) were left out");
+            assert_eq!(warned, if left_out == 0 { vec![] } else { vec![expected.as_str()] }, "{r}");
+        }
     }
 
     /// A step or snapshot whose mapped settings the develop engine rejects is skipped and counted, not imported as a
@@ -3351,13 +3416,8 @@ pub(crate) mod tests {
         let base = Arc::new(lcc_develop::DevelopSettings::default());
         let map =
             |t: &str| Ok((if t == "step 1" { json!({"light": {"exposure": "bright"}}) } else { json!({"light": {"exposure": 0.5}}) }, Vec::new()));
-        let rows: Vec<Row> = (0..3)
-            .map(|i| {
-                serde_json::from_value(json!({"id_local": i + 10, "name": format!("Step {i}"), "dateCreated": i as f64, "text": format!("step {i}")}))
-                    .unwrap()
-            })
-            .collect();
-        let (steps, skipped) = history_steps(&rows, &base, &base, map);
+        let rows = numbered_steps(3);
+        let (steps, skipped, _) = history_steps(&rows, &base, &base, map);
         let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(skipped, 1);
         assert!(!labels.contains(&"Step 1"), "{labels:?}");
