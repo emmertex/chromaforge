@@ -2702,6 +2702,10 @@ fn prepare_as(
         let (nw, nh) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
         let label = p.file_name.clone();
+        // a WebP side past the format's limit fails after the whole render: refuse before it (FX-226)
+        if let Some(why) = webp_size_refusal(o, (w, h)) {
+            return Err(format!("{label}: {why}"));
+        }
         let meta = export_metadata(p, &session.catalog, o);
         let gain_map = o.gain_map();
         // (HDR files are written without alpha: their transparent areas stay on white)
@@ -2792,6 +2796,21 @@ fn original_folder(source: &lcc_catalog::Source) -> Option<String> {
     }
     let dir = std::path::Path::new(path).parent()?.to_string_lossy().to_string();
     (!dir.is_empty()).then_some(dir)
+}
+
+/// Why a WebP export (`o`) of `out` pixels can't be written, if it can't: a side past the format's limit
+/// (16,383 px for lossy WebP, 16,384 for lossless). Other formats have none here.
+fn webp_size_refusal(o: &ExportOptions, out: (usize, usize)) -> Option<String> {
+    if o.format != ExportFormat::Webp {
+        return None;
+    }
+    let max = lcc_codecs::webp_max_side(o.webp_lossy());
+    (out.0.max(out.1) > max as usize).then(|| {
+        format!(
+            "WebP files are at most {max} pixels a side and this export would be {} × {}; choose a smaller size (Resize to) or another format",
+            out.0, out.1
+        )
+    })
 }
 
 /// Why an export of `out` pixels (`w`, `h`), from a photo of `native_px` pixels at its own size,
@@ -5976,6 +5995,28 @@ mod tests {
         assert!(subfolder_problem(&"a".repeat(max + 1)).is_some_and(|w| w.contains("255")), "one byte over");
         assert!(subfolder_problem(&format!("{}é", "a".repeat(max - 1))).is_some(), "é straddles the limit: 256 bytes");
         assert_eq!(subfolder_problem(&format!("{}é", "a".repeat(max - 2))), None, "é ends at the limit");
+    }
+
+    /// A WebP export past the format's side limit is refused before anything is rendered (FX-226): at the limit,
+    /// one pixel below, one above, on either side, for lossy (16,383) and lossless (16,384) files, and never for
+    /// another format.
+    #[test]
+    fn a_webp_past_its_side_limit_is_refused_before_rendering() {
+        let o = |format, webp_lossless| ExportOptions { format, webp_lossless, ..Default::default() };
+        for (lossless, max) in [(true, 16_384usize), (false, if lcc_codecs::WEBP_LOSSY { 16_383 } else { 16_384 })] {
+            let webp = o(ExportFormat::Webp, lossless);
+            assert_eq!(webp_size_refusal(&webp, (max, 100)), None, "lossless {lossless}: at the limit");
+            assert_eq!(webp_size_refusal(&webp, (max - 1, max - 1)), None, "one below");
+            for size in [(max + 1, 100), (100, max + 1), (max + 1, max + 1)] {
+                let why = webp_size_refusal(&webp, size).unwrap_or_default();
+                assert!(why.contains(&max.to_string()) && why.contains(&format!("{} × {}", size.0, size.1)), "{size:?}: {why:?}");
+            }
+        }
+        assert_eq!(lcc_codecs::webp_max_side(true), 16_383);
+        assert_eq!(lcc_codecs::webp_max_side(false), 16_384);
+        for format in [ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Original] {
+            assert_eq!(webp_size_refusal(&o(format, false), (60_000, 60_000)), None, "{format:?}");
+        }
     }
 
     #[test]
