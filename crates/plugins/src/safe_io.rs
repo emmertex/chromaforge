@@ -7,10 +7,13 @@
 //! - [`write_checked`]: the same, after checking that the temp file really landed in the folder
 //!   the permission check resolved (a folder swapped for a link in between is refused).
 //! - [`read_checked`]: opens, then checks that the opened file is the regular file at the checked
-//!   path (not a link swapped in) before reading.
+//!   path (not a link swapped in) before reading; [`read_range_checked`] reads part of it.
+//! - [`ChunkedWrite`]: [`write_checked`] in pieces (`fs.writeBegin` / `fs.writeChunk` /
+//!   `fs.writeEnd`): the temp file is checked as `write_checked` checks it, renamed over the target
+//!   only at the end, and removed when the write is dropped unfinished.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,7 +30,7 @@ fn pid() -> u32 {
 
 /// Sync a folder so a rename in it is durable (POSIX; opening a folder fails on Windows, where
 /// NTFS journals the rename, so errors are ignored).
-fn sync_dir(dir: &Path) {
+pub(crate) fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
     }
@@ -100,10 +103,10 @@ pub(crate) fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Read at most `max` bytes of the regular file at the resolved `path`, refusing a link swapped
-/// in after the check (the opened file must be the very file at `path`, not reached through a
-/// link).
-pub(crate) fn read_checked(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+/// Opens the regular file at the resolved `path`, refusing a link swapped in after the check (the
+/// opened file must be the very file at `path`, not reached through a link). → the file and its
+/// length.
+fn open_checked(path: &Path) -> std::io::Result<(File, u64)> {
     let f = File::open(path)?;
     let opened = f.metadata()?;
     let here = std::fs::symlink_metadata(path)?;
@@ -118,7 +121,14 @@ pub(crate) fn read_checked(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
             return Err(moved());
         }
     }
-    if opened.len() > max {
+    Ok((f, opened.len()))
+}
+
+/// Read at most `max` bytes of the regular file at the resolved `path`, refusing a link swapped
+/// in after the check ([`open_checked`]).
+pub(crate) fn read_checked(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let (f, len) = open_checked(path)?;
+    if len > max {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {max} bytes")));
     }
     let mut out = Vec::new();
@@ -127,6 +137,90 @@ pub(crate) fn read_checked(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {max} bytes")));
     }
     Ok(out)
+}
+
+/// At most `len` bytes of the regular file at the resolved `path` from byte `offset` on (none past
+/// its end), checked as [`read_checked`] checks it. → the bytes and the file's whole length.
+pub(crate) fn read_range_checked(path: &Path, offset: u64, len: u64) -> std::io::Result<(Vec<u8>, u64)> {
+    let (mut f, size) = open_checked(path)?;
+    let mut out = Vec::new();
+    if offset < size {
+        f.seek(SeekFrom::Start(offset))?;
+        f.take(len.min(size - offset)).read_to_end(&mut out)?;
+    }
+    Ok((out, size))
+}
+
+/// A file written in pieces, then put in place at once ([`ChunkedWrite::finish`]): until then the
+/// bytes go to a temp file next to the target, which dropping the write removes.
+pub(crate) struct ChunkedWrite {
+    target: PathBuf,
+    tmp: PathBuf,
+    file: Option<File>,
+    written: u64,
+    overwrite: bool,
+}
+
+impl ChunkedWrite {
+    /// Starts writing `path` (resolved by a permission check: its folder canonical). Refused when
+    /// the temp file did not land in that very folder (a folder swapped for a link), or when
+    /// something is at `path` and `overwrite` is off ([`exists_check`]).
+    pub(crate) fn begin(path: &Path, overwrite: bool) -> std::io::Result<ChunkedWrite> {
+        exists_check(path, overwrite)?;
+        let (tmp, file) = create_temp(path)?;
+        // from here on, dropping `w` removes the temp file
+        let w = ChunkedWrite { target: path.to_path_buf(), tmp, file: Some(file), written: 0, overwrite };
+        let got = w.tmp.canonicalize()?;
+        if got.parent() != path.parent() {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the folder changed while writing (a symbolic link?)"));
+        }
+        Ok(w)
+    }
+
+    /// Appends `bytes`. → the bytes written so far.
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> std::io::Result<u64> {
+        let f = self.file.as_mut().ok_or_else(|| std::io::Error::other("the write has ended"))?;
+        f.write_all(bytes)?;
+        self.written = self.written.saturating_add(bytes.len() as u64);
+        Ok(self.written)
+    }
+
+    /// Syncs the temp file and renames it over the target (checked again: a file that appeared
+    /// meanwhile is not replaced unless `overwrite`), then syncs the folder. → the file's size.
+    /// On an error the temp file goes and the target is as it was.
+    pub(crate) fn finish(mut self) -> std::io::Result<u64> {
+        let f = self.file.take().ok_or_else(|| std::io::Error::other("the write has ended"))?;
+        f.sync_all()?;
+        drop(f);
+        exists_check(&self.target, self.overwrite)?;
+        std::fs::rename(&self.tmp, &self.target)?;
+        // (renamed: nothing left for drop to remove)
+        self.tmp = PathBuf::new();
+        if let Some(dir) = self.target.parent().filter(|d| !d.as_os_str().is_empty()) {
+            sync_dir(dir);
+        }
+        Ok(self.written)
+    }
+}
+
+impl Drop for ChunkedWrite {
+    fn drop(&mut self) {
+        self.file = None;
+        if !self.tmp.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// `AlreadyExists` when something is at `path` and `overwrite` is off; a folder is never replaced.
+pub(crate) fn exists_check(path: &Path, overwrite: bool) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a folder is there")),
+        Ok(_) if !overwrite => {
+            Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file is already there (pass overwrite: true to replace it)"))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +244,34 @@ mod tests {
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         assert_eq!(read_checked(&p, 10).unwrap(), b"two");
         assert!(read_checked(&p, 2).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ranges_and_chunked_writes() {
+        let d = tmp("chunks");
+        let p = d.join("big.bin");
+        let mut w = ChunkedWrite::begin(&p, false).unwrap();
+        assert_eq!(w.write(b"hello ").unwrap(), 6);
+        assert_eq!(w.write(b"world").unwrap(), 11);
+        assert!(!p.exists(), "nothing at the target before the end");
+        assert_eq!(w.finish().unwrap(), 11);
+        assert_eq!(std::fs::read(&p).unwrap(), b"hello world");
+        assert_eq!(read_range_checked(&p, 6, 100).unwrap(), (b"world".to_vec(), 11));
+        assert_eq!(read_range_checked(&p, 0, 5).unwrap(), (b"hello".to_vec(), 11));
+        assert_eq!(read_range_checked(&p, u64::MAX, u64::MAX).unwrap(), (Vec::new(), 11));
+        // no overwrite unless asked; a dropped write leaves nothing behind
+        assert!(ChunkedWrite::begin(&p, false).is_err());
+        let mut w = ChunkedWrite::begin(&p, true).unwrap();
+        w.write(b"x").unwrap();
+        drop(w);
+        assert_eq!(std::fs::read(&p).unwrap(), b"hello world");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temp file left");
+        let mut w = ChunkedWrite::begin(&p, true).unwrap();
+        w.write(b"new").unwrap();
+        assert_eq!(w.finish().unwrap(), 3);
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        assert!(ChunkedWrite::begin(&d, true).is_err(), "a folder is never replaced");
         let _ = std::fs::remove_dir_all(&d);
     }
 

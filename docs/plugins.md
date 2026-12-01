@@ -112,7 +112,8 @@ These need the host feature **`settings`**: a plug-in that uses any of them says
     runs.
 
   A prepare step **can only read**, whatever the plug-in is granted: there, `metadata.setStandard`,
-  `ns.set`, `settings.set`, `fs.writeText`, `fs.writeBytes`, `fs.remove`, `program.start` and any
+  `ns.set`, `settings.set`, `fs.writeText`, `fs.writeBytes`, `fs.remove`, `fs.mkdir`, `fs.rename`,
+  `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd`, `fs.copy`, `program.start` and any
   `http.request` other than `GET` or `HEAD` fail with "a prepare step can only read". The command
   itself may write as usual.
 
@@ -180,7 +181,7 @@ reason. A plug-in with such a root would be able to rewrite its own grant or ano
 | `virtualCopy: true` | `photo.virtualCopy {photo, name?}`: makes a virtual copy of a photo, stacked with it (see [Pixels and crop](#pixels-and-crop)). Requires `virtualCopy`. |
 | `crop: true` | `develop.setCrop {photo, rect, angle?}`: sets a photo's crop, one History step, editable afterwards like any crop (see [Pixels and crop](#pixels-and-crop)). Requires `crop`. |
 | `network: ["api.example.com", "*.example.org"]` | `http.request` to those hosts only. Redirects are not followed: the plug-in has to request the new URL itself, and that request is checked again. A binary body goes as `bodyBase64` (with `contentType`) instead of `body`. |
-| `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed. A program run's folder is lent to its `program.end` call for reading. |
+| `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed; the file a `beforeImport` hook is asked about is lent for reading only. A program run's folder is lent to its `program.end` call for reading. With the `fsFiles` host feature, the same roots also allow `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy` ([Files](#files-fsfiles)). |
 | `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?}]` | `program.start` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission. |
 
 Every plug-in can always use its own **metadata namespace** (`ns.get {photo}`,
@@ -410,7 +411,8 @@ names), and the `libraryRemove` permission (host feature `libraryRemove`) for `l
   - `{"skip": true}`: the file is left out of the import; `library.import` reports the count in
     `skippedByPlugin`.
 
-  The file itself is lent to the call for reading, as an export hook's files are. A trap, a
+  The file itself is lent to the call for reading only: unlike an export hook's files, the hook
+  can't rewrite it (`fs.writeText`, `fs.writeBegin`, `fs.copy` onto it fail). A trap, a
   time-out or any error imports the file as it is: an import is never failed by its hook.
   `program.start` works in this hook **when the import was started by the user** (a menu item, a
   drop, the command line); on an unattended import (a watched folder, Auto Import, the camera
@@ -480,10 +482,53 @@ thread, and from a job `photo.pixels` is, like the catalog reads. Each call load
 source at the smallest level that covers `longEdge` (the 512 px thumbnail level up to 520, the
 preview level above), as the library grid and the loupe do.
 
+## Files: `fsFiles`
+
+The basic `fs` calls read and write whole files of at most 8 MiB. With `"fsFiles"` in `requires`
+(host feature `fsFiles`), a plug-in can work with real files of any size: an archive copy of an
+import, a converted raw, a folder tree. Every call is checked like the basic ones: paths absolute,
+no `..`, symbolic links resolved so a link can't lead out of a root, reads below any granted root
+(or a lent file or folder), writes below a writable root. Numbers must be whole numbers 0 or more;
+anything else (negative, fractional, text) fails the call.
+
+| Call | Needs | Returns |
+|---|---|---|
+| `fs.stat {path}` | readable | `{size, mtime, dir}` (`mtime` in seconds since 1970 UTC, null when unknown; `size` 0 for a folder), or `null` when nothing is there |
+| `fs.read {path, offset?, length?}` | readable | `{data, size, eof}`: at most `length` bytes (default and most 8 MiB) from byte `offset` (default 0) as base64, the whole file's `size`, and whether this chunk reaches its end. Past the end: no data. |
+| `fs.freeSpace {path}` | readable | bytes free for the user on the drive holding `path`, or `null` when the system can't tell |
+| `fs.mkdir {path}` | writable root | `null`; makes the missing folders above it too. A file at `path` is an error. |
+| `fs.rename {from, to, overwrite?}` | writable root, both | `null`; moves a file or folder. A file at `to` is replaced only with `overwrite: true`, a folder never; a granted folder itself can't be renamed, and a folder can't move into itself. Lent files can't be renamed. |
+| `fs.writeBegin {path, overwrite?}` | writable (or a file lent read/write) | `{handle}`: starts writing `path` in pieces. The bytes go to a temp file beside it. Without `overwrite`, a file already at `path` is an error. |
+| `fs.writeChunk {handle, base64}` | an open write | `{written}`: appends at most 8 MiB, the total so far. A failed chunk ends the write. |
+| `fs.writeEnd {handle}` | an open write | `{size}`: the temp file is synced and renamed over `path` (checked again for `overwrite`), so `path` is never half-written. |
+| `fs.copy {from, to, expectHash?, overwrite?}` | `from` readable, `to` writable (or lent read/write) | `{size}`: a verified copy made by the host, below |
+
+**Chunked writes** live only as long as the call that opened them: at most 16 open at once, and
+any write not ended when the call returns (a job's `{continue}` slice included) is dropped, its
+temp file removed and `path` untouched. A write that ends normally is as safe as `fs.writeText`:
+synced to disk, then put in place in one rename.
+
+**`fs.copy`** copies a file of any size without passing its bytes through the plug-in. The copy
+goes through the app's I/O scheduler with its own imports (a drive that stops responding fails the
+copy instead of hanging it), is synced, then read back and checked: against `expectHash` when
+given (a photo's `contentHash`, 32 hex digits, so the copy is checked against the photo as it was
+imported), else against the source byte for byte. Without `overwrite` (the default) a file already
+at `to` fails the call and is never touched; with it, the copy is made beside `to` and renamed over
+it only once verified. A failed copy leaves nothing at `to`. The time a copy takes does not count
+against the call's wall-clock budget ([Limits](#limits)), so one call can copy a large raw or a
+video. In a [job](#jobs-long-commands-with-progress) the copy shows its bytes on the job's row as
+it goes (`done` of the file's size, in bytes; set the row's own progress again afterwards) and
+stops within a moment of a cancel, its partial copy removed; the call then fails with
+"cancelled". `fs.copy` is not available in the web build.
+
+The SDK wraps each call: `host::stat`, `host::read`, `host::free_space`, `host::mkdir`,
+`host::rename`, `host::write_begin` / `write_chunk` / `write_end` (and `host::write_large`, which
+chunks a buffer for you), `host::copy`, and `host::list` for the basic `fs.list`.
+
 ## Limits
 
 Each call runs in a fresh instance. It has an instruction budget, a wall-clock budget (time spent
-in host requests counts), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
+in host requests counts, except inside `fs.copy`), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
 each message, and at most 10 000 host calls. A module that breaks any of these, traps, or returns
 bad JSON fails with an error and is logged; the app keeps running. A module can have no imports
 other than the three below (no WASI).
@@ -497,7 +542,7 @@ hook that's never called, a host call that fails as an unknown method).
 
 - **The host's list** is `lcc_plugins::HOST_FEATURES`, and `plugin.list` returns it as
   `host: {abi, features}`. Everything the host had when `requires` arrived is the baseline and
-  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)). Every manifest field, permission group or host call added
+  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)). Every manifest field, permission group or host call added
   from then on gets a name there in the change that adds it, and its documentation here says
   which name to require.
 - **Names** are `[A-Za-z0-9._-]{1,64}`, at most 64, none repeated; anything else is a manifest
@@ -721,7 +766,8 @@ The manifest fields:
 | `host::set_crop(photo, rect, angle)` | `develop.setCrop {photo, rect, angle?}` → `{rect, angle}` | `crop` |
 | `host::virtual_copy(photo, name)` → the copy's id | `photo.virtualCopy {photo, name?}` → `{photo}` | `virtualCopy` |
 | `host::ns_get(photo)`, `host::ns_set(photo, key, value)` | `ns.get`, `ns.set`, `ns.photos` | nothing (own namespace; also holds `metadataFields` values) |
-| `host::read_text`, `host::write_text`, `host::read_bytes`, `host::write_bytes`, `host::remove`, `host::exists` | `fs.*` | an `fs` root (or a lent file) |
+| `host::read_text`, `host::write_text`, `host::read_bytes`, `host::write_bytes`, `host::remove`, `host::exists`, `host::list` | `fs.*` | an `fs` root (or a lent file) |
+| `host::stat`, `host::read`, `host::free_space`, `host::mkdir`, `host::rename`, `host::write_begin`, `host::write_chunk`, `host::write_end`, `host::write_large`, `host::copy` | `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, `fs.writeBegin`/`Chunk`/`End`, `fs.copy` ([Files](#files-fsfiles)) | `"fsFiles"` in `requires`; an `fs` root (or a lent file) |
 | `host::http(method, url, headers, body)`, `host::http_bytes(…)` | `http.request` → `{status, contentType, location, body}` | the URL's host in `network` |
 | `host::program_list()` | `program.list` | nothing |
 | `host::program_start(program, args, files, bundle_id)` | `program.start` → `{run, tmpDir}` | the program in `programs` (granted by the user) |
@@ -734,7 +780,8 @@ The manifest fields:
 
 - Every call runs in a **fresh instance**: keep state in the namespace, not in statics.
 - **Budgets per call**: instructions (fuel), wall-clock time (network time counts), 256 MiB of
-  memory, call depth, 16 MiB per message, 10 000 host calls, 8 MiB per file or HTTP body. Long
+  memory, call depth, 16 MiB per message, 10 000 host calls, 8 MiB per file or HTTP body (larger files: `fs.read` in ranges, chunked
+  writes and `fs.copy`, [Files](#files-fsfiles)). Long
   work is a [job](#jobs-long-commands-with-progress) that goes on with `{continue: state}`.
 - Everything a plug-in returns is **checked**: dialog values are coerced to their fields before
   the plug-in sees them, `metadataFields` values that no longer fit the field show as empty, and a
@@ -1390,6 +1437,8 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
   between a job's calls), and one
   export's hooks run at a time: hooks for an export that ends while the previous ones still run
   are skipped with a message.
+- A chunked write (`fs.writeBegin`) can't span a job's `{continue}` slices: it ends with the call
+  that opened it. `fs.copy` copies one file per call, checked only after it is written.
 - Network and filesystem permissions are fixed in the manifest: a WebDAV destination for "any
   server the user types" isn't possible; the author names the hosts.
 - An author's update feed is checked only while the Plug-in Manager is open, and its updates

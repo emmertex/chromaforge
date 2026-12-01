@@ -123,6 +123,10 @@ impl HostApi for HookHost {
     fn start_program(&mut self, _: StartRequest) -> Result<(), String> {
         Err("program.start is not available in program.end; start the program from a command".into())
     }
+
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        self.0.copy_file(req, tick)
+    }
 }
 
 /// The host a `program.end` hook gets (tests).

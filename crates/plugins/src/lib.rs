@@ -44,7 +44,7 @@ mod store;
 pub mod updates;
 
 pub use about::About;
-pub use context::{HostApi, JobReporter, JobUnit, NoHost, PIXELS_DEFAULT_EDGE, PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, Unwatched};
+pub use context::{COPY_TICK, CopyRequest, HostApi, JobReporter, JobUnit, NoHost, PIXELS_DEFAULT_EDGE, PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, Unwatched};
 pub use manager::{
     Begun, Denial, Failed, Installed, LastCheck, Manager, PendingCall, Pin, Prepared, RequestState, SettingsView, SignerAnswer, UpdateCheck,
     duplicate_error, read_module,

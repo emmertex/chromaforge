@@ -457,6 +457,8 @@ pub struct PendingCall {
     data_gone: Arc<AtomicBool>,
     request: Value,
     lent: Vec<PathBuf>,
+    /// Files lent for reading only (the file a `beforeImport` hook is asked about).
+    lent_read: Vec<PathBuf>,
     /// Folders lent for reading (a program run's folder in `program.end`).
     lent_dirs: Vec<PathBuf>,
     /// Where `program.start` makes run folders (`None`: [`crate::programs::runs_root`]).
@@ -582,6 +584,7 @@ impl PendingCall {
             requested: &manifest.permissions,
             perms: &perms,
             lent: &self.lent,
+            lent_read: &self.lent_read,
             lent_dirs: &self.lent_dirs,
             runs_root: self.runs_root.as_deref(),
             host,
@@ -595,6 +598,9 @@ impl PendingCall {
             denied: &self.denied,
             asking: self.asking,
             needs: &mut self.needs,
+            writes: Vec::new(),
+            next_write: 1,
+            paused: std::time::Duration::ZERO,
         };
         let mut outcome = plugin.invoke(&self.request, &mut ctx);
         // what the host did on the plug-in's behalf that the user should see in its log
@@ -1709,12 +1715,19 @@ impl Manager {
 
     /// [`Manager::begin`] with folders lent to the call for reading.
     pub fn begin_with_dirs(&mut self, id: &str, request: Value, lent: Vec<PathBuf>, lent_dirs: Vec<PathBuf>) -> Result<PendingCall> {
-        self.begin_as(id, request, lent, lent_dirs, None)
+        self.begin_as(id, request, (lent, Vec::new(), lent_dirs), None)
     }
 
-    /// [`Manager::begin_with_dirs`]; `job`: the call is a job with this label (named in the error
+    /// [`Manager::begin`] with files lent to the call for reading only (never rewritten).
+    pub fn begin_reading(&mut self, id: &str, request: Value, read: Vec<PathBuf>) -> Result<PendingCall> {
+        self.begin_as(id, request, (Vec::new(), read, Vec::new()), None)
+    }
+
+    /// [`Manager::begin_with_dirs`]; `lent` is (files lent read/write, files lent for reading,
+    /// folders lent for reading); `job`: the call is a job with this label (named in the error
     /// other calls of the plug-in get while it runs).
-    fn begin_as(&mut self, id: &str, request: Value, lent: Vec<PathBuf>, lent_dirs: Vec<PathBuf>, job: Option<&str>) -> Result<PendingCall> {
+    fn begin_as(&mut self, id: &str, request: Value, lent: (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>), job: Option<&str>) -> Result<PendingCall> {
+        let (lent, lent_read, lent_dirs) = lent;
         let library = self.library.clone();
         let dir = self.dir.clone();
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
@@ -1756,6 +1769,7 @@ impl Manager {
             data_gone,
             request,
             lent,
+            lent_read,
             lent_dirs,
             runs_root: self.runs_root.clone(),
             read_only,
@@ -1850,7 +1864,8 @@ impl Manager {
     pub fn before_import_call(&mut self, path: &str, size: u64, source: &Value) -> Option<Result<PendingCall>> {
         let id = self.with_hook(|m| m.hooks.before_import).into_iter().next()?;
         let req = json!({"hook": "beforeImport", "path": path, "size": size, "source": source});
-        Some(self.begin(&id, req, vec![PathBuf::from(path)]))
+        // lent for reading only: the hook may read the file, never rewrite it
+        Some(self.begin_reading(&id, req, vec![PathBuf::from(path)]))
     }
 
     /// The after-import calls for one committed batch: each enabled plug-in with the
@@ -2064,7 +2079,7 @@ impl Manager {
         if !source.is_null() {
             req["source"] = source.clone();
         }
-        self.begin_as(id, req, Vec::new(), Vec::new(), job.as_deref()).map(|c| Begun::Call(Box::new(c)))
+        self.begin_as(id, req, (Vec::new(), Vec::new(), Vec::new()), job.as_deref()).map(|c| Begun::Call(Box::new(c)))
     }
 
     /// Plug-in `id`'s settings fields and values: the manifest's fields, prepared by the

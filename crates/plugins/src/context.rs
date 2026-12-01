@@ -16,6 +16,10 @@
 //! | `fs.writeText`        | a writable root (or a file lent for this call) | std::fs              |
 //! | `fs.readBytes`, `fs.writeBytes` | as the text calls; contents as base64 | std::fs              |
 //! | `fs.remove`           | a file below a writable root (never a lent file) | std::fs            |
+//! | `fs.stat`, `fs.read`, `fs.freeSpace` | as `fs.readText` | std::fs, `lcc_sysmem::free_disk_space` |
+//! | `fs.mkdir`, `fs.rename` | a writable root (never a lent file) | std::fs                         |
+//! | `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd` | as `fs.writeText` | [`crate::safe_io::ChunkedWrite`] |
+//! | `fs.copy`             | `from` as `fs.readText`, `to` as `fs.writeText` | [`HostApi::copy_file`] |
 //! | `http.request`        | the URL's host in `network` | `lcc-net` (native only)                 |
 //! | `program.list`        | none (declared programs only) | [`HostApi::find_program`]             |
 //! | `program.start`       | the program in `programs`   | [`HostApi::start_program`] (native only; not in a job) |
@@ -48,6 +52,23 @@ pub const PIXELS_MIN_EDGE: u32 = 64;
 pub const PIXELS_MAX_EDGE: u32 = 1536;
 /// Longest name `photo.virtualCopy` takes for a copy, in characters.
 pub const MAX_COPY_NAME: usize = 256;
+/// Most chunked writes (`fs.writeBegin`) one call may have open at once.
+pub const MAX_OPEN_WRITES: usize = 16;
+/// How often `fs.copy` reports its bytes to the job's row and looks at its cancel.
+pub const COPY_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What `fs.copy` asks the host to copy ([`HostApi::copy_file`]); both paths are checked against the
+/// plug-in's roots already, `from` is a regular file and `to` is free (or `overwrite`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyRequest {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    /// The source's expected content hash (32 hex digits, a photo's `contentHash`): the copy is
+    /// checked against it instead of against the source byte for byte.
+    pub expect_hash: Option<String>,
+    /// Replace a file already at `to` (the copy is made beside it, then renamed over it).
+    pub overwrite: bool,
+}
 
 /// Catalog access the application provides. The default methods refuse, so a host without a
 /// catalog (tests, the CLI before a library is open) only implements what it has.
@@ -118,6 +139,15 @@ pub trait HostApi {
     fn start_program(&mut self, _run: crate::StartRequest) -> Result<(), String> {
         Err("starting programs is not available here".into())
     }
+
+    /// Copies a file for `fs.copy`: into a new file, synced and verified (against
+    /// [`CopyRequest::expect_hash`] when given, else the source), never leaving a partial copy at
+    /// `to`. No size cap. `tick(bytes copied so far)` is called every [`COPY_TICK`] or so, on this
+    /// thread; when it returns `false` the copy stops ("cancelled"). → the bytes copied.
+    fn copy_file(&mut self, req: &CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        let _ = (req, tick);
+        Err("fs.copy: not available here".into())
+    }
 }
 
 /// A host with no catalog.
@@ -175,6 +205,8 @@ pub(crate) struct CallContext<'a> {
     pub perms: &'a Permissions,
     /// Files lent for this call only (read and write), e.g. the exported file a hook post-processes.
     pub lent: &'a [PathBuf],
+    /// Files lent for this call only, for reading (the file a `beforeImport` hook is asked about).
+    pub lent_read: &'a [PathBuf],
     /// Folders lent for this call only, for reading (a program run's folder in `program.end`).
     pub lent_dirs: &'a [PathBuf],
     /// Where `program.start` makes run folders (`None`: [`crate::programs::runs_root`]).
@@ -200,6 +232,14 @@ pub(crate) struct CallContext<'a> {
     pub asking: bool,
     /// What calls were refused for that the user was never asked about.
     pub needs: &'a mut Vec<Request>,
+    /// Chunked writes open in this call, by handle (`fs.writeBegin`); dropping the context drops
+    /// them, removing their temp files.
+    pub writes: Vec<(u64, crate::safe_io::ChunkedWrite)>,
+    /// The handle the next `fs.writeBegin` gets.
+    pub next_write: u64,
+    /// Time spent in host work that doesn't count against the call's wall-clock budget (`fs.copy`)
+    /// since the runtime last took it.
+    pub paused: std::time::Duration,
 }
 
 /// Whether host call `method` with `p` changes something: refused in a read-only call.
@@ -215,6 +255,12 @@ fn writes(method: &str, p: &Value) -> bool {
         | "fs.writeText"
         | "fs.writeBytes"
         | "fs.remove"
+        | "fs.mkdir"
+        | "fs.rename"
+        | "fs.writeBegin"
+        | "fs.writeChunk"
+        | "fs.writeEnd"
+        | "fs.copy"
         | "program.start" => true,
         // a request that may change something on the server
         "http.request" => {
@@ -223,6 +269,49 @@ fn writes(method: &str, p: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whole number `key` (none: `None`); anything else (negative, fractional, text) is an error.
+fn u64_opt(p: &Value, method: &str, key: &str) -> Result<Option<u64>, String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("{method}: `{key}` must be a whole number 0 or more")),
+    }
+}
+
+/// [`u64_opt`], `default` when left out.
+fn u64_arg(p: &Value, method: &str, key: &str, default: u64) -> Result<u64, String> {
+    Ok(u64_opt(p, method, key)?.unwrap_or(default))
+}
+
+/// `true`/`false` `key` (none: `false`).
+fn bool_arg(p: &Value, method: &str, key: &str) -> Result<bool, String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{method}: `{key}` must be true or false")),
+    }
+}
+
+/// When `m` was last modified, in whole seconds since 1970-01-01 UTC (before it: negative); `None`
+/// when the system can't tell.
+fn mtime(m: &std::fs::Metadata) -> Option<i64> {
+    let t = m.modified().ok()?;
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+    }
+}
+
+/// Bytes free for this user on the drive that holds `path`.
+#[cfg(not(target_arch = "wasm32"))]
+fn free_space(path: &std::path::Path) -> Option<u64> {
+    lcc_sysmem::free_disk_space(path)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn free_space(_: &std::path::Path) -> Option<u64> {
+    None
 }
 
 /// `rect` of `develop.setCrop`: four finite numbers in 0..=1, ordered `x0 < x1`, `y0 < y1`.
@@ -272,10 +361,14 @@ impl CallContext<'_> {
     /// folder) lent for this call. Outside them, a folder the manifest asks for that holds it is
     /// what the call needs ([`CallContext::refuse`]).
     fn path(&mut self, path: &str, write: bool, lent: bool) -> Result<PathBuf, String> {
+        let readable: Vec<PathBuf>;
         let (files, dirs): (&[PathBuf], &[PathBuf]) = match (lent, write) {
             (false, _) => (&[], &[]),
             (true, true) => (self.lent, &[]),
-            (true, false) => (self.lent, self.lent_dirs),
+            (true, false) => {
+                readable = self.lent.iter().chain(self.lent_read).cloned().collect();
+                (&readable, self.lent_dirs)
+            }
         };
         let e = match self.perms.check_path_in(path, write, files, dirs) {
             Ok(p) => return Ok(p),
@@ -452,6 +545,10 @@ impl CallContext<'_> {
                 names.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
                 Ok(Value::Array(names))
             }
+            "fs.stat" | "fs.read" | "fs.freeSpace" | "fs.mkdir" | "fs.rename" | "fs.writeBegin" | "fs.writeChunk" | "fs.writeEnd" => {
+                self.fs_files(method, p)
+            }
+            "fs.copy" => self.fs_copy(p),
             "http.request" => self.http(p),
             "program.list" => Ok(self.program_list()),
             "program.start" => {
@@ -463,6 +560,166 @@ impl CallContext<'_> {
             }
             _ => Err(format!("unknown host method {method:?}")),
         }
+    }
+
+    /// The `fsFiles` calls but `fs.copy`: stat, ranged reads, free space, folders, renames and
+    /// chunked writes.
+    fn fs_files(&mut self, method: &str, p: &Value) -> Result<Value, String> {
+        let at = |path: &std::path::Path| {
+            let shown = path.display().to_string();
+            move |e: std::io::Error| format!("{shown}: {e}")
+        };
+        match method {
+            "fs.stat" => {
+                let path = self.path(str_arg(p, "path")?, false, true)?;
+                match std::fs::metadata(&path) {
+                    Ok(m) => Ok(json!({"size": if m.is_dir() { 0 } else { m.len() }, "mtime": mtime(&m), "dir": m.is_dir()})),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+                    Err(e) => Err(at(&path)(e)),
+                }
+            }
+            "fs.read" => {
+                let path = self.path(str_arg(p, "path")?, false, true)?;
+                let offset = u64_arg(p, method, "offset", 0)?;
+                let length = u64_arg(p, method, "length", MAX_IO_BYTES as u64)?;
+                if length > MAX_IO_BYTES as u64 {
+                    return Err(format!("fs.read: `length` is at most {MAX_IO_BYTES} bytes per call"));
+                }
+                let (bytes, size) = crate::safe_io::read_range_checked(&path, offset, length).map_err(at(&path))?;
+                let eof = offset.saturating_add(bytes.len() as u64) >= size;
+                Ok(json!({"data": crate::b64::encode(&bytes), "size": size, "eof": eof}))
+            }
+            "fs.freeSpace" => {
+                let path = self.path(str_arg(p, "path")?, false, true)?;
+                Ok(free_space(&path).map_or(Value::Null, Value::from))
+            }
+            "fs.mkdir" => {
+                let path = self.path(str_arg(p, "path")?, true, false)?;
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_dir()) {
+                    return Err(format!("{}: a file is there", path.display()));
+                }
+                std::fs::create_dir_all(&path).map_err(at(&path))?;
+                if let Some(parent) = path.parent() {
+                    crate::safe_io::sync_dir(parent);
+                }
+                Ok(Value::Null)
+            }
+            "fs.rename" => {
+                let from = self.path(str_arg(p, "from")?, true, false)?;
+                let to = self.path(str_arg(p, "to")?, true, false)?;
+                let overwrite = bool_arg(p, method, "overwrite")?;
+                std::fs::symlink_metadata(&from).map_err(at(&from))?;
+                if self.perms.is_root(&from) {
+                    return Err(format!("{}: a folder this plug-in was granted can't be renamed", from.display()));
+                }
+                if from == to {
+                    return Ok(Value::Null);
+                }
+                if to.starts_with(&from) {
+                    return Err(format!("{}: can't move a folder into itself", from.display()));
+                }
+                crate::safe_io::exists_check(&to, overwrite).map_err(at(&to))?;
+                std::fs::rename(&from, &to).map_err(at(&from))?;
+                for dir in [from.parent(), to.parent()].into_iter().flatten() {
+                    crate::safe_io::sync_dir(dir);
+                }
+                Ok(Value::Null)
+            }
+            "fs.writeBegin" => {
+                let path = self.path(str_arg(p, "path")?, true, true)?;
+                let overwrite = bool_arg(p, method, "overwrite")?;
+                if self.writes.len() >= MAX_OPEN_WRITES {
+                    return Err(format!("fs.writeBegin: at most {MAX_OPEN_WRITES} writes may be open at once; end one with fs.writeEnd"));
+                }
+                let w = crate::safe_io::ChunkedWrite::begin(&path, overwrite).map_err(at(&path))?;
+                let handle = self.next_write;
+                self.next_write = self.next_write.saturating_add(1);
+                self.writes.push((handle, w));
+                Ok(json!({"handle": handle}))
+            }
+            "fs.writeChunk" => {
+                let handle = u64_opt(p, method, "handle")?.ok_or_else(|| format!("{method} needs `handle`, from fs.writeBegin"))?;
+                let text = str_arg(p, "base64")?;
+                if text.len() > MAX_IO_BYTES / 3 * 4 + 4 {
+                    return Err(format!("fs.writeChunk: a chunk is at most {MAX_IO_BYTES} bytes"));
+                }
+                let bytes = crate::b64::decode(text)?;
+                let i = self.write_index(handle)?;
+                let w = self.writes.get_mut(i).map(|(_, w)| w).ok_or("fs.writeChunk: no such write")?;
+                match w.write(&bytes) {
+                    Ok(n) => Ok(json!({"written": n})),
+                    Err(e) => {
+                        // a failed write is over: its temp file goes
+                        self.writes.remove(i);
+                        Err(format!("fs.writeChunk: {e}"))
+                    }
+                }
+            }
+            "fs.writeEnd" => {
+                let handle = u64_opt(p, method, "handle")?.ok_or_else(|| format!("{method} needs `handle`, from fs.writeBegin"))?;
+                let i = self.write_index(handle)?;
+                let (_, w) = self.writes.remove(i);
+                w.finish().map(|n| json!({"size": n})).map_err(|e| format!("fs.writeEnd: {e}"))
+            }
+            _ => Err(format!("unknown host method {method:?}")),
+        }
+    }
+
+    /// Where open write `handle` is in [`CallContext::writes`].
+    fn write_index(&self, handle: u64) -> Result<usize, String> {
+        self.writes
+            .iter()
+            .position(|(h, _)| *h == handle)
+            .ok_or_else(|| format!("no open write with handle {handle} (writes end with their call, or at fs.writeEnd)"))
+    }
+
+    /// `fs.copy {from, to, expectHash?, overwrite?}` → `{size}`: the host's verified copy
+    /// ([`HostApi::copy_file`]). Its time doesn't count against the call's wall-clock budget; in a
+    /// job it reports its bytes to the row and stops when the job is cancelled.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fs_copy(&mut self, p: &Value) -> Result<Value, String> {
+        let from = self.path(str_arg(p, "from")?, false, true)?;
+        let to = self.path(str_arg(p, "to")?, true, true)?;
+        let overwrite = bool_arg(p, "fs.copy", "overwrite")?;
+        let expect_hash = match p.get("expectHash") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(h)) if h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()) => Some(h.to_ascii_lowercase()),
+            Some(_) => return Err("fs.copy: `expectHash` must be a content hash (32 hex digits)".into()),
+        };
+        let size = match std::fs::symlink_metadata(&from) {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(_) => return Err(format!("{}: not a file", from.display())),
+            Err(e) => return Err(format!("{}: {e}", from.display())),
+        };
+        if from == to {
+            return Err(format!("{}: can't copy a file onto itself", from.display()));
+        }
+        crate::safe_io::exists_check(&to, overwrite).map_err(|e| format!("{}: {e}", to.display()))?;
+        let req = CopyRequest { from, to, expect_hash, overwrite };
+        let job = self.job;
+        let mut tick = |done: u64| match job {
+            Some(j) => {
+                j.progress(done, size, JobUnit::Bytes);
+                !j.cancelled()
+            }
+            None => true,
+        };
+        let started = std::time::Instant::now();
+        let r = self.host.copy_file(&req, &mut tick);
+        self.paused = self.paused.saturating_add(started.elapsed());
+        let n = r.map_err(|e| format!("fs.copy {}: {e}", req.from.display()))?;
+        // a folder swapped for a link while copying: the copy must be where the check said
+        let parent = req.to.parent();
+        if parent.and_then(|d| d.canonicalize().ok()).as_deref() != parent {
+            let _ = std::fs::remove_file(&req.to);
+            return Err(format!("{}: the folder changed while copying (a symbolic link?)", req.to.display()));
+        }
+        Ok(json!({"size": n}))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn fs_copy(&mut self, _: &Value) -> Result<Value, String> {
+        Err("fs.copy is not available in the web build".into())
     }
 
     /// A `job.*` call: reported to the job's row; refused outside a job.

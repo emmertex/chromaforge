@@ -180,6 +180,12 @@ impl Permissions {
         }
         Err(format!("{path}: not inside a folder this plug-in may {}", if write { "write" } else { "read" }))
     }
+
+    /// Whether resolved path `real` ([`Permissions::check_path`]'s answer) is one of the roots
+    /// itself, not a path below one.
+    pub fn is_root(&self, real: &Path) -> bool {
+        self.fs.iter().any(|r| resolve(Path::new(&r.path)) == real)
+    }
 }
 
 /// A permission group, as manifests and `plugin.revoke` name it.

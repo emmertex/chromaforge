@@ -76,6 +76,10 @@ pub const HOST_FEATURES: &[&str] = &[
     "beforeImport",
     // `afterImport` in `hooks`: told about each imported batch after it is committed
     "afterImport",
+    // the `fs` calls for real files: `fs.stat`, `fs.read` (ranges), `fs.freeSpace`, `fs.mkdir`,
+    // `fs.rename`, chunked writes (`fs.writeBegin` / `fs.writeChunk` / `fs.writeEnd`) and
+    // `fs.copy` (a verified copy by the host, no size cap, its time outside the call's budget)
+    "fsFiles",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.

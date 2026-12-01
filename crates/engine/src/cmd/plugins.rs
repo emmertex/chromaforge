@@ -187,6 +187,9 @@ impl HostApi for SessionHost<'_> {
     fn start_program(&mut self, run: lcc_plugins::StartRequest) -> std::result::Result<(), String> {
         super::plugin_programs::start(self.0, run)
     }
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> std::result::Result<u64, String> {
+        super::plugin_fs::copy_file(req, tick)
+    }
 }
 
 pub(crate) fn plugin_err(cmd: &str, e: lcc_plugins::Error) -> crate::EngineError {
@@ -1670,6 +1673,9 @@ impl HostApi for RelayHost {
         }
         self.ask(Relayed::StartProgram(std::sync::Arc::new(std::sync::Mutex::new(Some(run)))), &Value::Null).map(|_| ())
     }
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> std::result::Result<u64, String> {
+        super::plugin_fs::copy_file(req, tick)
+    }
 }
 
 /// A host for plug-in calls of session `s` on a worker, and where its requests arrive for the
@@ -1728,6 +1734,9 @@ impl HostApi for HookSession<'_> {
             return Err(HOOK_NO_START.into());
         }
         self.0.start_program(run)
+    }
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> std::result::Result<u64, String> {
+        self.0.copy_file(req, tick)
     }
 }
 

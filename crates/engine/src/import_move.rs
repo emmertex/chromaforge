@@ -474,11 +474,45 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
 /// call first tells the job which volume it is on, and the flush counts as
 /// [`crate::memory::flushing`].
 pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lcc_preview::Hash128>) -> io::Result<()> {
+    copy_verified_watched(src, dst, expect, None)
+}
+
+/// Someone watching a copy ([`copy_verified_watched`]) from another thread: the bytes read so far,
+/// and a flag that stops it.
+#[derive(Clone, Default)]
+pub(crate) struct CopyWatch {
+    pub(crate) bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The source of a watched copy: counts what it reads into [`CopyWatch::bytes`], and fails
+/// ("cancelled") once [`CopyWatch::cancel`] is set.
+struct Watched<'a, R> {
+    inner: R,
+    watch: &'a CopyWatch,
+}
+
+impl<R: Read> Read for Watched<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if self.watch.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        self.watch.bytes.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// [`copy_verified`], reporting to `watch` when given (and stopped by it: the partial copy is
+/// removed, as on any failure).
+pub(crate) fn copy_verified_watched(src: &Path, dst: &Path, expect: Option<lcc_preview::Hash128>, watch: Option<&CopyWatch>) -> io::Result<()> {
     on(Side::Dest);
     let mut out = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let r = (|| {
         on(Side::Source);
-        let mut inp = File::open(src)?;
+        let unwatched = CopyWatch::default();
+        let mut inp = Watched { inner: File::open(src)?, watch: watch.unwrap_or(&unwatched) };
         if injected(Fault::FailWrite) {
             out.write_all(b"partial")?;
             return Err(io::Error::other("write failed (injected)"));

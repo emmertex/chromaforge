@@ -151,6 +151,9 @@ impl HostApi for JobHost {
     fn start_program(&mut self, _: StartRequest) -> Result<(), String> {
         Err("program.start is not available in a job".into())
     }
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        self.0.copy_file(req, tick)
+    }
 }
 
 /// How a job ended, for [`take_finished`] and `plugin.run {wait}`.

@@ -375,3 +375,93 @@ fn hostile_update_feeds_never_panic() {
         }
     });
 }
+
+/// A module that sends `request` to the host as is, then opens a write and sends `request` again
+/// (so a hostile request also meets an open write), answering with the last reply.
+fn forwarding(manifest: &str, request: &str) -> Vec<u8> {
+    let esc = |s: &str| s.bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
+    let begin = r#"{"method":"fs.writeBegin","params":{"path":"/nowhere/x"}}"#;
+    let src = format!(
+        r#"(module
+  (import "host" "call" (func $call (param i32 i32) (result i32)))
+  (import "host" "response" (func $response (param i32)))
+  (import "host" "log" (func $log (param i32 i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 16) "{m}")
+  (data (i32.const 4096) "{b}")
+  (data (i32.const 8192) "{r}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {mlen}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param $n i32) (result i32) (local $old i32)
+    (local.set $old (memory.grow (i32.shr_u (i32.add (local.get $n) (i32.const 65535)) (i32.const 16))))
+    (if (result i32) (i32.eq (local.get $old) (i32.const -1)) (then (i32.const 0)) (else (i32.mul (local.get $old) (i32.const 65536)))))
+  (func (export "lcc_handle") (param $ptr i32) (param $len i32) (result i64) (local $n i32)
+    (drop (call $call (i32.const 8192) (i32.const {rlen})))
+    (drop (call $call (i32.const 4096) (i32.const {blen})))
+    (local.set $n (call $call (i32.const 8192) (i32.const {rlen})))
+    (call $response (i32.const 65536))
+    (i64.or (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 32)) (i64.const 65536)))
+)"#,
+        m = esc(manifest),
+        b = esc(begin),
+        r = esc(request),
+        mlen = manifest.len(),
+        blen = begin.len(),
+        rlen = request.len()
+    );
+    wat::parse_str(&src).unwrap()
+}
+
+/// Hostile `fsFiles` requests (mutated paths, offsets, lengths, handles, hashes) are errors, never a
+/// panic, and nothing is written outside the granted folder.
+#[test]
+fn hostile_fs_files_requests_never_panic() {
+    let root = std::env::temp_dir().join(format!("lcc-plugins-robust-fs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("a.txt"), b"hello").unwrap();
+    let r = root.display().to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["fsFiles"],
+        "permissions": {"fs": [{"path": r, "write": true}]}, "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let a = root.join("a.txt").display().to_string();
+    let seeds: Vec<String> = [
+        json!({"method": "fs.stat", "params": {"path": a}}),
+        json!({"method": "fs.read", "params": {"path": a, "offset": 2, "length": 3}}),
+        json!({"method": "fs.freeSpace", "params": {"path": r}}),
+        json!({"method": "fs.mkdir", "params": {"path": root.join("d").display().to_string()}}),
+        json!({"method": "fs.rename", "params": {"from": a, "to": root.join("b.txt").display().to_string(), "overwrite": false}}),
+        json!({"method": "fs.writeBegin", "params": {"path": root.join("w.bin").display().to_string(), "overwrite": true}}),
+        json!({"method": "fs.writeChunk", "params": {"handle": 1, "base64": "aGVsbG8="}}),
+        json!({"method": "fs.writeEnd", "params": {"handle": 1}}),
+        json!({"method": "fs.copy", "params": {"from": a, "to": root.join("c.txt").display().to_string(), "expectHash": "0123456789abcdef0123456789abcdef"}}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect();
+    let seeds: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    lcc_fuzzkit::run_json("plugins.fs", &seeds, 300, |req| {
+        if req.len() > 4000 {
+            return;
+        }
+        let mut m = Manager::in_memory();
+        m.set_limits(limits());
+        let grant = Permissions { fs: vec![lcc_plugins::FsRoot { path: r.clone(), write: true }], ..Default::default() };
+        if m.install_bytes_by_user(&forwarding(&manifest, req), Some(grant), false).is_err() {
+            return;
+        }
+        let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+    });
+    // nothing beside the folder: every write stayed inside it
+    let parent = root.parent().unwrap();
+    let name = root.file_name().unwrap().to_string_lossy().into_owned();
+    let stray: Vec<String> = std::fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&name) && *n != name)
+        .collect();
+    assert!(stray.is_empty(), "{stray:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}

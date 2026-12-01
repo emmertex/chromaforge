@@ -479,3 +479,18 @@ fn the_import_hook_and_library_remove_features_are_known() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_fs_files_feature_is_known() {
+    let dir = folder("fs-files");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.files", "1.0.0", &["fsFiles"], false), None, false).unwrap();
+    assert!(m.get("t.files").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("fs-files-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.files", "1.0.0", &["fsFiles"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["fsFiles".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}

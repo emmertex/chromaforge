@@ -5429,6 +5429,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "lcc-fuzzkit",
  "lcc-net",
+ "lcc-sysmem",
  "lcc-testkit",
  "log",
  "plugin-stamp",

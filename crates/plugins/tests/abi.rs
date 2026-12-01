@@ -735,3 +735,334 @@ fn virtual_copy_requests_are_checked_before_the_host_sees_them() {
     assert!(r.unwrap_err().to_string().contains("virtualCopy"));
     assert!(seen.is_empty());
 }
+
+/// A fresh folder for the `fsFiles` tests, its path resolved (as the host resolves roots).
+fn fs_root(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("lcc-plugins-fs-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d.canonicalize().unwrap()
+}
+
+/// A plug-in asking for `fsFiles` and folder `root` (writable), whose command is a job when `job`.
+fn fs_manifest(root: &std::path::Path, job: bool) -> String {
+    json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["fsFiles", "jobs"],
+        "permissions": {"fs": [{"path": root, "write": true}]}, "commands": [{"id": "go", "label": "Go", "job": job}]})
+    .to_string()
+}
+
+/// Sends each of `requests` in turn, logging each reply (its `{"ok"|"error"}` envelope), and
+/// answers with the last reply.
+fn fs_module(manifest: &str, requests: &[Value]) -> Vec<u8> {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let texts: Vec<String> = requests.iter().map(Value::to_string).collect();
+    assert!(texts.iter().all(|t| t.len() < 1024) && texts.len() < 24, "requests must fit their slots");
+    let data: String = texts.iter().enumerate().map(|(k, t)| format!("(data (i32.const {}) \"{}\")\n", 8192 + 1024 * k, esc(t))).collect();
+    let mut body: String = texts
+        .iter()
+        .enumerate()
+        .map(|(k, t)| {
+            format!(
+                "(local.set $n (call $call (i32.const {}) (i32.const {})))
+                 (call $response (i32.const 32768))
+                 (call $log (i32.const 32768) (local.get $n))\n",
+                8192 + 1024 * k,
+                t.len()
+            )
+        })
+        .collect();
+    body.push_str("(i64.or (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 32)) (i64.const 32768))");
+    module(manifest, 1, &body, &data, "")
+}
+
+fn fs_grant(root: &std::path::Path, write: bool) -> Permissions {
+    Permissions { fs: vec![lcc_plugins::FsRoot { path: root.display().to_string(), write }], ..Default::default() }
+}
+
+/// Installs `requests` as a plug-in with folder `root` granted (writable) and runs its command:
+/// each reply, in order.
+fn fs_calls(root: &std::path::Path, requests: &[Value], host: &mut dyn lcc_plugins::HostApi) -> Vec<Value> {
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&fs_module(&fs_manifest(root, false), requests), Some(fs_grant(root, true)), false).unwrap();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], host);
+    m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn path_in(root: &std::path::Path, rest: &str) -> String {
+    root.join(rest).display().to_string()
+}
+
+/// stat, ranged reads, free space, folders, renames and chunked writes, each in a granted folder.
+#[test]
+fn fs_files_calls_work_in_a_granted_folder() {
+    let root = fs_root("calls");
+    let (a, b) = (path_in(&root, "sub/a.bin"), path_in(&root, "sub/b.bin"));
+    let replies = fs_calls(
+        &root,
+        &[
+            json!({"method": "fs.mkdir", "params": {"path": path_in(&root, "sub")}}),
+            json!({"method": "fs.writeBegin", "params": {"path": a}}),
+            json!({"method": "fs.writeChunk", "params": {"handle": 1, "base64": "aGVsbG8g"}}),
+            json!({"method": "fs.writeChunk", "params": {"handle": 1, "base64": "d29ybGQ="}}),
+            json!({"method": "fs.writeEnd", "params": {"handle": 1}}),
+            json!({"method": "fs.stat", "params": {"path": a}}),
+            json!({"method": "fs.read", "params": {"path": a, "offset": 6, "length": 5}}),
+            json!({"method": "fs.read", "params": {"path": a, "offset": 0, "length": 5}}),
+            json!({"method": "fs.rename", "params": {"from": a, "to": b}}),
+            json!({"method": "fs.stat", "params": {"path": a}}),
+            json!({"method": "fs.freeSpace", "params": {"path": root}}),
+            json!({"method": "fs.stat", "params": {"path": path_in(&root, "sub")}}),
+            // a write left open: dropped at the end of the call, nothing left behind
+            json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, "sub/open.bin")}}),
+            json!({"method": "fs.writeChunk", "params": {"handle": 2, "base64": "eA=="}}),
+        ],
+        &mut NoHost,
+    );
+    assert_eq!(replies.len(), 14, "{replies:?}");
+    assert!(replies.iter().all(|r| r.get("ok").is_some()), "{replies:?}");
+    assert_eq!(replies[1]["ok"]["handle"], 1);
+    assert_eq!(replies[3]["ok"]["written"], 11);
+    assert_eq!(replies[4]["ok"]["size"], 11);
+    assert_eq!((&replies[5]["ok"]["size"], &replies[5]["ok"]["dir"]), (&json!(11), &json!(false)));
+    assert!(replies[5]["ok"]["mtime"].as_i64().is_some_and(|t| t > 1_500_000_000));
+    assert_eq!(replies[6]["ok"], json!({"data": "d29ybGQ=", "size": 11, "eof": true}));
+    assert_eq!(replies[7]["ok"], json!({"data": "aGVsbG8=", "size": 11, "eof": false}));
+    assert_eq!(replies[9]["ok"], Value::Null, "renamed away: nothing there");
+    assert!(replies[10]["ok"].as_u64().is_some_and(|n| n > 0), "free space: {}", replies[10]);
+    assert_eq!(replies[11]["ok"]["dir"], true);
+    assert_eq!(std::fs::read(&b).unwrap(), b"hello world");
+    let left: Vec<String> = std::fs::read_dir(root.join("sub")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(left, vec!["b.bin".to_string()], "the open write's temp file went with the call");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Hostile `fsFiles` requests: each is an error naming what is wrong, and nothing changes on disk.
+#[test]
+fn hostile_fs_files_requests_are_errors() {
+    let root = fs_root("hostile");
+    std::fs::write(root.join("f.txt"), b"keep").unwrap();
+    std::fs::create_dir_all(root.join("d")).unwrap();
+    let outside = root.parent().unwrap().join(format!("lcc-plugins-fs-outside-{}", std::process::id()));
+    let f = path_in(&root, "f.txt");
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({"method": "fs.stat", "params": {"path": "relative.txt"}}), "absolute"),
+        (json!({"method": "fs.stat", "params": {"path": format!("{}/../x", root.display())}}), ".."),
+        (json!({"method": "fs.stat", "params": {"path": outside.display().to_string()}}), "not inside"),
+        (json!({"method": "fs.stat", "params": {"path": 7}}), "path"),
+        (json!({"method": "fs.read", "params": {"path": f, "offset": -1}}), "offset"),
+        (json!({"method": "fs.read", "params": {"path": f, "offset": 1.5}}), "offset"),
+        (json!({"method": "fs.read", "params": {"path": f, "length": 9_000_000}}), "length"),
+        (json!({"method": "fs.read", "params": {"path": f, "length": "all"}}), "length"),
+        (json!({"method": "fs.read", "params": {"path": f, "offset": u64::MAX, "length": u64::MAX}}), "length"),
+        (json!({"method": "fs.read", "params": {"path": path_in(&root, "d")}}), ""),
+        (json!({"method": "fs.read", "params": {"path": path_in(&root, "missing")}}), ""),
+        (json!({"method": "fs.mkdir", "params": {"path": f}}), "a file is there"),
+        (json!({"method": "fs.mkdir", "params": {"path": outside.join("x").display().to_string()}}), "not inside"),
+        (json!({"method": "fs.rename", "params": {"from": root.display().to_string(), "to": path_in(&root, "r2")}}), "granted"),
+        (json!({"method": "fs.rename", "params": {"from": path_in(&root, "d"), "to": path_in(&root, "d/inner")}}), "into itself"),
+        (json!({"method": "fs.rename", "params": {"from": path_in(&root, "missing"), "to": path_in(&root, "m2")}}), ""),
+        (json!({"method": "fs.rename", "params": {"from": f, "to": path_in(&root, "d")}}), "folder"),
+        (json!({"method": "fs.rename", "params": {"from": path_in(&root, "d"), "to": f}}), "already there"),
+        (json!({"method": "fs.rename", "params": {"from": f, "to": outside.display().to_string()}}), "not inside"),
+        (json!({"method": "fs.rename", "params": {"from": f, "to": path_in(&root, "g"), "overwrite": "yes"}}), "overwrite"),
+        (json!({"method": "fs.writeBegin", "params": {"path": f}}), "already there"),
+        (json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, "d")}}), "folder"),
+        (json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, "nope/x.bin")}}), ""),
+        (json!({"method": "fs.writeChunk", "params": {"handle": 99, "base64": "eA=="}}), "no open write"),
+        (json!({"method": "fs.writeChunk", "params": {"handle": -1, "base64": "eA=="}}), "handle"),
+        (json!({"method": "fs.writeChunk", "params": {"base64": "eA=="}}), "handle"),
+        (json!({"method": "fs.writeEnd", "params": {"handle": 1}}), "no open write"),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": path_in(&root, "c.txt")}}), "not available"),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": path_in(&root, "c.txt"), "expectHash": "xyz"}}), "expectHash"),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": path_in(&root, "c.txt"), "expectHash": 12}}), "expectHash"),
+        (json!({"method": "fs.copy", "params": {"from": path_in(&root, "d"), "to": path_in(&root, "c.txt")}}), "not a file"),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": f, "overwrite": true}}), "onto itself"),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": path_in(&root, "d")}}), "folder"),
+        (json!({"method": "fs.copy", "params": {"from": path_in(&root, "missing"), "to": path_in(&root, "c.txt")}}), ""),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": outside.display().to_string()}}), "not inside"),
+        (json!({"method": "fs.freeSpace", "params": {}}), "path"),
+    ];
+    for (req, needle) in cases {
+        let replies = fs_calls(&root, std::slice::from_ref(&req), &mut NoHost);
+        let e = replies.first().and_then(|r| r["error"].as_str()).unwrap_or_else(|| panic!("{req}: {replies:?}")).to_string();
+        assert!(e.contains(needle), "{req}: {e}");
+    }
+    // a bad chunk is an error; the write's temp file goes with the call
+    let replies = fs_calls(
+        &root,
+        &[
+            json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, "n.bin")}}),
+            json!({"method": "fs.writeChunk", "params": {"handle": 1, "base64": "!!!"}}),
+            json!({"method": "fs.writeChunk", "params": {"handle": 1, "base64": 5}}),
+        ],
+        &mut NoHost,
+    );
+    assert!(replies[1]["error"].is_string() && replies[2]["error"].is_string(), "{replies:?}");
+    // too many open writes
+    let many: Vec<Value> = (0..17).map(|k| json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, &format!("w{k}"))}})).collect();
+    let replies = fs_calls(&root, &many, &mut NoHost);
+    assert!(replies[..16].iter().all(|r| r.get("ok").is_some()), "{replies:?}");
+    assert!(replies[16]["error"].as_str().is_some_and(|e| e.contains("at most")), "{:?}", replies[16]);
+    let mut left: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, vec!["d".to_string(), "f.txt".to_string()], "nothing changed on disk");
+    assert_eq!(std::fs::read(root.join("f.txt")).unwrap(), b"keep");
+    assert!(!outside.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A read-only grant refuses every `fsFiles` write and allows the reads.
+#[test]
+fn fs_files_writes_need_a_writable_root() {
+    let root = fs_root("readonly");
+    std::fs::write(root.join("f.txt"), b"keep").unwrap();
+    let f = path_in(&root, "f.txt");
+    let run = |req: &Value| {
+        let mut m = Manager::in_memory();
+        m.install_bytes_by_user(&fs_module(&fs_manifest(&root, false), std::slice::from_ref(req)), Some(fs_grant(&root, false)), false).unwrap();
+        let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+        let log = m.get("test.plugin").unwrap().log.clone();
+        log.iter().find_map(|l| serde_json::from_str::<Value>(l).ok()).unwrap_or(Value::Null)
+    };
+    for req in [
+        json!({"method": "fs.mkdir", "params": {"path": path_in(&root, "sub")}}),
+        json!({"method": "fs.rename", "params": {"from": f, "to": path_in(&root, "g.txt")}}),
+        json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, "w.bin")}}),
+        json!({"method": "fs.copy", "params": {"from": f, "to": path_in(&root, "c.txt")}}),
+    ] {
+        // (the manifest asks for the folder writable: the write needs that grant)
+        let r = run(&req);
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("not granted")), "{req}: {r}");
+    }
+    for req in [json!({"method": "fs.stat", "params": {"path": f}}), json!({"method": "fs.read", "params": {"path": f}})] {
+        let r = run(&req);
+        assert!(r.get("ok").is_some(), "{req}: {r}");
+    }
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The file a `beforeImport` hook is asked about is lent for reading only.
+#[test]
+fn before_import_lends_its_file_read_only() {
+    let dir = fs_root("lent");
+    let file = dir.join("in.raw");
+    std::fs::write(&file, b"raw bytes").unwrap();
+    let p = file.display().to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["beforeImport", "fsFiles"],
+        "permissions": {}, "hooks": {"beforeImport": true}})
+    .to_string();
+    let requests = [
+        json!({"method": "fs.readText", "params": {"path": p}}),
+        json!({"method": "fs.read", "params": {"path": p, "length": 3}}),
+        json!({"method": "fs.stat", "params": {"path": p}}),
+        json!({"method": "fs.writeText", "params": {"path": p, "text": "changed"}}),
+        json!({"method": "fs.writeBegin", "params": {"path": p, "overwrite": true}}),
+        json!({"method": "fs.copy", "params": {"from": p, "to": p, "overwrite": true}}),
+    ];
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&fs_module(&manifest, &requests), Some(Permissions::default()), false).unwrap();
+    let mut call = m.before_import_call(&p, 9, &json!({"kind": "allPhotos"})).unwrap().unwrap();
+    let outcome = call.run(&mut NoHost);
+    let _ = m.end(call, Some(outcome));
+    let replies: Vec<Value> = m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    assert_eq!(replies.len(), 6, "{replies:?}");
+    assert_eq!(replies[0]["ok"], "raw bytes");
+    assert_eq!(replies[1]["ok"]["data"], "cmF3");
+    assert_eq!(replies[2]["ok"]["size"], 9);
+    for r in &replies[3..] {
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("write")), "{r}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"raw bytes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A host whose `fs.copy` takes `delay` (ticking every 10 ms), recording what it was asked and
+/// stopping when a tick says so.
+struct SlowCopy {
+    delay: Duration,
+    asked: Vec<lcc_plugins::CopyRequest>,
+    stopped: bool,
+}
+
+impl lcc_plugins::HostApi for SlowCopy {
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        self.asked.push(req.clone());
+        let start = Instant::now();
+        let mut done = 0;
+        while start.elapsed() < self.delay {
+            std::thread::sleep(Duration::from_millis(10));
+            done += 1;
+            if !tick(done) {
+                self.stopped = true;
+                return Err("cancelled".into());
+            }
+        }
+        std::fs::copy(&req.from, &req.to).map_err(|e| e.to_string())
+    }
+}
+
+/// Time inside `fs.copy` doesn't count against the call's wall-clock budget; the host gets the
+/// checked request (the hash in lower case, `overwrite`).
+#[test]
+fn fs_copy_time_is_outside_the_budget() {
+    let root = fs_root("copy");
+    std::fs::write(root.join("a.bin"), b"abc").unwrap();
+    let req = json!({"method": "fs.copy", "params": {"from": path_in(&root, "a.bin"), "to": path_in(&root, "b.bin"), "expectHash": "ABCDEF0123456789abcdef0123456789"}});
+    let mut m = Manager::in_memory();
+    m.set_limits(Limits { wall_time_ms: 150, ..Limits::default() });
+    m.install_bytes_by_user(&fs_module(&fs_manifest(&root, false), &[req]), Some(fs_grant(&root, true)), false).unwrap();
+    let mut host = SlowCopy { delay: Duration::from_millis(400), asked: Vec::new(), stopped: false };
+    let r = m.run_command("test.plugin", "go", &json!({}), &[], &mut host).unwrap();
+    assert_eq!(r["size"], 3, "{r}");
+    assert_eq!(host.asked.len(), 1);
+    assert_eq!(host.asked[0].expect_hash.as_deref(), Some("abcdef0123456789abcdef0123456789"));
+    assert!(!host.asked[0].overwrite);
+    assert_eq!(std::fs::read(root.join("b.bin")).unwrap(), b"abc");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Cancels once it has seen `after` byte reports; records the last one.
+struct CancelAfter {
+    after: u64,
+    seen: std::cell::Cell<u64>,
+    last: std::cell::Cell<(u64, u64)>,
+}
+
+impl lcc_plugins::JobReporter for CancelAfter {
+    fn progress(&self, done: u64, total: u64, unit: lcc_plugins::JobUnit) {
+        assert_eq!(unit, lcc_plugins::JobUnit::Bytes);
+        self.seen.set(self.seen.get() + 1);
+        self.last.set((done, total));
+    }
+    fn detail(&self, _: &str) {}
+    fn item_done(&self) {}
+    fn item_failed(&self, _: &str) {}
+    fn cancelled(&self) -> bool {
+        self.seen.get() >= self.after
+    }
+}
+
+/// In a job, `fs.copy` reports its bytes to the row and stops when the job is cancelled.
+#[test]
+fn fs_copy_in_a_job_reports_bytes_and_stops_on_cancel() {
+    let root = fs_root("copyjob");
+    std::fs::write(root.join("a.bin"), b"abcdef").unwrap();
+    let req = json!({"method": "fs.copy", "params": {"from": path_in(&root, "a.bin"), "to": path_in(&root, "b.bin")}});
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&fs_module(&fs_manifest(&root, true), &[req]), Some(fs_grant(&root, true)), false).unwrap();
+    let mut host = SlowCopy { delay: Duration::from_secs(10), asked: Vec::new(), stopped: false };
+    let rep = CancelAfter { after: 3, seen: Default::default(), last: Default::default() };
+    let lcc_plugins::Begun::Call(mut call) = m.begin_command("test.plugin", "go", &json!({}), &[], &Value::Null, &mut host).unwrap() else {
+        panic!("no prepare step")
+    };
+    let t = Instant::now();
+    let outcome = call.run_with(&mut host, &rep);
+    let r = m.end(*call, Some(outcome));
+    assert!(t.elapsed() < Duration::from_secs(5), "the cancel stopped the copy");
+    assert!(host.stopped);
+    assert_eq!(rep.last.get(), (3, 6), "bytes of the file's size");
+    assert_eq!(r.unwrap_err(), Error::Cancelled);
+    assert!(!root.join("b.bin").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}

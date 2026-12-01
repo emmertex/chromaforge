@@ -55,7 +55,7 @@ pub struct Limits {
     /// Deepest call nesting.
     pub max_recursion_depth: usize,
     /// Wall-clock budget for one call, in milliseconds (native builds; the fuel bounds the web).
-    /// Time spent in host requests (network) counts.
+    /// Time spent in host requests (network) counts, except inside `fs.copy`.
     pub wall_time_ms: u64,
     /// Largest request or reply passed either way.
     pub max_message_bytes: usize,
@@ -148,7 +148,7 @@ pub struct Outcome {
 
 struct Deadline {
     #[cfg(not(target_arch = "wasm32"))]
-    at: std::time::Instant,
+    at: std::cell::Cell<std::time::Instant>,
 }
 
 impl Deadline {
@@ -157,12 +157,22 @@ impl Deadline {
         let _ = limits;
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            at: std::time::Instant::now() + std::time::Duration::from_millis(limits.wall_time_ms),
+            at: std::cell::Cell::new(std::time::Instant::now() + std::time::Duration::from_millis(limits.wall_time_ms)),
         }
+    }
+    /// Moves the deadline `by` later: time the call spent in host work that doesn't count (a
+    /// long `fs.copy`).
+    fn extend(&self, by: std::time::Duration) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(at) = self.at.get().checked_add(by) {
+            self.at.set(at);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = by;
     }
     fn check(&self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
-        if std::time::Instant::now() >= self.at {
+        if std::time::Instant::now() >= self.at.get() {
             return Err(Error::Limit("time budget".into()));
         }
         Ok(())
@@ -405,6 +415,7 @@ impl Plugin {
                         },
                         Err(e) => json!({"error": format!("request is not JSON: {e}")}),
                     };
+                    deadline.extend(std::mem::take(&mut ctx.paused));
                     let mut bytes = serde_json::to_vec(&reply).map_err(|e| Error::Failed(e.to_string()))?;
                     if bytes.len() > self.limits.max_message_bytes {
                         bytes = serde_json::to_vec(&json!({"error": "reply too large"})).map_err(|e| Error::Failed(e.to_string()))?;
