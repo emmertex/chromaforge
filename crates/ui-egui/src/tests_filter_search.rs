@@ -214,7 +214,8 @@ fn a_metadata_columns_search_narrows_its_rows() {
     ok(&mut h, "engine.execute", json!({"command": "view.filterColumns", "params": {"column": 1, "field": "camera"}}));
     let all = column_rows(&h, 1);
     assert!(all > 2, "All and at least two cameras: {all}");
-    let years = column_rows(&h, 0);
+    // column 0 is the Date column: its tree's days (the years and months open, issue #1708)
+    let dates = column_rows(&h, 0);
     let cameras = h.app.caches.filter_values(&h.app.session.catalog).cameras.clone();
     assert!(cameras.len() >= 2, "the demo library has cameras: {cameras:?}");
     let target = cameras[0].clone();
@@ -228,7 +229,7 @@ fn a_metadata_columns_search_narrows_its_rows() {
     assert!(narrowed < all, "{narrowed} of {all} rows");
     assert!((matching + 1..=matching + 2).contains(&narrowed), "{narrowed} rows for {matching} of {cameras:?}");
     // the other column and the grid are untouched
-    assert_eq!(column_rows(&h, 0), years, "the next column keeps its rows");
+    assert_eq!(column_rows(&h, 0), dates, "the next column keeps its rows");
     assert_eq!(h.app.session.visible_cloned().len(), visible, "searching a column does not filter the photos");
     // emptied, every row is back
     ok(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
@@ -441,4 +442,68 @@ fn switching_semantic_search_off_takes_the_ai_button_away() {
     h.step();
     h.step();
     assert!(has_ai(&h), "the button is back");
+}
+
+/// Issue #1708: the Date column lists each capture time as a tree — a year opens to its months, a month to its
+/// days — so photos taken over several days narrow to one day with a click. The search box opens the tree to what
+/// it finds, and a picked day's month and year stay in sight.
+#[test]
+fn the_date_column_opens_to_months_and_days_and_filters_by_them() {
+    let mut h = filter_bar();
+    let total = h.app.session.visible_cloned().len();
+    ok(&mut h, "ui.clickWidget", json!({"id": "button:filterColumns"}));
+    assert_eq!(h.app.ui.filter_columns.first().map(String::as_str), Some("year"), "the Date column shows first");
+    let has = |h: &Headless, widget: &str| h.app.widgets.iter().any(|(w, _)| w == widget);
+    // the first date of each depth the column lists: the rows at the top of the tree, in sight whatever the
+    // column's height cuts below them (`library.facets` sorts them by value)
+    let facets = h.app.session.execute("library.facets", &json!({"fields": ["year", "month", "day"]})).expect("facets");
+    let listed = |field: &str| -> Vec<String> {
+        facets[field]["values"].as_array().into_iter().flatten().filter_map(|v| v["value"].as_str().map(str::to_string)).collect()
+    };
+    let year = listed("year").into_iter().next().expect("the demo library is dated");
+    let month = listed("month").into_iter().find(|m| m.starts_with(&year)).expect("a month of that year");
+    let day = listed("day").into_iter().find(|d| d.starts_with(&month)).expect("a day of that month");
+    assert!(has(&h, &format!("filterDateRow:0:{year}")), "the year is listed");
+    assert!(has(&h, &format!("filterValueToggle:0:{year}")), "the year opens");
+    assert!(!has(&h, &format!("filterDateRow:0:{month}")), "its months are folded at first");
+
+    // the triangle opens the year to its months, and a month to its days
+    ok(&mut h, "ui.clickWidget", json!({"id": format!("filterValueToggle:0:{year}")}));
+    assert!(has(&h, &format!("filterDateRow:0:{month}")), "the year opened to {month}");
+    ok(&mut h, "ui.clickWidget", json!({"id": format!("filterValueToggle:0:{month}")}));
+    assert!(has(&h, &format!("filterDateRow:0:{day}")), "the month opened to {day}");
+
+    // a click on a day narrows the grid to that day; its row is the one marked, and its month and year stay open
+    ok(&mut h, "ui.clickWidget", json!({"id": format!("filterDateRow:0:{day}")}));
+    assert_eq!(h.app.session.filter.date.as_deref(), Some(day.as_str()));
+    let shown = h.app.session.visible_cloned();
+    assert!(!shown.is_empty(), "the demo library has a photo taken on {day}");
+    assert!(shown.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().captured.as_deref().is_some_and(|c| c.starts_with(&day))));
+    assert!(has(&h, &format!("filterDateRow:0:{day}")), "the day's row stays in sight");
+
+    // clicking its month widens the filter to the whole month, which holds the day and any other day of it
+    ok(&mut h, "ui.clickWidget", json!({"id": format!("filterDateRow:0:{month}")}));
+    assert_eq!(h.app.session.filter.date.as_deref(), Some(month.as_str()));
+    let month_shown = h.app.session.visible_cloned();
+    assert!(month_shown.len() >= shown.len(), "the month holds the day: {} >= {}", month_shown.len(), shown.len());
+    assert!(month_shown.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().captured.as_deref().is_some_and(|c| c.starts_with(&month))));
+    // and its year widens it further, to every photo taken that year
+    ok(&mut h, "ui.clickWidget", json!({"id": format!("filterDateRow:0:{year}")}));
+    assert_eq!(h.app.session.filter.date.as_deref(), Some(year.as_str()));
+    let year_shown = h.app.session.visible_cloned().len();
+    assert!(year_shown >= month_shown.len());
+    // All clears the date again
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterValue:0:0"}));
+    assert!(h.app.session.filter.date.is_none());
+    assert_eq!(h.app.session.visible_cloned().len(), total);
+
+    // the search box opens the tree to the day it names, and leaves out the months it doesn't find
+    let other = listed("day").into_iter().find(|d| d.starts_with(&year) && !d.starts_with(&month));
+    if let Some(other) = other {
+        ok(&mut h, "ui.clickWidget", json!({"id": "field:filterColumnSearch:0"}));
+        ok(&mut h, "ui.text", json!({"text": other.clone()}));
+        assert!(has(&h, &format!("filterDateRow:0:{other}")), "the search opens the tree to {other}");
+        assert!(!has(&h, &format!("filterDateRow:0:{month}")), "the months it doesn't find are gone");
+        assert!(has(&h, &format!("filterDateRow:0:{year}")), "the year that holds it stays");
+    }
 }

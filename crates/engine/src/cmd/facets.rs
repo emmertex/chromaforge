@@ -21,6 +21,16 @@ pub const LIMIT_DEFAULT: usize = 200;
 /// Most values one field returns.
 pub const LIMIT_MAX: usize = 2000;
 
+/// The date fields (issue #1708) are one capture time listed at three depths, each a `Filter::date` prefix:
+/// a year `2026` (4), a month `2026-05` (7) and a day `2026-05-14` (10).
+fn date_len(field: &str) -> usize {
+    match field {
+        "year" => 4,
+        "month" => 7,
+        _ => 10,
+    }
+}
+
 /// `f` without the constraint of `field` (the ones the filter bar and sidebar set for it).
 fn without(field: &str, f: &Filter) -> Filter {
     let mut f = f.clone();
@@ -51,10 +61,22 @@ fn without(field: &str, f: &Filter) -> Filter {
         }
         "rating" => f.rating = 0,
         "kind" => f.kind = None,
-        "year" => {
-            f.date = None;
+        // the three date depths are one constraint (issue #1708): the year lists every year, whatever is picked
+        // below it; the month lists the months of the picked year; the day lists the days of the picked month.
+        // Each keeps its parent's part of the date and drops its own, and the range goes with the pick.
+        "year" | "month" | "day" => {
             f.date_from = None;
             f.date_to = None;
+            f.date = match field {
+                "year" => None,
+                _ => {
+                    let depth = if field == "month" { 4 } else { 7 };
+                    f.date.as_deref().map(|d| d.get(..depth).unwrap_or(d).to_string())
+                }
+            };
+            // the Date column's no-value row is one constraint of the same column, at whatever depth it was
+            // picked: a year, a month or a day replaces it
+            f.facets.retain(|p| !matches!(p.field.as_str(), "year" | "month" | "day"));
         }
         // the fields picked through `Filter::facets` only; the search text (`iso:>800`) stays
         _ => {}
@@ -70,6 +92,8 @@ fn facet<'a>(f: &'a Filter, field: &str) -> Option<&'a FacetPick> {
 
 /// Whether the filter lets photos without a value for `field` through, as a column's "no value" row picks.
 pub fn none_chosen(s: &Session, field: &str) -> bool {
+    // the Date column's three depths are one column, and its no-value row is the date's: stored under `year`
+    let field = if matches!(field, "month" | "day") { "year" } else { field };
     facet(&s.filter, field).is_some_and(|p| p.none)
 }
 
@@ -100,7 +124,9 @@ pub fn chosen(s: &Session, field: &str) -> Vec<String> {
         "rating" if f.rating_op == RatingOp::Exactly && f.rating > 0 => vec![f.rating.to_string()],
         "kind" => f.kind.map(kind_name).map(str::to_string).into_iter().collect(),
         "rating" if f.rating_op == RatingOp::Exactly && f.rating == 0 => vec!["0".to_string()],
-        "year" => f.date.iter().filter(|d| d.len() == 4).cloned().collect(),
+        // the date picked shows at its own depth (issue #1708): a month marks its row, not the year's, so
+        // clicking the year widens the filter to that year instead of clearing it
+        "year" | "month" | "day" => f.date.iter().filter(|d| d.len() == date_len(field)).cloned().collect(),
         _ => facet(f, field).map(|p| p.values.clone()).unwrap_or_default(),
     };
     if let Some(pk) = facet(f, field) {
@@ -129,6 +155,12 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(C, format!("every photo has a {field}: pick its value (flag none, rating 0, faces 0) instead")));
             }
             let on = !none_chosen(s, field);
+            // the Date column's no-value row is the column's whole constraint, as a year or a day is: the date
+            // picked (at any depth) goes, so the column lists the photos without a capture time alone
+            if matches!(field, "year" | "month" | "day") {
+                s.filter.date = None;
+                (s.filter.date_from, s.filter.date_to) = (None, None);
+            }
             // turning the no-value row on unites it with values picked before: they move from the
             // dedicated fields into the `Filter::facets` entry (the union), the dedicated fields
             // would AND with it and the column would come out empty
@@ -152,9 +184,11 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                 s.filter.facets.retain(|p| !p.is_empty());
                 return Ok(json!({"field": field, "chosen": chosen(s, field), "none": none_chosen(s, field), "count": s.visible().len()}));
             }
-            match s.filter.facets.iter_mut().find(|p| p.field == field) {
+            // the Date column's depths share the one no-value row, stored under its `year` field
+            let key = if matches!(field, "month" | "day") { "year" } else { field };
+            match s.filter.facets.iter_mut().find(|p| p.field == key) {
                 Some(pk) => pk.none = on,
-                None => s.filter.facets.push(FacetPick { field: field.to_string(), values: Vec::new(), none: on }),
+                None => s.filter.facets.push(FacetPick { field: key.to_string(), values: Vec::new(), none: on }),
             }
             s.filter.facets.retain(|p| !p.is_empty());
             return Ok(json!({"field": field, "chosen": chosen(s, field), "none": none_chosen(s, field), "count": s.visible().len()}));
@@ -177,7 +211,9 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     // a single-valued field keeps only the last value clicked; clicking it again clears it
     let single = if on { None } else { value.clone() };
     if value.is_none() {
-        s.filter.facets.retain(|p| p.field != field);
+        // clearing the column clears its no-value row too, at whichever date depth it was picked
+        let key = if matches!(field, "month" | "day") { "year" } else { field };
+        s.filter.facets.retain(|p| p.field != key);
     }
     match field {
         // with the column's no-value row picked, the values go into the `Filter::facets` entry
@@ -233,12 +269,25 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(other) => return Err(bad(C, format!("kind `{other}` is image, raw or video"))),
             }
         }
-        "year" => {
-            if single.as_ref().is_some_and(|y| y.len() != 4 || !y.chars().all(|c| c.is_ascii_digit())) {
-                return Err(bad(C, "year is four digits"));
+        // one capture time at three depths (issue #1708): a pick replaces the date, so a year, a month or a day is
+        // what the view narrows to, and the last one clicked wins
+        "year" | "month" | "day" => {
+            if let Some(v) = &single
+                && !lcc_catalog::facets::date_key(field, v)
+            {
+                return Err(bad(
+                    C,
+                    match field {
+                        "year" => "year is four digits (2026)".to_string(),
+                        "month" => "month is YYYY-MM (2026-05)".to_string(),
+                        _ => "day is a date, YYYY-MM-DD (2026-05-14)".to_string(),
+                    },
+                ));
             }
             s.filter.date = single;
             (s.filter.date_from, s.filter.date_to) = (None, None);
+            // the date is the column's constraint again (or none): the no-value row it replaces goes
+            s.filter.facets.retain(|p| !matches!(p.field.as_str(), "year" | "month" | "day"));
         }
         // the fields picked through `Filter::facets`: several values, any of which matches
         _ => {
@@ -260,7 +309,7 @@ fn values(s: &Session, field: &str, p: &Photo) -> Vec<String> {
 
 /// Numeric fields sort by value; the rest by count, most first, then by name.
 fn numeric(field: &str) -> bool {
-    matches!(field, "rating" | "year" | "iso" | "focal" | "aperture" | "shutter" | "faces")
+    matches!(field, "rating" | "year" | "month" | "day" | "iso" | "focal" | "aperture" | "shutter" | "faces")
 }
 
 fn facets(s: &mut Session, p: &Value) -> Result<Value> {
@@ -327,7 +376,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pick Metadata Value",
             [],
             None,
-            "{field: a library.facets field, value?: a value as library.facets lists it (null: clear the field), none?: true (toggle the photos without a value)} → {field, chosen, none, count}: a Metadata filter column's click: flag, rating (exactly; 0 = unrated), kind and year take the one value, and a second click clears it; the other fields toggle the value among the chosen ones (any matches). `none` adds or removes the photos without a value (no camera, keyword, label, capture date, title…), which any chosen value also lets through",
+            "{field: a library.facets field, value?: a value as library.facets lists it (null: clear the field), none?: true (toggle the photos without a value)} → {field, chosen, none, count}: a Metadata filter column's click: flag, rating (exactly; 0 = unrated), kind and the date fields (year: `2026`, month: `2026-05`, day: `2026-05-14`; the one capture time at three depths, each narrowing the view to that period) take the one value, and a second click clears it; the other fields toggle the value among the chosen ones (any matches). `none` adds or removes the photos without a value (no camera, keyword, label, capture date, title…), which any chosen value also lets through",
             always,
             pick
         ),
@@ -336,7 +385,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Metadata Facets",
         [],
         None,
-        "{fields?: [camera | lens | keyword | person | faces | label | flag | rating | kind | year | iso | focal | format | title | headline | caption | creator | copyright | location | city | country | aspect | preset | ai] (default: all), limit? (values per field, default 200, at most 2000)} → {<field>: {photos, none, distinct, values: [{value, count}], chosen: [the values the filter picked], noneChosen}}. format: the file format (JPG, CR3, TIFF…); aspect: the developed aspect ratio (3:2, 4:5, 16:9…); preset: develop presets applied (from History); ai: AI tools in use (Denoise, Subject mask…); faces: how many face regions a photo has (0 when none). The values each field takes among the photos in view (the source, and the filter without that field's own constraint), with how many photos have each; `none`: photos without one. Counts by most photos first; rating, year, ISO, focal length and face count by value",
+        "{fields?: [camera | lens | keyword | person | faces | label | flag | rating | kind | year | month | day | iso | focal | format | title | headline | caption | creator | copyright | location | city | country | aspect | preset | ai] (default: all), limit? (values per field, default 200, at most 2000)} → {<field>: {photos, none, distinct, values: [{value, count}], chosen: [the values the filter picked], noneChosen}}. format: the file format (JPG, CR3, TIFF…); aspect: the developed aspect ratio (3:2, 4:5, 16:9…); preset: develop presets applied (from History); ai: AI tools in use (Denoise, Subject mask…); faces: how many face regions a photo has (0 when none). The values each field takes among the photos in view (the source, and the filter without that field's own constraint), with how many photos have each; `none`: photos without one. Counts by most photos first; rating, year, month, day, ISO, focal length and face count by value. year, month and day list the capture time at three depths (`2026`, `2026-05`, `2026-05-14`; a time stated only to the year or month stands for the first day of its period), each with the one `library.filter` `date` prefix left out: the year lists every year while a month is picked, the month the months of the year picked, the day the days of the month picked",
             always,
             facets
         ),

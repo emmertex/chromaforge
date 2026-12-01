@@ -4,6 +4,8 @@
 //! "Save as Smart Collection…" keeps the current view as a live album; "Clear" resets the filter.
 //! The Metadata columns under it (issue #218, `view.filterColumns`) list each field's values among the photos in
 //! view with counts (`library.facets`); a click narrows the view (`library.facetPick`) and the columns cascade.
+//! The Date column is a tree of years, months and days (issue #1708), so photos of a multi-day event narrow to a
+//! day.
 
 use crate::json_ext::JsonExt as _;
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, vec2};
@@ -546,7 +548,9 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
 
 /// The Metadata columns' height (points), under the filter bar's rows: a column's field, its search box and its values.
 pub const COLUMNS_HEIGHT: f32 = 198.0;
-/// The fields a Metadata column can list (`library.facetPick`'s fields), with their headers.
+/// The fields a Metadata column can list (`library.facetPick`'s fields), with their headers. The Date column
+/// lists each capture time as a tree (year → month → day, issue #1708), so it is the one date column: its month
+/// and day values come with its year, and a column of their own is not offered.
 pub const COLUMN_FIELDS: [(&str, &str); 26] = [
     ("year", "Date"),
     ("camera", "Camera"),
@@ -766,14 +770,19 @@ fn edit_columns(app: &mut LccApp, p: &Value) -> Result<Option<Value>, String> {
     Ok(None)
 }
 
-/// `library.facets` for the columns, computed again only when the library, the source or the filter changed.
+/// `library.facets` for the columns, computed again only when the library, the source or the filter changed. The
+/// Date column's month and day values come with its year (issue #1708), so the count stays one call per change.
 fn facets(app: &mut LccApp, ctx: &egui::Context, fields: &[String]) -> std::sync::Arc<Value> {
+    let mut asked: Vec<&str> = fields.iter().map(String::as_str).collect();
+    if asked.iter().any(|f| *f == "year") {
+        asked.extend(["month", "day"]);
+    }
     let key = format!(
         "{}|{:?}|{}|{}",
         app.session.catalog.revision,
         app.session.source,
         serde_json::to_string(&app.session.filter).unwrap_or_default(),
-        fields.join(",")
+        asked.join(",")
     );
     let id = egui::Id::new("filterColumnsFacets");
     if let Some((k, v)) = ctx.data(|d| d.get_temp::<(String, std::sync::Arc<Value>)>(id))
@@ -781,7 +790,7 @@ fn facets(app: &mut LccApp, ctx: &egui::Context, fields: &[String]) -> std::sync
     {
         return v;
     }
-    let v = std::sync::Arc::new(app.session.execute("library.facets", &json!({"fields": fields})).unwrap_or(Value::Null));
+    let v = std::sync::Arc::new(app.session.execute("library.facets", &json!({"fields": asked})).unwrap_or(Value::Null));
     ctx.data_mut(|d| d.insert_temp(id, (key, v.clone())));
     v
 }
@@ -811,8 +820,36 @@ fn matches(query: &str, text: &str) -> bool {
 
 /// One row of a Metadata column: the value, its count at the right. Returns whether it was clicked.
 fn value_row(ui: &mut egui::Ui, widget: String, text: String, count: u64, on: bool, clickable: bool) -> bool {
+    value_row_at(ui, widget, text, count, on, clickable, 0.0, None).clicked
+}
+
+/// What a click on a row did, and where its parts are (a tree row is registered by value as well as by place).
+struct RowHit {
+    clicked: bool,
+    /// The triangle was clicked (the row has rows inside it).
+    toggled: bool,
+    row: Rect,
+    /// The triangle's rect, when the row has one.
+    triangle: Option<Rect>,
+}
+
+/// [`value_row`] set in from the left by `indent` (a tree's inside rows), and with a triangle (`chevron`: open?)
+/// that opens and closes the rows inside it when the row has any.
+fn value_row_at(
+    ui: &mut egui::Ui,
+    widget: String,
+    text: String,
+    count: u64,
+    on: bool,
+    clickable: bool,
+    indent: f32,
+    chevron: Option<bool>,
+) -> RowHit {
     let t = Tokens::get(ui.ctx());
     let (rr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), if clickable { Sense::click() } else { Sense::hover() });
+    // the triangle's id comes from the row's, so it is the same widget from frame to frame (a press on it then
+    // stays the triangle's, and the row is what a click beside it hits)
+    let row_id = egui::Id::new(("filterRowChevron", &widget));
     register(ui.ctx(), widget, rr);
     crate::widgets::announce_selected(&resp, text.clone(), on);
     if on {
@@ -828,13 +865,146 @@ fn value_row(ui: &mut egui::Ui, widget: String, text: String, count: u64, on: bo
         t.text_label
     };
     let cg = ui.painter().layout_no_wrap(count.to_string(), t.font(11.5), t.text_dim);
-    let room = (rr.width() - cg.size().x - 14.0).max(10.0);
+    let text_x = 4.0 + indent + if chevron.is_some() { 15.0 } else { 0.0 };
+    let room = (rr.width() - cg.size().x - 14.0 - text_x).max(10.0);
     let mut job = egui::text::LayoutJob::simple_singleline(text, t.font(12.0), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(room);
     let g = ui.painter().layout_job(job);
-    ui.painter().galley(egui::pos2(rr.left() + 4.0, rr.center().y - g.size().y / 2.0), g, color);
+    ui.painter().galley(egui::pos2(rr.left() + text_x, rr.center().y - g.size().y / 2.0), g, color);
     ui.painter().galley(egui::pos2(rr.right() - 4.0 - cg.size().x, rr.center().y - cg.size().y / 2.0), cg, t.text_dim);
-    clickable && resp.clicked()
+    // the triangle sits inside the row and is interacted after it, so a click that lands on the triangle is its
+    // own and the row's click is the one outside it
+    let tri = chevron.map(|open| {
+        let c = egui::pos2(rr.left() + 6.0 + indent, rr.center().y);
+        let tri = Rect::from_center_size(c, vec2(14.0, 14.0));
+        let tr = ui.interact(tri, row_id, Sense::click());
+        // a screen reader says what the triangle does, and reading the row stays one press
+        crate::widgets::announce(&tr, crate::i18n::tr(if open { "Collapse" } else { "Expand" }));
+        let col = if tr.hovered() { t.text } else { t.text_dim };
+        paint(ui.painter(), Rect::from_center_size(c, vec2(11.0, 11.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, col);
+        (tr.clicked(), tri)
+    });
+    RowHit { clicked: clickable && resp.clicked(), toggled: tri.is_some_and(|(clicked, _)| clicked), row: rr, triangle: tri.map(|(_, rect)| rect) }
+}
+
+/// A row of the Date column's tree (issue #1708): a year with the months inside it, a month with the days.
+struct DateNode {
+    key: String,
+    count: u64,
+    inside: Vec<DateNode>,
+}
+
+/// The Date column's tree from `library.facets`' year, month and day values (`years`, `months` and `days`, each
+/// `[{value, count}]`): every year with the months taken in it, and every month with their days.
+fn date_nodes(years: &[Value], months: &[Value], days: &[Value]) -> Vec<DateNode> {
+    let rows = |list: &[Value]| -> Vec<(String, u64)> {
+        list.iter().filter_map(|v| Some((v["value"].as_str()?.to_string(), v["count"].as_u64().unwrap_or(0)))).collect()
+    };
+    let (years, months, days) = (rows(years), rows(months), rows(days));
+    let node = |(key, count): (String, u64), inside: Vec<DateNode>| DateNode { key, count, inside };
+    years
+        .into_iter()
+        .map(|y| {
+            let months: Vec<DateNode> = months
+                .iter()
+                .filter(|(m, _)| m.len() == 7 && m.starts_with(&y.0))
+                .map(|(m, n)| {
+                    let days = days.iter().filter(|(d, _)| d.len() == 10 && d.starts_with(m)).cloned().map(|d| node(d, Vec::new())).collect();
+                    node((m.clone(), *n), days)
+                })
+                .collect();
+            node(y, months)
+        })
+        .collect()
+}
+
+/// How many rows `nodes` (and the rows inside them) hold: what the ids of the rows after them count from.
+fn count_rows(nodes: &[DateNode]) -> usize {
+    nodes.iter().map(|n| 1 + count_rows(&n.inside)).sum()
+}
+
+/// Whether the Date column's row `node` at `layer` (0: a year) is what the search box holds: its label as the
+/// column shows it (`2026`, `May`, `Sunday, 14`) or its date (`2026-05-14`), any case.
+fn date_node_matches(node: &DateNode, query: &str, layer: f32) -> bool {
+    matches(query, &node.key) || matches(query, &crate::i18n::date_group_label(&node.key, layer > 0.0))
+}
+
+/// Whether any row inside `nodes` (at `layer`) is what the search box holds.
+fn date_branch_matches(nodes: &[DateNode], query: &str, layer: f32) -> bool {
+    nodes.iter().any(|n| date_node_matches(n, query, layer) || date_branch_matches(&n.inside, query, layer + 1.0))
+}
+
+/// One row of the Date column's tree (issue #1708): a year, the months inside it and the days inside those. A year
+/// or a month opens and closes with its triangle, and opens by itself when the search finds a row inside it; the
+/// date the filter picks (`picked_key`) shows open to it and marked. A click on the row itself narrows the view to
+/// that period (`library.facetPick`), or widens it a depth out when that period is the one picked.
+///
+/// `open`: what the user turned, by date. `next`: where the next row's id comes from
+/// (`filterValue:{column}:{next}`), so the ids don't depend on what the search box shows. `layer`: how deep the
+/// row is, which sets its indent and its label.
+#[allow(clippy::too_many_arguments)]
+fn date_tree_rows(
+    ui: &mut egui::Ui,
+    app: &mut LccApp,
+    column: usize,
+    nodes: &[DateNode],
+    query: &str,
+    open: &std::collections::BTreeMap<String, bool>,
+    picked_key: &str,
+    next: &mut usize,
+    layer: f32,
+    picked: &mut Option<Value>,
+) -> usize {
+    let indent = layer * 12.0;
+    let typed = !query.trim().is_empty();
+    let mut shown = 0;
+    for node in nodes {
+        let has_inside = !node.inside.is_empty();
+        let found_below = typed && date_branch_matches(&node.inside, query, layer + 1.0);
+        // the date picked, and the rows it sits in, stay in the tree: the search never hides what is marked
+        let holds_pick = !picked_key.is_empty() && picked_key.starts_with(&node.key);
+        if typed && !holds_pick && !date_node_matches(node, query, layer) && !found_below {
+            // the search leaves it out, but the rows inside it keep their place in the ids
+            *next += 1 + count_rows(&node.inside);
+            continue;
+        }
+        shown += 1;
+        let field = match node.key.len() {
+            4 => "year",
+            7 => "month",
+            _ => "day",
+        };
+        // the date the filter picks is the row the click marked: a year marks its year, a month its month (the
+        // year around it is what a click there widens to)
+        let sel = picked_key.eq_ignore_ascii_case(&node.key);
+        let widget = format!("filterValue:{column}:{}", *next);
+        *next += 1;
+        // where the user turned it, that stands; otherwise open to the date picked or to what the search found
+        // inside it, so both are in sight, and folded when there is neither
+        let picked_inside = has_inside && !picked_key.is_empty() && picked_key.starts_with(&node.key);
+        let mut open_now = open.get(&node.key).copied().unwrap_or(found_below || picked_inside);
+        let label = crate::i18n::date_group_label(&node.key, layer > 0.0);
+        let hit = value_row_at(ui, widget, label, node.count, sel, true, indent, has_inside.then_some(open_now));
+        // the row answers to its date too (`filterDateRow:0:2026-05-14`), wherever it sits in the tree
+        register(ui.ctx(), format!("filterDateRow:{column}:{}", node.key), hit.row);
+        if let Some(rect) = hit.triangle.filter(|_| has_inside) {
+            register(ui.ctx(), format!("filterValueToggle:{column}:{}", node.key), rect);
+            if hit.toggled {
+                open_now = !open_now;
+                app.ui.set_tree_open(&format!("filterDate:{}", node.key), open_now);
+            }
+        }
+        // a click on the triangle opens the rows; one on the rest of the row picks the period
+        if hit.clicked && !hit.toggled {
+            *picked = Some(json!({"field": field, "value": if sel { Value::Null } else { json!(node.key.as_str()) }}));
+        }
+        if has_inside && open_now {
+            shown += date_tree_rows(ui, app, column, &node.inside, query, open, picked_key, next, layer + 1.0, picked);
+        } else {
+            *next += count_rows(&node.inside);
+        }
+    }
+    shown
 }
 
 /// The Metadata columns (issue #218): each lists one field's values among the photos in view with how many photos
@@ -910,7 +1080,7 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
             }
             // the column's boolean operator for the multi-value fields (issue #683): any chosen value matches (OR) or
             // all of them must (AND); a photo has one camera, and the single-value fields (label, flag, rating, kind,
-            // year) have nothing to combine
+            // the date) have nothing to combine
             let has_op = matches!(field.as_str(), "lens" | "keyword" | "person");
             if has_op {
                 let op_key = format!("{field}Op");
@@ -939,8 +1109,28 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
             let data = facets.field(field.as_str());
             let chosen: Vec<&str> = data["chosen"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             let none_on = data["noneChosen"].as_bool().unwrap_or(false);
+            // the Date column is a tree (issue #1708): a year opens to its months, a month to its days, and any of
+            // them narrows the view to that period
+            let date_tree = (field.as_str() == "year").then(|| {
+                let list = |f: &str| facets.field(f).field("values").as_array().cloned().unwrap_or_default();
+                let (years, months, days) = (list("year"), list("month"), list("day"));
+                // the triangles the user turned, by date; the rest show as they start (the date picked opens to it)
+                let mut open: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+                for rows in [&years, &months] {
+                    for v in rows {
+                        let Some(key) = v["value"].as_str() else { continue };
+                        if let Some(state) = app.ui.tree_open.get(&format!("filterDate:{key}")) {
+                            open.insert(key.to_string(), *state);
+                        }
+                    }
+                }
+                (date_nodes(&years, &months, &days), open)
+            });
+            // the date the filter narrows to, if any, marks its row
+            let picked_date = f.date.clone().unwrap_or_default();
             let all = format!("{} ({})", crate::i18n::tr("All"), data["distinct"].as_u64().unwrap_or(0));
-            if value_row(&mut c, format!("filterValue:{i}:0"), all, data["photos"].as_u64().unwrap_or(0), chosen.is_empty() && !none_on, true) {
+            let all_on = if date_tree.is_some() { f.date.is_none() && !none_on } else { chosen.is_empty() && !none_on };
+            if value_row(&mut c, format!("filterValue:{i}:0"), all, data["photos"].as_u64().unwrap_or(0), all_on, true) {
                 picked = Some(json!({"field": field, "value": null}));
                 // clearing the column also puts its operator back to OR, so the next pick doesn't start in AND
                 if has_op {
@@ -952,27 +1142,38 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
                 // the search box lets through only the rows whose text holds what is typed; a row keeps its place in
                 // the full list, so clicking one picks the same value whatever is typed
                 let mut shown = 0;
-                for (n, v) in values.iter().enumerate() {
-                    let (Some(value), Some(count)) = (v["value"].as_str(), v["count"].as_u64()) else { continue };
-                    let label = value_label(field, value);
-                    if !matches(&query, &label) {
-                        continue;
-                    }
-                    shown += 1;
-                    let on = chosen.iter().any(|c| c.eq_ignore_ascii_case(value));
-                    if value_row(ui, format!("filterValue:{i}:{}", n + 1), label, count, on, true) {
-                        picked = Some(json!({"field": field, "value": value}));
-                    }
-                }
-                if shown == 0 && !query.trim().is_empty() {
-                    ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("No matches")).font(t.font(12.0)).color(t.text_dim)));
-                }
                 let none = data["none"].as_u64().unwrap_or(0);
                 // photos without a value (no keyword, no capture date, no title…) can be picked too (issue #777)
                 if (none > 0 || none_on)
                     && value_row(ui, format!("filterValue:{i}:{}", values.len() + 1), crate::i18n::tr("Unknown").to_string(), none, none_on, true)
                 {
                     picked = Some(json!({"field": field, "none": true}));
+                }
+                // the tree's ids follow the rows of the full list, under All and Unknown, so a click picks the same
+                // date whatever is typed
+                let mut next = values.len() + 2;
+                match &date_tree {
+                    None => {
+                        for (n, v) in values.iter().enumerate() {
+                            let (Some(value), Some(count)) = (v["value"].as_str(), v["count"].as_u64()) else { continue };
+                            let label = value_label(field, value);
+                            if !matches(&query, &label) {
+                                continue;
+                            }
+                            shown += 1;
+                            let on = chosen.iter().any(|c| c.eq_ignore_ascii_case(value));
+                            if value_row(ui, format!("filterValue:{i}:{}", n + 1), label, count, on, true) {
+                                picked = Some(json!({"field": field, "value": value}));
+                            }
+                        }
+                    }
+                    // years, the months inside them and the days inside those (issue #1708)
+                    Some((nodes, open)) => {
+                        shown += date_tree_rows(ui, app, i, nodes, &query, open, &picked_date, &mut next, 0.0, &mut picked);
+                    }
+                }
+                if shown == 0 && !query.trim().is_empty() {
+                    ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("No matches")).font(t.font(12.0)).color(t.text_dim)));
                 }
             });
         }

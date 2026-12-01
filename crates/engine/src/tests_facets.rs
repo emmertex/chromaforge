@@ -80,6 +80,13 @@ fn picks_narrow_cascade_take_unknown_and_single_values_and_refuse_bad_ones() {
         json!({"field": "kind", "value": "hologram"}),
         json!({"field": "year", "value": "20x6"}),
         json!({"field": "year", "value": "é202"}),
+        // the date depths take their own shape, and nothing else (issue #1708)
+        json!({"field": "year", "value": "2026-05"}),
+        json!({"field": "month", "value": "2026"}),
+        json!({"field": "month", "value": "2026-13"}),
+        json!({"field": "day", "value": "2026-05"}),
+        json!({"field": "day", "value": "2026-02-30"}),
+        json!({"field": "day", "value": "2026-05-14T10:00:00"}),
         json!({"field": "label", "value": "Ultraviolet"}),
     ] {
         assert!(s.execute("library.facetPick", &p).is_err(), "{p}");
@@ -201,4 +208,102 @@ fn the_face_count_column_counts_and_picks_by_number_of_faces() {
     visible.sort();
     assert_eq!(visible, vec![ids[1], ids[2]]);
     assert!(s.execute("library.facetPick", &json!({"field": "faces", "none": true})).is_err(), "no photo is without a count");
+}
+
+/// Issue #1708: the Date column's three depths. A year, a month and a day filter the photos of that period, the
+/// columns list the same capture time at each depth, and a pick at one depth marks only that depth, so clicking a
+/// photo's month and then its year widens the filter instead of clearing it.
+#[test]
+fn the_date_column_filters_by_year_month_and_day() {
+    let (mut s, ids) = library();
+    let all = s.visible().len();
+    // a multi-day event in a year and months the demo library doesn't use: the first two photos on the 14th and
+    // 15th of May 2031, the third in June
+    for (id, captured) in [(ids[0], "2031-05-14T10:00:00"), (ids[1], "2031-05-15T09:30:00"), (ids[2], "2031-06-02T18:00:00")] {
+        s.commit("test", Op::SetCaptured { id, captured: Some(captured.into()) }).unwrap();
+    }
+    // the day the photo was taken, its month and its year are listed at each depth, by value
+    let f = s.execute("library.facets", &json!({"fields": ["year", "month", "day"]})).unwrap();
+    for (field, want) in [("year", "2031"), ("month", "2031-05"), ("day", "2031-05-14")] {
+        assert!(values(&f, field).iter().any(|(v, _)| v == want), "{field} lists {want}: {:?}", values(&f, field));
+    }
+    assert_eq!(values(&f, "year").last().map(|v| v.0.as_str()), Some("2031"), "years sort by value");
+    assert!(values(&f, "month").windows(2).all(|w| w[0].0 < w[1].0), "months in order: {:?}", values(&f, "month"));
+    assert!(values(&f, "day").windows(2).all(|w| w[0].0 < w[1].0), "days in order: {:?}", values(&f, "day"));
+
+    // the year: every photo taken in it, and the columns still list the months and days to narrow to
+    let r = s.execute("library.facetPick", &json!({"field": "year", "value": "2031"})).unwrap();
+    assert_eq!(r["chosen"], json!(["2031"]));
+    assert_eq!(r["count"], 3);
+    let f = s.execute("library.facets", &json!({"fields": ["month"]})).unwrap();
+    assert_eq!(f["month"]["chosen"], json!([]), "a year pick marks the year, not a month");
+    let months: Vec<String> = values(&f, "month").into_iter().map(|(v, _)| v).collect();
+    assert!(months.contains(&"2031-05".to_string()) && months.contains(&"2031-06".to_string()), "its months: {months:?}");
+
+    // the month: both days of the event, and the day column lists that month's days
+    s.execute("library.facetPick", &json!({"field": "month", "value": "2031-05"})).unwrap();
+    let mut shown = s.visible().to_vec();
+    shown.sort();
+    let mut event = vec![ids[0], ids[1]];
+    event.sort();
+    assert_eq!(shown, event);
+    let f = s.execute("library.facets", &json!({"fields": ["year", "month", "day"]})).unwrap();
+    assert_eq!(f["month"]["chosen"], json!(["2031-05"]));
+    assert_eq!(f["year"]["chosen"], json!([]), "a month pick marks the month, not the year");
+    assert_eq!(f["day"]["chosen"], json!([]));
+    let years: Vec<String> = values(&f, "year").into_iter().map(|(v, _)| v).collect();
+    let months: Vec<String> = values(&f, "month").into_iter().map(|(v, _)| v).collect();
+    let days: Vec<String> = values(&f, "day").into_iter().map(|(v, _)| v).collect();
+    assert_eq!(years, ["2026", "2031"], "the year still offers every year: {years:?}");
+    assert_eq!(months, ["2031-05", "2031-06"], "only the picked year's months: {months:?}");
+    assert_eq!(days, ["2031-05-14", "2031-05-15"], "only May's days, by value");
+
+    // widening: the year of a picked month is one click, and keeps every photo of the year
+    s.execute("library.facetPick", &json!({"field": "year", "value": "2031"})).unwrap();
+    assert_eq!(s.visible().len(), 3);
+    assert_eq!(s.execute("library.facets", &json!({"fields": ["year"]})).unwrap()["year"]["chosen"], json!(["2031"]));
+
+    // the day: just that day, and no day inside it to narrow to
+    let r = s.execute("library.facetPick", &json!({"field": "day", "value": "2031-05-15"})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert_eq!(s.visible().to_vec(), vec![ids[1]]);
+    let f = s.execute("library.facets", &json!({"fields": ["day"]})).unwrap();
+    assert_eq!(f["day"]["chosen"], json!(["2031-05-15"]));
+    // its month's other days stay listed (to switch days), and the day picked is counted as it shows
+    assert_eq!(values(&f, "day"), vec![("2031-05-14".to_string(), 1), ("2031-05-15".to_string(), 1)]);
+
+    // clicking the chosen day again clears it
+    s.execute("library.facetPick", &json!({"field": "day", "value": "2031-05-15"})).unwrap();
+    assert_eq!(s.filter, lcc_catalog::Filter::default());
+    assert_eq!(s.visible().len(), all);
+
+    // a range pick (`library.filter` `dateFrom`/`dateTo`) is replaced by a date pick, not ANDed with it
+    s.execute("library.filter", &json!({"dateFrom": "2031-05-15"})).unwrap();
+    assert_eq!(s.visible().to_vec(), vec![ids[1], ids[2]], "the range");
+    let r = s.execute("library.facetPick", &json!({"field": "month", "value": "2031-05"})).unwrap();
+    assert_eq!(r["count"], 2);
+    assert!(s.filter.date_from.is_none() && s.filter.date_to.is_none(), "the pick replaced the range");
+    // clearing the year clears the date, at whatever depth, and the range
+    s.execute("library.filter", &json!({"dateFrom": "2031-01-01"})).unwrap();
+    s.execute("library.facetPick", &json!({"field": "year"})).unwrap();
+    assert!(s.filter.date.is_none() && s.filter.date_from.is_none() && s.filter.date_to.is_none());
+
+    // photos without a capture date are the Date column's Unknown row, at whatever depth
+    s.commit("test", Op::SetCaptured { id: ids[0], captured: None }).unwrap();
+    let f = s.execute("library.facets", &json!({"fields": ["day"]})).unwrap();
+    assert_eq!(f["day"]["none"], 1, "the photo without a capture time: {f}");
+    let days: Vec<String> = values(&f, "day").into_iter().map(|(v, _)| v).collect();
+    assert!(days.contains(&"2031-05-15".to_string()) && days.contains(&"2031-06-02".to_string()), "{days:?}");
+    assert!(!days.contains(&"2031-05-14".to_string()), "the photo without a capture time lists no day");
+    s.execute("library.facetPick", &json!({"field": "day", "none": true})).unwrap();
+    assert_eq!(s.visible().to_vec(), vec![ids[0]]);
+    // a date picked is the column's constraint instead of the no-value row, not in addition to it
+    s.execute("library.facetPick", &json!({"field": "month", "value": "2031-06"})).unwrap();
+    assert_eq!(s.visible().to_vec(), vec![ids[2]]);
+    assert!(!s.execute("library.facets", &json!({"fields": ["year"]})).unwrap()["year"]["noneChosen"].as_bool().unwrap());
+    assert_eq!(s.execute("library.facets", &json!({"fields": ["year"]})).unwrap()["year"]["chosen"], json!([]));
+    s.execute("library.facetPick", &json!({"field": "day", "none": true})).unwrap();
+    assert_eq!(s.visible().to_vec(), vec![ids[0]]);
+    s.execute("library.facetPick", &json!({"field": "day", "none": true})).unwrap();
+    assert_eq!(s.visible().len(), all);
 }

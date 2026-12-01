@@ -6,9 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Catalog, Flag, MediaKind, Photo};
 
-/// Every field a Metadata column can show: camera to year have filter fields of their own (only their "no value"
-/// pick goes through [`crate::Filter::facets`]), the rest are picked through it.
-pub const FIELDS: [&str; 26] = [
+/// Every field a Metadata column can show: camera, lens, keyword, person, label, flag, rating, kind and the date
+/// depths have filter fields of their own (only their "no value" pick goes through [`crate::Filter::facets`]), the
+/// rest are picked through it.
+///
+/// `"year"`, `"month"` and `"day"` are the Date column's three depths (issue #1708): the same capture time
+/// listed as `2026`, `2026-05` and `2026-05-14`, so a multi-day event can be narrowed to its day. The one Date
+/// column (the `"year"` field) shows them as a tree; its rows pick through whichever depth they are at.
+pub const FIELDS: [&str; 28] = [
     "camera",
     "lens",
     "keyword",
@@ -19,6 +24,8 @@ pub const FIELDS: [&str; 26] = [
     "rating",
     "kind",
     "year",
+    "month",
+    "day",
     "iso",
     "focal",
     "aperture",
@@ -105,8 +112,23 @@ pub fn values(p: &Photo, cat: &Catalog, field: &str) -> Vec<String> {
         "flag" => vec![flag_name(p.flag).to_string()],
         "rating" => vec![p.rating.to_string()],
         "kind" => vec![kind_name(p.kind).to_string()],
-        "year" => {
-            p.captured.as_deref().and_then(|c| c.get(..4)).filter(|y| y.chars().all(|c| c.is_ascii_digit())).map(str::to_string).into_iter().collect()
+        // the same capture day at the field's own depth (issue #1708): 2026, 2026-05, 2026-05-14. A time stated
+        // only to the year or the month stands for the start of its period, as everywhere else in the library
+        "year" | "month" | "day" => {
+            let depth = match field {
+                "year" => 4,
+                "month" => 7,
+                _ => 10,
+            };
+            // a capture time the library can't read as a date (an imported catalog copies what it holds verbatim)
+            // lists nothing: what a column shows is what a click sends back
+            p.captured.as_deref().and_then(|c| {
+                let start = crate::dates::capture_start(c);
+                let value = start.get(..depth)?.to_string();
+                date_key(field, &value).then_some(value)
+            })
+            .into_iter()
+            .collect()
         }
         "iso" => p.meta.iso.map(|i| i.to_string()).into_iter().collect(),
         "focal" => p.meta.focal_mm.filter(|f| f.is_finite() && *f > 0.0).map(|f| format!("{}", (f * 10.0).round() / 10.0)).into_iter().collect(),
@@ -125,6 +147,22 @@ pub fn values(p: &Photo, cat: &Catalog, field: &str) -> Vec<String> {
         "preset" => presets(p),
         "ai" => ai_tools(p),
         _ => Vec::new(),
+    }
+}
+
+/// Whether `value` is a date as the Date column's `field` (`"year"`: four digits; `"month"`: `YYYY-MM`;
+/// `"day"`: `YYYY-MM-DD`) lists one: the shape a click can send back, with a real month and day.
+pub fn date_key(field: &str, value: &str) -> bool {
+    let digits = |a: usize, b: usize| value.get(a..b).is_some_and(|d| d.bytes().all(|c| c.is_ascii_digit()));
+    let year = value.get(..4).is_some_and(|y| y != "0000") && digits(0, 4);
+    let dashed = |i: usize| value.as_bytes().get(i) == Some(&b'-');
+    let month = value.get(5..7).and_then(|m| m.parse::<u32>().ok()).is_some_and(|m| (1..=12).contains(&m));
+    match field {
+        "year" => value.len() == 4 && year,
+        "month" => value.len() == 7 && year && dashed(4) && digits(5, 7) && month,
+        // a real day: `normalize_iso` refuses the days that would roll over into the next month
+        "day" => value.len() == 10 && year && dashed(4) && digits(5, 7) && dashed(7) && digits(8, 10) && crate::dates::normalize_iso(value).is_some(),
+        _ => false,
     }
 }
 
@@ -153,6 +191,8 @@ pub fn sort_key(field: &str, value: &str) -> Option<f64> {
     match field {
         "aperture" => value.strip_prefix("f/").and_then(|v| v.parse().ok()),
         "shutter" => crate::parse_shutter_seconds(value),
+        // `2026`, `2026-05`, `2026-05-14`: one number each, so the months and days of a year order by date
+        "year" | "month" | "day" => value.replace('-', "").parse().ok(),
         _ => value.parse().ok(),
     }
     .filter(|v: &f64| v.is_finite())
@@ -306,6 +346,80 @@ mod tests {
         assert!(!none.matches(&p, &cat));
         let sunset = FacetPick { field: "title".into(), values: vec!["sunset".into()], none: false };
         assert!(sunset.matches(&p, &cat));
+    }
+
+    /// Issue #1708: the Date column lists a capture time at three depths, so a multi-day event narrows to its day.
+    #[test]
+    fn the_date_column_lists_the_year_the_month_and_the_day() {
+        let cat = Catalog::new();
+        let mut p = photo();
+        p.captured = Some("2026-09-20T10:00:00".into());
+        assert_eq!(values(&p, &cat, "year"), ["2026"]);
+        assert_eq!(values(&p, &cat, "month"), ["2026-09"]);
+        assert_eq!(values(&p, &cat, "day"), ["2026-09-20"]);
+        // a time stated only to the year or the month stands for the first day of its period
+        let mut partial = photo();
+        partial.captured = Some("1983-04".into());
+        assert_eq!(values(&partial, &cat, "year"), ["1983"]);
+        assert_eq!(values(&partial, &cat, "month"), ["1983-04"]);
+        assert_eq!(values(&partial, &cat, "day"), ["1983-04-01"]);
+        partial.captured = Some("1983".into());
+        assert_eq!(values(&partial, &cat, "month"), ["1983-01"]);
+        assert_eq!(values(&partial, &cat, "day"), ["1983-01-01"]);
+        // a capture time the library can't read as a date lists nothing, so no click sends back a value it can't take
+        let mut corrupt = photo();
+        corrupt.captured = Some("20x6-05-14T08:00:00".into());
+        for field in ["year", "month", "day"] {
+            assert!(values(&corrupt, &cat, field).is_empty(), "{field}: {corrupt:?}");
+        }
+        corrupt.captured = Some("2026-5-14".into());
+        assert_eq!(values(&corrupt, &cat, "year"), ["2026"], "the year it does start with");
+        assert!(values(&corrupt, &cat, "month").is_empty() && values(&corrupt, &cat, "day").is_empty(), "2026-5-14 is no month or day");
+        // no capture time: no value, and the Unknown row picks it
+        p.captured = None;
+        for field in ["year", "month", "day"] {
+            assert!(values(&p, &cat, field).is_empty(), "{field}");
+            assert!(FacetPick { field: field.into(), values: vec![], none: true }.matches(&p, &cat), "{field}: none");
+        }
+        // a pick at a depth filters exactly the photos in that period
+        let mut may = photo();
+        may.captured = Some("2026-05-14T08:00:00".into());
+        let mut june = photo();
+        june.captured = Some("2026-06-02T08:00:00".into());
+        let pick = |field: &str, v: &str| FacetPick { field: field.into(), values: vec![v.into()], none: false };
+        assert!(pick("year", "2026").matches(&may, &cat) && pick("year", "2026").matches(&june, &cat));
+        assert!(pick("month", "2026-05").matches(&may, &cat) && !pick("month", "2026-05").matches(&june, &cat));
+        assert!(pick("day", "2026-05-14").matches(&may, &cat) && !pick("day", "2026-05-14").matches(&june, &cat));
+        assert!(!pick("day", "2026-05-13").matches(&may, &cat));
+        assert!(pick("day", "2026-05-14").matches(&may, &cat), "the value a column lists is the value a click sends");
+        // the three depths sort by date: a year, a month and a day of it
+        assert!(sort_key("year", "2026").zip(sort_key("year", "2031")).is_some_and(|(a, b)| a < b));
+        assert!(sort_key("month", "2026-05").zip(sort_key("month", "2026-09")).is_some_and(|(a, b)| a < b));
+        assert!(sort_key("day", "2026-05-14").zip(sort_key("day", "2026-05-20")).is_some_and(|(a, b)| a < b));
+    }
+
+    #[test]
+    fn date_keys_are_validated_per_depth() {
+        for (field, good) in [
+            ("year", &["2026", "1983"][..]),
+            ("month", &["2026-05", "1983-12"][..]),
+            ("day", &["2026-05-14", "1984-02-29"][..]),
+        ] {
+            for v in good {
+                assert!(date_key(field, v), "{field} {v}");
+            }
+        }
+        for (field, bad) in [
+            ("year", &["20x6", "é202", "2026-05", "202", "0000", ""][..]),
+            ("month", &["2026", "2026-5", "2026-13", "2026-00", "2026/05", "2026-05-14", " 2026-05"][..]),
+            ("day", &["2026-05", "2026-05-1", "2026-02-30", "2026-13-01", "2026-05-14T10:00", "2026-5-14"][..]),
+        ] {
+            for v in bad {
+                assert!(!date_key(field, v), "{field} {v:?}");
+            }
+        }
+        // the fields that aren't dates have no date keys
+        assert!(!date_key("camera", "2026") && !date_key("iso", "2026"));
     }
 
     #[test]
