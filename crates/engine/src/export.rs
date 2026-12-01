@@ -3213,7 +3213,8 @@ impl PreparedExport {
                 if lcc_raw::probe(&bytes).is_none() {
                     return Err(format!("{label}: DNG export needs a raw photo"));
                 }
-                let mut raw = lcc_raw::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
+                // read by the camera's chosen decoder, as every other raw read is, so the DNG holds the mosaic the photo shows (FX-194)
+                let mut raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
                 // the colour the photo renders with: its chosen .dcp or calibration look, else the starting colour
                 crate::colour_export::with_photo_colour(&mut raw, &bytes, &camera);
                 drop(bytes);
