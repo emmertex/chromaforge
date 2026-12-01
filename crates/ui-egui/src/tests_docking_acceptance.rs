@@ -119,15 +119,19 @@ fn key(h: &mut Headless, key: egui::Key) {
 #[test]
 fn content_text_edit_retains_command_keys_and_typed_text() {
     let mut h = app();
+    // Keywording (and its Add keyword box) is the Library module's panel
+    h.app.run("module.library", json!({})).unwrap();
     h.app.run("app.setShortcut", json!({"id":"panel.crop","shortcut":"K"})).unwrap();
     h.app.run("panel.keywords", json!({})).unwrap();
     h.step();
     h.step();
-    let result = h.request("ui.clickWidget", json!({"id":"field:keywordFilter"}), std::time::Duration::from_secs(20));
+    // ⌘K focuses the Add keyword box in place; the side panel isn't switched to the Keywords tab
+    assert_eq!(h.app.ui.right, RightPanel::None);
+    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "⌘K focuses the Add keyword box");
+    let result = h.request("ui.clickWidget", json!({"id": "field:keyword"}), std::time::Duration::from_secs(20));
     assert_eq!(result["ok"], true, "{result}");
     key(&mut h, egui::Key::K);
     h.app.synthetic.push(Event::Text("dock search".into()));
     h.step();
-    assert_eq!(h.app.ui.right, RightPanel::Keywords);
-    assert_eq!(h.view.ctx.data(|data| data.get_temp::<String>(egui::Id::new("keyword-list-filter"))).as_deref(), Some("dock search"));
+    assert_eq!(h.view.ctx.data(|data| data.get_temp::<String>(egui::Id::new("kw-input"))).as_deref(), Some("dock search"));
 }
