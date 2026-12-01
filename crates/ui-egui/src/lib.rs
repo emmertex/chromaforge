@@ -419,6 +419,8 @@ mod tests_pickers;
 #[cfg(test)]
 mod tests_pixel_shift;
 #[cfg(test)]
+mod tests_plugin_choose;
+#[cfg(test)]
 mod tests_plugin_jobs;
 #[cfg(test)]
 mod tests_plugin_signing;

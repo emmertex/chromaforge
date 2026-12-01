@@ -155,9 +155,10 @@ struct State {
     checked_open: bool,
     /// An update that asks for permission groups its feed didn't declare: the question on screen.
     update_ask: Option<UpdateAsk>,
-    /// The folder picker the user opened for a `folder` setting (plug-in id, key), answering later:
-    /// only its answer is taken ([`choose_folder`]).
-    choosing: Option<(String, String)>,
+    /// The folder picker opened for a `folder` setting, answering later: (plug-in id, key, the
+    /// random token given to the picker with the command). Only the answer carrying the token is
+    /// taken ([`choose_folder`]): a `path` from anywhere else (an agent) is refused.
+    choosing: Option<(String, String, String)>,
 }
 
 /// An update `plugin.update` didn't install because its file asks for permission groups its feed
@@ -398,18 +399,47 @@ fn agent_choice() -> String {
     tr("Only you can choose a folder or host, or type a secret: a click from an agent or a script changes nothing.").to_string()
 }
 
-/// `plugins.chooseFolder {id, key, path?}`: the folder the user picked for a `folder` setting.
-/// Without `path` the folder picker asks (a picker answering later runs this again with `path`);
-/// with one, only the answer to a picker the user opened for that setting is taken.
+/// A token no one outside this process can guess, for a folder picker's answer ([`choose_folder`]).
+fn pick_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // each `RandomState` is seeded from the system's randomness
+    let part = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
+}
+
+/// `plugins.chooseFolder {id, key, label?, write?, path?, pick?}`: the folder the user picked for
+/// a `folder` setting. Without `path` the folder picker asks; a picker answering later runs this
+/// again with `path` and the random `pick` token it was given, and only that answer is taken. A
+/// `path` without the token (an agent, a script, a command) is refused: only the user chooses a
+/// folder, which is granted to the plug-in.
 fn choose_folder(app: &mut LccApp, s: &mut State, p: &Value) -> Result<Value, String> {
     use crate::pick::{PickRequest, Picked};
     let (id, k) = (p.field("id").as_str().unwrap_or(""), p.field("key").as_str().unwrap_or(""));
     let path = match p.get("path").and_then(Value::as_str) {
-        Some(path) if s.choosing.as_ref() == Some(&(id.to_string(), k.to_string())) => path.to_string(),
-        Some(_) => return Err(agent_choice()),
+        Some(path) => {
+            let token = p.get("pick").and_then(Value::as_str);
+            match s.choosing.take() {
+                Some((i, kk, t)) if i == id && kk == k && Some(t.as_str()) == token => path.to_string(),
+                other => {
+                    s.choosing = other;
+                    return Err(agent_choice());
+                }
+            }
+        }
         None => {
-            let title = p.field("label").as_str().unwrap_or(k).to_string();
-            let picked = crate::pick::ask(app, "plugins.chooseFolder", p, "path", PickRequest::folder(title), |sv| {
+            // a picker already up answers for the setting it was opened for
+            if app.pending_picks.iter().any(|q| q.command == "plugins.chooseFolder") {
+                return Ok(Value::Null);
+            }
+            let label = p.field("label").as_str().unwrap_or(k);
+            let title = format!("{label}: {}", folder_access(p.field("write").as_bool() == Some(true)));
+            let token = pick_token();
+            let asked = json!({"id": id, "key": k, "pick": token});
+            let picked = crate::pick::ask(app, "plugins.chooseFolder", &asked, "path", PickRequest::folder(title), |sv| {
                 sv.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])
             });
             match picked {
@@ -418,7 +448,7 @@ fn choose_folder(app: &mut LccApp, s: &mut State, p: &Value) -> Result<Value, St
                     None => return Ok(Value::Null),
                 },
                 Picked::Later => {
-                    s.choosing = Some((id.to_string(), k.to_string()));
+                    s.choosing = Some((id.to_string(), k.to_string(), token));
                     return Ok(Value::Null);
                 }
                 Picked::Unavailable => return Err("no folder dialog on this platform".into()),
@@ -2008,9 +2038,12 @@ fn chosen_field_ui(
                 } else {
                     ui.monospace(&current);
                 }
+                let write = f["write"].as_bool() == Some(true);
                 if Button::new("Choose…").small().widget(format!("pluginChooseFolder:{scope}:{k}")).show(ui).clicked() {
-                    actions.push(("plugins.chooseFolder", json!({"id": id, "key": k, "label": label})));
+                    actions.push(("plugins.chooseFolder", json!({"id": id, "key": k, "label": label, "write": write})));
                 }
+                // what choosing grants, where it is granted
+                ui.weak(folder_access(write));
                 if !current.is_empty() && Button::new("Clear").small().widget(format!("pluginClearChoice:{scope}:{k}")).show(ui).clicked() {
                     actions.push(("plugins.clearChoice", json!({"id": id, "key": k})));
                 }
@@ -2309,7 +2342,7 @@ fn update_row(ui: &mut egui::Ui, e: &Entry, offer: &Value, actions: &mut Vec<(&'
         if let Some(notes) = offer["notes"].as_str() {
             ui.label(notes);
         }
-        let adds: Vec<&str> = offer["adds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(group_label).collect();
+        let adds: Vec<String> = offer["adds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(group_label).collect();
         if !adds.is_empty() {
             ui.weak(format!("{} {}", tr("Its update feed says it also asks to:"), adds.join(" · ")));
         }
@@ -2328,8 +2361,8 @@ fn update_row(ui: &mut egui::Ui, e: &Entry, offer: &Value, actions: &mut Vec<(&'
 }
 
 /// A permission group as the update row names it.
-pub(super) fn group_label(group: &str) -> &'static str {
-    match group {
+pub(super) fn group_label(group: &str) -> String {
+    let label = match group {
         "catalog" => tr("Read the catalog"),
         "metadataWrite" => tr("Write photo metadata"),
         "libraryAdd" => tr("Add files made from photos to the catalog"),
@@ -2338,8 +2371,18 @@ pub(super) fn group_label(group: &str) -> &'static str {
         "virtualCopy" => tr("Make virtual copies of photos"),
         "network" => tr("Connect to the network"),
         "fs" => tr("Read or write files"),
-        _ => tr("Start programs"),
-    }
+        "programs" => tr("Start programs"),
+        "secrets" => tr("Keep and use its own secrets (passwords, keys, tokens)"),
+        "libraryRemove" => tr("Remove photos from the catalog"),
+        // a group this version doesn't know: its name as the feed gives it
+        _ => return group.to_string(),
+    };
+    label.to_string()
+}
+
+/// What choosing a folder in a `folder` setting grants: reading it, or with `write` writing too.
+fn folder_access(write: bool) -> &'static str {
+    if write { tr("Gives read and write access to the folder you choose") } else { tr("Gives read access to the folder you choose") }
 }
 
 /// One request an update asks for (`plugin.update` → requests: `{group, value?}`), as the
@@ -2350,7 +2393,7 @@ fn request_label(r: &Value) -> String {
         ("network", Some(h)) => format!("{} {h}", tr("Connect to")),
         ("fs", Some(path)) => format!("{} {path}", tr("Read or write files in")),
         ("programs", Some(p)) => format!("{} {p}", tr("Start the program")),
-        _ => group_label(group).to_string(),
+        _ => group_label(group),
     }
 }
 

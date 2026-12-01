@@ -233,7 +233,7 @@ impl Installed {
                 crate::FieldKind::Folder { .. } => {
                     json!({"group": crate::Group::Fs, "value": v["path"], "write": v["write"].as_bool() == Some(true)})
                 }
-                crate::FieldKind::Host => json!({"group": crate::Group::Network, "value": v}),
+                crate::FieldKind::Host => json!({"group": crate::Group::Network, "value": v["host"]}),
                 _ => continue,
             };
             row["setting"] = json!(f.key);
@@ -650,6 +650,7 @@ impl PendingCall {
             writes: Vec::new(),
             next_write: 1,
             paused: std::time::Duration::ZERO,
+            deadline: None,
             seen_secrets: &self.seen_secrets,
         };
         let mut outcome = plugin.invoke(&self.request, &mut ctx);
@@ -1774,7 +1775,7 @@ impl Manager {
             (crate::FieldKind::Host, Some(v)) => {
                 let host = crate::manifest::host_setting(v)
                     .ok_or_else(|| Error::Params(format!("{v:?} is not a host name (letters, digits, `-` and `.`; no port or wildcard)")))?;
-                (Some(json!(host)), format!("setting {key}: host {host} chosen"))
+                (Some(json!({"host": host})), format!("setting {key}: host {host} chosen"))
             }
             _ => return Err(Error::Params(format!("setting {key:?} is not a folder or host setting"))),
         };

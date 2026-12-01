@@ -127,7 +127,7 @@ impl SettingsStore {
                     }
                 }
                 FieldKind::Host => {
-                    if let Some(h) = v.as_str()
+                    if let Some(h) = v.get("host").and_then(Value::as_str)
                         && !out.network.iter().any(|n| n == h)
                     {
                         out.network.push(h.to_string());

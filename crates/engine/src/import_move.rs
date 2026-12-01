@@ -507,17 +507,57 @@ impl<R: Read> Read for Watched<'_, R> {
 /// [`copy_verified`], reporting to `watch` when given (and stopped by it: the partial copy is
 /// removed, as on any failure).
 pub(crate) fn copy_verified_watched(src: &Path, dst: &Path, expect: Option<lcc_preview::Hash128>, watch: Option<&CopyWatch>) -> io::Result<()> {
+    copy_verified_from(Source::Path(src), dst, &|_| Ok(()), expect, watch).map(|_| ())
+}
+
+/// [`copy_verified_watched`] from a source already open (a plug-in's `fs.copy` opens it checked,
+/// so a link swapped in for its path afterwards is never followed): the copy is verified against
+/// that open file, never the path. `check_dst` runs on the new file `dst` before anything is
+/// written to it (a folder swapped for a link: refused, the file it made removed). → the bytes
+/// copied.
+pub(crate) fn copy_verified_open(
+    src: &File,
+    dst: &Path,
+    check_dst: &dyn Fn(&Path) -> io::Result<()>,
+    expect: Option<lcc_preview::Hash128>,
+    watch: Option<&CopyWatch>,
+) -> io::Result<u64> {
+    copy_verified_from(Source::File(src), dst, check_dst, expect, watch)
+}
+
+/// Where [`copy_verified_from`] reads.
+enum Source<'a> {
+    Path(&'a Path),
+    File(&'a File),
+}
+
+fn copy_verified_from(
+    src: Source<'_>,
+    dst: &Path,
+    check_dst: &dyn Fn(&Path) -> io::Result<()>,
+    expect: Option<lcc_preview::Hash128>,
+    watch: Option<&CopyWatch>,
+) -> io::Result<u64> {
     on(Side::Dest);
     let mut out = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let r = (|| {
+        check_dst(dst)?;
         on(Side::Source);
         let unwatched = CopyWatch::default();
-        let mut inp = Watched { inner: File::open(src)?, watch: watch.unwrap_or(&unwatched) };
+        let file = match src {
+            Source::Path(p) => File::open(p)?,
+            Source::File(f) => {
+                let mut f = f.try_clone()?;
+                io::Seek::rewind(&mut f)?;
+                f
+            }
+        };
+        let mut inp = Watched { inner: file, watch: watch.unwrap_or(&unwatched) };
         if injected(Fault::FailWrite) {
             out.write_all(b"partial")?;
             return Err(io::Error::other("write failed (injected)"));
         }
-        copy_in_chunks(&mut inp, &mut out)?;
+        let n = copy_in_chunks(&mut inp, &mut out)?;
         #[cfg(test)]
         if injected(Fault::Slow) {
             COPY_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(std::thread::current().id());
@@ -536,17 +576,29 @@ pub(crate) fn copy_verified_watched(src: &Path, dst: &Path, expect: Option<lcc_p
             lcc_catalog::safe_file::sync_file(&out, false)
         })?;
         on(Side::Source);
-        if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
+        let modified = match src {
+            Source::Path(p) => fs::metadata(p).and_then(|m| m.modified()),
+            Source::File(f) => f.metadata().and_then(|m| m.modified()),
+        };
+        if let Ok(m) = modified {
             on(Side::Dest);
             let _ = out.set_modified(m);
         }
-        match expect {
-            Some(h) if hash_file(dst)? != h => {
+        let same = match (expect, src) {
+            (Some(h), _) => hash_file(dst)? == h,
+            (None, Source::Path(p)) => same_bytes(p, dst)?,
+            (None, Source::File(f)) => {
+                let mut f = f.try_clone()?;
+                io::Seek::rewind(&mut f)?;
+                same_content(f, dst)?
+            }
+        };
+        match (same, expect) {
+            (true, _) => Ok(n),
+            (false, Some(_)) => {
                 Err(io::Error::other("the copy differs from the original as it was read for the import (a bad copy, or the file changed meanwhile)"))
             }
-            Some(_) => Ok(()),
-            None if !same_bytes(src, dst)? => Err(io::Error::other("the copy differs from the original")),
-            None => Ok(()),
+            (false, None) => Err(io::Error::other("the copy differs from the original")),
         }
     })();
     drop(out);
@@ -611,7 +663,12 @@ pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     on(Side::Source);
-    let fa = File::open(a)?;
+    same_content(File::open(a)?, b)
+}
+
+/// Does the rest of open file `fa` (on a copy's source) hold the same bytes as file `b` (on its
+/// destination)?
+fn same_content(fa: File, b: &Path) -> io::Result<bool> {
     on(Side::Dest);
     let fb = File::open(b)?;
     let (mut fa, mut fb) = (crate::bounded_read::counting(fa), crate::bounded_read::counting_as(ByteKind::ReadBack, fb));

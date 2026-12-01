@@ -710,11 +710,14 @@ fn uninstall(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(f) = filter_row {
             return Err(bad(C, format!("{} is a pixel filter module with the id {id:?}; remove that file first (by `file`)", f.file)));
         }
-        // its secrets go with its data (the store isn't the plug-in folder: removed here)
-        let secrets = if keep_data { Vec::new() } else { m.secret_keys(id) };
+        // its secrets go with its data (the store isn't the plug-in folder: removed here), the
+        // `secret` settings and every name it set itself
+        let secrets = (!keep_data).then(|| m.secret_keys(id));
         m.uninstall_with(id, keep_data).map(|_| secrets).map_err(|e| plugin_err(C, e))
     })?;
-    super::plugin_secrets::forget(s, id, &secrets);
+    if let Some(keys) = secrets {
+        super::plugin_secrets::forget(s, id, &keys);
+    }
     sync_fields(s);
     Ok(Value::Null)
 }
@@ -725,7 +728,7 @@ fn uninstall(s: &mut Session, p: &Value) -> Result<Value> {
 fn uninstall_file(s: &mut Session, file: &str, keep_data: bool) -> Result<Value> {
     const C: &str = "plugin.uninstall";
     let lib = s.plugin_library.clone();
-    with_library(&lib, |m| {
+    let removed = with_library(&lib, |m| {
         let Some(row) = m.failed.iter().find(|f| f.file == file).cloned() else {
             return Err(bad(C, format!("{file}: no module that didn't load is listed with this file")));
         };
@@ -737,10 +740,15 @@ fn uninstall_file(s: &mut Session, file: &str, keep_data: bool) -> Result<Value>
         if others || filter || crate::filter_plugins::duplicate(file).is_some() {
             m.remove_failed_module(file).map_err(|e| plugin_err(C, e))?;
             crate::filter_plugins::forget_duplicate(file);
-            return Ok(());
+            return Ok(None);
         }
-        m.uninstall_with(&id, keep_data).map_err(|e| plugin_err(C, e))
+        m.uninstall_with(&id, keep_data).map(|()| Some(id)).map_err(|e| plugin_err(C, e))
     })?;
+    // removed with its data: every secret it kept goes too (its manifest didn't load: its
+    // `secret` settings are unknown, the names it set are listed)
+    if let Some(id) = removed.filter(|_| !keep_data) {
+        super::plugin_secrets::forget(s, &id, &[]);
+    }
     sync_fields(s);
     Ok(Value::Null)
 }

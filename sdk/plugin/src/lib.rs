@@ -532,9 +532,9 @@ pub mod host {
     /// Copies file `from` to `to` on the host's side: no size cap, synced and verified (against
     /// `expect_hash`, a photo's 32-hex-digit content hash, when given, else the source), never
     /// leaving a partial copy; a file at `to` is replaced only with `overwrite` (`fs.copy`; needs
-    /// `"fsFiles"`, `from` readable, `to` below a writable root). Its time doesn't count against
-    /// the call's budget; in a job it shows its bytes on the row and stops on cancel. → the bytes
-    /// copied.
+    /// `"fsFiles"`, `from` readable, `to` below a writable root). In a job its time doesn't count
+    /// against the call's budget, it shows its bytes on the row and stops on cancel; outside a job
+    /// it counts, and a copy still running when the budget runs out fails. → the bytes copied.
     pub fn copy(from: &str, to: &str, expect_hash: Option<&str>, overwrite: bool) -> Result<u64, String> {
         let v = call("fs.copy", json!({"from": from, "to": to, "expectHash": expect_hash, "overwrite": overwrite}))?;
         Ok(v["size"].as_u64().unwrap_or(0))

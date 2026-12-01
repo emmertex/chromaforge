@@ -161,7 +161,7 @@ impl Deadline {
         }
     }
     /// Moves the deadline `by` later: time the call spent in host work that doesn't count (a
-    /// long `fs.copy`).
+    /// long `fs.copy` in a job).
     fn extend(&self, by: std::time::Duration) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(at) = self.at.get().checked_add(by) {
@@ -169,6 +169,13 @@ impl Deadline {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = by;
+    }
+    /// When the budget runs out now (`None` in the web build, which has no clock).
+    fn at(&self) -> Option<std::time::Instant> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(self.at.get());
+        #[cfg(target_arch = "wasm32")]
+        None
     }
     fn check(&self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -405,6 +412,7 @@ impl Plugin {
                         return Err(Error::Limit("message size".into()));
                     }
                     let request = live.read(ptr, len, "host.call")?;
+                    ctx.deadline = deadline.at();
                     let reply = match serde_json::from_slice::<Value>(&request) {
                         Ok(req) => match req.get("method").and_then(Value::as_str) {
                             Some(method) => match ctx.dispatch(method, req.get("params").unwrap_or(&Value::Null)) {

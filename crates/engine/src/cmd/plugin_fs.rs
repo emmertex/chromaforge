@@ -8,13 +8,20 @@
 //! itself (created new, so nothing there is replaced); with it, beside the target and then renamed
 //! over it, so the old file stays whole until the new one is verified. A failed or cancelled copy
 //! leaves nothing behind.
+//!
+//! The paths were checked by the plug-in's permissions, but a link may be swapped in after that:
+//! the source is opened with [`lcc_plugins::open_checked`] (the very regular file at its path, not
+//! reached through a link) and copied and verified from that open file, and the file the copy
+//! creates (the copy itself, or the temp file renamed over the target) must be in the target's
+//! very folder before anything is written to it, and again before the rename. So nothing outside
+//! the plug-in's roots is read, created or replaced, and only a file this copy made is removed.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lcc_plugins::CopyRequest;
 
-use crate::import_move::{CopyWatch, copy_verified_watched, sync_dir};
+use crate::import_move::{CopyWatch, copy_verified_open, sync_dir};
 
 /// A temp name beside `to` for an overwriting copy.
 fn temp_beside(to: &Path) -> PathBuf {
@@ -23,23 +30,37 @@ fn temp_beside(to: &Path) -> PathBuf {
     to.with_file_name(format!(".{name}.{}.{}.copy", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
+/// `PermissionDenied` unless the file at `made` is in `folder` itself (not reached through a link
+/// swapped in for the folder).
+fn in_folder(made: &Path, folder: Option<&Path>) -> std::io::Result<()> {
+    if made.canonicalize()?.parent() != folder {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the folder changed while copying (a symbolic link?)"));
+    }
+    Ok(())
+}
+
 /// The copy itself, on the I/O job's thread.
 fn copy(req: &CopyRequest, expect: Option<lcc_preview::Hash128>, watch: &CopyWatch) -> std::io::Result<u64> {
-    let size = std::fs::metadata(&req.from)?.len();
-    if !req.overwrite {
-        copy_verified_watched(&req.from, &req.to, expect, Some(watch))?;
+    let (src, _) = lcc_plugins::open_checked(&req.from)?;
+    let folder = req.to.parent();
+    let check = |made: &Path| in_folder(made, folder);
+    let n = if !req.overwrite {
+        copy_verified_open(&src, &req.to, &check, expect, Some(watch))?
     } else {
         let tmp = temp_beside(&req.to);
-        copy_verified_watched(&req.from, &tmp, expect, Some(watch))?;
-        if let Err(e) = std::fs::rename(&tmp, &req.to) {
+        let n = copy_verified_open(&src, &tmp, &check, expect, Some(watch))?;
+        // the folder may have been swapped since the temp file was made: never rename over a file
+        // elsewhere
+        if let Err(e) = check(&tmp).and_then(|()| std::fs::rename(&tmp, &req.to)) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-    }
-    if let Some(dir) = req.to.parent() {
+        n
+    };
+    if let Some(dir) = folder {
         sync_dir(dir)?;
     }
-    Ok(size)
+    Ok(n)
 }
 
 /// `fs.copy`: see the module docs. → the bytes copied.
@@ -97,12 +118,14 @@ pub(crate) fn copy_file(req: &CopyRequest, tick: &mut dyn FnMut(u64) -> bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import_move::copy_verified_watched;
 
     fn dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("lcc-plugin-fs-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        // as a permission check resolves it
+        d.canonicalize().unwrap()
     }
 
     #[test]
@@ -151,6 +174,47 @@ mod tests {
         let missing = CopyRequest { from: d.join("missing"), to: b.clone(), expect_hash: None, overwrite: false };
         assert!(copy_file(&missing, &mut |_| true).is_err());
         assert!(!b.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A link swapped in after the permission check, for the source or for the target's folder:
+    /// nothing outside the root is read, created or replaced.
+    #[cfg(unix)]
+    #[test]
+    fn links_swapped_in_after_the_check_are_refused() {
+        let d = dir("links");
+        let (root, outside) = (d.join("root"), d.join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("id_rsa");
+        std::fs::write(&secret, b"secret key").unwrap();
+        // the source checked as a file, then swapped for a link to a file outside the root
+        let from = root.join("a.bin");
+        std::os::unix::fs::symlink(&secret, &from).unwrap();
+        for overwrite in [false, true] {
+            let req = CopyRequest { from: from.clone(), to: root.join("b.bin"), expect_hash: None, overwrite };
+            assert!(copy_file(&req, &mut |_| true).is_err(), "a source reached through a link is refused");
+            assert!(!root.join("b.bin").exists(), "nothing copied out of the root");
+        }
+        std::fs::remove_file(&from).unwrap();
+        std::fs::write(&from, b"photo").unwrap();
+        // the target's folder checked, then swapped for a link to a folder outside the root
+        let sub = root.join("sub");
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        let precious = outside.join("b.bin");
+        let req = CopyRequest { from: from.clone(), to: sub.join("b.bin"), expect_hash: None, overwrite: false };
+        assert!(copy_file(&req, &mut |_| true).is_err());
+        assert!(!precious.exists(), "no file made outside the root");
+        std::fs::write(&precious, b"precious").unwrap();
+        let req = CopyRequest { overwrite: true, ..req };
+        assert!(copy_file(&req, &mut |_| true).is_err());
+        assert_eq!(std::fs::read(&precious).unwrap(), b"precious", "a file outside the root is never replaced");
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            2,
+            "no temp file left outside: {:?}",
+            std::fs::read_dir(&outside).unwrap().collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

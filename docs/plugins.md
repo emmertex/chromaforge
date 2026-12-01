@@ -143,7 +143,7 @@ buttons of its own (Save and Revert leave them alone):
 
 | Type | Needs | The user | The plug-in gets |
 |---|---|---|---|
-| `{"type": "folder", "write"?: true}` | `"folderSettings"` in `requires` | picks a folder (*Choose…*, *Clear*) | `settings.get` → the folder's path (`""` while none is chosen); the folder is **granted** as an `fs` root (written to with `write`) while it is chosen |
+| `{"type": "folder", "write"?: true}` | `"folderSettings"` in `requires` | picks a folder in the folder picker (*Choose…*, *Clear*); the row and the picker's title say whether choosing gives read or read and write access | `settings.get` → the folder's path (`""` while none is chosen); the folder is **granted** as an `fs` root (written to with `write`) while it is chosen |
 | `{"type": "host"}` | `"folderSettings"` in `requires` | types a host name and presses *Allow* (*Clear* takes it back) | `settings.get` → the host (`""` while none is set); the host is **granted** as a `network` host while it is set |
 | `{"type": "secret"}` | `"secrets"` in `requires` and `"secrets": true` in the permissions | types the secret and presses *Save* (*Remove* deletes it); the tab shows only whether one is kept | nothing in `settings.get`; `secrets.get {name: <key>}` gives the value ([Secrets](#secrets)) |
 
@@ -157,7 +157,11 @@ no wildcard, port or scheme. The folder is kept with the `write` its field had w
 if a later version asks to write where an earlier one only read, it is granted for reading until
 the user picks it again. Neither the plug-in (`settings.set`) nor a command (`plugin.setSettings`,
 whoever calls it) can choose one: both may only clear a folder or host (`null`), and refuse a
-secret setting outright. The control channel's clicks on these buttons change nothing and say so.
+secret setting outright. The control channel's clicks on these buttons change nothing and say so,
+and a folder reaches the plug-in only as the answer of the folder picker the setting opened (a
+`path` sent with the window's internal `plugins.chooseFolder` from anywhere else is refused). A
+value kept for a setting of another kind (a `text` setting a later version turns into a `host`) is
+never taken for a choice: the user chooses again.
 
 ### Secrets
 
@@ -180,9 +184,11 @@ jobs and hooks. A store that is locked or not set up fails the call with what to
 keychain is locked; unlock it and try again", "unlock the encrypted key file with its passphrase
 (Settings → Connections)"). Every value a plug-in reads or keeps (and every value the user types for
 it) is hidden in its log as `[secret]` for the rest of the session, in the lines it logs and in the
-error a call ends with. Removing a plug-in with its data deletes the secrets of its `secret`
-settings; `keepData` keeps them. A secret kept under a name of the plug-in's own stays in the store
-after removal: delete it (`secrets.delete`) when it is no longer needed.
+error a call ends with. The app lists the names a plug-in keeps secrets under (in the store, out
+of the plug-in's reach), so removing a plug-in with its data deletes every secret it kept: those
+of its `secret` settings and those under names of its own. `keepData` keeps them. When the store is
+locked at the removal, they are deleted the next time the store is used for that plug-in id, before
+a plug-in installed again with the id can read them.
 
 The SDK wraps them: `host::secret(name)` → `Option<String>`, `host::secret_set(name, value)`,
 `host::secret_delete(name)`; and `host::chosen_folder(key)` / `host::chosen_host(key)` read a
@@ -575,12 +581,16 @@ copy instead of hanging it), is synced, then read back and checked: against `exp
 given (a photo's `content_hash` from `photo.inspect`, 32 hex digits, so the copy is checked against
 the photo as it was imported), else against the source byte for byte. Without `overwrite` (the default) a file already
 at `to` fails the call and is never touched; with it, the copy is made beside `to` and renamed over
-it only once verified. A failed copy leaves nothing at `to`. The time a copy takes does not count
+it only once verified. A failed copy leaves nothing at `to`. A symbolic link swapped in after the
+paths were checked is never followed: the source is opened as the very file at `from`, and the
+copy (or the temp file renamed over `to`) must land in `to`'s own folder before anything is written
+or renamed. In a [job](#jobs-long-commands-with-progress) the time a copy takes does not count
 against the call's wall-clock budget ([Limits](#limits)), so one call can copy a large raw or a
-video. In a [job](#jobs-long-commands-with-progress) the copy shows its bytes on the job's row as
-it goes (`done` of the file's size, in bytes; set the row's own progress again afterwards) and
-stops within a moment of a cancel, its partial copy removed; the call then fails with
-"cancelled". `fs.copy` is not available in the web build.
+video; the copy shows its bytes on the job's row as it goes (`done` of the file's size, in bytes;
+set the row's own progress again afterwards) and stops within a moment of a cancel, its partial
+copy removed; the call then fails with "cancelled". Outside a job nothing can cancel it, so the
+copy counts against the budget and stops when it runs out (the call fails, saying to make the
+command a job). `fs.copy` is not available in the web build.
 
 The SDK wraps each call: `host::stat`, `host::read`, `host::free_space`, `host::mkdir`,
 `host::rename`, `host::write_begin` / `write_chunk` / `write_end` (and `host::write_large`, which
@@ -589,7 +599,7 @@ chunks a buffer for you), `host::copy`, and `host::list` for the basic `fs.list`
 ## Limits
 
 Each call runs in a fresh instance. It has an instruction budget, a wall-clock budget (time spent
-in host requests counts, except inside `fs.copy`), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
+in host requests counts, except inside a job's `fs.copy`), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
 each message, and at most 10 000 host calls. A module that breaks any of these, traps, or returns
 bad JSON fails with an error and is logged; the app keeps running. A module can have no imports
 other than the three below (no WASI).
@@ -1231,8 +1241,8 @@ groups the installed version doesn't have, and `missing`, the host features this
 `filter`) and, when the module named one, `id`, and `skipped` counts the modules past the most the
 folder loads.
 
-`plugin.uninstall {id}` removes a plug-in, its module, data and settings (and the secrets of its
-`secret` settings); with `keepData: true` its data, settings and secrets stay (and its version to go back to), for a later install of the same id,
+`plugin.uninstall {id}` removes a plug-in, its module, data and settings (and every secret it
+kept, [Secrets](#secrets)); with `keepData: true` its data, settings and secrets stay (and its version to go back to), for a later install of the same id,
 and a call still running can't write its settings back. Its grant goes either way. A pixel filter module the filter loader refuses
 gives the loader's error, not the plug-in host's. `plugin.enable` refuses a pixel filter: filters can't be turned off,
 only removed.

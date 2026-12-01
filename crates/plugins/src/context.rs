@@ -208,6 +208,11 @@ pub trait HostApi {
     /// [`CopyRequest::expect_hash`] when given, else the source), never leaving a partial copy at
     /// `to`. No size cap. `tick(bytes copied so far)` is called every [`COPY_TICK`] or so, on this
     /// thread; when it returns `false` the copy stops ("cancelled"). → the bytes copied.
+    ///
+    /// The paths were checked, but a link may be swapped in after that: the host opens `from` with
+    /// [`crate::open_checked`] and copies from that open file, and checks that the file it creates
+    /// (the copy, or the temp file renamed over `to`) is in `to`'s very folder before anything is
+    /// written or renamed, so nothing outside the plug-in's roots is read, created or replaced.
     fn copy_file(&mut self, req: &CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
         let _ = (req, tick);
         Err("fs.copy: not available here".into())
@@ -310,9 +315,12 @@ pub(crate) struct CallContext<'a> {
     pub writes: Vec<(u64, crate::safe_io::ChunkedWrite)>,
     /// The handle the next `fs.writeBegin` gets.
     pub next_write: u64,
-    /// Time spent in host work that doesn't count against the call's wall-clock budget (`fs.copy`)
-    /// since the runtime last took it.
+    /// Time spent in host work that doesn't count against the call's wall-clock budget (`fs.copy`
+    /// in a job) since the runtime last took it.
     pub paused: std::time::Duration,
+    /// When the call's wall-clock budget runs out (set by the runtime before each host call;
+    /// `None`: no limit known). A long host call outside a job stops there.
+    pub deadline: Option<std::time::Instant>,
     /// Secret values the plug-in handled ([`remember_secret`]): its log hides them.
     pub seen_secrets: &'a Mutex<Vec<String>>,
 }
@@ -786,8 +794,9 @@ impl CallContext<'_> {
     }
 
     /// `fs.copy {from, to, expectHash?, overwrite?}` → `{size}`: the host's verified copy
-    /// ([`HostApi::copy_file`]). Its time doesn't count against the call's wall-clock budget; in a
-    /// job it reports its bytes to the row and stops when the job is cancelled.
+    /// ([`HostApi::copy_file`]). In a job its time doesn't count against the call's wall-clock
+    /// budget, it reports its bytes to the row and it stops when the job is cancelled. Outside a job
+    /// (which nothing can cancel) it counts, and the copy stops when the budget runs out.
     #[cfg(not(target_arch = "wasm32"))]
     fn fs_copy(&mut self, p: &Value) -> Result<Value, String> {
         let from = self.path(str_arg(p, "from")?, false, true)?;
@@ -808,24 +817,30 @@ impl CallContext<'_> {
         }
         crate::safe_io::exists_check(&to, overwrite).map_err(|e| format!("{}: {e}", to.display()))?;
         let req = CopyRequest { from, to, expect_hash, overwrite };
-        let job = self.job;
+        let (job, deadline) = (self.job, self.deadline);
+        let mut out_of_time = false;
         let mut tick = |done: u64| match job {
             Some(j) => {
                 j.progress(done, size, JobUnit::Bytes);
                 !j.cancelled()
             }
-            None => true,
+            None => {
+                out_of_time = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                !out_of_time
+            }
         };
         let started = std::time::Instant::now();
         let r = self.host.copy_file(&req, &mut tick);
-        self.paused = self.paused.saturating_add(started.elapsed());
-        let n = r.map_err(|e| format!("fs.copy {}: {e}", req.from.display()))?;
-        // a folder swapped for a link while copying: the copy must be where the check said
-        let parent = req.to.parent();
-        if parent.and_then(|d| d.canonicalize().ok()).as_deref() != parent {
-            let _ = std::fs::remove_file(&req.to);
-            return Err(format!("{}: the folder changed while copying (a symbolic link?)", req.to.display()));
+        if job.is_some() {
+            self.paused = self.paused.saturating_add(started.elapsed());
         }
+        if out_of_time && r.is_err() {
+            return Err(format!(
+                "fs.copy {}: the call's time budget ran out (a command declared as a job (\"job\": true) may copy for as long as it takes)",
+                req.from.display()
+            ));
+        }
+        let n = r.map_err(|e| format!("fs.copy {}: {e}", req.from.display()))?;
         Ok(json!({"size": n}))
     }
 

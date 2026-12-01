@@ -15,7 +15,9 @@
 //!   checks the free space first (`host::free_space`), makes the year folders (`host::mkdir`),
 //!   skips a photo already archived at the same size (`host::stat`), keeps the previous index as
 //!   `index.prev.txt` (`host::rename`) and writes the new `index.txt` in pieces
-//!   (`host::write_begin` / `write_chunk` / `write_end`).
+//!   (`host::write_begin` / `write_chunk` / `write_end`). A plain command, so its copies must end
+//!   within the call's time limit; copying more than that is a job's work (`job-tools` shows how
+//!   one goes on with `{continue}`, and there each copy's time doesn't count).
 //! - **Verify Archive** (menu command): reads `index.txt` 64 KiB at a time (`host::read`, as one
 //!   would a file of any size) and checks that each file it lists is there at its size.
 //! - **Server Status** (menu command): says which server is chosen and whether a token is kept,

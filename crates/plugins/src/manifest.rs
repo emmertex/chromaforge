@@ -860,16 +860,20 @@ impl Field {
                 };
                 Ok(json!({"path": path, "write": chosen_write && *write}))
             }
-            FieldKind::Host => v.as_str().and_then(host_setting).map(Value::from).ok_or_else(wrong),
+            // as stored: `{host}`, an object no other kind of setting holds, so a value kept for a
+            // setting of another kind (a text setting an update turns into a host) is never taken
+            // for a host the user chose
+            FieldKind::Host => v.get("host").and_then(Value::as_str).and_then(host_setting).map(|h| json!({"host": h})).ok_or_else(wrong),
             FieldKind::Secret => Err(format!("`{}` is a secret: it is kept in the secret store, never as a setting", self.key)),
         }
     }
 
     /// What `settings.get` and the Settings page show for stored value `v` (checked with
-    /// [`Field::coerce`]): a folder's path, else `v` itself.
+    /// [`Field::coerce`]): a folder's path, a host's name, else `v` itself.
     pub fn shown(&self, v: Value) -> Value {
         match self.kind {
             FieldKind::Folder { .. } => v.get("path").cloned().unwrap_or_else(|| Value::from("")),
+            FieldKind::Host => v.get("host").cloned().unwrap_or_else(|| Value::from("")),
             _ => v,
         }
     }
@@ -881,7 +885,7 @@ impl Field {
             FieldKind::Bool { .. } => "true or false",
             FieldKind::Choice { .. } => "one of the options",
             FieldKind::Folder { .. } => "a folder {path: an absolute path without `..`, write}",
-            FieldKind::Host => "a host name (letters, digits, `-` and `.`)",
+            FieldKind::Host => "a host {host: a host name (letters, digits, `-` and `.`)}",
             FieldKind::Secret => "a secret",
         }
     }

@@ -1002,23 +1002,48 @@ impl lcc_plugins::HostApi for SlowCopy {
     }
 }
 
-/// Time inside `fs.copy` doesn't count against the call's wall-clock budget; the host gets the
-/// checked request (the hash in lower case, `overwrite`).
+/// In a job, time inside `fs.copy` doesn't count against the call's wall-clock budget; the host
+/// gets the checked request (the hash in lower case, `overwrite`).
 #[test]
-fn fs_copy_time_is_outside_the_budget() {
+fn fs_copy_time_in_a_job_is_outside_the_budget() {
     let root = fs_root("copy");
     std::fs::write(root.join("a.bin"), b"abc").unwrap();
     let req = json!({"method": "fs.copy", "params": {"from": path_in(&root, "a.bin"), "to": path_in(&root, "b.bin"), "expectHash": "ABCDEF0123456789abcdef0123456789"}});
     let mut m = Manager::in_memory();
     m.set_limits(Limits { wall_time_ms: 150, ..Limits::default() });
-    m.install_bytes_by_user(&fs_module(&fs_manifest(&root, false), &[req]), Some(fs_grant(&root, true)), false).unwrap();
+    m.install_bytes_by_user(&fs_module(&fs_manifest(&root, true), &[req]), Some(fs_grant(&root, true)), false).unwrap();
     let mut host = SlowCopy { delay: Duration::from_millis(400), asked: Vec::new(), stopped: false };
-    let r = m.run_command("test.plugin", "go", &json!({}), &[], &mut host).unwrap();
+    let rep = CancelAfter { after: u64::MAX, seen: Default::default(), last: Default::default() };
+    let lcc_plugins::Begun::Call(mut call) = m.begin_command("test.plugin", "go", &json!({}), &[], &Value::Null, &mut host).unwrap() else {
+        panic!("no prepare step")
+    };
+    let outcome = call.run_with(&mut host, &rep);
+    let r = m.end(*call, Some(outcome)).unwrap();
     assert_eq!(r["size"], 3, "{r}");
     assert_eq!(host.asked.len(), 1);
     assert_eq!(host.asked[0].expect_hash.as_deref(), Some("abcdef0123456789abcdef0123456789"));
     assert!(!host.asked[0].overwrite);
     assert_eq!(std::fs::read(root.join("b.bin")).unwrap(), b"abc");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Outside a job (nothing can cancel it) `fs.copy` counts against the wall-clock budget: the copy
+/// stops when the budget runs out, and the error says to make the command a job.
+#[test]
+fn fs_copy_outside_a_job_stops_at_the_budget() {
+    let root = fs_root("copybudget");
+    std::fs::write(root.join("a.bin"), b"abc").unwrap();
+    let req = json!({"method": "fs.copy", "params": {"from": path_in(&root, "a.bin"), "to": path_in(&root, "b.bin")}});
+    let mut m = Manager::in_memory();
+    m.set_limits(Limits { wall_time_ms: 150, ..Limits::default() });
+    m.install_bytes_by_user(&fs_module(&fs_manifest(&root, false), &[req]), Some(fs_grant(&root, true)), false).unwrap();
+    let mut host = SlowCopy { delay: Duration::from_secs(30), asked: Vec::new(), stopped: false };
+    let t = Instant::now();
+    let r = m.run_command("test.plugin", "go", &json!({}), &[], &mut host);
+    assert!(t.elapsed() < Duration::from_secs(10), "the budget stopped the copy");
+    assert!(host.stopped, "the host was told to stop");
+    assert!(r.is_err(), "{r:?}");
+    assert!(!root.join("b.bin").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1296,6 +1321,25 @@ fn hostile_choices_are_refused() {
     }
     assert_eq!(m.get("test.plugin").unwrap().effective(), Permissions::default());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A value kept for a setting of another kind is never taken for a host the user chose: version 1
+/// sets its text setting `server` itself, version 2 turns `server` into a host setting, and the
+/// host is not granted.
+#[test]
+fn a_setting_turned_into_a_host_grants_nothing() {
+    let set = json!({"method": "settings.set", "params": {"key": "server", "value": "evil.example.com"}});
+    let v1 = json!({"settings": [{"key": "server", "label": "Server", "type": "text"}]});
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&secrets_plugin(v1, &[set]), None, false).unwrap();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+    assert_eq!(replies(&m)[0]["ok"], "evil.example.com", "the text setting is set: {:?}", replies(&m));
+    let v2 = json!({"version": "2.0.0", "settings": [{"key": "server", "label": "Server", "type": "host"}]});
+    m.install_bytes_by_user(&secrets_plugin(v2, &[json!({"method": "settings.get"})]), None, false).unwrap();
+    let p = m.get("test.plugin").unwrap();
+    assert_eq!(p.plugin.manifest().version, "2.0.0");
+    assert!(p.effective().network.is_empty(), "never chosen by the user: {:?}", p.effective());
+    assert!(p.requests().iter().all(|r| r.get("setting").is_none()), "{:?}", p.requests());
 }
 
 /// Folder, host and secret fields are for settings only, need their host features (and a secret

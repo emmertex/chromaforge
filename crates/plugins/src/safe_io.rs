@@ -105,8 +105,9 @@ pub(crate) fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 
 /// Opens the regular file at the resolved `path`, refusing a link swapped in after the check (the
 /// opened file must be the very file at `path`, not reached through a link). → the file and its
-/// length.
-fn open_checked(path: &Path) -> std::io::Result<(File, u64)> {
+/// length. Public for the host's `fs.copy` ([`crate::HostApi::copy_file`]), which must open its
+/// source the same way.
+pub fn open_checked(path: &Path) -> std::io::Result<(File, u64)> {
     let f = File::open(path)?;
     let opened = f.metadata()?;
     let here = std::fs::symlink_metadata(path)?;
