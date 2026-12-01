@@ -26,6 +26,12 @@ pub const PASSWORD: &str = "test-sftp-password";
 pub struct MemFs {
     pub files: BTreeMap<String, Vec<u8>>,
     pub dirs: BTreeSet<String>,
+    /// Offer `posix-rename@openssh.com` (a rename that replaces a file) to sessions started now.
+    pub posix_rename: bool,
+    /// Answer every READDIR with the folder's entries again, never "end".
+    pub endless_listing: bool,
+    /// Refuse every rename (plain or posix) whose old name contains this.
+    pub refuse_renames_from: Option<String>,
 }
 
 /// A running server (it runs until the test process ends).
@@ -221,7 +227,28 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, Self::Error> {
-        Ok(Version::new())
+        let mut v = Version::new();
+        if self.fs().posix_rename {
+            v.extensions.insert("posix-rename@openssh.com".into(), "1".into());
+        }
+        Ok(v)
+    }
+
+    async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<russh_sftp::protocol::Packet, Self::Error> {
+        if request != "posix-rename@openssh.com" || !self.fs().posix_rename {
+            return Err(StatusCode::OpUnsupported);
+        }
+        // two strings, as hardlink@openssh.com's
+        let (old, rest) = ssh_string(&data).ok_or(StatusCode::BadMessage)?;
+        let (new, _) = ssh_string(rest).ok_or(StatusCode::BadMessage)?;
+        let (from, to) = (norm(&old), norm(&new));
+        let mut fs = self.fs();
+        if fs.refuse_renames_from.as_ref().is_some_and(|x| from.contains(x.as_str())) || fs.is_dir(&to) || !fs.is_dir(&parent(&to)) {
+            return Err(StatusCode::Failure);
+        }
+        let data = fs.files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
+        fs.files.insert(to, data);
+        Ok(russh_sftp::protocol::Packet::Status(ok(id)))
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
@@ -281,6 +308,9 @@ impl russh_sftp::server::Handler for Sftp {
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
         match self.handles.get_mut(&handle) {
+            Some(Open::Dir(files)) if self.fs.lock().unwrap_or_else(PoisonError::into_inner).endless_listing => {
+                Ok(Name { id, files: files.clone().unwrap_or_default() })
+            }
             Some(Open::Dir(files)) => match files.take() {
                 Some(files) => Ok(Name { id, files }),
                 None => Err(StatusCode::Eof),
@@ -352,6 +382,9 @@ impl russh_sftp::server::Handler for Sftp {
     async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Result<Status, Self::Error> {
         let (from, to) = (norm(&oldpath), norm(&newpath));
         let mut fs = self.fs();
+        if fs.refuse_renames_from.as_ref().is_some_and(|x| from.contains(x.as_str())) {
+            return Err(StatusCode::PermissionDenied);
+        }
         // as OpenSSH: nothing may be at the new name, and its folder must be there
         if fs.attrs(&to).is_some() || !fs.is_dir(&parent(&to)) {
             return Err(StatusCode::Failure);
@@ -378,4 +411,11 @@ impl russh_sftp::server::Handler for Sftp {
         }
         Ok(ok(id))
     }
+}
+
+/// An SSH string (a 32-bit big-endian length, then the bytes) at the start of `b`, and what follows.
+fn ssh_string(b: &[u8]) -> Option<(String, &[u8])> {
+    let len = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+    let end = len.checked_add(4)?;
+    Some((String::from_utf8(b.get(4..end)?.to_vec()).ok()?, b.get(end..)?))
 }

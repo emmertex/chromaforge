@@ -146,6 +146,7 @@
   "Licence: {name}": "Licens: {name}",
   "Listing folders (folders: {folders}, files: {files})": "Listar mappar – mappar: {folders}, filer: {files}",
   "Location {n}": "Plats {n}",
+  "Log in to the saved upload server {name} with its saved password or key": "Logga in på den sparade uppladdningsservern {name} med dess sparade lösenord eller nyckel",
   "MIT AND Apache-2.0. Fonts: {} (OFL). Icons: original.": "MIT AND Apache-2.0. Typsnitt: {} (OFL). Ikoner: originalverk.",
   "Measured as part of a roll of {n}": "Mätt som del av en rulle med {n}",
   "Module: {size} KB": "Modul: {size} KB",

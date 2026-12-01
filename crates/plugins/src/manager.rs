@@ -225,7 +225,14 @@ impl Installed {
             .chain(self.chosen_requests())
             .chain(self.trusted_certificates())
             .chain(self.trusted_host_keys())
+            .chain(self.lent_saved_servers())
             .collect()
+    }
+
+    /// The saved upload servers the user lent it ([`crate::Group::SavedServer`]), as `plugin.list`
+    /// → `requests` lists them: `{group: "savedServer", value: "<name>", state: "allowed"}`.
+    fn lent_saved_servers(&self) -> Vec<Value> {
+        self.effective().saved_servers.iter().map(|n| json!({"group": crate::Group::SavedServer, "value": n, "state": "allowed"})).collect()
     }
 
     /// The SSH host keys the user trusted for it ([`crate::Group::HostKey`]), as `plugin.list` →

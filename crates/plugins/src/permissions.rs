@@ -84,6 +84,13 @@ pub struct Permissions {
     /// manifest may reach over SFTP.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_keys: Vec<String>,
+    /// Upload servers the user saved (`web.saveServer`) that the plug-in may log in to with their
+    /// saved password or key (`sftp.*` naming the server), each by its name, lower-case
+    /// ([`saved_server_value`]). Only in a grant: the user lends one when a call meets it
+    /// ([`Group::SavedServer`]); a manifest can't ask for one. Kept while the manifest asks for
+    /// `sftp` hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_servers: Vec<String>,
     /// Send ready-made PDF and JPEG files to IPP printers on the local network (or on a host in
     /// `network`) and ask them about themselves and their jobs (`print.*`, host feature `print`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -92,22 +99,81 @@ pub struct Permissions {
 
 /// Whether `host` (lower-case, an IPv6 address without brackets) is on the local network, where a
 /// printer may be reached with the `print` permission alone: `localhost`, a `.local` (mDNS),
-/// `.home.arpa` or `.lan` name, a name without dots, or a loopback, private or link-local address
-/// (IPv4 10/8, 172.16/12, 192.168/16, 169.254/16; IPv6 ::1, fc00::/7, fe80::/10).
+/// `.home.arpa` or `.lan` name, or a loopback, private or link-local address (IPv4 10/8,
+/// 172.16/12, 192.168/16, 169.254/16; IPv6 ::1, fc00::/7, fe80::/10). A name without dots is not
+/// (the resolver's search domains may take it anywhere), and neither is any other way of writing
+/// an IPv4 address that the system resolver reads as one (`0x7f000001`, `010.1`).
 pub fn local_network_host(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let v4_local = |ip: std::net::Ipv4Addr| ip.is_loopback() || ip.is_private() || ip.is_link_local();
     if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
-        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+        return v4_local(ip);
     }
     if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
         let first = ip.segments().first().copied().unwrap_or(0);
         return ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80;
     }
+    if inet_aton(&h).is_some() {
+        return false;
+    }
     let name_ok = !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
-    // a name of digits and dots that isn't an address (`10.1`) is not a local name
+    // a name of digits and dots that isn't an address is not a local name
     name_ok
         && !h.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && (h == "localhost" || !h.contains('.') || [".localhost", ".local", ".home.arpa", ".lan"].iter().any(|s| h.ends_with(s)))
+        && (h == "localhost" || [".localhost", ".local", ".home.arpa", ".lan"].iter().any(|s| h.ends_with(s)))
+}
+
+/// `h` as the C library's `inet_aton` (which `getaddrinfo` falls back to) reads an IPv4 address:
+/// 1-4 parts split by dots, each decimal, octal (a leading `0`) or hex (`0x`), the last filling
+/// the bytes the others leave. None when it isn't one.
+fn inet_aton(h: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums: Vec<u64> = Vec::with_capacity(parts.len());
+    for p in &parts {
+        let n = if let Some(x) = p.strip_prefix("0x") {
+            if x.is_empty() { 0 } else { u64::from_str_radix(x, 16).ok()? }
+        } else if p.len() > 1 && p.starts_with('0') {
+            u64::from_str_radix(p.get(1..)?, 8).ok()?
+        } else {
+            p.parse::<u64>().ok()?
+        };
+        nums.push(n);
+    }
+    let (last, head) = nums.split_last()?;
+    if head.iter().any(|n| *n > 255) {
+        return None;
+    }
+    // the last part fills the bytes the others leave: 4 bytes after none, 1 after three
+    let room = 4usize.saturating_sub(head.len());
+    if *last > (u64::MAX >> (64 - 8 * room as u32)) {
+        return None;
+    }
+    let mut v: u64 = *last;
+    for (i, n) in head.iter().enumerate() {
+        v |= n << (24 - 8 * i as u32);
+    }
+    u32::try_from(v).ok().map(std::net::Ipv4Addr::from)
+}
+
+/// A host as grants keep it for certificates: lower-case, an IPv6 address (no brackets) in its
+/// shortest form. None when it is neither a host name nor an IP address.
+fn cert_host(host: &str) -> Option<String> {
+    let host = host.trim().to_ascii_lowercase();
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return Some(ip.to_string());
+    }
+    (!host.starts_with("*.") && valid_host_pattern(&host)).then_some(host)
+}
+
+/// A saved upload server's name as grants keep it ([`Permissions::saved_servers`]): trimmed and
+/// ASCII lower-case (as saved names compare), 1-128 characters, no control characters. None for
+/// anything else.
+pub fn saved_server_value(v: &str) -> Option<String> {
+    let v = v.trim().to_ascii_lowercase();
+    (!v.is_empty() && v.chars().count() <= 128 && !v.chars().any(char::is_control)).then_some(v)
 }
 
 /// A trusted SSH host key's value, `"<host>:<port> SHA256:<base64>"`, checked and normalized: a
@@ -148,15 +214,12 @@ fn host_matches(patterns: &[String], host: &str) -> bool {
 }
 
 /// A trusted certificate's value, `"<host> <fingerprint>"`, checked and normalized: a lower-case
-/// host name (no wildcard) and the SHA-256 fingerprint of the server's certificate as 32
+/// host name (no wildcard) or IP address (IPv6 without brackets, shortest form) and the SHA-256 fingerprint of the server's certificate as 32
 /// upper-case hex pairs joined by colons (colons and case optional in `v`). → `(host,
 /// fingerprint)`; `None` for anything else.
 pub fn cert_value(v: &str) -> Option<(String, String)> {
     let (host, fp) = v.trim().split_once(' ')?;
-    let host = host.to_ascii_lowercase();
-    if host.starts_with("*.") || !valid_host_pattern(&host) {
-        return None;
-    }
+    let host = cert_host(host)?;
     let hex: String = fp.trim().chars().filter(|c| *c != ':').collect();
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -215,6 +278,9 @@ impl Permissions {
         if !self.host_keys.is_empty() {
             return Err("`hostKeys` can't be asked for: the user trusts a server's host key when an sftp call meets it".into());
         }
+        if !self.saved_servers.is_empty() {
+            return Err("`savedServers` can't be asked for: the user lends a saved upload server when an sftp call names it".into());
+        }
         crate::programs::validate_all(&self.programs)
     }
 
@@ -254,6 +320,8 @@ impl Permissions {
             sftp: self.sftp.iter().filter(|h| other.sftp.contains(h)).cloned().collect(),
             // as certificates: kept while `other` may reach the host over SFTP
             host_keys: self.host_keys.iter().filter(|k| host_key_value(k).is_some_and(|(host, _, _)| other.allows_sftp(&host))).cloned().collect(),
+            // kept while `other` asks for SFTP at all (the server's host is checked when it is used)
+            saved_servers: if other.sftp.is_empty() { Vec::new() } else { self.saved_servers.clone() },
             print: self.print && other.print,
         }
     }
@@ -275,6 +343,7 @@ impl Permissions {
             && self.certificates.is_empty()
             && self.sftp.is_empty()
             && self.host_keys.is_empty()
+            && self.saved_servers.is_empty()
             && !self.print
     }
 
@@ -297,7 +366,7 @@ impl Permissions {
 
     /// The certificate fingerprints trusted for `host` (upper-case colon form).
     pub fn certificates_for(&self, host: &str) -> Vec<String> {
-        let host = host.to_ascii_lowercase();
+        let Some(host) = cert_host(host) else { return Vec::new() };
         self.certificates.iter().filter_map(|c| cert_value(c)).filter(|(h, _)| *h == host).map(|(_, f)| f).collect()
     }
 
@@ -310,6 +379,8 @@ impl Permissions {
             (Group::Certificate, None) => false,
             (Group::HostKey, Some(v)) => host_key_value(v).is_some_and(|(host, _, _)| self.allows_sftp(&host)),
             (Group::HostKey, None) => false,
+            (Group::SavedServer, Some(v)) => !self.sftp.is_empty() && saved_server_value(v).is_some(),
+            (Group::SavedServer, None) => false,
             (g, v) => self.holds(r) && (v.is_some() || !g.has_values()),
         }
     }
@@ -429,11 +500,14 @@ pub enum Group {
     HostKey,
     /// Send files to printers (`print.*`).
     Print,
+    /// Log in to an upload server the user saved (`web.saveServer`) with its saved password or key
+    /// (`sftp.*`; the value is the server's name): asked about when a call names one.
+    SavedServer,
 }
 
 impl Group {
     /// Every group, in the order the Plug-in Manager lists them.
-    pub const ALL: [Group; 16] = [
+    pub const ALL: [Group; 17] = [
         Group::Catalog,
         Group::MetadataWrite,
         Group::LibraryAdd,
@@ -450,6 +524,7 @@ impl Group {
         Group::Sftp,
         Group::HostKey,
         Group::Print,
+        Group::SavedServer,
     ];
 
     /// Its name in manifests, messages and `plugin.revoke` (`metadataWrite`).
@@ -471,6 +546,7 @@ impl Group {
             Group::Sftp => "sftp",
             Group::HostKey => "hostKey",
             Group::Print => "print",
+            Group::SavedServer => "savedServer",
         }
     }
 
@@ -481,7 +557,7 @@ impl Group {
 
     /// Whether its requests name a value (a host, a folder, a program).
     pub fn has_values(self) -> bool {
-        matches!(self, Group::Network | Group::Fs | Group::Programs | Group::Certificate | Group::Sftp | Group::HostKey)
+        matches!(self, Group::Network | Group::Fs | Group::Programs | Group::Certificate | Group::Sftp | Group::HostKey | Group::SavedServer)
     }
 }
 
@@ -542,6 +618,7 @@ impl Permissions {
         out.extend(self.certificates.iter().map(|c| Request::value(Group::Certificate, c.clone())));
         out.extend(self.sftp.iter().map(|h| Request::value(Group::Sftp, h.clone())));
         out.extend(self.host_keys.iter().map(|k| Request::value(Group::HostKey, k.clone())));
+        out.extend(self.saved_servers.iter().map(|n| Request::value(Group::SavedServer, n.clone())));
         out
     }
 
@@ -570,6 +647,10 @@ impl Permissions {
             Group::HostKey => match v {
                 None => !self.host_keys.is_empty(),
                 Some(v) => host_key_value(v).is_some_and(|k| self.host_keys.iter().any(|h| host_key_value(h).as_ref() == Some(&k))),
+            },
+            Group::SavedServer => match v {
+                None => !self.saved_servers.is_empty(),
+                Some(v) => saved_server_value(v).is_some_and(|n| self.saved_servers.contains(&n)),
             },
         }
     }
@@ -604,6 +685,12 @@ impl Permissions {
             Group::HostKey => {
                 if let Some((host, port, fp)) = v.and_then(host_key_value).filter(|(host, _, _)| requested.allows_sftp(host)) {
                     out.host_keys.push(format!("{host}:{port} {fp}"));
+                }
+            }
+            // the user lends one saved server's login, to a plug-in that asks for SFTP
+            Group::SavedServer => {
+                if let Some(name) = v.and_then(saved_server_value).filter(|_| !requested.sftp.is_empty()) {
+                    out.saved_servers.push(name);
                 }
             }
         }
@@ -644,6 +731,13 @@ impl Permissions {
                     out.host_keys.retain(|k| gone.is_none() || host_key_value(k) != gone);
                 }
             },
+            Group::SavedServer => match v {
+                None => out.saved_servers.clear(),
+                Some(v) => {
+                    let gone = saved_server_value(v);
+                    out.saved_servers.retain(|n| gone.as_ref() != Some(n));
+                }
+            },
         }
         out
     }
@@ -681,10 +775,13 @@ impl Permissions {
         if let Some(h) = self.sftp.iter().find(|h| !granted.sftp.contains(h)) {
             return Some(Request::value(Group::Sftp, h.clone()));
         }
-        self.host_keys
+        if let Some(k) = self.host_keys.iter().find(|k| !granted.holds(&Request::value(Group::HostKey, (*k).clone()))) {
+            return Some(Request::value(Group::HostKey, k.clone()));
+        }
+        self.saved_servers
             .iter()
-            .find(|k| !granted.holds(&Request::value(Group::HostKey, (*k).clone())))
-            .map(|k| Request::value(Group::HostKey, k.clone()))
+            .find(|n| !granted.holds(&Request::value(Group::SavedServer, (*n).clone())))
+            .map(|n| Request::value(Group::SavedServer, n.clone()))
     }
 
     /// This set without the folders `refused` names.
@@ -803,12 +900,14 @@ mod tests {
             certificates: vec![format!("a.com {}", "AB:".repeat(31) + "AB"), format!("c.com {}", "AB".repeat(32))],
             sftp: vec!["*.files.org".into(), "other.org".into()],
             host_keys: vec![format!("nas.files.org:22 SHA256:{key}"), format!("other.org:22 SHA256:{key}")],
+            saved_servers: vec!["box".into()],
             print: true,
         };
         let e = grant.intersect(&req);
         assert!(!e.print, "the request doesn't ask for print");
         assert_eq!(e.sftp, vec!["*.files.org".to_string()]);
         assert_eq!(e.host_keys, vec![format!("nas.files.org:22 SHA256:{key}")], "a host key stays only for a host the request may reach");
+        assert_eq!(e.saved_servers, vec!["box".to_string()], "a lent saved server stays while the request asks for sftp");
         assert!(e.catalog && !e.metadata_write && !e.library_add && !e.library_import && !e.pixels && !e.crop && !e.virtual_copy && !e.secrets);
         assert_eq!(e.network, vec!["a.com".to_string()]);
         assert_eq!(e.fs, vec![FsRoot { path: "/x".into(), write: false }]);
@@ -862,7 +961,6 @@ mod tests {
     fn printers_on_the_local_network_need_only_print() {
         for local in [
             "localhost",
-            "printer",
             "Office-Printer.local",
             "hp.home.arpa",
             "epson.lan",
@@ -877,9 +975,24 @@ mod tests {
         ] {
             assert!(local_network_host(local), "{local}");
         }
-        for far in
-            ["", "example.com", "printer.example.com", "8.8.8.8", "172.32.0.1", "2001:db8::1", "10.1", "a b", "evil.local.example.org", "*.local"]
-        {
+        for far in [
+            "",
+            "example.com",
+            "printer.example.com",
+            "8.8.8.8",
+            "172.32.0.1",
+            "2001:db8::1",
+            "10.1",
+            "a b",
+            "evil.local.example.org",
+            "*.local",
+            "printer",
+            "0x08080808",
+            "0x7f000001",
+            "0x7f.1",
+            "017700000001",
+            "2130706433",
+        ] {
             assert!(!local_network_host(far), "{far}");
         }
         let fp = "cd".repeat(32);
@@ -928,6 +1041,46 @@ mod tests {
         let key = cert_key("nas.local", &fp).unwrap();
         assert_eq!(g.more_than(&Permissions::default()), Some(Request::value(Group::Certificate, key)));
         assert!(Permissions { certificates: vec![format!("nas.local {fp}")], ..Default::default() }.validate().is_err(), "a manifest can't ask");
+        // an IPv6 printer: the address in its shortest form, the fingerprint after the space
+        for (given, kept) in [("fe80::1", "fe80::1"), ("FD12:0:0::5", "fd12::5"), ("::1", "::1")] {
+            assert_eq!(cert_value(&format!("{given} {fp}")).map(|(h, _)| h), Some(kept.to_string()), "{given}");
+        }
+        assert!(cert_value(&format!("[fe80::1] {fp}")).is_none(), "no brackets");
+        let print = Permissions { print: true, ..Default::default() };
+        let v6 = Request::value(Group::Certificate, cert_key("FE80:0::1", &fp).unwrap());
+        assert!(print.asks_for(&v6));
+        let g = Permissions::default().with(&v6, &print);
+        assert!(g.holds(&v6) && g.certificates_for("fe80::1").len() == 1 && g.certificates_for("FE80:0:0::1").len() == 1);
+        assert!(g.certificates_for("fe80::2").is_empty() && g.certificates_for("not a host").is_empty());
+        assert_eq!(g.intersect(&print), g);
+    }
+
+    #[test]
+    fn saved_servers_are_lent_by_name_to_a_plugin_that_asks_for_sftp() {
+        let req = Permissions { sftp: vec!["*.example.com".into()], ..Default::default() };
+        let r = Request::value(Group::SavedServer, "  My NAS ");
+        assert!(req.asks_for(&r));
+        assert!(!req.asks_for(&Request::group(Group::SavedServer)));
+        assert!(!req.asks_for(&Request::value(Group::SavedServer, "")));
+        assert!(!req.asks_for(&Request::value(Group::SavedServer, "a\nb")));
+        assert!(!req.asks_for(&Request::value(Group::SavedServer, "x".repeat(129))));
+        assert!(!Permissions::default().asks_for(&r), "no sftp asked for");
+        let g = Permissions::default().with(&r, &req);
+        assert_eq!(g.saved_servers, vec!["my nas".to_string()]);
+        assert!(g.holds(&Request::value(Group::SavedServer, "MY NAS")) && !g.holds(&Request::value(Group::SavedServer, "other")));
+        assert_eq!(g.requests(), vec![Request::value(Group::SavedServer, "my nas")]);
+        assert_eq!(g.intersect(&req), g);
+        assert!(g.intersect(&Permissions::default()).saved_servers.is_empty(), "taken with sftp");
+        assert!(g.without(&Request::value(Group::SavedServer, "My Nas")).saved_servers.is_empty());
+        assert!(g.without(&Request::group(Group::SavedServer)).saved_servers.is_empty());
+        assert_eq!(g.more_than(&Permissions::default()), Some(Request::value(Group::SavedServer, "my nas")));
+        assert!(Permissions::default().with(&r, &Permissions::default()).saved_servers.is_empty());
+        assert!(Permissions { saved_servers: vec!["x".into()], ..Default::default() }.validate().is_err(), "a manifest can't ask");
+        assert!(!g.is_empty());
+        assert_eq!(Group::parse("savedServer"), Some(Group::SavedServer));
+        let v = serde_json::to_value(&g).unwrap();
+        assert_eq!(v["savedServers"][0], "my nas");
+        assert!(serde_json::to_value(Permissions::default()).unwrap().get("savedServers").is_none());
     }
 
     #[test]

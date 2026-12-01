@@ -162,6 +162,7 @@
   "Licence: {name}": "Giấy phép: {name}",
   "Listing folders (folders: {folders}, files: {files})": "Đang liệt kê thư mục (thư mục: {folders}, tệp: {files})",
   "Location {n}": "Vị trí {n}",
+  "Log in to the saved upload server {name} with its saved password or key": "Đăng nhập vào máy chủ tải lên đã lưu {name} bằng mật khẩu hoặc khóa đã lưu",
   "MIT AND Apache-2.0. Fonts: {} (OFL). Icons: original.": "MIT và Apache-2.0. Phông chữ: {} (OFL). Biểu tượng: tự thiết kế.",
   "Measured as part of a roll of {n}": "Đã đo như một phần của cuộn {n} ảnh",
   "Module: {size} KB": "Mô-đun: {size} KB",

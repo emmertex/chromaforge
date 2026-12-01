@@ -134,6 +134,7 @@
   "Last synced {n} min ago": "上次同步於 {n} 分鐘前",
   "Licence: {name}": "授權條款：{name}",
   "Location {n}": "位置 {n}",
+  "Log in to the saved upload server {name} with its saved password or key": "使用儲存的密碼或金鑰登入已儲存的上傳伺服器 {name}",
   "Making the denoised picture… {}%": "正在產生降噪影像… {}%",
   "Measured as part of a roll of {n}": "作為 {n} 張整卷底片的一部分測量",
   "Module: {size} KB": "模組：{size} KB",

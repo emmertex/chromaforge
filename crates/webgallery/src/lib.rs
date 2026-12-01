@@ -8,8 +8,9 @@
 //!   (the engine's export) at the sizes [`site::Site::images`] asks for.
 //! - `sftp` (feature `sftp`, native only): SFTP sessions (pure Rust, russh): a generated site's
 //!   upload, and the reusable [`sftp::Session`] the publish service and plug-ins use. Without the
-//!   feature every connection is refused with a reason. `sftp_testserver`: an in-memory SFTP
-//!   server on localhost for tests.
+//!   feature every connection is refused with a reason. `sftp_testserver` (with `sftp`, in this
+//!   crate's tests or with feature `test-support`, never in the app): an in-memory SFTP server on
+//!   localhost for tests.
 //!
 //! The templates are our own work (Sources: own design). They are responsive (CSS grid and
 //! `srcset`-free fixed sizes chosen by the settings), keyboard navigable (arrow keys, Home/End,
@@ -27,7 +28,7 @@ pub mod sftp;
 #[cfg(all(not(feature = "sftp"), not(target_arch = "wasm32")))]
 #[path = "sftp_off.rs"]
 pub mod sftp;
-#[cfg(all(feature = "sftp", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "sftp", any(test, feature = "test-support"), not(target_arch = "wasm32")))]
 pub mod sftp_testserver;
 
 pub use settings::{Appearance, GallerySettings, ImageInfo, MetadataMode, Output, Palette, Server, SiteInfo, Template};

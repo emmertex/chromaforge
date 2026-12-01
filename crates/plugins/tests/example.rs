@@ -1270,7 +1270,7 @@ impl lcc_plugins::sftp::SftpConn for MemoryConn {
         self.0.lock().unwrap().insert(format!("{}/", path.trim_end_matches('/')), Vec::new());
         Ok(())
     }
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+    fn rename(&mut self, from: &str, to: &str, _: bool) -> Result<(), String> {
         let mut files = self.0.lock().unwrap();
         let data = files.remove(from).ok_or("no such file")?;
         files.insert(to.into(), data);

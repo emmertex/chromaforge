@@ -134,6 +134,7 @@
   "Last synced {n} min ago": "Zuletzt synchronisiert vor {n} min",
   "Licence: {name}": "Lizenz: {name}",
   "Location {n}": "Ort {n}",
+  "Log in to the saved upload server {name} with its saved password or key": "Beim gespeicherten Upload-Server {name} mit seinem gespeicherten Passwort oder Schlüssel anmelden",
   "Making the denoised picture… {}%": "Entrauschtes Bild wird berechnet … {}%",
   "Measured as part of a roll of {n}": "Gemessen als Teil eines Films (Fotos: {n})",
   "Module: {size} KB": "Modul: {size} KB",

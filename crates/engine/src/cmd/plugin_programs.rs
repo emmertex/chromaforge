@@ -176,9 +176,9 @@ impl HostApi for HookHost {
         self.0.sftp_open(target)
     }
 
-    fn sftp_server(&mut self, name: &str) -> Result<lcc_plugins::sftp::SavedServer, String> {
+    fn sftp_server(&mut self, name: &str, login: bool) -> Result<lcc_plugins::sftp::SavedServer, String> {
         self.reachable()?;
-        super::plugins::sftp_server_via(name, |m, p| self.0.ask_within(m, p, ANSWER_WAIT))
+        super::plugins::sftp_server_via(name, login, |m, p| self.0.ask_within(m, p, ANSWER_WAIT))
     }
 
     fn print_printers(&mut self, server: &str) -> Result<Value, String> {

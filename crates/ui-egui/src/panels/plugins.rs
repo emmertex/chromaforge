@@ -1366,6 +1366,12 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
                         "This server's SSH host key isn't one you trusted for this plug-in, or it changed. Allow it only if you know the server and its fingerprint is the one its administrator gives you.",
                     ));
                 }
+                // a saved upload server: the plug-in gets the user's own login there
+                if asking.ask.request.group.name() == "savedServer" {
+                    ui.weak(tr(
+                        "The plug-in logs in with the password or key you saved for this upload server, and can read, change and delete the files that account reaches (only inside the server's saved folder, when it has one).",
+                    ));
+                }
                 ui.weak(tr("Allow runs the command again. You can change this later on the plug-in's Permissions tab."));
             });
             layout.footer(ui, |ui| {
@@ -2143,7 +2149,8 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
     let rows = permission_rows(e.info.field("requested"));
     let states = e.info.field("requests").as_array().cloned().unwrap_or_default();
     let chosen: Vec<&Value> = states.iter().filter(|r| r.get("setting").is_some()).collect();
-    let certificates: Vec<&Value> = states.iter().filter(|r| r.field("group") == "certificate" || r.field("group") == "hostKey").collect();
+    let certificates: Vec<&Value> =
+        states.iter().filter(|r| matches!(r.field("group").as_str(), Some("certificate" | "hostKey" | "savedServer"))).collect();
     if rows.is_empty() && chosen.is_empty() && certificates.is_empty() {
         ui.label(tr("It asks for no permissions: it can only keep its own data."));
         return;
@@ -2203,12 +2210,16 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
             }
         });
     }
-    // the server certificates and SSH host keys the user trusted for it: Revoke takes the trust back
+    // the server certificates and SSH host keys the user trusted for it, and the saved upload
+    // servers lent to it: Revoke takes the trust back
     for (i, r) in certificates.into_iter().enumerate() {
         let value = r.field("value").as_str().unwrap_or("");
-        let host_key = r.field("group") == "hostKey";
         ui.horizontal_wrapped(|ui| {
-            ui.label(if host_key { host_key_label(value) } else { certificate_label(value) });
+            ui.label(match r.field("group").as_str() {
+                Some("hostKey") => host_key_label(value),
+                Some("savedServer") => saved_server_label(value),
+                _ => certificate_label(value),
+            });
             ui.weak(tr("allowed"));
             if Button::new("Revoke").small().widget(format!("pluginRevokeCertificate:{}:{i}", e.id)).show(ui).clicked() {
                 actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));
@@ -2415,6 +2426,7 @@ pub(super) fn group_label(group: &str) -> String {
         "sftp" => tr("Transfer files over SFTP"),
         "hostKey" => tr("Trust a server's SSH host key"),
         "print" => tr("Send files to printers on your network"),
+        "savedServer" => tr("Use an upload server you saved, with its saved login"),
         // a group this version doesn't know: its name as the feed gives it
         _ => return group.to_string(),
     };
@@ -2437,6 +2449,7 @@ fn request_label(r: &Value) -> String {
         ("certificate", Some(v)) => certificate_label(v),
         ("sftp", Some(h)) => format!("{} {h}", tr("Connect over SFTP to")),
         ("hostKey", Some(v)) => host_key_label(v),
+        ("savedServer", Some(v)) => saved_server_label(v),
         _ => group_label(group),
     }
 }
@@ -2457,6 +2470,12 @@ fn host_key_label(value: &str) -> String {
         None => (value.to_string(), String::new()),
     };
     tr_format!("Trust the SSH host key of {host} ({fingerprint})", host = host, fingerprint = fingerprint)
+}
+
+/// A saved upload server lent to a plug-in (its name), as the prompt and the Permissions tab word
+/// it.
+fn saved_server_label(name: &str) -> String {
+    tr_format!("Log in to the saved upload server {name} with its saved password or key", name = name)
 }
 
 /// The question an update asks when its file wants permission groups its feed didn't declare:
@@ -2957,6 +2976,7 @@ mod tests {
         assert!(rows[4].granted(&json!({"sftp": ["files.org"]})) && !rows[4].granted(&json!({"network": ["files.org"]})));
         let key = format!("nas.local:2222 SHA256:{}", "k".repeat(43));
         assert!(request_label(&json!({"group": "hostKey", "value": key})).contains("nas.local:2222"));
+        assert!(request_label(&json!({"group": "savedServer", "value": "my nas"})).contains("my nas"));
         // the order plugin.list gives its requests in
         let manifest: lcc_plugins::Permissions = serde_json::from_value(req).unwrap();
         let listed: Vec<Value> = manifest.requests().iter().map(|r| serde_json::to_value(r).unwrap()).collect();
@@ -2970,7 +2990,7 @@ mod tests {
         let flags: Vec<&str> = lcc_plugins::Group::ALL
             .into_iter()
             .map(lcc_plugins::Group::name)
-            .filter(|g| !matches!(*g, "network" | "fs" | "programs" | "sftp" | "hostKey"))
+            .filter(|g| !matches!(*g, "network" | "fs" | "programs" | "sftp" | "hostKey" | "savedServer"))
             .collect();
         let req = Value::Object(flags.iter().map(|g| (g.to_string(), json!(true))).collect());
         let rows = permission_rows(&req);

@@ -101,6 +101,9 @@ impl Session {
     pub fn rename(&self, _from: &str, _to: &str) -> Result<(), String> {
         match self.never {}
     }
+    pub fn replace(&self, _from: &str, _to: &str) -> Result<(), String> {
+        match self.never {}
+    }
     pub fn remove_file(&self, _path: &str) -> Result<(), String> {
         match self.never {}
     }

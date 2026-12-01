@@ -224,8 +224,8 @@ impl HostApi for SessionHost<'_> {
     ) -> std::result::Result<Box<dyn lcc_plugins::sftp::SftpConn>, lcc_plugins::sftp::SftpOpenError> {
         super::plugin_sftp::open(target)
     }
-    fn sftp_server(&mut self, name: &str) -> std::result::Result<lcc_plugins::sftp::SavedServer, String> {
-        super::plugin_sftp::saved(self.0, name)
+    fn sftp_server(&mut self, name: &str, login: bool) -> std::result::Result<lcc_plugins::sftp::SavedServer, String> {
+        super::plugin_sftp::saved(self.0, name, login)
     }
     fn print_printers(&mut self, server: &str) -> std::result::Result<Value, String> {
         super::plugin_print::printers(server)
@@ -1838,8 +1838,9 @@ pub(super) enum Relayed {
     /// `secrets.get` / `secrets.set` / `secrets.delete`, already checked: the session's secret
     /// store ([`super::plugin_secrets::run`]). Not tied to the library open.
     Secret(lcc_plugins::SecretRequest),
-    /// A saved upload server for `sftp.*` (`{name}`): the session's thread reads it and its login
-    /// ([`super::plugin_sftp::saved`]) and leaves it here. Not tied to the library open.
+    /// A saved upload server for `sftp.*` (`{name, login}`): the session's thread reads it (and with
+    /// `login` its login, [`super::plugin_sftp::saved`]) and leaves it here. Not tied to the library
+    /// open.
     SftpServer(std::sync::Arc<std::sync::Mutex<Option<lcc_plugins::sftp::SavedServer>>>),
 }
 
@@ -1890,7 +1891,7 @@ fn relayed_sftp_server(
     slot: &std::sync::Mutex<Option<lcc_plugins::sftp::SavedServer>>,
 ) -> std::result::Result<Value, String> {
     let name = p["name"].as_str().ok_or("sftp: missing the server's name")?;
-    let saved = super::plugin_sftp::saved(s, name)?;
+    let saved = super::plugin_sftp::saved(s, name, p["login"].as_bool() == Some(true))?;
     *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved);
     Ok(Value::Null)
 }
@@ -1899,10 +1900,11 @@ fn relayed_sftp_server(
 /// server the session's thread left.
 pub(super) fn sftp_server_via(
     name: &str,
+    login: bool,
     ask: impl FnOnce(Relayed, &Value) -> std::result::Result<Value, String>,
 ) -> std::result::Result<lcc_plugins::sftp::SavedServer, String> {
     let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    ask(Relayed::SftpServer(slot.clone()), &json!({"name": name}))?;
+    ask(Relayed::SftpServer(slot.clone()), &json!({"name": name, "login": login}))?;
     let saved = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     saved.ok_or_else(|| "sftp: the app gave no saved server".to_string())
 }
@@ -2122,8 +2124,8 @@ impl HostApi for RelayHost {
     ) -> std::result::Result<Box<dyn lcc_plugins::sftp::SftpConn>, lcc_plugins::sftp::SftpOpenError> {
         super::plugin_sftp::open(target)
     }
-    fn sftp_server(&mut self, name: &str) -> std::result::Result<lcc_plugins::sftp::SavedServer, String> {
-        sftp_server_via(name, |m, p| self.ask(m, p))
+    fn sftp_server(&mut self, name: &str, login: bool) -> std::result::Result<lcc_plugins::sftp::SavedServer, String> {
+        sftp_server_via(name, login, |m, p| self.ask(m, p))
     }
     /// Here, on a worker: the network needs no session.
     fn print_printers(&mut self, server: &str) -> std::result::Result<Value, String> {
@@ -2237,8 +2239,8 @@ impl HostApi for HookSession<'_> {
     ) -> std::result::Result<Box<dyn lcc_plugins::sftp::SftpConn>, lcc_plugins::sftp::SftpOpenError> {
         self.0.sftp_open(target)
     }
-    fn sftp_server(&mut self, name: &str) -> std::result::Result<lcc_plugins::sftp::SavedServer, String> {
-        self.0.sftp_server(name)
+    fn sftp_server(&mut self, name: &str, login: bool) -> std::result::Result<lcc_plugins::sftp::SavedServer, String> {
+        self.0.sftp_server(name, login)
     }
     fn print_printers(&mut self, server: &str) -> std::result::Result<Value, String> {
         self.0.print_printers(server)

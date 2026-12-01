@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use russh::client;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{OpenFlags, StatusCode};
+use russh_sftp::client::{RawSftpSession, SftpSession};
+use russh_sftp::protocol::{OpenFlags, Packet, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub use crate::settings::Server;
@@ -46,6 +46,12 @@ pub struct Uploaded {
 
 /// How many bytes a transfer moves between looks at its `progress`.
 pub const CHUNK: usize = 256 * 1024;
+/// The OpenSSH extension that renames over an existing file in one step.
+const POSIX_RENAME: &str = "posix-rename@openssh.com";
+/// Longest a folder listing may take, in seconds.
+const LIST_TIMEOUT: u64 = 60;
+/// Most READDIR answers one listing reads (a server that never says "end" is stopped here).
+const LIST_BATCHES: usize = 4096;
 
 struct Handler {
     /// The pinned fingerprints (none: every key is refused).
@@ -261,6 +267,10 @@ pub struct Session {
     rt: tokio::runtime::Runtime,
     session: Option<client::Handle<Handler>>,
     sftp: Option<SftpSession>,
+    /// A second SFTP channel for what [`SftpSession`] can't do (a listing read a batch at a time,
+    /// `posix-rename`), opened the first time it is needed; with whether the server offers
+    /// `posix-rename`.
+    raw: Mutex<Option<(Arc<RawSftpSession>, bool)>>,
     fingerprint: String,
 }
 
@@ -282,7 +292,7 @@ impl Session {
         let rt = runtime().map_err(ConnectError::Failed)?;
         let pins: Vec<String> = pins.iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
         let (session, sftp, fingerprint) = rt.block_on(open(server, auth, pins))?;
-        Ok(Session { rt, session: Some(session), sftp: Some(sftp), fingerprint })
+        Ok(Session { rt, session: Some(session), sftp: Some(sftp), raw: Mutex::new(None), fingerprint })
     }
 
     /// The server's host key fingerprint (`SHA256:…`).
@@ -309,15 +319,63 @@ impl Session {
         }
     }
 
+    /// The second SFTP channel ([`Session::raw`]), opened now when it isn't yet.
+    fn raw(&self) -> Result<(Arc<RawSftpSession>, bool), String> {
+        let mut slot = self.raw.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((raw, posix)) = slot.as_ref() {
+            return Ok((raw.clone(), *posix));
+        }
+        let session = self.session.as_ref().ok_or_else(|| "the SFTP connection is closed".to_string())?;
+        let open = async {
+            let channel = session.channel_open_session().await.map_err(|e| format!("cannot open an SFTP channel: {e}"))?;
+            channel.request_subsystem(true, "sftp").await.map_err(|e| format!("the server offers no SFTP: {e}"))?;
+            let raw = RawSftpSession::new(channel.into_stream());
+            raw.set_timeout(30);
+            let version = raw.init().await.map_err(|e| format!("cannot start SFTP: {e}"))?;
+            let posix = version.extensions.get(POSIX_RENAME).is_some_and(|v| v == "1");
+            Ok::<_, String>((Arc::new(raw), posix))
+        };
+        let opened = self
+            .rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(30), open).await })
+            .map_err(|_| "opening an SFTP channel timed out".to_string())??;
+        *slot = Some(opened.clone());
+        Ok(opened)
+    }
+
     /// The entries of folder `path` (without `.` and `..`), sorted by name, at most `max` of them.
+    /// A folder with more is cut short after the first `max` the server sends (in its order, not
+    /// by name); a server that keeps sending, or takes longer than a minute, is stopped.
     pub fn list(&self, path: &str, max: usize) -> Result<Vec<Entry>, String> {
-        let sftp = self.sftp()?;
-        let dir = self.rt.block_on(sftp.read_dir(path)).map_err(|e| format!("cannot list {path}: {e}"))?;
-        let mut out: Vec<Entry> = dir
-            .filter(|e| e.file_name() != "." && e.file_name() != "..")
-            .take(max)
-            .map(|e| Entry { name: e.file_name(), stat: stat_of(&e.metadata()) })
-            .collect();
+        let (raw, _) = self.raw()?;
+        let read = async {
+            let handle = raw.opendir(path).await.map_err(|e| format!("cannot list {path}: {e}"))?.handle;
+            let mut out: Vec<Entry> = Vec::new();
+            let mut r = Ok(());
+            for _ in 0..LIST_BATCHES {
+                if out.len() >= max {
+                    break;
+                }
+                match raw.readdir(handle.as_str()).await {
+                    Ok(name) => {
+                        let room = max.saturating_sub(out.len());
+                        let batch = name.files.into_iter().filter(|f| f.filename != "." && f.filename != "..").take(room);
+                        out.extend(batch.map(|f| Entry { stat: stat_of(&f.attrs), name: f.filename }));
+                    }
+                    Err(russh_sftp::client::error::Error::Status(s)) if s.status_code == StatusCode::Eof => break,
+                    Err(e) => {
+                        r = Err(format!("cannot list {path}: {e}"));
+                        break;
+                    }
+                }
+            }
+            let _ = raw.close(handle).await;
+            r.map(|()| out)
+        };
+        let mut out = self
+            .rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(LIST_TIMEOUT), read).await })
+            .map_err(|_| format!("listing {path} took longer than {LIST_TIMEOUT} seconds"))??;
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
@@ -332,6 +390,51 @@ impl Session {
     pub fn rename(&self, from: &str, to: &str) -> Result<(), String> {
         let sftp = self.sftp()?;
         self.rt.block_on(sftp.rename(from, to)).map_err(|e| format!("cannot rename {from} to {to}: {e}"))
+    }
+
+    /// Renames file `from` to `to`, replacing a file at `to` (never a folder) without a moment
+    /// where neither is there: in one step where the server offers `posix-rename`; otherwise a
+    /// plain rename, and when that is refused because of the file at `to`, that file is first
+    /// moved aside (`.<name>.old-<n>`), then deleted once `from` is in its place, or put back
+    /// when it can't be. An error says where each file is.
+    pub fn replace(&self, from: &str, to: &str) -> Result<(), String> {
+        let sftp = self.sftp()?;
+        let failed = |e: &dyn std::fmt::Display| format!("cannot rename {from} to {to}: {e}");
+        if let Ok((raw, true)) = self.raw() {
+            // the request's data is two strings, as hardlink@openssh.com's
+            let data: Vec<u8> = russh_sftp::extensions::HardlinkExtension { oldpath: from.to_string(), newpath: to.to_string() }
+                .try_into()
+                .map_err(|e| failed(&e))?;
+            return match self.rt.block_on(raw.extended(POSIX_RENAME, data)) {
+                Ok(Packet::Status(s)) if s.status_code == StatusCode::Ok => Ok(()),
+                Ok(Packet::Status(s)) => Err(failed(&s.error_message)),
+                Ok(_) => Err(failed(&"the server gave an unexpected answer")),
+                Err(e) => Err(failed(&e)),
+            };
+        }
+        let first = match self.rt.block_on(sftp.rename(from, to)) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        match self.stat(to)? {
+            None => return Err(failed(&first)),
+            Some(s) if s.dir => return Err(format!("{to}: a folder is there")),
+            Some(_) => {}
+        }
+        let (dir, name) = split_remote(to).ok_or_else(|| format!("{to}: not a file's path"))?;
+        let aside = format!("{dir}.{name}.old-{}", unique());
+        self.rt.block_on(sftp.rename(to, aside.as_str())).map_err(|e| format!("cannot replace {to}: {e}"))?;
+        match self.rt.block_on(sftp.rename(from, to)) {
+            Ok(()) => {
+                // the old file is no longer needed; one left behind is only a stray file
+                let _ = self.rt.block_on(sftp.remove_file(aside.as_str()));
+                Ok(())
+            }
+            Err(e) => match self.rt.block_on(sftp.rename(aside.as_str(), to)) {
+                Ok(()) => Err(format!("{} ({to} is unchanged)", failed(&e))),
+                Err(_) => Err(format!("{}; the file that was at {to} is now at {aside}", failed(&e))),
+            },
+        }
     }
 
     /// Deletes file `path`.
@@ -360,17 +463,17 @@ impl Session {
 
     /// Streams `from` into file `to`: into a temporary file beside it (`.<name>.part-<n>`), then
     /// renamed to `to`, so `to` never holds half a file. With something at `to` already, an error
-    /// unless `overwrite` (then it is deleted just before the rename). `progress(bytes sent)` is
-    /// asked every [`CHUNK`]; `false` stops the upload ("cancelled") and deletes the temporary
-    /// file. → the bytes sent.
+    /// unless `overwrite` (then the file there is replaced as [`Session::replace`] does, never
+    /// lost). `progress(bytes sent)` is asked every [`CHUNK`]; `false` stops the upload
+    /// ("cancelled") and deletes the temporary file. When the finished upload can't be put at
+    /// `to`, it is kept at its temporary name, which the error gives. → the bytes sent.
     pub fn upload(&self, from: &mut dyn Read, to: &str, overwrite: bool, progress: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
         let sftp = self.sftp()?;
         let (dir, name) = split_remote(to).ok_or_else(|| format!("{to}: not a file's path"))?;
         if !overwrite && self.stat(to)?.is_some() {
             return Err(format!("{to}: something is there already (give `overwrite: true` to replace it)"));
         }
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        let part = format!("{dir}.{name}.part-{}-{nanos:08x}", std::process::id());
+        let part = format!("{dir}.{name}.part-{}", unique());
         let sent = self.rt.block_on(async {
             let mut f = sftp
                 .open_with_flags(part.as_str(), OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE | OpenFlags::EXCLUDE)
@@ -401,19 +504,10 @@ impl Session {
             }
             r
         })?;
-        let placed = self.rt.block_on(async {
-            if overwrite {
-                match sftp.metadata(to).await {
-                    Ok(a) if a.is_dir() => return Err(format!("{to}: a folder is there")),
-                    Ok(_) => sftp.remove_file(to).await.map_err(|e| format!("cannot replace {to}: {e}"))?,
-                    Err(_) => {}
-                }
-            }
-            sftp.rename(part.as_str(), to).await.map_err(|e| format!("cannot rename the upload to {to}: {e}"))
-        });
+        let placed = if overwrite { self.replace(&part, to) } else { self.rename(&part, to) };
         if let Err(e) = placed {
-            let _ = self.rt.block_on(sftp.remove_file(part.as_str()));
-            return Err(e);
+            // kept: it may be the only copy of what was sent
+            return Err(format!("{e}; the upload is kept at {part}"));
         }
         progress(sent);
         Ok(sent)
@@ -460,8 +554,12 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let (sftp, session) = (self.sftp.take(), self.session.take());
+        let raw = self.raw.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         self.rt.block_on(async {
             let bye = async {
+                if let Some((raw, _)) = raw {
+                    let _ = raw.close_session();
+                }
                 if let Some(sftp) = sftp {
                     let _ = sftp.close().await;
                 }
@@ -472,6 +570,12 @@ impl Drop for Session {
             let _ = tokio::time::timeout(Duration::from_secs(2), bye).await;
         });
     }
+}
+
+/// A name part no other upload or replacement made now shares: the process and a clock reading.
+fn unique() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    format!("{}-{nanos:08x}", std::process::id())
 }
 
 /// `path` split into its folder (with its trailing `/`, or empty) and its last name; none for a
@@ -732,6 +836,59 @@ mod tests {
         assert_eq!(s.download("/big.bin", &mut Vec::new(), &mut |b| b == 0).unwrap_err(), "cancelled");
         assert!(s.download("/nothing", &mut Vec::new(), &mut |_| true).is_err());
         assert!(s.download("/", &mut Vec::new(), &mut |_| true).unwrap_err().contains("folder"));
+    }
+
+    /// Replacing a file never leaves neither: with `posix-rename` in one step; without it the old
+    /// file is moved aside and put back when the new one can't take its place. A refused upload is
+    /// kept at its temporary name, which the error gives.
+    #[test]
+    fn replacing_a_file_never_loses_either_copy() {
+        for posix in [false, true] {
+            let srv = sftp_testserver::start(if posix { 7 } else { 8 }).unwrap();
+            srv.with_fs(|fs| fs.posix_rename = posix);
+            let s = Session::connect_pinned(&test_server(srv.port), Auth::Password(PASSWORD.into()), std::slice::from_ref(&srv.fingerprint)).unwrap();
+            s.write("/a.txt", b"old").unwrap();
+            s.write("/b.txt", b"new").unwrap();
+            s.replace("/b.txt", "/a.txt").unwrap();
+            assert_eq!(
+                srv.with_fs(|fs| fs.files.clone().into_iter().collect::<Vec<_>>()),
+                vec![("/a.txt".to_string(), b"new".to_vec())],
+                "posix {posix}"
+            );
+            s.upload(&mut &b"newer"[..], "/a.txt", true, &mut |_| true).unwrap();
+            assert_eq!(srv.with_fs(|fs| fs.files.clone().into_iter().collect::<Vec<_>>()), vec![("/a.txt".to_string(), b"newer".to_vec())]);
+            // a folder is never replaced
+            s.mkdir("/d").unwrap();
+            s.write("/c.txt", b"c").unwrap();
+            assert!(s.replace("/c.txt", "/d").is_err());
+            assert!(srv.with_fs(|fs| fs.dirs.contains("/d") && fs.files.contains_key("/c.txt")));
+            s.remove_file("/c.txt").unwrap();
+            // the server refuses to put the upload in place: the old file stays, the upload is kept
+            srv.with_fs(|fs| fs.refuse_renames_from = Some(".part-".into()));
+            let e = s.upload(&mut &b"lost?"[..], "/a.txt", true, &mut |_| true).unwrap_err();
+            let files = srv.with_fs(|fs| fs.files.clone());
+            assert_eq!(files.get("/a.txt").map(Vec::as_slice), Some(&b"newer"[..]), "posix {posix}: {e}");
+            let part = files.iter().find(|(k, _)| k.starts_with("/.a.txt.part-")).map(|(k, v)| (k.clone(), v.clone())).unwrap();
+            assert_eq!(part.1, b"lost?");
+            assert!(e.contains(&part.0) && e.contains("kept"), "{e}");
+            assert_eq!(files.len(), 2, "nothing else left behind: {files:?}");
+        }
+    }
+
+    /// A listing stops at `max` entries and at a server that never says it is done.
+    #[test]
+    fn a_listing_is_capped_and_ends() {
+        let srv = sftp_testserver::start(9).unwrap();
+        let s = Session::connect_pinned(&test_server(srv.port), Auth::Password(PASSWORD.into()), std::slice::from_ref(&srv.fingerprint)).unwrap();
+        for i in 0..5 {
+            s.write(&format!("/f{i}"), b"x").unwrap();
+        }
+        assert_eq!(s.list("/", 3).unwrap().len(), 3);
+        srv.with_fs(|fs| fs.endless_listing = true);
+        let all = s.list("/", 12).unwrap();
+        assert_eq!(all.len(), 12, "batches read until the cap");
+        assert!(all.windows(2).all(|w| w[0].name <= w[1].name), "sorted");
+        assert_eq!(s.list("/", 0).unwrap(), Vec::new());
     }
 
     #[test]

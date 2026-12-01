@@ -134,6 +134,7 @@
   "Last synced {n} min ago": "上次同步于 {n} 分钟前",
   "Licence: {name}": "许可证：{name}",
   "Location {n}": "位置 {n}",
+  "Log in to the saved upload server {name} with its saved password or key": "使用保存的密码或密钥登录已保存的上传服务器 {name}",
   "Making the denoised picture… {}%": "正在生成降噪结果… {}%",
   "Measured as part of a roll of {n}": "作为 {n} 张一卷的一部分测量",
   "Module: {size} KB": "模块：{size} KB",

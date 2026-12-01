@@ -144,6 +144,7 @@
   "Licence: {name}": "Lisenssi: {name}",
   "Listing folders (folders: {folders}, files: {files})": "Luetellaan kansioita (kansioita: {folders}, tiedostoja: {files})",
   "Location {n}": "Sijainti {n}",
+  "Log in to the saved upload server {name} with its saved password or key": "Kirjaudu tallennettuun latauspalvelimeen {name} sen tallennetulla salasanalla tai avaimella",
   "MIT AND Apache-2.0. Fonts: {} (OFL). Icons: original.": "MIT AND Apache-2.0. Fontit: {} (OFL). Kuvakkeet: alkuperäistä työtä.",
   "Measured as part of a roll of {n}": "Mitattu osana filmirullaa (kuvia: {n})",
   "Module: {size} KB": "Moduuli: {size} KB",

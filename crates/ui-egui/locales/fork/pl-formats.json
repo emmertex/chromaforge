@@ -140,6 +140,7 @@
   "Last synced {n} min ago": "Ostatnia synchronizacja {n} min temu",
   "Licence: {name}": "Licencja: {name}",
   "Location {n}": "Miejsce {n}",
+  "Log in to the saved upload server {name} with its saved password or key": "Zaloguj się do zapisanego serwera wysyłania {name} jego zapisanym hasłem lub kluczem",
   "Measured as part of a roll of {n}": "Zmierzono jako część rolki (zdjęcia: {n})",
   "Module: {size} KB": "Moduł: {size} KB",
   "Move saved location {name}": "Przesuń zapisaną lokalizację {name}",

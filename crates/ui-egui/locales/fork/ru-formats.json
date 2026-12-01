@@ -134,6 +134,7 @@
   "Last synced {n} min ago": "Последняя синхронизация {n} мин назад",
   "Licence: {name}": "Лицензия: {name}",
   "Location {n}": "Место {n}",
+  "Log in to the saved upload server {name} with its saved password or key": "Войти на сохранённый сервер загрузки {name} с его сохранённым паролем или ключом",
   "Making the denoised picture… {}%": "Создание изображения без шума… {}%",
   "Measured as part of a roll of {n}": "Измерено в составе плёнки (кадров: {n})",
   "Module: {size} KB": "Модуль: {size} КБ",

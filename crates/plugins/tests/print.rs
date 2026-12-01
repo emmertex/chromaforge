@@ -93,8 +93,8 @@ fn at(root: &Path, rest: &str) -> String {
     root.join(rest).display().to_string()
 }
 
-/// A host whose printers keep every job; an `ipps://` printer on `secure.local` has a certificate
-/// only the plug-in's own trust lets through, and `offline.local` doesn't answer.
+/// A host whose printers keep every job; an `ipps://` printer on `secure.local` or `[::1]` has a
+/// certificate only the plug-in's own trust lets through, and `offline.local` doesn't answer.
 #[derive(Default)]
 struct Fake {
     jobs: Vec<(PrintTarget, PrintJob)>,
@@ -104,7 +104,8 @@ struct Fake {
 impl Fake {
     fn reach(&mut self, t: &PrintTarget) -> Result<(), PrintFailure> {
         self.asked.push(t.uri.clone());
-        if t.uri.starts_with("ipps://secure.local") && !t.pins.contains(&fingerprint()) {
+        let secure = t.uri.starts_with("ipps://secure.local") || t.uri.starts_with("ipps://[::1]");
+        if secure && !t.pins.contains(&fingerprint()) {
             return Err(PrintFailure::Untrusted { fingerprint: fingerprint() });
         }
         if t.host == "offline.local" {
@@ -215,38 +216,41 @@ fn m_log_lines(root: &Path, host: &mut Fake) -> Vec<String> {
 
 /// An `ipps://` printer whose certificate nobody trusts: nothing is sent; with nobody to ask the
 /// error names the fingerprint and the Print module; with the user there it is asked about;
-/// trusted, the job goes through and the trust is listed; revoked, asked again.
+/// trusted, the job goes through and the trust is listed; revoked, asked again. A printer reached
+/// by its IPv6 address too.
 #[test]
 fn a_printer_certificate_the_user_trusts_is_printed_to() {
     let root = folder("cert");
-    let req = json!({"method": "print.send", "params": {"printer": "ipps://secure.local/ipp/print", "file": at(&root, "page.pdf")}});
-    let mut m = Manager::in_memory();
-    m.install_bytes_by_user(&module(&manifest(&root), &[req]), Some(grant(&root)), false).unwrap();
-    let mut host = Fake::default();
+    for (printer, host_name) in [("ipps://secure.local/ipp/print", "secure.local"), ("ipps://[::1]/ipp/print", "::1")] {
+        let req = json!({"method": "print.send", "params": {"printer": printer, "file": at(&root, "page.pdf")}});
+        let mut m = Manager::in_memory();
+        m.install_bytes_by_user(&module(&manifest(&root), &[req]), Some(grant(&root)), false).unwrap();
+        let mut host = Fake::default();
 
-    let e = m.run_command(ID, "go", &json!({}), &[], &mut host).unwrap_err().to_string();
-    assert!(e.contains(&fingerprint()) && e.contains("Print module") && e.contains("Nothing was sent"), "{e}");
-    assert!(host.jobs.is_empty());
+        let e = m.run_command(ID, "go", &json!({}), &[], &mut host).unwrap_err().to_string();
+        assert!(e.contains(&fingerprint()) && e.contains("Print module") && e.contains("Nothing was sent") && e.contains("asked"), "{e}");
+        assert!(host.jobs.is_empty());
 
-    let (r, needs) = run_asking(&mut m, &mut host);
-    assert!(r.unwrap_err().to_string().contains(&fingerprint()));
-    let need = Request::value(Group::Certificate, format!("secure.local {}", fingerprint()));
-    assert_eq!(needs, vec![need.clone()]);
+        let (r, needs) = run_asking(&mut m, &mut host);
+        assert!(r.unwrap_err().to_string().contains(&fingerprint()));
+        let need = Request::value(Group::Certificate, format!("{host_name} {}", fingerprint()));
+        assert_eq!(needs, vec![need.clone()], "{printer}");
 
-    m.allow_by_user(ID, &need).unwrap();
-    let (r, needs) = run_asking(&mut m, &mut host);
-    assert!(needs.is_empty());
-    assert_eq!(r.unwrap()["job"], 1);
-    assert_eq!(host.jobs[0].0.pins, vec![fingerprint()]);
-    let listed = m.get(ID).unwrap().requests();
-    assert!(listed.iter().any(|r| r["group"] == "certificate" && r["host"] == "secure.local"), "{listed:?}");
+        m.allow_by_user(ID, &need).unwrap();
+        let (r, needs) = run_asking(&mut m, &mut host);
+        assert!(needs.is_empty());
+        assert_eq!(r.unwrap()["job"], 1);
+        assert_eq!(host.jobs[0].0.pins, vec![fingerprint()]);
+        let listed = m.get(ID).unwrap().requests();
+        assert!(listed.iter().any(|r| r["group"] == "certificate" && r["host"] == host_name), "{listed:?}");
 
-    m.revoke(ID, &need).unwrap();
-    let (r, needs) = run_asking(&mut m, &mut host);
-    assert!(r.is_err());
-    assert_eq!(needs, vec![need]);
-    // a certificate for a printer that's neither local nor a network host can't be trusted
-    assert!(m.allow_by_user(ID, &Request::value(Group::Certificate, format!("far.example.org {}", fingerprint()))).is_err());
+        m.revoke(ID, &need).unwrap();
+        let (r, needs) = run_asking(&mut m, &mut host);
+        assert!(r.is_err());
+        assert_eq!(needs, vec![need]);
+        // a certificate for a printer that's neither local nor a network host can't be trusted
+        assert!(m.allow_by_user(ID, &Request::value(Group::Certificate, format!("far.example.org {}", fingerprint()))).is_err());
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -265,11 +269,34 @@ fn printing_needs_its_permission_and_a_near_printer() {
     let r = run(
         &root,
         grant(&root),
-        &[send("ipp://printer.evil.org/"), send("ipp://8.8.8.8/"), json!({"method": "print.printers", "params": {"server": "cups.evil.org"}})],
+        &[
+            send("ipp://printer.evil.org/"),
+            send("ipp://8.8.8.8/"),
+            json!({"method": "print.printers", "params": {"server": "cups.evil.org"}}),
+            // a name without dots (search domains may take it anywhere), an address written as a number
+            send("ipp://printer/"),
+            send("ipp://0x08080808/"),
+            send("ipp://0x7f000001/"),
+            send("ipps://2130706433/"),
+        ],
         &mut host,
     );
     for reply in &r {
         assert!(reply["error"].as_str().unwrap().contains("not on the local network"), "{reply}");
+    }
+    // on the local network, only the IPP port: no other service there gets the plug-in's bytes
+    let r = run(
+        &root,
+        grant(&root),
+        &[
+            send("http://office.local:80/admin"),
+            send("ipp://192.168.1.1:8080/"),
+            json!({"method": "print.printers", "params": {"server": "localhost:11434"}}),
+        ],
+        &mut host,
+    );
+    for reply in &r {
+        assert!(reply["error"].as_str().unwrap().contains("IPP port 631"), "{reply}");
     }
     assert!(host.jobs.is_empty() && host.asked.is_empty(), "nothing reached a printer");
     let bad = json!({"id": ID, "name": "Print", "version": "1.0.0", "permissions": {"print": true}}).to_string();
@@ -300,6 +327,10 @@ fn hostile_requests_fail_before_anything_is_sent() {
         json!({"method": "print.info", "params": {"printer": "lpd://office.local/"}}),
         json!({"method": "print.info", "params": {"printer": "ipp://user:pw@office.local/"}}),
         json!({"method": "print.info", "params": {"printer": "ipp://office.local:0/"}}),
+        // the host part is what the printer client contacts: nothing it reads differently
+        json!({"method": "print.info", "params": {"printer": "ipp://office.local?.evil.example/"}}),
+        json!({"method": "print.info", "params": {"printer": "ipp://office.local#.evil.example/"}}),
+        json!({"method": "print.info", "params": {"printer": "ipp://office.local%2f@evil.example/"}}),
         json!({"method": "print.info", "params": {"printer": format!("ipp://office.local/{}", "x".repeat(2000))}}),
         json!({"method": "print.printers", "params": {"server": "a b"}}),
         json!({"method": "print.printers", "params": {"server": 631}}),

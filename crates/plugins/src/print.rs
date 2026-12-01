@@ -8,10 +8,13 @@
 //! | `print.send`     | `{printer, file, format?: pdf\|jpeg, copies?, name?, options?}` | `{job, format, copies, size, warnings}` |
 //! | `print.status`   | `{printer, job}`                                    | `{job, state, stateCode, final, reasons, message}` |
 //!
-//! `printer` is an `ipp://`, `ipps://`, `http://` or `https://` address. A printer is reached
-//! when it is on the local network (`localhost`, a `.local`, `.home.arpa` or `.lan` name, a name
-//! without dots, a private, link-local or loopback address: [`local_network_host`]) or on a host
-//! the plug-in may reach (`network`); anything else would let a plug-in send its files anywhere.
+//! `printer` is an `ipp://`, `ipps://`, `http://` or `https://` address (the port is 631 unless it
+//! says another). A printer is reached when it is on the local network (`localhost`, a `.local`,
+//! `.home.arpa` or `.lan` name, a private, link-local or loopback address:
+//! [`local_network_host`]) at the IPP port 631, or on a host the plug-in may reach (`network`, any
+//! port); anything else would let a plug-in send its files anywhere, or to any other service on
+//! the network. A printer known by a name without dots is reached by its address or its `.local`
+//! name instead.
 //! `file` is a file it may read (or one lent to the call), at most [`MAX_PRINT_BYTES`], that is
 //! what `format` says (a PDF or a JPEG by its first bytes; left out, the file's extension says).
 //! `options`: `{mediaType?, mediaSource?, printQuality?: 3-5 | draft | normal | high, sides?}`,
@@ -41,6 +44,9 @@ pub const MAX_JOB_NAME: usize = 256;
 pub const MAX_COPIES: u64 = 999;
 /// The CUPS server `print.printers` asks when the call names none.
 pub const DEFAULT_SERVER: &str = "localhost:631";
+/// The IPP port: the one a printer on the local network is reached on with `print` alone, and
+/// the one an address that names none uses.
+pub const IPP_PORT: u16 = 631;
 
 /// The printer a call names, checked: where it is and the certificate fingerprints the user trusted
 /// for this plug-in on its host (`AB:CD:…`; an `ipps://` printer is also trusted by the app's own
@@ -130,21 +136,28 @@ fn host_port(s: &str) -> Option<(String, Option<u16>)> {
     ok.then_some((host, port))
 }
 
-/// A printer address: `ipp://`, `ipps://`, `http://` or `https://`, a host, an optional port and
-/// path; no spaces or control characters. → (the address trimmed, its host).
-fn printer_uri(s: &str) -> Option<(String, String)> {
+/// A printer address: `ipp://`, `ipps://`, `http://` or `https://` (any case), a host, an
+/// optional port and path; no spaces or control characters. The host part runs to the first `/`
+/// (as the printer client reads it) and holds only letters, digits, `-`, `.`, `:` and an IPv6
+/// address's brackets, so the host checked is the host contacted. → (the address trimmed, its
+/// scheme in lower case; its host; its port, [`IPP_PORT`] when it names none).
+fn printer_uri(s: &str) -> Option<(String, String, u16)> {
     let s = s.trim();
     if s.is_empty() || s.chars().count() > MAX_PRINTER_URI || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
     let lower = s.to_ascii_lowercase();
-    let rest = ["ipp://", "ipps://", "http://", "https://"].iter().find_map(|p| lower.strip_prefix(p).map(|_| s.get(p.len()..)))??;
-    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if hostport.contains('@') {
+    let scheme = ["ipp://", "ipps://", "http://", "https://"].into_iter().find(|p| lower.starts_with(p))?;
+    let rest = s.get(scheme.len()..)?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (rest.get(..i)?, rest.get(i..)?),
+        None => (rest, ""),
+    };
+    if !hostport.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':' | b'[' | b']')) {
         return None;
     }
-    let (host, _) = host_port(hostport)?;
-    Some((s.to_string(), host))
+    let (host, port) = host_port(hostport)?;
+    Some((format!("{scheme}{hostport}{path}"), host, port.unwrap_or(IPP_PORT)))
 }
 
 /// A printer keyword (`photographic-glossy`, `tray-2`): 1-255 printable ASCII characters.
@@ -211,9 +224,9 @@ impl CallContext<'_> {
                     Some(Value::String(s)) if s.chars().count() <= MAX_PRINTER_URI => s.trim().to_string(),
                     Some(_) => return Err(format!("{method}: `server` must be a CUPS server's host[:port]")),
                 };
-                let (host, _) =
+                let (host, port) =
                     host_port(&server).ok_or_else(|| format!("{method}: `server` must be a CUPS server's host[:port], not {server:?}"))?;
-                self.print_reachable(method, &host)?;
+                self.print_reachable(method, &host, port.unwrap_or(IPP_PORT))?;
                 let started = std::time::Instant::now();
                 let r = self.host.print_printers(&server);
                 self.print_pause(started);
@@ -264,16 +277,21 @@ impl CallContext<'_> {
         }
     }
 
-    /// Whether the plug-in may reach a printer on `host`: one on the local network, or a host in
-    /// its `network` permission.
-    fn print_reachable(&mut self, method: &str, host: &str) -> Result<(), String> {
-        if local_network_host(host) || self.perms.allows_host(host) {
+    /// Whether the plug-in may reach a printer on `host`:`port`: one on the local network at the
+    /// IPP port, or a host in its `network` permission.
+    fn print_reachable(&mut self, method: &str, host: &str, port: u16) -> Result<(), String> {
+        if self.perms.allows_host(host) || (local_network_host(host) && port == IPP_PORT) {
             return Ok(());
         }
         let asked = self.askable.network.iter().find(|h| Permissions { network: vec![(*h).clone()], ..Default::default() }.allows_host(host));
         Err(match asked.cloned() {
             Some(h) => format!("{method}: {host}: {}", self.refuse(Request::value(Group::Network, h))),
-            None => format!("{method}: {host} is not on the local network, nor one of the `network` hosts this plug-in asks for"),
+            None if local_network_host(host) => format!(
+                "{method}: {host}:{port}: with `print` alone a printer on the local network is reached on the IPP port {IPP_PORT} only; another port needs its host in `network`"
+            ),
+            None => format!(
+                "{method}: {host} is not on the local network (localhost, a .local, .home.arpa or .lan name, or a private address), nor one of the `network` hosts this plug-in asks for"
+            ),
         })
     }
 
@@ -281,10 +299,10 @@ impl CallContext<'_> {
     /// user trusted for it.
     fn print_target(&mut self, method: &str, p: &Value) -> Result<PrintTarget, String> {
         let given = p.get("printer").and_then(Value::as_str).ok_or_else(|| format!("{method}: missing `printer` (an ipp:// or ipps:// address)"))?;
-        let (uri, host) = printer_uri(given).ok_or_else(|| {
+        let (uri, host, port) = printer_uri(given).ok_or_else(|| {
             format!("{method}: `printer` must be an ipp://, ipps://, http:// or https:// address of at most {MAX_PRINTER_URI} characters")
         })?;
-        self.print_reachable(method, &host)?;
+        self.print_reachable(method, &host, port)?;
         let pins = self.perms.certificates_for(&host);
         Ok(PrintTarget { uri, host, pins })
     }
@@ -341,9 +359,10 @@ impl CallContext<'_> {
             Some(key) if self.asking || self.denied.contains(&Request::value(Group::Certificate, key.clone())) => {
                 format!("{shown}: {}", self.refuse(Request::value(Group::Certificate, key)))
             }
-            _ => format!(
+            Some(_) => format!(
                 "{shown}; the user is asked to trust it for this plug-in when a command they start from its menu meets it, or trusts it for the whole app in the Print module (Trust Certificate)"
             ),
+            None => format!("{shown}; the user can trust it for the whole app in the Print module (Trust Certificate)"),
         }
     }
 }
@@ -354,9 +373,19 @@ mod tests {
 
     #[test]
     fn printer_addresses_are_checked() {
-        assert_eq!(printer_uri(" ipp://Printer.local:631/ipp/print "), Some(("ipp://Printer.local:631/ipp/print".into(), "printer.local".into())));
-        assert_eq!(printer_uri("IPPS://[fe80::1]/x").map(|u| u.1), Some("fe80::1".into()));
-        assert_eq!(printer_uri("http://192.168.1.5").map(|u| u.1), Some("192.168.1.5".into()));
+        assert_eq!(
+            printer_uri(" ipp://Printer.local:631/ipp/print "),
+            Some(("ipp://Printer.local:631/ipp/print".into(), "printer.local".into(), 631))
+        );
+        // the scheme in lower case, as the printer client reads it
+        assert_eq!(printer_uri("IPPS://[fe80::1]/x"), Some(("ipps://[fe80::1]/x".into(), "fe80::1".into(), 631)));
+        assert_eq!(printer_uri("http://192.168.1.5"), Some(("http://192.168.1.5".into(), "192.168.1.5".into(), 631)));
+        assert_eq!(printer_uri("ipp://p.local:8631/a?b#c").map(|u| u.2), Some(8631));
+        for uri in ["ipp://p.local/x", "IPPS://[::1]:631/x", "http://192.168.1.5"] {
+            let (checked, host, port) = printer_uri(uri).unwrap();
+            let sent = lcc_print_uri(&checked);
+            assert_eq!(sent, Some((host, port)), "{uri}: the host checked is the host contacted");
+        }
         for bad in [
             "",
             "printer",
@@ -369,6 +398,11 @@ mod tests {
             "ipp://u@x/",
             "ipp://[zz]/",
             "ipp://x/\na",
+            // the host part ends only at `/`: these would be checked as `printer` and reached as more
+            "ipp://printer?.evil.example/",
+            "ipp://printer#.evil.example/",
+            "ipp://printer%2e.evil.example/",
+            "ipp://printer\\.evil/",
         ] {
             assert_eq!(printer_uri(bad), None, "{bad:?}");
         }
@@ -376,6 +410,23 @@ mod tests {
         assert_eq!(host_port("localhost:631"), Some(("localhost".into(), Some(631))));
         assert_eq!(host_port("[::1]:631"), Some(("::1".into(), Some(631))));
         assert_eq!(host_port("::1"), None, "a bare IPv6 address needs brackets with a port");
+    }
+
+    /// How the printer client (`lcc_print::ipp::IppUri::parse`) splits an address: the host up to
+    /// the first `/` (brackets taken off), the port after its last `:`, 631 when none; only the
+    /// lower-case schemes. Kept here so the test above shows the two agree.
+    fn lcc_print_uri(uri: &str) -> Option<(String, u16)> {
+        let rest = ["ipp://", "http://", "ipps://", "https://"].iter().find_map(|p| uri.strip_prefix(p))?;
+        let hostport = rest.split('/').next()?;
+        if let Some(h) = hostport.strip_prefix('[') {
+            let (host, after) = h.split_once(']')?;
+            let port = after.strip_prefix(':').map(str::parse::<u16>).transpose().ok()?.unwrap_or(631);
+            return Some((host.to_ascii_lowercase(), port));
+        }
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => Some((h.to_ascii_lowercase(), p.parse().ok()?)),
+            None => Some((hostport.to_ascii_lowercase(), 631)),
+        }
     }
 
     #[test]

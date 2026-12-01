@@ -7,7 +7,7 @@
 //! | `sftp.stat`     | `{server, path}`                         | `{size, mtime, dir}` or null    |
 //! | `sftp.list`     | `{server, path}`                         | `[{name, dir, size, mtime}]`    |
 //! | `sftp.mkdir`    | `{server, path, parents?}`               | null                            |
-//! | `sftp.rename`   | `{server, from, to}`                     | null                            |
+//! | `sftp.rename`   | `{server, from, to, overwrite?}` (a file at `to` replaced only with `overwrite`) | null |
 //! | `sftp.remove`   | `{server, path}` (a file, or an empty folder) | null                       |
 //! | `sftp.upload`   | `{server, from: a readable file, to, overwrite?}` | `{size}`               |
 //! | `sftp.download` | `{server, from, to: a writable path, overwrite?}` | `{size}`               |
@@ -19,10 +19,18 @@
 //! server's; a relative one is taken from the server's `path` (or the folder the login starts
 //! in).
 //!
-//! A host key must be trusted before anything is sent: the one pinned for a saved server, or one
-//! the user trusted for this plug-in ([`Group::HostKey`]). Any other key (unknown, or changed)
-//! fails with its fingerprint, and the user is asked about it as about any permission when a
-//! command they started meets it.
+//! A saved server is used only when its host is one of the plug-in's `sftp` hosts and the user
+//! lent it to the plug-in by name ([`Group::SavedServer`], asked about when a command they started
+//! names it); its login is read from the app's secret store only when a call logs in. With a
+//! folder saved for it, the plug-in's paths stay inside that folder (no `..`, an absolute path
+//! only below it); without one it reaches whatever the account reaches.
+//!
+//! A host key must be trusted before anything is sent. A saved server's is the one pinned for it
+//! in the app (Trust Upload Server Host Key, `web.trustServer`), and nothing else: any other key
+//! fails naming it, and only the app's own command can trust it. For a login the plug-in gives,
+//! it is one the user trusted for this plug-in ([`Group::HostKey`]); any other key (unknown, or
+//! changed) fails with its fingerprint, and the user is asked about it as about any permission
+//! when a command they started meets it.
 //!
 //! The connection ([`HostApi::sftp_open`]) is kept for the rest of the plug-in call: the next
 //! `sftp.*` call naming the same server and login reuses it (at most [`MAX_SFTP_SESSIONS`] at
@@ -36,7 +44,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::context::{COPY_TICK, CallContext, JobUnit, MAX_LIST, SecretOp, SecretRequest};
-use crate::permissions::{Group, Permissions, Request, host_key_key};
+use crate::permissions::{Group, Permissions, Request, host_key_key, saved_server_value};
 
 /// Most SFTP connections one plug-in call keeps open; opening another closes the oldest.
 pub const MAX_SFTP_SESSIONS: usize = 4;
@@ -84,7 +92,8 @@ pub struct SftpTarget {
 
 /// An upload server the user saved (`web.saveServer`), as
 /// [`HostApi::sftp_server`](crate::HostApi::sftp_server) gives it: where it is, its folder, the
-/// host key pinned for it (empty: none) and its login (the saved password or key).
+/// host key pinned for it (empty: none) and, when asked for, its login (the saved password or
+/// key).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedServer {
     pub host: String,
@@ -92,7 +101,7 @@ pub struct SavedServer {
     pub user: String,
     pub path: String,
     pub pin: String,
-    pub login: SftpLogin,
+    pub login: Option<SftpLogin>,
 }
 
 /// Why [`HostApi::sftp_open`](crate::HostApi::sftp_open) gave no connection.
@@ -131,7 +140,8 @@ pub trait SftpConn {
     fn list(&mut self, path: &str, max: usize) -> Result<Vec<SftpEntry>, String>;
     /// Makes folder `path` (its parent exists).
     fn mkdir(&mut self, path: &str) -> Result<(), String>;
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), String>;
+    /// Renames `from` to `to`; with `replace`, a file at `to` is replaced (never lost on the way).
+    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), String>;
     /// Deletes file `path`, or with `dir` empty folder `path`.
     fn remove(&mut self, path: &str, dir: bool) -> Result<(), String>;
     /// Streams `from` into file `to` (through a temporary name; something at `to` is replaced only
@@ -145,8 +155,8 @@ pub trait SftpConn {
 
 /// How a call's `server` logs in, before its secrets are read.
 enum LoginSpec {
-    /// A saved server's own.
-    Saved(SftpLogin),
+    /// A saved server's own, by its name (read when a call logs in).
+    Saved(String),
     Password {
         secret: String,
     },
@@ -169,6 +179,8 @@ struct Spec {
     base: String,
     /// The pinned key of a saved server.
     saved_pin: Option<String>,
+    /// Paths stay inside `base` (a saved server's folder).
+    confined: bool,
     login: LoginSpec,
 }
 
@@ -259,7 +271,9 @@ impl CallContext<'_> {
                     Op::MkdirAll(all)
                 }
             }
-            "sftp.rename" => Op::Rename(Self::remote(&spec, p, method, "from")?, Self::remote(&spec, p, method, "to")?),
+            "sftp.rename" => {
+                Op::Rename(Self::remote(&spec, p, method, "from")?, Self::remote(&spec, p, method, "to")?, bool_arg(p, method, "overwrite")?)
+            }
             "sftp.remove" => Op::Remove(Self::remote(&spec, p, method, "path")?),
             "sftp.upload" => {
                 let from = self.path(str_arg(p, "from")?, false, true)?;
@@ -307,8 +321,18 @@ impl CallContext<'_> {
                 }
                 Ok(Value::Null)
             }
-            Op::Rename(from, to) => {
-                self.sftp_conn(i)?.rename(&from, &to)?;
+            Op::Rename(from, to, overwrite) => {
+                let conn = self.sftp_conn(i)?;
+                // as every other transfer call: nothing at `to` is replaced unless asked
+                let there = conn.stat(&to)?;
+                match there {
+                    Some(s) if s.dir => return Err(format!("{method}: {to}: a folder is there")),
+                    Some(_) if !overwrite => {
+                        return Err(format!("{method}: {to}: something is there already (give `overwrite: true` to replace it)"));
+                    }
+                    _ => {}
+                }
+                conn.rename(&from, &to, there.is_some())?;
                 Ok(Value::Null)
             }
             Op::Remove(path) => {
@@ -338,10 +362,25 @@ impl CallContext<'_> {
         }
     }
 
-    /// The remote path in `p[key]`, a relative one taken from the server's folder.
+    /// The remote path in `p[key]`, a relative one taken from the server's folder; for a saved
+    /// server with a folder, one inside it.
     fn remote(spec: &Spec, p: &Value, method: &str, key: &str) -> Result<String, String> {
         let path = remote_text(p, method, key)?;
         let base = spec.base.trim_end_matches('/');
+        if spec.confined {
+            let outside = || format!("{method}: {path}: outside the saved server's folder {}", spec.base);
+            if path.split('/').any(|part| part == "..") {
+                return Err(outside());
+            }
+            if path.starts_with('/') {
+                let root = if base.is_empty() { "/" } else { base };
+                let inside =
+                    spec.base.starts_with('/') && (root == "/" || path == root || path.strip_prefix(root).is_some_and(|r| r.starts_with('/')));
+                if !inside {
+                    return Err(outside());
+                }
+            }
+        }
         Ok(if path.starts_with('/') || spec.base.is_empty() {
             path.to_string()
         } else if base.is_empty() {
@@ -362,16 +401,33 @@ impl CallContext<'_> {
                 if self.perms.sftp.is_empty() && self.askable.sftp.is_empty() {
                     return Err(format!("{method}: this plug-in asks for no `sftp` hosts"));
                 }
-                let saved = self.host.sftp_server(name).map_err(|e| format!("{method}: {e}"))?;
+                let lent = saved_server_value(name).ok_or_else(|| format!("{method}: `server` must name a saved upload server"))?;
+                // where it is, without its login (nothing is read from the keychain yet)
+                let saved = self.host.sftp_server(name, false).map_err(|e| format!("{method}: {e}"))?;
                 let host = host_name(&saved.host).ok_or_else(|| format!("{method}: the saved server {name:?} has no usable host"))?;
+                if !self.perms.allows_sftp(&host) {
+                    // its host isn't told: the plug-in may not reach it
+                    let asked = self.askable.sftp.iter().find(|h| Permissions { sftp: vec![(*h).clone()], ..Default::default() }.allows_sftp(&host));
+                    return Err(match asked.cloned() {
+                        Some(h) => format!("{method}: the saved server {name:?}: {}", self.refuse(Request::value(Group::Sftp, h))),
+                        None => format!("{method}: the saved server {name:?} is not on one of the `sftp` hosts this plug-in asks for"),
+                    });
+                }
+                // its login is the user's: lent by name
+                let r = Request::value(Group::SavedServer, lent.clone());
+                if !self.perms.holds(&r) {
+                    return Err(format!("{method}: the saved server {name:?}: {}", self.refuse(r)));
+                }
+                let base = saved.path.trim().to_string();
                 Spec {
-                    key: format!("saved:{}", name.to_lowercase()),
+                    key: format!("saved:{lent}"),
                     host,
                     port: if saved.port == 0 { 22 } else { saved.port },
                     user: saved.user.clone(),
-                    base: saved.path.trim().to_string(),
+                    confined: !base.is_empty(),
+                    base,
                     saved_pin: Some(saved.pin.trim().to_string()).filter(|p| !p.is_empty()),
-                    login: LoginSpec::Saved(saved.login),
+                    login: LoginSpec::Saved(name.to_string()),
                 }
             }
             Some(o @ Value::Object(_)) => {
@@ -416,11 +472,11 @@ impl CallContext<'_> {
                     LoginSpec::Key { file, passphrase } => format!("key:{}:{}", file.display(), passphrase.as_deref().unwrap_or("")),
                     _ => String::new(),
                 };
-                Spec { key: format!("{user}@{host}:{port}|{base}|{how}"), host, port, user, base, saved_pin: None, login }
+                Spec { key: format!("{user}@{host}:{port}|{base}|{how}"), host, port, user, base, saved_pin: None, confined: false, login }
             }
             _ => return Err(format!("{method}: missing `server` (a saved upload server's name, or {{host, port?, user, …}})")),
         };
-        if !self.perms.allows_sftp(&spec.host) {
+        if !matches!(spec.login, LoginSpec::Saved(_)) && !self.perms.allows_sftp(&spec.host) {
             let asked = self.askable.sftp.iter().find(|h| Permissions { sftp: vec![(*h).clone()], ..Default::default() }.allows_sftp(&spec.host));
             return Err(match asked.cloned() {
                 Some(h) => format!("{}: {}", spec.host, self.refuse(Request::value(Group::Sftp, h))),
@@ -430,12 +486,13 @@ impl CallContext<'_> {
         Ok(spec)
     }
 
-    /// The host key fingerprints trusted for the server: a saved server's own, and those the user
-    /// trusted for this plug-in.
+    /// The host key fingerprints trusted for the server: a saved server's own pin only (the user's
+    /// login never goes to a key the app didn't pin), or those the user trusted for this plug-in.
     fn sftp_pins(&self, spec: &Spec) -> Vec<String> {
-        let mut pins: Vec<String> = spec.saved_pin.iter().cloned().collect();
-        pins.extend(self.perms.host_keys_for(&spec.host, spec.port));
-        pins
+        match spec.login {
+            LoginSpec::Saved(_) => spec.saved_pin.iter().cloned().collect(),
+            _ => self.perms.host_keys_for(&spec.host, spec.port),
+        }
     }
 
     /// The plug-in's secret `name`, which must be kept.
@@ -460,7 +517,14 @@ impl CallContext<'_> {
             self.sftp.remove(i);
         }
         let login = match &spec.login {
-            LoginSpec::Saved(l) => l.clone(),
+            LoginSpec::Saved(name) => {
+                let saved = self.host.sftp_server(name, true).map_err(|e| format!("{method}: {e}"))?;
+                // changed since this call looked: its new host is checked again on the next call
+                if host_name(&saved.host).as_deref() != Some(spec.host.as_str()) || (if saved.port == 0 { 22 } else { saved.port }) != spec.port {
+                    return Err(format!("{method}: the saved server {name:?} changed while the call ran; try again"));
+                }
+                saved.login.ok_or_else(|| format!("{method}: the saved server {name:?} has no login"))?
+            }
             LoginSpec::Password { secret } => SftpLogin::Password(self.sftp_secret(method, secret)?),
             LoginSpec::Key { file, passphrase } => {
                 let bytes = crate::safe_io::read_checked(file, MAX_KEY_FILE).map_err(|e| format!("{method}: {}: {e}", file.display()))?;
@@ -494,6 +558,13 @@ impl CallContext<'_> {
     /// The error for a server whose host key (`fp`) isn't trusted: with the user there to ask,
     /// noted for the prompt; else it names the key and how the user gets asked.
     fn sftp_untrusted(&mut self, method: &str, spec: &Spec, fp: &str, pins: &[String]) -> String {
+        if let LoginSpec::Saved(name) = &spec.login {
+            // the app's pin, which only the app's own command changes
+            let why = if pins.is_empty() { "has no host key trusted yet" } else { "has a host key other than the one trusted for it" };
+            return format!(
+                "{method}: the saved upload server {name:?} {why} (the server's is {fp}); nothing was sent. If it is right, the user trusts it in the app (Trust Upload Server Host Key)"
+            );
+        }
         let at = format!("{}:{}", spec.host, spec.port);
         let shown = if pins.is_empty() {
             format!("{method}: the host key of {at} is not trusted yet; its fingerprint is {fp}")
@@ -568,7 +639,8 @@ enum Op {
     Mkdir(Vec<String>),
     /// Each folder from the top, made when missing.
     MkdirAll(Vec<String>),
-    Rename(String, String),
+    /// From, to, overwrite.
+    Rename(String, String, bool),
     Remove(String),
     Upload {
         file: std::fs::File,

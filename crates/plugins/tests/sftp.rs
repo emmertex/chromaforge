@@ -88,6 +88,13 @@ fn grant(root: &Path) -> Permissions {
     }
 }
 
+/// [`grant`] with the saved server "Studio" lent to the plug-in.
+fn lending(root: &Path) -> Permissions {
+    let mut g = grant(root);
+    g.saved_servers.push("studio".into());
+    g
+}
+
 /// [`grant`] with the fake server's key trusted.
 fn trusting(root: &Path) -> Permissions {
     let mut g = grant(root);
@@ -172,8 +179,11 @@ impl SftpConn for Conn {
         r.dirs.insert(p);
         Ok(())
     }
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), String> {
         let mut r = self.0.lock().unwrap();
+        if !replace && r.files.contains_key(&norm(to)) {
+            return Err("the server refuses: something is at the new name".into());
+        }
         let data = r.files.remove(&norm(from)).ok_or("no such file")?;
         r.files.insert(norm(to), data);
         Ok(())
@@ -224,6 +234,8 @@ struct Fake {
     opened: Vec<SftpTarget>,
     secrets: BTreeMap<String, String>,
     saved: SavedServer,
+    /// Each saved-server lookup: its name and whether the login was read.
+    lookups: Vec<(String, bool)>,
 }
 
 impl Fake {
@@ -238,8 +250,9 @@ impl Fake {
                 user: "studio".into(),
                 path: "/srv/www".into(),
                 pin: key(),
-                login: SftpLogin::Password("saved-password".into()),
+                login: Some(SftpLogin::Password("saved-password".into())),
             },
+            lookups: Vec::new(),
         }
     }
 }
@@ -258,8 +271,16 @@ impl HostApi for Fake {
         self.opened.push(target.clone());
         Ok(Box::new(Conn(self.remote.clone())))
     }
-    fn sftp_server(&mut self, name: &str) -> Result<SavedServer, String> {
-        if name.eq_ignore_ascii_case("studio") { Ok(self.saved.clone()) } else { Err(format!("no upload server `{name}`")) }
+    fn sftp_server(&mut self, name: &str, login: bool) -> Result<SavedServer, String> {
+        self.lookups.push((name.to_string(), login));
+        if !name.eq_ignore_ascii_case("studio") {
+            return Err(format!("no upload server `{name}`"));
+        }
+        let mut s = self.saved.clone();
+        if !login {
+            s.login = None;
+        }
+        Ok(s)
     }
 }
 
@@ -308,10 +329,23 @@ fn files_go_up_and_come_back_over_one_connection() {
             json!({"method": "sftp.remove", "params": {"server": s, "path": "/up/2026/12/kept.jpg"}}),
             json!({"method": "sftp.remove", "params": {"server": s, "path": "/up/2026/12/kept.jpg"}}),
             json!({"method": "sftp.hostKey", "params": {"server": {"host": "files.example.org"}}}),
+            json!({"method": "sftp.upload", "params": {"server": s, "from": at(&root, "photo.jpg"), "to": "/up/a.jpg"}}),
+            json!({"method": "sftp.upload", "params": {"server": s, "from": at(&root, "photo.jpg"), "to": "/up/b.jpg"}}),
+            json!({"method": "sftp.rename", "params": {"server": s, "from": "/up/a.jpg", "to": "/up/b.jpg"}}),
+            json!({"method": "sftp.rename", "params": {"server": s, "from": "/up/a.jpg", "to": "/up/b.jpg", "overwrite": true}}),
+            json!({"method": "sftp.rename", "params": {"server": s, "from": "/up/b.jpg", "to": "/up/2026", "overwrite": true}}),
+            json!({"method": "sftp.rename", "params": {"server": s, "from": "/up/b.jpg", "to": "/up/c.jpg", "overwrite": "yes"}}),
         ],
         &mut host,
     );
     assert_eq!(r[0], json!({"ok": null}), "{r:?}");
+    // a rename never replaces a file unless asked, nor a folder at all
+    assert!(r[15]["error"].as_str().unwrap().contains("overwrite"), "{:?}", r[15]);
+    assert_eq!(r[16], json!({"ok": null}), "{:?}", r[16]);
+    assert!(r[17]["error"].as_str().unwrap().contains("folder"), "{:?}", r[17]);
+    assert!(r[18]["error"].is_string(), "{:?}", r[18]);
+    let names: Vec<String> = host.remote.lock().unwrap().files.keys().filter(|k| k.starts_with("/up/") && k.len() < 10).cloned().collect();
+    assert_eq!(names, vec!["/up/b.jpg".to_string()]);
     assert_eq!(r[1], json!({"ok": null}), "an existing folder is fine with parents");
     assert_eq!(r[2], json!({"ok": {"size": 16}}));
     assert!(r[3]["error"].as_str().unwrap().contains("already"), "{:?}", r[3]);
@@ -333,30 +367,81 @@ fn files_go_up_and_come_back_over_one_connection() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A saved upload server: its own host, port, folder (relative paths start there), pinned key and
-/// login; the plug-in gives only its name.
+/// A saved upload server: its own host, port, folder (relative paths start there and every path
+/// stays inside it), pinned key and login; the plug-in gives only its name.
 #[test]
 fn a_saved_server_brings_its_login_folder_and_pinned_key() {
     let root = folder("saved");
     std::fs::write(root.join("a.txt"), b"abc").unwrap();
     let mut host = Fake::new();
-    host.remote.lock().unwrap().dirs.extend(["/srv".to_string(), "/srv/www".to_string()]);
+    host.remote.lock().unwrap().dirs.extend(["/srv".to_string(), "/srv/www".to_string(), "/srv/www/sub".to_string()]);
+    host.remote.lock().unwrap().files.insert("/etc/passwd".into(), b"root".to_vec());
     let r = run(
         &root,
-        grant(&root),
+        lending(&root),
         &[
-            json!({"method": "sftp.upload", "params": {"server": "STUDIO", "from": at(&root, "a.txt"), "to": "a.txt"}}),
             json!({"method": "sftp.hostKey", "params": {"server": "Studio"}}),
+            json!({"method": "sftp.upload", "params": {"server": "STUDIO", "from": at(&root, "a.txt"), "to": "a.txt"}}),
             json!({"method": "sftp.stat", "params": {"server": "nope", "path": "/"}}),
+            json!({"method": "sftp.stat", "params": {"server": "studio", "path": "/srv/www/sub"}}),
+            json!({"method": "sftp.stat", "params": {"server": "studio", "path": "/etc/passwd"}}),
+            json!({"method": "sftp.stat", "params": {"server": "studio", "path": "../../etc/passwd"}}),
+            json!({"method": "sftp.stat", "params": {"server": "studio", "path": "/srv/www/../../etc/passwd"}}),
+            json!({"method": "sftp.stat", "params": {"server": "studio", "path": "/srv/wwwx"}}),
         ],
         &mut host,
     );
-    assert_eq!(r[0], json!({"ok": {"size": 3}}), "{r:?}");
+    assert_eq!(r[0]["ok"], json!({"host": "files.example.org", "port": 2222, "fingerprint": key(), "trusted": true}), "{r:?}");
+    assert_eq!(host.lookups.first(), Some(&("Studio".to_string(), false)), "sftp.hostKey never reads the login");
+    assert_eq!(host.lookups.iter().filter(|(_, login)| *login).count(), 1, "read once, to log in: {:?}", host.lookups);
+    assert_eq!(r[1], json!({"ok": {"size": 3}}), "{r:?}");
     assert!(host.remote.lock().unwrap().files.contains_key("/srv/www/a.txt"));
-    assert_eq!(r[1]["ok"], json!({"host": "files.example.org", "port": 2222, "fingerprint": key(), "trusted": true}));
     assert!(r[2]["error"].as_str().unwrap().contains("no upload server"), "{:?}", r[2]);
+    assert_eq!(r[3]["ok"]["dir"], true, "{:?}", r[3]);
+    for bad in &r[4..] {
+        assert!(bad["error"].as_str().unwrap().contains("outside the saved server's folder"), "{bad}");
+    }
     let t = &host.opened[0];
     assert_eq!((t.port, t.user.as_str(), &t.login), (2222, "studio", &SftpLogin::Password("saved-password".into())));
+    assert_eq!(host.opened.len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A saved server's login is the user's: lent to the plug-in by name, asked about when a command
+/// they started names it, never read (nor its host told) before that.
+#[test]
+fn a_saved_server_is_used_only_once_the_user_lends_it() {
+    let root = folder("lend");
+    let req = json!({"method": "sftp.stat", "params": {"server": "Studio", "path": "/srv/www"}});
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&module(&manifest(&root), &[req]), Some(grant(&root)), false).unwrap();
+    let mut host = Fake::new();
+    host.remote.lock().unwrap().dirs.extend(["/srv".to_string(), "/srv/www".to_string()]);
+    let e = m.run_command(ID, "go", &json!({}), &[], &mut host).unwrap_err().to_string();
+    assert!(e.contains("savedServer studio") && !e.contains("files.example.org"), "{e}");
+    assert!(host.opened.is_empty() && host.lookups.iter().all(|(_, login)| !login), "no login read: {:?}", host.lookups);
+    let (r, needs) = run_asking(&mut m, &mut host);
+    assert!(r.is_err());
+    let need = Request::value(Group::SavedServer, "studio");
+    assert_eq!(needs, vec![need.clone()]);
+    m.allow_by_user(ID, &need).unwrap();
+    let (r, needs) = run_asking(&mut m, &mut host);
+    assert!(needs.is_empty());
+    assert_eq!(r.unwrap()["dir"], true);
+    assert_eq!(host.lookups.iter().filter(|(_, login)| *login).count(), 1, "the login read once, to log in");
+    assert!(m.get(ID).unwrap().requests().iter().any(|r| r["group"] == "savedServer" && r["value"] == "studio"));
+    // nor can a command lend one
+    let mut more = lending(&root);
+    more.saved_servers.push("other".into());
+    assert!(m.set_grant(ID, more).is_err(), "only the user lends a saved server");
+
+    // a saved server whose host isn't one of the plug-in's: refused without telling the host
+    let mut elsewhere = Fake::new();
+    elsewhere.saved.host = "nas.private.lan".into();
+    let r = run(&root, lending(&root), &[json!({"method": "sftp.stat", "params": {"server": "studio", "path": "www"}})], &mut elsewhere);
+    let e = r[0]["error"].as_str().unwrap();
+    assert!(e.contains("not on one of the `sftp` hosts") && !e.contains("nas.private.lan"), "{e}");
+    assert!(elsewhere.opened.is_empty() && elsewhere.lookups.iter().all(|(_, login)| !login));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -426,10 +511,20 @@ fn a_host_key_the_user_trusts_is_logged_in_to_and_one_they_dont_isnt() {
     // nor can a command add one
     assert!(m.set_grant(ID, trusting(&root)).is_err(), "only the user trusts a host key");
 
-    // a saved server whose pin isn't the server's key: "changed", nothing sent
-    let r = run(&root, grant(&root), &[json!({"method": "sftp.stat", "params": {"server": "studio", "path": "/"}})], &mut fake_untrusted);
-    let e = r[0]["error"].as_str().unwrap();
-    assert!(e.contains("changed") && e.contains(&key()) && e.contains(&other_key()), "{e}");
+    // a saved server whose pin isn't the server's key: nothing sent, and only the app's own
+    // command trusts another key (a key trusted for the plug-in doesn't count, nor is one asked for)
+    let mut lent_and_trusting = lending(&root);
+    lent_and_trusting.host_keys.push(format!("files.example.org:2222 {}", key()));
+    let mut m = Manager::in_memory();
+    let req = json!({"method": "sftp.stat", "params": {"server": "studio", "path": "www"}});
+    m.install_bytes_by_user(&module(&manifest(&root), &[req]), Some(lending(&root)), false).unwrap();
+    let (r, needs) = run_asking(&mut m, &mut fake_untrusted);
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains(&key()) && e.contains("Trust Upload Server Host Key") && !e.contains(&other_key()), "{e}");
+    assert!(needs.is_empty(), "no per-plug-in host key asked for: {needs:?}");
+    assert!(fake_untrusted.opened.is_empty());
+    let r = run(&root, lent_and_trusting, &[json!({"method": "sftp.stat", "params": {"server": "studio", "path": "www"}})], &mut fake_untrusted);
+    assert!(r[0]["error"].as_str().unwrap().contains("Trust Upload Server Host Key"), "{r:?}");
     assert!(fake_untrusted.opened.is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -533,7 +628,7 @@ fn without_sftp_in_the_host_every_call_is_an_error() {
     let reqs = [
         json!({"method": "sftp.hostKey", "params": {"server": {"host": "files.example.org"}}}),
         json!({"method": "sftp.stat", "params": {"server": server(), "path": "/"}}),
-        json!({"method": "sftp.stat", "params": {"server": "studio", "path": "/"}}),
+        json!({"method": "sftp.stat", "params": {"server": "studio", "path": "www"}}),
     ];
     m.install_bytes_by_user(&module(&manifest(&root), &reqs), Some(trusting(&root)), false).unwrap();
     struct Keeps;

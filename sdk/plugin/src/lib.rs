@@ -942,10 +942,10 @@ pub mod sftp {
         call("sftp.mkdir", server, json!({"path": path, "parents": parents})).map(|_| ())
     }
 
-    /// Renames remote `from` to `to` (most servers refuse when something is at `to`)
-    /// (`sftp.rename`).
-    pub fn rename(server: &Server, from: &str, to: &str) -> Result<(), String> {
-        call("sftp.rename", server, json!({"from": from, "to": to})).map(|_| ())
+    /// Renames remote `from` to `to`; a file at `to` is replaced only with `overwrite` (never lost
+    /// on the way), a folder never (`sftp.rename`).
+    pub fn rename(server: &Server, from: &str, to: &str, overwrite: bool) -> Result<(), String> {
+        call("sftp.rename", server, json!({"from": from, "to": to, "overwrite": overwrite})).map(|_| ())
     }
 
     /// Deletes remote file `path`, or an empty folder (`sftp.remove`).

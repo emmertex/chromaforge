@@ -166,6 +166,7 @@
   "Licence: {name}": "ლიცენზია: {name}",
   "Listening on 127.0.0.1:{port}": "უსმენს 127.0.0.1:{port}-ზე",
   "Location {n}": "მდებარეობა {n}",
+  "Log in to the saved upload server {name} with its saved password or key": "შენახულ ატვირთვის სერვერზე {name} შესვლა მისი შენახული პაროლით ან გასაღებით",
   "Measured as part of a roll of {n}": "გაზომილია ფირის ნაწილად ({n} კადრი)",
   "Module: {size} KB": "მოდული: {size} KB",
   "Move saved location {name}": "შენახული მდებარეობის {name} გადაადგილება",

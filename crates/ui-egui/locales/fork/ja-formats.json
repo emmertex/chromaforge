@@ -134,6 +134,7 @@
   "Last synced {n} min ago": "最終同期：{n} 分前",
   "Licence: {name}": "ライセンス: {name}",
   "Location {n}": "場所 {n}",
+  "Log in to the saved upload server {name} with its saved password or key": "保存したアップロードサーバー {name} に、保存済みのパスワードまたは鍵でログインする",
   "Making the denoised picture… {}%": "ノイズ除去済み画像を生成中… {}%",
   "Measured as part of a roll of {n}": "{n} 枚のロールの一部として測定",
   "Module: {size} KB": "モジュール: {size} KB",

@@ -624,7 +624,7 @@ impl lcc_plugins::sftp::SftpConn for NullConn {
     fn mkdir(&mut self, _: &str) -> Result<(), String> {
         Ok(())
     }
-    fn rename(&mut self, _: &str, _: &str) -> Result<(), String> {
+    fn rename(&mut self, _: &str, _: &str, _: bool) -> Result<(), String> {
         Ok(())
     }
     fn remove(&mut self, _: &str, _: bool) -> Result<(), String> {
@@ -655,7 +655,7 @@ impl lcc_plugins::HostApi for AnySftp {
         }
         Ok(Box::new(NullConn))
     }
-    fn sftp_server(&mut self, name: &str) -> Result<lcc_plugins::sftp::SavedServer, String> {
+    fn sftp_server(&mut self, name: &str, login: bool) -> Result<lcc_plugins::sftp::SavedServer, String> {
         if name != "studio" {
             return Err("no such server".into());
         }
@@ -665,7 +665,7 @@ impl lcc_plugins::HostApi for AnySftp {
             user: "u".into(),
             path: "/srv".into(),
             pin: format!("SHA256:{}", "k".repeat(43)),
-            login: lcc_plugins::sftp::SftpLogin::Password("x".into()),
+            login: login.then(|| lcc_plugins::sftp::SftpLogin::Password("x".into())),
         })
     }
 }

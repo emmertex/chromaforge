@@ -249,8 +249,8 @@ reason. A plug-in with such a root would be able to rewrite its own grant or ano
 | `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed; the file a `beforeImport` hook is asked about is lent for reading only, and its `tmpDir` for reading and writing below it. A program run's folder is lent to its `program.end` call for reading. With the `fsFiles` host feature, the same roots also allow `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy` ([Files](#files-fsfiles)). |
 | `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `program.start` and `program.run` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission; an entry with `hooks: true` (host feature `programRun`) may also run from hooks and jobs, and the permission row says so. |
 | `secrets: true` | `secrets.get {name}`, `secrets.set {name, value}`, `secrets.delete {name}`: the plug-in's own secrets in the app's secret store (see [Secrets](#secrets)). Requires `secrets`. |
-| `sftp: ["files.example.org", "*.example.net"]` | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` on servers at those hosts only (named as `network` hosts are; each allowed on its own), logging in with one of the plug-in's secrets, a key file it may read, or an upload server the user saved (see [SFTP](#sftp-sftp)). A server is logged in to only once its host key is trusted: pinned for the saved server, or trusted by the user for this plug-in (permission group `hostKey`, asked about when a call meets the key; never in a manifest). Requires `sftp`. |
-| `print: true` | `print.printers`, `print.info`, `print.send`, `print.status`: ready-made PDF and JPEG files the plug-in may read sent to IPP printers on the local network, or on one of its `network` hosts (see [Printing](#printing-print)). An `ipps://` printer's certificate is trusted by the app's list (the Print module) or, once the user says so, for this plug-in (permission group `certificate`). Requires `print`. |
+| `sftp: ["files.example.org", "*.example.net"]` | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` on servers at those hosts only (named as `network` hosts are; each allowed on its own), logging in with one of the plug-in's secrets, a key file it may read, or an upload server the user saved and lent to the plug-in (permission group `savedServer`, asked about by name when a call names it; never in a manifest; see [SFTP](#sftp-sftp)). A server is logged in to only once its host key is trusted: pinned for the saved server in the app, or trusted by the user for this plug-in (permission group `hostKey`, asked about when a call meets the key; never in a manifest). Requires `sftp`. |
+| `print: true` | `print.printers`, `print.info`, `print.send`, `print.status`: ready-made PDF and JPEG files the plug-in may read sent to IPP printers on the local network (at the IPP port 631), or on one of its `network` hosts (see [Printing](#printing-print)). An `ipps://` printer's certificate is trusted by the app's list (the Print module) or, once the user says so, for this plug-in (permission group `certificate`). Requires `print`. |
 
 Besides what the manifest asks for, a plug-in gets the folders and hosts the user chose in its
 `folder` and `host` settings ([Folder, host and secret settings](#folder-host-and-secret-settings)),
@@ -818,8 +818,16 @@ Every call names its server in `server`, one of:
 - **an upload server the user saved** in the app (the Web module's upload servers, or `web.saveServer`): its
   name, as a string (`"server": "Studio"`, names compare ignoring case). Its host, port, user,
   folder, pinned host key and login (the password or key passphrase in the keychain, or its key
-  file) are the app's; the plug-in never sees them. Its host must still be one of the plug-in's
-  `sftp` hosts.
+  file) are the app's; the plug-in never sees them. Its host must be one of the plug-in's `sftp`
+  hosts (when it isn't, the error doesn't say what it is), and the user must lend that server to
+  the plug-in: the `savedServer` permission, by name, asked about like any permission when a
+  command they started names it (*Log in to the saved upload server Studio with its saved
+  password or key*, with a note that the plug-in can then read, change and delete what the account
+  reaches); *Revoke* on the Permissions tab or `plugin.revoke {id, group: "savedServer", value?}`
+  takes it back, and a manifest can't ask for one. Its login is read from the keychain only when a
+  call logs in (never for `sftp.hostKey`). With a folder saved for it, every path stays inside
+  that folder: a relative path starts there, an absolute one must be below it, and `..` is
+  refused; without one the plug-in reaches what the account reaches.
 - **`{host, port?, user, path?, passwordSecret? | keyFile?, passphraseSecret?}`**: `host` one of
   the plug-in's `sftp` hosts, `port` 1-65535 (default 22), `user` at most 256 characters, `path`
   the folder relative remote paths start from. The login is `passwordSecret`, the name of one of
@@ -833,11 +841,11 @@ Every call names its server in `server`, one of:
 |---|---|
 | `sftp.hostKey {server}` | `{host, port, fingerprint: "SHA256:…", trusted}`: the server's host key as OpenSSH prints it, without logging in; `trusted` when it is pinned for the saved server or trusted for this plug-in |
 | `sftp.stat {server, path}` | `{size, mtime, dir}` (`mtime` in seconds since 1970, null when the server doesn't say), or null when nothing is there |
-| `sftp.list {server, path}` | `[{name, dir, size, mtime}]`, sorted by name, without `.` and `..`, at most 10 000 |
+| `sftp.list {server, path}` | `[{name, dir, size, mtime}]`, sorted by name, without `.` and `..`, at most 10 000: a folder with more is cut short after the first 10 000 the server sends (its order, so not the first by name); a listing that takes longer than a minute fails |
 | `sftp.mkdir {server, path, parents?}` | null; with `parents: true` each missing folder above it is made too, and a folder already there is fine (at most 64 deep) |
-| `sftp.rename {server, from, to}` | null; most servers refuse when something is at `to` |
+| `sftp.rename {server, from, to, overwrite?}` | null; a file at `to` is replaced only with `overwrite: true` (in one step where the server offers it, otherwise moved aside and deleted once `from` is in its place, so neither is lost), a folder never |
 | `sftp.remove {server, path}` | null: deletes a file, or an empty folder; nothing there is an error |
-| `sftp.upload {server, from, to, overwrite?}` | `{size}`: local file `from` (a readable root or a lent file) streamed to remote `to`. It goes to a temporary name beside `to` (`.<name>.part-…`) and is renamed once whole, so `to` never holds half a file; a failed or stopped upload removes the temporary file. Something already at `to` is replaced only with `overwrite: true` (deleted just before the rename). |
+| `sftp.upload {server, from, to, overwrite?}` | `{size}`: local file `from` (a readable root or a lent file) streamed to remote `to`. It goes to a temporary name beside `to` (`.<name>.part-…`) and is renamed once whole, so `to` never holds half a file; a failed or stopped upload removes the temporary file. Something already at `to` is replaced only with `overwrite: true`, as `sftp.rename` replaces it. When the whole upload can't be put at `to`, it is kept at its temporary name, which the error gives. |
 | `sftp.download {server, from, to, overwrite?}` | `{size}`: remote file `from` streamed into local `to` (below a writable root, or in a folder lent read/write; its folder must exist), written beside it and put in place once whole; a file already at `to` is replaced only with `overwrite: true` |
 
 Remote paths are the server's: absolute (`/srv/www/a.jpg`), or relative to `path` (a saved
@@ -848,10 +856,14 @@ before connecting is checked first: a host the plug-in may not reach, a bad port
 missing secret, a local path outside its folders, a `to` already there or a folder that doesn't
 exist fails the call with nothing sent.
 
-**Host keys.** The host logs in only when the server's host key is trusted: the key pinned for a
-saved server (confirmed in the Web module, or `web.trustServer`), or one the user trusted for this plug-in. Any other
-key, unknown or changed, fails the call before any credential is sent, naming the key's
-fingerprint (a changed one names the trusted ones too), and the user is asked:
+**Host keys.** The host logs in only when the server's host key is trusted. For a saved server
+that is the key pinned for it in the app (confirmed in the Web module, or *Trust Upload Server
+Host Key*, `web.trustServer`) and nothing else: any other key fails the call before the saved
+login is sent, naming the server's fingerprint, and only the app's own command can trust it (the
+user's login never goes to a key the app didn't pin, whatever the plug-in was trusted with). For
+a login the plug-in gives, it is a key the user trusted for this plug-in. Any other key, unknown
+or changed, fails the call before any credential is sent, naming the key's fingerprint (a changed
+one names the trusted ones too), and the user is asked:
 
 - From a command the user started, the prompt names the plug-in, the server and the fingerprint
   (*Trust the SSH host key of nas.local (SHA256:…)*), with a note to compare it with the one the
@@ -886,7 +898,8 @@ each fails saying SFTP is not part of this build. Not available in the web build
 The SDK wraps these in `sftp`: `sftp::Server::saved(name)`, `Server::with_password(host, user,
 secret)`, `Server::with_key(host, user, key_file, passphrase_secret)` and `Server::at(host)` (for
 `host_key`), with `.port(p)` and `.path(folder)`; `sftp::host_key` → `HostKey`, `sftp::stat` /
-`sftp::list` → `Entry {name, dir, size, mtime}`, `sftp::mkdir`, `sftp::rename`, `sftp::remove`,
+`sftp::list` → `Entry {name, dir, size, mtime}`, `sftp::mkdir`, `sftp::rename(server, from, to,
+overwrite)`, `sftp::remove`,
 `sftp::upload` and `sftp::download` → the bytes moved.
 
 ## Printing: `print`
@@ -914,12 +927,17 @@ warning. The job is sent as the person logged in to the computer, as the Print m
 `print.send` counts as a write: a prepare step can't print. Each job sent is noted in the
 plug-in's log.
 
-**Which printers.** A printer is reached when it is on the local network: `localhost`, a name
-ending in `.local`, `.home.arpa` or `.lan`, a name without dots, or a loopback, private or
-link-local address (`127.0.0.1`, `10.x`, `172.16-31.x`, `192.168.x`, `169.254.x`, `::1`,
-`fc00::/7`, `fe80::/10`). A printer anywhere else must be on one of the plug-in's `network` hosts:
-without that, a plug-in that may read your files could send them anywhere as "print jobs". The
-same goes for the `server` of `print.printers`.
+**Which printers.** A printer is reached when it is on the local network at the IPP port 631:
+`localhost`, a name ending in `.local`, `.home.arpa` or `.lan`, or a loopback, private or
+link-local address written the usual way (`127.0.0.1`, `10.x`, `172.16-31.x`, `192.168.x`,
+`169.254.x`, `::1`, `fc00::/7`, `fe80::/10`). A name without dots is not (the computer's search
+domains may send it anywhere; use the printer's address or its `.local` name), nor is an address
+written as a number (`0x7f000001`). A printer anywhere else, or on another port, must be on one of
+the plug-in's `network` hosts: without that, a plug-in that may read your files could send them
+anywhere as "print jobs", or to other services on your network. The same goes for the `server`
+of `print.printers`. The address's host part runs to the first `/` and holds only letters,
+digits, `-`, `.`, `:` and an IPv6 address's brackets, so the host checked is the host the printer
+client contacts.
 
 **Printer certificates.** Most printers that speak `ipps://` make their own certificate. It is
 trusted when a public authority vouches for it, when the app trusts it (the Print module's
@@ -931,7 +949,7 @@ the prompt reads *Trust the certificate of <printer> (SHA-256 …)*; *Allow* tru
 plug-in (the `certificate` permission `"<host> <fingerprint>"`, listed on the Permissions tab with
 *Revoke*) and runs the command again; with nobody to ask, the error says how to trust it. A
 certificate trusted for a plug-in is used for its own calls only, never added to the app's list.
-An IPv6 printer's certificate can only be trusted in the Print module.
+A printer reached by its IPv6 address is trusted the same way (`"fe80::1 <fingerprint>"`).
 
 In a [job](#jobs-long-commands-with-progress) the time spent with the printer does not count
 against the call's wall-clock budget ([Limits](#limits)); elsewhere it does (each request to the

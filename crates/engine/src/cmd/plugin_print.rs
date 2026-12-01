@@ -72,13 +72,26 @@ pub(super) fn printers(server: &str) -> Result<Value, String> {
     Ok(Value::Array(list.into_iter().map(|p| json!({"name": p.name, "uri": p.uri, "info": p.info})).collect()))
 }
 
+/// `t`, when the printer client reads the host the plug-in host checked from its address: a
+/// call is never sent anywhere else.
+fn checked(t: &PrintTarget) -> Result<&PrintTarget, PrintFailure> {
+    let norm = |h: &str| h.parse::<std::net::Ipv6Addr>().map_or_else(|_| h.to_ascii_lowercase(), |ip| ip.to_string());
+    let read = ipp::IppUri::parse(&t.uri).map_err(failure)?;
+    if norm(&read.host) != norm(&t.host) {
+        return Err(PrintFailure::Failed(format!("{}: the printer's host reads as {:?}, not {:?}; nothing was sent", t.uri, read.host, t.host)));
+    }
+    Ok(t)
+}
+
 /// `print.info`: what the printer says about itself.
 pub(super) fn info(t: &PrintTarget) -> Result<Value, PrintFailure> {
+    let t = checked(t)?;
     ipp::printer_info_pinned(&t.uri, &t.pins).map(|i| info_json(&i)).map_err(failure)
 }
 
 /// `print.send`: the file as it is, with its copies and options → `{job, warnings}`.
 pub(super) fn send(t: &PrintTarget, job: &PrintJob) -> Result<Value, PrintFailure> {
+    let t = checked(t)?;
     let o = &job.options;
     let driver = DriverOptions {
         media_type: o.media_type.clone(),
@@ -94,6 +107,7 @@ pub(super) fn send(t: &PrintTarget, job: &PrintJob) -> Result<Value, PrintFailur
 
 /// `print.status`: job `job`'s state on the printer.
 pub(super) fn status(t: &PrintTarget, job: i32) -> Result<Value, PrintFailure> {
+    let t = checked(t)?;
     ipp::job_state_pinned(&t.uri, &user(), job, &t.pins).map(|s| state_json(job, &s)).map_err(failure)
 }
 
@@ -155,5 +169,14 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         assert!(matches!(info(&target(&format!("ipp://127.0.0.1:{closed}/"))), Err(PrintFailure::Failed(_))));
         assert!(printers(&format!("127.0.0.1:{closed}")).is_err());
+    }
+
+    /// The host the plug-in host checked is the one the printer client contacts, or nothing is sent.
+    #[test]
+    fn a_printer_address_must_name_the_host_that_was_checked() {
+        let other = PrintTarget { uri: "ipp://printer?.evil.example/".into(), host: "printer".into(), pins: Vec::new() };
+        assert!(matches!(info(&other), Err(PrintFailure::Failed(e)) if e.contains("nothing was sent")));
+        let v6 = PrintTarget { uri: "ipps://[FE80:0::1]:631/x".into(), host: "fe80::1".into(), pins: Vec::new() };
+        assert!(checked(&v6).is_ok());
     }
 }

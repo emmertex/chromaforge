@@ -338,10 +338,11 @@ pub trait HostApi {
     }
 
     /// The upload server the user saved as `name` (`web.saveServer`; names compare ignoring case):
-    /// where it is, its folder, its pinned host key and its login, read from the app's secret
-    /// store or key file. Never shown to the plug-in.
-    fn sftp_server(&mut self, name: &str) -> Result<crate::sftp::SavedServer, String> {
-        let _ = name;
+    /// where it is, its folder, its pinned host key and, with `login`, its login, read from the
+    /// app's secret store or key file (without, nothing is read from there). Never shown to the
+    /// plug-in.
+    fn sftp_server(&mut self, name: &str, login: bool) -> Result<crate::sftp::SavedServer, String> {
+        let _ = (name, login);
         Err("saved upload servers are not available here".into())
     }
 
