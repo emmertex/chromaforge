@@ -545,7 +545,7 @@ mod tests {
         let mut jpeg = vec![0xff, 0xd8];
         if let Some(orientation) = exif_orientation {
             let mut exif = b"Exif\0\0".to_vec();
-            exif.extend(crate::exif::write_exif(&crate::Metadata { orientation: Some(orientation), ..Default::default() }));
+            exif.extend(crate::exif::write_exif(&crate::Metadata { orientation: Some(orientation), ..Default::default() }).unwrap());
             jpeg.extend(seg(0xe1, &exif));
         }
         let packet = format!(

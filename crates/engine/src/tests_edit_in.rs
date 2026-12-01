@@ -424,6 +424,41 @@ fn an_action_step_that_chooses_a_program_stops_the_action() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An Edit In copy (TIFF and PNG) carries the photo's metadata under export's own policy: the rights and capture
+/// details, and the position only while the photo is not inside a private saved place (FX-241; Edit In has its own
+/// options, not the export dialog's, so nothing else checks it against the policy).
+#[test]
+fn edit_in_copies_follow_the_export_metadata_policy() {
+    let dir = temp_dir("metadata-policy");
+    let src = dir.join("lake.png");
+    write_png(&src, 5, 24, 16);
+    let mut s = session(&dir);
+    let id = import(&mut s, &src);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.copyright = "EditCopyright".into();
+    meta.creator = "EditCreator".into();
+    meta.title = "EditTitle".into();
+    meta.gps = Some((48.8566, 2.3522));
+    meta.city = "EditCity".into();
+    s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    for private in [false, true] {
+        if private {
+            s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+        }
+        for format in ["tiff", "png"] {
+            let r = s
+                .execute("photo.editIn", &json!({"id": id.0, "preset": "External Editor", "format": format, "colorSpace": "srgb", "bitDepth": 8}))
+                .unwrap();
+            let path = r["path"].as_str().unwrap().to_string();
+            let back = lcc_meta::extract(&std::fs::read(&path).unwrap());
+            let at = format!("{format}, private place {private}: {path}");
+            assert_eq!((back.copyright.as_deref(), back.artist.as_deref()), (Some("EditCopyright"), Some("EditCreator")), "{at}");
+            assert_eq!(back.title.as_deref(), Some("EditTitle"), "{at}");
+            assert_eq!((back.gps.is_some(), back.city.is_some()), (!private, !private), "{at}: the position and place of a private place stay home");
+        }
+    }
+}
+
 /// The copy formats beyond TIFF/PSD: a PNG copy embeds the linked XMP, a 32-bit float TIFF holds
 /// linear samples with Rec. 2020 accepted, an OpenEXR copy carries its link in a sidecar, and a
 /// DNG copy keeps the raw data (a rendered photo has none and is told so).

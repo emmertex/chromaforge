@@ -825,7 +825,7 @@ pub fn default_export_dir() -> String {
 /// [`lcc_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
-    use lcc_engine::export::{Destination, ExportOptions, export_batch};
+    use lcc_engine::export::{BatchStop, Destination, ExportOptions, export_batch_outcome};
     let asked = p;
     let p = &app.session.export_params(p)?;
     // the format follows `path` (JPEG when it names none), and `bitDepth` is checked against it
@@ -892,7 +892,7 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         return Err(NO_EXPORT_FOLDER.into());
     }
     // the host's new-file writer: Unique and Skip never replace a file that appears meanwhile
-    let to = Destination { dir: dir.clone(), exact, write_new: app.services.write_new };
+    let to = Destination { dir: dir.clone(), exact, write_new: app.services.write_new, ..Default::default() };
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
     // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965).
@@ -915,7 +915,21 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             None => app.session.after_export(&opts)?,
         };
         let w = app.services.write.as_mut().ok_or("no writer")?;
-        let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), &|path| std::path::Path::new(path).exists())?;
+        let outcome =
+            export_batch_outcome(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), &|path| std::path::Path::new(path).exists())?;
+        // The batch stops at the first failed photo. Having written nothing, it is an error; otherwise the files
+        // written before it are still reported, marked and handed on, the result saying it stopped (FX-187).
+        if let Some(BatchStop::Failed(e)) = &outcome.stopped {
+            if !outcome.wrote_any() {
+                return Err(e.clone());
+            }
+            // (the menus show an export's error; a result that names one would show nothing)
+            if let Some(ctx) = app.tasks.repaint.clone() {
+                app.toast_error(&ctx, e.clone());
+            }
+        }
+        let stopped = outcome.stopped.as_ref().map(BatchStop::name);
+        let files = outcome.files;
         lcc_engine::export::mark_exported(&mut app.session, &files);
         // plug-in export hooks and destination, as after a background export
         #[cfg(not(target_arch = "wasm32"))]
@@ -931,6 +945,9 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         // `export.photosImports` reports it. A window-less run (snapshot scripts) waits.
         if let Some(photos) = after.finish(&app.session, &files) {
             crate::json_set(&mut out, "applePhotos", photos);
+        }
+        if let Some(stopped) = stopped {
+            crate::json_set(&mut out, "stopped", json!(stopped));
         }
         out
     };

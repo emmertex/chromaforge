@@ -767,6 +767,9 @@ pub struct Session {
     pub edge_fill: expand::EdgeFillState,
     /// The last (or running) Build Previews.
     pub preview_build: Option<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// The listing of the smart previews folder that is running on a worker thread, and the background smart preview
+    /// build whose end starts the next one ([`cmd::previews`]): what the Has Smart Preview rule matches.
+    pub smart_scan: cmd::previews::SmartScan,
     /// Builds asked for while one was already running, waiting for their turn
     /// ([`cmd::previews::drain_queue`] starts the next one when the running build ends).
     pub preview_queue: std::collections::VecDeque<cmd::previews::QueuedPreview>,
@@ -1078,6 +1081,7 @@ impl Session {
             edge_fill: Default::default(),
             upright_jobs: Default::default(),
             preview_build: None,
+            smart_scan: Default::default(),
             preview_queue: Default::default(),
             prep: Default::default(),
             loupe_edge: 0,

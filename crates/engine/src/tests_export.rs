@@ -659,6 +659,73 @@ fn export_never_overwrites_an_original() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FX-183: an Original export's stem-named sidecar (`IMG_1.xmp`) never replaces another program's sidecar of that stem
+/// under Overwrite. With `IMG_1.NEF` and its `IMG_1.xmp` in the folder but no `IMG_1.jpg`, the export goes to the next
+/// name; a second Overwrite run replaces that earlier export of its own (file and sidecar both there), not a third name.
+/// (A sidecar with no file of its stem beside it is still replaced: `explicit_export_paths_follow_the_conflict_policy`.)
+#[test]
+fn an_original_export_never_takes_over_another_programs_sidecar() {
+    use crate::export::{Conflict, Destination};
+    let (mut s, id, dir, src, original) = library_with_jpeg("export-foreign-sidecar");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("IMG_1.NEF"), b"another program's raw").unwrap();
+    std::fs::write(out.join("IMG_1.xmp"), b"another program's edits").unwrap();
+    let to = Destination { dir: out.to_string_lossy().into(), exact: None, ..Default::default() };
+    let o = ExportOptions { format: ExportFormat::Original, naming: "{name}".into(), conflict: Conflict::Overwrite, ..Default::default() };
+    for run in 1..=2 {
+        let files = disk_batch(&mut s, id, &o, &to).unwrap();
+        assert!(files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1-2.jpg")), "run {run}: {files:?}");
+        assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"another program's edits", "run {run}");
+        assert_eq!(std::fs::read(out.join("IMG_1-2.jpg")).unwrap(), original, "run {run}");
+        assert!(out.join("IMG_1-2.xmp").exists(), "run {run}: the export's own sidecar");
+        assert!(!out.join("IMG_1-3.jpg").exists(), "run {run}: Overwrite replaced its own earlier export");
+    }
+    // a pair this export left (file and sidecar both there) is Overwrite's to replace, as before
+    std::fs::write(out.join("IMG_1.jpg"), b"an earlier export").unwrap();
+    let files = disk_batch(&mut s, id, &o, &to).unwrap();
+    assert!(files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1.jpg")), "{files:?}");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), original);
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FX-185: a catalogued original that is missing keeps its path. A render exported there in the original's format
+/// would be read back as the photo's original (edits applied twice, a later Original export copying the render):
+/// Overwrite refuses it, Unique moves past it and Skip skips it, as for an original that is there.
+#[test]
+fn an_export_never_recreates_a_missing_original() {
+    use crate::export::{Conflict, Destination};
+    for conflict in [Conflict::Overwrite, Conflict::Unique, Conflict::Skip] {
+        let (mut s, _, dir, src, _) = library_with_jpeg(&format!("export-missing-original-{conflict:?}"));
+        let img = lcc_raster::Rgba8::from_fn(40, 30, |x, y| [200, (x * 6) as u8, (y * 8) as u8, 255]);
+        let bytes = crate::export::encode_image(&img, &ExportOptions::default()).unwrap();
+        // another photo of the same name, exported as `{name}` into the folder of the first, whose file is gone
+        let other = dir.join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("IMG_1.jpg"), &bytes).unwrap();
+        s.execute("library.import", &json!({"paths": [other.join("IMG_1.jpg").to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().find(|p| matches!(&p.source, lcc_catalog::Source::File { path } if path.contains("elsewhere"))).unwrap().id;
+        std::fs::remove_file(&src).unwrap();
+        let o = ExportOptions { naming: "{name}".into(), conflict, ..Default::default() };
+        let to = Destination { dir: dir.to_string_lossy().into(), exact: None, ..Default::default() };
+        let r = disk_batch(&mut s, id, &o, &to);
+        assert!(!src.exists(), "{conflict:?}: nothing was written at the missing original's path; result {r:?}");
+        match conflict {
+            Conflict::Overwrite => {
+                let error = r.err().unwrap_or_default();
+                assert!(error.contains("would become the original of IMG_1.jpg"), "{error}");
+            }
+            Conflict::Unique => assert!(dir.join("IMG_1-2.jpg").exists(), "{r:?}"),
+            Conflict::Skip => assert!(r.unwrap()[0]["skipped"].is_string()),
+        }
+        // the same through the check every other writer of files uses
+        assert!(s.check_write_target(&src.to_string_lossy()).is_err(), "{conflict:?}");
+        assert!(s.check_write_target(&dir.join("IMG_2.jpg").to_string_lossy()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// #1635: `<dir>/missing/../IMG_1.jpg` names the original once the writer creates `missing`, but while `missing` is
 /// not there the guard saw a free path and the rename replaced the original. Every way of reaching it (an exact
 /// path, or `dir` with `{name}`; Overwrite or Unique) leaves the original alone. Upstream db4a4e2b5 refused this
@@ -709,6 +776,43 @@ fn a_waiting_export_checks_the_originals_catalogued_while_it_waited() {
     let files = run_batch(vec![waiting], &o, &to, &mut write, &|p| std::path::Path::new(p).exists(), false, &mut |_, _| true).unwrap();
     assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{files:?}");
     assert_eq!(std::fs::read(&later).unwrap(), theirs, "the photo catalogued while the export waited is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FX-243: an export that waited its turn takes the library's privacy choices as they are when it starts. A place
+/// marked private while it waited keeps the position out of a rendered file and refuses the Original copy; a keyword
+/// set not to export meanwhile stays out too. Before, everything but the originals guard was fixed when it was queued.
+#[test]
+fn a_waiting_export_takes_the_privacy_choices_made_while_it_waited() {
+    use crate::export::prepare_export;
+    let dir = temp_dir("export-waited-privacy");
+    let home = lcc_meta::Metadata { gps: Some(lcc_meta::Gps { latitude: 48.8566, longitude: 2.3522, altitude: None }), ..Default::default() };
+    std::fs::write(dir.join("Home.jpg"), jpeg_with_xmp(&home)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "keywords": ["secret"]})).unwrap();
+    let rendered = ExportOptions::default();
+    let original = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    // queued while nothing is private
+    let mut render = prepare_export(&mut s, id, &rendered, 1).unwrap();
+    let mut copy = prepare_export(&mut s, id, &original, 1).unwrap();
+    let untouched = prepare_export(&mut s, id, &rendered, 1).unwrap();
+    // meanwhile: home becomes a private place, and the keyword stays home
+    s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+    s.execute("keyword.edit", &json!({"keyword": "secret", "includeOnExport": false})).unwrap();
+    render.refresh_privacy(&s);
+    copy.refresh_privacy(&s);
+    let e = render.run_until(&|| false).unwrap();
+    let read = lcc_meta::extract(&e.bytes);
+    assert!(read.gps.is_none(), "the position marked private stays out");
+    assert!(!read.keywords.iter().any(|k| k == "secret"), "the keyword set not to export stays out: {:?}", read.keywords);
+    let err = copy.run_until(&|| false).err().expect("the original holds the private position");
+    assert!(err.contains("can't remove the location"), "{err}");
+    // (without the refresh, the decisions it was queued with: what staging wrote before)
+    let stale = lcc_meta::extract(&untouched.run_until(&|| false).unwrap().bytes);
+    assert!(stale.gps.is_some() && stale.keywords.iter().any(|k| k == "secret"), "{stale:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -940,6 +1044,26 @@ fn hdr_exports_are_pq_or_hlg_rec2020_and_sdr_edits_stay_plain() {
     assert!(hdr > 1.2 && hdr <= 4.0 + 1e-3, "HDR float TIFF max {hdr}");
 }
 
+/// HDR JPEG XL with Lossless on says its samples are PQ (Rec. 2100), as the lossy file does (FX-195). It used to embed
+/// the linear Rec. 2020 profile made for the float TIFF in place of that, so the file declared its PQ code values
+/// linear light. It still carries its metadata.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn lossless_hdr_jpeg_xl_says_pq() {
+    let mut s = Session::with_demo();
+    let id = sunset(&mut s);
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 2})).unwrap();
+    for lossless in [false, true] {
+        let o = ExportOptions::from_json(&json!({"longEdge": 96, "format": "jxl", "hdr": true, "quality": 90, "jxlLossless": lossless}));
+        assert_eq!(o.jxl_lossless, lossless);
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        let img = jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&e.bytes)).unwrap();
+        let c = format!("{:?}", img.image_header().metadata.colour_encoding);
+        assert!(c.contains("Bt2100") && c.contains("Pq") && !c.contains("IccProfile"), "lossless {lossless}: {c}");
+        assert_eq!(lcc_meta::extract(&e.bytes).title.as_deref(), Some("Golden horizon"), "lossless {lossless}: the title in the XMP box");
+    }
+}
+
 /// An exported AVIF's metadata reads back (issue #693: HEIF-family files had no metadata reader).
 /// avif-serialize writes the EXIF as an `Exif` item in two extents, its offset field and the TIFF.
 #[test]
@@ -992,7 +1116,7 @@ fn remove_location_holds_for_original_and_dng_exports() {
     // a JPEG with GPS in its EXIF
     let jpg = dir.join("Geo.jpg");
     let img = lcc_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 8) as u8, (y * 10) as u8, 90, 255]);
-    let exif = lcc_meta::write_exif(&gps);
+    let exif = lcc_meta::write_exif(&gps).unwrap();
     let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
     std::fs::write(&jpg, lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap()).unwrap();
     let mut s = Session::new().with_fs();
@@ -1287,7 +1411,7 @@ fn metadata_none_in_any_case_exports_no_metadata() {
 /// the `meta` box's `idat`.
 fn heic_with_gps_in_its_thumbnail() -> Vec<u8> {
     let gps = lcc_meta::Gps { latitude: 48.85, longitude: 2.35, altitude: None };
-    let exif = [&[0u8, 0, 0, 0][..], &lcc_meta::write_exif(&lcc_meta::Metadata { gps: Some(gps), ..Default::default() })].concat();
+    let exif = [&[0u8, 0, 0, 0][..], &lcc_meta::write_exif(&lcc_meta::Metadata { gps: Some(gps), ..Default::default() }).unwrap()].concat();
     heic_with_metadata_in_its_thumbnail(b"Exif", &exif)
 }
 
@@ -1343,7 +1467,7 @@ fn remove_location_refuses_a_heic_whose_gps_cannot_be_ruled_out() {
         }
 
         // Ordinary files without GPS still export, with and without an EXIF item.
-        for exif in [None, Some(lcc_meta::write_exif(&lcc_meta::Metadata { model: Some("Synthetic".into()), ..Default::default() }))] {
+        for exif in [None, Some(lcc_meta::write_exif(&lcc_meta::Metadata { model: Some("Synthetic".into()), ..Default::default() }).unwrap())] {
             let mut spec = lcc_heif::testdata::Spec::new(32, 32, &|_, _| [0, 0, 0]);
             spec.exif = exif;
             let bytes = lcc_heif::testdata::build(&spec);
@@ -1865,6 +1989,57 @@ fn overwrite_never_clobbers_a_file_of_the_same_batch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FX-190: under Skip, a name already written by this same batch was skipped as if an earlier run had left it, so
+/// the second of two photos that render to one name was never exported. It now takes a number, as under Overwrite;
+/// a file from before the export is still skipped, at the numbered name too, so running the export again skips both.
+#[test]
+fn skip_numbers_a_name_the_same_batch_wrote() {
+    use crate::export::{Conflict, Destination, FileOutcome};
+    let (mut s, _, dir, _src, _) = library_with_jpeg("export-skip-collide");
+    let other = dir.join("b").join("IMG_1.jpg");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    let img = lcc_raster::Rgba8::from_fn(48, 32, |x, _| [200, (x * 3) as u8, 10, 255]);
+    std::fs::write(&other, crate::export::encode_image(&img, &ExportOptions::default()).unwrap()).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    assert_eq!(ids.len(), 2);
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = Destination { dir: out.to_string_lossy().to_string(), exact: None, ..Default::default() };
+    let o = ExportOptions { naming: "{name}".into(), conflict: Conflict::Skip, ..Default::default() };
+    let run = |s: &mut Session| {
+        let files = crate::export::export_batch(s, &ids, &o, &to, &mut crate::export::write_file, &|p| std::path::Path::new(p).exists()).unwrap();
+        files
+            .iter()
+            .map(|f| match FileOutcome::of(f) {
+                FileOutcome::Written { path, .. } => format!("written {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
+                FileOutcome::Skipped { path, .. } => format!("skipped {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
+                _ => format!("{f}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // both photos exported: the second at the next number
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "written IMG_1-2.jpg"]);
+    // again: the plain name is from before this export, so the first photo is skipped there; this export then
+    // wrote nothing under that name, so the second is skipped there too (Skip never numbers past a file from before)
+    let first = std::fs::read(out.join("IMG_1.jpg")).unwrap();
+    let second = std::fs::read(out.join("IMG_1-2.jpg")).unwrap();
+    assert_eq!(run(&mut s), ["skipped IMG_1.jpg", "skipped IMG_1.jpg"]);
+    assert_eq!((std::fs::read(out.join("IMG_1.jpg")).unwrap(), std::fs::read(out.join("IMG_1-2.jpg")).unwrap()), (first.clone(), second));
+    // only the numbered file is left from before: the first photo is written, the second still skipped there
+    std::fs::remove_file(out.join("IMG_1.jpg")).unwrap();
+    std::fs::write(out.join("IMG_1-2.jpg"), b"an earlier run").unwrap();
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "skipped IMG_1-2.jpg"]);
+    assert_eq!(std::fs::read(out.join("IMG_1-2.jpg")).unwrap(), b"an earlier run", "a file from before is never replaced");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), first);
+    // nothing from before: both written again, as the first time
+    std::fs::remove_file(out.join("IMG_1.jpg")).unwrap();
+    std::fs::remove_file(out.join("IMG_1-2.jpg")).unwrap();
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "written IMG_1-2.jpg"]);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A library with one 300 × 200 PNG: transparent, with an opaque red 150 × 100 rectangle in the middle.
 fn library_with_transparent_png(tag: &str) -> (Session, lcc_catalog::PhotoId, lcc_testkit::TempDir) {
     let dir = temp_dir(tag);
@@ -2256,7 +2431,7 @@ fn jpeg_with_iim_city(city: &str) -> Vec<u8> {
 /// (`Metadata::gps` is `None`), yet anyone can read them out of the file.
 fn jpeg_with_refless_exif_gps() -> Vec<u8> {
     let m = lcc_meta::Metadata { gps: Some(lcc_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
-    let mut exif = lcc_meta::write_exif(&m);
+    let mut exif = lcc_meta::write_exif(&m).unwrap();
     let le = exif.starts_with(b"II");
     let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
     // the GPSLatitudeRef (1) and GPSLongitudeRef (3) entries, ASCII (2), become unknown tags

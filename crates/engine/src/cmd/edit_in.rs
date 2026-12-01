@@ -757,7 +757,7 @@ fn linked_xmp(s: &Session, id: PhotoId, seed: &str) -> Option<String> {
 fn linked_tiff(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, depth: u8, seed: &str, cmd: &str) -> Result<Vec<u8>> {
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(cmd, "no photo"))?;
     let meta = crate::export::export_metadata(&ph, &s.catalog, &crate::export::ExportOptions::default());
-    let exif = meta.as_ref().map(lcc_meta::write_exif);
+    let exif = crate::export::exif_block(meta.as_ref()).map_err(|e| bad(cmd, e))?;
     let xmp = linked_xmp(s, id, seed);
     if depth == 32 {
         // 32-bit float TIFF is linear light (as an editor's float files are): rendered through
@@ -787,7 +787,7 @@ fn linked_png(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, de
     let r = render16(s, id, space, cmd)?;
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(cmd, "no photo"))?;
     let meta = crate::export::export_metadata(&ph, &s.catalog, &crate::export::ExportOptions::default());
-    let exif = meta.as_ref().map(lcc_meta::write_exif);
+    let exif = crate::export::exif_block(meta.as_ref()).map_err(|e| bad(cmd, e))?;
     let xmp = linked_xmp(s, id, seed);
     let profile = r.icc.clone().unwrap_or_else(|| lcc_codecs::icc::write_named(crate::export::named_space(space)));
     let em = lcc_codecs::EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: None };

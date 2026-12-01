@@ -208,14 +208,18 @@ keeps its default colour, and a photo already on an imported `.dcp` keeps it. Li
 the app's latest rendering process, and photos already in the library keep theirs
 ([process-versions.md](process-versions.md)). When a recovery archive is saved, it retains source settings/history/snapshots
 and original smart-collection rules. Smart collections become smart albums when every rule has an exact equivalent: rating, pick
-flag, color label, has-adjustments, ISO, focal length and aperture comparisons; text rules on
-keywords, filename, camera, lens, title, caption, creator, copyright, location fields and file
+flag, color label (the five colours Lightroom stores as 1–5, and none), label text (the standard names Red to Purple, empty, not empty), has-edits, cropped, has snapshots (versions a person saved), has smart preview, has-GPS, flash fired / not fired, treatment, aspect ratio, copyright status
+(copyrighted), ISO, focal length, aperture and shutter speed comparisons (Lightroom stores shutter speed as log2 of 1/seconds,
+so the comparisons flip), cropped long edge, short edge and megapixels; text rules on
+keywords, filename, camera, camera serial number, lens, title, caption, alt text, creator, copyright, sublocation
+(Lightroom's `location`), city, state, country, folder (contains words only: Lightroom's value is the folder name and ours
+is the whole path), extended description, any searchable text, searchable IPTC and EXIF text (over a fixed list of fields: camera, lens and serial number for EXIF, so an exposure value is not found) and file
 format (contains all / any / none, begins/ends with, is, empty); capture date and edit date
-(`captureTime` / `touchTime`: is, after, before, in range, in / not in the last N hours, days,
+(`captureTime` / `touchTime` / `lastExportTimestamp`, which becomes Last Exported: is, after, before, in range, in / not in the last N hours, days,
 weeks, months or years; is today, yesterday, in this week (Monday to Sunday), month or year); collection-name rules (contains all / any, begins/ends with, is), which
 become "in album" rules for the collections imported with it whose names match (resolved at import:
 a collection made later isn't picked up by name); and nested match-all / any /
-none groups. Any other rule (metadata status, …) keeps the collection as a
+none groups. Any other rule (has adjustments, which means differing from the camera default and not has edits; flash with no recorded state; custom label colours and label text that isn't a standard name; uncropped and cropped width and height; likes and comments; AI, mask and other develop states; job identifier, metadata status, plug-in metadata, DNG fast-load data, …) keeps the collection as a
 regular album with its current membership, and the report names the rule. On reimport an album keeps
 its kind: an existing smart album keeps its current (possibly edited) rules, and a regular album
 made by an earlier import stays regular and gains new members, with a warning (delete it and

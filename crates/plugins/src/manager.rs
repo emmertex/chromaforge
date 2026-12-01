@@ -1201,6 +1201,21 @@ impl Manager {
         self.install_plugin(plugin, bytes, grant, allow_downgrade, by_user, false, &SignerAnswer::None)
     }
 
+    /// `path` is where plug-in `id` is written: refuses when a module with another id is there. A
+    /// file that can't be read as a module is no one's, and is replaced as before.
+    fn check_file_free(&self, path: &Path, id: &str) -> Result<()> {
+        let Ok(bytes) = read_module(path, &self.limits) else { return Ok(()) };
+        let Ok(found) = Plugin::inspect(&bytes, self.limits.clone(), false) else { return Ok(()) };
+        let other = found.manifest.id;
+        if other != id {
+            return Err(Error::Io(format!(
+                "{} holds the plug-in {other:?}, not {id:?}; installing would replace it. Remove that module first (plugin.uninstall {{file}}) or rename it",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// `rollback`: going back to the version kept ([`Manager::rollback`]): it keeps no version to
     /// go back to, logs the rollback, and pins that version's signer (the user had installed it).
     #[allow(clippy::too_many_arguments)]
@@ -1228,6 +1243,11 @@ impl Manager {
             return Err(Error::Downgrade { installed: installed.clone(), new });
         }
         let id = plugin.id().to_string();
+        // before anything is written: a module copied in under this file name holds another id, and
+        // the write would replace it while it is loaded
+        if let Some(dir) = &self.dir {
+            self.check_file_free(&dir.join(format!("{id}.wasm")), &id)?;
+        }
         // before anything is written: a file not signed by the pinned key needs the user's yes
         let old_pin = self.pin(&id);
         let pin = decide_pin(&plugin.manifest().name, old_pin.as_ref(), plugin.signature(), signer, rollback)?;
