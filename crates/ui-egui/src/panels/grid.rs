@@ -522,6 +522,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
             }
         }
     }
+    // On This Day: its day controls, in every layout
+    crate::memories_bar::show(app, ui);
     super::chips::show(app, ui, &chips);
     crate::libtools::end_stroke(app, ui);
     crate::libtools::painter_bar(app, ui);
@@ -558,10 +560,13 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let square = app.ui.view == ViewMode::SquareGrid;
     let target = app.ui.thumb_size.min(thumb_max(app));
     let avail_w = ui.available_width() - 8.0;
-    let by = resolve_group(app.session.sort.group, target);
+    // (the view puts the most recent year first there, whatever the sort)
+    let memories = app.session.source == lcc_engine::LibrarySource::Memories;
+    let by = if memories { lcc_catalog::GroupBy::Year } else { resolve_group(app.session.sort.group, target) };
     let group_key = match app.session.source {
         lcc_engine::LibrarySource::RecentlyDeleted => None,
         lcc_engine::LibrarySource::RecentlyAdded => Some(SortKey::ImportDate),
+        _ if memories => Some(SortKey::CaptureDate),
         _ => Some(app.session.sort.key),
     };
     let runs_key = (generation, group_key, by);

@@ -2463,6 +2463,15 @@ impl Session {
                     _ => a.cmp(b),
                 });
             }
+            if self.source == LibrarySource::Memories {
+                // the most recent year first, whatever the sort chosen (the grid groups by year; its
+                // headers are the grid's own too, so the sort itself is left as it was for other views)
+                let (cat, sort) = (&self.catalog, lcc_catalog::Sort { ascending: true, ..self.sort });
+                visible.sort_by(|a, b| match (cat.photo(*a), cat.photo(*b)) {
+                    (Some(x), Some(y)) => y.captured.cmp(&x.captured).then_with(|| sort.order(x, y)),
+                    _ => a.cmp(b),
+                });
+            }
             if self.source == LibrarySource::Missing {
                 // only the photos the query kept (library photos, not Local browse records) are checked
                 let (cat, avail) = (&self.catalog, &self.media.availability);
@@ -2566,9 +2575,7 @@ impl Session {
     pub(crate) fn view_filter(&self, source: LibrarySource, base: &Filter) -> Filter {
         let mut f = source.to_filter(base, &self.catalog);
         if source == LibrarySource::Memories {
-            f.capture_month_day = Some(self.memories_day.clone());
-            let year = (self.clock)().get(..4).and_then(|year| year.parse::<i32>().ok()).unwrap_or(i32::MIN);
-            f.capture_before_year = Some(year);
+            self.apply_memories(&mut f);
         }
         if source == LibrarySource::Folder {
             // no folder chosen: nothing (an empty path matches nothing)
@@ -2666,7 +2673,8 @@ impl Session {
 
     /// What tells one source's total from another's (the catalog's revision and the source's rules aside).
     fn total_key(&self) -> String {
-        format!("{:?}|{:?}|{:?}|{}", self.source, self.browse, self.library_folder, self.folder_subfolders)
+        // the day tells one Memories view from another (the year it cuts off at moves with the clock)
+        format!("{:?}|{:?}|{:?}|{}|{}", self.source, self.browse, self.library_folder, self.folder_subfolders, self.memories_day)
     }
 
     /// Photos in the current source (folder, album, …) before the filter bar and search narrow
@@ -2715,7 +2723,7 @@ impl Session {
         lcc_catalog::rules::set_now(Some(now.clone()));
         let f = self.view_filter(self.source, &Filter::default());
         let tally = lcc_catalog::tally::FilterTally::of(&self.catalog, &f);
-        let minute = filter_depends_on_clock(&f, &self.catalog).then(|| clock_minute(&now).to_owned());
+        let minute = (self.source == LibrarySource::Memories || filter_depends_on_clock(&f, &self.catalog)).then(|| clock_minute(&now).to_owned());
         self.total_counted += 1;
         let n = tally.len();
         self.total = Some(SourceTotal { key, tally, minute });
@@ -2750,6 +2758,13 @@ impl Session {
     /// The selected month/day (`MM-DD`) of the Memories source.
     pub fn memories_day(&self) -> &str {
         &self.memories_day
+    }
+
+    /// What a filter asks to be the Memories view: its day, and captures from earlier years than this one.
+    pub(crate) fn apply_memories(&self, f: &mut Filter) {
+        f.capture_month_day = Some(self.memories_day.clone());
+        let year = (self.clock)().get(..4).and_then(|year| year.parse::<i32>().ok()).unwrap_or(i32::MIN);
+        f.capture_before_year = Some(year);
     }
 
     pub(crate) fn source_key(&self) -> String {

@@ -58,6 +58,8 @@ fn without(field: &str, f: &Filter) -> Filter {
             f.date = None;
             f.date_from = None;
             f.date_to = None;
+            f.capture_month_day = None;
+            f.capture_before_year = None;
         }
         // the fields picked through `Filter::facets` only; the search text (`iso:>800`) stays
         _ => {}
