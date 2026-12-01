@@ -705,17 +705,23 @@ fn blend_curves(b: &[(f64, f64)], p: &[(f64, f64)], t: f64) -> Value {
 /// Apply a partial settings object with an amount (1.0 = 100 %; blending rules: [`scale_patch`]).
 /// Out-of-range values are clamped through the control specs, as every merge does
 /// ([`DevelopSettings::merged`]).
-/// At 0 % nothing changes; at 100 % the partial is merged as it is.
+/// At 0 % nothing changes; at 100 % the partial is merged as it is. A partial the merge rejects
+/// leaves `s` as it was; callers that must tell the user use [`try_apply_partial`].
 pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> DevelopSettings {
+    try_apply_partial(s, partial, amount).unwrap_or_else(|_| s.clone())
+}
+
+/// [`apply_partial`], with a rejected merge returned as the error instead of `s` unchanged.
+pub fn try_apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Result<DevelopSettings, serde_json::Error> {
     if amount <= 0.0 {
-        return s.clone();
+        return Ok(s.clone());
     }
     // (a map named without an amount comes at 100 %, which the strength then blends: `DevelopSettings::merged`)
     let partial = crate::vignetting_calibration::complete_partial(partial);
     let partial = partial.as_ref();
     let patch = if (amount - 1.0).abs() < 1e-9 { Cow::Borrowed(partial) } else { Cow::Owned(scale_patch(&blend_base(s), partial, amount)) };
     // (a white balance without a scale keeps its old meaning: `DevelopSettings::merged`)
-    s.merged(&patch).unwrap_or_else(|_| s.clone())
+    s.merged(&patch)
 }
 
 /// `s` as the base a partial's numbers blend from: every group written out, also the ones
@@ -1337,5 +1343,19 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), 3, "{:?}", out.masks);
+    }
+
+    /// A partial the merge rejects is an error from `try_apply_partial`, so a caller can say so; `apply_partial` keeps
+    /// its old contract and returns the settings unchanged. At 0 % nothing is merged, so nothing can be rejected.
+    #[test]
+    fn a_rejected_partial_is_an_error_not_a_silent_no_op() {
+        let s = DevelopSettings::default();
+        let bad = json!({"light": {"exposure": "bright"}});
+        assert!(try_apply_partial(&s, &bad, 1.0).is_err(), "a text exposure should be rejected");
+        assert!(try_apply_partial(&s, &bad, 0.5).is_err(), "also when blended");
+        assert_eq!(try_apply_partial(&s, &bad, 0.0).ok(), Some(s.clone()), "0 % merges nothing");
+        assert_eq!(apply_partial(&s, &bad, 1.0), s, "the infallible form still returns the settings unchanged");
+        let good = try_apply_partial(&s, &json!({"light": {"exposure": 0.5}}), 1.0).unwrap();
+        assert_eq!(good.light.exposure, 0.5);
     }
 }
