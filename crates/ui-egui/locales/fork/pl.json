@@ -1006,6 +1006,8 @@
   "Drop a .wasm file here to install it": "Upuść tu plik .wasm, aby go zainstalować",
   "Drop to install the plug-in": "Upuść, aby zainstalować wtyczkę",
   "Duplicate Collection": "Duplikuj kolekcję",
+  "Duplicate Collection Set": "Duplikuj zestaw kolekcji",
+  "Duplicate Smart Collection": "Duplikuj kolekcję inteligentną",
   "Duplicates": "Duplikaty",
   "Duration": "Czas trwania",
   "Duration (seconds)": "Czas trwania (sekundy)",

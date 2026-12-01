@@ -937,6 +937,8 @@
   "Drop a .wasm file here to install it": "Rilascia qui un file .wasm per installarlo",
   "Drop to install the plug-in": "Rilascia per installare il plug-in",
   "Duplicate Collection": "Duplica raccolta",
+  "Duplicate Collection Set": "Duplica gruppo di raccolte",
+  "Duplicate Smart Collection": "Duplica raccolta smart",
   "Duplicates": "Duplicati",
   "Duration (seconds)": "Durata (secondi)",
   "Dust, hairs and scratches block infrared light. Check the Infrared or Mask view, then switch it on.": "Polvere, peli e graffi bloccano la luce infrarossa. Controlla la vista Infrarossi o Maschera, poi attivala.",

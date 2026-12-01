@@ -897,6 +897,8 @@
   "Drop a .wasm file here to install it": "Déposez ici un fichier .wasm pour l’installer",
   "Drop to install the plug-in": "Déposer pour installer le module externe",
   "Duplicate Collection": "Dupliquer la collection",
+  "Duplicate Collection Set": "Dupliquer l’ensemble de collections",
+  "Duplicate Smart Collection": "Dupliquer la collection dynamique",
   "Duplicates": "Doublons",
   "Duration": "Durée",
   "Duration (seconds)": "Durée (secondes)",
