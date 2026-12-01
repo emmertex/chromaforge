@@ -667,6 +667,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         // the content's background comes before the cells and headers, which sit above it, so only a
         // click on empty space reaches it
         let (area, area_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::click());
+        // named for screen readers (and the accessibility test): it is the grid itself
+        area_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, crate::i18n::tr("Grid")));
         empty_click = area_resp.clicked();
         let origin = area.min;
         app.grid_scroll = Some(viewport.top());
