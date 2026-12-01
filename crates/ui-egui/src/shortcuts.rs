@@ -1312,6 +1312,20 @@ mod tests {
     }
 
     #[test]
+    fn after_select_none_the_up_arrow_takes_the_first_photo_of_the_view() {
+        let mut h = library();
+        // a photo well down the view, so a step up from it (the old behaviour) would not land on the first
+        let vis = h.app.session.visible_cloned();
+        let (first, active) = (vis[0], vis[vis.len() - 1]);
+        h.app.session.execute("library.select", &json!({"ids": [active.0], "active": active.0})).unwrap();
+        select_none_chord(&mut h);
+        let r = h.request("ui.key", json!({"key": "up"}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(first), "↑ after Cmd+D starts from the first photo (F-66C0)");
+        assert_eq!(h.app.session.selection.ids, vec![first]);
+    }
+
+    #[test]
     fn select_none_is_listed_as_cmd_d_in_the_classic_set() {
         super::set_active(super::KeymapSet::Classic);
         let h = library();
