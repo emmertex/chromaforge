@@ -1,6 +1,6 @@
 # Licence status
 
-Snapshot: 2026-11-30, after the GPL conversion. Source of truth: each crate's
+Snapshot: 2026-12-01, after the GPL conversion. Source of truth: each crate's
 `Cargo.toml`, `NOTICE`, `LICENSE*`, and the per-file notices named below. This
 document is an inventory, not legal advice.
 
@@ -17,6 +17,12 @@ document is an inventory, not legal advice.
 - A crate's manifest licence is **package-level**. An adopted file can still be
   under its original licence, named in `NOTICE` or its file header. That is why
   some entries below are marked **ambiguous**.
+
+## Contributor consent
+
+- @Kaan88: I consent to licensing my own original contributions to Chromaforge
+  under the GNU General Public License, version 3 or any later version
+  (GPL-3.0-or-later).
 
 ## Workspace crates
 
