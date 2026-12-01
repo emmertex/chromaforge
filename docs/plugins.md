@@ -181,7 +181,8 @@ keychain is locked; unlock it and try again", "unlock the encrypted key file wit
 (Settings → Connections)"). Every value a plug-in reads or keeps (and every value the user types for
 it) is hidden in its log as `[secret]` for the rest of the session, in the lines it logs and in the
 error a call ends with. Removing a plug-in with its data deletes the secrets of its `secret`
-settings; `keepData` keeps them.
+settings; `keepData` keeps them. A secret kept under a name of the plug-in's own stays in the store
+after removal: delete it (`secrets.delete`) when it is no longer needed.
 
 The SDK wraps them: `host::secret(name)` → `Option<String>`, `host::secret_set(name, value)`,
 `host::secret_delete(name)`; and `host::chosen_folder(key)` / `host::chosen_host(key)` read a
@@ -571,8 +572,8 @@ synced to disk, then put in place in one rename.
 **`fs.copy`** copies a file of any size without passing its bytes through the plug-in. The copy
 goes through the app's I/O scheduler with its own imports (a drive that stops responding fails the
 copy instead of hanging it), is synced, then read back and checked: against `expectHash` when
-given (a photo's `contentHash`, 32 hex digits, so the copy is checked against the photo as it was
-imported), else against the source byte for byte. Without `overwrite` (the default) a file already
+given (a photo's `content_hash` from `photo.inspect`, 32 hex digits, so the copy is checked against
+the photo as it was imported), else against the source byte for byte. Without `overwrite` (the default) a file already
 at `to` fails the call and is never touched; with it, the copy is made beside `to` and renamed over
 it only once verified. A failed copy leaves nothing at `to`. The time a copy takes does not count
 against the call's wall-clock budget ([Limits](#limits)), so one call can copy a large raw or a
@@ -695,7 +696,7 @@ section is always true, and only then.
 
 ## Writing one in Rust
 
-The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Nine examples, each a complete plug-in:
+The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Ten examples, each a complete plug-in:
 
 | Example | Shows |
 |---|---|
@@ -707,6 +708,7 @@ The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Nine examples, each a complete
 | `sdk/examples/import-tools` | **the import hooks** (`requires: ["beforeImport", "afterImport", "libraryRemove", "settings"]`): *beforeImport* replaces a file with a twin of another extension (the host checks the twin) or skips it, by the rule its settings set; *afterImport* tags each imported photo with its import date in the plug-in's namespace; *Remove from Library…* moves the selection to Recently Deleted with `library.remove` |
 | `sdk/examples/keyword-picker` | **settings, remembered values and a prepare step** (`requires: ["settings"]`): *Apply Keyword…* adds (or, with a switch that is never remembered, removes) one keyword on the selected photos, picked from the keywords in use. Its prepare step offers the keywords used on at least *n* photos (a setting), most used first or A to Z (another), runs at once when only one qualifies and explains when none does |
 | `sdk/examples/job-tools` | **a job** (`requires: ["jobs"]`): *Check Photos* works through the selected photos ten per call on a worker, reads each from the catalog, counts it done or failed (`job::item_done`, `job::item_failed`), shows the photo it is on (`job::detail`) and its progress, goes on with `job::continue_with(next)`, and stops cleanly when the row's ✕ is clicked (`job::cancelled`) |
+| `sdk/examples/archive-tools` | **large files, folder and host settings, secrets** (`requires: ["settings", "fsFiles", "folderSettings", "secrets"]`): its manifest names no folder or server; the user picks a photos folder, an archive folder, a server and an API token on its Settings tab. *Copy to Archive* checks the free space (`host::free_space`), makes year folders (`host::mkdir`), skips what is archived at the same size (`host::stat`), copies each original with `host::copy` checked against the photo's `content_hash`, keeps the previous index (`host::rename`) and writes the new one in pieces (`host::write_begin` / `write_chunk` / `write_end`); *Verify Archive* reads the index back in 64 KiB ranges (`host::read`) and checks each file; *Server Status* reads the token (`host::secret`) and keeps a session of its own (`host::secret_set`), which its log shows as `[secret]`; *Forget Session* deletes it (`host::secret_delete`) |
 | `sdk/examples/custom-fields` | **custom metadata fields** Client / Job / Usage (editable in the Metadata panel) and Delivered (read-only), a *Set Job Fields…* command for the selection, an export hook that marks exported photos delivered, and a metadata provider that suggests the client as a keyword |
 
 ```sh
@@ -1177,6 +1179,11 @@ the app's log.
 `plugin.metadataFields {id?}`, `plugin.setField {plugin, field, value, id?}`,
 `plugin.setUpdateCheck {id, on}`, `plugin.checkUpdates {id?, due?}`, `plugin.update {id, acceptUndeclared?}`.
 
+`plugin.settings` gives a `secret` setting only as `{stored}` (and `storeError` when the secret
+store can't answer), never its value; `plugin.setSettings` can clear a `folder` or `host` setting
+(`null`) but not choose one, and refuses a `secret` setting; `plugin.revoke` of a chosen folder or
+host clears that setting ([Folder, host and secret settings](#folder-host-and-secret-settings)).
+
 The update commands ([Updates](#updates)): `plugin.setUpdateCheck` turns a plug-in's check on or
 off. `plugin.checkUpdates` checks plug-in `id` now (an error when it can't have checks), or without
 `id` every plug-in whose check is on; with `due: true` only those whose last check is a day old
@@ -1224,8 +1231,8 @@ groups the installed version doesn't have, and `missing`, the host features this
 `filter`) and, when the module named one, `id`, and `skipped` counts the modules past the most the
 folder loads.
 
-`plugin.uninstall {id}` removes a plug-in, its module, data and settings; with `keepData: true`
-its data and settings stay (and its version to go back to), for a later install of the same id,
+`plugin.uninstall {id}` removes a plug-in, its module, data and settings (and the secrets of its
+`secret` settings); with `keepData: true` its data, settings and secrets stay (and its version to go back to), for a later install of the same id,
 and a call still running can't write its settings back. Its grant goes either way. A pixel filter module the filter loader refuses
 gives the loader's error, not the plug-in host's. `plugin.enable` refuses a pixel filter: filters can't be turned off,
 only removed.
@@ -1242,7 +1249,8 @@ right:
   and *Check Now* (a plug-in that can have update checks, [Updates](#updates)) with when the last check ran and the update
   found: its version, note, changelog link and the permission groups its feed says it adds, and
   **Update**, which asks first when the file wants groups the feed didn't declare; and tabs: Settings (when it declares settings), Permissions (each
-  one it may ask for: allowed, denied on a date, not asked yet or refused, with Allow / Revoke), About (description, what it adds, its commands
+  one it may ask for: allowed, denied on a date, not asked yet or refused, with Allow / Revoke; then
+  the folders and hosts chosen in its settings, marked "chosen in Settings", with Revoke), About (description, what it adds, its commands
   to run, where it comes from: Homepage, Source Code with *Report a Problem*, Changelog, Licence; the module's size) and Log.
 - **A pixel filter:** Remove, its stage, whether it measures the photo (the cropped photo or the
   whole one), its base tone, parameters, the module's size and hash, and where it comes from (as a plug-in's About). Filters have no Enabled
@@ -1296,7 +1304,8 @@ is set. That folder holds `marketplace.json` ([Marketplace](#marketplace)), `<id
 {…}}}}`; a file written before namespaces were kept per library is claimed whole by the first
 library opened from a folder, so no value is lost), and `settings/<id>.json` (its settings and
 remembered dialog values: `{"format": 1, "settings": {…}, "dialogs": {"command/<id>" |
-"destination/<id>": {…}}}`; a damaged file reads as empty, says so in the plug-in's log, and is
+"destination/<id>": {…}}}`; a chosen folder is kept as `{path, write}`, a secret never: it is in
+the app's secret store under `plugin:<id>`; a damaged file reads as empty, says so in the plug-in's log, and is
 kept as `<id>.json.bad` when the next save replaces it; an update drops the keys the new version no
 longer declares, and removing the plug-in deletes the file unless its data is kept), and
 `previous/<id>.wasm` and `previous/<id>.json` (the version an update replaced, its settings and its signer,
@@ -1496,13 +1505,16 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
 - Quit Anyway stops a job between calls but doesn't wait for the call then running: the app
   exits, and what that call wrote to its namespace is lost.
 - A plug-in call that has started can't be interrupted (✕ takes effect between plug-ins, and
-  between a job's calls), and one
+  between a job's calls; only a job's `fs.copy` stops at once), and one
   export's hooks run at a time: hooks for an export that ends while the previous ones still run
   are skipped with a message.
 - A chunked write (`fs.writeBegin`) can't span a job's `{continue}` slices: it ends with the call
   that opened it. `fs.copy` copies one file per call, checked only after it is written.
-- Network and filesystem permissions are fixed in the manifest: a WebDAV destination for "any
-  server the user types" isn't possible; the author names the hosts.
+- Beyond the manifest's own roots and hosts, a plug-in reaches only one folder or host per
+  `folder` / `host` setting, the one the user chose: a host setting takes a plain host name (no
+  wildcard, port or scheme), so a server on another port can't be chosen.
+- Removing a plug-in deletes only the secrets kept under its `secret` settings' keys; one it kept
+  under a name of its own stays in the secret store (service `plugin:<id>`) until removed there.
 - An author's update feed is checked only while the Plug-in Manager is open, and its updates
   are installed by the user; only the [marketplace](#marketplace) updates automatically. The
   marketplace's index isn't signed, shows no icons or screenshots, and lists GitHub releases only.
