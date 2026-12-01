@@ -730,3 +730,78 @@ fn hostile_sftp_requests_never_panic() {
     assert!(stray.is_empty(), "{stray:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A host whose printers take everything: it only checks that what reaches it was checked.
+struct AnyPrinter;
+
+impl lcc_plugins::HostApi for AnyPrinter {
+    fn print_printers(&mut self, server: &str) -> Result<serde_json::Value, String> {
+        Ok(json!([{"name": "P", "uri": format!("ipp://{server}/printers/P"), "info": ""}]))
+    }
+    fn print_info(&mut self, t: &lcc_plugins::print::PrintTarget) -> Result<serde_json::Value, lcc_plugins::print::PrintFailure> {
+        if t.host.is_empty() || !lcc_plugins::local_network_host(&t.host) {
+            return Err(lcc_plugins::print::PrintFailure::Failed("unchecked printer".into()));
+        }
+        Ok(json!({"name": "P"}))
+    }
+    fn print_send(
+        &mut self,
+        t: &lcc_plugins::print::PrintTarget,
+        job: &lcc_plugins::print::PrintJob,
+    ) -> Result<serde_json::Value, lcc_plugins::print::PrintFailure> {
+        if t.host.is_empty() || job.document.is_empty() || !(1..=999).contains(&job.copies) {
+            return Err(lcc_plugins::print::PrintFailure::Failed("unchecked job".into()));
+        }
+        Ok(json!({"job": 1, "warnings": []}))
+    }
+    fn print_status(&mut self, _: &lcc_plugins::print::PrintTarget, job: i32) -> Result<serde_json::Value, lcc_plugins::print::PrintFailure> {
+        if job <= 0 {
+            return Err(lcc_plugins::print::PrintFailure::Failed("unchecked job number".into()));
+        }
+        Ok(json!({"job": job, "state": "completed"}))
+    }
+}
+
+/// Hostile `print.*` requests (mutated printers, servers, files, formats, copies, names and
+/// options) are errors or reach the host checked, never a panic.
+#[test]
+fn hostile_print_requests_never_panic() {
+    let root = std::env::temp_dir().join(format!("lcc-plugins-robust-print-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("a.pdf"), b"%PDF-1.7\n").unwrap();
+    std::fs::write(root.join("b.jpg"), b"\xFF\xD8\xFF\xE0").unwrap();
+    let r = root.display().to_string();
+    let pdf = root.join("a.pdf").display().to_string();
+    let jpg = root.join("b.jpg").display().to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["print"],
+        "permissions": {"print": true, "fs": [{"path": r, "write": false}]},
+        "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let seeds: Vec<String> = [
+        json!({"method": "print.printers", "params": {"server": "localhost:631"}}),
+        json!({"method": "print.info", "params": {"printer": "ipps://[fe80::1]:631/ipp/print"}}),
+        json!({"method": "print.send", "params": {"printer": "ipp://printer.local/ipp/print", "file": pdf, "copies": 3, "name": "x",
+            "options": {"mediaType": "photographic-glossy", "printQuality": "high", "sides": "one-sided"}}}),
+        json!({"method": "print.send", "params": {"printer": "ipp://192.168.1.9/", "file": jpg, "format": "jpeg"}}),
+        json!({"method": "print.status", "params": {"printer": "ipp://10.0.0.2/x", "job": 7}}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect();
+    let seeds: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    lcc_fuzzkit::run_json("plugins.print", &seeds, 300, |req| {
+        if req.len() > 4000 {
+            return;
+        }
+        let mut m = Manager::in_memory();
+        m.set_limits(limits());
+        let grant: Permissions = serde_json::from_value(json!({"print": true, "fs": [{"path": r, "write": false}]})).unwrap();
+        if m.install_bytes_by_user(&forwarding(&manifest, req), Some(grant), false).is_err() {
+            return;
+        }
+        let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut AnyPrinter);
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}

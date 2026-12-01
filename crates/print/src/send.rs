@@ -208,6 +208,47 @@ pub fn send_to_system_printer(
     Ok(Sent { format: "windows-spooler".into(), jobs: Vec::new(), pages: printed.pages, copies, state: None, warnings })
 }
 
+/// A ready-made document sent with [`submit_document`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Submitted {
+    /// The printer's job id (0 when it gave none).
+    pub job: i32,
+    /// Options the printer doesn't offer (left to its default), or that it couldn't be asked.
+    pub warnings: Vec<String>,
+}
+
+/// Prints a ready-made document (`ticket.format`: `application/pdf` or `image/jpeg`) on the IPP
+/// printer at `uri`, as it is: no rendering. The printer is asked first which formats and options
+/// it takes: a format it lists as not taken is an error, an option it doesn't offer is left to its
+/// default with a warning, and a printer that can't be asked is sent the document anyway (with a
+/// warning), except for a certificate it doesn't trust, which stops it. `pins`: certificate
+/// fingerprints trusted for these requests only ([`ipp::send_pinned`]).
+pub fn submit_document(uri: &str, ticket: &ipp::JobTicket<'_>, document: &[u8], pins: &[String]) -> Result<Submitted> {
+    ipp::IppUri::parse(uri)?;
+    if document.is_empty() {
+        return Err(PrintError::Invalid("the document is empty".into()));
+    }
+    let mut warnings = Vec::new();
+    let driver = match ipp::printer_info_pinned(uri, pins) {
+        Ok(info) => {
+            if !info.formats.is_empty() && !info.accepts(ticket.format) {
+                return Err(PrintError::Ipp(format!("the printer doesn't take {} (it takes: {})", ticket.format, info.formats.join(", "))));
+            }
+            let (d, w) = ticket.driver.supported_by(&info.options);
+            warnings.extend(w);
+            d
+        }
+        Err(e @ PrintError::UntrustedCertificate { .. }) => return Err(e),
+        Err(e) => {
+            warnings.push(format!("could not ask the printer for its formats and options ({e}); sent as asked"));
+            ticket.driver.clone()
+        }
+    };
+    let t = ipp::JobTicket { driver: &driver, copies: ticket.copies.clamp(1, 999), ..*ticket };
+    let job = ipp::print_job_pinned(uri, &t, document, pins)?;
+    Ok(Submitted { job, warnings })
+}
+
 /// Polls the job state until it is final or `wait` passes; `None` when the printer won't say.
 fn follow(uri: &str, user: &str, id: i32, wait: Duration, poll: Duration) -> Option<JobState> {
     let until = Instant::now() + wait;

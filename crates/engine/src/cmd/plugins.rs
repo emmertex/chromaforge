@@ -227,6 +227,22 @@ impl HostApi for SessionHost<'_> {
     fn sftp_server(&mut self, name: &str) -> std::result::Result<lcc_plugins::sftp::SavedServer, String> {
         super::plugin_sftp::saved(self.0, name)
     }
+    fn print_printers(&mut self, server: &str) -> std::result::Result<Value, String> {
+        super::plugin_print::printers(server)
+    }
+    fn print_info(&mut self, printer: &lcc_plugins::print::PrintTarget) -> std::result::Result<Value, lcc_plugins::print::PrintFailure> {
+        super::plugin_print::info(printer)
+    }
+    fn print_send(
+        &mut self,
+        printer: &lcc_plugins::print::PrintTarget,
+        job: &lcc_plugins::print::PrintJob,
+    ) -> std::result::Result<Value, lcc_plugins::print::PrintFailure> {
+        super::plugin_print::send(printer, job)
+    }
+    fn print_status(&mut self, printer: &lcc_plugins::print::PrintTarget, job: i32) -> std::result::Result<Value, lcc_plugins::print::PrintFailure> {
+        super::plugin_print::status(printer, job)
+    }
 }
 
 pub(crate) fn plugin_err(cmd: &str, e: lcc_plugins::Error) -> crate::EngineError {
@@ -2109,6 +2125,23 @@ impl HostApi for RelayHost {
     fn sftp_server(&mut self, name: &str) -> std::result::Result<lcc_plugins::sftp::SavedServer, String> {
         sftp_server_via(name, |m, p| self.ask(m, p))
     }
+    /// Here, on a worker: the network needs no session.
+    fn print_printers(&mut self, server: &str) -> std::result::Result<Value, String> {
+        super::plugin_print::printers(server)
+    }
+    fn print_info(&mut self, printer: &lcc_plugins::print::PrintTarget) -> std::result::Result<Value, lcc_plugins::print::PrintFailure> {
+        super::plugin_print::info(printer)
+    }
+    fn print_send(
+        &mut self,
+        printer: &lcc_plugins::print::PrintTarget,
+        job: &lcc_plugins::print::PrintJob,
+    ) -> std::result::Result<Value, lcc_plugins::print::PrintFailure> {
+        super::plugin_print::send(printer, job)
+    }
+    fn print_status(&mut self, printer: &lcc_plugins::print::PrintTarget, job: i32) -> std::result::Result<Value, lcc_plugins::print::PrintFailure> {
+        super::plugin_print::status(printer, job)
+    }
 }
 
 /// A host for plug-in calls of session `s` on a worker, and where its requests arrive for the
@@ -2206,6 +2239,22 @@ impl HostApi for HookSession<'_> {
     }
     fn sftp_server(&mut self, name: &str) -> std::result::Result<lcc_plugins::sftp::SavedServer, String> {
         self.0.sftp_server(name)
+    }
+    fn print_printers(&mut self, server: &str) -> std::result::Result<Value, String> {
+        self.0.print_printers(server)
+    }
+    fn print_info(&mut self, printer: &lcc_plugins::print::PrintTarget) -> std::result::Result<Value, lcc_plugins::print::PrintFailure> {
+        self.0.print_info(printer)
+    }
+    fn print_send(
+        &mut self,
+        printer: &lcc_plugins::print::PrintTarget,
+        job: &lcc_plugins::print::PrintJob,
+    ) -> std::result::Result<Value, lcc_plugins::print::PrintFailure> {
+        self.0.print_send(printer, job)
+    }
+    fn print_status(&mut self, printer: &lcc_plugins::print::PrintTarget, job: i32) -> std::result::Result<Value, lcc_plugins::print::PrintFailure> {
+        self.0.print_status(printer, job)
     }
 }
 
@@ -2419,7 +2468,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "plugin.update", "Update Plug-in", [], None, "{id, acceptUndeclared?: bool = false}: downloads the version the last check found (plugin.list → updates.offer) and installs it as plugin.install does (its grant kept, cut back to what it asks for; new permissions not granted; the version replaced kept for plugin.rollback). Refused, installing nothing: no update found, one needing host features this version lacks, a file over the install size limit, whose SHA-256 isn't the feed's, that isn't stamped, is another plug-in or version than offered, or isn't signed by the pinned author key. A file whose manifest asks for permission groups the feed didn't declare installs nothing and gives {updated: false, reason, undeclared: [groups], requests: [{group, value?}]: what it asks for that the installed version doesn't}, until called again with acceptUndeclared: true. It waits for the download (at most 5 minutes); the Plug-in Manager runs it on a worker → {updated: true, plugin}", always, update),
         cmd!(query "plugin.enable", "Enable Plug-in", [], None, "{id, enabled?: bool = true}", always, enable),
         cmd!(query "plugin.grant", "Set Plug-in Permissions", [], None, "{id, grant}: replaces the grant with one that may repeat or leave out what is granted (revoking what it leaves out), never add to it: a permission, host, folder (or its write), program or wider program entry the plug-in doesn't have is an error and changes nothing. Only the user allows, when the plug-in asks or in the Plug-in Manager → granted", always, set_grant),
-        cmd!(query "plugin.revoke", "Revoke Plug-in Permission", [], None, "{id, group: catalog|metadataWrite|libraryAdd|libraryRemove|libraryImport|pixels|crop|virtualCopy|secrets|network|fs|programs|certificate|sftp|hostKey, value?: the host, folder or program id, a trusted certificate as \"<host> <SHA-256 fingerprint>\" or a trusted SSH host key as \"<host>:<port> SHA256:…\" (none: all of the group)}: takes back one permission (a certificate or host key: the trust in it); the plug-in may ask for it again. A folder or host chosen in one of its settings is cleared there → granted", always, revoke),
+        cmd!(query "plugin.revoke", "Revoke Plug-in Permission", [], None, "{id, group: catalog|metadataWrite|libraryAdd|libraryRemove|libraryImport|pixels|crop|virtualCopy|secrets|print|network|fs|programs|certificate|sftp|hostKey, value?: the host, folder or program id, a trusted certificate as \"<host> <SHA-256 fingerprint>\" or a trusted SSH host key as \"<host>:<port> SHA256:…\" (none: all of the group)}: takes back one permission (a certificate or host key: the trust in it); the plug-in may ask for it again. A folder or host chosen in one of its settings is cleared there → granted", always, revoke),
         cmd!(query "plugin.picture", "Plug-in Picture", [], None, "{id, picture?: header|icon (header), theme?: dark|light (dark)}: a plug-in's or pixel filter's own picture: its header for that interface theme, or its icon (the manifest's `header` and `icon`) → {svg: SVG text | null}", always, picture),
         cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [lines]", always, log),
         cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),

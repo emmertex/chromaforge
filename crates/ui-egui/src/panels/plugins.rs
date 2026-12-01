@@ -1656,7 +1656,7 @@ enum Row {
 fn permission_rows(req: &Value) -> Vec<Row> {
     let mut v = Vec::new();
     // (the order `Permissions::requests` gives them in)
-    for k in ["catalog", "metadataWrite", "libraryAdd", "libraryRemove", "libraryImport", "pixels", "crop", "virtualCopy", "secrets"] {
+    for k in ["catalog", "metadataWrite", "libraryAdd", "libraryRemove", "libraryImport", "pixels", "crop", "virtualCopy", "secrets", "print"] {
         if req[k].as_bool() == Some(true) {
             v.push(Row::Flag(k));
         }
@@ -2414,6 +2414,7 @@ pub(super) fn group_label(group: &str) -> String {
         "certificate" => tr("Trust a server's certificate"),
         "sftp" => tr("Transfer files over SFTP"),
         "hostKey" => tr("Trust a server's SSH host key"),
+        "print" => tr("Send files to printers on your network"),
         // a group this version doesn't know: its name as the feed gives it
         _ => return group.to_string(),
     };

@@ -1,5 +1,5 @@
 //! A virtual IPP printer on localhost, for tests and CI: it answers Get-Printer-Attributes,
-//! Print-Job and Get-Job-Attributes like an IPP Everywhere printer and keeps every document it
+//! Print-Job, Get-Job-Attributes and CUPS-Get-Printers (as a CUPS server sharing just it) like an IPP Everywhere printer and keeps every document it
 //! receives, so a whole print (page setup from the printer's paper sizes, job submission, job
 //! state) runs in `cargo test` without CUPS. A real CUPS queue is exercised by the CUPS workflow
 //! (`docs/print.md` → CUPS test printer).
@@ -311,6 +311,19 @@ fn answer(body: &[u8], config: &TestPrinterConfig, uri: &str, jobs: &Mutex<Vec<R
                 attrs: vec![
                     attr(V_ENUM, "job-state", vec![Value::Int(config.final_state)]),
                     attr(V_KEYWORD, "job-state-reasons", vec![text(reason)]),
+                ],
+            });
+            m
+        }
+        OP_CUPS_GET_PRINTERS => {
+            // a CUPS server sharing this one printer
+            let mut m = response(0, id);
+            m.groups.push(Group {
+                tag: TAG_PRINTER,
+                attrs: vec![
+                    attr(V_NAME_WO_LANG, "printer-name", vec![text(&config.name)]),
+                    attr(V_URI, "printer-uri-supported", vec![text(uri)]),
+                    attr(V_TEXT_WO_LANG, "printer-info", vec![text("Virtual test printer")]),
                 ],
             });
             m

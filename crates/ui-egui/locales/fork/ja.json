@@ -3085,6 +3085,7 @@
   "Semantic search: search photos by description": "セマンティック検索：説明で写真を検索",
   "Send Names": "名前を送信",
   "Send Names to Immich": "名前を Immich に送信",
+  "Send files to printers on your network": "ネットワーク上のプリンターにファイルを送信する",
   "Send to Plug-in Destination": "プラグインの書き出し先に送信",
   "Sending names to Immich": "名前を Immich に送信中",
   "Sensor Dust Map": "センサーダストマップ",

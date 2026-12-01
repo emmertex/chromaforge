@@ -624,6 +624,32 @@ fn the_sftp_feature_is_known_and_host_key_grants_round_trip() {
     assert_eq!(lcc_plugins::Group::parse("hostKey"), Some(lcc_plugins::Group::HostKey));
 }
 
+/// `print` is known; a version without it refuses a plug-in that requires it. A grant written
+/// before printing existed reads as before, and one with `print` round-trips (left out when false,
+/// so older versions read new grants too).
+#[test]
+fn the_print_feature_is_known_and_print_grants_round_trip() {
+    let dir = folder("print");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.print", "1.0.0", &["print"], false), None, false).unwrap();
+    assert!(m.get("t.print").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder("print-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.print", "1.0.0", &["print"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["print".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": [], "fs": []})).unwrap();
+    assert!(!old.print);
+    assert!(serde_json::to_value(&old).unwrap().get("print").is_none());
+    let new = Permissions { print: true, certificates: vec![format!("192.168.1.20 {}", "AB:".repeat(31) + "AB")], ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["print"], true);
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("print"), Some(lcc_plugins::Group::Print));
+}
+
 /// A program grant written by an older version (no `hooks`) reads as before and doesn't cover an
 /// entry that asks for `hooks`; one with it round-trips.
 #[test]

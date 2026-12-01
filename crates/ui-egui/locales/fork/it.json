@@ -2997,6 +2997,7 @@
   "Send Names": "Invia nomi",
   "Send Names to Immich": "Invia nomi a Immich",
   "Send a Crop for Generative Fill?": "Inviare un ritaglio per il riempimento generativo?",
+  "Send files to printers on your network": "Inviare file alle stampanti della rete",
   "Send to Plug-in Destination": "Invia alla destinazione del plug-in",
   "Sending names to Immich": "Invio dei nomi a Immich",
   "Sends a crop around the spot to the image service you choose, with your own API key and account. Nothing is sent until you click Generate.": "Invia un ritaglio attorno al punto al servizio di immagini che scegli, con la tua chiave API e il tuo account. Non viene inviato nulla finché non fai clic su Genera.",

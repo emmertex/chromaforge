@@ -126,6 +126,12 @@ pub const HOST_FEATURES: &[&str] = &[
     // user says so (the `hostKey` permission group); one connection is kept for the rest of the call;
     // a build without SFTP answers every call with an error
     "sftp",
+    // `print` in the permissions and the `print.*` host calls: `print.printers` (a CUPS server's
+    // printers), `print.info`, `print.send` (a ready-made PDF or JPEG the plug-in may read, with
+    // copies and the printer's own options) and `print.status`, over IPP to printers on the local
+    // network or a `network` host; an `ipps://` printer's certificate is trusted by the app's list
+    // or, once the user says so, for the plug-in (the `certificate` permission group)
+    "print",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.
@@ -665,6 +671,9 @@ impl Manifest {
         }
         if !self.permissions.sftp.is_empty() && !self.requires.iter().any(|r| r == "sftp") {
             return bad("permissions: `sftp` needs \"sftp\" in `requires`".into());
+        }
+        if self.permissions.print && !self.requires.iter().any(|r| r == "print") {
+            return bad("permissions: `print` needs \"print\" in `requires`".into());
         }
         if self.hooks.job && !self.requires.iter().any(|r| r == "jobSpawn") {
             return bad("hooks: `job` needs \"jobSpawn\" in `requires`".into());

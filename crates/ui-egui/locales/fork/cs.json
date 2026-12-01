@@ -2989,6 +2989,7 @@
   "Send Names": "Odeslat jména",
   "Send Names to Immich": "Odeslat jména do Immich",
   "Send a Crop for Generative Fill?": "Odeslat výřez ke generativní výplni?",
+  "Send files to printers on your network": "Odesílat soubory na tiskárny ve vaší síti",
   "Send to Plug-in Destination": "Odeslat do cíle zásuvného modulu",
   "Sending names to Immich": "Odesílání jmen do Immich",
   "Sends a crop around the spot to the image service you choose, with your own API key and account. Nothing is sent until you click Generate.": "Odešle výřez kolem bodu do obrazové služby, kterou zvolíte, s vaším vlastním klíčem API a účtem. Nic se neodešle, dokud neklepnete na Generovat.",

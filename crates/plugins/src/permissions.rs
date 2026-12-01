@@ -68,8 +68,9 @@ pub struct Permissions {
     /// Server certificates the user trusted for `http.request` (host feature `httpFiles`), each
     /// `"<host> <SHA-256 fingerprint>"` ([`cert_value`]): a server whose certificate no public
     /// authority vouches for (a self-signed home server) is reached when its certificate is one of
-    /// these. Only in a grant: the user trusts one when a call meets it ([`Group::Certificate`]);
-    /// a manifest can't ask for one. Kept while the host is one the manifest may reach.
+    /// these; an `ipps://` printer's too (`print.*`). Only in a grant: the user trusts one when a
+    /// call meets it ([`Group::Certificate`]); a manifest can't ask for one. Kept while the host is
+    /// one the manifest may reach ([`Permissions::may_trust_certificate`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certificates: Vec<String>,
     /// Hosts the plug-in may reach over SFTP (`sftp.*`, host feature `sftp`): `files.example.com`,
@@ -83,6 +84,30 @@ pub struct Permissions {
     /// manifest may reach over SFTP.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_keys: Vec<String>,
+    /// Send ready-made PDF and JPEG files to IPP printers on the local network (or on a host in
+    /// `network`) and ask them about themselves and their jobs (`print.*`, host feature `print`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub print: bool,
+}
+
+/// Whether `host` (lower-case, an IPv6 address without brackets) is on the local network, where a
+/// printer may be reached with the `print` permission alone: `localhost`, a `.local` (mDNS),
+/// `.home.arpa` or `.lan` name, a name without dots, or a loopback, private or link-local address
+/// (IPv4 10/8, 172.16/12, 192.168/16, 169.254/16; IPv6 ::1, fc00::/7, fe80::/10).
+pub fn local_network_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
+        let first = ip.segments().first().copied().unwrap_or(0);
+        return ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80;
+    }
+    let name_ok = !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    // a name of digits and dots that isn't an address (`10.1`) is not a local name
+    name_ok
+        && !h.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && (h == "localhost" || !h.contains('.') || [".localhost", ".local", ".home.arpa", ".lan"].iter().any(|s| h.ends_with(s)))
 }
 
 /// A trusted SSH host key's value, `"<host>:<port> SHA256:<base64>"`, checked and normalized: a
@@ -220,10 +245,16 @@ impl Permissions {
             // an update that widens where a program is found drops the grant
             programs: other.programs.iter().filter(|o| self.programs.iter().any(|p| o.within(p))).cloned().collect(),
             // a manifest asks for none: the user's trust, kept while `other` may reach the host
-            certificates: self.certificates.iter().filter(|c| cert_value(c).is_some_and(|(host, _)| other.allows_host(&host))).cloned().collect(),
+            certificates: self
+                .certificates
+                .iter()
+                .filter(|c| cert_value(c).is_some_and(|(host, _)| other.may_trust_certificate(&host)))
+                .cloned()
+                .collect(),
             sftp: self.sftp.iter().filter(|h| other.sftp.contains(h)).cloned().collect(),
             // as certificates: kept while `other` may reach the host over SFTP
             host_keys: self.host_keys.iter().filter(|k| host_key_value(k).is_some_and(|(host, _, _)| other.allows_sftp(&host))).cloned().collect(),
+            print: self.print && other.print,
         }
     }
 
@@ -244,6 +275,13 @@ impl Permissions {
             && self.certificates.is_empty()
             && self.sftp.is_empty()
             && self.host_keys.is_empty()
+            && !self.print
+    }
+
+    /// Whether the user may trust a server certificate of `host` for the plug-in: a host it may
+    /// reach (`network`), or with `print` a printer on the local network ([`local_network_host`]).
+    pub fn may_trust_certificate(&self, host: &str) -> bool {
+        self.allows_host(host) || (self.print && local_network_host(host))
     }
 
     /// May the plug-in reach `host` over SFTP? Matching ignores ASCII case.
@@ -268,7 +306,7 @@ impl Permissions {
     /// a certificate ([`cert_value`]) of a host it may reach.
     pub fn asks_for(&self, r: &Request) -> bool {
         match (r.group, r.value.as_deref()) {
-            (Group::Certificate, Some(v)) => cert_value(v).is_some_and(|(host, _)| self.allows_host(&host)),
+            (Group::Certificate, Some(v)) => cert_value(v).is_some_and(|(host, _)| self.may_trust_certificate(&host)),
             (Group::Certificate, None) => false,
             (Group::HostKey, Some(v)) => host_key_value(v).is_some_and(|(host, _, _)| self.allows_sftp(&host)),
             (Group::HostKey, None) => false,
@@ -389,11 +427,13 @@ pub enum Group {
     /// An SSH host key the user trusts for `sftp.*` (`"<host>:<port> SHA256:..."`): asked about
     /// when a call meets a server whose key isn't pinned, or changed.
     HostKey,
+    /// Send files to printers (`print.*`).
+    Print,
 }
 
 impl Group {
     /// Every group, in the order the Plug-in Manager lists them.
-    pub const ALL: [Group; 15] = [
+    pub const ALL: [Group; 16] = [
         Group::Catalog,
         Group::MetadataWrite,
         Group::LibraryAdd,
@@ -409,6 +449,7 @@ impl Group {
         Group::Certificate,
         Group::Sftp,
         Group::HostKey,
+        Group::Print,
     ];
 
     /// Its name in manifests, messages and `plugin.revoke` (`metadataWrite`).
@@ -429,6 +470,7 @@ impl Group {
             Group::Certificate => "certificate",
             Group::Sftp => "sftp",
             Group::HostKey => "hostKey",
+            Group::Print => "print",
         }
     }
 
@@ -491,6 +533,7 @@ impl Permissions {
             (self.crop, Group::Crop),
             (self.virtual_copy, Group::VirtualCopy),
             (self.secrets, Group::Secrets),
+            (self.print, Group::Print),
         ];
         let mut out: Vec<Request> = flags.into_iter().filter(|(on, _)| *on).map(|(_, g)| Request::group(g)).collect();
         out.extend(self.network.iter().map(|h| Request::value(Group::Network, h.clone())));
@@ -515,6 +558,7 @@ impl Permissions {
             Group::Crop => self.crop,
             Group::VirtualCopy => self.virtual_copy,
             Group::Secrets => self.secrets,
+            Group::Print => self.print,
             Group::Network => v.map_or(!self.network.is_empty(), |v| self.network.iter().any(|h| h == v)),
             Group::Fs => v.map_or(!self.fs.is_empty(), |v| self.fs.iter().any(|f| f.path == v)),
             Group::Programs => v.map_or(!self.programs.is_empty(), |v| self.programs.iter().any(|p| p.id == v)),
@@ -545,12 +589,13 @@ impl Permissions {
             Group::Crop => out.crop = requested.crop,
             Group::VirtualCopy => out.virtual_copy = requested.virtual_copy,
             Group::Secrets => out.secrets = requested.secrets,
+            Group::Print => out.print = requested.print,
             Group::Network => out.network.extend(requested.network.iter().filter(|h| v.is_none_or(|v| *h == v)).cloned()),
             Group::Fs => out.fs.extend(requested.fs.iter().filter(|f| v.is_none_or(|v| f.path == v)).cloned()),
             Group::Programs => out.programs.extend(requested.programs.iter().filter(|p| v.is_none_or(|v| p.id == v)).cloned()),
             // the user's trust in one server's certificate, for a host the manifest may reach
             Group::Certificate => {
-                if let Some((host, fp)) = v.and_then(cert_value).filter(|(host, _)| requested.allows_host(host)) {
+                if let Some((host, fp)) = v.and_then(cert_value).filter(|(host, _)| requested.may_trust_certificate(host)) {
                     out.certificates.push(format!("{host} {fp}"));
                 }
             }
@@ -579,6 +624,7 @@ impl Permissions {
             Group::Crop => out.crop = false,
             Group::VirtualCopy => out.virtual_copy = false,
             Group::Secrets => out.secrets = false,
+            Group::Print => out.print = false,
             Group::Network => out.network.retain(|h| v.is_some_and(|v| h != v)),
             Group::Fs => out.fs.retain(|f| v.is_some_and(|v| f.path != v)),
             Group::Programs => out.programs.retain(|p| v.is_some_and(|v| p.id != v)),
@@ -615,6 +661,7 @@ impl Permissions {
             (self.crop && !granted.crop, Group::Crop),
             (self.virtual_copy && !granted.virtual_copy, Group::VirtualCopy),
             (self.secrets && !granted.secrets, Group::Secrets),
+            (self.print && !granted.print, Group::Print),
         ];
         if let Some((_, g)) = flags.into_iter().find(|(more, _)| *more) {
             return Some(Request::group(g));
@@ -756,8 +803,10 @@ mod tests {
             certificates: vec![format!("a.com {}", "AB:".repeat(31) + "AB"), format!("c.com {}", "AB".repeat(32))],
             sftp: vec!["*.files.org".into(), "other.org".into()],
             host_keys: vec![format!("nas.files.org:22 SHA256:{key}"), format!("other.org:22 SHA256:{key}")],
+            print: true,
         };
         let e = grant.intersect(&req);
+        assert!(!e.print, "the request doesn't ask for print");
         assert_eq!(e.sftp, vec!["*.files.org".to_string()]);
         assert_eq!(e.host_keys, vec![format!("nas.files.org:22 SHA256:{key}")], "a host key stays only for a host the request may reach");
         assert!(e.catalog && !e.metadata_write && !e.library_add && !e.library_import && !e.pixels && !e.crop && !e.virtual_copy && !e.secrets);
@@ -807,6 +856,47 @@ mod tests {
         assert!(sftp.allows_sftp("NAS.local") && !sftp.allows_host("nas.local"), "sftp hosts aren't network hosts");
         assert_eq!(Group::parse("hostKey"), Some(Group::HostKey));
         assert_eq!(Group::parse("sftp"), Some(Group::Sftp));
+    }
+
+    #[test]
+    fn printers_on_the_local_network_need_only_print() {
+        for local in [
+            "localhost",
+            "printer",
+            "Office-Printer.local",
+            "hp.home.arpa",
+            "epson.lan",
+            "127.0.0.1",
+            "10.0.0.7",
+            "172.20.1.1",
+            "192.168.1.20",
+            "169.254.3.4",
+            "::1",
+            "fd12::5",
+            "fe80::1",
+        ] {
+            assert!(local_network_host(local), "{local}");
+        }
+        for far in
+            ["", "example.com", "printer.example.com", "8.8.8.8", "172.32.0.1", "2001:db8::1", "10.1", "a b", "evil.local.example.org", "*.local"]
+        {
+            assert!(!local_network_host(far), "{far}");
+        }
+        let fp = "cd".repeat(32);
+        let req = Permissions { print: true, ..Default::default() };
+        let local = Request::value(Group::Certificate, format!("192.168.1.20 {fp}"));
+        assert!(req.asks_for(&local) && req.asks_for(&Request::group(Group::Print)));
+        assert!(!req.asks_for(&Request::value(Group::Certificate, format!("printer.example.com {fp}"))), "not local, not a network host");
+        assert!(!Permissions::default().asks_for(&local));
+        let g = Permissions::default().with(&local, &req).with(&Request::group(Group::Print), &req);
+        assert!(g.print && g.holds(&local) && g.certificates_for("192.168.1.20").len() == 1);
+        assert_eq!(g.intersect(&req), g, "kept while the manifest asks for print");
+        let without = g.intersect(&Permissions::default());
+        assert!(!without.print && without.certificates.is_empty(), "taken with print");
+        assert!(!g.without(&Request::group(Group::Print)).print);
+        assert_eq!(g.more_than(&Permissions::default()), Some(Request::group(Group::Print)));
+        assert!(!g.is_empty());
+        assert_eq!(Group::parse("print"), Some(Group::Print));
     }
 
     #[test]

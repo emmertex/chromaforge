@@ -968,6 +968,128 @@ pub mod sftp {
     }
 }
 
+/// Printing ready-made PDF and JPEG files on IPP printers (`print.*`; needs `"print"` in
+/// `requires` and the `print` permission). A printer is reached when it is on the local network
+/// (`localhost`, a `.local` name, a private address, ...) or on one of the plug-in's `network`
+/// hosts. An `ipps://` printer's certificate must be trusted: by the app (the Print module), or
+/// for this plug-in when the user says so as a command they started meets it; any other fails
+/// naming its fingerprint, and nothing is sent.
+pub mod print {
+    use serde_json::{Value, json};
+
+    /// A printer a CUPS server shares, from [`printers`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Printer {
+        pub name: String,
+        /// Its `ipp://` address, for [`info`], [`send`] and [`status`].
+        pub uri: String,
+        /// Its description (location, model), when the server gives one.
+        pub info: String,
+    }
+
+    /// The format of a file [`send`] prints.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Format {
+        Pdf,
+        Jpeg,
+    }
+
+    /// The printer's own options a job asks for (keywords as [`info`] lists them under
+    /// `options`); `None` leaves each to the printer. One it doesn't offer is left to its
+    /// default, with a warning.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Options {
+        /// `stationery`, `photographic-glossy`, ...
+        pub media_type: Option<String>,
+        /// The tray: `auto`, `main`, `photo`, ...
+        pub media_source: Option<String>,
+        /// 3 draft, 4 normal, 5 high.
+        pub print_quality: Option<i32>,
+        /// `one-sided`, `two-sided-long-edge`, `two-sided-short-edge`.
+        pub sides: Option<String>,
+    }
+
+    /// What [`send`] did.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Sent {
+        /// The printer's job number, for [`status`] (0 when it gave none).
+        pub job: i64,
+        /// Options the printer doesn't offer, or that it couldn't be asked about.
+        pub warnings: Vec<String>,
+    }
+
+    /// A job's state, from [`status`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct JobStatus {
+        /// `pending`, `held`, `processing`, `stopped`, `canceled`, `aborted`, `completed`.
+        pub state: String,
+        /// Canceled, aborted or completed: it won't change any more.
+        pub finished: bool,
+        pub reasons: Vec<String>,
+        pub message: String,
+    }
+
+    fn strings(v: &Value) -> Vec<String> {
+        v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+    }
+
+    /// The printers the CUPS server `server` (`host[:port]`; `None`: `localhost:631`) shares
+    /// (`print.printers`).
+    pub fn printers(server: Option<&str>) -> Result<Vec<Printer>, String> {
+        let v = crate::host::call("print.printers", json!({"server": server}))?;
+        Ok(v.as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|p| Printer {
+                        name: p["name"].as_str().unwrap_or_default().to_string(),
+                        uri: p["uri"].as_str().unwrap_or_default().to_string(),
+                        info: p["info"].as_str().unwrap_or_default().to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// What the printer at `printer` says about itself (`print.info`): `{name, state: idle |
+    /// processing | stopped, stateCode, formats, media: [{name, width, height, margins}] (points),
+    /// mediaDefault, options: {mediaTypes, mediaTypeDefault, mediaSources, mediaSourceDefault,
+    /// qualities, qualityDefault, sides, sidesDefault}}`.
+    pub fn info(printer: &str) -> Result<Value, String> {
+        crate::host::call("print.info", json!({"printer": printer}))
+    }
+
+    /// Prints `file` (a PDF or JPEG it may read, at most 256 MiB) on `printer` as it is, `copies`
+    /// times (1-999), its queue showing it as `name` (`None`: the file's name) (`print.send`).
+    pub fn send(printer: &str, file: &str, format: Format, copies: u32, name: Option<&str>, options: &Options) -> Result<Sent, String> {
+        let format = match format {
+            Format::Pdf => "pdf",
+            Format::Jpeg => "jpeg",
+        };
+        let options = json!({
+            "mediaType": options.media_type,
+            "mediaSource": options.media_source,
+            "printQuality": options.print_quality,
+            "sides": options.sides,
+        });
+        let v = crate::host::call(
+            "print.send",
+            json!({"printer": printer, "file": file, "format": format, "copies": copies, "name": name, "options": options}),
+        )?;
+        Ok(Sent { job: v["job"].as_i64().unwrap_or(0), warnings: strings(&v["warnings"]) })
+    }
+
+    /// The state of job `job` (what [`send`] gave) on `printer` (`print.status`).
+    pub fn status(printer: &str, job: i64) -> Result<JobStatus, String> {
+        let v = crate::host::call("print.status", json!({"printer": printer, "job": job}))?;
+        Ok(JobStatus {
+            state: v["state"].as_str().unwrap_or_default().to_string(),
+            finished: v["final"].as_bool().unwrap_or(false),
+            reasons: strings(&v["reasons"]),
+            message: v["message"].as_str().unwrap_or_default().to_string(),
+        })
+    }
+}
+
 /// A job's calls (a command with `"job": true`; needs `"jobs"` in `requires`): its row in the
 /// activity stack and its cancel. Outside a job they fail (`cancelled()` is then false).
 ///

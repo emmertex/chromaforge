@@ -3315,6 +3315,7 @@
   "Send Names": "სახელების გაგზავნა",
   "Send Names to Immich": "სახელების Immich-ში გაგზავნა",
   "Send a Crop for Generative Fill?": "გაიგზავნოს ამონაჭერი გენერაციული შევსებისთვის?",
+  "Send files to printers on your network": "ფაილების გაგზავნა თქვენი ქსელის პრინტერებზე",
   "Send to Plug-in Destination": "დანამატის დანიშნულების ადგილზე გაგზავნა",
   "Sending names to Immich": "სახელების გაგზავნა Immich-ში",
   "Sends a crop around the spot to the image service you choose, with your own API key and account. Nothing is sent until you click Generate.": "ლაქის გარშემო ამონაჭერს თქვენ მიერ არჩეულ გამოსახულების სერვისს უგზავნის, თქვენივე API გასაღებითა და ანგარიშით. სანამ „გენერირებას“ არ დააჭერთ, არაფერი იგზავნება.",

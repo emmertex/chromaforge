@@ -3347,6 +3347,7 @@
   "Send Names": "Gửi tên",
   "Send Names to Immich": "Gửi tên lên Immich",
   "Send a Crop for Generative Fill?": "Gửi một vùng cắt để tô màu tạo sinh?",
+  "Send files to printers on your network": "Gửi tệp tới máy in trong mạng của bạn",
   "Send to Plug-in Destination": "Gửi tới đích plugin",
   "Sending names to Immich": "Đang gửi tên lên Immich",
   "Sends a crop around the spot to the image service you choose, with your own API key and account. Nothing is sent until you click Generate.": "Gửi một vùng cắt quanh điểm đó tới dịch vụ ảnh bạn chọn, dùng khóa API và tài khoản của riêng bạn. Không có gì được gửi cho đến khi bạn nhấp Tạo.",

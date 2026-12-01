@@ -3146,6 +3146,7 @@
   "Send Names": "Lähetä nimet",
   "Send Names to Immich": "Lähetä nimet Immichiin",
   "Send a Crop for Generative Fill?": "Lähetetäänkö rajattu alue generatiiviseen täyttöön?",
+  "Send files to printers on your network": "Lähetä tiedostoja verkkosi tulostimille",
   "Send to Plug-in Destination": "Lähetä laajennuksen kohteeseen",
   "Sending names to Immich": "Lähetetään nimiä Immichiin",
   "Sends a crop around the spot to the image service you choose, with your own API key and account. Nothing is sent until you click Generate.": "Lähettää täplää ympäröivän rajatun alueen valitsemaasi kuvapalveluun omalla API-avaimellasi ja tililläsi. Mitään ei lähetetä ennen kuin napsautat Luo.",

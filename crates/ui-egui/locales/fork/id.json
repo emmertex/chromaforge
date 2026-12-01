@@ -3156,6 +3156,7 @@
   "Send Names": "Kirim nama",
   "Send Names to Immich": "Kirim nama ke Immich",
   "Send a Crop for Generative Fill?": "Kirim potongan untuk isian generatif?",
+  "Send files to printers on your network": "Kirim file ke printer di jaringan Anda",
   "Send to Plug-in Destination": "Kirim ke tujuan plug-in",
   "Sending names to Immich": "Mengirim nama ke Immich",
   "Sends a crop around the spot to the image service you choose, with your own API key and account. Nothing is sent until you click Generate.": "Mengirim potongan di sekitar titik ke layanan gambar pilihan Anda, dengan kunci API dan akun Anda sendiri. Tidak ada yang dikirim sebelum Anda mengklik Buat.",

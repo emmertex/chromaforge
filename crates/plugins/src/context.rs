@@ -29,6 +29,7 @@
 //! | `convert.toDng`       | `path` as `fs.readText`, `out` as `fs.writeText` | [`HostApi::write_dng`] (native only) |
 //! | `job.spawn`           | `hooks.job` in the manifest | [`HostApi::spawn_job`]                  |
 //! | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` | the server's host in `sftp`; its host key trusted; `upload`'s file readable, `download`'s writable | [`HostApi::sftp_open`], [`crate::sftp`] |
+//! | `print.printers`, `print.info`, `print.send`, `print.status` | `print`; the printer on the local network or a `network` host; `send`'s file readable; an untrusted `ipps://` certificate trusted by the app or the user | [`HostApi::print_send`], [`crate::print`] |
 //! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled` | a job only | [`JobReporter`] |
 //!
 //! In a job, writes to the catalog (`metadata.setStandard`, `library.add`, `library.import`, …) are refused, and once
@@ -343,6 +344,34 @@ pub trait HostApi {
         let _ = name;
         Err("saved upload servers are not available here".into())
     }
+
+    /// The printers the CUPS server `server` (`host[:port]`, checked: one the plug-in may reach)
+    /// shares, for `print.printers`: `[{name, uri, info}]`.
+    fn print_printers(&mut self, server: &str) -> Result<Value, String> {
+        let _ = server;
+        Err("printing is not available here".into())
+    }
+
+    /// What the printer says about itself (Get-Printer-Attributes), for `print.info`: `{name,
+    /// state, stateCode, formats, media: [{name, width, height, margins}], mediaDefault, options}`.
+    fn print_info(&mut self, printer: &crate::print::PrintTarget) -> Result<Value, crate::print::PrintFailure> {
+        let _ = printer;
+        Err(crate::print::PrintFailure::Failed("printing is not available here".into()))
+    }
+
+    /// Sends `job` (checked: a PDF or JPEG the plug-in may read) to `printer` as it is, for
+    /// `print.send`: `{job: the printer's job number, warnings}`.
+    fn print_send(&mut self, printer: &crate::print::PrintTarget, job: &crate::print::PrintJob) -> Result<Value, crate::print::PrintFailure> {
+        let _ = (printer, job);
+        Err(crate::print::PrintFailure::Failed("printing is not available here".into()))
+    }
+
+    /// The state of job `job` on `printer` (Get-Job-Attributes), for `print.status`: `{job, state,
+    /// stateCode, final, reasons, message}`.
+    fn print_status(&mut self, printer: &crate::print::PrintTarget, job: i32) -> Result<Value, crate::print::PrintFailure> {
+        let _ = (printer, job);
+        Err(crate::print::PrintFailure::Failed("printing is not available here".into()))
+    }
 }
 
 /// A host with no catalog.
@@ -485,7 +514,8 @@ fn writes(method: &str, p: &Value) -> bool {
         | "sftp.rename"
         | "sftp.remove"
         | "sftp.upload"
-        | "sftp.download" => true,
+        | "sftp.download"
+        | "print.send" => true,
         // a request that may change something on the server, or that saves its answer to a file
         "http.request" => {
             let m = p.get("method").and_then(Value::as_str).unwrap_or("GET");
@@ -496,7 +526,7 @@ fn writes(method: &str, p: &Value) -> bool {
 }
 
 /// Whole number `key` (none: `None`); anything else (negative, fractional, text) is an error.
-fn u64_opt(p: &Value, method: &str, key: &str) -> Result<Option<u64>, String> {
+pub(crate) fn u64_opt(p: &Value, method: &str, key: &str) -> Result<Option<u64>, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("{method}: `{key}` must be a whole number 0 or more")),
@@ -579,7 +609,7 @@ pub(crate) fn str_arg<'v>(p: &'v Value, key: &str) -> Result<&'v str, String> {
 impl CallContext<'_> {
     /// Adds a line for the plug-in's log, up to [`MAX_NOTES`] per call (a plug-in that fails in a
     /// loop can't flood it).
-    fn note(&mut self, line: String) {
+    pub(crate) fn note(&mut self, line: String) {
         match self.notes.len() {
             n if n < MAX_NOTES => self.notes.push(line),
             n if n == MAX_NOTES => self.notes.push("more of the same in this call are left out".into()),
@@ -829,6 +859,7 @@ impl CallContext<'_> {
             "sftp.hostKey" | "sftp.stat" | "sftp.list" | "sftp.mkdir" | "sftp.rename" | "sftp.remove" | "sftp.upload" | "sftp.download" => {
                 self.sftp_call(method, p)
             }
+            "print.printers" | "print.info" | "print.send" | "print.status" => self.print_call(method, p),
             _ => Err(format!("unknown host method {method:?}")),
         }
     }

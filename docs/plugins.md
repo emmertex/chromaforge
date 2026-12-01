@@ -250,6 +250,7 @@ reason. A plug-in with such a root would be able to rewrite its own grant or ano
 | `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `program.start` and `program.run` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission; an entry with `hooks: true` (host feature `programRun`) may also run from hooks and jobs, and the permission row says so. |
 | `secrets: true` | `secrets.get {name}`, `secrets.set {name, value}`, `secrets.delete {name}`: the plug-in's own secrets in the app's secret store (see [Secrets](#secrets)). Requires `secrets`. |
 | `sftp: ["files.example.org", "*.example.net"]` | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` on servers at those hosts only (named as `network` hosts are; each allowed on its own), logging in with one of the plug-in's secrets, a key file it may read, or an upload server the user saved (see [SFTP](#sftp-sftp)). A server is logged in to only once its host key is trusted: pinned for the saved server, or trusted by the user for this plug-in (permission group `hostKey`, asked about when a call meets the key; never in a manifest). Requires `sftp`. |
+| `print: true` | `print.printers`, `print.info`, `print.send`, `print.status`: ready-made PDF and JPEG files the plug-in may read sent to IPP printers on the local network, or on one of its `network` hosts (see [Printing](#printing-print)). An `ipps://` printer's certificate is trusted by the app's list (the Print module) or, once the user says so, for this plug-in (permission group `certificate`). Requires `print`. |
 
 Besides what the manifest asks for, a plug-in gets the folders and hosts the user chose in its
 `folder` and `host` settings ([Folder, host and secret settings](#folder-host-and-secret-settings)),
@@ -796,7 +797,8 @@ certificate with *Revoke*, and `plugin.revoke {id, group: "certificate", value?}
 (the plug-in is asked about it again). Only the user trusts a certificate: a manifest can't ask
 for one, and a command's grant can't add one. A certificate the server changes (renewed,
 replaced) is a new one, asked about again; one trusted for a host stays trusted while the plug-in
-may reach that host. A certificate a public authority vouches for needs nothing.
+may reach that host. A certificate a public authority vouches for needs nothing. The same trust
+covers an `ipps://` printer's certificate for the `print.*` calls ([Printing](#printing-print)).
 
 The SDK wraps these: `host::http_request(params)` → `HttpResponse {status, content_type, location,
 headers, body, saved, size}` for any parameters, `host::http_send_file`, `host::http_download`,
@@ -887,11 +889,66 @@ secret)`, `Server::with_key(host, user, key_file, passphrase_secret)` and `Serve
 `sftp::list` → `Entry {name, dir, size, mtime}`, `sftp::mkdir`, `sftp::rename`, `sftp::remove`,
 `sftp::upload` and `sftp::download` → the bytes moved.
 
+## Printing: `print`
+
+With `"print"` in `requires` (host feature `print`) and the `print` permission, a plug-in can
+print a PDF or JPEG it made (a contact sheet, a proof, a label) on an IPP printer, with the app's
+own IPP client (the one the Print module uses; pure Rust, no CUPS library): find the printers a
+CUPS server shares, read what a printer offers, send the file with copies and the printer's own
+options, and follow the job. The file goes to the printer as it is: the app doesn't render, scale
+or colour-manage it (the Print module does that for its own prints).
+
+| Call | Answer |
+|---|---|
+| `print.printers {server?}` | `[{name, uri, info}]`: the printers the CUPS server `server` (`host[:port]`, default `localhost:631`) shares, `uri` their `ipp://` address |
+| `print.info {printer}` | `{name, state: idle\|processing\|stopped\|unknown, stateCode, formats: [MIME types], media: [{name, width, height, margins: [top, right, bottom, left]}] (points), mediaDefault, options: {mediaTypes, mediaTypeDefault, mediaSources, mediaSourceDefault, qualities, qualityDefault, sides, sidesDefault}}` |
+| `print.send {printer, file, format?, copies?, name?, options?}` | `{job, format, copies, size, warnings}`: `file` (a readable root or a lent file, at most 256 MiB) sent as a `pdf` or `jpeg` (`format`; left out, the file's `.pdf` / `.jpg` / `.jpeg` extension says), and it must start as one (`%PDF-`, or a JPEG's start marker). `copies` 1-999 (default 1); `name` (1-256 characters, default the file's name) is what the printer's queue shows. `options`: `{mediaType?, mediaSource?, printQuality?: 3\|4\|5\|draft\|normal\|high, sides?}`, the printer's own keywords as `print.info` lists them. `job` is the printer's job number |
+| `print.status {printer, job}` | `{job, state: pending\|held\|processing\|stopped\|canceled\|aborted\|completed, stateCode, final, reasons, message}` |
+
+`printer` is the printer's address: `ipp://host[:port]/path` (port 631 when left out), `ipps://`
+for IPP over TLS, or `http://` / `https://` as some printers give it; at most 1024 characters, no
+spaces or user name. Before `print.send` sends anything, the host asks the printer what it takes:
+a format it says it doesn't take fails the call, and an option it doesn't offer is left to its
+default with a line in `warnings`; a printer that can't be asked is sent the file anyway, with a
+warning. The job is sent as the person logged in to the computer, as the Print module sends it.
+`print.send` counts as a write: a prepare step can't print. Each job sent is noted in the
+plug-in's log.
+
+**Which printers.** A printer is reached when it is on the local network: `localhost`, a name
+ending in `.local`, `.home.arpa` or `.lan`, a name without dots, or a loopback, private or
+link-local address (`127.0.0.1`, `10.x`, `172.16-31.x`, `192.168.x`, `169.254.x`, `::1`,
+`fc00::/7`, `fe80::/10`). A printer anywhere else must be on one of the plug-in's `network` hosts:
+without that, a plug-in that may read your files could send them anywhere as "print jobs". The
+same goes for the `server` of `print.printers`.
+
+**Printer certificates.** Most printers that speak `ipps://` make their own certificate. It is
+trusted when a public authority vouches for it, when the app trusts it (the Print module's
+*Trust Certificate*, or its setting to trust printer certificates on first use), or when the user
+trusted it for this plug-in. Any other certificate fails the call before anything is sent, naming
+its SHA-256 fingerprint (compare it with the one on the printer's status page), and the user is
+asked as for a server certificate ([Network](#network-httpfiles)): from a command they started
+the prompt reads *Trust the certificate of <printer> (SHA-256 …)*; *Allow* trusts it for this
+plug-in (the `certificate` permission `"<host> <fingerprint>"`, listed on the Permissions tab with
+*Revoke*) and runs the command again; with nobody to ask, the error says how to trust it. A
+certificate trusted for a plug-in is used for its own calls only, never added to the app's list.
+An IPv6 printer's certificate can only be trusted in the Print module.
+
+In a [job](#jobs-long-commands-with-progress) the time spent with the printer does not count
+against the call's wall-clock budget ([Limits](#limits)); elsewhere it does (each request to the
+printer waits at most 30 seconds). Printers named by their Windows system name (the print
+spooler) are not reachable this way: give the printer's `ipp://` address. Not available in the web
+build.
+
+The SDK wraps these in `print`: `print::printers(server)` → `Printer {name, uri, info}`,
+`print::info(printer)` (the JSON above), `print::send(printer, file, Format::Pdf | Format::Jpeg,
+copies, name, &Options {media_type, media_source, print_quality, sides})` → `Sent {job,
+warnings}`, and `print::status(printer, job)` → `JobStatus {state, finished, reasons, message}`.
+
 ## Limits
 
 Each call runs in a fresh instance. It has an instruction budget, a wall-clock budget (time spent
 in host requests counts, except inside a job's `fs.copy`, `program.run`, `convert.toDng`,
-`http.request` transfers and `sftp.*` calls), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
+`http.request` transfers, `sftp.*` and `print.*` calls), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
 each message, and at most 10 000 host calls. A module that breaks any of these, traps, or returns
 bad JSON fails with an error and is logged; the app keeps running. A module can have no imports
 other than the three below (no WASI).
@@ -905,7 +962,7 @@ hook that's never called, a host call that fails as an unknown method).
 
 - **The host's list** is `lcc_plugins::HOST_FEATURES`, and `plugin.list` returns it as
   `host: {abi, features}`. Everything the host had when `requires` arrived is the baseline and
-  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)), `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)), `httpFiles` (`bodyFile`, `multipart`, `saveTo`, `responseBase64`, response `headers`, `timeout` and trusted server certificates on `http.request`, [Network](#network-httpfiles)) and `sftp` (the `sftp` permission, trusted host keys and the `sftp.*` host calls, [SFTP](#sftp-sftp)). Every manifest field, permission group or host call added
+  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)), `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)), `httpFiles` (`bodyFile`, `multipart`, `saveTo`, `responseBase64`, response `headers`, `timeout` and trusted server certificates on `http.request`, [Network](#network-httpfiles)) `sftp` (the `sftp` permission, trusted host keys and the `sftp.*` host calls, [SFTP](#sftp-sftp)) and `print` (the `print` permission, trusted printer certificates and the `print.*` host calls, [Printing](#printing-print)). Every manifest field, permission group or host call added
   from then on gets a name there in the change that adds it, and its documentation here says
   which name to require.
 - **Names** are `[A-Za-z0-9._-]{1,64}`, at most 64, none repeated; anything else is a manifest
@@ -1138,6 +1195,7 @@ The manifest fields:
 | `host::http(method, url, headers, body)`, `host::http_bytes(…)` | `http.request` → `{status, contentType, location, body}` | the URL's host in `network` |
 | `host::http_request(params)` → `HttpResponse`, `host::http_send_file`, `host::http_download`, `host::http_get_bytes`, `host::http_form` (`form_text`, `form_file`, `form_bytes`) | `http.request` with `bodyFile`, `saveTo`, `responseBase64`, `multipart`, `timeout` → `{…, headers, bodyBase64?, saved?, size?}` ([Network](#network-httpfiles)) | `"httpFiles"` in `requires`; the URL's host in `network`; files as the `fs` calls |
 | `sftp::host_key`, `sftp::stat`, `sftp::list`, `sftp::mkdir`, `sftp::rename`, `sftp::remove`, `sftp::upload`, `sftp::download` with a `sftp::Server` (`saved`, `with_password`, `with_key`, `at`) | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` ([SFTP](#sftp-sftp)) | `"sftp"` in `requires`; the server's host in `sftp`; its host key trusted; a secret login needs `secrets`; local files as the `fs` calls |
+| `print::printers`, `print::info`, `print::send` (`Format`, `Options`), `print::status` | `print.printers`, `print.info`, `print.send`, `print.status` ([Printing](#printing-print)) | `"print"` in `requires`; `print`; a printer on the local network or a `network` host; the file as the `fs` calls |
 | `host::program_list()` | `program.list` | nothing |
 | `host::program_start(program, args, files, bundle_id)` | `program.start` → `{run, tmpDir}` | the program in `programs` (granted by the user) |
 | `host::program_run(program, args, files, bundle_id)` | `program.run` → `{code, tmpDir}` ([Programs](#programs)) | `"programRun"` in `requires`; the program in `programs` (from a hook or a job: with `hooks: true`) |
@@ -1841,6 +1899,8 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
   file just before renaming the new one into place (SFTP has no atomic replace), and nothing can
   set a remote file's permissions or times. A `host` setting chooses a `network` host, not an
   `sftp` one.
+- `print.send` sends a ready-made file as it is, one job per call, and can't cancel a job once
+  sent. A printer the app knows only by its Windows system name can't be reached from a plug-in.
 - Removing a plug-in deletes only the secrets kept under its `secret` settings' keys; one it kept
   under a name of its own stays in the secret store (service `plugin:<id>`) until removed there.
 - An author's update feed is checked only while the Plug-in Manager is open, and its updates
