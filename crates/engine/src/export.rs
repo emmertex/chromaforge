@@ -1730,9 +1730,7 @@ impl ExportOptions {
         let base = crate::rename::fill_texts(base, &|l| self.texts.get(l).cloned());
         // `{custom}` is one of the expansion's tokens, so its text counts toward the expansion's cap
         // however often the template repeats it; like a `{text:…}` text, it is at most `MAX_TEXT` characters
-        let custom: String = self.custom_text.trim().chars().take(crate::rename::MAX_TEXT).collect();
-        let custom_token = |token: &str, _: Option<&str>, _: &str| (token == "custom").then(|| custom.clone());
-        let name = crate::rename::expand_tokens_with(&base, p, n, 3, &custom_token);
+        let name = crate::rename::expand_tokens_with(&base, p, n, 3, &crate::rename::custom_token(&self.custom_text));
         let mut name = portable_stem(&name);
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         // the catalog's own file name is cleaned like the expansion: a supplied catalog may hold separators
@@ -6060,6 +6058,26 @@ mod tests {
             (o(0).file_name_for(&p, 1), o(0).file_name_for(&p, 2), o(2).file_name_for(&p, 1)),
             ("001.jpg".into(), "002.jpg".into(), "002.jpg".into())
         );
+    }
+
+    /// What the Export dialog's naming help says is what an export does (FX-225): its examples are the names it writes,
+    /// forbidden characters become `_`, the format's extension is added, and a title that contains the text `{custom}` is
+    /// not replaced by the Custom text.
+    #[test]
+    fn the_export_naming_help_describes_what_export_writes() {
+        use crate::rename::{TemplateKind, sample_photo};
+        let p = sample_photo();
+        let name = |naming: &str, custom: &str| {
+            ExportOptions { naming: naming.into(), custom_text: custom.into(), ..Default::default() }.file_name_for(&p, 1)
+        };
+        for tag in ["{seq}", "{seq:2}", "{custom}", "{name}", "{date}", "{title}", "{ext}"] {
+            assert_eq!(name(tag, "Gallery"), format!("{}.jpg", TemplateKind::Export.example(tag)), "{tag}");
+        }
+        assert_eq!(name("{camera}:{seq}", ""), "Canon EOS R5_001.jpg", "a forbidden character becomes _, a file gets the format's extension");
+        let mut titled = sample_photo();
+        titled.meta.title = "About {custom} {Custom}".into();
+        let o = ExportOptions { naming: "{title}-{custom}".into(), custom_text: "Trip".into(), ..Default::default() };
+        assert_eq!(o.file_name_for(&titled, 1), "About {custom} {Custom}-Trip.jpg", "the literal text in a title stays");
     }
 
     #[test]

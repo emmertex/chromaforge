@@ -307,6 +307,99 @@ pub const TEMPLATE_NOTES: &[&str] = &[
     "Characters not allowed in file names (/ \\ : * ? \" < > |) become -; an existing name gets -1, -2….",
 ];
 
+/// Where a template is used. Rename Photos and import renaming share [`TOKENS`] and [`TEMPLATE_NOTES`]; export file
+/// naming has the same tokens plus [`EXPORT_ONLY_TOKENS`], expands a bare `{seq}` to 3 digits, replaces forbidden
+/// characters with `_` and numbers a taken name from `-2`, so its help, examples and unknown-tag check come from
+/// here, not from the rename text (FX-225).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateKind {
+    /// Rename Photos, import renaming and import folders.
+    Rename,
+    /// The Export dialog's File Naming.
+    Export,
+}
+
+/// Tokens only export file naming has: `{custom}` is the Export dialog's **Custom text**.
+pub const EXPORT_ONLY_TOKENS: &[TokenHelp] =
+    &[TokenHelp { tag: "{custom}", aliases: &[], meaning: "The Custom text field, as typed (up to 120 characters)" }];
+
+/// How export file names behave, one sentence each (shown under the token list in the Export dialog).
+pub const EXPORT_NOTES: &[&str] = &[
+    "The format's extension is added (an Original export keeps its own); {ext} only puts the original one inside the name as well.",
+    "A blank template keeps the original names.",
+    "{date} is the capture time; a photo without one uses the time it was imported.",
+    "Missing metadata ({camera}, {title}…) leaves an empty gap; a name that comes out empty keeps the original name.",
+    "Unknown tags stay as typed, so check the preview for a {typo}.",
+    "Characters not allowed in file names (/ \\ : * ? \" < > |) become _; a name over 255 bytes is cut.",
+    "With If file exists set to Add number, a name already taken gets -2, -3….",
+];
+
+/// The `{custom}` token of an export template: `text` trimmed and cut to [`MAX_TEXT`] characters, used as typed (its own
+/// braces aren't expanded again). The `extra` of [`expand_tokens_with`] for export file names, which the help's
+/// examples use too.
+pub fn custom_token(text: &str) -> impl Fn(&str, Option<&str>, &str) -> Option<String> {
+    let custom: String = text.trim().chars().take(MAX_TEXT).collect();
+    move |token, _, _| (token == "custom").then(|| custom.clone())
+}
+
+impl TemplateKind {
+    /// Every token the template language has here, in the order the help shows them: [`TOKENS`], then the tokens only
+    /// this place has (`{custom}` before the `{text:…}` tag, which stays last).
+    pub fn tokens(self) -> Vec<TokenHelp> {
+        let mut all = TOKENS.to_vec();
+        if self == Self::Export {
+            let at = all.iter().position(|t| t.tag.starts_with("{text:")).unwrap_or(all.len());
+            all.splice(at..at, EXPORT_ONLY_TOKENS.iter().copied());
+        }
+        all
+    }
+
+    /// How templates behave here, one sentence each.
+    pub fn notes(self) -> &'static [&'static str] {
+        match self {
+            Self::Rename => TEMPLATE_NOTES,
+            Self::Export => EXPORT_NOTES,
+        }
+    }
+
+    /// Digits of a bare `{seq}`.
+    fn seq_width(self) -> usize {
+        match self {
+            Self::Rename => 1,
+            Self::Export => 3,
+        }
+    }
+
+    /// `tag` expanded for [`sample_photo`] (sequence number 1) as this place expands it: the help's example column.
+    pub fn example(self, tag: &str) -> String {
+        let filled = fill_texts(tag, &|_| Some("R+A".into()));
+        match self {
+            Self::Rename => expand_tokens(&filled, &sample_photo(), 1, self.seq_width()),
+            Self::Export => expand_tokens_with(&filled, &sample_photo(), 1, self.seq_width(), &custom_token("Gallery")),
+        }
+    }
+
+    /// The `{…}` tags in `template` that aren't tokens here (they stay as typed), for a warning.
+    pub fn unknown_tokens(self, template: &str) -> Vec<String> {
+        let p = sample_photo();
+        let expand = |tag: &str| match self {
+            Self::Rename => expand_tokens(tag, &p, 1, 1),
+            Self::Export => expand_tokens_with(tag, &p, 1, 1, &custom_token("x")),
+        };
+        let mut out = Vec::new();
+        let mut rest = template;
+        while let Some(i) = rest.find('{') {
+            let Some(j) = rest[i..].find('}') else { break };
+            let tag = &rest[i..i + j + 1];
+            if expand(tag) == tag && !out.iter().any(|t| t == tag) {
+                out.push(tag.to_string());
+            }
+            rest = &rest[i + j + 1..];
+        }
+        out
+    }
+}
+
 /// The tokens as one line (`{name} {num} {seq} …`), for compact hints.
 pub fn token_summary() -> String {
     TOKENS.iter().map(|t| t.tag).collect::<Vec<_>>().join(" ")
@@ -345,7 +438,7 @@ pub fn sample_photo() -> Photo {
 
 /// The token as expanded for [`sample_photo`] (sequence number 1), for the help's example column.
 pub fn token_example(tag: &str) -> String {
-    expand_tokens(&fill_texts(tag, &|_| Some("R+A".into())), &sample_photo(), 1, 1)
+    TemplateKind::Rename.example(tag)
 }
 
 /// Why a folder template (`{date:%Y}/{date:%Y%m%d}`) can't be used, if it can't: it must be
@@ -383,20 +476,10 @@ pub fn expand_folder(template: &str, p: &Photo, seq: usize) -> Vec<String> {
         .collect()
 }
 
-/// The `{…}` tags in `template` that aren't tokens (they stay as typed), for a warning.
+/// The `{…}` tags in `template` that aren't tokens (they stay as typed), for a warning
+/// ([`TemplateKind::unknown_tokens`] for Rename Photos and import renaming).
 pub fn unknown_tokens(template: &str) -> Vec<String> {
-    let p = sample_photo();
-    let mut out = Vec::new();
-    let mut rest = template;
-    while let Some(i) = rest.find('{') {
-        let Some(j) = rest[i..].find('}') else { break };
-        let tag = &rest[i..i + j + 1];
-        if expand_tokens(tag, &p, 1, 1) == tag && !out.iter().any(|t| t == tag) {
-            out.push(tag.to_string());
-        }
-        rest = &rest[i + j + 1..];
-    }
-    out
+    TemplateKind::Rename.unknown_tokens(template)
 }
 
 /// Every token with its meaning and example, the date directives and the notes, as JSON (the
@@ -2404,6 +2487,38 @@ pub(crate) mod tests {
                 assert!(spec.params.contains(t.tag), "{id} does not mention {}", t.tag);
             }
         }
+    }
+
+    /// The Export dialog's tag help is one table with `{custom}` in it, expanded as an export expands (a bare `{seq}`
+    /// has 3 digits), with its own notes, and its unknown-tag check knows `{custom}` (FX-225). Rename keeps its own
+    /// table, where `{custom}` is not a token.
+    #[test]
+    fn export_tag_help_is_one_table_that_has_custom() {
+        let export = TemplateKind::Export;
+        let tokens = export.tokens();
+        assert_eq!(tokens.len(), TOKENS.len() + EXPORT_ONLY_TOKENS.len());
+        assert_eq!(TemplateKind::Rename.tokens(), TOKENS);
+        assert!(tokens.last().is_some_and(|t| t.tag.starts_with("{text:")), "the text tag stays last");
+        assert_eq!(tokens.iter().filter(|t| t.tag == "{custom}").count(), 1);
+        for t in &tokens {
+            for tag in std::iter::once(&t.tag).chain(t.aliases) {
+                let v = export.example(tag);
+                assert!(!v.contains('{') && !v.is_empty(), "{tag} is not an export token (example {v:?})");
+            }
+        }
+        assert_eq!(export.example("{custom}"), "Gallery");
+        assert_eq!((export.example("{seq}"), TemplateKind::Rename.example("{seq}")), ("001".to_string(), "1".to_string()));
+        assert_eq!(token_example("{seq:3}"), export.example("{seq:3}"));
+        // the unknown-tag check: `{custom}` is known to export, a typo is not, and Rename Photos still lists `{custom}`
+        assert!(export.unknown_tokens("{custom}-{seq:1}").is_empty());
+        assert_eq!(export.unknown_tokens("{custom}{camra}{Custom}{camra}"), vec!["{camra}".to_string()]);
+        assert_eq!(TemplateKind::Rename.unknown_tokens("{custom}"), vec!["{custom}".to_string()]);
+        assert_eq!(unknown_tokens("{custom}"), vec!["{custom}".to_string()]);
+        // the notes say what export does: `_`, a numbering from -2, the length cut, the format's extension
+        let notes = export.notes().join(" ");
+        assert!(notes.contains("become _") && notes.contains("-2, -3") && notes.contains(&MAX_NAME_BYTES.to_string()), "{notes}");
+        assert!(!notes.contains("always added") && !notes.contains("become -") && !notes.contains("-1, -2"), "{notes}");
+        assert_eq!(TemplateKind::Rename.notes(), TEMPLATE_NOTES);
     }
 
     #[test]

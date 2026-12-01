@@ -3,6 +3,7 @@
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use lcc_develop::{ControlSpec, Section, SettingsGroup, SettingsPick, Track};
+use lcc_engine::rename::TemplateKind;
 use serde_json::json;
 
 use crate::LccApp;
@@ -1175,9 +1176,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         crate::import::tag_toggle(ui, "renameTemplate")
                     });
                     if tags_open {
-                        crate::import::tag_help(ui, "renameTemplate", template, template_id);
+                        crate::import::tag_help(ui, "renameTemplate", template, template_id, TemplateKind::Rename);
                     }
-                    crate::import::unknown_tags_warning(ui, template);
+                    crate::import::unknown_tags_warning(ui, template, TemplateKind::Rename);
                     naming_presets_row(app, ui, "rename", template);
                     text_tag_fields(ui, "rename", template, texts);
                     field(ui, "Start at", |ui| ui.add(egui::DragValue::new(start).range(0..=999_999)));
@@ -3900,9 +3901,9 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             crate::import::tag_toggle(ui, "exportNaming")
         });
         if tags_open {
-            crate::import::tag_help(ui, "exportNaming", &mut opts.naming, naming_id);
+            crate::import::tag_help(ui, "exportNaming", &mut opts.naming, naming_id, TemplateKind::Export);
         }
-        crate::import::unknown_tags_warning(ui, &opts.naming);
+        crate::import::unknown_tags_warning(ui, &opts.naming, TemplateKind::Export);
         naming_presets_row(app, ui, "export", &mut opts.naming);
         let naming = opts.naming.clone();
         text_tag_fields(ui, "export", &naming, &mut opts.texts);
@@ -5590,5 +5591,21 @@ mod export_range_tests {
                 assert!(lcc_engine::export::ExportOptions::validate("app.export", &params).is_ok(), "{key} {v}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod export_naming_help_tests {
+    use super::*;
+
+    /// None of the Export dialog's own naming templates (the Template menu) shows an "Unknown tag" warning, `{custom}`
+    /// ones included (FX-225), and the help for them lists `{custom}`.
+    #[test]
+    fn the_export_naming_templates_have_no_unknown_tags() {
+        for (template, label) in EXPORT_NAMING_TEMPLATES {
+            assert!(TemplateKind::Export.unknown_tokens(template).is_empty(), "{label}: {template}");
+        }
+        assert!(TemplateKind::Export.tokens().iter().any(|t| t.tag == "{custom}"));
+        assert!(EXPORT_NAMING_TEMPLATES.iter().any(|(t, _)| t.contains("{custom}")), "the menu has Custom Name templates");
     }
 }
