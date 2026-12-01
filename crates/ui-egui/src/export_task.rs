@@ -131,6 +131,8 @@ fn start_next(app: &mut LccApp, ctx: &egui::Context) {
         let guard = Arc::new(app.session.original_guard());
         for item in &mut items {
             item.use_guard(guard.clone());
+            // and its privacy choices as the library has them now (FX-243)
+            item.refresh_privacy(&app.session);
         }
         match start_now(app, items, opts, to, after, then) {
             Ok(_) => {

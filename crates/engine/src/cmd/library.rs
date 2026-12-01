@@ -580,15 +580,9 @@ fn advance_if(s: &mut Session, p: &Value) {
     }
 }
 
+/// Auto Advance: selects the next photo of the view (or the previous) and makes it active.
 fn step(s: &mut Session, d: isize) -> Result<Value> {
-    step_in(s, d, false)
-}
-
-/// [`step`], and with `within` (← / →) through the selection when several photos are selected (ported from OneSlips,
-/// NOTES-1028 note 16): in the view's order, the selection kept, wrapping round; the photos between are skipped.
-/// ↑ / ↓ and Auto Advance step through the view.
-fn step_in(s: &mut Session, d: isize, within: bool) -> Result<Value> {
-    step_from(s, d, within, false)
+    step_from(s, d, false, false)
 }
 
 /// ↑ / ↓ (`library.up` / `library.down`): a step with no photo active takes the view's last photo for a downward step
@@ -597,7 +591,15 @@ fn step_vertical(s: &mut Session, d: isize) -> Result<Value> {
     step_from(s, d, false, d > 0)
 }
 
-/// [`step_in`]; `from_end` (only with no photo active) lands on the view's last photo rather than its first.
+/// ← / → (`library.previous` / `library.next`): with several photos selected, through the selection (ported from
+/// OneSlips, NOTES-1028 note 16): in the view's order, the selection kept, wrapping round; the photos between are
+/// skipped. With no photo active, the same edges as ↑ / ↓: → takes the view's last photo, ← its first.
+fn step_horizontal(s: &mut Session, d: isize) -> Result<Value> {
+    step_from(s, d, true, d > 0)
+}
+
+/// The step behind the arrows and Auto Advance. `within` (← / →) moves through the selection, see [`step_horizontal`];
+/// `from_end` (only with no photo active) lands on the view's last photo rather than its first.
 fn step_from(s: &mut Session, d: isize, within: bool, from_end: bool) -> Result<Value> {
     let vis = s.visible_cloned();
     if vis.is_empty() {
@@ -1637,18 +1639,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Next Photo",
             [],
             Some("Right"),
-            "{}: with several photos selected: the next selected one (wrapping round), the selection kept",
+            "{}: with several photos selected: the next selected one (wrapping round), the selection kept; with no photo active, the view's last photo",
             always,
-            |s, _| step_in(s, 1, true)
+            |s, _| step_horizontal(s, 1)
         ),
         cmd!(
             "library.previous",
             "Previous Photo",
             [],
             Some("Left"),
-            "{}: with several photos selected: the previous selected one (wrapping round), the selection kept",
+            "{}: with several photos selected: the previous selected one (wrapping round), the selection kept; with no photo active, the view's first photo",
             always,
-            |s, _| step_in(s, -1, true)
+            |s, _| step_horizontal(s, -1)
         ),
         cmd!(
             "library.nextUnrated",
