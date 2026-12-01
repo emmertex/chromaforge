@@ -130,7 +130,8 @@ fn row_sensed(
     sense: Sense,
     mark: Option<egui::Color32>,
 ) -> egui::Response {
-    let label = if matches!(id, "all" | "recentlyAdded" | "previousImport" | "quickCollection" | "picks" | "missing" | "recentlyDeleted") {
+    let label = if matches!(id, "all" | "recentlyAdded" | "previousImport" | "quickCollection" | "picks" | "memories" | "missing" | "recentlyDeleted")
+    {
         crate::i18n::tr(label)
     } else {
         label
