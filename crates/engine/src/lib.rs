@@ -380,6 +380,8 @@ pub struct Session {
     pub auto_applied: std::collections::HashMap<PhotoId, [f64; 8]>,
     pub catalog: Catalog,
     pub source: LibrarySource,
+    /// The month/day shown by Memories, as `MM-DD`; choosing a Memories source updates this.
+    pub(crate) memories_day: String,
     /// The sources `library.source` showed, for Go Back / Go Forward (`library.sourceBack`); not saved.
     pub(crate) source_history: view::SourceHistory,
     pub filter: Filter,
@@ -903,6 +905,7 @@ impl Session {
             auto_applied: Default::default(),
             catalog: Catalog::new(),
             source: LibrarySource::All,
+            memories_day: "09-30".to_string(),
             source_history: Default::default(),
             filter: Filter::default(),
             shelved_filter: None,
@@ -2334,7 +2337,10 @@ impl Session {
         self.reconcile_view();
         let mut key = (
             self.catalog.revision,
-            format!("{:?}|{:?}|{:?}|{:?}|{:?}|{}", self.source, self.filter, self.sort, self.browse, self.library_folder, self.folder_subfolders),
+            format!(
+                "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+                self.source, self.filter, self.sort, self.browse, self.library_folder, self.folder_subfolders, self.memories_day
+            ),
         );
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
         // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
@@ -2391,7 +2397,7 @@ impl Session {
             let whole = own_order || self.filter.semantic.is_some() || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
-            let clocked = filter_depends_on_clock(&f, &self.catalog);
+            let clocked = self.source == LibrarySource::Memories || filter_depends_on_clock(&f, &self.catalog);
             let base = self.base.take().filter(|(of, _, _)| *of == view);
             // A small edit to the same view: the photos it touched are taken out, asked about again, and put back
             // at their place in the order. The others neither stopped matching nor moved.
@@ -2553,6 +2559,11 @@ impl Session {
 
     pub(crate) fn view_filter(&self, source: LibrarySource, base: &Filter) -> Filter {
         let mut f = source.to_filter(base, &self.catalog);
+        if source == LibrarySource::Memories {
+            f.capture_month_day = Some(self.memories_day.clone());
+            let year = (self.clock)().get(..4).and_then(|year| year.parse::<i32>().ok()).unwrap_or(i32::MIN);
+            f.capture_before_year = Some(year);
+        }
         if source == LibrarySource::Folder {
             // no folder chosen: nothing (an empty path matches nothing)
             let b = self.browse.clone().unwrap_or_default();
@@ -2730,6 +2741,11 @@ impl Session {
     /// (issue #1447: a Local folder kept a library photo active, so Detail and the info showed a
     /// photo the grid didn't).
     /// Names the shown source for [`Session::source_filters`] (a folder or collection by its id/path).
+    /// The selected month/day (`MM-DD`) of the Memories source.
+    pub fn memories_day(&self) -> &str {
+        &self.memories_day
+    }
+
     pub(crate) fn source_key(&self) -> String {
         match self.source {
             LibrarySource::LibraryFolder => format!("folder:{}", lcc_catalog::query::folder_key(self.library_folder.as_deref().unwrap_or_default())),

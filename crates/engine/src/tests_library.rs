@@ -253,6 +253,20 @@ fn preset_at_import_and_hidden_marks_survive_reopen() {
 }
 
 #[test]
+fn the_memories_source_keeps_its_calendar_day_across_reopen() {
+    let dir = temp_dir("memories-day");
+    let mut s = open(&dir, true);
+    s.execute("library.memories", &json!({"day": "02-29"})).unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = open(&dir, false);
+    assert_eq!(s.source, crate::LibrarySource::Memories);
+    assert_eq!(s.memories_day(), "02-29");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_shown_library_folder_survives_reopen() {
     let dir = temp_dir("libfolder");
     let mut s = open(&dir, true);
