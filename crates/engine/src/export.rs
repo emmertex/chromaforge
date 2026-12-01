@@ -4318,7 +4318,10 @@ impl<'a> Placer<'a> {
         // names found taken only when this photo was written to them (a file that appeared after
         // `exists` looked): never replaced under Unique and Skip, see `write_new` below
         let appeared = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
-        let busy = |main: &str| group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p));
+        // (a name the guard would refuse, a missing original's or its sidecar's, is taken too: FX-185)
+        let busy = |main: &str| {
+            group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p) || guard.claims(std::path::Path::new(p)))
+        };
         let unique = || {
             // keep the requested folder and basename, split as the sidecars' names are
             let (folder, stem, ext) = split_file_name(&requested);

@@ -659,6 +659,42 @@ fn export_never_overwrites_an_original() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FX-185: a catalogued original that is missing keeps its path. A render exported there in the original's format
+/// would be read back as the photo's original (edits applied twice, a later Original export copying the render):
+/// Overwrite refuses it, Unique moves past it and Skip skips it, as for an original that is there.
+#[test]
+fn an_export_never_recreates_a_missing_original() {
+    use crate::export::{Conflict, Destination};
+    for conflict in [Conflict::Overwrite, Conflict::Unique, Conflict::Skip] {
+        let (mut s, _, dir, src, _) = library_with_jpeg(&format!("export-missing-original-{conflict:?}"));
+        let img = lcc_raster::Rgba8::from_fn(40, 30, |x, y| [200, (x * 6) as u8, (y * 8) as u8, 255]);
+        let bytes = crate::export::encode_image(&img, &ExportOptions::default()).unwrap();
+        // another photo of the same name, exported as `{name}` into the folder of the first, whose file is gone
+        let other = dir.join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("IMG_1.jpg"), &bytes).unwrap();
+        s.execute("library.import", &json!({"paths": [other.join("IMG_1.jpg").to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().find(|p| matches!(&p.source, lcc_catalog::Source::File { path } if path.contains("elsewhere"))).unwrap().id;
+        std::fs::remove_file(&src).unwrap();
+        let o = ExportOptions { naming: "{name}".into(), conflict, ..Default::default() };
+        let to = Destination { dir: dir.to_string_lossy().into(), exact: None, ..Default::default() };
+        let r = disk_batch(&mut s, id, &o, &to);
+        assert!(!src.exists(), "{conflict:?}: nothing was written at the missing original's path; result {r:?}");
+        match conflict {
+            Conflict::Overwrite => {
+                let error = r.err().unwrap_or_default();
+                assert!(error.contains("would become the original of IMG_1.jpg"), "{error}");
+            }
+            Conflict::Unique => assert!(dir.join("IMG_1-2.jpg").exists(), "{r:?}"),
+            Conflict::Skip => assert!(r.unwrap()[0]["skipped"].is_string()),
+        }
+        // the same through the check every other writer of files uses
+        assert!(s.check_write_target(&src.to_string_lossy()).is_err(), "{conflict:?}");
+        assert!(s.check_write_target(&dir.join("IMG_2.jpg").to_string_lossy()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// #1635: `<dir>/missing/../IMG_1.jpg` names the original once the writer creates `missing`, but while `missing` is
 /// not there the guard saw a free path and the rename replaced the original. Every way of reaching it (an exact
 /// path, or `dir` with `{name}`; Overwrite or Unique) leaves the original alone. Upstream db4a4e2b5 refused this
