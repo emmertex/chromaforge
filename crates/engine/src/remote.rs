@@ -176,8 +176,8 @@ pub(crate) struct SidecarPush {
 /// source asset's sidecar can be copied onto it, then the source is removed).
 #[derive(Clone, Debug)]
 pub(crate) struct FullSidecar {
-    /// The app's XMP packet for the photo.
-    pub packet: Vec<u8>,
+    /// The app's XMP packets for the photo, merged into Immich's sidecar by the rules a sidecar save follows.
+    pub save: crate::sidecar::SavePacket,
     /// A unique placeholder image (never a user photo; deleted after the copy).
     pub placeholder: Vec<u8>,
     pub file_name: String,

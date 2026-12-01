@@ -200,7 +200,9 @@ could not restore it), and a new virtual copy of it doesn't inherit it.
 Develop settings reuse the existing XMP/preset mapper. Supported sliders, curves and supported
 mask structures remain editable, but this is approximate rendering: Adobe AI
 models, some masking/retouch fields and process-version algorithms are not reproduced. Unmapped
-fields are reported. The profile the person picked (the `Look` table's `Name` when there is one, else `CameraProfile`) selects the camera's Lightroom-matched calibrated look of that
+fields are reported. Settings the develop engine rejects after mapping leave the photo unedited (not
+marked edited) with a warning naming why; a history step or snapshot rejected that way is skipped and
+counted like an unreadable one. The profile the person picked (the `Look` table's `Name` when there is one, else `CameraProfile`) selects the camera's Lightroom-matched calibrated look of that
 name (`profile.camera = "cal:<slug>"`, see [xmp-interop.md](xmp-interop.md)); a camera without one
 keeps its default colour, and a photo already on an imported `.dcp` keeps it. Lightroom's `ProcessVersion` is not mapped: newly imported photos are on
 the app's latest rendering process, and photos already in the library keep theirs
@@ -254,7 +256,8 @@ Lightroom's develop history (`Adobe_libraryImageDevelopHistoryStep`) becomes the
 oldest first, each step named as in Lightroom and mapped like the current settings (so a step shows
 what the app can reproduce of it). When the newest step differs from the photo's settings, a final
 "Lightroom catalog" entry holds them, so History ends where the photo is. Steps that can't be read
-are skipped with a warning; at most the newest 200 are kept. Lightroom 6 stores each step's
+are skipped with a warning; at most the newest 200 are kept (the final "Lightroom catalog" entry
+included), and a photo that had more gets a warning saying how many of its oldest steps were left out. Lightroom 6 stores each step's
 settings as text, Lightroom Classic 13 and later compressed (a 4-byte big-endian length, then zlib,
 as for XMP); both are read, and a compressed one that is damaged is skipped with a warning naming
 the step. The report counts them as
