@@ -278,8 +278,10 @@ pub enum Conflict {
     /// Add `-2`, `-3`, … to the name.
     #[default]
     Unique,
+    /// Replace a file from before the export; a name the export itself wrote gets a number.
     Overwrite,
-    /// Leave the existing file and skip the photo.
+    /// Leave the existing file and skip the photo; a name the export itself wrote gets a number (and is skipped
+    /// when a file from before has that one).
     Skip,
 }
 
@@ -1876,7 +1878,7 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
     let img = finish_8bit(img, o);
     let space = o.effective_space();
     let profile = icc::write_named(named_space(space));
-    let exif = meta.map(lcc_meta::write_exif);
+    let exif = exif_block(meta)?;
     let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
     let meta = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
     // Opaque photo exports need no alpha channel (#1670). Keep real transparency for
@@ -1909,20 +1911,25 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
     r.map(|bytes| (bytes, None)).map_err(|e| e.to_string())
 }
 
-/// The warning for an AVIF file `name` written without metadata the policy included (`meta`): the AVIF writer embeds
-/// Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file. `None` for other formats, or
-/// when nothing was left out.
-fn avif_leaves_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
-    if o.format != ExportFormat::Avif {
-        return None;
-    }
-    let left = lcc_meta::exif_leaves_out(meta?);
-    (!left.is_empty()).then(|| {
-        format!(
-            "{name}: AVIF files hold no XMP metadata, so it was written without its {}; export as JPEG, TIFF, PNG, WebP or JPEG XL to keep them",
-            left.join(", ")
-        )
-    })
+/// The Exif block of `meta` for an encoder, or the export's error when it can't be serialised: a file is never written
+/// with an empty block in its place (FX-189).
+pub(crate) fn exif_block(meta: Option<&Metadata>) -> Result<Option<Vec<u8>>, String> {
+    meta.map(lcc_meta::write_exif)
+        .transpose()
+        .map_err(|e| format!("the photo's Exif metadata could not be written ({e}); export with Metadata set to None to leave it out"))
+}
+
+/// The warning for a file `name` written without metadata the policy included (`meta`), for the formats that can't hold
+/// all of it: AVIF embeds Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file;
+/// OpenEXR holds none ([`lcc_meta::metadata_fields`], FX-188). `None` for other formats, or when nothing was left out.
+fn metadata_left_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
+    let meta = meta?;
+    let (left, format, keep) = match o.format {
+        ExportFormat::Avif => (lcc_meta::exif_leaves_out(meta), "AVIF files hold no XMP metadata", "JPEG, TIFF, PNG, WebP or JPEG XL"),
+        ExportFormat::Exr => (lcc_meta::metadata_fields(meta), "OpenEXR files hold no metadata", "a 32-bit float TIFF (which keeps the HDR values)"),
+        _ => return None,
+    };
+    (!left.is_empty()).then(|| format!("{name}: {format}, so it was written without its {}; export as {keep} to keep them", left.join(", ")))
 }
 
 /// Apply the same file-size policy to ordinary JPEGs and complete HDR gain map JPEGs: `encode(q)`
@@ -2112,7 +2119,7 @@ fn encode_gain_map_file(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: O
             drop(sdr_lin);
             lap("gain map: compute", &mut t);
             let profile = icc::write_named(named_space(space));
-            let exif = meta.map(lcc_meta::write_exif);
+            let exif = exif_block(meta)?;
             let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
             let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
             let e = EncodeImage::rgba8(&base);
@@ -2159,7 +2166,7 @@ fn encode_gain_map_with_quality(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions,
     drop(sdr_lin);
     lap("gain map: compute", &mut t);
     let profile = icc::write_named(named_space(space));
-    let exif = meta.map(lcc_meta::write_exif);
+    let exif = exif_block(meta)?;
     let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
     let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
@@ -2268,7 +2275,7 @@ fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOpti
         DeepSamples::F32(_) => icc::write_matrix_trc(&img.space.rgb_space(), &lcc_codecs::Trc::Linear),
         DeepSamples::U16(_) => icc::write_named(named_space(img.space)),
     };
-    let exif = meta.map(lcc_meta::write_exif);
+    let exif = exif_block(meta)?;
     let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
     let meta = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
     let (w, h) = (img.width as u32, img.height as u32);
@@ -3134,7 +3141,7 @@ impl PreparedExport {
                 };
                 lap("encode", &mut t);
                 let mut warnings = r.warnings.clone();
-                warnings.extend(avif_leaves_out(&opts, meta.as_ref(), &file_name));
+                warnings.extend(metadata_left_out(&opts, meta.as_ref(), &file_name));
                 Ok(Exported {
                     file_name,
                     bytes,
@@ -3218,7 +3225,8 @@ impl PreparedExport {
                 if lcc_raw::probe(&bytes).is_none() {
                     return Err(format!("{label}: DNG export needs a raw photo"));
                 }
-                let mut raw = lcc_raw::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
+                // read by the camera's chosen decoder, as every other raw read is, so the DNG holds the mosaic the photo shows (FX-194)
+                let mut raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
                 // the colour the photo renders with: its chosen .dcp or calibration look, else the starting colour
                 crate::colour_export::with_photo_colour(&mut raw, &bytes, &camera);
                 drop(bytes);
@@ -3432,7 +3440,8 @@ impl crate::Session {
     }
 }
 
-/// Export `ids` in order ([`prepare_batch`] + [`run_batch`]), stopping at the first error.
+/// Export `ids` in order ([`prepare_batch`] + [`run_batch`]), stopping at the first error. The error drops the
+/// results of the photos written before it: a caller that reports what was written uses [`export_batch_outcome`].
 pub fn export_batch(
     session: &mut crate::Session,
     ids: &[lcc_catalog::PhotoId],
@@ -3441,8 +3450,67 @@ pub fn export_batch(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     exists: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<serde_json::Value>, String> {
+    export_batch_outcome(session, ids, o, to, write, exists)?.into_result()
+}
+
+/// [`export_batch`], telling what it did however it ended: the results of the photos it got to and, when it
+/// stopped at a failed photo, [`BatchStop::Failed`] (FX-187). `Err` only when the batch couldn't be set up, before
+/// anything was written.
+pub fn export_batch_outcome(
+    session: &mut crate::Session,
+    ids: &[lcc_catalog::PhotoId],
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    exists: &dyn Fn(&str) -> bool,
+) -> Result<BatchOutcome, String> {
     let items = prepare_batch(session, ids, o)?;
-    run_batch(items, o, to, write, exists, true, &mut |_, _| true)
+    Ok(run_batch_outcome(items, o, to, write, exists, true, &mut |_, _| true))
+}
+
+/// Why an export batch ended before its last photo ([`BatchOutcome::stopped`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchStop {
+    /// Cancelled (`progress` said stop, or the cancel flag was set): the photos it hadn't got to were not exported.
+    Cancelled,
+    /// A photo failed in a batch that stops at the first failure (`stop_on_error`): its error, which its
+    /// `{photo, file, error}` entry holds too; the photos after it were not exported.
+    Failed(String),
+}
+
+impl BatchStop {
+    /// Its name in an export's JSON result (`stopped`): `cancelled` or `failed`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// What an export batch did, however it ended: one result per photo it got to, in batch order (as [`run_batch`]
+/// describes them; the files they name are on disk whether or not the batch ran to the end), and why it ended
+/// early, if it did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BatchOutcome {
+    pub files: Vec<serde_json::Value>,
+    pub stopped: Option<BatchStop>,
+}
+
+impl BatchOutcome {
+    /// The results as a `Result`: the error that stopped the batch at a failed photo (the results before it are
+    /// dropped), else the results (a cancelled batch: the ones until then).
+    pub fn into_result(self) -> Result<Vec<serde_json::Value>, String> {
+        match self.stopped {
+            Some(BatchStop::Failed(e)) => Err(e),
+            Some(BatchStop::Cancelled) | None => Ok(self.files),
+        }
+    }
+
+    /// Whether the batch wrote any photo's file.
+    pub fn wrote_any(&self) -> bool {
+        self.files.iter().any(|f| FileOutcome::written_path(f).is_some())
+    }
 }
 
 /// What one entry of an export's per-photo results (`files`) says happened to its photo: the one
@@ -3531,7 +3599,7 @@ pub(crate) fn export_batch_tuned(
     let lanes = lanes.clamp(1, MAX_EXPORT_LANES).min(items.len().max(1));
     let to = Destination::default();
     let mut sink = |_: &str, _: &[u8]| Ok(());
-    run_batch_with(items, &mut Placer::new(o, &to, &mut sink, &|_| false, true), &mut |_, _| true, lanes, None)
+    run_batch_with(items, &mut Placer::new(o, &to, &mut sink, &|_| false, true), &mut |_, _| true, lanes, None).into_result()
 }
 
 /// Write an exported or rendered file on disk: its folder is created if needed, and the file is
@@ -3627,10 +3695,12 @@ fn exact_target_refusal(requested: &str, guard: &crate::originals::OriginalGuard
 /// Run prepared exports in order: pick each one's path, and hand the bytes (and sidecars) to
 /// `write`. `exists` tells whether a path is taken. The conflict policy applies to a file and its
 /// sidecars as one: with Unique both get the same free name, with Skip the photo is skipped when
-/// either is taken. A path that is a catalogued original (or its sidecar) is refused whatever the
+/// either is taken by a file from before the export (a name the batch itself wrote is numbered, as
+/// under Overwrite). A path that is a catalogued original (or its sidecar) is refused whatever the
 /// policy. `progress(done, next file)` is called before each photo; returning false cancels the
 /// rest. Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
-/// `{skipped: path}` or (unless `stop_on_error`) `{photo, file, error}`.
+/// `{skipped: path}` or `{photo, file, error}`; with `stop_on_error` the first failure ends the batch and is
+/// returned as its error instead ([`run_batch_outcome`] keeps the results before it).
 ///
 /// Several photos render side by side ([`export_parallelism`], within the memory of
 /// [`crate::memory::export_gate`]), so one photo's decode, encode or GPU wait overlaps another's
@@ -3645,7 +3715,21 @@ pub fn run_batch(
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
 ) -> Result<Vec<serde_json::Value>, String> {
-    run_batch_cancellable(items, o, to, write, exists, stop_on_error, progress, None)
+    run_batch_outcome(items, o, to, write, exists, stop_on_error, progress).into_result()
+}
+
+/// [`run_batch`], telling what it did however it ended ([`BatchOutcome`]): a batch stopped at a failed photo
+/// still lists the photos written before it, and the failed photo's entry (FX-187).
+pub fn run_batch_outcome(
+    items: Vec<PreparedExport>,
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    exists: &dyn Fn(&str) -> bool,
+    stop_on_error: bool,
+    progress: &mut dyn FnMut(usize, &str) -> bool,
+) -> BatchOutcome {
+    run_batch_sharing(items, o, to, write, exists, stop_on_error, progress, None, &mut TakenNames::default())
 }
 
 /// [`run_batch`] that also stops within about a second once `cancel` is set (a cancelled export
@@ -3663,12 +3747,12 @@ pub fn run_batch_cancellable(
     progress: &mut dyn FnMut(usize, &str) -> bool,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    run_batch_sharing(items, o, to, write, exists, stop_on_error, progress, cancel, &mut TakenNames::default())
+    run_batch_sharing(items, o, to, write, exists, stop_on_error, progress, cancel, &mut TakenNames::default()).into_result()
 }
 
 /// [`run_batch_cancellable`] as one part of a larger run whose files are `taken` (an export with several presets runs
 /// photo by photo and preset by preset): the files written are added to it, and a file the run already wrote is never
-/// replaced, as within one batch.
+/// replaced, as within one batch. Tells what it did however it ended ([`BatchOutcome`]).
 #[allow(clippy::too_many_arguments)]
 pub fn run_batch_sharing(
     items: Vec<PreparedExport>,
@@ -3680,7 +3764,7 @@ pub fn run_batch_sharing(
     progress: &mut dyn FnMut(usize, &str) -> bool,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     taken: &mut TakenNames,
-) -> Result<Vec<serde_json::Value>, String> {
+) -> BatchOutcome {
     let lanes = export_parallelism(items.len());
     let mut placer = Placer::new(o, to, write, exists, stop_on_error);
     placer.taken = std::mem::take(taken);
@@ -3705,7 +3789,7 @@ pub(crate) fn export_batch_lanes(
     let to = Destination::default();
     let mut write = |_: &str, _: &[u8]| Ok(());
     let lanes = lanes.clamp(1, MAX_EXPORT_LANES).min(items.len().max(1));
-    run_batch_with(items, &mut Placer::new(o, &to, &mut write, &|_| false, true), &mut |_, _| true, lanes, None)
+    run_batch_with(items, &mut Placer::new(o, &to, &mut write, &|_| false, true), &mut |_, _| true, lanes, None).into_result()
 }
 
 /// How many photos of a batch of `n` render side by side. Each render already spreads its rows
@@ -3950,34 +4034,50 @@ fn run_batch_with(
     progress: &mut dyn FnMut(usize, &str) -> bool,
     lanes: usize,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> Result<Vec<serde_json::Value>, String> {
+) -> BatchOutcome {
     // the lanes keep the memory each photo frees for the next one and give it back once at the end (#1416)
     crate::memory::holding_freed_memory(|| run_batch_holding(items, placer, progress, lanes, cancel))
 }
 
-/// [`run_batch_with`] with this thread holding its freed memory.
+/// [`run_batch_with`] with this thread holding its freed memory: the results placed and why it ended early, on
+/// every way out (FX-187).
 fn run_batch_holding(
     items: Vec<PreparedExport>,
     placer: &mut Placer<'_>,
     progress: &mut dyn FnMut(usize, &str) -> bool,
     lanes: usize,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> Result<Vec<serde_json::Value>, String> {
+) -> BatchOutcome {
+    let stopped = run_batch_placing(items, placer, progress, lanes, cancel);
+    BatchOutcome { files: std::mem::take(&mut placer.out), stopped }
+}
+
+/// [`run_batch_holding`]'s work: place the photos with `placer`, which keeps their results. Why the batch ended
+/// before its last photo, if it did.
+fn run_batch_placing(
+    items: Vec<PreparedExport>,
+    placer: &mut Placer<'_>,
+    progress: &mut dyn FnMut(usize, &str) -> bool,
+    lanes: usize,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<BatchStop> {
     placer.single = items.len() == 1;
     let cancelled = || cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     if cfg!(target_arch = "wasm32") || (cancel.is_none() && (lanes <= 1 || items.len() <= 1)) {
         for (i, item) in items.into_iter().enumerate() {
             if !progress(i, &item.file_name) || cancelled() {
-                break;
+                return Some(BatchStop::Cancelled);
             }
             let (photo, name, guard, source_dir) = (item.photo, item.file_name.clone(), item.guard.clone(), item.source_dir.clone());
             let r = run_gated(item, &cancelled);
             if cancelled() {
-                break;
+                return Some(BatchStop::Cancelled);
             }
-            placer.place(photo, name, source_dir.as_deref(), &guard, r)?;
+            if let Err(e) = placer.place(photo, name, source_dir.as_deref(), &guard, r) {
+                return Some(BatchStop::Failed(e));
+            }
         }
-        return Ok(std::mem::take(&mut placer.out));
+        return None;
     }
     let heads: Vec<_> = items.iter().map(|i| (i.photo, i.file_name.clone(), i.guard.clone(), i.source_dir.clone())).collect();
     let lanes = lanes.max(1);
@@ -4013,12 +4113,14 @@ fn run_batch_holding(
     }
     for (i, (photo, name, guard, source_dir)) in heads.into_iter().enumerate() {
         if !progress(i, &name) || queue.cancelled() {
-            break;
+            return Some(BatchStop::Cancelled);
         }
-        let Some(e) = queue.result(i) else { break };
-        placer.place(photo, name, source_dir.as_deref(), &guard, e)?;
+        let Some(e) = queue.result(i) else { return Some(BatchStop::Cancelled) };
+        if let Err(e) = placer.place(photo, name, source_dir.as_deref(), &guard, e) {
+            return Some(BatchStop::Failed(e));
+        }
     }
-    Ok(std::mem::take(&mut placer.out))
+    None
 }
 
 /// Stops a [`Queue`] when dropped, also while unwinding from a panic.
@@ -4377,7 +4479,7 @@ impl<'a> Placer<'a> {
     }
 
     /// Place photo `photo`'s export result (file `name`, its original in `source_dir`): write it
-    /// and record the outcome. `Err` only when it failed and `stop_on_error` is set.
+    /// and record the outcome, a failure too. `Err` (its error) only when it failed and `stop_on_error` is set.
     fn place(
         &mut self,
         photo: lcc_catalog::PhotoId,
@@ -4393,10 +4495,9 @@ impl<'a> Placer<'a> {
         let (o, exists) = (self.o, self.exists);
         let (dir, e) = match dir.and_then(|dir| e.map(|e| (dir, e))) {
             Ok(v) => v,
-            Err(err) if self.stop_on_error => return Err(err),
             Err(err) => {
-                self.out.push(json!({"photo": photo.0, "file": name, "error": err}));
-                return Ok(());
+                self.out.push(json!({"photo": photo.0, "file": name, "error": &err}));
+                return if self.stop_on_error { Err(err) } else { Ok(()) };
             }
         };
         let dir = dir.as_str();
@@ -4414,14 +4515,15 @@ impl<'a> Placer<'a> {
         let restores = &self.to.restores;
         let claimed = |p: &str| !restores.iter().any(|r| r == p) && guard.claims(std::path::Path::new(p));
         let busy = |main: &str| group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p) || claimed(p));
-        // the first of `stem-2`, `stem-3`… that `ok` accepts
-        let next_name = |ok: &dyn Fn(&str) -> bool| {
-            // keep the requested folder and basename, split as the sidecars' names are
-            let (folder, stem, ext) = split_file_name(&requested);
-            let name = |n: usize| ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
-            (2..1_000_000).map(name).find(|p| ok(p)).ok_or_else(|| format!("{requested}: no free file name"))
-        };
+        // the requested name numbered `-2`, `-3`, …, keeping its folder and basename, split as the sidecars' names are
+        let (folder, stem, ext) = split_file_name(&requested);
+        let numbered = |n: usize| ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
+        // the first numbered name that `ok` accepts
+        let next_name =
+            |ok: &dyn Fn(&str) -> bool| (2..1_000_000).map(numbered).find(|p| ok(p)).ok_or_else(|| format!("{requested}: no free file name"));
         let unique = || next_name(&|p| !busy(p));
+        // a file this run wrote has the name (or a sidecar's)
+        let ours = |main: &str| group(main).iter().any(|p| taken.contains(p));
         // Overwrite replaces an earlier export: a sidecar name that is there while the file it goes with isn't, beside
         // another file of that stem (another program's `IMG_1.NEF` and its `IMG_1.xmp`), is that file's sidecar, which
         // an earlier export of this one would not have left, so it is not Overwrite's to replace (FX-183). A sidecar
@@ -4438,11 +4540,22 @@ impl<'a> Placer<'a> {
             match o.conflict {
                 // Overwrite replaces files from earlier runs, never another photo of this
                 // same batch: a name already written by this batch gets the next free one
-                Conflict::Overwrite if group(&requested).iter().any(|p| taken.contains(p)) => unique(),
+                Conflict::Overwrite if ours(&requested) => unique(),
                 Conflict::Overwrite if !replaceable(&requested) && !group(&requested).iter().any(|p| guard.claims(std::path::Path::new(p))) => {
                     next_name(&replaceable)
                 }
                 Conflict::Overwrite => Ok(requested.clone()),
+                // Skip skips for a file from before the export, never for one this run wrote: the photo takes
+                // the first number the run hasn't written either, and is skipped only when a file from before
+                // has that name, so running the export again skips it there (FX-190)
+                Conflict::Skip if ours(&requested) => match (2..1_000_000).map(numbered).find(|p| !ours(p)) {
+                    Some(p) if busy(&p) => {
+                        self.out.push(json!({"photo": photo.0, "skipped": p}));
+                        return Ok(());
+                    }
+                    Some(p) => Ok(p),
+                    None => Err(format!("{requested}: no free file name")),
+                },
                 Conflict::Skip => {
                     self.out.push(json!({"photo": photo.0, "skipped": requested}));
                     return Ok(());
@@ -4508,8 +4621,12 @@ impl<'a> Placer<'a> {
                 }
                 self.out.push(entry);
             }
-            Err(err) if self.stop_on_error => return Err(err),
-            Err(err) => self.out.push(json!({"photo": photo.0, "file": file, "error": err})),
+            Err(err) => {
+                self.out.push(json!({"photo": photo.0, "file": file, "error": &err}));
+                if self.stop_on_error {
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -5031,7 +5148,7 @@ mod tests {
         let logo = Rgba8::from_fn(40, 20, |x, _| if x < 20 { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
         for orientation in [2, 6] {
             let meta = Metadata { orientation: Some(lcc_geom::Orientation::from_exif(orientation)), ..Default::default() };
-            let exif = lcc_meta::write_exif(&meta);
+            let exif = lcc_meta::write_exif(&meta).unwrap();
             let bytes = lcc_codecs::encode_jpeg(
                 &EncodeImage::rgba8(&logo),
                 100,
@@ -5264,7 +5381,7 @@ mod tests {
             let props = lcc_meta::parse_xmp(&xmp).unwrap().properties;
             assert_eq!(props.get("photoshop:DateCreated"), Some(&vec![captured.to_string()]), "{xmp}");
             assert_eq!(props.contains_key("exif:DateTimeOriginal"), full, "{xmp}");
-            let exif = lcc_meta::read_exif(&lcc_meta::write_exif(&m));
+            let exif = lcc_meta::read_exif(&lcc_meta::write_exif(&m).unwrap());
             assert_eq!(exif.capture_time.is_some(), full, "{captured}: Exif dates");
             let jpg = encode_with_metadata(&test_image(), &ExportOptions::default(), Some(&m)).unwrap();
             assert_eq!(lcc_meta::extract(&jpg).capture_time.map(|d| d.to_iso()).as_deref(), Some(captured), "the exported file reads back as stated");
@@ -6551,6 +6668,22 @@ mod tests {
         stop_on_error: bool,
         cancel_at: usize,
     ) -> (Result<Vec<serde_json::Value>, String>, Vec<(String, Vec<u8>)>, Vec<(usize, String)>) {
+        let (outcome, written, seen) = lanes_outcome(s, ids, o, lanes, stop_on_error, cancel_at, None);
+        (outcome.into_result(), written, seen)
+    }
+
+    /// [`lanes_batch`] as the batch's [`BatchOutcome`]; with `flag`, a cancel flag the batch watches, which
+    /// `progress` sets (and keeps returning true) at `cancel_at`.
+    #[allow(clippy::type_complexity)]
+    fn lanes_outcome(
+        s: &mut crate::Session,
+        ids: &[lcc_catalog::PhotoId],
+        o: &ExportOptions,
+        lanes: usize,
+        stop_on_error: bool,
+        cancel_at: usize,
+        flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> (BatchOutcome, Vec<(String, Vec<u8>)>, Vec<(usize, String)>) {
         let items = prepare_batch(s, ids, o).unwrap();
         let to = Destination { dir: "out".into(), exact: None, ..Default::default() };
         let mut written = Vec::new();
@@ -6559,12 +6692,21 @@ mod tests {
             Ok(())
         };
         let mut seen = Vec::new();
+        let watched = flag.clone();
         let mut progress = |i: usize, name: &str| {
             seen.push((i, name.to_string()));
-            i < cancel_at
+            match &watched {
+                Some(f) => {
+                    if i >= cancel_at {
+                        f.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    true
+                }
+                None => i < cancel_at,
+            }
         };
-        let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, &|_| false, stop_on_error), &mut progress, lanes, None);
-        (files, written, seen)
+        let outcome = run_batch_with(items, &mut Placer::new(o, &to, &mut write, &|_| false, stop_on_error), &mut progress, lanes, flag);
+        (outcome, written, seen)
     }
 
     /// The files of a batch without their byte counts: a GPU render (when another test turns the
@@ -6661,7 +6803,7 @@ mod tests {
                 true
             };
             let r = crate::guard::catch("test batch", || {
-                run_batch_with(items, &mut Placer::new(&o, &to, &mut write, &|_| false, true), &mut progress, 2, None)
+                run_batch_with(items, &mut Placer::new(&o, &to, &mut write, &|_| false, true), &mut progress, 2, None).into_result()
             });
             tx.send(r.and_then(|r| r)).ok();
         });
@@ -6694,6 +6836,51 @@ mod tests {
         let (r, written, _) = lanes_batch(&mut s, &ids, &o, 3, true, usize::MAX);
         assert!(r.is_err());
         assert_eq!(written.len(), 1, "only the photo before the failure");
+    }
+
+    /// FX-187: a batch that ends early still tells what it wrote, however it ends. Stopped at a failed photo
+    /// (`stop_on_error`): the photo written before it and the failed photo's entry, `Failed` with its error.
+    /// Cancelled (by `progress` or the cancel flag): the photos placed until then, `Cancelled`; a cancel asked
+    /// before the last photo stops it, one asked after the last photo leaves the batch complete. One lane and several.
+    #[test]
+    fn a_batch_cut_short_still_reports_what_it_wrote() {
+        use lcc_catalog::{Op, Photo, PhotoId, Source};
+        let mut s = crate::Session::with_demo();
+        let mut ids: Vec<_> = s.visible().iter().copied().take(3).collect();
+        let gone =
+            Photo::new(PhotoId(9_187), Source::File { path: "no/such/dir/gone.jpg".into() }, "gone.jpg", "JPEG", 600, 400, "2026-12-01T00:00:00");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(gone) }).unwrap();
+        ids.insert(1, PhotoId(9_187));
+        let n = ids.len();
+        let o = ExportOptions::from_json(&json!({"format": "jpeg", "width": 40}));
+        for lanes in [1, 3] {
+            // stopped at the failed photo: what was written before it is still there, and the failure is typed
+            let (out, written, _) = lanes_outcome(&mut s, &ids, &o, lanes, true, usize::MAX, None);
+            assert_eq!(out.files.len(), 2, "{lanes} lanes: {out:?}");
+            assert_eq!(out.files[0]["path"].as_str(), written.first().map(|(p, _)| p.as_str()), "{lanes} lanes: {out:?}");
+            assert_eq!(out.files[1]["photo"].as_u64(), Some(9_187), "{lanes} lanes: {out:?}");
+            let error = out.files[1]["error"].as_str().unwrap().to_string();
+            assert_eq!(out.stopped, Some(BatchStop::Failed(error.clone())), "{lanes} lanes");
+            assert!(out.wrote_any());
+            assert_eq!(written.len(), 1, "{lanes} lanes: nothing after the failure is written");
+            assert_eq!(out.into_result(), Err(error), "the older shape is unchanged");
+            for flag in [false, true] {
+                let watch = || flag.then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                // cancelled before the last photo: the photos placed until then (the failed one is an entry)
+                let (out, written, _) = lanes_outcome(&mut s, &ids, &o, lanes, false, n - 1, watch());
+                assert_eq!(out.stopped, Some(BatchStop::Cancelled), "{lanes} lanes, flag {flag}: {out:?}");
+                assert_eq!(out.files.len(), n - 1, "{lanes} lanes, flag {flag}: {out:?}");
+                assert_eq!(written.len(), n - 2, "{lanes} lanes, flag {flag}");
+                // a cancel at the first photo: nothing placed, still `Cancelled`
+                let (out, written, _) = lanes_outcome(&mut s, &ids, &o, lanes, false, 0, watch());
+                assert_eq!((out.files.len(), written.len(), out.stopped.clone()), (0, 0, Some(BatchStop::Cancelled)), "{lanes} lanes, flag {flag}");
+                assert!(!out.wrote_any());
+                // asked only once every photo is placed: complete
+                let (out, written, _) = lanes_outcome(&mut s, &ids, &o, lanes, false, n, watch());
+                assert_eq!((out.files.len(), written.len(), out.stopped), (n, n - 1, None), "{lanes} lanes, flag {flag}");
+            }
+        }
+        assert_eq!((BatchStop::Cancelled.name(), BatchStop::Failed(String::new()).name()), ("cancelled", "failed"));
     }
 
     #[test]
