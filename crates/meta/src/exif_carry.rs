@@ -166,7 +166,7 @@ mod tests {
             iso: Some(200),
             ..Default::default()
         };
-        let back = crate::read_exif(&crate::write_exif(&m));
+        let back = crate::read_exif(&crate::write_exif(&m).unwrap());
         assert_eq!((back.make, back.model, back.artist, back.copyright), (m.make, m.model, m.artist, m.copyright));
         assert_eq!((back.caption, back.software, back.lens_model, back.iso), (m.caption, m.software, m.lens_model, m.iso));
     }

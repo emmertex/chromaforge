@@ -992,7 +992,7 @@ fn remove_location_holds_for_original_and_dng_exports() {
     // a JPEG with GPS in its EXIF
     let jpg = dir.join("Geo.jpg");
     let img = lcc_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 8) as u8, (y * 10) as u8, 90, 255]);
-    let exif = lcc_meta::write_exif(&gps);
+    let exif = lcc_meta::write_exif(&gps).unwrap();
     let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
     std::fs::write(&jpg, lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap()).unwrap();
     let mut s = Session::new().with_fs();
@@ -1287,7 +1287,7 @@ fn metadata_none_in_any_case_exports_no_metadata() {
 /// the `meta` box's `idat`.
 fn heic_with_gps_in_its_thumbnail() -> Vec<u8> {
     let gps = lcc_meta::Gps { latitude: 48.85, longitude: 2.35, altitude: None };
-    let exif = [&[0u8, 0, 0, 0][..], &lcc_meta::write_exif(&lcc_meta::Metadata { gps: Some(gps), ..Default::default() })].concat();
+    let exif = [&[0u8, 0, 0, 0][..], &lcc_meta::write_exif(&lcc_meta::Metadata { gps: Some(gps), ..Default::default() }).unwrap()].concat();
     heic_with_metadata_in_its_thumbnail(b"Exif", &exif)
 }
 
@@ -1343,7 +1343,7 @@ fn remove_location_refuses_a_heic_whose_gps_cannot_be_ruled_out() {
         }
 
         // Ordinary files without GPS still export, with and without an EXIF item.
-        for exif in [None, Some(lcc_meta::write_exif(&lcc_meta::Metadata { model: Some("Synthetic".into()), ..Default::default() }))] {
+        for exif in [None, Some(lcc_meta::write_exif(&lcc_meta::Metadata { model: Some("Synthetic".into()), ..Default::default() }).unwrap())] {
             let mut spec = lcc_heif::testdata::Spec::new(32, 32, &|_, _| [0, 0, 0]);
             spec.exif = exif;
             let bytes = lcc_heif::testdata::build(&spec);
@@ -2256,7 +2256,7 @@ fn jpeg_with_iim_city(city: &str) -> Vec<u8> {
 /// (`Metadata::gps` is `None`), yet anyone can read them out of the file.
 fn jpeg_with_refless_exif_gps() -> Vec<u8> {
     let m = lcc_meta::Metadata { gps: Some(lcc_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
-    let mut exif = lcc_meta::write_exif(&m);
+    let mut exif = lcc_meta::write_exif(&m).unwrap();
     let le = exif.starts_with(b"II");
     let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
     // the GPSLatitudeRef (1) and GPSLongitudeRef (3) entries, ASCII (2), become unknown tags
