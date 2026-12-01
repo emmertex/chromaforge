@@ -2567,7 +2567,7 @@ mod imp {
     /// Grouping runs in a worker across this scope before pagination; suggestions are supplied by the library-wide scan.
     pub fn arrange_unnamed(
         s: &mut Session,
-        all: &mut Vec<(u64, usize, Rect)>,
+        all: &mut [(u64, usize, Rect)],
         limit: usize,
         people: &std::collections::HashSet<String>,
         cluster_offset: f32,
@@ -3282,7 +3282,7 @@ mod imp {
 
     pub fn arrange_unnamed(
         _: &mut Session,
-        _: &mut Vec<(u64, usize, lcc_geom::Rect)>,
+        _: &mut [(u64, usize, lcc_geom::Rect)],
         _: usize,
         _: &std::collections::HashSet<String>,
         _: f32,

@@ -219,7 +219,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     super::chips::show(app, ui, &chips);
     if !app.ui.unnamed_selected.is_empty() {
         ui.horizontal(|ui| {
-            ui.label(crate::i18n::tr_format!("{} faces selected", app.ui.unnamed_selected.len()));
+            ui.label(crate::i18n::tr_format!("{n} faces selected", n = app.ui.unnamed_selected.len()));
             let maintenance = ui.button(crate::i18n::tr("Face Maintenance…"));
             register(ui.ctx(), "suggested:maintenance", maintenance.rect);
             if maintenance.clicked() {

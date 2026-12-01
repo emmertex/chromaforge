@@ -351,7 +351,7 @@ pub(super) fn clustered_face_grid(app: &mut LccApp, ui: &mut egui::Ui, visible: 
         };
         let selected = !keys.is_empty() && keys.iter().all(|key| app.ui.unnamed_selected.contains(key));
         let title = if section.grouped {
-            crate::i18n::tr_format!("Unknown group {}", group_number).to_string()
+            crate::i18n::tr_format!("Unknown group {group_number}", group_number = group_number).to_string()
         } else {
             crate::i18n::tr("Other unknown faces").to_string()
         };
@@ -538,7 +538,7 @@ fn unknown(app: &mut LccApp, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             let first = if list.faces.is_empty() { 0 } else { list.offset.saturating_add(1) };
             let last = list.offset.saturating_add(list.faces.len()).min(list.total);
-            ui.label(crate::i18n::tr_format!("Faces {}–{} of {}", first, last, list.total));
+            ui.label(crate::i18n::tr_format!("Faces {first}–{last} of {total}", first = first, last = last, total = list.total));
             let previous = ui.add_enabled(list.offset > 0, egui::Button::new(crate::i18n::tr("Previous")));
             register(ui.ctx(), "unnamed:previousPage", previous.rect);
             let next = ui.add_enabled(last < list.total, egui::Button::new(crate::i18n::tr("Next")));
