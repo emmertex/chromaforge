@@ -2910,6 +2910,7 @@
   "Remove person info": "Usuń informacje o osobach",
   "Remove photos from the catalog": "Usuwaj zdjęcia z katalogu",
   "Import photos into the catalog": "Importuj zdjęcia do katalogu",
+  "(also during imports and background jobs, without asking)": "(także podczas importu i zadań w tle, bez pytania)",
   "Remove region": "Usuń obszar",
   "Remove the Surface Plugin": "Usuń wtyczkę urządzenia sterującego",
   "Remove the plugin": "Usuń wtyczkę",

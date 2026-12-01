@@ -2808,6 +2808,7 @@
   "Remove person info": "Quitar información de personas",
   "Remove photos from the catalog": "Quitar fotos del catálogo",
   "Import photos into the catalog": "Importar fotos al catálogo",
+  "(also during imports and background jobs, without asking)": "(también durante importaciones y trabajos en segundo plano, sin preguntar)",
   "Remove region": "Quitar región",
   "Remove the Surface Plugin": "Quitar el complemento Surface",
   "Remove the strokes of both brushes": "Quitar los trazos de ambos pinceles",

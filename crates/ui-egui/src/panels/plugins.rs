@@ -1620,11 +1620,12 @@ fn program_identity(d: &Value) -> String {
 }
 
 /// Does entry `d` name only what the granted entry `g` names (`lcc_plugins::ProgramDecl::within`):
-/// its bundle ids among `g`'s, each executable `g`'s or none?
+/// its bundle ids among `g`'s, each executable `g`'s or none, and `hooks` only where `g` has it?
 fn program_within(d: &Value, g: &Value) -> bool {
     let ids = |v: &Value| v["macBundleIds"].as_array().cloned().unwrap_or_default();
     let exe = |k: &str| d[k].is_null() || d[k] == g[k];
-    d["id"] == g["id"] && ids(d).iter().all(|b| ids(g).contains(b)) && exe("windowsExe") && exe("linuxExe")
+    let hooks = |v: &Value| v["hooks"].as_bool() == Some(true);
+    d["id"] == g["id"] && ids(d).iter().all(|b| ids(g).contains(b)) && exe("windowsExe") && exe("linuxExe") && (!hooks(d) || hooks(g))
 }
 
 /// One requested permission.
@@ -1657,9 +1658,15 @@ impl Row {
                 let id = d["id"].as_str().unwrap_or("");
                 let name = d["name"].as_str().unwrap_or(id);
                 let at = installs.get(&(plugin.to_string(), id.to_string())).cloned().unwrap_or_default();
-                match program_identity(d) {
+                let row = match program_identity(d) {
                     ident if ident.is_empty() => format!("{} {name} ({at})", tr("Start the program")),
                     ident => format!("{} {name} [{ident}] ({at})", tr("Start the program")),
+                };
+                // a standing grant: it runs with nobody there to choose it each time
+                if d["hooks"].as_bool() == Some(true) {
+                    format!("{row} {}", tr("(also during imports and background jobs, without asking)"))
+                } else {
+                    row
                 }
             }
             Row::Flag("catalog") => tr("Read the catalog").to_string(),
@@ -2926,5 +2933,13 @@ mod tests {
         assert!(!other_exe[0].granted(&had), "another executable: no longer allowed");
         let added_exe = rows(json!({"id": "conv", "name": "Converter", "macBundleIds": ["a.one"], "linuxExe": "conv", "windowsExe": "conv.exe"}));
         assert!(!added_exe[0].granted(&had), "an added executable: no longer allowed");
+        // `hooks` added: a standing grant the user hasn't given, spelled out on the row
+        let hooks = rows(json!({"id": "conv", "name": "Converter", "macBundleIds": ["a.one"], "linuxExe": "conv", "hooks": true}));
+        assert!(!hooks[0].granted(&had), "hooks added: no longer allowed");
+        let label = hooks[0].label(&Installs::new(), "p");
+        assert!(label.contains(tr("(also during imports and background jobs, without asking)")), "{label}");
+        let with_hooks =
+            json!({"programs": [{"id": "conv", "name": "Converter", "macBundleIds": ["a.one", "a.two"], "linuxExe": "conv", "hooks": true}]});
+        assert!(hooks[0].granted(&with_hooks) && narrowed[0].granted(&with_hooks), "within a grant that has it, or without it");
     }
 }

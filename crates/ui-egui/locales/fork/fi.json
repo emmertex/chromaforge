@@ -2856,6 +2856,7 @@
   "Remove person info": "Poista henkilötiedot",
   "Remove photos from the catalog": "Poista kuvia katalogista",
   "Import photos into the catalog": "Tuo kuvia katalogiin",
+  "(also during imports and background jobs, without asking)": "(myös tuonnin ja taustatöiden aikana, kysymättä)",
   "Remove the Surface Plugin": "Poista ohjauspinnan laajennus",
   "Remove the plugin": "Poista laajennus",
   "Remove the strokes of both brushes": "Poista molempien siveltimien vedot",

@@ -2733,6 +2733,7 @@
   "Remove person info": "Rimuovi le informazioni sulle persone",
   "Remove photos from the catalog": "Rimuovi foto dal catalogo",
   "Import photos into the catalog": "Importa foto nel catalogo",
+  "(also during imports and background jobs, without asking)": "(anche durante le importazioni e i lavori in background, senza chiedere)",
   "Remove region": "Rimuovi area",
   "Remove the Surface Plugin": "Rimuovi il plugin della superficie",
   "Remove the plugin": "Rimuovi il plugin",

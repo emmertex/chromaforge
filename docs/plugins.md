@@ -14,10 +14,11 @@ plug-ins are not supported.
 | Export post-processing | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; the exported files are lent to the call for reading and writing |
 | Metadata and keyword suggestions | `hooks.metadata: true` | `{"hook":"metadata","photos":[photo.inspect JSON]}` → `{"suggestions":[{photo, fields?, keywords?}]}` |
 | Import preparation (each file, before it is read) | `hooks.beforeImport: true` | `{"hook":"beforeImport","path","size","source"}`, with `importFiles` also `"mode"`, `"tmpDir"`, `"original"?`, `"previous"?`; the reply may replace the file or skip it (see [Import hooks](#import-hooks)) |
+| Queued work (a job handler) | `hooks.job: true` (host feature `jobSpawn`) | `{"hook":"job","label","state"}` for each item queued with `job.spawn`, run as a job; a reply `{"continue": state}` calls it again (see [Queued work](#queued-work-jobspawn)) |
 | Imported batches | `hooks.afterImport: true` | `{"hook":"afterImport","photos":[photo.inspect JSON],"source"}`, each photo with `import {from, replacedFrom?, sidecars, companion}` (`importFiles`; see [Import hooks](#import-hooks)) |
 | A publish service (kind `plugin:<id>` in `publish.addService`) | `publish: {id, name}` | `{"hook":"publish.upload","service","item":{path, photo, title, caption, keywords, remoteId?}}` → `{remoteId, url?}`; `{"hook":"publish.delete","service","remoteId"}` |
 | Export destinations ("Then send to" in the Export dialog) | `exportDestinations: [{id, name, dialog}]` | `{"hook":"export.destination","destination","args","files":[{path, photo}]}` after the files are written and the export hooks ran; the files are lent to the call; a `message` in the reply is shown |
-| Programs it starts (an installed tool, such as a raw converter) | `permissions.programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?}]` | `{"hook":"program.end","run","program","status","code","tmpDir"}` when a run ends (see [Programs](#programs)) |
+| Programs it starts (an installed tool, such as a raw converter) | `permissions.programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `{"hook":"program.end","run","program","status","code","tmpDir"}` when a run started with `program.start` ends; `program.run` waits for the run instead (see [Programs](#programs)) |
 | Custom metadata fields (Metadata panel ▸ Plug-in fields) | `metadataFields: [{key, label, type, …, readOnly?}]` | none: the values are the plug-in's namespace entries under each field's `key` (`ns.set {photo, key, value}`); the user edits them in the panel on every selected photo (`plugin.setField {ids}`; differing values read `< mixed >`), read-only ones only the plug-in sets. The plug-in's data stays the source; the app keeps an in-memory index of it (`Photo.plugin_fields`, never saved with the catalog, so its format is unchanged: rebuilt when a library opens and after every plug-in command and export hook): Library filter text search finds the values (`key:value` for one field), smart-album and filter rules test them as `plugin:<id>/<key>` (Rules ▸ Plug-in Fields; text operators, number fields compare as numbers: is ≥, is between, …), and XMP sidecars carry them as `lcpf:fields` (a bag of `{lcpf:plugin, lcpf:key, lcpf:value}`, namespace `<homepage>/ns/plugin-fields/1.0/`, from `homepage` in `brand.toml`) when metadata is saved, and give them back to the plug-in's data on import, Synchronize Folder and Read Metadata from File (installed, enabled plug-ins only; read-only fields included; values the field doesn't take are skipped) |
 
 **Its own pictures.** A plug-in's manifest may carry an `"icon"` and a `"header"`, as a pixel
@@ -114,8 +115,9 @@ These need the host feature **`settings`**: a plug-in that uses any of them says
 
   A prepare step **can only read**, whatever the plug-in is granted: there, `metadata.setStandard`,
   `ns.set`, `settings.set`, `fs.writeText`, `fs.writeBytes`, `fs.remove`, `fs.mkdir`, `fs.rename`,
-  `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd`, `fs.copy`, `secrets.set`, `secrets.delete`, `program.start` and any
-  `http.request` other than `GET` or `HEAD` fail with "a prepare step can only read". The command
+  `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd`, `fs.copy`, `secrets.set`, `secrets.delete`, `program.start`,
+  `program.run`, `convert.toDng`, `job.spawn` and any `http.request` other than `GET` or `HEAD` fail with "a prepare
+  step can only read". The command
   itself may write as usual.
 
   A `choice` field with no `options` (`"options": []`) gets its options only from the prepare
@@ -245,7 +247,7 @@ reason. A plug-in with such a root would be able to rewrite its own grant or ano
 | `crop: true` | `develop.setCrop {photo, rect, angle?}`: sets a photo's crop, one History step, editable afterwards like any crop (see [Pixels and crop](#pixels-and-crop)). Requires `crop`. |
 | `network: ["api.example.com", "*.example.org"]` | `http.request` to those hosts only. Redirects are not followed: the plug-in has to request the new URL itself, and that request is checked again. A binary body goes as `bodyBase64` (with `contentType`) instead of `body`. |
 | `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed; the file a `beforeImport` hook is asked about is lent for reading only, and its `tmpDir` for reading and writing below it. A program run's folder is lent to its `program.end` call for reading. With the `fsFiles` host feature, the same roots also allow `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy` ([Files](#files-fsfiles)). |
-| `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?}]` | `program.start` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission. |
+| `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `program.start` and `program.run` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission; an entry with `hooks: true` (host feature `programRun`) may also run from hooks and jobs, and the permission row says so. |
 | `secrets: true` | `secrets.get {name}`, `secrets.set {name, value}`, `secrets.delete {name}`: the plug-in's own secrets in the app's secret store (see [Secrets](#secrets)). Requires `secrets`. |
 
 Besides what the manifest asks for, a plug-in gets the folders and hosts the user chose in its
@@ -272,6 +274,7 @@ pick up what it made when it ends. It requires the host feature `programs` (`"re
 | `macBundleIds` | macOS: the app's bundle ids, newest version first (at most 8); each is a version the user may have installed |
 | `windowsExe` | Windows: the executable's file name, looked up under `App Paths` in the registry (per user, per machine, then the machine's 32-bit view), then in the absolute folders on `PATH` |
 | `linuxExe` | Linux and the BSDs: the executable's file name, looked up in the absolute folders on `PATH` |
+| `hooks` | `true`: the program may also run from hooks and jobs, with nobody there to choose it each time (host feature `programRun`, below) |
 
 An entry names at least one of the three, and at most 8 programs per plug-in. Executable names are
 plain file names that are valid on every system (no folder, none of `<>:"/\|?*`, no device name
@@ -285,7 +288,7 @@ Plug-in Manager show each entry as a permission row with what it names on this s
 ids, or the executable) and where it is installed ("not installed" if nowhere, "checking…" while
 the app looks; the dialog never waits for a lookup). An update keeps an allowed entry when
 it names no more than before: renaming it, reordering or removing bundle ids and dropping an
-executable keep it. An update that adds a bundle id or changes an executable drops the entry, with
+executable keep it. An update that adds a bundle id or changes an executable, or adds `hooks: true`, drops the entry, with
 a line in the plug-in's log, until the user allows it again: the user allowed particular programs,
 not whatever the entry names later. An install from a command (`plugin.install`) whose module
 differs from the installed one keeps none of the plug-in's programs, with a line in its log: the
@@ -320,10 +323,33 @@ Plug-in Manager show which program it is, not how the plug-in will use it.
   destinations, metadata providers and `program.end` can list programs but get an error from
   `program.start` ("start the program from a command"), and so do a command's and the settings'
   prepare steps ("a prepare step can only read"), and `beforeImport` on an unattended import
-  (on one the user started, the hook may start programs, [Import hooks](#import-hooks)). Publish services have neither (no
+  (on one the user started, the hook may start programs, [Import hooks](#import-hooks)), unless
+  the program's entry says `hooks: true` (below). Publish services have neither (no
   catalog, no programs). A command's lookups (at most 3 seconds per lookup) and the check that the
   program didn't fail at once (300 ms) run on the thread that runs the command, in the app the UI
   thread, so a start can hold the window that long.
+- **`program.run {program, args?, files?, bundleId?}`** → `{code, tmpDir}` (host feature
+  `programRun`): `program.start`'s checks, folder and start, then it waits for the program to
+  exit, on the thread that runs the call, and answers with its exit code (null when the app can't
+  tell, as on macOS, where `open` starts it) and the run's folder. The folder is lent for reading
+  until the call ends, then deleted: copy what you need out of it (`fs.copy`) in the same call.
+  There is no `program.end` for such a run and no row of its own: the call (a job's row, an
+  import's) is what the user sees. Where it may run:
+  - from a command, any granted program, as `program.start`;
+  - from a `beforeImport` hook of an import the user started, any granted program;
+  - from every other hook (an unattended import's `beforeImport`, `afterImport`, export hooks,
+    `program.end`) and from a [job](#jobs-long-commands-with-progress) (queued work included), only
+    a program whose entry says **`hooks: true`**. That is a standing grant: the user allows it
+    once, with a permission row that says the program also runs during imports and background jobs
+    without asking, and an update that adds `hooks` to an allowed entry drops it until the user
+    allows it again. `program.start` from those hooks works for such a program too.
+
+  The wait has the call's budget: in a job its time doesn't count against the wall-clock budget
+  ([Limits](#limits)) and a cancel stops it; elsewhere it stops when the budget runs out. A wait
+  that stops ends the call's `program.run` with an error and leaves the program running: its
+  folder stays until it exits, and the program can't be run again by the plug-in until then. One
+  run per program and plug-in at a time, as for `program.start`. A failed run adds a line to the
+  plug-in's log.
 - **`program.end`**: when the program exits, the plug-in gets `{"hook":"program.end","run",
   "program","status","code","tmpDir"}` once, on a worker thread, with the run's folder lent for
   reading (`status`: `exited`, `cancelled` or `failed`; `code`: the program's exit code, or null on
@@ -345,7 +371,7 @@ Plug-in Manager show which program it is, not how the plug-in will use it.
   when the hook fails. If the app quits first, the folder is left for the program; the next start
   of the app removes run folders more than a day old, except those of runs another copy of the app
   still watches (each run holds a lock file next to its folder).
-- The web build has no programs: `program.start` returns an error there.
+- The web build has no programs: `program.start` and `program.run` return an error there.
 
 ## Adding files to the library
 
@@ -445,12 +471,14 @@ manifest error.
   error is shown and written to the plug-in's log, like any failed call. A stopped job shows
   nothing and logs "command cancelled".
 - **Busy:** while a job runs, other calls of the same plug-in (its other commands, its hooks) are
-  refused with an error that names the job.
+  refused with an error that names the job. Work queued with `job.spawn` ([below](#queued-work-jobspawn))
+  lets hooks in between its calls instead.
 - **Reading, not writing:** a job may read the catalog (`catalog.query`, `photo.inspect`, …), and
   read and write its own namespace (`ns.set`) and settings, files and the network as granted. It
   may not change the catalog:
   `metadata.setStandard`, `library.add`, `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` fail with "writes to the catalog aren't available in a
-  job yet", and `program.start` fails too. The catalog reads are answered by the window between
+  job yet", and `program.start` fails too (`program.run` works for a program with `hooks: true`,
+  [Programs](#programs)). The catalog reads are answered by the window between
   frames; a session with no window (headless CLI or MCP) refuses them, so run a job there with
   **`plugin.run {…, wait: true}`**: it runs to its end on the caller's thread and returns the
   job's last reply (a stopped job is an error, "cancelled"). Without `wait`, a one-shot CLI run
@@ -459,6 +487,42 @@ manifest error.
   clicked meanwhile: leave `wait` out there and follow the row (`activity.list`).
 
 The `job-tools` example works through the selected photos ten per call, reporting each one.
+
+### Queued work: `job.spawn`
+
+A hook must answer quickly (an import waits for its `beforeImport`, and every hook has the per-call
+budget), but what it starts may take long: copying each imported raw to an archive drive,
+converting it, uploading it. With the host feature **`jobSpawn`**, any call but a prepare step (a
+command, any hook, a job) can hand that work to the plug-in's **job handler**, which runs it later
+as a job, off the thread that asked:
+
+```json
+"requires": ["jobSpawn"],
+"hooks": {"afterImport": true, "job": true}
+```
+
+- **`job.spawn {label, state?}`** → `{job, queued}` (SDK `job::spawn(label, state)` → the job's
+  id): queues one item. `label` (1–128 characters, no line breaks) names its activity row, as a
+  command's label does ("Archive 24 photos (Import Archive Copy)", kind `pluginJob`); `state` is
+  any JSON the handler needs, within a message (16 MiB) together with the rest of the request.
+  `job` is the row's id, `queued` how many of the plug-in's items are ahead of it (the one running
+  included). A plug-in may have at most 256 items queued. A plug-in without `hooks.job` gets an
+  error, and nothing is queued.
+- **The handler** gets `{"hook": "job", "label", "state"}` for each item (`req.label()`,
+  `req.state()`), as a job: the `job.*` calls work, the catalog is read-only, and its row's ✕ stops
+  it. A plug-in's items run one after another, in the order they were queued, on a worker of their
+  own; each item gets its row when it is queued, and ✕ on one still waiting drops it.
+- **Slices:** a reply `{"continue": state}` calls the handler again with that `state`, as a job's
+  does. Between two calls the plug-in is free: a hook that arrives while one runs (the next
+  import's `beforeImport`, an `afterImport`, a `program.end`) waits for that call to end, then runs
+  before the next one, instead of failing because the plug-in is busy. So keep each call short (a
+  few files): a hook waits for at most 10 minutes. A command the user runs meanwhile is still
+  refused as busy while a call runs.
+- **Ending:** as a job's: its row goes, the last reply's `message` is shown, and an error is
+  shown and logged (the app's report of the ended job carries `spawned: true` and no `command`). Work still queued when the app quits is lost; a plug-in that must not lose it keeps
+  its own list (its namespace or a file) and queues again on its next call.
+- Queued work reads the catalog as jobs do: answered by the window between frames, refused in a
+  session with no window (headless CLI or MCP).
 
 ## Import hooks
 
@@ -511,7 +575,11 @@ temporary replacements, several plug-ins asked in turn, where each photo came fr
   import (a watched folder, Auto Import, the camera roll, a plug-in's own `library.add` or
   `library.import`) it fails saying so, and the permission ask follows the usual rules
   ([Permissions](#permissions)): with nobody to ask on a worker, the call fails with "needs
-  `programs`, not granted to this plug-in…". A plug-in's own imports never see either hook
+  `programs`, not granted to this plug-in…". A program whose entry says `hooks: true` starts (or
+  runs to its end with `program.run`) on any import, attended or not ([Programs](#programs)): a
+  converter that must work for watched folders too declares it so, and the user allows that once.
+  Long work after the import goes to the plug-in's job handler with `job.spawn`
+  ([Queued work](#queued-work-jobspawn)). A plug-in's own imports never see either hook
   (`library.add` and `library.import` import with `pluginHooks: false`), so a plug-in that
   transcodes and replaces cannot be asked about its own result. A folder browsed in place (Local)
   is never asked about.
@@ -531,7 +599,7 @@ temporary replacements, several plug-ins asked in turn, where each photo came fr
   beside `from`, `companion` the companion JPEG it took along with a raw (or null). A photo
   brought back from Recently Deleted has no `import`. The photos' own files and the files `import`
   names are lent to the call for reading (a moved source is gone by then). Catalog writes work
-  (`metadataWrite`); `program.start` does not. Its result is reported in the import's output as
+  (`metadataWrite`); `program.start` does not (but for a program with `hooks: true`). Its result is reported in the import's output as
   `pluginResults: [{plugin, ok | error}]`; a failing plug-in never fails the import.
 
 - **`library.remove {ids}`** (`libraryRemove`; `host::library_remove(ids)`) → `{removed,
@@ -641,10 +709,33 @@ The SDK wraps each call: `host::stat`, `host::read`, `host::free_space`, `host::
 `host::rename`, `host::write_begin` / `write_chunk` / `write_end` (and `host::write_large`, which
 chunks a buffer for you), `host::copy`, and `host::list` for the basic `fs.list`.
 
+### Converting to DNG: `convert.toDng`
+
+With the host feature **`convert`**, a plug-in can have the app's own DNG converter (the one behind
+Convert to DNG and an import's Copy as DNG) write a raw file as a lossless DNG:
+
+- **`convert.toDng {path, out}`** → `{path, size}` (SDK `host::convert_to_dng(path, out)` → the
+  size): `path` is a raw file the plug-in may read (a granted root, or a file or folder lent to the
+  call, such as the file a `beforeImport` hook is asked about); `out` is a new file ending in
+  `.dng` where it may write (a writable root, or a `beforeImport` hook's `tmpDir`), in a folder
+  that exists. A file already at `out` is an error and is never touched.
+- The DNG is checked before the call answers: it must decode to the same raw data as the file it
+  was made from, and it is written beside `out`, synced, read back and only then given its name,
+  so `out` is never half-written. A file that isn't a raw the app reads, or is cut short, is an
+  error and leaves nothing behind. The raw is read as the very file at `path` (not through a link
+  swapped in after the check), and `out`'s folder must still be the folder that was checked.
+- No develop settings are embedded (the plug-in's file has none yet); the camera's colour is
+  written as Convert to DNG writes it.
+- The conversion waits for room under the app's memory budget (it needs several times the file's
+  size), as an import's Copy as DNG does. It runs on the thread that made the call, so in a hook
+  the import waits for it; in a [job](#jobs-long-commands-with-progress) its time doesn't count
+  against the call's wall-clock budget ([Limits](#limits)), elsewhere it does. A conversion can't be
+  stopped halfway. Not available in the web build.
+
 ## Limits
 
 Each call runs in a fresh instance. It has an instruction budget, a wall-clock budget (time spent
-in host requests counts, except inside a job's `fs.copy`), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
+in host requests counts, except inside a job's `fs.copy`, `program.run` and `convert.toDng`), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
 each message, and at most 10 000 host calls. A module that breaks any of these, traps, or returns
 bad JSON fails with an error and is logged; the app keeps running. A module can have no imports
 other than the three below (no WASI).
@@ -658,7 +749,7 @@ hook that's never called, a host call that fails as an unknown method).
 
 - **The host's list** is `lcc_plugins::HOST_FEATURES`, and `plugin.list` returns it as
   `host: {abi, features}`. Everything the host had when `requires` arrived is the baseline and
-  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)). Every manifest field, permission group or host call added
+  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)) and `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)). Every manifest field, permission group or host call added
   from then on gets a name there in the change that adds it, and its documentation here says
   which name to require.
 - **Names** are `[A-Za-z0-9._-]{1,64}`, at most 64, none repeated; anything else is a manifest
@@ -869,6 +960,7 @@ The manifest fields:
 | `publish.delete` | `remoteId` | anything |
 | `publish.comments` | `remoteId` (only with `comments: true`) | `{comments: [{author, text, date?}]}` |
 | `program.end` | `req.run()`, `req.program()`, `req.status()` (`exited`, `cancelled`, `failed`), `req.code()` (the exit code, when known), `req.tmp_dir()` (readable during the call) | anything; failures go to the log |
+| `job` | `req.label()`, `req.state()` (`jobSpawn`, [Queued work](#queued-work-jobspawn)) | as a job's: anything (`message` is shown), or `job::continue_with(state)` |
 
 ### 4. Call the host
 
@@ -889,11 +981,14 @@ The manifest fields:
 | `host::http(method, url, headers, body)`, `host::http_bytes(…)` | `http.request` → `{status, contentType, location, body}` | the URL's host in `network` |
 | `host::program_list()` | `program.list` | nothing |
 | `host::program_start(program, args, files, bundle_id)` | `program.start` → `{run, tmpDir}` | the program in `programs` (granted by the user) |
+| `host::program_run(program, args, files, bundle_id)` | `program.run` → `{code, tmpDir}` ([Programs](#programs)) | `"programRun"` in `requires`; the program in `programs` (from a hook or a job: with `hooks: true`) |
+| `host::convert_to_dng(path, out)` → the size | `convert.toDng {path, out}` → `{path, size}` ([Converting to DNG](#converting-to-dng-converttodng)) | `"convert"` in `requires`; `path` readable, `out` writable |
 | `host::settings()`, `host::setting(key)`, `host::set_setting(key, value)` | `settings.get`, `settings.set {key, value}` | nothing (own settings) |
 | `host::chosen_folder(key)`, `host::chosen_host(key)` | `settings.get` (a `folder` or `host` setting) | `"folderSettings"` in `requires`; the user chooses |
 | `host::secret(name)`, `host::secret_set(name, value)`, `host::secret_delete(name)` | `secrets.get`, `secrets.set`, `secrets.delete` ([Secrets](#secrets)) | `"secrets"` in `requires`; `secrets` |
 | `host::log(line)` | `host.log` | nothing; Plug-in Manager ▸ Log |
-| `job::progress`, `job::progress_in`, `job::detail`, `job::item_done`, `job::item_failed`, `job::cancelled` | `job.*` ([Jobs](#jobs-long-commands-with-progress)) | a command with `job: true` |
+| `job::progress`, `job::progress_in`, `job::detail`, `job::item_done`, `job::item_failed`, `job::cancelled` | `job.*` ([Jobs](#jobs-long-commands-with-progress)) | a command with `job: true`, or queued work |
+| `job::spawn(label, state)` → the row's id | `job.spawn {label, state?}` → `{job, queued}` ([Queued work](#queued-work-jobspawn)) | `"jobSpawn"` in `requires`; `hooks.job` |
 | `lcc_plugin_sdk::base64::{encode, decode}` | | |
 
 ### 5. Rules the host enforces
@@ -912,7 +1007,8 @@ The manifest fields:
   may have said no, and may revoke any permission later.
 - Paths must be **absolute** without `..`; links can't lead out of a root.
 - **Programs** start only once the user has allowed them, one run per program at a time, and their
-  folder lives only until the run is over: copy what you need out of it in `program.end`.
+  folder lives only until the run is over: copy what you need out of it in `program.end` (after
+  `program.run`, before the call returns). From hooks and jobs only programs with `hooks: true` run.
 
 ### 6. Test and ship
 

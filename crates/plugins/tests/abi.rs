@@ -1493,3 +1493,302 @@ fn before_import_requests_say_what_came_before() {
     assert_eq!(later["mode"], "copy");
     assert_eq!(later["tmpDir"], json!(tmp));
 }
+
+/// Records what `job.spawn` asks to queue.
+#[derive(Default)]
+struct Spawns(Vec<lcc_plugins::SpawnRequest>);
+
+impl lcc_plugins::HostApi for Spawns {
+    fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> Result<Value, String> {
+        self.0.push(req);
+        Ok(json!({"job": 7, "queued": self.0.len() - 1}))
+    }
+}
+
+fn spawner_manifest(handler: bool) -> String {
+    let mut m = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["jobSpawn"],
+        "permissions": {}, "commands": [{"id": "go", "label": "Go"}]});
+    if handler {
+        m["hooks"] = json!({"job": true});
+    }
+    m.to_string()
+}
+
+/// `job.spawn` hands the host a checked request for the plug-in's job handler; a bad label or no
+/// handler queue nothing.
+#[test]
+fn job_spawn_is_checked_before_anything_is_queued() {
+    let requests = [
+        json!({"method": "job.spawn", "params": {"label": "Archive 3 photos", "state": {"ids": ["1", "2"]}}}),
+        json!({"method": "job.spawn", "params": {"label": "  Next  "}}),
+        // refused
+        json!({"method": "job.spawn", "params": {}}),
+        json!({"method": "job.spawn", "params": {"label": ""}}),
+        json!({"method": "job.spawn", "params": {"label": "   "}}),
+        json!({"method": "job.spawn", "params": {"label": "x".repeat(129)}}),
+        json!({"method": "job.spawn", "params": {"label": "a\nb"}}),
+        json!({"method": "job.spawn", "params": {"label": 7}}),
+        json!({"method": "job.spawn", "params": null}),
+        json!({"method": "job.spawn", "params": [1, 2]}),
+    ];
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&fs_module(&spawner_manifest(true), &requests), Some(Permissions::default()), false).unwrap();
+    let mut host = Spawns::default();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut host);
+    let replies = replies(&m);
+    assert_eq!(replies.len(), requests.len(), "{replies:?}");
+    assert_eq!(replies[0]["ok"], json!({"job": 7, "queued": 0}));
+    for (k, r) in replies.iter().enumerate().skip(2) {
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("job.spawn")), "{}: {r}", requests[k]);
+    }
+    assert_eq!(host.0.len(), 2, "only the good requests reached the host");
+    assert_eq!(host.0[0].request, json!({"hook": "job", "label": "Archive 3 photos", "state": {"ids": ["1", "2"]}}));
+    assert_eq!((host.0[0].plugin.as_str(), host.0[0].plugin_name.as_str(), host.0[0].label.as_str()), ("test.plugin", "Test", "Archive 3 photos"));
+    assert_eq!(host.0[1].request, json!({"hook": "job", "label": "Next", "state": null}), "the label trimmed, no state: null");
+
+    // without a job handler nothing is queued
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&fs_module(&spawner_manifest(false), &requests[..1]), Some(Permissions::default()), false).unwrap();
+    let mut host = Spawns::default();
+    let e = m.run_command("test.plugin", "go", &json!({}), &[], &mut host).unwrap_err().to_string();
+    assert!(e.contains("no job handler"), "{e}");
+    assert!(host.0.is_empty());
+}
+
+/// A job handler without `jobSpawn`, or a program with `hooks` without `programRun`, is a bad
+/// manifest.
+#[test]
+fn job_handlers_and_hook_programs_need_their_features() {
+    let parse = |v: &Value| lcc_plugins::Manifest::parse(v.to_string().as_bytes());
+    let base = |requires: Value| json!({"id": "a", "name": "A", "version": "1.0.0", "requires": requires});
+    let mut job = base(json!([]));
+    job["hooks"] = json!({"job": true});
+    assert!(parse(&job).unwrap_err().to_string().contains("jobSpawn"));
+    job["requires"] = json!(["jobSpawn"]);
+    assert!(parse(&job).unwrap().hooks.job);
+    let mut prog = base(json!(["programs"]));
+    prog["permissions"] = json!({"programs": [{"id": "conv", "name": "Converter", "linuxExe": "conv", "hooks": true}]});
+    assert!(parse(&prog).unwrap_err().to_string().contains("programRun"));
+    prog["requires"] = json!(["programs", "programRun"]);
+    assert!(parse(&prog).unwrap().permissions.programs[0].hooks);
+}
+
+fn reply_with_manifest(manifest: &str, json: &str) -> Vec<u8> {
+    module(manifest, 1, &format!("(i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const 8192))", json.len()), "", json)
+}
+
+/// A slice of queued work is one call: its reply comes back `continue` and all, the plug-in is
+/// free again once it has, and a request larger than a message is refused before anything runs.
+#[test]
+fn a_spawned_slice_is_one_call() {
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["jobSpawn"], "permissions": {},
+        "hooks": {"job": true}})
+    .to_string();
+    let reply = r#"{"ok":{"continue":5}}"#;
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&reply_with_manifest(&manifest, reply), Some(Permissions::default()), false).unwrap();
+    let req = json!({"hook": "job", "label": "Spin", "state": null});
+    let mut call = m.begin_spawned("test.plugin", "Spin", req.clone()).unwrap();
+    assert!(call.is_job() && call.job_label() == Some("Spin"));
+    assert!(m.is_busy("test.plugin"));
+    let Err(e) = m.begin_spawned("test.plugin", "Spin", req.clone()) else { panic!("busy") };
+    let e = e.to_string();
+    assert!(e.contains("Spin"), "busy names the job: {e}");
+    let outcome = call.run_with(&mut NoHost, &lcc_plugins::Unwatched);
+    assert_eq!(m.end(call, Some(outcome)).unwrap(), json!({"continue": 5}), "one call: its reply as it is");
+    assert!(!m.is_busy("test.plugin"));
+    let mut big = req.clone();
+    big["state"] = json!("x".repeat(17 << 20));
+    assert!(matches!(m.begin_spawned("test.plugin", "Spin", big), Err(Error::Limit(_))));
+    assert!(!m.is_busy("test.plugin"), "a refused slice holds nothing");
+    // a plug-in without a handler
+    m.install_bytes(&reply_with_manifest(MANIFEST, reply), None, false).unwrap();
+    assert!(matches!(m.begin_spawned("test.plugin", "Spin", req), Err(Error::Params(_))));
+}
+
+/// Programs that run to their end (`program.run`): `conv` from commands, `bg` (`hooks: true`)
+/// from jobs and hooks too.
+const RUN_PROGRAMS: &str = concat!(
+    r#"{"id":"test.plugin","name":"Test","version":"1.0.0","requires":["programs","programRun","jobs","fsFiles"],"permissions":{"programs":["#,
+    r#"{"id":"conv","name":"Converter","macBundleIds":["org.example.conv"],"windowsExe":"conv.exe","linuxExe":"conv"},"#,
+    r#"{"id":"bg","name":"Background","macBundleIds":["org.example.bg"],"windowsExe":"bg.exe","linuxExe":"bg","hooks":true}]},"#,
+    r#""commands":[{"id":"go","label":"Go"},{"id":"job","label":"Job","job":true}]}"#
+);
+
+/// The app's side of `program.run`: every program installed; each run "exits" with code 3 after
+/// writing `out.txt` into its folder, or stops waiting once `stop()` says so (asked `looks` times
+/// first).
+#[derive(Default)]
+struct Runner {
+    ran: Vec<(String, Vec<String>, std::path::PathBuf)>,
+    stopped: bool,
+    looks: usize,
+}
+
+impl lcc_plugins::HostApi for Runner {
+    fn find_program(&mut self, decl: &lcc_plugins::ProgramDecl) -> Vec<lcc_plugins::Found> {
+        let bundle_id = decl.mac_bundle_ids.first().filter(|_| cfg!(target_os = "macos")).cloned();
+        vec![lcc_plugins::Found { bundle_id, path: format!("/opt/{}", decl.id), version: None }]
+    }
+    fn run_program(&mut self, run: lcc_plugins::StartRequest, stop: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+        for _ in 0..self.looks {
+            if stop() {
+                self.stopped = true;
+                return Err("stopped waiting".into());
+            }
+        }
+        std::fs::write(run.dir.path().join("out.txt"), "made").map_err(|e| e.to_string())?;
+        self.ran.push((run.program.id.clone(), run.args.clone(), run.dir.path().to_path_buf()));
+        Ok(lcc_plugins::Ran { code: Some(3), dir: run.dir })
+    }
+}
+
+fn run_grant(ids: &[&str]) -> Permissions {
+    let requested = lcc_plugins::Manifest::parse(RUN_PROGRAMS.as_bytes()).unwrap().permissions;
+    Permissions { programs: requested.programs.into_iter().filter(|p| ids.contains(&p.id.as_str())).collect(), ..Default::default() }
+}
+
+/// Runs `requests` as the plug-in's command `command` (the job `job` reporting to `rep`): each reply.
+fn run_calls(grant: Permissions, requests: &[Value], command: &str, host: &mut Runner, rep: &dyn lcc_plugins::JobReporter) -> Vec<Value> {
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&fs_module(RUN_PROGRAMS, requests), Some(grant), false).unwrap();
+    let lcc_plugins::Begun::Call(mut call) = m.begin_command("test.plugin", command, &json!({}), &[], &Value::Null, host).unwrap() else {
+        panic!("no prepare step")
+    };
+    let outcome = call.run_with(host, rep);
+    let _ = m.end(*call, Some(outcome));
+    replies(&m)
+}
+
+/// `program.run` waits for the program and gives its exit code and folder, which goes when the
+/// call ends; in a job only a program with `hooks: true` runs, and a cancel stops the wait.
+#[test]
+fn program_run_waits_for_the_program_and_its_folder_goes_with_the_call() {
+    let _one = CONV_RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let unwatched = lcc_plugins::Unwatched;
+    let mut host = Runner::default();
+    let run = json!({"method": "program.run", "params": {"program": "conv", "args": ["-o", "{tmpDir}/out.txt"], "files": {"in.txt": "a"}}});
+    let r = run_calls(run_grant(&["conv"]), &[run.clone(), run.clone()], "go", &mut host, &unwatched);
+    assert_eq!(r[0]["ok"]["code"], 3, "{r:?}");
+    assert_eq!(r[1]["ok"]["code"], 3, "the program may run again once it ended: {r:?}");
+    let (id, args, dir) = host.ran.first().cloned().unwrap();
+    assert_eq!(id, "conv");
+    assert_eq!(r[0]["ok"]["tmpDir"], json!(dir));
+    assert_eq!(args, vec!["-o".to_string(), format!("{}/out.txt", dir.display())]);
+    assert!(host.ran.iter().all(|(_, _, d)| !d.exists()), "the run folders go when the call ends");
+
+    // not granted: nothing runs
+    let mut host = Runner::default();
+    let r = run_calls(run_grant(&[]), std::slice::from_ref(&run), "go", &mut host, &unwatched);
+    assert!(r[0]["error"].as_str().is_some_and(|e| e.contains("`programs conv`")), "{r:?}");
+    assert!(host.ran.is_empty());
+
+    // in a job: `conv` (no hooks) is refused before anything is made, `bg` runs
+    let bg = json!({"method": "program.run", "params": {"program": "bg"}});
+    let mut host = Runner::default();
+    let r = run_calls(run_grant(&["conv", "bg"]), &[run.clone(), bg.clone()], "job", &mut host, &unwatched);
+    assert!(r[0]["error"].as_str().is_some_and(|e| e.contains("hooks")), "{r:?}");
+    assert_eq!(r[1]["ok"]["code"], 3, "{r:?}");
+    assert_eq!(host.ran.len(), 1);
+
+    // a cancel while it runs stops the wait
+    let mut host = Runner { looks: 10, ..Default::default() };
+    let _ = run_calls(run_grant(&["bg"]), &[bg], "job", &mut host, &CancelLater(Default::default()));
+    assert!(host.stopped && host.ran.is_empty());
+}
+
+/// A job cancelled once it has been asked twice (after the call began).
+struct CancelLater(std::cell::Cell<u32>);
+
+impl lcc_plugins::JobReporter for CancelLater {
+    fn progress(&self, _: u64, _: u64, _: lcc_plugins::JobUnit) {}
+    fn detail(&self, _: &str) {}
+    fn item_done(&self) {}
+    fn item_failed(&self, _: &str) {}
+    fn cancelled(&self) -> bool {
+        self.0.set(self.0.get() + 1);
+        self.0.get() > 1
+    }
+}
+
+/// Bad `program.run` requests are errors, and nothing runs.
+#[test]
+fn program_run_refuses_bad_requests_and_runs_nothing() {
+    let _one = CONV_RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let requests: Vec<Value> = [
+        json!({}),
+        json!({"program": 7}),
+        json!({"program": "nope"}),
+        json!({"program": "conv", "args": "-i"}),
+        json!({"program": "conv", "args": [1]}),
+        json!({"program": "conv", "args": ["a\u{0}b"]}),
+        json!({"program": "conv", "files": {"../x": "a"}}),
+        json!({"program": "conv", "files": {"a": 1}}),
+        json!({"program": "conv", "files": []}),
+        json!({"program": "conv", "bundleId": 7}),
+    ]
+    .into_iter()
+    .map(|p| json!({"method": "program.run", "params": p}))
+    .collect();
+    let mut host = Runner::default();
+    let r = run_calls(run_grant(&["conv"]), &requests, "go", &mut host, &lcc_plugins::Unwatched);
+    assert_eq!(r.len(), requests.len());
+    for (k, v) in r.iter().enumerate() {
+        assert!(v["error"].is_string(), "{}: {v}", requests[k]);
+    }
+    assert!(host.ran.is_empty());
+}
+
+/// Records `convert.toDng` requests; writes a stand-in DNG.
+#[derive(Default)]
+struct Dngs(Vec<lcc_plugins::DngRequest>);
+
+impl lcc_plugins::HostApi for Dngs {
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
+        std::fs::write(&req.out, b"DNG").map_err(|e| e.to_string())?;
+        self.0.push(req.clone());
+        Ok(3)
+    }
+}
+
+/// `convert.toDng` reads where the plug-in may read and writes a new `.dng` where it may write;
+/// everything else is an error the host never sees.
+#[test]
+fn convert_to_dng_requests_are_checked_before_the_host_sees_them() {
+    let root = fs_root("todng");
+    let outside = fs_root("todng-outside");
+    std::fs::write(root.join("a.cr2"), b"raw").unwrap();
+    std::fs::write(outside.join("b.cr2"), b"raw").unwrap();
+    std::fs::write(root.join("taken.dng"), b"old").unwrap();
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    let a = path_in(&root, "a.cr2");
+    let conv = |path: Value, out: Value| json!({"method": "convert.toDng", "params": {"path": path, "out": out}});
+    let requests = [
+        conv(json!(a), json!(path_in(&root, "out/a.dng"))),
+        // refused
+        conv(json!(outside.join("b.cr2").display().to_string()), json!(path_in(&root, "out/b.dng"))),
+        conv(json!(a), json!(outside.join("a.dng").display().to_string())),
+        conv(json!(a), json!(path_in(&root, "out/a.tif"))),
+        conv(json!(a), json!(path_in(&root, "taken.dng"))),
+        conv(json!(a), json!(path_in(&root, "missing/a.dng"))),
+        conv(json!(path_in(&root, "out")), json!(path_in(&root, "out/c.dng"))),
+        conv(json!(path_in(&root, "none.cr2")), json!(path_in(&root, "out/d.dng"))),
+        conv(json!(a), json!("a.dng")),
+        conv(json!(a), json!(format!("{}/out/../../e.dng", root.display()))),
+        conv(json!(7), json!(path_in(&root, "out/f.dng"))),
+        conv(json!(a), Value::Null),
+        json!({"method": "convert.toDng", "params": null}),
+    ];
+    let mut host = Dngs::default();
+    let r = fs_calls(&root, &requests, &mut host);
+    assert_eq!(r.len(), requests.len(), "{r:?}");
+    assert_eq!(r[0]["ok"], json!({"path": root.join("out").join("a.dng"), "size": 3}));
+    for (k, v) in r.iter().enumerate().skip(1) {
+        assert!(v["error"].is_string(), "{}: {v}", requests[k]);
+    }
+    assert_eq!(host.0.len(), 1, "only the good request reached the host");
+    assert_eq!(std::fs::read(root.join("taken.dng")).unwrap(), b"old", "never over a file");
+    assert!(!outside.join("a.dng").exists());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}

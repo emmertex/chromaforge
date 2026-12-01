@@ -12,11 +12,18 @@
 //!
 //! When a job ends, how it went waits in [`take_finished`] for the app to show it (the last
 //! reply's `message`, or the error, which the plug-in's log has too).
+//!
+//! Work a plug-in queues with `job.spawn` ([`spawn`]) runs the same way, on its job handler
+//! (`{"hook": "job", "label", "state"}`): each item gets its row when it is queued (✕ on a
+//! waiting one drops it), and a plug-in's items run one after another on a `plugin-job` thread
+//! of their own. Each reply `{continue: state}` ends a slice: the call goes back to the manager
+//! before the next one begins, so a hook that arrives meanwhile ([`begin_hook`]) waits for the
+//! slice to end and runs before the next, instead of failing because the plug-in is busy.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lcc_plugins::{HostApi, JobReporter, JobUnit, Manager, PendingCall, StartRequest};
 use serde_json::{Value, json};
@@ -38,6 +45,228 @@ const LABEL: &str = "{command} ({plugin})";
 static FINISHED: Mutex<VecDeque<(Activity, Value)>> = Mutex::new(VecDeque::new());
 /// Jobs running on a worker now.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// How long a hook waits for a slice of its plug-in's queued work to end ([`begin_hook`]).
+const HOOK_WAIT: Duration = Duration::from_secs(600);
+/// How often a waiting hook, or a queued slice waiting for its plug-in, looks again.
+const WAIT_STEP: Duration = Duration::from_millis(10);
+/// How long a slice's end waits for the hooks waiting for it to take the plug-in.
+const GIVE_WAY: Duration = Duration::from_secs(5);
+
+/// One item of work a plug-in queued with `job.spawn`.
+struct Queued {
+    label: String,
+    plugin_name: String,
+    /// The handler's request: `{"hook": "job", "label", "state"}`.
+    request: Value,
+    row: Row,
+    /// The session's activity stack, for [`take_finished`].
+    activity: Activity,
+    host: RelayHost,
+}
+
+/// A plug-in's queued work, while a worker runs it: there is one while it has items.
+struct Queue {
+    library: String,
+    plugin: String,
+    items: VecDeque<Queued>,
+    /// An item is running now (its slice, or between two).
+    current: bool,
+}
+
+/// The plug-ins with queued work, each with its worker.
+static QUEUES: Mutex<Vec<Queue>> = Mutex::new(Vec::new());
+/// Hooks waiting for a plug-in that runs a slice of its queued work: `(library, plug-in)`, once
+/// per waiting hook.
+static WAITERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn queues() -> std::sync::MutexGuard<'static, Vec<Queue>> {
+    QUEUES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn waiters() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
+    WAITERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether plug-in `id` of `library` has queued work being run.
+fn has_queue(library: &str, id: &str) -> bool {
+    queues().iter().any(|q| q.library == library && q.plugin == id)
+}
+
+/// A hook in [`WAITERS`] while it lives.
+struct Waiter(String, String);
+
+impl Waiter {
+    fn new(library: &str, id: &str) -> Waiter {
+        waiters().push((library.to_string(), id.to_string()));
+        Waiter(library.to_string(), id.to_string())
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        let mut w = waiters();
+        if let Some(i) = w.iter().position(|(l, p)| *l == self.0 && *p == self.1) {
+            w.remove(i);
+        }
+    }
+}
+
+/// Begins a hook's call of plug-in `id` with `begin`. While the plug-in runs a slice of its
+/// queued work, the hook waits for the slice to end (up to [`HOOK_WAIT`]), `host.waiting()` on
+/// each look (a host on the session's thread answers the slice's relayed requests), and goes
+/// before the next slice. Busy otherwise (a command, another hook): the error, as before.
+pub(super) fn begin_hook<T>(
+    library: &str,
+    id: &str,
+    host: &mut dyn HostApi,
+    mut begin: impl FnMut(&mut Manager) -> Result<T, lcc_plugins::Error>,
+) -> Result<T, lcc_plugins::Error> {
+    let started = Instant::now();
+    let mut waiting: Option<Waiter> = None;
+    loop {
+        let r = begin(manager_for(library).get_or_insert_with(Manager::in_memory));
+        match r {
+            Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < HOOK_WAIT && has_queue(library, id) => {
+                if waiting.is_none() {
+                    waiting = Some(Waiter::new(library, id));
+                }
+                host.waiting();
+                std::thread::sleep(WAIT_STEP);
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Queues `req` for its plug-in's job handler (see the module docs): `{job: its row's id, queued:
+/// items ahead of it}`. `host` is what its calls get; `activity` the stack its row goes in.
+pub(super) fn spawn(library: &str, activity: &Activity, host: RelayHost, req: lcc_plugins::SpawnRequest) -> Result<Value, String> {
+    let lcc_plugins::SpawnRequest { plugin, plugin_name, label, request } = req;
+    let mut g = queues();
+    let at = g.iter().position(|q| q.library == library && q.plugin == plugin);
+    let ahead = at.and_then(|i| g.get(i)).map_or(0, |q| q.items.len() + usize::from(q.current));
+    if ahead >= lcc_plugins::MAX_SPAWNED {
+        return Err(format!("{ahead} items are queued already, the most a plug-in may have; queue more once some have run"));
+    }
+    let row = Row::on(activity, &label, &plugin_name);
+    let id = row.guard.id();
+    let item = Queued { label, plugin_name, request, row, activity: activity.clone(), host };
+    match at.and_then(|i| g.get_mut(i)) {
+        Some(q) => q.items.push_back(item),
+        None => {
+            g.push(Queue { library: library.to_string(), plugin: plugin.clone(), items: VecDeque::from([item]), current: false });
+            // counted before the thread can end, so the count never goes below zero
+            RUNNING.fetch_add(1, Ordering::Relaxed);
+            let (lib, id) = (library.to_string(), plugin.clone());
+            if let Err(e) = std::thread::Builder::new().name("plugin-job".into()).spawn(move || work_through(&lib, &id)) {
+                RUNNING.fetch_sub(1, Ordering::Relaxed);
+                g.retain(|q| !(q.library == library && q.plugin == plugin));
+                return Err(format!("no thread to run the job on ({e})"));
+            }
+        }
+    }
+    Ok(json!({"job": id, "queued": ahead}))
+}
+
+/// The worker of plug-in `id`'s queued work: runs the items in turn, and ends (its queue gone)
+/// once none is left.
+fn work_through(library: &str, id: &str) {
+    // uncounted however the thread ends, a panic included
+    let _running = Running;
+    loop {
+        let item = {
+            let mut g = queues();
+            let Some(i) = g.iter().position(|q| q.library == library && q.plugin == id) else { return };
+            let next = g.get_mut(i).and_then(|q| {
+                q.current = false;
+                q.items.pop_front()
+            });
+            match next {
+                Some(item) => {
+                    if let Some(q) = g.get_mut(i) {
+                        q.current = true;
+                    }
+                    item
+                }
+                None => {
+                    g.remove(i);
+                    return;
+                }
+            }
+        };
+        run_queued(library, id, item);
+    }
+}
+
+/// Runs one queued item to its end, slice by slice (see the module docs), and reports how it went
+/// for [`take_finished`].
+fn run_queued(library: &str, id: &str, item: Queued) {
+    let Queued { label, plugin_name, mut request, row, activity, mut host } = item;
+    let r = loop {
+        if row.cancelled() {
+            break Err(lcc_plugins::Error::Cancelled);
+        }
+        let mut call = match begin_slice(library, id, &label, &request, &row) {
+            Ok(c) => c,
+            Err(e) => {
+                if !matches!(e, lcc_plugins::Error::Cancelled) {
+                    manager_for(library).get_or_insert_with(Manager::in_memory).log_line(id, format!("job \"{label}\" could not run: {e}"));
+                }
+                break Err(e);
+            }
+        };
+        let outcome = run_guarded(&mut call, &mut host, &row);
+        let r = manager_for(library).get_or_insert_with(Manager::in_memory).end(call, Some(outcome));
+        match r {
+            Ok(v) => match v.get("continue") {
+                None => break Ok(v),
+                Some(_) if row.cancelled() => break Err(lcc_plugins::Error::Cancelled),
+                Some(state) => {
+                    request["state"] = state.clone();
+                    give_way(library, id);
+                }
+            },
+            Err(e) => break Err(e),
+        }
+    };
+    let mut ended = report(row.guard.id(), id, &plugin_name, "", &label, &r);
+    ended["command"] = Value::Null;
+    ended["spawned"] = json!(true);
+    // the row goes before the report, so whoever reads the report sees the row gone
+    row.end();
+    let mut f = FINISHED.lock().unwrap_or_else(PoisonError::into_inner);
+    if f.len() >= MAX_FINISHED {
+        f.pop_front();
+    }
+    f.push_back((activity, ended));
+}
+
+/// Begins the next slice, waiting while the plug-in is busy (a hook, a command) for as long as
+/// the item isn't cancelled.
+fn begin_slice(library: &str, id: &str, label: &str, request: &Value, row: &Row) -> Result<PendingCall, lcc_plugins::Error> {
+    loop {
+        let r = manager_for(library).get_or_insert_with(Manager::in_memory).begin_spawned(id, label, request.clone());
+        match r {
+            Err(lcc_plugins::Error::Busy(..)) if !row.cancelled() => std::thread::sleep(WAIT_STEP),
+            Err(lcc_plugins::Error::Busy(..)) => return Err(lcc_plugins::Error::Cancelled),
+            r => return r,
+        }
+    }
+}
+
+/// Between two slices: lets the hooks waiting for plug-in `id` take it first (each looks every
+/// [`WAIT_STEP`]), for up to [`GIVE_WAY`].
+fn give_way(library: &str, id: &str) {
+    let started = Instant::now();
+    while started.elapsed() < GIVE_WAY && waiters().iter().any(|(l, p)| l == library && p == id) {
+        let taken = manager_for(library).as_ref().is_some_and(|m| m.is_busy(id));
+        if taken {
+            // a hook has it: the next slice waits for it in `begin_slice`
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
 
 /// Whether a job runs on a worker (the app then answers its requests often).
 pub fn running() -> bool {
@@ -93,10 +322,22 @@ impl JobReporter for Row {
 }
 
 impl Row {
+    /// [`JobReporter::cancelled`].
+    fn cancelled(&self) -> bool {
+        self.guard.is_cancelled()
+    }
+}
+
+impl Row {
     fn new(s: &Session, call: &PendingCall) -> Row {
-        let guard = s.activity.start_batch("pluginJob", LABEL, Cancel::Yes);
-        guard.name("command", call.job_label().unwrap_or_default());
-        guard.name("plugin", call.plugin_name());
+        Row::on(&s.activity, call.job_label().unwrap_or_default(), call.plugin_name())
+    }
+
+    /// A row in `activity` for job `label` of plug-in `plugin_name`.
+    fn on(activity: &Activity, label: &str, plugin_name: &str) -> Row {
+        let guard = activity.start_batch("pluginJob", LABEL, Cancel::Yes);
+        guard.name("command", label);
+        guard.name("plugin", plugin_name);
         Row { guard, counted: AtomicBool::new(false) }
     }
 
@@ -160,6 +401,19 @@ impl HostApi for JobHost {
     fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<Value, String> {
         self.reachable()?;
         self.0.ask_within(Relayed::Secret(req.clone()), &Value::Null, ANSWER_WAIT)
+    }
+    fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> Result<Value, String> {
+        self.0.spawn_job(req)
+    }
+    fn run_program(&mut self, run: StartRequest, stop: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+        // (`lcc_plugins` refuses a program without `hooks: true` in a job first)
+        if !run.program.hooks {
+            return Err(super::plugins::HOOK_NO_RUN.into());
+        }
+        self.0.run_program(run, stop)
+    }
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
+        self.0.write_dng(req)
     }
 }
 
@@ -377,6 +631,97 @@ mod tests {
             let log = s.execute("plugin.log", &json!({"id": "test.fail"})).unwrap();
             assert!(log.as_array().unwrap().iter().any(|l| l.as_str().is_some_and(|l| l.contains("the disk is full"))), "{log}");
         }
+    }
+
+    /// Plug-in `id` whose command `go` queues `spawns` items of work (`job.spawn {label: "Spin"}`)
+    /// and whose job handler answers `job_reply` to each slice; its `afterImport` hook answers
+    /// `{seen: true}`. Which request it got is read from the hook name's first letter.
+    fn spawner_module(id: &str, spawns: usize, job_reply: &str) -> Vec<u8> {
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"Spawn Test","version":"1.0.0","requires":["jobSpawn","afterImport"],"permissions":{{}},"commands":[{{"id":"go","label":"Go"}}],"hooks":{{"job":true,"afterImport":true}}}}"#
+        );
+        let spawn = r#"{"method":"job.spawn","params":{"label":"Spin","state":{"n":1}}}"#;
+        let (seen, ok) = (r#"{"ok":{"seen":true}}"#, r#"{"ok":{"message":"queued"}}"#);
+        let esc = |s: &str| s.replace('"', "\\\"");
+        let reply = |at: usize, r: &str| format!("(i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const {at}))", r.len());
+        let calls = format!("(drop (call $call (i32.const 8192) (i32.const {})))", spawn.len()).repeat(spawns);
+        let src = format!(
+            r#"(module (import "host" "call" (func $call (param i32 i32) (result i32))) (memory (export "memory") 2)
+  (data (i32.const 16) "{m}") (data (i32.const 4096) "{j}") (data (i32.const 5120) "{seen}") (data (i32.const 6144) "{ok}") (data (i32.const 8192) "{spawn}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
+  (func (export "lcc_handle") (param $ptr i32) (param $len i32) (result i64)
+    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 9))) (i32.const 106)) (then (return {rj})))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 9))) (i32.const 97)) (then (return {rs})))
+    {calls} {ro}))"#,
+            m = esc(&manifest),
+            j = esc(job_reply),
+            seen = esc(seen),
+            ok = esc(ok),
+            spawn = esc(spawn),
+            ml = manifest.len(),
+            rj = reply(4096, job_reply),
+            rs = reply(5120, seen),
+            ro = reply(6144, ok),
+        );
+        wat::parse_str(&src).unwrap()
+    }
+
+    /// Work queued with `job.spawn` runs on a worker with a row of its own, slice after slice, and
+    /// an `afterImport` hook arriving meanwhile waits for the slice to end and runs, instead of
+    /// failing because the plug-in is busy; ✕ stops it.
+    #[test]
+    fn queued_work_runs_in_slices_and_hooks_get_in_between() {
+        let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        install(&spawner_module("test.spawnspin", 1, r#"{"ok":{"continue":1}}"#));
+        let mut s = Session::with_demo();
+        let r = s.execute("plugin.run", &json!({"plugin": "test.spawnspin", "command": "go"})).unwrap();
+        assert_eq!(r["message"], "queued", "{r}");
+        let row = within("the queued work's row", || {
+            let list = s.execute("activity.list", &json!({})).unwrap();
+            list["tasks"].as_array()?.iter().find(|t| t["label"] == "Spin (Spawn Test)").cloned()
+        });
+        assert_eq!(row["cancellable"], true, "{row}");
+        let photo = s.catalog.photos().next().map(|p| p.id.0).unwrap();
+        crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|h| h.set(true));
+        for _ in 0..20 {
+            let told = crate::cmd::plugins::after_import(&mut s, &[photo], &[]);
+            let mine = told.iter().find(|v| v["plugin"] == "test.spawnspin");
+            assert_eq!(mine.map(|v| &v["ok"]["seen"]), Some(&json!(true)), "the hook waited for the slice and ran: {told:?}");
+        }
+        crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|h| h.set(false));
+        assert!(s.activity.list().iter().any(|t| t.id == row["id"]), "the work goes on");
+        s.execute("activity.cancel", &json!({"id": row["id"]})).unwrap();
+        let ended = within("the stopped work", || take_finished(&mut s).into_iter().find(|v| v["job"] == row["id"]));
+        assert_eq!((ended["cancelled"].as_bool(), ended["spawned"].as_bool()), (Some(true), Some(true)), "{ended}");
+        assert_eq!(ended["label"], "Spin", "{ended}");
+        within("its worker gone", || (!running()).then_some(()));
+    }
+
+    /// A plug-in's queued items run one after another, each reporting how it ended.
+    #[test]
+    fn queued_items_run_in_turn() {
+        let _turn = turn();
+        install(&spawner_module("test.spawnturn", 3, r#"{"ok":{"message":"Spun"}}"#));
+        let mut s = Session::with_demo();
+        s.execute("plugin.run", &json!({"plugin": "test.spawnturn", "command": "go"})).unwrap();
+        let mut ended = Vec::new();
+        within("three items", || {
+            ended.extend(take_finished(&mut s).into_iter().filter(|v| v["plugin"] == "test.spawnturn"));
+            (ended.len() == 3).then_some(())
+        });
+        assert!(ended.iter().all(|v| v["ok"]["message"] == "Spun" && v["spawned"] == true), "{ended:?}");
+        let ids: Vec<u64> = ended.iter().filter_map(|v| v["job"].as_u64()).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "in the order they were queued: {ids:?}");
+        // the plug-in takes calls again
+        let r = s.execute("plugin.run", &json!({"plugin": "test.spawnturn", "command": "go"})).unwrap();
+        assert_eq!(r["message"], "queued");
+        within("the next three", || {
+            ended.extend(take_finished(&mut s).into_iter().filter(|v| v["plugin"] == "test.spawnturn"));
+            (ended.len() == 6).then_some(())
+        });
     }
 
     /// A host that breaks on a catalog read.

@@ -2698,6 +2698,7 @@
   "Remove person info": "Видалити інформацію про людей",
   "Remove photos from the catalog": "Вилучати фотографії з каталогу",
   "Import photos into the catalog": "Імпортувати фотографії до каталогу",
+  "(also during imports and background jobs, without asking)": "(також під час імпорту та фонових завдань, без запитань)",
   "Remove region": "Прибрати ділянку",
   "Remove the Surface Plugin": "Вилучити плагін Surface",
   "Remove the strokes of both brushes": "Видалити мазки обох пензлів",

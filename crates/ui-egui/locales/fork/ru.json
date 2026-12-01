@@ -2820,6 +2820,7 @@
   "Remove person info": "Удалить сведения о людях",
   "Remove photos from the catalog": "Удалять фотографии из каталога",
   "Import photos into the catalog": "Импортировать фотографии в каталог",
+  "(also during imports and background jobs, without asking)": "(также во время импорта и фоновых заданий, без вопросов)",
   "Remove the Surface Plugin": "Удалить плагин Surface",
   "Remove the strokes of both brushes": "Удалить мазки обеих кистей",
   "Remove this device? It also stops syncing this catalog with it.": "Удалить это устройство? Синхронизация этого каталога с ним тоже прекратится.",

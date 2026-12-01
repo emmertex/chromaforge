@@ -49,6 +49,13 @@ pub(super) fn relay_sender() -> Sender<HostRequest> {
 /// Answers the catalog requests of `program.end` hooks and plug-in jobs from `s` (the app, once per frame).
 pub fn answer_requests(s: &mut Session) {
     ANSWERED.store(true, Ordering::Relaxed);
+    answer_pending(s);
+}
+
+/// Answers the requests waiting now from `s`, without telling calls that the session answers
+/// them from now on (a hook on the session's thread waiting for its plug-in: see
+/// [`lcc_plugins::HostApi::waiting`]).
+pub(super) fn answer_pending(s: &mut Session) {
     loop {
         let req = {
             let g = RELAY.lock().unwrap_or_else(PoisonError::into_inner);
@@ -76,7 +83,8 @@ pub fn hooks_running() -> bool {
 
 /// What a `program.end` hook sees: catalog requests relayed to the session's thread when the app
 /// answers them (refused at once otherwise), and the session's desktop to look programs up.
-/// Starting a program from there is refused: a run starts from a command, whose user is there.
+/// Starting a program from there is refused: a run starts from a command, whose user is there
+/// (unless the program's entry says `hooks: true`, a standing grant).
 struct HookHost(RelayHost);
 
 impl HookHost {
@@ -125,8 +133,12 @@ impl HostApi for HookHost {
         self.0.find_program(program)
     }
 
-    fn start_program(&mut self, _: StartRequest) -> Result<(), String> {
-        Err("program.start is not available in program.end; start the program from a command".into())
+    fn start_program(&mut self, run: StartRequest) -> Result<(), String> {
+        if !run.program.hooks {
+            return Err("program.start is not available in program.end; start the program from a command".into());
+        }
+        self.reachable()?;
+        self.0.start_program(run)
     }
 
     fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
@@ -136,6 +148,57 @@ impl HostApi for HookHost {
     fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<Value, String> {
         self.reachable()?;
         self.0.ask_within(Relayed::Secret(req.clone()), &Value::Null, ANSWER_WAIT)
+    }
+
+    fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> Result<Value, String> {
+        self.0.spawn_job(req)
+    }
+
+    fn run_program(&mut self, run: StartRequest, stop: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+        if !run.program.hooks {
+            return Err(super::plugins::HOOK_NO_RUN.into());
+        }
+        self.0.run_program(run, stop)
+    }
+
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
+        self.0.write_dng(req)
+    }
+}
+
+/// Runs `run` to its end on this thread for `program.run` ([`HostApi::run_program`]): started
+/// through `desktop`, looked at every [`lcc_plugins::RUN_TICK`]. When it exits, its folder comes
+/// back with its exit code and the program may run again. When `stop()` says so first, the wait
+/// ends with an error and a thread of its own waits for the program: its folder (and its claim on
+/// the program) stay until it exits.
+pub(super) fn run_now(desktop: &dyn crate::desktop::Desktop, run: StartRequest, stop: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+    let StartRequest { program, found, args, dir, reservation, .. } = run;
+    let mut child = desktop.start_program(&found, &args, dir.path()).map_err(|e| format!("{} could not be started: {e}", program.name))?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => {
+                drop(reservation);
+                return Ok(lcc_plugins::Ran { code: exit.code, dir });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // nothing can tell when it ends: its folder goes with the call's error
+                log::warn!("lost track of a plug-in's program {}: {e}", program.name);
+                return Err(format!("lost track of {} ({e})", program.name));
+            }
+        }
+        if stop() {
+            let watch = move || {
+                wait_for_exit(child.as_mut());
+                drop(dir);
+                drop(reservation);
+            };
+            if let Err(e) = std::thread::Builder::new().name("plugin-program".into()).spawn(watch) {
+                log::warn!("no thread to wait for {}; its run folder goes now ({e})", program.name);
+            }
+            return Err(format!("stopped waiting for {}; it goes on, and what it makes won't come back to this call", program.name));
+        }
+        std::thread::sleep(lcc_plugins::RUN_TICK);
     }
 }
 
@@ -205,7 +268,8 @@ fn call_end(
 ) {
     let started = std::time::Instant::now();
     let mut pending = loop {
-        let r = manager_for(library).get_or_insert_with(Manager::in_memory).program_end_call(plugin, run, program, status, code, dir);
+        // a slice of the plug-in's queued work is waited for, and gives way at its end
+        let r = super::plugin_jobs::begin_hook(library, plugin, &mut host, |m| m.program_end_call(plugin, run, program, status, code, dir));
         match r {
             Ok(p) => break p,
             Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < BUSY_WAIT => std::thread::sleep(Duration::from_millis(200)),

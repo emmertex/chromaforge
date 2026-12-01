@@ -2810,6 +2810,7 @@
   "Remove person info": "Remover informações de pessoas",
   "Remove photos from the catalog": "Remover fotos do catálogo",
   "Import photos into the catalog": "Importar fotos para o catálogo",
+  "(also during imports and background jobs, without asking)": "(também durante importações e trabalhos em segundo plano, sem perguntar)",
   "Remove region": "Remover região",
   "Remove the Surface Plugin": "Remover o plug-in Surface",
   "Remove the strokes of both brushes": "Remover os traços dos dois pincéis",

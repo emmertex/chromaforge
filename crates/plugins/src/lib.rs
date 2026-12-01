@@ -45,8 +45,8 @@ pub mod updates;
 
 pub use about::About;
 pub use context::{
-    COPY_TICK, CopyRequest, HostApi, JobReporter, JobUnit, MAX_SECRET_BYTES, NoHost, PIXELS_DEFAULT_EDGE, PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, SecretOp,
-    SecretRequest, Unwatched, secret_service,
+    COPY_TICK, CopyRequest, DngRequest, HostApi, JobReporter, JobUnit, MAX_JOB_LABEL, MAX_SECRET_BYTES, MAX_SPAWNED, NoHost, PIXELS_DEFAULT_EDGE,
+    PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, RUN_TICK, SecretOp, SecretRequest, SpawnRequest, Unwatched, secret_service,
 };
 pub use manager::{
     BeforeImportAsk, Begun, Denial, Failed, Installed, LastCheck, Manager, PendingCall, Pin, Prepared, RequestState, SettingsView, SignerAnswer,
@@ -57,7 +57,7 @@ pub use manifest::{
     PublishDecl,
 };
 pub use permissions::{FsRoot, Group, Permissions, Request, refused_root};
-pub use programs::{EndStatus, Exit, Found, ProgramDecl, Reservation, RunDir, Running, StartRequest};
+pub use programs::{EndStatus, Exit, Found, ProgramDecl, Ran, Reservation, RunDir, Running, StartRequest};
 pub use runtime::{ABI_VERSION, Inspection, Limits, MANIFEST_SECTION, ManifestSource, Outcome, Plugin};
 pub use safe_io::open_checked;
 pub use settings::SettingsStore;

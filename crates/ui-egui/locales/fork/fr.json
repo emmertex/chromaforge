@@ -2586,6 +2586,7 @@
   "Remove person info": "Supprimer les informations sur les personnes",
   "Remove photos from the catalog": "Retirer des photos du catalogue",
   "Import photos into the catalog": "Importer des photos dans le catalogue",
+  "(also during imports and background jobs, without asking)": "(aussi pendant les importations et les tâches en arrière-plan, sans demander)",
   "Remove the Surface Plugin": "Supprimer le module Surface",
   "Remove the strokes of both brushes": "Supprimer les traits des deux pinceaux",
   "Remove this device? It also stops syncing this catalog with it.": "Supprimer cet appareil ? La synchronisation de ce catalogue avec lui s’arrête aussi.",

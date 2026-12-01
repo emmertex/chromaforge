@@ -3038,6 +3038,7 @@
   "Remove person info": "Xóa thông tin người",
   "Remove photos from the catalog": "Xóa ảnh khỏi catalog",
   "Import photos into the catalog": "Nhập ảnh vào catalog",
+  "(also during imports and background jobs, without asking)": "(cả trong khi nhập và các tác vụ nền, không cần hỏi)",
   "Remove region": "Xóa vùng",
   "Remove the Surface Plugin": "Gỡ plugin bàn điều khiển",
   "Remove the plugin": "Gỡ plugin",

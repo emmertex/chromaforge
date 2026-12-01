@@ -152,9 +152,14 @@ impl Request {
         self.0.get(key).unwrap_or(&Value::Null)
     }
     /// A job's state from its last reply (`hook == "command"` of a job, see [`job::continue_with`]):
-    /// null on its first call.
+    /// null on its first call. For queued work (`hook == "job"`, `jobSpawn`): the state
+    /// [`job::spawn`] queued it with, then the one its last reply continued with.
     pub fn state(&self) -> &Value {
         self.get("state")
+    }
+    /// What queued work is called, as [`job::spawn`] named it (`hook == "job"`, `jobSpawn`).
+    pub fn label(&self) -> &str {
+        self.0.get("label").and_then(Value::as_str).unwrap_or("")
     }
     /// The run a `program.start` returned (`hook == "program.end"`).
     pub fn run(&self) -> &str {
@@ -622,6 +627,25 @@ pub mod host {
         call("program.start", json!({"program": program, "args": args, "files": files, "bundleId": bundle_id}))
     }
 
+    /// Runs a granted program to its end (`programs` permission, `"programRun"` in `requires`):
+    /// as [`program_start`], then waits for it. → `{code, tmpDir}`: its exit code (null when the
+    /// app can't tell, as on macOS) and its folder, which the plug-in may read until this call
+    /// ends (copy what it needs out with [`copy`]). From a hook or a job only a program whose
+    /// manifest entry says `"hooks": true` runs; in a job the wait doesn't count against the
+    /// call's budget and a cancel stops it, elsewhere it stops when the budget runs out.
+    pub fn program_run(program: &str, args: &[&str], files: Value, bundle_id: Option<&str>) -> Result<Value, String> {
+        call("program.run", json!({"program": program, "args": args, "files": files, "bundleId": bundle_id}))
+    }
+
+    /// Writes the raw file at `path` (one the plug-in may read) as a lossless DNG at `out` (a new
+    /// `.dng` where it may write, in a folder that exists), with the app's own converter
+    /// (`"convert"` in `requires`): checked to hold the same raw data, never written over a file.
+    /// → the DNG's size in bytes. In a job its time doesn't count against the call's budget.
+    pub fn convert_to_dng(path: &str, out: &str) -> Result<u64, String> {
+        let v = call("convert.toDng", json!({"path": path, "out": out}))?;
+        Ok(v["size"].as_u64().unwrap_or(0))
+    }
+
     /// Adds the file at `path`, made from photo `from`, to the library (`libraryAdd` permission).
     /// `path` must be in the folder of `from`'s original or below it. With `stack`, it is stacked
     /// on `from`; with `album`, it goes in that album, which must be a regular album holding
@@ -769,6 +793,17 @@ pub mod job {
     /// [`Request::state`](crate::Request::state). The next request must still fit in a message.
     pub fn continue_with(state: Value) -> Value {
         json!({"continue": state})
+    }
+
+    /// Queues work for the plug-in's job handler (`"hooks": {"job": true}`, `"jobSpawn"` in
+    /// `requires`) from any call but a prepare step, a hook's included: it is called later with
+    /// `{"hook": "job", "label", "state"}` on a worker, as a job (these calls work in it), after
+    /// the plug-in's earlier queued work; `label` (1-128 characters) names its activity row. Its
+    /// replies may [`continue_with`]: between two calls the plug-in's hooks get in, so keep each
+    /// call short. → the row's id.
+    pub fn spawn(label: &str, state: Value) -> Result<u64, String> {
+        let v = host::call("job.spawn", json!({"label": label, "state": state}))?;
+        Ok(v["job"].as_u64().unwrap_or(0))
     }
 }
 

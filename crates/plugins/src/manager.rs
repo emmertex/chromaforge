@@ -547,6 +547,9 @@ pub struct PendingCall {
     /// A job ([`crate::CommandDecl::job`]), by its command's label: its `job.*` calls reach a
     /// [`JobReporter`], and a reply `{continue: state}` calls it again.
     job: Option<String>,
+    /// One slice of a job queued with `job.spawn` ([`Manager::begin_spawned`]): [`PendingCall::run_with`]
+    /// makes one call and hands back its reply, `continue` and all; the host begins the next.
+    slice: bool,
     /// What the plug-in may be asked about: its manifest's request without the folders no one
     /// may grant.
     askable: Permissions,
@@ -622,6 +625,13 @@ impl PendingCall {
         if self.job.is_none() {
             return self.call_once(host, None);
         }
+        if self.slice {
+            let mut outcome = self.call_once(host, Some(job));
+            if outcome.value.is_err() && job.cancelled() {
+                outcome.value = Err(Error::Cancelled);
+            }
+            return outcome;
+        }
         let mut logs: Vec<String> = Vec::new();
         loop {
             let outcome = self.call_once(host, Some(job));
@@ -695,6 +705,9 @@ impl PendingCall {
             paused: std::time::Duration::ZERO,
             deadline: None,
             seen_secrets: &self.seen_secrets,
+            job_handler: manifest.hooks.job,
+            max_message: plugin.limits().max_message_bytes,
+            run_dirs: Vec::new(),
         };
         let mut outcome = plugin.invoke(&self.request, &mut ctx);
         // what the host did on the plug-in's behalf that the user should see in its log
@@ -1974,6 +1987,7 @@ impl Manager {
             runs_root: self.runs_root.clone(),
             read_only,
             job: job.map(str::to_string),
+            slice: false,
             askable,
             denied,
             asking: false,
@@ -1996,6 +2010,34 @@ impl Manager {
     ) -> Result<PendingCall> {
         let req = json!({"hook": "program.end", "run": run, "program": program, "status": status.as_str(), "code": code, "tmpDir": dir});
         self.begin_with_dirs(id, req, Vec::new(), vec![dir.to_path_buf()])
+    }
+
+    /// One slice of work plug-in `id` queued with `job.spawn`: `request` is the handler's request
+    /// (`{"hook": "job", "label", "state"}`; for the next slice, with the `state` its last reply
+    /// gave in `{continue: state}`). It runs as a job named `label` ([`PendingCall::run_with`]),
+    /// one call only: the host ends it with [`Manager::end`] and begins the next, so the plug-in's
+    /// hooks get in between. Refused when the plug-in has no job handler (`hooks.job`) or the
+    /// request is larger than a message may be.
+    pub fn begin_spawned(&mut self, id: &str, label: &str, request: Value) -> Result<PendingCall> {
+        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if !p.plugin.manifest().hooks.job {
+            return Err(Error::Params(format!("plug-in {id} has no job handler (`hooks.job`)")));
+        }
+        let max = p.plugin.limits().max_message_bytes;
+        let size = serde_json::to_vec(&request).map_or(usize::MAX, |b| b.len());
+        if size > max {
+            return Err(Error::Limit(format!(
+                "message size: with its state the job's next call would be {size} bytes, more than the {max} a message may have"
+            )));
+        }
+        let mut call = self.begin_as(id, request, Lent::default(), Some(label))?;
+        call.slice = true;
+        Ok(call)
+    }
+
+    /// Whether plug-in `id` is running a call now (a hook, a command, a job's slice).
+    pub fn is_busy(&self, id: &str) -> bool {
+        self.plugins.get(id).is_some_and(|p| p.busy.is_some())
     }
 
     /// Hands a call from [`Manager::begin`] back with how it went (`None`: it never ran, e.g.
@@ -2109,14 +2151,25 @@ impl Manager {
     /// sidecars and companions) lent to each call for reading.
     #[allow(clippy::type_complexity)]
     pub fn after_import_calls_lending(&mut self, imported: &[Value], source: &Value, read: &[PathBuf]) -> Vec<(String, Result<PendingCall>)> {
-        self.with_hook(|m| m.hooks.after_import)
+        self.after_import_plugins()
             .into_iter()
             .map(|id| {
-                let req = json!({"hook": "afterImport", "photos": imported, "source": source});
-                let call = self.begin_as(&id, req, Lent { read: read.to_vec(), ..Lent::default() }, None);
+                let call = self.after_import_call_for(&id, imported, source, read);
                 (id, call)
             })
             .collect()
+    }
+
+    /// The enabled plug-ins with the `afterImport` hook, in the order they are told.
+    pub fn after_import_plugins(&self) -> Vec<String> {
+        self.with_hook(|m| m.hooks.after_import)
+    }
+
+    /// The after-import call of plug-in `id` for one committed batch (see
+    /// [`Manager::after_import_calls_lending`]); nothing runs.
+    pub fn after_import_call_for(&mut self, id: &str, imported: &[Value], source: &Value, read: &[PathBuf]) -> Result<PendingCall> {
+        let req = json!({"hook": "afterImport", "photos": imported, "source": source});
+        self.begin_as(id, req, Lent { read: read.to_vec(), ..Lent::default() }, None)
     }
 
     /// The destination's request; `args` given (not null) are remembered for its dialog.

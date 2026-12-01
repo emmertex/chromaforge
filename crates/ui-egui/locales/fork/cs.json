@@ -2733,6 +2733,7 @@
   "Remove person info": "Odebrat informace o osobách",
   "Remove photos from the catalog": "Odebírat fotografie z katalogu",
   "Import photos into the catalog": "Importovat fotografie do katalogu",
+  "(also during imports and background jobs, without asking)": "(také během importů a úloh na pozadí, bez ptaní)",
   "Remove the Surface Plugin": "Odebrat plugin ovládacího zařízení",
   "Remove the plugin": "Odebrat plugin",
   "Remove the strokes of both brushes": "Odstranit tahy obou štětců",

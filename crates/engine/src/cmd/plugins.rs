@@ -197,6 +197,18 @@ impl HostApi for SessionHost<'_> {
     fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> std::result::Result<Value, String> {
         super::plugin_secrets::run(self.0, req)
     }
+    fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> std::result::Result<Value, String> {
+        RelayHost::new(super::plugin_programs::relay_sender(), self.0).spawn_job(req)
+    }
+    fn run_program(&mut self, run: lcc_plugins::StartRequest, stop: &mut dyn FnMut() -> bool) -> std::result::Result<lcc_plugins::Ran, String> {
+        super::plugin_programs::run_now(self.0.desktop.as_ref(), run, stop)
+    }
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> std::result::Result<u64, String> {
+        super::plugin_fs::to_dng(req)
+    }
+    fn waiting(&mut self) {
+        super::plugin_programs::answer_pending(self.0);
+    }
 }
 
 pub(crate) fn plugin_err(cmd: &str, e: lcc_plugins::Error) -> crate::EngineError {
@@ -1243,8 +1255,8 @@ impl ExportHooks {
                 Err("cancelled".to_string())
             } else {
                 call.map_err(|e| e.to_string()).and_then(|(req, lent)| {
-                    let mut pending =
-                        with_library(&self.library, |m| m.begin(&id, req, lent).map_err(|e| plugin_err("plugin", e))).map_err(|e| e.to_string())?;
+                    let mut pending = super::plugin_jobs::begin_hook(&self.library, &id, host, |m| m.begin(&id, req.clone(), lent.clone()))
+                        .map_err(|e| e.to_string())?;
                     let outcome = pending.run(host);
                     let mut g = manager_for(&self.library);
                     let m = g.get_or_insert_with(Manager::in_memory);
@@ -1395,10 +1407,9 @@ fn before_import_one(
 ) -> std::result::Result<BeforeImportDecision, String> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut call = {
-        let mut g = manager_for(ask.library);
-        let Some(m) = g.as_mut() else { return Err("no plug-in manager".into()) };
         let req = lcc_plugins::BeforeImportAsk { path, original, size, source: ask.source, tmp_dir, mode: ask.mode.name, previous };
-        m.before_import_call_for(id, &req).map_err(|e| e.to_string())?
+        // a plug-in busy with a slice of its queued work is waited for
+        super::plugin_jobs::begin_hook(ask.library, id, host, |m| m.before_import_call_for(id, &req)).map_err(|e| e.to_string())?
     };
     let outcome = call.run(host);
     // (asked of the call before it goes back: what the plug-in may write)
@@ -1652,18 +1663,19 @@ pub fn after_import(s: &mut Session, ids: &[u64], origins: &[(u64, crate::import
             return Vec::new();
         }
         let source = super::plugin_library::source(s);
-        let mut g = manager_for(&library);
-        match g.as_mut() {
-            Some(m) => m.after_import_calls_lending(&photos, &source, &lent),
-            None => return Vec::new(),
-        }
+        let ids = manager_for(&library).as_ref().map(Manager::after_import_plugins).unwrap_or_default();
+        (ids, photos, source, lent)
     };
-    if planned.is_empty() {
+    let (ids, photos, source, lent) = planned;
+    if ids.is_empty() {
         return Vec::new();
     }
     let mut host = HookSession::plain(SessionHost(s));
-    let mut out = Vec::with_capacity(planned.len());
-    for (id, call) in planned {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        // a plug-in busy with a slice of its queued work is waited for (its relayed requests
+        // answered meanwhile)
+        let call = super::plugin_jobs::begin_hook(&library, &id, &mut host, |m| m.after_import_call_for(&id, &photos, &source, &lent));
         let r = call.map_err(|e| e.to_string()).and_then(|mut call| {
             let outcome = call.run(&mut host);
             let mut g = manager_for(&library);
@@ -1823,20 +1835,38 @@ impl HostRequest {
 pub(super) const LIBRARY_CLOSED: &str =
     "the library this plug-in call started in has been closed: nothing was read or changed in the library open now";
 
-/// Why a hook can't start a program: a run starts from a plug-in command, which the user chose.
-pub(super) const HOOK_NO_START: &str = "program.start is not available in hooks or export destinations; start the program from a command";
+/// Why a hook can't start a program: a run starts from a plug-in command, which the user chose,
+/// unless the program's entry says `hooks: true` (a standing grant).
+pub(super) const HOOK_NO_START: &str = "program.start is not available in hooks or export destinations; start the program from a command (or give its entry `\"hooks\": true`, which the user grants once)";
+
+/// Why a hook can't run a program (`program.run`): as [`HOOK_NO_START`].
+pub(super) const HOOK_NO_RUN: &str = "program.run is not available in hooks or export destinations for this program; run it from a command (or give its entry `\"hooks\": true`, which the user grants once)";
+
+/// Where [`RelayHost::spawn_job`] queues work: the session's library and activity stack.
+#[derive(Clone)]
+pub(super) struct SpawnTo {
+    pub library: String,
+    pub activity: crate::activity::Activity,
+}
 
 /// What plug-ins running on a worker see of the catalog: each request goes to the session's thread
 /// (see [`relay_host`]) and waits for its answer. Programs are looked up through the session's
 /// desktop; none is started ([`HOOK_NO_START`]).
 /// Its requests carry the library it was made for, and are refused once another is open.
-pub struct RelayHost(std::sync::mpsc::Sender<HostRequest>, std::sync::Arc<dyn crate::desktop::Desktop>, bool, u64);
+#[derive(Clone)]
+pub struct RelayHost(std::sync::mpsc::Sender<HostRequest>, std::sync::Arc<dyn crate::desktop::Desktop>, bool, u64, SpawnTo);
 
 impl RelayHost {
     /// A host for calls of session `s` (its desktop, and the library it has open now) whose
     /// requests go to `tx`.
     pub(super) fn new(tx: std::sync::mpsc::Sender<HostRequest>, s: &Session) -> RelayHost {
-        RelayHost(tx, s.desktop.clone(), false, s.library_generation())
+        RelayHost(tx, s.desktop.clone(), false, s.library_generation(), SpawnTo { library: s.plugin_library.clone(), activity: s.activity.clone() })
+    }
+
+    /// The host a job queued from this one's calls runs with: requests relayed to the session's
+    /// thread like a `program.end` hook's, no program starts.
+    pub(super) fn for_job(&self) -> RelayHost {
+        RelayHost(super::plugin_programs::relay_sender(), self.1.clone(), false, self.3, self.4.clone())
     }
 
     /// [`RelayHost`] where `program.start` is relayed to the session's thread (only a
@@ -1928,7 +1958,7 @@ impl HostApi for RelayHost {
     }
 
     fn start_program(&mut self, run: lcc_plugins::StartRequest) -> std::result::Result<(), String> {
-        if !self.2 {
+        if !self.2 && !run.program.hooks {
             return Err(HOOK_NO_START.into());
         }
         self.ask(Relayed::StartProgram(std::sync::Arc::new(std::sync::Mutex::new(Some(run)))), &Value::Null).map(|_| ())
@@ -1938,6 +1968,19 @@ impl HostApi for RelayHost {
     }
     fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> std::result::Result<Value, String> {
         self.ask(Relayed::Secret(req.clone()), &Value::Null)
+    }
+    fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> std::result::Result<Value, String> {
+        super::plugin_jobs::spawn(&self.4.library, &self.4.activity, self.for_job(), req)
+    }
+    /// Run here, on the caller's thread (a worker): the program needs no session.
+    fn run_program(&mut self, run: lcc_plugins::StartRequest, stop: &mut dyn FnMut() -> bool) -> std::result::Result<lcc_plugins::Ran, String> {
+        if !self.2 && !run.program.hooks {
+            return Err(HOOK_NO_RUN.into());
+        }
+        super::plugin_programs::run_now(self.1.as_ref(), run, stop)
+    }
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> std::result::Result<u64, String> {
+        super::plugin_fs::to_dng(req)
     }
 }
 
@@ -1950,7 +1993,7 @@ pub fn relay_host(s: &Session) -> (RelayHost, std::sync::mpsc::Receiver<HostRequ
 
 /// [`SessionHost`] for hooks and export destinations: the same catalog and lookups, no starts
 /// ([`HOOK_NO_START`]) — except from a `beforeImport` hook of an attended import (`starts: true`),
-/// where a run is what the hook is for.
+/// where a run is what the hook is for, and of a program whose entry says `hooks: true`.
 struct HookSession<'a>(SessionHost<'a>, bool);
 
 impl HookSession<'_> {
@@ -1997,7 +2040,7 @@ impl HostApi for HookSession<'_> {
     }
 
     fn start_program(&mut self, run: lcc_plugins::StartRequest) -> std::result::Result<(), String> {
-        if !self.1 {
+        if !self.1 && !run.program.hooks {
             return Err(HOOK_NO_START.into());
         }
         self.0.start_program(run)
@@ -2007,6 +2050,21 @@ impl HostApi for HookSession<'_> {
     }
     fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> std::result::Result<Value, String> {
         self.0.secret(req)
+    }
+    fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> std::result::Result<Value, String> {
+        self.0.spawn_job(req)
+    }
+    fn run_program(&mut self, run: lcc_plugins::StartRequest, stop: &mut dyn FnMut() -> bool) -> std::result::Result<lcc_plugins::Ran, String> {
+        if !self.1 && !run.program.hooks {
+            return Err(HOOK_NO_RUN.into());
+        }
+        self.0.run_program(run, stop)
+    }
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> std::result::Result<u64, String> {
+        self.0.write_dng(req)
+    }
+    fn waiting(&mut self) {
+        self.0.waiting();
     }
 }
 
@@ -3071,6 +3129,77 @@ pub(crate) mod tests {
         check(&mut relay, "a worker's export hooks");
         check(&mut HookSession::plain(SessionHost(&mut s)), "hooks on the session's thread");
         assert!(desktop.requests().is_empty(), "nothing started");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `program.run` from a hook or a worker: only a program whose entry says `hooks: true` runs (a
+    /// standing grant); it runs on the caller's thread and gives its folder back; a wait that is
+    /// stopped leaves the folder to the program until it exits.
+    #[test]
+    fn hooks_run_only_programs_with_hooks() {
+        use lcc_plugins::HostApi;
+        let desktop = std::sync::Arc::new(crate::desktop::Recorder::default());
+        let mut s = Session::with_demo();
+        s.desktop = desktop.clone();
+        let entry = |hooks: bool| -> lcc_plugins::ProgramDecl {
+            serde_json::from_value(json!({"id": "conv", "name": "Converter", "linuxExe": "conv", "windowsExe": "conv.exe",
+                "macBundleIds": ["org.example.conv"], "hooks": hooks}))
+            .unwrap()
+        };
+        let root = lcc_testkit::TempDir::new("lcc-engine-hook-run");
+        let request = |host: &mut dyn HostApi, decl: &lcc_plugins::ProgramDecl| {
+            let found = host.find_program(decl).remove(0);
+            lcc_plugins::StartRequest {
+                plugin: "test.hookrun".into(),
+                plugin_name: "Test hook".into(),
+                program: decl.clone(),
+                found,
+                args: vec!["{tmpDir}".into()],
+                dir: lcc_plugins::RunDir::create(&root).unwrap(),
+                reservation: lcc_plugins::Reservation::take("test.hookrun", "conv").unwrap(),
+            }
+        };
+        let check = |host: &mut dyn HostApi, what: &str| {
+            let req = request(host, &entry(false));
+            let folder = req.dir.path().to_path_buf();
+            let e = host.run_program(req, &mut || false).unwrap_err();
+            assert!(e.contains("hooks"), "{what}: {e}");
+            assert!(!folder.exists(), "{what}: the refused run's folder is gone");
+            let req = request(host, &entry(true));
+            let ran = host.run_program(req, &mut || false).unwrap();
+            assert_eq!(ran.code, Some(0), "{what}");
+            assert!(ran.dir.path().exists(), "{what}: the folder comes back");
+            let folder = ran.dir.path().to_path_buf();
+            drop(ran);
+            assert!(!folder.exists(), "{what}: and goes with it");
+        };
+        desktop.finish_programs();
+        let (relay, _requests) = relay_host(&s);
+        check(&mut super::super::plugin_programs::hook_host(relay), "program.end");
+        let (mut relay, _requests) = relay_host(&s);
+        check(&mut relay, "a worker's export hooks");
+        check(&mut HookSession::plain(SessionHost(&mut s)), "hooks on the session's thread");
+        // from a command any granted program runs
+        let req = request(&mut SessionHost(&mut s), &entry(false));
+        let ran = SessionHost(&mut s).run_program(req, &mut || false).unwrap();
+        assert_eq!(ran.code, Some(0));
+        drop(ran);
+
+        // stopped waiting: the program goes on, its folder stays until it exits
+        let desktop = std::sync::Arc::new(crate::desktop::Recorder::default());
+        s.desktop = desktop.clone();
+        let req = request(&mut SessionHost(&mut s), &entry(true));
+        let folder = req.dir.path().to_path_buf();
+        let e = SessionHost(&mut s).run_program(req, &mut || true).unwrap_err();
+        assert!(e.contains("stopped waiting"), "{e}");
+        assert!(folder.exists(), "the program may still use its folder");
+        assert!(lcc_plugins::Reservation::take("test.hookrun", "conv").is_err(), "and the program is still claimed");
+        desktop.finish_programs();
+        let t = std::time::Instant::now();
+        while folder.exists() && t.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!folder.exists(), "once it exited, the folder goes");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -3005,6 +3005,7 @@
   "Remove person info": "პირების ინფორმაციის წაშლა",
   "Remove photos from the catalog": "ფოტოების კატალოგიდან წაშლა",
   "Import photos into the catalog": "ფოტოების კატალოგში იმპორტი",
+  "(also during imports and background jobs, without asking)": "(ასევე იმპორტისა და ფონური სამუშაოების დროს, კითხვის გარეშე)",
   "Remove region": "არის წაშლა",
   "Remove the Surface Plugin": "მართვის პანელის დანამატის წაშლა",
   "Remove the plugin": "დანამატის წაშლა",

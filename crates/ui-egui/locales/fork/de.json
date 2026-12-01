@@ -2623,6 +2623,7 @@
   "Remove person info": "Personeninformationen entfernen",
   "Remove photos from the catalog": "Fotos aus dem Katalog entfernen",
   "Import photos into the catalog": "Fotos in den Katalog importieren",
+  "(also during imports and background jobs, without asking)": "(auch während Importen und Hintergrundaufträgen, ohne Nachfrage)",
   "Remove the Surface Plugin": "Surface-Plugin entfernen",
   "Remove the strokes of both brushes": "Die Striche beider Pinsel entfernen",
   "Remove this device? It also stops syncing this catalog with it.": "Dieses Gerät entfernen? Damit endet auch die Synchronisierung dieses Katalogs mit ihm.",

@@ -99,6 +99,18 @@ pub const HOST_FEATURES: &[&str] = &[
     // `libraryImport` in the permissions and the `library.import` host call (files or folders the
     // plug-in may read, imported without its own import hooks)
     "libraryImport",
+    // `job` in `hooks` and the `job.spawn` host call: any call may queue work for the plug-in's
+    // job handler (`{"hook": "job", "label", "state"}`), run in turn on a worker of its own with
+    // an activity row and cancel; between its slices (`{continue: state}`) the plug-in's hooks
+    // get in
+    "jobSpawn",
+    // `hooks` on a program entry and the `program.run` host call: a program run to its end (its
+    // exit code back, its folder lent for the rest of the call); one with `hooks: true` may be run
+    // (or started) from hooks and jobs too, a standing grant the Plug-in Manager spells out
+    "programRun",
+    // the `convert.toDng` host call: a raw file the plug-in may read written as a lossless DNG
+    // where it may write, by the app's own converter
+    "convert",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.
@@ -287,6 +299,10 @@ pub struct Hooks {
     /// feature `afterImport`).
     #[serde(default)]
     pub after_import: bool,
+    /// Runs the work its calls queue with `job.spawn` (`{"hook": "job", "label", "state"}`), as a
+    /// job (host feature `jobSpawn`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub job: bool,
 }
 
 /// A publish service.
@@ -631,6 +647,14 @@ impl Manifest {
                     return bad(format!("command {:?}: field {:?}: `prepare` is for settings fields (a command takes `prepare: true`)", c.id, f.key));
                 }
             }
+        }
+        if self.hooks.job && !self.requires.iter().any(|r| r == "jobSpawn") {
+            return bad("hooks: `job` needs \"jobSpawn\" in `requires`".into());
+        }
+        if let Some(p) = self.permissions.programs.iter().find(|p| p.hooks)
+            && !self.requires.iter().any(|r| r == "programRun")
+        {
+            return bad(format!("program {:?}: `hooks` needs \"programRun\" in `requires`", p.id));
         }
         if self.commands.iter().filter(|c| c.quick_action).count() > MAX_QUICK_ACTIONS {
             return bad(format!("at most {MAX_QUICK_ACTIONS} commands with `quickAction`"));

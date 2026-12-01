@@ -25,10 +25,14 @@
 //! | `http.request`        | the URL's host in `network` | `lcc-net` (native only)                 |
 //! | `program.list`        | none (declared programs only) | [`HostApi::find_program`]             |
 //! | `program.start`       | the program in `programs`   | [`HostApi::start_program`] (native only; not in a job) |
+//! | `program.run`         | the program in `programs` (in a job: one with `hooks: true`) | [`HostApi::run_program`] (native only) |
+//! | `convert.toDng`       | `path` as `fs.readText`, `out` as `fs.writeText` | [`HostApi::write_dng`] (native only) |
+//! | `job.spawn`           | `hooks.job` in the manifest | [`HostApi::spawn_job`]                  |
 //! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled` | a job only | [`JobReporter`] |
 //!
 //! In a job, writes to the catalog (`metadata.setStandard`, `library.add`, `library.import`, …) are refused, and once
-//! the job is cancelled every call but `job.cancelled` fails with "cancelled".
+//! the job is cancelled every call but `job.cancelled` fails with "cancelled". `job.spawn` works in any call but a prepare
+//! step, a job's included.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
@@ -66,6 +70,37 @@ pub const MAX_SECRET_BYTES: usize = 16 * 1024;
 pub const MAX_SEEN_SECRETS: usize = 64;
 /// Shortest secret value its log hides: a shorter one would hide ordinary words.
 pub const MIN_REDACTED_BYTES: usize = 4;
+/// Most work items one plug-in may have queued with `job.spawn` at once (the one running
+/// included).
+pub const MAX_SPAWNED: usize = 256;
+/// Longest label `job.spawn` takes, in characters.
+pub const MAX_JOB_LABEL: usize = 128;
+/// How often `program.run` looks at its program and at the call's cancel and budget.
+pub const RUN_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// What `job.spawn` asks the host to queue ([`HostApi::spawn_job`]), checked: the plug-in has a
+/// job handler (`hooks.job`), `label` is 1-[`MAX_JOB_LABEL`] characters, and the request the
+/// handler gets fits a message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnRequest {
+    /// The plug-in.
+    pub plugin: String,
+    /// Its display name (the manifest's `name`), for the activity row.
+    pub plugin_name: String,
+    /// What the row calls the work.
+    pub label: String,
+    /// What the job handler is called with: `{"hook": "job", "label", "state"}`.
+    pub request: Value,
+}
+
+/// What `convert.toDng` asks the host to write ([`HostApi::write_dng`]): `from` is a regular file the
+/// plug-in may read, `out` a new `.dng` file where it may write (nothing is there yet, its folder
+/// is), both resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DngRequest {
+    pub from: PathBuf,
+    pub out: PathBuf,
+}
 
 /// What a `secrets.*` call asks of the app's secret store ([`HostApi::secret`]).
 #[derive(Clone, PartialEq, Eq)]
@@ -238,6 +273,40 @@ pub trait HostApi {
         let _ = req;
         Err("secrets: no secret store is available here".into())
     }
+
+    /// Queues work for the plug-in's job handler ([`SpawnRequest`], checked): it runs after the
+    /// plug-in's earlier queued work, on a worker, as a job with an activity row and cancel. →
+    /// `{job: the row's id, queued: how many items were ahead of it}`. At most [`MAX_SPAWNED`]
+    /// items per plug-in; past that, an error.
+    fn spawn_job(&mut self, req: SpawnRequest) -> Result<Value, String> {
+        let _ = req;
+        Err("job.spawn: not available here".into())
+    }
+
+    /// Runs a program to its end for `program.run` ([`crate::StartRequest`]: the program's
+    /// arguments and folder are ready) and gives the folder back with its exit code
+    /// ([`crate::programs::Ran`]). `stop()` is asked every [`RUN_TICK`] or so, on this thread; when
+    /// it returns `true` the host stops waiting (an error; the program goes on, and its folder
+    /// stays until it exits). Where the call runs decides which programs may run: from a command
+    /// any granted one, from a hook or a job only one whose entry says `hooks: true`
+    /// (`run.program.hooks`). An error means the program didn't run to its end here.
+    fn run_program(&mut self, run: crate::StartRequest, stop: &mut dyn FnMut() -> bool) -> Result<crate::programs::Ran, String> {
+        let _ = (run, stop);
+        Err("program.run is not available here".into())
+    }
+
+    /// Writes raw file `req.from` as a lossless DNG at `req.out` for `convert.toDng` (checked: the
+    /// DNG decodes to the same raw data; written beside `out` and renamed into place, never over
+    /// a file). → its size in bytes.
+    fn write_dng(&mut self, req: &DngRequest) -> Result<u64, String> {
+        let _ = req;
+        Err("convert.toDng: not available here".into())
+    }
+
+    /// Called while the host waits for the plug-in to be free (a hook waiting for a spawned job's
+    /// slice to end): a host on the session's thread answers the requests that calls on workers
+    /// relayed to it meanwhile.
+    fn waiting(&mut self) {}
 }
 
 /// A host with no catalog.
@@ -338,6 +407,13 @@ pub(crate) struct CallContext<'a> {
     pub deadline: Option<std::time::Instant>,
     /// Secret values the plug-in handled ([`remember_secret`]): its log hides them.
     pub seen_secrets: &'a Mutex<Vec<String>>,
+    /// The plug-in has a job handler (`hooks.job`): `job.spawn` queues work for it.
+    pub job_handler: bool,
+    /// Largest message the plug-in may be sent (a spawned job's request must fit).
+    pub max_message: usize,
+    /// The folders of the runs `program.run` waited for in this call, lent to the rest of it for
+    /// reading; dropping the context deletes them.
+    pub run_dirs: Vec<crate::programs::RunDir>,
 }
 
 /// Whether host call `method` with `p` changes something: refused in a read-only call.
@@ -362,7 +438,10 @@ fn writes(method: &str, p: &Value) -> bool {
         | "fs.copy"
         | "secrets.set"
         | "secrets.delete"
-        | "program.start" => true,
+        | "program.start"
+        | "program.run"
+        | "convert.toDng"
+        | "job.spawn" => true,
         // a request that may change something on the server
         "http.request" => {
             let m = p.get("method").and_then(Value::as_str).unwrap_or("GET");
@@ -464,12 +543,14 @@ impl CallContext<'_> {
     /// ([`CallContext::refuse`]).
     fn path(&mut self, path: &str, write: bool, lent: bool) -> Result<PathBuf, String> {
         let readable: Vec<PathBuf>;
+        let readable_dirs: Vec<PathBuf>;
         let (files, dirs): (&[PathBuf], &[PathBuf]) = match (lent, write) {
             (false, _) => (&[], &[]),
             (true, true) => (self.lent, &[]),
             (true, false) => {
                 readable = self.lent.iter().chain(self.lent_read).cloned().collect();
-                (&readable, self.lent_dirs)
+                readable_dirs = self.lent_dirs.iter().cloned().chain(self.run_dirs.iter().map(|d| d.path().to_path_buf())).collect();
+                (&readable, &readable_dirs)
             }
         };
         let e = match self.perms.check_path_lent(path, write, files, dirs, self.lent_dirs_rw) {
@@ -492,7 +573,7 @@ impl CallContext<'_> {
         if self.read_only && writes(method, p) {
             return Err(format!("{method}: a prepare step can only read"));
         }
-        if method.starts_with("job.") {
+        if method.starts_with("job.") && method != "job.spawn" {
             return self.job_call(method, p);
         }
         if let Some(job) = self.job {
@@ -669,6 +750,15 @@ impl CallContext<'_> {
                 }
                 r
             }
+            "program.run" => {
+                let r = self.program_run(p);
+                if let Err(e) = &r {
+                    self.note(format!("program.run failed: {e}"));
+                }
+                r
+            }
+            "convert.toDng" => self.convert_dng(p),
+            "job.spawn" => self.job_spawn(p),
             _ => Err(format!("unknown host method {method:?}")),
         }
     }
@@ -716,6 +806,67 @@ impl CallContext<'_> {
             params["album"] = json!(a);
         }
         self.host.library_import(&params)
+    }
+
+    /// `job.spawn {label, state?}` → `{job, queued}`: work queued for the plug-in's job handler.
+    fn job_spawn(&mut self, p: &Value) -> Result<Value, String> {
+        const M: &str = "job.spawn";
+        if !self.job_handler {
+            return Err(format!("{M}: this plug-in has no job handler (`\"hooks\": {{\"job\": true}}` in its manifest)"));
+        }
+        let label = match p.get("label") {
+            Some(Value::String(l)) if !l.trim().is_empty() && l.chars().count() <= MAX_JOB_LABEL && !l.chars().any(char::is_control) => {
+                l.trim().to_string()
+            }
+            _ => return Err(format!("{M}: `label` must be 1-{MAX_JOB_LABEL} characters of text (what the activity row shows)")),
+        };
+        let state = p.get("state").cloned().unwrap_or(Value::Null);
+        let request = json!({"hook": "job", "label": label, "state": state});
+        let size = serde_json::to_vec(&request).map_or(usize::MAX, |b| b.len());
+        if size > self.max_message {
+            return Err(format!(
+                "{M}: with its state the job's request would be {size} bytes, more than the {} a message may have",
+                self.max_message
+            ));
+        }
+        let req = SpawnRequest { plugin: self.plugin.to_string(), plugin_name: self.plugin_name.to_string(), label, request };
+        self.host.spawn_job(req).map_err(|e| format!("{M}: {e}"))
+    }
+
+    /// `convert.toDng {path, out}` → `{path: out, size}`: the app's DNG converter. In a job its
+    /// time doesn't count against the call's wall-clock budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn convert_dng(&mut self, p: &Value) -> Result<Value, String> {
+        const M: &str = "convert.toDng";
+        let from = self.path(str_arg(p, "path").map_err(|e| format!("{M}: {e}"))?, false, true)?;
+        let out = self.path(str_arg(p, "out").map_err(|e| format!("{M}: {e}"))?, true, true)?;
+        match std::fs::symlink_metadata(&from) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Err(format!("{M}: {}: not a file", from.display())),
+            Err(e) => return Err(format!("{M}: {}: {e}", from.display())),
+        }
+        if !out.extension().is_some_and(|x| x.eq_ignore_ascii_case("dng")) {
+            return Err(format!("{M}: {}: `out` must name a .dng file", out.display()));
+        }
+        if std::fs::symlink_metadata(&out).is_ok() {
+            return Err(format!("{M}: {}: a file is there already (a DNG is never written over one)", out.display()));
+        }
+        if !out.parent().is_some_and(std::path::Path::is_dir) {
+            return Err(format!("{M}: {}: its folder doesn't exist (make it with fs.mkdir)", out.display()));
+        }
+        let req = DngRequest { from, out };
+        let started = std::time::Instant::now();
+        let r = self.host.write_dng(&req);
+        if self.job.is_some() {
+            self.paused = self.paused.saturating_add(started.elapsed());
+        }
+        let size = r.map_err(|e| format!("{M}: {e}"))?;
+        Ok(json!({"path": req.out, "size": size}))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn convert_dng(&mut self, _: &Value) -> Result<Value, String> {
+        Err("convert.toDng is not available in the web build".into())
     }
 
     /// The `fsFiles` calls but `fs.copy`: stat, ranged reads, free space, folders, renames and
@@ -977,6 +1128,17 @@ impl CallContext<'_> {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn program_start(&mut self, p: &Value) -> Result<Value, String> {
+        let req = self.prepare_run(p)?;
+        let tmp = req.dir.path().to_path_buf();
+        let run_id = req.run().to_string();
+        self.host.start_program(req)?;
+        Ok(json!({"run": run_id, "tmpDir": tmp}))
+    }
+
+    /// What `program.start` and `program.run` share: the request checked, the program found and
+    /// reserved, its folder made with the plug-in's files in it, `{tmpDir}` replaced.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_run(&mut self, p: &Value) -> Result<crate::StartRequest, String> {
         use crate::programs::{Found, Reservation, RunDir, StartRequest, expand_args, runs_root};
         let id = str_arg(p, "program")?;
         if self.requested.program(id).is_none() {
@@ -1009,17 +1171,56 @@ impl CallContext<'_> {
         // on an error from here on, dropping `dir` deletes the folder
         dir.write_files(&files)?;
         let args = expand_args(p.get("args").unwrap_or(&Value::Null), dir.path())?;
-        let tmp = dir.path().to_path_buf();
-        let run_id = reservation.run().to_string();
-        let req =
-            StartRequest { plugin: self.plugin.to_string(), plugin_name: self.plugin_name.to_string(), program: decl, found, args, dir, reservation };
-        self.host.start_program(req)?;
-        Ok(json!({"run": run_id, "tmpDir": tmp}))
+        Ok(StartRequest { plugin: self.plugin.to_string(), plugin_name: self.plugin_name.to_string(), program: decl, found, args, dir, reservation })
     }
 
     #[cfg(target_arch = "wasm32")]
     fn program_start(&mut self, _: &Value) -> Result<Value, String> {
         Err("program.start is not available in the web build".into())
+    }
+
+    /// `program.run {program, args?, files?, bundleId?}` → `{code, tmpDir}`: as `program.start`,
+    /// then waits for the program to exit; its folder is lent for reading until the call ends.
+    /// In a job only a program whose entry says `hooks: true` runs, its time doesn't count
+    /// against the call's budget and a cancel stops the wait; elsewhere the wait stops when the
+    /// budget runs out.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn program_run(&mut self, p: &Value) -> Result<Value, String> {
+        let id = str_arg(p, "program")?;
+        if self.job.is_some() && self.perms.program(id).is_some_and(|d| !d.hooks) {
+            return Err(format!(
+                "{id}: program.run in a job needs `\"hooks\": true` on the program's entry in the manifest (the user grants that once)"
+            ));
+        }
+        let req = self.prepare_run(p)?;
+        let (job, deadline) = (self.job, self.deadline);
+        let mut out_of_time = false;
+        let mut stop = || match job {
+            Some(j) => j.cancelled(),
+            None => {
+                out_of_time = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                out_of_time
+            }
+        };
+        let started = std::time::Instant::now();
+        let r = self.host.run_program(req, &mut stop);
+        if job.is_some() {
+            self.paused = self.paused.saturating_add(started.elapsed());
+        }
+        if out_of_time && r.is_err() {
+            return Err(format!(
+                "{id}: the call's time budget ran out while waiting for it (it goes on); a job may wait for as long as it takes, for a program with `hooks: true`"
+            ));
+        }
+        let ran = r?;
+        let tmp = ran.dir.path().to_path_buf();
+        self.run_dirs.push(ran.dir);
+        Ok(json!({"code": ran.code, "tmpDir": tmp}))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn program_run(&mut self, _: &Value) -> Result<Value, String> {
+        Err("program.run is not available in the web build".into())
     }
 
     #[cfg(not(target_arch = "wasm32"))]

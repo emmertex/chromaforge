@@ -2870,6 +2870,7 @@
   "Remove person info": "Hapus info orang",
   "Remove photos from the catalog": "Hapus foto dari katalog",
   "Import photos into the catalog": "Impor foto ke katalog",
+  "(also during imports and background jobs, without asking)": "(juga selama impor dan pekerjaan latar belakang, tanpa bertanya)",
   "Remove region": "Hapus wilayah",
   "Remove the Surface Plugin": "Hapus plugin permukaan kontrol",
   "Remove the plugin": "Hapus plugin",
