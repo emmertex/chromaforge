@@ -645,7 +645,7 @@ fn panel_resizes_and_filter_toggles_keep_the_selected_photo_in_place() {
 }
 
 /// Shift+↑ / Shift+↓ in the top or bottom row extend the selection toward the ends of the view, the way
-/// Shift+← / Shift+→ do; away from those rows they still run to the cell above / below (B-F3A3).
+/// Shift+← / Shift+→ do; away from those rows they still run to the cell above / below.
 #[test]
 fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
     let mut h = grid(ViewMode::PhotoGrid);
@@ -728,8 +728,8 @@ fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
     assert_eq!(ids.len(), mid - above + 1, "Shift+↑ selects every photo up to the cell above: {ids:?}");
 }
 
-/// F-66C0 (AC-1 to AC-5): with no photo active, ↑ selects the view's first photo and ↓ its last, each made active;
-/// with a photo selected the arrows step from it. Cmd+D leaves no active photo (B-C9D3), so that state is set here.
+/// With no photo active, ↑ selects the view's first photo and ↓ its last, each made active;
+/// with a photo selected the arrows step from it. Cmd+D leaves no active photo, so that state is set here.
 #[test]
 fn arrows_with_no_photo_active_take_the_first_or_last_of_the_view() {
     let mut h = grid(ViewMode::PhotoGrid);

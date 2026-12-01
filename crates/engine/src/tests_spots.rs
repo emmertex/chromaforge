@@ -21,7 +21,7 @@ fn up_and_down_move_by_rows_and_stop_at_the_ends() {
     assert_eq!(s.selection.active, vis.last().copied(), "hostile counts clamp, never overflow");
 }
 
-/// F-66C0: with no photo active (none selected, or the state Cmd+D leaves), ↑ selects the first photo of the view and
+/// With no photo active (none selected, or the state Cmd+D leaves), ↑ selects the first photo of the view and
 /// ↓ the last, each made active; with a photo active they step from it as before.
 #[test]
 fn with_no_photo_active_up_takes_the_first_and_down_the_last() {

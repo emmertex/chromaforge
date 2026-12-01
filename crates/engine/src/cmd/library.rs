@@ -592,7 +592,7 @@ fn step_in(s: &mut Session, d: isize, within: bool) -> Result<Value> {
 }
 
 /// ↑ / ↓ (`library.up` / `library.down`): a step with no photo active takes the view's last photo for a downward step
-/// and its first for an upward one (F-66C0), whatever the row distance.
+/// and its first for an upward one, whatever the row distance.
 fn step_vertical(s: &mut Session, d: isize) -> Result<Value> {
     step_from(s, d, false, d > 0)
 }
@@ -1557,7 +1557,7 @@ pub fn specs() -> Vec<CommandSpec> {
             select_by
         ),
         cmd!("library.selectNone", "Deselect All", ["Edit"], Some("Cmd+Shift+A"), "{}", always, |s, _| {
-            // nothing selected and no active photo: the arrows then start again from the view's ends (F-66C0)
+            // nothing selected and no active photo: the arrows then start again from the view's ends
             s.end_interaction()?;
             s.selection = Selection::default();
             s.all_selected = None;
