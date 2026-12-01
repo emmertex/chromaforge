@@ -1634,7 +1634,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "view.thumbSizeUp" | "view.thumbSizeDown" => {
-            // the bottom-bar slider's range, one `THUMB_SIZE_STEP` per call; {} → {size}
+            // the grids step by column or by row change (`next_thumb_size`), People by `THUMB_SIZE_STEP`; {} → {size}
             if !thumb_size_view(app) {
                 return Some(Err(format!("{id}: only in Photo Grid, Square Grid, People or the Library loupe")));
             }
@@ -1643,7 +1643,15 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 app.leave_fullscreen_preview();
                 app.ui.view = grid_to_return_to(app);
             }
-            let step = if id == "view.thumbSizeUp" { crate::state::THUMB_SIZE_STEP } else { -crate::state::THUMB_SIZE_STEP };
+            let up = id == "view.thumbSizeUp";
+            if matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
+                // a grid step: one column in Square Grid, the next rearrangement in Photo Grid (`next_thumb_size`)
+                if let Some(size) = crate::panels::grid::next_thumb_size(app, up) {
+                    app.ui.thumb_size = size;
+                }
+                return Some(Ok(json!({"size": app.ui.thumb_size})));
+            }
+            let step = if up { crate::state::THUMB_SIZE_STEP } else { -crate::state::THUMB_SIZE_STEP };
             app.ui.thumb_size = (app.ui.thumb_size + step).clamp(crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
             Ok(json!({"size": app.ui.thumb_size}))
         }
