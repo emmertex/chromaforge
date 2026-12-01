@@ -45,10 +45,10 @@ const ID: &str = "test.perms";
 fn manifest(roots: &[(&Path, bool)]) -> String {
     let fs: Vec<Value> = roots.iter().map(|(p, w)| json!({"path": p.display().to_string(), "write": w})).collect();
     json!({
-        "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["programs", "jobs", "fsFiles", "secrets", "libraryImport", "programRun", "convert"],
+        "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["programs", "jobs", "fsFiles", "secrets", "libraryImport", "programRun", "convert", "httpFiles", "sftp", "print"],
         "permissions": {
             "catalog": true, "metadataWrite": true, "libraryAdd": true, "libraryRemove": true, "pixels": true, "crop": true, "virtualCopy": true,
-            "secrets": true, "libraryImport": true,
+            "secrets": true, "libraryImport": true, "print": true, "sftp": ["nas.local"],
             "network": ["127.0.0.1", "api.example.com"], "fs": fs,
             "programs": [{"id": "conv", "name": "Converter", "macBundleIds": ["org.example.conv"], "windowsExe": "conv.exe", "linuxExe": "conv"}]
         },
@@ -138,6 +138,18 @@ impl lcc_plugins::HostApi for Host {
         self.seen.push("dng".into());
         std::fs::write(&req.out, b"DNG").map_err(|e| e.to_string())?;
         Ok(3)
+    }
+    fn sftp_host_key(&mut self, _: &str, _: u16) -> Result<String, String> {
+        self.seen.push("sftpHostKey".into());
+        Ok(format!("SHA256:{}", "k".repeat(43)))
+    }
+    fn print_info(&mut self, _: &lcc_plugins::print::PrintTarget) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.seen.push("printInfo".into());
+        Ok(json!({"name": "Office", "state": "idle"}))
+    }
+    fn print_printers(&mut self, _: &str) -> Result<Value, String> {
+        self.seen.push("printPrinters".into());
+        Ok(json!([]))
     }
 }
 
@@ -381,6 +393,17 @@ fn every_gated_call_fails_ungranted_and_works_once_allowed() {
         // `convert`: read the raw and write the DNG below a granted folder
         (json!({"method": "convert.toDng", "params": {"path": file("in.txt"), "out": file("out.dng")}}), fs.clone(), "dng"),
         (json!({"method": "http.request", "params": {"url": "http://127.0.0.1:9/"}}), Request::value(Group::Network, "127.0.0.1"), ""),
+        // `httpFiles`: the new parameters need nothing more than the host
+        (
+            json!({"method": "http.request", "params": {"url": "http://127.0.0.1:9/", "responseBase64": true, "timeout": 1}}),
+            Request::value(Group::Network, "127.0.0.1"),
+            "",
+        ),
+        // `sftp`: the server's host, each on its own
+        (json!({"method": "sftp.hostKey", "params": {"server": {"host": "nas.local"}}}), Request::value(Group::Sftp, "nas.local"), "sftpHostKey"),
+        // `print`
+        (json!({"method": "print.info", "params": {"printer": "ipp://printer.local/ipp/print"}}), Request::group(Group::Print), "printInfo"),
+        (json!({"method": "print.printers", "params": {}}), Request::group(Group::Print), "printPrinters"),
     ];
     for (req, need, reaches) in calls {
         let mut m = Manager::in_memory();
@@ -479,6 +502,59 @@ fn library_import_needs_its_group_and_readable_paths() {
     }
     assert_eq!(host.seen.len(), seen, "nothing refused reached the host");
     let _ = (std::fs::remove_dir_all(&root), std::fs::remove_dir_all(&other), std::fs::remove_dir_all(&ro));
+}
+
+/// `httpFiles`: a file sent (`bodyFile`) or saved (`saveTo`) needs its folder besides the host,
+/// checked before anything is sent. `sftp` and `print` are revoked like any group, and trust in a
+/// host key or certificate comes only from the user: never from a command's grant.
+#[test]
+fn transfers_need_their_folders_and_trust_comes_only_from_the_user() {
+    let root = folder("transfer");
+    let roots = [(root.as_path(), true)];
+    std::fs::write(root.join("in.txt"), "x").unwrap();
+    let fs = Request::value(Group::Fs, root.display().to_string());
+    let host_need = Request::value(Group::Network, "127.0.0.1");
+    for params in [
+        json!({"url": "http://127.0.0.1:9/", "method": "PUT", "bodyFile": root.join("in.txt").display().to_string()}),
+        json!({"url": "http://127.0.0.1:9/", "saveTo": root.join("dl.bin").display().to_string()}),
+        json!({"url": "http://127.0.0.1:9/", "method": "POST", "multipart": [{"name": "f", "file": root.join("in.txt").display().to_string()}]}),
+    ] {
+        let mut m = Manager::in_memory();
+        m.install_bytes(&module(&manifest(&roots), &json!({"method": "http.request", "params": params}).to_string()), None, false).unwrap();
+        let mut host = Host::default();
+        let (r, needs) = run_asking(&mut m, "go", &mut host);
+        assert!(r.is_err() && needs == vec![host_need.clone()], "{params}: the host first: {needs:?}");
+        m.allow_by_user(ID, &host_need).unwrap();
+        let (r, needs) = run_asking(&mut m, "go", &mut host);
+        assert!(r.unwrap_err().to_string().contains("not granted") && needs == vec![fs.clone()], "{params}: then the folder: {needs:?}");
+        m.allow_by_user(ID, &fs).unwrap();
+        let (r, needs) = run_asking(&mut m, "go", &mut host);
+        // nothing listens on port 9: the request was made, past both permissions
+        assert!(needs.is_empty() && !r.unwrap_err().to_string().contains("not granted"), "{params}");
+        assert!(!root.join("dl.bin").exists(), "{params}: nothing saved from a failed request");
+    }
+
+    let mut m = Manager::in_memory();
+    m.install_bytes(&module(&manifest(&roots), "{}"), None, false).unwrap();
+    m.set_grant_by_user(ID, every_group(&roots)).unwrap();
+    assert!(installed(&m).effective().print && installed(&m).effective().sftp == vec!["nas.local".to_string()]);
+    let g = m.revoke(ID, &Request::value(Group::Sftp, "nas.local")).unwrap();
+    assert!(g.sftp.is_empty() && g.print, "one SFTP host goes, printing stays");
+    let g = m.revoke(ID, &Request::group(Group::Print)).unwrap();
+    assert!(!g.print);
+    m.set_grant_by_user(ID, every_group(&roots)).unwrap();
+    // a host key and a certificate: the user trusts them, a command's grant can't add them
+    let key = Request::value(Group::HostKey, format!("nas.local:22 SHA256:{}", "k".repeat(43)));
+    let cert = Request::value(Group::Certificate, format!("printer.local {}", ["AB"; 32].join(":")));
+    for trust in [&key, &cert] {
+        let more = installed(&m).effective().with(trust, &installed(&m).effective());
+        assert!(m.set_grant(ID, more).unwrap_err().to_string().contains("adds"), "{trust}: a command can't trust it");
+        m.allow_by_user(ID, trust).unwrap_or_else(|e| panic!("{trust}: the user trusts it: {e}"));
+        assert_eq!(installed(&m).state(trust), RequestState::Allowed);
+        m.revoke(ID, trust).unwrap();
+        assert_eq!(installed(&m).state(trust), RequestState::Never, "{trust}: revoked, it is asked about again");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// `job.spawn` asks for no permission: a plug-in with a job handler (`hooks.job`) queues work with

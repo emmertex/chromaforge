@@ -1047,3 +1047,296 @@ impl HostApi for ConvertHost {
         Ok(json!({"imported": ["40"], "restored": ["41"], "duplicates": [], "failed": []}))
     }
 }
+
+/// The transfer-tools example: originals sent to an HTTP server as a form and with `PUT` (streamed
+/// from disk), a file fetched into the downloads folder (`saveTo`) and an error answer left
+/// unsaved, the server's status read as bytes with a timeout; an SFTP host key the user trusts from
+/// a command they started, then a backup job that uploads once and skips what is there, and a
+/// restore; the printers of a CUPS server, and the selected JPEGs printed with copies and quality.
+#[test]
+fn transfer_tools_example_end_to_end() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let Some(wasm) = build_sdk_example("transfer-tools") else { return };
+    let dir = temp("transfer-tools");
+    let photos = temp("transfer-tools-photos");
+    let downloads = temp("transfer-tools-downloads");
+    let mut m = Manager::open(&dir).unwrap();
+    let id = "org.example.transfer-tools";
+    let grant = Permissions { catalog: true, secrets: true, print: true, sftp: vec!["*.local".into()], ..Default::default() };
+    m.install_bytes_by_user(&wasm, Some(grant), false).unwrap();
+    std::fs::write(photos.join("a.jpg"), [0xFFu8, 0xD8, 0xFF, 0xE0, 1, 2, 3]).unwrap();
+    std::fs::write(photos.join("b.CR2"), vec![2u8; 3000]).unwrap();
+    let mut host = TransferHost::default();
+    let file = |name: &str| json!({"type": "file", "path": photos.join(name).display().to_string()});
+    host.photos.insert("1".into(), json!({"id": 1, "source": file("a.jpg")}));
+    host.photos.insert("2".into(), json!({"id": 2, "source": file("b.CR2")}));
+    host.secrets.insert("sftpPassword".into(), "pw-123".into());
+    let sel = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let message = |r: &Value| r["message"].as_str().unwrap_or_default().to_string();
+
+    // an HTTP server on 127.0.0.1: uploads answer 201 with a Location, one file to fetch
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Vec<u8>)>>>;
+    let seen: Seen = Seen::default();
+    let seen2 = seen.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(mut s) = s else { return };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let Ok(read_half) = s.try_clone() else { continue };
+            let mut r = BufReader::new(read_half);
+            let mut line = String::new();
+            if r.read_line(&mut line).is_err() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+            let mut len = 0usize;
+            loop {
+                let mut l = String::new();
+                if r.read_line(&mut l).is_err() || l.trim_end().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = l.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = r.read_exact(&mut body);
+            let (status, headers, reply): (&str, &str, Vec<u8>) = match (method.as_str(), path.as_str()) {
+                ("POST", "/api/upload") | ("PUT", _) => ("201 Created", "Location: /files/42\r\n", b"ok".to_vec()),
+                ("GET", "/api/files/hello.txt") => ("200 OK", "", b"hello from the server".to_vec()),
+                ("GET", "/api/status") => ("200 OK", "Server: TestServer\r\n", vec![0, 1, 2, 255]),
+                _ => ("404 Not Found", "", b"no such file".to_vec()),
+            };
+            seen2.lock().unwrap().push((method, path, body));
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n", reply.len());
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&reply);
+        }
+    });
+
+    // nothing chosen: it says what to set
+    assert!(message(&m.run_command(id, "send", &json!({}), &sel(&["1"]), &mut host).unwrap()).contains("Allow a server"));
+    m.set_chosen_by_user(id, "server", Some("127.0.0.1")).unwrap();
+    m.set_chosen_by_user(id, "photos", Some(&photos.display().to_string())).unwrap();
+    m.set_chosen_by_user(id, "downloads", Some(&downloads.display().to_string())).unwrap();
+    m.set_settings(id, &json!({"scheme": "http", "port": port, "apiPath": "/api"}), &mut host).unwrap();
+
+    // a form: the file streamed from disk, the photo's id, a JSON part from memory
+    let r = m.run_command(id, "send", &json!({}), &sel(&["1", "2"]), &mut host).unwrap();
+    let log = m.get(id).unwrap().log.iter().cloned().collect::<Vec<_>>().join(
+        "
+",
+    );
+    assert_eq!((r["sent"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0)), "{r} {log}");
+    {
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|(m, p, _)| m == "POST" && p == "/api/upload"), "{seen:?}");
+        let text = String::from_utf8_lossy(&seen[0].2);
+        assert!(text.contains("name=\"file\"") && text.contains("a.jpg") && text.contains("meta.json"), "{text}");
+        assert!(seen[1].2.windows(3000).any(|w| w.iter().all(|b| *b == 2)), "the raw went whole");
+    }
+    let log = m.get(id).unwrap().log.iter().cloned().collect::<Vec<_>>().join("\n");
+    assert!(log.contains("/files/42"), "the Location header is read: {log}");
+    // a PUT with the file as the body
+    m.set_settings(id, &json!({"uploadAs": "put"}), &mut host).unwrap();
+    let r = m.run_command(id, "send", &json!({}), &sel(&["2"]), &mut host).unwrap();
+    assert_eq!(r["sent"], 1, "{r}");
+    let last = seen.lock().unwrap().last().map(|(m, p, b)| (m.clone(), p.clone(), b.len()));
+    assert_eq!(last, Some(("PUT".into(), "/api/files/b.CR2".into(), 3000)));
+
+    // fetch: saved into the downloads folder; an error answer saves nothing and says why
+    let fetch = |m: &mut Manager, name: &str, host: &mut TransferHost| m.run_command(id, "fetch", &json!({"name": name}), &[], host).unwrap();
+    let r = fetch(&mut m, "hello.txt", &mut host);
+    assert!(message(&r).contains("Saved hello.txt, 21 bytes"), "{r}");
+    assert_eq!(std::fs::read(downloads.join("hello.txt")).unwrap(), b"hello from the server");
+    assert!(message(&fetch(&mut m, "hello.txt", &mut host)).contains("already"), "never over a file there");
+    let r = fetch(&mut m, "missing.txt", &mut host);
+    assert!(message(&r).contains("404") && message(&r).contains("no such file"), "{r}");
+    assert!(!downloads.join("missing.txt").exists());
+    assert!(message(&fetch(&mut m, "../escape.txt", &mut host)).contains("Give the name"));
+    // status: the answer's bytes and headers
+    let r = m.run_command(id, "status", &json!({}), &[], &mut host).unwrap();
+    assert!(message(&r).contains("TestServer") && message(&r).contains("200 with 4 bytes"), "{r}");
+
+    // SFTP: the host key isn't trusted yet; from a command the user started, they are asked
+    m.set_settings(id, &json!({"sftpHost": "nas.local", "sftpUser": "me", "sftpFolder": "/backup/photos"}), &mut host).unwrap();
+    let lcc_plugins::Begun::Call(mut call) = m.begin_command(id, "sftpCheck", &json!({}), &[], &Value::Null, &mut host).unwrap() else {
+        panic!("the check runs")
+    };
+    call.ask_user();
+    let outcome = call.run(&mut host);
+    let needs = call.take_needs();
+    let e = m.end(*call, Some(outcome)).unwrap_err().to_string();
+    assert!(e.contains(&sftp_key()), "{e}");
+    let trust = lcc_plugins::Request::value(lcc_plugins::Group::HostKey, format!("nas.local:22 {}", sftp_key()));
+    assert_eq!(needs, vec![trust.clone()]);
+    assert!(host.opened.is_empty(), "nothing sent to a server whose key isn't trusted");
+    m.allow_by_user(id, &trust).unwrap();
+    let r = m.run_command(id, "sftpCheck", &json!({}), &[], &mut host).unwrap();
+    assert!(message(&r).contains("logged in") && message(&r).contains("first backup"), "{r}");
+    let opened = host.opened.last().map(|t| (t.user.clone(), t.login.clone()));
+    assert_eq!(opened, Some(("me".into(), lcc_plugins::sftp::SftpLogin::Password("pw-123".into()))));
+
+    // the backup job: uploads both, then skips them
+    let backup = |m: &mut Manager, host: &mut TransferHost| {
+        let lcc_plugins::Begun::Call(mut call) = m.begin_command(id, "backup", &json!({}), &sel(&["1", "2"]), &Value::Null, host).unwrap() else {
+            panic!("the backup runs")
+        };
+        assert!(call.is_job());
+        let row = JobRow::default();
+        let outcome = call.run_with(host, &row);
+        let failed = row.failed.borrow().clone();
+        (m.end(*call, Some(outcome)).unwrap(), row.items.get(), failed)
+    };
+    let (r, items, failed) = backup(&mut m, &mut host);
+    assert!(message(&r).contains("holds 2 file(s)") && items == 2 && failed.is_empty(), "{r} {failed:?}");
+    assert_eq!(host.remote.lock().unwrap().get("/backup/photos/b.CR2").map(Vec::len), Some(3000));
+    let uploads = host.uploads.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(uploads, 2);
+    let _ = backup(&mut m, &mut host);
+    assert_eq!(host.uploads.load(std::sync::atomic::Ordering::SeqCst), uploads, "what is there at the same size is skipped");
+    // restore into the downloads folder
+    let r = m.run_command(id, "restore", &json!({"name": "a.jpg"}), &[], &mut host).unwrap();
+    assert!(message(&r).contains("Restored a.jpg, 7 bytes"), "{r}");
+    assert_eq!(std::fs::read(downloads.join("a.jpg")).unwrap(), std::fs::read(photos.join("a.jpg")).unwrap());
+
+    // printing: the CUPS server's printers, then only the JPEG sent, with copies and quality
+    let r = m.run_command(id, "printers", &json!({}), &[], &mut host).unwrap();
+    assert_eq!(r["printers"], json!(["ipp://localhost:631/printers/Office"]), "{r}");
+    assert!(message(&m.run_command(id, "print", &json!({}), &sel(&["1"]), &mut host).unwrap()).contains("Set the printer"));
+    m.set_settings(id, &json!({"printer": "ipp://office.local/printers/Office", "copies": 2, "quality": "high"}), &mut host).unwrap();
+    let r = m.run_command(id, "print", &json!({}), &sel(&["1", "2"]), &mut host).unwrap();
+    assert_eq!(r["jobs"], json!([{"photo": "1", "job": 1, "state": "completed"}]), "{r}");
+    let (target, job) = host.printed.last().cloned().unwrap();
+    assert_eq!(target.host, "office.local");
+    assert_eq!((job.format, job.copies, job.name.as_str(), job.options.print_quality), ("image/jpeg", 2, "a.jpg", Some(5)));
+    for d in [&dir, &photos, &downloads] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+fn sftp_key() -> String {
+    format!("SHA256:{}", "t".repeat(43))
+}
+
+type RemoteFiles = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
+
+/// The app's side for transfer-tools: a catalog of `photos`, its secrets, an SFTP server held in
+/// memory whose host key is [`sftp_key`], and a printer that takes every job.
+#[derive(Default)]
+struct TransferHost {
+    photos: std::collections::HashMap<String, Value>,
+    secrets: std::collections::HashMap<String, String>,
+    remote: RemoteFiles,
+    uploads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    opened: Vec<lcc_plugins::sftp::SftpTarget>,
+    printed: Vec<(lcc_plugins::print::PrintTarget, lcc_plugins::print::PrintJob)>,
+}
+
+/// One connection to [`TransferHost`]'s server: files by absolute path; a folder is any path a file
+/// lies below, or one made with mkdir (kept as `<path>/`).
+struct MemoryConn(RemoteFiles, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl lcc_plugins::sftp::SftpConn for MemoryConn {
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn stat(&mut self, path: &str) -> Result<Option<lcc_plugins::sftp::SftpStat>, String> {
+        use lcc_plugins::sftp::SftpStat;
+        let files = self.0.lock().unwrap();
+        if let Some(f) = files.get(path) {
+            return Ok(Some(SftpStat { dir: false, size: f.len() as u64, mtime: Some(1) }));
+        }
+        let dir = format!("{}/", path.trim_end_matches('/'));
+        Ok(files.keys().any(|k| k.starts_with(&dir)).then_some(SftpStat { dir: true, size: 0, mtime: None }))
+    }
+    fn list(&mut self, path: &str, max: usize) -> Result<Vec<lcc_plugins::sftp::SftpEntry>, String> {
+        use lcc_plugins::sftp::{SftpEntry, SftpStat};
+        let dir = format!("{}/", path.trim_end_matches('/'));
+        let files = self.0.lock().unwrap();
+        Ok(files
+            .iter()
+            .filter_map(|(k, v)| k.strip_prefix(&dir).filter(|n| !n.is_empty() && !n.contains('/')).map(|n| (n, v)))
+            .map(|(n, v)| SftpEntry { name: n.into(), stat: SftpStat { dir: false, size: v.len() as u64, mtime: Some(1) } })
+            .take(max)
+            .collect())
+    }
+    fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        self.0.lock().unwrap().insert(format!("{}/", path.trim_end_matches('/')), Vec::new());
+        Ok(())
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let mut files = self.0.lock().unwrap();
+        let data = files.remove(from).ok_or("no such file")?;
+        files.insert(to.into(), data);
+        Ok(())
+    }
+    fn remove(&mut self, path: &str, _: bool) -> Result<(), String> {
+        self.0.lock().unwrap().remove(path).map(|_| ()).ok_or_else(|| "no such file".into())
+    }
+    fn upload(&mut self, from: &mut dyn std::io::Read, to: &str, overwrite: bool, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        if !overwrite && self.0.lock().unwrap().contains_key(to) {
+            return Err("something is there already".into());
+        }
+        let mut data = Vec::new();
+        from.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if !tick(data.len() as u64) {
+            return Err("cancelled".into());
+        }
+        let n = data.len() as u64;
+        self.0.lock().unwrap().insert(to.into(), data);
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(n)
+    }
+    fn download(&mut self, from: &str, to: &mut dyn std::io::Write, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        let data = self.0.lock().unwrap().get(from).cloned().ok_or("no such file")?;
+        to.write_all(&data).map_err(|e| e.to_string())?;
+        tick(data.len() as u64);
+        Ok(data.len() as u64)
+    }
+}
+
+impl HostApi for TransferHost {
+    fn catalog(&mut self, method: &str, p: &Value) -> Result<Value, String> {
+        assert_eq!(method, "photo.inspect");
+        self.photos.get(p["id"].as_str().unwrap_or_default()).cloned().ok_or_else(|| "no such photo".into())
+    }
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<Value, String> {
+        Ok(self.secrets.get(&req.name).map_or(Value::Null, |v| json!(v)))
+    }
+    fn sftp_host_key(&mut self, _: &str, _: u16) -> Result<String, String> {
+        Ok(sftp_key())
+    }
+    fn sftp_open(
+        &mut self,
+        target: &lcc_plugins::sftp::SftpTarget,
+    ) -> Result<Box<dyn lcc_plugins::sftp::SftpConn>, lcc_plugins::sftp::SftpOpenError> {
+        if !target.pins.contains(&sftp_key()) {
+            return Err(lcc_plugins::sftp::SftpOpenError::HostKey { fingerprint: sftp_key() });
+        }
+        self.opened.push(target.clone());
+        Ok(Box::new(MemoryConn(self.remote.clone(), self.uploads.clone())))
+    }
+    fn print_printers(&mut self, server: &str) -> Result<Value, String> {
+        Ok(json!([{"name": "Office", "uri": format!("ipp://{server}/printers/Office"), "info": "Laser"}]))
+    }
+    fn print_info(&mut self, _: &lcc_plugins::print::PrintTarget) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        Ok(json!({"name": "Office", "state": "idle", "formats": ["application/pdf", "image/jpeg"]}))
+    }
+    fn print_send(
+        &mut self,
+        t: &lcc_plugins::print::PrintTarget,
+        job: &lcc_plugins::print::PrintJob,
+    ) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.printed.push((t.clone(), job.clone()));
+        Ok(json!({"job": self.printed.len(), "warnings": []}))
+    }
+    fn print_status(&mut self, _: &lcc_plugins::print::PrintTarget, job: i32) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        Ok(json!({"job": job, "state": "completed", "stateCode": 9, "final": true, "reasons": [], "message": ""}))
+    }
+}

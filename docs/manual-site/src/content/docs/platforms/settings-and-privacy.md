@@ -22,6 +22,6 @@ sidebar:
   - online place lookup, only if you set it and tick the box allowing positions to be sent
   - downloads you start: offline place list, lens profiles, AI models
   - your own Immich or SFTP server, and paired devices on your network
-  - plug-ins, only for hosts you grant or choose in their settings
+  - plug-ins, only for hosts you grant or choose in their settings, and printers on your network for a plug-in you allow to print
 - None carries an identifier for you or your device.
 - Exports and shares go only where you send them. The full policy is `PRIVACY.md` in the repository.

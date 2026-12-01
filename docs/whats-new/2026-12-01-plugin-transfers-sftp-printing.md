@@ -1,0 +1,7 @@
+### Plug-ins upload, use SFTP and print
+- Plug-ins can send files of any size to a server you allowed, as a file or in a web form, and download into their folders. A download appears only once it is whole, and an error page from the server is never saved in its place. In a background job the activity row shows the bytes moved, and ✕ stops the transfer at once.
+- A server with a self-signed certificate, such as a NAS at home, is reached only once you trust its certificate. The prompt shows the certificate's fingerprint so you can compare it with the one the server shows. A certificate that changes is asked about again.
+- Plug-ins can list, upload, download, rename and delete files on an SFTP server you allowed. They log in with an upload server you saved in the app, whose password they never see, or with a password or key in the secret store. Nothing is sent until the server's host key is one you trust: an unknown or changed key stops the connection and shows its fingerprint.
+- With the new permission "Send files to printers on your network", a plug-in can list printers, see what a printer offers, and print a PDF or JPEG as it is, with copies, paper type, tray, quality and sides.
+- The Permissions tab lists each certificate and host key you trusted for a plug-in, with Revoke.
+- New example plug-in Transfer Tools: sends originals to a server, fetches files from it, backs them up over SFTP, and prints JPEGs.
