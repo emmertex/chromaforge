@@ -940,6 +940,26 @@ fn hdr_exports_are_pq_or_hlg_rec2020_and_sdr_edits_stay_plain() {
     assert!(hdr > 1.2 && hdr <= 4.0 + 1e-3, "HDR float TIFF max {hdr}");
 }
 
+/// HDR JPEG XL with Lossless on says its samples are PQ (Rec. 2100), as the lossy file does (FX-195). It used to embed
+/// the linear Rec. 2020 profile made for the float TIFF in place of that, so the file declared its PQ code values
+/// linear light. It still carries its metadata.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn lossless_hdr_jpeg_xl_says_pq() {
+    let mut s = Session::with_demo();
+    let id = sunset(&mut s);
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 2})).unwrap();
+    for lossless in [false, true] {
+        let o = ExportOptions::from_json(&json!({"longEdge": 96, "format": "jxl", "hdr": true, "quality": 90, "jxlLossless": lossless}));
+        assert_eq!(o.jxl_lossless, lossless);
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        let img = jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&e.bytes)).unwrap();
+        let c = format!("{:?}", img.image_header().metadata.colour_encoding);
+        assert!(c.contains("Bt2100") && c.contains("Pq") && !c.contains("IccProfile"), "lossless {lossless}: {c}");
+        assert_eq!(lcc_meta::extract(&e.bytes).title.as_deref(), Some("Golden horizon"), "lossless {lossless}: the title in the XMP box");
+    }
+}
+
 /// An exported AVIF's metadata reads back (issue #693: HEIF-family files had no metadata reader).
 /// avif-serialize writes the EXIF as an `Exif` item in two extents, its offset field and the TIFF.
 #[test]

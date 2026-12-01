@@ -1088,6 +1088,34 @@ fn jxl_hdr_pq() {
     assert!(matches!(sdr, Err(Error::Encode(_))));
 }
 
+/// HDR JPEG XL says PQ with Lossless on too (FX-195): a profile handed in with the metadata (the export passes the
+/// float TIFF's linear Rec. 2020 one) is not embedded in place of the PQ colour encoding, so the file never declares its
+/// PQ code values linear. An SDR lossless file still carries the profile it is given.
+#[test]
+#[cfg(feature = "jxl")]
+fn jxl_hdr_lossless_says_pq_whatever_profile_it_is_given() {
+    let (w, h) = (32usize, 16usize);
+    let px: Vec<f32> = (0..w * h).flat_map(|i| [if i % w < w / 2 { 1.0 } else { 4.0 }; 3]).collect();
+    let linear = icc::write_matrix_trc(&REC2020, &Trc::Linear);
+    let meta = EncodeMeta { icc: Some(&linear), ..Default::default() };
+    let header = |b: &[u8]| {
+        let img = jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(b)).unwrap();
+        format!("{:?}", img.image_header().metadata.colour_encoding)
+    };
+    for lossless in [false, true] {
+        let o = JxlOptions { lossless, quality: 95, colour: JxlColour::Rec2020Pq, ..Default::default() };
+        let b = encode_jxl(&EncodeImage::new(w as u32, h as u32, 3, Samples::F32(&px)), &o, &meta).unwrap();
+        let c = header(&b);
+        assert!(c.contains("Pq") && !c.contains("IccProfile"), "lossless={lossless}: {c}");
+    }
+    // SDR lossless keeps the profile it is given
+    let g = gradient(16, 8);
+    let p3 = write_named(NamedSpace::DisplayP3);
+    let o = JxlOptions { lossless: true, colour: JxlColour::DisplayP3, ..Default::default() };
+    let b = encode_jxl(&EncodeImage::rgba8(&g), &o, &EncodeMeta { icc: Some(&p3), ..Default::default() }).unwrap();
+    assert!(header(&b).contains("IccProfile"), "{}", header(&b));
+}
+
 #[test]
 #[cfg(feature = "jxl")]
 fn jxl_bad_input_is_an_error() {
