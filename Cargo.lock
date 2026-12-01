@@ -4805,6 +4805,7 @@ dependencies = [
  "lcc-meta",
  "lcc-raster",
  "lcc-testkit",
+ "lcc-tiff",
  "moxcms 0.9.1",
  "png 0.18.1",
  "proptest",

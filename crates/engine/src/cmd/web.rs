@@ -698,6 +698,34 @@ mod tests {
         }
     }
 
+    /// A gallery's images carry the metadata export's own policy gives their setting (FX-241): thumbnails none, large
+    /// images everything under "All", and under "Copyright only" the copyright alone with the location removed.
+    #[test]
+    fn gallery_images_follow_the_export_metadata_policy() {
+        use lcc_webgallery::{GallerySettings, MetadataMode};
+        let (_dir, mut s) = session("metadata-policy");
+        let id = s.visible()[0];
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.copyright = "GalleryCopyright".into();
+        meta.title = "GalleryTitle".into();
+        meta.gps = Some((48.8566, 2.3522));
+        meta.city = "GalleryCity".into();
+        s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        let photo = s.catalog.photo(id).unwrap().clone();
+        for mode in [MetadataMode::All, MetadataMode::CopyrightOnly] {
+            let mut g = GallerySettings::default();
+            g.output.metadata = mode;
+            let all = mode == MetadataMode::All;
+            // thumbnails carry none, whatever the setting
+            let thumb = crate::export::export_metadata(&photo, &s.catalog, &super::image_options(&g, 100, false));
+            assert!(thumb.is_none(), "{mode:?}: a thumbnail carries metadata");
+            let large = crate::export::export_metadata(&photo, &s.catalog, &super::image_options(&g, 400, true)).expect("the large image's metadata");
+            assert_eq!(large.copyright.as_deref(), Some("GalleryCopyright"), "{mode:?}");
+            assert_eq!(large.title.is_some(), all, "{mode:?}: the title");
+            assert_eq!((large.gps.is_some(), large.city.is_some()), (all, all), "{mode:?}: the position and place");
+        }
+    }
+
     #[test]
     fn a_server_that_cannot_be_reached_fails_before_anything_renders() {
         let (_dir, mut s) = session("upload-first");

@@ -831,6 +831,21 @@ pub(crate) fn today_month_day(s: &Session) -> String {
     s.clock.as_ref()().get(5..10).filter(|day| valid_memories_day(day)).unwrap_or("01-01").to_string()
 }
 
+/// The Memories fields of a filter set by a command (`library.filter`, a smart collection's
+/// rules): a day that can't match, or a year without a day, is an error, not an empty view.
+pub(crate) fn check_memories_fields(f: &Filter) -> Result<()> {
+    if f.capture_month_day.as_deref().is_some_and(|day| !valid_memories_day(day)) {
+        return Err(bad("library.filter", "captureMonthDay must be a valid MM-DD date"));
+    }
+    if f.capture_before_year.is_some_and(|year| !(1..=9999).contains(&year)) {
+        return Err(bad("library.filter", "captureBeforeYear must be a year from 1 to 9999"));
+    }
+    if f.capture_before_year.is_some() && f.capture_month_day.is_none() {
+        return Err(bad("library.filter", "captureBeforeYear needs captureMonthDay"));
+    }
+    Ok(())
+}
+
 /// `library.source`: show the source `p` names (the part of it that is not Go Back's bookkeeping).
 fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = str_param(p, "kind").unwrap_or("all");
@@ -847,7 +862,6 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(value) => return Err(bad("library.source", format!("`day` must be a valid MM-DD calendar date, not {value}"))),
             };
             s.memories_day = day;
-            s.sort = Sort { key: SortKey::CaptureDate, ascending: false, group: GroupBy::Year, ..s.sort };
             LibrarySource::Memories
         }
         "missing" => LibrarySource::Missing,
@@ -1068,15 +1082,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
                 lcc_develop::presets::deep_merge(&mut v, p);
                 let f: Filter = serde_json::from_value(v).map_err(|e| bad("library.filter", e.to_string()))?;
-                if f.capture_month_day.as_deref().is_some_and(|day| !valid_memories_day(day)) {
-                    return Err(bad("library.filter", "captureMonthDay must be a valid MM-DD date"));
-                }
-                if f.capture_before_year.is_some_and(|year| !(1..=9999).contains(&year)) {
-                    return Err(bad("library.filter", "captureBeforeYear must be a year from 1 to 9999"));
-                }
-                if f.capture_before_year.is_some() && f.capture_month_day.is_none() {
-                    return Err(bad("library.filter", "captureBeforeYear needs captureMonthDay"));
-                }
                 let mut f = f;
                 f.semantic = f.semantic.map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
                 // a blank folder is no folder: no hidden "filters active" state
@@ -1084,6 +1089,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if f.library_folder.is_some() && s.source == LibrarySource::LibraryFolder {
                     return Err(bad("library.filter", "a folder is already shown (library.source): show another source first"));
                 }
+                check_memories_fields(&f)?;
                 // checked like a smart album's rules when this call sets them: an unknown field or a value
                 // that can't match is an error, not an empty grid. Rules that stopped checking since
                 // (their album was deleted) don't block other filter changes.
@@ -3113,6 +3119,7 @@ fn merge_rules(
     owner: Option<AlbumId>,
 ) -> Result<lcc_catalog::Filter> {
     let f = merge_filter(base, patch, c)?;
+    check_memories_fields(&f)?;
     // only rules this change sets are checked: one that stopped checking since (its album was
     // deleted) doesn't block editing the album's other settings
     let sets_rules = patch.get("ruleSet").is_some_and(|r| !r.is_null());
@@ -3172,6 +3179,10 @@ fn view_rules(s: &Session) -> lcc_catalog::Filter {
             f.deleted = false;
             if s.source == LibrarySource::LibraryFolder {
                 f.library_folder = s.library_folder.clone();
+            }
+            // the view as it is: On This Day is its calendar day too (as `Session::view_filter` asks it)
+            if s.source == LibrarySource::Memories {
+                s.apply_memories(&mut f);
             }
             f
         }

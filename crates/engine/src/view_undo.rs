@@ -306,7 +306,9 @@ impl Session {
 /// only the filter's text changed (typing).
 fn label_for(id: &str, before: &ViewState, after: &ViewState) -> (&'static str, bool) {
     let module_changed = before.module != after.module;
+    // another day of On This Day is another view of it, as another folder is
     let source_changed = before.source != after.source
+        || before.memories_day != after.memories_day
         || before.browse != after.browse
         || before.library_folder != after.library_folder
         || before.folder_subfolders != after.folder_subfolders;

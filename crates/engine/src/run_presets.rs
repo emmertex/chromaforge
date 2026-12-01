@@ -7,7 +7,7 @@
 
 use serde_json::{Value, json};
 
-use crate::export::{CANCELLED, Destination, DestinationMode, ExportOptions, PreparedExport, TakenNames, prepare_batch, run_batch_sharing};
+use crate::export::{BatchStop, Destination, DestinationMode, ExportOptions, PreparedExport, TakenNames, prepare_batch, run_batch_sharing};
 
 /// The most presets one run takes.
 pub const MAX_PRESETS: usize = 32;
@@ -214,7 +214,7 @@ impl Prepared {
                 }
                 let (Some(r), Some(out)) = (recipes.get(ri), per.get_mut(ri)) else { continue };
                 flag.store(false, Ordering::Relaxed);
-                let res = run_batch_sharing(
+                let outcome = run_batch_sharing(
                     vec![item],
                     &r.opts,
                     &r.to,
@@ -225,10 +225,11 @@ impl Prepared {
                     Some(flag.clone()),
                     &mut taken,
                 );
-                match res {
-                    Ok(files) => out.extend(files),
-                    Err(e) if e == CANCELLED => cancelled = true,
-                    Err(e) => out.push(json!({"photo": step.photo.0, "file": step.label, "error": e})),
+                // (a failed photo is an entry of `files`: the run doesn't stop at a failure)
+                out.extend(outcome.files);
+                // a cancel the batch saw itself counts too, also one that came after the check above (FX-187)
+                if outcome.stopped == Some(BatchStop::Cancelled) {
+                    cancelled = true;
                 }
             }
             if cancelled {
