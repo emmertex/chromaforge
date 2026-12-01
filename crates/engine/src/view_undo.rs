@@ -17,6 +17,8 @@ use crate::{Session, UndoEntry};
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewState {
     pub source: LibrarySource,
+    /// The selected date when the source is Memories; part of the view and Undo state.
+    pub memories_day: String,
     pub browse: Option<Browse>,
     pub library_folder: Option<String>,
     pub folder_subfolders: bool,
@@ -94,6 +96,7 @@ impl Session {
     pub fn view_state(&self) -> ViewState {
         ViewState {
             source: self.source,
+            memories_day: self.memories_day.clone(),
             browse: self.browse.clone(),
             library_folder: self.library_folder.clone(),
             folder_subfolders: self.folder_subfolders,
@@ -108,6 +111,7 @@ impl Session {
     pub(crate) fn apply_view_state(&mut self, v: &ViewState) {
         let active = self.selection.active;
         self.source = v.source;
+        self.memories_day = v.memories_day.clone();
         self.browse = v.browse.clone();
         self.library_folder = v.library_folder.clone();
         self.folder_subfolders = v.folder_subfolders;

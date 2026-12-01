@@ -150,6 +150,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "source": s.source,
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
                 "sourceLabel": label,
+                "memoriesDay": (s.source == LibrarySource::Memories).then(|| s.memories_day().to_string()),
                 "filter": s.filter,
                 "sort": s.sort,
                 "selection": s.selection,

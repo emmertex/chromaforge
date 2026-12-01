@@ -814,6 +814,21 @@ fn next_seed(prev: u64, now: &str) -> u64 {
     (lcc_catalog::mix64(prev.wrapping_add(1)) ^ t) & (MAX_SEED - 1)
 }
 
+/// A valid month/day for Memories. The leap year admits February 29 while rejecting impossible dates.
+pub(crate) fn valid_memories_day(day: &str) -> bool {
+    let bytes = day.as_bytes();
+    if bytes.len() != 5 || bytes.get(2) != Some(&b'-') || !bytes.iter().enumerate().all(|(i, b)| i == 2 || b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(month) = day.get(..2).and_then(|part| part.parse::<u32>().ok()) else { return false };
+    let Some(date) = day.get(3..).and_then(|part| part.parse::<u32>().ok()) else { return false };
+    chrono::NaiveDate::from_ymd_opt(2000, month, date).is_some()
+}
+
+pub(crate) fn today_month_day(s: &Session) -> String {
+    s.clock.as_ref()().get(5..10).filter(|day| valid_memories_day(day)).unwrap_or("01-01").to_string()
+}
+
 /// `library.source`: show the source `p` names (the part of it that is not Go Back's bookkeeping).
 fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = str_param(p, "kind").unwrap_or("all");
@@ -823,6 +838,16 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
         "recentlyAdded" => LibrarySource::RecentlyAdded,
         "recentlyDeleted" => LibrarySource::RecentlyDeleted,
         "picks" => LibrarySource::Picks,
+        "memories" => {
+            let day = match p.get("day") {
+                None | Some(Value::Null) => today_month_day(s),
+                Some(Value::String(day)) if valid_memories_day(day) => day.clone(),
+                Some(value) => return Err(bad("library.source", format!("`day` must be a valid MM-DD calendar date, not {value}"))),
+            };
+            s.memories_day = day;
+            s.sort = Sort { key: SortKey::CaptureDate, ascending: false, group: GroupBy::Year, ..s.sort };
+            LibrarySource::Memories
+        }
         "missing" => LibrarySource::Missing,
         "previousImport" => LibrarySource::PreviousImport,
         "quickCollection" => LibrarySource::QuickCollection,
@@ -891,7 +916,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Source",
             [],
             None,
-            "{kind: all|recentlyAdded|previousImport|previousExport|quickCollection|album|recentlyDeleted|picks|missing|libraryFolder, id?: albumId, path?: a path from library.folders (for libraryFolder)}",
+            "{kind: all|recentlyAdded|previousImport|previousExport|quickCollection|album|recentlyDeleted|picks|memories|missing|libraryFolder, id?: albumId, day?: MM-DD (for memories), path?: a path from library.folders (for libraryFolder)}",
             always,
             |s, p| {
                 let before = crate::view::SourceHistory::params_of(s);
@@ -899,6 +924,25 @@ pub fn specs() -> Vec<CommandSpec> {
                 let after = crate::view::SourceHistory::params_of(s);
                 s.source_history.chose(before, after);
                 Ok(r)
+            }
+        ),
+        cmd!(
+            "library.memories",
+            "Open On This Day Memories",
+            ["View"],
+            None,
+            "{day?: MM-DD}: show photos and videos captured on this calendar date in previous years, grouped by year; without a day, use today",
+            always,
+            |s, p| {
+                let before = crate::view::SourceHistory::params_of(s);
+                let mut request = json!({"kind": "memories"});
+                if let Some(day) = p.get("day") {
+                    request["day"] = day.clone();
+                }
+                let result = show_source(s, &request)?;
+                let after = crate::view::SourceHistory::params_of(s);
+                s.source_history.chose(before, after);
+                Ok(result)
             }
         ),
         cmd!(
@@ -1016,12 +1060,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?, semantic?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, label?, kind?, copy?: true (virtual copies only) | false (master photos only) | null, merged?: hdr|panorama|hdrPanorama|focusStack|any, immich?: linked|notLinked|probable, vignettingReference?: reference|none (Vignetting Calibration references in use; a withdrawn one counts as none), quality?: accepted|pending|rejected|unscanned (the Image Quality Scanner's verdict; unscanned: no scan has scored the photo), qualityMin?: 0..100 (the score's floor), qualityMax?: 0..100 (its ceiling; a photo no scan scored matches neither), edited?, date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, lens?, keywords?/people?/cameras?/lenses?: [any of these values], keywordOp?/personOp?/lensOp?: any|all (how each list combines: any = OR, all = AND), labels?: [any of these labels], labelsNone?: true (photos with no colour label), faces?: count|min+|range}",
+            "partial Filter: {text?, semantic?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, label?, kind?, copy?: true (virtual copies only) | false (master photos only) | null, merged?: hdr|panorama|hdrPanorama|focusStack|any, immich?: linked|notLinked|probable, vignettingReference?: reference|none (Vignetting Calibration references in use; a withdrawn one counts as none), quality?: accepted|pending|rejected|unscanned (the Image Quality Scanner's verdict; unscanned: no scan has scored the photo), qualityMin?: 0..100 (the score's floor), qualityMax?: 0..100 (its ceiling; a photo no scan scored matches neither), edited?, date?, captureMonthDay?: MM-DD, captureBeforeYear?: year (Memories filter), libraryFolder?: a path from library.folders, keyword?, person?, camera?, lens?, keywords?/people?/cameras?/lenses?: [any of these values], keywordOp?/personOp?/lensOp?: any|all (how each list combines: any = OR, all = AND), labels?: [any of these labels], labelsNone?: true (photos with no colour label), faces?: count|min+|range}",
             always,
             |s, p| {
                 let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
                 lcc_develop::presets::deep_merge(&mut v, p);
                 let f: Filter = serde_json::from_value(v).map_err(|e| bad("library.filter", e.to_string()))?;
+                if f.capture_month_day.as_deref().is_some_and(|day| !valid_memories_day(day)) {
+                    return Err(bad("library.filter", "captureMonthDay must be a valid MM-DD date"));
+                }
+                if f.capture_before_year.is_some_and(|year| !(1..=9999).contains(&year)) {
+                    return Err(bad("library.filter", "captureBeforeYear must be a year from 1 to 9999"));
+                }
+                if f.capture_before_year.is_some() && f.capture_month_day.is_none() {
+                    return Err(bad("library.filter", "captureBeforeYear needs captureMonthDay"));
+                }
                 let mut f = f;
                 f.semantic = f.semantic.map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
                 // a blank folder is no folder: no hidden "filters active" state

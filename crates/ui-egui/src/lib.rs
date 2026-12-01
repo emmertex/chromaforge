@@ -1621,6 +1621,9 @@ impl LccApp {
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         let id = &*lcc_engine::canonical_id(id);
         self.note_ran(id);
+        if matches!(id, "faces.splitUnknown" | "faces.maintain" | "faces.rejectSuggestions" | "faces.undoSuggestionDecision") {
+            panels::unnamed::invalidate(self);
+        }
         shortcuts::set_active(self.ui.settings.keymap_set);
         // a brush stroke being painted belongs to the mask and photo it started on: picking another
         // ends it first, so its release can't land on the one picked
@@ -1674,6 +1677,9 @@ impl LccApp {
         }
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
+        }
+        if r.is_ok() && matches!(id, "faces.splitUnknown" | "faces.maintain") {
+            self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
         }
         if let Ok(v) = &r
             && id == "ml.status"

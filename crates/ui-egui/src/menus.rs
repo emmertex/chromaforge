@@ -2788,6 +2788,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 if let Some(value) = p.get("mode").and_then(Value::as_str) {
                     *mode = match value.trim().to_ascii_lowercase().as_str() {
                         "recognize" | "recognition" => "recognize",
+                        "clear" => "clear",
                         "new" | "newitems" | "new-only" => "new",
                         "rebuild" | "all" => "rebuild",
                         "rebuildnamed" | "named" | "confirmed" => "rebuildNamed",
@@ -2798,7 +2799,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     .to_string();
                 }
                 if let Some(value) = p.get("scope").and_then(Value::as_str)
-                    && matches!(value, "all" | "visible" | "selected" | "folder" | "album")
+                    && matches!(value, "all" | "visible" | "selected" | "people" | "folder" | "album")
                 {
                     *scope = value.to_string();
                 }
