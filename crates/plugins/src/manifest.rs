@@ -111,6 +111,13 @@ pub const HOST_FEATURES: &[&str] = &[
     // the `convert.toDng` host call: a raw file the plug-in may read written as a lossless DNG
     // where it may write, by the app's own converter
     "convert",
+    // `http.request` for real files and servers: `bodyFile` (a file streamed as the body),
+    // `multipart` forms (text, base64 and file parts), `saveTo` (the answer streamed to a file),
+    // `responseBase64`, the response's `headers`, a per-request `timeout`; a server certificate no
+    // public authority vouches for is trusted per host once the user says so (the `certificate`
+    // permission group); in a job a transfer's time is outside the call's budget, its bytes show on
+    // the row and a cancel stops it
+    "httpFiles",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.

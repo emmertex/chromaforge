@@ -238,6 +238,7 @@
   "The series has {count} shots, but {have} photos are selected": "Seri ini memiliki {count} bidikan, tetapi {have} foto dipilih",
   "This computer: {ram} of memory, graphics card: {gpu}": "Komputer ini: memori {ram}, kartu grafis: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Cache ubin: {mb} MB, {n} ubin",
+  "Trust the certificate of {host} (SHA-256 {fingerprint})": "Percayai sertifikat {host} (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Foto tanpa tanda yang ditolak: {n}",
   "Unknown group {group_number}": "Grup tidak dikenal {group_number}",
   "Updated {count} plug-ins": "{count} plug-in diperbarui",

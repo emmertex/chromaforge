@@ -291,6 +291,53 @@ pub struct Pixels {
     pub rgb: Vec<u8>,
 }
 
+/// What `http.request` answered, from [`host::http_request`] and the helpers beside it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    /// Where a redirect points (redirects are never followed: request it again).
+    pub location: Option<String>,
+    /// The response's headers (`"httpFiles"`): names in lower case, a repeated one's values
+    /// joined by `, ` (`set-cookie` by line breaks).
+    pub headers: serde_json::Map<String, Value>,
+    /// The answer (empty when it was saved to a file).
+    pub body: Vec<u8>,
+    /// Where `saveTo` put the answer (a 2xx one only).
+    pub saved: Option<String>,
+    /// The saved file's size in bytes.
+    pub size: Option<u64>,
+}
+
+impl HttpResponse {
+    /// A 2xx status.
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The answer as text (bytes that aren't UTF-8 replaced).
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// A text field of a [`host::http_form`] form.
+pub fn form_text(name: &str, text: &str) -> Value {
+    json!({"name": name, "text": text})
+}
+
+/// A file part of a [`host::http_form`] form, streamed from `path` by the host (a readable root
+/// or a lent file), sent under its own file name.
+pub fn form_file(name: &str, path: &str, content_type: &str) -> Value {
+    json!({"name": name, "file": path, "contentType": content_type})
+}
+
+/// A file part of a [`host::http_form`] form from memory (the form's text and memory parts: at
+/// most 8 MiB together).
+pub fn form_bytes(name: &str, filename: &str, content_type: &str, bytes: &[u8]) -> Value {
+    json!({"name": name, "filename": filename, "contentType": content_type, "base64": crate::base64::encode(bytes)})
+}
+
 /// One entry of a folder, from [`host::list`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -730,6 +777,53 @@ pub mod host {
     /// `{status, contentType, location, body}`.
     pub fn http(method: &str, url: &str, headers: Value, body: Option<&str>) -> Result<Value, String> {
         call("http.request", json!({"method": method, "url": url, "headers": headers, "body": body}))
+    }
+
+    /// `http.request` with any of its parameters (`{url, method?, headers?, body? | bodyBase64? |
+    /// bodyFile? | multipart?, contentType?, saveTo?, overwrite?, responseBase64?, timeout?}`; all
+    /// but the basic ones need `"httpFiles"` in `requires`), its answer typed. A body sent as base64
+    /// comes back as bytes.
+    pub fn http_request(params: Value) -> Result<crate::HttpResponse, String> {
+        let v = call("http.request", params)?;
+        let body = match v["bodyBase64"].as_str() {
+            Some(b) => crate::base64::decode(b)?,
+            None => v["body"].as_str().unwrap_or_default().as_bytes().to_vec(),
+        };
+        Ok(crate::HttpResponse {
+            status: v["status"].as_u64().and_then(|s| u16::try_from(s).ok()).unwrap_or(0),
+            content_type: v["contentType"].as_str().map(str::to_string),
+            location: v["location"].as_str().map(str::to_string),
+            headers: v["headers"].as_object().cloned().unwrap_or_default(),
+            body,
+            saved: v["saved"].as_str().map(str::to_string),
+            size: v["size"].as_u64(),
+        })
+    }
+
+    /// Sends file `path` (any size, streamed by the host; a readable root or a lent file) as the
+    /// body of a `method` request (`bodyFile`; needs `"httpFiles"`).
+    pub fn http_send_file(method: &str, url: &str, headers: Value, content_type: &str, path: &str) -> Result<crate::HttpResponse, String> {
+        http_request(json!({"method": method, "url": url, "headers": headers, "contentType": content_type, "bodyFile": path}))
+    }
+
+    /// Downloads `url` into file `save_to` (any size, streamed by the host to a temp file and put in
+    /// place once whole; below a writable root), replacing a file there only with `overwrite`
+    /// (`saveTo`; needs `"httpFiles"`). Only a 2xx answer is saved: check
+    /// [`crate::HttpResponse::saved`]; another comes back in `body`.
+    pub fn http_download(url: &str, headers: Value, save_to: &str, overwrite: bool) -> Result<crate::HttpResponse, String> {
+        http_request(json!({"url": url, "headers": headers, "saveTo": save_to, "overwrite": overwrite}))
+    }
+
+    /// A `GET` whose answer comes back byte for byte, not as text (`responseBase64`; needs
+    /// `"httpFiles"`).
+    pub fn http_get_bytes(url: &str, headers: Value) -> Result<crate::HttpResponse, String> {
+        http_request(json!({"url": url, "headers": headers, "responseBase64": true}))
+    }
+
+    /// Posts a `multipart/form-data` form (`multipart`; needs `"httpFiles"`): parts made with
+    /// [`crate::form_text`], [`crate::form_file`] and [`crate::form_bytes`].
+    pub fn http_form(url: &str, headers: Value, parts: Vec<Value>) -> Result<crate::HttpResponse, String> {
+        http_request(json!({"method": "POST", "url": url, "headers": headers, "multipart": parts}))
     }
 }
 

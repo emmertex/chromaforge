@@ -65,6 +65,36 @@ pub struct Permissions {
     /// Manager ([`crate::Manager::set_grant_by_user`]); never through a command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub programs: Vec<ProgramDecl>,
+    /// Server certificates the user trusted for `http.request` (host feature `httpFiles`), each
+    /// `"<host> <SHA-256 fingerprint>"` ([`cert_value`]): a server whose certificate no public
+    /// authority vouches for (a self-signed home server) is reached when its certificate is one of
+    /// these. Only in a grant: the user trusts one when a call meets it ([`Group::Certificate`]);
+    /// a manifest can't ask for one. Kept while the host is one the manifest may reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificates: Vec<String>,
+}
+
+/// A trusted certificate's value, `"<host> <fingerprint>"`, checked and normalized: a lower-case
+/// host name (no wildcard) and the SHA-256 fingerprint of the server's certificate as 32
+/// upper-case hex pairs joined by colons (colons and case optional in `v`). → `(host,
+/// fingerprint)`; `None` for anything else.
+pub fn cert_value(v: &str) -> Option<(String, String)> {
+    let (host, fp) = v.trim().split_once(' ')?;
+    let host = host.to_ascii_lowercase();
+    if host.starts_with("*.") || !valid_host_pattern(&host) {
+        return None;
+    }
+    let hex: String = fp.trim().chars().filter(|c| *c != ':').collect();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let pairs: Vec<String> = hex.to_ascii_uppercase().as_bytes().chunks(2).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+    Some((host, pairs.join(":")))
+}
+
+/// [`cert_value`] as one string: `"<host> <fingerprint>"`, the way grants and requests keep it.
+pub fn cert_key(host: &str, fingerprint: &str) -> Option<String> {
+    cert_value(&format!("{host} {fingerprint}")).map(|(h, f)| format!("{h} {f}"))
 }
 
 /// A filesystem root.
@@ -100,6 +130,9 @@ impl Permissions {
         if let Some(r) = self.fs.iter().find(|r| !Path::new(&r.path).is_absolute() || has_parent_refs(Path::new(&r.path))) {
             return Err(format!("filesystem root {:?} must be an absolute path without `..`", r.path));
         }
+        if !self.certificates.is_empty() {
+            return Err("`certificates` can't be asked for: the user trusts a server's certificate when a request meets it".into());
+        }
         crate::programs::validate_all(&self.programs)
     }
 
@@ -129,6 +162,8 @@ impl Permissions {
             // the requested entry, when it names no more than the granted one (`ProgramDecl::within`):
             // an update that widens where a program is found drops the grant
             programs: other.programs.iter().filter(|o| self.programs.iter().any(|p| o.within(p))).cloned().collect(),
+            // a manifest asks for none: the user's trust, kept while `other` may reach the host
+            certificates: self.certificates.iter().filter(|c| cert_value(c).is_some_and(|(host, _)| other.allows_host(&host))).cloned().collect(),
         }
     }
 
@@ -146,6 +181,24 @@ impl Permissions {
             && self.network.is_empty()
             && self.fs.is_empty()
             && self.programs.is_empty()
+            && self.certificates.is_empty()
+    }
+
+    /// The certificate fingerprints trusted for `host` (upper-case colon form).
+    pub fn certificates_for(&self, host: &str) -> Vec<String> {
+        let host = host.to_ascii_lowercase();
+        self.certificates.iter().filter_map(|c| cert_value(c)).filter(|(h, _)| *h == host).map(|(_, f)| f).collect()
+    }
+
+    /// Whether the user may be asked to allow `r` of a plug-in whose manifest asks for this set:
+    /// one of its requests ([`Permissions::holds`], with a value for the groups that take one), or
+    /// a certificate ([`cert_value`]) of a host it may reach.
+    pub fn asks_for(&self, r: &Request) -> bool {
+        match (r.group, r.value.as_deref()) {
+            (Group::Certificate, Some(v)) => cert_value(v).is_some_and(|(host, _)| self.allows_host(&host)),
+            (Group::Certificate, None) => false,
+            (g, v) => self.holds(r) && (v.is_some() || !g.has_values()),
+        }
     }
 
     /// This set with `other`'s hosts and folders added (a folder in both: written to when either
@@ -257,11 +310,14 @@ pub enum Group {
     Network,
     Fs,
     Programs,
+    /// A server certificate the user trusts for `http.request` (`"<host> <fingerprint>"`): asked
+    /// about when a request meets a certificate no public authority vouches for.
+    Certificate,
 }
 
 impl Group {
     /// Every group, in the order the Plug-in Manager lists them.
-    pub const ALL: [Group; 12] = [
+    pub const ALL: [Group; 13] = [
         Group::Catalog,
         Group::MetadataWrite,
         Group::LibraryAdd,
@@ -274,6 +330,7 @@ impl Group {
         Group::Network,
         Group::Fs,
         Group::Programs,
+        Group::Certificate,
     ];
 
     /// Its name in manifests, messages and `plugin.revoke` (`metadataWrite`).
@@ -291,6 +348,7 @@ impl Group {
             Group::Network => "network",
             Group::Fs => "fs",
             Group::Programs => "programs",
+            Group::Certificate => "certificate",
         }
     }
 
@@ -301,7 +359,7 @@ impl Group {
 
     /// Whether its requests name a value (a host, a folder, a program).
     pub fn has_values(self) -> bool {
-        matches!(self, Group::Network | Group::Fs | Group::Programs)
+        matches!(self, Group::Network | Group::Fs | Group::Programs | Group::Certificate)
     }
 }
 
@@ -358,6 +416,7 @@ impl Permissions {
         out.extend(self.network.iter().map(|h| Request::value(Group::Network, h.clone())));
         out.extend(self.fs.iter().map(|r| Request::value(Group::Fs, r.path.clone())));
         out.extend(self.programs.iter().map(|p| Request::value(Group::Programs, p.id.clone())));
+        out.extend(self.certificates.iter().map(|c| Request::value(Group::Certificate, c.clone())));
         out
     }
 
@@ -377,6 +436,10 @@ impl Permissions {
             Group::Network => v.map_or(!self.network.is_empty(), |v| self.network.iter().any(|h| h == v)),
             Group::Fs => v.map_or(!self.fs.is_empty(), |v| self.fs.iter().any(|f| f.path == v)),
             Group::Programs => v.map_or(!self.programs.is_empty(), |v| self.programs.iter().any(|p| p.id == v)),
+            Group::Certificate => match v {
+                None => !self.certificates.is_empty(),
+                Some(v) => cert_value(v).is_some_and(|c| self.certificates.iter().any(|h| cert_value(h).as_ref() == Some(&c))),
+            },
         }
     }
 
@@ -398,6 +461,12 @@ impl Permissions {
             Group::Network => out.network.extend(requested.network.iter().filter(|h| v.is_none_or(|v| *h == v)).cloned()),
             Group::Fs => out.fs.extend(requested.fs.iter().filter(|f| v.is_none_or(|v| f.path == v)).cloned()),
             Group::Programs => out.programs.extend(requested.programs.iter().filter(|p| v.is_none_or(|v| p.id == v)).cloned()),
+            // the user's trust in one server's certificate, for a host the manifest may reach
+            Group::Certificate => {
+                if let Some((host, fp)) = v.and_then(cert_value).filter(|(host, _)| requested.allows_host(host)) {
+                    out.certificates.push(format!("{host} {fp}"));
+                }
+            }
         }
         out
     }
@@ -419,6 +488,14 @@ impl Permissions {
             Group::Network => out.network.retain(|h| v.is_some_and(|v| h != v)),
             Group::Fs => out.fs.retain(|f| v.is_some_and(|v| f.path != v)),
             Group::Programs => out.programs.retain(|p| v.is_some_and(|v| p.id != v)),
+            // every one without a value; one that isn't a certificate takes none away
+            Group::Certificate => match v {
+                None => out.certificates.clear(),
+                Some(v) => {
+                    let gone = cert_value(v);
+                    out.certificates.retain(|c| gone.is_none() || cert_value(c) != gone);
+                }
+            },
         }
         out
     }
@@ -446,7 +523,13 @@ impl Permissions {
         if let Some(f) = self.fs.iter().find(|f| !granted.fs.iter().any(|g| g.path == f.path && (g.write || !f.write))) {
             return Some(Request::value(Group::Fs, f.path.clone()));
         }
-        self.programs.iter().find(|p| !granted.programs.iter().any(|g| p.within(g))).map(|p| Request::value(Group::Programs, p.id.clone()))
+        if let Some(p) = self.programs.iter().find(|p| !granted.programs.iter().any(|g| p.within(g))) {
+            return Some(Request::value(Group::Programs, p.id.clone()));
+        }
+        self.certificates
+            .iter()
+            .find(|c| !granted.holds(&Request::value(Group::Certificate, (*c).clone())))
+            .map(|c| Request::value(Group::Certificate, c.clone()))
     }
 
     /// This set without the folders `refused` names.
@@ -556,11 +639,46 @@ mod tests {
             network: vec!["a.com".into(), "b.com".into()],
             fs: vec![FsRoot { path: "/x".into(), write: false }],
             programs: vec![],
+            certificates: vec![format!("a.com {}", "AB:".repeat(31) + "AB"), format!("c.com {}", "AB".repeat(32))],
         };
         let e = grant.intersect(&req);
         assert!(e.catalog && !e.metadata_write && !e.library_add && !e.library_import && !e.pixels && !e.crop && !e.virtual_copy && !e.secrets);
         assert_eq!(e.network, vec!["a.com".to_string()]);
         assert_eq!(e.fs, vec![FsRoot { path: "/x".into(), write: false }]);
+        // a certificate stays only for a host the request may reach
+        assert_eq!(e.certificates.len(), 1);
+        assert!(e.certificates[0].starts_with("a.com "));
+    }
+
+    #[test]
+    fn certificate_values_are_checked_and_normalized() {
+        let fp = "ab".repeat(32);
+        let (host, f) = cert_value(&format!("NAS.local {fp}")).unwrap();
+        assert_eq!(host, "nas.local");
+        assert_eq!(f, "AB:".repeat(31) + "AB");
+        for bad in [
+            String::new(),
+            "nas.local".into(),
+            format!("*.nas.local {fp}"),
+            format!("nas local {fp}"),
+            format!("nas.local {}", "ab".repeat(31)),
+            format!("nas.local {}", "zz".repeat(32)),
+            format!("nas.local {}", "\u{e9}".repeat(32)),
+            format!("bad_host {fp}"),
+        ] {
+            assert!(cert_value(&bad).is_none(), "{bad:?}");
+        }
+        let req = Permissions { network: vec!["nas.local".into()], ..Default::default() };
+        let r = Request::value(Group::Certificate, format!("nas.local {fp}"));
+        assert!(req.asks_for(&r));
+        assert!(!req.asks_for(&Request::value(Group::Certificate, format!("other.org {fp}"))));
+        assert!(!req.asks_for(&Request::group(Group::Certificate)));
+        let g = Permissions::default().with(&r, &req);
+        assert!(g.holds(&r) && g.certificates_for("NAS.local") == vec!["AB:".repeat(31) + "AB"]);
+        assert!(!g.without(&r).holds(&r));
+        let key = cert_key("nas.local", &fp).unwrap();
+        assert_eq!(g.more_than(&Permissions::default()), Some(Request::value(Group::Certificate, key)));
+        assert!(Permissions { certificates: vec![format!("nas.local {fp}")], ..Default::default() }.validate().is_err(), "a manifest can't ask");
     }
 
     #[test]

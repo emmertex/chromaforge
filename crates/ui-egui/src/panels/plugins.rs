@@ -1335,7 +1335,10 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
             r.field("group") == want.field("group")
                 && (r.field("value") == want.field("value") || want.get("value").is_none() && r.field("value").is_null())
         });
-        let label = row.map_or_else(|| ask.request.describe(), |r| r.label(&Installs::new(), &ask.plugin));
+        let label = match row {
+            Some(r) => r.label(&Installs::new(), &ask.plugin),
+            None => request_label(&want),
+        };
         s.asking = Some(Asking { ask, label });
     }
     let Some(asking) = s.asking.clone() else { return };
@@ -1352,6 +1355,12 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
                 ui.label(tr_format!("{plugin} asks to: {permission}", plugin = asking.ask.plugin_name, permission = asking.label));
+                // a server certificate: what trusting it means
+                if asking.ask.request.group.name() == "certificate" {
+                    ui.weak(tr(
+                        "No public authority vouches for this server's certificate. Allow it only if you know the server and its fingerprint is the one the server shows.",
+                    ));
+                }
                 ui.weak(tr("Allow runs the command again. You can change this later on the plug-in's Permissions tab."));
             });
             layout.footer(ui, |ui| {
@@ -2123,7 +2132,8 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
     let rows = permission_rows(e.info.field("requested"));
     let states = e.info.field("requests").as_array().cloned().unwrap_or_default();
     let chosen: Vec<&Value> = states.iter().filter(|r| r.get("setting").is_some()).collect();
-    if rows.is_empty() && chosen.is_empty() {
+    let certificates: Vec<&Value> = states.iter().filter(|r| r.field("group") == "certificate").collect();
+    if rows.is_empty() && chosen.is_empty() && certificates.is_empty() {
         ui.label(tr("It asks for no permissions: it can only keep its own data."));
         return;
     }
@@ -2179,6 +2189,17 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
             }
             if Button::new("Revoke").small().widget(format!("pluginRevokeChosen:{}:{i}", e.id)).show(ui).clicked() {
                 actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));
+            }
+        });
+    }
+    // the server certificates the user trusted for it: Revoke takes the trust back
+    for (i, r) in certificates.into_iter().enumerate() {
+        let value = r.field("value").as_str().unwrap_or("");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(certificate_label(value));
+            ui.weak(tr("allowed"));
+            if Button::new("Revoke").small().widget(format!("pluginRevokeCertificate:{}:{i}", e.id)).show(ui).clicked() {
+                actions.push(("plugin.revoke", json!({"id": e.id, "group": "certificate", "value": value})));
             }
         });
     }
@@ -2378,6 +2399,7 @@ pub(super) fn group_label(group: &str) -> String {
         "secrets" => tr("Keep and use its own secrets (passwords, keys, tokens)"),
         "libraryRemove" => tr("Remove photos from the catalog"),
         "libraryImport" => tr("Import photos into the catalog"),
+        "certificate" => tr("Trust a server's certificate"),
         // a group this version doesn't know: its name as the feed gives it
         _ => return group.to_string(),
     };
@@ -2397,8 +2419,16 @@ fn request_label(r: &Value) -> String {
         ("network", Some(h)) => format!("{} {h}", tr("Connect to")),
         ("fs", Some(path)) => format!("{} {path}", tr("Read or write files in")),
         ("programs", Some(p)) => format!("{} {p}", tr("Start the program")),
+        ("certificate", Some(v)) => certificate_label(v),
         _ => group_label(group),
     }
+}
+
+/// A server certificate the user may trust (`"<host> <fingerprint>"`), as the prompt and the
+/// Permissions tab word it.
+fn certificate_label(value: &str) -> String {
+    let (host, fingerprint) = lcc_engine::cmd::plugins::cert_value(value).unwrap_or_else(|| (value.to_string(), String::new()));
+    tr_format!("Trust the certificate of {host} (SHA-256 {fingerprint})", host = host, fingerprint = fingerprint)
 }
 
 /// The question an update asks when its file wants permission groups its feed didn't declare:

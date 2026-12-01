@@ -223,6 +223,7 @@
   "This computer: {ram} of memory, graphics card: {gpu}": "このコンピューター: メモリ {ram}、グラフィックカード: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "タイルキャッシュ: {mb} MB、{n} タイル",
   "Trained on: {provenance}": "学習データ：{provenance}",
+  "Trust the certificate of {host} (SHA-256 {fingerprint})": "{host} の証明書を信頼する（SHA-256 {fingerprint}）",
   "Unflagged photos to reject: {n}": "不採用にするフラグなしの写真: {n}",
   "Unknown group {group_number}": "不明なグループ {group_number}",
   "Updated {count} plug-ins": "{count} 個のプラグインを更新しました",

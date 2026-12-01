@@ -239,6 +239,7 @@
   "The series has {count} shots, but {have} photos are selected": "Sarjassa on {count} kuvaa, mutta valittuna on {have} valokuvaa",
   "This computer: {ram} of memory, graphics card: {gpu}": "Tämä tietokone: {ram} muistia, näytönohjain: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Ruutuvälimuisti: {mb} Mt, ruutuja {n}",
+  "Trust the certificate of {host} (SHA-256 {fingerprint})": "Luota palvelimen {host} varmenteeseen (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Hylättävät liputtomat kuvat: {n}",
   "Unknown group {group_number}": "Tuntematon ryhmä {group_number}",
   "Updated {count} plug-ins": "Päivitettyjä laajennuksia: {count}",

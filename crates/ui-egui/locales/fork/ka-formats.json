@@ -279,6 +279,7 @@
   "These charts come from two different camera bodies ({x}, {y})": "ეს სამიზნეები ორი სხვადასხვა კამერით არის გადაღებული ({x}, {y})",
   "This computer: {ram} of memory, graphics card: {gpu}": "ეს კომპიუტერი: {ram} მეხსიერება, ვიდეობარათი: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "ფილების ქეში: {mb} მბ, {n} ფილა",
+  "Trust the certificate of {host} (SHA-256 {fingerprint})": "{host}-ის სერტიფიკატისთვის ნდობა (SHA-256 {fingerprint})",
   "Undo: {what}": "დაბრუნება: {what}",
   "Unflagged photos to reject: {n}": "უარსაყოფი ნიშნის გარეშე ფოტოები: {n}",
   "Unknown group {group_number}": "უცნობი ჯგუფი {group_number}",

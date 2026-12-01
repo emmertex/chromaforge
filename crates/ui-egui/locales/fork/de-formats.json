@@ -223,6 +223,7 @@
   "This computer: {ram} of memory, graphics card: {gpu}": "Dieser Computer: {ram} Arbeitsspeicher, Grafikkarte: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Kachel-Cache: {mb} MB, {n} Kacheln",
   "Trained on: {provenance}": "Trainiert mit: {provenance}",
+  "Trust the certificate of {host} (SHA-256 {fingerprint})": "Dem Zertifikat von {host} vertrauen (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Unmarkierte Fotos zum Ablehnen: {n}",
   "Unknown group {group_number}": "Unbekannte Gruppe {group_number}",
   "Updated {count} plug-ins": "{count} Zusatzmodule aktualisiert",

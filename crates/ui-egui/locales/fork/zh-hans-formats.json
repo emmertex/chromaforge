@@ -223,6 +223,7 @@
   "This computer: {ram} of memory, graphics card: {gpu}": "此电脑：{ram} 内存，显卡：{gpu}",
   "Tile cache: {mb} MB, {n} tiles": "瓦片缓存：{mb} MB，{n} 个瓦片",
   "Trained on: {provenance}": "训练数据：{provenance}",
+  "Trust the certificate of {host} (SHA-256 {fingerprint})": "信任 {host} 的证书（SHA-256 {fingerprint}）",
   "Unflagged photos to reject: {n}": "将拒绝的未标记照片：{n}",
   "Unknown group {group_number}": "未知分组 {group_number}",
   "Updated {count} plug-ins": "已更新 {count} 个插件",

@@ -567,6 +567,33 @@ fn the_job_spawn_program_run_and_convert_features_are_known() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `httpFiles` is known; a version without it refuses a plug-in that requires it. A grant written
+/// before trusted certificates existed reads as before, and one with them round-trips (the field is
+/// left out when empty, so older versions read new grants too).
+#[test]
+fn the_http_files_feature_is_known_and_certificate_grants_round_trip() {
+    let dir = folder("http-files");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.http", "1.0.0", &["httpFiles"], false), None, false).unwrap();
+    assert!(m.get("t.http").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder("http-files-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.http", "1.0.0", &["httpFiles"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["httpFiles".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": ["nas.local"], "fs": []})).unwrap();
+    assert!(old.certificates.is_empty());
+    assert!(serde_json::to_value(&old).unwrap().get("certificates").is_none());
+    let fp = "AB:".repeat(31) + "AB";
+    let new = Permissions { network: vec!["nas.local".into()], certificates: vec![format!("nas.local {fp}")], ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["certificates"][0], format!("nas.local {fp}"));
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("certificate"), Some(lcc_plugins::Group::Certificate));
+}
+
 /// A program grant written by an older version (no `hooks`) reads as before and doesn't cover an
 /// entry that asks for `hooks`; one with it round-trips.
 #[test]

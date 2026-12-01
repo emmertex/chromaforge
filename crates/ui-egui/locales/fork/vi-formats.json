@@ -265,6 +265,7 @@
   "The series has {count} shots, but {have} photos are selected": "Chuỗi có {count} lần chụp nhưng đã chọn {have} ảnh",
   "This computer: {ram} of memory, graphics card: {gpu}": "Máy tính này: {ram} bộ nhớ, card đồ họa: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Bộ nhớ đệm ô: {mb} MB, {n} ô",
+  "Trust the certificate of {host} (SHA-256 {fingerprint})": "Tin cậy chứng chỉ của {host} (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Ảnh chưa gắn cờ sẽ bị loại: {n}",
   "Unknown group {group_number}": "Nhóm chưa biết {group_number}",
   "Update “{name}” with Current Settings": "Cập nhật «{name}» với thiết lập hiện tại",

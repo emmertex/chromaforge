@@ -37,3 +37,7 @@ plugin-stamp = { path = "../../sdk/stamp" }
 lcc-testkit = { workspace = true }
 # Hand-made signature sections for the hostile-input tests (MIT OR Apache-2.0).
 base64 = { workspace = true }
+# An in-process HTTPS server for the `http.request` certificate tests, as `lcc-net`'s own tests run
+# one (Apache-2.0 OR ISC OR MIT; MIT OR Apache-2.0).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"

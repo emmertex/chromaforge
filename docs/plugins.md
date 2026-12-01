@@ -245,7 +245,7 @@ reason. A plug-in with such a root would be able to rewrite its own grant or ano
 | `pixels: true` | `photo.pixels {photo, longEdge?}`: a downsized copy of a photo, the whole uncropped frame (see [Pixels and crop](#pixels-and-crop)). Requires `pixels`. |
 | `virtualCopy: true` | `photo.virtualCopy {photo, name?}`: makes a virtual copy of a photo, stacked with it (see [Pixels and crop](#pixels-and-crop)). Requires `virtualCopy`. |
 | `crop: true` | `develop.setCrop {photo, rect, angle?}`: sets a photo's crop, one History step, editable afterwards like any crop (see [Pixels and crop](#pixels-and-crop)). Requires `crop`. |
-| `network: ["api.example.com", "*.example.org"]` | `http.request` to those hosts only. Redirects are not followed: the plug-in has to request the new URL itself, and that request is checked again. A binary body goes as `bodyBase64` (with `contentType`) instead of `body`. |
+| `network: ["api.example.com", "*.example.org"]` | `http.request` to those hosts only. Redirects are not followed: the plug-in has to request the new URL itself, and that request is checked again. A binary body goes as `bodyBase64` (with `contentType`) instead of `body`. With the `httpFiles` host feature: files streamed up and down, forms, binary answers, response headers and a timeout ([Network](#network-httpfiles)); a server whose certificate no public authority vouches for is reached once the user trusts that certificate (permission group `certificate`, asked about when a request meets it; never in a manifest). |
 | `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed; the file a `beforeImport` hook is asked about is lent for reading only, and its `tmpDir` for reading and writing below it. A program run's folder is lent to its `program.end` call for reading. With the `fsFiles` host feature, the same roots also allow `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy` ([Files](#files-fsfiles)). |
 | `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `program.start` and `program.run` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission; an entry with `hooks: true` (host feature `programRun`) may also run from hooks and jobs, and the permission row says so. |
 | `secrets: true` | `secrets.get {name}`, `secrets.set {name, value}`, `secrets.delete {name}`: the plug-in's own secrets in the app's secret store (see [Secrets](#secrets)). Requires `secrets`. |
@@ -745,10 +745,68 @@ Convert to DNG and an import's Copy as DNG) write a raw file as a lossless DNG:
   against the call's wall-clock budget ([Limits](#limits)), elsewhere it does. A conversion can't be
   stopped halfway. Not available in the web build.
 
+## Network: `httpFiles`
+
+The basic `http.request {url, method?, headers?, body? | bodyBase64?, contentType?}` sends at most
+8 MiB and gives the answer back as text (bytes that aren't UTF-8 are replaced). With `"httpFiles"`
+in `requires` (host feature `httpFiles`), a plug-in can upload and download real files, send
+forms, read binary answers and their headers, and reach a home server with a self-signed
+certificate. The URL's host must still be a granted `network` host (or one chosen in a `host`
+setting), and every file is checked as the [`fs` calls](#files-fsfiles) check it.
+
+| Parameter | What it does |
+|---|---|
+| `bodyFile: path` | sends that file as the body, streamed by the host (no size cap), `contentType` default `application/octet-stream`. A file the plug-in may read: below a root, or lent to the call (an exported file, the file a `beforeImport` hook is asked about). |
+| `multipart: [parts]` | sends a `multipart/form-data` form, at most 64 parts: `{name, text}` (a field), `{name, file: path, filename?, contentType?}` (a file streamed by the host, sent under its own name unless `filename` says otherwise) or `{name, base64, filename?, contentType?}` (a file from memory). The text and base64 parts together are at most 8 MiB; names, file names and content types at most 256 characters each. |
+| `saveTo: path, overwrite?` | streams a 2xx answer into that file (no size cap): written beside it, synced and put in place once whole, so `path` is never half-written. A file already there is replaced only with `overwrite: true`; the folder must exist. Any other status is not saved: its answer comes back in `body` as usual (the server's error message). Below a writable root, or in a folder lent read/write (a `beforeImport` hook's `tmpDir`). A request with `saveTo` counts as a write: a prepare step can't make one. |
+| `responseBase64: true` | the answer comes back as `bodyBase64`, byte for byte, instead of `body` |
+| `timeout: seconds` | how long the server may go without answering or moving data (connecting included), above 0 and at most 3600; default 30 (connecting: 10) |
+
+Only one of `body`, `bodyBase64`, `bodyFile` and `multipart` may be given. The answer is
+`{status, contentType, location, headers, body | bodyBase64}`, and with `saveTo` `{…, saved: the
+path (null when nothing was saved), size}` instead of the body. `headers` is an object of the
+response's headers: names in lower case, a repeated header's values joined by `, ` (`set-cookie`
+by line breaks), at most 128. An inline answer is at most 8 MiB; larger ones go to a file with
+`saveTo`. Everything is checked before anything is sent or written: a path outside the plug-in's
+folders, a missing file, a `saveTo` file already there or a folder that doesn't exist, two bodies,
+a bad `timeout` or `multipart` part fails the call, the server untouched.
+
+**Time and cancel.** In a [job](#jobs-long-commands-with-progress) the time a request takes does
+not count against the call's wall-clock budget ([Limits](#limits)), so one call can upload or
+download a large file; the transfer shows its bytes on the job's row (`done` of the file's size, in
+bytes; set the row's own progress again afterwards) and stops within a moment of a cancel, leaving
+nothing at `saveTo`; the call then fails with "cancelled". Outside a job the transfer counts against
+the budget and stops when it runs out.
+
+**Server certificates.** HTTPS requests trust the public certificate authorities. A server whose
+certificate none of them vouches for (a NAS or photo server at home with a self-signed
+certificate) fails the request with the certificate's SHA-256 fingerprint, and the user is asked:
+
+- From a command the user started, the prompt names the plug-in, the host and the fingerprint
+  (*Trust the certificate of nas.local (SHA-256 AB:CD:…)*): *Allow* trusts that certificate for
+  that host and runs the command again, as any permission ([Permissions](#permissions)); *Deny* is
+  remembered and the request fails without asking.
+- With nobody to ask (a hook, a job, the command line) the request fails, naming the fingerprint
+  and saying the user is asked when a command they start meets it.
+
+The trust is kept per plug-in and per host, in the plug-in's grant (`plugins.json`), as the
+`certificate` permission `"<host> <fingerprint>"`; the Permissions tab lists each trusted
+certificate with *Revoke*, and `plugin.revoke {id, group: "certificate", value?}` takes it back
+(the plug-in is asked about it again). Only the user trusts a certificate: a manifest can't ask
+for one, and a command's grant can't add one. A certificate the server changes (renewed,
+replaced) is a new one, asked about again; one trusted for a host stays trusted while the plug-in
+may reach that host. A certificate a public authority vouches for needs nothing.
+
+The SDK wraps these: `host::http_request(params)` → `HttpResponse {status, content_type, location,
+headers, body, saved, size}` for any parameters, `host::http_send_file`, `host::http_download`,
+`host::http_get_bytes` and `host::http_form` with `form_text`, `form_file` and `form_bytes` parts.
+Not available in the web build.
+
 ## Limits
 
 Each call runs in a fresh instance. It has an instruction budget, a wall-clock budget (time spent
-in host requests counts, except inside a job's `fs.copy`, `program.run` and `convert.toDng`), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
+in host requests counts, except inside a job's `fs.copy`, `program.run`, `convert.toDng` and
+`http.request` transfers), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
 each message, and at most 10 000 host calls. A module that breaks any of these, traps, or returns
 bad JSON fails with an error and is logged; the app keeps running. A module can have no imports
 other than the three below (no WASI).
@@ -762,7 +820,7 @@ hook that's never called, a host call that fails as an unknown method).
 
 - **The host's list** is `lcc_plugins::HOST_FEATURES`, and `plugin.list` returns it as
   `host: {abi, features}`. Everything the host had when `requires` arrived is the baseline and
-  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)) and `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)). Every manifest field, permission group or host call added
+  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)), `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)) and `httpFiles` (`bodyFile`, `multipart`, `saveTo`, `responseBase64`, response `headers`, `timeout` and trusted server certificates on `http.request`, [Network](#network-httpfiles)). Every manifest field, permission group or host call added
   from then on gets a name there in the change that adds it, and its documentation here says
   which name to require.
 - **Names** are `[A-Za-z0-9._-]{1,64}`, at most 64, none repeated; anything else is a manifest
@@ -993,6 +1051,7 @@ The manifest fields:
 | `host::read_text`, `host::write_text`, `host::read_bytes`, `host::write_bytes`, `host::remove`, `host::exists`, `host::list` | `fs.*` | an `fs` root (or a lent file) |
 | `host::stat`, `host::read`, `host::free_space`, `host::mkdir`, `host::rename`, `host::write_begin`, `host::write_chunk`, `host::write_end`, `host::write_large`, `host::copy` | `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, `fs.writeBegin`/`Chunk`/`End`, `fs.copy` ([Files](#files-fsfiles)) | `"fsFiles"` in `requires`; an `fs` root (or a lent file) |
 | `host::http(method, url, headers, body)`, `host::http_bytes(…)` | `http.request` → `{status, contentType, location, body}` | the URL's host in `network` |
+| `host::http_request(params)` → `HttpResponse`, `host::http_send_file`, `host::http_download`, `host::http_get_bytes`, `host::http_form` (`form_text`, `form_file`, `form_bytes`) | `http.request` with `bodyFile`, `saveTo`, `responseBase64`, `multipart`, `timeout` → `{…, headers, bodyBase64?, saved?, size?}` ([Network](#network-httpfiles)) | `"httpFiles"` in `requires`; the URL's host in `network`; files as the `fs` calls |
 | `host::program_list()` | `program.list` | nothing |
 | `host::program_start(program, args, files, bundle_id)` | `program.start` → `{run, tmpDir}` | the program in `programs` (granted by the user) |
 | `host::program_run(program, args, files, bundle_id)` | `program.run` → `{code, tmpDir}` ([Programs](#programs)) | `"programRun"` in `requires`; the program in `programs` (from a hook or a job: with `hooks: true`) |
@@ -1010,7 +1069,7 @@ The manifest fields:
 - Every call runs in a **fresh instance**: keep state in the namespace, not in statics.
 - **Budgets per call**: instructions (fuel), wall-clock time (network time counts), 256 MiB of
   memory, call depth, 16 MiB per message, 10 000 host calls, 8 MiB per file or HTTP body (larger files: `fs.read` in ranges, chunked
-  writes and `fs.copy`, [Files](#files-fsfiles)). Long
+  writes and `fs.copy`, [Files](#files-fsfiles); `bodyFile` and `saveTo`, [Network](#network-httpfiles)). Long
   work is a [job](#jobs-long-commands-with-progress) that goes on with `{continue: state}`.
 - Everything a plug-in returns is **checked**: dialog values are coerced to their fields before
   the plug-in sees them, `metadataFields` values that no longer fit the field show as empty, and a
@@ -1344,6 +1403,10 @@ the app's log.
 `plugin.exportDestinations`, `plugin.exportTo {plugin, destination, files, args?}`,
 `plugin.metadataFields {id?}`, `plugin.setField {plugin, field, value, id?}`,
 `plugin.setUpdateCheck {id, on}`, `plugin.checkUpdates {id?, due?}`, `plugin.update {id, acceptUndeclared?}`.
+
+`plugin.revoke {id, group: "certificate", value: "<host> <fingerprint>"}` takes back the user's trust
+in a server certificate ([Network](#network-httpfiles)); `plugin.list` → `requests` lists each
+trusted one as `{group: "certificate", value, host, fingerprint, state: "allowed"}`.
 
 `plugin.settings` gives a `secret` setting only as `{stored}` (and `storeError` when the secret
 store can't answer), never its value; `plugin.setSettings` can clear a `folder` or `host` setting

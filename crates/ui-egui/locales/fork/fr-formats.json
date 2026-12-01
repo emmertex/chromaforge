@@ -215,6 +215,7 @@
   "The series has {count} shots, but {have} photos are selected": "La série compte {count} prises de vue, mais {have} photos sont sélectionnées",
   "This computer: {ram} of memory, graphics card: {gpu}": "Cet ordinateur : {ram} de mémoire, carte graphique : {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Cache de tuiles : {mb} Mo, {n} tuiles",
+  "Trust the certificate of {host} (SHA-256 {fingerprint})": "Faire confiance au certificat de {host} (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Photos sans drapeau à rejeter : {n}",
   "Unknown group {group_number}": "Groupe inconnu {group_number}",
   "Updated {count} plug-ins": "{count} modules mis à jour",

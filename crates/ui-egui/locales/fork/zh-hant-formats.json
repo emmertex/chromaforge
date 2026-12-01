@@ -223,6 +223,7 @@
   "This computer: {ram} of memory, graphics card: {gpu}": "此電腦：{ram} 記憶體，顯示卡：{gpu}",
   "Tile cache: {mb} MB, {n} tiles": "圖磚快取：{mb} MB，{n} 個圖磚",
   "Trained on: {provenance}": "訓練資料：{provenance}",
+  "Trust the certificate of {host} (SHA-256 {fingerprint})": "信任 {host} 的憑證（SHA-256 {fingerprint}）",
   "Unflagged photos to reject: {n}": "將拒絕的未標記相片：{n}",
   "Unknown group {group_number}": "未知群組 {group_number}",
   "Updated {count} plug-ins": "已更新 {count} 個外掛程式",
