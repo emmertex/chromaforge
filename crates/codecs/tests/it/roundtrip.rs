@@ -603,6 +603,68 @@ fn webp_lossy_close_with_metadata() {
     assert!(encode_webp_lossy(&EncodeImage::new(4, 4, 3, Samples::U16(&deep)), 90, &meta).is_err());
 }
 
+/// The chunks of a WebP file after `RIFF size WEBP`, as (tag, payload).
+fn riff_chunks(file: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+    assert_eq!((&file[0..4], &file[8..12]), (&b"RIFF"[..], &b"WEBP"[..]));
+    let mut out = Vec::new();
+    let mut at = 12;
+    while at + 8 <= file.len() {
+        let tag: [u8; 4] = file[at..at + 4].try_into().unwrap();
+        let len = u32::from_le_bytes(file[at + 4..at + 8].try_into().unwrap()) as usize;
+        out.push((tag, file[at + 8..at + 8 + len].to_vec()));
+        at += 8 + len + len % 2;
+    }
+    out
+}
+
+/// A WebP's metadata chunks are those it was given, each exactly once with its bytes, and its VP8X header declares
+/// what it holds: the ICC (0x20), alpha (0x10, lossy: an `ALPH` chunk), EXIF (0x08) and XMP (0x04) bits match the
+/// chunks, for every subset of ICC, EXIF and XMP, lossless and (where built) lossy, opaque and transparent (FX-241).
+/// A reader that obeys the flags finds every chunk; a copyright in an EXIF-only file is not dropped.
+#[test]
+fn webp_metadata_chunks_and_vp8x_flags_match_what_it_was_given() {
+    let icc = write_named(NamedSpace::Srgb);
+    let exif = minimal_exif(6);
+    let xmp = "<w/>";
+    let opaque = gradient(24, 16);
+    let mut clear = opaque.clone();
+    clear.data.iter_mut().enumerate().for_each(|(i, p)| p[3] = if i % 2 == 0 { 255 } else { 0 });
+    for (lossy, img) in [(false, &opaque), (false, &clear), (true, &opaque), (true, &clear)] {
+        if lossy && !WEBP_LOSSY {
+            continue;
+        }
+        for set in 0u8..8 {
+            let meta = EncodeMeta {
+                icc: (set & 1 != 0).then_some(&icc[..]),
+                exif: (set & 2 != 0).then_some(&exif[..]),
+                xmp: (set & 4 != 0).then_some(xmp),
+                ..Default::default()
+            };
+            let at = format!("lossy {lossy}, transparent {}, icc {} exif {} xmp {}", img.data[1][3] == 0, set & 1, set & 2, set & 4);
+            let e = EncodeImage::rgba8(img);
+            let file = if lossy { encode_webp_lossy(&e, 80, &meta) } else { encode_webp_lossless(&e, &meta) }.unwrap();
+            let chunks = riff_chunks(&file);
+            let all = |tag: &[u8; 4]| chunks.iter().filter(|(t, _)| t == tag).map(|(_, b)| b.clone()).collect::<Vec<_>>();
+            assert_eq!(all(b"ICCP"), meta.icc.map(<[u8]>::to_vec).into_iter().collect::<Vec<_>>(), "{at}: ICC");
+            assert_eq!(all(b"EXIF"), meta.exif.map(<[u8]>::to_vec).into_iter().collect::<Vec<_>>(), "{at}: EXIF");
+            assert_eq!(all(b"XMP "), meta.xmp.map(|x| x.as_bytes().to_vec()).into_iter().collect::<Vec<_>>(), "{at}: XMP");
+            let Some(vp8x) = all(b"VP8X").first().cloned() else {
+                // a simple file: no metadata to declare
+                assert_eq!(set, 0, "{at}: metadata without a VP8X header");
+                continue;
+            };
+            assert_eq!(chunks[0].0, *b"VP8X", "{at}: VP8X first");
+            let flag = |bit: u8| vp8x[0] & bit != 0;
+            assert_eq!(flag(0x20), meta.icc.is_some(), "{at}: ICC flag");
+            assert_eq!(flag(0x08), meta.exif.is_some(), "{at}: EXIF flag");
+            assert_eq!(flag(0x04), meta.xmp.is_some(), "{at}: XMP flag");
+            if lossy {
+                assert_eq!(flag(0x10), !all(b"ALPH").is_empty(), "{at}: alpha flag");
+            }
+        }
+    }
+}
+
 #[test]
 fn gif_and_bmp_decode() {
     use image::ImageEncoder;
@@ -941,6 +1003,23 @@ fn pq_png_is_16_bit_rec2020_pq_with_cicp_and_content_light() {
     assert!(bytes.windows(17).any(|w| w == b"XML:com.adobe.xmp"), "XMP kept");
     assert!(bytes.windows(4).any(|w| w == b"pHYs"), "print resolution kept");
     assert!(!bytes.windows(4).any(|w| w == b"iCCP"), "no ICC profile next to cICP");
+}
+
+/// A PQ (HDR) PNG carries the EXIF it is given (FX-241): one `eXIf` chunk with its bytes, read back by the decoder,
+/// next to the XMP; without EXIF it has none.
+#[test]
+fn pq_png_carries_its_exif() {
+    let (w, h) = (8u32, 4u32);
+    let rgb: Vec<f32> = (0..w * h * 3).map(|i| (i % 7) as f32 * 0.5).collect();
+    let exif = minimal_exif(1);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"/>"#;
+    let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta { exif: Some(&exif), xmp: Some(xmp), ..Default::default() }).unwrap();
+    assert_eq!(bytes.windows(4).filter(|w| w == b"eXIf").count(), 1, "one eXIf chunk");
+    let d = decode(&bytes, DecodeOptions::default()).unwrap();
+    assert_eq!(d.exif.as_deref(), Some(&exif[..]), "the EXIF reads back");
+    assert!(bytes.windows(17).any(|w| w == b"XML:com.adobe.xmp"), "XMP kept");
+    let plain = encode_png_pq(w, h, &rgb, &EncodeMeta::default()).unwrap();
+    assert!(!plain.windows(4).any(|w| w == b"eXIf"), "no EXIF given, none written");
 }
 
 #[test]

@@ -144,3 +144,65 @@ fn every_format_carries_the_metadata_or_says_what_it_left_out() {
     let e = export_photo(&mut s, id, &o, 1).unwrap();
     assert!(e.warnings.is_empty(), "{:?}", e.warnings);
 }
+
+/// The metadata policy holds in every writer, read back from the file (FX-241): per format, per choice, with and without
+/// Remove Location, the file carries exactly what the choice includes. None carries nothing; Copyright the notice and
+/// creator only; Copyright & Contact adds the contact (which Copyright does not: the choices' one difference); All adds
+/// the description, keywords, place and camera; No camera everything but the camera; Remove Location takes the position
+/// and place names out of every choice that has them. A format without XMP (AVIF) holds the Exif part only.
+#[test]
+fn the_metadata_policy_holds_in_every_format() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.title = "PolicyTitle".into();
+    meta.caption = "PolicyCaption".into();
+    meta.keywords = vec!["policykw".into()];
+    meta.copyright = "PolicyCopyright".into();
+    meta.creator = "PolicyCreator".into();
+    meta.contact.email = "policy@example.com".into();
+    meta.camera_make = "PolicyMaker".into();
+    meta.camera_model = "PolicyModel".into();
+    meta.iso = Some(400);
+    meta.gps = Some((48.8566, 2.3522));
+    meta.city = "PolicyCity".into();
+    s.catalog.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let mut formats = vec![ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Webp, ExportFormat::Psd];
+    if cfg!(not(target_arch = "wasm32")) {
+        formats.extend([ExportFormat::Jxl, ExportFormat::Avif]);
+    }
+    let policies =
+        [MetadataPolicy::None, MetadataPolicy::Copyright, MetadataPolicy::CopyrightContact, MetadataPolicy::All, MetadataPolicy::AllExceptCamera];
+    for format in formats {
+        let xmp = format != ExportFormat::Avif;
+        for policy in policies {
+            for remove_location in [false, true] {
+                let at = format!("{format:?}, {policy:?}, remove location {remove_location}");
+                let o = ExportOptions {
+                    format,
+                    metadata: policy,
+                    remove_location,
+                    resize: Some(crate::export::Resize::long_edge(64)),
+                    ..Default::default()
+                };
+                let b = lcc_meta::extract(&export_photo(&mut s, id, &o, 1).unwrap().bytes);
+                let rights = policy != MetadataPolicy::None;
+                let contact = matches!(policy, MetadataPolicy::CopyrightContact | MetadataPolicy::All | MetadataPolicy::AllExceptCamera);
+                let described = matches!(policy, MetadataPolicy::All | MetadataPolicy::AllExceptCamera);
+                let camera = policy == MetadataPolicy::All;
+                let place = described && !remove_location;
+                let got = |name: &str, present: bool, want: bool| assert_eq!(present, want, "{at}: {name}");
+                got("copyright", b.copyright.as_deref() == Some("PolicyCopyright"), rights);
+                got("creator", b.artist.as_deref() == Some("PolicyCreator"), rights);
+                got("contact", b.contact.email == "policy@example.com", contact && xmp);
+                got("caption", b.caption.as_deref() == Some("PolicyCaption"), described);
+                got("title", b.title.as_deref() == Some("PolicyTitle"), described && xmp);
+                got("keywords", b.keywords == ["policykw"], described && xmp);
+                got("camera make and model", (b.make.as_deref(), b.model.as_deref()) == (Some("PolicyMaker"), Some("PolicyModel")), camera);
+                got("camera settings", b.iso == Some(400), camera);
+                got("position", b.gps.is_some(), place);
+                got("city", b.city.as_deref() == Some("PolicyCity"), place && xmp);
+            }
+        }
+    }
+}
