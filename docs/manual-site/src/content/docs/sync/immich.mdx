@@ -35,7 +35,7 @@ The account card shows **Sync Now**, **Import…**, **Choose Albums…** (with a
 - **Stacks** and Edit In versions: a saved Edit In version is uploaded and stacked on the original.
 - **People and smart search**: import Immich's faces and names, push names back; search Immich's index (smart, text in image, description, place) and show the result as a collection.
 - **External libraries**: when Immich indexes the same folders, nothing is uploaded; photos link by path through a path-mapping table.
-- **XMP sidecars**: Push and Pull sidecars so two libraries can share one server.
+- **XMP sidecars**: Push and Pull sidecars so two libraries can share one server. A push merges into the sidecar Immich already has by the rules of a sidecar save: what other programs wrote stays, a capture time set to a year or a month alone replaces the older full one, and a position you cleared is removed.
 - **Publish**: an Immich publish service sends a collection to the Immich album of the same name (rendered, original or both), checked by checksum so nothing is stored twice. A shared link can be made for a published gallery.
 - Long runs show in the activity stack; linking, importing and downloading an original can be stopped there.
 - A download is kept only once it is whole. A secure connection that ends without the server closing it properly (a flaky network, a proxy cutting the stream) fails the download, and nothing is saved in its place; run it again.
