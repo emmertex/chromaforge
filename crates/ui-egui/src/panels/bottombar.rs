@@ -469,8 +469,11 @@ fn thumb_slider(app: &mut LccApp, child: &mut egui::Ui, t: &Tokens) {
         let p = child.painter();
         let y = r.center().y;
         p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], egui::Stroke::new(2.0, t.track));
-        let (min, max) = (crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
-        let f = (app.ui.thumb_size - min) / (max - min);
+        // the top is the grid's own largest size (Photo Grid stops where only its last row would still grow)
+        let min = crate::state::THUMB_SIZE_MIN;
+        let max = crate::panels::grid::thumb_max(app).max(min);
+        // a grid that never changes with the size (top == bottom) has its knob at the top
+        let f = if max > min { ((app.ui.thumb_size - min) / (max - min)).clamp(0.0, 1.0) } else { 1.0 };
         let x = r.left() + f * r.width();
         p.rect_filled(Rect::from_center_size(pos2(x, y), vec2(3.0, 14.0)), 1.0, t.thumb_hover);
         if let Some(pp) = resp.interact_pointer_pos()

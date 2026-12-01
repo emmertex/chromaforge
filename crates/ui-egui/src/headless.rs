@@ -6794,6 +6794,9 @@ mod tests {
         use crate::state::Zoom;
         let mut h = demo([1000.0, 700.0]);
         let t = Duration::from_secs(10);
+        // zoom steps are the loupe's; in a grid Cmd+= opens the loupe at Fit (#1761)
+        h.app.run("view.loupe", json!({})).unwrap();
+        h.app.ui.zoom = Zoom::Fit;
         assert_eq!(serde_json::from_value::<Zoom>(json!({"percent": 100})).unwrap(), Zoom::Percent(100.0));
         for factor in [json!(0), json!(-1), json!(1e308), json!("big"), Value::Null] {
             let r = h.request("ui.zoom", json!({"factor": factor}), t);

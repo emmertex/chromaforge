@@ -588,6 +588,17 @@ fn step(s: &mut Session, d: isize) -> Result<Value> {
 /// NOTES-1028 note 16): in the view's order, the selection kept, wrapping round; the photos between are skipped.
 /// ↑ / ↓ and Auto Advance step through the view.
 fn step_in(s: &mut Session, d: isize, within: bool) -> Result<Value> {
+    step_from(s, d, within, false)
+}
+
+/// ↑ / ↓ (`library.up` / `library.down`): a step with no photo active takes the view's last photo for a downward step
+/// and its first for an upward one (F-66C0), whatever the row distance.
+fn step_vertical(s: &mut Session, d: isize) -> Result<Value> {
+    step_from(s, d, false, d > 0)
+}
+
+/// [`step_in`]; `from_end` (only with no photo active) lands on the view's last photo rather than its first.
+fn step_from(s: &mut Session, d: isize, within: bool, from_end: bool) -> Result<Value> {
     let vis = s.visible_cloned();
     if vis.is_empty() {
         return ok();
@@ -615,6 +626,7 @@ fn step_in(s: &mut Session, d: isize, within: bool) -> Result<Value> {
     }
     let next = match cur {
         Some(i) => (i as isize + d).clamp(0, vis.len() as isize - 1) as usize,
+        None if from_end => vis.len().saturating_sub(1),
         None => 0,
     };
     s.end_interaction()?;
@@ -1492,8 +1504,12 @@ pub fn specs() -> Vec<CommandSpec> {
             select_by
         ),
         cmd!("library.selectNone", "Deselect All", ["Edit"], Some("Cmd+Shift+A"), "{}", always, |s, _| {
-            let a = s.selection.active;
-            s.selection = Selection { ids: a.into_iter().collect(), active: a };
+            // nothing selected and no active photo: the arrows then start again from the view's ends (F-66C0)
+            s.end_interaction()?;
+            s.selection = Selection::default();
+            s.all_selected = None;
+            s.active_mask = None;
+            s.active_spot = None;
             ok()
         }),
         cmd!(
@@ -1543,15 +1559,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "Deselect Unflagged Photos",
             ["Edit"],
             None,
-            "{}: keeps only the flagged (picked) photos of the selection selected; with none flagged it acts as Deselect All (the active photo stays) → {selected}",
+            "{}: keeps only the flagged (picked) photos of the selection selected; with none flagged it deselects everything, the active photo included → {selected}",
             always,
             |s, _| {
                 let keep: Vec<PhotoId> =
                     s.selection.ids.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.flag == Flag::Pick)).collect();
                 if keep.is_empty() {
-                    let a = s.selection.active;
-                    s.selection = Selection { ids: a.into_iter().collect(), active: a };
+                    s.end_interaction()?;
+                    s.selection = Selection::default();
                     s.all_selected = None;
+                    s.active_mask = None;
+                    s.active_spot = None;
                     return Ok(json!({"selected": s.selection.ids.len()}));
                 }
                 let active = s.selection.active.filter(|a| keep.contains(a)).or(keep.first().copied());
@@ -1604,7 +1622,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Down"),
             "{rows?: n (photos to move forward; default 1, the grid passes the distance to the cell below)}",
             always,
-            |s, p| { step(s, row_step(p)) }
+            |s, p| { step_vertical(s, row_step(p)) }
         ),
         cmd!(
             "library.up",
@@ -1613,7 +1631,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Up"),
             "{rows?: n (photos to move back; default 1, the grid passes the distance to the cell above)}",
             always,
-            |s, p| { step(s, -row_step(p)) }
+            |s, p| { step_vertical(s, -row_step(p)) }
         ),
         // ---- rating / flags / labels
         cmd!(

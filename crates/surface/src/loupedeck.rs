@@ -390,7 +390,7 @@ pub fn map_action(action: &str, preset: &dyn Fn(&str) -> Option<String>) -> Mapp
         "MoveToNextPhoto" | "SelectRight" | "MoveRight" => c("library.next"),
         "MoveToPreviousPhoto" | "SelectLeft" | "MoveLeft" => c("library.previous"),
         "SelectAll" => c("library.selectAll"),
-        "DeselectOtherPhotos" | "SelectNone" => c("library.selectNone"),
+        "SelectNone" => c("library.selectNone"),
         "ToggleZoomView" => c("view.zoomToggle"),
         "ZoomIn" => c("view.zoomIn"),
         "ZoomOut" => c("view.zoomOut"),

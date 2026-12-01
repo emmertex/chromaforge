@@ -929,6 +929,8 @@ impl Filter {
             label: None,
             labels: Vec::new(),
             labels_none: false,
+            // a Rating column choice of several ratings is a quick filter too
+            facets: self.facets.iter().filter(|p| p.field != "rating").cloned().collect(),
             ..self.clone()
         }
     }

@@ -116,6 +116,21 @@ pub struct GridCache {
     publish: Option<(u64, Option<Arc<Vec<DateRun>>>)>,
     /// What was read of each photo of the list last shown.
     read: Option<ListRead>,
+    /// The inputs of the layout the grid drew last, for a thumbnail-size key press ([`next_thumb_size`]).
+    pub(crate) step: Option<GridStep>,
+}
+
+/// What the grid laid out last frame, apart from the thumbnail size: the width the photos fill, the strip
+/// under each cell and the date runs.
+#[derive(Clone)]
+pub(crate) struct GridStep {
+    pub(crate) avail_w: f32,
+    pub(crate) footer: f32,
+    pub(crate) runs: Arc<Vec<DateRun>>,
+    /// Whether the frame was Square Grid, which has no cut-off to keep for the Photo Grid.
+    pub(crate) square: bool,
+    /// The Photo Grid's cut-off size ([`photo_cut`]); the largest size in Square Grid.
+    pub(crate) cut: f32,
 }
 
 /// Header keys of a published collection's sections, in the order the engine sorts them.
@@ -258,6 +273,12 @@ impl ListRead {
 }
 
 impl GridCache {
+    /// The grid as last laid out, for the tests (None until the grid has been drawn).
+    #[cfg(test)]
+    pub(crate) fn laid_out(&self) -> Option<&GridLayout> {
+        self.layout.as_ref().map(|(_, lay)| lay.as_ref())
+    }
+
     /// The date runs of `ids`, reading what has to be read of them (`square`: the cells' shapes
     /// are not wanted).
     fn runs(&mut self, stats: &mut GridStats, cat: &Catalog, ids: &Arc<[PhotoId]>, key: RunsKey, square: bool) -> Arc<Vec<DateRun>> {
@@ -306,7 +327,7 @@ impl GridCache {
 
     /// The shape of each cell of the list last shown (width / height), in list order; empty for
     /// the square grid.
-    fn shapes(&self) -> &[f32] {
+    pub(crate) fn shapes(&self) -> &[f32] {
         self.read.as_ref().and_then(|r| r.shapes.as_deref()).unwrap_or(&[])
     }
 
@@ -535,7 +556,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let ppp = ui.ctx().pixels_per_point();
     let square = app.ui.view == ViewMode::SquareGrid;
-    let target = app.ui.thumb_size;
+    let target = app.ui.thumb_size.min(thumb_max(app));
     let avail_w = ui.available_width() - 8.0;
     let by = resolve_group(app.session.sort.group, target);
     let group_key = match app.session.source {
@@ -550,6 +571,12 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     // (read even for a published collection: the cell shapes the layout uses come with the runs)
     let date_runs = app.caches.grid.runs(stats, &app.session.catalog, &ids, runs_key, square);
     let runs = app.caches.grid.publish(&app.session, &ids, generation).unwrap_or(date_runs);
+    let cut = if square {
+        crate::state::THUMB_SIZE_MAX
+    } else {
+        photo_cut(app.caches.grid.step.as_ref(), app.caches.grid.shapes(), avail_w, footer, &runs)
+    };
+    app.caches.grid.step = Some(GridStep { avail_w, footer, runs: runs.clone(), square, cut });
     // the layout only changes with the photos (and their shapes), the grouping, the width and
     // the thumbnail size
     let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), footer.to_bits(), square);
@@ -611,6 +638,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         egui::scroll_area::ScrollBarVisibility::AlwaysVisible
     });
     let mut viewport_seen = Rect::NOTHING;
+    // a click on the grid's empty space (below the last row, or beside a photo) clears the selection
+    let mut empty_click = false;
     if scroll_to.is_none()
         && let Some(y) = handle_to.or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay)))
     {
@@ -635,7 +664,12 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
             };
             ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
         }
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::hover());
+        // the content's background comes before the cells and headers, which sit above it, so only a
+        // click on empty space reaches it
+        let (area, area_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::click());
+        // named for screen readers (and the accessibility test): it is the grid itself
+        area_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, crate::i18n::tr("Grid")));
+        empty_click = area_resp.clicked();
         let origin = area.min;
         app.grid_scroll = Some(viewport.top());
         if let Some(r) = scroll_to {
@@ -686,6 +720,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
             group_header(app, ui, run, &ids, hr, true);
         }
     });
+    if empty_click {
+        // no photo selected and no active photo (the active photo goes too, as B-C9D3 decides for Cmd+D)
+        let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+    }
     // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls
     scroll_position_label(app, ui, scroll_rect, viewport_seen, total_h, &ids, &lay);
     // the Modern layout's fast-scroll handle: where the view is, how far it may go, how tall the shoot is
@@ -836,6 +874,124 @@ pub fn resolve_group(by: GroupBy, thumb_size: f32) -> GroupBy {
 /// the target height.
 pub fn layout(aspects: &[f32], groups: &[(usize, usize)], avail_w: f32, target: f32, square: bool) -> GridLayout {
     layout_with_footer(aspects, groups, avail_w, target, square, 0.0)
+}
+
+/// The largest thumbnail size the grid takes: the slider's top, and the keys' limit. In Photo Grid that is the
+/// cut-off ([`photo_cut`]), from the last drawn frame; Square Grid and the rest go to the slider's 480 px.
+pub(crate) fn thumb_max(app: &LccApp) -> f32 {
+    match app.caches.grid.step.as_ref() {
+        Some(step) if app.ui.view == crate::state::ViewMode::PhotoGrid => step.cut,
+        _ => crate::state::THUMB_SIZE_MAX,
+    }
+}
+
+/// The Photo Grid's cut-off: the smallest size from which its rows stay as they are up to the largest size, apart from
+/// the last row of each group, which grows alone with the size. Above it only those rows would grow, so the keys and
+/// the slider stop there. Kept from the last frame while the width, the strip and the photos are unchanged, since each layout is a pass over every photo.
+fn photo_cut(prev: Option<&GridStep>, shapes: &[f32], avail_w: f32, footer: f32, runs: &Arc<Vec<DateRun>>) -> f32 {
+    if let Some(p) = prev
+        && !p.square
+        && p.avail_w == avail_w
+        && p.footer == footer
+        && Arc::ptr_eq(&p.runs, runs)
+    {
+        return p.cut;
+    }
+    let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.count)).collect();
+    let full = |size: f32| row_geoms(&layout_with_footer(shapes, &spans, avail_w, size, false, footer), &spans);
+    let top = full(crate::state::THUMB_SIZE_MAX);
+    let room = (crate::state::THUMB_SIZE_MAX - crate::state::THUMB_SIZE_MIN).floor() as u32;
+    crate::state::THUMB_SIZE_MAX - last_true(room, |k| full(crate::state::THUMB_SIZE_MAX - k as f32) == top) as f32
+}
+
+/// The largest `k` in `0..=n` for which `holds(k)` is true, given that it holds at 0 and, once false, stays false:
+/// a bisection, so the Photo Grid's size searches take about log2(n) layouts, not n.
+/// Greedy row packing doesn't strictly guarantee that a layout which changed never changes back; if it did, the search
+/// could land past the nearest change, never on a size that is no change (the tests compare it with a 1 px scan).
+fn last_true(n: u32, holds: impl Fn(u32) -> bool) -> u32 {
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if holds(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// The thumbnail size one grid key press moves to. `up` makes the grid bigger. Square Grid: the next size that
+/// gives one column fewer (up) or one more (down), so every press changes the column count by one. Photo Grid: the
+/// next size at which a full row changes, its photos or its height (the last row grows alone, and doesn't count).
+/// `None` at a limit: 90 or 480 px, or one column.
+pub(crate) fn next_thumb_size(app: &LccApp, up: bool) -> Option<f32> {
+    let step = app.caches.grid.step.as_ref()?;
+    let current = app.ui.thumb_size;
+    let min = crate::state::THUMB_SIZE_MIN;
+    let max = thumb_max(app);
+    let current = current.min(max);
+    if app.ui.view == crate::state::ViewMode::SquareGrid {
+        // the square layout's gap between cells is 1 px; the half pixels keep each size on its own column count
+        const GAP: f32 = 1.0;
+        let w = step.avail_w + GAP;
+        let cols = (w / (current + GAP)).floor().max(1.0);
+        let size = if up {
+            if cols <= 1.0 {
+                return None;
+            }
+            w / cols - GAP + 0.5
+        } else {
+            w / (cols + 1.0) - GAP - 0.5
+        };
+        return (min..=max).contains(&size).then_some(size);
+    }
+    photo_step(|size| rows_at(app, size), current, min, max, up)
+}
+
+/// The next size from `current`, 1 px at a time up (or down) to `max` (`min`), at which `rows` differs from the
+/// layout at `current` (see [`row_geoms`]); `None` when it never does.
+pub(crate) fn photo_step(rows: impl Fn(f32) -> Option<Vec<RowGeom>>, current: f32, min: f32, max: f32, up: bool) -> Option<f32> {
+    let here = rows(current)?;
+    let sign = if up { 1.0 } else { -1.0 };
+    let room = (if up { max - current } else { current - min }).floor() as u32;
+    // the layout stays as it is for a run of sizes; the first one past the run is the step
+    let same = |k: u32| rows(current + sign * k as f32).is_some_and(|r| here == r);
+    let k = last_true(room, same) + 1;
+    (k <= room).then_some(current + sign * k as f32)
+}
+
+/// One row of the Photo Grid's layout: its photos (start, end) and its height (as bits, so equal rows compare
+/// equal); see [`row_geoms`].
+pub(crate) type RowGeom = (usize, usize, u32);
+
+/// The rows the Photo Grid lays out at `size`, from the layout inputs of the last drawn frame (`None` before the
+/// grid has drawn). For the thumbnail-size key steps and their tests.
+pub(crate) fn rows_at(app: &LccApp, size: f32) -> Option<Vec<RowGeom>> {
+    let step = app.caches.grid.step.as_ref()?;
+    let spans: Vec<(usize, usize)> = step.runs.iter().map(|r| (r.start, r.count)).collect();
+    let layout = layout_with_footer(app.caches.grid.shapes(), &spans, step.avail_w, size, false, step.footer);
+    Some(row_geoms(&layout, &spans))
+}
+
+/// The rows of a Photo Grid layout as what the eye sees of them: the photos in each and its height. Where a row sits
+/// is left out, since a growing row above moves every row below it. The last row of a group is the one that grows
+/// with the size when it is not full, so its height is left out too (its photos still count).
+pub(crate) fn row_geoms(layout: &GridLayout, groups: &[(usize, usize)]) -> Vec<RowGeom> {
+    // no groups means one group of every photo
+    let mut ends: std::collections::HashSet<usize> =
+        groups.iter().map(|&(start, count)| start.saturating_add(count).min(layout.cells.len())).collect();
+    if groups.is_empty() {
+        ends.extend(layout.rows.last().map(|r| r.end));
+    }
+    layout
+        .rows
+        .iter()
+        .map(|r| {
+            let height = if ends.contains(&r.end) { 0 } else { (r.bottom - r.top).to_bits() };
+            (r.start, r.end, height)
+        })
+        .collect()
 }
 
 /// [`layout`] with a `footer` strip (points) under every cell's picture: the ratings, flags and

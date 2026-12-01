@@ -498,3 +498,155 @@ fn metadata_date_column_filters_by_year_month_and_day() {
     assert!(h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2027-07-19"), "search expands matching day");
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "filterDate:0:2028"));
 }
+
+/// The Flag column lists its statuses ascending by the label shown (Picked, Rejected, Unflagged), not by count.
+#[test]
+fn the_flag_column_lists_picked_rejected_unflagged_whatever_the_counts() {
+    use lcc_catalog::Flag;
+    let mut h = filter_bar();
+    // the demo library holds all three; make Unflagged the most numerous and Picked the fewest, the order the engine lists
+    let ids: Vec<_> = h.app.session.visible_cloned();
+    for (n, id) in ids.iter().enumerate() {
+        let flag = match n {
+            0 => "pick",
+            1 | 2 => "reject",
+            _ => "none",
+        };
+        ok(&mut h, "engine.execute", json!({"command": "photo.flag", "params": {"ids": [id.0], "flag": flag}}));
+    }
+    ok(&mut h, "ui.clickWidget", json!({"id": "button:filterColumns"}));
+    ok(&mut h, "engine.execute", json!({"command": "view.filterColumns", "params": {"column": 1, "field": "flag"}}));
+    for (row, want) in [(1, Flag::Pick), (2, Flag::Reject), (3, Flag::None)] {
+        ok(&mut h, "ui.clickWidget", json!({"id": format!("filterValue:1:{row}")}));
+        assert_eq!(h.app.session.filter.flag, Some(want), "row {row} of the Flag column");
+    }
+}
+
+/// A click on a widget with the modifiers held (`cmd` is ⌘ on a Mac and Ctrl elsewhere).
+fn click_with(h: &mut Headless, id: &str, cmd: bool, shift: bool) {
+    ok(h, "ui.clickWidget", json!({"id": id, "cmd": cmd, "shift": shift}));
+}
+
+/// The demo library with capture dates in 1995 to 1997 and a flag and rating of every kind, the Metadata columns
+/// shown, and column 1 listing `field`.
+fn multi_choice_bar(field: &str) -> (Headless, Vec<lcc_catalog::PhotoId>) {
+    let mut h = filter_bar();
+    let ids: Vec<_> = h.app.session.catalog.photos().filter(|p| p.in_library()).take(6).map(|p| p.id).collect();
+    for (n, id) in ids.iter().enumerate() {
+        let date = ["1995-06-01", "1995-06-02", "1996-03-10", "1996-07-05", "1997-01-01", "1997-02-02"][n];
+        h.app.session.catalog.apply(lcc_catalog::Op::SetCaptured { id: *id, captured: Some(format!("{date}T10:00:00")) }).unwrap();
+        let flag = ["pick", "none", "reject"][n % 3];
+        ok(&mut h, "engine.execute", json!({"command": "photo.flag", "params": {"ids": [id.0], "flag": flag}}));
+        let rating = [1, 2][n % 2];
+        ok(&mut h, "engine.execute", json!({"command": "photo.rate", "params": {"ids": [id.0], "rating": rating}}));
+    }
+    ok(&mut h, "ui.clickWidget", json!({"id": "button:filterColumns"}));
+    ok(&mut h, "engine.execute", json!({"command": "view.filterColumns", "params": {"column": 1, "field": field}}));
+    (h, ids)
+}
+
+/// The widget id of the row of `value` in column 1, as the column lists it.
+fn row_of(h: &mut Headless, field: &str, value: &str) -> String {
+    let rows: Vec<String> = h.app.session.execute("library.facets", &json!({"fields": [field]})).unwrap()[field]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["value"].as_str().unwrap().to_string())
+        .collect();
+    format!("filterValue:1:{}", rows.iter().position(|v| v == value).unwrap() + 1)
+}
+
+/// The values of the column's `facets` entry.
+fn picked(h: &Headless, field: &str) -> Vec<String> {
+    h.app.session.filter.facets.iter().find(|p| p.field == field).map(|p| p.values.clone()).unwrap_or_default()
+}
+
+#[test]
+fn cmd_click_adds_a_date_and_shift_click_runs_over_sibling_rows() {
+    let (mut h, _) = multi_choice_bar("year");
+    click_with(&mut h, "filterDate:1:1995", false, false);
+    assert_eq!(h.app.session.filter.date.as_deref(), Some("1995"), "a plain click chooses it alone");
+    click_with(&mut h, "filterDate:1:1997", true, false);
+    assert_eq!(picked(&h, "year"), ["1995", "1997"], "⌘-click adds");
+    assert_eq!(h.app.session.visible().len(), 4, "photos from 1995 or 1997");
+    click_with(&mut h, "filterDate:1:1995", true, false);
+    assert_eq!(h.app.session.filter.date.as_deref(), Some("1997"), "⌘-click on a chosen value takes it off");
+    click_with(&mut h, "filterDate:1:1996", false, false);
+    assert_eq!(h.app.session.filter.date.as_deref(), Some("1996"), "a plain click replaces the choice");
+    click_with(&mut h, "filterDate:1:1997", false, true);
+    assert_eq!(picked(&h, "year"), ["1996", "1997"], "⇧-click runs from the last clicked row");
+    click_with(&mut h, "filterDate:1:1995", false, true);
+    assert_eq!(picked(&h, "year"), ["1995", "1996"], "and replaces the earlier choice, keeping its anchor");
+}
+
+#[test]
+fn clicks_with_modifiers_choose_several_flags_in_the_column_and_the_icons_alike() {
+    let (mut h, ids) = multi_choice_bar("flag");
+    // the column lists Picked, Rejected, Unflagged
+    click_with(&mut h, "filterValue:1:3", false, false);
+    assert_eq!(h.app.session.filter.flags_shown(), Some(vec![lcc_catalog::Flag::None]));
+    click_with(&mut h, "filterValue:1:1", true, false);
+    assert_eq!(h.app.session.filter.flags_shown(), Some(vec![lcc_catalog::Flag::Pick, lcc_catalog::Flag::None]));
+    // the icons show the same choice, and ⌘-click on one takes it off
+    click_with(&mut h, "filter:pick", true, false);
+    assert_eq!(h.app.session.filter.flags_shown(), Some(vec![lcc_catalog::Flag::None]));
+    click_with(&mut h, "filter:reject", true, false);
+    assert_eq!(h.app.session.filter.flags_shown(), Some(vec![lcc_catalog::Flag::None, lcc_catalog::Flag::Reject]));
+    let shown = h.app.session.visible_cloned();
+    assert!(shown.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag != lcc_catalog::Flag::Pick), "{ids:?}");
+    // a plain click on an icon chooses it alone, and again clears it
+    click_with(&mut h, "filter:pick", false, false);
+    assert_eq!(h.app.session.filter.flags_shown(), Some(vec![lcc_catalog::Flag::Pick]));
+    click_with(&mut h, "filter:pick", false, false);
+    assert_eq!(h.app.session.filter.flags_shown(), None);
+    // ⇧-click runs in the column's order: Picked, Rejected
+    click_with(&mut h, "filterValue:1:1", false, false);
+    click_with(&mut h, "filterValue:1:2", false, true);
+    assert_eq!(h.app.session.filter.flags_shown(), Some(vec![lcc_catalog::Flag::Pick, lcc_catalog::Flag::Reject]));
+}
+
+#[test]
+fn cmd_click_adds_a_rating_and_the_stars_take_over_again() {
+    let (mut h, _) = multi_choice_bar("rating");
+    let (one, two) = (row_of(&mut h, "rating", "1"), row_of(&mut h, "rating", "2"));
+    click_with(&mut h, &one, false, false);
+    click_with(&mut h, &two, true, false);
+    assert_eq!(picked(&h, "rating"), ["1", "2"]);
+    let shown = h.app.session.visible_cloned();
+    assert!(!shown.is_empty() && shown.iter().all(|id| [1, 2].contains(&h.app.session.catalog.photo(*id).unwrap().rating)));
+    ok(&mut h, "ui.clickWidget", json!({"id": "filter:star4"}));
+    assert!(picked(&h, "rating").is_empty(), "a star click ends the column's several-rating choice");
+    assert_eq!(h.app.session.filter.rating, 4);
+}
+
+#[test]
+fn the_type_menu_takes_several_types_and_all_types_clears_them() {
+    let mut h = filter_bar();
+    ok(&mut h, "ui.clickWidget", json!({"id": "dropdown:filter-kind"}));
+    // rows: All types, Photos, Raw, Videos, HDR, Panoramas, HDR Panoramas, Focus Stacks
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterItem:kind:1"}));
+    assert_eq!(h.app.session.filter.kind, Some(lcc_catalog::MediaKind::Image), "one type is the single field");
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterItem:kind:2"}));
+    assert_eq!(picked(&h, "kind"), ["image", "raw"], "the menu stays open and a second pick adds");
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterItem:kind:4"}));
+    assert_eq!(picked(&h, "kind"), ["image", "raw", "hdr"], "the merged kinds join the choice");
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterItem:kind:1"}));
+    assert_eq!(picked(&h, "kind"), ["raw", "hdr"], "a chosen type is taken off");
+    ok(&mut h, "ui.clickWidget", json!({"id": "filterItem:kind:0"}));
+    assert_eq!(h.app.session.filter, lcc_catalog::Filter::default(), "All types clears the choice");
+}
+
+#[test]
+fn a_plain_click_replaces_a_camera_choice_and_cmd_click_adds() {
+    let (mut h, _) = multi_choice_bar("camera");
+    click_with(&mut h, "filterValue:1:1", false, false);
+    click_with(&mut h, "filterValue:1:2", false, false);
+    assert_eq!(picked_cameras(&h).len(), 1, "a plain click replaces the camera");
+    click_with(&mut h, "filterValue:1:1", true, false);
+    assert_eq!(picked_cameras(&h).len(), 2, "⌘-click adds one");
+}
+
+fn picked_cameras(h: &Headless) -> Vec<String> {
+    let f = &h.app.session.filter;
+    f.cameras.iter().cloned().chain(f.camera.clone()).collect()
+}
