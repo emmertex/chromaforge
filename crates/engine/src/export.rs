@@ -3243,6 +3243,10 @@ pub struct Destination {
     /// `None` for a sink with no folder of its own (the browser's downloads, measurements):
     /// the batch's own writer then writes every file.
     pub write_new: Option<NewFileWrite>,
+    /// Missing originals this export writes again on purpose: Edit In restoring its own `-Edit` copy whose file is
+    /// gone, which the import then relinks. The originals guard lets exactly these paths through (FX-185 refuses any
+    /// other missing original's path). Empty for every other export.
+    pub restores: Vec<String>,
 }
 
 /// Writes a new file ([`write_file_new`]): `Ok(false)` when the name is taken.
@@ -3252,7 +3256,7 @@ impl Destination {
     /// A destination on this computer's disk: folder `dir`, or the file `exact`, with
     /// [`write_file_new`] for the files that must be new.
     pub fn on_disk(dir: String, exact: Option<String>) -> Self {
-        Destination { dir, exact, write_new: Some(write_file_new) }
+        Destination { dir, exact, write_new: Some(write_file_new), restores: Vec::new() }
     }
 }
 
@@ -4332,9 +4336,10 @@ impl<'a> Placer<'a> {
         // `exists` looked): never replaced under Unique and Skip, see `write_new` below
         let appeared = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
         // (a name the guard would refuse, a missing original's or its sidecar's, is taken too: FX-185)
-        let busy = |main: &str| {
-            group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p) || guard.claims(std::path::Path::new(p)))
-        };
+        // a missing original this export restores on purpose is not the guard's (Destination::restores)
+        let restores = &self.to.restores;
+        let claimed = |p: &str| !restores.iter().any(|r| r == p) && guard.claims(std::path::Path::new(p));
+        let busy = |main: &str| group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p) || claimed(p));
         // the first of `stem-2`, `stem-3`… that `ok` accepts
         let next_name = |ok: &dyn Fn(&str) -> bool| {
             // keep the requested folder and basename, split as the sidecars' names are
@@ -4383,7 +4388,9 @@ impl<'a> Placer<'a> {
                 // never over an original, whatever the conflict policy or the exact path said
                 // (rechecked for the selected main file too: collision probes can outlive its early validation)
                 for f in &files {
-                    guard.check(std::path::Path::new(f))?;
+                    if !(restores.contains(f) && !exists(f)) {
+                        guard.check(std::path::Path::new(f))?;
+                    }
                 }
                 let Some(write_new) = write_new else {
                     match &e.video_file {
