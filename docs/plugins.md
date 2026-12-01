@@ -553,7 +553,11 @@ that needs features this version lacks doesn't hold its id, and keeps that error
 is listed under `failed` ("another module has this id"), and `plugin.uninstall {file}` deletes
 only that file. Removing a plug-in by its id is refused while a pixel filter module that didn't
 load sits at `<id>.wasm` (the file removing the plug-in would delete): remove that module first,
-by its file or its row in the Plug-in Manager.
+by its file or its row in the Plug-in Manager. Likewise installing a plug-in is refused while a
+pixel filter module sits at its `<id>.wasm`, or a module with another plug-in id does (the error names
+the file; nothing is written over it). When a pixel filter and a plug-in that didn't load share an
+id, `plugin.uninstall {id}` removes neither and names both files: remove one by its `file` (a pixel
+filter's module file works too).
 Plug-ins load from the first 256 modules in the folder by file name, pixel filters' modules
 counted too, and pixel filters from the first 1,000; `plugin.list` gives how many modules neither
 loaded as `skipped` (counted only, not listed one by one), and the Plug-in Manager says so.
