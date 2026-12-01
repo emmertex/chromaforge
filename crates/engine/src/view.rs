@@ -116,6 +116,28 @@ pub struct Browse {
     pub not_imported: bool,
 }
 
+/// What the library shows whose photos can be put in Custom Order (issue #1583): a regular
+/// album, or one folder of the Folders panel shown as its own photos: without the photos of the
+/// folders inside it, or holding none below it. With the photos of several folders shown there is
+/// no one order to go by. What `library.sort {key: custom}` sorts by and what a drag in the grid
+/// rearranges; see [`crate::Session::custom_order_source`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CustomOrderSource {
+    Album(AlbumId),
+    /// The folder, spelled as [`crate::Session::library_folder`] spells it.
+    Folder(String),
+}
+
+impl CustomOrderSource {
+    /// What a message calls it: "collection" or "folder".
+    pub(crate) fn noun(&self) -> &'static str {
+        match self {
+            CustomOrderSource::Album(_) => "collection",
+            CustomOrderSource::Folder(_) => "folder",
+        }
+    }
+}
+
 /// How far back Recently Added reaches from the latest import.
 pub const RECENT_DAYS: i64 = 30;
 
@@ -301,6 +323,37 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
             _ => "Merged",
         };
         add(format!("Type: {n}"), json!({"merged": Null}));
+    }
+    // several Rating, Type or Date values chosen in a Metadata column (or the Type menu): one chip, "Date: 1995 or
+    // March 1996"; its × takes that entry out of `Filter::facets` and keeps the others
+    for pk in f.facets.iter().filter(|p| matches!(p.field.as_str(), "rating" | "kind" | "year") && !p.is_empty()) {
+        let mut names: Vec<String> = pk
+            .values
+            .iter()
+            .map(|v| match (pk.field.as_str(), v.as_str()) {
+                ("rating", "0") => "Unrated".to_string(),
+                ("rating", n) => format!("{n}★"),
+                ("kind", "image") => "Photos".to_string(),
+                ("kind", "raw") => "Raw".to_string(),
+                ("kind", "video") => "Videos".to_string(),
+                ("kind", "hdr") => "HDR".to_string(),
+                ("kind", "panorama") => "Panoramas".to_string(),
+                ("kind", "hdrPanorama") => "HDR panoramas".to_string(),
+                ("kind", "focusStack") => "Focus stacks".to_string(),
+                ("year", d) => date_label(d),
+                (_, other) => other.to_string(),
+            })
+            .collect();
+        if pk.none {
+            names.push("Unknown".to_string());
+        }
+        let name = match pk.field.as_str() {
+            "rating" => "Rating =",
+            "kind" => "Type:",
+            _ => "Date:",
+        };
+        let rest: Vec<&lcc_catalog::FacetPick> = f.facets.iter().filter(|p| p.field != pk.field).collect();
+        add(format!("{name} {}", names.join(" or ")), json!({"facets": rest}));
     }
     if let Some(e) = f.edited {
         add(if e { "Edited".into() } else { "Unedited".into() }, json!({"edited": Null}));

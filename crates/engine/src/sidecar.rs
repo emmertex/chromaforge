@@ -2257,6 +2257,8 @@ mod tests {
                 .any(|w| w.code == crate::import::ImportWarningCode::CameraProfile && w.profile.as_deref() == Some("Adobe Vivid"))
         };
         // add a calibrated camera to whatever is installed (the registry is process-wide), and take it out again
+        // (under the lock: another test's save-and-restore of the registry would otherwise drop or revive this entry)
+        let _lock = crate::camera_profiles::test_library_lock();
         let dcp = std::sync::Arc::new(lcc_raw::dcp::Dcp {
             model: "LOOKTEST ONE".into(),
             name: "Adobe Vivid".into(),

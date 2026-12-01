@@ -47,7 +47,7 @@ catalog_magic        = "PHOTO-CATALOG"      # file-format magic; neutral on purp
 # The key the in-app updater checks a release's SHA256SUMS.txt.sig against (ed25519 public key, base64;
 # `cargo xtask update-key new` prints it); two while the key is being rotated. Empty: this build checks for
 # updates and links to the release, but never downloads or installs one. A fork sets its own.
-# Changing it: docs/releasing.md → Update signing key.
+# Changing it: docs/release-process.md → Update signing key.
 [updates]
 public_keys = ["PtE/NoJCHCje8yQ9XftBT1GN6aT/5TSu6URW9Vp1aaI="]
 

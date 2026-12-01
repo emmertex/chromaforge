@@ -1,8 +1,5 @@
 # Lightroom Classic catalog import
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 File → Import Lightroom or Capture One Catalog… opens `.lrcat` directly. Lightroom, Python, DNG conversion
 and a C SQLite runtime are not required. The source database is read-only, including committed
 `-wal` pages; a catalog that changes during the read is rejected when the change is
@@ -17,7 +14,7 @@ File → Open Catalog… given a Lightroom catalog folder (or an `.lrdata` / `.l
 doesn't make a library of the app there: it offers this import instead, with the catalog found
 (`crates/engine/src/lightroom_folder.rs`, issue #891), and then asks where the catalog goes as described next
 (unless the question is turned off, below).
-`<cli> --library` refuses those places too.
+`chromaforge-cli --library` refuses those places too.
 
 **Where the catalog goes.** Before the import starts, the desktop app asks where the catalog goes (issue #2672),
 unless Settings says to always merge (*Turning the question off*, below):
@@ -44,7 +41,7 @@ A session with no library on disk (in memory, e.g. after Continue Without Saving
 next to: the catalog merges into it without asking, as before.
 
 **Scripts and agents.** The app command `file.importLightroom {path?, into?, name?, location?}` (control channel,
-`<cli> mcp --connect`) chooses without the window: `into: "open"` merges, `into: "new"` creates the library
+`chromaforge-cli mcp --connect`) chooses without the window: `into: "open"` merges, `into: "new"` creates the library
 `name` (default: the catalog's name) in the folder `location` (default: the open library's parent folder; a full
 path), opens it and imports. Without `into` it shows the window (and returns `{asking: true, path, into}`, `into`
 being the choice the window opens with) or merges when the setting says so. A catalog path that doesn't exist is
@@ -54,11 +51,11 @@ open now.
 Equivalent commands:
 
 ```text
-<cli> run --library "<app> Library" library.inspectLightroom path="Lightroom Catalog.lrcat"
-<cli> run --library "<app> Library" library.importLightroom path="Lightroom Catalog.lrcat"
+chromaforge-cli run --library "Chromaforge Library" library.inspectLightroom path="Lightroom Catalog.lrcat"
+chromaforge-cli run --library "Chromaforge Library" library.importLightroom path="Lightroom Catalog.lrcat"
 ```
 
-The import itself (`library.importLightroom`, `<cli> run`) adds records to the currently open
+The import itself (`library.importLightroom`, `chromaforge-cli run`) adds records to the currently open
 library; only the desktop window above can make a new library for it first. The desktop result stays open until dismissed and
 shows the destination library, the number of records added, missing originals and warnings.
 **Show in Library** opens All Photos, clears filters and selects an imported record. Errors stay
@@ -104,7 +101,9 @@ image id with its reason, `missingFile`, `missingFolder`, `missingRoot`, `incomp
 `masterSkipped`), also in `library.inspectLightroom`, and the desktop result window says how many in the UI language.
 Virtual copies count as added records too; reimport reports zero additions when all
 records already exist. Existing
-edits are preserved by default; `updateExisting=true` explicitly replaces them. Settings read from an
+edits are preserved by default; `updateExisting=true` explicitly replaces them. Ratings, flags and colour labels are
+not edits in this sense: importing a catalog again takes them from the catalog again, replacing changes made in
+Chromaforge since the first import. Settings read from an
 original's own XMP (embedded or a sidecar) while the import adds it, or while it was browsed, are not
 existing edits: a photo the import adds, or a Local one unchanged since browsing, takes the
 catalog's settings, history and snapshots, and a setting the catalog leaves out (Lightroom omits
@@ -174,7 +173,7 @@ charged as it is kept against one memory budget for the whole read, three quarte
 free when the import starts (half the computer's memory when that can't be told, never less than
 1 GiB). A catalog that needs more stops with an error saying how much was read and what the limit
 was, and nothing is imported; it is never skipped table by table, so no photo comes in without what
-a table holds. `<PREFIX>_LIGHTROOM_IMPORT_MEMORY=<GiB>` sets the budget instead (more on a computer
+a table holds. `CHROMAFORGE_LIGHTROOM_IMPORT_MEMORY=<GiB>` sets the budget instead (more on a computer
 whose other apps can wait, less to keep room for them). Of each `AgLibraryFile` row only its folder
 and file name are kept, and of `Adobe_AdditionalMetadata` only the XMP packet, which each photo then
 takes over rather than copies. The import is committed and saved 20,000 changes at a time and the parts fold into one undo step, so the session never holds a second copy of the whole import waiting to be saved; a failure takes every part back. If the app stops partway (a crash, power loss), the parts already saved stay in the library and importing the catalog again adds the rest, though virtual copies saved before the stop may come in twice, because the import index is written when the import ends. These bounds limit work and decoded data: a catalog within the
@@ -332,7 +331,8 @@ Capture One 16.9.0 on Windows (catalog format 160906).
   camera's clock, no offset), camera make, model and lens from the catalog; a file that is there keeps its own.
   Capture One's stand-ins for a file without a camera ("Tiff File", "Jpeg File") are no camera.
 - **Ratings and colour tags** (`ZVARIANTMETADATA`): red, yellow, green, blue and purple become labels; orange and
-  pink have no label here and come in without one, with a warning.
+  pink have no label here and come in without one, with a warning. Importing the catalog again takes ratings, flags and
+  colour labels from the catalog again, replacing changes made in Chromaforge since the first import.
 - **Keywords:** `ZCONTENT_KEYWORDS` lists each keyword as its full path with an order suffix
   (`Animals|Birds|Owls||4`) and the parents of an assigned keyword as entries of their own; the parents are
   dropped, as the path implies them.
@@ -345,7 +345,13 @@ Capture One 16.9.0 on Windows (catalog format 160906).
   *style* layers what applied styles set, the *default* layer the camera's defaults. A setting is the variant's when
   the adjustment layer (else a style) sets it to something other than the default. Imported so far, on top of the
   photo's camera defaults:
-  - **Exposure** (`ZEXPOSURE`, EV).
+  - **Exposure** (`ZEXPOSURE`, EV): the variant's effective value (the adjustment layer's, else a style's, else the
+    camera default layer's), written when it differs from 0 by more than 0.001 EV (finer than the slider's step, so
+    float noise left by a reset doesn't count as an edit). A raw's exposure is taken as it is. On a rendered file (TIFF,
+    JPEG, …) Capture One's exposure acts on the file's encoded values, so it is multiplied by 1.17 (measured against
+    Capture One's exports; the best factor was 1.14 to 1.21 over the range) and held to the app's range of ±5 EV. Above
+    +0.5 EV Capture One's highlight shoulder is not reproduced, so the result is approximate: the result window counts
+    those rendered files. (On a raw the remaining difference is small and not reported.)
   - **Orientation and straighten** (`ZROTATION`): the whole turn in degrees, clockwise as shown, including the
     camera's own orientation (the default layer's value, which the file's orientation already shows). The quarter
     turns beyond the camera's become the photo's orientation, the rest (±45°) the straighten angle.
@@ -358,22 +364,83 @@ Capture One 16.9.0 on Windows (catalog format 160906).
     relative scale (no matrices for its camera) gets the same change through that scale, which on those cameras
     only approximates Capture One's (the result window says so, with the photo count); a rendered file's white
     balance is not imported.
-  - **Tone and clarity**: `ZCONTRAST`, `ZBRIGHTNESS`, `ZSATURATION` (Capture One's ±50, doubled onto the app's
-    sliders), High Dynamic Range (`ZHIGHLIGHTRECOVERY` / `ZWHITERECOVERY` pull Highlights / Whites down,
-    `ZSHADOWRECOVERY` / `ZBLACKRECOVERY` lift Shadows / Blacks), `ZCLARITY` → Clarity, `ZCLARITYSTRUCTURE` → Texture
-    (the clarity method has no equivalent and is reported).
+  - **Brightness** (`ZBRIGHTNESS`, −50..50, often fractional) → Brightness doubled, not rounded: the app's slider has
+    Capture One's effect on twice the range (checked against Capture One's exports to 0.2 of an 8-bit level).
+  - **Highlight, Shadow** (`ZHIGHLIGHTRECOVERY`, `ZSHADOWRECOVERY`, −100..100, the sliders' own numbers; the variant's
+    effective value, as for Brightness). A *negative* Highlight → Highlights one to one; the result window counts these
+    photos as approximate (strong values stay lighter than in Capture One in very bright areas). A *negative* Shadow →
+    Shadows times 1.2, held to −100, with no warning. A *positive* Shadow → Shadows times 2, held to 100: Capture One's
+    reaches about twice as far as the app's slider, so strong lifts (from +50 up) are held at the app's limit and stay
+    darker than in Capture One; the result window counts these photos as approximate. A positive Highlight is not
+    imported (Capture One's reaches further than the app's slider can follow); the window names it ("Highlight
+    (positive values)") with its photo count.
+  - **Saturation** (`ZSATURATION`, −100..100). A *negative* value → Saturation one to one (a rendered file is counted as
+    approximate: the most saturated colours don't darken as much as in Capture One). A *positive* value on a raw →
+    Vibrance, because Capture One's positive Saturation leaves strongly saturated colours alone and lifts the rest, as
+    Vibrance does and Saturation does not: +25 → 45, +50 → 80, +100 → 100, linear between these and from 0 at 0. That is
+    approximate (the result window counts the photos): skin tones stay less saturated than in Capture One, and strongly
+    saturated colours are boosted a little less. A positive value on a rendered file is not imported and is named with
+    its photo count. Capture One and the app both apply Saturation before Brightness, Levels and the curve, so
+    combinations keep Capture One's order.
+  - Not imported yet, named in the result window: Contrast (Capture One's curve pivots around a much darker level than
+    the app's, so no factor reproduces it), White and Black (they act locally in Capture One, per pixel in the app),
+    Clarity and Structure, and the settings listed at the end of this section.
   - **Curves** (`ZGRADATIONCURVE`, `…RED`, `…GREEN`, `…BLUE`, `x,y;x,y;…` in 0..1 or 0..255) → the Tone Curve's
     point curves; the luma curve (`…Y`) is reported.
-  - **Levels** (`ZLEVELSSHADOW`, `ZLEVELSHIGHLIGHT`, `ZLEVELSTARGETSHADOW`, `ZLEVELSTARGETHIGHLIGHT`, `ZMIDTONE`; one
-    value or `rgb;r;g;b`, 0..1 or 0..255, the midtone as the marker's place between the points) → Levels per channel.
+  - **Levels** (`ZLEVELSSHADOW` and `ZLEVELSHIGHLIGHT`: the black and white points; `ZLEVELSTARGETSHADOW` and
+    `ZLEVELSTARGETHIGHLIGHT`: the output levels; `ZMIDTONE`): each is four numbers, `red;green;blue;master`, the points
+    in 0..1 of the 0..255 scale and the midtone as the tool's own signed value (−1..1, 0 neutral). They become the
+    Levels of the red, green and blue channels and of the master. The values are stored to three decimals and
+    Capture One renders a reopened catalog from them, so they are read as stored, not rounded to whole levels; a
+    black point above the white point (an inverted channel) is kept. Output levels count while `ZLEVELSTARGETENABLE`
+    isn't 0. Brightness and Levels are the variant's *effective* value (the adjustment layer's, else a style's, else the
+    camera default layer's, since Capture One can save them as camera defaults) and are written when they differ from
+    neutral by more than float noise (under 0.001 for Brightness, 0.0001 for each Levels value). Levels on a local
+    adjustment layer are named in the result window ("Levels (local adjustments)"); the Levels tool keeps its black and
+    white points at least 2 levels apart, and the window says how many photos had them closer.
   - A value that doesn't read as described (wrong count, out of range, not a number) is reported, never guessed.
-  - The ICC profile choice is left out on purpose: photos get the app's camera colour.
+  - **Film curve** (`ZFILMCURVE`, the variant's effective value, raw files only): the catalog holds a file name
+    (`<Camera>-Auto.fcrv`); the import uses only that name. Its stem names a base curve file in the app's own format:
+    `<Camera>-Auto.fcrv` becomes the base curve `base:<Camera>-Auto`. Curve files are user-provided, in the base curve
+    folder; nothing is bundled, and no file of Capture One's is read. A photo that gets a curve is also set to the
+    app's own colour (Built-in), and its white balance is converted for that colour, through the camera database alone
+    (a camera profile of the user's, which would otherwise be that camera's default, is not used for these photos).
+    The import checks that the curve
+    file is installed (it scans the folder once more when a missing curve's file is there): a curve whose file isn't
+    installed sets no id, the photo keeps the default base tone and colour, and the result window names the missing
+    curves with the photo count. After adding the file, import the catalog again: photos with nothing else imported
+    (only the camera's own curve) pick the curve up; photos that got other Capture One settings count as edited and keep
+    theirs. To give them the curve, import into a new library with the file in place.
+    The camera's own curve is what Capture One gives an unedited raw, so it is not an edit: the curve, the app's colour
+    and the as-shot white balance are the photo's baseline (Reset returns to them), and a photo with nothing else
+    imported stays unedited. A curve the variant chose itself goes on top of that baseline (the camera's own curve, when
+    it is installed) as an edit, and so does any other imported setting (a non-as-shot white balance, Exposure,
+    Brightness, Levels, …). A rendered file has no base tone, so its film curve is not imported. A record made from the
+    catalog alone counts as a raw when the variant has a camera model and a film curve that is not a rendered format's,
+    whatever its extension; a photo with a film curve that the app does not develop as a raw (a file it cannot develop
+    yet, or one that could not be read) gets no curve or colour and is counted on its own line of the result window. A
+    value that is not a file name is reported ("base curve: values could not be read") and sets no curve.
+  - **Variants:** an image's first variant is its photo, each further variant a virtual copy ("Variant N") of it. Every
+    variant has settings, rating, colour label and keywords of its own, and a copy starts from the camera's defaults
+    (with the camera's own curve and the app's colour as its baseline, like any photo), never from its master's edits,
+    edit date, history or keywords; only its own variant's settings go on top. Catalog images that point to the same
+    original file share that file's one record: the record keeps the settings of the last of them, and the result window
+    counts the others.
+  - **XMP sidecars and embedded XMP are not read** by a Capture One import, in the window or by any other way of
+    importing (script, CLI, MCP): the catalog is the only source of the photo's settings, rating, flag, label, keywords
+    and metadata, so nothing a sidecar says, another editor's settings included, reaches an imported photo. (A Lightroom
+    import reads them first and puts the catalog's values over them.)
+  - The rest of the ICC profile choice is left out on purpose: photos get the app's camera colour.
 
   Every other setting a photo uses is named in the result window, by Capture One tool (Color Editor, Dehaze, Luma
   curve, LCC, Local adjustment layers, …, with how many photos use it), and per photo in the report's
-  `unmapped`. A photo is dated at Capture One's last settings change (`ZSETTINGSMODIFICATIONDATE`).
+  `unmapped`. **Edit date:** a Capture One catalog keeps no edit date per variant that the catalogs checked fill in
+  (`ZSETTINGSMODIFICATIONDATE` and the variant's metadata dates are empty; the image's import date is not an edit date),
+  so a photo that gets settings from the catalog is dated at the import, one without keeps any edit date it already had,
+  and the result window says nothing about it (a date the column does hold is used). Lightroom keeps a touch time for
+  every image, and its catalogs report the images where it is missing or not a date.
 
-  Checked against Capture One's own exports of the same raws (`<cli> compare`, aligned, 1000 px renders; 12 photos
+  Checked against Capture One's own exports of the same raws (`chromaforge-cli compare`, aligned, 1000 px renders; 12 photos
   for geometry, 8 for white balance): straightened and turned photos (−18.9° to +2.4°, camera portraits at +2° and
   +13.9°, user quarter and half turns) aligned at 0.968–1.003 scale, 10 of 12 with no shift and 2 within 6 px of
   512. White balance is an approximation. With the app's standard colour (no camera profile installed) it lowered
@@ -383,6 +450,24 @@ Capture One 16.9.0 on Windows (catalog format 160906).
   photos went from 5.6–10.4 to 1.9–5.0. The rest of the difference includes settings not imported yet and the
   camera colour. A camera that gets an entry in the camera database moves to the Kelvin scale; the import reads
   the same database, so it follows.
+  - **How the tone mappings were decided, and what is left.** Each slider was measured on Capture One's own exports of
+    raws, one slider per export from a fresh variant, against what the app renders with exactly what the import gives
+    the photo plus that one slider, as a change from each image's own baseline (so the two renderers' baseline colour
+    gap drops out), on luminance masks. A rule fixed in advance decided each slider and sign: a mapping that stays
+    within 4 levels (rms, 8-bit) and ΔE00 3 on every measured raw imports without a warning; one that fails that but
+    halves the "not imported" error on every raw and is never worse on any mask imports as approximate with a
+    result-window line; anything else is reported only. Two outcomes are decisions that depart from the rule: a
+    positive Saturation on a raw is imported as Vibrance by a table (it halves the error on the real scenes but not on
+    the colour chart, where skin tones are worst, because the app's Vibrance protects them and Capture One's
+    Saturation does not), and a positive Shadow is imported at twice its value held to 100 (at +100 it misses the
+    halving). Contrast stays not imported by decision: Capture One's curve pivots near sRGB 87, the app's near 118.
+  - **Known limits and follow-ups.** Raw Exposure has no highlight shoulder like Capture One's (above about +1 EV the
+    highlights differ; the value itself is carried over). Positive Highlight, White, Black, Clarity and Structure are
+    not imported (not reproducible or not measured). Possible later: skin protection in Vibrance as an option; a
+    negative Saturation that darkens the most saturated colours; a second positive-Shadow point below +50. A re-import
+    cannot give a curve added later to photos that got other settings, because the import cannot tell its own earlier
+    settings from the user's; storing a fingerprint of what the import wrote on the photo (a catalog format change)
+    would allow a safe rebuild.
 - The import's activity row, messages, result window, destination window and undo step say Capture One.
 
 ## Historical local validation

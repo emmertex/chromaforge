@@ -113,7 +113,7 @@ Roughness 100 is coarser (1.45× the radius), irregular and 1.37× stronger.
 Seven settings exported from Lightroom Classic 15.1.1 (process version 15.4) as full-size JPEGs of
 a 6000 × 4000 chart of flat grey steps (39, 63, 118, 179, 231 of 255), measured on the luminance of
 each step (900 × 3400 px): the standard deviation in 8-bit levels, and the lag (px) at which the
-autocorrelation (mean of horizontal and vertical) falls to ½. "Ours" is `<cli> render` of
+autocorrelation (mean of horizontal and vertical) falls to ½. "Ours" is `chromaforge-cli render` of
 the same chart (CPU), measured the same way; "before" is the grain before this calibration.
 
 | Amount / Size / Roughness | Lightroom Classic: sd at 39 · 63 · 118 · 179 · 231; width | Ours | Before |
@@ -170,7 +170,7 @@ own settings; Camera Raw has no equivalents.
 
 ## Performance
 
-- **GPU** (Chromaforge, 2026-11-03, 6000 × 4000 grey ramp, `<PREFIX>_PROFILE=1`, `gpu finish + readback`;
+- **GPU** (Chromaforge, 2026-11-03, 6000 × 4000 grey ramp, `CHROMAFORGE_PROFILE=1`, `gpu finish + readback`;
   the same machine's CPU finish in brackets): no grain 28 ms; Amount 50 at defaults 397 ms (CPU 1312 ms);
   Size 0 165 ms; Roughness 0 619 ms; Size 100 323 ms; Color 50 1774 ms. At 1900 px (the loupe): defaults
   11 ms (CPU 99 ms), Size 0 48 ms, Roughness 0 38 ms, Size 100 83 ms, Color 50 34 ms. Whole renders at
@@ -178,7 +178,7 @@ own settings; Camera Raw has no equivalents.
   100 in the loupe (≈ 105 ms) and Color 50 on a 24 MP export (≈ 1.8 s) are over them.
 - **CPU:** works on bands of 8 output rows. Each clump is generated once per band and its grains
   are splatted onto the pixels they reach (`band_matches_per_pixel` checks the result equals the
-  per-pixel evaluation). The finish stage (`<PREFIX>_PROFILE=1`) of a `<cli> render`
+  per-pixel evaluation). The finish stage (`CHROMAFORGE_PROFILE=1`) of a `chromaforge-cli render`
   of the 24 MP chart on 32 threads, fastest of three, the same build settings, before the
   Lightroom Classic calibration (`765142bac`) and after:
 

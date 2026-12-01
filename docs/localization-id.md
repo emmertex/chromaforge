@@ -1,9 +1,9 @@
-# <app> in Indonesian
+# Chromaforge in Indonesian
 
 Choose **Edit → Language → Bahasa Indonesia** or **Settings → General → Language**. The choice applies
 at once and is saved for the next launch (`language: "id"` in `ui.json`); the control command is
-`app.language.indonesian`. `<PREFIX>_LANGUAGE` selects it for headless runs and accepts `id`, `id-ID`
-and `id_ID.UTF-8`; the saved value is always `id`. <app> does not follow the system language, for
+`app.language.indonesian`. `CHROMAFORGE_LANGUAGE` selects it for headless runs and accepts `id`, `id-ID`
+and `id_ID.UTF-8`; the saved value is always `id`. Chromaforge does not follow the system language, for
 Indonesian as for every other language.
 
 The Indonesian catalogs cover every plain and formats message the other catalogs have (2,258 + 297),

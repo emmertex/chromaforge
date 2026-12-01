@@ -95,6 +95,16 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
         if app.session.catalog.is_vignetting_reference(id) {
             badges.push(("vignettingReference", Icon::Radial, crate::i18n::tr("Vignetting reference").to_string(), Color32::WHITE));
         }
+        // the companion JPEG kept beside this raw (issue #1692): one photo per pair; the Info
+        // panel names the file
+        if p.companion_jpeg.is_some() {
+            badges.push((
+                "companion",
+                Icon::Photos,
+                crate::i18n::tr("Has a companion JPEG (click to open the Info panel)").to_string(),
+                Color32::WHITE,
+            ));
+        }
     }
     if app.session.source == lcc_engine::LibrarySource::Folder && p.in_library() {
         badges.push(("inLibrary", Icon::Check, crate::i18n::tr("In catalog").to_string(), Color32::WHITE));
@@ -135,6 +145,7 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
             let panel = match key {
                 "keywords" => Some("panel.keywords"),
                 "metadataConflict" => Some("panel.info"),
+                "companion" => Some("panel.info"),
                 "cropped" => Some("panel.crop"),
                 _ => None,
             };

@@ -1,6 +1,7 @@
 //! Modal dialogs (new album, rename, create preset, choose settings to copy, export, about, shortcuts).
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use lcc_develop::{ControlSpec, Section, SettingsGroup, SettingsPick, Track};
 use serde_json::json;
 
@@ -638,7 +639,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     ("rescan", "Rescan and Merge"),
                                     ("reset", "Reset All Face Data"),
                                 ] {
-                                    let r = ui.selectable_value(mode, value.to_string(), crate::i18n::tr(label));
+                                    let r = ui.pick_value(mode, value.to_string(), crate::i18n::tr(label));
                                     crate::widgets::register(ui.ctx(), format!("faceMaintenance:mode:{value}"), r.rect);
                                 }
                             });
@@ -968,8 +969,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     });
                 }
                 Dialog::SmartRules { id, name, rules, .. } => {
-                    let r = crate::widgets::named(ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::tr("Name")).desired_width(f32::INFINITY)), crate::i18n::tr("Name"));
-                    crate::widgets::register(ui.ctx(), "field:smartName", r.rect);
+                    confirm_field(ui, crate::text_field::TextField::singleline("field:smartName", name).hint(crate::i18n::tr("Name")).width(f32::INFINITY));
                     ui.add_space(6.0);
                     // the folder an album made from a folder view carries is not in the editor, but it counts
                     let folder = id.and_then(|id| app.session.catalog.album(lcc_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref().and_then(|f| f.library_folder.clone()));
@@ -1022,8 +1022,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let params = match mode.as_str() {
                         "set" => {
                             field(ui, "New time", |ui| {
-                                let r = ui.add(egui::TextEdit::singleline(time).hint_text("2026-09-30 14:05:00 · 1983-04 · 1983").desired_width(f32::INFINITY));
-                                crate::widgets::register(ui.ctx(), "field:captureTime", r.rect);
+                                confirm_field(ui, crate::text_field::TextField::singleline("field:captureTime", time).hint("2026-09-30 14:05:00 · 1983-04 · 1983").label(crate::i18n::tr("New time")).width(f32::INFINITY));
                             });
                             // several photos: give them all this time, rather than move them by the active photo's change
                             if n > 1 {
@@ -1128,13 +1127,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         field(ui, &colour, |ui| {
                             let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                             ui.painter().circle_filled(r.center(), 6.0, crate::panels::grid::label_color(*l));
-                            let te = crate::widgets::named(ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::tr(&colour)).desired_width(f32::INFINITY)), crate::i18n::tr(&colour));
-                            crate::widgets::register(ui.ctx(), format!("field:labelName-{}", colour.to_lowercase()), te.rect);
+                            let widget = format!("field:labelName-{}", colour.to_lowercase());
+                            confirm_field(ui, crate::text_field::TextField::singleline(&widget, name).hint(crate::i18n::tr(&colour)).label(crate::i18n::tr(&colour)).width(f32::INFINITY));
                         });
                     }
                     field(ui, "Save as set", |ui| {
-                        let te = crate::widgets::named(ui.add(egui::TextEdit::singleline(save_as).hint_text(crate::i18n::tr("Optional name")).desired_width(f32::INFINITY)), crate::i18n::tr("Save as set"));
-                        crate::widgets::register(ui.ctx(), "field:labelSetName", te.rect);
+                        confirm_field(ui, crate::text_field::TextField::singleline("field:labelSetName", save_as).hint(crate::i18n::tr("Optional name")).label(crate::i18n::tr("Save as set")).width(f32::INFINITY));
                     });
                     crate::dialog_frame::note(ui,
                         egui::RichText::new(crate::i18n::tr("Names appear in the label menu, the filter bar and the Info panel, and are written to XMP. Empty = the colour's name."))
@@ -1149,12 +1147,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Dialog::Rename { template, start, texts } => {
                     let n = app.session.selected().len();
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
-                    let template_id = egui::Id::new("rename-template");
+                    let template_id = crate::text_field::id("field:renameTemplate");
                     let tags_open = field(ui, "Template", |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let w = crate::import::tag_field_width(ui);
-                        let r = crate::widgets::named(ui.add(egui::TextEdit::singleline(template).id(template_id).hint_text("{name}").desired_width(w)), crate::i18n::tr("Template"));
-                        crate::widgets::register(ui.ctx(), "field:renameTemplate", r.rect);
+                        confirm_field(ui, crate::text_field::TextField::singleline("field:renameTemplate", template).hint("{name}").label(crate::i18n::tr("Template")).width(w));
                         crate::import::tag_toggle(ui, "renameTemplate")
                     });
                     if tags_open {
@@ -1280,7 +1277,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 Dialog::CreatePreset { name, group, groups } => {
                     field(ui, "Preset name", |ui| {
-                        crate::widgets::named(ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::tr("Preset name")).desired_width(f32::INFINITY)), crate::i18n::tr("Preset name"));
+                        confirm_field(ui, crate::text_field::TextField::singleline("field:presetName", name).hint(crate::i18n::tr("Preset name")).width(f32::INFINITY));
                     });
                     // the user's groups in a list, and New Group… for a name typed in (LR-PRE-CREATE)
                     let mut known_groups: Vec<String> =
@@ -1294,16 +1291,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let typing = !known_groups.iter().any(|g| g == group.trim());
                     field(ui, "Group", |ui| {
                         if typing {
-                            let r = ui.add(egui::TextEdit::singleline(group).hint_text(crate::i18n::tr("New group name")).desired_width(f32::INFINITY));
-                            crate::widgets::register(ui.ctx(), "field:presetNewGroup", r.rect);
-                            crate::widgets::named(r, crate::i18n::tr("Group"));
+                            confirm_field(ui, crate::text_field::TextField::singleline("field:presetNewGroup", group).hint(crate::i18n::tr("New group name")).label(crate::i18n::tr("Group")).width(f32::INFINITY));
                         } else {
                             let combo = egui::ComboBox::from_id_salt("presetGroupCombo").selected_text(group.as_str()).width(ui.available_width()).show_ui(ui, |ui| {
                                 for g in &known_groups {
-                                    ui.selectable_value(group, g.clone(), g.as_str());
+                                    ui.pick_value(group, g.clone(), g.as_str());
                                 }
                                 ui.separator();
-                                if ui.selectable_label(false, crate::i18n::tr("New Group…")).clicked() {
+                                if ui.pick_label(false, crate::i18n::tr("New Group…")).clicked() {
                                     group.clear();
                                 }
                             });
@@ -1330,8 +1325,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         });
                     }
                     field(ui, "Folder name", |ui| {
-                        let r = ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::tr("Folder name")).desired_width(f32::INFINITY));
-                        crate::widgets::named(r, crate::i18n::tr("Folder name"));
+                        confirm_field(ui, crate::text_field::TextField::singleline("field:presetFolderName", name).hint(crate::i18n::tr("Folder name")).width(f32::INFINITY));
                     });
                 }
                 Dialog::CopySettings { groups, masks_off } => {
@@ -1383,9 +1377,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let n = app.session.selected().len();
                     ui.label(crate::i18n::tr_format!("{n} selected photos · {pages} pages", n = n, pages = n.div_ceil(options.columns * options.rows)));
                     field(ui, "Paper", |ui| {
-                        crate::widgets::combo_box("contactSheetPaper").selected_text(&options.paper).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut options.paper, "a4".into(), "A4");
-                            ui.selectable_value(&mut options.paper, "letter".into(), crate::i18n::tr("Letter"));
+                        let shown = if options.paper == "letter" { crate::i18n::tr("Letter") } else { "A4" };
+                        crate::widgets::combo_box("contactSheetPaper").selected_text(shown).show_ui(ui, |ui| {
+                            ui.pick_value(&mut options.paper, "a4".into(), "A4");
+                            ui.pick_value(&mut options.paper, "letter".into(), crate::i18n::tr("Letter"));
                         });
                     });
                     crate::dialog_frame::checkbox(ui, &mut options.landscape, crate::i18n::tr("Landscape"));
@@ -1412,7 +1407,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         let shown = crate::timelapse_ui::SIZES.iter().find(|s| s.0 == size.as_str()).map_or(size.as_str(), |s| s.1).to_string();
                         let c = egui::ComboBox::from_id_salt("timelapseSize").selected_text(shown).show_ui(ui, |ui| {
                             for (v, l) in crate::timelapse_ui::SIZES {
-                                ui.selectable_value(size, v.to_string(), *l);
+                                ui.pick_value(size, v.to_string(), *l);
                             }
                         });
                         crate::widgets::register(ui.ctx(), "combo:timelapseSize", c.response.rect);
@@ -1784,7 +1779,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             for (p, b) in app.session.all_export_presets() {
                                 let o = lcc_engine::export::ExportOptions::from_json(&p.params);
                                 if let Some(w) = o.watermark
-                                    && ui.selectable_label(preset_name == &p.name, crate::i18n::builtin_label(&p.name, b)).clicked()
+                                    && ui.pick_label(preset_name == &p.name, crate::i18n::builtin_label(&p.name, b)).clicked()
                                 {
                                     chosen_wm = Some(w);
                                     chosen_name = Some(p.name);
@@ -1818,7 +1813,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                 {
                                     wm.image = f;
                                 }
-                                crate::widgets::named(ui.add(egui::TextEdit::singleline(&mut wm.image).hint_text("logo.png").desired_width(ui.available_width())), crate::i18n::tr("Image"));
+                                confirm_field(ui, crate::text_field::TextField::singleline("field:watermarkImage", &mut wm.image).hint("logo.png").label(crate::i18n::tr("Image")).width(ui.available_width()));
                             });
                         });
                         let mut width = wm.image_width as f64 * 100.0;
@@ -1828,7 +1823,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     } else {
                         choices(ui, app.ui.language.tr("Text direction"), "watermarkDialogOrientation", &[(false, app.ui.language.tr("Horizontal text")), (true, app.ui.language.tr("Vertical text"))], &mut wm.vertical);
                         field(ui, "Text", |ui| {
-                            crate::widgets::named(ui.add(egui::TextEdit::multiline(&mut wm.text).desired_rows(2).hint_text(crate::i18n::tr("© Your Name")).desired_width(f32::INFINITY)), crate::i18n::tr("Text"))
+                            let r = crate::widgets::named(ui.add(egui::TextEdit::multiline(&mut wm.text).desired_rows(2).hint_text(crate::i18n::tr("© Your Name")).desired_width(f32::INFINITY)), crate::i18n::tr("Text"));
+                            crate::widgets::register(ui.ctx(), "field:watermarkText", r.rect);
+                            r
                         });
                     }
                     // a 3 × 3 grid laid out like the corners, edges and centre it picks (ids as before:
@@ -2068,6 +2065,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             && !matches!(&dlg, Dialog::SmartRules { id, rules, .. } if !rules.check_for(&app.session.catalog, id.map(lcc_catalog::AlbumId)).is_empty())
                             // a camera profile waits for its chart photos and their corners
                             && !matches!(&dlg, Dialog::ChartProfile { opts } if !crate::chart_profile::can_build(app, opts)));
+                // Return in a field of a dialog with several: the same as its button, when it's enabled
+                if !informational && can_confirm && field_returned(ctx) {
+                    confirm = true;
+                }
                 let primary = !informational && can_confirm && confirm_style(&dlg) == ConfirmStyle::Primary;
                 use crate::button::{Button, Kind};
                 // (each kind of dialog its own buttons: the keyboard's place doesn't carry from a
@@ -3480,9 +3481,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let roomy = screen.width() >= crate::settings_screen::ROOMY;
-    let mut cancel = !egui::Popup::is_any_open(ctx)
-        && !ctx.egui_wants_keyboard_input()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let mut cancel = crate::dialog_frame::esc_closes(false, app.text_focus, ctx);
     let mut go = false;
     let n = export_targets(app).len().max(1);
     // last frame's section tops, for the rail's highlight
@@ -3688,7 +3687,10 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
         app.ui.dialog = None;
         return;
     }
-    if go && let Some(dlg) = now {
+    // Return in one of the settings' text fields presses Export too
+    if (go || field_returned(ctx))
+        && let Some(dlg) = now
+    {
         match confirm_dialog(app, &dlg) {
             Ok(_) => {
                 if app.ui.dialog.as_ref() == Some(&dlg) {
@@ -3734,7 +3736,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                         ui.separator();
                     }
                     builtin = b;
-                    if ui.selectable_label(cur_picked.eq_ignore_ascii_case(&p.name), crate::i18n::builtin_label(&p.name, b)).clicked() {
+                    if ui.pick_label(cur_picked.eq_ignore_ascii_case(&p.name), crate::i18n::builtin_label(&p.name, b)).clicked() {
                         chosen = Some(p.name);
                     }
                 }
@@ -3774,7 +3776,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                     .selected_text(label_of(&PLACES, opts.destination_mode))
                     .show_ui(ui, |ui| {
                         for (m, l) in PLACES {
-                            ui.selectable_value(&mut opts.destination_mode, m, crate::i18n::tr(l));
+                            ui.pick_value(&mut opts.destination_mode, m, crate::i18n::tr(l));
                         }
                     });
                 crate::widgets::register(ui.ctx(), "combo:exportDestinationMode", c.response.rect);
@@ -3799,7 +3801,12 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                                 *dir = d;
                             }
                         }
-                        crate::widgets::named(ui.add(egui::TextEdit::singleline(dir).desired_width(ui.available_width())), crate::i18n::tr("Folder"));
+                        confirm_field(
+                            ui,
+                            crate::text_field::TextField::singleline("field:exportFolder", dir)
+                                .label(crate::i18n::tr("Folder"))
+                                .width(ui.available_width()),
+                        );
                     });
                 });
             }
@@ -3809,10 +3816,14 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             D::SameAsOriginal => {}
         }
         field(ui, "Subfolder", |ui| {
-            crate::widgets::named(
-                ui.add(egui::TextEdit::singleline(&mut opts.subfolder).hint_text(crate::i18n::tr("none")).desired_width(f32::INFINITY)),
-                crate::i18n::tr("Subfolder"),
+            confirm_field(
+                ui,
+                crate::text_field::TextField::singleline("field:exportSubfolder", &mut opts.subfolder)
+                    .hint(crate::i18n::tr("none"))
+                    .label(crate::i18n::tr("Subfolder"))
+                    .width(f32::INFINITY),
             )
+            .response
         });
         choices(
             ui,
@@ -3832,7 +3843,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         field(ui, "Template", |ui| {
             egui::ComboBox::from_id_salt("exportNamingTemplate").selected_text(crate::i18n::tr(current)).show_ui(ui, |ui| {
                 for (t, l) in EXPORT_NAMING_TEMPLATES {
-                    if ui.selectable_label(opts.naming == *t, crate::i18n::tr(l)).clicked() {
+                    if ui.pick_label(opts.naming == *t, crate::i18n::tr(l)).clicked() {
                         opts.naming = (*t).to_string();
                     }
                 }
@@ -3840,24 +3851,25 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         });
         if opts.naming.contains("{custom}") {
             field(ui, "Custom text", |ui| {
-                crate::widgets::named(
-                    ui.add(egui::TextEdit::singleline(&mut opts.custom_text).desired_width(f32::INFINITY)),
-                    crate::i18n::tr("Custom text"),
+                confirm_field(
+                    ui,
+                    crate::text_field::TextField::singleline("field:exportCustomText", &mut opts.custom_text)
+                        .label(crate::i18n::tr("Custom text"))
+                        .width(f32::INFINITY),
                 )
+                .response
             });
         }
-        let naming_id = egui::Id::new("export-naming");
+        let naming_id = crate::text_field::id("field:exportNaming");
         let tags_open = field(ui, "File name", |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let w = crate::import::tag_field_width(ui);
-            crate::widgets::named(
-                ui.add(
-                    egui::TextEdit::singleline(&mut opts.naming)
-                        .id(naming_id)
-                        .hint_text("{name}-{seq}  ·  {date}  ·  {title}  ·  {folder}")
-                        .desired_width(w),
-                ),
-                crate::i18n::tr("File name"),
+            confirm_field(
+                ui,
+                crate::text_field::TextField::singleline("field:exportNaming", &mut opts.naming)
+                    .hint("{name}-{seq}  ·  {date}  ·  {title}  ·  {folder}")
+                    .label(crate::i18n::tr("File name"))
+                    .width(w),
             );
             crate::import::tag_toggle(ui, "exportNaming")
         });
@@ -4257,9 +4269,12 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                             {
                                 wm.image = f;
                             }
-                            crate::widgets::named(
-                                ui.add(egui::TextEdit::singleline(&mut wm.image).hint_text("logo.png").desired_width(ui.available_width())),
-                                crate::i18n::tr("Image"),
+                            confirm_field(
+                                ui,
+                                crate::text_field::TextField::singleline("field:exportWatermarkImage", &mut wm.image)
+                                    .hint("logo.png")
+                                    .label(crate::i18n::tr("Image"))
+                                    .width(ui.available_width()),
                             );
                         });
                     });
@@ -4345,12 +4360,14 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                 crate::widgets::register(ui.ctx(), "exportAddToPhotos", r.rect);
                 if opts.add_to_photos {
                     field(ui, "Collection", |ui| {
-                        crate::widgets::named(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut opts.photos_album).hint_text(crate::i18n::tr("none")).desired_width(f32::INFINITY),
-                            ),
-                            crate::i18n::tr("Collection"),
+                        confirm_field(
+                            ui,
+                            crate::text_field::TextField::singleline("field:exportPhotosAlbum", &mut opts.photos_album)
+                                .hint(crate::i18n::tr("none"))
+                                .label(crate::i18n::tr("Collection"))
+                                .width(f32::INFINITY),
                         )
+                        .response
                     });
                     crate::dialog_frame::note(
                         ui,
@@ -4671,7 +4688,7 @@ fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lcc_engine::export::R
             let before = r.mode;
             let c = crate::widgets::combo_box("exportResizeMode").width(150.0).selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                 for (m, l) in MODES {
-                    ui.selectable_value(&mut r.mode, m, crate::i18n::tr(l));
+                    ui.pick_value(&mut r.mode, m, crate::i18n::tr(l));
                 }
             });
             crate::widgets::register(ui.ctx(), "combo:exportResizeMode", c.response.rect);
@@ -5054,6 +5071,25 @@ fn dialog_field(ui: &mut egui::Ui, widget: &str, text: &mut String, hint: &str) 
         r.response.request_focus();
     }
     r.ending == Some(crate::text_field::Ending::Return)
+}
+
+/// Draws a one-line field of a dialog that has other fields too, and notes a Return in it for
+/// the dialog to confirm on (`field_returned`). The field keeps the focus, so a dialog that
+/// refuses (rules that don't check, a time that isn't a date) leaves the typing where it was.
+pub(crate) fn confirm_field(ui: &mut egui::Ui, field: crate::text_field::TextField<'_>) -> crate::text_field::TextFieldResponse {
+    let r = field.show(ui);
+    if r.ending == Some(crate::text_field::Ending::Return) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("dialog-field-returned"), pass));
+        r.response.request_focus();
+    }
+    r
+}
+
+/// A `confirm_field` took Return on this pass.
+pub(crate) fn field_returned(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(egui::Id::new("dialog-field-returned"))) == Some(pass)
 }
 
 /// The dialog part `key` is drawn this frame but wasn't the frame before: the dialog has just

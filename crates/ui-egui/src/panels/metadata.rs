@@ -3,6 +3,7 @@
 //! and editing many photos at once — a field whose value differs across the selection shows
 //! `<mixed>` and typing into it sets every selected photo.
 
+use crate::popup_typeahead::PopupItems;
 use std::sync::Arc;
 
 use egui::{Sense, vec2};
@@ -371,7 +372,7 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
         let current = PRESETS.iter().find(|(k, _)| *k == app.ui.lib.metadata_preset).map_or("Default", |(_, l)| *l);
         let r = egui::ComboBox::from_id_salt("metadata-panel-preset").selected_text(crate::i18n::tr(current)).show_ui(ui, |ui| {
             for (k, l) in PRESETS {
-                if ui.selectable_label(k == app.ui.lib.metadata_preset, crate::i18n::tr(l)).clicked() {
+                if ui.pick_label(k == app.ui.lib.metadata_preset, crate::i18n::tr(l)).clicked() {
                     let _ = app.run("metadata.panelPreset", json!({"preset": k}));
                 }
             }
@@ -520,7 +521,7 @@ fn copyright_status(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) 
     let text = if mixed { MIXED.to_string() } else { crate::i18n::tr(current.label()).to_string() };
     let r = egui::ComboBox::from_id_salt("info-copyright-status").selected_text(text).show_ui(ui, |ui| {
         for st in lcc_catalog::CopyrightStatus::ALL {
-            if ui.selectable_label(!mixed && st == current, crate::i18n::tr(st.label())).clicked() && (mixed || st != current) {
+            if ui.pick_label(!mixed && st == current, crate::i18n::tr(st.label())).clicked() && (mixed || st != current) {
                 let _ = app.run("photo.setMeta", json!({"copyrightStatus": st.id()}));
             }
         }
@@ -545,6 +546,28 @@ fn file_name(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
         && let Some(n) = &p.copy_name
     {
         ui.label(egui::RichText::new(format!("{} {n}", crate::i18n::tr("Copy Name:"))).size(11.5).color(t.text_label));
+    }
+    // the companion JPEG beside this raw (issue #1692): named, and shown where it lives
+    if let [p] = photos
+        && let Some(c) = &p.companion_jpeg
+    {
+        ui.horizontal(|ui| {
+            let name = std::path::Path::new(c).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| c.clone());
+            let r = ui
+                .label(egui::RichText::new(format!("{} {name}", crate::i18n::tr("Companion JPEG:"))).size(11.5).color(t.text_label))
+                .on_hover_text(crate::i18n::tr("The JPEG beside this raw's file, kept with it: not a photo of its own."));
+            if app.services.reveal.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::widgets::icon_button(ui, "infoCompanion", Icon::Folder, vec2(20.0, 20.0), false, true, crate::menus::reveal_label())
+                        .clicked()
+                        && let Some(reveal) = app.services.reveal.as_mut()
+                    {
+                        let _ = reveal(c);
+                    }
+                });
+            }
+            r
+        });
     }
     ui.add_space(4.0);
 }

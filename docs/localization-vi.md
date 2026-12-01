@@ -1,4 +1,4 @@
-# <app> bằng tiếng Việt
+# Chromaforge bằng tiếng Việt
 
 Chọn **Chỉnh sửa → Ngôn ngữ → Tiếng Việt** hoặc **Cài đặt → Chung → Ngôn ngữ**.
 Lựa chọn áp dụng ngay và được lưu cho lần mở sau (`language: "vi"` trong `ui.json`).
@@ -7,7 +7,7 @@ Các tag locale hệ thống sau cũng chọn tiếng Việt: `vi`, `vi-VN`, `vi
 
 ## Phạm vi
 
-Catalog tiếng Việt phủ **toàn bộ** bề mặt localization hiện tại của <app>
+Catalog tiếng Việt phủ **toàn bộ** bề mặt localization hiện tại của Chromaforge
 (đo 2026-10-13: union plain **2 222** + formats **249** = **2 471** thông điệp):
 
 - `crates/ui-egui/locales/vi.json` — thông điệp plain / nhãn hiển thị (2 222 khóa)
@@ -40,7 +40,7 @@ các ngôn ngữ khác.
 | Shutter Speed | Tốc độ màn trập |
 | Smart Previews | Xem trước thông minh |
 
-Tên sản phẩm và chuẩn giữ nguyên khi là định danh: <app>, GitHub, Discord,
+Tên sản phẩm và chuẩn giữ nguyên khi là định danh: Chromaforge, GitHub, Discord,
 JPEG, PNG, TIFF, WebP, AVIF, HEIF, HEIC, RAW, DNG, RGB, HDR, ICC, EXIF, XMP, GPU, MCP, SAM, ISO, OK.
 
 Tên album / preset / profile do người dùng tạo, tên tệp, command ID và metadata nhập tay
@@ -62,8 +62,8 @@ Tiếng Việt dùng Inter (Latin + dấu). Không cần craft-fonts CJK. Kiểm
 
 ```sh
 cargo test -p lcc-ui-egui i18n::tests -- --nocapture
-<PREFIX>_LANGUAGE=vi lcc-cli snapshot --demo -o vi.png --size 1600x1000
-<PREFIX>_LANGUAGE=vi lcc-cli snapshot --demo -o vi-narrow.png --size 1280x800
+CHROMAFORGE_LANGUAGE=vi chromaforge-cli snapshot --demo -o vi.png --size 1600x1000
+CHROMAFORGE_LANGUAGE=vi chromaforge-cli snapshot --demo -o vi-narrow.png --size 1280x800
 ```
 
 Các test tiếng Việt kiểm tra đổi ngôn ngữ, lưu `vi`, formats, ngày, dữ liệu người dùng và glyph
@@ -72,6 +72,6 @@ không test nào thất bại vì thiếu bản dịch.
 
 ## Nguồn dịch (clean-room)
 
-Dịch từ chuỗi tiếng Anh nguồn của <app>. PhotoCraft / VectorCraft / PDFCraft chỉ dùng
+Dịch từ chuỗi tiếng Anh nguồn của Chromaforge. PhotoCraft / VectorCraft / PDFCraft chỉ dùng
 làm bộ nhớ thuật ngữ khi cùng nguồn tiếng Anh và cùng ngữ cảnh UI. Không dùng gói ngôn ngữ
 Adobe Lightroom hay tài nguyên độc quyền.

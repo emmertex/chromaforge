@@ -1,6 +1,6 @@
 # Interface em português do Brasil
 
-> `<PREFIX>`, `<cli>`, `<binary>`: [`brand.toml`](../brand.toml).
+> `CHROMAFORGE`, `chromaforge-cli`, `chromaforge`: [`brand.toml`](../brand.toml).
 
 O aplicativo pode ser exibido em inglês, chinês simplificado, chinês tradicional (Taiwan), japonês e
 português do Brasil. A preferência de idioma é gravada em `language` no `ui.json`.
@@ -37,5 +37,5 @@ verificadas por `cargo test -p lcc-ui-egui i18n::tests` (a checagem de glifos s�
 `CRAFT_FONTS_DIR`). Para visualizar o idioma, renderize sem interface gráfica:
 
 ```sh
-<PREFIX>_LANGUAGE=pt-br <cli> snapshot --demo --script tour.jsonl -o out.png --size 1600x1000
+CHROMAFORGE_LANGUAGE=pt-br chromaforge-cli snapshot --demo --script tour.jsonl -o out.png --size 1600x1000
 ```

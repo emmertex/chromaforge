@@ -25,6 +25,7 @@
 //! only once; Help ▸ Getting Started… (`app.gettingStarted`) opens it again at any time. The tour's
 //! pictures are drawn in code from the app's own icons (original work).
 
+use crate::popup_typeahead::PopupItems;
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
 
@@ -595,7 +596,7 @@ fn interface_page(app: &mut LccApp, ui: &mut Ui) -> bool {
         for k in crate::theme::ThemeKind::ALL {
             let s = &app.ui.settings;
             let on = if k.is_dark() { s.dark_theme.kind() == k } else { s.light_theme.kind() == k };
-            let r = ui.selectable_label(on, tr(k.label()));
+            let r = ui.pick_label(on, tr(k.label()));
             register(ui.ctx(), format!("button:wizardTheme.{}", k.id()), r.rect);
             if r.clicked() {
                 let _ = app.run("view.theme", json!({"theme": k.id()}));
@@ -617,7 +618,7 @@ fn interface_page(app: &mut LccApp, ui: &mut Ui) -> bool {
     let combo = egui::ComboBox::from_id_salt("wizardLanguage").selected_text(current).width(220.0).height(320.0).show_ui(ui, |ui| {
         for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
             let label = crate::panels::settings::language_label(ui.ctx(), language);
-            let r = ui.selectable_value(&mut app.ui.language, language, label);
+            let r = ui.pick_value(&mut app.ui.language, language, label);
             register(ui.ctx(), format!("button:wizardLanguage-{i}"), r.rect);
         }
     });

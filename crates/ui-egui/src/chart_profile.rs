@@ -6,6 +6,7 @@
 //! with a row in the activity stack ([`crate::tasks::spawn`]); the profile lands among the camera
 //! profiles through [`lcc_engine::chart_profiling::install`].
 
+use crate::popup_typeahead::PopupItems;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -538,7 +539,7 @@ fn light_combo(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
     }
     let r = egui::ComboBox::from_id_salt(id).selected_text(light_label(value)).width(220.0).show_ui(ui, |ui| {
         for (k, _) in LIGHTS {
-            if ui.selectable_label(value == k, light_label(k)).clicked() && value != k {
+            if ui.pick_label(value == k, light_label(k)).clicked() && value != k {
                 *value = k.to_string();
                 changed = true;
             }

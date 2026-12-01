@@ -2,6 +2,7 @@
 //! profile as a live thumbnail of the current photo, grouped (Favorites first), with a favourite
 //! star, the applied profile's amount, a temporary loupe preview while hovering and apply on click.
 
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lcc_catalog::PhotoId;
 use lcc_develop::DevelopSettings;
@@ -54,7 +55,7 @@ fn camera_profile_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, 
         ui.label(egui::RichText::new(crate::i18n::tr("Camera Profile")).color(t.text_dim).font(t.font(13.0)));
         let r = crate::widgets::combo_box("cameraProfile").width((ui.available_width() - 24.0).max(80.0)).selected_text(shown).show_ui(ui, |ui| {
             for (o, n) in &options {
-                ui.selectable_value(&mut choice, o.clone(), n);
+                ui.pick_value(&mut choice, o.clone(), n);
             }
         });
         register(ui.ctx(), "cameraProfile", r.response.rect);

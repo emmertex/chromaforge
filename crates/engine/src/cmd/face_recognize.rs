@@ -706,6 +706,96 @@ fn rect_json(r: &lcc_geom::Rect) -> Value {
 /// Most confirmed faces `faces.person` lists.
 const MAX_CONFIRMED: usize = 5000;
 
+/// How a person's confirmed faces are ordered (`faces.person`'s `sort`, issue #1691): the order the
+/// photos came into the library (the default, what the page showed before), their capture time
+/// oldest or newest first (to see someone grow up or age), by folder and file name, or the largest
+/// face first (to pick a good portrait).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PersonSort {
+    #[default]
+    Photo,
+    Oldest,
+    Newest,
+    Folder,
+    FaceSize,
+}
+
+/// The `sort` a `faces.person` call asks for.
+fn person_sort_of(cmd: &str, p: &Value) -> Result<PersonSort> {
+    match p.get("sort") {
+        None | Some(Value::Null) => Ok(PersonSort::default()),
+        Some(Value::String(v)) => match v.as_str() {
+            "photo" => Ok(PersonSort::Photo),
+            "oldest" => Ok(PersonSort::Oldest),
+            "newest" => Ok(PersonSort::Newest),
+            "folder" => Ok(PersonSort::Folder),
+            "faceSize" => Ok(PersonSort::FaceSize),
+            other => Err(bad(cmd, format!("`sort` must be \"photo\", \"oldest\", \"newest\", \"folder\" or \"faceSize\", not \"{other}\""))),
+        },
+        Some(_) => Err(bad(cmd, "`sort` must be a string")),
+    }
+}
+
+/// One of a person's confirmed faces, with what its order depends on. The photo is borrowed from the
+/// catalog (its capture time reads off it); the folder and file name keys are made once, lower-cased,
+/// so the sort itself does not allocate.
+struct FaceRow<'a> {
+    photo: u64,
+    index: usize,
+    rect: lcc_geom::Rect,
+    view: lcc_geom::Rect,
+    captured: Option<&'a str>,
+    folder: String,
+    file: String,
+    /// The face's size in pixels of the photo; never NaN or infinite (a broken box sorts last).
+    area: f64,
+}
+
+/// The photo's folder (everything before the last separator; `""` when the path has none, or for a
+/// demo photo, which has no folder at all).
+fn folder_of(ph: &lcc_catalog::Photo) -> &str {
+    match &ph.source {
+        lcc_catalog::Source::File { path } => path.rsplit_once(['/', '\\']).map_or(path.as_str(), |(dir, _)| dir),
+        lcc_catalog::Source::Demo { .. } => "",
+    }
+}
+
+/// How two faces compare by capture time (ISO 8601 texts compare as dates, as the grid's capture-date
+/// sort does): oldest first, or newest. A photo with no capture time has no place on the timeline:
+/// it comes last, whichever way.
+fn by_captured(a: Option<&str>, b: Option<&str>, newest: bool) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if newest {
+                y.cmp(x)
+            } else {
+                x.cmp(y)
+            }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// `sort`'s order for two of a person's faces; every way ends in the photo, then the region, so the
+/// order never depends on how the list was walked.
+fn face_order(sort: PersonSort, a: &FaceRow, b: &FaceRow) -> std::cmp::Ordering {
+    match sort {
+        // as imported: the photo ids, then the regions on the photo
+        PersonSort::Photo => a.photo.cmp(&b.photo).then(a.index.cmp(&b.index)),
+        PersonSort::Oldest => by_captured(a.captured, b.captured, false),
+        PersonSort::Newest => by_captured(a.captured, b.captured, true),
+        // the folders in the library's path order (lower-cased, so a case difference does not
+        // separate two folders a file system counts the same), then the file names
+        PersonSort::Folder => a.folder.cmp(&b.folder).then(a.file.cmp(&b.file)),
+        // the largest face first (a broken box's area was made -inf, so it comes last)
+        PersonSort::FaceSize => b.area.total_cmp(&a.area),
+    }
+    .then(a.photo.cmp(&b.photo))
+    .then(a.index.cmp(&b.index))
+}
+
 /// `faces.person {name, more?}`: the faces named `name` (case-insensitively) across the library, and, when a recognition
 /// model is chosen, the unnamed faces that look most like them, to be confirmed one by one.
 fn person(s: &mut Session, p: &Value) -> Result<Value> {
@@ -714,7 +804,9 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
     let key = name.to_lowercase();
     let limit = p.get("more").and_then(Value::as_u64).map_or(120, |n| usize::try_from(n).unwrap_or(120)).min(1000);
     let scope = scope_of(s, C, p)?;
-    let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
+    let sort = person_sort_of(C, p)?;
+    let (mut shown, mut total) = (name.to_string(), 0usize);
+    let mut confirmed: Vec<FaceRow> = Vec::new();
     for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
         for (index, r) in ph.meta.regions.iter().enumerate() {
             let Some(n) = r.name.as_deref().filter(|n| r.kind == lcc_meta::RegionKind::Face && n.trim().to_lowercase() == key) else {
@@ -724,12 +816,29 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
                 shown = n.trim().to_string();
             }
             total += 1;
-            // the count is the whole library's; the faces shown follow the scope
-            if confirmed.len() < MAX_CONFIRMED && in_scope(&scope, ph.id.0) {
-                confirmed.push(json!({"photo": ph.id.0, "index": index, "rect": rect_json(&r.rect), "view": rect_json(&s.face_view(ph.id, r.rect))}));
+            // the count is the whole library's; the faces shown follow the scope, in `sort`'s order
+            if in_scope(&scope, ph.id.0) {
+                let w = f64::from(ph.width.max(1));
+                let h = f64::from(ph.height.max(1));
+                // `.max` puts a negative or NaN box's measures at 0 (so the face sorts last, not first)
+                let area = (r.rect.x1 - r.rect.x0).max(0.0) * (r.rect.y1 - r.rect.y0).max(0.0) * w * h;
+                confirmed.push(FaceRow {
+                    photo: ph.id.0,
+                    index,
+                    rect: r.rect,
+                    view: s.face_view(ph.id, r.rect),
+                    captured: ph.captured.as_deref(),
+                    folder: folder_of(ph).to_lowercase(),
+                    file: ph.file_name.to_lowercase(),
+                    area: if area.is_finite() { area } else { f64::NEG_INFINITY },
+                });
             }
         }
     }
+    confirmed.sort_by(|a, b| face_order(sort, a, b));
+    confirmed.truncate(MAX_CONFIRMED);
+    let confirmed: Vec<Value> =
+        confirmed.iter().map(|f| json!({"photo": f.photo, "index": f.index, "rect": rect_json(&f.rect), "view": rect_json(&f.view)})).collect();
     let similar = if total > 0 { imp::similar(s, &key, limit, &scope) } else { Similar { items: Vec::new(), ready: false, pending: 0 } };
     Ok(
         json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending}),
@@ -887,8 +996,12 @@ mod imp {
             })
             .map(|r| r.rect)
             .collect();
-        // Finding faces needs the detector the user may not have downloaded: without it a photo is left unsearched.
-        let detector = (search || redetect).then(|| crate::cmd::face_detect::detector(s).ok()).flatten();
+        // The detector has two jobs here. It finds the faces of photos that have none, which is what `search` and
+        // `redetect` ask for, and it lends its landmarks to every face that is embedded, so each is cut out aligned:
+        // a recognition model matches a face cut by its box far less well (issue #1616: the scans that only embed did
+        // exactly that for a while). It is also what the user may not have downloaded: without it a photo is left
+        // unsearched, and its faces are cut by their boxes.
+        let detector = crate::cmd::face_detect::detector(s).ok();
         let detect = detector.is_some() && (redetect || (search && needs_search(s, &photo)));
         if todo.is_empty() && !detect {
             return None;
@@ -2543,6 +2656,58 @@ mod imp {
             }
         }
 
+        /// Issue #1616: the scans that only embed (Recognize Existing Faces, Rebuild All Embeddings, `faces.index`) cut
+        /// every face by its box for a while, because the detector was only attached when a scan searched. With the face
+        /// model installed they cut it by the detector's landmarks, as the background scan does, and still find no faces
+        /// of their own. Needs the MediaPipe face model and a photo with a face (`LC_AI_MODELS_TEST_DIR`,
+        /// `LC_RETOUCH_TEST_PHOTO`), as the Retouch test does; skipped without them.
+        #[cfg(feature = "sam")]
+        #[test]
+        fn a_scan_that_only_embeds_cuts_the_face_by_the_detectors_landmarks() {
+            let (Some(_), Some(photo)) = (std::env::var_os("LC_AI_MODELS_TEST_DIR"), std::env::var_os("LC_RETOUCH_TEST_PHOTO")) else {
+                lcc_testkit::skip!(Model, "set LC_AI_MODELS_TEST_DIR and LC_RETOUCH_TEST_PHOTO");
+                return;
+            };
+            let d = temp("aligned");
+            let mut s = Session::new().with_fs();
+            s.face_models_dir = Some(d.join("models"));
+            let model = d.join("tiny64.onnx");
+            std::fs::write(&model, lcc_faces::synthetic::tiny_embedder_model(64)).unwrap();
+            let p = json!({"path": model.to_string_lossy(), "acknowledged": true, "enable": true});
+            s.execute("faces.models.install", &p).unwrap();
+            if !install_face_model(&mut s) {
+                lcc_testkit::skip!(Model, "the face model in LC_AI_MODELS_TEST_DIR could not be loaded");
+                return;
+            }
+            let r = s.execute("library.import", &json!({"paths": [photo.to_string_lossy()]})).unwrap();
+            let id = PhotoId(r["imported"][0].as_u64().unwrap());
+            // where the face is, by the detector's own box, drawn a tenth larger: the photo's one face region
+            let r = s.execute("faces.detect", &json!({"ids": [id.0], "wait": true, "apply": false})).unwrap();
+            let faces = r["photos"][0]["faces"].as_array().cloned().unwrap_or_default();
+            assert!(!faces.is_empty(), "the detector finds the face: {r}");
+            let f = &faces[0]["rect"];
+            let (x0, y0, x1, y1) = (f["x0"].as_f64().unwrap(), f["y0"].as_f64().unwrap(), f["x1"].as_f64().unwrap(), f["y1"].as_f64().unwrap());
+            let grow = |c: f64, half: f64| (c - half * 1.1, c + half * 1.1);
+            let ((rx0, rx1), (ry0, ry1)) = (grow((x0 + x1) / 2.0, (x1 - x0) / 2.0), grow((y0 + y1) / 2.0, (y1 - y0) / 2.0));
+            let rect = Rect { x0: rx0, y0: ry0, x1: rx1, y1: ry1 };
+            set_regions(&mut s, id, vec![Region { rect, ..region(0.0, None) }]);
+            let embedder = current(&mut s, "faces.index").unwrap();
+            // the background scan's job (it searches, so the detector was always attached): the face, aligned
+            let scan = prepare(&mut s, id, true, false, false, crate::faces_worker::REGION_SCORE, false).unwrap();
+            assert!(scan.detector.is_some() && !scan.detect && scan.todo == vec![rect]);
+            let scan = process(scan, &embedder).results.remove(0);
+            assert!(scan.2 != rect, "the detector found the face and lends its landmarks");
+            // the job of a scan that only embeds
+            let job = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).expect("the face still needs embedding");
+            assert!(job.detector.is_some(), "the detector is there to align the face");
+            assert!(!job.detect && job.todo == vec![rect], "it is not asked to find faces");
+            let done = process(job, &embedder);
+            assert!(done.found.is_none(), "nothing was searched for");
+            assert_eq!(done.results[0].2, scan.2, "cut by the detector's landmarks, as the background scan does");
+            assert_eq!(done.results[0].1, scan.1, "and so the same face");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
         #[test]
         fn faces_from_another_library_or_a_replaced_file_are_dropped() {
             // opening another library forgets the old ones faces
@@ -2942,6 +3107,15 @@ pub fn specs() -> Vec<CommandSpec> {
             imp::maintain
         ),
         cmd!(
+            "faces.buildThumbnails",
+            "Build Face Thumbnails",
+            [],
+            None,
+            "{edge?: 256, lanes?: 1..8 (2 in the background, with wait an eighth of the threads up to 4), wait?: bool, status?: bool, cancel?: bool}: render a tile of every face in the library (the ignored ones aside) at one tile edge into the thumbnail cache, memory and disk, so the People view shows them without rendering while it scrolls; `edge` is the size the frontend's tiles are now, else 256, and tiles cached already cost a lookup. Runs in the background (an activity row, cancellable); `wait` runs it now; `status` reports the last run; `cancel` stops it → {active, done, total, built, failed, cancelled, edge, ms?, lanes?}",
+            super::always,
+            crate::face_thumbs::build
+        ),
+        cmd!(
             query "faces.scanStatus",
             "Face Maintenance Status",
             [],
@@ -3090,7 +3264,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120, scope?: \"filter\"} → {name, total, confirmed: [{photo, index, rect}], more: [{photo, index, rect, score}], ready, pendingPhotos}: the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once a recognition model is chosen); confirm one with `faces.setName`. `scope: \"filter\"` shows only the faces in the photos the library shows (the sidebar's source and the filter, any person filter aside); `total` still counts the whole library",
+            "{name, more?: 120, scope?: \"filter\", sort?: photo | oldest | newest | folder | faceSize} → {name, total, confirmed: [{photo, index, rect}], more: [{photo, index, rect, score}], ready, pendingPhotos}: the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once a recognition model is chosen); confirm one with `faces.setName`. `scope: \"filter\"` shows only the faces in the photos the library shows (the sidebar's source and the filter, any person filter aside); `total` still counts the whole library. `sort` orders the confirmed faces: `photo` (the import order, the default), `oldest`/`newest` (capture time; photos without a capture time last either way), `folder` (path, then file name) or `faceSize` (largest face first, to pick a portrait)",
             super::always,
             person
         ),

@@ -13,6 +13,7 @@
 //! this module only holds the dialogs and the UI commands that switch libraries.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::path::{Path, PathBuf};
 
 use lcc_catalog::library::RecentCatalogs;
@@ -590,7 +591,7 @@ fn welcome_ui(
         .filter(|p| lcc_catalog::library::resolve(p).is_ok_and(|d| lcc_catalog::library::foreign_format(&d).is_none()))
         .collect();
     for (i, p) in recent.iter().enumerate() {
-        let r = ui.selectable_label(false, display_name(p));
+        let r = ui.pick_label(false, display_name(p));
         crate::widgets::register(ui.ctx(), format!("item:welcomeRecent{i}"), r.rect);
         if r.clicked() {
             *action = Some(("catalog.openRecent".into(), json!({"path": p, "checkAtStartup": *updates})));
@@ -686,7 +687,7 @@ fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Value, options: &
         let shown = options.iter().find(|(k, _)| *k == cur).map_or(cur.as_str(), |(_, l)| l);
         let r = egui::ComboBox::from_id_salt(id).selected_text(crate::i18n::tr(shown)).width(220.0).show_ui(ui, |ui| {
             for (k, l) in options {
-                if ui.selectable_label(cur == *k, crate::i18n::tr(l)).clicked() {
+                if ui.pick_label(cur == *k, crate::i18n::tr(l)).clicked() {
                     *value = json!(k);
                 }
             }
@@ -710,6 +711,18 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
         crate::widgets::register(ui.ctx(), widget, r.rect);
         s[key] = json!(b);
     }
+    ui.separator();
+    ui.label(egui::RichText::new(crate::i18n::tr("Library")).strong());
+    {
+        let mut b = s["rawJpegCompanions"].as_bool().unwrap_or(true);
+        let r = ui
+            .checkbox(&mut b, crate::i18n::tr("Treat JPEGs next to raw files as companions"))
+            .on_hover_text(crate::i18n::tr(
+                "At import, a JPEG with a raw's name beside it is not a photo of its own but the raw's companion: one thumbnail, one face scan, one set of metadata. It travels with the raw when copied, moved or renamed.",
+            ));
+        crate::widgets::register(ui.ctx(), "check:catalogCompanions", r.rect);
+        s["rawJpegCompanions"] = json!(b);
+    }
     if let Some(last) = s["lastBackup"].as_i64() {
         let when = lcc_catalog::dates::local(last).unwrap_or_else(|| lcc_catalog::dates::civil(last));
         let when = when.get(..19).unwrap_or(&when).replace('T', " ");
@@ -731,7 +744,7 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
         let cur = s.field("previews").field("standardEdge").as_u64().unwrap_or(2048);
         let r = egui::ComboBox::from_id_salt("catalogEdge").selected_text(format!("{cur} px")).width(220.0).show_ui(ui, |ui| {
             for e in EDGES {
-                if ui.selectable_label(cur == *e, format!("{e} px")).clicked() {
+                if ui.pick_label(cur == *e, format!("{e} px")).clicked() {
                     *s.field_mut("previews").field_mut("standardEdge") = json!(e);
                 }
             }
@@ -750,6 +763,7 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
             "catalog.settings".into(),
             json!({
                 "backup": s["backup"], "backupDir": s["backupDir"], "testIntegrity": s["testIntegrity"], "optimize": s["optimize"],
+                "rawJpegCompanions": s["rawJpegCompanions"],
                 "previews": {"standardEdge": p["standardEdge"], "discardFull": p["discardFull"], "atImport": p["atImport"]},
             }),
         ));

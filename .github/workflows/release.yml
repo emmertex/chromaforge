@@ -1,6 +1,6 @@
 # Release pipeline: every push to `release` builds platform artifacts (signed where credentials
 # are configured) and creates or updates the draft GitHub Release "<display_name> v<version>".
-# See docs/releasing.md.
+# See docs/release-process.md.
 #
 # The version job creates (or reuses) the draft; each platform job uploads its own files to it with
 # `gh release upload` (Actions artifacts crawl from the self-hosted runners), plus a few-byte checksum
@@ -12,7 +12,7 @@
 # without it. Only the `release` branch drafts a release: elsewhere the version job refuses unless
 # it is a dry run.
 #
-# Every job runs on the maintainer's self-hosted runners (docs/ci.md, docs/releasing.md): Linux and
+# Every job runs on the maintainer's self-hosted runners (docs/ci.md, docs/release-process.md): Linux and
 # Flatpak in containers on gpu0, Android (arm64 + x86_64, cross-compiled) on gpu0, macOS on mac0,
 # Windows x64 on win0, Windows ARM64 natively on SNAPDRAGON. A manual dispatch is a dry run by default
 # (`dry_run`): the signing jobs then run without the `release` environment (unsigned), no draft is
@@ -135,7 +135,7 @@ jobs:
       - id: draft
         name: Create or reuse the draft release
         # Platform jobs upload into it as they finish; the release job adds checksums, latest.json and
-        # notes. It stays a draft: publishing is a separate, manual step (docs/releasing.md).
+        # notes. It stays a draft: publishing is a separate, manual step (docs/release-process.md).
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -293,7 +293,7 @@ jobs:
     permissions:
       contents: write
     # Self-hosted: x64 on win0, ARM64 natively on SNAPDRAGON (Windows on ARM with the ARM64 MSVC tools;
-    # win0 has none). Signing and WiX run the same on both. docs/releasing.md.
+    # win0 has none). Signing and WiX run the same on both. docs/release-process.md.
     runs-on: ${{ fromJSON(matrix.runner) }}
     environment: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '' || 'release' }}
     strategy:
@@ -438,7 +438,7 @@ jobs:
     # Self-hosted gpu0, in an Ubuntu 22.04 container, so the binaries only need glibc >= 2.35 (Ubuntu
     # 22.04+, Debian 12+, Fedora 36+, RHEL 10). Rust, the cargo registry and the target dir live in
     # named Docker volumes (incremental between runs; never the runners' own target dirs). See
-    # docs/releasing.md.
+    # docs/release-process.md.
     runs-on: [self-hosted, Linux, X64, lcc]
     container:
       image: ubuntu:22.04
@@ -1070,7 +1070,7 @@ jobs:
           done <out/assets.txt
           cat out/SHA256SUMS.txt
       # The in-app updater installs a release only when SHA256SUMS.txt carries a signature from the key
-      # pinned in brand.toml ([updates] public_keys; docs/releasing.md → Update signing key). The step
+      # pinned in brand.toml ([updates] public_keys; docs/release-process.md → Update signing key). The step
       # signs with the UPDATE_SIGNING_KEY secret and checks the result against brand.toml before
       # anything is uploaded; without the secret it warns and writes no .sig (the app then links to
       # the release instead of installing it).
@@ -1080,7 +1080,7 @@ jobs:
       # all it protects against: this runner also builds other people's pull requests as the same
       # user, and they can still reach this step through a .cargo/config.toml in any parent folder of
       # the checkout (~/.cargo/config.toml too when the work folder is under $HOME) and through the
-      # shared ~/.rustup toolchain and ~/.cargo/bin/cargo. See docs/releasing.md → Runner trust.
+      # shared ~/.rustup toolchain and ~/.cargo/bin/cargo. See docs/release-process.md → Runner trust.
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
       - name: Build the signing tool (no secrets)
         env:

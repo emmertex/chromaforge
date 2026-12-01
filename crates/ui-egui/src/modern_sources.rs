@@ -6,6 +6,7 @@
 //!
 //! Own design.
 
+use crate::popup_typeahead::PopupItems;
 use egui::{Id, Rect, RichText, Sense, pos2, vec2};
 use lcc_catalog::{Album, AlbumId};
 use lcc_engine::LibrarySource;
@@ -164,7 +165,7 @@ fn picker(app: &mut LccApp, ctx: &egui::Context, at: egui::Pos2) {
                             // full width, its text at the left (so the nesting shows)
                             ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                                 ui.spacing_mut().button_padding.y = 8.0;
-                                ui.selectable_label(on, RichText::new(&it.label).size(15.0))
+                                ui.pick_label(on, RichText::new(&it.label).size(15.0))
                             })
                             .inner
                         })

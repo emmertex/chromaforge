@@ -1,6 +1,6 @@
 # Roadmap
 
-*Last updated 2026-11-28 (version 0.8.2). Revision history: [Log](#log).*
+*Last updated 2026-11-30 (version 0.8.2). Revision history: [Log](#log).*
 
 Milestones toward full Adobe Lightroom Classic parity, with the Classic shell and output modules (Map, Book, Slideshow,
 Print, Web, publish) and Immich integration as Chromaforge's own focus on top of the upstream engine. Estimates are for
@@ -213,13 +213,15 @@ X-Trans, 14/16-bit real-file verification), RW2 / Leica RWL / Panasonic RAW in e
 packed formats 2, 5 and 7, the 16-bit words of the 2005–2007 bodies; all recovered by black-box analysis of 178 CC0 files from
 118 bodies, `crates/raw/src/vendor/rw2.rs`), PEF (uncompressed and Huffman), ORF uncompressed (16-bit and 12-bit packed) and compressed (every Olympus / OM body since ~2008). Supported containers yield their embedded JPEG preview when present (including CR3). The engine uses it for RAW variants it cannot decode yet; HEVC-only CR3 previews are not decoded.
 
+FITS (astrophotography; beyond Lightroom's formats, issue #1604): `.fits`, `.fit` and `.fts` files from astro cameras and stacking software open as raw photos: 8-, 16- and 32-bit integer and 32- and 64-bit floating-point samples, a monochrome frame or a colour filter array (`BAYERPAT`, with `XBAYOFF` / `YBAYOFF`), or red, green and blue planes (`crates/raw/src/vendor/fits.rs`, headers by `crates/meta/src/fits.rs`). A FITS file states no white balance and no colour matrix: As Shot is D65 and colour is the neutral model, and white is the top of the sample type's range. Checked on synthetic files only (no CC0 sample on raw.pixls.us); 64-bit integers, data cubes, `ZIMAGE` tile compression and random-groups records are refused, saying why.
+
 Not decoded yet — preview only (no permissively licensed description; black-box analysis incomplete):
 - **Canon CR3 unverified CRX variants** (M11.1), **Canon sRAW/mRAW**.
 
 **Camera colour matrices:** ARW, NEF, RW2, RAF, CR3, CR2, PEF, Samsung SRW and Olympus ORF files can use guarded, separate chromaticity and tone estimates from their own embedded JPEG (see `docs/camera-preview-colour.md`); this is a per-file camera-look estimate with relative WB, not measured calibration or absolute-Kelvin WB. 52 models whose fit is rejected (or that have no usable JPEG) start from matrices fitted to their measured spectral sensitivities instead (rawtoaces-data, Apache-2.0; `crates/raw/src/spectral.rs`). Other non-DNG raws and rejected fits use the documented neutral fallback (camera RGB ≈ linear sRGB, flagged
 `matrix_is_fallback`) with the file's as-shot white-balance multipliers. Clean sources to evaluate next: manufacturer
 matrices stored in the files themselves (Olympus ImageProcessing `ColorMatrix`, Pentax equivalents; Panasonic RW2 files carry none) and our
-own calibration (M11.4): `<cli> calibrate-lightroom` fits a camera's colour model and looks black-box to Lightroom's exports of a contributor's own photos (maintainer decision 2026-10-25; [docs/calibrate-lightroom.md](docs/calibrate-lightroom.md)); no camera is calibrated yet. Adobe DCP/LCP files and matrices from Adobe-converted DNGs are never used.
+own calibration (M11.4): `chromaforge-cli calibrate-lightroom` fits a camera's colour model and looks black-box to Lightroom's exports of a contributor's own photos (maintainer decision 2026-10-25; [docs/calibrate-lightroom.md](docs/calibrate-lightroom.md)); no camera is calibrated yet. Adobe DCP/LCP files and matrices from Adobe-converted DNGs are never used.
 
 ## Lightroom Classic catalog migration
 
@@ -234,6 +236,8 @@ history/snapshots remain source data, and smart collections import current membe
 database is read-only; the app owns subsequent edits. See `docs/lightroom-catalog-import.md`.
 
 ## Log
+- 2026-11-30: FITS, the format of astrophotography cameras and software, decodes (#1604; beyond the Lightroom target: no
+  row moves, the numbers are unchanged).
 - 2026-11-25: adaptive presets (plan 7.8; LR-PRE-ADAPTIVE, LR-MASK-ADAPTIVE): 90.6% of 630 rows, P2 81.2%.
 - 2026-11-25: plan 7.5 OpenEXR scene-linear export (gap 42 narrows; beyond the Lightroom target, numbers unchanged):
   half / float, linear Rec. 2020 or ACEScg, primaries in the `chromaticities` attribute (`exr` crate, BSD-3-Clause).
@@ -261,7 +265,7 @@ database is read-only; the app owns subsequent edits. See `docs/lightroom-catalo
 - 2026-11-24: M10: the Export screen previews the first photo to be exported as its file will be (the export's own rendering),
   with an SDR / HDR choice: the HDR rendition on an HDR display, else the SDR rendition and the reason
   (`export.previewMode`, LR-EXP-HDR).
-- 2026-10-25: M11.4: `<cli> calibrate-lightroom` (preset, fit, add, list): camera calibrations matched to Lightroom
+- 2026-10-25: M11.4: `chromaforge-cli calibrate-lightroom` (preset, fit, add, list): camera calibrations matched to Lightroom
   by black-box fits to its exports of contributors' own photos; data rules amended (gaps 1 and 3; 0 cameras so far).
 - 2026-10-22 (upstream): Print page setup and PDF output gain the Japanese photo and postcard papers (L判, 2L判,
   KG判, はがき, 往復はがき, 六切, 四切, 名刺) at their exact metric sizes, by their customary names in the Print dialog

@@ -113,6 +113,7 @@ pub mod panels;
 pub mod pick;
 pub mod plate;
 mod pointer_repair;
+pub mod popup_typeahead;
 pub mod print_ui;
 pub mod print_view;
 pub mod progress;
@@ -252,6 +253,8 @@ mod tests_dialogs;
 #[cfg(test)]
 mod tests_drop_import;
 #[cfg(test)]
+mod tests_dropdown_keys;
+#[cfg(test)]
 mod tests_duplicates_ui;
 #[cfg(test)]
 mod tests_edit_layout;
@@ -260,7 +263,11 @@ mod tests_empty_library;
 #[cfg(test)]
 mod tests_enhance_dialog;
 #[cfg(test)]
+mod tests_enter_in_dialog_fields;
+#[cfg(test)]
 mod tests_error_kinds;
+#[cfg(test)]
+mod tests_esc_in_fields;
 #[cfg(test)]
 mod tests_export_preview;
 #[cfg(test)]
@@ -569,6 +576,8 @@ pub type PngEncode = Box<dyn Fn(&lcc_raster::Rgba8) -> Vec<u8>>;
 pub type PickFolder = Box<dyn FnMut() -> Option<String>>;
 /// Reveal a file in the system file manager (Finder / Explorer / the folder on Linux).
 pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
+/// Shows several files at once in the system file manager, selected in one window.
+pub type RevealManyFn = Box<dyn FnMut(&[String]) -> Result<(), String>>;
 /// Open a URL in the user's browser.
 /// Starts listing (or copying) the device's camera roll; the channel answers with the photos'
 /// paths, or why there are none (permission denied, …). `Err` when it could not start (Android).
@@ -600,6 +609,24 @@ pub type MidiReload = Box<dyn FnMut() -> Result<String, String>>;
 /// Whether an external editor can be started (its name as in [`Services::open_with`]); the
 /// error says why not and what to do (e.g. PhotoCraft isn't installed).
 pub type CheckEditorFn = Box<dyn Fn(&str) -> Result<(), String>>;
+/// Open dialog for an editor's program (Settings ▸ External Editing ▸ Browse…; desktop only).
+pub type PickExecutable = Box<dyn FnMut() -> Vec<String>>;
+/// One photo editor found on this machine (Settings ▸ External Editing's Application combo).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetectedEditor {
+    /// What it calls itself (`GIMP`, `Affinity Photo 2`).
+    pub name: String,
+    /// The application: a program path, or an application name on macOS.
+    pub app: String,
+}
+/// The photo editors installed on this machine, as [`DetectedEditor`]s. None: the host looks
+/// nothing up (the web, tests) — the combo then offers Browse… only.
+pub type DetectEditorsFn = Box<dyn Fn() -> Vec<DetectedEditor>>;
+/// Where an editor's application name starts a program, as the engine's launcher runs it
+/// (`photocraft` → the installed copy's path; issue #1315). `None` = not a plain program: the
+/// system default, a macOS `open -a` name is kept as is, the Flatpak or nothing found — the host
+/// opener ([`Services::open_with`]) starts those itself.
+pub type ResolveEditorFn = Box<dyn Fn(&str) -> Option<String>>;
 /// Something the host does with the session (web: back up or restore the library in browser
 /// storage); the work may finish asynchronously.
 pub type HostAction = Box<dyn FnMut(&mut Session) -> Result<Value, String>>;
@@ -729,6 +756,9 @@ pub struct Services {
     pub png: Option<PngEncode>,
     /// Show a file in the system file manager (desktop only).
     pub reveal: Option<RevealFn>,
+    /// Show several files selected in one file-manager window (Linux `FileManager1.ShowItems`);
+    /// None where the host reveals only one (macOS `open -R`, Windows `explorer /select`).
+    pub reveal_many: Option<RevealManyFn>,
     /// The host's current log file (`<settings>/logs/<binary>.log`), which Help ▸ Open Log
     /// Folder reveals (#260). None where no log is kept: the web, `--memory`, `<ENV_PREFIX>_NO_PREFS`.
     pub log_file: Option<String>,
@@ -759,6 +789,14 @@ pub struct Services {
     /// Checked before Edit In renders a copy, so a missing editor leaves no copy behind (none =
     /// assume it can).
     pub check_editor: Option<CheckEditorFn>,
+    /// Open dialog for an editor's program (Settings ▸ External Editing ▸ Browse…; desktop only).
+    pub pick_executable: Option<PickExecutable>,
+    /// The photo editors installed on this machine (Settings ▸ External Editing's Application
+    /// combo; none: the host looks nothing up).
+    pub detect_editors: Option<DetectEditorsFn>,
+    /// Where an editor's application name starts a program (the installed PhotoCraft's path;
+    /// issue #1315). None with the name kept as it is: the host has no lookup (the web, tests).
+    pub resolve_editor: Option<ResolveEditorFn>,
     /// File ▸ Back Up Library…: save the whole library (catalog and originals) as one file the
     /// user keeps (web only: there the library lives in browser storage, which the browser may
     /// clear; on the desktop it is a folder backed up like any other).
@@ -3637,8 +3675,9 @@ pub struct Caches {
     pub last_move: f64,
     /// Name suggestions for the photo in the loupe: (photo, catalog revision, faces indexed, suggestions by region).
     pub face_hints: Option<(u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
-    /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
-    pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
+    /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the sort it was asked
+    /// with, the page).
+    pub person_page: Option<(String, u64, u64, f64, crate::state::PersonSort, std::sync::Arc<panels::person::PersonPage>)>,
     /// The Advanced Search panel's lists of the library's cameras, lenses, formats, keywords and people, with the
     /// catalog revision they were read at.
     pub search_choices: Option<(u64, std::sync::Arc<advanced_search::Choices>)>,
@@ -4333,6 +4372,8 @@ mod cache_tests {
 mod tests_display_truth;
 #[cfg(test)]
 mod tests_docking_acceptance;
+#[cfg(test)]
+mod tests_grid_empty_click;
 #[cfg(test)]
 mod tests_modern;
 #[cfg(test)]
