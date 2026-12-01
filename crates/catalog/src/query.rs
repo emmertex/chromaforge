@@ -1,5 +1,6 @@
 //! Filtering, search and sorting.
 
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
 use crate::{AlbumId, Catalog, ColorLabel, Flag, MediaKind, Photo, PhotoId};
@@ -107,6 +108,12 @@ pub struct Filter {
     /// `dateTo` as a prefix upper bound (`2026-04` includes all of April).
     pub date_from: Option<String>,
     pub date_to: Option<String>,
+    /// Capture month and day (`MM-DD`), independent of year. Used by the Memories source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_month_day: Option<String>,
+    /// Memories includes captures strictly before this calendar year.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_before_year: Option<i32>,
     /// Import date prefix.
     pub imported: Option<String>,
     /// Imported at or after this time (ISO; Recently Added).
@@ -1225,6 +1232,20 @@ impl Filter {
             }
         {
             return false;
+        }
+        if let Some(day) = self.capture_month_day.as_deref() {
+            let Some(captured) = p.captured.as_deref().filter(|c| c.get(..10).is_some()) else { return false };
+            // Parse the stored prefix directly: capture_start deliberately turns a year/month-only
+            // timestamp into the first day of its period, but that is not a known capture day.
+            // Malformed and non-ASCII metadata simply won't match.
+            let Some(date) = captured.get(..10).and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) else {
+                return false;
+            };
+            if date.format("%m-%d").to_string() != day
+                || self.capture_before_year.is_some_and(|year| date.year() >= year)
+            {
+                return false;
+            }
         }
         if let Some(l) = &self.lens
             && !p.meta.lens.to_lowercase().contains(&l.to_lowercase())

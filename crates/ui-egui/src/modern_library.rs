@@ -28,12 +28,84 @@ const MARGIN: f32 = 12.0;
 pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
     // on a phone the Info card is a sheet along the bottom, where the search pill sits
     let sheet = phone(area);
+    if app.session.source == lcc_engine::LibrarySource::Memories {
+        memories_toolbar(app, ui, area);
+    }
     if !(sheet && app.ui.modern.info) {
         search(app, ui, area);
     }
     scroll_handle(app, ui, area);
     if app.ui.modern.info {
         info_card(app, ui, area);
+    }
+}
+
+/// The Memories source's day controls. Dates use the catalog's month/day key and the engine
+/// validates it before changing the view; the input is deliberately a plain calendar date, not a
+/// text search that can accidentally include the current year.
+fn memories_toolbar(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
+    let ctx = ui.ctx().clone();
+    let current = app.session.memories_day().to_string();
+    let day_id = Id::new("memories-day-edit");
+    let source_id = Id::new("memories-day-source");
+    let (mut day, previous_source) = ctx.data(|d| (d.get_temp::<String>(day_id), d.get_temp::<String>(source_id)));
+    if previous_source.as_deref() != Some(current.as_str()) {
+        day = Some(current.clone());
+        ctx.data_mut(|d| d.insert_temp(source_id, current.clone()));
+    }
+    let mut day = day.unwrap_or(current);
+    let width = (area.width() - 24.0).clamp(260.0, 390.0);
+    let height = 42.0;
+    let at = pos2(area.center().x - width / 2.0, area.top() + 10.0);
+    egui::Area::new(Id::new("memories-toolbar")).fixed_pos(at).order(egui::Order::Foreground).show(&ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            ui.set_min_height(height);
+            ui.horizontal_centered(|ui| {
+                let previous = ui.button("‹");
+                register(ui.ctx(), "button:memoriesPrevious", previous.rect);
+                if previous.clicked() {
+                    step_memories_day(app, &ctx, -1);
+                }
+                let field = crate::text_field::TextField::singleline("memoriesDay", &mut day).width(76.0).show(ui);
+                register(ui.ctx(), "memories:date", field.response.rect);
+                if field.ending.is_some() {
+                    app.session.end_typing();
+                }
+                if field.committed() {
+                    let result = app.run("library.memories", json!({"day": day}));
+                    if result.is_err() {
+                        day = app.session.memories_day().to_string();
+                    }
+                    app.report(&ctx, result);
+                }
+                let next = ui.button("›");
+                register(ui.ctx(), "button:memoriesNext", next.rect);
+                if next.clicked() {
+                    step_memories_day(app, &ctx, 1);
+                }
+                let play = ui.button(crate::i18n::tr("Slideshow"));
+                register(ui.ctx(), "button:memoriesSlideshow", play.rect);
+                if play.clicked() {
+                    let result = app.run("view.slideshow", json!({}));
+                    app.report(&ctx, result);
+                }
+            });
+        });
+    });
+    ctx.data_mut(|d| d.insert_temp(day_id, day));
+}
+
+fn step_memories_day(app: &mut LccApp, ctx: &egui::Context, delta: i64) {
+    let current = app.session.memories_day().to_string();
+    let date = chrono::NaiveDate::parse_from_str(&format!("2000-{current}"), "%Y-%m-%d");
+    let next = date.ok().and_then(|d| {
+        if delta < 0 { d.checked_sub_days(chrono::Days::new(1)) } else { d.checked_add_days(chrono::Days::new(1)) }
+    });
+    if let Some(day) = next.map(|d| d.format("%m-%d").to_string()) {
+        let result = app.run("library.memories", json!({"day": day}));
+        app.report(ctx, result);
     }
 }
 

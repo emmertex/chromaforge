@@ -15,6 +15,8 @@ pub enum LibrarySource {
     RecentlyDeleted,
     /// Photos with picks.
     Picks,
+    /// Photos captured on the selected month/day in earlier years (`Session::memories_day`).
+    Memories,
     /// A folder on disk ([`crate::Session::browse`]): its files, added to the library or not.
     Folder,
     /// Photos whose original file can't be found (`library.missing`).
@@ -52,6 +54,7 @@ impl SourceHistory {
             LibrarySource::RecentlyAdded => Some(json!({"kind": "recentlyAdded"})),
             LibrarySource::RecentlyDeleted => Some(json!({"kind": "recentlyDeleted"})),
             LibrarySource::Picks => Some(json!({"kind": "picks"})),
+            LibrarySource::Memories => Some(json!({"kind": "memories", "day": &s.memories_day})),
             LibrarySource::Missing => Some(json!({"kind": "missing"})),
             LibrarySource::PreviousImport => Some(json!({"kind": "previousImport"})),
             LibrarySource::QuickCollection => Some(json!({"kind": "quickCollection"})),
@@ -163,6 +166,8 @@ impl LibrarySource {
             LibrarySource::QuickCollection => f.album = Some(cat.quick_collection().unwrap_or(AlbumId(u64::MAX))),
             LibrarySource::RecentlyDeleted => f.deleted = true,
             LibrarySource::Picks => f.flag = Some(lcc_catalog::Flag::Pick),
+            // the date and cutoff year are filled in by Session::view_filter
+            LibrarySource::Memories => f.in_library = Some(true),
             // the folder itself is filled in by the session (it holds the path)
             LibrarySource::Folder | LibrarySource::Missing | LibrarySource::LibraryFolder | LibrarySource::PreviousExport => {}
         }
@@ -176,6 +181,7 @@ impl LibrarySource {
             LibrarySource::Album(a) => cat.album(*a).map(|a| a.name.clone()).unwrap_or_else(|| "Collection".into()),
             LibrarySource::RecentlyDeleted => "Recently Deleted".into(),
             LibrarySource::Picks => "Picks".into(),
+            LibrarySource::Memories => "On This Day".into(),
             LibrarySource::Folder => "Folder".into(),
             LibrarySource::LibraryFolder => "Folder".into(),
             LibrarySource::Missing => "Missing Photos".into(),
