@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::metadata_files::{FreeNames, ext_of, stem_of, strings};
 use super::{CommandSpec, always, bad, cmd, str_param};
-use crate::export::{ExportOptions, ExportPreset, builtin_presets, subfolder_problem};
+use crate::export::{ExportOptions, ExportPreset, OutputSpace, builtin_presets, subfolder_problem};
 use crate::preset_import::{Lua, delocalize, parse_lua, read_zip};
 use crate::{Result, Session};
 
@@ -227,6 +227,31 @@ fn lbool(v: &Lua, k: &str) -> Option<bool> {
     }
 }
 
+/// The colour space a Lightroom Classic preset names: the spellings only Lightroom uses, then
+/// whatever [`OutputSpace::parse`] takes, so a name the exporter accepts is never reported as
+/// unknown here (FX-223).
+fn lr_color_space(name: &str) -> Option<OutputSpace> {
+    // Lightroom-only spellings, as `parse` reads names: letters and digits, lower case
+    let key: String = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    match key.as_str() {
+        "srgbiec6196621" => Some(OutputSpace::Srgb),
+        "p3d65" => Some(OutputSpace::DisplayP3),
+        "hdrrec2020" => Some(OutputSpace::Rec2020),
+        _ => OutputSpace::parse(name),
+    }
+}
+
+/// A colour space as the export parameter `colorSpace` names it.
+fn color_space_param(space: OutputSpace) -> &'static str {
+    match space {
+        OutputSpace::Srgb => "srgb",
+        OutputSpace::DisplayP3 => "displayP3",
+        OutputSpace::AdobeRgb => "adobeRgb",
+        OutputSpace::ProPhoto => "proPhoto",
+        OutputSpace::Rec2020 => "rec2020",
+    }
+}
+
 /// The settings of a Lightroom Classic export preset's `value` table as `app.export` params, with
 /// what couldn't be carried over.
 pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
@@ -339,24 +364,13 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
     {
         o.insert("limitKb".into(), json!(kb.round() as i64));
     }
-    match lstr(v, "export_colorSpace").map(|s| s.to_ascii_lowercase().replace([' ', '_', '-', '(', ')'], "")).as_deref() {
-        Some("srgb" | "srgbiec6196621") => {
-            o.insert("colorSpace".into(), json!("srgb"));
+    if let Some(space) = lstr(v, "export_colorSpace") {
+        match lr_color_space(space) {
+            Some(ours) => {
+                o.insert("colorSpace".into(), json!(color_space_param(ours)));
+            }
+            None => unmapped.push(format!("colour space `{}` (sRGB instead)", space.chars().take(64).collect::<String>())),
         }
-        Some("adobergb" | "adobergb1998") => {
-            o.insert("colorSpace".into(), json!("adobeRgb"));
-        }
-        Some("prophotorgb" | "prophoto") => {
-            o.insert("colorSpace".into(), json!("proPhoto"));
-        }
-        Some("displayp3" | "p3" | "p3d65") => {
-            o.insert("colorSpace".into(), json!("displayP3"));
-        }
-        Some("rec2020" | "hdrrec2020" | "bt2020") => {
-            o.insert("colorSpace".into(), json!("rec2020"));
-        }
-        None => {}
-        Some(other) => unmapped.push(format!("colour space `{other}` (sRGB instead)")),
     }
     if let Some(b) = lnum(v, "export_bitDepth").map(|b| b.round() as i64).filter(|b| matches!(b, 8 | 10 | 16 | 32)) {
         o.insert("bitDepth".into(), json!(b));

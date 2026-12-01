@@ -689,6 +689,62 @@ fn a_file_at_the_export_preset_cap_reports_only_what_is_past_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FX-223: a Lightroom colour space the exporter's own parser takes imports as that space (before,
+/// "Adobe RGB (1998) Compatible", "ROMM RGB" and "ITU-R 2020" were reported as unknown and became
+/// sRGB); Lightroom's own spellings still map, and a name nobody knows is reported and left out.
+#[test]
+fn lightroom_colour_space_names_map_through_the_exporters_parser() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    use crate::export::OutputSpace;
+    let space = |name: &str| {
+        let lua = crate::preset_import::parse_lua(&format!("s = {{ value = {{ format = \"JPEG\", export_colorSpace = \"{name}\" }} }}"))
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .clone();
+        let (p, unmapped) = lr_export_params(&lua);
+        (
+            p.get("colorSpace").and_then(Value::as_str).map(str::to_string),
+            unmapped.into_iter().filter(|u| u.starts_with("colour space")).collect::<Vec<_>>(),
+        )
+    };
+    for (name, want) in [
+        ("sRGB", "srgb"),
+        ("sRGB IEC61966-2.1", "srgb"),
+        ("AdobeRGB", "adobeRgb"),
+        ("Adobe RGB (1998)", "adobeRgb"),
+        ("Adobe RGB (1998) Compatible", "adobeRgb"),
+        ("Wide Gamut RGB", "adobeRgb"),
+        ("ProPhotoRGB", "proPhoto"),
+        ("ROMM RGB", "proPhoto"),
+        ("Display P3", "displayP3"),
+        ("P3 D65", "displayP3"),
+        ("Rec. 2020", "rec2020"),
+        ("HDR Rec2020", "rec2020"),
+        ("ITU-R 2020", "rec2020"),
+        ("BT.2020", "rec2020"),
+    ] {
+        assert_eq!(space(name), (Some(want.to_string()), vec![]), "{name}");
+        // what the exporter accepts as a name, the importer takes the same way
+        if let Some(parsed) = OutputSpace::parse(name) {
+            let label = match parsed {
+                OutputSpace::Srgb => "srgb",
+                OutputSpace::DisplayP3 => "displayP3",
+                OutputSpace::AdobeRgb => "adobeRgb",
+                OutputSpace::ProPhoto => "proPhoto",
+                OutputSpace::Rec2020 => "rec2020",
+            };
+            assert_eq!(label, want, "{name}");
+        }
+    }
+    // not known: reported by its own spelling, and no colour space is set
+    let (set, unmapped) = space("Mystery RGB");
+    assert_eq!(set, None);
+    assert!(unmapped.len() == 1 && unmapped[0].contains("Mystery RGB"), "{unmapped:?}");
+    let (set, unmapped) = space("");
+    assert_eq!((set, unmapped.len()), (None, 1));
+}
+
 /// `FreeNames::claim` gives each name `free_name` gives, one claim after another (case ignored).
 #[test]
 fn free_names_give_what_free_name_gives() {
