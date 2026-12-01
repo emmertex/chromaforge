@@ -523,3 +523,31 @@ fn the_secrets_group_round_trips() {
     assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
     assert_eq!(lcc_plugins::Group::parse("secrets"), Some(lcc_plugins::Group::Secrets));
 }
+
+#[test]
+fn the_import_files_and_library_import_features_are_known() {
+    let dir = folder("import-files");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.importfiles", "1.0.0", &["importFiles", "libraryImport"], false), None, false).unwrap();
+    assert!(m.get("t.importfiles").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("import-files-missing");
+    let mut m = Manager::open_with_features(&dir, &["beforeImport", "afterImport"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.importfiles", "1.0.0", &["importFiles", "libraryImport"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["importFiles".into(), "libraryImport".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A grant written by an older version (no `libraryImport`) reads as before; the new group
+/// round-trips.
+#[test]
+fn the_library_import_group_round_trips() {
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": [], "fs": []})).unwrap();
+    assert!(!old.library_import);
+    let new = Permissions { library_import: true, ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["libraryImport"], true);
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("libraryImport"), Some(lcc_plugins::Group::LibraryImport));
+}

@@ -89,6 +89,16 @@ pub const HOST_FEATURES: &[&str] = &[
     // secret store, never in the settings file or `settings.get`) and the `secrets.get` /
     // `secrets.set` / `secrets.delete` host calls; the plug-in's log hides secret values it handled
     "secrets",
+    // import hooks that handle real files: `beforeImport` gets `tmpDir` (a scratch folder lent
+    // read/write for the import, removed when it ends), `mode` and, past the first plug-in,
+    // `original` and `previous`; every plug-in with the hook is asked in install order; a reply
+    // may say `temporary: true` (the host deletes the replacement once a copying import has
+    // catalogued its copy); `afterImport` photos carry `import {from, replacedFrom?, sidecars,
+    // companion}`, those files lent for reading
+    "importFiles",
+    // `libraryImport` in the permissions and the `library.import` host call (files or folders the
+    // plug-in may read, imported without its own import hooks)
+    "libraryImport",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.

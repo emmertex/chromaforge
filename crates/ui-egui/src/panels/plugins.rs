@@ -2374,6 +2374,7 @@ pub(super) fn group_label(group: &str) -> String {
         "programs" => tr("Start programs"),
         "secrets" => tr("Keep and use its own secrets (passwords, keys, tokens)"),
         "libraryRemove" => tr("Remove photos from the catalog"),
+        "libraryImport" => tr("Import photos into the catalog"),
         // a group this version doesn't know: its name as the feed gives it
         _ => return group.to_string(),
     };

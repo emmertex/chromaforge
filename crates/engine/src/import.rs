@@ -284,6 +284,36 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+/// What the plug-ins' `beforeImport` hooks are told of an import ([`ImportJob::hook_mode`]).
+#[derive(Clone, Copy, Debug)]
+pub struct HookMode {
+    /// `add`, `copy` or `move`: the mode in effect (a library without its own folder adds).
+    pub name: &'static str,
+    /// The import copies (or moves) the files it reads into the library's folder: a replacement
+    /// may be a temporary file.
+    pub copies: bool,
+}
+
+/// A file a plug-in's `beforeImport` hook replaced: the import reads `file` instead of
+/// `original`. `temporary`: `file` is deleted once a copying import has catalogued its copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replaced {
+    pub file: String,
+    pub original: String,
+    pub temporary: bool,
+}
+
+/// Where an imported photo came from, for the plug-ins' `afterImport` hooks: the file the import
+/// read (`from`), the one it found when a plug-in replaced it, the XMP sidecars beside `from` and
+/// the companion JPEG it took along (each where it was).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportOrigin {
+    pub from: String,
+    pub replaced_from: Option<String>,
+    pub sidecars: Vec<String>,
+    pub companion: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ImportReport {
     pub imported: Vec<u64>,
@@ -335,6 +365,20 @@ pub struct ImportReport {
     /// [`ImportOptions::keep_sidecars`]: each new photo's sidecar (or embedded XMP) as it was merged into it.
     #[serde(skip)]
     pub sidecars_read: Vec<(PhotoId, crate::sidecar::SidecarData)>,
+    /// The plug-ins' import hooks take part ([`ImportOptions::plugin_hooks`], not a browse): the
+    /// `afterImport` hooks are told about the photos.
+    #[serde(skip)]
+    pub plugin_hooks: bool,
+    /// Where each new photo came from, by photo id (only when a plug-in has the `afterImport` hook).
+    #[serde(skip)]
+    pub origins: Vec<(u64, ImportOrigin)>,
+    /// Temporary replacements ([`Replaced::temporary`]) whose copies were catalogued: deleted once
+    /// the `afterImport` hooks have run ([`crate::cmd::library::import_batch_done`]).
+    #[serde(skip)]
+    pub temporaries: Vec<String>,
+    /// The import's scratch folder for its `beforeImport` hooks, held until the report is done with.
+    #[serde(skip)]
+    pub scratch: Option<std::sync::Arc<crate::cmd::plugins::ImportScratch>>,
 }
 
 /// Why a file failed when the cause is outside the file (the I/O scheduler's typed outcomes,
@@ -1570,21 +1614,27 @@ pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> c
     // the very thread it is on. (The UI's import prepares on a worker instead, where the hook
     // stored on the job — `ImportJob::before_import` — is used.) A plug-in's own output
     // (`library.add`, `pluginHooks: false`) and a browsed folder are never asked.
+    let mut scratch = None;
     let prepared = if opts.plugin_hooks && !opts.local {
         let (files, walked) = job.expand_reported(paths);
         let mut skipped = 0usize;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let files = crate::cmd::plugins::before_import_files(s, files, &cancel, &mut skipped);
-        let mut prepared = job.prepare_all(files, &cancel);
+        let hooked = crate::cmd::plugins::before_import_files(s, files, job.hook_mode(), &cancel, &mut skipped);
+        scratch = hooked.scratch;
+        let mut prepared = job.prepare_all(hooked.files, &cancel);
         prepared.skipped = walked;
         prepared.plugin_skipped += skipped;
+        prepared.replaced = hooked.replaced;
         prepared
     } else {
         job.prepare(paths, &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
     };
     // probes a scan left for files not imported now stay for a later import
     s.import_probes.extend(std::mem::take(&mut job.cache));
-    commit_prepared(s, &job.opts, &job.now, prepared)
+    let mut report = commit_prepared(s, &job.opts, &job.now, prepared)?;
+    // (the scratch folder stays until the afterImport hooks have run: they may read from it)
+    report.scratch = scratch;
+    Ok(report)
 }
 
 /// Everything the file-system half of an import needs, detached from the session so it can run
@@ -1661,6 +1711,8 @@ pub struct Prepared {
     pub skipped: Skipped,
     /// Files a plug-in's `beforeImport` hook told the import to skip.
     pub plugin_skipped: usize,
+    /// The files of the batch a plug-in's `beforeImport` hook replaced.
+    pub replaced: Vec<Replaced>,
     items: Vec<PreparedItem>,
 }
 
@@ -1716,6 +1768,8 @@ struct ReadyFile {
     /// A Copy's companion that wasn't copied: (its source, why) — [`ImportReport::kept`]. The
     /// raw is imported all the same.
     companion_failed: Option<(String, String)>,
+    /// The companion JPEG where the import found it (for [`ImportOrigin::companion`]).
+    companion_from: Option<String>,
 }
 
 impl Prepared {
@@ -1759,7 +1813,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, promote, dng_not_made, companion, companion_failed } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, promote, dng_not_made, companion, companion_failed, companion_from } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(crate::sync::base_hash(hash)).map(|(_, id)| *id));
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -1783,6 +1837,7 @@ impl Prepared {
                     dng_not_made,
                     companion,
                     companion_failed,
+                    companion_from,
                 })));
             }
         }
@@ -1894,6 +1949,17 @@ impl ImportJob {
                 !crate::import_move::inside(Path::new(path), root)
                     && !self.lib_dir.as_ref().is_some_and(|l| crate::import_move::inside(Path::new(path), l))
             })
+    }
+
+    /// What the plug-ins' `beforeImport` hooks are told of this import: its mode in effect, and
+    /// whether it copies the files it reads.
+    pub fn hook_mode(&self) -> HookMode {
+        let name = match self.mode {
+            ImportMode::Add => "add",
+            ImportMode::Copy => "copy",
+            ImportMode::Move => "move",
+        };
+        HookMode { name, copies: !matches!(self.mode, ImportMode::Add) && self.copy_root.is_some() }
     }
 
     /// When the import started ([`Session::clock`]), for [`commit_prepared`].
@@ -2077,15 +2143,16 @@ impl ImportJob {
     fn filter_batch(&mut self, mut files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> (Vec<String>, Prepared) {
         let scanned = files.len();
         let mut plugin_skipped = 0usize;
+        let mut replaced = Vec::new();
         #[cfg(test)]
         if let Some(f) = &self.test_filter {
             f(&files);
         }
         if let Some(hook) = &self.before_import {
-            files = hook.filter(files, cancel, &mut plugin_skipped);
+            (files, replaced) = hook.filter(files, self.hook_mode(), cancel, &mut plugin_skipped);
             self.done.fetch_add(plugin_skipped, std::sync::atomic::Ordering::Relaxed);
         }
-        (files, Prepared { scanned, plugin_skipped, ..Default::default() })
+        (files, Prepared { scanned, plugin_skipped, replaced, ..Default::default() })
     }
 
     /// What the library knows of file `f` before it is read: the one classification that
@@ -2304,6 +2371,7 @@ impl ImportJob {
                     placed: None,
                     promote: None,
                     dng_not_made: None,
+                    companion_from: companion.clone(),
                     companion,
                     companion_failed: None,
                 })),
@@ -2824,6 +2892,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     // copied at its source, and the report says so — the raw is imported all the same.
     let mut companion_stored = None;
     let mut companion_failed = None;
+    let companion_from = companion.clone();
     if let Some(src) = companion {
         let ext = Path::new(&src).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let stem = Path::new(&stored).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -2852,6 +2921,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         dng_not_made,
         companion: companion_stored,
         companion_failed,
+        companion_from,
     }))
 }
 
@@ -2892,8 +2962,35 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
 
 fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
     let now = now.to_string();
-    let mut report =
-        ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, skipped_by_plugin: prepared.plugin_skipped, ..Default::default() };
+    let hooks = opts.plugin_hooks && !opts.local;
+    let mut report = ImportReport {
+        scanned: prepared.scanned,
+        skipped: prepared.skipped,
+        skipped_by_plugin: prepared.plugin_skipped,
+        plugin_hooks: hooks,
+        ..Default::default()
+    };
+    // where each photo came from, for the afterImport hooks (none: nobody asks)
+    let origins = hooks && crate::cmd::plugins::wants_import_origins(s);
+    let replaced: HashMap<String, Replaced> = prepared.replaced.into_iter().map(|r| (r.file.clone(), r)).collect();
+    // (one listing per folder for the sidecars: a card's folder holds thousands of files)
+    let mut xmp_in: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut origin_of = |path: &str, companion: Option<String>| {
+        let src = Path::new(path);
+        let xmp = match src.parent() {
+            Some(dir) => xmp_in
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| std::fs::read_dir(dir).map(crate::import_move::xmp_files).unwrap_or_default())
+                .clone(),
+            None => Vec::new(),
+        };
+        ImportOrigin {
+            from: path.to_string(),
+            replaced_from: replaced.get(path).map(|r| r.original.clone()),
+            sidecars: crate::import_move::sidecars_among(src, xmp).into_iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect(),
+            companion,
+        }
+    };
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     let mut placed: Vec<crate::import_move::Placed> = Vec::new();
@@ -2995,9 +3092,15 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
             PreparedItem::Ready(r) if r.promote.is_some_and(|id| s.catalog.photo(id).is_some_and(|p| p.local)) => {
                 // a browsed photo copied or moved: its record follows the file into the library,
                 // keeping its culling and edits
-                let ReadyFile { path, stored, info, placed: pl, promote, dng_not_made, companion_failed, .. } = *r;
+                let ReadyFile { path, stored, info, placed: pl, promote, dng_not_made, companion_failed, companion_from, .. } = *r;
                 placed.extend(pl);
                 let Some(id) = promote else { continue };
+                if origins {
+                    report.origins.push((id.0, origin_of(&path, companion_from)));
+                }
+                if replaced.get(&path).is_some_and(|r| r.temporary) && stored != path {
+                    report.temporaries.push(path.clone());
+                }
                 if let Some((src, why)) = companion_failed {
                     report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
                 }
@@ -3012,9 +3115,16 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 report.imported.push(id.0);
             }
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, dng_not_made, companion, companion_failed, .. } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, dng_not_made, companion, companion_failed, companion_from, .. } = *r;
                 placed.extend(pl);
                 let id = s.catalog.alloc_photo_id();
+                if origins {
+                    report.origins.push((id.0, origin_of(&path, companion_from)));
+                }
+                // a temporary replacement whose copy is catalogued: deleted after the afterImport hooks
+                if replaced.get(&path).is_some_and(|r| r.temporary) && stored != path {
+                    report.temporaries.push(path.clone());
+                }
                 if let Some((src, why)) = companion_failed {
                     report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
                 }
@@ -3519,12 +3629,14 @@ mod prepared_tests {
             dng_not_made: None,
             companion: None,
             companion_failed: None,
+            companion_from: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
             cut_short: false,
             skipped: Skipped::default(),
             plugin_skipped: 0,
+            replaced: Vec::new(),
             items: vec![PreparedItem::Ready(Box::new(ready(&existing_path))), PreparedItem::Ready(Box::new(ready(&other_path)))],
         };
         prepared.revalidate_add(&s);
@@ -3552,6 +3664,7 @@ mod prepared_tests {
             cut_short: false,
             skipped: Skipped::default(),
             plugin_skipped: 0,
+            replaced: Vec::new(),
             items: vec![
                 interrupted("/card/a.nef", Interruption::VolumeNotResponding, None),
                 interrupted("/card/b.nef", Interruption::OutcomeUnknown, Some("/lib/2026")),
@@ -3567,6 +3680,7 @@ mod prepared_tests {
                     dng_not_made: Some(ImportWarningCode::DngMemoryHeld),
                     companion: None,
                     companion_failed: None,
+                    companion_from: None,
                 })),
             ],
         };

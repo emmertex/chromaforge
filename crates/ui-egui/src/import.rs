@@ -531,6 +531,10 @@ struct ImportRun {
     now: String,
     album: Option<u64>,
     album_name: Option<String>,
+    /// The plug-ins' `beforeImport` hook, kept until the last batch is committed: it holds the
+    /// import's scratch folder, which the `afterImport` hooks may still read from (the worker drops
+    /// its job, and its own hold, once it has prepared the last batch).
+    _before_import: Option<std::sync::Arc<lcc_engine::cmd::plugins::BeforeImportHook>>,
 }
 
 impl std::fmt::Debug for ImportRun {
@@ -557,8 +561,9 @@ impl ImportRun {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (total, done) = (job.total.clone(), job.done.clone());
         let (opts, now) = (job.opts.clone(), job.now().to_string());
+        let before_import = job.before_import.clone();
         let runner = Self::spawn(job, queue, cancel.clone(), ctx)?;
-        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name })
+        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name, _before_import: before_import })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1242,12 +1247,14 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
             .and_then(|req| Ok((lcc_engine::import::ImportJob::new(&mut app.session, req.opts)?, req.album, req.album_name)))
             .map_err(|e| e.to_string())
             .and_then(|(mut job, album, name)| {
-                // the beforeImport hook is asked on the worker that prepares the files (the
-                // session's thread answers its catalog requests in the poll): an Auto Import, a
-                // camera roll or a browse is unattended, so its hook may not start programs
-                if job.opts.plugin_hooks && !task.auto && !task.camera_roll && !task.browse {
+                // the beforeImport hooks are asked on the worker that prepares the files (the
+                // session's thread answers their catalog requests in the poll), never about a
+                // browsed folder; an Auto Import or a camera roll is unattended, so its hooks may
+                // not start programs
+                if job.opts.plugin_hooks && !task.browse {
                     let source = lcc_engine::cmd::plugins::import_source(&app.session);
-                    job.before_import = lcc_engine::cmd::plugins::before_import_hook(&app.session, source, true);
+                    let attended = !task.auto && !task.camera_roll;
+                    job.before_import = lcc_engine::cmd::plugins::before_import_hook(&app.session, source, attended);
                 }
                 ImportRun::start(job, std::mem::take(&mut task.queue), album, name, ctx)
             });

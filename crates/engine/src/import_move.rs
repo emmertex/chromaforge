@@ -196,24 +196,35 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
 /// The XMP sidecars beside `src`, both naming conventions (`IMG_1.xmp`, `IMG_1.CR3.xmp`; the
 /// `.xmp` extension in any case): (path, named after the stem).
 pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
-    let (Some(dir), Some(name)) = (src.parent(), src.file_name().map(|n| n.to_string_lossy().to_string())) else { return Vec::new() };
-    let stem = src.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let Some(dir) = src.parent() else { return Vec::new() };
     let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    let mut out: Vec<(PathBuf, bool)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
+    sidecars_among(src, xmp_files(rd))
+}
+
+/// The XMP files of a folder listing (files only).
+pub(crate) fn xmp_files(rd: fs::ReadDir) -> Vec<PathBuf> {
+    rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) && p.is_file()).collect()
+}
+
+/// [`sidecars_of`] among `xmp` (the XMP files of `src`'s folder, [`xmp_files`]).
+pub(crate) fn sidecars_among(src: &Path, xmp: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, bool)> {
+    let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else { return Vec::new() };
+    let stem = src.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut out: Vec<(PathBuf, bool)> = xmp
+        .into_iter()
+        .filter_map(|path| {
+            let n = path.file_name()?.to_string_lossy().to_string();
             let (base, ext) = n.rsplit_once('.')?;
-            if !ext.eq_ignore_ascii_case("xmp") || !e.path().is_file() {
+            if !ext.eq_ignore_ascii_case("xmp") {
                 return None;
             }
             // `IMG_1.cr3.xmp` names `IMG_1.CR3` too: some apps lower-case the photo's extension
             let full = base == name
                 || base.rsplit_once('.').is_some_and(|(s, x)| s == stem && name.rsplit_once('.').is_some_and(|(_, y)| x.eq_ignore_ascii_case(y)));
             if full {
-                Some((e.path(), false))
+                Some((path, false))
             } else if base == stem {
-                Some((e.path(), true))
+                Some((path, true))
             } else {
                 None
             }

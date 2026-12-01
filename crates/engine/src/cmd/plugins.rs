@@ -168,6 +168,10 @@ impl HostApi for SessionHost<'_> {
         super::plugin_library::remove(self.0, params)
     }
 
+    fn library_import(&mut self, params: &Value) -> std::result::Result<Value, String> {
+        super::plugin_library::import(self.0, params)
+    }
+
     fn photo_pixels(&mut self, photo: &str, long_edge: u32) -> std::result::Result<Value, String> {
         super::plugin_develop::pixels(self.0, photo, long_edge)
     }
@@ -1284,18 +1288,33 @@ fn import_hooks_on() -> bool {
 pub enum BeforeImportDecision {
     /// Import the file as it is.
     AsIs,
-    /// Import that file instead (checked: absolute, readable, a supported format).
-    Replace(String),
+    /// Import `path` instead (checked: absolute, readable, a supported format). `temporary`: the
+    /// host deletes it once a copying import has catalogued its copy.
+    Replace { path: String, temporary: bool },
     /// Leave the file out of the import.
     Skip,
 }
 
-/// The reply a before-import call gives, checked: `{}` (as is), `{"replace": path}` (a valid
-/// path only) or `{"skip": true}`. Anything else is an error the caller logs, importing as is.
-fn before_import_reply(v: &Value, asked: &str) -> std::result::Result<BeforeImportDecision, String> {
+/// The reply a before-import call gives, checked: `{}` (as is), `{"replace": path, "temporary"?:
+/// true}` (a valid path only) or `{"skip": true}`. Anything else is an error the caller logs,
+/// keeping the file it asked about. `scratch`: the import's scratch folder; `copies`: the import
+/// copies (or moves) the file it reads, so a replacement there or a temporary one is fine;
+/// `writable`: the plug-in may write the replacement's path (the host may delete it).
+fn before_import_reply(
+    v: &Value,
+    asked: &str,
+    scratch: Option<&Path>,
+    copies: bool,
+    writable: bool,
+) -> std::result::Result<BeforeImportDecision, String> {
     if v.get("skip").and_then(Value::as_bool) == Some(true) {
         return Ok(BeforeImportDecision::Skip);
     }
+    let temporary = match v.get("temporary") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`temporary` must be true or false".into()),
+    };
     match v.get("replace") {
         None | Some(Value::Null) => Ok(BeforeImportDecision::AsIs),
         Some(Value::String(p)) => {
@@ -1312,81 +1331,215 @@ fn before_import_reply(v: &Value, asked: &str) -> std::result::Result<BeforeImpo
             if !crate::import::is_supported(&real) {
                 return Err(format!("{p}: the library doesn't import this format"));
             }
-            Ok(BeforeImportDecision::Replace(real.to_string_lossy().into_owned()))
+            let in_scratch = scratch.is_some_and(|d| real.starts_with(d));
+            if (temporary || in_scratch) && !copies {
+                return Err(format!(
+                    "{p}: this import adds files where they are, so a temporary replacement (or one in tmpDir) would be gone after it; write it to a folder of your own and leave `temporary` out"
+                ));
+            }
+            if temporary && !in_scratch && !writable {
+                return Err(format!("{p}: `temporary` needs the replacement in tmpDir or in a folder this plug-in may write"));
+            }
+            Ok(BeforeImportDecision::Replace { path: real.to_string_lossy().into_owned(), temporary })
         }
         Some(_) => Err("`replace` must be a path".into()),
     }
 }
 
-/// Plans one before-import call under the manager's lock for the library a session with
-/// `library` open shows ([`Session::plugin_library`]) and runs it on `host`, handing it back:
-/// `Ok(the plug-in's decision)`; `Err` (logged by the caller, the file imports as is) when no
-/// plug-in could be asked, the call failed, or the reply was bad.
-pub(crate) fn before_import_decision(
-    library: &str,
-    host: &mut dyn HostApi,
-    path: &str,
-    size: u64,
-    source: &Value,
-) -> std::result::Result<BeforeImportDecision, String> {
-    let mut call = {
-        let mut g = manager_for(library);
-        let Some(m) = g.as_mut() else { return Err("no plug-in manager".into()) };
-        match m.before_import_call(path, size, source) {
-            None => return Err("no plug-in has the beforeImport hook".into()),
-            Some(r) => r.map_err(|e| e.to_string())?,
-        }
-    };
-    let outcome = call.run(host);
-    let mut g = manager_for(library);
-    let m = g.get_or_insert_with(Manager::in_memory);
-    let reply = m.end(call, Some(outcome)).map_err(|e| e.to_string())?;
-    before_import_reply(&reply, path)
+/// An import's scratch folder for its `beforeImport` hooks: one private folder under the run
+/// folders ([`Manager::runs_root`]), a sub-folder per plug-in lent to it as `tmpDir`, removed
+/// with everything in it when the import ends (when this is dropped; after a crash, a later start
+/// sweeps it like a program's run folder).
+#[derive(Debug)]
+pub struct ImportScratch(lcc_plugins::RunDir);
+
+impl ImportScratch {
+    /// A new scratch folder (`None`, logged: it couldn't be made, and the hooks get no `tmpDir`).
+    fn create(library: &str) -> Option<ImportScratch> {
+        let root = manager_for(library).as_ref().map(Manager::runs_root)?;
+        lcc_plugins::RunDir::create(&root).map(ImportScratch).inspect_err(|e| log::warn!("beforeImport: no tmpDir: {e}")).ok()
+    }
+
+    /// The folder.
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    /// The `n`th plug-in's (`id`) folder in it, made when missing (`None`, logged: it can't be).
+    fn dir_for(&self, n: usize, id: &str) -> Option<PathBuf> {
+        let d = self.path().join(format!("{n}-{id}"));
+        std::fs::create_dir_all(&d).inspect_err(|e| log::warn!("beforeImport: no tmpDir {}: {e}", d.display())).ok()?;
+        Some(d)
+    }
 }
 
-/// A before-import hook built for one import: the first enabled plug-in with the `beforeImport`
-/// hook ([`Manager::before_import_call`]) is asked about each file as it is prepared, its
-/// catalog requests relayed to the session's thread ([`super::plugin_programs::answer_requests`];
-/// a session nobody answers for refuses them at once, so the files import as is). Built on the
-/// session's thread with [`before_import_hook`]; [`BeforeImportHook::ask`] runs on the thread
-/// that prepares the files. `attended`: the import was started by the user, so the hook may
-/// start granted programs ([`Relayed::StartProgram`]).
+/// What every `beforeImport` hook of one import shares ([`before_import_chain`]).
+struct ImportAsk<'a> {
+    library: &'a str,
+    source: &'a Value,
+    scratch: Option<&'a ImportScratch>,
+    mode: crate::import::HookMode,
+}
+
+/// Asks plug-in `id` about `path` (the file the import would read now; `original`: the one it
+/// found) on `host`: `Ok(its decision)`; `Err` (logged by the caller, keeping `path`) when it
+/// couldn't be asked, the call failed, or the reply was bad.
+fn before_import_one(
+    ask: &ImportAsk,
+    host: &mut dyn HostApi,
+    id: &str,
+    path: &str,
+    original: &str,
+    tmp_dir: Option<&Path>,
+    previous: Option<Value>,
+) -> std::result::Result<BeforeImportDecision, String> {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut call = {
+        let mut g = manager_for(ask.library);
+        let Some(m) = g.as_mut() else { return Err("no plug-in manager".into()) };
+        let req = lcc_plugins::BeforeImportAsk { path, original, size, source: ask.source, tmp_dir, mode: ask.mode.name, previous };
+        m.before_import_call_for(id, &req).map_err(|e| e.to_string())?
+    };
+    let outcome = call.run(host);
+    // (asked of the call before it goes back: what the plug-in may write)
+    let writable = outcome.value.as_ref().ok().and_then(|v| v.get("replace")).and_then(Value::as_str).is_some_and(|p| call.may_write(p));
+    let reply = {
+        let mut g = manager_for(ask.library);
+        let m = g.get_or_insert_with(Manager::in_memory);
+        m.end(call, Some(outcome)).map_err(|e| e.to_string())?
+    };
+    before_import_reply(&reply, path, ask.scratch.map(ImportScratch::path), ask.mode.copies, writable)
+}
+
+/// What the `beforeImport` hooks made of one file ([`before_import_chain`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportChoice {
+    /// Import it as it is.
+    Keep,
+    /// Import another file in its place.
+    Replace(crate::import::Replaced),
+    /// Leave it out.
+    Skip,
+}
+
+/// Asks every enabled plug-in with the `beforeImport` hook about `original`, one after another
+/// ([`Manager::before_import_plugins`]), each told what the one before answered (`previous`) and
+/// asked about the file the import would read by then (its `path`; `original` too once that is a
+/// replacement). A failing plug-in is logged and passed over; a skip ends it. A replacement gone
+/// before the end (a later plug-in removed it) is passed over too: the file the import found is
+/// imported. Temporary replacements nothing imports any more are deleted.
+fn before_import_chain(ask: &ImportAsk, host: &mut dyn HostApi, original: &str) -> ImportChoice {
+    let ids = manager_for(ask.library).as_ref().map(Manager::before_import_plugins).unwrap_or_default();
+    let mut current = original.to_string();
+    let mut temporary = false;
+    let mut previous: Option<Value> = None;
+    // temporary replacements a later answer replaced (deleted at the end)
+    let mut dropped: Vec<String> = Vec::new();
+    let mut skip = false;
+    for (n, id) in ids.iter().enumerate() {
+        let tmp = ask.scratch.and_then(|s| s.dir_for(n, id));
+        match before_import_one(ask, host, id, &current, original, tmp.as_deref(), previous.take()) {
+            Err(e) => {
+                log::warn!("beforeImport {id} {current}: {e}");
+                previous = Some(json!({"plugin": id, "error": e}));
+            }
+            Ok(BeforeImportDecision::AsIs) => previous = Some(json!({"plugin": id})),
+            Ok(BeforeImportDecision::Skip) => {
+                skip = true;
+                break;
+            }
+            Ok(BeforeImportDecision::Replace { path, temporary: t }) => {
+                previous = Some(json!({"plugin": id, "replace": path, "temporary": t}));
+                let before = std::mem::replace(&mut current, path);
+                if temporary {
+                    dropped.push(before);
+                }
+                temporary = t;
+            }
+        }
+    }
+    let choice = if skip {
+        ImportChoice::Skip
+    } else if current == original {
+        ImportChoice::Keep
+    } else if !Path::new(&current).is_file() {
+        log::warn!("beforeImport {original}: the replacement {current} is gone; the file itself is imported");
+        ImportChoice::Keep
+    } else {
+        ImportChoice::Replace(crate::import::Replaced { file: current.clone(), original: original.to_string(), temporary })
+    };
+    // a temporary replacement nothing imports: deleted now (one in the scratch folder goes with it)
+    if temporary && !matches!(choice, ImportChoice::Replace(_)) {
+        dropped.push(current);
+    }
+    for f in dropped.iter().filter(|f| ask.scratch.is_none_or(|s| !Path::new(f).starts_with(s.path()))) {
+        if let Err(e) = std::fs::remove_file(f)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("beforeImport: temporary {f} not deleted: {e}");
+        }
+    }
+    choice
+}
+
+/// Runs a batch of files through [`before_import_chain`]: skipped files are counted in `skipped`;
+/// returns the files to import, in order, and the replacements among them. Cancel checked per
+/// file (once set, the rest go through as they are).
+fn before_import_batch(
+    ask: &ImportAsk,
+    host: &mut dyn HostApi,
+    files: Vec<String>,
+    cancel: &std::sync::atomic::AtomicBool,
+    skipped: &mut usize,
+) -> (Vec<String>, Vec<crate::import::Replaced>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = Vec::with_capacity(files.len());
+    let mut replaced = Vec::new();
+    for f in files {
+        if cancel.load(Relaxed) {
+            out.push(f);
+            continue;
+        }
+        match before_import_chain(ask, host, &f) {
+            ImportChoice::Keep => out.push(f),
+            ImportChoice::Skip => *skipped += 1,
+            ImportChoice::Replace(r) => {
+                out.push(r.file.clone());
+                replaced.push(r);
+            }
+        }
+    }
+    (out, replaced)
+}
+
+/// A before-import hook built for one import: every enabled plug-in with the `beforeImport` hook
+/// ([`before_import_chain`]) is asked about each file as it is prepared, its catalog requests
+/// relayed to the session's thread ([`super::plugin_programs::answer_requests`]; a session nobody
+/// answers for refuses them at once, so the files import as is). Built on the session's thread
+/// with [`before_import_hook`]; [`BeforeImportHook::filter`] runs on the thread that prepares the
+/// files. `attended`: the import was started by the user, so the hook may start granted programs
+/// ([`Relayed::StartProgram`]). It holds the import's scratch folder: dropped with the import.
 pub struct BeforeImportHook {
     library: String,
     source: Value,
     host: std::sync::Mutex<RelayHost>,
+    scratch: Option<ImportScratch>,
 }
 
 impl BeforeImportHook {
-    /// The decision for `path` (`size`: its bytes, as metadata reports them). An error means the
-    /// caller logs it and imports the file as is; so does a bad reply.
-    pub fn ask(&self, path: &str, size: u64) -> std::result::Result<BeforeImportDecision, String> {
+    /// Filters a batch of files through the hooks on the preparing thread (`mode`: how the import
+    /// takes them): `skip`ped files are counted in `skipped`, a failed ask keeps the file. The
+    /// files to import and the replacements among them. Cancel checked per file.
+    pub fn filter(
+        &self,
+        files: Vec<String>,
+        mode: crate::import::HookMode,
+        cancel: &std::sync::atomic::AtomicBool,
+        skipped: &mut usize,
+    ) -> (Vec<String>, Vec<crate::import::Replaced>) {
         let mut host = self.host.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        before_import_decision(&self.library, &mut *host, path, size, &self.source)
-    }
-
-    /// Filters a batch of files through the hook on the preparing thread: `skip`ped files are
-    /// counted in `skipped`, a failed ask keeps the file. Cancel checked per file.
-    pub fn filter(&self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool, skipped: &mut usize) -> Vec<String> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut out = Vec::with_capacity(files.len());
-        for f in files {
-            if cancel.load(Relaxed) {
-                out.push(f);
-                continue;
-            }
-            let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-            match self.ask(&f, size) {
-                Ok(BeforeImportDecision::AsIs) => out.push(f),
-                Err(e) => {
-                    log::warn!("beforeImport {f}: {e}");
-                    out.push(f);
-                }
-                Ok(BeforeImportDecision::Replace(p)) => out.push(p),
-                Ok(BeforeImportDecision::Skip) => *skipped += 1,
-            }
-        }
-        out
+        let ask = ImportAsk { library: &self.library, source: &self.source, scratch: self.scratch.as_ref(), mode };
+        before_import_batch(&ask, &mut *host, files, cancel, skipped)
     }
 }
 
@@ -1396,21 +1549,23 @@ pub fn import_source(s: &Session) -> Value {
     super::plugin_library::source(s)
 }
 
+/// Whether an enabled plug-in has the `beforeImport` hook (`after`: the `afterImport` one).
+fn any_import_hook(library: &str, after: bool) -> bool {
+    let mut g = manager_for(library);
+    g.as_mut().is_some_and(|m| m.any_hook(|mf| if after { mf.hooks.after_import } else { mf.hooks.before_import }))
+}
+
 /// The before-import hook for an import from the session `s` shows ([`Session::plugin_library`]),
 /// asking with `source` as its `source`; `None` when no enabled plug-in has the hook. `attended`:
 /// the import was started by the user, so the hook may start granted programs. The UI builds it
-/// on the session's thread and its worker calls [`BeforeImportHook::ask`]; the `library.import`
+/// on the session's thread and its worker calls [`BeforeImportHook::filter`]; the `library.import`
 /// command filters on the session's thread with [`before_import_files`] instead.
 pub fn before_import_hook(s: &Session, source: Value, attended: bool) -> Option<std::sync::Arc<BeforeImportHook>> {
     if !import_hooks_on() {
         return None;
     }
     let library = s.plugin_library.clone();
-    let has_hook = {
-        let mut g = manager_for(&library);
-        g.as_mut().is_some_and(|m| m.any_hook(|mf| mf.hooks.before_import))
-    };
-    if !has_hook {
+    if !any_import_hook(&library, false) {
         return None;
     }
     let host = {
@@ -1419,51 +1574,60 @@ pub fn before_import_hook(s: &Session, source: Value, attended: bool) -> Option<
         let relay = RelayHost::new(super::plugin_programs::relay_sender(), s);
         if attended { relay.allowing_program_start() } else { relay }
     };
-    Some(std::sync::Arc::new(BeforeImportHook { library, source, host: std::sync::Mutex::new(host) }))
+    let scratch = ImportScratch::create(&library);
+    Some(std::sync::Arc::new(BeforeImportHook { library, source, host: std::sync::Mutex::new(host), scratch }))
 }
 
-/// Asks the before-import hook about each file of a batch on the session's thread (the
+/// What [`before_import_files`] made of a batch.
+pub(crate) struct HookedFiles {
+    /// The files to import, in order.
+    pub files: Vec<String>,
+    /// The replacements among them.
+    pub replaced: Vec<crate::import::Replaced>,
+    /// The import's scratch folder, kept until the import has ended: its `afterImport` hooks may
+    /// still read from it.
+    pub scratch: Option<std::sync::Arc<ImportScratch>>,
+}
+
+/// Asks the before-import hooks about each file of a batch on the session's thread (the
 /// `library.import` command path, where a relayed call would wait for the very thread it is on):
 /// `skip`ped files are counted in `skipped`, a failed ask keeps the file. Cancel checked per file.
-pub(crate) fn before_import_files(s: &mut Session, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool, skipped: &mut usize) -> Vec<String> {
-    if !import_hooks_on() {
-        return files;
-    }
-    use std::sync::atomic::Ordering::Relaxed;
+pub(crate) fn before_import_files(
+    s: &mut Session,
+    files: Vec<String>,
+    mode: crate::import::HookMode,
+    cancel: &std::sync::atomic::AtomicBool,
+    skipped: &mut usize,
+) -> HookedFiles {
     let library = s.plugin_library.clone();
-    let source = super::plugin_library::source(s);
-    let mut host = HookSession(SessionHost(s), true);
-    let mut out = Vec::with_capacity(files.len());
-    for f in files {
-        if cancel.load(Relaxed) {
-            out.push(f);
-            continue;
-        }
-        let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-        match before_import_decision(&library, &mut host, &f, size, &source) {
-            Ok(BeforeImportDecision::AsIs) => out.push(f),
-            Err(e) => {
-                log::warn!("beforeImport {f}: {e}");
-                out.push(f);
-            }
-            Ok(BeforeImportDecision::Replace(p)) => out.push(p),
-            Ok(BeforeImportDecision::Skip) => *skipped += 1,
-        }
+    if !import_hooks_on() || !any_import_hook(&library, false) {
+        return HookedFiles { files, replaced: Vec::new(), scratch: None };
     }
-    out
+    let source = super::plugin_library::source(s);
+    let scratch = ImportScratch::create(&library);
+    let mut host = HookSession(SessionHost(s), true);
+    let ask = ImportAsk { library: &library, source: &source, scratch: scratch.as_ref(), mode };
+    let (files, replaced) = before_import_batch(&ask, &mut host, files, cancel, skipped);
+    HookedFiles { files, replaced, scratch: scratch.map(std::sync::Arc::new) }
 }
 
 /// After an import's batch was committed (`library.import`, the session's thread): each enabled
 /// plug-in with the `afterImport` hook gets the imported photos ([`Manager::after_import_calls`],
-/// each as `photo.inspect` JSON, as the metadata hook's `photos`) and the import's `source`. One
-/// `{plugin, ok | error}` per plug-in (empty: none). A failing plug-in never fails the import.
-pub fn after_import(s: &mut Session, ids: &[u64]) -> Vec<Value> {
+/// each as `photo.inspect` JSON, as the metadata hook's `photos`, with `import {from,
+/// replacedFrom?, sidecars, companion}` where `origins` has one) and the import's `source`; the
+/// photos' files and those named in `import` are lent for reading. One `{plugin, ok | error}` per
+/// plug-in (empty: none). A failing plug-in never fails the import.
+pub fn after_import(s: &mut Session, ids: &[u64], origins: &[(u64, crate::import::ImportOrigin)]) -> Vec<Value> {
     if ids.is_empty() || !import_hooks_on() {
         return Vec::new();
     }
     let library = s.plugin_library.clone();
+    if !any_import_hook(&library, true) {
+        return Vec::new();
+    }
     let planned = {
         let mut photos = Vec::new();
+        let mut lent: Vec<PathBuf> = Vec::new();
         for id in ids.iter().take(1000) {
             let mut v = match s.execute("photo.inspect", &json!({"id": id})) {
                 Ok(v) => v,
@@ -1471,6 +1635,16 @@ pub fn after_import(s: &mut Session, ids: &[u64]) -> Vec<Value> {
             };
             if v.get("id").is_none() {
                 v["id"] = json!(id.to_string());
+            }
+            if let Some(lcc_catalog::Source::File { path }) = s.catalog.photo(lcc_catalog::PhotoId(*id)).map(|p| &p.source) {
+                lent.push(PathBuf::from(path));
+            }
+            if let Some((_, o)) = origins.iter().find(|(i, _)| i == id) {
+                v["import"] = json!({"from": o.from, "sidecars": o.sidecars, "companion": o.companion});
+                if let Some(r) = &o.replaced_from {
+                    v["import"]["replacedFrom"] = json!(r);
+                }
+                lent.extend(std::iter::once(&o.from).chain(&o.replaced_from).chain(&o.sidecars).chain(&o.companion).map(PathBuf::from));
             }
             photos.push(v);
         }
@@ -1480,7 +1654,7 @@ pub fn after_import(s: &mut Session, ids: &[u64]) -> Vec<Value> {
         let source = super::plugin_library::source(s);
         let mut g = manager_for(&library);
         match g.as_mut() {
-            Some(m) => m.after_import_calls(&photos, &source),
+            Some(m) => m.after_import_calls_lending(&photos, &source, &lent),
             None => return Vec::new(),
         }
     };
@@ -1504,6 +1678,13 @@ pub fn after_import(s: &mut Session, ids: &[u64]) -> Vec<Value> {
     // hooks may have written their own fields (a "seen" mark)
     sync_fields(s);
     out
+}
+
+/// Whether an import committing now should note where its photos came from
+/// ([`crate::import::ImportOrigin`], for [`after_import`]): an enabled plug-in has the
+/// `afterImport` hook.
+pub(crate) fn wants_import_origins(s: &Session) -> bool {
+    import_hooks_on() && any_import_hook(&s.plugin_library, true)
 }
 
 /// A catalog request a plug-in made from a worker thread ([`relay_host`]), answered on the thread that owns
@@ -1535,6 +1716,8 @@ pub(super) enum Relayed {
     LibraryAdd,
     /// `library.remove`.
     LibraryRemove,
+    /// `library.import`.
+    LibraryImport,
     /// `photo.pixels`: `{photo, longEdge}`, already checked. The session's thread only finds the
     /// source and leaves it here; the caller decodes it on its own thread.
     Pixels(std::sync::Arc<std::sync::Mutex<Option<super::plugin_develop::PixelsSource>>>),
@@ -1619,6 +1802,7 @@ impl HostRequest {
             Relayed::SetMetadata => host.set_metadata(&self.params),
             Relayed::LibraryAdd => host.library_add(&self.params),
             Relayed::LibraryRemove => host.library_remove(&self.params),
+            Relayed::LibraryImport => host.library_import(&self.params),
             Relayed::Pixels(slot) => relayed_pixels(host.0, &self.params, slot),
             Relayed::SetCrop => relayed_crop(&mut host, &self.params),
             Relayed::VirtualCopy => relayed_copy(&mut host, &self.params),
@@ -1723,6 +1907,10 @@ impl HostApi for RelayHost {
         self.ask(Relayed::LibraryRemove, params)
     }
 
+    fn library_import(&mut self, params: &Value) -> std::result::Result<Value, String> {
+        self.ask(Relayed::LibraryImport, params)
+    }
+
     fn photo_pixels(&mut self, photo: &str, long_edge: u32) -> std::result::Result<Value, String> {
         self.pixels_within(photo, long_edge, None)
     }
@@ -1786,6 +1974,10 @@ impl HostApi for HookSession<'_> {
 
     fn library_remove(&mut self, params: &Value) -> std::result::Result<Value, String> {
         self.0.library_remove(params)
+    }
+
+    fn library_import(&mut self, params: &Value) -> std::result::Result<Value, String> {
+        self.0.library_import(params)
     }
 
     fn photo_pixels(&mut self, photo: &str, long_edge: u32) -> std::result::Result<Value, String> {
@@ -2028,7 +2220,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "plugin.update", "Update Plug-in", [], None, "{id, acceptUndeclared?: bool = false}: downloads the version the last check found (plugin.list → updates.offer) and installs it as plugin.install does (its grant kept, cut back to what it asks for; new permissions not granted; the version replaced kept for plugin.rollback). Refused, installing nothing: no update found, one needing host features this version lacks, a file over the install size limit, whose SHA-256 isn't the feed's, that isn't stamped, is another plug-in or version than offered, or isn't signed by the pinned author key. A file whose manifest asks for permission groups the feed didn't declare installs nothing and gives {updated: false, reason, undeclared: [groups], requests: [{group, value?}]: what it asks for that the installed version doesn't}, until called again with acceptUndeclared: true. It waits for the download (at most 5 minutes); the Plug-in Manager runs it on a worker → {updated: true, plugin}", always, update),
         cmd!(query "plugin.enable", "Enable Plug-in", [], None, "{id, enabled?: bool = true}", always, enable),
         cmd!(query "plugin.grant", "Set Plug-in Permissions", [], None, "{id, grant}: replaces the grant with one that may repeat or leave out what is granted (revoking what it leaves out), never add to it: a permission, host, folder (or its write), program or wider program entry the plug-in doesn't have is an error and changes nothing. Only the user allows, when the plug-in asks or in the Plug-in Manager → granted", always, set_grant),
-        cmd!(query "plugin.revoke", "Revoke Plug-in Permission", [], None, "{id, group: catalog|metadataWrite|libraryAdd|libraryRemove|pixels|crop|virtualCopy|secrets|network|fs|programs, value?: the host, folder or program id (none: all of the group)}: takes back one permission; the plug-in may ask for it again. A folder or host chosen in one of its settings is cleared there → granted", always, revoke),
+        cmd!(query "plugin.revoke", "Revoke Plug-in Permission", [], None, "{id, group: catalog|metadataWrite|libraryAdd|libraryRemove|libraryImport|pixels|crop|virtualCopy|secrets|network|fs|programs, value?: the host, folder or program id (none: all of the group)}: takes back one permission; the plug-in may ask for it again. A folder or host chosen in one of its settings is cleared there → granted", always, revoke),
         cmd!(query "plugin.picture", "Plug-in Picture", [], None, "{id, picture?: header|icon (header), theme?: dark|light (dark)}: a plug-in's or pixel filter's own picture: its header for that interface theme, or its icon (the manifest's `header` and `icon`) → {svg: SVG text | null}", always, picture),
         cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [lines]", always, log),
         cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),

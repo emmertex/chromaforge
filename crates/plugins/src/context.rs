@@ -7,6 +7,7 @@
 //! | `metadata.setStandard`| `metadataWrite`             | [`HostApi::set_metadata`]               |
 //! | `library.add`         | `libraryAdd`                | [`HostApi::library_add`]                |
 //! | `library.remove`      | `libraryRemove`             | [`HostApi::library_remove`]             |
+//! | `library.import`      | `libraryImport`; each path readable (writable to move) | [`HostApi::library_import`] |
 //! | `photo.pixels`        | `pixels`                    | [`HostApi::photo_pixels`]               |
 //! | `develop.setCrop`     | `crop`                      | [`HostApi::set_crop`]                   |
 //! | `photo.virtualCopy`   | `virtualCopy`               | [`HostApi::virtual_copy`]               |
@@ -26,7 +27,7 @@
 //! | `program.start`       | the program in `programs`   | [`HostApi::start_program`] (native only; not in a job) |
 //! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled` | a job only | [`JobReporter`] |
 //!
-//! In a job, writes to the catalog (`metadata.setStandard`, `library.add`) are refused, and once
+//! In a job, writes to the catalog (`metadata.setStandard`, `library.add`, `library.import`, …) are refused, and once
 //! the job is cancelled every call but `job.cancelled` fails with "cancelled".
 
 use std::path::PathBuf;
@@ -51,6 +52,8 @@ pub const PIXELS_DEFAULT_EDGE: u32 = 1024;
 /// as base64 stays well inside the 16 MiB message cap.
 pub const PIXELS_MIN_EDGE: u32 = 64;
 pub const PIXELS_MAX_EDGE: u32 = 1536;
+/// Most paths one `library.import` call takes.
+pub const MAX_IMPORT_PATHS: usize = 1000;
 /// Longest name `photo.virtualCopy` takes for a copy, in characters.
 pub const MAX_COPY_NAME: usize = 256;
 /// Most chunked writes (`fs.writeBegin`) one call may have open at once.
@@ -161,6 +164,15 @@ pub trait HostApi {
     fn library_remove(&mut self, params: &Value) -> Result<Value, String> {
         let _ = params;
         Err("library.remove: not available".into())
+    }
+    /// Imports files or folders into the library: `{paths: [resolved absolute paths the plug-in
+    /// may read (to move: write)], mode: "add" | "copy" | "move", album?: album id}` (checked) →
+    /// `{imported: [photo ids], restored: [photo ids], duplicates, failed: [{path, error}],
+    /// skipped}`. As the user's own import, one undo step, without any plug-in's import hooks;
+    /// the user's selection is left as it was.
+    fn library_import(&mut self, params: &Value) -> Result<Value, String> {
+        let _ = params;
+        Err("library.import: not available".into())
     }
     /// A downsized copy of photo `photo`'s pixels: the whole frame as the crop tool shows it
     /// (orientation, lens and perspective applied, no crop, no straighten), long edge at most
@@ -287,6 +299,9 @@ pub(crate) struct CallContext<'a> {
     pub lent_read: &'a [PathBuf],
     /// Folders lent for this call only, for reading (a program run's folder in `program.end`).
     pub lent_dirs: &'a [PathBuf],
+    /// Folders lent for this call only, for reading and writing below them (a `beforeImport`
+    /// hook's `tmpDir`).
+    pub lent_dirs_rw: &'a [PathBuf],
     /// Where `program.start` makes run folders (`None`: [`crate::programs::runs_root`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub runs_root: Option<&'a std::path::Path>,
@@ -331,6 +346,7 @@ fn writes(method: &str, p: &Value) -> bool {
         "metadata.setStandard"
         | "library.add"
         | "library.remove"
+        | "library.import"
         | "develop.setCrop"
         | "photo.virtualCopy"
         | "ns.set"
@@ -442,9 +458,10 @@ impl CallContext<'_> {
         format!("needs `{r}`, not granted to this plug-in; allow it in the Plug-in Manager (File ▸ Plug-ins ▸ Plug-in Manager…)")
     }
 
-    /// `path` resolved for reading (or writing) under a granted folder, or a file (`lent`: and a
-    /// folder) lent for this call. Outside them, a folder the manifest asks for that holds it is
-    /// what the call needs ([`CallContext::refuse`]).
+    /// `path` resolved for reading (or writing) under a granted folder, a folder lent read/write
+    /// for this call (anything below it), or a file (`lent`: and a folder) lent for this call.
+    /// Outside them, a folder the manifest asks for that holds it is what the call needs
+    /// ([`CallContext::refuse`]).
     fn path(&mut self, path: &str, write: bool, lent: bool) -> Result<PathBuf, String> {
         let readable: Vec<PathBuf>;
         let (files, dirs): (&[PathBuf], &[PathBuf]) = match (lent, write) {
@@ -455,7 +472,7 @@ impl CallContext<'_> {
                 (&readable, self.lent_dirs)
             }
         };
-        let e = match self.perms.check_path_in(path, write, files, dirs) {
+        let e = match self.perms.check_path_lent(path, write, files, dirs, self.lent_dirs_rw) {
             Ok(p) => return Ok(p),
             Err(e) => e,
         };
@@ -482,7 +499,10 @@ impl CallContext<'_> {
             if job.cancelled() {
                 return Err("cancelled".into());
             }
-            if matches!(method, "metadata.setStandard" | "library.add" | "library.remove" | "develop.setCrop" | "photo.virtualCopy") {
+            if matches!(
+                method,
+                "metadata.setStandard" | "library.add" | "library.remove" | "library.import" | "develop.setCrop" | "photo.virtualCopy"
+            ) {
                 return Err(format!("{method}: writes to the catalog aren't available in a job yet"));
             }
             if method == "program.start" {
@@ -521,6 +541,7 @@ impl CallContext<'_> {
                 }
                 self.host.library_remove(p)
             }
+            "library.import" => self.library_import(p),
             "photo.pixels" => {
                 if !self.perms.pixels {
                     return Err(self.refuse(Request::group(Group::Pixels)));
@@ -650,6 +671,51 @@ impl CallContext<'_> {
             }
             _ => Err(format!("unknown host method {method:?}")),
         }
+    }
+
+    /// `library.import {paths, mode?, album?}`: every path checked (readable; writable to move) and
+    /// resolved before the host imports anything.
+    fn library_import(&mut self, p: &Value) -> Result<Value, String> {
+        const M: &str = "library.import";
+        if !self.perms.library_import {
+            return Err(self.refuse(Request::group(Group::LibraryImport)));
+        }
+        let mode = match p.get("mode") {
+            None | Some(Value::Null) => "add",
+            Some(Value::String(m)) if matches!(m.as_str(), "add" | "copy" | "move") => m.as_str(),
+            Some(_) => return Err(format!("{M}: `mode` must be \"add\", \"copy\" or \"move\"")),
+        };
+        let album = match p.get("album") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(a)) if !a.is_empty() && a.len() <= 20 && a.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(a.parse::<u64>().map_err(|_| format!("{M}: `album` is not an album id"))?)
+            }
+            Some(v) if v.as_u64().is_some() => v.as_u64(),
+            Some(_) => return Err(format!("{M}: `album` must be an album id")),
+        };
+        let paths =
+            p.get("paths").and_then(Value::as_array).ok_or_else(|| format!("{M}: params must be {{paths: [absolute paths], mode?, album?}}"))?;
+        if paths.is_empty() {
+            return Err(format!("{M}: `paths` is empty"));
+        }
+        if paths.len() > MAX_IMPORT_PATHS {
+            return Err(format!("{M}: at most {MAX_IMPORT_PATHS} paths per call (a folder counts as one)"));
+        }
+        let mut resolved = Vec::with_capacity(paths.len());
+        for v in paths {
+            let path = v.as_str().ok_or_else(|| format!("{M}: `paths` must be text"))?;
+            // a move removes the source: only from where the plug-in may write
+            let real = self.path(path, mode == "move", true)?;
+            if !real.exists() {
+                return Err(format!("{M}: {} can't be found", real.display()));
+            }
+            resolved.push(Value::from(real.to_string_lossy().into_owned()));
+        }
+        let mut params = json!({"paths": resolved, "mode": mode});
+        if let Some(a) = album {
+            params["album"] = json!(a);
+        }
+        self.host.library_import(&params)
     }
 
     /// The `fsFiles` calls but `fs.copy`: stat, ranged reads, free space, folders, renames and

@@ -2819,6 +2819,7 @@
   "Remove keeps the files on disk and moves the photos to Recently Deleted.": "«Убрать» оставляет файлы на диске и перемещает фото в «Недавно удалённые».",
   "Remove person info": "Удалить сведения о людях",
   "Remove photos from the catalog": "Удалять фотографии из каталога",
+  "Import photos into the catalog": "Импортировать фотографии в каталог",
   "Remove the Surface Plugin": "Удалить плагин Surface",
   "Remove the strokes of both brushes": "Удалить мазки обеих кистей",
   "Remove this device? It also stops syncing this catalog with it.": "Удалить это устройство? Синхронизация этого каталога с ним тоже прекратится.",

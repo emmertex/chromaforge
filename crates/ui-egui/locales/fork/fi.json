@@ -2855,6 +2855,7 @@
   "Remove keeps the files on disk and moves the photos to Recently Deleted.": "Poista säilyttää tiedostot levyllä ja siirtää kuvat Äskettäin poistetut -kansioon.",
   "Remove person info": "Poista henkilötiedot",
   "Remove photos from the catalog": "Poista kuvia katalogista",
+  "Import photos into the catalog": "Tuo kuvia katalogiin",
   "Remove the Surface Plugin": "Poista ohjauspinnan laajennus",
   "Remove the plugin": "Poista laajennus",
   "Remove the strokes of both brushes": "Poista molempien siveltimien vedot",

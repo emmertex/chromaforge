@@ -135,6 +135,9 @@ impl HostApi for JobHost {
     fn library_remove(&mut self, _: &Value) -> Result<Value, String> {
         Err(format!("library.remove: {NO_WRITES}"))
     }
+    fn library_import(&mut self, _: &Value) -> Result<Value, String> {
+        Err(format!("library.import: {NO_WRITES}"))
+    }
     fn photo_pixels(&mut self, photo: &str, long_edge: u32) -> Result<Value, String> {
         self.reachable()?;
         self.0.pixels_within(photo, long_edge, Some(ANSWER_WAIT))

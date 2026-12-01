@@ -2585,6 +2585,7 @@
   "Remove keeps the files on disk and moves the photos to Recently Deleted.": "Retirer conserve les fichiers sur le disque et place les photos dans Supprimées récemment.",
   "Remove person info": "Supprimer les informations sur les personnes",
   "Remove photos from the catalog": "Retirer des photos du catalogue",
+  "Import photos into the catalog": "Importer des photos dans le catalogue",
   "Remove the Surface Plugin": "Supprimer le module Surface",
   "Remove the strokes of both brushes": "Supprimer les traits des deux pinceaux",
   "Remove this device? It also stops syncing this catalog with it.": "Supprimer cet appareil ? La synchronisation de ce catalogue avec lui s’arrête aussi.",

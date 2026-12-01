@@ -2765,6 +2765,7 @@
   "Remove keeps the files on disk and moves the photos to Recently Deleted.": "“移除”会保留磁盘上的文件，并将照片移到“最近删除”。",
   "Remove person info": "移除人物信息",
   "Remove photos from the catalog": "从目录中移除照片",
+  "Import photos into the catalog": "将照片导入目录",
   "Remove region": "移除区域",
   "Remove the Surface Plugin": "移除 Surface 插件",
   "Remove the strokes of both brushes": "移除两种画笔的笔触",

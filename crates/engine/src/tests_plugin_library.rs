@@ -602,3 +602,230 @@ fn before_import_hook_replaces_and_skips_on_library_import() {
     crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A module whose every call sends `request` to the host and answers with the host's reply.
+fn forward_module(manifest: &str, request: &str) -> Vec<u8> {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let src = format!(
+        r#"(module
+  (import "host" "call" (func $call (param i32 i32) (result i32)))
+  (import "host" "response" (func $response (param i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 16) "{m}") (data (i32.const 8192) "{r}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
+  (func (export "lcc_handle") (param i32 i32) (result i64) (local $n i32)
+    (local.set $n (call $call (i32.const 8192) (i32.const {rl})))
+    (call $response (i32.const 16384))
+    (i64.or (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 32)) (i64.const 16384))))"#,
+        m = esc(manifest),
+        r = esc(request),
+        ml = manifest.len(),
+        rl = request.len()
+    );
+    wat::parse_str(&src).unwrap()
+}
+
+/// A `beforeImport` plug-in `id` answering `reply` (as the host's `{"ok": value}` value), with
+/// folder `root` (writable) asked for and granted when given.
+fn hook_plugin(id: &str, reply: &Value, root: Option<&Path>) -> (Vec<u8>, lcc_plugins::Permissions) {
+    let fs: Vec<Value> = root.into_iter().map(|r| json!({"path": r.display().to_string(), "write": true})).collect();
+    let manifest = json!({"id": id, "name": id, "version": "1.0.0", "requires": ["beforeImport", "importFiles"],
+        "hooks": {"beforeImport": true}, "permissions": {"fs": fs}})
+    .to_string();
+    let grant = serde_json::from_value(json!({"fs": fs})).unwrap();
+    (reply_module(&manifest, &reply.to_string()), grant)
+}
+
+/// Installs plug-ins `(bytes, grant)` in the process-wide manager, as the user would.
+fn install_all(plugins: &[(Vec<u8>, lcc_plugins::Permissions)]) {
+    let mut g = crate::cmd::plugins::manager();
+    let m = g.get_or_insert_with(lcc_plugins::Manager::in_memory);
+    for (bytes, grant) in plugins {
+        m.install_bytes_by_user(bytes, Some(grant.clone()), false).unwrap();
+    }
+}
+
+fn uninstall_all(ids: &[&str]) {
+    let mut g = crate::cmd::plugins::manager();
+    let m = g.get_or_insert_with(lcc_plugins::Manager::in_memory);
+    for id in ids {
+        let _ = m.uninstall(id);
+    }
+}
+
+fn file_of(s: &Session, r: &Value) -> String {
+    let id = PhotoId(r["imported"][0].as_u64().unwrap_or_else(|| panic!("one imported: {r}")));
+    match &s.catalog.photo(id).unwrap().source {
+        lcc_catalog::Source::File { path } => path.clone(),
+        _ => panic!("a file"),
+    }
+}
+
+/// Every plug-in with the `beforeImport` hook is asked, in order, each about the file the one
+/// before left: the last replacement is imported, a later "as is" keeps the earlier one, a later
+/// skip leaves the file out.
+#[test]
+fn before_import_hooks_chain_in_order() {
+    use crate::cmd::plugins::{TEST_PLUGINS, use_in_memory_manager};
+    let _guard = TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(true));
+    use_in_memory_manager();
+    let dir = temp_dir("before-chain");
+    for (n, name) in ["first.png", "a.png", "b.png", "second.png", "third.png"].iter().enumerate() {
+        write_png(&dir.join(name), n as u8 * 30, 16, 16);
+    }
+    let at = |n: &str| dir.join(n).display().to_string();
+    let mut s = Session::new().with_fs();
+    let a = hook_plugin("t.chain.a", &json!({"replace": at("a.png")}), None);
+    install_all(&[a, hook_plugin("t.chain.b", &json!({"replace": at("b.png")}), None)]);
+    let r = s.execute("library.import", &json!({"paths": [at("first.png")]})).unwrap();
+    assert!(file_of(&s, &r).ends_with("b.png"), "the last answer wins: {r}");
+
+    // the second as is: the first one's replacement
+    install_all(&[hook_plugin("t.chain.b", &json!({}), None)]);
+    let r = s.execute("library.import", &json!({"paths": [at("second.png")]})).unwrap();
+    assert!(file_of(&s, &r).ends_with("a.png"), "an earlier answer stands: {r}");
+
+    // the second skips
+    install_all(&[hook_plugin("t.chain.b", &json!({"skip": true}), None)]);
+    let r = s.execute("library.import", &json!({"paths": [at("third.png")]})).unwrap();
+    assert_eq!(r["skippedByPlugin"], 1, "{r}");
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(0), "{r}");
+    uninstall_all(&["t.chain.a", "t.chain.b"]);
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A replacement that is gone by the time the import reads it (here a later plug-in removed it)
+/// never fails the import: the file the import found is imported.
+#[test]
+fn a_replacement_that_vanishes_imports_the_original() {
+    use crate::cmd::plugins::{TEST_PLUGINS, use_in_memory_manager};
+    let _guard = TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(true));
+    use_in_memory_manager();
+    let dir = temp_dir("before-vanish");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    write_png(&dir.join("first.png"), 1, 16, 16);
+    write_png(&work.join("gone.png"), 2, 16, 16);
+    let gone = work.join("gone.png").display().to_string();
+    let replaces = hook_plugin("t.vanish.a", &json!({"replace": gone}), None);
+    // the second removes the first one's answer and keeps it ("as is")
+    let manifest = json!({"id": "t.vanish.b", "name": "B", "version": "1.0.0", "requires": ["beforeImport", "importFiles"],
+        "hooks": {"beforeImport": true}, "permissions": {"fs": [{"path": work.display().to_string(), "write": true}]}})
+    .to_string();
+    let remove = json!({"method": "fs.remove", "params": {"path": gone}}).to_string();
+    let grant = serde_json::from_value(json!({"fs": [{"path": work.display().to_string(), "write": true}]})).unwrap();
+    install_all(&[replaces, (forward_module(&manifest, &remove), grant)]);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("first.png").display().to_string()]})).unwrap();
+    assert!(!work.join("gone.png").exists(), "the second plug-in removed it");
+    assert!(file_of(&s, &r).ends_with("first.png"), "{r}");
+    assert!(r["failed"].as_array().is_some_and(Vec::is_empty), "{r}");
+    uninstall_all(&["t.vanish.a", "t.vanish.b"]);
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A temporary replacement: in a copying import its copy is catalogued and the file deleted once
+/// the afterImport hooks (told where the photo came from) have run, and the import's scratch
+/// folder is gone; an import that adds files where they are refuses it (the original imports,
+/// the replacement stays), and so does a plug-in that may not write where it is.
+#[test]
+fn temporary_replacements_are_cleaned_up_after_a_copying_import() {
+    use crate::cmd::plugins::{TEST_PLUGINS, use_in_memory_manager};
+    let _guard = TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(true));
+    use_in_memory_manager();
+    let dir = temp_dir("before-temporary");
+    let (src, work, lib, runs) = (dir.join("src"), dir.join("work"), dir.join("lib"), dir.join("runs"));
+    for d in [&src, &work, &runs] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    write_png(&src.join("first.png"), 1, 16, 16);
+    write_png(&src.join("second.png"), 2, 16, 16);
+    write_png(&work.join("conv.png"), 3, 16, 16);
+    crate::cmd::plugins::manager().get_or_insert_with(lcc_plugins::Manager::in_memory).set_runs_root(Some(runs.clone()));
+    let conv = work.join("conv.png").display().to_string();
+    let after = json!({"id": "t.temp.after", "name": "After", "version": "1.0.0", "requires": ["afterImport", "importFiles"],
+        "hooks": {"afterImport": true}, "permissions": {}});
+    install_all(&[
+        hook_plugin("t.temp.conv", &json!({"replace": conv, "temporary": true}), Some(&work)),
+        (echo_module(&after), lcc_plugins::Permissions::default()),
+    ]);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let first = src.join("first.png").display().to_string();
+    let r = s.execute("library.import", &json!({"paths": [first], "mode": "copy"})).unwrap();
+    let stored = file_of(&s, &r);
+    assert!(Path::new(&stored).starts_with(&lib) && Path::new(&stored).is_file(), "the copy is the library's: {stored}");
+    assert!(!work.join("conv.png").exists(), "the temporary replacement is deleted");
+    assert!(src.join("first.png").exists(), "the original is untouched");
+    // the afterImport hook was told where it came from
+    let told = &r["pluginResults"][0]["ok"]["photos"][0]["import"];
+    assert!(told["from"].as_str().is_some_and(|f| f.ends_with("conv.png")), "{r}");
+    assert!(told["replacedFrom"].as_str().is_some_and(|f| f.ends_with("first.png")), "{r}");
+    assert_eq!(told["sidecars"], json!([]));
+    assert!(std::fs::read_dir(&runs).unwrap().next().is_none(), "the scratch folder is gone");
+
+    // adding files where they are: a temporary replacement is refused, the original imports
+    write_png(&work.join("conv.png"), 4, 16, 16);
+    let second = src.join("second.png").display().to_string();
+    let r = s.execute("library.import", &json!({"paths": [second], "mode": "add"})).unwrap();
+    assert!(file_of(&s, &r).ends_with("second.png"), "{r}");
+    assert!(work.join("conv.png").exists(), "never deleted when refused");
+
+    // a plug-in that may not write there can't have it deleted
+    install_all(&[hook_plugin("t.temp.conv", &json!({"replace": conv, "temporary": true}), None)]);
+    write_png(&src.join("third.png"), 5, 16, 16);
+    let third = src.join("third.png").display().to_string();
+    let r = s.execute("library.import", &json!({"paths": [third], "mode": "copy"})).unwrap();
+    assert!(file_of(&s, &r).ends_with("third.png"), "the original's copy: {r}");
+    assert!(work.join("conv.png").exists(), "not the plug-in's to delete");
+    uninstall_all(&["t.temp.conv", "t.temp.after"]);
+    crate::cmd::plugins::manager().get_or_insert_with(lcc_plugins::Manager::in_memory).set_runs_root(None);
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `library.import` from a plug-in: paths it may read, added with no plug-in's import hooks, the
+/// user's selection left as it was; a regular album only.
+#[test]
+fn library_import_from_a_plugin_skips_the_hooks_and_keeps_the_selection() {
+    use crate::cmd::plugins::{TEST_PLUGINS, use_in_memory_manager};
+    let _guard = TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(true));
+    use_in_memory_manager();
+    let mut f = Fixture::new("library-import");
+    let new = f.made("new/one.png", 40);
+    // a hook that would skip everything: never asked about a plug-in's own import
+    install_all(&[hook_plugin("t.import.skip", &json!({"skip": true}), None)]);
+    let selection = f.s.selection.clone();
+    let r = SessionHost(&mut f.s).library_import(&json!({"paths": [new.display().to_string()], "mode": "add", "album": f.trip.0})).unwrap();
+    let id = PhotoId(r["imported"][0].as_str().and_then(|i| i.parse().ok()).unwrap_or_else(|| panic!("{r}")));
+    assert!(f.s.catalog.photo(id).is_some());
+    assert!(f.s.catalog.album(f.trip).unwrap().photos.contains(&id), "filed in the album");
+    assert_eq!(f.s.selection, selection, "the selection is the user's");
+    // again: a duplicate, nothing new
+    let r = SessionHost(&mut f.s).library_import(&json!({"paths": [new.display().to_string()]})).unwrap();
+    assert_eq!(r["imported"], json!([]), "{r}");
+    // hostile: an unknown album, relative paths, a bad mode
+    for p in [
+        json!({"paths": [new.display().to_string()], "album": "999999"}),
+        json!({"paths": ["one.png"]}),
+        json!({"paths": [new.display().to_string()], "mode": "beam"}),
+        json!({"paths": []}),
+        json!({}),
+    ] {
+        assert!(SessionHost(&mut f.s).library_import(&p).is_err(), "{p}");
+    }
+    uninstall_all(&["t.import.skip"]);
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
+}

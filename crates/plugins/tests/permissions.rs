@@ -45,10 +45,10 @@ const ID: &str = "test.perms";
 fn manifest(roots: &[(&Path, bool)]) -> String {
     let fs: Vec<Value> = roots.iter().map(|(p, w)| json!({"path": p.display().to_string(), "write": w})).collect();
     json!({
-        "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["programs", "jobs", "fsFiles", "secrets"],
+        "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["programs", "jobs", "fsFiles", "secrets", "libraryImport"],
         "permissions": {
             "catalog": true, "metadataWrite": true, "libraryAdd": true, "libraryRemove": true, "pixels": true, "crop": true, "virtualCopy": true,
-            "secrets": true,
+            "secrets": true, "libraryImport": true,
             "network": ["127.0.0.1", "api.example.com"], "fs": fs,
             "programs": [{"id": "conv", "name": "Converter", "macBundleIds": ["org.example.conv"], "windowsExe": "conv.exe", "linuxExe": "conv"}]
         },
@@ -73,6 +73,8 @@ fn installed(m: &Manager) -> &lcc_plugins::Installed {
 #[derive(Default)]
 struct Host {
     seen: Vec<String>,
+    /// What `library.import` was asked, as the host got it.
+    imports: Vec<Value>,
 }
 
 impl lcc_plugins::HostApi for Host {
@@ -91,6 +93,11 @@ impl lcc_plugins::HostApi for Host {
     fn library_remove(&mut self, _: &Value) -> Result<Value, String> {
         self.seen.push("libraryRemove".into());
         Ok(json!({"removed": 1, "skipped": 0}))
+    }
+    fn library_import(&mut self, p: &Value) -> Result<Value, String> {
+        self.seen.push("libraryImport".into());
+        self.imports.push(p.clone());
+        Ok(json!({"imported": ["4"], "restored": [], "duplicates": [], "failed": []}))
     }
     fn photo_pixels(&mut self, _: &str, _: u32) -> Result<Value, String> {
         self.seen.push("pixels".into());
@@ -390,4 +397,72 @@ fn every_gated_call_fails_ungranted_and_works_once_allowed() {
     assert!(root.join("sub").is_dir() && root.join("renamed.txt").exists() && !root.join("moved.txt").exists() && root.join("copied.txt").exists());
     assert!(!root.join("chunked.bin").exists(), "a chunked write not ended when the call returns is dropped");
     let _ = (std::fs::remove_dir_all(&root), std::fs::remove_dir_all(&runs));
+}
+
+/// `library.import` needs `libraryImport`, then each path below a readable root (to move: a
+/// writable one): the host gets the paths resolved, and nothing else reaches it.
+#[test]
+fn library_import_needs_its_group_and_readable_paths() {
+    let root = folder("import");
+    let other = folder("import-other");
+    let ro = folder("import-ro");
+    std::fs::write(root.join("a.jpg"), "x").unwrap();
+    std::fs::write(ro.join("b.jpg"), "x").unwrap();
+    std::fs::write(other.join("c.jpg"), "x").unwrap();
+    let roots = [(root.as_path(), true), (ro.as_path(), false)];
+    let call = |m: &mut Manager, params: Value, host: &mut Host| {
+        m.install_bytes(&module(&manifest(&roots), &json!({"method": "library.import", "params": params}).to_string()), None, false).unwrap();
+        run_asking(m, "go", host)
+    };
+    let mut m = Manager::in_memory();
+    let mut host = Host::default();
+    let a = root.join("a.jpg").display().to_string();
+    let (r, needs) = call(&mut m, json!({"paths": [a]}), &mut host);
+    assert!(r.unwrap_err().to_string().contains("libraryImport"));
+    assert_eq!(needs, vec![Request::group(Group::LibraryImport)]);
+    m.allow_by_user(ID, &Request::group(Group::LibraryImport)).unwrap();
+    // the root isn't granted yet: the folder is what it needs
+    let (r, needs) = call(&mut m, json!({"paths": [a]}), &mut host);
+    assert!(r.is_err());
+    assert_eq!(needs, vec![Request::value(Group::Fs, root.display().to_string())]);
+    m.allow_by_user(ID, &Request::value(Group::Fs, root.display().to_string())).unwrap();
+    m.allow_by_user(ID, &Request::value(Group::Fs, ro.display().to_string())).unwrap();
+    let (r, _) = call(&mut m, json!({"paths": [a, root.display().to_string()], "mode": "copy", "album": "12"}), &mut host);
+    assert_eq!(r.unwrap()["imported"], json!(["4"]));
+    let asked = host.imports.last().unwrap().clone();
+    assert_eq!(asked["mode"], "copy");
+    assert_eq!(asked["album"], 12);
+    assert_eq!(asked["paths"].as_array().unwrap().len(), 2);
+    // a read-only root: added or copied from, never moved from
+    let b = ro.join("b.jpg").display().to_string();
+    assert!(call(&mut m, json!({"paths": [b], "mode": "add"}), &mut host).0.is_ok());
+    let seen = host.seen.len();
+    let (r, _) = call(&mut m, json!({"paths": [b], "mode": "move"}), &mut host);
+    assert!(r.unwrap_err().to_string().contains("write"));
+    // hostile: outside every root, missing, relative, `..`, bad mode, album, types, too many
+    let c = other.join("c.jpg").display().to_string();
+    let many: Vec<String> = (0..1001).map(|_| a.clone()).collect();
+    for params in [
+        json!({"paths": [c]}),
+        json!({"paths": [root.join("missing.jpg").display().to_string()]}),
+        json!({"paths": ["a.jpg"]}),
+        json!({"paths": [format!("{}/../x.jpg", root.display())]}),
+        json!({"paths": []}),
+        json!({"paths": "not a list"}),
+        json!({"paths": [1, 2]}),
+        json!({"paths": [a], "mode": "teleport"}),
+        json!({"paths": [a], "mode": 3}),
+        json!({"paths": [a], "album": "not an id"}),
+        json!({"paths": [a], "album": -1}),
+        json!({"paths": [a], "album": 1.5}),
+        json!({"paths": [a], "album": "99999999999999999999999"}),
+        json!({"paths": many}),
+        json!(null),
+        json!([1]),
+    ] {
+        let (r, _) = call(&mut m, params.clone(), &mut host);
+        assert!(r.is_err(), "{params}: refused");
+    }
+    assert_eq!(host.seen.len(), seen, "nothing refused reached the host");
+    let _ = (std::fs::remove_dir_all(&root), std::fs::remove_dir_all(&other), std::fs::remove_dir_all(&ro));
 }

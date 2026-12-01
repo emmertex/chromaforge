@@ -1369,3 +1369,127 @@ fn settings_kinds_are_checked_in_the_manifest() {
         assert!(base(all.clone(), json!({"secrets": true}), bad.clone()).is_err(), "{bad}");
     }
 }
+
+/// A `beforeImport` call (`importFiles`) is told the import's mode, its `tmpDir`, the original
+/// once an earlier plug-in replaced the file and what that one answered; `tmpDir` is lent for
+/// reading and writing below it (never the folder itself), the file and the original for
+/// reading only, and nothing else.
+#[test]
+fn before_import_lends_tmp_dir_read_write_and_the_original_read_only() {
+    let dir = fs_root("import-tmp");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let original = dir.join("in.raw");
+    let current = dir.join("in.dng");
+    std::fs::write(&original, b"raw").unwrap();
+    std::fs::write(&current, b"dng").unwrap();
+    let (o, c) = (original.display().to_string(), current.display().to_string());
+    let inside = |n: &str| tmp.join(n).display().to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["beforeImport", "fsFiles", "importFiles"],
+        "permissions": {}, "hooks": {"beforeImport": true}})
+    .to_string();
+    let requests = [
+        json!({"method": "fs.writeText", "params": {"path": inside("x.txt"), "text": "made"}}),
+        json!({"method": "fs.mkdir", "params": {"path": inside("sub")}}),
+        json!({"method": "fs.copy", "params": {"from": o, "to": inside("copy.raw")}}),
+        json!({"method": "fs.rename", "params": {"from": inside("x.txt"), "to": inside("y.txt")}}),
+        json!({"method": "fs.list", "params": {"path": tmp.display().to_string()}}),
+        json!({"method": "fs.readText", "params": {"path": o}}),
+        json!({"method": "fs.readText", "params": {"path": c}}),
+        json!({"method": "fs.remove", "params": {"path": inside("y.txt")}}),
+        // refused: the originals rewritten, the folder itself moved, anything outside it
+        json!({"method": "fs.writeText", "params": {"path": o, "text": "changed"}}),
+        json!({"method": "fs.writeText", "params": {"path": c, "text": "changed"}}),
+        json!({"method": "fs.rename", "params": {"from": tmp.display().to_string(), "to": dir.join("moved").display().to_string()}}),
+        json!({"method": "fs.writeText", "params": {"path": dir.join("out.txt").display().to_string(), "text": "x"}}),
+        json!({"method": "fs.writeText", "params": {"path": format!("{}/../out.txt", tmp.display()), "text": "x"}}),
+    ];
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&fs_module(&manifest, &requests), Some(Permissions::default()), false).unwrap();
+    let source = json!({"kind": "allPhotos"});
+    let ask = lcc_plugins::BeforeImportAsk {
+        path: &c,
+        original: &o,
+        size: 3,
+        source: &source,
+        tmp_dir: Some(&tmp),
+        mode: "copy",
+        previous: Some(json!({"plugin": "other", "replace": c})),
+    };
+    let mut call = m.before_import_call_for("test.plugin", &ask).unwrap();
+    assert!(call.may_write(&inside("z.dng")) && !call.may_write(&c) && !call.may_write(&tmp.display().to_string()));
+    struct Copier;
+    impl lcc_plugins::HostApi for Copier {
+        fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, _: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+            std::fs::copy(&req.from, &req.to).map_err(|e| e.to_string())
+        }
+    }
+    let outcome = call.run(&mut Copier);
+    let _ = m.end(call, Some(outcome));
+    let replies: Vec<Value> = m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    assert_eq!(replies.len(), requests.len(), "{replies:?}");
+    for (k, r) in replies.iter().enumerate().take(8) {
+        assert!(r.get("error").is_none(), "{}: {r}", requests[k]);
+    }
+    assert_eq!(replies[5]["ok"], "raw");
+    assert_eq!(replies[6]["ok"], "dng");
+    for (k, r) in replies.iter().enumerate().skip(8) {
+        assert!(r["error"].as_str().is_some(), "{}: refused: {r}", requests[k]);
+    }
+    assert_eq!(std::fs::read(&original).unwrap(), b"raw");
+    assert_eq!(std::fs::read(&current).unwrap(), b"dng");
+    assert!(tmp.join("sub").is_dir() && tmp.join("copy.raw").is_file() && !tmp.join("y.txt").exists());
+    assert!(!dir.join("out.txt").exists() && !dir.join("moved").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A module whose every call answers with its request: `{"ok": <request>}`.
+fn echo() -> Vec<u8> {
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["beforeImport", "importFiles"],
+        "permissions": {}, "hooks": {"beforeImport": true}})
+    .to_string();
+    let handle = "(memory.copy (i32.sub (local.get $ptr) (i32.const 6)) (i32.const 4096) (i32.const 6))
+        (i32.store8 (i32.add (local.get $ptr) (local.get $len)) (i32.const 125))
+        (i64.or (i64.shl (i64.extend_i32_u (i32.add (local.get $len) (i32.const 7))) (i64.const 32))
+          (i64.extend_i32_u (i32.sub (local.get $ptr) (i32.const 6))))";
+    module(&manifest, 1, handle, r#"(data (i32.const 4096) "{\"ok\":")"#, "")
+}
+
+/// What a `beforeImport` request carries: the first plug-in gets `path`, `size`, `source` and
+/// `mode` (and `tmpDir` when there is one); `original` and `previous` come once there are.
+#[test]
+fn before_import_requests_say_what_came_before() {
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&echo(), Some(Permissions::default()), false).unwrap();
+    assert_eq!(m.before_import_plugins(), vec!["test.plugin".to_string()]);
+    let source = json!({"kind": "folder", "path": "/photos"});
+    let mut ask = |a: &lcc_plugins::BeforeImportAsk| {
+        let mut call = m.before_import_call_for("test.plugin", a).unwrap();
+        let outcome = call.run(&mut lcc_plugins::NoHost);
+        m.end(call, Some(outcome)).unwrap()
+    };
+    let first = ask(&lcc_plugins::BeforeImportAsk {
+        path: "/card/a.cr3",
+        original: "/card/a.cr3",
+        size: 7,
+        source: &source,
+        tmp_dir: None,
+        mode: "add",
+        previous: None,
+    });
+    assert_eq!(first, json!({"hook": "beforeImport", "path": "/card/a.cr3", "size": 7, "source": source, "mode": "add"}));
+    let tmp = std::path::Path::new("/scratch/0-test.plugin");
+    let later = ask(&lcc_plugins::BeforeImportAsk {
+        path: "/scratch/a.dng",
+        original: "/card/a.cr3",
+        size: 9,
+        source: &source,
+        tmp_dir: Some(tmp),
+        mode: "copy",
+        previous: Some(json!({"plugin": "conv", "replace": "/scratch/a.dng", "temporary": true})),
+    });
+    assert_eq!(later["original"], "/card/a.cr3");
+    assert_eq!(later["previous"]["plugin"], "conv");
+    assert_eq!(later["mode"], "copy");
+    assert_eq!(later["tmpDir"], json!(tmp));
+}

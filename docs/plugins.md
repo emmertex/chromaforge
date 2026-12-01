@@ -13,8 +13,8 @@ plug-ins are not supported.
 | Settings (the plug-in's page in the Plug-in Manager) | `settings: [{key, label, type, …, prepare?}]` | none, or `{"hook":"settings.prepare"}` when a field has `prepare: true`; the plug-in reads them with `settings.get` |
 | Export post-processing | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; the exported files are lent to the call for reading and writing |
 | Metadata and keyword suggestions | `hooks.metadata: true` | `{"hook":"metadata","photos":[photo.inspect JSON]}` → `{"suggestions":[{photo, fields?, keywords?}]}` |
-| Import preparation (each file, before it is read) | `hooks.beforeImport: true` | `{"hook":"beforeImport","path","size","source"}`; the reply may replace the file or skip it (see [Import hooks](#import-hooks)) |
-| Imported batches | `hooks.afterImport: true` | `{"hook":"afterImport","photos":[photo.inspect JSON],"source"}` (see [Import hooks](#import-hooks)) |
+| Import preparation (each file, before it is read) | `hooks.beforeImport: true` | `{"hook":"beforeImport","path","size","source"}`, with `importFiles` also `"mode"`, `"tmpDir"`, `"original"?`, `"previous"?`; the reply may replace the file or skip it (see [Import hooks](#import-hooks)) |
+| Imported batches | `hooks.afterImport: true` | `{"hook":"afterImport","photos":[photo.inspect JSON],"source"}`, each photo with `import {from, replacedFrom?, sidecars, companion}` (`importFiles`; see [Import hooks](#import-hooks)) |
 | A publish service (kind `plugin:<id>` in `publish.addService`) | `publish: {id, name}` | `{"hook":"publish.upload","service","item":{path, photo, title, caption, keywords, remoteId?}}` → `{remoteId, url?}`; `{"hook":"publish.delete","service","remoteId"}` |
 | Export destinations ("Then send to" in the Export dialog) | `exportDestinations: [{id, name, dialog}]` | `{"hook":"export.destination","destination","args","files":[{path, photo}]}` after the files are written and the export hooks ran; the files are lent to the call; a `message` in the reply is shown |
 | Programs it starts (an installed tool, such as a raw converter) | `permissions.programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?}]` | `{"hook":"program.end","run","program","status","code","tmpDir"}` when a run ends (see [Programs](#programs)) |
@@ -239,11 +239,12 @@ reason. A plug-in with such a root would be able to rewrite its own grant or ano
 | `metadataWrite: true` | `metadata.setStandard {ids, title?, caption?, keywords?, addKeywords?, …}` |
 | `libraryAdd: true` | `library.add {path, from, stack?, album?}`: adds a file a tool made from a photo to the library, from that photo's folder only (see [Adding files to the library](#adding-files-to-the-library)). Requires `libraryAdd`. |
 | `libraryRemove: true` | `library.remove {ids}`: moves photos to Recently Deleted; the files on disk are never touched (see [Import hooks](#import-hooks)). Requires `libraryRemove`. |
+| `libraryImport: true` | `library.import {paths, mode?, album?}`: imports files or folders the plug-in may read (to move: write), as the user's own import does, without any plug-in's import hooks (see [Import hooks](#import-hooks)). Requires `libraryImport`. |
 | `pixels: true` | `photo.pixels {photo, longEdge?}`: a downsized copy of a photo, the whole uncropped frame (see [Pixels and crop](#pixels-and-crop)). Requires `pixels`. |
 | `virtualCopy: true` | `photo.virtualCopy {photo, name?}`: makes a virtual copy of a photo, stacked with it (see [Pixels and crop](#pixels-and-crop)). Requires `virtualCopy`. |
 | `crop: true` | `develop.setCrop {photo, rect, angle?}`: sets a photo's crop, one History step, editable afterwards like any crop (see [Pixels and crop](#pixels-and-crop)). Requires `crop`. |
 | `network: ["api.example.com", "*.example.org"]` | `http.request` to those hosts only. Redirects are not followed: the plug-in has to request the new URL itself, and that request is checked again. A binary body goes as `bodyBase64` (with `contentType`) instead of `body`. |
-| `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed; the file a `beforeImport` hook is asked about is lent for reading only. A program run's folder is lent to its `program.end` call for reading. With the `fsFiles` host feature, the same roots also allow `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy` ([Files](#files-fsfiles)). |
+| `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed; the file a `beforeImport` hook is asked about is lent for reading only, and its `tmpDir` for reading and writing below it. A program run's folder is lent to its `program.end` call for reading. With the `fsFiles` host feature, the same roots also allow `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy` ([Files](#files-fsfiles)). |
 | `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?}]` | `program.start` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission. |
 | `secrets: true` | `secrets.get {name}`, `secrets.set {name, value}`, `secrets.delete {name}`: the plug-in's own secrets in the app's secret store (see [Secrets](#secrets)). Requires `secrets`. |
 
@@ -448,7 +449,7 @@ manifest error.
 - **Reading, not writing:** a job may read the catalog (`catalog.query`, `photo.inspect`, …), and
   read and write its own namespace (`ns.set`) and settings, files and the network as granted. It
   may not change the catalog:
-  `metadata.setStandard`, `library.add`, `library.remove`, `develop.setCrop` and `photo.virtualCopy` fail with "writes to the catalog aren't available in a
+  `metadata.setStandard`, `library.add`, `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` fail with "writes to the catalog aren't available in a
   job yet", and `program.start` fails too. The catalog reads are answered by the window between
   frames; a session with no window (headless CLI or MCP) refuses them, so run a job there with
   **`plugin.run {…, wait: true}`**: it runs to its end on the caller's thread and returns the
@@ -461,45 +462,77 @@ The `job-tools` example works through the selected photos ten per call, reportin
 
 ## Import hooks
 
-Two hooks let a plug-in join an import, and a host call takes photos back out of it. The
-permissions and features: `beforeImport` and `afterImport` in `hooks` (host features of the same
-names), and the `libraryRemove` permission (host feature `libraryRemove`) for `library.remove`
+Two hooks let a plug-in join an import, and host calls put photos into the library or take them
+back out. The permissions and features: `beforeImport` and `afterImport` in `hooks` (host
+features of the same names), `importFiles` for the parts that handle real files (a scratch folder,
+temporary replacements, several plug-ins asked in turn, where each photo came from), the
+`libraryRemove` permission (host feature `libraryRemove`) for `library.remove` and the
+`libraryImport` permission (host feature `libraryImport`) for `library.import`
 ([Compatibility](#compatibility-requires-and-version)).
 
 - **`beforeImport`** (`hooks.beforeImport: true`): asked about each file while an import prepares
-  it, before the file is read or checked. The first enabled plug-in that declares the hook is
-  asked, in install order. The request carries `path`, `size` (bytes, as the file system reports
-  them) and `source` (as `command.prepare` names it, [Adding files to the
-  library](#adding-files-to-the-library)). The reply is exactly one of:
+  it, before the file is read or checked. Every enabled plug-in that declares the hook is asked,
+  one after another (in the order of their ids), each about the file the import would read by
+  then. The request carries `path` (that file), `size` (its bytes, as the file system reports
+  them), `source` (as `command.prepare` names it, [Adding files to the
+  library](#adding-files-to-the-library)) and `mode` (`add`: the import adds files where they
+  are; `copy` or `move`: into the library's folder; a library without a folder of its own adds),
+  and with `importFiles`:
+  - `tmpDir`: the plug-in's scratch folder for this import, lent to the call for reading and
+    writing below it (files and folders in it, never the folder itself). It is the same for every
+    file of one import, so give each file a name of its own, and it is removed with everything in
+    it when the import ends (after its `afterImport` hooks). Missing when the host couldn't make
+    one;
+  - `original`: the file the import found, once an earlier plug-in replaced it with `path`;
+  - `previous`: what the plug-in asked before this one answered, `{plugin, replace?, temporary?}`
+    (`{plugin, error}` when it failed).
+
+  The reply is exactly one of:
   - `{}`: import the file as it is;
   - `{"replace": "/abs/path"}`: import that file instead. The host checks it is absolute, a
     readable file of a supported kind, and not the file itself; an invalid answer is logged and
-    the original imports;
-  - `{"skip": true}`: the file is left out of the import; `library.import` reports the count in
-    `skippedByPlugin`.
+    the file the plug-in was asked about stays. A replacement in `tmpDir` only works in an import
+    that copies (`mode` `copy` or `move`): in one that adds files where they are, it would be gone
+    after the import, so the host refuses it; write such a file to a folder of your own;
+  - `{"replace": "/abs/path", "temporary": true}` (`importFiles`): the same, and once the import
+    has copied the replacement into the library and catalogued it, the host deletes it (after the
+    `afterImport` hooks). Only in an import that copies, and only for a file in `tmpDir` or in a
+    folder the plug-in may write; otherwise refused as above. A temporary replacement a later
+    plug-in replaces, or one a later plug-in skips, is deleted at once;
+  - `{"skip": true}`: the file is left out of the import (no later plug-in is asked);
+    `library.import` reports the count in `skippedByPlugin`.
 
-  The file itself is lent to the call for reading only: unlike an export hook's files, the hook
-  can't rewrite it (`fs.writeText`, `fs.writeBegin`, `fs.copy` onto it fail). A trap, a
-  time-out or any error imports the file as it is: an import is never failed by its hook.
-  `program.start` works in this hook **when the import was started by the user** (a menu item, a
-  drop, the command line); on an unattended import (a watched folder, Auto Import, the camera
-  roll, a plug-in's own `library.add`) it fails saying so, and the permission ask follows the
-  usual rules ([Permissions](#permissions)): with nobody to ask on a worker, the call fails with
-  "needs `programs`, not granted to this plug-in…". A plug-in's own output never sees the hook
-  (`library.add` imports with `pluginHooks: false`), so a plug-in that transcodes and replaces
-  cannot be asked about its own result.
+  A replacement that is gone by the time the last plug-in has answered (a later plug-in removed it,
+  say) is passed over: the file the import found is imported. The files are lent to the call for
+  reading only: unlike an export hook's files, the hook can't rewrite them (`fs.writeText`,
+  `fs.writeBegin`, `fs.copy` onto them fail). A trap, a time-out or any error keeps the file as it
+  was: an import is never failed by its hooks. `program.start` works in this hook **when the
+  import was started by the user** (a menu item, a drop, the command line); on an unattended
+  import (a watched folder, Auto Import, the camera roll, a plug-in's own `library.add` or
+  `library.import`) it fails saying so, and the permission ask follows the usual rules
+  ([Permissions](#permissions)): with nobody to ask on a worker, the call fails with "needs
+  `programs`, not granted to this plug-in…". A plug-in's own imports never see either hook
+  (`library.add` and `library.import` import with `pluginHooks: false`), so a plug-in that
+  transcodes and replaces cannot be asked about its own result. A folder browsed in place (Local)
+  is never asked about.
 
-  **Where it runs:** the app's import prepares files on a worker, so the hook's catalog requests
-  are relayed to the session's thread and answered there, as a `program.end` hook's are; in a
-  session nobody answers for (a headless CLI or MCP run) they are refused at once, and every
-  file imports as it is.
+  **Where it runs:** the app's import (Auto Import and the camera roll too) prepares files on a
+  worker, so the hook's catalog requests are relayed to the session's thread and answered there,
+  as a `program.end` hook's are; in a session nobody answers for (a headless CLI or MCP run) they
+  are refused at once, and every file imports as it is.
 
 - **`afterImport`** (`hooks.afterImport: true`): called after each committed batch of an import
   (the app's imports commit in batches, so a large import may call it several times), on the
   session's thread, with `photos` (each photo as `photo.inspect` JSON, as the metadata hook's)
-  and `source`. Catalog writes work (`metadataWrite`); `program.start` does not. Its result is
-  reported in the import's output as `pluginResults: [{plugin, ok | error}]`; a failing plug-in
-  never fails the import.
+  and `source`. With `importFiles`, each photo the import read a file for carries
+  `import: {from, replacedFrom?, sidecars, companion}`: `from` is the file the import read (in a
+  copying import, the source it copied; a plug-in's replacement when there was one),
+  `replacedFrom` the file the import found when a plug-in replaced it, `sidecars` the XMP files
+  beside `from`, `companion` the companion JPEG it took along with a raw (or null). A photo
+  brought back from Recently Deleted has no `import`. The photos' own files and the files `import`
+  names are lent to the call for reading (a moved source is gone by then). Catalog writes work
+  (`metadataWrite`); `program.start` does not. Its result is reported in the import's output as
+  `pluginResults: [{plugin, ok | error}]`; a failing plug-in never fails the import.
 
 - **`library.remove {ids}`** (`libraryRemove`; `host::library_remove(ids)`) → `{removed,
   skipped}`: moves the photos to Recently Deleted, as the app's own delete does: one undo step
@@ -507,6 +540,18 @@ names), and the `libraryRemove` permission (host feature `libraryRemove`) for `l
   as it was. Ids already in Recently Deleted (or only browsed there) are skipped; an id the
   library doesn't know fails the call before anything changes. It writes to the catalog, so it
   is refused in a prepare step and in a job, like `library.add`.
+
+- **`library.import {paths, mode?, album?}`** (`libraryImport`; `host::library_import(paths,
+  mode, album)`) → `{imported, restored, duplicates: [{path, existing}], failed: [{path, error}]}`
+  (photo ids as strings): imports files or folders (a folder with everything below it), unlike
+  `library.add` without a photo to start from. `paths`: at most 1000 absolute paths, each one the
+  plug-in may read (a granted or chosen folder, or a file lent to the call); `mode`: `add`
+  (default, where they are), `copy` or `move` into the library's folder, as the Import dialog's
+  modes are (to move, the plug-in must be able to write where the files are); `album`: a regular
+  album the photos go in. Everything is checked before anything is imported. It is the user's
+  own import otherwise (duplicates skipped, sidecars read, one undo step), with no plug-in's import
+  hooks (`pluginHooks: false`), and the user's selection stays as it was. It writes to the
+  catalog, so it is refused in a prepare step and in a job.
 
 The `import-tools` example (below) does all of this.
 
@@ -613,7 +658,7 @@ hook that's never called, a host call that fails as an unknown method).
 
 - **The host's list** is `lcc_plugins::HOST_FEATURES`, and `plugin.list` returns it as
   `host: {abi, features}`. Everything the host had when `requires` arrived is the baseline and
-  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)). Every manifest field, permission group or host call added
+  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)). Every manifest field, permission group or host call added
   from then on gets a name there in the change that adds it, and its documentation here says
   which name to require.
 - **Names** are `[A-Za-z0-9._-]{1,64}`, at most 64, none repeated; anything else is a manifest
@@ -818,8 +863,8 @@ The manifest fields:
 | `export` | `req.files()` → `(path, photo)` of the written files | anything |
 | `export.destination` | `req.destination()`, `req.arg(key)`, `req.files()` | anything; `message` is shown |
 | `metadata` | `photos`: `photo.inspect` JSON | `{suggestions: [{photo, fields?, keywords?}]}` |
-| `beforeImport` | `req.path()`, `req.size()`, `req.source()` | exactly one of `{}` (import as is), `{"replace": "/abs/path"}`, `{"skip": true}`; a failure imports the file as is |
-| `afterImport` | `req.imported()` → photos (`photo.inspect` JSON), `req.source()` | anything; `message` is shown |
+| `beforeImport` | `req.path()`, `req.size()`, `req.source()`; with `importFiles` `req.import_mode()`, `req.tmp_dir()`, `req.original()`, `req.previous()` | exactly one of `{}` (import as is), `{"replace": "/abs/path"}` (`replace_with(path, temporary)`), `{"skip": true}`; a failure keeps the file |
+| `afterImport` | `req.imported()` → photos (`photo.inspect` JSON), `req.source()`; `imported_from(photo)` → `ImportOrigin {from, replaced_from, sidecars, companion}` (`importFiles`) | anything; `message` is shown |
 | `publish.upload` | `item: {path, photo, title, caption, keywords, remoteId?}` | `{remoteId, url?}`; the same `remoteId` comes back on a re-publish and on removal |
 | `publish.delete` | `remoteId` | anything |
 | `publish.comments` | `remoteId` (only with `comments: true`) | `{comments: [{author, text, date?}]}` |
@@ -834,6 +879,7 @@ The manifest fields:
 | `host::call("metadata.setStandard", {ids, title?, caption?, keywords?, addKeywords?, …})` | writes standard fields | `metadataWrite` |
 | `host::library_add(path, from, stack, album)` | `library.add {path, from, stack?, album?}` → `{photo, added, reloaded}` | `libraryAdd` |
 | `host::library_remove(ids)` | `library.remove {ids}` → `{removed, skipped}` | `libraryRemove` |
+| `host::library_import(paths, mode, album)` | `library.import {paths, mode?, album?}` → `{imported, restored, duplicates, failed}` | `"libraryImport"` in `requires`; `libraryImport` |
 | `host::photo_pixels(photo, long_edge)` → `Pixels {width, height, rgb}` | `photo.pixels {photo, longEdge?}` | `pixels` |
 | `host::set_crop(photo, rect, angle)` | `develop.setCrop {photo, rect, angle?}` → `{rect, angle}` | `crop` |
 | `host::virtual_copy(photo, name)` → the copy's id | `photo.virtualCopy {photo, name?}` → `{photo}` | `virtualCopy` |
@@ -1058,7 +1104,7 @@ its key is free, such as a folder name:
 | `url` | the `.wasm` to download, `https://` only |
 | `sha256` | the file's SHA-256 in hex; a download that doesn't match isn't installed |
 | `requires` | the host features that version needs, as its manifest names them (there is no separate minimum app version); an update needing one this app lacks is shown with what's missing, and can't be installed |
-| `permissions` | the permission groups that version asks for (`catalog`, `metadataWrite`, `libraryAdd`, `libraryRemove`, `pixels`, `crop`, `virtualCopy`, `secrets`, `network`, `fs`, `programs`), shown before the download, marked as declared by the feed |
+| `permissions` | the permission groups that version asks for (`catalog`, `metadataWrite`, `libraryAdd`, `libraryRemove`, `libraryImport`, `pixels`, `crop`, `virtualCopy`, `secrets`, `network`, `fs`, `programs`), shown before the download, marked as declared by the feed |
 | `changelog` | optional `https://` link, shown next to the note |
 | `notes` | optional short note on what's new: plain text, at most 280 characters (cut on a word boundary with "…"); markup and links show as the text they are |
 

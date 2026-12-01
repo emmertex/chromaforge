@@ -198,7 +198,15 @@ fn not_browsed(s: &Session, ids: Vec<PhotoId>, c: &str) -> Result<Vec<PhotoId>> 
 /// is no `album` and something was imported) gets the photos. Returns the report as JSON (with
 /// `album`).
 #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, mut album: Option<u64>, album_name: Option<&str>) -> Result<Value> {
+pub fn import_batch_done(
+    s: &mut Session,
+    mut report: crate::import::ImportReport,
+    mut album: Option<u64>,
+    album_name: Option<&str>,
+) -> Result<Value> {
+    // what the plug-ins' afterImport hooks get, and what goes once they have run
+    let (hooks, origins, temporaries) = (report.plugin_hooks, std::mem::take(&mut report.origins), std::mem::take(&mut report.temporaries));
+    let _scratch = report.scratch.take();
     let mut report = serde_json::to_value(report).unwrap_or_default();
     // photos an import restored from Recently Deleted take part like new ones (album, selection)
     let mut imported: Vec<u64> =
@@ -240,11 +248,21 @@ pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, m
     // connected Immich servers are asked whether they have these photos already (`remote.pump`)
     crate::cmd::convert::queue_link_check(s, &ids);
     crate::cmd::previews::build_after_import(s, &ids);
-    // the plug-ins' afterImport hooks: a failing plug-in never fails the import (its line is in
-    // the result as `pluginResults`)
-    let results = crate::cmd::plugins::after_import(s, &imported);
-    if !results.is_empty() {
-        report["pluginResults"] = Value::Array(results);
+    // the plug-ins' afterImport hooks (not for a plug-in's own import, `pluginHooks: false`): a
+    // failing plug-in never fails the import (its line is in the result as `pluginResults`)
+    if hooks {
+        let results = crate::cmd::plugins::after_import(s, &imported, &origins);
+        if !results.is_empty() {
+            report["pluginResults"] = Value::Array(results);
+        }
+    }
+    // temporary replacements whose copies the library now has
+    for f in &temporaries {
+        if let Err(e) = std::fs::remove_file(f)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("import: temporary {f} not deleted: {e}");
+        }
     }
     Ok(report)
 }

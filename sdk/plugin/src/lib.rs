@@ -175,7 +175,10 @@ impl Request {
     pub fn code(&self) -> Option<i64> {
         self.0.get("code").and_then(Value::as_i64)
     }
-    /// The run's folder, lent for reading (`hook == "program.end"`).
+    /// The run's folder, lent for reading (`hook == "program.end"`); with the `importFiles` host
+    /// feature, the plug-in's scratch folder for the import, lent for reading and writing below it
+    /// and removed when the import ends (`hook == "beforeImport"`; empty when the host couldn't
+    /// make one).
     pub fn tmp_dir(&self) -> &str {
         self.0.get("tmpDir").and_then(Value::as_str).unwrap_or("")
     }
@@ -211,11 +214,67 @@ impl Request {
     pub fn size(&self) -> u64 {
         self.0.get("size").and_then(Value::as_u64).unwrap_or(0)
     }
+    /// The file the import found, when an earlier plug-in replaced it with [`Request::path`]
+    /// (`hook == "beforeImport"`, `importFiles`).
+    pub fn original(&self) -> Option<&str> {
+        self.0.get("original").and_then(Value::as_str)
+    }
+    /// How the import takes its files: `"add"` (where they are), `"copy"` or `"move"` into the
+    /// library's folder (`hook == "beforeImport"`, `importFiles`). A temporary replacement only
+    /// works when it isn't `"add"`.
+    pub fn import_mode(&self) -> &str {
+        self.0.get("mode").and_then(Value::as_str).unwrap_or("add")
+    }
+    /// What the plug-in asked before this one answered: `{plugin, replace?, temporary?, error?}`
+    /// (`hook == "beforeImport"`, `importFiles`; `None` for the first one asked).
+    pub fn previous(&self) -> Option<&Value> {
+        self.0.get("previous")
+    }
     /// The photos an import added, as `photo.inspect` JSON (`hook == "afterImport"`), like the
     /// metadata hook's `photos`.
     pub fn imported(&self) -> Vec<&Value> {
         self.0.get("photos").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default()
     }
+}
+
+/// Where an imported photo came from ([`imported_from`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportOrigin {
+    /// The file the import read (a plug-in's replacement, when there was one).
+    pub from: String,
+    /// The file the import found, when a plug-in's `beforeImport` hook replaced it.
+    pub replaced_from: Option<String>,
+    /// The XMP sidecars beside `from`.
+    pub sidecars: Vec<String>,
+    /// The companion JPEG the import took along with a raw.
+    pub companion: Option<String>,
+}
+
+/// Where photo `photo` (one of [`Request::imported`]) came from (`importFiles`): its `import`
+/// field, `None` when it has none (a photo brought back from Recently Deleted). The files it names
+/// are lent to the call for reading, as is the photo's own file; a moved or temporary source may
+/// be gone.
+pub fn imported_from(photo: &Value) -> Option<ImportOrigin> {
+    let i = photo.get("import")?;
+    let text = |k: &str| i.get(k).and_then(Value::as_str).map(str::to_string);
+    Some(ImportOrigin {
+        from: text("from")?,
+        replaced_from: text("replacedFrom"),
+        sidecars: i
+            .get("sidecars")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        companion: text("companion"),
+    })
+}
+
+/// A `beforeImport` reply importing `path` instead of the file asked about. `temporary`
+/// (`importFiles`): the host deletes `path` once the import has copied it into the library; only
+/// for a copying import ([`Request::import_mode`]) and a file in [`Request::tmp_dir`] or a folder
+/// the plug-in may write.
+pub fn replace_with(path: &str, temporary: bool) -> Value {
+    if temporary { json!({"replace": path, "temporary": true}) } else { json!({ "replace": path }) }
 }
 
 /// A photo's pixels from [`host::photo_pixels`]: `width × height`, 8-bit sRGB, interleaved RGB
@@ -577,6 +636,16 @@ pub mod host {
     /// Recently Deleted as they would any delete.
     pub fn library_remove(ids: &[&str]) -> Result<Value, String> {
         call("library.remove", json!({ "ids": ids }))
+    }
+
+    /// Imports files or folders (folders with what is below them) into the library
+    /// (`libraryImport` permission, `"libraryImport"` in `requires`), as the user's own import
+    /// does: `mode` `"add"` (where they are), `"copy"` or `"move"` into the library's folder; with
+    /// `album`, the photos go in that regular album. Each path must be one the plug-in may read
+    /// (to move: write). No plug-in's import hooks are asked about them. → `{imported, restored,
+    /// duplicates: [{path, existing}], failed: [{path, error}]}` (photo ids as strings)
+    pub fn library_import(paths: &[&str], mode: &str, album: Option<&str>) -> Result<Value, String> {
+        call("library.import", json!({"paths": paths, "mode": mode, "album": album}))
     }
 
     /// A downsized copy of photo `photo` (`pixels` permission): the whole frame as the crop tool
