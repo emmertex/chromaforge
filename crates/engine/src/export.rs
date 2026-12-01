@@ -2566,6 +2566,11 @@ enum Work {
         size: (usize, usize),
         /// The photo's camera-profile choice (`profile.camera`): a DNG carries the colour the photo renders with.
         camera: String,
+        /// The options it was prepared with, to take the privacy decisions again when a waiting export starts
+        /// ([`PreparedExport::refresh_privacy`]).
+        opts: Box<ExportOptions>,
+        /// Why it can no longer be written (set by [`PreparedExport::refresh_privacy`]): reported when it runs.
+        refusal: Option<String>,
     },
 }
 
@@ -2689,11 +2694,8 @@ fn prepare_as(
         };
         // a movie's location can sit in places no reader here checks in full (QuickTime and
         // Matroska tags, a camera's GPS track): its file is never copied when it must not carry one
-        if p.video.is_some() && (removes_location(p, &session.catalog, o) || p.meta.gps_removed.is_some()) {
-            return Err(format!(
-                "{}: can't remove the location from a video clip's original file; export it in another format instead, which writes a new movie",
-                p.file_name
-            ));
+        if let Some(why) = video_location_refusal(p, &session.catalog, o) {
+            return Err(why);
         }
         let dng = (o.format == ExportFormat::Dng).then_some(o.dng_compression);
         // the file's bytes; a DNG also decodes the raw data (16-bit samples) and writes it again
@@ -2715,10 +2717,24 @@ fn prepare_as(
             private_places: session.catalog.saved_locations().filter(|l| l.private).cloned().collect(),
             label: p.file_name.clone(),
             size: (p.width as usize, p.height as usize),
+            opts: Box::new(o.clone()),
+            refusal: None,
         };
         (work, weight)
     };
     Ok(PreparedExport { photo: id, file_name, source_dir, work, guard, weight, mix: export_mix(), gpu: export_gpu(), want_hdr: true })
+}
+
+/// Why video clip `p`'s original file can't be copied under `o`: a movie's location can sit in places no reader here
+/// checks in full (QuickTime and Matroska tags, a camera's GPS track), so its file is never copied when it must not
+/// carry one.
+fn video_location_refusal(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> Option<String> {
+    (p.video.is_some() && (removes_location(p, catalog, o) || p.meta.gps_removed.is_some())).then(|| {
+        format!(
+            "{}: can't remove the location from a video clip's original file; export it in another format instead, which writes a new movie",
+            p.file_name
+        )
+    })
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -2992,6 +3008,26 @@ impl PreparedExport {
         self.guard = guard;
     }
 
+    /// Take the privacy decisions again from the library as it is now (FX-243): an export that waited its turn
+    /// writes what the library says when it starts, not when it was queued. A location marked private, a position
+    /// cleared, or a keyword set not to export meanwhile stays out: a render's metadata, and an Original's or DNG's
+    /// packet, location removal, cleared position and private places, are made again. A photo no longer in the
+    /// library keeps what it was prepared with.
+    pub fn refresh_privacy(&mut self, session: &crate::Session) {
+        let Some(p) = session.catalog.photo(self.photo) else { return };
+        match &mut self.work {
+            Work::Render(r) => r.meta = export_metadata(p, &session.catalog, &r.opts),
+            Work::Video(_) => {}
+            Work::File { packet, remove_location, gps_cleared, private_places, opts, refusal, .. } => {
+                *packet = crate::sidecar::export_packet(p, &session.catalog, opts);
+                *remove_location = removes_location(p, &session.catalog, opts);
+                *gps_cleared = p.meta.gps_removed.is_some();
+                *private_places = session.catalog.saved_locations().filter(|l| l.private).cloned().collect();
+                *refusal = video_location_refusal(p, &session.catalog, opts);
+            }
+        }
+    }
+
     /// Whether this item and `other` check what they write against the same snapshot of the library's originals.
     #[cfg(test)]
     pub(crate) fn shares_guard(&self, other: &Self) -> bool {
@@ -3092,7 +3128,25 @@ impl PreparedExport {
                 })
             }
 
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, gps_cleared, private_places, camera } => {
+            Work::File {
+                path,
+                read,
+                packet,
+                dng,
+                quality,
+                lossy_edge,
+                label,
+                size,
+                remove_location,
+                gps_cleared,
+                private_places,
+                camera,
+                refusal,
+                ..
+            } => {
+                if let Some(why) = refusal {
+                    return Err(why);
+                }
                 let bytes = match &read {
                     Some(r) => r(&path)?,
                     None => read_source_file(&path, &check)?,

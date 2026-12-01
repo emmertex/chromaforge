@@ -712,6 +712,43 @@ fn a_waiting_export_checks_the_originals_catalogued_while_it_waited() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FX-243: an export that waited its turn takes the library's privacy choices as they are when it starts. A place
+/// marked private while it waited keeps the position out of a rendered file and refuses the Original copy; a keyword
+/// set not to export meanwhile stays out too. Before, everything but the originals guard was fixed when it was queued.
+#[test]
+fn a_waiting_export_takes_the_privacy_choices_made_while_it_waited() {
+    use crate::export::prepare_export;
+    let dir = temp_dir("export-waited-privacy");
+    let home = lcc_meta::Metadata { gps: Some(lcc_meta::Gps { latitude: 48.8566, longitude: 2.3522, altitude: None }), ..Default::default() };
+    std::fs::write(dir.join("Home.jpg"), jpeg_with_xmp(&home)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "keywords": ["secret"]})).unwrap();
+    let rendered = ExportOptions::default();
+    let original = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    // queued while nothing is private
+    let mut render = prepare_export(&mut s, id, &rendered, 1).unwrap();
+    let mut copy = prepare_export(&mut s, id, &original, 1).unwrap();
+    let untouched = prepare_export(&mut s, id, &rendered, 1).unwrap();
+    // meanwhile: home becomes a private place, and the keyword stays home
+    s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+    s.execute("keyword.edit", &json!({"keyword": "secret", "includeOnExport": false})).unwrap();
+    render.refresh_privacy(&s);
+    copy.refresh_privacy(&s);
+    let e = render.run_until(&|| false).unwrap();
+    let read = lcc_meta::extract(&e.bytes);
+    assert!(read.gps.is_none(), "the position marked private stays out");
+    assert!(!read.keywords.iter().any(|k| k == "secret"), "the keyword set not to export stays out: {:?}", read.keywords);
+    let err = copy.run_until(&|| false).err().expect("the original holds the private position");
+    assert!(err.contains("can't remove the location"), "{err}");
+    // (without the refresh, the decisions it was queued with: what staging wrote before)
+    let stale = lcc_meta::extract(&untouched.run_until(&|| false).unwrap().bytes);
+    assert!(stale.gps.is_some() && stale.keywords.iter().any(|k| k == "secret"), "{stale:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #93: the native writer truncated the target first; a failure mid-write (full disk,
 /// unplugged drive) now leaves the previous file intact and no partial one.
 #[test]
