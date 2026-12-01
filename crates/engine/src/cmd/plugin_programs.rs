@@ -269,7 +269,8 @@ fn call_end(
     let started = std::time::Instant::now();
     let mut pending = loop {
         // a slice of the plug-in's queued work is waited for, and gives way at its end
-        let r = super::plugin_jobs::begin_hook(library, plugin, &mut host, |m| m.program_end_call(plugin, run, program, status, code, dir));
+        let until = std::time::Instant::now() + super::plugin_jobs::HOOK_WAIT;
+        let r = super::plugin_jobs::begin_hook(library, plugin, &mut host, until, |m| m.program_end_call(plugin, run, program, status, code, dir));
         match r {
             Ok(p) => break p,
             Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < BUSY_WAIT => std::thread::sleep(Duration::from_millis(200)),

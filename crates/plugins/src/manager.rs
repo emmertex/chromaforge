@@ -74,6 +74,9 @@ pub struct Installed {
     check_updates: bool,
     /// Its last update check, kept until it is a day old or its version changes.
     last_check: Option<LastCheck>,
+    /// Its place in the install order ([`Manager::next_order`]; 0: installed before the order was
+    /// kept): hooks that chain (`beforeImport`) ask plug-ins in this order, ties by id.
+    order: u64,
 }
 
 /// A plug-in's last update check ([`Manager::record_check`]), as `plugins.json` keeps it.
@@ -116,6 +119,7 @@ impl Installed {
             signer: self.pin.stored(),
             check_updates: self.check_updates,
             last_check: self.last_check.clone(),
+            order: self.order,
         }
     }
 
@@ -340,6 +344,13 @@ struct Entry {
     check_updates: bool,
     #[serde(default, rename = "lastCheck", skip_serializing_if = "Option::is_none")]
     last_check: Option<LastCheck>,
+    /// Its place in the install order ([`Installed::order`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    order: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Entry {
@@ -598,6 +609,16 @@ impl PendingCall {
         let chosen = self.settings.lock().unwrap_or_else(PoisonError::into_inner).chosen(&manifest.settings);
         let perms = self.perms.lock().unwrap_or_else(PoisonError::into_inner).intersect(&manifest.permissions.with_chosen(&chosen));
         perms.check_path_lent(path, true, &[], &[], &self.lent_dirs_rw).is_ok()
+    }
+
+    /// Whether the call may read `path`: below one of its roots (chosen folders included), a file
+    /// lent to it (for reading or writing) or below a folder lent to it.
+    pub fn may_read(&self, path: &str) -> bool {
+        let manifest = self.plugin.manifest();
+        let chosen = self.settings.lock().unwrap_or_else(PoisonError::into_inner).chosen(&manifest.settings);
+        let perms = self.perms.lock().unwrap_or_else(PoisonError::into_inner).intersect(&manifest.permissions.with_chosen(&chosen));
+        let files: Vec<PathBuf> = self.lent.iter().chain(&self.lent_read).cloned().collect();
+        perms.check_path_lent(path, false, &files, &self.lent_dirs, &self.lent_dirs_rw).is_ok()
     }
 
     /// The plug-in's display name (its manifest's `name`).
@@ -934,6 +955,8 @@ impl Manager {
             let (enabled, grant, denied) =
                 state.plugins.get(&id).map_or((false, Permissions::default(), Vec::new()), |e| (e.enabled, e.grant.clone(), e.denied.clone()));
             let (check_updates, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.check_updates, e.last_check.clone()));
+            // (0: installed before the order was kept, so before every plug-in that has one)
+            let order = state.plugins.get(&id).map_or(0, |e| e.order);
             let mut log = VecDeque::new();
             if let Err(e) = p.manifest().semver() {
                 log.push_back(format!("loaded without a valid version ({e}); installing a new version will need one"));
@@ -957,6 +980,7 @@ impl Manager {
                 pin,
                 check_updates,
                 last_check,
+                order,
                 data_gone: Arc::new(AtomicBool::new(false)),
             };
             installed.refused = m.refused_roots(&installed.requested());
@@ -1204,6 +1228,14 @@ impl Manager {
             adds_nothing(g, &plugin.manifest().permissions, &previous)?;
         }
         let denied = self.plugins.get(&id).map(|i| i.denied.clone()).or_else(|| self.kept.get(&id).map(|e| e.denied.clone())).unwrap_or_default();
+        // an update keeps its place in the install order; a fresh install goes last
+        let order = self
+            .plugins
+            .get(&id)
+            .map(|i| i.order)
+            .or_else(|| self.kept.get(&id).map(|e| e.order))
+            .filter(|o| *o > 0)
+            .unwrap_or_else(|| self.next_order());
         // the update check stays as the user set it; its last result only for the same version
         let (check_updates, last_check) = self
             .plugins
@@ -1327,6 +1359,7 @@ impl Manager {
             pin,
             check_updates,
             last_check,
+            order,
             data_gone: Arc::new(AtomicBool::new(false)),
         };
         installed.refused = self.refused_roots(&installed.requested());
@@ -2100,7 +2133,7 @@ impl Manager {
         !self.with_hook(f).is_empty()
     }
 
-    /// The enabled plug-ins with the `beforeImport` hook, in the order they are asked (by id).
+    /// The enabled plug-ins with the `beforeImport` hook, in the order they are asked (install order).
     pub fn before_import_plugins(&self) -> Vec<String> {
         self.with_hook(|m| m.hooks.before_import)
     }
@@ -2596,8 +2629,19 @@ impl Manager {
         Ok(true)
     }
 
+    /// The enabled plug-ins whose manifest `f` picks, in install order ([`Installed::order`]; ties,
+    /// plug-ins installed before the order was kept, by id).
     fn with_hook(&self, f: impl Fn(&crate::Manifest) -> bool) -> Vec<String> {
-        self.plugins.values().filter(|p| p.enabled && f(p.plugin.manifest())).map(|p| p.plugin.id().to_string()).collect()
+        let mut picked: Vec<&Installed> = self.plugins.values().filter(|p| p.enabled && f(p.plugin.manifest())).collect();
+        // (stable: the map gives them by id)
+        picked.sort_by_key(|p| p.order);
+        picked.into_iter().map(|p| p.plugin.id().to_string()).collect()
+    }
+
+    /// The place the next fresh install takes in the install order: after every plug-in, loaded or
+    /// kept.
+    fn next_order(&self) -> u64 {
+        self.plugins.values().map(|p| p.order).chain(self.kept.values().map(|e| e.order)).max().unwrap_or(0).saturating_add(1)
     }
 
     /// Enabled plug-ins that provide a publish service: `(plugin id, service)`.

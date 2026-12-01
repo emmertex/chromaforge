@@ -230,7 +230,7 @@ impl Request {
     pub fn import_mode(&self) -> &str {
         self.0.get("mode").and_then(Value::as_str).unwrap_or("add")
     }
-    /// What the plug-in asked before this one answered: `{plugin, replace?, temporary?, error?}`
+    /// What the plug-in asked before this one answered: `{plugin, replace?, temporary?, failed?}`
     /// (`hook == "beforeImport"`, `importFiles`; `None` for the first one asked).
     pub fn previous(&self) -> Option<&Value> {
         self.0.get("previous")

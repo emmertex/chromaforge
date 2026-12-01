@@ -115,12 +115,18 @@ pub(crate) fn copy_file(req: &CopyRequest, tick: &mut dyn FnMut(u64) -> bool) ->
     }
 }
 
+/// How long `convert.toDng` on the session's thread waits for room under the memory work gate.
+pub(crate) const SESSION_GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// `convert.toDng`: raw file `req.from` written as a lossless DNG at `req.out` by the app's own
 /// converter ([`crate::cmd::convert::write_dng_to`]: checked to decode to the same raw data, written
 /// beside `out` and renamed into place, never over a file), under the memory work gate as an
 /// import's Copy as DNG is. The raw is read from the very file at its path (not through a link
 /// swapped in after the check), and `out`'s folder must still be the one checked. → the DNG's size.
-pub(crate) fn to_dng(req: &lcc_plugins::DngRequest) -> Result<u64, String> {
+/// `gate_wait`: how long to wait for room under the gate (`None`: as long as it takes, on a
+/// worker; the session's thread passes [`SESSION_GATE_WAIT`], so imports holding the gate can't
+/// freeze the window).
+pub(crate) fn to_dng(req: &lcc_plugins::DngRequest, gate_wait: Option<std::time::Duration>) -> Result<u64, String> {
     let at = |e: std::io::Error| format!("{}: {e}", req.from.display());
     let (file, size) = lcc_plugins::open_checked(&req.from).map_err(at)?;
     if size > crate::bounded_read::MAX_MEDIA_BYTES {
@@ -141,7 +147,16 @@ pub(crate) fn to_dng(req: &lcc_plugins::DngRequest) -> Result<u64, String> {
     });
     // decoding the raw twice and encoding it takes several times the file's size in memory
     let weight = usize::try_from(size).unwrap_or(usize::MAX).saturating_mul(6);
-    let _permit = crate::memory::work_gate().acquire(weight);
+    let gate = crate::memory::work_gate();
+    let _permit = match gate_wait {
+        None => gate.acquire(weight),
+        Some(limit) => gate.acquire_within(weight, limit).ok_or_else(|| {
+            format!(
+                "{}: the app is busy with other large files (an import, an export); try again later, or convert from queued work (job.spawn), which waits its turn",
+                req.from.display()
+            )
+        })?,
+    };
     let from = req.from.to_string_lossy().into_owned();
     let written = crate::memory::in_background(|| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -207,14 +222,14 @@ mod tests {
         let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
         std::fs::write(&raw, &bytes).unwrap();
         let req = |from: &str, out: &str| lcc_plugins::DngRequest { from: d.join(from), out: d.join(out) };
-        let size = to_dng(&req("a.dng", "b.dng")).unwrap();
+        let size = to_dng(&req("a.dng", "b.dng"), None).unwrap();
         let made = std::fs::read(d.join("b.dng")).unwrap();
         assert_eq!(made.len() as u64, size);
         let (a, b) = (lcc_raw::decode(&bytes).unwrap(), lcc_raw::decode(&made).unwrap());
         assert_eq!((a.width, a.height), (b.width, b.height));
         // taken: refused, the file untouched
         std::fs::write(d.join("taken.dng"), b"old").unwrap();
-        assert!(to_dng(&req("a.dng", "taken.dng")).is_err());
+        assert!(to_dng(&req("a.dng", "taken.dng"), None).is_err());
         assert_eq!(std::fs::read(d.join("taken.dng")).unwrap(), b"old");
         // hostile inputs: not a raw, cut short, empty, missing, a folder
         std::fs::write(d.join("text.cr2"), b"not a raw at all").unwrap();
@@ -222,7 +237,7 @@ mod tests {
         std::fs::write(d.join("empty.nef"), b"").unwrap();
         std::fs::create_dir_all(d.join("folder.dng")).unwrap();
         for bad in ["text.cr2", "short.dng", "empty.nef", "missing.cr2", "folder.dng"] {
-            assert!(to_dng(&req(bad, "out.dng")).is_err(), "{bad}");
+            assert!(to_dng(&req(bad, "out.dng"), Some(SESSION_GATE_WAIT)).is_err(), "{bad}");
             assert!(!d.join("out.dng").exists(), "{bad}: nothing left behind");
         }
         let left: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
@@ -239,7 +254,7 @@ mod tests {
         std::fs::write(&real, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
         std::os::unix::fs::symlink(&real, d.join("link.dng")).unwrap();
         let req = lcc_plugins::DngRequest { from: d.join("link.dng"), out: d.join("out.dng") };
-        assert!(to_dng(&req).is_err());
+        assert!(to_dng(&req, None).is_err());
         assert!(!d.join("out.dng").exists());
         let _ = std::fs::remove_dir_all(&d);
     }

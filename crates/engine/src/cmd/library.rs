@@ -174,6 +174,8 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         import_duplicates: bool_or(p, "importDuplicates", false),
         companions: p.get("companions").and_then(Value::as_bool),
         plugin_hooks: bool_or(p, "pluginHooks", true),
+        // the command is how agents, scripts and background flows import: never attended
+        attended: false,
     };
     let album_name = str_param(p, "albumName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     Ok(ImportRequest { paths, opts, album, album_name })
@@ -207,6 +209,9 @@ pub fn import_batch_done(
     // what the plug-ins' afterImport hooks get, and what goes once they have run
     let (hooks, origins, temporaries) = (report.plugin_hooks, std::mem::take(&mut report.origins), std::mem::take(&mut report.temporaries));
     let _scratch = report.scratch.take();
+    // temporary replacements the import is done with: deleted at the end (after the afterImport
+    // hooks), whichever way this returns
+    let _temporaries = crate::import::Temporaries(temporaries);
     let mut report = serde_json::to_value(report).unwrap_or_default();
     // photos an import restored from Recently Deleted take part like new ones (album, selection)
     let mut imported: Vec<u64> =
@@ -254,14 +259,6 @@ pub fn import_batch_done(
         let results = crate::cmd::plugins::after_import(s, &imported, &origins);
         if !results.is_empty() {
             report["pluginResults"] = Value::Array(results);
-        }
-    }
-    // temporary replacements whose copies the library now has
-    for f in &temporaries {
-        if let Err(e) = std::fs::remove_file(f)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            log::warn!("import: temporary {f} not deleted: {e}");
         }
     }
     Ok(report)

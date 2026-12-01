@@ -18,7 +18,9 @@
 //! waiting one drops it), and a plug-in's items run one after another on a `plugin-job` thread
 //! of their own. Each reply `{continue: state}` ends a slice: the call goes back to the manager
 //! before the next one begins, so a hook that arrives meanwhile ([`begin_hook`]) waits for the
-//! slice to end and runs before the next, instead of failing because the plug-in is busy.
+//! slice to end and runs before the next, instead of failing because the plug-in is busy. Hooks
+//! on the session's thread wait at most [`SESSION_HOOK_WAIT`] in all (over one import or
+//! export), so a long slice can't hold the window: past it, the hook fails as busy.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -45,8 +47,11 @@ const LABEL: &str = "{command} ({plugin})";
 static FINISHED: Mutex<VecDeque<(Activity, Value)>> = Mutex::new(VecDeque::new());
 /// Jobs running on a worker now.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
-/// How long a hook waits for a slice of its plug-in's queued work to end ([`begin_hook`]).
-const HOOK_WAIT: Duration = Duration::from_secs(600);
+/// How long a hook on a worker waits for a slice of its plug-in's queued work to end ([`begin_hook`]).
+pub(super) const HOOK_WAIT: Duration = Duration::from_secs(600);
+/// How long hooks on the session's thread wait in all, over one import or export: the window
+/// doesn't redraw meanwhile.
+pub(super) const SESSION_HOOK_WAIT: Duration = Duration::from_secs(15);
 /// How often a waiting hook, or a queued slice waiting for its plug-in, looks again.
 const WAIT_STEP: Duration = Duration::from_millis(10);
 /// How long a slice's end waits for the hooks waiting for it to take the plug-in.
@@ -61,7 +66,7 @@ struct Queued {
     row: Row,
     /// The session's activity stack, for [`take_finished`].
     activity: Activity,
-    host: RelayHost,
+    host: JobHost,
 }
 
 /// A plug-in's queued work, while a worker runs it: there is one while it has items.
@@ -71,6 +76,8 @@ struct Queue {
     items: VecDeque<Queued>,
     /// An item is running now (its slice, or between two).
     current: bool,
+    /// A slice is running now (or about to begin): what a hook may wait for ([`begin_hook`]).
+    slice: bool,
 }
 
 /// The plug-ins with queued work, each with its worker.
@@ -87,9 +94,16 @@ fn waiters() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
     WAITERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether plug-in `id` of `library` has queued work being run.
-fn has_queue(library: &str, id: &str) -> bool {
-    queues().iter().any(|q| q.library == library && q.plugin == id)
+/// Whether plug-in `id` of `library` runs a slice of its queued work now.
+fn slice_running(library: &str, id: &str) -> bool {
+    queues().iter().any(|q| q.library == library && q.plugin == id && q.slice)
+}
+
+/// Marks whether plug-in `id` of `library` runs a slice now ([`Queue::slice`]).
+fn set_slice(library: &str, id: &str, on: bool) {
+    if let Some(q) = queues().iter_mut().find(|q| q.library == library && q.plugin == id) {
+        q.slice = on;
+    }
 }
 
 /// A hook in [`WAITERS`] while it lives.
@@ -112,21 +126,23 @@ impl Drop for Waiter {
 }
 
 /// Begins a hook's call of plug-in `id` with `begin`. While the plug-in runs a slice of its
-/// queued work, the hook waits for the slice to end (up to [`HOOK_WAIT`]), `host.waiting()` on
-/// each look (a host on the session's thread answers the slice's relayed requests), and goes
-/// before the next slice. Busy otherwise (a command, another hook): the error, as before.
+/// queued work, the hook waits for the slice to end (until `until`: [`HOOK_WAIT`] from now on a
+/// worker, one [`SESSION_HOOK_WAIT`] deadline per import or export on the session's thread),
+/// `host.waiting()` on each look (a host on the session's thread answers the slice's relayed
+/// requests), and goes before the next slice. Busy otherwise (a command, another hook) or once
+/// `until` has passed: the error, as before.
 pub(super) fn begin_hook<T>(
     library: &str,
     id: &str,
     host: &mut dyn HostApi,
+    until: Instant,
     mut begin: impl FnMut(&mut Manager) -> Result<T, lcc_plugins::Error>,
 ) -> Result<T, lcc_plugins::Error> {
-    let started = Instant::now();
     let mut waiting: Option<Waiter> = None;
     loop {
         let r = begin(manager_for(library).get_or_insert_with(Manager::in_memory));
         match r {
-            Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < HOOK_WAIT && has_queue(library, id) => {
+            Err(lcc_plugins::Error::Busy(..)) if Instant::now() < until && slice_running(library, id) => {
                 if waiting.is_none() {
                     waiting = Some(Waiter::new(library, id));
                 }
@@ -140,6 +156,8 @@ pub(super) fn begin_hook<T>(
 
 /// Queues `req` for its plug-in's job handler (see the module docs): `{job: its row's id, queued:
 /// items ahead of it}`. `host` is what its calls get; `activity` the stack its row goes in.
+/// The item's calls run with a [`JobHost`]: relayed requests are refused at once in a session
+/// nobody answers for, and wait at most [`ANSWER_WAIT`] otherwise.
 pub(super) fn spawn(library: &str, activity: &Activity, host: RelayHost, req: lcc_plugins::SpawnRequest) -> Result<Value, String> {
     let lcc_plugins::SpawnRequest { plugin, plugin_name, label, request } = req;
     let mut g = queues();
@@ -150,11 +168,11 @@ pub(super) fn spawn(library: &str, activity: &Activity, host: RelayHost, req: lc
     }
     let row = Row::on(activity, &label, &plugin_name);
     let id = row.guard.id();
-    let item = Queued { label, plugin_name, request, row, activity: activity.clone(), host };
+    let item = Queued { label, plugin_name, request, row, activity: activity.clone(), host: JobHost(host) };
     match at.and_then(|i| g.get_mut(i)) {
         Some(q) => q.items.push_back(item),
         None => {
-            g.push(Queue { library: library.to_string(), plugin: plugin.clone(), items: VecDeque::from([item]), current: false });
+            g.push(Queue { library: library.to_string(), plugin: plugin.clone(), items: VecDeque::from([item]), current: false, slice: false });
             // counted before the thread can end, so the count never goes below zero
             RUNNING.fetch_add(1, Ordering::Relaxed);
             let (lib, id) = (library.to_string(), plugin.clone());
@@ -173,6 +191,8 @@ pub(super) fn spawn(library: &str, activity: &Activity, host: RelayHost, req: lc
 fn work_through(library: &str, id: &str) {
     // uncounted however the thread ends, a panic included
     let _running = Running;
+    // a panic here takes the queue with it: nothing would serve its items any more
+    let _served = Served(library.to_string(), id.to_string());
     loop {
         let item = {
             let mut g = queues();
@@ -198,6 +218,27 @@ fn work_through(library: &str, id: &str) {
     }
 }
 
+/// The worker of a plug-in's queue ([`work_through`]): when it unwinds, the queue goes (its
+/// waiting items' rows with it), so later work starts a worker of its own and no hook waits for
+/// a slice that never ends.
+struct Served(String, String);
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        // (taken out under the lock, dropped after it: their rows end on the activity stack)
+        let gone: Vec<Queue> = {
+            let mut g = queues();
+            let (gone, kept) = std::mem::take(&mut *g).into_iter().partition(|q| q.library == self.0 && q.plugin == self.1);
+            *g = kept;
+            gone
+        };
+        drop(gone);
+    }
+}
+
 /// Runs one queued item to its end, slice by slice (see the module docs), and reports how it went
 /// for [`take_finished`].
 fn run_queued(library: &str, id: &str, item: Queued) {
@@ -217,6 +258,7 @@ fn run_queued(library: &str, id: &str, item: Queued) {
         };
         let outcome = run_guarded(&mut call, &mut host, &row);
         let r = manager_for(library).get_or_insert_with(Manager::in_memory).end(call, Some(outcome));
+        set_slice(library, id, false);
         match r {
             Ok(v) => match v.get("continue") {
                 None => break Ok(v),
@@ -242,10 +284,15 @@ fn run_queued(library: &str, id: &str, item: Queued) {
 }
 
 /// Begins the next slice, waiting while the plug-in is busy (a hook, a command) for as long as
-/// the item isn't cancelled.
+/// the item isn't cancelled. Marked as a slice ([`Queue::slice`]) from just before it begins,
+/// so a hook that finds the plug-in busy with it waits.
 fn begin_slice(library: &str, id: &str, label: &str, request: &Value, row: &Row) -> Result<PendingCall, lcc_plugins::Error> {
     loop {
+        set_slice(library, id, true);
         let r = manager_for(library).get_or_insert_with(Manager::in_memory).begin_spawned(id, label, request.clone());
+        if r.is_err() {
+            set_slice(library, id, false);
+        }
         match r {
             Err(lcc_plugins::Error::Busy(..)) if !row.cancelled() => std::thread::sleep(WAIT_STEP),
             Err(lcc_plugins::Error::Busy(..)) => return Err(lcc_plugins::Error::Cancelled),
@@ -637,9 +684,17 @@ mod tests {
     /// and whose job handler answers `job_reply` to each slice; its `afterImport` hook answers
     /// `{seen: true}`. Which request it got is read from the hook name's first letter.
     fn spawner_module(id: &str, spawns: usize, job_reply: &str) -> Vec<u8> {
+        spawner_module_with(id, spawns, None, job_reply)
+    }
+
+    /// [`spawner_module`] whose job handler first sends `job_call` (it may read the catalog).
+    fn spawner_module_with(id: &str, spawns: usize, job_call: Option<&str>, job_reply: &str) -> Vec<u8> {
         let manifest = format!(
-            r#"{{"id":"{id}","name":"Spawn Test","version":"1.0.0","requires":["jobSpawn","afterImport"],"permissions":{{}},"commands":[{{"id":"go","label":"Go"}}],"hooks":{{"job":true,"afterImport":true}}}}"#
+            r#"{{"id":"{id}","name":"Spawn Test","version":"1.0.0","requires":["jobSpawn","afterImport"],"permissions":{{"catalog":true}},"commands":[{{"id":"go","label":"Go"}}],"hooks":{{"job":true,"afterImport":true}}}}"#
         );
+        let job_call = job_call.unwrap_or("");
+        let in_job =
+            if job_call.is_empty() { String::new() } else { format!("(drop (call $call (i32.const 12288) (i32.const {})))", job_call.len()) };
         let spawn = r#"{"method":"job.spawn","params":{"label":"Spin","state":{"n":1}}}"#;
         let (seen, ok) = (r#"{"ok":{"seen":true}}"#, r#"{"ok":{"message":"queued"}}"#);
         let esc = |s: &str| s.replace('"', "\\\"");
@@ -647,12 +702,12 @@ mod tests {
         let calls = format!("(drop (call $call (i32.const 8192) (i32.const {})))", spawn.len()).repeat(spawns);
         let src = format!(
             r#"(module (import "host" "call" (func $call (param i32 i32) (result i32))) (memory (export "memory") 2)
-  (data (i32.const 16) "{m}") (data (i32.const 4096) "{j}") (data (i32.const 5120) "{seen}") (data (i32.const 6144) "{ok}") (data (i32.const 8192) "{spawn}")
+  (data (i32.const 16) "{m}") (data (i32.const 4096) "{j}") (data (i32.const 5120) "{seen}") (data (i32.const 6144) "{ok}") (data (i32.const 8192) "{spawn}") (data (i32.const 12288) "{jc}")
   (func (export "lcc_abi_version") (result i32) (i32.const 1))
   (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
   (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
   (func (export "lcc_handle") (param $ptr i32) (param $len i32) (result i64)
-    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 9))) (i32.const 106)) (then (return {rj})))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 9))) (i32.const 106)) (then {in_job} (return {rj})))
     (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 9))) (i32.const 97)) (then (return {rs})))
     {calls} {ro}))"#,
             m = esc(&manifest),
@@ -660,6 +715,7 @@ mod tests {
             seen = esc(seen),
             ok = esc(ok),
             spawn = esc(spawn),
+            jc = esc(job_call),
             ml = manifest.len(),
             rj = reply(4096, job_reply),
             rs = reply(5120, seen),
@@ -722,6 +778,25 @@ mod tests {
             ended.extend(take_finished(&mut s).into_iter().filter(|v| v["plugin"] == "test.spawnturn"));
             (ended.len() == 6).then_some(())
         });
+    }
+
+    /// Queued work whose slice reads the catalog in a session nobody answers for (headless): the
+    /// read fails at once instead of waiting for an answer that never comes, the item ends, and
+    /// the plug-in takes calls again.
+    #[test]
+    fn queued_work_reading_the_catalog_unanswered_fails_at_once_and_frees_its_plugin() {
+        let _turn = turn();
+        let bytes = spawner_module_with("test.spawnread", 1, Some(r#"{"method":"catalog.query","params":{}}"#), r#"{"ok":{"message":"Read"}}"#);
+        let read = lcc_plugins::Permissions { catalog: true, ..Default::default() };
+        manager().get_or_insert_with(Manager::in_memory).install_bytes_by_user(&bytes, Some(read), false).unwrap();
+        let mut s = Session::with_demo();
+        for round in 0..2 {
+            let r = s.execute("plugin.run", &json!({"plugin": "test.spawnread", "command": "go"})).unwrap();
+            assert_eq!(r["message"], "queued", "round {round}: the plug-in takes calls: {r}");
+            let ended = within("the item's end", || take_finished(&mut s).into_iter().find(|v| v["plugin"] == "test.spawnread"));
+            assert_eq!(ended["ok"]["message"], "Read", "{ended}");
+        }
+        within("its worker gone", || (!running()).then_some(()));
     }
 
     /// A host that breaks on a catalog read.

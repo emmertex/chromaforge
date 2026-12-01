@@ -322,6 +322,26 @@ impl WorkGate {
         Permit { gate: self, bytes, job: None }
     }
 
+    /// [`WorkGate::acquire`], giving up (`None`) once `limit` has passed without room: for a thread
+    /// that must not wait long (the session's).
+    pub fn acquire_within(&self, bytes: usize, limit: std::time::Duration) -> Option<Permit<'_>> {
+        let mut g = self.lock();
+        let start = web_time::Instant::now();
+        let waited = over(g.0, g.1, bytes);
+        while over(g.0, g.1, bytes) {
+            let left = limit.checked_sub(start.elapsed()).filter(|d| !d.is_zero())?;
+            g = match self.core.cv.wait_timeout(g, left) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        if waited {
+            self.count_wait(start.elapsed());
+        }
+        g.0 = g.0.saturating_add(bytes as u128);
+        Some(Permit { gate: self, bytes, job: None })
+    }
+
     /// One acquire that waited `d`: in the gate's counters and this thread's [`gate_wait_nanos`].
     fn count_wait(&self, d: std::time::Duration) {
         self.waits.fetch_add(1, Ordering::Relaxed);
@@ -830,6 +850,22 @@ mod tests {
         assert_eq!(count(), before + 1, "once at the end");
         release();
         assert_eq!(count(), before + 2);
+    }
+
+    /// A bounded acquire gives up when the gate stays full, and gets in once there is room.
+    #[test]
+    fn a_bounded_acquire_gives_up_on_a_full_gate() {
+        use std::time::Duration;
+        let gate = WorkGate::new(10);
+        let held = gate.acquire(10);
+        let t = web_time::Instant::now();
+        assert!(gate.acquire_within(5, Duration::from_millis(50)).is_none(), "the gate stays full");
+        assert!(t.elapsed() < Duration::from_secs(5), "and it didn't wait on");
+        drop(held);
+        let p = gate.acquire_within(5, Duration::from_millis(50)).expect("room now");
+        assert_eq!(gate.usage().0, 5);
+        drop(p);
+        assert!(gate.acquire_within(0, Duration::ZERO).is_some(), "nothing to hold never waits");
     }
 
     /// A background load waits while the photo on screen loads (#1355), at most the cap; the interactive load itself,

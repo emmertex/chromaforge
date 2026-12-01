@@ -163,6 +163,11 @@ pub struct ImportOptions {
     /// The plug-ins' `beforeImport` hook is asked about each file (the default). Off for a
     /// plug-in's own output (`library.add`), so a hook never re-asks about it.
     pub plugin_hooks: bool,
+    /// The user started this import at the app: its `beforeImport` hooks may start granted
+    /// programs. Off (the default) for every background or agent-driven import (watched folders,
+    /// sync, conversions, MCP and the control channel), whose hooks start only programs with
+    /// `hooks: true`. (The app's own Import builds its hook with [`crate::cmd::plugins::before_import_hook`].)
+    pub attended: bool,
 }
 
 /// How copies are filed in the destination. The date is the capture time, else the time of the
@@ -372,8 +377,9 @@ pub struct ImportReport {
     /// Where each new photo came from, by photo id (only when a plug-in has the `afterImport` hook).
     #[serde(skip)]
     pub origins: Vec<(u64, ImportOrigin)>,
-    /// Temporary replacements ([`Replaced::temporary`]) whose copies were catalogued: deleted once
-    /// the `afterImport` hooks have run ([`crate::cmd::library::import_batch_done`]).
+    /// Temporary replacements ([`Replaced::temporary`]) of this batch (catalogued, duplicates or
+    /// failed; never one catalogued where it is): deleted once the `afterImport` hooks have run
+    /// ([`crate::cmd::library::import_batch_done`]).
     #[serde(skip)]
     pub temporaries: Vec<String>,
     /// The import's scratch folder for its `beforeImport` hooks, held until the report is done with.
@@ -1619,7 +1625,7 @@ pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> c
         let (files, walked) = job.expand_reported(paths);
         let mut skipped = 0usize;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hooked = crate::cmd::plugins::before_import_files(s, files, job.hook_mode(), &cancel, &mut skipped);
+        let hooked = crate::cmd::plugins::before_import_files(s, files, job.hook_mode(), opts.attended, &cancel, &mut skipped);
         scratch = hooked.scratch;
         let mut prepared = job.prepare_all(hooked.files, &cancel);
         prepared.skipped = walked;
@@ -2950,6 +2956,28 @@ fn trashed_file_is_gone(cat: &lcc_catalog::Catalog, id: PhotoId) -> bool {
         }
 }
 
+/// Deletes temporary replacements a plug-in's `beforeImport` hook gave ([`Replaced::temporary`])
+/// that the import is done with (one already gone is fine).
+pub(crate) fn remove_temporaries(files: &[String]) {
+    for f in files {
+        if let Err(e) = std::fs::remove_file(f)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("import: temporary {f} not deleted: {e}");
+        }
+    }
+}
+
+/// Temporary replacements deleted when this is dropped ([`remove_temporaries`]): an import's end,
+/// however it ends.
+pub(crate) struct Temporaries(pub Vec<String>);
+
+impl Drop for Temporaries {
+    fn drop(&mut self) {
+        remove_temporaries(&self.0);
+    }
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -3024,6 +3052,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     };
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
+    // files catalogued where they are (never deleted as temporary replacements)
+    let mut in_place: std::collections::HashSet<String> = Default::default();
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id) => {
@@ -3098,8 +3128,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 if origins {
                     report.origins.push((id.0, origin_of(&path, companion_from)));
                 }
-                if replaced.get(&path).is_some_and(|r| r.temporary) && stored != path {
-                    report.temporaries.push(path.clone());
+                if stored == path {
+                    in_place.insert(path.clone());
                 }
                 if let Some((src, why)) = companion_failed {
                     report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
@@ -3121,9 +3151,9 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 if origins {
                     report.origins.push((id.0, origin_of(&path, companion_from)));
                 }
-                // a temporary replacement whose copy is catalogued: deleted after the afterImport hooks
-                if replaced.get(&path).is_some_and(|r| r.temporary) && stored != path {
-                    report.temporaries.push(path.clone());
+                // (a temporary replacement catalogued where it is is never deleted)
+                if stored == path {
+                    in_place.insert(path.clone());
                 }
                 if let Some((src, why)) = companion_failed {
                     report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
@@ -3263,6 +3293,9 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
             PreparedItem::Companion { path, raw } => pending_companions.push((path, raw)),
         }
     }
+    // temporary replacements: deleted once the import is done with them ([`ImportReport::temporaries`]),
+    // whether their copies were catalogued, turned out duplicates or failed
+    let temporaries: Vec<String> = replaced.values().filter(|r| r.temporary && !in_place.contains(&r.file)).map(|r| r.file.clone()).collect();
     // the companions (issue #1692) that were skipped: the raws they belong to are known once the
     // batch's records exist (a JPEG and its raw may arrive in either order). A raw this import
     // adds carries its companion on its own record ([`ReadyFile::companion`]); only a raw the
@@ -3298,8 +3331,10 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(crate::import_move::rollback);
+        remove_temporaries(&temporaries);
         return Err(e);
     }
+    report.temporaries = temporaries;
     if !placed.is_empty() {
         finish_moves(s, placed, log0, &mut report);
     }

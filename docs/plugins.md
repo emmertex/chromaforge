@@ -336,8 +336,7 @@ Plug-in Manager show which program it is, not how the plug-in will use it.
   There is no `program.end` for such a run and no row of its own: the call (a job's row, an
   import's) is what the user sees. Where it may run:
   - from a command, any granted program, as `program.start`;
-  - from a `beforeImport` hook of an import the user started, any granted program;
-  - from every other hook (an unattended import's `beforeImport`, `afterImport`, export hooks,
+  - from any hook (`beforeImport`, attended import or not, `afterImport`, export hooks,
     `program.end`) and from a [job](#jobs-long-commands-with-progress) (queued work included), only
     a program whose entry says **`hooks: true`**. That is a standing grant: the user allows it
     once, with a permission row that says the program also runs during imports and background jobs
@@ -516,7 +515,11 @@ as a job, off the thread that asked:
   does. Between two calls the plug-in is free: a hook that arrives while one runs (the next
   import's `beforeImport`, an `afterImport`, a `program.end`) waits for that call to end, then runs
   before the next one, instead of failing because the plug-in is busy. So keep each call short (a
-  few files): a hook waits for at most 10 minutes. A command the user runs meanwhile is still
+  few files): a hook on a worker (an import's `beforeImport` in the app, a `program.end`) waits
+  for at most 10 minutes; hooks on the session's thread (`afterImport`, the `library.import`
+  command's `beforeImport`, an export's hooks run from a command) wait at most 15 seconds over the
+  whole import or export, so the window never waits long, and then fail as busy (an import still
+  goes on). A command the user runs meanwhile is still
   refused as busy while a call runs.
 - **Ending:** as a job's: its row goes, the last reply's `message` is shown, and an error is
   shown and logged (the app's report of the ended job carries `spawned: true` and no `command`). Work still queued when the app quits is lost; a plug-in that must not lose it keeps
@@ -536,7 +539,8 @@ temporary replacements, several plug-ins asked in turn, where each photo came fr
 
 - **`beforeImport`** (`hooks.beforeImport: true`): asked about each file while an import prepares
   it, before the file is read or checked. Every enabled plug-in that declares the hook is asked,
-  one after another (in the order of their ids), each about the file the import would read by
+  one after another (in install order: the plug-in installed first is asked first, and an update
+  keeps a plug-in's place), each about the file the import would read by
   then. The request carries `path` (that file), `size` (its bytes, as the file system reports
   them), `source` (as `command.prepare` names it, [Adding files to the
   library](#adding-files-to-the-library)) and `mode` (`add`: the import adds files where they
@@ -549,20 +553,25 @@ temporary replacements, several plug-ins asked in turn, where each photo came fr
     one;
   - `original`: the file the import found, once an earlier plug-in replaced it with `path`;
   - `previous`: what the plug-in asked before this one answered, `{plugin, replace?, temporary?}`
-    (`{plugin, error}` when it failed).
+    (`{plugin, failed: true}` when it failed; why stays in the app's log, never another plug-in's
+    business).
 
   The reply is exactly one of:
   - `{}`: import the file as it is;
   - `{"replace": "/abs/path"}`: import that file instead. The host checks it is absolute, a
-    readable file of a supported kind, and not the file itself; an invalid answer is logged and
-    the file the plug-in was asked about stays. A replacement in `tmpDir` only works in an import
+    file of a supported kind that the plug-in may read (below its roots, in its `tmpDir`, or a file
+    lent to the call), and not the file itself; an invalid answer is logged and the file the
+    plug-in was asked about stays. An import that moves (`mode` `move`) takes the replacement away
+    from where it is, so there it must be in `tmpDir` or in a folder the plug-in may write. A replacement in `tmpDir` only works in an import
     that copies (`mode` `copy` or `move`): in one that adds files where they are, it would be gone
     after the import, so the host refuses it; write such a file to a folder of your own;
   - `{"replace": "/abs/path", "temporary": true}` (`importFiles`): the same, and once the import
     has copied the replacement into the library and catalogued it, the host deletes it (after the
     `afterImport` hooks). Only in an import that copies, and only for a file in `tmpDir` or in a
-    folder the plug-in may write; otherwise refused as above. A temporary replacement a later
-    plug-in replaces, or one a later plug-in skips, is deleted at once;
+    folder the plug-in may write, and never the file asked about or the one the import found;
+    otherwise refused as above. A temporary replacement the import doesn't catalogue (a duplicate,
+    a file that fails) is deleted when the import ends; one a later plug-in replaces, or one a
+    later plug-in skips, is deleted at once (unless a later plug-in names it again);
   - `{"skip": true}`: the file is left out of the import (no later plug-in is asked);
     `library.import` reports the count in `skippedByPlugin`.
 
@@ -571,12 +580,14 @@ temporary replacements, several plug-ins asked in turn, where each photo came fr
   reading only: unlike an export hook's files, the hook can't rewrite them (`fs.writeText`,
   `fs.writeBegin`, `fs.copy` onto them fail). A trap, a time-out or any error keeps the file as it
   was: an import is never failed by its hooks. `program.start` works in this hook **when the
-  import was started by the user** (a menu item, a drop, the command line); on an unattended
-  import (a watched folder, Auto Import, the camera roll, a plug-in's own `library.add` or
-  `library.import`) it fails saying so, and the permission ask follows the usual rules
+  import was started by the user** in the app (a menu item, a drop); on an unattended import (a
+  watched folder, Auto Import, the camera roll, sync, the `library.import` command from the
+  command line, MCP or the control channel, a plug-in's own `library.add` or `library.import`) it
+  fails saying so, and the permission ask follows the usual rules
   ([Permissions](#permissions)): with nobody to ask on a worker, the call fails with "needs
-  `programs`, not granted to this plug-in…". A program whose entry says `hooks: true` starts (or
-  runs to its end with `program.run`) on any import, attended or not ([Programs](#programs)): a
+  `programs`, not granted to this plug-in…". `program.run` never depends on who started the
+  import. A program whose entry says `hooks: true` starts (or runs to its end with `program.run`)
+  on any import, attended or not ([Programs](#programs)): a
   converter that must work for watched folders too declares it so, and the user allows that once.
   Long work after the import goes to the plug-in's job handler with `job.spawn`
   ([Queued work](#queued-work-jobspawn)). A plug-in's own imports never see either hook
@@ -727,8 +738,10 @@ Convert to DNG and an import's Copy as DNG) write a raw file as a lossless DNG:
 - No develop settings are embedded (the plug-in's file has none yet); the camera's colour is
   written as Convert to DNG writes it.
 - The conversion waits for room under the app's memory budget (it needs several times the file's
-  size), as an import's Copy as DNG does. It runs on the thread that made the call, so in a hook
-  the import waits for it; in a [job](#jobs-long-commands-with-progress) its time doesn't count
+  size), as an import's Copy as DNG does; on the session's thread (a command, an `afterImport`
+  hook, the `library.import` command's `beforeImport`) it waits at most 3 seconds for that room,
+  then fails saying the app is busy (queue the conversion with `job.spawn`, which waits its
+  turn). It runs on the thread that made the call, so in a hook the import waits for it; in a [job](#jobs-long-commands-with-progress) its time doesn't count
   against the call's wall-clock budget ([Limits](#limits)), elsewhere it does. A conversion can't be
   stopped halfway. Not available in the web build.
 
