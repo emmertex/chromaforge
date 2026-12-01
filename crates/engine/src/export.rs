@@ -1129,6 +1129,14 @@ fn whole(v: &serde_json::Value) -> Option<i64> {
 
 /// A `watermark` object as a [`Watermark`]; a legacy `inset` fills whichever of `insetX` and
 /// `insetY` is missing.
+/// A privacy switch read leniently: absent or null is `default`, a boolean is itself, anything else is on (FX-184).
+fn fail_closed_bool(v: Option<&serde_json::Value>, default: bool) -> bool {
+    match v {
+        None | Some(serde_json::Value::Null) => default,
+        Some(v) => v.as_bool().unwrap_or(true),
+    }
+}
+
 fn watermark_from_json(v: &serde_json::Value) -> serde_json::Result<Watermark> {
     let mut v = v.clone();
     if let Some(o) = v.as_object_mut()
@@ -1462,8 +1470,9 @@ impl ExportOptions {
     /// `dontEnlarge` (default true).
     ///
     /// Lenient: anything unknown or unreadable falls back to the default, which suits stored
-    /// prefs and dialog prefill. A command that is about to export uses
-    /// [`ExportOptions::from_params`], which validates first.
+    /// prefs and dialog prefill, except the privacy keys (`metadata`, `removeLocation`,
+    /// `removePersonInfo`), which fall back to embedding nothing and removing. A command that is
+    /// about to export uses [`ExportOptions::from_params`], which validates first.
     pub fn from_json(p: &serde_json::Value) -> Self {
         use serde_json::Value;
         let d = Self::default();
@@ -1497,9 +1506,15 @@ impl ExportOptions {
             conflict: s("conflict").and_then(Conflict::parse).unwrap_or(d.conflict),
             tiff_compression: s("tiffCompression").and_then(tiff_compression).unwrap_or(d.tiff_compression),
             dng_compression: enm(p, "dngCompression").unwrap_or(d.dng_compression),
-            metadata: s("metadata").and_then(MetadataPolicy::parse).unwrap_or(d.metadata),
-            remove_location: p.get("removeLocation").and_then(Value::as_bool).unwrap_or(d.remove_location),
-            remove_person_info: p.get("removePersonInfo").and_then(Value::as_bool).unwrap_or(d.remove_person_info),
+            // the privacy keys fail closed: a value that is there but can't be read (a newer build's, one edited by
+            // hand) embeds nothing and removes, rather than falling back to everything (FX-184); absent or null
+            // keeps the default
+            metadata: match p.get("metadata").filter(|v| !v.is_null()) {
+                None => d.metadata,
+                Some(v) => v.as_str().and_then(MetadataPolicy::parse).unwrap_or(MetadataPolicy::None),
+            },
+            remove_location: fail_closed_bool(p.get("removeLocation"), d.remove_location),
+            remove_person_info: fail_closed_bool(p.get("removePersonInfo"), d.remove_person_info),
             watermark: match p.get("watermark") {
                 Some(Value::String(t)) => Some(Watermark { text: t.clone(), ..Default::default() }),
                 Some(v @ Value::Object(_)) => watermark_from_json(v).ok(),
