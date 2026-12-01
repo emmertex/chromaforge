@@ -183,7 +183,7 @@ pub fn faces(app: &mut LccApp, now: f64) -> Arc<Unnamed> {
         }
     }
     let selected: Vec<_> = app.ui.unnamed_selected.iter().copied().collect();
-    let retained = selection_snapshot(app, &selected).unwrap_or_default();
+    let retained = known_snapshots(app, &selected);
     let v = app.session.execute("faces.unnamed", &json!({"scope": "filter", "bySuggestion": true, "limit": PEOPLE_FACE_LIMIT, "offset": app.ui.unnamed_page_offset, "retainFaces": retained, "clusterOffset": f64::from(app.ui.unnamed_cluster_offset.clamp(-20, 20)) / 100.0})).unwrap_or(Value::Null);
     let list = Arc::new(parse(&v));
     app.ui.unnamed_page_offset = list.offset;
@@ -201,7 +201,10 @@ pub fn faces(app: &mut LccApp, now: f64) -> Arc<Unnamed> {
         .chain(list.groups.iter().flat_map(|group| group.faces.iter()))
         .map(|face| ((face.photo, face.index), face.rect))
         .collect();
-    app.ui.unnamed_selected.retain(|key| snapshots.get(key).is_some_and(|rect| current.get(key) == Some(rect)));
+    app.ui.unnamed_selected.retain(|key| match snapshots.get(key) {
+        Some(rect) => current.get(key) == Some(rect),
+        None => current.contains_key(key),
+    });
     app.ui.confirmed_suggestions.retain(|k| present.contains(k) || suggested.contains(k));
     app.ui.rejected_suggestions.retain(|k| present.contains(k) || suggested.contains(k));
     app.caches.unnamed = Some((rev, indexed, epoch, now, list.clone()));
@@ -236,6 +239,26 @@ fn click(app: &mut LccApp, visible: &[UnnamedFace], i: usize, shift: bool) {
     }
     // typing goes to the name box at once
     app.ui.unnamed_focus = !app.ui.unnamed_selected.is_empty();
+}
+
+/// Best-effort snapshots of any selected keys present in the cached listing, used to retain
+/// unchanged selections across refreshes without letting one stale face drop the rest.
+fn known_snapshots(app: &LccApp, faces: &[(u64, usize)]) -> Vec<Value> {
+    let Some(list) = app.caches.unnamed.as_ref().map(|entry| &entry.4) else {
+        return Vec::new();
+    };
+    let wanted: std::collections::HashSet<_> = faces.iter().copied().collect();
+    let mut found: Vec<_> = list
+        .faces
+        .iter()
+        .chain(list.cluster_members.iter())
+        .chain(list.groups.iter().flat_map(|group| group.faces.iter()))
+        .filter(|face| wanted.contains(&(face.photo, face.index)))
+        .map(|face| (face.photo, face.index, face.rect))
+        .collect();
+    found.sort_by_key(|(photo, index, _)| (*photo, *index));
+    found.dedup_by_key(|(photo, index, _)| (*photo, *index));
+    found.iter().map(|(photo, index, rect)| json!({"photo": photo, "index": index, "rect": rect})).collect()
 }
 
 /// Resolve selection keys to the boxes the user saw, refusing a stale or incomplete listing.
@@ -601,5 +624,32 @@ mod tests {
         assert_eq!(parse(&v).scan, Some(Scan { total: 40, judged: 40, complete: true }));
         // an answer from before the engine reported it: no word, and nothing to wait for
         assert_eq!(parse(&json!({"faces": []})).scan, None);
+    }
+
+    #[test]
+    fn refresh_keeps_valid_selected_faces_when_one_selected_face_is_missing() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let id = app.session.catalog.photos().next().expect("demo photo").id;
+        let face = |x: f64| lcc_meta::Region {
+            rect: lcc_geom::Rect { x0: x, y0: 0.1, x1: x + 0.1, y1: 0.3 },
+            kind: lcc_meta::RegionKind::Face,
+            name: None,
+            description: None,
+        };
+        let mut meta = app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.regions = vec![face(0.1), face(0.4)];
+        app.session.commit("setup", lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        // Cold cache: a valid selection stays selected while a missing key is dropped.
+        app.ui.unnamed_selected.insert((id.0, 0));
+        app.ui.unnamed_selected.insert((id.0, 99));
+        let _ = faces(&mut app, 1.0);
+        assert!(app.ui.unnamed_selected.contains(&(id.0, 0)));
+        assert!(!app.ui.unnamed_selected.contains(&(id.0, 99)));
+        // Warm cache with one stale key added: refreshing still retains the valid face.
+        app.ui.unnamed_selected.insert((id.0, 99));
+        invalidate(&mut app);
+        let _ = faces(&mut app, 2.0);
+        assert!(app.ui.unnamed_selected.contains(&(id.0, 0)));
+        assert!(!app.ui.unnamed_selected.contains(&(id.0, 99)));
     }
 }

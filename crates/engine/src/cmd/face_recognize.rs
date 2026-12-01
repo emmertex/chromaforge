@@ -2601,7 +2601,7 @@ mod imp {
                 embedded.push(((*photo, *index), Arc::clone(e)));
             }
         }
-        let answer = s.faces.clusters.get(stamp.finish(), embedded, threshold);
+        let answer = s.faces.clusters.get(stamp.finish(), embedded, threshold, &s.activity);
         let clustering = answer.is_none();
         let mut groups = std::collections::HashMap::new();
         if let Some(answer) = answer {
