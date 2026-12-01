@@ -1170,6 +1170,19 @@ impl ExportOptions {
         p
     }
 
+    /// Stored export settings of a Choose folder later export, replayed (Export with Previous) or
+    /// saved as a preset: without the folder that export was given. The folder is the answer to one
+    /// question; with it kept, `app.export` found a `dir` and never asked again (FX-192), so the
+    /// mode stays and the folder goes. Any other mode keeps its `dir`, a setting as in Lightroom's
+    /// presets.
+    pub fn without_chosen_folder(mut p: serde_json::Value) -> serde_json::Value {
+        let choose_later = Self::from_json(&p).destination_mode == DestinationMode::ChooseLater;
+        if let Some(o) = p.as_object_mut().filter(|_| choose_later) {
+            o.remove("dir");
+        }
+        p
+    }
+
     /// [`ExportOptions::known_keys_only`] keeping `bitDepth`, for a preset whose format may only be
     /// known once the call's own params (`path`) are merged in.
     pub(crate) fn known_keys(p: &serde_json::Value) -> serde_json::Value {

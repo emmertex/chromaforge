@@ -3809,7 +3809,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             crate::links::open(app, url)
         }
         "app.exportPrevious" => match app.session.last_export.clone() {
-            Some(prev) => crate::control::export_active(app, &lcc_engine::export::ExportOptions::known_keys_only(&prev)),
+            // a Choose folder later export asks for its folder again, it doesn't reuse the last one's
+            Some(prev) => {
+                let again = lcc_engine::export::ExportOptions::without_chosen_folder(lcc_engine::export::ExportOptions::known_keys_only(&prev));
+                crate::control::export_active(app, &again)
+            }
             None => Err("nothing exported yet; use Export…".into()),
         },
         _ => return None,

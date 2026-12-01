@@ -102,7 +102,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         // it is judged when the preset exports
         None => {
             let last = s.last_export.as_ref().ok_or_else(|| bad(ID, "no `params` and no previous export to save"))?;
-            let mut last = crate::export::ExportOptions::known_keys(last);
+            let mut last = crate::export::ExportOptions::without_chosen_folder(crate::export::ExportOptions::known_keys(last));
             if last.get("format").is_some_and(Value::is_string) {
                 crate::export::ExportOptions::drop_unfit_depth(&mut last, Default::default());
             }

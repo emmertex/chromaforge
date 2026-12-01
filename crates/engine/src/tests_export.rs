@@ -192,6 +192,30 @@ fn a_preset_format_is_refused_against_a_path_naming_another() {
     assert!(run(json!({"preset": "JPEG (Small)", "format": null, "path": "/x/a.png"})).unwrap_err().contains("`path` ends in"));
 }
 
+/// FX-192: the folder a Choose folder later export was given is not part of what is remembered of
+/// it. Saved as a preset or replayed, it keeps the mode and asks again; before, `dir` stayed and the
+/// preset (and Export with Previous) wrote into the old folder without asking. Any other mode keeps
+/// its folder, a setting as in Lightroom's presets.
+#[test]
+fn choose_folder_later_keeps_the_mode_not_the_folder() {
+    let mut s = Session::with_demo();
+    s.last_export = Some(json!({"format": "jpeg", "quality": 80, "destinationMode": "chooseLater", "dir": "/out"}));
+    s.execute("export.savePreset", &json!({"name": "Ask"})).unwrap();
+    assert_eq!(s.export_presets[0].params, json!({"format": "jpeg", "quality": 80, "destinationMode": "chooseLater"}));
+    // the previous export keeps its folder (it prefills the dialog and Settings); only a replay drops it
+    assert_eq!(s.last_export.as_ref().unwrap()["dir"], "/out");
+    for (mode, keeps) in [("specificFolder", true), ("sameAsOriginal", true), ("chooseLater", false)] {
+        let p = ExportOptions::without_chosen_folder(json!({"destinationMode": mode, "dir": "/out", "quality": 80}));
+        assert_eq!(p.get("dir").is_some(), keeps, "{mode}: {p}");
+        assert_eq!(p["destinationMode"], mode);
+        assert_eq!(p["quality"], 80, "everything else stays");
+    }
+    // no mode stored: the default, a specific folder, keeps its folder; no `dir` to drop is fine
+    assert_eq!(ExportOptions::without_chosen_folder(json!({"dir": "/out"}))["dir"], "/out");
+    assert_eq!(ExportOptions::without_chosen_folder(json!({"destinationMode": "chooseLater"})), json!({"destinationMode": "chooseLater"}));
+    assert_eq!(ExportOptions::without_chosen_folder(json!(null)), json!(null));
+}
+
 /// FX-139: a caller that fills every field (a script, an agent) and passes `null` for a key the
 /// preset sets keeps the preset's value. Before, `null` was copied over the preset and then read
 /// as "not given", so the default replaced the preset's privacy settings: Remove Location off and
