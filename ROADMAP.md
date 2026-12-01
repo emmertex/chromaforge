@@ -1,6 +1,6 @@
 # Roadmap
 
-*Last updated 2026-12-01 (version 0.8.2). Revision history: [Log](#log).*
+*Last updated 2026-12-02 (version 0.8.2). Revision history: [Log](#log).*
 
 Milestones toward full Adobe Lightroom Classic parity, with the Classic shell and output modules (Map, Book, Slideshow,
 Print, Web, publish) and Immich integration as Chromaforge's own focus on top of the upstream engine. Estimates are for
@@ -236,6 +236,11 @@ history/snapshots remain source data, and smart collections import current membe
 database is read-only; the app owns subsequent edits. See `docs/lightroom-catalog-import.md`.
 
 ## Log
+- 2026-12-02: plug-in import hooks handle real files (every plug-in asked in turn, a scratch folder, temporary
+  replacements, where each photo came from; Auto Import and the camera roll too), and plug-ins queue background work,
+  run programs to their end from hooks and jobs, convert raws to DNG and import files (`importFiles`, `jobSpawn`,
+  `programRun`, `convert`, `libraryImport`; #1773, gap 19 narrows; LRC-SHELL-PLUGINS stays 🟡, the numbers are
+  unchanged).
 - 2026-12-01: plug-ins work with files of any size (`fsFiles`, a verified host-side copy) and take folders, hosts and
   secrets the user chooses in their settings (`folderSettings`, `secrets`; #1772, gap 19 narrows; LRC-SHELL-PLUGINS stays
   🟡, the numbers are unchanged).

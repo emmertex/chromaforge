@@ -842,7 +842,7 @@ section is always true, and only then.
 
 ## Writing one in Rust
 
-The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Ten examples, each a complete plug-in:
+The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Eleven examples, each a complete plug-in:
 
 | Example | Shows |
 |---|---|
@@ -855,6 +855,7 @@ The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Ten examples, each a complete 
 | `sdk/examples/keyword-picker` | **settings, remembered values and a prepare step** (`requires: ["settings"]`): *Apply Keyword…* adds (or, with a switch that is never remembered, removes) one keyword on the selected photos, picked from the keywords in use. Its prepare step offers the keywords used on at least *n* photos (a setting), most used first or A to Z (another), runs at once when only one qualifies and explains when none does |
 | `sdk/examples/job-tools` | **a job** (`requires: ["jobs"]`): *Check Photos* works through the selected photos ten per call on a worker, reads each from the catalog, counts it done or failed (`job::item_done`, `job::item_failed`), shows the photo it is on (`job::detail`) and its progress, goes on with `job::continue_with(next)`, and stops cleanly when the row's ✕ is clicked (`job::cancelled`) |
 | `sdk/examples/archive-tools` | **large files, folder and host settings, secrets** (`requires: ["settings", "fsFiles", "folderSettings", "secrets"]`): its manifest names no folder or server; the user picks a photos folder, an archive folder, a server and an API token on its Settings tab. *Copy to Archive* checks the free space (`host::free_space`), makes year folders (`host::mkdir`), skips what is archived at the same size (`host::stat`), copies each original with `host::copy` checked against the photo's `content_hash`, keeps the previous index (`host::rename`) and writes the new one in pieces (`host::write_begin` / `write_chunk` / `write_end`); *Verify Archive* reads the index back in 64 KiB ranges (`host::read`) and checks each file; *Server Status* reads the token (`host::secret`) and keeps a session of its own (`host::secret_set`), which its log shows as `[secret]`; *Forget Session* deletes it (`host::secret_delete`) |
+| `sdk/examples/convert-tools` | **converting on import, queued work, `library.import`** (`requires: ["settings", "programs", "beforeImport", "afterImport", "importFiles", "fsFiles", "folderSettings", "convert", "programRun", "jobSpawn", "libraryImport"]`): its *beforeImport* converts each raw whose extension its settings list into the import's scratch folder (`req.tmp_dir()`), with the app's converter (`host::convert_to_dng`) or with a program declared with `"hooks": true` run to its end (`host::program_run`, its result copied out of the run's folder with `host::copy`), and replies `replace_with(dng, true)`; an import that adds files where they are (`req.import_mode()`) and any failure keep the original. Its *afterImport* finds the converted photos (`imported_from(photo)` with `replaced_from`) and queues them for its job handler (`job::spawn`), which records each one's original in a read-only field, ten per call (`job::continue_with`); *Import Inbox…* imports the folder chosen in its settings with `host::library_import` |
 | `sdk/examples/custom-fields` | **custom metadata fields** Client / Job / Usage (editable in the Metadata panel) and Delivered (read-only), a *Set Job Fields…* command for the selection, an export hook that marks exported photos delivered, and a metadata provider that suggests the client as a keyword |
 
 ```sh
@@ -939,7 +940,7 @@ The manifest fields:
 | `permissions` | what the plug-in asks for (see [Permissions](#permissions)); ask for as little as possible |
 | `commands` | `[{id, label, menu?, dialog?, prepare?, job?, quickAction?}]`, File ▸ Plug-ins ▸ `name` ▸ `menu` ▸ `label`; dialog fields may say `remember: false`; `quickAction: true` adds a quick settings bar button ([Quick actions](#quick-actions)) |
 | `settings` | `[{key, label, type, …, prepare?}]`, at most 32; needs `requires: ["settings"]` |
-| `hooks` | `{export?: true, metadata?: true, beforeImport?: true, afterImport?: true}` |
+| `hooks` | `{export?: true, metadata?: true, beforeImport?: true, afterImport?: true, job?: true}` (`job`: the handler for queued work, needs `requires: ["jobSpawn"]`, [Queued work](#queued-work-jobspawn)) |
 | `publish` | `{id, name, comments?}`: one publish service; `comments: true` needs `requires: ["publishServices"]` ([Publish services](#publish-services)) |
 | `exportDestinations` | `[{id, name, dialog?}]`, at most 16 |
 | `metadataFields` | `[{key, label, type, …, readOnly?}]`, at most 32; `type` and its options as for dialog fields |
@@ -1657,9 +1658,15 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
 - Quit Anyway stops a job between calls but doesn't wait for the call then running: the app
   exits, and what that call wrote to its namespace is lost.
 - A plug-in call that has started can't be interrupted (✕ takes effect between plug-ins, and
-  between a job's calls; only a job's `fs.copy` stops at once), and one
+  between a job's calls; only a job's `fs.copy` and `program.run` wait stop at once), and one
   export's hooks run at a time: hooks for an export that ends while the previous ones still run
   are skipped with a message.
+- Queued work (`job.spawn`) lives only in the running app: what is still queued when the app quits
+  is lost, and nothing calls the handler again on the next start. A hook that waits for a slice
+  holds up what called it (an import waits for its `beforeImport`) and gives up after ten minutes,
+  failing as a busy plug-in's hook does. A `convert.toDng` can't be stopped halfway, and outside a job a
+  `program.run` stops waiting when the call's budget runs out (the program goes on, its results
+  unread).
 - A chunked write (`fs.writeBegin`) can't span a job's `{continue}` slices: it ends with the call
   that opened it. `fs.copy` copies one file per call, checked only after it is written.
 - Beyond the manifest's own roots and hosts, a plug-in reaches only one folder or host per

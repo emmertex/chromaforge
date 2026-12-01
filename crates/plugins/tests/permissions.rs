@@ -45,7 +45,7 @@ const ID: &str = "test.perms";
 fn manifest(roots: &[(&Path, bool)]) -> String {
     let fs: Vec<Value> = roots.iter().map(|(p, w)| json!({"path": p.display().to_string(), "write": w})).collect();
     json!({
-        "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["programs", "jobs", "fsFiles", "secrets", "libraryImport"],
+        "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["programs", "jobs", "fsFiles", "secrets", "libraryImport", "programRun", "convert"],
         "permissions": {
             "catalog": true, "metadataWrite": true, "libraryAdd": true, "libraryRemove": true, "pixels": true, "crop": true, "virtualCopy": true,
             "secrets": true, "libraryImport": true,
@@ -129,6 +129,15 @@ impl lcc_plugins::HostApi for Host {
     fn secret(&mut self, _: &lcc_plugins::SecretRequest) -> Result<Value, String> {
         self.seen.push("secret".into());
         Ok(Value::Null)
+    }
+    fn run_program(&mut self, run: lcc_plugins::StartRequest, _: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+        self.seen.push("programRun".into());
+        Ok(lcc_plugins::Ran { code: Some(0), dir: run.dir })
+    }
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
+        self.seen.push("dng".into());
+        std::fs::write(&req.out, b"DNG").map_err(|e| e.to_string())?;
+        Ok(3)
     }
 }
 
@@ -367,6 +376,10 @@ fn every_gated_call_fails_ungranted_and_works_once_allowed() {
         (json!({"method": "secrets.set", "params": {"name": "token", "value": "v"}}), Request::group(Group::Secrets), "secret"),
         (json!({"method": "secrets.delete", "params": {"name": "token"}}), Request::group(Group::Secrets), "secret"),
         (json!({"method": "program.start", "params": {"program": "conv"}}), Request::value(Group::Programs, "conv"), "program"),
+        // `programRun`: the program's own grant, as `program.start`
+        (json!({"method": "program.run", "params": {"program": "conv"}}), Request::value(Group::Programs, "conv"), "programRun"),
+        // `convert`: read the raw and write the DNG below a granted folder
+        (json!({"method": "convert.toDng", "params": {"path": file("in.txt"), "out": file("out.dng")}}), fs.clone(), "dng"),
         (json!({"method": "http.request", "params": {"url": "http://127.0.0.1:9/"}}), Request::value(Group::Network, "127.0.0.1"), ""),
     ];
     for (req, need, reaches) in calls {
@@ -396,6 +409,7 @@ fn every_gated_call_fails_ungranted_and_works_once_allowed() {
     assert!(root.join("out.txt").exists() && root.join("out.bin").exists() && !root.join("gone.txt").exists(), "the allowed writes happened");
     assert!(root.join("sub").is_dir() && root.join("renamed.txt").exists() && !root.join("moved.txt").exists() && root.join("copied.txt").exists());
     assert!(!root.join("chunked.bin").exists(), "a chunked write not ended when the call returns is dropped");
+    assert!(root.join("out.dng").exists(), "the allowed conversion wrote its DNG");
     let _ = (std::fs::remove_dir_all(&root), std::fs::remove_dir_all(&runs));
 }
 
@@ -465,4 +479,48 @@ fn library_import_needs_its_group_and_readable_paths() {
     }
     assert_eq!(host.seen.len(), seen, "nothing refused reached the host");
     let _ = (std::fs::remove_dir_all(&root), std::fs::remove_dir_all(&other), std::fs::remove_dir_all(&ro));
+}
+
+/// `job.spawn` asks for no permission: a plug-in with a job handler (`hooks.job`) queues work with
+/// nothing granted, and one without a handler is refused, granted everything, with nothing noted to
+/// ask.
+#[test]
+fn job_spawn_needs_a_handler_not_a_permission() {
+    #[derive(Default)]
+    struct Queue(Vec<String>);
+    impl lcc_plugins::HostApi for Queue {
+        fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> Result<Value, String> {
+            self.0.push(req.label);
+            Ok(json!({"job": 7, "queued": 0}))
+        }
+    }
+    let req = json!({"method": "job.spawn", "params": {"label": "Archive 3 photos", "state": {"ids": ["1"]}}}).to_string();
+    let with_handler = json!({
+        "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["jobSpawn"],
+        "hooks": {"job": true}, "commands": [{"id": "go", "label": "Go"}]
+    })
+    .to_string();
+    let mut m = Manager::in_memory();
+    m.install_bytes(&module(&with_handler, &req), None, false).unwrap();
+    let mut q = Queue::default();
+    let Begun::Call(mut call) = m.begin_command(ID, "go", &json!({}), &[], &Value::Null, &mut q).unwrap() else { panic!("no call") };
+    call.ask_user();
+    let outcome = call.run(&mut q);
+    let needs = call.take_needs();
+    assert_eq!(m.end(*call, Some(outcome)).unwrap(), json!({"job": 7, "queued": 0}));
+    assert!(needs.is_empty(), "nothing to ask");
+    assert_eq!(q.0, vec!["Archive 3 photos".to_string()]);
+    // no handler: refused, whatever is granted
+    let without = module(&manifest(&[]), &req);
+    let mut m = Manager::in_memory();
+    m.install_bytes(&without, None, false).unwrap();
+    m.set_grant_by_user(ID, every_group(&[])).unwrap();
+    let mut q = Queue::default();
+    let Begun::Call(mut call) = m.begin_command(ID, "go", &json!({}), &[], &Value::Null, &mut q).unwrap() else { panic!("no call") };
+    call.ask_user();
+    let outcome = call.run(&mut q);
+    let needs = call.take_needs();
+    let e = m.end(*call, Some(outcome)).unwrap_err().to_string();
+    assert!(e.contains("job handler"), "{e}");
+    assert!(needs.is_empty() && q.0.is_empty(), "nothing asked, nothing queued");
 }
