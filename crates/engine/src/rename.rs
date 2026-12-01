@@ -82,6 +82,37 @@ pub fn portable_name(name: &str, replacement: char) -> String {
     s
 }
 
+/// Most bytes one file or folder name may have: APFS, ext4 and NTFS all stop at 255, and a longer
+/// name fails at write time with a bare "File name too long". (The path as a whole has limits too,
+/// Windows' among them, which depend on the destination and aren't checked here.)
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// Bytes a file's stem leaves free in [`MAX_NAME_BYTES`] for what is added after naming: a
+/// collision number (`_2`… `-1000000`) and a sidecar's `.xmp`.
+pub const NAME_SPARE_BYTES: usize = 16;
+
+/// `name` cut to at most `max` bytes at a character boundary, with the dots and spaces the cut leaves
+/// at the end dropped (a name can't end in one, [`portable_name`]); `true` when it was cut. The one
+/// length rule for every name the app builds from a template.
+pub fn cap_name_bytes(name: String, max: usize) -> (String, bool) {
+    if name.len() <= max {
+        return (name, false);
+    }
+    let mut n = max;
+    while !name.is_char_boundary(n) {
+        n -= 1;
+    }
+    let kept = name.get(..n).unwrap_or_default().trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    (kept.to_string(), true)
+}
+
+/// A file's stem cut so that `stem` + `.` + an extension of `ext_bytes` bytes + [`NAME_SPARE_BYTES`]
+/// fit [`MAX_NAME_BYTES`] (an absurdly long extension still leaves [`NAME_SPARE_BYTES`] for the stem); `true` when it was cut.
+pub fn cap_stem_bytes(stem: String, ext_bytes: usize) -> (String, bool) {
+    let room = MAX_NAME_BYTES.saturating_sub(NAME_SPARE_BYTES).saturating_sub(ext_bytes.saturating_add(1)).max(NAME_SPARE_BYTES);
+    cap_name_bytes(stem, room)
+}
+
 /// Rename Photos and import folder levels replace a forbidden character with `-`.
 fn sanitize(s: &str) -> String {
     portable_name(s, '-')
@@ -346,7 +377,7 @@ pub fn expand_folder(template: &str, p: &Photo, seq: usize) -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
         .map(|s| {
-            let v = sanitize(&expand_tokens(s, p, seq, 1));
+            let v = cap_name_bytes(sanitize(&expand_tokens(s, p, seq, 1)), MAX_NAME_BYTES).0;
             if v.is_empty() { "unknown".to_string() } else { v }
         })
         .collect()
@@ -398,6 +429,8 @@ pub fn expand(template: &str, p: &Photo, seq: usize) -> String {
     if stem_out.is_empty() {
         stem_out = sanitize(stem);
     }
+    // a name over the file system's limit fails at write time; the cut one is what the plan shows
+    stem_out = cap_stem_bytes(stem_out, ext.len()).0;
     if stem_out.is_empty() {
         stem_out = "photo".into();
     }
@@ -1682,6 +1715,39 @@ pub(crate) mod tests_listed {
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// A name over the file system's limit is cut at a character boundary, for a file (with room for its
+    /// extension and what is added after naming) and for a folder level (FX-224): at the limit, one byte
+    /// below, one above, and a multi-byte character straddling the cut.
+    #[test]
+    fn names_are_cut_to_the_file_system_length_at_a_character_boundary() {
+        let cut = |s: &str, max: usize| cap_name_bytes(s.to_string(), max);
+        assert_eq!(cut(&"a".repeat(255), 255), ("a".repeat(255), false), "exactly 255");
+        assert_eq!(cut(&"a".repeat(254), 255), ("a".repeat(254), false), "one below");
+        assert_eq!(cut(&"a".repeat(256), 255), ("a".repeat(255), true), "one above");
+        // é is two bytes: starting at byte 254 it would end at 256
+        assert_eq!(cut(&format!("{}é", "a".repeat(254)), 255), ("a".repeat(254), true), "straddles the cut");
+        assert_eq!(cut(&format!("{}é", "a".repeat(253)), 255), (format!("{}é", "a".repeat(253)), false), "ends at the cut");
+        assert_eq!(cut(&format!("{}😀", "a".repeat(252)), 255), ("a".repeat(252), true), "four-byte character straddles");
+        assert_eq!(cut(&format!("{}.. b", "a".repeat(253)), 255), ("a".repeat(253), true), "dots and spaces left at the end go");
+        assert_eq!(cut("anything", 0), (String::new(), true));
+        // a file's stem leaves room for its extension and the spare
+        let room = MAX_NAME_BYTES - NAME_SPARE_BYTES - ".jpg".len();
+        assert_eq!(cap_stem_bytes("x".repeat(room), 3), ("x".repeat(room), false));
+        assert_eq!(cap_stem_bytes("x".repeat(room + 1), 3), ("x".repeat(room), true));
+        let (kept, was_cut) = cap_stem_bytes("x".repeat(1000), 10_000);
+        assert!(was_cut && kept.len() == NAME_SPARE_BYTES, "an absurd extension still leaves the spare: {}", kept.len());
+        // Rename Photos and import folders
+        let mut p = sample_photo();
+        p.file_name = "IMG_1.NEF".into();
+        p.meta.title = format!("{}é", "t".repeat(MAX_NAME_BYTES - 1));
+        let renamed = expand("{title}", &p, 1);
+        assert!(renamed.len() <= MAX_NAME_BYTES - NAME_SPARE_BYTES && renamed.ends_with(".NEF"), "{} bytes", renamed.len());
+        let folders = expand_folder("{title}/{creator}", &p, 1);
+        assert_eq!(folders[0], "t".repeat(MAX_NAME_BYTES - 1), "a folder level keeps up to 255 bytes");
+        p.meta.title = "t".repeat(MAX_NAME_BYTES);
+        assert_eq!(expand_folder("{title}", &p, 1), ["t".repeat(MAX_NAME_BYTES)], "exactly 255 stays whole");
+    }
 
     /// Every name the app builds from a template (an export's file, Rename Photos, an import folder
     /// level, an Edit In copy) is `portable_name` of the expansion, each with its own replacement

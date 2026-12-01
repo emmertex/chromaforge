@@ -348,6 +348,9 @@ pub fn subfolder_problem(name: &str) -> Option<&'static str> {
     if t.chars().all(|c| c == '.') {
         return Some("the subfolder can't be `.` or `..`");
     }
+    if t.len() > crate::rename::MAX_NAME_BYTES {
+        return Some("the subfolder name is longer than a file system takes (255 bytes)");
+    }
     // a name every file system takes: no character Windows refuses (`* ? " < > |`), no leading or trailing dot or space, and no
     // device name Windows reserves (`CON`, `NUL`, `COM1`…, also before a dot), as for a file name
     if portable_stem(t) != t {
@@ -1702,6 +1705,13 @@ impl ExportOptions {
     /// Output file name for photo `p` at 1-based position `seq` in a batch (the original's
     /// extension is kept for [`ExportFormat::Original`]).
     pub fn file_name_for(&self, p: &lcc_catalog::Photo, seq: usize) -> String {
+        self.file_name_and_cut(p, seq).0
+    }
+
+    /// [`Self::file_name_for`], and whether the name had to be cut to fit a file system's name length
+    /// ([`crate::rename::MAX_NAME_BYTES`], less what is added after naming): a long `{title}`, `{creator}`
+    /// or `{folder}` would otherwise fail at write time with a bare "File name too long" (FX-224).
+    pub fn file_name_and_cut(&self, p: &lcc_catalog::Photo, seq: usize) -> (String, bool) {
         let base = if self.naming.trim().is_empty() { "{name}" } else { self.naming.as_str() };
         let n = seq + self.start_number.max(1) as usize - 1;
         let base = crate::rename::fill_texts(base, &|l| self.texts.get(l).cloned());
@@ -1719,11 +1729,13 @@ impl ExportOptions {
             // every token came out empty (no title, no capture time…): keep the original name
             name = portable_stem(stem);
         }
+        let out_ext = if self.format == ExportFormat::Original { ext } else { self.format.extension() };
+        let (name, cut) = crate::rename::cap_stem_bytes(name, out_ext.len());
         if self.format == ExportFormat::Original {
             let base = name.trim_end_matches('.');
-            if ext.is_empty() { base.to_string() } else { format!("{base}.{ext}") }
+            (if ext.is_empty() { base.to_string() } else { format!("{base}.{ext}") }, cut)
         } else {
-            format!("{name}.{}", self.format.extension())
+            (format!("{name}.{}", self.format.extension()), cut)
         }
     }
 }
@@ -2548,6 +2560,8 @@ pub struct PreparedExport {
     gpu: bool,
     /// [`Self::preview_until`] also renders an HDR file's HDR rendition ([`Self::keep_hdr`]).
     want_hdr: bool,
+    /// Said in the result's warnings when the file name was cut to fit a file system (FX-224).
+    name_cut: Option<String>,
 }
 
 struct RenderWork {
@@ -2638,7 +2652,8 @@ fn prepare_as(
     movie: bool,
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
-    let mut file_name = o.file_name_for(p, seq);
+    let (mut file_name, cut) = o.file_name_and_cut(p, seq);
+    let name_cut = cut.then(|| name_cut_warning(&p.file_name, &file_name));
     let source_dir = original_folder(&p.source);
     if let Some(v) = p.video.as_ref().filter(|_| movie && o.format.is_rendered()) {
         let lcc_catalog::Source::File { path } = &p.source else {
@@ -2669,6 +2684,7 @@ fn prepare_as(
             mix: false,
             gpu: export_gpu(),
             want_hdr: true,
+            name_cut,
         });
     }
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
@@ -2744,7 +2760,7 @@ fn prepare_as(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, work, guard, weight, mix: export_mix(), gpu: export_gpu(), want_hdr: true })
+    Ok(PreparedExport { photo: id, file_name, source_dir, work, guard, weight, mix: export_mix(), gpu: export_gpu(), want_hdr: true, name_cut })
 }
 
 /// Why video clip `p`'s original file can't be copied under `o`: a movie's location can sit in places no reader here
@@ -2757,6 +2773,14 @@ fn video_location_refusal(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog
             p.file_name
         )
     })
+}
+
+/// The warning for a file name cut to fit the file system's name length (FX-224).
+fn name_cut_warning(original: &str, written: &str) -> String {
+    format!(
+        "{original}: the file name from the naming template was longer than a file system takes ({} bytes), so it was cut to {written}; shorten the template or the title, creator or folder it uses",
+        crate::rename::MAX_NAME_BYTES
+    )
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -3103,7 +3127,14 @@ impl PreparedExport {
 
     /// [`Self::run`], giving up ([`CANCELLED`]) between its steps (decode, renders, encode) once
     /// `stop()` says so: a cancelled export stops within a step, not after the photo.
-    pub fn run_until(self, stop: &dyn Fn() -> bool) -> Result<Exported, String> {
+    pub fn run_until(mut self, stop: &dyn Fn() -> bool) -> Result<Exported, String> {
+        let name_cut = self.name_cut.take();
+        let mut done = self.run_named(stop)?;
+        done.warnings.extend(name_cut);
+        Ok(done)
+    }
+
+    fn run_named(self, stop: &dyn Fn() -> bool) -> Result<Exported, String> {
         let check = || if stop() { Err(CANCELLED.to_string()) } else { Ok(()) };
         let file_name = self.file_name;
         let mix = self.mix;
@@ -5891,6 +5922,60 @@ mod tests {
             let name = o(naming.clone(), custom).file_name_for(&p, 1);
             assert!(name.len() <= MAX_EXPANDED_BYTES + ".jpg".len() && !name.contains(['/', '\\', '\0']), "{} bytes", name.len());
         }
+    }
+
+    /// A name built from a long `{title}` is cut at a character boundary so that the file fits the
+    /// 255 bytes a file system takes, with room left for a collision number and a sidecar; the cut is
+    /// reported (FX-224). Boundary: the longest stem that fits, one byte less, one byte more, and a
+    /// multi-byte character straddling the cut.
+    #[test]
+    fn a_long_title_is_cut_to_the_file_system_name_length() {
+        use crate::rename::{MAX_NAME_BYTES, NAME_SPARE_BYTES};
+        let mut p = named("a.jpg");
+        let o = ExportOptions { naming: "{title}".into(), ..Default::default() };
+        let room = MAX_NAME_BYTES - NAME_SPARE_BYTES - ".jpg".len();
+        let mut at = |title: String| {
+            p.meta.title = title;
+            o.file_name_and_cut(&p, 1)
+        };
+        let (name, cut) = at("x".repeat(room));
+        assert_eq!((name.len(), cut), (room + 4, false), "exactly the room: kept whole");
+        let (name, cut) = at("x".repeat(room - 1));
+        assert_eq!((name.len(), cut), (room + 3, false), "one byte below: kept whole");
+        let (name, cut) = at("x".repeat(room + 1));
+        assert_eq!((name, cut), (format!("{}.jpg", "x".repeat(room)), true), "one byte above: cut to the room");
+        // a two-byte character that starts at the last byte of the room goes whole or not at all
+        let (name, cut) = at(format!("{}é", "x".repeat(room - 1)));
+        assert_eq!((name, cut), (format!("{}.jpg", "x".repeat(room - 1)), true), "é straddles the cut: dropped");
+        let (name, cut) = at(format!("{}é", "x".repeat(room - 2)));
+        assert_eq!((name.len(), cut), (room + 4, false), "é ends at the cut: kept");
+        // a cut that leaves a dot or space at the end drops it (a name can't end in one)
+        let (name, cut) = at(format!("{}. . y", "x".repeat(room - 1)));
+        assert_eq!((name, cut), (format!("{}.jpg", "x".repeat(room - 1)), true), "trailing dot dropped");
+        // every format: the whole name, extension included, fits with the spare
+        for format in [ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Original] {
+            let o = ExportOptions { naming: "{title}{creator}{folder}".into(), format, ..Default::default() };
+            let mut p = named("DSC_1.NEF");
+            p.meta.title = "t".repeat(1 << 20);
+            p.meta.creator = "ü".repeat(1 << 19);
+            let (name, cut) = o.file_name_and_cut(&p, 1);
+            assert!(cut && name.len() <= MAX_NAME_BYTES - NAME_SPARE_BYTES, "{format:?}: {} bytes", name.len());
+            assert_eq!(o.file_name_for(&p, 1), name);
+        }
+        // a name that never reaches the limit is not reported
+        assert!(!ExportOptions::default().file_name_and_cut(&named("a.jpg"), 1).1);
+    }
+
+    /// A subfolder name is refused past the 255 bytes a file system takes (FX-224): at, below and above the limit, and a
+    /// multi-byte character straddling it.
+    #[test]
+    fn a_subfolder_name_is_at_most_the_file_system_length() {
+        let max = crate::rename::MAX_NAME_BYTES;
+        assert_eq!(subfolder_problem(&"a".repeat(max)), None, "exactly 255 bytes");
+        assert_eq!(subfolder_problem(&"a".repeat(max - 1)), None);
+        assert!(subfolder_problem(&"a".repeat(max + 1)).is_some_and(|w| w.contains("255")), "one byte over");
+        assert!(subfolder_problem(&format!("{}é", "a".repeat(max - 1))).is_some(), "é straddles the limit: 256 bytes");
+        assert_eq!(subfolder_problem(&format!("{}é", "a".repeat(max - 2))), None, "é ends at the limit");
     }
 
     #[test]
