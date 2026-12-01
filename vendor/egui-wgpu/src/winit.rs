@@ -624,6 +624,7 @@ impl Painter {
 
         impl Drop for RendererQueueGuard<'_> {
             fn drop(&mut self) {
+                // Patch (no panic on a lost queue submit): the empty submit is guarded.
                 // Only submit an empty command buffer array if no commands were
                 // explicitly submitted.
                 if !self.commands_submitted
@@ -742,6 +743,7 @@ impl Painter {
                 frame
             }
             other => {
+                // Patch (no panic on a lost queue submit): a lost surface skips the empty submit.
                 if matches!(other, wgpu::CurrentSurfaceTexture::Lost) {
                     render_queue_guard.commands_submitted = true;
                 }
@@ -864,6 +866,7 @@ impl Painter {
             profiling::scope!("Queue::submit");
             // wgpu doesn't document where vsync can happen. Maybe here?
             let start = web_time::Instant::now();
+            // Patch (no panic on a lost queue submit): the main submit is guarded.
             let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 render_state
                     .queue
