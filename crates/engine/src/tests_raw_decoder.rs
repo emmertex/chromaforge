@@ -290,3 +290,41 @@ fn libraws_matrix_is_used_only_when_neither_the_file_nor_the_camera_table_has_on
     // a file that is no more than a name has no model at all
     assert!(!app_table_has_matrix(Some("NIKON CORPORATION"), None));
 }
+
+/// FX-194: a DNG export reads the raw with the decoder chosen for its camera, like every other raw read; it used to
+/// call `lcc-raw` directly, so a camera set to LibRaw was exported from a different mosaic than the one it shows.
+#[test]
+fn dng_export_reads_the_raw_with_the_cameras_chosen_decoder() {
+    let _turn = CHOICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let metadata = lcc_meta::Metadata { make: Some("FX194 Maker".into()), model: Some("FX194 Model".into()), ..Default::default() };
+    let bytes = crate::tests_xmp::synthetic_dng_with(None, metadata);
+    let dir = std::env::temp_dir().join(format!("lc-fx194-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Raw.dng");
+    std::fs::write(&file, &bytes).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    let opts = crate::export::ExportOptions::from_json(&json!({"format": "dng"}));
+
+    let m = lcc_meta::extract(&bytes);
+    let camera = lcc_catalog::camera_label(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default());
+    assert!(!camera.is_empty(), "the fixture names its camera");
+    let fake = Arc::new(Fake::new(Ok(frame())));
+    install_libraw(Some(fake.clone() as Arc<dyn Backend>));
+    let choices = BTreeMap::from([(camera, Decoder::Libraw)]);
+    install_choices(&choices);
+    let exported = crate::export::export_photo(&mut s, id, &opts, 1);
+    let calls = fake.calls();
+    // put the process-wide state back before any assertion can unwind past it
+    install_libraw(None);
+    install_choices(&BTreeMap::new());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let exported = exported.unwrap();
+    assert!(calls >= 1, "the DNG export never reached the camera's chosen decoder");
+    // the DNG holds LibRaw's mosaic (34 x 24 with a masked border), not the 16-px-wide file's own
+    let back = lcc_raw::decode(&exported.bytes).unwrap();
+    assert_eq!((back.width, back.height), (34, 24), "the DNG was not written from the chosen decoder's mosaic");
+}
