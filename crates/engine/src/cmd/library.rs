@@ -744,6 +744,124 @@ fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
     Ok(json!({"changed": n}))
 }
 
+/// A list parameter of `photo.setMeta`: an array of strings, or a comma-separated string (the metadata
+/// panel's single text field).
+fn meta_strs(p: &Value, k: &str) -> Option<Vec<String>> {
+    p.get(k).and_then(|v| match v {
+        Value::Array(a) => Some(a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()),
+        // a comma-separated string (the metadata panel's single text field)
+        Value::String(t) => Some(t.split(',').map(|s| s.trim().to_string()).collect()),
+        _ => None,
+    })
+}
+
+/// What `photo.setMeta` reads once for every photo: the GPS change and the copyright status.
+pub(crate) type MetaEditArgs = (Option<Option<(f64, f64)>>, Option<CopyrightStatus>);
+
+/// Reads the GPS and copyright status of a `photo.setMeta` call, failing before any photo is edited.
+pub(crate) fn meta_edit_args(p: &Value) -> Result<MetaEditArgs> {
+    // GPS: "lat, lon" (decimal or 51°30'26"N 0°7'39"W), [lat, lon], or null / "" to clear
+    let gps: Option<Option<(f64, f64)>> = match p.get("gps") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(t)) if t.trim().is_empty() => Some(None),
+        Some(Value::String(t)) => {
+            Some(Some(parse_gps(t).ok_or_else(|| bad("photo.setMeta", format!("can't read `{t}` as coordinates (e.g. 51.5072, -0.1276)")))?))
+        }
+        Some(Value::Array(a)) if a.len() == 2 => match (a[0].as_f64(), a[1].as_f64()) {
+            (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 => Some(Some((la, lo))),
+            _ => return Err(bad("photo.setMeta", "gps is [latitude, longitude] in degrees")),
+        },
+        Some(_) => return Err(bad("photo.setMeta", "gps is \"lat, lon\", [lat, lon] or null")),
+    };
+    let status = match str_param(p, "copyrightStatus") {
+        Some(t) => Some(
+            CopyrightStatus::parse(t).ok_or_else(|| bad("photo.setMeta", format!("copyrightStatus `{t}`: unknown, copyrighted or publicDomain")))?,
+        ),
+        None => None,
+    };
+    Ok((gps, status))
+}
+
+/// Applies the fields of a `photo.setMeta` call `p` to `m` (what [`meta_edit_args`] read from it passed in).
+pub(crate) fn edit_meta(m: &mut lcc_catalog::Meta, p: &Value, (gps, status): MetaEditArgs) {
+    let strs = |k: &str| meta_strs(p, k);
+    if let Some(g) = gps {
+        m.gps = g;
+    }
+    if let Some(st) = status {
+        m.copyright_status = st;
+    }
+    for (k, field) in [
+        ("title", &mut m.title),
+        ("headline", &mut m.headline),
+        ("caption", &mut m.caption),
+        ("descriptionWriter", &mut m.description_writer),
+        ("category", &mut m.category),
+        ("copyright", &mut m.copyright),
+        ("usageTerms", &mut m.usage_terms),
+        ("copyrightUrl", &mut m.copyright_url),
+        ("creator", &mut m.creator),
+        ("location", &mut m.location),
+        ("city", &mut m.city),
+        ("state", &mut m.state),
+        ("country", &mut m.country),
+        ("countryCode", &mut m.country_code),
+        ("altText", &mut m.alt_text),
+        ("extendedDescription", &mut m.extended_description),
+    ] {
+        if let Some(v) = str_param(p, k) {
+            *field = v.to_string();
+        }
+    }
+    for k in lcc_meta::CreatorContact::KEYS {
+        if let (Some(v), Some(field)) = (str_param(p, k), m.contact.get_mut(k)) {
+            *field = v.to_string();
+        }
+    }
+    // keywords are stored cleaned (`a | b ` is `a|b`), each once whatever its case
+    use lcc_catalog::keywords::clean;
+    // (a set of the lower-cased keywords keeps this linear however many are supplied; upstream #3709)
+    let mut seen: std::collections::HashSet<String> = m.keywords.iter().map(|x| x.to_lowercase()).collect();
+    let add = |m: &mut lcc_catalog::Meta, seen: &mut std::collections::HashSet<String>, k: &str| {
+        let k = clean(k);
+        if !k.is_empty() && seen.insert(k.to_lowercase()) {
+            m.keywords.push(k);
+        }
+    };
+    if let Some(k) = strs("keywords") {
+        m.keywords.clear();
+        seen.clear();
+        for k in k {
+            add(m, &mut seen, &k);
+        }
+    }
+    for k in strs("addKeywords").unwrap_or_default() {
+        add(m, &mut seen, &k);
+    }
+    let removed: std::collections::HashSet<String> = strs("removeKeywords").unwrap_or_default().iter().map(|k| clean(k).to_lowercase()).collect();
+    if !removed.is_empty() {
+        m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
+    }
+    // supplemental categories and subject codes: a list, each once (the UI edits
+    // them as one comma-separated text field, so trimming empty entries matters)
+    let distinct = |v: Vec<String>| {
+        let mut out: Vec<String> = Vec::new();
+        for s in v {
+            if !s.is_empty() && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    };
+    if let Some(v) = strs("supplementalCategories") {
+        m.supplemental_categories = distinct(v);
+    }
+    if let Some(v) = strs("subjectCode") {
+        m.subject_code = distinct(v);
+    }
+}
+
 /// The active photo's metadata as `photo.copyMetadata` gives it (and `photo.setMeta` takes it).
 fn active_meta(s: &Session, c: &str) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
@@ -2096,115 +2214,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?, title?, headline?, caption?, descriptionWriter?, category?, supplementalCategories?: [..] | \"a, b\", subjectCode?: [..] | \"c, d\", altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, creatorJobTitle?, creatorAddress?, creatorCity?, creatorState?, creatorPostalCode?, creatorCountry?, creatorPhone?, creatorEmail?, creatorWebsite?, location?, city?, state?, country?, countryCode?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
             has_selection,
             |s, p| {
-                let strs = |k: &str| {
-                    p.get(k).and_then(|v| match v {
-                        Value::Array(a) => Some(a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()),
-                        // a comma-separated string (the metadata panel's single text field)
-                        Value::String(t) => Some(t.split(',').map(|s| s.trim().to_string()).collect()),
-                        _ => None,
-                    })
-                };
                 let targets = s.targets(p)?;
-                // GPS: "lat, lon" (decimal or 51°30'26"N 0°7'39"W), [lat, lon], or null / "" to clear
-                let gps: Option<Option<(f64, f64)>> = match p.get("gps") {
-                    None => None,
-                    Some(Value::Null) => Some(None),
-                    Some(Value::String(t)) if t.trim().is_empty() => Some(None),
-                    Some(Value::String(t)) => Some(Some(
-                        parse_gps(t).ok_or_else(|| bad("photo.setMeta", format!("can't read `{t}` as coordinates (e.g. 51.5072, -0.1276)")))?,
-                    )),
-                    Some(Value::Array(a)) if a.len() == 2 => match (a[0].as_f64(), a[1].as_f64()) {
-                        (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 => Some(Some((la, lo))),
-                        _ => return Err(bad("photo.setMeta", "gps is [latitude, longitude] in degrees")),
-                    },
-                    Some(_) => return Err(bad("photo.setMeta", "gps is \"lat, lon\", [lat, lon] or null")),
-                };
-                let status = match str_param(p, "copyrightStatus") {
-                    Some(t) => Some(
-                        CopyrightStatus::parse(t)
-                            .ok_or_else(|| bad("photo.setMeta", format!("copyrightStatus `{t}`: unknown, copyrighted or publicDomain")))?,
-                    ),
-                    None => None,
-                };
+                let args = meta_edit_args(p)?;
+                let strs = |k: &str| meta_strs(p, k);
                 let mut ops = Vec::new();
                 for id in targets {
                     let Some(ph) = s.catalog.photo(id) else { continue };
                     let mut m = ph.meta.clone();
-                    if let Some(g) = gps {
-                        m.gps = g;
-                    }
-                    if let Some(st) = status {
-                        m.copyright_status = st;
-                    }
-                    for (k, field) in [
-                        ("title", &mut m.title),
-                        ("headline", &mut m.headline),
-                        ("caption", &mut m.caption),
-                        ("descriptionWriter", &mut m.description_writer),
-                        ("category", &mut m.category),
-                        ("copyright", &mut m.copyright),
-                        ("usageTerms", &mut m.usage_terms),
-                        ("copyrightUrl", &mut m.copyright_url),
-                        ("creator", &mut m.creator),
-                        ("location", &mut m.location),
-                        ("city", &mut m.city),
-                        ("state", &mut m.state),
-                        ("country", &mut m.country),
-                        ("countryCode", &mut m.country_code),
-                        ("altText", &mut m.alt_text),
-                        ("extendedDescription", &mut m.extended_description),
-                    ] {
-                        if let Some(v) = str_param(p, k) {
-                            *field = v.to_string();
-                        }
-                    }
-                    for k in lcc_meta::CreatorContact::KEYS {
-                        if let (Some(v), Some(field)) = (str_param(p, k), m.contact.get_mut(k)) {
-                            *field = v.to_string();
-                        }
-                    }
-                    // keywords are stored cleaned (`a | b ` is `a|b`), each once whatever its case
-                    use lcc_catalog::keywords::clean;
-                    // (a set of the lower-cased keywords keeps this linear however many are supplied; upstream #3709)
-                    let mut seen: std::collections::HashSet<String> = m.keywords.iter().map(|x| x.to_lowercase()).collect();
-                    let add = |m: &mut lcc_catalog::Meta, seen: &mut std::collections::HashSet<String>, k: &str| {
-                        let k = clean(k);
-                        if !k.is_empty() && seen.insert(k.to_lowercase()) {
-                            m.keywords.push(k);
-                        }
-                    };
-                    if let Some(k) = strs("keywords") {
-                        m.keywords.clear();
-                        seen.clear();
-                        for k in k {
-                            add(&mut m, &mut seen, &k);
-                        }
-                    }
-                    for k in strs("addKeywords").unwrap_or_default() {
-                        add(&mut m, &mut seen, &k);
-                    }
-                    let removed: std::collections::HashSet<String> =
-                        strs("removeKeywords").unwrap_or_default().iter().map(|k| clean(k).to_lowercase()).collect();
-                    if !removed.is_empty() {
-                        m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
-                    }
-                    // supplemental categories and subject codes: a list, each once (the UI edits
-                    // them as one comma-separated text field, so trimming empty entries matters)
-                    let distinct = |v: Vec<String>| {
-                        let mut out: Vec<String> = Vec::new();
-                        for s in v {
-                            if !s.is_empty() && !out.contains(&s) {
-                                out.push(s);
-                            }
-                        }
-                        out
-                    };
-                    if let Some(v) = strs("supplementalCategories") {
-                        m.supplemental_categories = distinct(v);
-                    }
-                    if let Some(v) = strs("subjectCode") {
-                        m.subject_code = distinct(v);
-                    }
+                    edit_meta(&mut m, p, args);
                     ops.push(Op::SetMeta { id, meta: Box::new(m) });
                 }
                 let n = ops.len();
