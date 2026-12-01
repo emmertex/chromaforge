@@ -1640,7 +1640,7 @@ pub(crate) fn ensure_read_active(cancel: &AtomicBool) -> Result<(), String> {
 /// mapped onto `base` like the photo's current settings. A step that can't be read is skipped and
 /// counted. When the newest step doesn't match `current` (Lightroom records the state after the
 /// last step separately), a final "Lightroom catalog" entry holds it, so History ends where the
-/// photo is.
+/// photo is. A step whose settings the develop engine rejects is skipped and counted the same way.
 fn history_steps(
     rows: &[Row],
     base: &Arc<lcc_develop::DevelopSettings>,
@@ -1663,7 +1663,10 @@ fn history_steps(
             "" => "Lightroom step".to_string(),
             n => n.chars().take(120).collect(),
         };
-        let mut settings = lcc_develop::apply_partial(base, &partial, 1.0);
+        let Ok(mut settings) = lcc_develop::try_apply_partial(base, &partial, 1.0) else {
+            skipped += 1;
+            continue;
+        };
         crate::crs::keep_chosen_dcp(base, &mut settings);
         steps.push(lcc_catalog::HistoryStep { label, settings: Arc::new(settings), batch: None });
     }
@@ -1679,7 +1682,8 @@ fn history_steps(
 
 /// Lightroom's snapshots (named full settings tables) → Versions, in Lightroom's order (by
 /// `id_local`), each mapped onto `base` like the photo's current settings. A snapshot that can't
-/// be read is skipped and counted; an unnamed one is called "Lightroom snapshot".
+/// be read, or whose settings the develop engine rejects, is skipped and counted; an unnamed one is
+/// called "Lightroom snapshot".
 fn snapshot_versions(
     rows: &[Row],
     base: &Arc<lcc_develop::DevelopSettings>,
@@ -1700,11 +1704,28 @@ fn snapshot_versions(
             "" => "Lightroom snapshot".to_string(),
             n => n.chars().take(120).collect(),
         };
-        let mut settings = lcc_develop::apply_partial(base, &partial, 1.0);
+        let Ok(mut settings) = lcc_develop::try_apply_partial(base, &partial, 1.0) else {
+            skipped += 1;
+            continue;
+        };
         crate::crs::keep_chosen_dcp(base, &mut settings);
         versions.push(lcc_catalog::Version { name, created: now.to_string(), settings: Arc::new(settings), auto: false });
     }
     (versions, skipped)
+}
+
+/// A photo's mapped Lightroom settings (`mapped`, with the keys that didn't map) applied onto `base`. A partial the
+/// develop engine rejects is an error like one that couldn't be mapped, so the photo is neither changed nor marked
+/// edited, and the caller warns.
+fn apply_mapped(
+    base: &Arc<lcc_develop::DevelopSettings>,
+    mapped: Result<(Value, Vec<String>), String>,
+) -> Result<(lcc_develop::DevelopSettings, Vec<String>), String> {
+    let (partial, unknown) = mapped?;
+    let mut develop = lcc_develop::try_apply_partial(base, &partial, 1.0)
+        .map_err(|e| format!("the develop engine rejected them ({e}); imported without its edits"))?;
+    crate::crs::keep_chosen_dcp(base, &mut develop);
+    Ok((develop, unknown))
 }
 
 fn mapped_settings(
@@ -2330,10 +2351,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             let target = crate::crs::Target::for_photo(&p);
             let aspect = p.width.max(1) as f64 / p.height.max(1) as f64;
             let base = p.develop.clone();
-            match mapped_settings_from(&src.settings, src.as_shot_white, target, aspect, orientation, stored_aspect) {
-                Ok((partial, unknown)) => {
-                    let mut develop = lcc_develop::apply_partial(&base, &partial, 1.0);
-                    crate::crs::keep_chosen_dcp(&base, &mut develop);
+            match apply_mapped(&base, mapped_settings_from(&src.settings, src.as_shot_white, target, aspect, orientation, stored_aspect)) {
+                Ok((develop, unknown)) => {
                     p.develop = Arc::new(develop);
                     if touched.is_none() {
                         untimed.push(src.source_id);
@@ -2348,7 +2367,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             }
             let (steps, skipped) = history_steps(&src.history, &base, &p.develop, |t| mapped_settings(t, target, aspect, orientation, stored_aspect));
             if skipped > 0 {
-                warnings.push(format!("image {}: {skipped} Lightroom history step(s) could not be read; left out of History", src.source_id));
+                warnings
+                    .push(format!("image {}: {skipped} Lightroom history step(s) could not be read or applied; left out of History", src.source_id));
             }
             if !steps.is_empty() {
                 history_imported += steps.len();
@@ -2357,7 +2377,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             let (versions, skipped) =
                 snapshot_versions(&src.snapshots, &base, &now, |t| mapped_settings(t, target, aspect, orientation, stored_aspect));
             if skipped > 0 {
-                warnings.push(format!("image {}: {skipped} Lightroom snapshot(s) could not be read; left out of Versions", src.source_id));
+                warnings.push(format!("image {}: {skipped} Lightroom snapshot(s) could not be read or applied; left out of Versions", src.source_id));
             }
             if !versions.is_empty() {
                 snapshots_imported += versions.len();
@@ -3322,6 +3342,41 @@ pub(crate) mod tests {
         assert_eq!((history.len(), skipped), (2, 0), "the two steps within the budget import; the rest aren't unreadable");
         let (versions, skipped) = snapshot_versions(&rows, &base, "now", |_| Ok((json!({}), Vec::new())));
         assert_eq!((versions.len(), skipped), (2, 0), "the same for snapshots");
+    }
+
+    /// A step or snapshot whose mapped settings the develop engine rejects is skipped and counted, not imported as a
+    /// copy of the base settings (FX-27).
+    #[test]
+    fn a_step_or_snapshot_the_develop_engine_rejects_is_skipped_and_counted() {
+        let base = Arc::new(lcc_develop::DevelopSettings::default());
+        let map =
+            |t: &str| Ok((if t == "step 1" { json!({"light": {"exposure": "bright"}}) } else { json!({"light": {"exposure": 0.5}}) }, Vec::new()));
+        let rows: Vec<Row> = (0..3)
+            .map(|i| {
+                serde_json::from_value(json!({"id_local": i + 10, "name": format!("Step {i}"), "dateCreated": i as f64, "text": format!("step {i}")}))
+                    .unwrap()
+            })
+            .collect();
+        let (steps, skipped) = history_steps(&rows, &base, &base, map);
+        let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(skipped, 1);
+        assert!(!labels.contains(&"Step 1"), "{labels:?}");
+        assert!(steps.iter().filter(|s| s.label.starts_with("Step")).all(|s| s.settings.light.exposure == 0.5), "{labels:?}");
+        let (versions, skipped) = snapshot_versions(&rows, &base, "now", map);
+        assert_eq!((versions.len(), skipped), (2, 1));
+    }
+
+    /// The photo's own settings: a partial the develop engine rejects is an error naming why (so the import warns and
+    /// leaves the photo unedited), like one that couldn't be mapped; a good one applies and keeps its unmapped keys.
+    #[test]
+    fn settings_the_develop_engine_rejects_are_an_error_not_an_unchanged_edit() {
+        let base = Arc::new(lcc_develop::DevelopSettings::default());
+        let rejected = apply_mapped(&base, Ok((json!({"light": {"exposure": "bright"}}), Vec::new())));
+        assert!(rejected.as_ref().is_err_and(|e| e.contains("rejected")), "{rejected:?}");
+        let unmapped = apply_mapped(&base, Err("no settings".into()));
+        assert_eq!(unmapped.err().as_deref(), Some("no settings"));
+        let (develop, unknown) = apply_mapped(&base, Ok((json!({"light": {"exposure": 0.5}}), vec!["Odd".into()]))).unwrap();
+        assert_eq!((develop.light.exposure, unknown), (0.5, vec!["Odd".to_string()]));
     }
 
     /// A stream that inflates past the length its header declares is stopped there, not inflated up to 16 MiB first.
