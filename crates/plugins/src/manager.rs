@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::context::{CallContext, HostApi, JobReporter, Unwatched};
 use crate::manifest::{Field, dialog_args, parse_version, version_order};
 use crate::permissions::{Permissions, Request, refused_root};
-use crate::runtime::{Limits, ManifestSource, Plugin};
+use crate::runtime::{Limits, LogLine, ManifestSource, Plugin};
 use crate::settings::{MAX_SETTINGS_BYTES, SettingsStore, command_scope, destination_scope};
 use crate::signature::{Signature, Signer};
 use crate::store::{NamespaceStore, write_atomic};
@@ -49,7 +49,7 @@ pub struct Installed {
     pub denied: Vec<Denial>,
     /// Folders the manifest asks for that can't be granted, with why ([`refused_root`]).
     refused: Vec<(String, String)>,
-    pub log: VecDeque<String>,
+    pub log: VecDeque<LogLine>,
     store: Option<NamespaceStore>,
     /// Its settings and remembered dialog values (shared with a call running off the lock).
     settings: Arc<Mutex<SettingsStore>>,
@@ -212,7 +212,12 @@ impl Installed {
         *self.live.lock().unwrap_or_else(PoisonError::into_inner) = perms;
     }
 
+    /// A note of the host's.
     fn push_log(&mut self, line: String) {
+        self.push_line(LogLine::host(line));
+    }
+
+    fn push_line(&mut self, line: LogLine) {
         if self.log.len() >= MAX_LOG {
             self.log.pop_front();
         }
@@ -532,7 +537,7 @@ impl PendingCall {
         if self.job.is_none() {
             return self.call_once(host, None);
         }
-        let mut logs: Vec<String> = Vec::new();
+        let mut logs: Vec<LogLine> = Vec::new();
         loop {
             let outcome = self.call_once(host, Some(job));
             logs.extend(outcome.logs);
@@ -599,7 +604,7 @@ impl PendingCall {
         let mut outcome = plugin.invoke(&self.request, &mut ctx);
         // what the host did on the plug-in's behalf that the user should see in its log
         let notes = std::mem::take(&mut ctx.notes);
-        outcome.logs.extend(notes);
+        outcome.logs.extend(notes.into_iter().map(LogLine::host));
         outcome
     }
 }
@@ -804,10 +809,10 @@ impl Manager {
             let (check_updates, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.check_updates, e.last_check.clone()));
             let mut log = VecDeque::new();
             if let Err(e) = p.manifest().semver() {
-                log.push_back(format!("loaded without a valid version ({e}); installing a new version will need one"));
+                log.push_back(LogLine::host(format!("loaded without a valid version ({e}); installing a new version will need one")));
             }
             let (settings, damaged) = m.open_settings(&id);
-            log.extend(damaged);
+            log.extend(damaged.into_iter().map(LogLine::host));
             let live = Arc::new(Mutex::new(Permissions::default()));
             let refused = m.refused_roots(&p.manifest().permissions);
             let installed = Installed {
@@ -1150,15 +1155,15 @@ impl Manager {
         self.unloaded.remove(&id);
         let old = self.plugins.remove(&id);
         let mut log = old.as_ref().map(|i| i.log.clone()).unwrap_or_default();
-        log.extend(stale_error);
-        log.extend(kept_error);
+        log.extend(stale_error.into_iter().map(LogLine::host));
+        log.extend(kept_error.into_iter().map(LogLine::host));
         // a call still running keeps the cell, and gets the new version's grant on its next call
         let live = old.as_ref().map_or_else(|| Arc::new(Mutex::new(Permissions::default())), |i| i.live.clone());
         let settings = match old.map(|i| i.settings) {
             Some(s) => s,
             None => {
                 let (s, damaged) = self.open_settings(&id);
-                log.extend(damaged);
+                log.extend(damaged.into_iter().map(LogLine::host));
                 s
             }
         };
@@ -1169,7 +1174,7 @@ impl Manager {
             s.save()
         };
         if let Err(e) = pruned {
-            log.push_back(format!("settings: {e}"));
+            log.push_back(LogLine::host(format!("settings: {e}")));
         }
         let refused = self.refused_roots(&plugin.manifest().permissions);
         let installed = Installed {
@@ -1666,6 +1671,14 @@ impl Manager {
         requested.fs.iter().filter_map(|f| refused_root(&f.path, &protected, self.dir.as_deref()).map(|why| (f.path.clone(), why))).collect()
     }
 
+    /// A note of the host's in plug-in `id`'s log (what the Plug-in Manager tells the user about it: a refused click, a
+    /// failed update). False when nothing is installed under `id`.
+    pub fn note(&mut self, id: &str, text: impl Into<String>) -> bool {
+        let Some(p) = self.plugins.get_mut(id) else { return false };
+        p.push_log(text.into());
+        true
+    }
+
     pub fn get(&self, id: &str) -> Option<&Installed> {
         self.plugins.get(id)
     }
@@ -1804,7 +1817,7 @@ impl Manager {
         };
         let what = request.get("hook").and_then(Value::as_str).unwrap_or("call");
         for l in outcome.logs {
-            p.push_log(l);
+            p.push_line(l);
         }
         match &outcome.value {
             Err(Error::Cancelled) => p.push_log(format!("{what} cancelled")),

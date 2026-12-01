@@ -250,7 +250,7 @@ fn a_cancel_stops_the_job_between_calls() {
     let e = run_job(&mut m, &mut NoHost, &rep).unwrap_err();
     assert_eq!(e, Error::Cancelled);
     assert_eq!(rep.items.get(), 1, "no call after the cancel, though the reply asked to continue");
-    assert!(m.get("test.job").unwrap().log.iter().any(|l| l == "command cancelled"), "{:?}", m.get("test.job").unwrap().log);
+    assert!(m.get("test.job").unwrap().log.iter().any(|l| l.text == "command cancelled"), "{:?}", m.get("test.job").unwrap().log);
 }
 
 #[test]
