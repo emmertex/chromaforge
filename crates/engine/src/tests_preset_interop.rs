@@ -561,6 +561,134 @@ fn an_export_preset_import_adds_at_most_the_cap() {
     assert!(r["failed"].to_string().contains("many.zip"), "{}", r["failed"]);
 }
 
+/// An `.lcexport` file of the given preset entries.
+fn export_preset_file(presets: Vec<Value>) -> Vec<u8> {
+    json!({"format": "photo.exportPresets", "version": 1, "presets": presets}).to_string().into_bytes()
+}
+
+/// The `failed` rows of a report as `file: reason` lines.
+fn failed_lines(r: &Value) -> Vec<String> {
+    r["failed"].as_array().unwrap().iter().map(|f| format!("{}: {}", f[0].as_str().unwrap_or("?"), f[1].as_str().unwrap_or("?"))).collect()
+}
+
+/// FX-221: a preset the import leaves out is named in `failed` with its reason, in a file and in a
+/// zip entry; a file whose presets were all refused is not "nothing imported, nothing failed".
+#[test]
+fn skipped_export_presets_are_reported_with_their_reasons() {
+    let dir = temp_dir("export-preset-skipped");
+    let good = json!({"name": "Good", "params": {"format": "jpeg", "quality": 80}});
+    let blank = json!({"name": "  ", "params": {"format": "jpeg"}});
+    let no_params = json!({"name": "Flat", "params": [1, 2]});
+    let refused = json!({"name": "Refused", "params": {"quality": "high"}});
+    // all rejected
+    let all_bad = dir.join("all-bad.lcexport");
+    std::fs::write(&all_bad, export_preset_file(vec![blank.clone(), no_params.clone(), refused.clone()])).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [all_bad.to_string_lossy()]})).unwrap();
+    assert!(r["imported"].as_array().unwrap().is_empty() && s.export_presets.is_empty(), "{r}");
+    let lines = failed_lines(&r);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].contains("no name"), "{lines:?}");
+    assert!(lines[1].contains("`Flat`") && lines[1].contains("params"), "{lines:?}");
+    assert!(lines[2].contains("`Refused`") && lines[2].contains("refuse") && lines[2].contains("quality"), "{lines:?}");
+    assert!(lines.iter().all(|l| l.contains("all-bad.lcexport")), "{lines:?}");
+    // the general import reports them too
+    let mut s = Session::new();
+    let r = s.execute("preset.import", &json!({"paths": [all_bad.to_string_lossy()]})).unwrap();
+    assert_eq!((r["failed"].as_array().unwrap().len(), r["exportPresets"].as_array().unwrap().len()), (3, 0), "{r}");
+    // one good among them: it imports, the others are named
+    let mixed = dir.join("mixed.lcexport");
+    std::fs::write(&mixed, export_preset_file(vec![blank.clone(), good.clone(), refused.clone()])).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [mixed.to_string_lossy()]})).unwrap();
+    assert_eq!((s.export_presets.len(), failed_lines(&r).len()), (1, 2), "{r}");
+    // a file that lists no presets at all says so
+    let empty = dir.join("empty.lcexport");
+    std::fs::write(&empty, export_preset_file(vec![])).unwrap();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [empty.to_string_lossy()]})).unwrap();
+    assert!(failed_lines(&r).iter().any(|l| l.contains("no export presets")), "{r}");
+    // an empty file is not an export preset file (unchanged)
+    let nothing = dir.join("nothing.lcexport");
+    std::fs::write(&nothing, b"").unwrap();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [nothing.to_string_lossy()]})).unwrap();
+    assert_eq!(failed_lines(&r).len(), 1, "{r}");
+
+    // zip: a good entry, an entry that fails, a zip inside a zip, an entry with every preset refused,
+    // and a file that is not a preset (not reported: bundles hold other things)
+    let broken = b"s = { type = \"export\" }".to_vec();
+    let all_refused = export_preset_file(vec![blank, refused]);
+    let nested = crate::preset_import::tests::zip(&[("in.lcexport", &export_preset_file(vec![good.clone()]))], false);
+    let entries: &[(&str, &[u8])] = &[
+        ("good.lcexport", &export_preset_file(vec![good.clone()])),
+        ("broken.lrtemplate", &broken),
+        ("inner.zip", &nested),
+        ("refused.lcexport", &all_refused),
+        ("README.txt", b"hello"),
+    ];
+    let z = dir.join("bundle.zip");
+    std::fs::write(&z, crate::preset_import::tests::zip(entries, true)).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [z.to_string_lossy()]})).unwrap();
+    assert_eq!(s.export_presets.len(), 1, "{r}");
+    let lines = failed_lines(&r).join("\n");
+    for want in ["bundle.zip/broken.lrtemplate", "bundle.zip/inner.zip", "bundle.zip/refused.lcexport"] {
+        assert!(lines.contains(want), "missing {want}: {lines}");
+    }
+    assert!(!lines.contains("README"), "{lines}");
+    // a zip where nothing imports still reports why, instead of "not an export preset"
+    let z2 = dir.join("allfail.zip");
+    std::fs::write(&z2, crate::preset_import::tests::zip(&[("refused.lcexport", &all_refused), ("broken.lrtemplate", &broken)], true)).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [z2.to_string_lossy()]})).unwrap();
+    let lines = failed_lines(&r);
+    assert!(s.export_presets.is_empty() && lines.len() == 3, "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("not an export preset")), "{lines:?}");
+    // a zip with no export presets in it stays "not an export preset"
+    let z3 = dir.join("other.zip");
+    std::fs::write(&z3, crate::preset_import::tests::zip(&[("README.txt", b"hello")], true)).unwrap();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [z3.to_string_lossy()]})).unwrap();
+    assert_eq!(failed_lines(&r).len(), 1, "{r}");
+    assert!(failed_lines(&r)[0].contains("not an export preset"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FX-221: the skipped presets a file lists are listed up to `MAX_SKIPPED_LISTED`; the rest are
+/// counted in one line, never dropped.
+#[test]
+fn skipped_export_presets_are_listed_up_to_a_limit() {
+    let max = export_preset_files::MAX_SKIPPED_LISTED;
+    let dir = temp_dir("export-preset-skipped-cap");
+    for (n, more) in [(max - 1, 0), (max, 0), (max + 1, 1), (max + 5, 5)] {
+        let f = dir.join(format!("n{n}.lcexport"));
+        std::fs::write(&f, export_preset_file((0..n).map(|i| json!({"name": format!("P{i}"), "params": {"quality": "high"}})).collect())).unwrap();
+        let r = Session::new().execute("export.importPresets", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+        let lines = failed_lines(&r);
+        assert_eq!(lines.len(), n.min(max) + usize::from(more > 0), "{n}: {}", lines.len());
+        match more {
+            0 => assert!(!lines.iter().any(|l| l.contains("more export presets")), "{n}"),
+            m => assert!(lines.last().unwrap().contains(&format!("and {m} more")), "{n}: {:?}", lines.last()),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FX-221: one file of exactly the cap imports whole; one more is named as left out (before, the
+/// extra preset was dropped without a line).
+#[test]
+fn a_file_at_the_export_preset_cap_reports_only_what_is_past_it() {
+    let max = export_preset_files::MAX_PRESETS;
+    let dir = temp_dir("export-preset-file-cap");
+    for (n, left_out) in [(max - 1, false), (max, false), (max + 1, true)] {
+        let f = dir.join(format!("n{n}.lcexport"));
+        std::fs::write(&f, many_export_presets(n, 0, &|i| format!("P{i}"))).unwrap();
+        let mut s = Session::new();
+        let r = s.execute("export.importPresets", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+        assert_eq!(s.export_presets.len(), n.min(max), "{n}");
+        assert_eq!(failed_lines(&r).iter().any(|l| l.contains(&format!("at most {max}"))), left_out, "{n}: {:?}", failed_lines(&r));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `FreeNames::claim` gives each name `free_name` gives, one claim after another (case ignored).
 #[test]
 fn free_names_give_what_free_name_gives() {

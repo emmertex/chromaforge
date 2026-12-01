@@ -38,6 +38,54 @@ pub struct Found {
     pub file: String,
 }
 
+/// Most skipped presets or entries one file's report lists by name; the rest are counted in one line.
+pub const MAX_SKIPPED_LISTED: usize = 100;
+
+/// The presets and zip entries a file held that were left out, each with its reason (FX-221): the
+/// import reports them in `failed`, so a file whose presets were all refused does not look like
+/// one that had nothing in it.
+#[derive(Clone, Debug, Default)]
+pub struct Skipped {
+    /// `(file or zip entry, reason)`, at most [`MAX_SKIPPED_LISTED`].
+    pub listed: Vec<(String, String)>,
+    /// Those past the limit, not listed.
+    pub more: usize,
+}
+
+impl Skipped {
+    fn add(&mut self, what: String, why: String) {
+        if self.listed.len() < MAX_SKIPPED_LISTED {
+            self.listed.push((what, why));
+        } else {
+            self.more += 1;
+        }
+    }
+
+    fn append(&mut self, other: Skipped) {
+        self.more += other.more;
+        for (what, why) in other.listed {
+            self.add(what, why);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.listed.is_empty() && self.more == 0
+    }
+
+    /// The `failed` rows `[file or entry, reason]`; `file` is named on the line that counts the rest.
+    fn rows(self, file: &str) -> Vec<Value> {
+        let more = (self.more > 0).then(|| json!([file, format!("and {} more export presets or entries were skipped (not listed)", self.more)]));
+        self.listed.into_iter().map(|(what, why)| json!([what, why])).chain(more).collect()
+    }
+}
+
+/// What reading one file gave: the export presets in it and what it held that was left out.
+#[derive(Clone, Debug, Default)]
+pub struct Parsed {
+    pub found: Vec<Found>,
+    pub skipped: Skipped,
+}
+
 /// A Lightroom file-naming template (`{{image_name}}-{{naming_sequenceNumber_3Digits}}`) as ours
 /// (`{name}-{seq:3}`), with the tokens we have no counterpart for (left out).
 pub fn lr_naming(tokens: &str) -> (String, Vec<String>) {
@@ -585,67 +633,95 @@ fn from_lrtemplate(file: &str, text: &str) -> Option<std::result::Result<Found, 
 }
 
 /// Our own `.lcexport` file: unknown keys (a newer version's) are dropped and reported, a preset
-/// the exporter would refuse is skipped with its reason.
-fn from_native(file: &str, text: &str) -> Option<std::result::Result<Vec<Found>, String>> {
+/// the exporter would refuse is skipped, and said so with its reason (FX-221).
+fn from_native(file: &str, text: &str) -> Option<std::result::Result<Parsed, String>> {
     let v: Value = serde_json::from_str(text).ok()?;
     if v.get("format").and_then(Value::as_str) != Some(FILE_FORMAT) {
         return None;
     }
     let Some(list) = v.get("presets").and_then(Value::as_array) else { return Some(Err("no `presets` list".into())) };
-    let mut out = Vec::new();
-    for p in list.iter().take(MAX_PRESETS) {
-        let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else { continue };
-        let Some(raw) = p.get("params").filter(|x| x.is_object()) else { continue };
+    let mut out = Parsed::default();
+    // one more than the import's cap is read, enough for [`gather`] to say the rest were left out
+    for (i, p) in list.iter().enumerate().take(MAX_PRESETS + 1) {
+        let label = |name: Option<&str>| match name {
+            Some(n) => format!("preset `{}`", n.chars().take(64).collect::<String>()),
+            None => format!("preset {} in the file", i + 1),
+        };
+        let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
+            out.skipped.add(file.to_string(), format!("{}: skipped, it has no name", label(None)));
+            continue;
+        };
+        let Some(raw) = p.get("params").filter(|x| x.is_object()) else {
+            out.skipped.add(file.to_string(), format!("{}: skipped, its settings (`params`) are missing or not an object", label(Some(name))));
+            continue;
+        };
         let params = ExportOptions::known_keys_only(raw);
-        let mut unmapped: Vec<String> = raw.as_object().into_iter().flatten().map(|(k, _)| k.clone()).filter(|k| params.get(k).is_none()).collect();
+        let unmapped: Vec<String> = raw.as_object().into_iter().flatten().map(|(k, _)| k.clone()).filter(|k| params.get(k).is_none()).collect();
         let mut params = params;
         if let Some(o) = params.as_object_mut() {
             o.retain(|k, _| !matches!(k.as_str(), "ids" | "id" | "path" | "preset" | "background" | "pluginDestination"));
         }
         if let Err(e) = ExportOptions::validate("export.importPresets", &params) {
-            unmapped.push(format!("preset skipped: {e}"));
+            out.skipped.add(file.to_string(), format!("{}: skipped, the exporter would refuse it: {e}", label(Some(name))));
             continue;
         }
-        out.push(Found {
+        out.found.push(Found {
             preset: ExportPreset { name: name.chars().take(256).collect(), params, unmapped: unmapped.clone() },
             unmapped,
             file: file.to_string(),
         });
     }
+    if list.len() > MAX_PRESETS + 1 {
+        out.skipped.add(file.to_string(), format!("only the first {} presets of this file were read", MAX_PRESETS + 1));
+    }
+    if list.is_empty() {
+        out.skipped.add(file.to_string(), "the file lists no export presets".into());
+    }
     Some(Ok(out))
 }
 
-/// The export presets in file `file` (`bytes`), or `None` when it holds none. Zips are looked
-/// into (one level).
-pub fn parse_bytes(file: &str, bytes: &[u8]) -> Option<std::result::Result<Vec<Found>, String>> {
+/// The export presets in file `file` (`bytes`) and what was left out, or `None` when it holds
+/// none of either. Zips are looked into (one level).
+pub fn parse_bytes(file: &str, bytes: &[u8]) -> Option<std::result::Result<Parsed, String>> {
     let text = || String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_string();
     match ext_of(file).as_str() {
-        "lrtemplate" => from_lrtemplate(file, &text()).map(|r| r.map(|f| vec![f])),
+        "lrtemplate" => from_lrtemplate(file, &text()).map(|r| r.map(|f| Parsed { found: vec![f], skipped: Skipped::default() })),
         "zip" => {
             let entries = read_zip(bytes).ok()?;
-            let mut out = Vec::new();
+            let mut out = Parsed::default();
             for (inner, data) in entries {
                 // past the import's cap nothing more is added: one more than it is enough for [`gather`] to say so
-                if out.len() > MAX_PRESETS {
+                if out.found.len() > MAX_PRESETS {
                     break;
                 }
+                let at = format!("{file}/{inner}");
                 if ext_of(&inner) == "zip" {
+                    out.skipped.add(at, "a zip inside a zip: export presets in it are not read".into());
                     continue;
                 }
-                if let Some(Ok(list)) = parse_bytes(&format!("{file}/{inner}"), &data) {
-                    out.extend(list);
+                match parse_bytes(&at, &data) {
+                    Some(Ok(p)) => {
+                        out.found.extend(p.found);
+                        out.skipped.append(p.skipped);
+                    }
+                    Some(Err(e)) => out.skipped.add(at, e),
+                    // not an export preset: a develop preset or another file of the bundle
+                    None => {}
                 }
             }
-            (!out.is_empty()).then_some(Ok(out))
+            (!out.found.is_empty() || !out.skipped.is_empty()).then_some(Ok(out))
         }
         e if e == EXPORT_PRESET_EXT || e == "json" => from_native(file, &text()),
         _ => None,
     }
 }
 
-/// Add the presets of `list` (found in `file`) to `found`, at most [`MAX_PRESETS`] in all; those
-/// past it are left out, with a line in `failed` saying so.
-pub(crate) fn gather(found: &mut Vec<Found>, list: Vec<Found>, file: &str, failed: &mut Vec<Value>) {
+/// Add the presets of `parsed` (found in `file`) to `found`, at most [`MAX_PRESETS`] in all; those
+/// past it are left out, with a line in `failed` saying so. What the file held that was skipped
+/// goes to `failed` too, each with its reason (FX-221).
+pub(crate) fn gather(found: &mut Vec<Found>, parsed: Parsed, file: &str, failed: &mut Vec<Value>) {
+    let Parsed { found: list, skipped } = parsed;
+    failed.extend(skipped.rows(file));
     let room = MAX_PRESETS.saturating_sub(found.len());
     if list.len() > room {
         failed.push(json!([file, format!("one import adds at most {MAX_PRESETS} export presets: the rest of this file's were not imported")]));
@@ -698,7 +774,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         match parse_bytes(&f, &bytes) {
-            Some(Ok(list)) => gather(&mut found, list, &f, &mut failed),
+            Some(Ok(parsed)) => gather(&mut found, parsed, &f, &mut failed),
             Some(Err(e)) => failed.push(json!([f, e])),
             None => failed.push(json!([f, "not an export preset"])),
         }
