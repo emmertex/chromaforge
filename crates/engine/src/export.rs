@@ -1214,6 +1214,18 @@ impl ExportOptions {
         Ok(o)
     }
 
+    /// The extension of `path` when it names a format other than `format` (FX-191): a file with
+    /// that name would hold the bytes of one format under the name of another. `None` for a path
+    /// naming no format (or none: `output`), the same format under another spelling (`jpg`,
+    /// `jpeg`; `dng` for either DNG), and for `Original`, which takes the source's own extension
+    /// that a path can't know.
+    pub(crate) fn extension_naming_another_format(path: &str, format: ExportFormat) -> Option<String> {
+        let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str())?;
+        let named = ExportFormat::parse(ext)?;
+        let same = matches!(named, ExportFormat::Original) || matches!(format, ExportFormat::Original) || named.extension() == format.extension();
+        (!same).then(|| ext.to_string())
+    }
+
     /// The format `app.export` writes: `format` (`null`: the default), else the one the extension of
     /// `path` names, else `fallback` for a path that names none (the desktop app writes JPEG there,
     /// the headless backend PNG), else the default.

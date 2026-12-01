@@ -44,6 +44,21 @@ impl Session {
                 o.insert(k.clone(), v.clone());
             }
         }
+        // The preset's format against the caller's exact path: `{preset: "JPEG (Small)", path:
+        // "a.png"}` wrote JPEG bytes to `a.png` (FX-191). The caller's own `format` is theirs to
+        // set beside their own `path`, as it always was; a preset's is refused, not let beat the
+        // path the caller wrote. A preset without `format` follows the path.
+        let own_format = p.get("format").is_some_and(Value::is_string);
+        if let (false, Some(path), Some(format)) = (own_format, p.get("path").and_then(Value::as_str), out.get("format").and_then(Value::as_str)) {
+            let wanted = crate::export::ExportFormat::parse(format);
+            if let Some((w, ext)) = wanted.and_then(|w| crate::export::ExportOptions::extension_naming_another_format(path, w).map(|e| (w, e))) {
+                return Err(format!(
+                    "preset `{}` exports {format}, but `path` ends in `.{ext}`: give a path ending in `.{}`, a preset of that format, or the `format` the path names",
+                    preset.name,
+                    w.extension()
+                ));
+            }
+        }
         // the preset's depth is judged against the format written, known only now (`path`); a
         // depth the call passes itself is the caller's, and validated as such
         if p.get("bitDepth").is_none_or(|d| d.is_null()) {
