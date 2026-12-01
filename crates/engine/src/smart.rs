@@ -324,6 +324,11 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The proxy file names ([`file_name`]) in `dir`, in either layout.
+pub fn names(dir: &Path) -> std::collections::HashSet<String> {
+    files(dir).into_iter().filter_map(|f| f.file_name().and_then(|n| n.to_str()).map(str::to_string)).collect()
+}
+
 /// The number of smart previews in `dir` and their total size in bytes.
 pub fn stats(dir: &Path) -> (usize, u64) {
     files(dir).into_iter().fold((0usize, 0u64), |(count, bytes), path| {

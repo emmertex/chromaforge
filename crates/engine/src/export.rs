@@ -1129,8 +1129,6 @@ fn whole(v: &serde_json::Value) -> Option<i64> {
     v.as_i64()
 }
 
-/// A `watermark` object as a [`Watermark`]; a legacy `inset` fills whichever of `insetX` and
-/// `insetY` is missing.
 /// A privacy switch read leniently: absent or null is `default`, a boolean is itself, anything else is on (FX-184).
 fn fail_closed_bool(v: Option<&serde_json::Value>, default: bool) -> bool {
     match v {
@@ -1139,6 +1137,8 @@ fn fail_closed_bool(v: Option<&serde_json::Value>, default: bool) -> bool {
     }
 }
 
+/// A `watermark` object as a [`Watermark`]; a legacy `inset` fills whichever of `insetX` and
+/// `insetY` is missing.
 fn watermark_from_json(v: &serde_json::Value) -> serde_json::Result<Watermark> {
     let mut v = v.clone();
     if let Some(o) = v.as_object_mut()
