@@ -745,6 +745,109 @@ fn lightroom_colour_space_names_map_through_the_exporters_parser() {
     assert_eq!((set, unmapped.len()), (None, 1));
 }
 
+/// FX-222: every setting of a Lightroom export preset that has no counterpart is named in the
+/// report, the two person-name privacy settings with what they mean; settings that are mapped, or
+/// that belong to a format or a switch this preset doesn't use, are not (before, anything the
+/// importer didn't look up was dropped without a row).
+#[test]
+fn lightroom_export_settings_without_a_counterpart_are_named() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    let lua = |body: &str| crate::preset_import::parse_lua(&format!("s = {{ value = {{ {body} }} }}")).unwrap().get("value").unwrap().clone();
+    let rows = |body: &str| -> Vec<String> {
+        lr_export_params(&lua(body))
+            .1
+            .into_iter()
+            .filter(|u| u.starts_with("setting `") || u.contains("more settings") || u.contains("unnamed"))
+            .collect()
+    };
+    let has = |rows: &[String], key: &str| rows.iter().any(|r| r.starts_with(&format!("setting `{key}`")));
+
+    // the settings a real preset carries for formats and switches it doesn't use are not about it
+    let jpeg = rows(
+        r#"format = "JPEG", jpeg_quality = 0.8, tiff_compressionMethod = "compressionMethod_LZW", tiff_preserveTransparency = false,
+           dng_lossyCompression = true, dng_preview = "medium", png_foo = 1, jxl_effort = 7, avif_quality = 0.5,
+           renamingTokensOn = false, tokens = "{{image_name}}", tokenCustomString = "x", tokensArchivedToString2 = "x", initialSequenceNumber = 3,
+           export_useSubfolder = false, export_destinationPathSuffix = "x", jpeg_useLimitSize = false, jpeg_limitSize = 100,
+           size_doConstrain = false, size_maxWidth = 5, size_units = "inch", size_resizeType = "wh", size_megapixels = 5, size_percentage = 50,
+           outputSharpeningOn = false, outputSharpeningLevel = 2, outputSharpeningMedia = "screen", useWatermark = false, watermarking_id = "abc""#,
+    );
+    assert!(jpeg.is_empty(), "{jpeg:?}");
+    // …but a key of the chosen format that nothing reads is named
+    let dng = rows(r#"format = "DNG", dng_compressed = true, dng_preview = "medium", tiff_foo = 1"#);
+    assert_eq!(dng.len(), 1, "{dng:?}");
+    assert!(has(&dng, "dng_preview"), "{dng:?}");
+    let tokens = rows(
+        r#"format = "JPEG", renamingTokensOn = true, tokens = "{{image_name}}", tokenCustomString = "x", tokensArchivedToString2 = "x", initialSequenceNumber = 3"#,
+    );
+    assert!(tokens.is_empty(), "{tokens:?}");
+
+    // the keys the review named; the person-name ones say what to do
+    let named = rows(
+        r#"format = "JPEG", includeFaceTagsAsKeywords = false, includeFaceTagsInIptc = true, keywordOptions = "all", LR_keywordsExport = true,
+           dng_conversionMethod = "preserveRaw", video_format = "H264", videoCodec = "h264", LR_watermarking_id = "x", gone = nil"#,
+    );
+    for key in [
+        "includeFaceTagsAsKeywords",
+        "includeFaceTagsInIptc",
+        "keywordOptions",
+        "LR_keywordsExport",
+        "video_format",
+        "videoCodec",
+        "LR_watermarking_id",
+    ] {
+        assert!(has(&named, key), "{key} in {named:?}");
+    }
+    assert_eq!(named.len(), 7, "{named:?}");
+    assert!(!has(&named, "dng_conversionMethod") && !has(&named, "gone"), "{named:?}");
+    for key in ["includeFaceTagsAsKeywords", "includeFaceTagsInIptc"] {
+        let row = named.iter().find(|r| r.contains(key)).unwrap();
+        assert!(row.contains("person names") && row.contains("Remove Person Info"), "{row}");
+    }
+    assert!(named.iter().any(|r| r.contains("includeFaceTagsAsKeywords` = false")), "{named:?}");
+
+    // a key spelled two ways is one row; the spelling is the file's; list entries without a name
+    let twice = rows(r#"format = "JPEG", mystery = 1, LR_mystery = 2, export_Mystery = 3, "first", "second""#);
+    assert_eq!(twice.len(), 2, "{twice:?}");
+    assert!(has(&twice, "mystery") && twice.iter().any(|r| r.starts_with("2 unnamed entries")), "{twice:?}");
+    // a very long key is cut at a character boundary
+    let long = rows(&format!("format = \"JPEG\", [\"{}\"] = 1", "é".repeat(200)));
+    assert_eq!(long.len(), 1, "{long:?}");
+    assert!(long[0].chars().count() < 120, "{}", long[0]);
+    // the keys the fixture presets carry are all accounted for, mapped or inert
+    let dir = temp_dir("export-lr-keys");
+    let r = Session::new()
+        .execute("export.importPresets", &json!({"paths": [write(&dir.join("Client JPEG.lrtemplate"), &lr_export("/tmp/x"))]}))
+        .unwrap();
+    let unmapped = r["imported"][0]["unmapped"].to_string();
+    assert!(!unmapped.contains("setting `"), "{unmapped}");
+    // …and a preset with an unmapped key says so in the import report and the stored preset
+    let text = lr_export("/tmp/x").replace("LR_useWatermark = true,", "LR_useWatermark = true,\n\t\tLR_includeFaceTagsAsKeywords = false,");
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [write(&dir.join("Faces.lrtemplate"), &text)]})).unwrap();
+    assert!(r["imported"][0]["unmapped"].to_string().contains("includeFaceTagsAsKeywords"), "{r}");
+    assert!(s.export_presets[0].unmapped.iter().any(|u| u.contains("includeFaceTagsAsKeywords")), "{:?}", s.export_presets[0].unmapped);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FX-222: one preset names at most `MAX_UNREAD_LISTED` settings; the rest are counted in one line.
+#[test]
+fn unmapped_lightroom_settings_are_listed_up_to_a_limit() {
+    use crate::cmd::export_preset_files::{MAX_UNREAD_LISTED, lr_export_params};
+    let max = MAX_UNREAD_LISTED;
+    for n in [0, 1, max - 1, max, max + 1, max + 7] {
+        let keys: String = (0..n).map(|i| format!(", zz_unknown_{i} = {i}")).collect();
+        let v = crate::preset_import::parse_lua(&format!("s = {{ value = {{ format = \"JPEG\"{keys} }} }}")).unwrap().get("value").unwrap().clone();
+        let (_, unmapped) = lr_export_params(&v);
+        let listed = unmapped.iter().filter(|u| u.starts_with("setting `")).count();
+        let more: Vec<&String> = unmapped.iter().filter(|u| u.contains("more settings")).collect();
+        assert_eq!(listed, n.min(max), "{n}");
+        match n.checked_sub(max).filter(|m| *m > 0) {
+            None => assert!(more.is_empty(), "{n}: {more:?}"),
+            Some(m) => assert!(more.len() == 1 && more[0].starts_with(&format!("and {m} more")), "{n}: {more:?}"),
+        }
+    }
+}
+
 /// `FreeNames::claim` gives each name `free_name` gives, one claim after another (case ignored).
 #[test]
 fn free_names_give_what_free_name_gives() {

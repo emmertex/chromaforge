@@ -4,7 +4,8 @@
 //!
 //! Read from the formats' public structure (Lua's table syntax) and black-box observation of files
 //! the person exported; no other program's code. Settings with no counterpart here are reported by
-//! name, never a reason to refuse the file.
+//! name (every key of the preset nothing read, bar those of formats and switches the preset doesn't
+//! use), never a reason to refuse the file.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -174,8 +175,8 @@ pub fn lr_naming(tokens: &str) -> (String, Vec<String>) {
 /// Look up an export preset key in `v`: Lightroom Classic `.lrtemplate` files on disk store keys
 /// without the `LR_` prefix (e.g. `format`, `jpeg_quality`, `size_doConstrain`, `collisionHandling`)
 /// or with `export_` (`export_colorSpace`, `export_bitDepth`, `export_destinationType`), while
-/// SDK / publish templates prefix them with `LR_`.
-fn lget<'a>(v: &'a Lua, k: &str) -> Option<&'a Lua> {
+/// SDK / publish templates prefix them with `LR_`. Gives the key as the file spells it, too.
+fn lfind<'a>(v: &'a Lua, k: &str) -> Option<(&'a str, &'a Lua)> {
     let base = k.strip_prefix("LR_").unwrap_or(k);
     let short = base.strip_prefix("export_").unwrap_or(base);
     let candidates = [
@@ -187,35 +188,34 @@ fn lget<'a>(v: &'a Lua, k: &str) -> Option<&'a Lua> {
         format!("export_{short}"),
         format!("LR_export_{short}"),
     ];
+    let Lua::Table(_, m) = v else { return None };
     for c in &candidates {
-        if let Some(found) = v.get(c) {
-            return Some(found);
+        if let Some((key, found)) = m.iter().find(|(key, _)| key == c) {
+            return Some((key, found));
         }
     }
-    if let Lua::Table(_, m) = v {
-        for c in &candidates {
-            if let Some((_, found)) = m.iter().find(|(key, _)| key.eq_ignore_ascii_case(c)) {
-                return Some(found);
-            }
+    for c in &candidates {
+        if let Some((key, found)) = m.iter().find(|(key, _)| key.eq_ignore_ascii_case(c)) {
+            return Some((key, found));
         }
     }
     None
 }
 
-fn lstr<'a>(v: &'a Lua, k: &str) -> Option<&'a str> {
-    lget(v, k).and_then(Lua::str)
+fn lget<'a>(v: &'a Lua, k: &str) -> Option<&'a Lua> {
+    lfind(v, k).map(|(_, found)| found)
 }
 
-fn lnum(v: &Lua, k: &str) -> Option<f64> {
-    match lget(v, k)? {
+fn num_of(v: &Lua) -> Option<f64> {
+    match v {
         Lua::Num(n) if n.is_finite() => Some(*n),
         Lua::Str(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
         _ => None,
     }
 }
 
-fn lbool(v: &Lua, k: &str) -> Option<bool> {
-    match lget(v, k)? {
+fn bool_of(v: &Lua) -> Option<bool> {
+    match v {
         Lua::Bool(b) => Some(*b),
         Lua::Num(n) => Some(*n != 0.0),
         Lua::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -224,6 +224,119 @@ fn lbool(v: &Lua, k: &str) -> Option<bool> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The name two spellings of one Lightroom key share (`LR_export_colorSpace`, `export_colorSpace`,
+/// `colorSpace`), lower-cased.
+fn canon(key: &str) -> String {
+    let k = key.to_ascii_lowercase();
+    let k = k.strip_prefix("lr_").unwrap_or(&k);
+    k.strip_prefix("export_").unwrap_or(k).to_string()
+}
+
+/// Most settings with no counterpart here one preset's report names; the rest are counted.
+pub const MAX_UNREAD_LISTED: usize = 50;
+
+/// What the report says of a Lightroom key that has no counterpart here and needs more than its
+/// name said (keyed by [`canon`]). The person-name settings are privacy settings: the files may
+/// carry names the preset meant to leave out.
+const UNREAD_NOTES: &[(&str, &str)] = &[
+    (
+        "includefacetagsaskeywords",
+        "person names as keywords: not carried over; turn on Remove Person Info in the Export dialog to keep names out of the files",
+    ),
+    (
+        "includefacetagsiniptc",
+        "person names in IPTC: not carried over; turn on Remove Person Info in the Export dialog to keep names out of the files",
+    ),
+];
+
+/// A Lightroom preset's settings table that remembers which keys were looked at, so the keys
+/// nothing looked at can be reported by name (FX-222) instead of dropped.
+struct Src<'a> {
+    v: &'a Lua,
+    /// [`canon`] of every key read.
+    read: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// Keys that don't apply to this preset (another format's, a switch that is off): not reported.
+    quiet: std::cell::RefCell<Vec<String>>,
+}
+
+impl<'a> Src<'a> {
+    fn new(v: &'a Lua) -> Self {
+        Src { v, read: Default::default(), quiet: Default::default() }
+    }
+
+    fn get(&self, k: &str) -> Option<&'a Lua> {
+        let (key, found) = lfind(self.v, k)?;
+        self.read.borrow_mut().insert(canon(key));
+        Some(found)
+    }
+
+    fn str(&self, k: &str) -> Option<&'a str> {
+        self.get(k).and_then(Lua::str)
+    }
+
+    fn num(&self, k: &str) -> Option<f64> {
+        num_of(self.get(k)?)
+    }
+
+    fn bool(&self, k: &str) -> Option<bool> {
+        bool_of(self.get(k)?)
+    }
+
+    /// These keys, which this preset's other settings make irrelevant, are not reported.
+    fn quiet(&self, keys: &[&str]) {
+        self.quiet.borrow_mut().extend(keys.iter().map(|k| canon(k)));
+    }
+
+    /// Every key starting with `prefix` (after [`canon`]) is not reported.
+    fn quiet_prefix(&self, prefix: &str) {
+        self.quiet.borrow_mut().push(format!("{prefix}*"));
+    }
+
+    /// The report rows for the settings nothing read: `(key as the file spells it, row)`, in file
+    /// order, a key once however it is spelled, and how many there are in all.
+    fn unread(&self) -> (Vec<String>, usize) {
+        let Lua::Table(items, fields) = self.v else { return (Vec::new(), 0) };
+        let read = self.read.borrow();
+        let quiet = self.quiet.borrow();
+        let silent = |c: &str| {
+            quiet.iter().any(|q| match q.strip_suffix('*') {
+                Some(prefix) => c.starts_with(prefix),
+                None => q == c,
+            })
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        let mut total = 0;
+        for (key, value) in fields {
+            let c = canon(key);
+            if matches!(value, Lua::Nil) || read.contains(&c) || silent(&c) || !seen.insert(c.clone()) {
+                continue;
+            }
+            total += 1;
+            if rows.len() < MAX_UNREAD_LISTED {
+                let name: String = key.chars().take(64).collect();
+                let what = match UNREAD_NOTES.iter().find(|(k, _)| *k == c) {
+                    Some((_, note)) => (*note).to_string(),
+                    None => "no counterpart here".to_string(),
+                };
+                let value = match value {
+                    Lua::Bool(b) => format!(" = {b}"),
+                    Lua::Num(n) if n.is_finite() => format!(" = {n}"),
+                    _ => String::new(),
+                };
+                rows.push(format!("setting `{name}`{value} ({what})"));
+            }
+        }
+        if !items.is_empty() {
+            total += 1;
+            if rows.len() < MAX_UNREAD_LISTED {
+                rows.push(format!("{} unnamed entries in the settings (no counterpart here)", items.len()));
+            }
+        }
+        (rows, total)
     }
 }
 
@@ -255,14 +368,15 @@ fn color_space_param(space: OutputSpace) -> &'static str {
 /// The settings of a Lightroom Classic export preset's `value` table as `app.export` params, with
 /// what couldn't be carried over.
 pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
+    let src = &Src::new(v);
     let mut o = Map::new();
     let mut unmapped: Vec<String> = Vec::new();
     // ---- where to
-    if let Some(service) = lstr(v, "exportServiceProvider").filter(|s| !s.eq_ignore_ascii_case("com.adobe.ag.export.file")) {
+    if let Some(service) = src.str("exportServiceProvider").filter(|s| !s.eq_ignore_ascii_case("com.adobe.ag.export.file")) {
         unmapped.push(format!("export service `{service}` (exported to files instead)"));
     }
-    let folder = lstr(v, "export_destinationPathPrefix").map(str::trim).filter(|p| !p.is_empty());
-    match lstr(v, "export_destinationType").map(str::to_ascii_lowercase).as_deref() {
+    let folder = src.str("export_destinationPathPrefix").map(str::trim).filter(|p| !p.is_empty());
+    match src.str("export_destinationType").map(str::to_ascii_lowercase).as_deref() {
         Some("sourcefolder" | "sameasoriginal") => {
             o.insert("destinationMode".into(), json!("sameAsOriginal"));
         }
@@ -280,11 +394,14 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
         }
         Some(other) => unmapped.push(format!("destination `{other}` (choose the folder in the Export dialog)")),
     }
-    if lbool(v, "export_useParentFolder") == Some(true) {
+    if src.bool("export_useParentFolder") == Some(true) {
         unmapped.push("put in parent folder".into());
     }
-    if lbool(v, "export_useSubfolder") == Some(true)
-        && let Some(sub) = lstr(v, "export_destinationPathSuffix").map(str::trim).filter(|s| !s.is_empty())
+    if src.bool("export_useSubfolder") != Some(true) {
+        src.quiet(&["export_destinationPathSuffix"]);
+    }
+    if src.bool("export_useSubfolder") == Some(true)
+        && let Some(sub) = src.str("export_destinationPathSuffix").map(str::trim).filter(|s| !s.is_empty())
     {
         match subfolder_problem(sub) {
             None => {
@@ -293,7 +410,7 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
             Some(why) => unmapped.push(format!("subfolder `{sub}` ({why})")),
         }
     }
-    match lstr(v, "export_collisionHandling").map(str::to_ascii_lowercase).as_deref() {
+    match src.str("export_collisionHandling").map(str::to_ascii_lowercase).as_deref() {
         Some("overwrite" | "overwritewithoutwarning") => {
             o.insert("conflict".into(), json!("overwrite"));
         }
@@ -304,33 +421,38 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
         Some(other) => unmapped.push(format!("existing files `{other}`")),
     }
     // ---- file naming
-    if lbool(v, "renamingTokensOn") == Some(true) {
+    // the archived form of the tokens says what `tokens` does
+    src.quiet(&["tokensArchivedToString2"]);
+    if src.bool("renamingTokensOn") != Some(true) {
+        src.quiet(&["tokens", "tokenCustomString", "initialSequenceNumber"]);
+    }
+    if src.bool("renamingTokensOn") == Some(true) {
         let tokens =
-            lstr(v, "tokens").filter(|t| !t.trim().is_empty()).or_else(|| lstr(v, "tokensArchivedToString2").filter(|t| !t.trim().is_empty()));
+            src.str("tokens").filter(|t| !t.trim().is_empty()).or_else(|| src.str("tokensArchivedToString2").filter(|t| !t.trim().is_empty()));
         if let Some(tokens) = tokens {
             let (naming, unknown) = lr_naming(tokens);
             o.insert("naming".into(), json!(naming));
             unmapped.extend(unknown.into_iter().map(|t| format!("file name token `{t}`")));
         }
-        if let Some(c) = lstr(v, "tokenCustomString") {
+        if let Some(c) = src.str("tokenCustomString") {
             o.insert("customText".into(), json!(c));
         }
-        if let Some(n) = lnum(v, "initialSequenceNumber").filter(|n| (0.0..=999_999.0).contains(n)) {
+        if let Some(n) = src.num("initialSequenceNumber").filter(|n| (0.0..=999_999.0).contains(n)) {
             o.insert("startNumber".into(), json!(n.round() as i64));
         }
     }
-    if lstr(v, "extensionCase").is_some_and(|c| c.eq_ignore_ascii_case("uppercase") || c.eq_ignore_ascii_case("ucase")) {
+    if src.str("extensionCase").is_some_and(|c| c.eq_ignore_ascii_case("uppercase") || c.eq_ignore_ascii_case("ucase")) {
         unmapped.push("uppercase file extension (lowercase written instead)".into());
     }
     // ---- file settings
-    let format = lstr(v, "format").unwrap_or("JPEG");
+    let format = src.str("format").unwrap_or("JPEG");
     let ours = match format.trim().to_ascii_uppercase().as_str() {
         "JPEG" | "JPG" => Some("jpeg"),
         "TIFF" | "TIF" => Some("tiff"),
         "PSD" => Some("psd"),
         "PNG" => Some("png"),
         "DNG" => {
-            if lstr(v, "dng_conversionMethod").is_some_and(|m| m.eq_ignore_ascii_case("convertToLinear")) {
+            if src.str("dng_conversionMethod").is_some_and(|m| m.eq_ignore_ascii_case("convertToLinear")) {
                 Some("renderedDng")
             } else {
                 Some("dng")
@@ -348,23 +470,42 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
         }
         None => unmapped.push(format!("format `{format}` (JPEG instead)")),
     }
+    // Lightroom stores every format's settings in each preset: those of the formats not chosen are
+    // not about this preset (a format we don't know leaves them all to be reported)
+    if let Some(ours) = ours {
+        let own = match ours {
+            "renderedDng" => "dng",
+            "original" => "",
+            f => f,
+        };
+        for other in ["jpeg", "tiff", "psd", "png", "dng", "jxl", "avif", "heic", "webp"] {
+            if other != own {
+                src.quiet_prefix(&format!("{other}_"));
+            }
+        }
+    }
     let quality_keys: &[&str] = match ours {
         Some("avif") => &["avif_quality", "jpeg_quality", "jxl_quality", "heic_quality", "quality"],
         Some("jxl") => &["jxl_quality", "jpeg_quality", "avif_quality", "heic_quality", "quality"],
         _ => &["jpeg_quality", "avif_quality", "jxl_quality", "heic_quality", "quality"],
     };
-    let quality = quality_keys.iter().find_map(|k| lnum(v, k));
+    let quality = quality_keys.iter().find_map(|k| src.num(k));
+    // the other formats' quality settings, which Lightroom stores in every preset
+    src.quiet(quality_keys);
     if let Some(q) = quality.filter(|q| *q >= 0.0) {
         // 0..1 in Lightroom; tolerate 0..100
         let q = if q <= 1.0 { q * 100.0 } else { q };
         o.insert("quality".into(), json!(q.round().clamp(1.0, 100.0) as i64));
     }
-    if lbool(v, "jpeg_useLimitSize") == Some(true)
-        && let Some(kb) = lnum(v, "jpeg_limitSize").filter(|k| *k >= 1.0 && *k <= u32::MAX as f64)
+    if src.bool("jpeg_useLimitSize") != Some(true) {
+        src.quiet(&["jpeg_limitSize"]);
+    }
+    if src.bool("jpeg_useLimitSize") == Some(true)
+        && let Some(kb) = src.num("jpeg_limitSize").filter(|k| *k >= 1.0 && *k <= u32::MAX as f64)
     {
         o.insert("limitKb".into(), json!(kb.round() as i64));
     }
-    if let Some(space) = lstr(v, "export_colorSpace") {
+    if let Some(space) = src.str("export_colorSpace") {
         match lr_color_space(space) {
             Some(ours) => {
                 o.insert("colorSpace".into(), json!(color_space_param(ours)));
@@ -372,10 +513,10 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
             None => unmapped.push(format!("colour space `{}` (sRGB instead)", space.chars().take(64).collect::<String>())),
         }
     }
-    if let Some(b) = lnum(v, "export_bitDepth").map(|b| b.round() as i64).filter(|b| matches!(b, 8 | 10 | 16 | 32)) {
+    if let Some(b) = src.num("export_bitDepth").map(|b| b.round() as i64).filter(|b| matches!(b, 8 | 10 | 16 | 32)) {
         o.insert("bitDepth".into(), json!(b));
     }
-    match lstr(v, "tiff_compressionMethod").map(str::to_ascii_lowercase).as_deref() {
+    match src.str("tiff_compressionMethod").map(str::to_ascii_lowercase).as_deref() {
         Some(m) if m.ends_with("none") => {
             o.insert("tiffCompression".into(), json!("none"));
         }
@@ -388,26 +529,26 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
         _ => {}
     }
     if ours == Some("dng") {
-        if lbool(v, "dng_lossyCompression") == Some(true) {
+        if src.bool("dng_lossyCompression") == Some(true) {
             o.insert("dngCompression".into(), json!("lossy"));
-        } else if lbool(v, "dng_compressed") == Some(false) {
+        } else if src.bool("dng_compressed") == Some(false) {
             o.insert("dngCompression".into(), json!("uncompressed"));
-        } else if lbool(v, "dng_compressed") == Some(true) {
+        } else if src.bool("dng_compressed") == Some(true) {
             o.insert("dngCompression".into(), json!("lossless"));
         }
-        if lbool(v, "dng_embedRAW") == Some(true) {
+        if src.bool("dng_embedRAW") == Some(true) {
             unmapped.push("embed original raw file in DNG".into());
         }
     }
-    if lbool(v, "hdrOutput") == Some(true) {
+    if src.bool("hdrOutput") == Some(true) {
         o.insert("hdr".into(), json!(true));
     }
-    if lbool(v, "jxl_lossless") == Some(true) {
+    if src.bool("jxl_lossless") == Some(true) {
         o.insert("jxlLossless".into(), json!(true));
     }
     // ---- image sizing: pixels from the units and resolution
-    let res = lnum(v, "size_resolution").filter(|r| *r > 0.0 && *r < 1.0e6);
-    let per_cm = lstr(v, "size_resolutionUnits").is_some_and(|u| {
+    let res = src.num("size_resolution").filter(|r| *r > 0.0 && *r < 1.0e6);
+    let per_cm = src.str("size_resolutionUnits").is_some_and(|u| {
         let u = u.to_ascii_lowercase();
         u.starts_with("cm") || u == "centimeters" || u == "pixelspercentimeter" || u == "ppc"
     });
@@ -415,9 +556,14 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
     if let Some(p) = ppi {
         o.insert("ppi".into(), json!(p.round().clamp(1.0, u16::MAX as f64) as i64));
     }
-    let constrain = lbool(v, "size_doConstrain").or_else(|| lbool(v, "size_userWantsConstrain"));
+    let constrain = src.bool("size_doConstrain").or_else(|| src.bool("size_userWantsConstrain"));
+    // the other spelling of the switch, and the sizes of the kinds of resizing not asked for
+    src.quiet(&["size_userWantsConstrain", "size_dimension", "size_megapixels", "size_percentage"]);
+    if constrain != Some(true) {
+        src.quiet(&["size_units", "size_maxWidth", "size_maxHeight", "size_resizeType", "size_doNotEnlarge"]);
+    }
     if constrain == Some(true) {
-        let units = lstr(v, "size_units").map(str::to_ascii_lowercase).unwrap_or_else(|| "pixels".into());
+        let units = src.str("size_units").map(str::to_ascii_lowercase).unwrap_or_else(|| "pixels".into());
         let px = |n: f64| -> f64 {
             let r = ppi.unwrap_or(240.0);
             match units.as_str() {
@@ -426,10 +572,10 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
                 _ => n,
             }
         };
-        let w = lnum(v, "size_maxWidth").or_else(|| lnum(v, "size_dimension")).filter(|n| *n > 0.0).map(px);
-        let h = lnum(v, "size_maxHeight").or_else(|| lnum(v, "size_dimension")).filter(|n| *n > 0.0).map(px);
+        let w = src.num("size_maxWidth").or_else(|| src.num("size_dimension")).filter(|n| *n > 0.0).map(px);
+        let h = src.num("size_maxHeight").or_else(|| src.num("size_dimension")).filter(|n| *n > 0.0).map(px);
         let whole = |n: f64| json!(n.round().clamp(1.0, 1.0e6) as i64);
-        match lstr(v, "size_resizeType").map(str::to_ascii_lowercase).as_deref() {
+        match src.str("size_resizeType").map(str::to_ascii_lowercase).as_deref() {
             Some("longedge" | "long" | "l") => {
                 if let Some(n) = w.into_iter().chain(h).reduce(f64::max) {
                     o.insert("longEdge".into(), whole(n));
@@ -451,12 +597,12 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
                 }
             }
             Some("megapixels" | "mp") => {
-                if let Some(mp) = lnum(v, "size_megapixels").filter(|m| *m > 0.0 && *m < 1.0e4) {
+                if let Some(mp) = src.num("size_megapixels").filter(|m| *m > 0.0 && *m < 1.0e4) {
                     o.insert("megapixels".into(), json!(mp));
                 }
             }
             Some("percentage" | "percent" | "pct") => {
-                if let Some(pc) = lnum(v, "size_percentage").filter(|m| *m > 0.0 && *m <= 1.0e4) {
+                if let Some(pc) = src.num("size_percentage").filter(|m| *m > 0.0 && *m <= 1.0e4) {
                     o.insert("percent".into(), json!(pc));
                 }
             }
@@ -491,37 +637,40 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
             },
             Some(other) => unmapped.push(format!("resize to `{other}` (full size instead)")),
         }
-        if let Some(b) = lbool(v, "size_doNotEnlarge") {
+        if let Some(b) = src.bool("size_doNotEnlarge") {
             o.insert("dontEnlarge".into(), json!(b));
         }
-    } else if constrain == Some(false) || lstr(v, "format").is_some() {
+    } else if constrain == Some(false) || src.str("format").is_some() {
         o.insert("longEdge".into(), json!(0)); // full size
     }
     // ---- output sharpening
-    if lbool(v, "outputSharpeningOn") == Some(true) {
-        let media = lstr(v, "outputSharpeningMedia").map(str::to_ascii_lowercase).unwrap_or_else(|| "screen".into());
+    if src.bool("outputSharpeningOn") != Some(true) {
+        src.quiet(&["outputSharpeningMedia", "outputSharpeningLevel"]);
+    }
+    if src.bool("outputSharpeningOn") == Some(true) {
+        let media = src.str("outputSharpeningMedia").map(str::to_ascii_lowercase).unwrap_or_else(|| "screen".into());
         let media = match media.as_str() {
             "matte" | "mattepaper" | "matte_paper" => "matte",
             "glossy" | "glossypaper" | "glossy_paper" => "glossy",
             _ => "screen",
         };
         o.insert("sharpen".into(), json!(media));
-        let level = match lnum(v, "outputSharpeningLevel").map(|l| l.round() as i64) {
+        let level = match src.num("outputSharpeningLevel").map(|l| l.round() as i64) {
             Some(1) => "low",
             Some(3) => "high",
             Some(_) => "standard",
-            None => match lstr(v, "outputSharpeningLevel").map(str::to_ascii_lowercase).as_deref() {
+            None => match src.str("outputSharpeningLevel").map(str::to_ascii_lowercase).as_deref() {
                 Some("low") => "low",
                 Some("high") => "high",
                 _ => "standard",
             },
         };
         o.insert("sharpenAmount".into(), json!(level));
-    } else if lbool(v, "outputSharpeningOn") == Some(false) {
+    } else if src.bool("outputSharpeningOn") == Some(false) {
         o.insert("sharpen".into(), json!("none"));
     }
     // ---- metadata
-    let policy = lstr(v, "embeddedMetadataOption").map(|s| s.to_ascii_lowercase());
+    let policy = src.str("embeddedMetadataOption").map(|s| s.to_ascii_lowercase());
     match policy.as_deref() {
         Some("all") => {
             o.insert("metadata".into(), json!("all"));
@@ -543,60 +692,73 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
             o.insert("metadata".into(), json!("none"));
             unmapped.push(format!("metadata `{other}` (not known: no metadata is embedded; choose a setting in the Export dialog)"));
         }
-        None if lget(v, "embeddedMetadataOption").is_some() => {
+        None if src.get("embeddedMetadataOption").is_some() => {
             o.insert("metadata".into(), json!("none"));
             unmapped.push("metadata (not readable: no metadata is embedded; choose a setting in the Export dialog)".into());
         }
         None => {}
     }
-    if lbool(v, "minimizeEmbeddedMetadata") == Some(true)
+    if src.bool("minimizeEmbeddedMetadata") == Some(true)
         && !matches!(policy.as_deref(), Some("copyrightonly" | "copyright" | "copyrightandcontactonly" | "copyrightandcontact" | "none"))
     {
         o.insert("metadata".into(), json!("copyright"));
     }
-    match lbool(v, "removeLocationMetadata") {
+    match src.bool("removeLocationMetadata") {
         Some(b) => {
             o.insert("removeLocation".into(), json!(b));
         }
         // stated but not readable as on or off: location is removed, and the report says so (FX-184)
-        None if lget(v, "removeLocationMetadata").is_some() => {
+        None if src.get("removeLocationMetadata").is_some() => {
             o.insert("removeLocation".into(), json!(true));
             unmapped.push("remove location info (not readable as on or off: location is removed)".into());
         }
         None => {}
     }
     // ---- what the app can't do (reported when it is on)
-    if lbool(v, "useWatermark") == Some(true) {
+    if src.bool("useWatermark") == Some(true) {
         unmapped.push("watermark (pick one in the Export dialog)".into());
     }
-    if matches!(lget(v, "exportFiltersFromPlugins"), Some(Lua::Table(a, m)) if !a.is_empty() || !m.is_empty()) {
+    // the watermark's id is said by that row, or means nothing with the watermark off
+    if src.get("useWatermark").is_some() {
+        src.quiet_prefix("watermark");
+    }
+    if matches!(src.get("exportFiltersFromPlugins"), Some(Lua::Table(a, m)) if !a.is_empty() || !m.is_empty()) {
         unmapped.push("post-processing plug-in actions".into());
     }
-    if lstr(v, "export_postProcessing")
+    if src
+        .str("export_postProcessing")
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .is_some_and(|p| !p.eq_ignore_ascii_case("doNothing") && !p.eq_ignore_ascii_case("none"))
     {
         unmapped.push("after export action".into());
     }
-    if lbool(v, "reimportExportedPhoto") == Some(true) {
+    if src.bool("reimportExportedPhoto") == Some(true) {
         unmapped.push("add to this catalog".into());
     }
     // Remove Person Info: person keywords stay out of the files (FX-142); with it off they go out
     // as keywords, but face regions are never written
-    match lbool(v, "removeFaceMetadata") {
+    match src.bool("removeFaceMetadata") {
         Some(true) => {
             o.insert("removePersonInfo".into(), json!(true));
         }
         Some(false) => unmapped.push("person info (face regions are never written)".into()),
-        None if lget(v, "removeFaceMetadata").is_some() => {
+        None if src.get("removeFaceMetadata").is_some() => {
             o.insert("removePersonInfo".into(), json!(true));
             unmapped.push("remove person info (not readable as on or off: person info is removed)".into());
         }
         None => {}
     }
-    if lbool(v, "includeVideoFiles") == Some(false) || lstr(v, "export_videoFileHandling").is_some_and(|s| s.eq_ignore_ascii_case("exclude")) {
+    let no_videos = src.bool("includeVideoFiles") == Some(false);
+    if src.str("export_videoFileHandling").is_some_and(|s| s.eq_ignore_ascii_case("exclude")) || no_videos {
         unmapped.push("exclude video files".into());
+    }
+    // every setting nothing above looked at is named (FX-222): the person-name privacy settings
+    // among them say what they were for
+    let (rest, total) = src.unread();
+    unmapped.extend(rest.iter().cloned());
+    if total > rest.len() {
+        unmapped.push(format!("and {} more settings with no counterpart here (not listed)", total - rest.len()));
     }
     let mut params = Value::Object(o);
     // Lightroom Classic stores `export_bitDepth = 16` in the table even when `format = "JPEG"`
