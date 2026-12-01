@@ -331,7 +331,7 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
                     ^ made.wrapping_mul(0x9E37_79B9_7F4A_7C15);
                 match placeholder_png(seed) {
                     Some(placeholder) => Some(FullSidecar {
-                        packet: crate::sidecar::Packets::of(ph, &s.catalog).with_gps.into_bytes(),
+                        save: crate::sidecar::SavePacket::of(ph, &s.catalog),
                         placeholder,
                         file_name: format!("cf-sidecar-{}-{made}.png", photo.0),
                         device_asset_id: format!("cf-sidecar-{}-{seed:016x}", photo.0),
@@ -563,8 +563,7 @@ fn replace_sidecar(c: &lcc_immich::Client, target: &str, full: &FullSidecar, err
         }
         None => String::new(),
     };
-    let fresh = String::from_utf8(full.packet.clone()).map_err(|_| ImmichError::Protocol("the app's packet is not UTF-8 text".into()))?;
-    let merged = crate::sidecar::merge_packet(&existing, &fresh).map_err(ImmichError::Protocol)?;
+    let merged = full.save.merge_into(&existing).map_err(ImmichError::Protocol)?;
     let (temp, duplicate) = c.upload(&NewAsset {
         data: UploadData::Bytes(&full.placeholder),
         file_name: &full.file_name,

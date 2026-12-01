@@ -364,3 +364,26 @@ fn a_photo_that_is_not_a_dng_is_skipped_and_left_alone() {
     assert_ne!(std::fs::read(&dng_file).unwrap(), dng, "the DNG was rewritten");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Update DNG Metadata merges by the sidecar save's rules (FX-13): after the capture time is set to a year alone and
+/// the position cleared, the file's XMP no longer states the older full time or the cleared position, which would
+/// otherwise win on the next read. (The DNG's own Exif date and GPS IFD are a separate question, FX-62.)
+#[test]
+fn a_year_only_date_and_a_cleared_position_reach_the_dngs_xmp() {
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/"
+        exif:DateTimeOriginal="2026-01-14T05:58:48" exif:GPSLatitude="48,51.5N" exif:GPSLongitude="2,17.4E"/></rdf:RDF></x:xmpmeta>"#;
+    let (mut s, _dir, file) = with_dng("dng-update-partial-date", &synthetic_dng_with(Some(xmp), lcc_meta::Metadata::default()));
+    let id = s.catalog.photos().next().unwrap().id;
+    assert!(s.catalog.photo(id).unwrap().meta.gps.is_some(), "the position was read from the file");
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.setCaptureTime", &json!({"time": "1974"})).unwrap();
+    s.execute("photo.setMeta", &json!({"gps": null})).unwrap();
+    let r = s.execute("photo.updateDngPreview", &json!({})).unwrap();
+    assert_eq!(r["updated"].as_array().map(Vec::len), Some(1), "{r}");
+    let after = xmp_of(&std::fs::read(&file).unwrap());
+    let read = lcc_meta::parse_xmp(&after).unwrap();
+    assert_eq!(read.properties.get("photoshop:DateCreated"), Some(&vec!["1974".to_string()]), "{after}");
+    assert_eq!(read.properties.get("exif:DateTimeOriginal"), None, "the older full time is gone: {after}");
+    assert_eq!(read.metadata.gps, None, "the cleared position is gone: {after}");
+}

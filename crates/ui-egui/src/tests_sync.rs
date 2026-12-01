@@ -519,7 +519,28 @@ fn the_folders_scan_shows_a_row_and_its_cross_closes_the_dialog() {
 fn local_menu_synchronizes(h: &mut Headless, folder: &str) -> bool {
     let row = format!("source:local:{folder}");
     assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == row)), "no row {row}");
-    let rect = h.app.widgets.iter().find(|(w, _)| *w == row).map(|(_, r)| *r).unwrap();
+    // The sidebar above the Local rows grows with the machine (its disks and home folders) and with the app (new
+    // Catalog rows), and the bars at the window's foot cover the end of the panel: a row in the lower half is
+    // scrolled up first, as a hand would, until it is in the upper half or the sidebar is at its end (where its
+    // last rows are in view).
+    let find = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| *w == id).map(|(_, r)| *r);
+    for _ in 0..40 {
+        let (at, panel) = (find(h, &row).unwrap(), find(h, "panel:left_panel").unwrap());
+        if at.center().y <= panel.center().y {
+            break;
+        }
+        let over = panel.center();
+        let r = h.request("ui.move", json!({"x": over.x, "y": over.y}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("ui.scroll", json!({"dy": -120.0}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        if find(h, &row).is_some_and(|now| now == at) {
+            break;
+        }
+    }
+    let rect = find(h, &row).unwrap();
     let c = rect.center();
     let r = h.request("ui.click", json!({"x": c.x, "y": c.y, "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
