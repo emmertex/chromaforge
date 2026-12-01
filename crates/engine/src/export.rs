@@ -1029,6 +1029,14 @@ impl Default for ExportOptions {
 /// from, and the desktop app's background flag.
 pub const TARGET_PARAMS: &[&str] = &["id", "ids", "path", "dir", "preset", "background", "pluginDestination"];
 
+/// Whether `v` is a well-formed `pluginDestination`: `{plugin, destination, args?: object}`, a plug-in export
+/// destination run after the files are written (by `app.export` and `export.runPresets`).
+pub fn is_plugin_destination(v: &serde_json::Value) -> bool {
+    v.get("plugin").is_some_and(serde_json::Value::is_string)
+        && v.get("destination").is_some_and(serde_json::Value::is_string)
+        && v.get("args").is_none_or(|a| a.is_object() || a.is_null())
+}
+
 /// The export option params [`ExportOptions::from_json`] reads (and [`ExportOptions::to_json`] writes).
 pub const OPTION_PARAMS: &[&str] = &[
     "format",
@@ -1353,10 +1361,7 @@ impl ExportOptions {
                 "watermark" => Self::validate_watermark(cmd, v)?,
                 "pluginDestination" => {
                     // {plugin, destination, args?}: a plug-in export destination run after the files are written
-                    let ok = v.get("plugin").is_some_and(Value::is_string)
-                        && v.get("destination").is_some_and(Value::is_string)
-                        && v.get("args").is_none_or(|a| a.is_object() || a.is_null());
-                    if !ok {
+                    if !is_plugin_destination(v) {
                         return Err(bad(format!("`{k}` must be {{plugin, destination, args?: object}}")));
                     }
                 }
