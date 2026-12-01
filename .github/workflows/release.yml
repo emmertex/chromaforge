@@ -484,7 +484,7 @@ jobs:
         run: |
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential pkg-config file \
-            libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev \
+            libxkbcommon-dev libxkbcommon-x11-0 libxcb-xkb1 libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev \
             desktop-file-utils appstream python3-yaml zsync
           curl -fsSL -o "$RUNNER_TEMP/nfpm.deb" \
             "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_${{ matrix.deb }}.deb"
@@ -515,11 +515,20 @@ jobs:
           . packaging/env.sh
           dpkg-deb --contents dist/release/*.deb | grep -E "usr/bin/$BRAND_BINARY\$|metainfo|applications"
           ldd "${CARGO_TARGET_DIR:-target}/${PACKAGE_PROFILE:-dist}/app"
+          readelf -d "${CARGO_TARGET_DIR:-target}/${PACKAGE_PROFILE:-dist}/app" | grep -F "(RPATH)" | grep -F "\$ORIGIN/../lib/$BRAND_BINARY"
           cargo xtask package --render-only
           python3 -c "import yaml, os; a = os.environ['BRAND_APP_ID']; m = yaml.safe_load(open(os.path.join(os.environ.get('CARGO_TARGET_DIR', 'target'), f'package/linux/flatpak/{a}.yml'))); assert m['id'] == a"
           for appimage in dist/release/*.AppImage; do
             chmod +x "$appimage"
             APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --version
+            # The libraries winit opens at run time are inside, where the executable's DT_RPATH looks.
+            extract="$RUNNER_TEMP/appimage-extract"
+            rm -rf "$extract" && mkdir -p "$extract"
+            (cd "$extract" && "$OLDPWD/$appimage" --appimage-extract >/dev/null)
+            for soname in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+              test -s "$extract/squashfs-root/usr/lib/$BRAND_BINARY/$soname"
+            done
+            rm -rf "$extract"
             # Update information is embedded, and the .zsync for delta updates sits beside it.
             "$appimage" --appimage-updateinformation | grep -F 'gh-releases-zsync|'
             test -s "$appimage.zsync"
