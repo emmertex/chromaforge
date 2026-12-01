@@ -1969,6 +1969,57 @@ fn overwrite_never_clobbers_a_file_of_the_same_batch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FX-190: under Skip, a name already written by this same batch was skipped as if an earlier run had left it, so
+/// the second of two photos that render to one name was never exported. It now takes a number, as under Overwrite;
+/// a file from before the export is still skipped, at the numbered name too, so running the export again skips both.
+#[test]
+fn skip_numbers_a_name_the_same_batch_wrote() {
+    use crate::export::{Conflict, Destination, FileOutcome};
+    let (mut s, _, dir, _src, _) = library_with_jpeg("export-skip-collide");
+    let other = dir.join("b").join("IMG_1.jpg");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    let img = lcc_raster::Rgba8::from_fn(48, 32, |x, _| [200, (x * 3) as u8, 10, 255]);
+    std::fs::write(&other, crate::export::encode_image(&img, &ExportOptions::default()).unwrap()).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    assert_eq!(ids.len(), 2);
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = Destination { dir: out.to_string_lossy().to_string(), exact: None, ..Default::default() };
+    let o = ExportOptions { naming: "{name}".into(), conflict: Conflict::Skip, ..Default::default() };
+    let run = |s: &mut Session| {
+        let files = crate::export::export_batch(s, &ids, &o, &to, &mut crate::export::write_file, &|p| std::path::Path::new(p).exists()).unwrap();
+        files
+            .iter()
+            .map(|f| match FileOutcome::of(f) {
+                FileOutcome::Written { path, .. } => format!("written {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
+                FileOutcome::Skipped { path, .. } => format!("skipped {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
+                _ => format!("{f}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // both photos exported: the second at the next number
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "written IMG_1-2.jpg"]);
+    // again: the plain name is from before this export, so the first photo is skipped there; this export then
+    // wrote nothing under that name, so the second is skipped there too (Skip never numbers past a file from before)
+    let first = std::fs::read(out.join("IMG_1.jpg")).unwrap();
+    let second = std::fs::read(out.join("IMG_1-2.jpg")).unwrap();
+    assert_eq!(run(&mut s), ["skipped IMG_1.jpg", "skipped IMG_1.jpg"]);
+    assert_eq!((std::fs::read(out.join("IMG_1.jpg")).unwrap(), std::fs::read(out.join("IMG_1-2.jpg")).unwrap()), (first.clone(), second));
+    // only the numbered file is left from before: the first photo is written, the second still skipped there
+    std::fs::remove_file(out.join("IMG_1.jpg")).unwrap();
+    std::fs::write(out.join("IMG_1-2.jpg"), b"an earlier run").unwrap();
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "skipped IMG_1-2.jpg"]);
+    assert_eq!(std::fs::read(out.join("IMG_1-2.jpg")).unwrap(), b"an earlier run", "a file from before is never replaced");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), first);
+    // nothing from before: both written again, as the first time
+    std::fs::remove_file(out.join("IMG_1.jpg")).unwrap();
+    std::fs::remove_file(out.join("IMG_1-2.jpg")).unwrap();
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "written IMG_1-2.jpg"]);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A library with one 300 × 200 PNG: transparent, with an opaque red 150 × 100 rectangle in the middle.
 fn library_with_transparent_png(tag: &str) -> (Session, lcc_catalog::PhotoId, lcc_testkit::TempDir) {
     let dir = temp_dir(tag);
