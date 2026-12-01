@@ -243,6 +243,7 @@
   "The series has {count} shots, but {have} photos are selected": "Serien har {count} bilder, men {have} foton är markerade",
   "This computer: {ram} of memory, graphics card: {gpu}": "Den här datorn: {ram} minne, grafikkort: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Rutcache: {mb} MB, {n} rutor",
+  "Trust the SSH host key of {host} ({fingerprint})": "Lita på SSH-värdnyckeln för {host} ({fingerprint})",
   "Trust the certificate of {host} (SHA-256 {fingerprint})": "Lita på certifikatet för {host} (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Oflaggade foton att avvisa: {n}",
   "Unknown group {group_number}": "Okänd grupp {group_number}",

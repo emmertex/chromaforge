@@ -228,6 +228,7 @@
   "The series has {count} shots, but {have} photos are selected": "Série má {count} snímků, ale je vybráno {have} fotografií",
   "This computer: {ram} of memory, graphics card: {gpu}": "Tento počítač: {ram} paměti, grafická karta: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Mezipaměť dlaždic: {mb} MB, {n} dlaždic",
+  "Trust the SSH host key of {host} ({fingerprint})": "Důvěřovat klíči SSH hostitele {host} ({fingerprint})",
   "Trust the certificate of {host} (SHA-256 {fingerprint})": "Důvěřovat certifikátu serveru {host} (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Neoznačené k zamítnutí: {n}",
   "Unknown group {group_number}": "Neznámá skupina {group_number}",

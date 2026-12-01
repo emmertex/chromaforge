@@ -215,6 +215,7 @@
   "The series has {count} shots, but {have} photos are selected": "У серії {count} знімків, але вибрано фото: {have}",
   "This computer: {ram} of memory, graphics card: {gpu}": "Цей комп’ютер: {ram} пам’яті, відеокарта: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Кеш тайлів: {mb} МБ, тайлів: {n}",
+  "Trust the SSH host key of {host} ({fingerprint})": "Довіряти SSH-ключу хоста {host} ({fingerprint})",
   "Trust the certificate of {host} (SHA-256 {fingerprint})": "Довіряти сертифікату {host} (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Фотографій без позначки для відхилення: {n}",
   "Unknown group {group_number}": "Невідома група {group_number}",

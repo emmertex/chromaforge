@@ -827,6 +827,147 @@ pub mod host {
     }
 }
 
+/// Files on an SFTP server (`sftp.*`; needs `"sftp"` in `requires` and the server's host in the
+/// `sftp` permission). The host logs in only when the server's host key is trusted: the one pinned
+/// for a saved upload server, or one the user trusted for this plug-in when a command they started
+/// met it; any other fails naming the key's fingerprint. One connection per server and login is
+/// kept for the rest of the call. Transfers are streamed by the host (any size); in a job their
+/// bytes show on its row and a cancel stops them.
+pub mod sftp {
+    use serde_json::{Value, json};
+
+    /// Which server to reach and how to log in.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Server(pub Value);
+
+    impl Server {
+        /// An upload server the user saved in the app (Web module, or `web.saveServer`): its
+        /// login, folder and pinned host key are the app's; the plug-in never sees the password.
+        pub fn saved(name: &str) -> Server {
+            Server(json!(name))
+        }
+        /// `user` at `host`, logging in with the password kept as the plug-in's secret `secret`
+        /// (`secrets.set`, or a `secret` setting; needs `secrets`).
+        pub fn with_password(host: &str, user: &str, secret: &str) -> Server {
+            Server(json!({"host": host, "user": user, "passwordSecret": secret}))
+        }
+        /// `user` at `host`, logging in with the private key in file `key_file` (a readable root
+        /// or lent file), its passphrase the plug-in's secret `passphrase_secret` if it has one.
+        pub fn with_key(host: &str, user: &str, key_file: &str, passphrase_secret: Option<&str>) -> Server {
+            Server(json!({"host": host, "user": user, "keyFile": key_file, "passphraseSecret": passphrase_secret}))
+        }
+        /// Only where it is, for [`host_key`] (no login).
+        pub fn at(host: &str) -> Server {
+            Server(json!({"host": host}))
+        }
+        /// Another port than 22 (not for a saved server: it has its own).
+        pub fn port(mut self, port: u16) -> Server {
+            if let Value::Object(o) = &mut self.0 {
+                o.insert("port".into(), json!(port));
+            }
+            self
+        }
+        /// The folder relative remote paths start from (not for a saved server: it has its own).
+        pub fn path(mut self, folder: &str) -> Server {
+            if let Value::Object(o) = &mut self.0 {
+                o.insert("path".into(), json!(folder));
+            }
+            self
+        }
+    }
+
+    /// What [`host_key`] found.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct HostKey {
+        pub host: String,
+        pub port: u16,
+        /// `SHA256:…`, as OpenSSH prints it.
+        pub fingerprint: String,
+        /// Whether it is pinned for the server or trusted for this plug-in.
+        pub trusted: bool,
+    }
+
+    /// A remote file or folder, from [`stat`] and [`list`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Entry {
+        /// Its name (empty from [`stat`]).
+        pub name: String,
+        pub dir: bool,
+        /// Bytes (0 for a folder).
+        pub size: u64,
+        /// Last modified, in seconds since 1970-01-01 UTC, when the server says.
+        pub mtime: Option<i64>,
+    }
+
+    fn entry(v: &Value) -> Entry {
+        Entry {
+            name: v["name"].as_str().unwrap_or_default().to_string(),
+            dir: v["dir"].as_bool().unwrap_or(false),
+            size: v["size"].as_u64().unwrap_or(0),
+            mtime: v["mtime"].as_i64(),
+        }
+    }
+
+    fn call(method: &str, server: &Server, mut params: Value) -> Result<Value, String> {
+        params["server"] = server.0.clone();
+        crate::host::call(method, params)
+    }
+
+    /// The server's host key, without logging in (`sftp.hostKey`).
+    pub fn host_key(server: &Server) -> Result<HostKey, String> {
+        let v = call("sftp.hostKey", server, json!({}))?;
+        Ok(HostKey {
+            host: v["host"].as_str().unwrap_or_default().to_string(),
+            port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(22),
+            fingerprint: v["fingerprint"].as_str().unwrap_or_default().to_string(),
+            trusted: v["trusted"].as_bool().unwrap_or(false),
+        })
+    }
+
+    /// What is at remote `path`, `None` when nothing is (`sftp.stat`).
+    pub fn stat(server: &Server, path: &str) -> Result<Option<Entry>, String> {
+        let v = call("sftp.stat", server, json!({"path": path}))?;
+        Ok(if v.is_null() { None } else { Some(entry(&v)) })
+    }
+
+    /// The entries of remote folder `path`, sorted by name (`sftp.list`).
+    pub fn list(server: &Server, path: &str) -> Result<Vec<Entry>, String> {
+        let v = call("sftp.list", server, json!({"path": path}))?;
+        Ok(v.as_array().map(|a| a.iter().map(entry).collect()).unwrap_or_default())
+    }
+
+    /// Makes remote folder `path`; with `parents`, each missing folder above it too, and one
+    /// already there is fine (`sftp.mkdir`).
+    pub fn mkdir(server: &Server, path: &str, parents: bool) -> Result<(), String> {
+        call("sftp.mkdir", server, json!({"path": path, "parents": parents})).map(|_| ())
+    }
+
+    /// Renames remote `from` to `to` (most servers refuse when something is at `to`)
+    /// (`sftp.rename`).
+    pub fn rename(server: &Server, from: &str, to: &str) -> Result<(), String> {
+        call("sftp.rename", server, json!({"from": from, "to": to})).map(|_| ())
+    }
+
+    /// Deletes remote file `path`, or an empty folder (`sftp.remove`).
+    pub fn remove(server: &Server, path: &str) -> Result<(), String> {
+        call("sftp.remove", server, json!({"path": path})).map(|_| ())
+    }
+
+    /// Sends local file `from` (a readable root or lent file) to remote `to`, through a temporary
+    /// name so `to` is never half a file; something already at `to` is replaced only with
+    /// `overwrite` (`sftp.upload`). → the bytes sent.
+    pub fn upload(server: &Server, from: &str, to: &str, overwrite: bool) -> Result<u64, String> {
+        call("sftp.upload", server, json!({"from": from, "to": to, "overwrite": overwrite})).map(|v| v["size"].as_u64().unwrap_or(0))
+    }
+
+    /// Fetches remote file `from` into local `to` (below a writable root; its folder must exist),
+    /// put in place once whole; a file already at `to` is replaced only with `overwrite`
+    /// (`sftp.download`). → the bytes received.
+    pub fn download(server: &Server, from: &str, to: &str, overwrite: bool) -> Result<u64, String> {
+        call("sftp.download", server, json!({"from": from, "to": to, "overwrite": overwrite})).map(|v| v["size"].as_u64().unwrap_or(0))
+    }
+}
+
 /// A job's calls (a command with `"job": true`; needs `"jobs"` in `requires`): its row in the
 /// activity stack and its cancel. Outside a job they fail (`cancelled()` is then false).
 ///

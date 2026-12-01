@@ -118,6 +118,14 @@ pub const HOST_FEATURES: &[&str] = &[
     // permission group); in a job a transfer's time is outside the call's budget, its bytes show on
     // the row and a cancel stops it
     "httpFiles",
+    // `sftp` in the permissions (hosts, as `network` names them) and the `sftp.*` host calls:
+    // `sftp.hostKey`, `sftp.upload` / `sftp.download` (files streamed by the host, never
+    // half-written), `sftp.list`, `sftp.stat`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`; the login
+    // is one of the plug-in's secrets (`passwordSecret`, or `keyFile` + `passphraseSecret`) or an
+    // upload server the user saved (`web.saveServer`); a host key is trusted per plug-in once the
+    // user says so (the `hostKey` permission group); one connection is kept for the rest of the call;
+    // a build without SFTP answers every call with an error
+    "sftp",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.
@@ -654,6 +662,9 @@ impl Manifest {
                     return bad(format!("command {:?}: field {:?}: `prepare` is for settings fields (a command takes `prepare: true`)", c.id, f.key));
                 }
             }
+        }
+        if !self.permissions.sftp.is_empty() && !self.requires.iter().any(|r| r == "sftp") {
+            return bad("permissions: `sftp` needs \"sftp\" in `requires`".into());
         }
         if self.hooks.job && !self.requires.iter().any(|r| r == "jobSpawn") {
             return bad("hooks: `job` needs \"jobSpawn\" in `requires`".into());

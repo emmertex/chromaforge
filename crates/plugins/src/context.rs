@@ -28,6 +28,7 @@
 //! | `program.run`         | the program in `programs` (in a job: one with `hooks: true`) | [`HostApi::run_program`] (native only) |
 //! | `convert.toDng`       | `path` as `fs.readText`, `out` as `fs.writeText` | [`HostApi::write_dng`] (native only) |
 //! | `job.spawn`           | `hooks.job` in the manifest | [`HostApi::spawn_job`]                  |
+//! | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` | the server's host in `sftp`; its host key trusted; `upload`'s file readable, `download`'s writable | [`HostApi::sftp_open`], [`crate::sftp`] |
 //! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled` | a job only | [`JobReporter`] |
 //!
 //! In a job, writes to the catalog (`metadata.setStandard`, `library.add`, `library.import`, …) are refused, and once
@@ -316,6 +317,32 @@ pub trait HostApi {
     /// slice to end): a host on the session's thread answers the requests that calls on workers
     /// relayed to it meanwhile.
     fn waiting(&mut self) {}
+
+    /// The SHA-256 fingerprint (`SHA256:...`) of the SSH host key of `host`:`port`, for
+    /// `sftp.hostKey`: connects without logging in, sends no credentials. `host` is one the
+    /// plug-in may reach.
+    fn sftp_host_key(&mut self, host: &str, port: u16) -> Result<String, String> {
+        let _ = (host, port);
+        Err("SFTP is not available here".into())
+    }
+
+    /// Logs in to `target` over SFTP ([`crate::sftp::SftpTarget`], checked) when its host key is one
+    /// of `target.pins`; otherwise sends nothing and names the key
+    /// ([`crate::sftp::SftpOpenError::HostKey`]). The connection is held for the rest of the
+    /// plug-in call, on the caller's thread. A build without SFTP answers
+    /// [`crate::sftp::SftpOpenError::Failed`].
+    fn sftp_open(&mut self, target: &crate::sftp::SftpTarget) -> Result<Box<dyn crate::sftp::SftpConn>, crate::sftp::SftpOpenError> {
+        let _ = target;
+        Err(crate::sftp::SftpOpenError::Failed("SFTP is not available here".into()))
+    }
+
+    /// The upload server the user saved as `name` (`web.saveServer`; names compare ignoring case):
+    /// where it is, its folder, its pinned host key and its login, read from the app's secret
+    /// store or key file. Never shown to the plug-in.
+    fn sftp_server(&mut self, name: &str) -> Result<crate::sftp::SavedServer, String> {
+        let _ = name;
+        Err("saved upload servers are not available here".into())
+    }
 }
 
 /// A host with no catalog.
@@ -423,6 +450,9 @@ pub(crate) struct CallContext<'a> {
     /// The folders of the runs `program.run` waited for in this call, lent to the rest of it for
     /// reading; dropping the context deletes them.
     pub run_dirs: Vec<crate::programs::RunDir>,
+    /// The SFTP connections this call opened (`sftp.*`), by server and login; dropping the context
+    /// closes them.
+    pub sftp: Vec<(String, Box<dyn crate::sftp::SftpConn>)>,
 }
 
 /// Whether host call `method` with `p` changes something: refused in a read-only call.
@@ -450,7 +480,12 @@ fn writes(method: &str, p: &Value) -> bool {
         | "program.start"
         | "program.run"
         | "convert.toDng"
-        | "job.spawn" => true,
+        | "job.spawn"
+        | "sftp.mkdir"
+        | "sftp.rename"
+        | "sftp.remove"
+        | "sftp.upload"
+        | "sftp.download" => true,
         // a request that may change something on the server, or that saves its answer to a file
         "http.request" => {
             let m = p.get("method").and_then(Value::as_str).unwrap_or("GET");
@@ -474,7 +509,7 @@ fn u64_arg(p: &Value, method: &str, key: &str, default: u64) -> Result<u64, Stri
 }
 
 /// `true`/`false` `key` (none: `false`).
-fn bool_arg(p: &Value, method: &str, key: &str) -> Result<bool, String> {
+pub(crate) fn bool_arg(p: &Value, method: &str, key: &str) -> Result<bool, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
@@ -537,7 +572,7 @@ fn response_headers(headers: &[(String, String)]) -> Value {
     Value::Object(out)
 }
 
-fn str_arg<'v>(p: &'v Value, key: &str) -> Result<&'v str, String> {
+pub(crate) fn str_arg<'v>(p: &'v Value, key: &str) -> Result<&'v str, String> {
     p.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing string `{key}`"))
 }
 
@@ -556,7 +591,7 @@ impl CallContext<'_> {
     /// asked, with the user there to ask: noted in `needs`, for the host to ask once the call
     /// ends. Never asked, with nobody to ask (a headless run, a job, an agent's request): the
     /// error says where to allow it.
-    fn refuse(&mut self, r: Request) -> String {
+    pub(crate) fn refuse(&mut self, r: Request) -> String {
         if self.denied.contains(&r) {
             return denied(&r);
         }
@@ -573,7 +608,7 @@ impl CallContext<'_> {
     /// for this call (anything below it), or a file (`lent`: and a folder) lent for this call.
     /// Outside them, a folder the manifest asks for that holds it is what the call needs
     /// ([`CallContext::refuse`]).
-    fn path(&mut self, path: &str, write: bool, lent: bool) -> Result<PathBuf, String> {
+    pub(crate) fn path(&mut self, path: &str, write: bool, lent: bool) -> Result<PathBuf, String> {
         let readable: Vec<PathBuf>;
         let readable_dirs: Vec<PathBuf>;
         let (files, dirs): (&[PathBuf], &[PathBuf]) = match (lent, write) {
@@ -791,6 +826,9 @@ impl CallContext<'_> {
             }
             "convert.toDng" => self.convert_dng(p),
             "job.spawn" => self.job_spawn(p),
+            "sftp.hostKey" | "sftp.stat" | "sftp.list" | "sftp.mkdir" | "sftp.rename" | "sftp.remove" | "sftp.upload" | "sftp.download" => {
+                self.sftp_call(method, p)
+            }
             _ => Err(format!("unknown host method {method:?}")),
         }
     }

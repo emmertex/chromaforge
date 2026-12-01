@@ -39,6 +39,7 @@ pub mod publish;
 mod runtime;
 mod safe_io;
 pub mod settings;
+pub mod sftp;
 pub mod signature;
 mod store;
 pub mod updates;
@@ -57,7 +58,7 @@ pub use manifest::{
     CommandDecl, DestinationDecl, Field, FieldKind, HOST_FEATURES, Header, Hooks, MAX_PICTURE_BYTES, MAX_QUICK_ACTIONS, Manifest, MetadataField,
     PublishDecl,
 };
-pub use permissions::{FsRoot, Group, Permissions, Request, cert_key, cert_value, refused_root};
+pub use permissions::{FsRoot, Group, Permissions, Request, cert_key, cert_value, host_key_key, host_key_value, refused_root};
 pub use programs::{EndStatus, Exit, Found, ProgramDecl, Ran, Reservation, RunDir, Running, StartRequest};
 pub use runtime::{ABI_VERSION, Inspection, Limits, MANIFEST_SECTION, ManifestSource, Outcome, Plugin};
 pub use safe_io::open_checked;

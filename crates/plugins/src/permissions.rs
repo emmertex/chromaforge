@@ -72,6 +72,54 @@ pub struct Permissions {
     /// a manifest can't ask for one. Kept while the host is one the manifest may reach.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certificates: Vec<String>,
+    /// Hosts the plug-in may reach over SFTP (`sftp.*`, host feature `sftp`): `files.example.com`,
+    /// or `*.example.com` for any sub-domain (not the bare domain), as `network` names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sftp: Vec<String>,
+    /// SSH host keys the user trusted for `sftp.*`, each `"<host>:<port> SHA256:<base64>"`
+    /// ([`host_key_value`]): a server is logged in to only when its key is one of these (or the
+    /// one pinned for a saved upload server). Only in a grant: the user trusts one when a call
+    /// meets it ([`Group::HostKey`]); a manifest can't ask for one. Kept while the host is one the
+    /// manifest may reach over SFTP.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_keys: Vec<String>,
+}
+
+/// A trusted SSH host key's value, `"<host>:<port> SHA256:<base64>"`, checked and normalized: a
+/// lower-case host name (no wildcard), a port (`:22` when left out) and the key's SHA-256
+/// fingerprint as OpenSSH prints it (43 base64 characters, padding dropped). -> `(host, port,
+/// fingerprint)`; `None` for anything else.
+pub fn host_key_value(v: &str) -> Option<(String, u16, String)> {
+    let (at, fp) = v.trim().split_once(' ')?;
+    let (host, port) = match at.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p != 0)?),
+        None => (at, 22),
+    };
+    let host = host.to_ascii_lowercase();
+    if host.starts_with("*.") || !valid_host_pattern(&host) {
+        return None;
+    }
+    let b64 = fp.trim().strip_prefix("SHA256:")?.trim_end_matches('=');
+    if b64.len() != 43 || !b64.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
+        return None;
+    }
+    Some((host, port, format!("SHA256:{b64}")))
+}
+
+/// [`host_key_value`] as one string: `"<host>:<port> SHA256:<base64>"`, the way grants and
+/// requests keep it.
+pub fn host_key_key(host: &str, port: u16, fingerprint: &str) -> Option<String> {
+    host_key_value(&format!("{host}:{port} {fingerprint}")).map(|(h, p, f)| format!("{h}:{p} {f}"))
+}
+
+/// Whether `host` matches one of `patterns` (`a.example.com`, or `*.example.com` for any
+/// sub-domain), ignoring ASCII case.
+fn host_matches(patterns: &[String], host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    patterns.iter().any(|p| match p.strip_prefix("*.") {
+        Some(domain) => host.strip_suffix(domain).is_some_and(|rest| rest.len() > 1 && rest.ends_with('.')),
+        None => *p == host,
+    })
 }
 
 /// A trusted certificate's value, `"<host> <fingerprint>"`, checked and normalized: a lower-case
@@ -124,6 +172,12 @@ impl Permissions {
         if let Some(h) = self.network.iter().find(|h| !valid_host_pattern(h)) {
             return Err(format!("bad network host {h:?} (lower-case host name, or *.domain)"));
         }
+        if self.sftp.len() > MAX_HOSTS {
+            return Err(format!("at most {MAX_HOSTS} sftp hosts"));
+        }
+        if let Some(h) = self.sftp.iter().find(|h| !valid_host_pattern(h)) {
+            return Err(format!("bad sftp host {h:?} (lower-case host name, or *.domain)"));
+        }
         if self.fs.len() > MAX_ROOTS {
             return Err(format!("at most {MAX_ROOTS} filesystem roots"));
         }
@@ -132,6 +186,9 @@ impl Permissions {
         }
         if !self.certificates.is_empty() {
             return Err("`certificates` can't be asked for: the user trusts a server's certificate when a request meets it".into());
+        }
+        if !self.host_keys.is_empty() {
+            return Err("`hostKeys` can't be asked for: the user trusts a server's host key when an sftp call meets it".into());
         }
         crate::programs::validate_all(&self.programs)
     }
@@ -164,6 +221,9 @@ impl Permissions {
             programs: other.programs.iter().filter(|o| self.programs.iter().any(|p| o.within(p))).cloned().collect(),
             // a manifest asks for none: the user's trust, kept while `other` may reach the host
             certificates: self.certificates.iter().filter(|c| cert_value(c).is_some_and(|(host, _)| other.allows_host(&host))).cloned().collect(),
+            sftp: self.sftp.iter().filter(|h| other.sftp.contains(h)).cloned().collect(),
+            // as certificates: kept while `other` may reach the host over SFTP
+            host_keys: self.host_keys.iter().filter(|k| host_key_value(k).is_some_and(|(host, _, _)| other.allows_sftp(&host))).cloned().collect(),
         }
     }
 
@@ -182,6 +242,19 @@ impl Permissions {
             && self.fs.is_empty()
             && self.programs.is_empty()
             && self.certificates.is_empty()
+            && self.sftp.is_empty()
+            && self.host_keys.is_empty()
+    }
+
+    /// May the plug-in reach `host` over SFTP? Matching ignores ASCII case.
+    pub fn allows_sftp(&self, host: &str) -> bool {
+        host_matches(&self.sftp, host)
+    }
+
+    /// The host key fingerprints trusted for `host`:`port` (`SHA256:...`).
+    pub fn host_keys_for(&self, host: &str, port: u16) -> Vec<String> {
+        let host = host.to_ascii_lowercase();
+        self.host_keys.iter().filter_map(|k| host_key_value(k)).filter(|(h, p, _)| *h == host && *p == port).map(|(_, _, f)| f).collect()
     }
 
     /// The certificate fingerprints trusted for `host` (upper-case colon form).
@@ -197,6 +270,8 @@ impl Permissions {
         match (r.group, r.value.as_deref()) {
             (Group::Certificate, Some(v)) => cert_value(v).is_some_and(|(host, _)| self.allows_host(&host)),
             (Group::Certificate, None) => false,
+            (Group::HostKey, Some(v)) => host_key_value(v).is_some_and(|(host, _, _)| self.allows_sftp(&host)),
+            (Group::HostKey, None) => false,
             (g, v) => self.holds(r) && (v.is_some() || !g.has_values()),
         }
     }
@@ -222,11 +297,7 @@ impl Permissions {
 
     /// May the plug-in talk to `host`? Matching ignores ASCII case.
     pub fn allows_host(&self, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
-        self.network.iter().any(|p| match p.strip_prefix("*.") {
-            Some(domain) => host.strip_suffix(domain).is_some_and(|rest| rest.len() > 1 && rest.ends_with('.')),
-            None => *p == host,
-        })
+        host_matches(&self.network, host)
     }
 
     /// Resolves `path` for reading (or writing) under a granted root, or `extra` (exact files the
@@ -313,11 +384,16 @@ pub enum Group {
     /// A server certificate the user trusts for `http.request` (`"<host> <fingerprint>"`): asked
     /// about when a request meets a certificate no public authority vouches for.
     Certificate,
+    /// A host the plug-in may reach over SFTP (`sftp.*`).
+    Sftp,
+    /// An SSH host key the user trusts for `sftp.*` (`"<host>:<port> SHA256:..."`): asked about
+    /// when a call meets a server whose key isn't pinned, or changed.
+    HostKey,
 }
 
 impl Group {
     /// Every group, in the order the Plug-in Manager lists them.
-    pub const ALL: [Group; 13] = [
+    pub const ALL: [Group; 15] = [
         Group::Catalog,
         Group::MetadataWrite,
         Group::LibraryAdd,
@@ -331,6 +407,8 @@ impl Group {
         Group::Fs,
         Group::Programs,
         Group::Certificate,
+        Group::Sftp,
+        Group::HostKey,
     ];
 
     /// Its name in manifests, messages and `plugin.revoke` (`metadataWrite`).
@@ -349,6 +427,8 @@ impl Group {
             Group::Fs => "fs",
             Group::Programs => "programs",
             Group::Certificate => "certificate",
+            Group::Sftp => "sftp",
+            Group::HostKey => "hostKey",
         }
     }
 
@@ -359,7 +439,7 @@ impl Group {
 
     /// Whether its requests name a value (a host, a folder, a program).
     pub fn has_values(self) -> bool {
-        matches!(self, Group::Network | Group::Fs | Group::Programs | Group::Certificate)
+        matches!(self, Group::Network | Group::Fs | Group::Programs | Group::Certificate | Group::Sftp | Group::HostKey)
     }
 }
 
@@ -417,6 +497,8 @@ impl Permissions {
         out.extend(self.fs.iter().map(|r| Request::value(Group::Fs, r.path.clone())));
         out.extend(self.programs.iter().map(|p| Request::value(Group::Programs, p.id.clone())));
         out.extend(self.certificates.iter().map(|c| Request::value(Group::Certificate, c.clone())));
+        out.extend(self.sftp.iter().map(|h| Request::value(Group::Sftp, h.clone())));
+        out.extend(self.host_keys.iter().map(|k| Request::value(Group::HostKey, k.clone())));
         out
     }
 
@@ -439,6 +521,11 @@ impl Permissions {
             Group::Certificate => match v {
                 None => !self.certificates.is_empty(),
                 Some(v) => cert_value(v).is_some_and(|c| self.certificates.iter().any(|h| cert_value(h).as_ref() == Some(&c))),
+            },
+            Group::Sftp => v.map_or(!self.sftp.is_empty(), |v| self.sftp.iter().any(|h| h == v)),
+            Group::HostKey => match v {
+                None => !self.host_keys.is_empty(),
+                Some(v) => host_key_value(v).is_some_and(|k| self.host_keys.iter().any(|h| host_key_value(h).as_ref() == Some(&k))),
             },
         }
     }
@@ -465,6 +552,13 @@ impl Permissions {
             Group::Certificate => {
                 if let Some((host, fp)) = v.and_then(cert_value).filter(|(host, _)| requested.allows_host(host)) {
                     out.certificates.push(format!("{host} {fp}"));
+                }
+            }
+            Group::Sftp => out.sftp.extend(requested.sftp.iter().filter(|h| v.is_none_or(|v| *h == v)).cloned()),
+            // the user's trust in one server's host key, for a host the manifest may reach over SFTP
+            Group::HostKey => {
+                if let Some((host, port, fp)) = v.and_then(host_key_value).filter(|(host, _, _)| requested.allows_sftp(host)) {
+                    out.host_keys.push(format!("{host}:{port} {fp}"));
                 }
             }
         }
@@ -494,6 +588,14 @@ impl Permissions {
                 Some(v) => {
                     let gone = cert_value(v);
                     out.certificates.retain(|c| gone.is_none() || cert_value(c) != gone);
+                }
+            },
+            Group::Sftp => out.sftp.retain(|h| v.is_some_and(|v| h != v)),
+            Group::HostKey => match v {
+                None => out.host_keys.clear(),
+                Some(v) => {
+                    let gone = host_key_value(v);
+                    out.host_keys.retain(|k| gone.is_none() || host_key_value(k) != gone);
                 }
             },
         }
@@ -526,10 +628,16 @@ impl Permissions {
         if let Some(p) = self.programs.iter().find(|p| !granted.programs.iter().any(|g| p.within(g))) {
             return Some(Request::value(Group::Programs, p.id.clone()));
         }
-        self.certificates
+        if let Some(c) = self.certificates.iter().find(|c| !granted.holds(&Request::value(Group::Certificate, (*c).clone()))) {
+            return Some(Request::value(Group::Certificate, c.clone()));
+        }
+        if let Some(h) = self.sftp.iter().find(|h| !granted.sftp.contains(h)) {
+            return Some(Request::value(Group::Sftp, h.clone()));
+        }
+        self.host_keys
             .iter()
-            .find(|c| !granted.holds(&Request::value(Group::Certificate, (*c).clone())))
-            .map(|c| Request::value(Group::Certificate, c.clone()))
+            .find(|k| !granted.holds(&Request::value(Group::HostKey, (*k).clone())))
+            .map(|k| Request::value(Group::HostKey, k.clone()))
     }
 
     /// This set without the folders `refused` names.
@@ -624,8 +732,14 @@ mod tests {
 
     #[test]
     fn intersection_never_widens() {
-        let req =
-            Permissions { catalog: true, network: vec!["a.com".into()], fs: vec![FsRoot { path: "/x".into(), write: true }], ..Default::default() };
+        let req = Permissions {
+            catalog: true,
+            network: vec!["a.com".into()],
+            fs: vec![FsRoot { path: "/x".into(), write: true }],
+            sftp: vec!["*.files.org".into()],
+            ..Default::default()
+        };
+        let key = "A".repeat(43);
         let grant = Permissions {
             catalog: true,
             metadata_write: true,
@@ -640,14 +754,59 @@ mod tests {
             fs: vec![FsRoot { path: "/x".into(), write: false }],
             programs: vec![],
             certificates: vec![format!("a.com {}", "AB:".repeat(31) + "AB"), format!("c.com {}", "AB".repeat(32))],
+            sftp: vec!["*.files.org".into(), "other.org".into()],
+            host_keys: vec![format!("nas.files.org:22 SHA256:{key}"), format!("other.org:22 SHA256:{key}")],
         };
         let e = grant.intersect(&req);
+        assert_eq!(e.sftp, vec!["*.files.org".to_string()]);
+        assert_eq!(e.host_keys, vec![format!("nas.files.org:22 SHA256:{key}")], "a host key stays only for a host the request may reach");
         assert!(e.catalog && !e.metadata_write && !e.library_add && !e.library_import && !e.pixels && !e.crop && !e.virtual_copy && !e.secrets);
         assert_eq!(e.network, vec!["a.com".to_string()]);
         assert_eq!(e.fs, vec![FsRoot { path: "/x".into(), write: false }]);
         // a certificate stays only for a host the request may reach
         assert_eq!(e.certificates.len(), 1);
         assert!(e.certificates[0].starts_with("a.com "));
+    }
+
+    #[test]
+    fn host_key_values_are_checked_and_normalized() {
+        let b64 = "x".repeat(42) + "Q";
+        let fp = format!("SHA256:{b64}");
+        assert_eq!(host_key_value(&format!("NAS.local {fp}")), Some(("nas.local".into(), 22, fp.clone())));
+        assert_eq!(host_key_value(&format!("nas.local:2222 {fp}=")), Some(("nas.local".into(), 2222, fp.clone())));
+        for bad in [
+            String::new(),
+            "nas.local".into(),
+            format!("*.nas.local {fp}"),
+            format!("nas.local:0 {fp}"),
+            format!("nas.local:70000 {fp}"),
+            format!("nas.local:x {fp}"),
+            format!("nas local {fp}"),
+            format!("nas.local SHA256:{}", "x".repeat(42)),
+            format!("nas.local SHA1:{b64}"),
+            format!("nas.local SHA256:{}", "\u{e9}".repeat(43)),
+            format!("nas.local SHA256:{}", "-".repeat(43)),
+        ] {
+            assert!(host_key_value(&bad).is_none(), "{bad:?}");
+        }
+        let req = Permissions { sftp: vec!["nas.local".into()], ..Default::default() };
+        let r = Request::value(Group::HostKey, format!("nas.local:2222 {fp}"));
+        assert!(req.asks_for(&r));
+        assert!(req.asks_for(&Request::value(Group::Sftp, "nas.local")));
+        assert!(!req.asks_for(&Request::value(Group::HostKey, format!("other.org {fp}"))));
+        assert!(!req.asks_for(&Request::group(Group::HostKey)));
+        let g = Permissions::default().with(&r, &req);
+        assert!(g.holds(&r) && g.host_keys_for("NAS.local", 2222) == vec![fp.clone()] && g.host_keys_for("nas.local", 22).is_empty());
+        assert!(!g.without(&r).holds(&r));
+        assert!(g.without(&Request::group(Group::HostKey)).host_keys.is_empty());
+        assert_eq!(g.more_than(&Permissions::default()), Some(Request::value(Group::HostKey, host_key_key("nas.local", 2222, &fp).unwrap())));
+        assert!(Permissions { host_keys: vec![format!("nas.local {fp}")], ..Default::default() }.validate().is_err(), "a manifest can't ask");
+        assert!(Permissions { sftp: vec!["Bad Host".into()], ..Default::default() }.validate().is_err());
+        assert!(req.validate().is_ok());
+        let sftp = Permissions::default().with(&Request::value(Group::Sftp, "nas.local"), &req);
+        assert!(sftp.allows_sftp("NAS.local") && !sftp.allows_host("nas.local"), "sftp hosts aren't network hosts");
+        assert_eq!(Group::parse("hostKey"), Some(Group::HostKey));
+        assert_eq!(Group::parse("sftp"), Some(Group::Sftp));
     }
 
     #[test]

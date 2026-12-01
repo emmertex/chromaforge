@@ -223,6 +223,7 @@
   "This computer: {ram} of memory, graphics card: {gpu}": "Этот компьютер: {ram} памяти, видеокарта: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Кэш тайлов: {mb} МБ, тайлов: {n}",
   "Trained on: {provenance}": "Обучена на: {provenance}",
+  "Trust the SSH host key of {host} ({fingerprint})": "Доверять SSH-ключу хоста {host} ({fingerprint})",
   "Trust the certificate of {host} (SHA-256 {fingerprint})": "Доверять сертификату {host} (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Фотографий без отметки для отклонения: {n}",
   "Unknown group {group_number}": "Неизвестная группа {group_number}",

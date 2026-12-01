@@ -249,6 +249,7 @@ reason. A plug-in with such a root would be able to rewrite its own grant or ano
 | `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed; the file a `beforeImport` hook is asked about is lent for reading only, and its `tmpDir` for reading and writing below it. A program run's folder is lent to its `program.end` call for reading. With the `fsFiles` host feature, the same roots also allow `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy` ([Files](#files-fsfiles)). |
 | `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `program.start` and `program.run` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission; an entry with `hooks: true` (host feature `programRun`) may also run from hooks and jobs, and the permission row says so. |
 | `secrets: true` | `secrets.get {name}`, `secrets.set {name, value}`, `secrets.delete {name}`: the plug-in's own secrets in the app's secret store (see [Secrets](#secrets)). Requires `secrets`. |
+| `sftp: ["files.example.org", "*.example.net"]` | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` on servers at those hosts only (named as `network` hosts are; each allowed on its own), logging in with one of the plug-in's secrets, a key file it may read, or an upload server the user saved (see [SFTP](#sftp-sftp)). A server is logged in to only once its host key is trusted: pinned for the saved server, or trusted by the user for this plug-in (permission group `hostKey`, asked about when a call meets the key; never in a manifest). Requires `sftp`. |
 
 Besides what the manifest asks for, a plug-in gets the folders and hosts the user chose in its
 `folder` and `host` settings ([Folder, host and secret settings](#folder-host-and-secret-settings)),
@@ -802,11 +803,95 @@ headers, body, saved, size}` for any parameters, `host::http_send_file`, `host::
 `host::http_get_bytes` and `host::http_form` with `form_text`, `form_file` and `form_bytes` parts.
 Not available in the web build.
 
+## SFTP: `sftp`
+
+With `"sftp"` in `requires` (host feature `sftp`) and the server's host in the `sftp` permission,
+a plug-in can put files on an SFTP server and fetch them back: an archive on a NAS, a gallery on a
+web host, a print lab's drop folder. The host makes the connection (SSH with the app's own client,
+pure Rust), checks the server's host key before anything is sent, streams files of any size, and
+keeps one connection per server and login for the rest of the plug-in call.
+
+Every call names its server in `server`, one of:
+
+- **an upload server the user saved** in the app (the Web module's upload servers, or `web.saveServer`): its
+  name, as a string (`"server": "Studio"`, names compare ignoring case). Its host, port, user,
+  folder, pinned host key and login (the password or key passphrase in the keychain, or its key
+  file) are the app's; the plug-in never sees them. Its host must still be one of the plug-in's
+  `sftp` hosts.
+- **`{host, port?, user, path?, passwordSecret? | keyFile?, passphraseSecret?}`**: `host` one of
+  the plug-in's `sftp` hosts, `port` 1-65535 (default 22), `user` at most 256 characters, `path`
+  the folder relative remote paths start from. The login is `passwordSecret`, the name of one of
+  the plug-in's own [secrets](#secrets) holding the password, or `keyFile`, a private key file
+  (OpenSSH or PEM, at most 64 KiB) the plug-in may read, with `passphraseSecret` naming the
+  secret that holds its passphrase if it has one. Reading a secret this way needs the `secrets`
+  permission; the value never comes back to the plug-in, and its log hides it.
+  `sftp.hostKey` needs only `host` (and `port`).
+
+| Call | Answer |
+|---|---|
+| `sftp.hostKey {server}` | `{host, port, fingerprint: "SHA256:…", trusted}`: the server's host key as OpenSSH prints it, without logging in; `trusted` when it is pinned for the saved server or trusted for this plug-in |
+| `sftp.stat {server, path}` | `{size, mtime, dir}` (`mtime` in seconds since 1970, null when the server doesn't say), or null when nothing is there |
+| `sftp.list {server, path}` | `[{name, dir, size, mtime}]`, sorted by name, without `.` and `..`, at most 10 000 |
+| `sftp.mkdir {server, path, parents?}` | null; with `parents: true` each missing folder above it is made too, and a folder already there is fine (at most 64 deep) |
+| `sftp.rename {server, from, to}` | null; most servers refuse when something is at `to` |
+| `sftp.remove {server, path}` | null: deletes a file, or an empty folder; nothing there is an error |
+| `sftp.upload {server, from, to, overwrite?}` | `{size}`: local file `from` (a readable root or a lent file) streamed to remote `to`. It goes to a temporary name beside `to` (`.<name>.part-…`) and is renamed once whole, so `to` never holds half a file; a failed or stopped upload removes the temporary file. Something already at `to` is replaced only with `overwrite: true` (deleted just before the rename). |
+| `sftp.download {server, from, to, overwrite?}` | `{size}`: remote file `from` streamed into local `to` (below a writable root, or in a folder lent read/write; its folder must exist), written beside it and put in place once whole; a file already at `to` is replaced only with `overwrite: true` |
+
+Remote paths are the server's: absolute (`/srv/www/a.jpg`), or relative to `path` (a saved
+server's folder) or else to the folder the login starts in. A remote path is 1-4096 bytes without
+NUL or line breaks. `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload` and
+`sftp.download` count as writes: a prepare step can't make them. Everything the call can check
+before connecting is checked first: a host the plug-in may not reach, a bad port or user, a
+missing secret, a local path outside its folders, a `to` already there or a folder that doesn't
+exist fails the call with nothing sent.
+
+**Host keys.** The host logs in only when the server's host key is trusted: the key pinned for a
+saved server (confirmed in the Web module, or `web.trustServer`), or one the user trusted for this plug-in. Any other
+key, unknown or changed, fails the call before any credential is sent, naming the key's
+fingerprint (a changed one names the trusted ones too), and the user is asked:
+
+- From a command the user started, the prompt names the plug-in, the server and the fingerprint
+  (*Trust the SSH host key of nas.local (SHA256:…)*), with a note to compare it with the one the
+  server's administrator gives: *Allow* trusts that key for that host and port and runs the
+  command again, as any permission ([Permissions](#permissions)); *Deny* is remembered and the call
+  fails without asking.
+- With nobody to ask (a hook, a job, the command line) the call fails, naming the fingerprint and
+  saying the user is asked when a command they start meets it.
+
+The trust is kept per plug-in in its grant (`plugins.json`), as the `hostKey` permission
+`"<host>:<port> SHA256:<base64>"`; the Permissions tab lists each with *Revoke*, and
+`plugin.revoke {id, group: "hostKey", value?}` takes it back. Only the user trusts a host key: a
+manifest can't ask for one and a command's grant can't add one. One trusted for a host stays
+trusted while the plug-in may reach that host over SFTP. A plug-in can show the key before it
+needs it with `sftp.hostKey`.
+
+**One connection per call.** The first call naming a server and login connects (at most 30
+seconds to answer, 60 to log in); later `sftp.*` calls in the same plug-in call naming the same
+server and login reuse it, and it closes when the plug-in call ends (or a job's slice, with
+`{continue}`). A call keeps at most 4 connections; a fifth closes the oldest. A connection the
+server dropped is made again on the next call.
+
+**Time and cancel.** In a [job](#jobs-long-commands-with-progress) the time spent connecting and
+transferring does not count against the call's wall-clock budget ([Limits](#limits)); an upload or
+download shows its bytes on the job's row (`done` of the file's size, in bytes) and stops within a
+moment of a cancel, leaving nothing behind at `to`; the call then fails with "cancelled". Outside
+a job it counts against the budget, and a transfer stops when the budget runs out.
+
+A build of the app without SFTP (the engine's `sftp` cargo feature off) still knows the calls:
+each fails saying SFTP is not part of this build. Not available in the web build.
+
+The SDK wraps these in `sftp`: `sftp::Server::saved(name)`, `Server::with_password(host, user,
+secret)`, `Server::with_key(host, user, key_file, passphrase_secret)` and `Server::at(host)` (for
+`host_key`), with `.port(p)` and `.path(folder)`; `sftp::host_key` → `HostKey`, `sftp::stat` /
+`sftp::list` → `Entry {name, dir, size, mtime}`, `sftp::mkdir`, `sftp::rename`, `sftp::remove`,
+`sftp::upload` and `sftp::download` → the bytes moved.
+
 ## Limits
 
 Each call runs in a fresh instance. It has an instruction budget, a wall-clock budget (time spent
-in host requests counts, except inside a job's `fs.copy`, `program.run`, `convert.toDng` and
-`http.request` transfers), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
+in host requests counts, except inside a job's `fs.copy`, `program.run`, `convert.toDng`,
+`http.request` transfers and `sftp.*` calls), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
 each message, and at most 10 000 host calls. A module that breaks any of these, traps, or returns
 bad JSON fails with an error and is logged; the app keeps running. A module can have no imports
 other than the three below (no WASI).
@@ -820,7 +905,7 @@ hook that's never called, a host call that fails as an unknown method).
 
 - **The host's list** is `lcc_plugins::HOST_FEATURES`, and `plugin.list` returns it as
   `host: {abi, features}`. Everything the host had when `requires` arrived is the baseline and
-  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)), `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)) and `httpFiles` (`bodyFile`, `multipart`, `saveTo`, `responseBase64`, response `headers`, `timeout` and trusted server certificates on `http.request`, [Network](#network-httpfiles)). Every manifest field, permission group or host call added
+  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)), `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)), `httpFiles` (`bodyFile`, `multipart`, `saveTo`, `responseBase64`, response `headers`, `timeout` and trusted server certificates on `http.request`, [Network](#network-httpfiles)) and `sftp` (the `sftp` permission, trusted host keys and the `sftp.*` host calls, [SFTP](#sftp-sftp)). Every manifest field, permission group or host call added
   from then on gets a name there in the change that adds it, and its documentation here says
   which name to require.
 - **Names** are `[A-Za-z0-9._-]{1,64}`, at most 64, none repeated; anything else is a manifest
@@ -1052,6 +1137,7 @@ The manifest fields:
 | `host::stat`, `host::read`, `host::free_space`, `host::mkdir`, `host::rename`, `host::write_begin`, `host::write_chunk`, `host::write_end`, `host::write_large`, `host::copy` | `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, `fs.writeBegin`/`Chunk`/`End`, `fs.copy` ([Files](#files-fsfiles)) | `"fsFiles"` in `requires`; an `fs` root (or a lent file) |
 | `host::http(method, url, headers, body)`, `host::http_bytes(…)` | `http.request` → `{status, contentType, location, body}` | the URL's host in `network` |
 | `host::http_request(params)` → `HttpResponse`, `host::http_send_file`, `host::http_download`, `host::http_get_bytes`, `host::http_form` (`form_text`, `form_file`, `form_bytes`) | `http.request` with `bodyFile`, `saveTo`, `responseBase64`, `multipart`, `timeout` → `{…, headers, bodyBase64?, saved?, size?}` ([Network](#network-httpfiles)) | `"httpFiles"` in `requires`; the URL's host in `network`; files as the `fs` calls |
+| `sftp::host_key`, `sftp::stat`, `sftp::list`, `sftp::mkdir`, `sftp::rename`, `sftp::remove`, `sftp::upload`, `sftp::download` with a `sftp::Server` (`saved`, `with_password`, `with_key`, `at`) | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` ([SFTP](#sftp-sftp)) | `"sftp"` in `requires`; the server's host in `sftp`; its host key trusted; a secret login needs `secrets`; local files as the `fs` calls |
 | `host::program_list()` | `program.list` | nothing |
 | `host::program_start(program, args, files, bundle_id)` | `program.start` → `{run, tmpDir}` | the program in `programs` (granted by the user) |
 | `host::program_run(program, args, files, bundle_id)` | `program.run` → `{code, tmpDir}` ([Programs](#programs)) | `"programRun"` in `requires`; the program in `programs` (from a hook or a job: with `hooks: true`) |
@@ -1069,7 +1155,7 @@ The manifest fields:
 - Every call runs in a **fresh instance**: keep state in the namespace, not in statics.
 - **Budgets per call**: instructions (fuel), wall-clock time (network time counts), 256 MiB of
   memory, call depth, 16 MiB per message, 10 000 host calls, 8 MiB per file or HTTP body (larger files: `fs.read` in ranges, chunked
-  writes and `fs.copy`, [Files](#files-fsfiles); `bodyFile` and `saveTo`, [Network](#network-httpfiles)). Long
+  writes and `fs.copy`, [Files](#files-fsfiles); `bodyFile` and `saveTo`, [Network](#network-httpfiles); `sftp.upload` and `sftp.download`, [SFTP](#sftp-sftp)). Long
   work is a [job](#jobs-long-commands-with-progress) that goes on with `{continue: state}`.
 - Everything a plug-in returns is **checked**: dialog values are coerced to their fields before
   the plug-in sees them, `metadataFields` values that no longer fit the field show as empty, and a
@@ -1406,7 +1492,9 @@ the app's log.
 
 `plugin.revoke {id, group: "certificate", value: "<host> <fingerprint>"}` takes back the user's trust
 in a server certificate ([Network](#network-httpfiles)); `plugin.list` → `requests` lists each
-trusted one as `{group: "certificate", value, host, fingerprint, state: "allowed"}`.
+trusted one as `{group: "certificate", value, host, fingerprint, state: "allowed"}`. Likewise
+`plugin.revoke {id, group: "hostKey", value: "<host>:<port> SHA256:…"}` for an SSH host key
+([SFTP](#sftp-sftp)), listed as `{group: "hostKey", value, host, port, fingerprint, state: "allowed"}`.
 
 `plugin.settings` gives a `secret` setting only as `{stored}` (and `storeError` when the secret
 store can't answer), never its value; `plugin.setSettings` can clear a `folder` or `host` setting
@@ -1748,6 +1836,11 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
 - Beyond the manifest's own roots and hosts, a plug-in reaches only one folder or host per
   `folder` / `host` setting, the one the user chose: a host setting takes a plain host name (no
   wildcard, port or scheme), so a server on another port can't be chosen.
+- An `sftp.*` connection lasts one plug-in call (one slice of a job): a job that goes on with
+  `{continue}` connects again in its next slice. A `sftp.upload` with `overwrite` deletes the old
+  file just before renaming the new one into place (SFTP has no atomic replace), and nothing can
+  set a remote file's permissions or times. A `host` setting chooses a `network` host, not an
+  `sftp` one.
 - Removing a plug-in deletes only the secrets kept under its `secret` settings' keys; one it kept
   under a name of its own stays in the secret store (service `plugin:<id>`) until removed there.
 - An author's update feed is checked only while the Plug-in Manager is open, and its updates

@@ -223,6 +223,7 @@
   "This computer: {ram} of memory, graphics card: {gpu}": "Este equipo: {ram} de memoria, tarjeta gráfica: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Caché de teselas: {mb} MB, {n} teselas",
   "Trained on: {provenance}": "Entrenado con: {provenance}",
+  "Trust the SSH host key of {host} ({fingerprint})": "Confiar en la clave SSH del host de {host} ({fingerprint})",
   "Trust the certificate of {host} (SHA-256 {fingerprint})": "Confiar en el certificado de {host} (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Fotos sin marca a rechazar: {n}",
   "Unknown group {group_number}": "Grupo desconocido {group_number}",

@@ -228,6 +228,7 @@
   "The series has {count} shots, but {have} photos are selected": "Seria ma {count} klatek, ale zaznaczono {have} zdjęć",
   "This computer: {ram} of memory, graphics card: {gpu}": "Ten komputer: {ram} pamięci, karta graficzna: {gpu}",
   "Tile cache: {mb} MB, {n} tiles": "Pamięć podręczna kafelków: {mb} MB, kafelki: {n}",
+  "Trust the SSH host key of {host} ({fingerprint})": "Ufaj kluczowi SSH hosta {host} ({fingerprint})",
   "Trust the certificate of {host} (SHA-256 {fingerprint})": "Ufaj certyfikatowi {host} (SHA-256 {fingerprint})",
   "Unflagged photos to reject: {n}": "Nieflagowane do odrzucenia: {n}",
   "Unknown group {group_number}": "Nieznana grupa {group_number}",

@@ -224,6 +224,21 @@ impl Installed {
             })
             .chain(self.chosen_requests())
             .chain(self.trusted_certificates())
+            .chain(self.trusted_host_keys())
+            .collect()
+    }
+
+    /// The SSH host keys the user trusted for it ([`crate::Group::HostKey`]), as `plugin.list` →
+    /// `requests` lists them: `{group: "hostKey", value: "<host>:<port> SHA256:...", host, port,
+    /// fingerprint, state: "allowed"}`.
+    fn trusted_host_keys(&self) -> Vec<Value> {
+        self.effective()
+            .host_keys
+            .iter()
+            .filter_map(|k| crate::permissions::host_key_value(k).map(|(host, port, fp)| (k, host, port, fp)))
+            .map(|(k, host, port, fp)| {
+                json!({"group": crate::Group::HostKey, "value": k, "host": host, "port": port, "fingerprint": fp, "state": "allowed"})
+            })
             .collect()
     }
 
@@ -742,6 +757,7 @@ impl PendingCall {
             job_handler: manifest.hooks.job,
             max_message: plugin.limits().max_message_bytes,
             run_dirs: Vec::new(),
+            sftp: Vec::new(),
         };
         let mut outcome = plugin.invoke(&self.request, &mut ctx);
         // what the host did on the plug-in's behalf that the user should see in its log

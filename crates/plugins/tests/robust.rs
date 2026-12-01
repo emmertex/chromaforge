@@ -604,3 +604,129 @@ fn hostile_spawn_run_and_convert_requests_never_panic() {
     assert!(stray.is_empty(), "{stray:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A host with an SFTP "server" that takes everything (and keeps nothing), the plug-in's secret
+/// "pw" and a saved server "studio".
+struct AnySftp;
+
+struct NullConn;
+
+impl lcc_plugins::sftp::SftpConn for NullConn {
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn stat(&mut self, path: &str) -> Result<Option<lcc_plugins::sftp::SftpStat>, String> {
+        Ok(path.len().is_multiple_of(2).then_some(lcc_plugins::sftp::SftpStat { dir: path.ends_with('/'), size: 3, mtime: None }))
+    }
+    fn list(&mut self, _: &str, _: usize) -> Result<Vec<lcc_plugins::sftp::SftpEntry>, String> {
+        Ok(Vec::new())
+    }
+    fn mkdir(&mut self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn rename(&mut self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn remove(&mut self, _: &str, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn upload(&mut self, from: &mut dyn std::io::Read, _: &str, _: bool, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        let mut buf = Vec::new();
+        from.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        tick(buf.len() as u64);
+        Ok(buf.len() as u64)
+    }
+    fn download(&mut self, _: &str, to: &mut dyn std::io::Write, _: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        to.write_all(b"abc").map_err(|e| e.to_string())?;
+        Ok(3)
+    }
+}
+
+impl lcc_plugins::HostApi for AnySftp {
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<serde_json::Value, String> {
+        Ok(if req.name == "pw" { json!("pw-value") } else { serde_json::Value::Null })
+    }
+    fn sftp_host_key(&mut self, _: &str, _: u16) -> Result<String, String> {
+        Ok(format!("SHA256:{}", "k".repeat(43)))
+    }
+    fn sftp_open(&mut self, t: &lcc_plugins::sftp::SftpTarget) -> Result<Box<dyn lcc_plugins::sftp::SftpConn>, lcc_plugins::sftp::SftpOpenError> {
+        if t.host.is_empty() || t.port == 0 {
+            return Err(lcc_plugins::sftp::SftpOpenError::Failed("unchecked target".into()));
+        }
+        Ok(Box::new(NullConn))
+    }
+    fn sftp_server(&mut self, name: &str) -> Result<lcc_plugins::sftp::SavedServer, String> {
+        if name != "studio" {
+            return Err("no such server".into());
+        }
+        Ok(lcc_plugins::sftp::SavedServer {
+            host: "files.example.org".into(),
+            port: 0,
+            user: "u".into(),
+            path: "/srv".into(),
+            pin: format!("SHA256:{}", "k".repeat(43)),
+            login: lcc_plugins::sftp::SftpLogin::Password("x".into()),
+        })
+    }
+}
+
+/// Hostile `sftp.*` requests (mutated servers, ports, users, secrets, key files, remote and local
+/// paths) are errors or reach the host checked, never a panic, and nothing is written outside the
+/// granted folder.
+#[test]
+fn hostile_sftp_requests_never_panic() {
+    let root = std::env::temp_dir().join(format!("lcc-plugins-robust-sftp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("a.txt"), b"abc").unwrap();
+    let r = root.display().to_string();
+    let a = root.join("a.txt").display().to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["sftp", "secrets"],
+        "permissions": {"sftp": ["*.example.org"], "secrets": true, "fs": [{"path": r, "write": true}]},
+        "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let s = json!({"host": "files.example.org", "port": 22, "user": "me", "passwordSecret": "pw", "path": "/up"});
+    let seeds: Vec<String> = [
+        json!({"method": "sftp.hostKey", "params": {"server": {"host": "files.example.org", "port": 2222}}}),
+        json!({"method": "sftp.stat", "params": {"server": s, "path": "/a/b"}}),
+        json!({"method": "sftp.list", "params": {"server": "studio", "path": "rel"}}),
+        json!({"method": "sftp.mkdir", "params": {"server": s, "path": "/a/b/c", "parents": true}}),
+        json!({"method": "sftp.rename", "params": {"server": s, "from": "/a", "to": "b"}}),
+        json!({"method": "sftp.remove", "params": {"server": s, "path": "/ab"}}),
+        json!({"method": "sftp.upload", "params": {"server": s, "from": a, "to": "/x.txt", "overwrite": true}}),
+        json!({"method": "sftp.download", "params": {"server": {"host": "a.example.org", "user": "u", "keyFile": a}, "from": "/xy", "to": root.join("b.txt").display().to_string()}}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect();
+    let seeds: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    let grant: Permissions = serde_json::from_value(json!({"sftp": ["*.example.org"], "secrets": true, "fs": [{"path": r, "write": true}],
+        "hostKeys": [format!("files.example.org:22 SHA256:{}", "k".repeat(43))]}))
+    .unwrap();
+    lcc_fuzzkit::run_json("plugins.sftp", &seeds, 300, |req| {
+        if req.len() > 4000 {
+            return;
+        }
+        let mut m = Manager::in_memory();
+        m.set_limits(limits());
+        if m.install_bytes_by_user(&forwarding(&manifest, req), Some(Permissions::default()), false).is_err() {
+            return;
+        }
+        // the user's own grant (a host key can't come through a command)
+        if m.set_grant_by_user("test.plugin", grant.clone()).is_err() {
+            return;
+        }
+        let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut AnySftp);
+    });
+    let parent = root.parent().unwrap();
+    let name = root.file_name().unwrap().to_string_lossy().into_owned();
+    let stray: Vec<String> = std::fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&name) && *n != name)
+        .collect();
+    assert!(stray.is_empty(), "{stray:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}

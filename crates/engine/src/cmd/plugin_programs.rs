@@ -164,6 +164,22 @@ impl HostApi for HookHost {
     fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
         self.0.write_dng(req)
     }
+
+    fn sftp_host_key(&mut self, host: &str, port: u16) -> Result<String, String> {
+        self.0.sftp_host_key(host, port)
+    }
+
+    fn sftp_open(
+        &mut self,
+        target: &lcc_plugins::sftp::SftpTarget,
+    ) -> Result<Box<dyn lcc_plugins::sftp::SftpConn>, lcc_plugins::sftp::SftpOpenError> {
+        self.0.sftp_open(target)
+    }
+
+    fn sftp_server(&mut self, name: &str) -> Result<lcc_plugins::sftp::SavedServer, String> {
+        self.reachable()?;
+        super::plugins::sftp_server_via(name, |m, p| self.0.ask_within(m, p, ANSWER_WAIT))
+    }
 }
 
 /// Runs `run` to its end on this thread for `program.run` ([`HostApi::run_program`]): started
