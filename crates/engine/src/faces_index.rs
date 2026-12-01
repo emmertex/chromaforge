@@ -737,6 +737,8 @@ pub(crate) struct FaceScanRun {
     pub min_score: f32,
     /// Recognition/gallery-only rebuild: only named face regions are embedded.
     pub named_only: bool,
+    /// Region keys to embed for a face-scoped pass; detection still operates on whole photos.
+    pub selected_regions: Option<HashSet<Key>>,
     /// The subset of `FacesState::in_flight` belonging to this request.
     pub in_flight: HashSet<lcc_catalog::PhotoId>,
     pub total: u64,
@@ -802,6 +804,8 @@ pub(crate) struct FacesState {
     /// What the named faces suggest for the library's unnamed faces, judged across the whole library rather than the
     /// page `faces.unnamed` lists (issue #1365).
     pub suggestions: crate::face_suggestions::Scan,
+    /// Cached catalog-wide unknown-face grouping.
+    pub clusters: crate::faces_cluster::Clusters,
 }
 
 impl FacesState {
@@ -828,6 +832,7 @@ impl FacesState {
         self.task = None;
         self.peak = 0;
         self.suggestions = Default::default();
+        self.clusters = Default::default();
         self.epoch = self.epoch.wrapping_add(1);
     }
 

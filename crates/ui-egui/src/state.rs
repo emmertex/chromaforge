@@ -1687,6 +1687,12 @@ pub struct UiState {
     pub unnamed_anchor: Option<usize>,
     #[serde(skip)]
     pub unnamed_focus: bool,
+    /// Similarity adjustment relative to the active recognition model, in hundredths.
+    #[serde(default)]
+    pub unnamed_cluster_offset: i32,
+    /// First catalog-order face on the current Unknown page.
+    #[serde(skip)]
+    pub unnamed_page_offset: usize,
     /// The "More" faces selected on a person's page (photo, region), the name being typed to assign them to, the face
     /// last clicked (Shift-click selects a range from it) and whether the name box should take the keyboard.
     #[serde(skip)]
@@ -2961,6 +2967,8 @@ impl Default for UiState {
             unnamed_name: String::new(),
             unnamed_anchor: None,
             unnamed_focus: false,
+            unnamed_cluster_offset: 0,
+            unnamed_page_offset: 0,
             person_selected: Default::default(),
             person_assign: String::new(),
             person_anchor: None,

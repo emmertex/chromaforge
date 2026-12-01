@@ -95,6 +95,14 @@ pub struct SuggestionDecision {
     pub decided: String,
 }
 
+/// A face excluded from automatic Unknown grouping until the user restores it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClusterExclusion {
+    pub photo: u64,
+    pub index: usize,
+    pub rect: lcc_geom::Rect,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PeopleStore {
     pub version: u32,
@@ -106,11 +114,14 @@ pub struct PeopleStore {
     /// `faces.suggestionDecisions` lists them newest first).
     #[serde(default)]
     pub decisions: Vec<SuggestionDecision>,
+    /// Explicitly split faces, tied to the face box so an edited region cannot inherit the decision.
+    #[serde(default)]
+    pub cluster_exclusions: Vec<ClusterExclusion>,
 }
 
 impl Default for PeopleStore {
     fn default() -> Self {
-        PeopleStore { version: 1, roles: Vec::new(), people: Vec::new(), decisions: Vec::new() }
+        PeopleStore { version: 1, roles: Vec::new(), people: Vec::new(), decisions: Vec::new(), cluster_exclusions: Vec::new() }
     }
 }
 
@@ -167,6 +178,12 @@ impl PeopleStore {
         }
         let mut s: PeopleStore = serde_json::from_slice(bytes).map_err(|e| format!("{FILE} is damaged: {e}"))?;
         s.roles.truncate(MAX_ROLES);
+        s.cluster_exclusions.truncate(MAX_DECISIONS);
+        s.cluster_exclusions.retain(|entry| {
+            entry.index < MAX_DECISION_INDEX && [entry.rect.x0, entry.rect.y0, entry.rect.x1, entry.rect.y1].iter().all(|v| v.is_finite())
+        });
+        s.cluster_exclusions.sort_by_key(|entry| (entry.photo, entry.index));
+        s.cluster_exclusions.dedup_by_key(|entry| (entry.photo, entry.index));
         let n = s.decisions.len();
         if n > MAX_DECISIONS {
             s.decisions.drain(..n - MAX_DECISIONS);
