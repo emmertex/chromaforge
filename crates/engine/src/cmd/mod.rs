@@ -128,6 +128,7 @@ pub mod plugins {
         _s: &mut crate::Session,
         files: Vec<String>,
         _mode: crate::import::HookMode,
+        _attended: bool,
         _cancel: &std::sync::atomic::AtomicBool,
         _skipped: &mut usize,
     ) -> HookedFiles {
