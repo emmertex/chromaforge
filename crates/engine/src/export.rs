@@ -1129,6 +1129,14 @@ fn whole(v: &serde_json::Value) -> Option<i64> {
 
 /// A `watermark` object as a [`Watermark`]; a legacy `inset` fills whichever of `insetX` and
 /// `insetY` is missing.
+/// A privacy switch read leniently: absent or null is `default`, a boolean is itself, anything else is on (FX-184).
+fn fail_closed_bool(v: Option<&serde_json::Value>, default: bool) -> bool {
+    match v {
+        None | Some(serde_json::Value::Null) => default,
+        Some(v) => v.as_bool().unwrap_or(true),
+    }
+}
+
 fn watermark_from_json(v: &serde_json::Value) -> serde_json::Result<Watermark> {
     let mut v = v.clone();
     if let Some(o) = v.as_object_mut()
@@ -1462,8 +1470,9 @@ impl ExportOptions {
     /// `dontEnlarge` (default true).
     ///
     /// Lenient: anything unknown or unreadable falls back to the default, which suits stored
-    /// prefs and dialog prefill. A command that is about to export uses
-    /// [`ExportOptions::from_params`], which validates first.
+    /// prefs and dialog prefill, except the privacy keys (`metadata`, `removeLocation`,
+    /// `removePersonInfo`), which fall back to embedding nothing and removing. A command that is
+    /// about to export uses [`ExportOptions::from_params`], which validates first.
     pub fn from_json(p: &serde_json::Value) -> Self {
         use serde_json::Value;
         let d = Self::default();
@@ -1497,9 +1506,15 @@ impl ExportOptions {
             conflict: s("conflict").and_then(Conflict::parse).unwrap_or(d.conflict),
             tiff_compression: s("tiffCompression").and_then(tiff_compression).unwrap_or(d.tiff_compression),
             dng_compression: enm(p, "dngCompression").unwrap_or(d.dng_compression),
-            metadata: s("metadata").and_then(MetadataPolicy::parse).unwrap_or(d.metadata),
-            remove_location: p.get("removeLocation").and_then(Value::as_bool).unwrap_or(d.remove_location),
-            remove_person_info: p.get("removePersonInfo").and_then(Value::as_bool).unwrap_or(d.remove_person_info),
+            // the privacy keys fail closed: a value that is there but can't be read (a newer build's, one edited by
+            // hand) embeds nothing and removes, rather than falling back to everything (FX-184); absent or null
+            // keeps the default
+            metadata: match p.get("metadata").filter(|v| !v.is_null()) {
+                None => d.metadata,
+                Some(v) => v.as_str().and_then(MetadataPolicy::parse).unwrap_or(MetadataPolicy::None),
+            },
+            remove_location: fail_closed_bool(p.get("removeLocation"), d.remove_location),
+            remove_person_info: fail_closed_bool(p.get("removePersonInfo"), d.remove_person_info),
             watermark: match p.get("watermark") {
                 Some(Value::String(t)) => Some(Watermark { text: t.clone(), ..Default::default() }),
                 Some(v @ Value::Object(_)) => watermark_from_json(v).ok(),
@@ -2571,6 +2586,11 @@ enum Work {
         size: (usize, usize),
         /// The photo's camera-profile choice (`profile.camera`): a DNG carries the colour the photo renders with.
         camera: String,
+        /// The options it was prepared with, to take the privacy decisions again when a waiting export starts
+        /// ([`PreparedExport::refresh_privacy`]).
+        opts: Box<ExportOptions>,
+        /// Why it can no longer be written (set by [`PreparedExport::refresh_privacy`]): reported when it runs.
+        refusal: Option<String>,
     },
 }
 
@@ -2694,11 +2714,8 @@ fn prepare_as(
         };
         // a movie's location can sit in places no reader here checks in full (QuickTime and
         // Matroska tags, a camera's GPS track): its file is never copied when it must not carry one
-        if p.video.is_some() && (removes_location(p, &session.catalog, o) || p.meta.gps_removed.is_some()) {
-            return Err(format!(
-                "{}: can't remove the location from a video clip's original file; export it in another format instead, which writes a new movie",
-                p.file_name
-            ));
+        if let Some(why) = video_location_refusal(p, &session.catalog, o) {
+            return Err(why);
         }
         let dng = (o.format == ExportFormat::Dng).then_some(o.dng_compression);
         // the file's bytes; a DNG also decodes the raw data (16-bit samples) and writes it again
@@ -2720,10 +2737,24 @@ fn prepare_as(
             private_places: session.catalog.saved_locations().filter(|l| l.private).cloned().collect(),
             label: p.file_name.clone(),
             size: (p.width as usize, p.height as usize),
+            opts: Box::new(o.clone()),
+            refusal: None,
         };
         (work, weight)
     };
     Ok(PreparedExport { photo: id, file_name, source_dir, work, guard, weight, mix: export_mix(), gpu: export_gpu(), want_hdr: true })
+}
+
+/// Why video clip `p`'s original file can't be copied under `o`: a movie's location can sit in places no reader here
+/// checks in full (QuickTime and Matroska tags, a camera's GPS track), so its file is never copied when it must not
+/// carry one.
+fn video_location_refusal(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> Option<String> {
+    (p.video.is_some() && (removes_location(p, catalog, o) || p.meta.gps_removed.is_some())).then(|| {
+        format!(
+            "{}: can't remove the location from a video clip's original file; export it in another format instead, which writes a new movie",
+            p.file_name
+        )
+    })
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -2997,6 +3028,26 @@ impl PreparedExport {
         self.guard = guard;
     }
 
+    /// Take the privacy decisions again from the library as it is now (FX-243): an export that waited its turn
+    /// writes what the library says when it starts, not when it was queued. A location marked private, a position
+    /// cleared, or a keyword set not to export meanwhile stays out: a render's metadata, and an Original's or DNG's
+    /// packet, location removal, cleared position and private places, are made again. A photo no longer in the
+    /// library keeps what it was prepared with.
+    pub fn refresh_privacy(&mut self, session: &crate::Session) {
+        let Some(p) = session.catalog.photo(self.photo) else { return };
+        match &mut self.work {
+            Work::Render(r) => r.meta = export_metadata(p, &session.catalog, &r.opts),
+            Work::Video(_) => {}
+            Work::File { packet, remove_location, gps_cleared, private_places, opts, refusal, .. } => {
+                *packet = crate::sidecar::export_packet(p, &session.catalog, opts);
+                *remove_location = removes_location(p, &session.catalog, opts);
+                *gps_cleared = p.meta.gps_removed.is_some();
+                *private_places = session.catalog.saved_locations().filter(|l| l.private).cloned().collect();
+                *refusal = video_location_refusal(p, &session.catalog, opts);
+            }
+        }
+    }
+
     /// Whether this item and `other` check what they write against the same snapshot of the library's originals.
     #[cfg(test)]
     pub(crate) fn shares_guard(&self, other: &Self) -> bool {
@@ -3097,7 +3148,25 @@ impl PreparedExport {
                 })
             }
 
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, gps_cleared, private_places, camera } => {
+            Work::File {
+                path,
+                read,
+                packet,
+                dng,
+                quality,
+                lossy_edge,
+                label,
+                size,
+                remove_location,
+                gps_cleared,
+                private_places,
+                camera,
+                refusal,
+                ..
+            } => {
+                if let Some(why) = refusal {
+                    return Err(why);
+                }
                 let bytes = match &read {
                     Some(r) => r(&path)?,
                     None => read_source_file(&path, &check)?,
@@ -3248,6 +3317,10 @@ pub struct Destination {
     /// `None` for a sink with no folder of its own (the browser's downloads, measurements):
     /// the batch's own writer then writes every file.
     pub write_new: Option<NewFileWrite>,
+    /// Missing originals this export writes again on purpose: Edit In restoring its own `-Edit` copy whose file is
+    /// gone, which the import then relinks. The originals guard lets exactly these paths through (FX-185 refuses any
+    /// other missing original's path). Empty for every other export.
+    pub restores: Vec<String>,
 }
 
 /// Writes a new file ([`write_file_new`]): `Ok(false)` when the name is taken.
@@ -3257,7 +3330,7 @@ impl Destination {
     /// A destination on this computer's disk: folder `dir`, or the file `exact`, with
     /// [`write_file_new`] for the files that must be new.
     pub fn on_disk(dir: String, exact: Option<String>) -> Self {
-        Destination { dir, exact, write_new: Some(write_file_new) }
+        Destination { dir, exact, write_new: Some(write_file_new), restores: Vec::new() }
     }
 }
 
@@ -3499,6 +3572,19 @@ fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     if durable { write_atomic(p, bytes) } else { write_atomic_nosync(p, bytes) }.map_err(|e| format!("{path}: {e}"))
+}
+
+/// Whether the folder of the exported file `main` holds another file of its stem (any case, not an `.xmp`): `IMG_1.NEF`
+/// beside `IMG_1.jpg`. A folder that can't be listed (not a local one) answers no.
+fn another_file_of_its_stem(main: &str) -> bool {
+    let (folder, stem, _) = split_file_name(main);
+    let own = &main[folder.len()..];
+    let Ok(listing) = std::fs::read_dir(if folder.is_empty() { "." } else { folder }) else { return false };
+    listing.flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        let (_, their_stem, ext) = split_file_name(&name);
+        their_stem.eq_ignore_ascii_case(stem) && !name.eq_ignore_ascii_case(own) && !ext.is_some_and(|x| x.eq_ignore_ascii_case("xmp"))
+    })
 }
 
 /// The path of the sidecar with extension `ext` of the exported file `main`.
@@ -4323,12 +4409,26 @@ impl<'a> Placer<'a> {
         // names found taken only when this photo was written to them (a file that appeared after
         // `exists` looked): never replaced under Unique and Skip, see `write_new` below
         let appeared = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
-        let busy = |main: &str| group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p));
-        let unique = || {
+        // (a name the guard would refuse, a missing original's or its sidecar's, is taken too: FX-185)
+        // a missing original this export restores on purpose is not the guard's (Destination::restores)
+        let restores = &self.to.restores;
+        let claimed = |p: &str| !restores.iter().any(|r| r == p) && guard.claims(std::path::Path::new(p));
+        let busy = |main: &str| group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p) || claimed(p));
+        // the first of `stem-2`, `stem-3`… that `ok` accepts
+        let next_name = |ok: &dyn Fn(&str) -> bool| {
             // keep the requested folder and basename, split as the sidecars' names are
             let (folder, stem, ext) = split_file_name(&requested);
             let name = |n: usize| ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
-            (2..1_000_000).map(name).find(|p| !busy(p)).ok_or_else(|| format!("{requested}: no free file name"))
+            (2..1_000_000).map(name).find(|p| ok(p)).ok_or_else(|| format!("{requested}: no free file name"))
+        };
+        let unique = || next_name(&|p| !busy(p));
+        // Overwrite replaces an earlier export: a sidecar name that is there while the file it goes with isn't, beside
+        // another file of that stem (another program's `IMG_1.NEF` and its `IMG_1.xmp`), is that file's sidecar, which
+        // an earlier export of this one would not have left, so it is not Overwrite's to replace (FX-183). A sidecar
+        // with no file of its stem beside it is replaced, as asked (issue #93).
+        let replaceable = |main: &str| {
+            let theirs = !exists(main) && group(main).iter().skip(1).any(|p| exists(p)) && another_file_of_its_stem(main);
+            !theirs && !group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || guard.claims(std::path::Path::new(p)))
         };
         let path = if let Err(err) = refused {
             Err(err)
@@ -4339,6 +4439,9 @@ impl<'a> Placer<'a> {
                 // Overwrite replaces files from earlier runs, never another photo of this
                 // same batch: a name already written by this batch gets the next free one
                 Conflict::Overwrite if group(&requested).iter().any(|p| taken.contains(p)) => unique(),
+                Conflict::Overwrite if !replaceable(&requested) && !group(&requested).iter().any(|p| guard.claims(std::path::Path::new(p))) => {
+                    next_name(&replaceable)
+                }
                 Conflict::Overwrite => Ok(requested.clone()),
                 Conflict::Skip => {
                     self.out.push(json!({"photo": photo.0, "skipped": requested}));
@@ -4359,7 +4462,9 @@ impl<'a> Placer<'a> {
                 // never over an original, whatever the conflict policy or the exact path said
                 // (rechecked for the selected main file too: collision probes can outlive its early validation)
                 for f in &files {
-                    guard.check(std::path::Path::new(f))?;
+                    if !(restores.contains(f) && !exists(f)) {
+                        guard.check(std::path::Path::new(f))?;
+                    }
                 }
                 let Some(write_new) = write_new else {
                     match &e.video_file {
