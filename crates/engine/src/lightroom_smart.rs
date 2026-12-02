@@ -273,11 +273,26 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
             };
             choice("label", op, label.ok_or_else(unsupported)?).ok_or_else(unsupported)
         }
-        // Has Edits: the user changed the settings. Has Adjustments (settings that differ from the
-        // camera default) has no equal here yet and stays static.
-        "edit" | "cropped" | "hasGPSData" | "flashFired" | "proxyStatus" | "snapshots" => {
+        // Has Edits: the user changed the settings. Has Adjustments: they differ from the camera default.
+        // Is Proof and Device Depth have no field (nothing is stored per photo) and stay static.
+        "edit"
+        | "hasAdjustments"
+        | "profileCorrections"
+        | "removeChromaticAberration"
+        | "hasPointColor"
+        | "hdrEditMode"
+        | "cropped"
+        | "hasGPSData"
+        | "flashFired"
+        | "proxyStatus"
+        | "snapshots" => {
             let target = match name {
                 "edit" => "edited",
+                "hasAdjustments" => "hasAdjustments",
+                "profileCorrections" => "lensCorrections",
+                "removeChromaticAberration" => "removeCa",
+                "hasPointColor" => "hasPointColor",
+                "hdrEditMode" => "hdrEdit",
                 "cropped" => "cropped",
                 "hasGPSData" => "hasGps",
                 "proxyStatus" => "smartPreview",
@@ -286,6 +301,10 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
             };
             let yes = yes_no(op, value).ok_or_else(unsupported)?;
             Ok(field(target, "is", json!(yes)))
+        }
+        "developPreset" => {
+            let id = value.and_then(Lua::str).filter(|v| ["default", "specified", "custom"].contains(v)).ok_or_else(unsupported)?;
+            choice("developPreset", op, id).ok_or_else(unsupported)
         }
         "treatment" => {
             let id = match value.and_then(Lua::str) {
@@ -586,7 +605,10 @@ mod tests {
             (r#"criteria = "cropped", operation = "isTrue", value = true"#, Some(("cropped", "is", json!(true)))),
             (r#"criteria = "cropped", operation = "isFalse", value = true"#, Some(("cropped", "is", json!(false)))),
             (r#"criteria = "edit", operation = "isTrue", value = true"#, Some(("edited", "is", json!(true)))),
-            (r#"criteria = "hasAdjustments", operation = "isTrue", value = true"#, None),
+            (r#"criteria = "hasAdjustments", operation = "isTrue", value = true"#, Some(("hasAdjustments", "is", json!(true)))),
+            (r#"criteria = "developPreset", operation = "!=", value = "custom""#, Some(("developPreset", "isNot", json!("custom")))),
+            (r#"criteria = "developPreset", operation = "==", value = "other""#, None),
+            (r#"criteria = "isProofCopy", operation = "isTrue", value = true"#, None),
             (r#"criteria = "treatment", operation = "==", value = "grayscale""#, Some(("treatment", "is", json!("monochrome")))),
             (r#"criteria = "treatment", operation = "!=", value = "grayscale""#, Some(("treatment", "isNot", json!("monochrome")))),
             (r#"criteria = "treatment", operation = "==", value = "sepia""#, None),
