@@ -873,7 +873,10 @@ fn exif_ifd0(meta: &Metadata) -> lcc_tiff::IfdBuilder {
         }
     }
     ifd0.set_child(t::EXIF_IFD, ex);
-    if let Some(g) = meta.gps {
+    // A position the reader would refuse (a coordinate that is not a number or is off the globe) is not written at all,
+    // rather than as a block of saturated garbage; a non-finite altitude is left out of an otherwise good block.
+    if let Some(g) = meta.gps.filter(|g| g.latitude.is_finite() && g.longitude.is_finite() && g.latitude.abs() <= 90.0 && g.longitude.abs() <= 180.0)
+    {
         let dms = |v: f64| {
             let v = v.abs();
             let d = v.floor();
@@ -887,7 +890,7 @@ fn exif_ifd0(meta: &Metadata) -> lcc_tiff::IfdBuilder {
         gps.set(t::GPS_LATITUDE, dms(g.latitude));
         gps.set(t::GPS_LONGITUDE_REF, Value::Ascii(if g.longitude < 0.0 { "W" } else { "E" }.into()));
         gps.set(t::GPS_LONGITUDE, dms(g.longitude));
-        if let Some(a) = g.altitude {
+        if let Some(a) = g.altitude.filter(|a| a.is_finite()) {
             gps.set(t::GPS_ALTITUDE_REF, Value::Byte(vec![u8::from(a < 0.0)]));
             gps.set(t::GPS_ALTITUDE, Value::Rational(vec![rational(a.abs())]));
         }
@@ -921,6 +924,42 @@ mod write_tests {
         let m = Metadata { copyright: Some("C".into()), ..Default::default() };
         let ok = write_exif(&m).unwrap();
         assert_eq!(read_exif(&ok).copyright.as_deref(), Some("C"));
+    }
+
+    /// A position the reader refuses (not a number, or off the globe) is not written: no GPS block at all, never a block of
+    /// saturated garbage. The edges of the globe are kept; one step past them is dropped; a non-finite altitude loses
+    /// only the altitude.
+    #[test]
+    fn gps_that_is_not_a_position_is_not_written() {
+        let gps = |latitude: f64, longitude: f64, altitude: Option<f64>| Metadata {
+            gps: Some(Gps { latitude, longitude, altitude }),
+            ..Default::default()
+        };
+        let back = |m: &Metadata| read_exif(&write_exif(m).unwrap()).gps;
+        for (lat, lon) in [(90.0, 180.0), (-90.0, -180.0), (0.0, 0.0), (-0.0, 0.0)] {
+            let g = back(&gps(lat, lon, None)).unwrap_or_else(|| panic!("{lat}, {lon} is a position"));
+            assert!((g.latitude - lat).abs() < 1e-6 && (g.longitude - lon).abs() < 1e-6, "{lat}, {lon} -> {g:?}");
+        }
+        for (lat, lon) in [
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+            (f64::INFINITY, 0.0),
+            (0.0, f64::NEG_INFINITY),
+            (90.000_001, 0.0),
+            (-90.000_001, 0.0),
+            (0.0, 180.000_001),
+            (0.0, -180.000_001),
+            (1e300, 1e300),
+            (f64::MAX, f64::MIN),
+        ] {
+            assert_eq!(back(&gps(lat, lon, Some(10.0))), None, "{lat}, {lon}");
+        }
+        for alt in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let g = back(&gps(10.0, 20.0, Some(alt))).unwrap();
+            assert_eq!(g.altitude, None, "{alt}");
+        }
+        assert_eq!(back(&gps(10.0, 20.0, Some(-12.5))).unwrap().altitude, Some(-12.5));
+        assert!(back(&gps(10.0, 20.0, Some(f64::MAX))).is_some());
     }
 
     #[test]
