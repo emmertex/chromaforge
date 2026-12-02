@@ -159,9 +159,10 @@ pub fn encode_jpeg(img: &EncodeImage, quality: u8, subsampling: ChromaSubsamplin
 pub fn encode_png(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     let n = img.width as usize * img.height as usize * img.channels as usize;
-    let (bytes, depth): (Vec<u8>, png::BitDepth) = match img.samples {
-        Samples::U8(s) => (s[..n].to_vec(), png::BitDepth::Eight),
-        Samples::U16(s) => (s[..n].iter().flat_map(|v| v.to_be_bytes()).collect(), png::BitDepth::Sixteen),
+    // (8-bit samples are written as they are: no copy of the image)
+    let (bytes, depth): (std::borrow::Cow<[u8]>, png::BitDepth) = match img.samples {
+        Samples::U8(s) => (std::borrow::Cow::Borrowed(&s[..n]), png::BitDepth::Eight),
+        Samples::U16(s) => (s[..n].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>().into(), png::BitDepth::Sixteen),
         Samples::F32(_) => return Err(Error::Encode("PNG needs 8- or 16-bit samples".into())),
     };
     let mut info = png::Info::with_size(img.width, img.height);
@@ -405,20 +406,26 @@ pub fn encode_webp_lossy(img: &EncodeImage, quality: u8, meta: &EncodeMeta) -> R
     let n = img.width as usize * img.height as usize;
     let ch = img.channels as usize;
     let alpha = ch == 2 || ch == 4;
-    let px: Vec<u8> = s
-        .chunks_exact(ch.max(1))
-        .take(n)
-        .flat_map(|c| match *c {
-            [g] => [g, g, g, 255],
-            [g, a] => [g, g, g, a],
-            [r, g, b] => [r, g, b, 255],
-            [r, g, b, a, ..] => [r, g, b, a],
-            _ => [0, 0, 0, 255],
-        })
-        .enumerate()
-        .filter(|(i, _)| alpha || i % 4 != 3)
-        .map(|(_, v)| v)
-        .collect();
+    // RGB and RGBA samples are what libwebp reads, so they are handed over as they are (no copy of the image); grey is
+    // widened to RGB(A)
+    let px: std::borrow::Cow<[u8]> = match (ch, s.get(..n * ch)) {
+        (3 | 4, Some(whole)) => std::borrow::Cow::Borrowed(whole),
+        _ => s
+            .chunks_exact(ch.max(1))
+            .take(n)
+            .flat_map(|c| match *c {
+                [g] => [g, g, g, 255],
+                [g, a] => [g, g, g, a],
+                [r, g, b] => [r, g, b, 255],
+                [r, g, b, a, ..] => [r, g, b, a],
+                _ => [0, 0, 0, 255],
+            })
+            .enumerate()
+            .filter(|(i, _)| alpha || i % 4 != 3)
+            .map(|(_, v)| v)
+            .collect::<Vec<u8>>()
+            .into(),
+    };
     if px.len() != n * if alpha { 4 } else { 3 } {
         return Err(Error::Encode("WebP: fewer samples than the image needs".into()));
     }
