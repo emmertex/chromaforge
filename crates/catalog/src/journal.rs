@@ -337,6 +337,7 @@ pub fn decode_record(line: &str) -> Option<(u64, Op)> {
 /// A log line's record as `Journal::open` reads it: the record itself, or the one that retried a failed append after the torn
 /// fragment on the same line (`resync`); `last` is the number of the last record read. For the readers that follow a log
 /// without opening the library.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
 pub(crate) fn decode_line_or_resync(line: &[u8], last: u64) -> Option<(u64, Op)> {
     std::str::from_utf8(line).ok().and_then(|l| decode_record(l.trim_end_matches('\r'))).or_else(|| resync(line, last).map(|(_, record)| record))
 }
@@ -1034,7 +1035,14 @@ impl Journal {
         let Some(log) = self.store.read(LOG).ok().flatten() else { return false };
         let seq = self.seq;
         // (the baseline the proof starts from is the store this session loaded or wrote: a store replaced under it is not that)
-        self.db.as_ref().is_some_and(|db| db.is_as_left() && db.log_carries_every_change(&log, seq, catalog))
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.db.as_ref().is_some_and(|db| db.is_as_left() && db.log_carries_every_change(&log, seq, catalog));
+        // (the web build keeps no v4 store, so there is nothing to prove against: the close checkpoints, as it always did)
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (&log, seq, catalog);
+            return false;
+        }
     }
 
     /// Compact like [`Journal::snapshot`], but write the snapshot on a worker thread from a copy

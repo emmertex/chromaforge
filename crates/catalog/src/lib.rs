@@ -1737,6 +1737,7 @@ impl Catalog {
 
     /// [`Catalog::repair`] without the History trim: what a catalog read only to be imported from needs to hold together
     /// (nothing is written back to it, and the photos' own History is theirs to keep).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
     pub(crate) fn repair_structure(&mut self) -> Vec<String> {
         self.repair_inner(false).into_iter().map(|n| n.message).collect()
     }
