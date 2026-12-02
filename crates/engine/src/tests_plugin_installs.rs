@@ -729,7 +729,7 @@ fn the_update_commands_check_ask_and_install() {
     s.execute("plugin.setUpdateCheck", &json!({"id": id, "on": true})).unwrap();
     let check_lines = || {
         let g = crate::cmd::plugins::manager();
-        g.as_ref().unwrap().get(id).unwrap().log.iter().filter(|l| l.starts_with("update check:")).count()
+        g.as_ref().unwrap().get(id).unwrap().log.iter().filter(|l| l.text.starts_with("update check:")).count()
     };
     let before = check_lines();
     let checked = s.execute("plugin.checkUpdates", &json!({"due": true})).unwrap();

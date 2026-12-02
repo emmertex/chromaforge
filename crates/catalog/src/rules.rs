@@ -55,6 +55,100 @@ pub enum Kind {
     Bool,
 }
 
+/// The AI edits a photo's own settings can carry ([`ai_edits`]).
+pub const AI_EDITS: &[(&str, &str)] = &[("denoise", "Denoise"), ("generativeFill", "Generative Fill"), ("none", "None")];
+
+/// The mask types a photo can have ([`mask_types`]).
+pub const MASK_TYPES: &[(&str, &str)] = &[
+    ("subject", "Subject"),
+    ("sky", "Sky"),
+    ("background", "Background"),
+    ("people", "People"),
+    ("landscape", "Landscape"),
+    ("object", "Object"),
+    ("prompt", "Prompt"),
+    ("concept", "Remembered Object"),
+    ("brush", "Brush"),
+    ("linear", "Linear Gradient"),
+    ("radial", "Radial Gradient"),
+    ("colorRange", "Color Range"),
+    ("luminanceRange", "Luminance Range"),
+    ("depthRange", "Depth Range"),
+    ("none", "None"),
+];
+
+/// The modes of a photo's retouch spots ([`remove_modes`]).
+pub const REMOVE_MODES: &[(&str, &str)] = &[
+    ("remove", "Remove"),
+    ("heal", "Heal"),
+    ("clone", "Clone"),
+    ("fill", "Content-Aware Fill"),
+    ("flat", "Even Out"),
+    ("generate", "Generative"),
+    ("none", "None"),
+];
+
+/// The AI edits in a photo's settings: a denoise that is on, and a generative fill whose patches were made. Raw Details
+/// and Super Resolution make a separate file and mark nothing here.
+pub fn ai_edits(p: &Photo) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if p.develop.enhance.denoise_enabled() {
+        out.push("denoise");
+    }
+    if p.develop.spots.iter().any(|s| s.mode == lcc_develop::SpotMode::Generate && s.generated.is_some()) {
+        out.push("generativeFill");
+    }
+    out
+}
+
+/// The kinds of mask a photo has, each once.
+pub fn mask_types(p: &Photo) -> Vec<&'static str> {
+    use lcc_develop::MaskShape as S;
+    let mut out: Vec<&'static str> = Vec::new();
+    for c in p.develop.masks.iter().flat_map(|m| m.components.iter()) {
+        let t = match c.shape {
+            S::Subject => "subject",
+            S::Sky => "sky",
+            S::Background => "background",
+            S::People { .. } => "people",
+            S::Landscape { .. } => "landscape",
+            S::Object { .. } => "object",
+            S::Prompt { .. } => "prompt",
+            S::Concept { .. } => "concept",
+            S::Brush { .. } => "brush",
+            S::Linear { .. } => "linear",
+            S::Radial { .. } => "radial",
+            S::ColorRange { .. } => "colorRange",
+            S::LuminanceRange { .. } => "luminanceRange",
+            S::DepthRange { .. } => "depthRange",
+        };
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// The modes of a photo's retouch spots, each once.
+pub fn remove_modes(p: &Photo) -> Vec<&'static str> {
+    use lcc_develop::SpotMode as M;
+    let mut out: Vec<&'static str> = Vec::new();
+    for s in &p.develop.spots {
+        let m = match s.mode {
+            M::Remove => "remove",
+            M::Heal => "heal",
+            M::Clone => "clone",
+            M::Fill => "fill",
+            M::Flat => "flat",
+            M::Generate => "generate",
+        };
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// The fields rules can test: (id, label, kind), in field-menu order ([`TOP_LEVEL_FIELDS`], then
 /// each of [`FIELD_GROUPS`]).
 pub const FIELDS: &[(&str, &str, Kind)] = &[
@@ -72,6 +166,8 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("copyName", "Copy Name", Kind::Text),
     ("stacked", "In a Stack", Kind::Bool),
     ("immich", "Immich", Kind::Choice(&[("linked", "Linked"), ("probable", "Probably Linked"), ("notLinked", "Not Linked")])),
+    ("publishedVia", "Published Via", Kind::Text),
+    ("publishCollection", "Publish Collection", Kind::Text),
     // File
     ("fileName", "Filename", Kind::Text),
     ("extension", "File Extension", Kind::Text),
@@ -86,6 +182,7 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("captureDate", "Capture Date", Kind::Date),
     ("importDate", "Import Date", Kind::Date),
     ("editDate", "Edit Date", Kind::Date),
+    ("lastExported", "Last Exported", Kind::Date),
     ("captureMonth", "Capture Month", Kind::Number),
     ("captureDay", "Capture Day", Kind::Number),
     // Keywords & People
@@ -98,6 +195,10 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("title", "Title", Kind::Text),
     ("caption", "Caption", Kind::Text),
     ("altText", "Alt Text", Kind::Text),
+    ("extendedDescription", "Extended Description", Kind::Text),
+    ("labelText", "Label Text", Kind::Text),
+    ("iptcText", "Any Searchable IPTC", Kind::Text),
+    ("exifText", "Any Searchable EXIF", Kind::Text),
     ("creator", "Creator", Kind::Text),
     ("copyright", "Copyright", Kind::Text),
     ("usageTerms", "Rights Usage Terms", Kind::Text),
@@ -133,7 +234,20 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("megapixels", "Megapixels", Kind::Number),
     // Develop
     ("edited", "Has Edits", Kind::Bool),
+    ("hasAdjustments", "Has Adjustments", Kind::Bool),
+    ("developPreset", "Develop Preset", Kind::Choice(&[("default", "Default"), ("specified", "Specified"), ("custom", "Custom")])),
+    ("lensCorrections", "Lens Profile Corrections", Kind::Bool),
+    ("removeCa", "Remove Chromatic Aberration", Kind::Bool),
+    ("hasPointColor", "Has Point Color", Kind::Bool),
+    ("hdrEdit", "HDR Edit Mode", Kind::Bool),
+    ("hasAi", "Has AI", Kind::Bool),
+    ("hasGenAi", "Has Generative AI", Kind::Bool),
+    ("aiEdit", "AI Edit", Kind::Choice(AI_EDITS)),
+    ("maskType", "Masking", Kind::Choice(MASK_TYPES)),
+    ("manualRemove", "Manual Remove", Kind::Choice(REMOVE_MODES)),
     ("cropped", "Cropped", Kind::Bool),
+    ("hasSnapshots", "Has Snapshots", Kind::Bool),
+    ("smartPreview", "Has Smart Preview", Kind::Bool),
     ("treatment", "Treatment", Kind::Choice(&[("color", "In Color"), ("monochrome", "Black & White")])),
     ("processVersion", "Process Version", Kind::Number),
     ("vignettingReference", "Vignetting Reference", Kind::Choice(&[("reference", "Reference"), ("none", "Not a Reference")])),
@@ -160,15 +274,52 @@ pub const TOP_LEVEL_FIELDS: &[&str] = &["rating", "flag", "label", "text"];
 /// The field menu's submenus: (label, fields), in order. Every field of [`FIELDS`] is either here
 /// once or in [`TOP_LEVEL_FIELDS`].
 pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
-    ("Source", &["album", "virtualCopy", "copyName", "stacked", "immich"]),
+    ("Source", &["album", "virtualCopy", "copyName", "stacked", "immich", "publishedVia", "publishCollection"]),
     ("File", &["fileName", "extension", "filePath", "folder", "kind", "format", "duration", "fileSize", "sameContent"]),
-    ("Date", &["captureDate", "importDate", "editDate", "captureMonth", "captureDay"]),
+    ("Date", &["captureDate", "importDate", "editDate", "lastExported", "captureMonth", "captureDay"]),
     ("Keywords & People", &["keywords", "keywordCount", "person", "personCount", "faceCount"]),
-    ("Description", &["title", "caption", "altText", "creator", "copyright", "usageTerms", "copyrightStatus"]),
+    (
+        "Description",
+        &[
+            "title",
+            "caption",
+            "altText",
+            "extendedDescription",
+            "labelText",
+            "iptcText",
+            "exifText",
+            "creator",
+            "copyright",
+            "usageTerms",
+            "copyrightStatus",
+        ],
+    ),
     ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso", "flash", "exposureBias", "cameraSerial"]),
     ("Location", &["location", "sublocation", "city", "state", "country", "countryCode", "hasGps"]),
     ("Size", &["longEdge", "shortEdge", "width", "height", "aspect", "megapixels"]),
-    ("Develop", &["edited", "cropped", "treatment", "processVersion", "vignettingReference"]),
+    (
+        "Develop",
+        &[
+            "edited",
+            "hasAdjustments",
+            "developPreset",
+            "lensCorrections",
+            "removeCa",
+            "hasPointColor",
+            "hdrEdit",
+            "hasAi",
+            "hasGenAi",
+            "aiEdit",
+            "maskType",
+            "manualRemove",
+            "cropped",
+            "hasSnapshots",
+            "smartPreview",
+            "treatment",
+            "processVersion",
+            "vignettingReference",
+        ],
+    ),
     ("Assisted Culling", &["sharpness", "bestOfGroup", "clipped", "eyesOpen", "aesthetic", "cullScore", "suggestedStars"]),
     ("Image Quality", &["qualityScore", "qualitySharpness", "qualityNoise", "qualityExposure", "qualityCompression", "qualityVerdict"]),
 ];
@@ -839,6 +990,37 @@ pub(crate) fn rule_text_of(p: &Photo) -> String {
     .to_lowercase()
 }
 
+/// The IPTC fields of `p` joined, for Any Searchable IPTC.
+fn iptc_text_of(p: &Photo) -> String {
+    let m = &p.meta;
+    [
+        m.title.as_str(),
+        &m.caption,
+        &m.headline,
+        &m.extended_description,
+        &m.alt_text,
+        &m.creator,
+        &m.copyright,
+        &m.usage_terms,
+        &m.location,
+        &m.city,
+        &m.state,
+        &m.country,
+        &m.country_code,
+        &m.category,
+        &m.supplemental_categories.join(" "),
+        &m.subject_code.join(" "),
+        &m.keywords.join(" "),
+    ]
+    .join(" ")
+}
+
+/// The EXIF fields of `p` joined, for Any Searchable EXIF.
+fn exif_text_of(p: &Photo) -> String {
+    let m = &p.meta;
+    [m.camera.as_str(), &m.lens, &m.camera_serial].join(" ")
+}
+
 fn text_op(op: &str, have: &str, want: &str) -> bool {
     text_op_lowered(op, &have.trim().to_lowercase(), want)
 }
@@ -867,6 +1049,31 @@ fn names_op<S: AsRef<str>>(op: &str, names: &[S], want: &str) -> bool {
         "isNotEmpty" => names.clone().any(|n| !n.trim().is_empty()),
         "notContains" => !names.clone().any(|n| text_op("contains", n, want)),
         _ => names.clone().any(|n| text_op(op, n, want) || (op == "is" && n.to_lowercase().split('|').any(|part| part.trim() == want))),
+    }
+}
+
+/// The names of the publish services and of the published collections `id` has a publish link in (the link, not
+/// the collection's membership now, decides). A service the engine never named, or a collection that is gone,
+/// has no name to match.
+fn publish_link_names(cat: &Catalog, id: crate::PhotoId) -> (Vec<String>, Vec<String>) {
+    let (mut services, mut collections) = (Vec::new(), Vec::new());
+    for l in cat.remote_of(id).filter(|l| l.service == crate::remote::PUBLISH_SERVICE) {
+        let Some((service, album)) = l.account_id.split_once('/') else { continue };
+        if let Some(n) = cat.publish_service_name(service) {
+            services.push(n.to_string());
+        }
+        if let Some(a) = album.parse::<u64>().ok().and_then(|a| cat.album(crate::AlbumId(a))) {
+            collections.push(a.name.clone());
+        }
+    }
+    (services, collections)
+}
+
+/// A text operator over the names of all of a photo's links: `isNot` is the opposite of `is`, not "some link isn't".
+fn text_of_links(op: &str, names: &[String], want: &str) -> bool {
+    match op {
+        "isNot" => !names_op("is", names, want),
+        _ => names_op(op, names, want),
     }
 }
 
@@ -989,6 +1196,12 @@ fn capture_part(p: &Photo, at: std::ops::Range<usize>) -> Option<f64> {
     captured.get(at).and_then(|n| n.parse::<u8>().ok()).filter(|n| *n > 0).map(f64::from)
 }
 
+/// Whether `have` holds the choice `want` (any case) for `is`, or lacks it for `isNot`; `none` is an empty list.
+fn member(have: &[&str], want: &str, op: &str) -> bool {
+    let has = if want.eq_ignore_ascii_case("none") { have.is_empty() } else { have.iter().any(|h| h.eq_ignore_ascii_case(want)) };
+    has == (op == "is")
+}
+
 fn date_op(op: &str, have: Option<&str>, value: &Value) -> bool {
     if op == "isEmpty" {
         return have.is_none_or(str::is_empty);
@@ -1052,6 +1265,25 @@ impl Rule {
             }
             "kind" => (kind_name(p.kind) == want) == (op == "is"),
             "edited" => yes(p.is_edited()),
+            "hasAdjustments" => yes(p.has_adjustments()),
+            "lensCorrections" => yes(p.develop.optics.lens_profile),
+            "removeCa" => yes(p.develop.optics.remove_ca),
+            "hasPointColor" => yes(!p.develop.point_colors.is_empty()),
+            "hdrEdit" => yes(p.develop.hdr.enabled),
+            "developPreset" => {
+                use crate::model::DevelopPreset as D;
+                let state = match p.develop_preset() {
+                    D::Default => "default",
+                    D::Specified => "specified",
+                    D::Custom => "custom",
+                };
+                (state == want) == (op == "is")
+            }
+            "hasAi" => yes(!ai_edits(p).is_empty()),
+            "hasGenAi" => yes(ai_edits(p).contains(&"generativeFill")),
+            "aiEdit" => member(&ai_edits(p), &want, op),
+            "maskType" => member(&mask_types(p), &want, op),
+            "manualRemove" => member(&remove_modes(p), &want, op),
             "hasGps" => yes(m.gps.is_some()),
             "virtualCopy" => yes(p.copy_of.is_some()),
             "copyName" => text(p.copy_name.as_deref().unwrap_or("")),
@@ -1061,6 +1293,8 @@ impl Rule {
                 let want = if want == "notlinked" { "notLinked" } else { want.as_str() };
                 crate::query::immich_state_is(cat, p.id, want) == (op == "is")
             }
+            "publishedVia" => text_of_links(op, &publish_link_names(cat, p.id).0, &want),
+            "publishCollection" => text_of_links(op, &publish_link_names(cat, p.id).1, &want),
             "cropped" => yes(p.is_cropped()),
             "treatment" => {
                 let t = if p.develop.treatment == lcc_develop::Treatment::Bw { "monochrome" } else { "color" };
@@ -1098,6 +1332,13 @@ impl Rule {
             "title" => text(&m.title),
             "caption" => text(&m.caption),
             "altText" => text(&m.alt_text),
+            "extendedDescription" => text(&m.extended_description),
+            // the standard name (`red`), not a name the person gave the label
+            "labelText" => text(p.label.map_or("", label_colour)),
+            "iptcText" => text(&iptc_text_of(p)),
+            "exifText" => text(&exif_text_of(p)),
+            "hasSnapshots" => yes(p.versions.iter().any(|v| !v.auto)),
+            "smartPreview" => yes(cat.has_smart_preview(p.id)),
             "city" => text(&m.city),
             "state" => text(&m.state),
             "country" => text(&m.country),
@@ -1134,6 +1375,11 @@ impl Rule {
             "captureDate" => date_op(op, p.captured.as_deref().map(crate::dates::capture_start).as_deref(), value),
             "importDate" => date_op(op, Some(&p.imported), value),
             "editDate" => date_op(op, p.edited.as_deref(), value),
+            // a photo never exported (or reset) has no date, so no date rule matches it, "isn't in the last" included
+            "lastExported" => match p.exported.as_deref() {
+                Some(at) => date_op(op, Some(at), value),
+                None => op == "isEmpty",
+            },
             // the month and the day of the month a photo was taken, whatever the year (issue #1135: "on this day")
             "captureMonth" => num_op(op, capture_part(p, 5..7), value),
             "captureDay" => num_op(op, capture_part(p, 8..10), value),
@@ -1664,6 +1910,283 @@ mod tests {
         p.meta.shutter = "2\"".into();
         assert!(m(&p, "gte", json!("1")) && m(&p, "is", json!(2)));
         assert_eq!(field_group("shutterSpeed"), Some("Camera Info"));
+    }
+
+    /// The Develop state fields: each matches a photo with the setting and not one without.
+    #[test]
+    fn develop_state_fields() {
+        use crate::HistoryStep;
+        use std::sync::Arc;
+        let cat = Catalog::new();
+        let one =
+            |p: &Photo, field: &str, value: serde_json::Value| rs(json!({"rules": [{"field": field, "op": "is", "value": value}]})).matches(p, &cat);
+        let yes_no = |field: &str, set: &dyn Fn(&mut lcc_develop::DevelopSettings)| {
+            let plain = photo(1);
+            let mut with = photo(2);
+            set(Arc::make_mut(&mut with.develop));
+            assert!(!one(&plain, field, json!(true)) && one(&plain, field, json!(false)), "{field}: a photo without the setting");
+            assert!(one(&with, field, json!(true)) && !one(&with, field, json!(false)), "{field}: a photo with the setting");
+        };
+        yes_no("lensCorrections", &|d| d.optics.lens_profile = true);
+        yes_no("removeCa", &|d| d.optics.remove_ca = true);
+        yes_no("hasPointColor", &|d| d.point_colors.push(lcc_develop::PointColor::default()));
+        yes_no("hdrEdit", &|d| d.hdr.enabled = true);
+
+        // Has Adjustments counts what a default preset gave the photo at import; Has Edits does not
+        let mut p = photo(3);
+        assert!(!one(&p, "hasAdjustments", json!(true)) && one(&p, "hasAdjustments", json!(false)));
+        let mut look = p.camera_defaults();
+        look.light.exposure = 1.0;
+        p.import_look = Some(Arc::new(look.clone()));
+        p.develop = Arc::new(look);
+        assert!(one(&p, "hasAdjustments", json!(true)), "the import look differs from the camera defaults");
+        assert!(one(&p, "edited", json!(false)), "but it is still as imported");
+        Arc::make_mut(&mut p.develop).light.exposure = 2.0;
+        assert!(one(&p, "edited", json!(true)) && one(&p, "hasAdjustments", json!(true)));
+
+        // Develop Preset reads the history's `Preset: <name>` steps
+        let step = |label: &str| HistoryStep { label: label.into(), settings: Arc::new(Default::default()), batch: None };
+        let mut p = photo(4);
+        let state = |p: &Photo, want: &str| one(p, "developPreset", json!(want));
+        assert!(state(&p, "default") && !state(&p, "specified") && !state(&p, "custom"));
+        p.history.push(step("Exposure"));
+        assert!(state(&p, "default"), "an edit is not a preset");
+        p.history.push(step("Preset: Warm Glow"));
+        assert!(state(&p, "specified") && !state(&p, "default") && !state(&p, "custom"));
+        p.history.push(step("Exposure"));
+        assert!(state(&p, "custom") && !state(&p, "specified"));
+        p.history.push(step("Preset: Cool"));
+        assert!(state(&p, "specified"), "a later preset is the latest change");
+        p.history.clear();
+        p.history.push(step("Preset: "));
+        assert!(state(&p, "default"), "an unnamed step is no preset");
+        assert_eq!(field_group("developPreset"), Some("Develop"));
+    }
+
+    /// Has AI, Has Generative AI, AI Edit, Masking and Manual Remove: each matches a photo with the edit and not one
+    /// without, and AI Edit and the other choices match by membership.
+    #[test]
+    fn ai_edit_mask_and_retouch_fields() {
+        use lcc_develop::{GenFill, Mask, MaskComponent, MaskShape, Spot, SpotMode};
+        use std::sync::Arc;
+        let cat = Catalog::new();
+        let one = |p: &Photo, field: &str, op: &str, value: serde_json::Value| {
+            rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, &cat)
+        };
+        let with = |set: &dyn Fn(&mut lcc_develop::DevelopSettings)| {
+            let mut p = photo(1);
+            set(Arc::make_mut(&mut p.develop));
+            p
+        };
+        let denoised = with(&|d| d.enhance.denoise_on = Some(true));
+        let generative = with(&|d| {
+            d.spots.push(Spot { mode: SpotMode::Generate, generated: Some(GenFill::default()), ..Spot::default() });
+        });
+        let marked_only = with(&|d| d.spots.push(Spot { mode: SpotMode::Generate, ..Spot::default() }));
+        let plain = photo(2);
+
+        // Has AI: any edit Cf records on the photo
+        for (p, want) in [(&plain, false), (&denoised, true), (&generative, true), (&marked_only, false)] {
+            assert_eq!(one(p, "hasAi", "is", json!(true)), want);
+            assert_eq!(one(p, "hasAi", "is", json!(false)), !want);
+        }
+        // Has Generative AI: only the fill
+        assert!(one(&generative, "hasGenAi", "is", json!(true)) && !one(&denoised, "hasGenAi", "is", json!(true)));
+        assert!(one(&denoised, "hasGenAi", "is", json!(false)) && !one(&plain, "hasGenAi", "is", json!(true)));
+
+        // AI Edit: the chosen edit among the applied ones; `none` is no edit
+        let both = with(&|d| {
+            d.enhance.denoise_on = Some(true);
+            d.spots.push(Spot { mode: SpotMode::Generate, generated: Some(GenFill::default()), ..Spot::default() });
+        });
+        assert!(one(&both, "aiEdit", "is", json!("denoise")) && one(&both, "aiEdit", "is", json!("generativeFill")));
+        assert!(!one(&both, "aiEdit", "is", json!("none")) && one(&both, "aiEdit", "isNot", json!("none")));
+        assert!(one(&denoised, "aiEdit", "is", json!("denoise")) && !one(&denoised, "aiEdit", "is", json!("generativeFill")));
+        assert!(one(&plain, "aiEdit", "is", json!("none")) && !one(&plain, "aiEdit", "is", json!("denoise")));
+        assert!(one(&plain, "aiEdit", "isNot", json!("denoise")) && !one(&denoised, "aiEdit", "isNot", json!("denoise")));
+
+        // Masking: the mask types it has
+        let mask = |shape: MaskShape| Mask {
+            components: vec![MaskComponent { name: None, anchor: None, op: Default::default(), invert: false, shape }],
+            ..Mask::default()
+        };
+        let masked = with(&|d| {
+            d.masks.push(mask(MaskShape::Sky));
+            d.masks.push(mask(MaskShape::Linear { start: Default::default(), end: Default::default() }));
+        });
+        assert!(one(&masked, "maskType", "is", json!("sky")) && one(&masked, "maskType", "is", json!("linear")));
+        assert!(!one(&masked, "maskType", "is", json!("subject")) && one(&masked, "maskType", "isNot", json!("subject")));
+        assert!(!one(&masked, "maskType", "is", json!("none")) && one(&plain, "maskType", "is", json!("none")));
+
+        // Manual Remove: the modes of its spots
+        let healed = with(&|d| {
+            d.spots.push(Spot { mode: SpotMode::Heal, ..Spot::default() });
+            d.spots.push(Spot { mode: SpotMode::Clone, ..Spot::default() });
+        });
+        assert!(one(&healed, "manualRemove", "is", json!("heal")) && one(&healed, "manualRemove", "is", json!("clone")));
+        assert!(!one(&healed, "manualRemove", "is", json!("remove")) && one(&healed, "manualRemove", "isNot", json!("remove")));
+        assert!(one(&plain, "manualRemove", "is", json!("none")) && !one(&healed, "manualRemove", "is", json!("none")));
+        assert!(one(&marked_only, "manualRemove", "is", json!("generate")));
+
+        for f in ["hasAi", "hasGenAi", "aiEdit", "maskType", "manualRemove"] {
+            assert_eq!(field_group(f), Some("Develop"), "{f}");
+        }
+    }
+
+    /// Published Via and Publish Collection read the photo's publish links: the service's name as the engine last
+    /// gave it, the collection's own name. A photo with no link is empty, an unknown name matches nothing, and a
+    /// number or a date is a problem, not a panic.
+    #[test]
+    fn publish_fields_follow_the_links() {
+        use crate::remote::{PUBLISH_SERVICE, RemoteIdentity, SyncState};
+        use crate::{Album, AlbumId, Op};
+        let mut cat = Catalog::new();
+        let (a, b) = (photo(1), photo(2));
+        cat.apply(Op::AddPhoto { photo: Box::new(a.clone()) }).unwrap();
+        cat.apply(Op::AddPhoto { photo: Box::new(b.clone()) }).unwrap();
+        cat.apply(Op::AddAlbum { album: Album::new(AlbumId(7), "Web") }).unwrap();
+        let link = RemoteIdentity {
+            photo_id: a.id,
+            service: PUBLISH_SERVICE.into(),
+            account_id: "svc-1/7".into(),
+            remote_id: "a.jpg".into(),
+            remote_checksum: None,
+            remote_updated_at: None,
+            last_synced_at: None,
+            sync_state: SyncState::Synced,
+        };
+        cat.apply(Op::SetRemote { photo: a.id, service: link.service.clone(), account_id: link.account_id.clone(), record: Some(Box::new(link)) })
+            .unwrap();
+        let one = |cat: &Catalog, p: &Photo, field: &str, op: &str, value: serde_json::Value| {
+            rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, cat)
+        };
+        // the service has no name until the engine gives one
+        assert!(!one(&cat, &a, "publishedVia", "contains", json!("disk")));
+        cat.set_publish_services([("svc-1".to_string(), "Hard Disk".to_string())].into_iter().collect());
+        assert!(one(&cat, &a, "publishedVia", "is", json!("hard disk")) && one(&cat, &a, "publishedVia", "contains", json!("disk")));
+        assert!(!one(&cat, &b, "publishedVia", "contains", json!("disk")), "no link, no match");
+        assert!(one(&cat, &b, "publishedVia", "isEmpty", json!(null)) && one(&cat, &a, "publishedVia", "isNotEmpty", json!(null)));
+        assert!(one(&cat, &b, "publishedVia", "isNot", json!("Hard Disk")) && !one(&cat, &a, "publishedVia", "isNot", json!("Hard Disk")));
+        assert!(!one(&cat, &a, "publishedVia", "is", json!("Nowhere")));
+        assert!(one(&cat, &a, "publishCollection", "is", json!("Web")) && !one(&cat, &b, "publishCollection", "is", json!("Web")));
+        assert!(one(&cat, &a, "publishCollection", "notContains", json!("print")));
+        // a collection that is gone, or a link whose account isn't ours to read, has no name
+        cat.apply(Op::RemoveAlbum { id: AlbumId(7) }).unwrap();
+        assert!(!one(&cat, &a, "publishCollection", "is", json!("Web")));
+        assert!(one(&cat, &a, "publishCollection", "isEmpty", json!(null)));
+        // bad rules are problems
+        for (field, op, value) in [("publishedVia", "gte", json!(3)), ("publishedVia", "contains", json!(""))] {
+            let r = rs(json!({"rules": [{"field": field, "op": op, "value": value}]}));
+            assert!(!r.check(&cat).is_empty(), "{field} {op} {value}");
+            assert!(!r.matches(&a, &cat) || op == "contains", "{field} {op} {value}");
+        }
+    }
+
+    /// A smart album's cached count follows the publish rules: a link set or removed is followed from the photo, a
+    /// service named, renamed or dropped makes the counts be taken again, and an orphan link (its service gone from
+    /// publish.json) matches nothing.
+    #[test]
+    fn publish_rules_keep_the_counts_current() {
+        use crate::remote::{PUBLISH_SERVICE, RemoteIdentity, SyncState};
+        use crate::tally::AlbumTally;
+        use crate::{Album, AlbumId, Op};
+        let mut cat = Catalog::new();
+        let a = photo(1);
+        cat.apply(Op::AddPhoto { photo: Box::new(a.clone()) }).unwrap();
+        cat.apply(Op::AddAlbum { album: Album { smart: Some(Box::default()), ..Album::new(AlbumId(5), "Via disk") } }).unwrap();
+        let rules = rs(json!({"rules": [{"field": "publishedVia", "op": "is", "value": "Disk"}]}));
+        let filter = crate::Filter { rule_set: Some(rules), ..Default::default() };
+        cat.apply(Op::SetAlbumRules { id: AlbumId(5), rules: Box::new(filter) }).unwrap();
+        let count = |t: &AlbumTally| t.counts().get(&AlbumId(5)).copied();
+        let mut tally = AlbumTally::of(&cat);
+        assert_eq!(count(&tally), Some(0));
+        let link = RemoteIdentity {
+            photo_id: a.id,
+            service: PUBLISH_SERVICE.into(),
+            account_id: "svc-1/9".into(),
+            remote_id: "a.jpg".into(),
+            remote_checksum: None,
+            remote_updated_at: None,
+            last_synced_at: None,
+            sync_state: SyncState::Synced,
+        };
+        // a link alone, with no name for its service: nothing matches
+        cat.apply(Op::SetRemote {
+            photo: a.id,
+            service: link.service.clone(),
+            account_id: link.account_id.clone(),
+            record: Some(Box::new(link.clone())),
+        })
+        .unwrap();
+        if !tally.update(&cat) {
+            tally = AlbumTally::of(&cat);
+        }
+        assert_eq!(count(&tally), Some(0), "an orphan link matches nothing");
+        // naming the service changes the counts without a photo being touched
+        cat.set_publish_services([("svc-1".to_string(), "Disk".to_string())].into_iter().collect());
+        assert!(!tally.update(&cat), "the counts are taken again");
+        tally = AlbumTally::of(&cat);
+        assert_eq!(count(&tally), Some(1));
+        // the service goes: so does the match
+        cat.set_publish_services(Default::default());
+        assert!(!tally.update(&cat));
+        assert_eq!(count(&AlbumTally::of(&cat)), Some(0));
+        // a link removed is followed from the photo
+        cat.set_publish_services([("svc-1".to_string(), "Disk".to_string())].into_iter().collect());
+        tally = AlbumTally::of(&cat);
+        cat.apply(Op::SetRemote { photo: a.id, service: link.service, account_id: link.account_id, record: None }).unwrap();
+        assert!(tally.update(&cat), "a link change is followed");
+        assert_eq!(count(&tally), Some(0));
+    }
+
+    /// The status and metadata fields (Has Snapshots, Has Smart Preview, Label Text, Extended Description, Any
+    /// Searchable IPTC / EXIF, Last Exported).
+    #[test]
+    fn status_and_metadata_fields() {
+        let mut cat = Catalog::new();
+        let mut p = photo(1);
+        p.label = None;
+        let one = |cat: &Catalog, p: &Photo, field: &str, op: &str, value: serde_json::Value| {
+            rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, cat)
+        };
+        // Has Snapshots counts the versions a person saved, not the ones Cf made by itself
+        let version = |auto| crate::Version { name: "v".into(), created: "2026-11-01T10:00:00".into(), settings: Default::default(), auto };
+        assert!(one(&cat, &p, "hasSnapshots", "is", json!(false)) && !one(&cat, &p, "hasSnapshots", "is", json!(true)));
+        p.versions.push(version(true));
+        assert!(!one(&cat, &p, "hasSnapshots", "is", json!(true)), "an automatic version is no snapshot");
+        p.versions.push(version(false));
+        assert!(one(&cat, &p, "hasSnapshots", "is", json!(true)) && !one(&cat, &p, "hasSnapshots", "is", json!(false)));
+        // Has Smart Preview follows what the engine last listed
+        assert!(one(&cat, &p, "smartPreview", "is", json!(false)), "nothing listed yet");
+        cat.set_smart_previews([p.id].into_iter().collect());
+        assert!(one(&cat, &p, "smartPreview", "is", json!(true)) && !one(&cat, &p, "smartPreview", "is", json!(false)));
+        assert!(!one(&cat, &photo(2), "smartPreview", "is", json!(true)), "only the listed photos");
+        // Label Text is the standard name, whatever the label was renamed to; empty with no label
+        assert!(one(&cat, &p, "labelText", "isEmpty", json!(null)));
+        p.label = Some(crate::ColorLabel::Red);
+        cat.apply(crate::Op::SetLabelName { label: crate::ColorLabel::Red, name: Some("Hero".into()) }).unwrap();
+        assert!(one(&cat, &p, "labelText", "is", json!("Red")) && !one(&cat, &p, "labelText", "is", json!("Hero")));
+        assert!(one(&cat, &p, "labelText", "isNotEmpty", json!(null)) && one(&cat, &p, "labelText", "isNot", json!("Blue")));
+        // Extended Description, and the searches over the IPTC and the EXIF fields
+        p.meta.extended_description = "A long walk at dusk".into();
+        p.meta.camera = "Canon EOS R8".into();
+        p.meta.caption = "Sunset over the bay".into();
+        assert!(one(&cat, &p, "extendedDescription", "contains", json!("dusk")));
+        assert!(one(&cat, &p, "iptcText", "contains", json!("sunset")) && !one(&cat, &p, "iptcText", "contains", json!("canon")));
+        assert!(one(&cat, &p, "exifText", "contains", json!("canon eos")) && !one(&cat, &p, "exifText", "contains", json!("sunset")));
+        // Last Exported matches by date, and a photo never exported (or reset) matches no date rule
+        let at = |p: &Photo, op: &str, value: serde_json::Value| one(&cat, p, "lastExported", op, value);
+        for (op, value) in
+            [("is", json!("2026-11-10")), ("inLast", json!(1)), ("notInLast", json!(1)), ("before", json!("2030-01-01")), ("today", json!(null))]
+        {
+            assert!(!at(&p, op, value.clone()), "never exported: {op}");
+        }
+        assert!(at(&p, "isEmpty", json!(null)));
+        p.exported = Some("2026-11-10T08:00:00".into());
+        assert!(at(&p, "is", json!("2026-11-10")) && at(&p, "after", json!("2026-11-01")) && at(&p, "before", json!("2026-12-01")));
+        assert!(at(&p, "between", json!(["2026-11-01", "2026-11-30"])) && !at(&p, "after", json!("2026-11-10")) && !at(&p, "isEmpty", json!(null)));
+        assert_eq!(field_group("lastExported"), Some("Date"));
+        assert_eq!(field_group("hasSnapshots"), Some("Develop"));
     }
 
     #[test]

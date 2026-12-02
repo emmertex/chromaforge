@@ -250,7 +250,7 @@ fn a_cancel_stops_the_job_between_calls() {
     let e = run_job(&mut m, &mut NoHost, &rep).unwrap_err();
     assert_eq!(e, Error::Cancelled);
     assert_eq!(rep.items.get(), 1, "no call after the cancel, though the reply asked to continue");
-    assert!(m.get("test.job").unwrap().log.iter().any(|l| l == "command cancelled"), "{:?}", m.get("test.job").unwrap().log);
+    assert!(m.get("test.job").unwrap().log.iter().any(|l| l.text == "command cancelled"), "{:?}", m.get("test.job").unwrap().log);
 }
 
 #[test]
@@ -273,13 +273,22 @@ fn after_a_cancel_only_job_cancelled_answers() {
 }
 
 #[test]
-fn a_job_reads_the_catalog_but_never_writes_it() {
+fn a_job_reads_the_catalog_hands_its_two_held_writes_to_its_host_and_refuses_the_other_writes() {
     let mut m = installed(&sequence(true, &[r#"{"method":"catalog.stats","params":{}}"#], None), Limits::default());
     let mut host = Host::default();
     assert_eq!(run_job(&mut m, &mut host, &Rec::default()).unwrap(), json!({"photos": 3}));
+    // `metadata.setStandard` and `library.add` reach the host, which holds them until the job ends
     for req in [
         r#"{"method":"metadata.setStandard","params":{"ids":["1"],"title":"x"}}"#,
         r#"{"method":"library.add","params":{"path":"/x/a.tif","from":"1"}}"#,
+    ] {
+        let mut m = installed(&sequence(true, &[req], None), Limits::default());
+        let mut host = Host::default();
+        run_job(&mut m, &mut host, &Rec::default()).unwrap_or_else(|e| panic!("{req}: {e}"));
+        assert_eq!(host.calls, 1, "{req}: reached the host");
+    }
+    for req in [
+        r#"{"method":"library.remove","params":{"ids":["1"]}}"#,
         r#"{"method":"develop.setCrop","params":{"photo":"1","rect":[0.1,0.1,0.9,0.9]}}"#,
         r#"{"method":"photo.virtualCopy","params":{"photo":"1"}}"#,
         r#"{"method":"program.start","params":{"program":"p"}}"#,

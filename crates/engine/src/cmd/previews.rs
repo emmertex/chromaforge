@@ -1015,6 +1015,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         let what = if discard { "discarding smart previews" } else { "smart previews" };
         let state = Arc::new(PreviewBuild { total: jobs.len(), what, ..Default::default() });
         s.preview_build = Some(state.clone());
+        s.smart_scan.after = Some(state.clone());
         let task = task_for(s, &state);
         let st = state.clone();
         std::thread::Builder::new()
@@ -1030,6 +1031,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(state.json());
     }
     let r = smart_run(&dir, custom, discard, jobs, None).map_err(|e| bad(C, e))?;
+    s.scan_smart_previews();
     Ok(
         json!({"built": r.built, "repaired": r.repaired, "refreshed": r.refreshed, "staleKept": r.stale_kept, "removed": r.removed, "failed": r.failed}),
     )
@@ -1142,11 +1144,89 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     let (moved, failed) = crate::smart::migrate(&current, &new_dir, existing);
     s.smart_previews_dir = custom;
     s.media.smart_dir = Some(new_dir);
+    s.scan_smart_previews();
     s.save_prefs()?;
     let mut r = location_json(s);
     r["handled"] = json!(moved);
     r["failed"] = json!(failed);
     Ok(r)
+}
+
+/// What decides when the catalog's smart preview set ([`lcc_catalog::Catalog::set_smart_previews`]) is made again: the
+/// folder listing on its worker thread, and the background build whose end asks for a new one.
+#[derive(Default)]
+pub struct SmartScan {
+    listing: Option<std::thread::JoinHandle<std::collections::HashSet<String>>>,
+    /// Another listing was asked for while one ran: that one's answer is out of date (another folder, or built since).
+    again: bool,
+    pub(crate) after: Option<Arc<PreviewBuild>>,
+}
+
+impl Session {
+    /// Tell the catalog which photos have a smart preview file now, listing the folder here (a command's own answer
+    /// has to be right when it returns). A photo's proxy is named by its content ([`crate::smart::file_name`]), so a
+    /// name in the folder is enough: the header isn't read.
+    pub fn scan_smart_previews(&mut self) {
+        // a listing still running answers an older question
+        self.smart_scan.listing = None;
+        self.smart_scan.again = false;
+        let names = self.media.smart_dir.as_deref().map(crate::smart::names).unwrap_or_default();
+        self.apply_smart_names(&names);
+    }
+
+    /// The same on a worker thread (the library's open, the end of a background build): a smart previews folder on a
+    /// drive that answers slowly never holds the screen. [`Session::poll_smart_scan`] applies the result.
+    pub fn start_smart_scan(&mut self) {
+        // no folder (a library off disk), or no threads (the web build): list here
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.scan_smart_previews();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(dir) = self.media.smart_dir.clone() else {
+                self.scan_smart_previews();
+                return;
+            };
+            if self.smart_scan.listing.is_some() {
+                self.smart_scan.again = true;
+                return;
+            }
+            match std::thread::Builder::new().name("lc-smart-scan".into()).spawn(move || crate::smart::names(&dir)) {
+                Ok(h) => self.smart_scan.listing = Some(h),
+                Err(e) => {
+                    log::warn!("smart preview listing could not start: {e}");
+                    self.scan_smart_previews();
+                }
+            }
+        }
+    }
+
+    /// Apply a finished listing, and start the next one when the background build that asked for it has ended
+    /// (cheap; every frame, from [`Session::finishing_tick`]).
+    pub fn poll_smart_scan(&mut self) {
+        if self.smart_scan.listing.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(h) = self.smart_scan.listing.take()
+        {
+            match h.join() {
+                Ok(_) if std::mem::take(&mut self.smart_scan.again) => self.start_smart_scan(),
+                Ok(names) => self.apply_smart_names(&names),
+                Err(_) => {
+                    log::warn!("smart preview listing failed");
+                    self.scan_smart_previews();
+                }
+            }
+        }
+        if self.smart_scan.after.as_ref().is_some_and(|b| b.finished.load(Ordering::Relaxed)) {
+            self.smart_scan.after = None;
+            self.start_smart_scan();
+        }
+    }
+
+    fn apply_smart_names(&mut self, names: &std::collections::HashSet<String>) {
+        let ids = self.catalog.photos().filter(|p| !names.is_empty() && names.contains(&crate::smart::file_name(p))).map(|p| p.id).collect();
+        self.catalog.set_smart_previews(ids);
+    }
 }
 
 /// Whether photo `id` has a smart preview.

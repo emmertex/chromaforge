@@ -184,7 +184,7 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 | `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from `cmd_presets_list`) |
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
 | `render_photo {id?, size?, format?, path?}` | Render with current settings → **image content** (PNG, or JPEG with `format: "jpeg"`), long edge `size` (default 1024); the image travels in the reply, so it also works over `--connect` to an app on another machine (`path` saves a copy on this one) |
-| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`) / `.exr` (scene-linear, `bitDepth` 16 half or 32 float, `exrPrimaries`: `rec2020` or `acescg`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
+| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`) / `.exr` (scene-linear, `bitDepth` 16 half or 32 float, `exrPrimaries`: `rec2020` or `acescg`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. With `path`, the format follows the extension unless `format` is set; a `preset` whose format names another than the extension of `path` is refused, never written as a file named for one format with another's bytes. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
 
 `import` validates every `paths` array entry before discovering files or importing any of them.
 A non-string entry is a tool error naming its zero-based index (for example, `paths[1]`);
@@ -374,9 +374,11 @@ until the export ends. EOF lets a pending export finish and preserves queued req
 `notifications/cancelled` with `params.requestId` stops the matching export before its next
 photo, suppressing its response. Unknown/completed request ids are ignored. A photo already
 being processed finishes first: completed photos remain, each written with the existing atomic
-file writer, and there are no partial files to delete. Unrelated outputs and earlier exports
+file writer, and there are no partial files to delete. The photos written are still marked
+exported and passed to plug-in export hooks (not to Apple Photos, as for an export cancelled in
+the app); the backend's result lists them with `stopped: "cancelled"`. Unrelated outputs and earlier exports
 are untouched. In a headless batch export, a failed photo is listed as `{photo, file, error}` in
-`files` and later photos continue exporting. A failed single-photo export is an `isError` tool
+`files` (plus `kept`, the photo's files that stay on disk, when its sidecar failed after Overwrite replaced its file) and later photos continue exporting. A failed single-photo export is an `isError` tool
 result. Transport mutexes recover poisoning.
 
 If a protocol write or flush fails, the CLI reports the output error and shuts down without

@@ -137,20 +137,36 @@ pub fn set(name: &str, value: &str) -> Result<Value, PtpError> {
     Ok(status())
 }
 
-/// A file name in `dir` for `name` that doesn't overwrite anything.
-fn free_name(dir: &Path, name: &str) -> PathBuf {
+/// A file name in `dir` for `name` that doesn't overwrite anything: `name`, or the first of `a-1.jpg`, `a-2.jpg`, …
+/// that is free. An `Err` when they are all taken, never a taken name (the download renames over its target) (FX-235).
+///
+/// (Numbering as the other places do, `-N` before the extension and 1 000 000 tries, but not through
+/// `lcc_catalog::safe_file`: this crate, below the catalog, has no dependency on it. It starts at `-1`, where they
+/// start at `-2`; kept, so a download is named as it was.)
+fn free_name(dir: &Path, name: &str) -> Result<PathBuf, PtpError> {
+    free_name_below(dir, name, FREE_NAME_TRIES)
+}
+
+/// How many numbered names [`free_name`] tries: `a-1` … `a-999999`.
+const FREE_NAME_TRIES: u32 = 1_000_000;
+
+/// [`free_name`] trying the numbers below `below` only.
+fn free_name_below(dir: &Path, name: &str, below: u32) -> Result<PathBuf, PtpError> {
     let clean: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') || c.is_control() { '_' } else { c }).collect();
     let clean = clean.trim().trim_start_matches('.').to_string();
     let clean = if clean.is_empty() { "shot".to_string() } else { clean };
     let p = dir.join(&clean);
     if !p.exists() {
-        return p;
+        return Ok(p);
     }
     let (stem, ext) = match clean.rsplit_once('.') {
         Some((s, e)) => (s.to_string(), format!(".{e}")),
         None => (clean.clone(), String::new()),
     };
-    (1..10_000).map(|i| dir.join(format!("{stem}-{i}{ext}"))).find(|p| !p.exists()).unwrap_or_else(|| dir.join(format!("{stem}-x{ext}")))
+    (1..below)
+        .map(|i| dir.join(format!("{stem}-{i}{ext}")))
+        .find(|p| !p.exists())
+        .ok_or_else(|| PtpError::Io(format!("{}: no free file name for {clean}", dir.display())))
 }
 
 /// Write `bytes` to `tmp`, flush it to disk, rename it to `path` and flush the folder entry.
@@ -189,7 +205,7 @@ fn download_into(l: &mut Link, handles: &[u32], dir: &Path) -> Result<Vec<String
             continue;
         }
         let bytes = l.camera.download(*h)?;
-        let path = free_name(dir, &info.filename);
+        let path = free_name(dir, &info.filename)?;
         // written under a hidden name, then renamed: the folder scan never sees half a file
         let tmp = dir.join(format!(".{}.part", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
         write_durable(&tmp, &path, &bytes)?;
@@ -300,5 +316,35 @@ mod safe_delete_tests {
             // a size too big for the 32-bit field is reported as u32::MAX: rely on read-back
             assert!(copy_verified(&path, u32::MAX, &bytes));
         }
+    }
+}
+
+#[cfg(test)]
+mod free_name_tests {
+    use super::*;
+
+    /// A download never takes a taken name: the first free `-N`, and an error when every number below the bound is
+    /// taken, not a name the download would rename over (FX-235).
+    #[test]
+    fn a_download_takes_a_free_name_and_never_a_taken_one() {
+        let d = lcc_testkit::TempDir::new("lcc-tether-free-name");
+        let put = |n: &str| std::fs::write(d.join(n), b"x").unwrap();
+        assert_eq!(free_name(&d, "IMG_1.CR3").unwrap(), d.join("IMG_1.CR3"));
+        put("IMG_1.CR3");
+        assert_eq!(free_name(&d, "IMG_1.CR3").unwrap(), d.join("IMG_1-1.CR3"), "numbered from -1, as ever");
+        put("IMG_1-1.CR3");
+        put("IMG_1-2.CR3");
+        put("IMG_1-4.CR3");
+        assert_eq!(free_name(&d, "IMG_1.CR3").unwrap(), d.join("IMG_1-3.CR3"));
+        // below the bound a number is left; at it every number tried is taken: an error, not `-x` or the taken name
+        assert_eq!(free_name_below(&d, "IMG_1.CR3", 6).unwrap(), d.join("IMG_1-3.CR3"));
+        put("IMG_1-3.CR3");
+        assert_eq!(free_name_below(&d, "IMG_1.CR3", 6).unwrap(), d.join("IMG_1-5.CR3"));
+        put("IMG_1-5.CR3");
+        assert!(free_name_below(&d, "IMG_1.CR3", 6).is_err());
+        assert!(free_name_below(&d, "IMG_1.CR3", 1).is_err(), "no number to try");
+        assert!(!d.join("IMG_1-x.CR3").exists());
+        // the camera's name is cleaned first
+        assert_eq!(free_name(&d, "../x:y.jpg").unwrap(), d.join("_x_y.jpg"));
     }
 }

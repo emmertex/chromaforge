@@ -88,7 +88,7 @@ fn a_job_shows_its_progress_and_its_cross_stops_it() {
     assert_eq!(h.request("ui.clickWidget", json!({"id": cross}), T)["ok"], true);
     until(&mut h, "the row gone", |h| !h.app.session.activity.list().iter().any(|t| t.id == id));
     let log = h.app.session.execute("plugin.log", &json!({"id": "test.uijob"})).unwrap();
-    assert!(log.as_array().unwrap().iter().any(|l| l == "command cancelled"), "{log}");
+    assert!(log.as_array().unwrap().iter().any(|l| l["text"] == "command cancelled"), "{log}");
     assert!(h.app.ui.toast().is_none_or(|t| !t.text.contains("failed")), "a stop isn't a failure: {:?}", h.app.ui.toast().map(|t| &t.text));
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uijob").unwrap();
 }
@@ -123,6 +123,49 @@ fn quit_asks_while_a_job_runs_and_quit_anyway_stops_it() {
     assert_eq!(h.request("ui.clickWidget", json!({"id": anyway}), T)["ok"], true);
     until(&mut h, "the job stopped", |h| !h.app.session.activity.list().iter().any(|t| t.id == id));
     let log = h.app.session.execute("plugin.log", &json!({"id": "test.uiquit"})).unwrap();
-    assert!(log.as_array().unwrap().iter().any(|l| l == "command cancelled"), "{log}");
+    assert!(log.as_array().unwrap().iter().any(|l| l["text"] == "command cancelled"), "{log}");
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uiquit").unwrap();
+}
+
+/// Opens the Plug-in Manager window and drops `path` on it.
+fn drop_on_manager(h: &mut Headless, path: &str) {
+    assert_eq!(h.request("engine.execute", json!({"command": "plugins.manager", "params": {"open": true}}), T)["ok"], true);
+    h.step();
+    let ctx = crate::panels::plugins::app_context(&h.app);
+    assert!(crate::panels::plugins::take_drop(&mut h.app, &ctx, &[path.to_string()]), "the open window takes a dropped module");
+    h.step();
+}
+
+#[test]
+fn a_module_that_wont_install_stays_on_screen_until_dismissed() {
+    let mut h = demo_with(&job_module("test.uidrop", &[], r#"{"ok":{}}"#));
+    drop_on_manager(&mut h, "/no/such/folder/plug-in.wasm");
+    for _ in 0..30 {
+        h.step();
+    }
+    let kept = h.app.ui.toasts.iter().find(|t| matches!(t.kind, crate::ToastKind::Sticky)).cloned();
+    let kept = kept.unwrap_or_else(|| panic!("no plug-in to log to: the failure is a message that waits for the user: {:?}", h.app.ui.toasts));
+    let log = h.app.session.execute("plugin.log", &json!({"id": "test.uidrop"})).unwrap();
+    assert!(log.as_array().unwrap().iter().all(|l| l["text"] != kept.text.as_str()), "it isn't in an unrelated plug-in's log: {log}");
+    h.app.ui.dismiss_toast(kept.key.as_deref().unwrap());
+    h.step();
+    assert!(h.app.ui.toasts.is_empty(), "dismissed, it goes: {:?}", h.app.ui.toasts);
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uidrop").unwrap();
+}
+
+#[test]
+fn an_already_installed_module_is_noted_in_the_plug_ins_log_not_shown_over_the_window() {
+    let module = job_module("test.uisame", &[], r#"{"ok":{}}"#);
+    let mut h = demo_with(&module);
+    let dir = std::env::temp_dir().join(format!("lcc-uisame-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("same.wasm");
+    std::fs::write(&file, &module).unwrap();
+    drop_on_manager(&mut h, file.to_str().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    let log = h.app.session.execute("plugin.log", &json!({"id": "test.uisame"})).unwrap();
+    let line = log.as_array().unwrap().iter().find(|l| l["text"].as_str().is_some_and(|t| t.contains("is already installed")));
+    assert!(line.is_some_and(|l| l["source"] == "host"), "the plug-in's log has it, from the host: {log}");
+    assert!(h.app.ui.toasts.is_empty(), "nothing left on screen to dismiss: {:?}", h.app.ui.toasts);
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uisame").unwrap();
 }

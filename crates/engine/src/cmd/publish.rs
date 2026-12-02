@@ -28,8 +28,23 @@ fn load(s: &Session, c: &str) -> Result<(PathBuf, PublishConfig)> {
     Ok((dir, cfg))
 }
 
-fn save(dir: &std::path::Path, cfg: &PublishConfig, c: &str) -> Result<()> {
-    cfg.save(dir).map_err(|e| bad(c, e.to_string()))
+/// Write `publish.json`, and tell the catalog the services' names (the Published Via rule matches on them).
+fn save(s: &mut Session, dir: &std::path::Path, cfg: &PublishConfig, c: &str) -> Result<()> {
+    cfg.save(dir).map_err(|e| bad(c, e.to_string()))?;
+    s.catalog.set_publish_services(service_names(cfg));
+    Ok(())
+}
+
+fn service_names(cfg: &PublishConfig) -> std::collections::BTreeMap<String, String> {
+    cfg.services.iter().map(|x| (x.id.clone(), x.name.clone())).collect()
+}
+
+/// Tell the catalog the names of the library's publish services, from its `publish.json` (none when the library
+/// isn't on disk or the file can't be read: Published Via then matches nothing).
+pub(crate) fn refresh_service_names(s: &mut Session) {
+    let names =
+        s.library.as_ref().filter(|l| l.on_disk).and_then(|l| PublishConfig::load(&l.dir).ok()).map(|c| service_names(&c)).unwrap_or_default();
+    s.catalog.set_publish_services(names);
 }
 
 /// `service`: a service id, or its name.
@@ -153,7 +168,7 @@ fn create_service(s: &mut Session, p: &Value) -> Result<Value> {
     s.commit("New Publish Service", Op::AddAlbum { album })?;
     let id = cfg.alloc_id();
     cfg.services.push(ServiceConfig { id: id.clone(), kind, name, settings, export, set: Some(set), collections: Vec::new() });
-    save(&dir, &cfg, C)?;
+    save(s, &dir, &cfg, C)?;
     Ok(cfg.service(&id).map(|x| service_json(&s.catalog, x)).unwrap_or(Value::Null))
 }
 
@@ -184,7 +199,7 @@ fn update_service(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(x) = cfg.service_mut(&id) {
         *x = next;
     }
-    save(&dir, &cfg, C)?;
+    save(s, &dir, &cfg, C)?;
     Ok(cfg.service(&id).map(|x| service_json(&s.catalog, x)).unwrap_or(Value::Null))
 }
 
@@ -205,7 +220,7 @@ fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
         s.commit("Delete Publish Service", Op::Batch { ops })?;
     }
     cfg.services.retain(|x| x.id != id);
-    save(&dir, &cfg, C)?;
+    save(s, &dir, &cfg, C)?;
     services(s)
 }
 
@@ -252,7 +267,7 @@ fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(x) = cfg.service_mut(&id) {
         x.collections.push(CollectionConfig { album, folder, sidecars: Default::default() });
     }
-    save(&dir, &cfg, C)?;
+    save(s, &dir, &cfg, C)?;
     status_json(s, &cfg, album)
 }
 
@@ -281,7 +296,7 @@ fn delete_collection(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(x) = cfg.service_mut(&svc.id) {
         x.collections.retain(|c| c.album != coll.album);
     }
-    save(&dir, &cfg, C)?;
+    save(s, &dir, &cfg, C)?;
     services(s)
 }
 

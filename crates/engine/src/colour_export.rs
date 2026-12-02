@@ -83,7 +83,8 @@ pub fn look_cube(settings: &DevelopSettings, title: &str) -> Result<String, Stri
             }
         }
     }
-    let title = Some(title.trim()).filter(|t| !t.is_empty()).map(str::to_string);
+    // (`to_cube` writes the title through the one rule every `.cube` writer shares: line breaks and quotes can't get through)
+    let title = Some(title).filter(|t| !t.trim().is_empty()).map(str::to_string);
     Ok(lcc_pipeline::lut::Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: [1.0; 3], title }.to_cube())
 }
 
@@ -203,5 +204,25 @@ mod tests {
         warm.wb.temp = 3000.0;
         warm.wb.mode = lcc_develop::WbMode::Custom;
         assert_eq!(parse(&warm).data, id.data);
+    }
+
+    /// FX-196: the title of an exported look (it defaults to one holding the photo's file name, and a Unix file name may
+    /// hold a line break) can't write lines of its own: the look still applies as it was baked and the file reads back.
+    #[test]
+    fn a_look_cube_title_cannot_inject_lines() {
+        let mut s = DevelopSettings::default();
+        s.light.exposure = 1.0;
+        let plain = lcc_pipeline::lut::Lut3d::parse_cube(&look_cube(&s, "t").unwrap()).unwrap();
+        for title in ["look: a\nDOMAIN_MAX 8 8 8\nLUT_3D_SIZE 2\n", "look: a\r\nDOMAIN_MAX 8 8 8", "look: \"a\"\rDOMAIN_MAX 8 8 8"] {
+            let text = look_cube(&s, title).unwrap();
+            assert_eq!(text.lines().filter(|l| l.starts_with("DOMAIN") || l.starts_with("LUT_3D_SIZE")).count(), 1, "{title:?}");
+            let back = lcc_pipeline::lut::Lut3d::parse_cube(&text).unwrap();
+            assert_eq!((back.size, back.domain_min, back.domain_max), (CUBE_SIZE, [0.0; 3], [1.0; 3]), "{title:?}");
+            assert_eq!(back.data, plain.data, "{title:?}: the title changed how the look applies");
+        }
+        // nothing but line breaks and quotes: no title at all, and still a valid file
+        let text = look_cube(&s, "\n\r\"").unwrap();
+        assert!(text.starts_with("LUT_3D_SIZE "), "{:?}", &text[..40.min(text.len())]);
+        assert!(lcc_pipeline::lut::Lut3d::parse_cube(&text).unwrap().title.is_none());
     }
 }

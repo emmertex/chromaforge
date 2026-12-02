@@ -444,7 +444,7 @@ mod tests {
             gps: Some(crate::Gps { latitude: 51.5, longitude: -0.12, altitude: Some(20.0) }),
             ..Default::default()
         };
-        let exif = crate::write_exif(&m);
+        let exif = crate::write_exif(&m).unwrap();
         let t = Tiff::parse(crate::strip_exif_header(&exif)).unwrap();
         let rows = tag_rows(&t);
         let get = |n: &str| rows.iter().find(|r| r.name == n).map(|r| r.value.clone());
