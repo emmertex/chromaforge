@@ -427,7 +427,7 @@ mod tests {
             let ended = within("the job's end", || take_finished(&mut s).into_iter().find(|v| v["job"] == started["job"]));
             assert!(ended["error"].as_str().is_some_and(|e| e.contains("the disk is full")), "{ended}");
             let log = s.execute("plugin.log", &json!({"id": "test.fail"})).unwrap();
-            assert!(log.as_array().unwrap().iter().any(|l| l.as_str().is_some_and(|l| l.contains("the disk is full"))), "{log}");
+            assert!(log.as_array().unwrap().iter().any(|l| l["text"].as_str().is_some_and(|l| l.contains("the disk is full"))), "{log}");
         }
     }
 

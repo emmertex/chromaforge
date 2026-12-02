@@ -797,7 +797,9 @@ fn set_grant(_: &mut Session, p: &Value) -> Result<Value> {
 fn log(_: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.log";
     let id = id_param(p, C)?;
-    with_manager(|m| m.get(id).map(|i| json!(i.log)).ok_or_else(|| bad(C, format!("no plug-in {id:?} is installed"))))
+    with_manager(|m| {
+        m.get(id).map(|i| json!(i.log.iter().map(|l| l.json()).collect::<Vec<_>>())).ok_or_else(|| bad(C, format!("no plug-in {id:?} is installed")))
+    })
 }
 
 fn picture(_: &mut Session, p: &Value) -> Result<Value> {
@@ -1985,7 +1987,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "plugin.grant", "Set Plug-in Permissions", [], None, "{id, grant}: replaces the grant with one that may repeat or leave out what is granted (revoking what it leaves out), never add to it: a permission, host, folder (or its write), program or wider program entry the plug-in doesn't have is an error and changes nothing. Only the user allows, when the plug-in asks or in the Plug-in Manager → granted", always, set_grant),
         cmd!(query "plugin.revoke", "Revoke Plug-in Permission", [], None, "{id, group: catalog|metadataWrite|libraryAdd|pixels|crop|virtualCopy|network|fs|programs, value?: the host, folder or program id (none: all of the group)}: takes back one permission; the plug-in may ask for it again → granted", always, revoke),
         cmd!(query "plugin.picture", "Plug-in Picture", [], None, "{id, picture?: header|icon (header), theme?: dark|light (dark)}: a plug-in's or pixel filter's own picture: its header for that interface theme, or its icon (the manifest's `header` and `icon`) → {svg: SVG text | null}", always, picture),
-        cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [lines]", always, log),
+        cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [{source, text}]", always, log),
         cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),
         cmd!(query "plugin.prepare", "Prepare Plug-in Command", [], None, "{plugin, command, ids?, source?: {kind: album|smartAlbum|folder|allPhotos|other, id?, name?, path?} (default: the Library source shown)}: asks a command with `prepare` how to run on ids / the selection (others: their dialog as declared) → {dialog: [field + value], error: why the plug-in's own options are missing | null} | {run: args} | {message}; runs nothing", always, prepare),
         cmd!(query "plugin.run", "Run Plug-in Command", [], None, "{plugin, command, args?: dialog values, ids?, source?: as plugin.prepare, wait?: a job runs to its end}: runs a plug-in menu command on ids / the selection, telling it the Library source it was started from (`source`, default: the one shown) → its result; args given are remembered for its dialog. A command with `prepare` is asked first: a message → {message, ran: false} and nothing runs; its own args are used when `args` is missing; args are checked against its dialog as prepared. A job (a command with `job`) runs on a worker with a row in the activity stack and returns at once → {job: its activity id (activity.list, activity.cancel), running: true, plugin, command}; with `wait: true` it runs here to its end → its result (a cancelled job is an error). Headless sessions answer a job's catalog reads only with `wait`", always, run),
@@ -2420,7 +2422,7 @@ pub(crate) mod tests {
             let r = s.execute("plugin.install", &json!({"path": v11.path(), "allowDowngrade": true})).unwrap();
             assert_eq!(r["version"], "1.1.0");
             let log = s.execute("plugin.log", &json!({"id": "test.ver"})).unwrap();
-            assert!(log.as_array().unwrap().iter().any(|l| l == "downgraded from 1.2.0 to 1.1.0"), "{log}");
+            assert!(log.as_array().unwrap().iter().any(|l| l["text"] == "downgraded from 1.2.0 to 1.1.0" && l["source"] == "host"), "{log}");
             s.execute("plugin.uninstall", &json!({"id": "test.ver"})).unwrap();
         }
         // The install dialog learns whether a file is exactly what is installed (`installed.same`):
@@ -2736,7 +2738,7 @@ pub(crate) mod tests {
         manager()
             .get_or_insert_with(Manager::in_memory)
             .get("test.prog")
-            .map_or(0, |p| p.log.iter().filter(|l| l.starts_with("program.end failed")).count())
+            .map_or(0, |p| p.log.iter().filter(|l| l.text.starts_with("program.end failed")).count())
     }
 
     /// A run: recorded start with its folder, a row in the activity stack, ✕ ends it without
@@ -2848,7 +2850,8 @@ pub(crate) mod tests {
         }
         let mut g = manager();
         let m = g.get_or_insert_with(Manager::in_memory);
-        let failed: Vec<String> = m.get("test.prog").unwrap().log.iter().filter(|l| l.starts_with("program.start failed")).cloned().collect();
+        let failed: Vec<String> =
+            m.get("test.prog").unwrap().log.iter().filter(|l| l.text.starts_with("program.start failed")).map(|l| l.text.clone()).collect();
         assert_eq!(failed.len(), 2, "each start fails, and the second isn't refused as already running: {failed:?}");
         assert!(failed[0].contains("exited at once"), "{failed:?}");
         assert!(s.activity.list().iter().all(|t| t.kind != "pluginProgram"), "no row");
@@ -2967,7 +2970,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .log
                 .iter()
-                .filter(|l| l.starts_with("program.start failed") && l.contains("start the program from a command"))
+                .filter(|l| l.text.starts_with("program.start failed") && l.text.contains("start the program from a command"))
                 .count();
             assert_eq!(refused, 5, "each hook's start is refused: {:?}", m.get("test.prog").unwrap().log);
             m.uninstall("test.prog").unwrap();
