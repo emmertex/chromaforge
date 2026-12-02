@@ -155,7 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Orientation Detection Status",
             [],
             None,
-            "{} → {classifier: {available, origin?: fitted | builtIn, embedder?, minConfidence?, source?, report?, reason?}, running: {checked, total} | null, last: (the last finished photo.autoOrient answer) | null}: which classifier AI orientation detection uses and how its last run went",
+            "{} → {classifier: {available, modelInstalled, origin?: fitted | builtIn, embedder?, minConfidence?, source?, report?, path?, fittedAt?, reason?}, running: {checked, total} | null, fitting: {phase: embedding | fitting, checked, total, failed} | null, last: (the last finished photo.autoOrient answer) | null, lastFit: (the last finished ml.orientation.fit answer) | null, libraryPhotos}: which classifier AI orientation detection uses, whether a fit is running, and how the last runs went",
             super::always,
             |s, p| s.ml_orientation_status(p)
         ),
@@ -164,9 +164,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fit Orientation Classifier",
             [],
             None,
-            "{ids?: [PhotoId], out?: path, steps?: 600, budgetMs?: 21600000} → {path, embedder, photos, failed, notReached, minConfidence, report: {photos, holdoutPhotos, viewAccuracy, photoAccuracy, thresholds: [{minConfidence, coverage, accuracy}]}}: fit AI orientation detection's classifier on the library's photos (or `ids`) as they are shown now, taken to be upright: each is rendered, turned four ways and embedded by the active CLIP model, then a 4-way linear classifier is fitted, measured on one photo in five held out, and saved as `<models>/orientation-<model id>.json` (or `out`), where photo.autoOrient uses it. Waits until done (up to `budgetMs`). Only the fitted numbers are kept, never the photos",
+            "{ids?: [PhotoId], out?: path, steps?: 600, wait?: true, budgetMs?: 21600000} → {done, path, embedder, photos, failed, notReached, minConfidence, report: {photos, holdoutPhotos, viewAccuracy, photoAccuracy, thresholds: [{minConfidence, coverage, accuracy}]}} (or {done: false, queued, checked, total, phase} when `wait: false`): fit AI orientation detection's classifier on the library's photos (or `ids`) as they are shown now, taken to be upright: each is rendered, turned four ways and embedded by the active CLIP model, then a 4-way linear classifier is fitted, measured on one photo in five held out, and saved as `<models>/orientation-<model id>.json` (or `out`), where photo.autoOrient uses it. With `wait: false` it runs in the background with a `mlOrient` activity row (its ✕ cancels it) and finishes via `ml.pump`. Only the fitted numbers are kept, never the photos",
             super::always,
             |s, p| s.ml_orientation_fit(p)
+        ),
+        cmd!(
+            query "ml.orientation.clear",
+            "Clear Orientation Classifier",
+            [],
+            None,
+            "{} → {removed, path?}: delete the fitted orientation classifier file for the active CLIP model so a new one can be fitted",
+            super::always,
+            |s, p| s.ml_orientation_clear(p)
         ),
         cmd!(
             query "search.semantic",

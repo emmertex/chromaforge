@@ -27,6 +27,10 @@ pub enum AiModel {
     Scene,
     /// Depth Anything V2 Small, behind Depth Range masks (`ai.models.download {"id": "depth"}`).
     Depth,
+    /// The CLIP image-text embedding model (`ml.models.download`, used by semantic search and AI Auto Orient).
+    Clip,
+    /// The 4-way orientation classifier head fitted on top of CLIP (`ml.orientation.fit`, used by AI Auto Orient).
+    OrientationClassifier,
 }
 
 /// The kind of an [`EngineError`] (or of an error a frontend raised itself: [`ErrorKind::Other`]).
