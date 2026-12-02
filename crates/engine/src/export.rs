@@ -751,6 +751,45 @@ pub fn read_graphic(path: &str) -> Result<Rgba8, String> {
     Ok(decoded.to_srgb8().into_oriented(lcc_geom::Orientation::from_exif(decoded.orientation)))
 }
 
+/// The scaled logos [`scaled_logo`] keeps: the most it holds, and the most pixels one of them may have (16 MB each, 64 MB in all).
+const SCALED_LOGOS_KEPT: usize = 4;
+const SCALED_LOGO_KEEP_PX: usize = 1 << 20;
+
+/// A logo's premultiplied pixels resized to `lw` × `lh` (Mitchell), as [`logo_coverage`] blends them. A batch puts the
+/// same logo on every photo of a size, so the last few are kept (FX-233): premultiplying the whole logo (16 bytes a pixel,
+/// a gigabyte at the largest logo a watermark may use) and resizing it is then done once for those photos, not for each.
+/// A logo is kept only while it is the one `watermark_logo` still holds (a changed file is a new logo), and a scaled copy
+/// over [`SCALED_LOGO_KEEP_PX`] pixels is made for the one photo and dropped.
+fn scaled_logo(logo: &std::sync::Arc<Rgba8>, lw: usize, lh: usize) -> std::sync::Arc<lcc_raster::Image<[f32; 4]>> {
+    use std::sync::{Arc, Mutex, Weak};
+    type Kept = Vec<(Weak<Rgba8>, (usize, usize), Arc<lcc_raster::Image<[f32; 4]>>)>;
+    static KEPT: Mutex<Kept> = Mutex::new(Vec::new());
+    let make = || {
+        let pre: lcc_raster::Image<[f32; 4]> = lcc_raster::Image::from_fn(logo.width, logo.height, |x, y| {
+            let p = logo.get(x, y);
+            let a = p[3] as f32 / 255.0;
+            [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a]
+        });
+        Arc::new(lcc_raster::resample::resize(&pre, lw, lh, lcc_raster::resample::Filter::Mitchell))
+    };
+    if lw.saturating_mul(lh) > SCALED_LOGO_KEEP_PX {
+        return make();
+    }
+    // (held while the copy is made: lanes that need the same one wait for it rather than each make it)
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(w, ..)| w.strong_count() > 0);
+    let mine = Arc::downgrade(logo);
+    if let Some((.., img)) = kept.iter().find(|(w, size, _)| *size == (lw, lh) && Weak::ptr_eq(w, &mine)) {
+        return img.clone();
+    }
+    let img = make();
+    if kept.len() >= SCALED_LOGOS_KEPT {
+        kept.remove(0);
+    }
+    kept.push((mine, (lw, lh), img.clone()));
+    img
+}
+
 /// The graphic watermark: scaled (premultiplied, so transparent edges stay clean) to
 /// `image_width` of the photo, placed like the text, blended with its alpha × opacity.
 fn logo_coverage(width: usize, height: usize, wm: &Watermark, mut blend_px: impl FnMut(usize, usize, f32, [u8; 3])) {
@@ -774,12 +813,7 @@ fn logo_coverage(width: usize, height: usize, wm: &Watermark, mut blend_px: impl
         (wm.image_width.clamp(0.01, 1.0) as f64 * width as f64 / logo.width as f64).min(max_w / logo.width as f64).min(max_h / logo.height as f64);
     let lw = (logo.width as f64 * scale).round().max(1.0) as usize;
     let lh = (logo.height as f64 * scale).round().max(1.0) as usize;
-    let pre: lcc_raster::Image<[f32; 4]> = lcc_raster::Image::from_fn(logo.width, logo.height, |x, y| {
-        let p = logo.get(x, y);
-        let a = p[3] as f32 / 255.0;
-        [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a]
-    });
-    let scaled = lcc_raster::resample::resize(&pre, lw, lh, lcc_raster::resample::Filter::Mitchell);
+    let scaled = scaled_logo(&logo, lw, lh);
     let (bw, bh) = if turns % 2 == 1 { (lh, lw) } else { (lw, lh) };
     let (w, h, lwf, lhf) = (width as f32, height as f32, bw as f32, bh as f32);
     let ox = match wm.anchor {
@@ -794,7 +828,7 @@ fn logo_coverage(width: usize, height: usize, wm: &Watermark, mut blend_px: impl
         BottomLeft | Bottom | BottomRight => h - iy - lhf,
     }
     .max(0.0) as usize;
-    let space = wm.target.unwrap_or(OutputSpace::Srgb);
+    let in_space = srgb8_converter(wm.target.unwrap_or(OutputSpace::Srgb));
     let op = wm.opacity.clamp(0.0, 1.0);
     for y in 0..lh {
         for x in 0..lw {
@@ -806,7 +840,7 @@ fn logo_coverage(width: usize, height: usize, wm: &Watermark, mut blend_px: impl
                 continue;
             }
             let c = [r, g, b].map(|v| (v / a).round().clamp(0.0, 255.0) as u8);
-            blend_px(px, py, a * op, srgb8_in(space, c));
+            blend_px(px, py, a * op, in_space(c));
         }
     }
 }
@@ -2299,16 +2333,21 @@ pub fn named_space(s: OutputSpace) -> NamedSpace {
 
 /// An 8-bit sRGB colour expressed in `space` (encoded with its curve).
 pub fn srgb8_in(space: OutputSpace, c: [u8; 3]) -> [u8; 3] {
-    if space == OutputSpace::Srgb {
-        return c;
-    }
-    let lin = c.map(lcc_color::transfer::decode_srgb8);
-    let m = lcc_color::SRGB.to_space(&space.rgb_space()).to_f32();
+    srgb8_converter(space)(c)
+}
+
+/// [`srgb8_in`] for many colours: the matrix into `space` is built once, not for each colour (FX-233).
+fn srgb8_converter(space: OutputSpace) -> impl Fn([u8; 3]) -> [u8; 3] {
+    let m = (space != OutputSpace::Srgb).then(|| lcc_color::SRGB.to_space(&space.rgb_space()).to_f32());
     let t = space.trc();
-    std::array::from_fn(|i| {
-        let v = m[i][0] * lin[0] + m[i][1] * lin[1] + m[i][2] * lin[2];
-        (t.encode(v) * 255.0 + 0.5) as u8
-    })
+    move |c| {
+        let Some(m) = &m else { return c };
+        let lin = c.map(lcc_color::transfer::decode_srgb8);
+        std::array::from_fn(|i| {
+            let v = m[i][0] * lin[0] + m[i][1] * lin[1] + m[i][2] * lin[2];
+            (t.encode(v) * 255.0 + 0.5) as u8
+        })
+    }
 }
 
 /// Encode a render according to `o`: its high-bit-depth samples when it has them (16-bit PNG/TIFF,
@@ -4905,6 +4944,121 @@ mod tests {
         FIT_ENCODES.with(|c| c.set(0));
         encode_image(&img, &ExportOptions { quality: 90, limit_kb: Some(100_000), ..Default::default() }).unwrap();
         assert_eq!(FIT_ENCODES.with(|c| c.get()), 1);
+    }
+
+    /// The old per-call work of a graphic watermark, kept to pin the cached one against: the logo premultiplied (a pixel's
+    /// colour times its alpha) and resized.
+    fn scaled_logo_the_old_way(logo: &Rgba8, lw: usize, lh: usize) -> lcc_raster::Image<[f32; 4]> {
+        let pre: lcc_raster::Image<[f32; 4]> = lcc_raster::Image::from_fn(logo.width, logo.height, |x, y| {
+            let p = logo.get(x, y);
+            let a = p[3] as f32 / 255.0;
+            [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a]
+        });
+        lcc_raster::resample::resize(&pre, lw, lh, lcc_raster::resample::Filter::Mitchell)
+    }
+
+    /// [`srgb8_in`] as it was: the matrix built for each colour.
+    fn srgb8_in_the_old_way(space: OutputSpace, c: [u8; 3]) -> [u8; 3] {
+        if space == OutputSpace::Srgb {
+            return c;
+        }
+        let lin = c.map(lcc_color::transfer::decode_srgb8);
+        let m = lcc_color::SRGB.to_space(&space.rgb_space()).to_f32();
+        let t = space.trc();
+        std::array::from_fn(|i| {
+            let v = m[i][0] * lin[0] + m[i][1] * lin[1] + m[i][2] * lin[2];
+            (t.encode(v) * 255.0 + 0.5) as u8
+        })
+    }
+
+    /// A watermark graphic is blended from the same pixels whether its scaled copy is made for the photo or kept from an
+    /// earlier one of the size, and a colour converted once for many pixels is the colour converted for each (FX-233).
+    #[test]
+    fn a_kept_scaled_logo_and_a_converter_made_once_give_what_each_call_made() {
+        use std::sync::Arc;
+        let dir = lcc_testkit::TempDir::new("wm-scaled-logo");
+        let logo = Rgba8::from_fn(97, 61, |x, y| [(x * 2) as u8, (y * 4) as u8, 90, ((x * 5 + y * 3) % 256) as u8]);
+        let path = dir.path().join("logo.png").to_string_lossy().into_owned();
+        std::fs::write(&path, encode_image(&logo, &ExportOptions { format: ExportFormat::Png, ..Default::default() }).unwrap()).unwrap();
+        let held = watermark_logo(&path).expect("the logo reads");
+        // sizes: smaller, equal, larger than the logo, and thin (each twice: made, then kept)
+        for (lw, lh) in [(31, 20), (97, 61), (200, 126), (7, 1), (1, 9)] {
+            let old = scaled_logo_the_old_way(&held, lw, lh);
+            let (first, again) = (scaled_logo(&held, lw, lh), scaled_logo(&held, lw, lh));
+            assert!(Arc::ptr_eq(&first, &again), "{lw}x{lh}: the second photo of the size has the kept copy");
+            for img in [&first, &again] {
+                assert_eq!((img.width, img.height), (lw, lh));
+                let same = img.data.iter().zip(&old.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits));
+                assert!(same && img.data.len() == old.data.len(), "{lw}x{lh}: the kept copy differs from the one made for the photo");
+            }
+        }
+        // another graphic alive at the same time, scaled to a size the first was: its own copy
+        let other = Rgba8::from_fn(97, 61, |x, y| [200, (x * 3) as u8, (y * 2) as u8, 255 - ((x + y) % 200) as u8]);
+        let other_path = dir.path().join("other.png").to_string_lossy().into_owned();
+        std::fs::write(&other_path, encode_image(&other, &ExportOptions { format: ExportFormat::Png, ..Default::default() }).unwrap()).unwrap();
+        let other_held = watermark_logo(&other_path).expect("the other logo reads");
+        let (mine, theirs) = (scaled_logo(&held, 31, 20), scaled_logo(&other_held, 31, 20));
+        let want = scaled_logo_the_old_way(&other_held, 31, 20);
+        assert!(!Arc::ptr_eq(&mine, &theirs));
+        assert!(theirs.data.iter().zip(&want.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "the other graphic's own pixels");
+        // a copy over the kept size is made each time and is the same pixels
+        let big = (SCALED_LOGO_KEEP_PX / 2, 3);
+        let (a, b) = (scaled_logo(&held, big.0, big.1), scaled_logo(&held, big.0, big.1));
+        assert!(!Arc::ptr_eq(&a, &b), "a large copy is not kept");
+        assert!(a.data.iter().zip(&b.data).all(|(x, y)| x.map(f32::to_bits) == y.map(f32::to_bits)));
+        // the converter: every output space, grey ramp in full and a grid of the cube with its corners
+        let spaces = [OutputSpace::Srgb, OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::ProPhoto, OutputSpace::Rec2020];
+        for space in spaces {
+            let convert = srgb8_converter(space);
+            let mut colours: Vec<[u8; 3]> = (0..=255u8).map(|v| [v, v, v]).collect();
+            for r in (0..=255u8).step_by(15) {
+                for g in (0..=255u8).step_by(15) {
+                    for b in (0..=255u8).step_by(15) {
+                        colours.push([r, g, b]);
+                    }
+                }
+            }
+            colours.extend([[255, 255, 255], [0, 0, 0], [255, 0, 0], [0, 255, 0], [0, 0, 255], [1, 254, 128]]);
+            for c in colours {
+                let old = srgb8_in_the_old_way(space, c);
+                assert_eq!(convert(c), old, "{space:?} {c:?}");
+                assert_eq!(srgb8_in(space, c), old, "{space:?} {c:?}");
+            }
+        }
+    }
+
+    /// A watermark graphic that changes on disk is drawn as the new one, not as the scaled copy kept of the old (FX-233),
+    /// and the same graphic at two sizes of photo is drawn at each size.
+    #[test]
+    fn a_changed_watermark_graphic_is_not_drawn_from_the_copy_kept_of_the_old_one() {
+        let dir = lcc_testkit::TempDir::new("wm-changed-logo");
+        let write = |name: &str, tint: u8, at: u64| {
+            let logo = Rgba8::from_fn(40, 30, |x, y| [tint, (x * 6) as u8, (y * 8) as u8, 200]);
+            let path = dir.path().join(name);
+            std::fs::write(&path, encode_image(&logo, &ExportOptions { format: ExportFormat::Png, ..Default::default() }).unwrap()).unwrap();
+            // (the file cache tells a changed file by its time: set it, as a coarse clock might not)
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + at)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let drawn = |path: &str, w: usize, h: usize| {
+            let wm = Watermark { image: path.into(), image_width: 0.3, opacity: 0.9, target: Some(OutputSpace::DisplayP3), ..Default::default() };
+            let mut img = Rgba8::from_fn(w, h, |x, y| [(x % 200) as u8, (y % 190) as u8, 30, 255]);
+            draw_watermark(&mut img, &wm);
+            img
+        };
+        let live = write("live.png", 10, 1);
+        let before = drawn(&live, 400, 300);
+        assert!(before == drawn(&live, 400, 300), "the same graphic at the same size draws the same twice");
+        // the file changes (a new tint, a new time): the next photo shows the new graphic
+        write("live.png", 240, 2);
+        let after = drawn(&live, 400, 300);
+        let fresh = drawn(&write("fresh.png", 240, 3), 400, 300);
+        assert!(after != before, "the changed graphic shows");
+        assert!(after == fresh, "as a graphic that was never kept would draw it");
+        // another size of photo draws at its own size
+        let small = drawn(&live, 200, 150);
+        assert!(small == drawn(&write("fresh2.png", 240, 4), 200, 150));
     }
 
     /// A cancel made while a file-size fit encodes ends the photo before its next full-size encode, not after it (FX-219):
