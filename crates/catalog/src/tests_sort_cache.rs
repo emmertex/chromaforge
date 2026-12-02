@@ -23,11 +23,26 @@ fn photo(c: &mut Catalog, i: u64) -> Photo {
     p.rating = (i % 6) as u8;
     p.file_size = (i * 31) % 1000;
     p.deleted = i.is_multiple_of(13);
+    // every fourth photo is unscanned; the scores tie in places and differ by less than a thousandth in others
+    p.analysis = (!i.is_multiple_of(4)).then(|| Analysis {
+        quality: Some(QualityScan { score: ((i * 7919) % 500) as f32 / 5.0 + (i % 3) as f32 * 0.0004, ..Default::default() }),
+        ..Default::default()
+    });
     p
 }
 
 fn sorts() -> Vec<Sort> {
-    let keys = [SortKey::CaptureDate, SortKey::ImportDate, SortKey::EditDate, SortKey::FileName, SortKey::Rating, SortKey::FileSize, SortKey::Random];
+    let keys = [
+        SortKey::CaptureDate,
+        SortKey::ImportDate,
+        SortKey::EditDate,
+        SortKey::FileName,
+        SortKey::Rating,
+        SortKey::FileSize,
+        SortKey::Random,
+        SortKey::Quality,
+        SortKey::Custom,
+    ];
     keys.iter().flat_map(|k| [true, false].map(|asc| Sort { key: *k, ascending: asc, seed: 7, ..Default::default() })).collect()
 }
 
@@ -78,6 +93,14 @@ fn kept_orders_match_a_fresh_sort_across_ops() {
                 preview_checked: String::new(),
             },
         ),
+        (
+            "analysis",
+            Op::SetAnalysis {
+                id: ids[14],
+                analysis: Some(Analysis { quality: Some(QualityScan { score: 99.9, ..Default::default() }), ..Default::default() }),
+            },
+        ),
+        ("analysis cleared", Op::SetAnalysis { id: ids[15], analysis: None }),
         ("remove", Op::RemovePhoto { id: ids[10] }),
         ("deleted", Op::SetDeleted { id: ids[11], deleted: true }),
         ("batch", Op::Batch { ops: vec![Op::SetRating { id: ids[12], rating: 0 }, Op::SetCaptured { id: ids[13], captured: None }] }),
@@ -93,4 +116,38 @@ fn kept_orders_match_a_fresh_sort_across_ops() {
     check(&c, "added");
     // a clone starts without kept orders and agrees too
     check(&c.clone(), "clone");
+}
+
+/// An Image Quality scan writes scores with `SetAnalysis`: a Quality order kept before it is not served after it, in
+/// either direction, though no other sort key changed; and the orders of the other keys are not given up for it.
+#[test]
+fn a_quality_scan_retires_the_kept_quality_order() {
+    let mut c = Catalog::new();
+    for i in 0..2100 {
+        let mut p = photo(&mut c, i);
+        p.analysis = None;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let f = Filter::default();
+    let ids: Vec<PhotoId> = c.photos().map(|p| p.id).collect();
+    let sort = |ascending| Sort { key: SortKey::Quality, ascending, ..Default::default() };
+    let scored = |score: f32| Analysis { quality: Some(QualityScan { score, ..Default::default() }), ..Default::default() };
+    for ascending in [false, true] {
+        let _ = c.query(&f, &sort(ascending)); // builds the kept order
+    }
+    for (k, id) in ids[1000..1005].iter().enumerate() {
+        c.apply(Op::SetAnalysis { id: *id, analysis: Some(scored(90.0 + k as f32)) }).unwrap();
+    }
+    for ascending in [false, true] {
+        let kept = c.query(&f, &sort(ascending));
+        let fresh = c.query_with(&f, &sort(ascending), false);
+        assert_eq!(kept[..8], fresh[..8], "ascending={ascending}: the first photos of the kept order are the fresh sort's");
+        assert_eq!(kept, fresh, "ascending={ascending}: kept Quality order after the scan");
+    }
+    // a scan that scores again, and one that clears a score, are as visible
+    c.apply(Op::SetAnalysis { id: ids[1000], analysis: Some(scored(10.0)) }).unwrap();
+    c.apply(Op::SetAnalysis { id: ids[1004], analysis: None }).unwrap();
+    for ascending in [false, true] {
+        assert_eq!(c.query(&f, &sort(ascending)), c.query_with(&f, &sort(ascending), false), "ascending={ascending}: rescored and cleared");
+    }
 }

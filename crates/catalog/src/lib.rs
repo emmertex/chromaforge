@@ -1159,6 +1159,8 @@ impl Catalog {
                 self.sort_cache.bump(true)
             }
             Op::SetRating { .. } | Op::SetDevelop { .. } | Op::SetContent { .. } => self.sort_cache.bump(false),
+            // (a scan scores photos by the thousand: the Quality order only, not the rating, edit-time or size orders)
+            Op::SetAnalysis { .. } => self.sort_cache.bump_quality(),
             _ => {}
         }
         Ok(match op {

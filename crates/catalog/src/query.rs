@@ -210,21 +210,23 @@ impl Sort {
             SortKey::Rating => a.rating.cmp(&b.rating),
             SortKey::FileSize => a.file_size.cmp(&b.file_size),
             SortKey::Random => shuffle_rank(self.seed, a.id).cmp(&shuffle_rank(self.seed, b.id)),
-            SortKey::Quality => {
-                let qa = a.analysis.and_then(|x| x.quality).map(|q| q.score);
-                let qb = b.analysis.and_then(|x| x.quality).map(|q| q.score);
-                match (qa, qb) {
-                    (Some(x), Some(y)) => x.total_cmp(&y),
-                    (None, None) => std::cmp::Ordering::Equal,
-                    // unscanned photos have no place among scores: first when ascending
-                    (None, Some(_)) => std::cmp::Ordering::Less,
-                    (Some(_), None) => std::cmp::Ordering::Greater,
-                }
-            }
+            SortKey::Quality => quality_rank(a).cmp(&quality_rank(b)),
         }
         .then_with(|| if self.key.ties_by_name() { cmp_name(&a.file_name, &b.file_name) } else { std::cmp::Ordering::Equal })
         .then(a.id.cmp(&b.id));
         if self.ascending { o } else { o.reverse() }
+    }
+}
+
+/// Where a photo stands among the Image Quality scores: unscanned photos rank below every score (first ascending,
+/// last descending); the score is read to a thousandth (the stored score's precision) and one higher, so a measured
+/// 0 stays above "no score at all"; a score outside 0..100 counts as the nearest end, a score that is not a number
+/// as none. The one reading of a Quality sort: [`Sort::order`] and the sort a query runs both use it, so a photo put
+/// among a listed order lands where a fresh sort would put it.
+fn quality_rank(p: &Photo) -> u64 {
+    match p.analysis.and_then(|a| a.quality) {
+        Some(q) if q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
+        _ => 0,
     }
 }
 
@@ -309,6 +311,7 @@ pub(crate) struct Sorted {
     seed: u64,
     structural: u64,
     other: u64,
+    quality: u64,
     len: usize,
     /// Photo ids by rank.
     order: Vec<PhotoId>,
@@ -328,6 +331,8 @@ pub(crate) struct SortCache {
     structural: u64,
     /// Any other sort key changed (rating, edit time, file size).
     other: u64,
+    /// A photo's Image Quality scan changed (the Quality order reads nothing else of a photo).
+    quality: u64,
     entries: std::sync::Mutex<Vec<std::sync::Arc<Sorted>>>,
 }
 
@@ -362,13 +367,19 @@ impl SortCache {
         }
     }
 
+    /// The Image Quality scans changed: the kept Quality order is retired, the other kept orders are not.
+    pub(crate) fn bump_quality(&mut self) {
+        self.quality = self.quality.wrapping_add(1);
+    }
+
     fn valid(&self, e: &Sorted, key: SortKey, seed: u64, len: usize) -> bool {
-        let only_structural = matches!(key, SortKey::CaptureDate | SortKey::ImportDate | SortKey::Random);
-        e.key == key
-            && (key != SortKey::Random || e.seed == seed)
-            && e.len == len
-            && e.structural == self.structural
-            && (only_structural || e.other == self.other)
+        // what each key's order reads, beyond which photos exist, their capture times and file names (`structural`)
+        let current = match key {
+            SortKey::CaptureDate | SortKey::ImportDate | SortKey::Random => true,
+            SortKey::Quality => e.quality == self.quality,
+            SortKey::EditDate | SortKey::FileName | SortKey::Rating | SortKey::FileSize | SortKey::Custom => e.other == self.other,
+        };
+        e.key == key && (key != SortKey::Random || e.seed == seed) && e.len == len && e.structural == self.structural && current
     }
 
     /// The order of `all` (the catalog's photos in id order) by `sort`, built when missing. `None`
@@ -396,6 +407,7 @@ impl SortCache {
             seed: sort.seed,
             structural: self.structural,
             other: self.other,
+            quality: self.quality,
             len: all.len(),
             order,
             rank,
@@ -488,13 +500,7 @@ fn sort_photos<'a>(v: Vec<&'a Photo>, sort: &Sort) -> Vec<PhotoId> {
         SortKey::Rating => (none, none, |p, _| u64::from(p.rating)),
         SortKey::FileSize => (none, none, |p, _| p.file_size),
         SortKey::Random => (none, none, |p, seed| shuffle_rank(seed, p.id)),
-        // Unscanned photos rank below every score (first ascending, last descending), as
-        // `Sort::order` puts them; the score is kept to a thousandth (the stored score's
-        // precision) and one higher, so a measured 0 stays above "no score at all".
-        SortKey::Quality => (none, none, |p, _| match p.analysis.and_then(|a| a.quality) {
-            Some(q) if q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
-            _ => 0,
-        }),
+        SortKey::Quality => (none, none, |p, _| quality_rank(p)),
         SortKey::FileName => {
             let mut keyed: Vec<(String, u64)> = v.into_iter().map(|p| (p.file_name.to_lowercase(), p.id.0)).collect();
             keyed.sort_unstable_by(|a, b| {
