@@ -858,7 +858,7 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
         contact: p.meta.contact.clone(),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
-        rating: Some(p.rating.min(5) as i8),
+        rating: Some(file_rating(p.rating)),
         label: p.label.map(|l| cat.label_name(l)),
         // (never the file's modification time standing in for a capture time nobody stated)
         capture_time: p.captured_stated().and_then(lcc_meta::DateTime::parse_iso),
@@ -942,6 +942,13 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
     }
     let video: Vec<(&str, &str)> = video.iter().map(|(k, v)| (*k, v.as_str())).collect();
     lcc_meta::write_xmp_filters(&meta, &lc, &fields, &video, &filters)
+}
+
+/// A photo's star rating as a file stores it: 0 to 5 (a larger stored value is five, as the reader's `clamp(0, 5)`
+/// takes it; a bare `as i8` made 128 and up negative, which the reader takes for Reject). The one place that
+/// narrows a rating for a sidecar or an export.
+pub(crate) fn file_rating(rating: u8) -> i8 {
+    i8::try_from(rating.min(5)).unwrap_or(5)
 }
 
 /// The properties the app writes and owns in a sidecar: replaced on every save (removed when
