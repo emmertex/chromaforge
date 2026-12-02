@@ -218,10 +218,30 @@ pub fn load_readonly(path: &Path) -> Result<Catalog> {
     load_readonly_with_report(path).map(|(cat, _)| cat)
 }
 
-/// [`load_readonly`], and for a LightCraft library (which is converted as it is read) what reading it left out or put
-/// right ([`crate::legacy::LegacyReport`]; `None` for any other catalog). Give it to the plan
-/// ([`ImportPlan::with_legacy`]) so whoever shows the plan can say what did not come across.
-pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, Option<crate::legacy::LegacyReport>)> {
+/// What reading the other catalog left out or could not apply: what its photos and collections can't say about it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadReport {
+    /// For a LightCraft library (converted as it is read): what that left out or put right
+    /// ([`crate::legacy::LegacyReport`]). `None` for any other catalog.
+    pub legacy: Option<crate::legacy::LegacyReport>,
+    /// Records of a native store that could not be read, so the photos, collections and stacks they held are not in
+    /// the catalog the plan compares (things, one per record; the store is not changed).
+    pub unreadable_records: usize,
+    /// Records of the store's log, after the store, whose op did not apply (events, one per record).
+    pub log_records_failed: usize,
+}
+
+impl ReadReport {
+    /// Whether reading left anything out.
+    pub fn any_loss(&self) -> bool {
+        self.unreadable_records > 0 || self.log_records_failed > 0 || self.legacy.as_ref().is_some_and(crate::legacy::LegacyReport::any_loss)
+    }
+}
+
+/// [`load_readonly`], and what reading it left out ([`ReadReport`]). Give the report to the plan
+/// ([`ImportPlan::with_read_report`]) so whoever shows the plan can say what did not come across.
+pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
     let dir = library::resolve(path)?;
     // a library in the catalog format of this app's earlier name (crate::legacy), converted as it is read
     if crate::legacy::is_legacy(&dir) {
@@ -231,12 +251,12 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, Option<crate::
         } else {
             log::info!("older library {}: {report:?}", dir.display());
         }
-        return Ok((cat, Some(report)));
+        return Ok((cat, ReadReport { legacy: Some(report), ..Default::default() }));
     }
     let db_path = dir.join(DB_FILE);
     if db_path.exists() {
         let mut db = CatalogDb::open(&db_path)?;
-        let (mut cat, seq, _) = db.load()?;
+        let (mut cat, seq, unreadable) = db.load()?;
         drop(db);
         // (as when the library itself opens: what a damaged store holds inconsistently would fail the import's batch. In full
         // even when records were unreadable: nothing is written back to this store, and a record that wasn't read can't be
@@ -244,17 +264,22 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, Option<crate::
         for r in cat.repair() {
             log::warn!("{}: {r}", dir.display());
         }
+        let mut report = ReadReport { unreadable_records: unreadable, ..Default::default() };
         let log = std::fs::read(dir.join(LOG)).unwrap_or_default();
         for line in log.split(|b| *b == b'\n') {
             let Ok(line) = std::str::from_utf8(line) else { continue };
             if let Some((s, op)) = decode_record(line.trim_end_matches('\r'))
                 && s > seq
+                && cat.apply(op).is_err()
             {
-                let _ = cat.apply(op);
+                report.log_records_failed += 1;
             }
         }
+        if report.any_loss() {
+            log::warn!("{}: {report:?}", dir.display());
+        }
         cat.revision = 0;
-        return Ok((cat, None));
+        return Ok((cat, report));
     }
     let m = MemStore::new();
     for f in [SNAPSHOT, LOG] {
@@ -262,8 +287,8 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, Option<crate::
             m.set(f, b);
         }
     }
-    let (_, cat, _) = Journal::open_json(Box::new(m) as Box<dyn Store>, false)?;
-    Ok((cat, None))
+    let (_, cat, loaded) = Journal::open_json(Box::new(m) as Box<dyn Store>, false)?;
+    Ok((cat, ReadReport { log_records_failed: loaded.failed, ..Default::default() }))
 }
 
 /// What to do with a photo both catalogs have, when they differ.
@@ -309,9 +334,8 @@ pub struct ImportPlan {
     pub extended_albums: Vec<String>,
     /// What the new collections held that names nothing in the other catalog (so nothing here either) and is left out.
     pub dropped: ImportDropped,
-    /// For a LightCraft library: what reading it left out or put right ([`load_readonly_with_report`]; set by
-    /// [`ImportPlan::with_legacy`]). `None` for any other catalog.
-    pub legacy: Option<crate::legacy::LegacyReport>,
+    /// What reading the other catalog left out ([`load_readonly_with_report`]; set by [`ImportPlan::with_read_report`]).
+    pub read: ReadReport,
 }
 
 /// What the import leaves out of the new collections and photos it brings, because it names a photo or a collection
@@ -552,8 +576,8 @@ fn remap_creation(c: Creation, to: &Lookup<'_>, dropped: &mut ImportDropped) -> 
 
 impl ImportPlan {
     /// The plan carrying what reading the other catalog left out ([`load_readonly_with_report`]).
-    pub fn with_legacy(mut self, report: Option<crate::legacy::LegacyReport>) -> ImportPlan {
-        self.legacy = report;
+    pub fn with_read_report(mut self, report: ReadReport) -> ImportPlan {
+        self.read = report;
         self
     }
 

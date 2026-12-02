@@ -259,3 +259,32 @@ fn a_partial_repair_still_does_what_the_unreadable_records_cannot_change() {
     assert_eq!(c.album(AlbumId(12)).unwrap().parent, Some(AlbumId(404)), "a folder that isn't there may be one that wasn't read");
     assert!(c.alloc_album_id().0 > 12, "the counters are moved past the ids in use");
 }
+
+/// What reading another native catalog could not read is kept in the report, next to the LightCraft counters: an import
+/// from a store with unreadable records brings less, and says so.
+#[test]
+fn reading_another_catalog_reports_the_records_it_could_not_read() {
+    let s = library("unreadable-import", 6);
+    let (_, c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    damage(s.path(), PHOTOS);
+    // a record of the log after the store whose op does not apply
+    let seq = {
+        let (j, _, r) = open(s.path());
+        drop(j);
+        r.snapshot_seq
+    };
+    let log = [
+        crate::journal::encode_record(seq + 1, &Op::SetRating { id: PhotoId(9999), rating: 3 }),
+        crate::journal::encode_record(seq + 2, &Op::SetRating { id, rating: 3 }),
+    ]
+    .map(|l| l + "\n")
+    .concat();
+    std::fs::write(s.path().join(crate::journal::LOG), log).unwrap();
+    let (other, report) = transfer::load_readonly_with_report(s.path()).unwrap();
+    assert_eq!(other.len(), 5, "the rest of the catalog is read");
+    assert_eq!((report.unreadable_records, report.log_records_failed), (1, 1), "{report:?}");
+    assert!(report.any_loss() && report.legacy.is_none());
+    let plan = transfer::plan_import(&Catalog::new(), &other).with_read_report(report.clone());
+    assert_eq!(plan.read, report);
+}

@@ -36,18 +36,21 @@ const EDIT_FIELDS: [&str; 7] = ["develop", "history", "history_cursor", "version
 pub struct LegacyReport {
     /// The library's catalog format version (`None`: a log without a snapshot).
     pub version: Option<u32>,
+    /// Photos in the catalog that came out (things).
     pub photos: usize,
-    /// Log records applied after the snapshot.
+    /// Log records applied after the snapshot (events, one per record).
     pub replayed: usize,
-    /// Log records that couldn't be read or applied (damaged, or an op this app has no counterpart for).
+    /// Log records that couldn't be read or applied (damaged, or an op this app has no counterpart for): events, one per
+    /// record, a batch that fails whole counted once here and once per op in [`Self::skipped_batch_ops`].
     pub skipped_records: usize,
-    /// Masks left out because this app doesn't know their shape.
+    /// Masks left out because this app doesn't know their shape (things; a mask in a logged op counts when the op is read).
     pub masks_left_out: usize,
     /// Photos whose edits couldn't be read: they come in unedited.
     pub edits_unreadable: usize,
     /// Photos that couldn't be read at all.
     pub photos_unreadable: usize,
-    /// Collections (and folders of collections) that couldn't be read and were left out, each on its own: a smart
+    /// Collections (and folders of collections) that couldn't be read and were left out, each on its own (things, one
+    /// per entry): a smart
     /// collection whose filter has a field this app lacks, say. Collections under a folder left out come in at the
     /// top level.
     pub albums_unreadable: usize,
@@ -60,11 +63,14 @@ pub struct LegacyReport {
     /// Other entries that couldn't be read and were left out: colour label names, saved locations, links to remote
     /// services, the previews index, flat-field maps, the browsed-folders list.
     pub other_unreadable: usize,
-    /// Ops inside a logged batch that didn't apply (the rest of the batch did).
+    /// Ops inside a logged batch that didn't apply (events, one per op; a nested batch counts itself and its ops, as the
+    /// one that failed).
     pub skipped_batch_ops: usize,
-    /// Log records after a damaged one, which ends the replay as it does in LightCraft: none of them is applied.
+    /// Log records after a damaged one, which ends the replay as it does in LightCraft: none of them is applied (things,
+    /// one per record).
     pub records_after_damage: usize,
-    /// What the library needed put right to hold together once read (a stack member gone, a folder loop…).
+    /// What the library needed put right to hold together once read (a stack member gone, a folder loop…): one per line
+    /// of [`crate::Catalog::repair`], so a stack that lost a member and then went counts twice (events, not things).
     pub repaired: usize,
 }
 
@@ -676,14 +682,44 @@ mod tests {
             c["next_album"] = json!(10);
         });
         let (other, report) = transfer::load_readonly_with_report(&dir).unwrap();
-        let plan = transfer::plan_import(&crate::Catalog::new(), &other).with_legacy(report);
-        assert_eq!(plan.legacy.as_ref().map(|r| r.albums_unreadable), Some(1));
+        let plan = transfer::plan_import(&crate::Catalog::new(), &other).with_read_report(report);
+        assert_eq!(plan.read.legacy.as_ref().map(|r| r.albums_unreadable), Some(1));
+        assert!(plan.read.any_loss());
         assert_eq!(plan.new_albums.len(), 2);
         // a catalog of this app's own kind has no such report
         let own = temp("own");
         let entry = crate::library::create(&own, "c").unwrap();
-        assert!(transfer::load_readonly_with_report(&entry).unwrap().1.is_none());
+        assert_eq!(transfer::load_readonly_with_report(&entry).unwrap().1, transfer::ReadReport::default());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&own);
+    }
+
+    /// What counts as a loss is everything but the plain facts of a clean read: a library that was only put right
+    /// (`repaired`) is not clean either.
+    #[test]
+    fn a_library_that_was_only_repaired_is_not_a_clean_read() {
+        let clean = LegacyReport { version: Some(10), photos: 3, replayed: 2, ..Default::default() };
+        assert!(!clean.any_loss(), "the plain facts of a read are no loss");
+        assert!(LegacyReport { repaired: 1, ..clean.clone() }.any_loss());
+        assert!(LegacyReport { skipped_records: 1, ..clean.clone() }.any_loss());
+        assert!(LegacyReport { other_unreadable: 1, ..clean }.any_loss());
+    }
+
+    /// A list written as an array (the links to remote services) is read entry by entry too.
+    #[test]
+    fn an_unreadable_entry_of_a_list_costs_only_itself() {
+        let dir = temp("array");
+        write_rich_library(&dir, |c| {
+            c["remote"] = json!([
+                {"photoId": 1, "service": "immich", "accountId": "a", "remoteId": "x"},
+                "garbage",
+                {"photoId": "not a photo"},
+            ]);
+        });
+        let (cat, report) = lightcraft::load(&dir).unwrap();
+        assert_eq!(cat.remote_of(PhotoId(1)).count(), 1, "the readable link comes in");
+        assert_eq!(report.other_unreadable, 2, "{report:?}");
+        assert_eq!(cat.photos().count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
