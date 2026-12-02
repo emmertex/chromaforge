@@ -3762,10 +3762,8 @@ fn sidecar_path(main: &str, ext: &str) -> String {
 /// hidden file's) starts no extension (upstream #1415).
 fn split_file_name(path: &str) -> (&str, &str, Option<&str>) {
     let (folder, name) = path.split_at(path.rfind(['/', '\\']).map_or(0, |i| i + 1));
-    match name.rfind('.').filter(|&i| i > 0) {
-        Some(i) => (folder, name.get(..i).unwrap_or(name), name.get(i + 1..)),
-        None => (folder, name, None),
-    }
+    let (stem, ext) = lcc_catalog::safe_file::split_extension(name);
+    (folder, stem, ext)
 }
 
 #[cfg(test)]
@@ -4613,10 +4611,10 @@ impl<'a> Placer<'a> {
         let busy = |main: &str| group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p) || claimed(p));
         // the requested name numbered `-2`, `-3`, …, keeping its folder and basename, split as the sidecars' names are
         let (folder, stem, ext) = split_file_name(&requested);
-        let numbered = |n: usize| ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
-        // the first numbered name that `ok` accepts
-        let next_name =
-            |ok: &dyn Fn(&str) -> bool| (2..1_000_000).map(numbered).find(|p| ok(p)).ok_or_else(|| format!("{requested}: no free file name"));
+        let folder_and_stem = format!("{folder}{stem}");
+        // the first numbered name that `ok` accepts (one rule and one limit with every other place that numbers a clash)
+        let first_numbered = |ok: &dyn Fn(&str) -> bool| lcc_catalog::safe_file::first_free_numbered(&folder_and_stem, ext, 2, ok);
+        let next_name = |ok: &dyn Fn(&str) -> bool| first_numbered(ok).ok_or_else(|| format!("{requested}: no free file name"));
         let unique = || next_name(&|p| !busy(p));
         // a file this run wrote has the name (or a sidecar's)
         let ours = |main: &str| group(main).iter().any(|p| taken.contains(p));
@@ -4644,7 +4642,7 @@ impl<'a> Placer<'a> {
                 // Skip skips for a file from before the export, never for one this run wrote: the photo takes
                 // the first number the run hasn't written either, and is skipped only when a file from before
                 // has that name, so running the export again skips it there (FX-190)
-                Conflict::Skip if ours(&requested) => match (2..1_000_000).map(numbered).find(|p| !ours(p)) {
+                Conflict::Skip if ours(&requested) => match first_numbered(&|p| !ours(p)) {
                     Some(p) if busy(&p) => {
                         self.out.push(json!({"photo": photo.0, "skipped": p}));
                         return Ok(());
