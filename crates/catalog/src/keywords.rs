@@ -1424,6 +1424,7 @@ mod tests {
     /// of another's name without being its parent (`ab` and `ab|c` against `abc`).
     #[test]
     fn purging_gives_what_the_plain_test_gives() {
+        const CONTINUATIONS: [&str; 6] = ["é", "~", "}", "\u{7f}", "b", " "];
         const PIECES: [&str; 14] = ["a", "A", "ab", "AB", "abc", "ß", "ẞ", "SS", "İ", "i̇", " x ", "", "é", "É"];
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |n: usize| {
@@ -1434,7 +1435,18 @@ mod tests {
         };
         let word = |next: &mut dyn FnMut(usize) -> usize| -> String {
             let levels = 1 + next(4);
-            (0..levels).map(|_| PIECES[next(PIECES.len())]).collect::<Vec<_>>().join("|")
+            // (some levels continue with a character right after the name, no separator: `ab` listed, `abé` or `ab~`
+            // used, which sort after `ab|…` and must not count as below it)
+            (0..levels)
+                .map(|_| {
+                    let mut level = PIECES[next(PIECES.len())].to_string();
+                    if next(4) == 0 {
+                        level.push_str(CONTINUATIONS[next(CONTINUATIONS.len())]);
+                    }
+                    level
+                })
+                .collect::<Vec<_>>()
+                .join("|")
         };
         let (mut taken_off, mut kept) = (0, 0);
         for round in 0..300 {
@@ -1462,6 +1474,22 @@ mod tests {
             }
         }
         assert!(taken_off > 100 && kept > 100, "the rounds exercise both outcomes ({taken_off} taken off, {kept} kept)");
+    }
+
+    /// A keyword that only starts with a listed keyword's letters is not below it: `café` does not keep `caf`, whatever
+    /// sorts between them (`é` is above `|`, so `café` sorts after every `caf|…`).
+    #[test]
+    fn a_keyword_that_continues_a_listed_name_does_not_keep_it() {
+        let (mut c, _) = lib(&[&["café"], &["ab~"], &["ab}c"], &["Ab"]]);
+        for path in ["caf", "café", "ab", "ab~", "AB|c", "ab}c", "ab}"] {
+            c.apply(Op::SetKeyword { path: path.into(), info: Some(KeywordInfo::default()) }).unwrap();
+        }
+        let op = c.purge_unused_keywords_ops();
+        assert_eq!(op, purge_reference(&c));
+        c.apply(op).unwrap();
+        let kept: Vec<String> = listed(&c).iter().map(|(p, _)| p.clone()).collect();
+        // `ab` is kept by `Ab`, the others listed and used themselves; `caf` (only `café` continues it), `AB|c` and `ab}` have nothing
+        assert_eq!(kept, ["ab", "ab}c", "ab~", "café"]);
     }
 
     /// The cost of purging follows the keywords photos carry and the keywords listed, not their product: the work done
