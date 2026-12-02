@@ -366,6 +366,12 @@ pub struct GainImage {
 }
 
 impl GainImage {
+    /// Whether `data` holds `width × height × channels` codes. The product of input-derived sizes
+    /// is checked: one that overflows `usize` is not held by any buffer.
+    fn has_samples(&self) -> bool {
+        self.width.checked_mul(self.height).and_then(|n| n.checked_mul(self.channels)).is_some_and(|n| self.data.len() >= n)
+    }
+
     /// Bilinear code of channel `c` at gain map coordinates (`x`, `y`) (pixel centres at +0.5).
     fn sample(&self, x: f32, y: f32, c: usize) -> f32 {
         let (w, h) = (self.width, self.height);
@@ -493,12 +499,7 @@ pub fn compute(
 /// `H` uses `(H − base_headroom) / (alternate_headroom − base_headroom)`, clamped).
 pub fn apply(base: &mut [[f32; 3]], width: usize, height: usize, gain: &GainImage, m: &GainMapMeta, weight: f32) -> Result<()> {
     let n = width.checked_mul(height).ok_or_else(|| Error::Encode("gain map: image too large".into()))?;
-    if base.len() < n
-        || gain.width == 0
-        || gain.height == 0
-        || !matches!(gain.channels, 1 | 3)
-        || gain.data.len() < gain.width * gain.height * gain.channels
-    {
+    if base.len() < n || gain.width == 0 || gain.height == 0 || !matches!(gain.channels, 1 | 3) || !gain.has_samples() {
         return Err(Error::Encode("gain map: base and gain map sizes don't match".into()));
     }
     if !m.is_valid() {
@@ -593,7 +594,7 @@ pub fn encode_jpeg(base: &EncodeImage, gain: &GainImage, m: &GainMapMeta, qualit
 /// joined to its primary image by [`encode_with_gain`] (an export that fits a file size limit
 /// encodes the primary again, never the map).
 pub fn encode_gain(gain: &GainImage, m: &GainMapMeta, quality: u8) -> Result<Vec<u8>> {
-    if !matches!(gain.channels, 1 | 3) || gain.width == 0 || gain.height == 0 || gain.data.len() < gain.width * gain.height * gain.channels {
+    if !matches!(gain.channels, 1 | 3) || gain.width == 0 || gain.height == 0 || !gain.has_samples() {
         return Err(Error::Encode("gain map image is malformed".into()));
     }
     if gain.width > u16::MAX as usize || gain.height > u16::MAX as usize {
@@ -612,11 +613,12 @@ pub fn encode_with_gain(base: &EncodeImage, gain_jpeg: &[u8], quality: u8, sub: 
         return Err(Error::Encode("gain map JPEG needs an 8-bit base image".into()));
     };
     let (w, h) = (base.width as usize, base.height as usize);
-    if !matches!(base.channels, 3 | 4) || data.len() < w * h * base.channels as usize {
-        return Err(Error::Encode("gain map JPEG needs an RGB base image".into()));
-    }
     if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
         return Err(Error::Encode("JPEG dimensions are limited to 65535".into()));
+    }
+    let base_len = w.checked_mul(h).and_then(|n| n.checked_mul(base.channels as usize));
+    if !matches!(base.channels, 3 | 4) || base_len.is_none_or(|n| data.len() < n) {
+        return Err(Error::Encode("gain map JPEG needs an RGB base image".into()));
     }
 
     let xmp = merge_xmp(meta.xmp, &primary_description(gain_jpeg.len()));
@@ -807,6 +809,32 @@ mod tests {
         let pad = |len: usize| format!("{open}{}{close}", " ".repeat(len - open.len() - close.len()));
         let ok = pad(room);
         assert!(encode_with_gain(&base, &gain, 90, ChromaSubsampling::S444, &EncodeMeta { xmp: Some(&ok), ..Default::default() }).is_ok());
+    }
+
+    /// Dimensions whose product overflows `usize` (or `u32` base sizes whose product does) are an error, never a panic
+    /// or a wrapped size check, and nothing is allocated for them.
+    #[test]
+    fn overflowing_dimensions_are_refused_without_allocating() {
+        let m = GainMapMeta::default();
+        for (width, height, channels) in [
+            (usize::MAX, 2, 1),
+            (2, usize::MAX, 1),
+            (usize::MAX, usize::MAX, 3),
+            (1 << 40, 1 << 40, 1),
+            (usize::MAX / 3 + 1, 1, 3),
+            (usize::MAX, 1, 1), // does not overflow: still refused (over 65535 and no data)
+        ] {
+            let gain = GainImage { width, height, channels, data: vec![0; 4] };
+            let e = encode_gain(&gain, &m, 90).unwrap_err();
+            assert!(matches!(e, Error::Encode(_)), "{width} x {height} x {channels}: {e:?}");
+            let mut base = vec![[0.0f32; 3]; 4];
+            assert!(apply(&mut base, 2, 2, &gain, &m, 1.0).is_err(), "{width} x {height} x {channels}");
+        }
+        // a base image of u32::MAX x u32::MAX is a size error as well
+        let px = [0u8; 4];
+        let base = EncodeImage::new(u32::MAX, u32::MAX, 4, Samples::U8(&px));
+        let e = encode_with_gain(&base, &[], 90, ChromaSubsampling::S444, &EncodeMeta::default()).unwrap_err();
+        assert!(matches!(e, Error::Encode(_)), "{e:?}");
     }
 
     fn meta3() -> GainMapMeta {
