@@ -4003,8 +4003,8 @@ pub fn menu_entries(app: &LccApp) -> Vec<MenuEntry> {
 
 /// The Delete key in an album: a normal album loses the selected photos (`album.removePhotos`),
 /// which stay in the library and their folder; a smart album keeps them (its rules decide) and
-/// says so. True when the key was handled here, false outside albums (then it deletes the photos
-/// from the library). Photo ▸ Delete Photo still deletes from the library everywhere.
+/// says so; a collection set keeps them, quietly. True when the key was handled here, false
+/// outside albums (then it deletes the photos from the library). Photo ▸ Delete Photo still deletes from the library everywhere.
 pub fn delete_in_album(app: &mut LccApp, ctx: &egui::Context) -> bool {
     let lcc_engine::LibrarySource::Album(aid) = app.session.source else { return false };
     let Some(album) = app.session.catalog.album(aid) else { return false };
@@ -4012,7 +4012,8 @@ pub fn delete_in_album(app: &mut LccApp, ctx: &egui::Context) -> bool {
         app.toast(ctx, crate::i18n::tr("Smart collections update automatically: change their rules, or use Photo ▸ Delete Photo"));
         return true;
     }
-    if app.session.selected().is_empty() {
+    // a collection set holds no photos of its own: it shows its collections', so there is nothing to remove
+    if album.folder || app.session.selected().is_empty() {
         return true;
     }
     match app.run("album.removePhotos", json!({"id": aid.0})) {
