@@ -110,3 +110,28 @@ fn an_app_segment_too_long_for_its_length_field_is_refused() {
         assert!(r.is_err(), "{len} bytes: gave a JPEG of {:?} bytes", r.map(|j| j.len()));
     }
 }
+
+/// A refusal says which block it is and by how many bytes it is over what one segment holds, the same words for both
+/// blocks and for each subsampling, so a caller (and the person reading its error) can see how much to cut (FX-215).
+#[test]
+fn the_refusal_names_the_block_and_how_far_over_the_cap_it_is() {
+    for sub in SUBSAMPLINGS {
+        for over in [1usize, 2, 1000] {
+            let exif = exif_of(MAX_EXIF + over);
+            let Err(Error::Encode(m)) = encode(sub, &EncodeMeta { exif: Some(&exif), ..Default::default() }) else {
+                panic!("{sub:?}: EXIF {over} over")
+            };
+            assert!(m.contains("EXIF") && m.contains(&format!("{} bytes, {over} more than the {MAX_EXIF}", MAX_EXIF + over)), "{sub:?}: {m}");
+            let xmp = xmp_of(MAX_XMP_PACKET + over);
+            let Err(Error::Encode(m)) = encode(sub, &EncodeMeta { xmp: Some(&xmp), ..Default::default() }) else {
+                panic!("{sub:?}: XMP {over} over")
+            };
+            assert!(
+                m.contains("XMP") && m.contains(&format!("{} bytes, {over} more than the {MAX_XMP_PACKET}", MAX_XMP_PACKET + over)),
+                "{sub:?}: {m}"
+            );
+        }
+    }
+    // the public limits are the ones the test derives from the segment length
+    assert_eq!((lcc_codecs::encode::JPEG_MAX_EXIF, lcc_codecs::encode::JPEG_MAX_XMP), (MAX_EXIF, MAX_XMP_PACKET));
+}

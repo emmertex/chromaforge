@@ -81,6 +81,22 @@ pub enum ChromaSubsampling {
 }
 
 const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+const EXIF_HEADER: &[u8] = b"Exif\0\0";
+
+/// The most EXIF a JPEG holds: one APP1 segment ([`crate::jpeg_par::MAX_SEGMENT_PAYLOAD`], after `Exif\0\0`).
+pub const JPEG_MAX_EXIF: usize = crate::jpeg_par::MAX_SEGMENT_PAYLOAD - EXIF_HEADER.len();
+/// The most XMP a JPEG holds: one APP1 segment, after the XMP namespace. A longer packet would need Extended XMP,
+/// which is not written.
+pub const JPEG_MAX_XMP: usize = crate::jpeg_par::MAX_SEGMENT_PAYLOAD - XMP_NS.len();
+
+/// Refuse `len` bytes of `what` past the `max` one JPEG APP1 segment holds, saying by how much: the one message for
+/// both the EXIF and the XMP cap (callers that know which field is long, such as an export, trim before this).
+fn check_app1(what: &str, len: usize, max: usize) -> Result<()> {
+    match len.checked_sub(max).filter(|over| *over > 0) {
+        Some(over) => Err(Error::Encode(format!("{what} is {len} bytes, {over} more than the {max} that fit in one JPEG segment"))),
+        None => Ok(()),
+    }
+}
 
 /// The APP segments [`encode_jpeg`] writes for `meta` (marker byte, payload): JFIF density, EXIF,
 /// XMP and the ICC profile in chunks, in that order.
@@ -92,10 +108,8 @@ pub(crate) fn jpeg_app_segments(meta: &EncodeMeta) -> Result<Vec<(u8, Vec<u8>)>>
     });
     segs.push((0xE0, [&b"JFIF\0\x01\x02"[..], &ppi, &[0, 0]].concat()));
     if let Some(exif) = meta.exif {
-        if exif.len() > 65_527 {
-            return Err(Error::Encode("EXIF larger than one APP1 segment (64 KiB)".into()));
-        }
-        segs.push((0xE1, [&b"Exif\0\0"[..], exif].concat()));
+        check_app1("the EXIF block", exif.len(), JPEG_MAX_EXIF)?;
+        segs.push((0xE1, [EXIF_HEADER, exif].concat()));
     }
     if let Some(xmp) = meta.xmp {
         segs.push((0xE1, xmp_segment(xmp)?));
@@ -113,13 +127,10 @@ pub(crate) fn jpeg_app_segments(meta: &EncodeMeta) -> Result<Vec<(u8, Vec<u8>)>>
     Ok(segs)
 }
 
-/// An APP1 XMP payload (namespace + packet), refusing packets larger than one segment.
+/// An APP1 XMP payload (namespace + packet), refusing packets larger than one segment (Extended XMP is not written).
 pub(crate) fn xmp_segment(xmp: &str) -> Result<Vec<u8>> {
-    let seg = [XMP_NS, xmp.as_bytes()].concat();
-    if seg.len() > 65_533 {
-        return Err(Error::Encode("XMP larger than one APP1 segment (extended XMP not supported)".into()));
-    }
-    Ok(seg)
+    check_app1("the XMP packet", xmp.len(), JPEG_MAX_XMP)?;
+    Ok([XMP_NS, xmp.as_bytes()].concat())
 }
 
 /// Encode baseline JPEG (8-bit; alpha is dropped). `quality` 1..=100.

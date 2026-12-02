@@ -539,6 +539,10 @@ fn primary_description(gain_len: usize) -> String {
     )
 }
 
+/// Bytes [`encode_with_gain`] adds to the primary image's XMP packet (the gain map container description), so a caller
+/// fitting its own packet to [`crate::encode::JPEG_MAX_XMP`] leaves this much room.
+pub const XMP_RESERVE: usize = 1024;
+
 /// `xmp` with `description` added as another `rdf:Description` (a fresh packet when there is
 /// none, or when it has no `rdf:RDF` to add to).
 fn merge_xmp(xmp: Option<&str>, description: &str) -> String {
@@ -787,6 +791,23 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the primary image's packet gains in `encode_with_gain` stays within the room callers leave for it.
+    #[test]
+    fn the_container_description_fits_the_reserve() {
+        let added = primary_description(usize::MAX).len();
+        assert!(added <= XMP_RESERVE, "the container description is {added} bytes, the reserve {XMP_RESERVE}");
+        // and a packet of exactly the room left is written whole
+        let room = crate::encode::JPEG_MAX_XMP - XMP_RESERVE;
+        let px = vec![128u8; 8 * 8 * 3];
+        let base = EncodeImage::new(8, 8, 3, Samples::U8(&px));
+        let gain = encode_gain(&GainImage { width: 4, height: 4, channels: 3, data: vec![100u8; 48] }, &meta3(), 90).unwrap();
+        let open = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">";
+        let close = "</rdf:RDF></x:xmpmeta>";
+        let pad = |len: usize| format!("{open}{}{close}", " ".repeat(len - open.len() - close.len()));
+        let ok = pad(room);
+        assert!(encode_with_gain(&base, &gain, 90, ChromaSubsampling::S444, &EncodeMeta { xmp: Some(&ok), ..Default::default() }).is_ok());
+    }
 
     fn meta3() -> GainMapMeta {
         GainMapMeta {
