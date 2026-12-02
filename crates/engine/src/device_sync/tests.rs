@@ -932,3 +932,25 @@ fn one_exchange_moves_a_queue_of_resent_items_longer_than_a_batch() {
     });
     assert!(most.get() > lcc_sync::proto::MAX_ITEMS as u64, "one exchange took only {} records: more than a batch's worth is queued", most.get());
 }
+
+/// A photo from another device is named as its file name when that is free, else with part of its
+/// key: also when the name was taken by a photo adopted earlier in the same batch, or by a file
+/// already there.
+#[test]
+fn synced_names_avoid_files_taken_by_earlier_photos_of_the_batch_and_by_files_there() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-synced-names");
+    let (s, _) = offline(&dir, "a");
+    let lib = s.device_sync.lib.as_ref().unwrap();
+    let mut listed = None;
+    let first = super::catalog::synced_path(&s, lib, &mut listed, "IMG.jpg", "sha1:aaaa-bbbb");
+    assert_eq!(first, lib.dir.join("Synced").join("IMG.jpg"));
+    // (adopting it lists its path, as `adopt` does once the photo is in the catalogue)
+    listed.get_or_insert_with(Default::default).insert(first.clone());
+    let second = super::catalog::synced_path(&s, lib, &mut listed, "IMG.jpg", "sha1:aaaa-bbbb");
+    assert_eq!(second, lib.dir.join("Synced").join("IMG-sha1aaaa.jpg"));
+    // a file already there
+    std::fs::create_dir_all(lib.dir.join("Synced")).unwrap();
+    std::fs::write(lib.dir.join("Synced").join("other"), b"x").unwrap();
+    let third = super::catalog::synced_path(&s, lib, &mut listed, "other", "key1");
+    assert_eq!(third, lib.dir.join("Synced").join("other-key1"));
+}

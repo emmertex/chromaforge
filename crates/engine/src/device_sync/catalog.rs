@@ -6,7 +6,7 @@
 //! (`Lib::base`), so a photo another device added that isn't in the catalogue's collection yet is
 //! never mistaken for one that was taken out here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -477,7 +477,12 @@ pub(super) fn apply(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, batch
             }
         }
     }
-    reconcile(s, lib);
+    // (an empty batch, with nothing held back to retry, merges nothing: when neither the catalogue nor
+    // anything sync shows has changed since the last `reconcile`, it would find the catalogue in line)
+    let idle = earlier.is_empty() && batch.items.is_empty() && lib.reconciled == Some((s.catalog.revision, lib.generation));
+    if !idle {
+        reconcile(s, lib);
+    }
     if let Some(t) = ahead
         && lib.held_told.insert(from.to_string())
     {
@@ -499,26 +504,35 @@ fn display_name(lib: &Lib, c: &Collection) -> String {
 }
 
 /// Where a photo from another device goes: `<catalogue>/Synced/<file name>`, with part of its
-/// key in the name when that is taken.
-fn synced_path(s: &Session, lib: &Lib, name: &str, key: &str) -> PathBuf {
+/// key in the name when that is taken. `listed` holds the files the catalogue's photos are at,
+/// built on first use and kept by the caller (so adopting a batch of photos looks the catalogue
+/// over once, not once per photo); the caller adds the path once its photo is in the catalogue.
+pub(super) fn synced_path(s: &Session, lib: &Lib, listed: &mut Option<HashSet<PathBuf>>, name: &str, key: &str) -> PathBuf {
     let dir = lib.dir.join("Synced");
     let plain = dir.join(name);
-    let taken = |p: &PathBuf| {
-        p.exists() || s.catalog.photos().any(|q| matches!(&q.source, Source::File { path } if std::path::Path::new(path) == p.as_path()))
-    };
-    if !taken(&plain) {
-        return plain;
+    let listed = listed.get_or_insert_with(|| {
+        s.catalog
+            .photos()
+            .filter_map(|q| match &q.source {
+                Source::File { path } => Some(PathBuf::from(path)),
+                _ => None,
+            })
+            .collect()
+    });
+    if plain.exists() || listed.contains(&plain) {
+        let tag: String = key.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+            _ => (name, String::new()),
+        };
+        dir.join(format!("{stem}-{tag}{ext}"))
+    } else {
+        plain
     }
-    let tag: String = key.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
-        _ => (name, String::new()),
-    };
-    dir.join(format!("{stem}-{tag}{ext}"))
 }
 
 /// A photo another device told of comes into the catalogue (its file follows).
-fn adopt(s: &mut Session, lib: &mut Lib, key: &str) {
+fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, key: &str) {
     let Some(ghost) = lib.replica.photos.get(key).and_then(|e| e.ghost.clone()) else { return };
     let (id, have) = match lib.keys.get(key).copied() {
         // imported here meanwhile: the same photo
@@ -529,7 +543,7 @@ fn adopt(s: &mut Session, lib: &mut Lib, key: &str) {
             let imported = (s.clock)();
             let photo = match record::photo_from(&ghost.info, key, id, "", &imported) {
                 Ok(mut p) => {
-                    p.source = Source::File { path: synced_path(s, lib, &p.file_name, key).to_string_lossy().to_string() };
+                    p.source = Source::File { path: synced_path(s, lib, listed, &p.file_name, key).to_string_lossy().to_string() };
                     p
                 }
                 Err(e) => {
@@ -538,9 +552,16 @@ fn adopt(s: &mut Session, lib: &mut Lib, key: &str) {
                     return;
                 }
             };
+            let at = match &photo.source {
+                Source::File { path } => Some(PathBuf::from(path)),
+                _ => None,
+            };
             if let Err(e) = s.apply_system(Op::AddPhoto { photo: Box::new(photo) }) {
                 log::warn!("sync: `{name}` from another device can't be listed: {e}");
                 return;
+            }
+            if let (Some(at), Some(listed)) = (at, listed.as_mut()) {
+                listed.insert(at);
             }
             lib.keys.insert(key.to_string(), id);
             lib.ids.insert(id, key.to_string());
@@ -638,8 +659,9 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
     // by another device first waits for that import rather than coming in as the other device's.
     let ghosts: Vec<String> =
         lib.replica.ghosts().filter(|k| lib.keys.contains_key(*k) || lib.replica.depth_from_peers(k) >= Depth::Preview).cloned().collect();
+    let mut listed = None;
     for key in ghosts {
-        adopt(s, lib, &key);
+        adopt(s, lib, &mut listed, &key);
     }
     // which photos are in each shared collection
     let mapped: Vec<(String, u64)> = lib.replica.albums.iter().map(|(id, a)| (id.clone(), *a)).collect();
@@ -669,12 +691,14 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
         if lib.base.contains_key(&id)
             && let Some(a) = s.catalog.album(AlbumId(album))
         {
-            let now = album_keys(lib, a);
+            // (an album left as it was has the keys it had a moment ago)
+            let now = if changed { album_keys(lib, a) } else { cur };
             lib.album_sig.insert(album, signature(a));
             lib.base.insert(id, now);
         }
     }
     wanting(lib);
+    lib.reconciled = Some((s.catalog.revision, lib.generation));
 }
 
 /// The files to ask `peer` for.

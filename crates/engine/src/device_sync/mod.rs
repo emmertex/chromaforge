@@ -179,6 +179,9 @@ pub(crate) struct Lib {
     saved_at: Instant,
     /// Counts up whenever what the pills show may have changed.
     pub generation: u64,
+    /// The catalogue's revision and [`Lib::generation`] when `catalog::reconcile` last finished: an
+    /// exchange that brings nothing, with both unchanged, has nothing to reconcile.
+    pub reconciled: Option<(u64, u64)>,
     /// When something last changed here that a device is owed.
     pub changed_at: Option<Instant>,
     /// Each collection's size and a sum of its photo ids when last compared (a cheap "did it change").
@@ -713,6 +716,7 @@ pub(crate) fn ensure_lib(s: &mut Session) {
         dirty: false,
         saved_at: Instant::now(),
         generation: 1,
+        reconciled: None,
         changed_at: None,
         album_sig: HashMap::new(),
         unfiled_at: None,
