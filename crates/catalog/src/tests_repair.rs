@@ -407,3 +407,44 @@ mod v4 {
         assert_eq!(two.top(), Some(PhotoId(7)));
     }
 }
+
+/// Putting folders right takes time in proportion to the number of albums, whatever their chains look like and however
+/// they are numbered (CWE-407): a walk that judged only the album it started from walked every chain to its end again, and
+/// 60,000 folders in one chain took well over a minute where this takes a few milliseconds. The bound is 100 times what
+/// the walk needs, so it is far from a noisy run and far under the quadratic one.
+#[test]
+fn repairing_a_long_folder_chain_is_linear_in_either_id_direction() {
+    const N: u64 = 60_000;
+    let folder = |id: u64, parent: Option<u64>| (id.to_string(), serde_json::to_value(album(id, parent, true, vec![])).unwrap());
+    let build = |albums: Vec<(String, serde_json::Value)>| -> Catalog {
+        serde_json::from_value(
+            serde_json::json!({"photos": {}, "albums": albums.into_iter().collect::<serde_json::Map<_, _>>(), "next_photo": 1, "next_album": N + 10}),
+        )
+        .unwrap()
+    };
+    let bound = std::time::Duration::from_secs(5);
+    // each folder inside the next higher id, then each inside the next lower id; the top of the chain is sound
+    for up in [true, false] {
+        let albums = (1..=N).map(|i| if up { folder(i, (i < N).then_some(i + 1)) } else { folder(i, (i > 1).then_some(i - 1)) }).collect();
+        let mut c = build(albums);
+        let t = std::time::Instant::now();
+        let changed = c.repair();
+        assert!(t.elapsed() < bound, "a sound chain of {N} folders took {:?} (ids going {})", t.elapsed(), if up { "up" } else { "down" });
+        assert!(changed.iter().all(|m| m.contains("counters")), "a sound chain is left as it is: {:?}", &changed[..changed.len().min(3)]);
+    }
+    // the same chain closed into one loop: every folder on it goes to the top level
+    for up in [true, false] {
+        let albums = (1..=N)
+            .map(|i| {
+                let next = if up { i % N + 1 } else { (i + N - 2) % N + 1 };
+                folder(i, Some(next))
+            })
+            .collect();
+        let mut c = build(albums);
+        let t = std::time::Instant::now();
+        let changed = c.repair();
+        assert!(t.elapsed() < bound, "a loop of {N} folders took {:?}", t.elapsed());
+        assert_eq!(changed.iter().filter(|m| m.contains("moved to the top level")).count() as u64, N);
+        assert!(c.albums().all(|a| a.parent.is_none()));
+    }
+}
