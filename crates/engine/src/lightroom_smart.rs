@@ -399,6 +399,9 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
                 "title" => "title",
                 "caption" => "caption",
                 "copyname" | "copyName" => "copyName",
+                // the service's or the published collection's name; a photo's publish links decide, as in Lightroom
+                "publishedVia" => "publishedVia",
+                "publishCollection" => "publishCollection",
                 "creator" => "creator",
                 "copyright" => "copyright",
                 "city" => "city",
