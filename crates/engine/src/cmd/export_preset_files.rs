@@ -31,11 +31,10 @@ struct PresetFile {
     presets: Vec<ExportPreset>,
 }
 
-/// An export preset read from a file, with the settings it couldn't keep.
+/// An export preset read from a file; the settings it couldn't keep are `preset.unmapped`.
 #[derive(Clone, Debug)]
 pub struct Found {
     pub preset: ExportPreset,
-    pub unmapped: Vec<String>,
     pub file: String,
 }
 
@@ -804,7 +803,7 @@ fn from_lrtemplate(file: &str, text: &str) -> Option<std::result::Result<Found, 
     if let Err(e) = ExportOptions::validate("export.importPresets", &params) {
         return Some(Err(e.to_string()));
     }
-    Some(Ok(Found { preset: ExportPreset { name, params, unmapped: unmapped.clone() }, unmapped, file: file.to_string() }))
+    Some(Ok(Found { preset: ExportPreset { name, params, unmapped }, file: file.to_string() }))
 }
 
 /// Our own `.lcexport` file: unknown keys (a newer version's) are dropped and reported, a preset
@@ -833,6 +832,8 @@ fn from_native(file: &str, text: &str) -> Option<std::result::Result<Parsed, Str
         let params = ExportOptions::known_keys_only(raw);
         let unmapped: Vec<String> = raw.as_object().into_iter().flatten().map(|(k, _)| k.clone()).filter(|k| params.get(k).is_none()).collect();
         let mut params = params;
+        // the parameters that name one export run (which photos, where, which preset, …) are not preset settings: they are
+        // dropped here without a report line, which is kept for settings that were really not carried over
         if let Some(o) = params.as_object_mut() {
             o.retain(|k, _| !matches!(k.as_str(), "ids" | "id" | "path" | "preset" | "background" | "pluginDestination"));
         }
@@ -840,11 +841,7 @@ fn from_native(file: &str, text: &str) -> Option<std::result::Result<Parsed, Str
             out.skipped.add(file.to_string(), format!("{}: skipped, the exporter would refuse it: {e}", label(Some(name))));
             continue;
         }
-        out.found.push(Found {
-            preset: ExportPreset { name: name.chars().take(256).collect(), params, unmapped: unmapped.clone() },
-            unmapped,
-            file: file.to_string(),
-        });
+        out.found.push(Found { preset: ExportPreset { name: name.chars().take(256).collect(), params, unmapped }, file: file.to_string() });
     }
     if list.len() > MAX_PRESETS + 1 {
         out.skipped.add(file.to_string(), format!("only the first {} presets of this file were read", MAX_PRESETS + 1));
@@ -917,14 +914,14 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Va
     let mut changed = false;
     for f in found.into_iter().take(MAX_PRESETS) {
         if have.contains(&key(&f.preset.name, &f.preset.params)) {
-            rows.push(json!({"name": f.preset.name, "file": f.file, "unmapped": f.unmapped, "skipped": true}));
+            rows.push(json!({"name": f.preset.name, "file": f.file, "unmapped": f.preset.unmapped, "skipped": true}));
             continue;
         }
         let name = names.claim(&f.preset.name);
-        rows.push(json!({"name": name, "file": f.file, "unmapped": f.unmapped, "params": f.preset.params}));
+        rows.push(json!({"name": name, "file": f.file, "unmapped": f.preset.unmapped, "params": f.preset.params}));
         if !dry {
             have.insert(key(&name, &f.preset.params));
-            s.export_presets.push(ExportPreset { name, params: f.preset.params, unmapped: f.unmapped });
+            s.export_presets.push(ExportPreset { name, params: f.preset.params, unmapped: f.preset.unmapped });
             changed = true;
         }
     }

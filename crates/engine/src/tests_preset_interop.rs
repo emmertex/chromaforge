@@ -993,3 +993,81 @@ fn lightroom_numbering_tokens_map_only_the_sequence_number() {
     ));
     assert_eq!(unmapped, ["file name token `naming_totalNumber_2Digits`", "file name token `naming_sequenceTotal_2Digits`"]);
 }
+
+/// A preset read from a file has one list of settings it could not carry over: the row in the import report, the
+/// stored preset and (for a Lightroom file) the importer's own list are the same, for a Lightroom file and for ours.
+#[test]
+fn a_presets_unmapped_list_is_the_same_in_the_report_and_the_stored_preset() {
+    let dir = temp_dir("export-preset-unmapped-once");
+    let lr = write(
+        &dir.join("Faces.lrtemplate"),
+        &lr_export("/tmp/x").replace("LR_useWatermark = true,", "LR_useWatermark = true,\n\t\tLR_includeFaceTagsAsKeywords = false,"),
+    );
+    let native = dir.join("Own.lcexport");
+    std::fs::write(&native, export_preset_file(vec![json!({"name": "Own", "params": {"format": "jpeg", "quality": 80, "futureKey": 1}})])).unwrap();
+    for path in [lr, native.to_string_lossy().to_string()] {
+        let mut s = Session::new();
+        let r = s.execute("export.importPresets", &json!({"paths": [path]})).unwrap();
+        let row: Vec<&str> = r["imported"][0]["unmapped"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!row.is_empty(), "{r}");
+        assert_eq!(row, s.export_presets[0].unmapped.iter().map(String::as_str).collect::<Vec<_>>(), "{path}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The settings of an `.lcexport` file that name one export run rather than a preset (`id`, `ids`, `path`, `preset`,
+/// `background`, `pluginDestination`: which photos, where, which preset, in the background, to which plug-in) are left
+/// out of the imported preset and not listed in the report: our own exporter never writes them into a preset, so
+/// listing them would be noise next to the settings that were really not carried over (`futureKey`). `dir`, the
+/// destination folder, is a setting and is kept.
+#[test]
+fn export_run_parameters_in_an_own_preset_file_are_dropped_without_a_report_line() {
+    let dir = temp_dir("export-preset-run-params");
+    let params = json!({
+        "format": "jpeg", "quality": 80, "dir": "/tmp/out", "futureKey": 1,
+        "id": 3, "ids": [1, 2], "path": "/tmp/a.jpg", "preset": "Other", "background": true, "pluginDestination": "x",
+    });
+    let file = dir.join("Run.lcexport");
+    std::fs::write(&file, export_preset_file(vec![json!({"name": "Run", "params": params})])).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let p = &s.export_presets[0].params;
+    for k in ["id", "ids", "path", "preset", "background", "pluginDestination"] {
+        assert!(p.get(k).is_none(), "{k} in {p}");
+    }
+    assert_eq!((p["quality"].as_i64(), p["dir"].as_str()), (Some(80), Some("/tmp/out")), "{p}");
+    assert_eq!(r["imported"][0]["unmapped"], json!(["futureKey"]), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Lightroom preset with no `size_doConstrain` key imports at full size (`longEdge: 0`): Lightroom always writes the
+/// key, so such a file did not come from it, and the other size keys are not read. With the key `false` the other
+/// size keys are ignored too, and are not reported as settings without a counterpart. With it `true` they are read.
+#[test]
+fn a_lightroom_preset_without_constrain_imports_at_full_size() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    let sizes = r#"size_maxWidth = 800, size_maxHeight = 600, size_resizeType = "wh", size_units = "pixels", size_doNotEnlarge = true, size_megapixels = 3, size_percentage = 50"#;
+    for constrain in ["", "size_doConstrain = false,"] {
+        let (p, unmapped) = lr_export_params(&lr_value(&format!(r#"format = "JPEG", {constrain} {sizes}"#)));
+        assert_eq!(p.get("longEdge"), Some(&json!(0)), "[{constrain}] {p:?}");
+        for k in ["width", "height", "fit", "dontEnlarge", "megapixels", "percent", "shortEdge"] {
+            assert!(p.get(k).is_none(), "[{constrain}] {k} in {p:?}");
+        }
+        assert!(!unmapped.iter().any(|u| u.contains("size_")), "[{constrain}] {unmapped:?}");
+    }
+    let (p, _) = lr_export_params(&lr_value(&format!(r#"format = "JPEG", size_doConstrain = true, {sizes}"#)));
+    assert_eq!((p.get("width"), p.get("height"), p.get("longEdge")), (Some(&json!(800)), Some(&json!(600)), None), "{p:?}");
+}
+
+/// Lightroom's JPEG quality is a fraction of 1: 1 is 100 and 0.01 is 1 (both round-trip through Lightroom itself);
+/// a value above 1 is read as already a percentage.
+#[test]
+fn a_lightroom_jpeg_quality_is_a_fraction_of_one() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    let quality = |q: &str| lr_export_params(&lr_value(&format!(r#"format = "JPEG", jpeg_quality = {q}"#))).0.get("quality").and_then(Value::as_i64);
+    assert_eq!(quality("1"), Some(100));
+    assert_eq!(quality("0.01"), Some(1));
+    assert_eq!(quality("0.8"), Some(80));
+    assert_eq!(quality("2"), Some(2), "above 1: a percentage already");
+    assert_eq!(quality("85"), Some(85));
+}
