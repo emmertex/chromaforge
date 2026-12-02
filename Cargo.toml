@@ -24,6 +24,7 @@ lcc-faces = { path = "crates/faces" }
 lcc-sysmem = { path = "crates/sysmem" }
 lcc-diag = { path = "crates/diag" }
 lcc-libraw = { path = "crates/libraw" }
+lcc-dnglab = { path = "crates/dnglab" }
 lcc-hdrmeta = { path = "crates/hdrmeta" }
 lcc-gpumem = { path = "crates/gpumem" }
 lcc-onnxrt = { path = "crates/onnxrt" }
