@@ -144,17 +144,20 @@ pub fn subset(cat: &Catalog, opts: &ExportOptions) -> Catalog {
     out
 }
 
-/// A file name that is unique in `dir` (`a.jpg`, `a-2.jpg`, …).
-fn unique_in(dir: &Path, name: &str) -> PathBuf {
+/// A file name that is unique in `dir` (`a.jpg`, `a-2.jpg`, …). `None` when every numbered name is taken
+/// ([`crate::safe_file::NUMBERED_NAME_TRIES`]): the caller reports it, never writing over a taken name (FX-235).
+fn unique_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    unique_in_below(dir, name, crate::safe_file::NUMBERED_NAME_TRIES)
+}
+
+/// [`unique_in`] trying the numbers below `below` only.
+fn unique_in_below(dir: &Path, name: &str, below: u32) -> Option<PathBuf> {
     let first = dir.join(name);
     if !first.exists() {
-        return first;
+        return Some(first);
     }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) => (s, format!(".{e}")),
-        None => (name, String::new()),
-    };
-    (2..10_000).map(|n| dir.join(format!("{stem}-{n}{ext}"))).find(|p| !p.exists()).unwrap_or(first)
+    let (stem, ext) = crate::safe_file::split_extension(name);
+    crate::safe_file::first_free_numbered_below(stem, ext, 2, below, |n| !dir.join(n).exists()).map(|n| dir.join(n))
 }
 
 /// Export `opts` of `cat` as a new catalog `parent/name`.
@@ -177,7 +180,10 @@ pub fn export_catalog(cat: &Catalog, opts: &ExportOptions, parent: &Path, name: 
                 Some(n) => n.clone(),
                 None => {
                     let file = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "original".into());
-                    let dest = unique_in(&originals, &file);
+                    let Some(dest) = unique_in(&originals, &file) else {
+                        report.originals_failed.push((path.clone(), format!("{file}: no free file name in the Originals folder")));
+                        continue;
+                    };
                     match std::fs::copy(&path, &dest) {
                         Ok(_) => {
                             report.originals_copied += 1;
@@ -474,5 +480,41 @@ impl ImportPlan {
             }
         }
         Op::Batch { ops }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lcc-transfer-names-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A copied original takes the first free numbered name, and is never given a taken one: when every numbered name
+    /// is taken the copy fails (a line in the report) instead of replacing the file there (FX-235).
+    #[test]
+    fn a_copied_original_takes_a_free_name_and_never_a_taken_one() {
+        let d = dir("unique");
+        assert_eq!(unique_in(&d, "a.jpg"), Some(d.join("a.jpg")), "free: its own name");
+        std::fs::write(d.join("a.jpg"), b"1").unwrap();
+        assert_eq!(unique_in(&d, "a.jpg"), Some(d.join("a-2.jpg")));
+        std::fs::write(d.join("a-2.jpg"), b"2").unwrap();
+        std::fs::write(d.join("a-4.jpg"), b"4").unwrap();
+        assert_eq!(unique_in(&d, "a.jpg"), Some(d.join("a-3.jpg")), "the first free number");
+        // a name with no extension, and a hidden file's (no extension: the number goes after the whole name)
+        std::fs::write(d.join("raw"), b"1").unwrap();
+        assert_eq!(unique_in(&d, "raw"), Some(d.join("raw-2")));
+        std::fs::write(d.join(".hid"), b"1").unwrap();
+        assert_eq!(unique_in(&d, ".hid"), Some(d.join(".hid-2")));
+        // every number below the bound taken (a-2 … a-4 here, with the bound at 5): none, not `a.jpg` again
+        std::fs::write(d.join("a-3.jpg"), b"3").unwrap();
+        assert_eq!(unique_in_below(&d, "a.jpg", 6).as_deref(), Some(d.join("a-5.jpg").as_path()), "below the bound: a number is left");
+        assert_eq!(unique_in_below(&d, "a.jpg", 5), None, "at the bound: every number tried is taken");
+        assert_eq!(unique_in_below(&d, "a.jpg", 2), None, "no number to try");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
