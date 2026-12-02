@@ -65,6 +65,7 @@
   "A message with a button, such as a background action you can Undo.": "带按钮的消息，例如可以撤销的后台操作。",
   "A new camera default applies after a restart": "新的相机默认值将在重新启动后生效",
   "A new profile showing every group": "显示所有分组的新配置",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "插件为其中每张照片提供了要代替导入的文件，但该文件无法导入（原因见日志）：照片按导入时找到的原样导入。",
   "A plug-in update is already being checked or downloaded": "已在检查或下载插件更新",
   "A publish is already running": "已有发布正在进行",
   "A save that fails part-way (a full disk, a network share that drops) no longer looks like a damaged catalog": "中途失败的保存（磁盘已满、网络共享断开）不再看起来像损坏的目录",
@@ -2473,6 +2474,7 @@
   "Photos exported as a catalog": "已导出为目录的照片",
   "Photos imported": "已导入的照片",
   "Photos imported from now on; photos already in the catalog keep theirs.": "从现在起导入的照片；目录中已有的照片保持原有设置。",
+  "Photos imported without a plug-in's replacement": "未使用插件替换文件而导入的照片",
   "Photos in Recently Deleted can be restored from the app: right-click ▸ Restore (or Delete Permanently), also in the": "“最近删除”中的照片可在应用内恢复：右键 → 恢复（或永久删除），也可在",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "相机胶卷中的照片会放入收藏集“Camera Roll - 此设备名称”。",
   "Photos inside a private location are exported without their location.": "私有位置内的照片导出时不含位置信息。",
@@ -2540,6 +2542,7 @@
   "Plug-in export hooks are still running from the last export": "上次导出的插件导出挂钩仍在运行",
   "Plug-in fields": "增效工具字段",
   "Plug-in modules": "增效工具模块",
+  "Plug-in's replacement not imported": "插件的替换文件未导入",
   "Plug-ins": "插件",
   "Plug-ins are kept in memory in this run: there is no folder to show": "本次运行中增效工具保存在内存中：没有可显示的文件夹",
   "Point Color Selector": "点颜色选择器",
@@ -4171,8 +4174,5 @@
   "↑ This device has changes still to send": "↑ 此设备仍有更改待发送",
   "↓ Another device has changes still to fetch": "↓ 另一台设备仍有更改待获取",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘ 拖动以拉直，⇧G 引导式垂直，变换时显示网格。",
-  "★ Favorites": "★ 收藏",
-  "Plug-in's replacement not imported": "插件的替换文件未导入",
-  "Photos imported without a plug-in's replacement": "未使用插件替换文件而导入的照片",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "插件为其中每张照片提供了要代替导入的文件，但该文件无法导入（原因见日志）：照片按导入时找到的原样导入。"
+  "★ Favorites": "★ 收藏"
 }

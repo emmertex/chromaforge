@@ -65,6 +65,7 @@
   "A message with a button, such as a background action you can Undo.": "取り消せるバックグラウンド処理など、ボタン付きのメッセージです。",
   "A new camera default applies after a restart": "新しいカメラの既定値は再起動後に適用されます",
   "A new profile showing every group": "すべてのグループを表示する新しいプロファイル",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "プラグインがこれらの写真それぞれの代わりに読み込むファイルを指定しましたが、そのファイルを読み込めませんでした（理由はログにあります）。写真は読み込み時に見つかったとおりに読み込まれました。",
   "A plug-in update is already being checked or downloaded": "プラグインの更新はすでに確認中またはダウンロード中です",
   "A publish is already running": "公開はすでに実行中です",
   "A save that fails part-way (a full disk, a network share that drops) no longer looks like a damaged catalog": "途中で失敗した保存(ディスクがいっぱい、ネットワーク共有の切断)が破損したカタログのように見えることはなくなりました",
@@ -2515,6 +2516,7 @@
   "Photos exported as a catalog": "カタログとして書き出した写真",
   "Photos imported": "読み込んだ写真",
   "Photos imported from now on; photos already in the catalog keep theirs.": "今後読み込む写真に適用されます。カタログにある写真はそれぞれの設定を保ちます。",
+  "Photos imported without a plug-in's replacement": "プラグインの差し替えなしで読み込まれた写真",
   "Photos in Recently Deleted can be restored from the app: right-click ▸ Restore (or Delete Permanently), also in the": "最近削除した項目の写真はアプリから復元できます: 右クリック → 復元(または完全に削除)、また",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "カメラロールの写真はコレクション「Camera Roll - このデバイスの名前」に入ります。",
   "Photos inside a private location are exported without their location.": "非公開の場所の中にある写真は、位置情報なしで書き出されます。",
@@ -2582,6 +2584,7 @@
   "Plug-in export hooks are still running from the last export": "前回の書き出しのプラグイン書き出しフックがまだ実行中です",
   "Plug-in fields": "プラグインのフィールド",
   "Plug-in modules": "プラグインモジュール",
+  "Plug-in's replacement not imported": "プラグインの差し替えファイルを読み込めませんでした",
   "Plug-ins": "プラグイン",
   "Plug-ins are kept in memory in this run: there is no folder to show": "このセッションではプラグインはメモリーに保持されます：表示するフォルダーはありません",
   "Point Color Selector": "ポイントカラー選択ツール",
@@ -4248,8 +4251,5 @@
   "↑ This device has changes still to send": "↑ このデバイスにはまだ送信する変更があります",
   "↓ Another device has changes still to fetch": "↓ 別のデバイスにまだ取得する変更があります",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-ドラッグで水平補正、⇧G でガイド付き Upright、変形中はグリッドを表示。",
-  "★ Favorites": "★ お気に入り",
-  "Plug-in's replacement not imported": "プラグインの差し替えファイルを読み込めませんでした",
-  "Photos imported without a plug-in's replacement": "プラグインの差し替えなしで読み込まれた写真",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "プラグインがこれらの写真それぞれの代わりに読み込むファイルを指定しましたが、そのファイルを読み込めませんでした（理由はログにあります）。写真は読み込み時に見つかったとおりに読み込まれました。"
+  "★ Favorites": "★ お気に入り"
 }

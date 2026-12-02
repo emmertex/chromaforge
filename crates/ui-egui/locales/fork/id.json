@@ -66,6 +66,7 @@
   "A new camera default applies after a restart": "Bawaan kamera yang baru berlaku setelah aplikasi dimulai ulang",
   "A new profile showing every group": "Profil baru yang menampilkan semua grup",
   "A newer {app} plugin for Logi Options+ comes with this {app}.": "{app} ini menyertakan plugin {app} yang lebih baru untuk Logi Options+.",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Sebuah plug-in memberikan file untuk diimpor sebagai pengganti masing-masing foto ini, tetapi file itu tidak dapat diimpor (log menyebutkan alasannya): foto diimpor seperti yang ditemukan oleh impor.",
   "A plug-in update is already being checked or downloaded": "Pembaruan plug-in sudah sedang diperiksa atau diunduh",
   "A preset overwrites the tuning of every value.": "Preset menimpa penyetelan setiap nilai.",
   "A publish is already running": "Publikasi sedang berjalan",
@@ -2563,6 +2564,7 @@
   "Photos exported as a catalog": "Foto diekspor sebagai katalog",
   "Photos imported": "Foto diimpor",
   "Photos imported from now on; photos already in the catalog keep theirs.": "Foto yang diimpor mulai sekarang; foto yang sudah ada di katalog mempertahankan pengaturannya.",
+  "Photos imported without a plug-in's replacement": "Foto yang diimpor tanpa pengganti dari plug-in",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "Foto di rol kamera masuk ke koleksi “Camera Roll - nama perangkat ini”.",
   "Photos inside a private location are exported without their location.": "Foto di dalam lokasi pribadi diekspor tanpa lokasinya.",
   "Photos that use the old reference keep it.": "Foto yang memakai referensi lama tetap menyimpannya.",
@@ -2627,6 +2629,7 @@
   "Plug-in export hooks are still running from the last export": "Hook ekspor plug-in dari ekspor terakhir masih berjalan",
   "Plug-in fields": "Kolom plug-in",
   "Plug-in modules": "Modul plug-in",
+  "Plug-in's replacement not imported": "Pengganti dari plug-in tidak diimpor",
   "Plug-ins": "Plug-in",
   "Plug-ins are kept in memory in this run: there is no folder to show": "Plug-in disimpan di memori pada sesi ini: tidak ada folder untuk ditampilkan",
   "Plugin not installed": "Plugin belum terinstal",
@@ -4234,8 +4237,5 @@
   "↑ Apply This and All Above": "↑ Terapkan ke ini dan semua di atasnya",
   "↑ This device has changes still to send": "↑ Perangkat ini masih punya perubahan untuk dikirim",
   "↓ Another device has changes still to fetch": "↓ Perangkat lain masih punya perubahan untuk diambil",
-  "★ Favorites": "★ Favorit",
-  "Plug-in's replacement not imported": "Pengganti dari plug-in tidak diimpor",
-  "Photos imported without a plug-in's replacement": "Foto yang diimpor tanpa pengganti dari plug-in",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Sebuah plug-in memberikan file untuk diimpor sebagai pengganti masing-masing foto ini, tetapi file itu tidak dapat diimpor (log menyebutkan alasannya): foto diimpor seperti yang ditemukan oleh impor."
+  "★ Favorites": "★ Favorit"
 }

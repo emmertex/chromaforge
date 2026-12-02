@@ -55,6 +55,7 @@
   "A message with a button, such as a background action you can Undo.": "Повідомлення з кнопкою, наприклад про фонову дію, яку можна скасувати.",
   "A new camera default applies after a restart": "Нове типове значення для камери діє після перезапуску",
   "A new profile showing every group": "Новий профіль з усіма групами",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Плагін указав файл для імпорту замість кожного з цих фото, але цей файл не вдалося імпортувати (причина в журналі): фото імпортовано таким, яким його знайшов імпорт.",
   "A plug-in update is already being checked or downloaded": "Оновлення плагіна вже перевіряється або завантажується",
   "A publish is already running": "Публікація вже триває",
   "A secret is stored": "Секрет збережено",
@@ -2410,6 +2411,7 @@
   "Photos exported as a catalog": "Фото, експортовані як каталог",
   "Photos imported": "Імпортовано фото",
   "Photos imported from now on; photos already in the catalog keep theirs.": "Фото, імпортовані відтепер; фото, які вже є в каталозі, зберігають свої.",
+  "Photos imported without a plug-in's replacement": "Фото, імпортовані без заміни від плагіна",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "Фото з фотоплівки потрапляють до колекції «Camera Roll - назва цього пристрою».",
   "Photos inside a private location are exported without their location.": "Фото всередині приватного місця експортуються без розташування.",
   "Photos stay in All Photos. Deleting a folder also deletes its albums. You can undo this.": "Фото залишаються в «Усіх фото». Видалення теки видаляє і її альбоми. Цю дію можна скасувати.",
@@ -2475,6 +2477,7 @@
   "Plug-in export hooks are still running from the last export": "Обробники експорту плагінів від минулого експорту ще працюють",
   "Plug-in fields": "Поля плагінів",
   "Plug-in modules": "Модулі плагінів",
+  "Plug-in's replacement not imported": "Заміну від плагіна не імпортовано",
   "Plug-ins": "Плагіни",
   "Plug-ins are kept in memory in this run: there is no folder to show": "У цьому сеансі плагіни зберігаються в пам’яті: теки, яку можна показати, немає",
   "Point Color Selector": "Вибір кольору точки",
@@ -4000,8 +4003,5 @@
   "↑ Apply This and All Above": "↑ Застосувати до цієї та всіх вище",
   "↑ This device has changes still to send": "↑ Цей пристрій має ще не надіслані зміни",
   "↓ Another device has changes still to fetch": "↓ Інший пристрій має зміни для завантаження",
-  "★ Favorites": "★ Улюблені",
-  "Plug-in's replacement not imported": "Заміну від плагіна не імпортовано",
-  "Photos imported without a plug-in's replacement": "Фото, імпортовані без заміни від плагіна",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Плагін указав файл для імпорту замість кожного з цих фото, але цей файл не вдалося імпортувати (причина в журналі): фото імпортовано таким, яким його знайшов імпорт."
+  "★ Favorites": "★ Улюблені"
 }

@@ -65,6 +65,7 @@
   "A message with a button, such as a background action you can Undo.": "Un message avec un bouton, par exemple une action en arrière-plan que vous pouvez annuler.",
   "A new camera default applies after a restart": "Un nouveau profil par défaut de l’appareil s’applique après un redémarrage",
   "A new profile showing every group": "Un nouveau profil affichant tous les groupes",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Un module externe a fourni un fichier à importer à la place de chacune de ces photos, mais ce fichier n'a pas pu être importé (le journal indique pourquoi) : la photo a été importée telle que l'importation l'a trouvée.",
   "A plug-in update is already being checked or downloaded": "Une mise à jour de module est déjà en cours de recherche ou de téléchargement",
   "A publish is already running": "Une publication est déjà en cours",
   "A save that fails part-way (a full disk, a network share that drops) no longer looks like a damaged catalog": "Un enregistrement qui échoue en cours de route (disque plein, partage réseau qui se coupe) ne ressemble plus à un catalogue endommagé",
@@ -2306,6 +2307,7 @@
   "Photos exported as a catalog": "Photos exportées en tant que catalogue",
   "Photos imported": "Photos importées",
   "Photos imported from now on; photos already in the catalog keep theirs.": "Les photos importées à partir de maintenant ; celles déjà dans le catalogue gardent le leur.",
+  "Photos imported without a plug-in's replacement": "Photos importées sans le remplacement d'un module externe",
   "Photos in Recently Deleted can be restored from the app: right-click ▸ Restore (or Delete Permanently), also in the": "Les photos de Récemment supprimés peuvent être restaurées depuis l’application : clic droit → Restaurer (ou Supprimer définitivement), aussi dans le",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "Les photos de la pellicule vont dans la collection « Camera Roll - nom de cet appareil ».",
   "Photos inside a private location are exported without their location.": "Les photos situées dans un lieu privé sont exportées sans leur localisation.",
@@ -2372,6 +2374,7 @@
   "Plug-in export hooks are still running from the last export": "Les crochets d'exportation des modules de la dernière exportation sont encore en cours",
   "Plug-in fields": "Champs des modules externes",
   "Plug-in modules": "Modules externes",
+  "Plug-in's replacement not imported": "Remplacement d'un module externe non importé",
   "Plug-ins": "Modules externes",
   "Plug-ins are kept in memory in this run: there is no folder to show": "Les modules externes sont gardés en mémoire pendant cette session : il n’y a pas de dossier à afficher",
   "Point Color Selector": "Sélecteur de point de couleur",
@@ -3889,8 +3892,5 @@
   "↑ Apply This and All Above": "↑ Appliquer à celui-ci et à tous ceux au-dessus",
   "↑ This device has changes still to send": "↑ Cet appareil a encore des modifications à envoyer",
   "↓ Another device has changes still to fetch": "↓ Un autre appareil a encore des modifications à récupérer",
-  "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-glisser pour redresser, ⇧G Upright guidé, une grille pendant la transformation.",
-  "Plug-in's replacement not imported": "Remplacement d'un module externe non importé",
-  "Photos imported without a plug-in's replacement": "Photos importées sans le remplacement d'un module externe",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Un module externe a fourni un fichier à importer à la place de chacune de ces photos, mais ce fichier n'a pas pu être importé (le journal indique pourquoi) : la photo a été importée telle que l'importation l'a trouvée."
+  "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-glisser pour redresser, ⇧G Upright guidé, une grille pendant la transformation."
 }

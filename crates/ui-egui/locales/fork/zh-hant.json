@@ -65,6 +65,7 @@
   "A message with a button, such as a background action you can Undo.": "附有按鈕的訊息，例如可以復原的背景動作。",
   "A new camera default applies after a restart": "新的相機預設值會在重新啟動後套用",
   "A new profile showing every group": "顯示所有群組的新設定檔",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "外掛程式為其中每張相片提供了要代替匯入的檔案，但該檔案無法匯入（原因見記錄）：相片按匯入時找到的原樣匯入。",
   "A plug-in update is already being checked or downloaded": "已在檢查或下載外掛程式更新",
   "A publish is already running": "已有發佈正在進行",
   "A save that fails part-way (a full disk, a network share that drops) no longer looks like a damaged catalog": "中途失敗的保存（磁碟已滿、網路共享斷開）不再看起來像損壞的目錄",
@@ -2514,6 +2515,7 @@
   "Photos exported as a catalog": "已匯出為目錄的照片",
   "Photos imported": "已匯入的照片",
   "Photos imported from now on; photos already in the catalog keep theirs.": "從現在起匯入的照片；目錄中已有的照片保留其原本設定。",
+  "Photos imported without a plug-in's replacement": "未使用外掛程式替換檔案而匯入的相片",
   "Photos in Recently Deleted can be restored from the app: right-click ▸ Restore (or Delete Permanently), also in the": "“最近刪除”中的照片可在應用內恢復：右鍵 → 恢復（或永久刪除），也可在",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "相機膠卷中的照片會放入收藏集「Camera Roll - 此裝置名稱」。",
   "Photos inside a private location are exported without their location.": "私人位置內的照片轉存時不含位置資訊。",
@@ -2581,6 +2583,7 @@
   "Plug-in export hooks are still running from the last export": "上次匯出的外掛程式匯出掛鉤仍在執行",
   "Plug-in fields": "外掛程式欄位",
   "Plug-in modules": "增效模組",
+  "Plug-in's replacement not imported": "外掛程式的替換檔案未匯入",
   "Plug-ins": "外掛程式",
   "Plug-ins are kept in memory in this run: there is no folder to show": "這次執行中增效模組保存在記憶體中：沒有可顯示的資料夾",
   "Point Color Selector": "點色彩選取器",
@@ -4249,8 +4252,5 @@
   "↑ This device has changes still to send": "↑ 此裝置仍有變更待傳送",
   "↓ Another device has changes still to fetch": "↓ 另一台裝置仍有變更待取得",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘ 拖動以拉直，⇧G 引導式垂直，變換時顯示格線。",
-  "★ Favorites": "★ 喜好項目",
-  "Plug-in's replacement not imported": "外掛程式的替換檔案未匯入",
-  "Photos imported without a plug-in's replacement": "未使用外掛程式替換檔案而匯入的相片",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "外掛程式為其中每張相片提供了要代替匯入的檔案，但該檔案無法匯入（原因見記錄）：相片按匯入時找到的原樣匯入。"
+  "★ Favorites": "★ 喜好項目"
 }

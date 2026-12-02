@@ -70,6 +70,7 @@
   "A new profile showing every group": "Nowy profil pokazujący każdą grupę",
   "A newer {app} plugin for Logi Options+ comes with this {app}.": "Ta wersja {app} zawiera nowszą wtyczkę {app} do Logi Options+.",
   "A pen's pressure sets the size and flow of the brush": "Nacisk pióra ustala rozmiar i przepływ pędzla",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Wtyczka podała plik do zaimportowania zamiast każdego z tych zdjęć, ale tego pliku nie udało się zaimportować (powód jest w dzienniku): zdjęcie zaimportowano w postaci, w jakiej znalazł je import.",
   "A plug-in update is already being checked or downloaded": "Aktualizacja wtyczki jest już sprawdzana lub pobierana",
   "A preset overwrites the tuning of every value.": "Ustawienie wstępne zastępuje dostrojenie każdej wartości.",
   "A publish is already running": "Publikowanie już trwa",
@@ -2603,6 +2604,7 @@
   "Photos exported as a catalog": "Zdjęcia wyeksportowane jako katalog",
   "Photos imported": "Zaimportowane zdjęcia",
   "Photos imported from now on; photos already in the catalog keep theirs.": "Zdjęcia importowane od teraz; zdjęcia już obecne w katalogu zachowują swoje ustawienia.",
+  "Photos imported without a plug-in's replacement": "Zdjęcia zaimportowane bez zamiennika z wtyczki",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "Zdjęcia z rolki aparatu trafiają do kolekcji „Camera Roll - nazwa tego urządzenia”.",
   "Photos inside a private location are exported without their location.": "Zdjęcia wewnątrz prywatnej lokalizacji są eksportowane bez lokalizacji.",
   "Photos stay in All Photos. Deleting a folder also deletes its albums. You can undo this.": "Zdjęcia pozostają we Wszystkich zdjęciach. Usunięcie folderu usuwa też jego albumy. Możesz to cofnąć.",
@@ -2670,6 +2672,7 @@
   "Plug-in export hooks are still running from the last export": "Zaczepy eksportu wtyczek z ostatniego eksportu wciąż działają",
   "Plug-in fields": "Pola wtyczek",
   "Plug-in modules": "Moduły wtyczek",
+  "Plug-in's replacement not imported": "Zamiennik z wtyczki nie został zaimportowany",
   "Plug-ins": "Wtyczki",
   "Plug-ins are kept in memory in this run: there is no folder to show": "W tym uruchomieniu wtyczki są przechowywane w pamięci: nie ma folderu do pokazania",
   "Plugin not installed": "Wtyczka nie jest zainstalowana",
@@ -4278,8 +4281,5 @@
   "↑ Apply This and All Above": "↑ Zastosuj do tej i wszystkich powyżej",
   "↑ This device has changes still to send": "↑ To urządzenie ma jeszcze zmiany do wysłania",
   "↓ Another device has changes still to fetch": "↓ Inne urządzenie ma jeszcze zmiany do pobrania",
-  "★ Favorites": "★ Ulubione",
-  "Plug-in's replacement not imported": "Zamiennik z wtyczki nie został zaimportowany",
-  "Photos imported without a plug-in's replacement": "Zdjęcia zaimportowane bez zamiennika z wtyczki",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Wtyczka podała plik do zaimportowania zamiast każdego z tych zdjęć, ale tego pliku nie udało się zaimportować (powód jest w dzienniku): zdjęcie zaimportowano w postaci, w jakiej znalazł je import."
+  "★ Favorites": "★ Ulubione"
 }

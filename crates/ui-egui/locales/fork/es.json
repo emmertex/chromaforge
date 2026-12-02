@@ -65,6 +65,7 @@
   "A message with a button, such as a background action you can Undo.": "Un mensaje con un botón, como una acción en segundo plano que puede deshacer.",
   "A new camera default applies after a restart": "El nuevo valor predeterminado de cámara se aplica tras reiniciar",
   "A new profile showing every group": "Un perfil nuevo que muestra todos los grupos",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Un complemento proporcionó un archivo para importar en lugar de cada una de estas fotos, pero ese archivo no se pudo importar (el registro indica el motivo): la foto se importó tal como la encontró la importación.",
   "A plug-in update is already being checked or downloaded": "Ya se está buscando o descargando una actualización de complemento",
   "A publish is already running": "Ya hay una publicación en curso",
   "A save that fails part-way (a full disk, a network share that drops) no longer looks like a damaged catalog": "Un guardado que falla a medias (disco lleno, una carpeta de red que se cae) ya no parece un catálogo dañado",
@@ -2511,6 +2512,7 @@
   "Photos exported as a catalog": "Fotos exportadas como catálogo",
   "Photos imported": "Fotos importadas",
   "Photos imported from now on; photos already in the catalog keep theirs.": "Las fotos importadas a partir de ahora; las que ya están en el catálogo conservan el que tienen.",
+  "Photos imported without a plug-in's replacement": "Fotos importadas sin el sustituto de un complemento",
   "Photos in Recently Deleted can be restored from the app: right-click ▸ Restore (or Delete Permanently), also in the": "Las fotos en Eliminados recientemente se pueden restaurar desde la app: clic derecho → Restaurar (o Eliminar permanentemente), también en el",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "Las fotos del carrete van a la colección «Camera Roll - nombre de este dispositivo».",
   "Photos inside a private location are exported without their location.": "Las fotos dentro de una ubicación privada se exportan sin su ubicación.",
@@ -2578,6 +2580,7 @@
   "Plug-in export hooks are still running from the last export": "Los ganchos de exportación de complementos de la última exportación siguen en marcha",
   "Plug-in fields": "Campos de plugins",
   "Plug-in modules": "Módulos de plugin",
+  "Plug-in's replacement not imported": "Sustituto del complemento no importado",
   "Plug-ins": "Complementos",
   "Plug-ins are kept in memory in this run: there is no folder to show": "En esta sesión los plugins se guardan en memoria: no hay ninguna carpeta que mostrar",
   "Point Color Selector": "Selector de color de punto",
@@ -4249,8 +4252,5 @@
   "↑ This device has changes still to send": "↑ Este dispositivo aún tiene cambios por enviar",
   "↓ Another device has changes still to fetch": "↓ Otro dispositivo aún tiene cambios por obtener",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-arrastrar para enderezar, ⇧G Upright guiado, una cuadrícula al transformar.",
-  "★ Favorites": "★ Favoritos",
-  "Plug-in's replacement not imported": "Sustituto del complemento no importado",
-  "Photos imported without a plug-in's replacement": "Fotos importadas sin el sustituto de un complemento",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Un complemento proporcionó un archivo para importar en lugar de cada una de estas fotos, pero ese archivo no se pudo importar (el registro indica el motivo): la foto se importó tal como la encontró la importación."
+  "★ Favorites": "★ Favoritos"
 }

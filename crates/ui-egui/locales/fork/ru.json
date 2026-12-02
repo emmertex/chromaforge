@@ -76,6 +76,7 @@
   "A message with a button, such as a background action you can Undo.": "Сообщение с кнопкой, например о фоновом действии, которое можно отменить.",
   "A new camera default applies after a restart": "Новое значение по умолчанию для камеры применится после перезапуска",
   "A new profile showing every group": "Новый профиль со всеми группами",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Подключаемый модуль указал файл для импорта вместо каждого из этих фото, но этот файл не удалось импортировать (причина в журнале): фото импортировано в том виде, в каком его нашёл импорт.",
   "A plug-in update is already being checked or downloaded": "Обновление плагина уже проверяется или загружается",
   "A publish is already running": "Публикация уже выполняется",
   "A save that fails part-way (a full disk, a network share that drops) no longer looks like a damaged catalog": "Сохранение, прерванное на полпути (заполненный диск, отключившийся сетевой ресурс), больше не выглядит как повреждённый каталог",
@@ -2515,6 +2516,7 @@
   "Photos exported as a catalog": "Фото, экспортированные как каталог",
   "Photos imported": "Импортировано фото",
   "Photos imported from now on; photos already in the catalog keep theirs.": "Фото, импортируемые с этого момента; фото, уже находящиеся в каталоге, сохраняют свои.",
+  "Photos imported without a plug-in's replacement": "Фото, импортированные без замены от подключаемого модуля",
   "Photos in Recently Deleted can be restored from the app: right-click ▸ Restore (or Delete Permanently), also in the": "Фото из Недавно удалённых можно восстановить в приложении: правый щелчок → Восстановить (или Удалить навсегда), также в",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "Фото из фотоплёнки попадают в коллекцию «Camera Roll - имя этого устройства».",
   "Photos inside a private location are exported without their location.": "Фотографии внутри частного места экспортируются без местоположения.",
@@ -2584,6 +2586,7 @@
   "Plug-in export hooks are still running from the last export": "Обработчики экспорта плагинов от прошлого экспорта ещё работают",
   "Plug-in fields": "Поля плагинов",
   "Plug-in modules": "Модули плагинов",
+  "Plug-in's replacement not imported": "Замена от подключаемого модуля не импортирована",
   "Plug-ins": "Подключаемые модули",
   "Plug-ins are kept in memory in this run: there is no folder to show": "В этом сеансе плагины хранятся в памяти: папки, которую можно показать, нет",
   "Point Color Selector": "Выбор цвета точки",
@@ -4255,8 +4258,5 @@
   "≥  at least": "≥  не менее",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-перетаскивание для выравнивания, ⇧G Upright по направляющим, сетка во время трансформации.",
   "日本語": "日本語",
-  "繁體中文（台灣）": "繁體中文（台灣）",
-  "Plug-in's replacement not imported": "Замена от подключаемого модуля не импортирована",
-  "Photos imported without a plug-in's replacement": "Фото, импортированные без замены от подключаемого модуля",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Подключаемый модуль указал файл для импорта вместо каждого из этих фото, но этот файл не удалось импортировать (причина в журнале): фото импортировано в том виде, в каком его нашёл импорт."
+  "繁體中文（台灣）": "繁體中文（台灣）"
 }

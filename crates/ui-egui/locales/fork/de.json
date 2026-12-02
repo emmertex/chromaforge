@@ -55,6 +55,7 @@
   "A message with a button, such as a background action you can Undo.": "Eine Meldung mit Schaltfläche, etwa für eine Hintergrundaktion, die sich rückgängig machen lässt.",
   "A new camera default applies after a restart": "Ein neuer Kamerastandard gilt nach einem Neustart",
   "A new profile showing every group": "Ein neues Profil, das jede Gruppe zeigt",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Ein Zusatzmodul hat für jedes dieser Fotos eine Datei zum Importieren an seiner Stelle geliefert, aber diese Datei konnte nicht importiert werden (das Protokoll nennt den Grund): Das Foto wurde so importiert, wie der Import es gefunden hat.",
   "A plug-in update is already being checked or downloaded": "Ein Plug-in-Update wird bereits gesucht oder geladen",
   "A publish is already running": "Eine Veröffentlichung läuft bereits",
   "A secret is stored": "Ein Geheimnis ist gespeichert",
@@ -2345,6 +2346,7 @@
   "Photos exported as a catalog": "Als Katalog exportierte Fotos",
   "Photos imported": "Importierte Fotos",
   "Photos imported from now on; photos already in the catalog keep theirs.": "Ab jetzt importierte Fotos; Fotos, die bereits im Katalog sind, behalten ihre.",
+  "Photos imported without a plug-in's replacement": "Ohne den Ersatz eines Zusatzmoduls importierte Fotos",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "Fotos der Kamerarolle kommen in die Sammlung „Camera Roll - Name dieses Geräts“.",
   "Photos inside a private location are exported without their location.": "Fotos innerhalb eines privaten Orts werden ohne ihren Standort exportiert.",
   "Photos that use the old reference keep it.": "Fotos, die die alte Referenz verwenden, behalten sie.",
@@ -2409,6 +2411,7 @@
   "Plug-in export hooks are still running from the last export": "Die Plug-in-Export-Hooks des letzten Exports laufen noch",
   "Plug-in fields": "Plug-in-Felder",
   "Plug-in modules": "Zusatzmodule",
+  "Plug-in's replacement not imported": "Ersatz eines Zusatzmoduls nicht importiert",
   "Plug-ins": "Zusatzmodule",
   "Plug-ins are kept in memory in this run: there is no folder to show": "Zusatzmodule werden in dieser Sitzung im Speicher gehalten: Es gibt keinen Ordner zum Zeigen",
   "Point Color Selector": "Punktfarben-Auswahl",
@@ -3890,8 +3893,5 @@
   "‹ Library": "‹ Bibliothek",
   "↑ Apply This and All Above": "↑ Diese und alle darüber anwenden",
   "↑ This device has changes still to send": "↑ Dieses Gerät hat noch Änderungen zu senden",
-  "↓ Another device has changes still to fetch": "↓ Ein anderes Gerät hat noch Änderungen zum Abrufen",
-  "Plug-in's replacement not imported": "Ersatz eines Zusatzmoduls nicht importiert",
-  "Photos imported without a plug-in's replacement": "Ohne den Ersatz eines Zusatzmoduls importierte Fotos",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Ein Zusatzmodul hat für jedes dieser Fotos eine Datei zum Importieren an seiner Stelle geliefert, aber diese Datei konnte nicht importiert werden (das Protokoll nennt den Grund): Das Foto wurde so importiert, wie der Import es gefunden hat."
+  "↓ Another device has changes still to fetch": "↓ Ein anderes Gerät hat noch Änderungen zum Abrufen"
 }

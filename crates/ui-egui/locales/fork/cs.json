@@ -63,6 +63,7 @@
   "A new camera default applies after a restart": "Nové výchozí nastavení fotoaparátu se projeví po restartu",
   "A new profile showing every group": "Nový profil zobrazující všechny skupiny",
   "A newer {app} plugin for Logi Options+ comes with this {app}.": "Spolu s touto verzí {app} je dodán novější plugin {app} pro Logi Options+.",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Zásuvný modul dodal soubor k importu místo každé z těchto fotografií, ale ten soubor nešlo importovat (důvod je v protokolu): fotografie byla importována tak, jak ji import našel.",
   "A plug-in update is already being checked or downloaded": "Aktualizace zásuvného modulu se už hledá nebo stahuje",
   "A preset overwrites the tuning of every value.": "Přednastavení přepíše vyladění všech hodnot.",
   "A publish is already running": "Publikování již probíhá",
@@ -2438,6 +2439,7 @@
   "Photos exported as a catalog": "Fotografie exportované jako katalog",
   "Photos imported": "Fotografie importovány",
   "Photos imported from now on; photos already in the catalog keep theirs.": "Fotografie importované od této chvíle; fotografie již v katalogu si ponechají svá nastavení.",
+  "Photos imported without a plug-in's replacement": "Fotografie importované bez náhrady ze zásuvného modulu",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "Fotky z fotoaparátu jdou do sbírky „Camera Roll - název tohoto zařízení“.",
   "Photos inside a private location are exported without their location.": "Fotky uvnitř soukromého místa se exportují bez polohy.",
   "Photos that use the old reference keep it.": "Fotografie, které používají starou referenci, si ji ponechají.",
@@ -2501,6 +2503,7 @@
   "Plug-in export hooks are still running from the last export": "Exportní háčky zásuvných modulů z posledního exportu stále běží",
   "Plug-in fields": "Pole zásuvných modulů",
   "Plug-in modules": "Zásuvné moduly",
+  "Plug-in's replacement not imported": "Náhrada ze zásuvného modulu nenaimportována",
   "Plug-ins": "Zásuvné moduly",
   "Plug-ins are kept in memory in this run: there is no folder to show": "Zásuvné moduly jsou v tomto běhu uloženy v paměti: není žádná složka k zobrazení",
   "Plugin not installed": "Plugin není nainstalován",
@@ -4001,8 +4004,5 @@
   "‹ Library": "‹ Knihovna",
   "↑ Apply This and All Above": "↑ Použít na tuto a všechny výše",
   "↑ This device has changes still to send": "↑ Toto zařízení má ještě změny k odeslání",
-  "↓ Another device has changes still to fetch": "↓ Jiné zařízení má ještě změny ke stažení",
-  "Plug-in's replacement not imported": "Náhrada ze zásuvného modulu nenaimportována",
-  "Photos imported without a plug-in's replacement": "Fotografie importované bez náhrady ze zásuvného modulu",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Zásuvný modul dodal soubor k importu místo každé z těchto fotografií, ale ten soubor nešlo importovat (důvod je v protokolu): fotografie byla importována tak, jak ji import našel."
+  "↓ Another device has changes still to fetch": "↓ Jiné zařízení má ještě změny ke stažení"
 }

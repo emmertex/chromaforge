@@ -66,6 +66,7 @@
   "A new camera default applies after a restart": "Uusi kameran oletus tulee voimaan uudelleenkäynnistyksen jälkeen",
   "A new profile showing every group": "Uusi profiili, joka näyttää kaikki ryhmät",
   "A newer {app} plugin for Logi Options+ comes with this {app}.": "Tämän {app}-version mukana tulee uudempi {app}-laajennus Logi Options+ -ohjelmaan.",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Laajennus antoi kunkin näistä tilalle tuotavan tiedoston, mutta sitä ei voitu tuoda (syy on lokissa): kuva tuotiin sellaisena kuin tuonti sen löysi.",
   "A plug-in update is already being checked or downloaded": "Laajennuksen päivitystä tarkistetaan tai ladataan jo",
   "A preset overwrites the tuning of every value.": "Esiasetus korvaa jokaisen arvon hienosäädön.",
   "A publish is already running": "Julkaisu on jo käynnissä",
@@ -2543,6 +2544,7 @@
   "Photos exported as a catalog": "Katalogina viedyt kuvat",
   "Photos imported": "Tuodut kuvat",
   "Photos imported from now on; photos already in the catalog keep theirs.": "Tästä lähtien tuotavat kuvat; katalogissa jo olevat kuvat säilyttävät omansa.",
+  "Photos imported without a plug-in's replacement": "Ilman laajennuksen korvaavaa tiedostoa tuodut kuvat",
   "Photos in the camera roll go into the collection “Camera Roll - this device's name”.": "Kamerarullan kuvat menevät kokoelmaan ”Camera Roll - tämän laitteen nimi”.",
   "Photos inside a private location are exported without their location.": "Yksityisen sijainnin sisällä olevat kuvat viedään ilman sijaintitietoja.",
   "Photos that use the old reference keep it.": "Vanhaa viitekuvaa käyttävät kuvat säilyttävät sen.",
@@ -2607,6 +2609,7 @@
   "Plug-in export hooks are still running from the last export": "Laajennusten vientikoukut ovat vielä käynnissä edellisestä viennistä",
   "Plug-in fields": "Laajennusten kentät",
   "Plug-in modules": "Laajennusmoduulit",
+  "Plug-in's replacement not imported": "Laajennuksen korvaavaa tiedostoa ei tuotu",
   "Plug-ins": "Laajennukset",
   "Plug-ins are kept in memory in this run: there is no folder to show": "Laajennukset pidetään tällä ajokerralla muistissa: näytettävää kansiota ei ole",
   "Plugin not installed": "Laajennusta ei ole asennettu",
@@ -4241,8 +4244,5 @@
   "↑ This device has changes still to send": "↑ Tällä laitteella on vielä lähetettäviä muutoksia",
   "↓ Another device has changes still to fetch": "↓ Toisella laitteella on vielä haettavia muutoksia",
   "日本語": "日本語",
-  "繁體中文（台灣）": "繁體中文（台灣）",
-  "Plug-in's replacement not imported": "Laajennuksen korvaavaa tiedostoa ei tuotu",
-  "Photos imported without a plug-in's replacement": "Ilman laajennuksen korvaavaa tiedostoa tuodut kuvat",
-  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Laajennus antoi kunkin näistä tilalle tuotavan tiedoston, mutta sitä ei voitu tuoda (syy on lokissa): kuva tuotiin sellaisena kuin tuonti sen löysi."
+  "繁體中文（台灣）": "繁體中文（台灣）"
 }
