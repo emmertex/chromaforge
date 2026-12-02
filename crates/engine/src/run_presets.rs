@@ -506,4 +506,87 @@ mod tests {
         assert_eq!(files, 0, "the photo in flight wrote nothing");
         assert!(std::fs::read_dir(&out).map(|d| d.count()).unwrap_or(0) == 0, "nothing was written");
     }
+
+    /// A cancel ends the shared decode's wait for memory (FX-220): the run leaves at once though the first photo is
+    /// still waiting for the export memory, and writes nothing. The decode takes its memory from the same gate as the
+    /// export, and an uninterruptible wait for it would have made the cancel wait for whoever holds it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancel_ends_the_wait_for_memory_of_the_shared_decode() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-gatewait");
+        let mut s = session_with_presets(&dir);
+        let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        let prepared = prepare(&mut s, &json!({"presetIds": ["Small", "Smaller"], "ids": ids})).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        // every other photo of the process waits for memory while this test holds the gate: the first photo of the
+        // run is then waiting for its memory when the cancel comes
+        let gate = crate::memory::export_gate();
+        let held = gate.acquire(gate.usage().1);
+        let c = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let report = prepared.run(&c, &mut |done, _| {
+                if done == 0 {
+                    started_tx.send(()).ok();
+                }
+            });
+            done_tx.send((report.cancelled, report.files.len())).ok();
+        });
+        started_rx.recv_timeout(Duration::from_secs(30)).expect("the run starts");
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::Relaxed);
+        let result = done_rx.recv_timeout(Duration::from_secs(10));
+        // (give the memory back whatever happened, so the run and the other tests can go on)
+        drop(held);
+        let (cancelled, files) = result.expect("the run leaves within moments of the cancel, the first photo still waiting for memory");
+        worker.join().unwrap();
+        assert!(cancelled);
+        assert_eq!(files, 0, "nothing was written");
+        std::thread::sleep(Duration::from_millis(300));
+        for name in ["Small", "Smaller"] {
+            let written = std::fs::read_dir(dir.join(name)).map(|d| d.count()).unwrap_or(0);
+            assert_eq!(written, 0, "{name}: nothing was written");
+        }
+    }
+
+    /// A run's presets of a photo whose decoder panics (FX-220): that photo fails for each preset, with the panic as
+    /// its error, and the run goes on with the others instead of ending ("stopped unexpectedly", nothing marked
+    /// exported, no plug-in hooks). Every decode, the shared one included, holds the export memory gate.
+    #[test]
+    fn a_decoder_panic_is_that_photos_error_and_the_run_goes_on() {
+        use std::sync::{Arc, Mutex};
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-panic");
+        let (mut s, ids, _lib) = crate::tests_export::library_of_jpegs("run-presets-panic", 3);
+        for (name, edge) in [("Small", 64), ("Smaller", 48)] {
+            let d = dir.join(name);
+            s.execute("export.savePreset", &json!({"name": name, "params": {"format": "jpeg", "longEdge": edge, "dir": d.to_string_lossy()}}))
+                .unwrap();
+        }
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let h = held.clone();
+        crate::tests_export::decoder_panics_on(&mut s, "IMG_2.jpg", move |bytes| h.lock().unwrap().push(bytes));
+        let raw: Vec<u64> = ids.iter().map(|p| p.0).collect();
+        let r = s.execute("export.runPresets", &json!({"presetIds": ["Small", "Smaller"], "ids": raw})).expect("the run ends, not in the panic");
+        assert_eq!((r["photos"].as_u64(), r["written"].as_u64(), r["cancelled"].as_bool()), (Some(3), Some(4), Some(false)), "{r}");
+        assert_eq!(r["decodes"], 2, "the two photos that decode: {r}");
+        for p in r["presets"].as_array().unwrap() {
+            let files = p["files"].as_array().unwrap();
+            let failed: Vec<_> = files.iter().filter(|f| f.get("error").is_some()).collect();
+            assert_eq!(failed.len(), 1, "{p}");
+            assert_eq!((failed[0]["photo"].as_u64(), failed[0]["file"].as_str()), (Some(ids[1].0), Some("IMG_2.jpg")), "{p}");
+            let why = failed[0]["error"].as_str().unwrap_or_default();
+            assert!(why.contains("failed unexpectedly") && why.contains("decoder bug"), "{p}");
+            assert_eq!(files.len(), 3, "{p}");
+        }
+        // the photos that exported are marked, the one that failed is not
+        let exported = |i: usize| s.catalog.photo(ids[i]).unwrap().exported.is_some();
+        assert_eq!((exported(0), exported(1), exported(2)), (true, false, true));
+        // each decode held the export memory
+        let held = held.lock().unwrap();
+        assert!(!held.is_empty() && held.iter().all(|b| *b > 0), "{held:?}");
+    }
 }

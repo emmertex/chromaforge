@@ -447,6 +447,17 @@ pub(crate) fn library_of_jpegs(tag: &str, n: usize) -> (Session, Vec<lcc_catalog
     (s, ids, dir)
 }
 
+/// From now on the session's decoder panics on the file named `file` (a decoder bug), and `seen(held)` is called with the
+/// bytes the export memory gate holds each time any file is decoded.
+pub(crate) fn decoder_panics_on(s: &mut Session, file: &'static str, seen: impl Fn(usize) + Send + Sync + 'static) {
+    let inner = s.media.file_loader.clone().expect("a session with file hooks");
+    s.media.file_loader = Some(std::sync::Arc::new(move |path: &str, edge, options| {
+        seen(crate::memory::export_gate().usage().0);
+        assert!(!path.ends_with(file), "decoder bug");
+        inner(path, edge, options)
+    }));
+}
+
 /// An Original export of a large file stops within the file when the export is cancelled, rather
 /// than reading all of it first (a movie may be gigabytes).
 #[test]
