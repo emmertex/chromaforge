@@ -7,7 +7,8 @@ edition.workspace = true
 license = "GPL-3.0-or-later"
 description = "dnglab (L0, opt-in): reads a raw file's unpacked mosaic and levels with rawler, the pure-Rust decoder library of the dnglab project. Built only with the engine's `dnglab` feature; the app develops the mosaic itself."
 
-[dependencies]
+# rawler does not build for wasm32 (its uuid needs a randomness source there); the web has no dnglab
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Pinned to a minor version: the decoder's name and version are part of the render cache keys
 # (`lcc_engine::raw_decoder::key`), so a new rawler re-renders thumbnails read by it. Keep RAWLER_VERSION in step.
 rawler = { workspace = true }

@@ -1,3 +1,4 @@
+use super::read::{black_grid, pattern};
 use super::*;
 
 #[test]
