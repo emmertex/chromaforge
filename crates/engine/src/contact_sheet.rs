@@ -109,6 +109,26 @@ impl Prepared {
         self.items.is_empty()
     }
 
+    /// [`Prepared::run`] on the calling thread with one activity row (✕, `activity.cancel`), whose cancel the run
+    /// checks before each photo: a cancelled sheet is an error and no document (FX-217). The row ends with the run.
+    pub fn run_with_row(self, activity: &crate::activity::Activity) -> Result<Document, String> {
+        self.run_with_row_and(activity, &mut |_| {})
+    }
+
+    /// [`Prepared::run_with_row`], calling `after_photo(done)` once the row shows `done` photos finished.
+    fn run_with_row_and(self, activity: &crate::activity::Activity, after_photo: &mut dyn FnMut(usize)) -> Result<Document, String> {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let row = activity.start("export", "Exporting contact sheet", crate::activity::Cancel::Flag(cancel.clone()));
+        let total = self.items.len() as u64;
+        row.progress(0, total);
+        self.run(&mut |done, name| {
+            row.progress(done as u64, total);
+            row.detail(name);
+            after_photo(done);
+            !cancel.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
     /// Cancellation produces no partial document; callers write only after this succeeds.
     pub fn run(self, progress: &mut dyn FnMut(usize, &str) -> bool) -> Result<Document, String> {
         let l = self.options.layout()?;
@@ -301,6 +321,46 @@ mod tests {
             assert!(doc.bytes[offset..].starts_with(format!("{} 0 obj\n", index + 1).as_bytes()));
         }
         assert!(prepare(&mut s, &p).unwrap().run(&mut |_, _| false).is_err());
+    }
+
+    /// FX-217: the command's run holds one row of kind `export` with a real cancel: it shows the photos done, its
+    /// ✕ (`activity.cancel`) stops the run before the next photo with no document, and it ends with the run.
+    #[test]
+    fn a_run_with_a_row_shows_progress_and_a_cancel_stops_it() {
+        let mut s = Session::with_demo();
+        let ids: Vec<_> = s.catalog.photos().take(10).map(|p| p.id.0).collect();
+        let p = json!({"ids": ids, "columns": 3, "rows": 3, "captions": false});
+        let activity = s.activity.clone();
+        // uncancelled: the row is there, cancellable, counting the photos; and gone afterwards
+        let mut seen = Vec::new();
+        let doc = prepare(&mut s, &p)
+            .unwrap()
+            .run_with_row_and(&activity, &mut |done| {
+                let rows = activity.list();
+                assert_eq!(rows.len(), 1, "one row while it runs");
+                assert!(rows[0].kind == "export" && rows[0].label == "Exporting contact sheet" && rows[0].cancellable, "{:?}", rows[0]);
+                seen.push((done, rows[0].done, rows[0].total));
+            })
+            .unwrap();
+        assert_eq!(doc.photos, 10);
+        assert_eq!(seen, (0..=10).map(|i| (i, i as u64, 10)).collect::<Vec<_>>());
+        assert!(activity.list().is_empty(), "the row ends with the run");
+        // cancelled from the row after the third photo: the run stops before the fourth, with no document
+        let mut photos_started = 0;
+        let err = prepare(&mut s, &p)
+            .unwrap()
+            .run_with_row_and(&activity, &mut |done| {
+                photos_started = done;
+                if done == 3 {
+                    let id = activity.list()[0].id;
+                    activity.cancel(id).unwrap();
+                }
+            })
+            .err()
+            .expect("a cancelled sheet is an error");
+        assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(photos_started, 3, "no photo is rendered after the cancel");
+        assert!(activity.list().is_empty(), "a cancelled run ends its row too");
     }
 
     fn first_page(bytes: &[u8]) -> Rgba8 {

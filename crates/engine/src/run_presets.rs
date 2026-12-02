@@ -274,9 +274,16 @@ impl Prepared {
 /// its files are written: mark the photos exported, make them Previous Export, run the plug-in export hooks and the
 /// plug-in destination (`pluginDestination`; results in `plugins`).
 ///
+/// The run is on the calling thread, as every engine command is (the CLI and the MCP server have no other; the desktop
+/// app's control channel answers on its UI thread, where the row's ✕ can't be clicked until the run is over: a window
+/// that wants the background run uses `app.runPresets`, which goes through [`prepare`] and [`Prepared::run`] on a
+/// worker). Refused while another export is in flight ([`crate::export::ensure_none_running`]), as `app.runPresets` is
+/// (FX-217).
+///
 /// Not done, because they can't mean one thing for several presets: Apple Photos (a preset that adds to it is
 /// refused by [`prepare`]) and Export with Previous (`last_export` holds one preset's options, and a run has several).
 pub fn run_command(s: &mut crate::Session, p: &Value) -> Result<Value, String> {
+    crate::export::ensure_none_running(&s.activity)?;
     let prepared = prepare(s, p)?;
     let (photos, destination) = (prepared.photos(), prepared.plugin_destination().cloned());
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

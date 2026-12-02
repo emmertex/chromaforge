@@ -1030,6 +1030,17 @@ impl Default for ExportOptions {
     }
 }
 
+/// The refusal of a command that runs a whole export on the calling thread while another export is in flight: the
+/// desktop app's own exports run on workers and hold a row of kind `export`, and a second job writing to the same
+/// folders at once would only race the first (the same rule as the front end's `an export is already running`).
+pub fn ensure_none_running(activity: &crate::activity::Activity) -> Result<(), String> {
+    if activity.is_running("export") {
+        Err("an export is already running: wait for it to finish, or stop it (activity.cancel)".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// The `app.export` params that are not export options: which photos, where to, a preset to start
 /// from, and the desktop app's background flag.
 pub const TARGET_PARAMS: &[&str] = &["id", "ids", "path", "dir", "preset", "background", "pluginDestination"];
