@@ -1,0 +1,3 @@
+## Import, export and formats
+- **Cut-short exports keep their files on record:** a scripted (control channel) export stopped by a failed photo, and an MCP export cancelled part-way, now report the files written before the stop, mark those photos exported and pass them to plug-in export hooks; the result's `stopped` (`failed` or `cancelled`) says so. Export with Several Presets also counts a cancel that arrives just as a photo starts.
+- **Skip no longer skips the export's own files:** with **If file exists: Skip**, the second of two photos (or of two presets in Export with Several Presets) that get the same name takes a number instead of being skipped as if an earlier export had written it; files from before the export are still skipped, also at the numbered name.

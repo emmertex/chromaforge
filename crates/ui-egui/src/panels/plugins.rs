@@ -727,13 +727,22 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
 }
 
 /// A plug-in job ended (`plugin_jobs::take_finished`): its last reply's `message` as a toast, or
-/// its error; a cancelled job says nothing (its row was stopped on purpose).
+/// its error; a cancelled job says nothing (its row was stopped on purpose) unless it held writes.
 fn job_ended(app: &mut LccApp, ctx: &egui::Context, ended: &Value) {
+    // what became of the writes the job held (the engine words it; like the job's own message, it isn't translated)
+    let held = ended.field("held").field("note").as_str().map(str::to_string);
     if let Some(e) = ended["error"].as_str() {
         let label = ended["label"].as_str().unwrap_or("");
-        app.toast_error(ctx, format!("{} {label}: {e}", tr("Plug-in command failed:")));
+        let note = held.map(|n| format!(" ({n})")).unwrap_or_default();
+        app.toast_error(ctx, format!("{} {label}: {e}{note}", tr("Plug-in command failed:")));
+    } else if ended["cancelled"] == true {
+        if let Some(n) = held {
+            app.toast(ctx, n);
+        }
     } else if let Some(m) = ended.field("ok").field("message").as_str() {
-        app.toast(ctx, m.to_string());
+        app.toast(ctx, held.map_or_else(|| m.to_string(), |n| format!("{m} ({n})")));
+    } else if let Some(n) = held {
+        app.toast(ctx, n);
     }
 }
 

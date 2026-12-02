@@ -450,6 +450,21 @@ pub struct Catalog {
     /// Lookups derived from the above (never saved), see [`index`].
     #[serde(skip)]
     index: index::Indexes,
+    /// The photos that have a smart preview on disk, as the engine last listed them (never saved; empty until it
+    /// does), for the Has Smart Preview rule.
+    #[serde(skip)]
+    smart_previews: SmartPreviewSet,
+}
+
+/// [`Catalog::set_smart_previews`]'s photos. Compares equal whatever it holds, like [`index::Indexes`]: it is
+/// what the disk holds, not part of the library.
+#[derive(Clone, Debug, Default)]
+struct SmartPreviewSet(Arc<std::collections::HashSet<PhotoId>>);
+
+impl PartialEq for SmartPreviewSet {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// What of a photo an op changed: enough to tell which tallies of the library an edit leaves as they were (a
@@ -749,6 +764,21 @@ impl Catalog {
             return Err(CatalogError::Invalid("smart collection rules can't reference another smart collection".into()));
         }
         Ok(())
+    }
+
+    /// Tell the catalog which photos have a smart preview on disk (the engine lists them: the catalog never
+    /// reads files). Changes what the Has Smart Preview rule matches, so it counts as a change for what is
+    /// keyed by [`Catalog::revision`].
+    pub fn set_smart_previews(&mut self, ids: std::collections::HashSet<PhotoId>) {
+        if *self.smart_previews.0 != ids {
+            self.smart_previews = SmartPreviewSet(Arc::new(ids));
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Whether `id` is among the photos last given to [`Catalog::set_smart_previews`].
+    pub fn has_smart_preview(&self, id: PhotoId) -> bool {
+        self.smart_previews.0.contains(&id)
     }
 
     /// The name of a colour label: its custom name, else the colour (`Red`).

@@ -13,6 +13,8 @@ lcc-brand = { workspace = true }
 lcc-geom = { workspace = true }
 lcc-color = { workspace = true }
 lcc-raster = { workspace = true }
+# the Exif block of a TIFF export is read back into the file's own IFDs (FX-188)
+lcc-tiff = { workspace = true }
 lcc-heif = { workspace = true, optional = true }
 serde = { workspace = true }
 bytemuck = { workspace = true }

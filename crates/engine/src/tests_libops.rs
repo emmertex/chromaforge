@@ -172,7 +172,7 @@ fn capture_time_reverts_to_the_files_exif() {
     let (w, h) = (24usize, 16usize);
     let img = lcc_raster::Rgba8 { width: w, height: h, data: vec![[9, 9, 9, 255]; w * h] };
     let meta = lcc_meta::Metadata { capture_time: lcc_meta::DateTime::parse_iso("2024-01-16T12:34:56.250+02:00"), ..Default::default() };
-    let exif = lcc_meta::write_exif(&meta);
+    let exif = lcc_meta::write_exif(&meta).unwrap();
     let bytes =
         lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() }).unwrap();
     std::fs::write(src.join("dated.png"), bytes).unwrap();

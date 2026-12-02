@@ -1114,6 +1114,26 @@ fn hdr_exports_are_pq_or_hlg_rec2020_and_sdr_edits_stay_plain() {
     assert!(hdr > 1.2 && hdr <= 4.0 + 1e-3, "HDR float TIFF max {hdr}");
 }
 
+/// HDR JPEG XL with Lossless on says its samples are PQ (Rec. 2100), as the lossy file does (FX-195). It used to embed
+/// the linear Rec. 2020 profile made for the float TIFF in place of that, so the file declared its PQ code values
+/// linear light. It still carries its metadata.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn lossless_hdr_jpeg_xl_says_pq() {
+    let mut s = Session::with_demo();
+    let id = sunset(&mut s);
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 2})).unwrap();
+    for lossless in [false, true] {
+        let o = ExportOptions::from_json(&json!({"longEdge": 96, "format": "jxl", "hdr": true, "quality": 90, "jxlLossless": lossless}));
+        assert_eq!(o.jxl_lossless, lossless);
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        let img = jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&e.bytes)).unwrap();
+        let c = format!("{:?}", img.image_header().metadata.colour_encoding);
+        assert!(c.contains("Bt2100") && c.contains("Pq") && !c.contains("IccProfile"), "lossless {lossless}: {c}");
+        assert_eq!(lcc_meta::extract(&e.bytes).title.as_deref(), Some("Golden horizon"), "lossless {lossless}: the title in the XMP box");
+    }
+}
+
 /// An exported AVIF's metadata reads back (issue #693: HEIF-family files had no metadata reader).
 /// avif-serialize writes the EXIF as an `Exif` item in two extents, its offset field and the TIFF.
 #[test]
@@ -1166,7 +1186,7 @@ fn remove_location_holds_for_original_and_dng_exports() {
     // a JPEG with GPS in its EXIF
     let jpg = dir.join("Geo.jpg");
     let img = lcc_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 8) as u8, (y * 10) as u8, 90, 255]);
-    let exif = lcc_meta::write_exif(&gps);
+    let exif = lcc_meta::write_exif(&gps).unwrap();
     let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
     std::fs::write(&jpg, lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap()).unwrap();
     let mut s = Session::new().with_fs();
@@ -1461,7 +1481,7 @@ fn metadata_none_in_any_case_exports_no_metadata() {
 /// the `meta` box's `idat`.
 fn heic_with_gps_in_its_thumbnail() -> Vec<u8> {
     let gps = lcc_meta::Gps { latitude: 48.85, longitude: 2.35, altitude: None };
-    let exif = [&[0u8, 0, 0, 0][..], &lcc_meta::write_exif(&lcc_meta::Metadata { gps: Some(gps), ..Default::default() })].concat();
+    let exif = [&[0u8, 0, 0, 0][..], &lcc_meta::write_exif(&lcc_meta::Metadata { gps: Some(gps), ..Default::default() }).unwrap()].concat();
     heic_with_metadata_in_its_thumbnail(b"Exif", &exif)
 }
 
@@ -1517,7 +1537,7 @@ fn remove_location_refuses_a_heic_whose_gps_cannot_be_ruled_out() {
         }
 
         // Ordinary files without GPS still export, with and without an EXIF item.
-        for exif in [None, Some(lcc_meta::write_exif(&lcc_meta::Metadata { model: Some("Synthetic".into()), ..Default::default() }))] {
+        for exif in [None, Some(lcc_meta::write_exif(&lcc_meta::Metadata { model: Some("Synthetic".into()), ..Default::default() }).unwrap())] {
             let mut spec = lcc_heif::testdata::Spec::new(32, 32, &|_, _| [0, 0, 0]);
             spec.exif = exif;
             let bytes = lcc_heif::testdata::build(&spec);
@@ -2039,6 +2059,57 @@ fn overwrite_never_clobbers_a_file_of_the_same_batch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FX-190: under Skip, a name already written by this same batch was skipped as if an earlier run had left it, so
+/// the second of two photos that render to one name was never exported. It now takes a number, as under Overwrite;
+/// a file from before the export is still skipped, at the numbered name too, so running the export again skips both.
+#[test]
+fn skip_numbers_a_name_the_same_batch_wrote() {
+    use crate::export::{Conflict, Destination, FileOutcome};
+    let (mut s, _, dir, _src, _) = library_with_jpeg("export-skip-collide");
+    let other = dir.join("b").join("IMG_1.jpg");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    let img = lcc_raster::Rgba8::from_fn(48, 32, |x, _| [200, (x * 3) as u8, 10, 255]);
+    std::fs::write(&other, crate::export::encode_image(&img, &ExportOptions::default()).unwrap()).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    assert_eq!(ids.len(), 2);
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = Destination { dir: out.to_string_lossy().to_string(), exact: None, ..Default::default() };
+    let o = ExportOptions { naming: "{name}".into(), conflict: Conflict::Skip, ..Default::default() };
+    let run = |s: &mut Session| {
+        let files = crate::export::export_batch(s, &ids, &o, &to, &mut crate::export::write_file, &|p| std::path::Path::new(p).exists()).unwrap();
+        files
+            .iter()
+            .map(|f| match FileOutcome::of(f) {
+                FileOutcome::Written { path, .. } => format!("written {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
+                FileOutcome::Skipped { path, .. } => format!("skipped {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
+                _ => format!("{f}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // both photos exported: the second at the next number
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "written IMG_1-2.jpg"]);
+    // again: the plain name is from before this export, so the first photo is skipped there; this export then
+    // wrote nothing under that name, so the second is skipped there too (Skip never numbers past a file from before)
+    let first = std::fs::read(out.join("IMG_1.jpg")).unwrap();
+    let second = std::fs::read(out.join("IMG_1-2.jpg")).unwrap();
+    assert_eq!(run(&mut s), ["skipped IMG_1.jpg", "skipped IMG_1.jpg"]);
+    assert_eq!((std::fs::read(out.join("IMG_1.jpg")).unwrap(), std::fs::read(out.join("IMG_1-2.jpg")).unwrap()), (first.clone(), second));
+    // only the numbered file is left from before: the first photo is written, the second still skipped there
+    std::fs::remove_file(out.join("IMG_1.jpg")).unwrap();
+    std::fs::write(out.join("IMG_1-2.jpg"), b"an earlier run").unwrap();
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "skipped IMG_1-2.jpg"]);
+    assert_eq!(std::fs::read(out.join("IMG_1-2.jpg")).unwrap(), b"an earlier run", "a file from before is never replaced");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), first);
+    // nothing from before: both written again, as the first time
+    std::fs::remove_file(out.join("IMG_1.jpg")).unwrap();
+    std::fs::remove_file(out.join("IMG_1-2.jpg")).unwrap();
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "written IMG_1-2.jpg"]);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A library with one 300 × 200 PNG: transparent, with an opaque red 150 × 100 rectangle in the middle.
 fn library_with_transparent_png(tag: &str) -> (Session, lcc_catalog::PhotoId, lcc_testkit::TempDir) {
     let dir = temp_dir(tag);
@@ -2430,7 +2501,7 @@ fn jpeg_with_iim_city(city: &str) -> Vec<u8> {
 /// (`Metadata::gps` is `None`), yet anyone can read them out of the file.
 fn jpeg_with_refless_exif_gps() -> Vec<u8> {
     let m = lcc_meta::Metadata { gps: Some(lcc_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
-    let mut exif = lcc_meta::write_exif(&m);
+    let mut exif = lcc_meta::write_exif(&m).unwrap();
     let le = exif.starts_with(b"II");
     let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
     // the GPSLatitudeRef (1) and GPSLongitudeRef (3) entries, ASCII (2), become unknown tags

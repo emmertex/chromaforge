@@ -13,7 +13,8 @@ import Shot from '../../../components/Shot.astro';
 
 - **Collections** panel (left): collections, **collection sets** (folders of collections) and smart collections. Drag photos onto one to add them.
 - **Library ▸ New Collection…** (`Cmd/Ctrl+N`), **New Collection Set…** (`Cmd/Ctrl+Shift+N`), **New Smart Collection…**.
-- Per collection: **Rename**, **Move**, **Duplicate**, **Delete**, **Set as Collection Cover**, **Sort Collections by Name**, **Add to / Remove from Collection**.
+- Per collection: **Rename**, **Move**, **Duplicate Collection**, **Delete**, **Set as Collection Cover**, **Sort Collections by Name**, **Add to / Remove from Collection**.
+- **Duplicate Smart Collection** makes a copy with the same rules, and **Duplicate Collection Set** copies a set with every collection, smart collection and set inside it, in the same order and nesting. The copy is named "<name> copy", sits beside the original and is one **Undo** step. Saved prints, books, slideshows and web galleries inside a set are not copied; a toast says how many were left out. A smart rule that names another collection keeps pointing at the original, also inside a copied set.
 - **Target collection**: **Set as Target Collection**; `B` adds the selection to it (the Quick Collection by default).
 - **Custom order**: **Set Custom Order**, then drag photos; sort by *Custom Order*. A folder of the Folders panel shown as its own photos alone works the same way (see [Sources and folders](../sources/)).
 - **Export / Import Collection Definition**: share the rules of a smart collection.
@@ -23,7 +24,7 @@ import Shot from '../../../components/Shot.astro';
 
 <Shot name="lib-smart" alt="The smart collection rule editor" />
 
-- Match **all**, **any** or **none** of the rules; **+ Rule**, **+ Group** (nested), 75 fields in groups: Rating, Pick Flag, Color Label, Suggested Stars (from Assisted Culling), camera, lens, keyword, capture date, capture month and day of the month (any year), file path, file size, and more.
+- Match **all**, **any** or **none** of the rules; **+ Rule**, **+ Group** (nested), 82 fields in groups: Rating, Pick Flag, Color Label, Label Text, Suggested Stars (from Assisted Culling), camera, lens, keyword, capture date, capture month and day of the month (any year), last exported, file path, file size, Has Snapshots, Has Smart Preview, and more.
 - A smart collection updates itself as photos change.
 - **New Smart Collection from Filter…** (`Cmd/Ctrl+Alt+N`) turns the current filter bar into one; **Edit Smart Collection** changes the rules; double-click a smart collection in the Collections panel to open Edit Smart Collection….
 

@@ -897,6 +897,17 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     // the app's own context: a toast's time comes from its clock (a fresh context's clock is at 0,
     // and a toast set by it was long over by the app's clock: it never showed)
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    // View ▸ Open On This Day Memories, run from another module, shows the Library's grid: switch
+    // there first, then the engine's own command runs as any other
+    if id == "library.memories" && app.ui.module != crate::module::ModuleId::Library {
+        app.leave_fullscreen_preview();
+        if let Err(e) = app.run("module.library", json!({})) {
+            return Some(Err(e));
+        }
+        if !app.ui.view.is_grid() {
+            app.ui.view = grid_to_return_to(app);
+        }
+    }
     let r: Result<Value, String> = match id {
         "view.eyeFocus" => {
             let on = p.get("on").and_then(Value::as_bool).unwrap_or(!app.eye_focus_on());
