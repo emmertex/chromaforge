@@ -233,3 +233,29 @@ fn the_same_import_gives_the_same_ops() {
     let (a, b) = (plan.ops(&mut h1, &other, ConflictRule::Keep), plan.ops(&mut h2, &other, ConflictRule::Keep));
     assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap(), "replayable: nothing depends on map order");
 }
+
+#[test]
+fn a_collection_filter_never_names_a_smart_collection_here() {
+    // the other catalog's filter names its regular "Trip"; this library has a smart collection of that name and place,
+    // which is what the filter would name here and what a collection filter may not name: the one collection is left
+    // without it (and says so) instead of the whole import failing
+    let (mut other, trip, _) = other_with_trip();
+    smart(&mut other, "FilterTrip", Filter { album: Some(trip), ..Default::default() });
+    let mut here = here();
+    smart(&mut here, "Trip", Filter { rating: 1, ..Default::default() });
+    let plan = import(&mut here, &other);
+    let f = *named(&here, "FilterTrip").smart.unwrap();
+    assert_eq!(f.album, None, "no collection is named");
+    assert!(f.only_none, "and it shows nothing, as a filter on a collection that isn't there did");
+    assert_eq!(plan.dropped.album_refs, 1);
+    // the same import with a regular "Trip" here keeps the filter on it
+    let mut here = here_with_regular_trip();
+    import(&mut here, &other);
+    assert_eq!(named(&here, "FilterTrip").smart.unwrap().album, Some(named(&here, "Trip").id));
+}
+
+fn here_with_regular_trip() -> Catalog {
+    let mut c = here();
+    album(&mut c, "Trip", &[]);
+    c
+}

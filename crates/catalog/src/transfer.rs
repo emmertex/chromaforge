@@ -395,8 +395,12 @@ pub fn plan_import(cat: &Catalog, other: &Catalog) -> ImportPlan {
     let here_albums: HashMap<Vec<String>, &Album> = cat.albums().map(|a| (album_path(cat, a), a)).collect();
     // what a new collection or photo would leave out is counted by the code that brings it, with the ids the other
     // catalog has standing for the ones they will become (an id that exists there is one that will be mapped)
-    let (photo_of, album_of, is_smart) =
-        (|p: PhotoId| other.photo(p).map(|_| p), |a: AlbumId| other.album(a).map(|_| a), |a: AlbumId| other.album(a).is_some_and(Album::is_smart));
+    let (photo_of, album_of) = (|p: PhotoId| other.photo(p).map(|_| p), |a: AlbumId| other.album(a).map(|_| a));
+    // (the kind it will have here: the collection of that name and place when this library has one, as `ops` decides)
+    let is_smart = |a: AlbumId| match other.album(a) {
+        Some(theirs) => here_albums.get(&album_path(other, theirs)).map_or_else(|| theirs.is_smart(), |h| h.is_smart()),
+        None => false,
+    };
     let lookup = Lookup { photo: &photo_of, album: &album_of, is_smart: &is_smart };
     for a in other.albums().filter(|a| !a.folder) {
         let path = album_path(other, a);
@@ -655,7 +659,12 @@ impl ImportPlan {
         }
         let photo_of = |p: PhotoId| map.get(&p).copied();
         let album_of = |a: AlbumId| album_map.get(&a).copied();
-        let is_smart = |a: AlbumId| other.album(a).is_some_and(Album::is_smart);
+        // (a collection filter may not name a smart collection, as this library will have it: the one found here by path
+        // when there is one, the other catalog's kind for one that is new)
+        let is_smart = |a: AlbumId| match album_map.get(&a).and_then(|n| cat.album(*n)) {
+            Some(here) => here.is_smart(),
+            None => other.album(a).is_some_and(Album::is_smart),
+        };
         let lookup = Lookup { photo: &photo_of, album: &album_of, is_smart: &is_smart };
         for (a, place) in placed {
             match place {
