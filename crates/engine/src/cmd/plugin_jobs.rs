@@ -850,6 +850,8 @@ mod tests {
     #[test]
     fn queued_work_reading_the_catalog_unanswered_fails_at_once_and_frees_its_plugin() {
         let _turn = turn();
+        // (nobody answers here: a test before this one, under the same turn, may have)
+        super::super::plugin_programs::forget_answered();
         let bytes = spawner_module_with("test.spawnread", 1, Some(r#"{"method":"catalog.query","params":{}}"#), r#"{"ok":{"message":"Read"}}"#);
         let read = lcc_plugins::Permissions { catalog: true, ..Default::default() };
         manager().get_or_insert_with(Manager::in_memory).install_bytes_by_user(&bytes, Some(read), false).unwrap();

@@ -76,6 +76,13 @@ pub(super) fn answered() -> bool {
     ANSWERED.load(Ordering::Relaxed)
 }
 
+/// Forgets that a session answers the relayed requests (tests: another test's
+/// [`answer_requests`] set it for the whole process).
+#[cfg(test)]
+pub(super) fn forget_answered() {
+    ANSWERED.store(false, Ordering::Relaxed);
+}
+
 /// Whether a `program.end` hook is running (the app then looks for its requests often).
 pub fn hooks_running() -> bool {
     HOOKS.load(Ordering::Relaxed) > 0
