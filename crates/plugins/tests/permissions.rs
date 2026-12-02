@@ -641,3 +641,71 @@ fn publish_run_hooks_need_what_their_calls_need() {
     assert!(e.contains("not inside a folder"), "{e}");
     let _ = std::fs::remove_dir_all(&elsewhere);
 }
+
+/// `watch` and `timers` ask for no permission of their own. `watch.start` needs its folder
+/// readable: below a manifest root the user hasn't allowed it asks for that root, outside every
+/// root it fails whatever is granted, and a folder chosen in a `folder` setting counts while it
+/// stays chosen. A watch whose folder is revoked (or no longer chosen) is kept but doesn't run;
+/// `timer.start` needs nothing.
+#[test]
+fn background_work_needs_its_folder_and_nothing_else() {
+    let root = folder("watch-root");
+    let chosen = folder("watch-chosen");
+    let outside = folder("watch-outside");
+    let manifest = json!({
+        "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["settings", "folderSettings", "watch", "timers"],
+        "permissions": {"fs": [{"path": root.display().to_string()}]},
+        "settings": [{"key": "inbox", "label": "Inbox", "type": "folder"}],
+        "hooks": {"watch": true, "timer": true},
+        "commands": [{"id": "go", "label": "Go"}]
+    })
+    .to_string();
+    let start = |m: &mut Manager, request: Value, host: &mut Host| {
+        m.install_bytes(&module(&manifest, &request.to_string()), None, false).unwrap();
+        run_asking(m, "go", host)
+    };
+    let watch = |path: &Path| json!({"method": "watch.start", "params": {"id": "in", "path": path.display().to_string()}});
+    let mut m = Manager::in_memory();
+    let mut host = Host::default();
+
+    // a timer: nothing to allow
+    let (r, needs) = start(&mut m, json!({"method": "timer.start", "params": {"id": "t", "everySeconds": 1}}), &mut host);
+    assert_eq!(r.unwrap(), json!({"id": "t", "everySeconds": 5}), "raised to the floor");
+    assert!(needs.is_empty());
+
+    // below the manifest's root: the root is what it needs
+    let fs = Request::value(Group::Fs, root.display().to_string());
+    let (r, needs) = start(&mut m, watch(&root), &mut host);
+    assert!(r.is_err());
+    assert_eq!(needs, vec![fs.clone()]);
+    m.allow_by_user(ID, &fs).unwrap();
+    let (r, _) = start(&mut m, watch(&root), &mut host);
+    assert!(r.is_ok(), "{r:?}");
+    let plan = m.background_plan();
+    assert_eq!((plan[0].watches.len(), plan[0].timers.len()), (1, 1));
+
+    // outside every root: refused whatever is granted, nothing asked
+    let (r, needs) = start(&mut m, watch(&outside), &mut host);
+    assert!(r.unwrap_err().to_string().contains("not inside a folder"));
+    assert!(needs.is_empty());
+
+    // revoked: kept, not run; allowed again: runs again
+    m.revoke(ID, &fs).unwrap();
+    assert_eq!(m.background_plan()[0].watches.len(), 0);
+    assert_eq!(installed(&m).info()["background"][0]["state"], "notGranted");
+    m.allow_by_user(ID, &fs).unwrap();
+    assert_eq!(m.background_plan()[0].watches.len(), 1);
+
+    // a folder chosen in a setting counts while it stays chosen
+    m.set_chosen_by_user(ID, "inbox", Some(&chosen.display().to_string())).unwrap();
+    let (r, needs) = start(&mut m, watch(&chosen), &mut host);
+    assert!(r.is_ok() && needs.is_empty(), "{r:?} {needs:?}");
+    assert_eq!(m.background_plan()[0].watches.len(), 1, "the watch `in` now on the chosen folder");
+    m.set_chosen_by_user(ID, "inbox", None).unwrap();
+    assert_eq!(m.background_plan()[0].watches.len(), 0, "no longer chosen: paused");
+    assert_eq!(installed(&m).background().watches.len(), 1, "but kept");
+    assert!(host.seen.is_empty(), "nothing reached the host");
+    for d in [&root, &chosen, &outside] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
