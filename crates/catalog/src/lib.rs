@@ -2100,6 +2100,8 @@ mod tests_folder_union;
 #[cfg(test)]
 mod tests_folders;
 #[cfg(test)]
+mod tests_folder_moves;
+#[cfg(test)]
 mod tests_follow;
 #[cfg(test)]
 mod tests_format_version;
