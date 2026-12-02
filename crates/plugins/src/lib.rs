@@ -29,6 +29,7 @@
 
 pub mod about;
 mod b64;
+pub mod background;
 mod context;
 pub mod manager;
 pub mod manifest;

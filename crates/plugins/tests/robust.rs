@@ -823,3 +823,65 @@ fn hostile_print_requests_never_panic() {
     });
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Hostile `watch.*` / `timer.*` requests (mutated ids, paths, patterns, intervals) are errors,
+/// never a panic; whatever they leave in the plug-in's background list holds up, and a
+/// `plugins.json` with hostile background entries loads.
+#[test]
+fn hostile_background_requests_never_panic() {
+    let root = std::env::temp_dir().join(format!("lcc-plugins-robust-bg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("in")).unwrap();
+    let root = root.canonicalize().unwrap();
+    let r = root.display().to_string();
+    let inn = root.join("in").display().to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["watch", "timers"],
+        "permissions": {"fs": [{"path": r}]}, "hooks": {"watch": true, "timer": true}, "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let seeds: Vec<String> = [
+        json!({"method": "watch.start", "params": {"id": "in", "path": inn, "recursive": true, "patterns": ["*.cr3", "IMG_????.*"]}}),
+        json!({"method": "watch.stop", "params": {"id": "in"}}),
+        json!({"method": "watch.list"}),
+        json!({"method": "timer.start", "params": {"id": "tick", "everySeconds": 12.5}}),
+        json!({"method": "timer.stop", "params": {"id": "tick"}}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect();
+    let seeds: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    let grant: Permissions = serde_json::from_value(json!({"fs": [{"path": r}]})).unwrap();
+    lcc_fuzzkit::run_json("plugins.background", &seeds, 300, |req| {
+        if req.len() > 4000 {
+            return;
+        }
+        let mut m = Manager::in_memory();
+        m.set_limits(limits());
+        if m.install_bytes_by_user(&forwarding(&manifest, req), Some(grant.clone()), false).is_err() {
+            return;
+        }
+        let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+        if let Some(p) = m.get("test.plugin") {
+            let b = p.background();
+            assert_eq!(b.clone().sanitized(), b, "kept only what holds up: {req}");
+            let _ = (p.info(), m.background_plan());
+        }
+    });
+    let state = json!({"plugins": {"test.plugin": {"enabled": true, "grant": {"fs": [{"path": r}]},
+        "background": {"watches": [{"id": "in", "path": inn, "recursive": true, "patterns": ["*.cr3"]}], "timers": [{"id": "t", "everySeconds": 60}]}}}})
+    .to_string();
+    let dir = root.join("plugins");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("test.wasm"), forwarding(&manifest, &seeds[0..1].concat())).unwrap();
+    lcc_fuzzkit::run_json("plugins.background.state", &[state.as_str()], 200, |s| {
+        std::fs::write(dir.join("plugins.json"), s).unwrap();
+        if let Ok(m) = Manager::open(&dir) {
+            let _ = m.background_plan();
+            for p in m.list() {
+                let b = p.background();
+                assert_eq!(b.clone().sanitized(), b);
+                let _ = p.info();
+            }
+        }
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}

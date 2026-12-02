@@ -682,3 +682,29 @@ fn a_program_grant_without_hooks_does_not_cover_an_entry_with_them() {
     assert_eq!(v["programs"][0]["hooks"], true);
     assert!(serde_json::to_value(&old).unwrap()["programs"][0].get("hooks").is_none(), "written only when set");
 }
+
+/// `watch` and `timers` are known; a version without them refuses a plug-in that requires them,
+/// and the hooks need their feature in `requires`. A `plugins.json` entry written before
+/// background work existed reads as before.
+#[test]
+fn the_watch_and_timers_features_are_known() {
+    let dir = folder("watch-timers");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.bg", "1.0.0", &["watch", "timers"], false), None, false).unwrap();
+    assert!(m.get("t.bg").is_some());
+    assert!(m.get("t.bg").unwrap().background().is_empty());
+    assert!(plugins_json(&dir)["plugins"]["t.bg"].get("background").is_none(), "nothing written while there is none");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("watch-timers-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.bg", "1.0.0", &["watch", "timers"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["watch".into(), "timers".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (hooks, needs) in [(json!({"watch": true}), "watch"), (json!({"timer": true}), "timers")] {
+        let bytes = module(&json!({"id": "t.hooks", "name": "Test", "version": "1.0.0", "hooks": hooks}));
+        let e = Manager::in_memory().install_bytes(&bytes, None, false).unwrap_err().to_string();
+        assert!(e.contains(needs), "{e}");
+    }
+}

@@ -1,0 +1,557 @@
+//! Plug-ins' background work (host features `watch` and `timers`, [`lcc_plugins::background`]):
+//! the folders they watch and the timers they run, served by one thread the engine owns (not the
+//! UI's frame loop).
+//!
+//! The plug-in manager keeps what each plug-in asked for (in `plugins.json`, so it resumes at the
+//! next start); this service runs what may run now ([`lcc_plugins::Manager::background_plan`]: the
+//! plug-in enabled, the folder still granted), planning again whenever the list changes
+//! ([`lcc_plugins::background::generation`]) and every [`REPLAN`] anyway.
+//!
+//! A watched folder is looked at as Auto Import and tethered capture look at theirs
+//! (`lcc_tether::fresh`): change notifications ([`OsWatch`]) say when to look, polling covers
+//! folders the OS can't watch (and shares whose server sends nothing, every [`POLL_NOTIFIED`]), and
+//! a file is reported once it kept its size and modification time across two looks
+//! [`SETTLE_GAP`] apart (a file still being written waits). Files already there when a watch
+//! starts (or resumes at start) are not reported; a file written again later is.
+//!
+//! What is due is handed to the plug-in's hook on a worker of its own
+//! ([`crate::cmd::plugin_programs::BackgroundTo::deliver`]): `{"hook": "watch", ...}` with up to
+//! [`lcc_plugins::background::MAX_WATCH_FILES`] files (lent for reading), or `{"hook": "timer"}`,
+//! with an activity row while the hook runs and its catalog requests relayed to the session's
+//! thread, as a `program.end` hook's are. One hook per watch or timer runs at a time: files that
+//! settle meanwhile wait for the next call; a timer that comes round while its last call still
+//! runs skips that turn. A hook that fails is logged in the plug-in's log; its files are not
+//! offered again.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use lcc_plugins::background::{MAX_WATCH_FILES, Planned, TimerSpec, WatchSpec, matches};
+
+use crate::Session;
+use crate::cmd::plugin_programs::{BackgroundTo, background_log, background_plan};
+use crate::folder_notify::OsWatch;
+
+/// How often the service looks at what is due.
+pub const TICK: Duration = Duration::from_millis(500);
+/// How often it plans again even when nothing said the list changed.
+pub const REPLAN: Duration = Duration::from_secs(5);
+/// How far apart the two looks are that a file must keep its size across.
+pub const SETTLE_GAP: Duration = Duration::from_secs(2);
+/// How long after a change notification the folder is looked at (more changes come together).
+pub const DEBOUNCE: Duration = Duration::from_secs(1);
+/// How often a folder with change notifications is looked at anyway.
+pub const POLL_NOTIFIED: Duration = Duration::from_secs(60);
+/// How often a folder without them is looked at (and one that can't be read is tried again).
+pub const POLL_UNWATCHED: Duration = Duration::from_secs(10);
+/// Most files one look lists; past it the rest of the folder is left for later looks.
+pub const MAX_SCAN_FILES: usize = 50_000;
+/// Most entries (files and folders) one look reads.
+pub const MAX_SCAN_ENTRIES: usize = 200_000;
+/// Deepest subfolder a recursive watch looks in.
+pub const MAX_DEPTH: usize = 32;
+/// Most settled files one watch keeps waiting for its hook.
+const MAX_HELD: usize = 10 * MAX_WATCH_FILES;
+
+/// What a plug-in's hook is called for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Files in watch `id` (on folder `path`) that settled: `(path, size)`.
+    Watch { id: String, path: String, files: Vec<(PathBuf, u64)> },
+    /// Timer `id` came round.
+    Timer { id: String },
+}
+
+/// One hook call that is due ([`Service::due`]). `busy` is set until the call has ended.
+pub struct Due {
+    pub plugin: String,
+    pub plugin_name: String,
+    pub event: Event,
+    pub busy: Arc<AtomicBool>,
+}
+
+/// A file's size and modification time: it settled when two looks agree.
+type Sig = (u64, Option<SystemTime>);
+
+/// The regular files below `root` (in its subfolders too when `recursive`, to [`MAX_DEPTH`])
+/// whose names match `patterns`, with their [`Sig`]. Hidden names (a leading `.`, as many programs
+/// write their partial files) and links are left out. An error only when `root` itself can't be
+/// read; past [`MAX_SCAN_FILES`] files or [`MAX_SCAN_ENTRIES`] entries the listing stops.
+fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Vec<(PathBuf, Sig)>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut entries = 0usize;
+    let mut first = true;
+    while let Some((dir, depth)) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if first => return Err(format!("{}: {e}", dir.display())),
+            Err(_) => continue,
+        };
+        first = false;
+        for e in rd.flatten() {
+            entries += 1;
+            if entries > MAX_SCAN_ENTRIES || out.len() >= MAX_SCAN_FILES {
+                return Ok(out);
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            // the entry itself, links not followed
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if recursive && depth < MAX_DEPTH {
+                    stack.push((e.path(), depth + 1));
+                }
+                continue;
+            }
+            if !ft.is_file() || !matches(patterns, &name) {
+                continue;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            out.push((e.path(), (m.len(), m.modified().ok())));
+        }
+    }
+    Ok(out)
+}
+
+/// The "same size across two looks" rule for one folder.
+#[derive(Default)]
+struct Settle {
+    /// Files reported (or there when the watch began), as last seen.
+    known: HashMap<PathBuf, Sig>,
+    /// Files new or changed at the last look: reported if the next agrees.
+    seen: HashMap<PathBuf, Sig>,
+}
+
+impl Settle {
+    /// What is there now is not news.
+    fn baseline(&mut self, listing: Vec<(PathBuf, Sig)>) {
+        self.known = listing.into_iter().collect();
+        self.seen.clear();
+    }
+
+    /// The files of `listing` that settled since the last look (not empty, size and time as the
+    /// last look saw them): `(path, size)`. Files that went are forgotten, so one written there
+    /// again is news again.
+    fn fresh(&mut self, listing: Vec<(PathBuf, Sig)>) -> Vec<(PathBuf, u64)> {
+        let mut out = Vec::new();
+        let mut seen = HashMap::new();
+        let present: HashSet<PathBuf> = listing.iter().map(|(p, _)| p.clone()).collect();
+        for (path, sig) in listing {
+            if self.known.get(&path) == Some(&sig) {
+                continue;
+            }
+            if sig.0 > 0 && self.seen.get(&path) == Some(&sig) {
+                out.push((path.clone(), sig.0));
+                self.known.insert(path, sig);
+            } else {
+                seen.insert(path, sig);
+            }
+        }
+        self.known.retain(|p, _| present.contains(p));
+        self.seen = seen;
+        out
+    }
+
+    /// Something is waiting for a second look (an empty file waits for its contents, which a
+    /// change notification or the next poll brings).
+    fn pending(&self) -> bool {
+        self.seen.values().any(|s| s.0 > 0)
+    }
+}
+
+struct LiveWatch {
+    spec: WatchSpec,
+    plugin_name: String,
+    os: Option<OsWatch>,
+    settle: Settle,
+    next_scan: Instant,
+    /// Its hook is running.
+    busy: Arc<AtomicBool>,
+    /// Settled files waiting for the hook.
+    held: Vec<(PathBuf, u64)>,
+    /// The folder couldn't be read at the last look (said once in the plug-in's log).
+    failing: bool,
+}
+
+impl LiveWatch {
+    fn start(plugin: &str, plugin_name: &str, spec: WatchSpec, now: Instant) -> LiveWatch {
+        let mut w = LiveWatch {
+            os: None,
+            settle: Settle::default(),
+            next_scan: now + POLL_UNWATCHED,
+            busy: Arc::new(AtomicBool::new(false)),
+            held: Vec::new(),
+            failing: false,
+            plugin_name: plugin_name.to_string(),
+            spec,
+        };
+        w.watch_os();
+        match list_files(Path::new(&w.spec.path), w.spec.recursive, &w.spec.patterns) {
+            Ok(l) => {
+                w.settle.baseline(l);
+                w.next_scan = now + w.poll();
+            }
+            Err(e) => w.fail(plugin, &e),
+        }
+        w
+    }
+
+    /// Change notifications for its folder, when the OS gives them.
+    fn watch_os(&mut self) {
+        self.os =
+            OsWatch::start_with(std::slice::from_ref(&self.spec.path), self.spec.recursive, &AtomicBool::new(false)).ok().filter(|w| !w.is_empty());
+    }
+
+    fn poll(&self) -> Duration {
+        if self.os.is_some() { POLL_NOTIFIED } else { POLL_UNWATCHED }
+    }
+
+    fn fail(&mut self, plugin: &str, e: &str) {
+        if !self.failing {
+            let secs = POLL_UNWATCHED.as_secs();
+            background_log(plugin, &format!("watch {:?}: {e}; looked at again every {secs} s", self.spec.id));
+        }
+        self.failing = true;
+        self.os = None;
+    }
+
+    fn scan(&mut self, plugin: &str, now: Instant) {
+        match list_files(Path::new(&self.spec.path), self.spec.recursive, &self.spec.patterns) {
+            Ok(l) => {
+                if self.failing {
+                    self.failing = false;
+                    background_log(plugin, &format!("watch {:?}: its folder can be read again", self.spec.id));
+                    self.watch_os();
+                }
+                let fresh = self.settle.fresh(l);
+                let room = MAX_HELD.saturating_sub(self.held.len());
+                if fresh.len() > room {
+                    background_log(plugin, &format!("watch {:?}: {} new files left out (too many waiting)", self.spec.id, fresh.len() - room));
+                }
+                self.held.extend(fresh.into_iter().take(room));
+                self.next_scan = now + if self.settle.pending() { SETTLE_GAP } else { self.poll() };
+            }
+            Err(e) => {
+                self.fail(plugin, &e);
+                self.next_scan = now + POLL_UNWATCHED;
+            }
+        }
+    }
+}
+
+struct LiveTimer {
+    spec: TimerSpec,
+    plugin_name: String,
+    next: Instant,
+    busy: Arc<AtomicBool>,
+}
+
+/// What runs now, and when each thing is due next. [`Service::plan`] and [`Service::due`] are the
+/// service's thread's steps (tests call them directly).
+#[derive(Default)]
+pub struct Service {
+    watches: BTreeMap<(String, String), LiveWatch>,
+    timers: BTreeMap<(String, String), LiveTimer>,
+}
+
+impl Service {
+    /// Runs what `plan` says should run: new watches start (their folder's files are what is there),
+    /// changed ones start again, ones no longer planned stop; likewise timers (a new one first comes
+    /// round one interval from `now`).
+    pub fn plan(&mut self, plan: &[Planned], now: Instant) {
+        let mut want_w = HashSet::new();
+        let mut want_t = HashSet::new();
+        for p in plan {
+            for w in &p.watches {
+                let key = (p.plugin.clone(), w.id.clone());
+                want_w.insert(key.clone());
+                match self.watches.get_mut(&key) {
+                    Some(l) if l.spec == *w => l.plugin_name.clone_from(&p.plugin_name),
+                    _ => {
+                        self.watches.insert(key, LiveWatch::start(&p.plugin, &p.plugin_name, w.clone(), now));
+                    }
+                }
+            }
+            for t in &p.timers {
+                let key = (p.plugin.clone(), t.id.clone());
+                want_t.insert(key.clone());
+                match self.timers.get_mut(&key) {
+                    Some(l) if l.spec == *t => l.plugin_name.clone_from(&p.plugin_name),
+                    _ => {
+                        let next = now + Duration::from_secs(t.every_seconds);
+                        let live = LiveTimer { spec: t.clone(), plugin_name: p.plugin_name.clone(), next, busy: Arc::new(AtomicBool::new(false)) };
+                        self.timers.insert(key, live);
+                    }
+                }
+            }
+        }
+        self.watches.retain(|k, _| want_w.contains(k));
+        self.timers.retain(|k, _| want_t.contains(k));
+    }
+
+    /// The hook calls due at `now` (each marked busy until it ends); folders whose look is due
+    /// are looked at first.
+    pub fn due(&mut self, now: Instant) -> Vec<Due> {
+        let mut out = Vec::new();
+        for ((plugin, id), w) in &mut self.watches {
+            if w.os.as_ref().is_some_and(OsWatch::any_change) {
+                w.next_scan = w.next_scan.min(now + DEBOUNCE);
+            }
+            if now >= w.next_scan {
+                w.scan(plugin, now);
+            }
+            if !w.held.is_empty() && !w.busy.load(Ordering::Acquire) {
+                let n = w.held.len().min(MAX_WATCH_FILES);
+                let files: Vec<(PathBuf, u64)> = w.held.drain(..n).collect();
+                w.busy.store(true, Ordering::Release);
+                let event = Event::Watch { id: id.clone(), path: w.spec.path.clone(), files };
+                out.push(Due { plugin: plugin.clone(), plugin_name: w.plugin_name.clone(), event, busy: w.busy.clone() });
+            }
+        }
+        for ((plugin, id), t) in &mut self.timers {
+            if now < t.next {
+                continue;
+            }
+            t.next = now + Duration::from_secs(t.spec.every_seconds);
+            // still running from last time: this turn is skipped
+            if !t.busy.swap(true, Ordering::AcqRel) {
+                let event = Event::Timer { id: id.clone() };
+                out.push(Due { plugin: plugin.clone(), plugin_name: t.plugin_name.clone(), event, busy: t.busy.clone() });
+            }
+        }
+        out
+    }
+
+    /// What runs, as `(plugin, kind, id)` (tests, `ui.inspect`).
+    pub fn running(&self) -> Vec<(String, &'static str, String)> {
+        let w = self.watches.keys().map(|(p, id)| (p.clone(), "watch", id.clone()));
+        let t = self.timers.keys().map(|(p, id)| (p.clone(), "timer", id.clone()));
+        w.chain(t).collect()
+    }
+}
+
+/// Where hooks go: the session last attached ([`attach`]).
+static TO: Mutex<Option<BackgroundTo>> = Mutex::new(None);
+/// The service's thread is running.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Points the service at session `s` (its library, its activity stack, the thread answering its
+/// relayed requests) and starts its thread the first time. The app calls it each frame with the
+/// relayed requests it answers ([`crate::cmd::plugin_programs::answer_requests`]); cheap when
+/// nothing changed. Not under test: tests drive a [`Service`] themselves.
+pub fn attach(s: &Session) {
+    if cfg!(test) {
+        return;
+    }
+    {
+        let mut g = TO.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = g.as_ref().is_some_and(|t| t.library_generation() == s.library_generation() && t.library() == s.plugin_library);
+        if !same {
+            *g = Some(BackgroundTo::of(s));
+        }
+    }
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(e) = std::thread::Builder::new().name("plugin-background".into()).spawn(serve) {
+        STARTED.store(false, Ordering::Release);
+        log::warn!("plug-ins' background work can't run: no thread for it ({e})");
+    }
+}
+
+/// The service's thread: plans, looks, hands out what is due, every [`TICK`].
+fn serve() {
+    let mut service = Service::default();
+    let mut planned: Option<(u64, Instant)> = None;
+    loop {
+        let now = Instant::now();
+        let generation = lcc_plugins::background::generation();
+        if planned.is_none_or(|(g, at)| g != generation || now.duration_since(at) >= REPLAN) {
+            planned = Some((generation, now));
+            service.plan(&background_plan(), now);
+        }
+        let due = service.due(now);
+        if !due.is_empty() {
+            let to = TO.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            for d in due {
+                match &to {
+                    Some(to) => dispatch(to.clone(), d),
+                    None => d.busy.store(false, Ordering::Release),
+                }
+            }
+        }
+        std::thread::sleep(TICK);
+    }
+}
+
+/// Clears a due call's `busy` however its worker ends.
+struct Busy(Arc<AtomicBool>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Runs `d` on a worker of its own.
+pub(crate) fn dispatch(to: BackgroundTo, d: Due) {
+    let busy = Busy(d.busy.clone());
+    let plugin = d.plugin.clone();
+    let work = move || {
+        let _busy = busy;
+        if let Err(e) = to.deliver(&d.plugin, &d.plugin_name, &d.event) {
+            log::info!("plug-in {}: background hook: {e}", d.plugin);
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("plugin-background-hook".into()).spawn(work) {
+        // the closure (and its Busy) is dropped with the error
+        log::warn!("plug-in {plugin}: no thread for its background hook ({e})");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lcc-bg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    fn planned(path: &Path, recursive: bool, patterns: &[&str], every: Option<u64>) -> Vec<Planned> {
+        let watches = vec![WatchSpec {
+            id: "in".into(),
+            path: path.display().to_string(),
+            recursive,
+            patterns: patterns.iter().map(|p| p.to_string()).collect(),
+        }];
+        let timers = every.map(|e| TimerSpec { id: "tick".into(), every_seconds: e }).into_iter().collect();
+        vec![Planned { plugin: "test.bg".into(), plugin_name: "Bg".into(), watches, timers }]
+    }
+
+    fn files(due: &[Due]) -> Vec<String> {
+        let mut out: Vec<String> = due
+            .iter()
+            .filter_map(|d| match &d.event {
+                Event::Watch { files, .. } => Some(files.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())),
+                Event::Timer { .. } => None,
+            })
+            .flatten()
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// A file is handed over once two looks agree on it; what was there at the start, hidden
+    /// names, names the patterns leave out and empty files never are; subfolders only when asked.
+    #[test]
+    fn files_are_reported_once_they_settle() {
+        let d = dir("settle");
+        std::fs::write(d.join("old.cr3"), b"old").unwrap();
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let t0 = Instant::now();
+        let mut s = Service::default();
+        s.plan(&planned(&d, false, &["*.cr3", "*.NEF"], None), t0);
+        assert_eq!(s.running(), vec![("test.bg".to_string(), "watch", "in".to_string())]);
+        std::fs::write(d.join("a.cr3"), b"raw").unwrap();
+        std::fs::write(d.join("b.nef"), b"raw").unwrap();
+        std::fs::write(d.join(".partial.cr3"), b"raw").unwrap();
+        std::fs::write(d.join("notes.txt"), b"txt").unwrap();
+        std::fs::write(d.join("empty.cr3"), b"").unwrap();
+        std::fs::write(d.join("sub").join("deep.cr3"), b"raw").unwrap();
+        // the first look only sees them; the second (SETTLE_GAP later) reports them
+        let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        assert!(files(&s.due(t1)).is_empty());
+        let due = s.due(t1 + SETTLE_GAP);
+        assert_eq!(files(&due), ["a.cr3", "b.nef"]);
+        assert!(matches!(&due[0].event, Event::Watch { id, path, .. } if id == "in" && *path == d.display().to_string()));
+        assert!(due[0].busy.load(Ordering::Acquire), "busy until its hook ends");
+        // nothing new: nothing due, even once the hook has ended
+        due[0].busy.store(false, Ordering::Release);
+        assert!(files(&s.due(t1 + SETTLE_GAP * 2)).is_empty());
+        // a file still growing waits; one rewritten is news again
+        std::fs::write(d.join("c.cr3"), b"r").unwrap();
+        let t2 = t1 + SETTLE_GAP * 2 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        assert!(files(&s.due(t2)).is_empty());
+        std::fs::write(d.join("c.cr3"), b"raw raw").unwrap();
+        assert!(files(&s.due(t2 + SETTLE_GAP)).is_empty(), "it grew since the last look");
+        assert_eq!(files(&s.due(t2 + SETTLE_GAP * 2)), ["c.cr3"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A recursive watch finds files in subfolders; a hook still running holds the next files back.
+    #[test]
+    fn recursive_watches_wait_for_their_hook() {
+        let d = dir("deep");
+        std::fs::create_dir_all(d.join("a").join("b")).unwrap();
+        let t0 = Instant::now();
+        let mut s = Service::default();
+        s.plan(&planned(&d, true, &[], None), t0);
+        std::fs::write(d.join("a").join("b").join("x.jpg"), b"jpeg").unwrap();
+        let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        let _ = s.due(t1);
+        let due = s.due(t1 + SETTLE_GAP);
+        assert_eq!(files(&due), ["x.jpg"]);
+        std::fs::write(d.join("y.jpg"), b"jpeg").unwrap();
+        let t2 = t1 + SETTLE_GAP + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        let _ = s.due(t2);
+        assert!(files(&s.due(t2 + SETTLE_GAP)).is_empty(), "the last hook still runs");
+        due[0].busy.store(false, Ordering::Release);
+        assert_eq!(files(&s.due(t2 + SETTLE_GAP * 2)), ["y.jpg"], "held until it ended");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Timers come round every interval and skip a turn while their last call runs; a plan without
+    /// them stops them, and a folder that goes is tried again without a panic.
+    #[test]
+    fn timers_come_round_and_plans_stop_work() {
+        let d = dir("timer");
+        let t0 = Instant::now();
+        let mut s = Service::default();
+        s.plan(&planned(&d, false, &[], Some(30)), t0);
+        assert!(s.due(t0 + Duration::from_secs(29)).iter().all(|d| !matches!(d.event, Event::Timer { .. })));
+        let due = s.due(t0 + Duration::from_secs(30));
+        assert!(matches!(due.as_slice(), [Due { event: Event::Timer { id }, .. }] if id == "tick"));
+        assert!(s.due(t0 + Duration::from_secs(60)).is_empty(), "still running: skipped");
+        due[0].busy.store(false, Ordering::Release);
+        assert_eq!(s.due(t0 + Duration::from_secs(90)).len(), 1);
+        // the folder goes: looked at again later, nothing reported, nothing panics
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(files(&s.due(t0 + Duration::from_secs(200))).is_empty());
+        s.plan(&[], t0 + Duration::from_secs(201));
+        assert!(s.running().is_empty());
+        assert!(s.due(t0 + Duration::from_secs(1000)).is_empty());
+    }
+
+    /// A watch on a folder that isn't there (or a file) starts, reports nothing and never panics.
+    #[test]
+    fn hostile_watches_never_panic() {
+        let d = dir("hostile");
+        std::fs::write(d.join("f.jpg"), b"x").unwrap();
+        let t0 = Instant::now();
+        let mut s = Service::default();
+        for path in [d.join("missing"), d.join("f.jpg"), PathBuf::from(""), PathBuf::from("\u{0}")] {
+            s.plan(&planned(&path, true, &["*"], Some(lcc_plugins::background::MIN_TIMER_SECONDS)), t0);
+            for k in 1..4u64 {
+                let due = s.due(t0 + Duration::from_secs(k * 60));
+                assert!(files(&due).is_empty(), "{}", path.display());
+                for x in due {
+                    x.busy.store(false, Ordering::Release);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

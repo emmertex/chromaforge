@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::background::{Background, Planned, WatchSpec};
 use crate::context::{CallContext, HostApi, JobReporter, Unwatched};
 use crate::manifest::{Field, dialog_args, parse_version, version_order};
 use crate::permissions::{Permissions, Request, refused_root};
@@ -77,6 +78,9 @@ pub struct Installed {
     /// Its place in the install order ([`Manager::next_order`]; 0: installed before the order was
     /// kept): hooks that chain (`beforeImport`) ask plug-ins in this order, ties by id.
     order: u64,
+    /// Its background work ([`crate::background`]): shared with a call running off the lock,
+    /// which may start or stop some.
+    background: Arc<Mutex<Background>>,
 }
 
 /// A plug-in's last update check ([`Manager::record_check`]), as `plugins.json` keeps it.
@@ -120,7 +124,50 @@ impl Installed {
             check_updates: self.check_updates,
             last_check: self.last_check.clone(),
             order: self.order,
+            background: self.background(),
         }
+    }
+
+    /// Its background work as it stands ([`crate::background`]).
+    pub fn background(&self) -> Background {
+        self.background.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether watch `w` runs now: the plug-in is enabled, declares the hook, and may read the
+    /// folder (else why not: `disabled`, `noHook`, `notGranted`).
+    fn watch_state(&self, w: &WatchSpec) -> &'static str {
+        if !self.enabled {
+            "disabled"
+        } else if !self.plugin.manifest().hooks.watch {
+            "noHook"
+        } else if self.effective().check_path(&w.path, false, &[]).is_err() {
+            "notGranted"
+        } else {
+            "active"
+        }
+    }
+
+    /// [`Installed::watch_state`] for a timer.
+    fn timer_state(&self) -> &'static str {
+        if !self.enabled {
+            "disabled"
+        } else if !self.plugin.manifest().hooks.timer {
+            "noHook"
+        } else {
+            "active"
+        }
+    }
+
+    /// Its background work as `plugin.list` gives it: `[{kind: "watch", id, path, recursive,
+    /// patterns, state} | {kind: "timer", id, everySeconds, state}]`, `state` `active` or why it
+    /// doesn't run ([`Installed::watch_state`]).
+    pub fn background_info(&self) -> Vec<Value> {
+        let b = self.background();
+        let watches = b.watches.iter().map(
+            |w| json!({"kind": "watch", "id": w.id, "path": w.path, "recursive": w.recursive, "patterns": w.patterns, "state": self.watch_state(w)}),
+        );
+        let timers = b.timers.iter().map(|t| json!({"kind": "timer", "id": t.id, "everySeconds": t.every_seconds, "state": self.timer_state()}));
+        watches.chain(timers).collect()
     }
 
     /// Its update feed, or why it gets no update checks: only a plug-in whose manifest names a
@@ -327,6 +374,8 @@ impl Installed {
             // a page showing the settings is out of date when either changes (an update, or a
             // value set by the plug-in or another window)
             "moduleHash": self.plugin.module_hash(), "settingsRevision": self.settings().revision(),
+            // folders it watches and timers it runs (`watch.start`, `timer.start`), with Stop
+            "background": self.background_info(),
         })
     }
 
@@ -387,6 +436,9 @@ struct Entry {
     /// Its place in the install order ([`Installed::order`]).
     #[serde(default, skip_serializing_if = "is_zero")]
     order: u64,
+    /// Its background work ([`crate::background`]), resumed at start.
+    #[serde(default, skip_serializing_if = "Background::is_empty", deserialize_with = "crate::background::lenient")]
+    background: Background,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -611,6 +663,10 @@ pub struct PendingCall {
     asking: bool,
     /// What calls were refused for that the user was never asked about ([`PendingCall::take_needs`]).
     needs: Vec<Request>,
+    /// The plug-in's background work ([`Installed::background`]).
+    background: Arc<Mutex<Background>>,
+    /// A call changed `background`: [`Manager::end`] saves `plugins.json`.
+    background_changed: bool,
 }
 
 impl PendingCall {
@@ -770,10 +826,15 @@ impl PendingCall {
             max_message: plugin.limits().max_message_bytes,
             run_dirs: Vec::new(),
             sftp: Vec::new(),
+            background: &self.background,
+            background_changed: false,
+            user_command: self.request.get("hook").and_then(Value::as_str) == Some("command"),
+            hooks: &manifest.hooks,
         };
         let mut outcome = plugin.invoke(&self.request, &mut ctx);
         // what the host did on the plug-in's behalf that the user should see in its log
         let notes = std::mem::take(&mut ctx.notes);
+        self.background_changed |= ctx.background_changed;
         drop(ctx);
         outcome.logs.extend(notes.into_iter().map(LogLine::host));
         // no secret it handled reaches its log, or the error shown for the call
@@ -998,6 +1059,7 @@ impl Manager {
             let (check_updates, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.check_updates, e.last_check.clone()));
             // (0: installed before the order was kept, so before every plug-in that has one)
             let order = state.plugins.get(&id).map_or(0, |e| e.order);
+            let background = state.plugins.get(&id).map(|e| e.background.clone().sanitized()).unwrap_or_default();
             let mut log = VecDeque::new();
             if let Err(e) = p.manifest().semver() {
                 log.push_back(LogLine::host(format!("loaded without a valid version ({e}); installing a new version will need one")));
@@ -1023,6 +1085,7 @@ impl Manager {
                 last_check,
                 order,
                 data_gone: Arc::new(AtomicBool::new(false)),
+                background: Arc::new(Mutex::new(background)),
             };
             installed.refused = m.refused_roots(&installed.requested());
             installed.share_effective();
@@ -1387,6 +1450,8 @@ impl Manager {
         // a call still running keeps the cell, and gets the new version's grant on its next call
         let live = old.as_ref().map_or_else(|| Arc::new(Mutex::new(Permissions::default())), |i| i.live.clone());
         let seen_secrets = old.as_ref().map(|i| i.seen_secrets.clone()).unwrap_or_default();
+        // an update keeps what the plug-in runs in the background (the new version may stop it)
+        let background = old.as_ref().map(|i| i.background.clone()).unwrap_or_default();
         let settings = match old.map(|i| i.settings) {
             Some(s) => s,
             None => {
@@ -1422,10 +1487,12 @@ impl Manager {
             last_check,
             order,
             data_gone: Arc::new(AtomicBool::new(false)),
+            background,
         };
         installed.refused = self.refused_roots(&installed.requested());
         installed.share_effective();
         self.plugins.insert(id.clone(), installed);
+        crate::background::bump();
         self.save()?;
         self.plugins
             .get_mut(&id)
@@ -2002,6 +2069,8 @@ impl Manager {
     /// doesn't hold (modules past the most it loads, files it couldn't place) are written back as
     /// they were, so a save nobody asked for drops nothing.
     fn save_over(&self, base: &State) -> Result<()> {
+        // what may run in the background may have changed (an enable, a grant, a removal)
+        crate::background::bump();
         let Some(dir) = &self.dir else { return Ok(()) };
         let mut plugins = base.plugins.clone();
         plugins.extend(self.kept.iter().map(|(id, e)| (id.clone(), e.clone())));
@@ -2067,6 +2136,7 @@ impl Manager {
         let settings = p.settings.clone();
         let data_gone = p.data_gone.clone();
         let seen_secrets = p.seen_secrets.clone();
+        let background = p.background.clone();
         p.busy = Some(match job {
             Some(label) => format!("its job \"{label}\" is running; wait for it to end, or stop it in the activity stack"),
             None => "an earlier call of it is still running (an export's hooks, or a program's end)".into(),
@@ -2094,6 +2164,8 @@ impl Manager {
             denied,
             asking: false,
             needs: Vec::new(),
+            background,
+            background_changed: false,
         })
     }
 
@@ -2112,6 +2184,69 @@ impl Manager {
     ) -> Result<PendingCall> {
         let req = json!({"hook": "program.end", "run": run, "program": program, "status": status.as_str(), "code": code, "tmpDir": dir});
         self.begin_with_dirs(id, req, Vec::new(), vec![dir.to_path_buf()])
+    }
+
+    /// Stops plug-in `id`'s watch (`timer`: timer) `name`, as the user's Stop in the Plug-in Manager
+    /// does: whether it was there. Saved at once.
+    pub fn stop_background(&mut self, id: &str, timer: bool, name: &str) -> Result<bool> {
+        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let stopped = p.background.lock().unwrap_or_else(PoisonError::into_inner).stop(timer, name);
+        if stopped {
+            p.push_log(format!("{} {name:?} stopped by the user", if timer { "timer" } else { "watch" }));
+            self.save()?;
+        }
+        Ok(stopped)
+    }
+
+    /// What should run in the background now ([`crate::background`]): per enabled plug-in, its
+    /// watches whose folder it may read and that declare the `watch` hook, and its timers when it
+    /// declares the `timer` hook. Plug-ins with nothing to run are left out.
+    pub fn background_plan(&self) -> Vec<Planned> {
+        self.plugins
+            .iter()
+            .filter_map(|(id, p)| {
+                let b = p.background();
+                let watches: Vec<WatchSpec> = b.watches.into_iter().filter(|w| p.watch_state(w) == "active").collect();
+                let timers = if p.timer_state() == "active" { b.timers } else { Vec::new() };
+                (!watches.is_empty() || !timers.is_empty()).then(|| Planned {
+                    plugin: id.clone(),
+                    plugin_name: p.plugin.manifest().name.clone(),
+                    watches,
+                    timers,
+                })
+            })
+            .collect()
+    }
+
+    /// The `watch` call for plug-in `id`'s watch `watch`: `{"hook": "watch", "watch", "path",
+    /// "files": [{path, size}]}` (at most [`crate::background::MAX_WATCH_FILES`]; `path`: the
+    /// watched folder), the files lent for reading. Refused when the watch is no longer the
+    /// plug-in's, or it doesn't declare the hook.
+    pub fn watch_call(&mut self, id: &str, watch: &str, files: &[(PathBuf, u64)]) -> Result<PendingCall> {
+        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if !p.plugin.manifest().hooks.watch {
+            return Err(Error::Params(format!("plug-in {id} has no watch hook (`hooks.watch`)")));
+        }
+        let spec = p.background().watches.into_iter().find(|w| w.id == watch);
+        let spec = spec.ok_or_else(|| Error::Params(format!("plug-in {id} no longer watches {watch:?}")))?;
+        let files = files.get(..crate::background::MAX_WATCH_FILES).unwrap_or(files);
+        let list: Vec<Value> = files.iter().map(|(path, size)| json!({"path": path, "size": size})).collect();
+        let req = json!({"hook": "watch", "watch": watch, "path": spec.path, "files": list});
+        self.begin_as(id, req, Lent { read: files.iter().map(|(f, _)| f.clone()).collect(), ..Lent::default() }, None)
+    }
+
+    /// The `timer` call for plug-in `id`'s timer `timer`: `{"hook": "timer", "timer",
+    /// "everySeconds"}`. Refused when the timer is no longer the plug-in's, or it doesn't declare
+    /// the hook.
+    pub fn timer_call(&mut self, id: &str, timer: &str) -> Result<PendingCall> {
+        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if !p.plugin.manifest().hooks.timer {
+            return Err(Error::Params(format!("plug-in {id} has no timer hook (`hooks.timer`)")));
+        }
+        let spec = p.background().timers.into_iter().find(|t| t.id == timer);
+        let spec = spec.ok_or_else(|| Error::Params(format!("plug-in {id} no longer runs timer {timer:?}")))?;
+        let req = json!({"hook": "timer", "timer": timer, "everySeconds": spec.every_seconds});
+        self.begin_as(id, req, Lent::default(), None)
     }
 
     /// One slice of work plug-in `id` queued with `job.spawn`: `request` is the handler's request
@@ -2145,7 +2280,7 @@ impl Manager {
     /// Hands a call from [`Manager::begin`] back with how it went (`None`: it never ran, e.g.
     /// cancelled): its data is saved and returned to the plug-in, its log lines kept.
     pub fn end(&mut self, call: PendingCall, outcome: Option<crate::Outcome>) -> Result<Value> {
-        let PendingCall { id, mut store, request, data_gone, .. } = call;
+        let PendingCall { id, mut store, request, data_gone, background_changed, .. } = call;
         // removed with its data meanwhile (and maybe installed again): its store is not saved or kept
         let gone = data_gone.load(Ordering::SeqCst);
         let saved = if gone { Ok(()) } else { store.save() };
@@ -2156,6 +2291,11 @@ impl Manager {
         };
         p.store = Some(store);
         p.busy = None;
+        // the watches and timers it started or stopped are kept for the next start
+        if background_changed && let Err(e) = self.save() {
+            log::warn!("plug-in {id}: its background work couldn't be saved to plugins.json: {e}");
+        }
+        let Some(p) = self.plugins.get_mut(&id) else { return Err(Error::NotFound(id)) };
         let Some(outcome) = outcome else {
             saved?;
             return Err(Error::Failed("cancelled".into()));
