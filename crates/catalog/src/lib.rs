@@ -1773,56 +1773,41 @@ impl Catalog {
             }
             st.photos.len() >= 2
         });
-        let parents: Vec<(AlbumId, Option<AlbumId>)> = self.albums.values().map(|a| (a.id, a.parent)).collect();
-        // A folder chain is shared by every album under it, so each chain is validated once and its
-        // verdict is what later albums reused: a valid chain encoded in a flat snapshot made the old
-        // per-album walk quadratic in the album count (CWE-407).
-        enum Chain {
-            Ok,
-            Bad,
-        }
-        let mut chains: std::collections::HashMap<AlbumId, Chain> = std::collections::HashMap::new();
-        for (id, parent) in parents {
-            let Some(p) = parent else { continue };
-            if chains.contains_key(&id) {
-                continue;
-            }
-            // Walk up from `p` once, recording everything seen; what it reaches decides every node
-            // walked (a chain already judged by an earlier album stops the walk early — the rest of
-            // the chain was judged then).
-            let mut walked: Vec<AlbumId> = Vec::new();
-            let ok = {
-                let mut cur = Some(p);
-                let mut on: std::collections::HashSet<AlbumId> = std::collections::HashSet::new();
-                loop {
-                    match cur {
-                        None => break true,
-                        Some(c) => {
-                            if c == id || !on.insert(c) {
-                                break false;
-                            }
-                            match chains.get(&c) {
-                                Some(Chain::Bad) => break false,
-                                Some(Chain::Ok) => break true,
-                                None => {}
-                            }
-                            match self.albums.get(&c) {
-                                Some(a) if a.folder => {
-                                    walked.push(c);
-                                    cur = a.parent;
-                                }
-                                _ => break false,
-                            }
-                        }
-                    }
+        // Which albums' folder link must go: the folder is missing or not a folder, or the link is on a loop of folders
+        // (every album on a loop goes, so the result doesn't depend on which one a walk reached first). Each album is
+        // walked up once and then counts as judged for every walk that reaches it, so this is linear in the number of
+        // albums however the chains are arranged or numbered (CWE-407); an album that only hangs below a loop or a
+        // missing folder stays under its own folder, which is then right.
+        let mut cut: Vec<AlbumId> = Vec::new();
+        let mut judged: std::collections::HashSet<AlbumId> = std::collections::HashSet::with_capacity(self.albums.len());
+        for start in self.albums.keys().copied() {
+            let mut path: Vec<AlbumId> = Vec::new();
+            let mut at: std::collections::HashMap<AlbumId, usize> = std::collections::HashMap::new();
+            let mut cur = start;
+            while !judged.contains(&cur) {
+                if let Some(first) = at.get(&cur) {
+                    // back on the walk's own path: a loop
+                    cut.extend(path.get(*first..).unwrap_or_default().iter().copied());
+                    break;
                 }
-            };
-            for c in walked {
-                chains.insert(c, if ok { Chain::Ok } else { Chain::Bad });
+                at.insert(cur, path.len());
+                path.push(cur);
+                let Some(parent) = self.albums.get(&cur).and_then(|a| a.parent) else { break };
+                if self.albums.get(&parent).is_some_and(|f| f.folder) {
+                    cur = parent;
+                } else {
+                    cut.push(cur);
+                    break;
+                }
             }
-            if !ok && let Some(a) = self.albums.get_mut(&id) {
+            judged.extend(path);
+        }
+        cut.sort_unstable();
+        for id in cut {
+            if let Some(a) = self.albums.get_mut(&id)
+                && let Some(p) = a.parent.take()
+            {
                 changed.push(format!("collection {}: its folder {} is missing, not a folder or inside it: moved to the top level", id.0, p.0));
-                a.parent = None;
             }
         }
         let past = |last: Option<u64>| last.map_or(1, |v| v.saturating_add(1));

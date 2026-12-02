@@ -179,3 +179,79 @@ fn an_album_filed_under_another_id_gets_its_own() {
     assert_eq!((a.id, a.parent), (inner, Some(folder)));
     assert_eq!(c.album_children(Some(folder)).iter().map(|a| a.id).collect::<Vec<_>>(), vec![inner]);
 }
+
+/// Every ordering of `items`.
+fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut out = Vec::new();
+    for i in 0..items.len() {
+        let mut rest = items.to_vec();
+        let first = rest.remove(i);
+        for mut p in permutations(&rest) {
+            p.insert(0, first.clone());
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Folders inside each other, or under a folder that is not there, are put right whichever id each album has: the walk up
+/// a chain used to judge every folder it passed and then skip them when their own turn came, so a loop or a missing
+/// folder was left in place when the walk began at an album with a lower id than its folder.
+///
+/// Each case names its albums by role, `(role, parent role, is a folder)`, and what each should end up under. An album
+/// on a loop goes to the top level; one that only hangs below a loop or a missing folder stays under its own folder.
+#[test]
+fn folder_loops_and_missing_parents_are_repaired_whatever_the_ids() {
+    type Case = (&'static str, Vec<(&'static str, Option<&'static str>, bool)>, Vec<(&'static str, Option<&'static str>)>);
+    let cases: Vec<Case> = vec![
+        (
+            "a loop with an album under it",
+            vec![("z", Some("a"), false), ("a", Some("b"), true), ("b", Some("a"), true)],
+            vec![("z", Some("a")), ("a", None), ("b", None)],
+        ),
+        ("a missing folder", vec![("z", Some("f"), false), ("f", Some("gone"), true)], vec![("z", Some("f")), ("f", None)]),
+        (
+            "a three-folder loop with a tail, and a sound chain beside it",
+            vec![
+                ("tail", Some("a"), true),
+                ("a", Some("b"), true),
+                ("b", Some("c"), true),
+                ("c", Some("a"), true),
+                ("v", Some("q"), false),
+                ("q", Some("r"), true),
+                ("r", None, true),
+            ],
+            vec![("tail", Some("a")), ("a", None), ("b", None), ("c", None), ("v", Some("q")), ("q", Some("r")), ("r", None)],
+        ),
+        ("a folder inside itself", vec![("s", Some("s"), true), ("k", Some("s"), false)], vec![("s", None), ("k", Some("s"))]),
+        ("a parent that is not a folder", vec![("x", Some("y"), false), ("y", None, false)], vec![("x", None), ("y", None)]),
+        (
+            "a sound chain",
+            vec![("l", Some("m"), false), ("m", Some("n"), true), ("n", None, true)],
+            vec![("l", Some("m")), ("m", Some("n")), ("n", None)],
+        ),
+    ];
+    for (what, albums, want) in cases {
+        let roles: Vec<&str> = albums.iter().map(|(r, _, _)| *r).collect();
+        for order in permutations(&(1..=roles.len() as u64).collect::<Vec<_>>()) {
+            let id_of = |role: &str| -> u64 { roles.iter().position(|r| *r == role).and_then(|i| order.get(i).copied()).unwrap_or(404) };
+            let mut c: Catalog = serde_json::from_value(serde_json::json!({
+                "photos": {}, "albums": albums.iter().map(|(r, p, f)| {
+                    let a = album(id_of(r), p.map(id_of), *f, vec![]);
+                    (id_of(r).to_string(), serde_json::to_value(a).unwrap())
+                }).collect::<serde_json::Map<_, _>>(),
+                "next_photo": 1, "next_album": 100,
+            }))
+            .unwrap();
+            let changed = c.repair();
+            for (role, parent) in &want {
+                let got = c.album(AlbumId(id_of(role))).unwrap().parent;
+                assert_eq!(got, parent.map(|p| AlbumId(id_of(p))), "{what}: {role} with ids {order:?} ({changed:?})");
+            }
+            assert!(c.repair().is_empty(), "{what}: repairing again changes nothing (ids {order:?})");
+        }
+    }
+}
