@@ -138,6 +138,12 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("megapixels", "Megapixels", Kind::Number),
     // Develop
     ("edited", "Has Edits", Kind::Bool),
+    ("hasAdjustments", "Has Adjustments", Kind::Bool),
+    ("developPreset", "Develop Preset", Kind::Choice(&[("default", "Default"), ("specified", "Specified"), ("custom", "Custom")])),
+    ("lensCorrections", "Lens Profile Corrections", Kind::Bool),
+    ("removeCa", "Remove Chromatic Aberration", Kind::Bool),
+    ("hasPointColor", "Has Point Color", Kind::Bool),
+    ("hdrEdit", "HDR Edit Mode", Kind::Bool),
     ("cropped", "Cropped", Kind::Bool),
     ("hasSnapshots", "Has Snapshots", Kind::Bool),
     ("smartPreview", "Has Smart Preview", Kind::Bool),
@@ -190,7 +196,24 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso", "flash", "exposureBias", "cameraSerial"]),
     ("Location", &["location", "sublocation", "city", "state", "country", "countryCode", "hasGps"]),
     ("Size", &["longEdge", "shortEdge", "width", "height", "aspect", "megapixels"]),
-    ("Develop", &["edited", "cropped", "hasSnapshots", "smartPreview", "treatment", "processVersion", "vignettingReference"]),
+    (
+        "Develop",
+        &[
+            "edited",
+            "hasAdjustments",
+            "developPreset",
+            "lensCorrections",
+            "removeCa",
+            "hasPointColor",
+            "hdrEdit",
+            "cropped",
+            "hasSnapshots",
+            "smartPreview",
+            "treatment",
+            "processVersion",
+            "vignettingReference",
+        ],
+    ),
     ("Assisted Culling", &["sharpness", "bestOfGroup", "clipped", "eyesOpen", "aesthetic", "cullScore", "suggestedStars"]),
     ("Image Quality", &["qualityScore", "qualitySharpness", "qualityNoise", "qualityExposure", "qualityCompression", "qualityVerdict"]),
 ];
@@ -1105,6 +1128,20 @@ impl Rule {
             }
             "kind" => (kind_name(p.kind) == want) == (op == "is"),
             "edited" => yes(p.is_edited()),
+            "hasAdjustments" => yes(p.has_adjustments()),
+            "lensCorrections" => yes(p.develop.optics.lens_profile),
+            "removeCa" => yes(p.develop.optics.remove_ca),
+            "hasPointColor" => yes(!p.develop.point_colors.is_empty()),
+            "hdrEdit" => yes(p.develop.hdr.enabled),
+            "developPreset" => {
+                use crate::model::DevelopPreset as D;
+                let state = match p.develop_preset() {
+                    D::Default => "default",
+                    D::Specified => "specified",
+                    D::Custom => "custom",
+                };
+                (state == want) == (op == "is")
+            }
             "hasGps" => yes(m.gps.is_some()),
             "virtualCopy" => yes(p.copy_of.is_some()),
             "copyName" => text(p.copy_name.as_deref().unwrap_or("")),
@@ -1729,6 +1766,57 @@ mod tests {
         p.meta.shutter = "2\"".into();
         assert!(m(&p, "gte", json!("1")) && m(&p, "is", json!(2)));
         assert_eq!(field_group("shutterSpeed"), Some("Camera Info"));
+    }
+
+    /// The Develop state fields: each matches a photo with the setting and not one without.
+    #[test]
+    fn develop_state_fields() {
+        use crate::HistoryStep;
+        use std::sync::Arc;
+        let cat = Catalog::new();
+        let one =
+            |p: &Photo, field: &str, value: serde_json::Value| rs(json!({"rules": [{"field": field, "op": "is", "value": value}]})).matches(p, &cat);
+        let yes_no = |field: &str, set: &dyn Fn(&mut lcc_develop::DevelopSettings)| {
+            let plain = photo(1);
+            let mut with = photo(2);
+            set(Arc::make_mut(&mut with.develop));
+            assert!(!one(&plain, field, json!(true)) && one(&plain, field, json!(false)), "{field}: a photo without the setting");
+            assert!(one(&with, field, json!(true)) && !one(&with, field, json!(false)), "{field}: a photo with the setting");
+        };
+        yes_no("lensCorrections", &|d| d.optics.lens_profile = true);
+        yes_no("removeCa", &|d| d.optics.remove_ca = true);
+        yes_no("hasPointColor", &|d| d.point_colors.push(lcc_develop::PointColor::default()));
+        yes_no("hdrEdit", &|d| d.hdr.enabled = true);
+
+        // Has Adjustments counts what a default preset gave the photo at import; Has Edits does not
+        let mut p = photo(3);
+        assert!(!one(&p, "hasAdjustments", json!(true)) && one(&p, "hasAdjustments", json!(false)));
+        let mut look = p.camera_defaults();
+        look.light.exposure = 1.0;
+        p.import_look = Some(Arc::new(look.clone()));
+        p.develop = Arc::new(look);
+        assert!(one(&p, "hasAdjustments", json!(true)), "the import look differs from the camera defaults");
+        assert!(one(&p, "edited", json!(false)), "but it is still as imported");
+        Arc::make_mut(&mut p.develop).light.exposure = 2.0;
+        assert!(one(&p, "edited", json!(true)) && one(&p, "hasAdjustments", json!(true)));
+
+        // Develop Preset reads the history's `Preset: <name>` steps
+        let step = |label: &str| HistoryStep { label: label.into(), settings: Arc::new(Default::default()), batch: None };
+        let mut p = photo(4);
+        let state = |p: &Photo, want: &str| one(p, "developPreset", json!(want));
+        assert!(state(&p, "default") && !state(&p, "specified") && !state(&p, "custom"));
+        p.history.push(step("Exposure"));
+        assert!(state(&p, "default"), "an edit is not a preset");
+        p.history.push(step("Preset: Warm Glow"));
+        assert!(state(&p, "specified") && !state(&p, "default") && !state(&p, "custom"));
+        p.history.push(step("Exposure"));
+        assert!(state(&p, "custom") && !state(&p, "specified"));
+        p.history.push(step("Preset: Cool"));
+        assert!(state(&p, "specified"), "a later preset is the latest change");
+        p.history.clear();
+        p.history.push(step("Preset: "));
+        assert!(state(&p, "default"), "an unnamed step is no preset");
+        assert_eq!(field_group("developPreset"), Some("Develop"));
     }
 
     /// The status and metadata fields (Has Snapshots, Has Smart Preview, Label Text, Extended Description, Any
