@@ -909,8 +909,22 @@ pub fn set_numeric_plugin_fields(keys: impl IntoIterator<Item = String>) {
     let mut g = NUMERIC_PLUGIN_FIELDS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     if *g != keys {
         *g = keys;
+        // how a rule on a plug-in field is read changed: what was read before is read again
+        NUMERIC_FIELDS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
+
+/// Counts the changes [`set_numeric_plugin_fields`] made: rules read for a pass are kept only for one count.
+static NUMERIC_FIELDS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn numeric_fields_generation() -> u64 {
+    NUMERIC_FIELDS_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Held by the tests that change [`set_numeric_plugin_fields`] (a process-wide setting), so they don't change it under
+/// one another.
+#[cfg(test)]
+pub(crate) static NUMERIC_FIELDS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn is_numeric_plugin_field(key: &str) -> bool {
     NUMERIC_PLUGIN_FIELDS.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(key)
@@ -1423,10 +1437,13 @@ impl Walk {
 
     /// Whether collection `id` is gone, or is a smart album that can't be read as a whole (a rule it can't read, a
     /// collection its rules or its album field test that is gone or can't be read in turn, a Memories day it can't
-    /// read): what it holds then says nothing about who is not in it.
+    /// read), or a collection set that holds one: what it holds then says nothing about who is not in it.
     pub(crate) fn album_degraded(&mut self, id: crate::AlbumId, cat: &Catalog) -> bool {
         let Some(album) = cat.album(id) else { return true };
-        let Some(filter) = album.smart.as_deref() else { return false };
+        let is_set = album.folder;
+        if album.smart.is_none() && !is_set {
+            return false;
+        }
         if let Some(known) = self.done.get(&id) {
             return *known;
         }
@@ -1439,12 +1456,31 @@ impl Walk {
             return true;
         }
         self.chain.push(id);
-        let bad = filter.memories_problem().is_some()
-            || filter.album.is_some_and(|a| self.album_degraded(a, cat))
-            || filter.rule_set.as_ref().is_some_and(|rs| self.set_degraded(rs, cat));
+        let bad = match album.smart.as_deref() {
+            Some(filter) => {
+                filter.memories_problem().is_some()
+                    || filter.album.is_some_and(|a| self.album_degraded(a, cat))
+                    || filter.rule_set.as_ref().is_some_and(|rs| self.set_degraded(rs, cat))
+            }
+            None => cat.folder_collections(id).to_vec().into_iter().any(|c| self.album_degraded(c, cat)),
+        };
         self.chain.pop();
         self.done.insert(id, bad);
         bad
+    }
+
+    /// How a filter's album field reads, as a positive "in it": `(nothing is in it, the smart album that is read as
+    /// "in it" only)`. A collection that is gone has nobody; a smart album that can't be read as a whole is the photos
+    /// it lists ([`Reading::Nested`]), the same as an `album is` rule gives, so a view of it, its list and its count agree.
+    pub(crate) fn album_field(&mut self, id: crate::AlbumId, cat: &Catalog) -> (bool, Option<crate::AlbumId>) {
+        let Some(album) = cat.album(id) else { return (true, None) };
+        if album.smart.is_some() && !self.chain.contains(&id) && self.album_degraded(id, cat) {
+            return match self.sub(id, cat) {
+                Some(()) => (false, Some(id)),
+                None => (true, None),
+            };
+        }
+        (false, None)
     }
 
     /// `rules` read for a pass. `negated`: the answer of the set is used as the opposite (it sits in a none-group, an
@@ -1475,13 +1511,18 @@ impl Walk {
         // (an Album rule with any operator but "is" always meant "isn't")
         let is = op == "is";
         match cat.album(id) {
+            // (not observable beside Unknown in a positive position, where no answer can change which photos end up
+            // a yes; it is kept apart for what it says: nobody is in a collection that is gone)
             None if is && !negated => Reading::False,
             None => Reading::Unknown,
-            Some(a) if a.smart.is_some() && !self.chain.contains(&id) && self.album_degraded(id, cat) => {
-                if is && !negated {
+            Some(a) if (a.smart.is_some() || a.folder) && !self.chain.contains(&id) && self.album_degraded(id, cat) => {
+                if !is || negated {
+                    Reading::Unknown
+                } else if a.smart.is_some() {
                     self.sub(id, cat).map_or(Reading::False, |()| Reading::Nested(id))
                 } else {
-                    Reading::Unknown
+                    // a set is in when one of its collections is, each read on its own
+                    Reading::Read
                 }
             }
             Some(_) => Reading::Read,
@@ -2130,6 +2171,7 @@ mod tests {
     /// rules check as numbers, and an absent value matches no comparison.
     #[test]
     fn numeric_plugin_fields_compare_as_numbers() {
+        let _lock = NUMERIC_FIELDS_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         set_numeric_plugin_fields(["com.ex.num/rank".to_string()]);
         let cat = Catalog::new();
         let mut ten = photo(1);

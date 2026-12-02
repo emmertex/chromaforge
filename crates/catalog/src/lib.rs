@@ -739,7 +739,9 @@ impl Catalog {
     /// for the revision, so asking for one photo after another does not read them again).
     pub(crate) fn album_test(&self, id: AlbumId) -> impl Fn(&Photo) -> bool + '_ {
         let smart = match self.albums.get(&id) {
-            Some(Album { smart: Some(rules), .. }) => Some((&**rules, self.prepared.get(self.revision, id, || rules.prepare_one(self)))),
+            Some(Album { smart: Some(rules), .. }) => {
+                Some((&**rules, self.prepared.get((self.revision, rules::numeric_fields_generation()), id, || rules.prepare_one(self))))
+            }
             _ => None,
         };
         move |p| match &smart {
@@ -765,7 +767,8 @@ impl Catalog {
     /// a yes lists). `nested` has the filters of such albums, prepared with the rules that test them.
     pub(crate) fn member_of_unreadable(&self, id: AlbumId, p: &Photo, nested: &rules::Nested) -> bool {
         let (Some(Album { smart: Some(filter), .. }), Some(prepared)) = (self.albums.get(&id), nested.get(&id)) else { return false };
-        !p.deleted && rules::evaluating(id, || filter.matches_in_with(p, self, prepared, nested)).unwrap_or(false)
+        // (through the same memo as a readable album: an album tested twice by each of many albums is asked once)
+        !p.deleted && rules::smart_album_holds(id, p.id, || filter.matches_in_with(p, self, prepared, nested))
     }
 
     /// Whether smart album `id` with `rules` (as [`Filter::prepare`]d) holds `p`.

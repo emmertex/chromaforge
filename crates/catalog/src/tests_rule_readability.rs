@@ -35,6 +35,20 @@ fn listed(c: &Catalog, album: AlbumId) -> BTreeSet<u64> {
     c.album_photos(album).iter().map(|p| p.0).collect()
 }
 
+/// What the grid shows of a collection (a filter on it), the collection's list and its counts are one answer.
+fn assert_views_agree(c: &Catalog, what: &str) {
+    for a in c.albums() {
+        let list = listed(c, a.id);
+        let filter = Filter { album: Some(a.id), ..Default::default() };
+        let view: BTreeSet<u64> = c.query(&filter, &Sort::default()).iter().map(|p| p.0).collect();
+        assert_eq!(view, list, "{what}: the grid view of {:?} is its list", a.name);
+        if !a.folder {
+            assert_eq!(c.count(&filter), list.len(), "{what}: the count of the view of {:?}", a.name);
+            assert_eq!(c.album_count(a.id), list.len(), "{what}: the sidebar count of {:?}", a.name);
+        }
+    }
+}
+
 fn all_of(rules: Value) -> Value {
     json!({"match": "all", "rules": rules})
 }
@@ -107,6 +121,7 @@ fn a_rule_that_cannot_be_read_lists_no_photo_whatever_group_it_is_in() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_views_agree(&c, "unreadable rules in every shape");
 }
 
 /// What the matcher could always read keeps its meaning, in the same shapes, so the change takes away nothing else:
@@ -324,6 +339,7 @@ fn an_any_group_with_a_collection_that_is_gone_still_lists_the_others() {
     assert!(listed(&c, none_of).is_empty(), "none of a gone one: unknown, so nothing");
     assert!(listed(&c, none_of_group).is_empty(), "none of (in a gone one, in A): the first is unknown for everyone A's photo is not in");
     assert!(listed(&c, not_all).is_empty(), "not all of (rated, in a gone one): unknown, so nothing");
+    assert_views_agree(&c, "any-groups with a gone collection");
     assert_eq!(listed(&c, any_isnt), set(&ids[..1]), "any of (in A, not in a gone one): A's photo is a yes, the rest unknown");
     assert!(listed(&c, all_is).is_empty(), "all of (in A, not in a gone one): never a yes");
 }
@@ -386,6 +402,7 @@ fn a_smart_albums_own_album_field_counts_for_the_smart_albums_that_test_it() {
     let undo = c.apply(Op::RemoveAlbum { id: a }).unwrap();
     assert!(listed(&c, of_a).is_empty(), "the view of a gone collection lists nothing");
     assert!(listed(&c, not_in_view).is_empty(), "and not being in it is unknown, not everyone");
+    assert_views_agree(&c, "view of a gone collection");
     c.apply(undo).unwrap();
     assert_eq!(listed(&c, not_in_view), set(&ids[1..]), "undo: back");
 }
@@ -407,6 +424,7 @@ fn smart_albums_testing_a_smart_album_that_lost_a_collection() {
     assert_eq!(listed(&c, s), set(&ids[..1]));
     assert_eq!(listed(&c, in_s_or_b), set(&ids[..2]), "in S (A's photo) or in B");
     assert_eq!(listed(&c, in_that), set(&ids[..2]), "a level further");
+    assert_views_agree(&c, "nested smart albums");
     assert!(listed(&c, not_in_s).is_empty(), "not in a smart album that lost a collection: unknown");
     assert!(listed(&c, none_of_s).is_empty());
 }
@@ -415,6 +433,7 @@ fn smart_albums_testing_a_smart_album_that_lost_a_collection() {
 /// operator, so the value is checked as a number, and it is not "everyone who has no value" in a none group.
 #[test]
 fn a_plugin_number_field_with_a_value_that_is_no_number_is_unknown() {
+    let _lock = rules::NUMERIC_FIELDS_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     rules::set_numeric_plugin_fields(["com.ex.num/rank".to_string()]);
     let (mut c, ids) = library();
     let mut p = (**c.photo(ids[0]).unwrap()).clone();
@@ -472,4 +491,256 @@ fn asking_one_photo_after_another_follows_edits_to_the_albums_and_photos() {
     assert!(!c.album_contains(s, &p(&c, 1)) && !c.album_contains(s, &p(&c, 0)), "a gone collection: unknown");
     c.apply(undo).unwrap();
     assert!(c.albums_of(ids[1]).contains(&a));
+}
+
+/// The grid view of a smart collection with a rule it can't read (one gone collection in an any-group, an unknown field
+/// beside a rule that lists) shows what the list shows: it is the same reading of "in it" as an `album is` rule.
+#[test]
+fn the_view_of_a_smart_collection_is_its_list_and_its_count() {
+    let (mut c, ids, [a, b, gone]) = three_collections();
+    let any = smart(&mut c, "Any of three", json!({"match": "any", "rules": [is(a), is(b), is(gone)]}));
+    let unknown_beside = smart(
+        &mut c,
+        "Rated or from a newer build",
+        json!({"match": "any", "rules": [{"field": "flag", "op": "is", "value": "pick"}, {"field": "aFieldFromANewerBuild", "op": "is", "value": 1}]}),
+    );
+    let lost_one = smart(&mut c, "A or C", json!({"match": "any", "rules": [is(a), is(gone)]}));
+    let in_that = smart(&mut c, "In A or C, or B", json!({"match": "any", "rules": [is(lost_one), is(b)]}));
+    let two_levels = smart(&mut c, "In the one before", all_of(json!([is(in_that)])));
+    let isnt = smart(&mut c, "Not in A or C", all_of(json!([is_not(lost_one)])));
+    c.apply(Op::RemoveAlbum { id: gone }).unwrap();
+    assert_eq!(listed(&c, any), set(&ids[..2]));
+    assert_eq!(listed(&c, unknown_beside), set(&ids[..1]));
+    assert_eq!(listed(&c, in_that), set(&ids[..2]));
+    assert_eq!(listed(&c, two_levels), set(&ids[..2]));
+    assert!(listed(&c, isnt).is_empty());
+    assert_views_agree(&c, "after the removal");
+    // a view of a smart collection that tests a smart collection that lost one: the same rule one level further
+    let view_of_nested = {
+        let id = c.alloc_album_id();
+        let filter: Filter =
+            serde_json::from_value(json!({"album": a.0, "ruleSet": all_of(json!([{"field": "rating", "op": "gte", "value": 3}]))})).unwrap();
+        c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(filter)), ..Album::new(id, "Rated in A") } }).unwrap();
+        id
+    };
+    assert_eq!(listed(&c, view_of_nested), set(&ids[..1]));
+    assert_views_agree(&c, "with a view of a collection");
+}
+
+/// A collection set that holds a smart collection that lost a collection is as unknown as that smart collection:
+/// "isn't in the set" lists nothing instead of everyone; "in the set" lists what its collections list.
+#[test]
+fn a_set_holding_a_smart_collection_that_lost_a_collection_is_unknown_to_isnt() {
+    let (mut c, ids, [a, b, gone]) = three_collections();
+    let set_id = c.alloc_album_id();
+    c.apply(Op::AddAlbum { album: Album { folder: true, ..Album::new(set_id, "Set") } }).unwrap();
+    let inside = |c: &mut Catalog, name: &str, rules: Value| {
+        let id = c.alloc_album_id();
+        let filter: Filter = serde_json::from_value(json!({ "ruleSet": rules })).unwrap();
+        c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(filter)), parent: Some(set_id), ..Album::new(id, name) } }).unwrap();
+        id
+    };
+    inside(&mut c, "Picked, not in C", all_of(json!([{"field": "flag", "op": "is", "value": "pick"}, is_not(gone)])));
+    inside(&mut c, "A or C", json!({"match": "any", "rules": [is(a), is(gone)]}));
+    let not_in_set = smart(&mut c, "Not in the set", all_of(json!([is_not(set_id)])));
+    let in_set_or_b = smart(&mut c, "In the set, or B", json!({"match": "any", "rules": [is(set_id), is(b)]}));
+    let none_of_set = smart(&mut c, "None of the set", json!({"match": "none", "rules": [is(set_id)]}));
+    assert_eq!(listed(&c, not_in_set), set(&ids[1..2]), "before: the photo in neither (the picked one and C's are in the set)");
+    c.apply(Op::RemoveAlbum { id: gone }).unwrap();
+    assert!(listed(&c, not_in_set).is_empty(), "not in a set that holds a smart collection that lost a collection: unknown");
+    assert!(listed(&c, none_of_set).is_empty());
+    assert_eq!(listed(&c, in_set_or_b), set(&ids[..2]), "in the set (A's photo) or in B");
+    assert_views_agree(&c, "a set holding a smart collection that lost a collection");
+    // a set of plain collections stays readable
+    let plain_set = c.alloc_album_id();
+    c.apply(Op::AddAlbum { album: Album { folder: true, ..Album::new(plain_set, "Plain set") } }).unwrap();
+    c.apply(Op::MoveAlbum { id: b, parent: Some(plain_set) }).unwrap();
+    let not_in_plain = smart(&mut c, "Not in the plain set", all_of(json!([is_not(plain_set)])));
+    assert_eq!(listed(&c, not_in_plain), set(&[ids[0], ids[2]]));
+}
+
+/// A ladder of smart albums that each test the one below twice, over a base that can't be read as a whole, is asked
+/// once per album and photo: it ends at once at any height (not 2^height evaluations).
+#[test]
+fn a_ladder_of_smart_albums_over_one_that_cannot_be_read_ends_at_once() {
+    let started = std::time::Instant::now();
+    for levels in [12usize, 20, 40] {
+        let (mut c, ids) = library();
+        let mut below = smart(
+            &mut c,
+            "base",
+            json!({"match": "any", "rules": [{"field": "aFieldFromANewerBuild", "op": "is", "value": 1}, {"field": "flag", "op": "is", "value": "pick"}]}),
+        );
+        for k in 0..levels {
+            below = smart(&mut c, &format!("level {k}"), json!({"match": "any", "rules": [is(below), is(below)]}));
+        }
+        let found = listed(&c, below);
+        if levels <= 20 {
+            assert_eq!(found, set(&ids[..1]), "{levels} levels: the picked photo");
+        }
+        assert_eq!(c.album_count(below), found.len());
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+}
+
+/// The three answers, group by group, against an independent reading of the rules in this file's header: every
+/// shape of up to three levels of all/any/none groups over nine kinds of rule, for four photos. (The kinds that
+/// differ by "negated" are the ones a none inside a none or a not-all gets wrong if it counts the nones wrongly.)
+#[test]
+fn groups_answer_as_the_three_valued_rules_say() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum V {
+        T,
+        F,
+        U,
+    }
+    enum Node {
+        Atom(usize),
+        Group(&'static str, Vec<Node>),
+    }
+    let (mut c, ids, [a, _, gone]) = three_collections();
+    // photos 1..3 are in A, B, C(gone) and flagged by `library`: 1 picked, 2 rejected; a fourth is plain
+    let fourth = photo(&mut c, "fourth.jpg");
+    let photos = [ids[0], ids[1], ids[2], fourth];
+    let picked: [bool; 4] = [true, false, false, false];
+    let in_a: [bool; 4] = [true, false, false, false];
+    let degraded = smart(
+        &mut c,
+        "Picked, or from a newer build",
+        json!({"match": "any", "rules": [{"field": "flag", "op": "is", "value": "pick"}, {"field": "aFieldFromANewerBuild", "op": "is", "value": 1}]}),
+    );
+    c.apply(Op::RemoveAlbum { id: gone }).unwrap();
+    let atoms = [
+        json!({"field": "flag", "op": "is", "value": "pick"}),
+        json!({"field": "aFieldFromANewerBuild", "op": "is", "value": 1}),
+        is(a),
+        is(gone),
+        is_not(gone),
+        is(degraded),
+        is_not(degraded),
+        json!({"field": "rating", "op": "is", "value": 9}),
+        json!({"field": "rating", "op": "gte", "value": 0}),
+    ];
+    let atom = |kind: usize, ph: usize, negated: bool| match kind {
+        0 => {
+            if picked[ph] {
+                V::T
+            } else {
+                V::F
+            }
+        }
+        1 | 4 | 6 => V::U,
+        2 => {
+            if in_a[ph] {
+                V::T
+            } else {
+                V::F
+            }
+        }
+        3 => {
+            if negated {
+                V::U
+            } else {
+                V::F
+            }
+        }
+        5 => {
+            if negated {
+                V::U
+            } else if picked[ph] {
+                V::T
+            } else {
+                V::F
+            }
+        }
+        7 => V::F,
+        _ => V::T,
+    };
+    fn ask(n: &Node, ph: usize, negated: bool, atom: &dyn Fn(usize, usize, bool) -> V) -> V {
+        match n {
+            Node::Atom(k) => atom(*k, ph, negated),
+            Node::Group(mode, kids) => {
+                if kids.is_empty() {
+                    return if *mode == "any" { V::F } else { V::T };
+                }
+                let inner = negated != (*mode == "none");
+                let answers: Vec<V> = kids.iter().map(|k| ask(k, ph, inner, atom)).collect();
+                let (settles, otherwise) = if *mode == "all" { (V::F, V::T) } else { (V::T, V::F) };
+                let r = if answers.contains(&settles) {
+                    settles
+                } else if answers.contains(&V::U) {
+                    V::U
+                } else {
+                    otherwise
+                };
+                if *mode == "none" {
+                    match r {
+                        V::T => V::F,
+                        V::F => V::T,
+                        V::U => V::U,
+                    }
+                } else {
+                    r
+                }
+            }
+        }
+    }
+    fn json_of(n: &Node, atoms: &[Value]) -> Value {
+        match n {
+            Node::Atom(k) => atoms[*k].clone(),
+            Node::Group(mode, kids) => json!({"group": {"match": mode, "rules": kids.iter().map(|k| json_of(k, atoms)).collect::<Vec<_>>()}}),
+        }
+    }
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 33) as usize) % n
+    };
+    fn build(depth: usize, next: &mut dyn FnMut(usize) -> usize) -> Node {
+        if depth == 0 || next(4) == 0 {
+            return Node::Atom(next(9));
+        }
+        let mode = ["all", "any", "none"][next(3)];
+        Node::Group(mode, (0..next(4)).map(|_| build(depth - 1, next)).collect())
+    }
+    let mut none_in_none = 0;
+    for _ in 0..1500 {
+        let Node::Group(mode, kids) = build(3, &mut next) else { continue };
+        let tree = Node::Group(mode, kids);
+        let set_json = {
+            let Value::Object(o) = json_of(&tree, &atoms) else { continue };
+            o["group"].clone()
+        };
+        if set_json.to_string().matches("\"none\"").count() >= 2 {
+            none_in_none += 1;
+        }
+        let rs: RuleSet = serde_json::from_value(set_json.clone()).unwrap();
+        for (i, p) in photos.iter().enumerate() {
+            let want = ask(&tree, i, false, &atom) == V::T;
+            let photo = c.photo(*p).unwrap().clone();
+            assert_eq!(rs.matches(&photo, &c), want, "photo {i} of {set_json}");
+        }
+        // the grid's way in agrees with the single photo's
+        let by_filter: BTreeSet<u64> = c.query(&Filter { rule_set: Some(rs), ..Default::default() }, &Sort::default()).iter().map(|p| p.0).collect();
+        let by_oracle: BTreeSet<u64> = photos.iter().enumerate().filter(|(i, _)| ask(&tree, *i, false, &atom) == V::T).map(|(_, p)| p.0).collect();
+        assert_eq!(by_filter, by_oracle, "{set_json}");
+    }
+    assert!(none_in_none > 100, "the table has to reach none inside none: {none_in_none}");
+}
+
+/// How rules on a plug-in field were read is kept for the revision and the plug-in number fields' setting: when the
+/// engine says a field holds numbers, the rule on it is read again for the photo asked about next.
+#[test]
+fn a_change_of_the_plugin_number_fields_is_read_again_by_single_photo_callers() {
+    let _lock = rules::NUMERIC_FIELDS_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    rules::set_numeric_plugin_fields(["com.ex.num/rank".to_string()]);
+    let (mut c, ids) = library();
+    let field = rules::plugin_field_id("com.ex.gen", "rank");
+    let s = smart(&mut c, "Not n/a", all_of(json!([{"field": field, "op": "isNot", "value": "n/a"}])));
+    let photo = c.photo(ids[0]).unwrap().clone();
+    assert!(c.album_contains(s, &photo), "a text field: the photo has no such text");
+    rules::set_numeric_plugin_fields(["com.ex.num/rank".to_string(), "com.ex.gen/rank".to_string()]);
+    assert!(!c.album_contains(s, &photo), "a number field with a value that is no number: unknown");
+    rules::set_numeric_plugin_fields(["com.ex.num/rank".to_string()]);
+    assert!(c.album_contains(s, &photo), "and back");
 }

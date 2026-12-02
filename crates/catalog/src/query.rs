@@ -357,13 +357,14 @@ impl std::fmt::Debug for SortCache {
 /// How smart albums' rules were read ([`Filter::prepare_one`]), kept for the revision they were read at, so asking
 /// whether one photo after another is in an album reads them once.
 #[derive(Default)]
-pub(crate) struct PreparedCache(std::sync::Mutex<(u64, std::collections::HashMap<crate::AlbumId, std::sync::Arc<Prepared>>)>);
+pub(crate) struct PreparedCache(std::sync::Mutex<((u64, u64), std::collections::HashMap<crate::AlbumId, std::sync::Arc<Prepared>>)>);
 
 impl PreparedCache {
-    pub(crate) fn get(&self, revision: u64, id: crate::AlbumId, read: impl FnOnce() -> Prepared) -> std::sync::Arc<Prepared> {
+    /// `key`: the revision and the generation of the plug-in number fields the rules were read with.
+    pub(crate) fn get(&self, key: (u64, u64), id: crate::AlbumId, read: impl FnOnce() -> Prepared) -> std::sync::Arc<Prepared> {
         let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.0 != revision {
-            *g = (revision, Default::default());
+        if g.0 != key {
+            *g = (key, Default::default());
         }
         g.1.entry(id).or_insert_with(|| std::sync::Arc::new(read())).clone()
     }
@@ -713,6 +714,9 @@ pub(crate) struct Prepared {
     plan: Option<crate::rules::Plan>,
     /// The smart albums the rules test that can't be read as a whole, prepared as filters of their own.
     nested: crate::rules::Nested,
+    /// The filter's album field names a smart album that can't be read as a whole: a photo is in it when that album
+    /// lists it ([`crate::rules::Walk::album_field`]).
+    album_nested: Option<crate::AlbumId>,
 }
 
 impl Prepared {
@@ -729,6 +733,7 @@ impl Prepared {
             rules_unreadable,
             plan,
             nested: Default::default(),
+            album_nested: None,
         }
     }
 }
@@ -1234,9 +1239,9 @@ impl Filter {
     /// [`Filter::prepare_one`] as a part of a walk over the albums that test one another: the rules read (each once),
     /// the album field checked.
     pub(crate) fn prepare_in(&self, cat: &Catalog, walk: &mut crate::rules::Walk) -> Prepared {
-        let rules_unreadable = self.album.is_some_and(|a| walk.album_degraded(a, cat));
+        let (rules_unreadable, album_nested) = self.album.map_or((false, None), |a| walk.album_field(a, cat));
         let plan = self.rule_set.as_ref().map(|rs| walk.plan(rs, cat, false)).filter(|plan| !plan.is_plain());
-        Prepared::base(self, rules_unreadable, plan)
+        Prepared { album_nested, ..Prepared::base(self, rules_unreadable, plan) }
     }
 
     /// [`Filter::prepare_one`] for the filter of a smart album tested by an Album rule that can be read as a whole
@@ -1364,7 +1369,10 @@ impl Filter {
             }
         }
         if let Some(a) = self.album
-            && !cat.album_contains_nested(a, p)
+            && !match prepared.album_nested {
+                Some(id) => cat.member_of_unreadable(id, p, nested),
+                None => cat.album_contains_nested(a, p),
+            }
         {
             return false;
         }
