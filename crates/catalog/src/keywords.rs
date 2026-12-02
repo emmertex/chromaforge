@@ -52,6 +52,54 @@ pub fn is_under(k: &str, parent: &str) -> bool {
     k == p || k.strip_prefix(&p).is_some_and(|rest| rest.starts_with(SEP))
 }
 
+/// The keywords photos carry, set up so that "does any of them lie under keyword `p`" ([`is_under`]: is `p` or below
+/// it, ignoring case) is answered in a few comparisons however many photos and keywords there are: each distinct
+/// keyword is lower-cased once and they are kept sorted, where the ones under `p` lie together, right after `p`.
+pub(crate) struct UsedKeywords {
+    /// Distinct, lower-cased, in byte order.
+    sorted: Vec<String>,
+    /// Comparisons made by [`UsedKeywords::has_under`] so far (an operation counter: tests bound it).
+    probes: std::cell::Cell<usize>,
+}
+
+impl UsedKeywords {
+    pub(crate) fn of<'a>(keywords: impl Iterator<Item = &'a str>) -> UsedKeywords {
+        // (one entry per distinct spelling before lower-casing: a library repeats the same few keywords on every photo)
+        let distinct: std::collections::HashSet<&str> = keywords.collect();
+        let mut sorted: Vec<String> = distinct.into_iter().map(str::to_lowercase).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        UsedKeywords { sorted, probes: std::cell::Cell::new(0) }
+    }
+
+    /// The first position whose keyword is not below `key` in byte order.
+    fn lower_bound(&self, key: &str) -> usize {
+        let (mut lo, mut hi) = (0, self.sorted.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            self.probes.set(self.probes.get() + 1);
+            if self.sorted.get(mid).is_some_and(|k| k.as_str() < key) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Whether some keyword is `parent` or under it: what `keywords.any(|k| is_under(k, parent))` says.
+    pub(crate) fn has_under(&self, parent: &str) -> bool {
+        let p = parent.to_lowercase();
+        // `p` itself comes first among the keywords that start with it …
+        if self.sorted.get(self.lower_bound(&p)).is_some_and(|k| *k == p) {
+            return true;
+        }
+        // … and the ones below it (`p|…`) lie together from the first one not before `p|`
+        let below = format!("{p}{SEP}");
+        self.sorted.get(self.lower_bound(&below)).is_some_and(|k| k.starts_with(&below))
+    }
+}
+
 /// Replace the `from` prefix of `k` (which [`is_under`] `from`) with `to`. By levels, not bytes:
 /// `from` may be written in another case, which can change a letter's length (ẞ / ß).
 pub fn reparent(k: &str, from: &str, to: &str) -> String {
@@ -801,8 +849,8 @@ impl Catalog {
     /// Take off the keyword list the keywords no library photo has, nor any keyword below them — one
     /// batch.
     pub fn purge_unused_keywords_ops(&self) -> Op {
-        let used: Vec<&String> = self.photos().filter(|p| p.in_library()).flat_map(|p| p.meta.keywords.iter()).collect();
-        Op::Batch { ops: self.list_ops(|list| list.retain(|_, l| used.iter().any(|k| is_under(k, &l.path)))) }
+        let used = UsedKeywords::of(self.photos().filter(|p| p.in_library()).flat_map(|p| p.meta.keywords.iter().map(String::as_str)));
+        Op::Batch { ops: self.list_ops(|list| list.retain(|_, l| used.has_under(&l.path))) }
     }
 
     /// Keyword suggestions for a photo that has `current` keywords: with a typed `prefix`, the
@@ -1362,6 +1410,82 @@ mod tests {
         c.apply(op).unwrap();
         assert_eq!(listed(&c).iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["travel", "travel|italy"]);
         assert_eq!(tree_paths(&c.keyword_tree()), [("travel".to_string(), 1), ("travel|italy".to_string(), 1)]);
+    }
+
+    /// What purging did before it was made fast: each listed keyword against every keyword on every library photo.
+    fn purge_reference(c: &Catalog) -> Op {
+        let used: Vec<&String> = c.photos().filter(|p| p.in_library()).flat_map(|p| p.meta.keywords.iter()).collect();
+        Op::Batch { ops: c.list_ops(|list| list.retain(|_, l| used.iter().any(|k| is_under(k, &l.path)))) }
+    }
+
+    /// Purging gives exactly what the plain keyword-by-keyword test gives (same keywords taken off, same ops in the
+    /// same order), over keywords that are hard for it: letters whose case changes their length, a lower-case form of
+    /// more than one character, empty and padded levels, a leading or doubled separator, one keyword that is the start
+    /// of another's name without being its parent (`ab` and `ab|c` against `abc`).
+    #[test]
+    fn purging_gives_what_the_plain_test_gives() {
+        const PIECES: [&str; 14] = ["a", "A", "ab", "AB", "abc", "ß", "ẞ", "SS", "İ", "i̇", " x ", "", "é", "É"];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let word = |next: &mut dyn FnMut(usize) -> usize| -> String {
+            let levels = 1 + next(4);
+            (0..levels).map(|_| PIECES[next(PIECES.len())]).collect::<Vec<_>>().join("|")
+        };
+        let (mut taken_off, mut kept) = (0, 0);
+        for round in 0..300 {
+            let empty: Vec<&[&str]> = vec![&[]; 1 + next(5)];
+            let (mut c, ids) = lib(&empty);
+            for id in &ids {
+                let mut meta = c.photo(*id).unwrap().meta.clone();
+                meta.keywords = (0..next(5)).map(|_| word(&mut next)).collect();
+                c.apply(Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
+            }
+            // a photo in Recently Deleted holds no keyword for the purge, whatever it carries
+            if round % 7 == 0 {
+                c.apply(Op::SetDeleted { id: ids[0], deleted: true }).unwrap();
+            }
+            for _ in 0..next(12) {
+                let path = word(&mut next);
+                // (a listed path is what the keyword list holds: a clean one, or any text a hand-edited list may carry)
+                let _ = c.apply(Op::SetKeyword { path, info: Some(KeywordInfo::default()) });
+            }
+            let want = purge_reference(&c);
+            assert_eq!(c.purge_unused_keywords_ops(), want, "round {round}: {:?}", c.keyword_list.keys().collect::<Vec<_>>());
+            if let Op::Batch { ops } = &want {
+                taken_off += ops.len();
+                kept += c.keyword_list.len().saturating_sub(ops.len());
+            }
+        }
+        assert!(taken_off > 100 && kept > 100, "the rounds exercise both outcomes ({taken_off} taken off, {kept} kept)");
+    }
+
+    /// The cost of purging follows the keywords photos carry and the keywords listed, not their product: the work done
+    /// is counted (comparisons), not timed. 20,000 photos with 6 keywords each (120,000 occurrences of 1,400 distinct
+    /// ones) against 3,000 listed keywords took the plain test 3,000 x 120,000 steps.
+    #[test]
+    fn purging_work_follows_the_sum_not_the_product() {
+        let mut keywords: Vec<String> = Vec::new();
+        for i in 0..200 {
+            for k in 0..6 {
+                keywords.push(format!("Used{i}|child{k}"));
+            }
+            keywords.push(format!("Used{i}"));
+        }
+        let occurrences = 20_000 * 6;
+        let used = UsedKeywords::of((0..occurrences).map(|n| keywords[n % keywords.len()].as_str()));
+        assert_eq!(used.sorted.len(), keywords.len(), "one entry per distinct keyword, not per occurrence");
+        let listed: Vec<String> = (0..3_000).map(|i| if i % 3 == 0 { format!("used{}", i % 200) } else { format!("neverused{i}") }).collect();
+        let kept = listed.iter().filter(|p| used.has_under(p)).count();
+        assert_eq!(kept, 1_000, "the used ones kept, the rest taken off");
+        // two bisections of ~log2(1,400) = 11 steps per listed keyword
+        let bound = listed.len() * 2 * (usize::BITS - used.sorted.len().leading_zeros()) as usize;
+        assert!(used.probes.get() <= bound, "{} comparisons for {} listed keywords (bound {bound})", used.probes.get(), listed.len());
+        assert!(used.probes.get() * 1_000 < listed.len() * occurrences, "far under listed x occurrences");
     }
 
     /// Renaming matches names whatever their case, also where a letter's case changes its length
