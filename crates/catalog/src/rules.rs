@@ -1291,10 +1291,113 @@ fn date_op(op: &str, have: Option<&str>, value: &Value) -> bool {
     }
 }
 
+/// Whether the matcher can give a rule a meaning, from the rule alone (see [`RuleSet::unreadable`]; the collections an
+/// Album rule names are looked at there).
+fn unreadable_rule(field: &str, op: &str, value: &Value) -> bool {
+    let Some(kind) = field_kind(field) else { return true };
+    // an Album rule saved when Album was a number field (≥, between…) always matched as "isn't": `upgrade` rewrites
+    // it, and the matcher keeps reading it that way; a plug-in's number field tested with a text operator is
+    // tested as text
+    let text_on_plugin = kind == Kind::Number && plugin_field(field).is_some() && ops_for(Kind::Text).iter().any(|o| o.0 == op);
+    if kind != Kind::Album && !text_on_plugin && !ops_for(kind).iter().any(|o| o.0 == op) {
+        return true;
+    }
+    if !takes_value(op) {
+        return false;
+    }
+    match kind {
+        Kind::Bool => bool_value(value).is_none(),
+        Kind::Album => album_rule_id(value).is_none(),
+        Kind::Number if !text_on_plugin => match value {
+            Value::Array(a) if op == "between" && a.len() == 2 => a.iter().any(|v| number_problem(field, v).is_some()),
+            _ if op == "between" => true,
+            v => number_problem(field, v).is_some(),
+        },
+        // (reversed dates are a rule that matches nothing, which is a meaning)
+        Kind::Date => date_problem(field, op, value).is_some_and(|(issue, _)| issue != Issue::DatesReversed),
+        // a value that is none of the choices names no photo, which is a meaning too
+        Kind::Choice(_) => false,
+        Kind::Text | Kind::Keywords | Kind::Number => match value {
+            Value::String(s) => s.trim().is_empty(),
+            Value::Number(_) => false,
+            _ => true,
+        },
+    }
+}
+
+/// One look at whether a rule set can be read ([`RuleSet::unreadable`]): the smart albums its Album rules lead to are
+/// looked at once each, and never deeper than the evaluation goes ([`MAX_ALBUM_DEPTH`]).
+#[derive(Default)]
+struct Walk {
+    /// The smart albums being looked at, outermost first (a loop is not looked at again).
+    chain: Vec<crate::AlbumId>,
+    /// What was found of each album already looked at.
+    done: std::collections::HashMap<crate::AlbumId, bool>,
+}
+
+impl Walk {
+    fn set_unreadable(&mut self, rules: &RuleSet, cat: &Catalog) -> bool {
+        rules.rules.iter().any(|r| self.rule_unreadable(r, cat))
+    }
+
+    fn rule_unreadable(&mut self, rule: &Rule, cat: &Catalog) -> bool {
+        match rule {
+            Rule::Group { group } => self.set_unreadable(group, cat),
+            Rule::Field { field, op, value } => {
+                unreadable_rule(field, op, value) || (field == "album" && album_rule_id(value).is_some_and(|id| self.album_unreadable(id, cat)))
+            }
+        }
+    }
+
+    /// Whether collection `id` is gone, or is a smart album whose own rules can't be read: it then holds nothing,
+    /// and "isn't in it" would hold for every photo.
+    fn album_unreadable(&mut self, id: crate::AlbumId, cat: &Catalog) -> bool {
+        let Some(album) = cat.album(id) else { return false };
+        let Some(filter) = album.smart.as_deref() else { return false };
+        if let Some(known) = self.done.get(&id) {
+            return *known;
+        }
+        // a loop is evaluated as holding nothing, and refused when edited: it is not looked at again here
+        if self.chain.contains(&id) {
+            return false;
+        }
+        if self.chain.len() >= MAX_ALBUM_DEPTH {
+            return true;
+        }
+        self.chain.push(id);
+        let bad = filter.memories_problem().is_some() || filter.rule_set.as_ref().is_some_and(|rs| self.set_unreadable(rs, cat));
+        self.chain.pop();
+        self.done.insert(id, bad);
+        bad
+    }
+
+    /// Whether `filter` can't be read: its rules, or the smart album its album field names ([`Filter::album`]).
+    fn filter_unreadable(&mut self, filter: &crate::Filter, cat: &Catalog) -> bool {
+        filter.rule_set.as_ref().is_some_and(|rs| self.set_unreadable(rs, cat)) || filter.album.is_some_and(|a| self.album_unreadable(a, cat))
+    }
+}
+
+/// Whether `filter`'s rules, or the album its album field names, can't be read, so that it matches no photo
+/// ([`RuleSet::unreadable`]).
+pub(crate) fn filter_unreadable(filter: &crate::Filter, cat: &Catalog) -> bool {
+    Walk::default().filter_unreadable(filter, cat)
+}
+
 impl Rule {
+    /// Whether `p` meets the rule: false for every photo when the rule, or a rule inside it, can't be read
+    /// ([`RuleSet::unreadable`]).
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
+        let unreadable = match self {
+            Rule::Group { group } => group.unreadable(cat),
+            Rule::Field { .. } => Walk::default().rule_unreadable(self, cat),
+        };
+        !unreadable && self.eval(p, cat)
+    }
+
+    /// [`Rule::matches`] for rules already known to be readable (a pass over many photos asks once).
+    pub(crate) fn eval(&self, p: &Photo, cat: &Catalog) -> bool {
         let (field, op, value) = match self {
-            Rule::Group { group } => return group.matches(p, cat),
+            Rule::Group { group } => return group.eval(p, cat),
             Rule::Field { field, op, value } => (field.as_str(), op.as_str(), value),
         };
         let m = &p.meta;
@@ -1494,7 +1597,8 @@ impl Rule {
             "album" => {
                 let id = album_rule_id(value);
                 // a smart album's photos are its matches; one being evaluated (a loop) holds none
-                id.is_some_and(|a| cat.album_contains(a, p)) == (op == "is")
+                // (read once with the rule set: a collection that is gone or unreadable makes the set unreadable)
+                id.is_some_and(|a| cat.album_contains_nested(a, p)) == (op == "is")
             }
             f => match plugin_field(f) {
                 // a number field compares as a number (a rule saved with a text operator still
@@ -1511,15 +1615,34 @@ impl Rule {
 }
 
 impl RuleSet {
+    /// Whether `p` meets the rules. A rule set with a rule that can't be read ([`RuleSet::unreadable`]) is met by no
+    /// photo, whatever its mode: a rule that can't say who it describes is not turned into "everyone" by a `none`
+    /// group around it.
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
+        !self.unreadable(cat) && self.eval(p, cat)
+    }
+
+    /// [`RuleSet::matches`] for a rule set already known to be readable (a pass over many photos asks once).
+    pub(crate) fn eval(&self, p: &Photo, cat: &Catalog) -> bool {
         if self.rules.is_empty() {
             return self.mode != Match::Any;
         }
         match self.mode {
-            Match::All => self.rules.iter().all(|r| r.matches(p, cat)),
-            Match::Any => self.rules.iter().any(|r| r.matches(p, cat)),
-            Match::None => !self.rules.iter().any(|r| r.matches(p, cat)),
+            Match::All => self.rules.iter().all(|r| r.eval(p, cat)),
+            Match::Any => self.rules.iter().any(|r| r.eval(p, cat)),
+            Match::None => !self.rules.iter().any(|r| r.eval(p, cat)),
         }
+    }
+
+    /// Whether some rule (nested groups included) can't be given a meaning, so that the set matches no photo: a
+    /// field this build doesn't know (a newer build's, a hand edit), an operator the field doesn't have, a value
+    /// that is no value of its kind (text with nothing to look for, a number, date or yes/no that isn't one), or
+    /// an Album rule whose collection is gone, whose value names none, or which is a smart album that can't be
+    /// read in turn. The matcher can only say "not this one" for such a rule, which inside a `none` group, or for
+    /// "isn't", would list every photo. [`RuleSet::check`] reports these (and more) to people; this is what the
+    /// matcher itself needs, so it holds for rules from a replayed log, an import or another build too.
+    pub fn unreadable(&self, cat: &Catalog) -> bool {
+        Walk::default().set_unreadable(self, cat)
     }
 
     /// Whether matches depend on the clock ("in the last…" rules, nested groups included): the

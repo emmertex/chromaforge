@@ -200,6 +200,11 @@ pub enum Op {
     AddAlbum {
         album: Album,
     },
+    /// Removes a collection. The smart albums that test it (`album isNot X`) are left as they are and list nothing
+    /// from then on: a rule that names a collection that is gone can't be read ([`RuleSet::unreadable`]), so it is not
+    /// "in no collection" for every photo. Undo brings the collection back, and with it what they list. The removal is
+    /// never refused for them, so that an undo, a replayed log and the commands that remove several collections at
+    /// once end the same way; [`Catalog::smart_albums_testing`] says who is affected, for a command that wants to ask.
     RemoveAlbum {
         id: AlbumId,
     },
@@ -724,8 +729,26 @@ impl Catalog {
     /// Whether album `id` contains `p` (a smart album evaluates its rules; deleted photos are in
     /// no smart album; a collection set holds what the collections inside it hold, at any depth).
     pub fn album_contains(&self, id: AlbumId, p: &Photo) -> bool {
+        self.album_test(id)(p)
+    }
+
+    /// [`Catalog::album_contains`] asked once for many photos: the smart album's rules are looked at once, here.
+    pub(crate) fn album_test(&self, id: AlbumId) -> impl Fn(&Photo) -> bool + '_ {
+        let smart = match self.albums.get(&id) {
+            Some(Album { smart: Some(rules), .. }) => Some((&**rules, rules.prepare_one(self))),
+            _ => None,
+        };
+        move |p| match &smart {
+            Some((rules, prepared)) => self.smart_album_has(id, rules, prepared, p),
+            None => self.album_contains_nested(id, p),
+        }
+    }
+
+    /// [`Catalog::album_contains`] for the Album rule of a rule set that was read as a whole already
+    /// ([`RuleSet::unreadable`] looks through the smart albums it tests).
+    pub(crate) fn album_contains_nested(&self, id: AlbumId, p: &Photo) -> bool {
         match self.albums.get(&id) {
-            Some(Album { smart: Some(rules), .. }) => self.smart_album_has(id, rules, &rules.prepare_one(), p),
+            Some(Album { smart: Some(rules), .. }) => self.smart_album_has(id, rules, &rules.prepare_nested(), p),
             // a folder (a collection set) holds what its collections hold, at any depth
             Some(a) if a.folder => self.folder_collections(a.id).iter().any(|c| self.album_contains(*c, p)),
             Some(a) => self.album_lists(a.id, p.id),
@@ -790,7 +813,7 @@ impl Catalog {
     pub fn album_photos(&self, id: AlbumId) -> Vec<PhotoId> {
         match self.albums.get(&id) {
             Some(Album { smart: Some(rules), .. }) => {
-                let prepared = rules.prepare();
+                let prepared = rules.prepare(self);
                 self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).map(|p| p.id).collect()
             }
             Some(a) if a.folder => {
@@ -808,12 +831,25 @@ impl Catalog {
         match self.albums.get(&id) {
             // counted in place: no id list is built just for its length
             Some(Album { smart: Some(rules), .. }) => {
-                let prepared = rules.prepare();
+                let prepared = rules.prepare(self);
                 self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).count()
             }
             Some(a) => a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count(),
             None => 0,
         }
+    }
+
+    /// The smart albums that test collection `id`, by their rules or their album field, in id order: what a removal of
+    /// it leaves listing nothing (see [`Op::RemoveAlbum`]).
+    pub fn smart_albums_testing(&self, id: AlbumId) -> Vec<AlbumId> {
+        let mut out: Vec<AlbumId> = self
+            .albums
+            .values()
+            .filter(|a| a.id != id && a.smart.as_deref().is_some_and(|f| f.albums_tested().contains(&id)))
+            .map(|a| a.id)
+            .collect();
+        out.sort();
+        out
     }
 
     /// Smart-album rules must not reference another smart album (no recursion) or deleted photos.
@@ -2087,6 +2123,8 @@ mod tests_quality;
 mod tests_repair;
 #[cfg(test)]
 mod tests_robust;
+#[cfg(test)]
+mod tests_rule_readability;
 #[cfg(test)]
 mod tests_search_text;
 #[cfg(test)]

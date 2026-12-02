@@ -152,7 +152,8 @@ impl AlbumTally {
         smart.sort_by_key(|id| height_of(*id).unwrap_or(usize::MAX));
         let held_by = |id: AlbumId| {
             let mut held = Members::none();
-            for p in cat.photos().filter(|p| cat.album_contains(id, p)) {
+            let holds = cat.album_test(id);
+            for p in cat.photos().filter(|p| holds(p)) {
                 held.set(p.id, true);
             }
             held
@@ -217,8 +218,9 @@ impl AlbumTally {
     /// is an op on the album, and not followed).
     fn follow(&mut self, cat: &Catalog, touched: &[PhotoId], changed: Aspects) {
         for (album, held) in &mut self.members {
+            let holds = cat.album_test(*album);
             for id in touched {
-                held.set(*id, cat.photo(*id).is_some_and(|p| cat.album_contains(*album, p)));
+                held.set(*id, cat.photo(*id).is_some_and(|p| holds(p)));
             }
             self.counts.insert(*album, held.len());
         }
@@ -245,7 +247,7 @@ pub struct FilterTally {
 impl FilterTally {
     /// Counted from every photo.
     pub fn of(cat: &Catalog, filter: &Filter) -> FilterTally {
-        let prepared = filter.prepare();
+        let prepared = filter.prepare(cat);
         let mut members = Members::none();
         for p in cat.photos().filter(|p| filter.matches_in(p, cat, &prepared)) {
             members.set(p.id, true);
@@ -283,7 +285,7 @@ impl FilterTally {
             return true;
         }
         let Some(touched) = cat.touched_since(self.revision).filter(|touched| touched.len() <= MAX_FOLLOWED) else { return false };
-        let prepared = filter.prepare_one();
+        let prepared = filter.prepare_one(cat);
         for id in touched {
             self.members.set(id, cat.photo(id).is_some_and(|p| filter.matches_in(p, cat, &prepared)));
         }

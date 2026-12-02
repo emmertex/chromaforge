@@ -662,14 +662,17 @@ pub(crate) struct Prepared {
     /// The Memories fields hold something that can't be read ([`Filter::memories_problem`]): no photo matches,
     /// rather than the filter dropping what it can't read and matching every one.
     memories_unreadable: bool,
+    /// The rules, or the smart album the filter's album field names, can't be read ([`crate::rules::filter_unreadable`]):
+    /// no photo matches.
+    rules_unreadable: bool,
 }
 
 impl Prepared {
     /// What every filter has, whatever the pass: the library folder and the calendar day asked for.
-    fn base(filter: &Filter) -> Self {
+    fn base(filter: &Filter, rules_unreadable: bool) -> Self {
         let memories_unreadable = filter.memories_problem().is_some();
         let month_day = filter.capture_month_day.as_deref().filter(|_| !memories_unreadable).and_then(month_day_of);
-        Prepared { root: filter.library_root(), only: None, whole: false, month_day, memories_unreadable }
+        Prepared { root: filter.library_root(), only: None, whole: false, month_day, memories_unreadable, rules_unreadable }
     }
 }
 
@@ -1159,18 +1162,24 @@ impl Filter {
     }
 
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
-        self.matches_in(p, cat, &self.prepare_one())
+        self.matches_in(p, cat, &self.prepare_one(cat))
     }
 
     /// [`Filter::prepare`] for testing one photo (the `only` ids are looked through, not hashed).
-    pub(crate) fn prepare_one(&self) -> Prepared {
-        Prepared::base(self)
+    pub(crate) fn prepare_one(&self, cat: &Catalog) -> Prepared {
+        Prepared::base(self, crate::rules::filter_unreadable(self, cat))
+    }
+
+    /// [`Filter::prepare_one`] for the filter of a smart album tested by an Album rule: the rule set that holds the
+    /// rule was read as a whole, the smart albums it leads to with it.
+    pub(crate) fn prepare_nested(&self) -> Prepared {
+        Prepared::base(self, false)
     }
 
     /// What [`Filter::matches_in`] needs worked out once for a pass over many photos rather than
     /// once per photo: the library folder's identity and the `only` ids as a set.
-    pub(crate) fn prepare(&self) -> Prepared {
-        Prepared { only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()), whole: true, ..Prepared::base(self) }
+    pub(crate) fn prepare(&self, cat: &Catalog) -> Prepared {
+        Prepared { only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()), whole: true, ..self.prepare_one(cat) }
     }
 
     /// [`Filter::library_folder`] as a folder identity ([`folder_key`]); `None` without a choice.
@@ -1183,7 +1192,7 @@ impl Filter {
     /// [`Filter::matches`] with what [`Filter::prepare`] works out done already, so a query over a
     /// big library does that once, not once per photo.
     pub(crate) fn matches_in(&self, p: &Photo, cat: &Catalog, prepared: &Prepared) -> bool {
-        if p.deleted != self.deleted {
+        if prepared.rules_unreadable || p.deleted != self.deleted {
             return false;
         }
         if self.in_library.is_some_and(|want| p.in_library() != want) {
@@ -1220,7 +1229,7 @@ impl Filter {
             return false;
         }
         if let Some(rs) = &self.rule_set
-            && !rs.matches(p, cat)
+            && !rs.eval(p, cat)
         {
             return false;
         }
@@ -1275,7 +1284,7 @@ impl Filter {
             }
         }
         if let Some(a) = self.album
-            && !cat.album_contains(a, p)
+            && !cat.album_contains_nested(a, p)
         {
             return false;
         }
@@ -1459,7 +1468,7 @@ impl Catalog {
         }
         let listed: std::collections::HashSet<PhotoId> = was.iter().copied().filter(|id| touched.binary_search(id).is_ok()).collect();
         let mut ids: Vec<PhotoId> = was.iter().copied().filter(|id| !listed.contains(id)).collect();
-        let (prepared, within_prepared) = (filter.prepare_one(), within.map(Filter::prepare_one));
+        let (prepared, within_prepared) = (filter.prepare_one(self), within.map(|w| w.prepare_one(self)));
         for id in touched {
             let Some(p) = self.photo(*id) else { continue };
             let kept = within.zip(within_prepared.as_ref()).is_some_and(|(w, wp)| listed.contains(id) && w.matches_in(p, self, wp));
@@ -1474,7 +1483,7 @@ impl Catalog {
 
     /// How many of the photos matching `filter` carry each culling mark (the filter bar's counts).
     pub fn tally(&self, filter: &Filter) -> Tally {
-        let prepared = filter.prepare();
+        let prepared = filter.prepare(self);
         let mut t = Tally::default();
         for p in self.photos().filter(|p| filter.matches_in(p, self, &prepared)) {
             t.total += 1;
@@ -1517,7 +1526,7 @@ impl Catalog {
 
     /// How many photos match `filter`: [`Catalog::query`]'s length without its sorting.
     pub fn count(&self, filter: &Filter) -> usize {
-        let prepared = filter.prepare();
+        let prepared = filter.prepare(self);
         self.photos().filter(|p| filter.matches_in(p, self, &prepared)).count()
     }
 
@@ -1534,9 +1543,9 @@ impl Catalog {
         cached: bool,
         keeping: Option<(&std::collections::HashSet<PhotoId>, &Filter)>,
     ) -> Vec<PhotoId> {
-        let prepared = filter.prepare();
+        let prepared = filter.prepare(self);
         // `within` only decides for the few kept photos: worked out per photo, not hashed
-        let within_prepared = keeping.map(|(_, within)| within.prepare_one());
+        let within_prepared = keeping.map(|(_, within)| within.prepare_one(self));
         let keep = |p: &&Photo| {
             filter.matches_in(p, self, &prepared)
                 || keeping.zip(within_prepared.as_ref()).is_some_and(|((kept, within), wp)| kept.contains(&p.id) && within.matches_in(p, self, wp))
@@ -1691,7 +1700,7 @@ impl Catalog {
     pub fn people_in(&self, filter: &Filter) -> Vec<Person> {
         let filter = Filter { person: None, people: Vec::new(), ..filter.clone() };
         let mut m: std::collections::HashMap<String, (Person, f64)> = Default::default();
-        let prepared = filter.prepare();
+        let prepared = filter.prepare(self);
         for p in self.photos().filter(|p| filter.matches_in(p, self, &prepared)) {
             let mut seen: Vec<String> = Vec::new();
             for r in p.meta.regions.iter().filter(|r| r.kind == lcc_meta::RegionKind::Face) {
