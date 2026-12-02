@@ -15,7 +15,7 @@ fn session(dir: &std::path::Path, name: &str, port: u16) -> Session {
 
 fn write_png(path: &std::path::Path, seed: usize) {
     let (w, h) = (16usize, 12usize);
-    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9 + seed) as u8, (i / w * 13) as u8, 7, 255]).collect();
+    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9 + seed) as u8, (i / w * 13) as u8, 7 + (seed >> 8) as u8, 255]).collect();
     let img = lcc_raster::Rgba8 { width: w, height: h, data };
     let bytes = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
     std::fs::write(path, bytes).unwrap();
@@ -881,4 +881,54 @@ fn read_originals_and_reload_key_photos_by_the_sha1_they_compute() {
     assert!(lib.replica.photos.contains_key(&content_key), "what the replica holds for it moved back");
     assert!(!lib.replica.photos.contains_key(&format!("sha1:{want_c}")), "nothing is left under the SHA-1 key");
     assert_eq!(super::catalog::local_key(lib, &format!("sha1:{want_c}")), content_key, "another device's SHA-1 key still finds it");
+}
+
+/// The device that leads (the lower id: a phone, say) joins a keeper whose collection is several
+/// batches long, all of it queued to send again after the take: one exchange moves every batch.
+/// (The leader once never acked a batch whose `upto` hadn't moved, so the keeper sent the first
+/// batch again and again and each exchange moved one.)
+#[test]
+fn one_exchange_moves_a_queue_of_resent_items_longer_than_a_batch() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-resend-queue");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let count = lcc_sync::proto::MAX_ITEMS + 50;
+    let paths: Vec<String> = (0..count)
+        .map(|i| {
+            let p = dir.join(format!("src/p{i}.png"));
+            write_png(&p, i);
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let port = 23000 + (std::process::id() % 8000) as u16;
+    let (mut x, mut y) = (session(&dir, "x", port), session(&dir, "y", port));
+    pair_up(&mut x, &mut y);
+    // (the lower id starts the exchanges and leads their rounds)
+    let (mut keeper, mut phone) = if device_id(&mut x) < device_id(&mut y) { (y, x) } else { (x, y) };
+    let ids: Vec<u64> = keeper.execute("library.import", &json!({"paths": paths})).unwrap()["imported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_u64)
+        .collect();
+    assert_eq!(ids.len(), count);
+    let trip = keeper.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    keeper.selection = crate::Selection::single(lcc_catalog::PhotoId(ids[0]));
+    keeper.execute("album.addPhotos", &json!({"id": trip, "ids": ids})).unwrap();
+    let (keeper_id, phone_id) = (device_id(&mut keeper), device_id(&mut phone));
+    keeper.execute("sync.setup", &json!({"device": phone_id, "mode": "collections"})).unwrap();
+    keeper.execute("sync.allow", &json!({"album": trip, "allow": "sync"})).unwrap();
+    tick_until(&mut [&mut keeper, &mut phone], "the invitation", |all| status(all[1])["offers"].as_array().is_some_and(|o| !o.is_empty()));
+    phone.execute("sync.answer", &json!({"device": keeper_id, "accept": true})).unwrap();
+    tick_until(&mut [&mut keeper, &mut phone], "the phone to see Trip", |all| collection(&status(all[1]), "Trip").is_some());
+    let cid = collection(&status(&mut phone), "Trip").unwrap()["id"].clone();
+    phone.execute("sync.take", &json!({"collection": cid, "take": "previews"})).unwrap();
+
+    // the most records the phone took in one exchange, as the status shows it once the exchange ends
+    let most = std::cell::Cell::new(0u64);
+    tick_until(&mut [&mut keeper, &mut phone], "every photo at the phone", |all| {
+        let link = status(all[1])["links"][&keeper_id].clone();
+        most.set(most.get().max(link["received"].as_u64().unwrap_or(0)));
+        all[1].catalog.photos().count() == count && link["running"] == false
+    });
+    assert!(most.get() > lcc_sync::proto::MAX_ITEMS as u64, "one exchange took only {} records: more than a batch's worth is queued", most.get());
 }
