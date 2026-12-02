@@ -57,6 +57,7 @@ fn settings_help_links_name_known_topics_and_open_the_manual() {
         "smartPreviews",
         "sam3",
         "semanticSearch",
+        "autoOrient",
         "faceScan",
         "denoiseModels",
         "rawDecoder",
