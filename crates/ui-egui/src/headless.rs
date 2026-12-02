@@ -2504,14 +2504,69 @@ mod tests {
             h.settle(SETTLE);
             h.step();
             assert_eq!(marked(&h).as_deref(), want, "on photo {photo:?}");
-            // the move to another photo is a step now, on top of the preset's: the Amount slider replaces the newest
-            // step, so it stays away (it would undo the move) while the preset is still marked
-            assert!(!has(&h, "slider:presetAmount"), "the Amount slider waits for the preset's own step to be the newest");
+            assert_eq!(has(&h, "slider:presetAmount"), want.is_some(), "the Amount slider follows the mark, on photo {photo:?}");
         }
         h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), t);
         h.settle(SETTLE);
         h.step();
         assert_eq!(marked(&h), None, "an edit after the preset drops the mark");
+        assert!(!has(&h, "slider:presetAmount"), "an edit after the preset takes the Amount slider away");
+    }
+
+    /// The Amount slider, back after a visit to another photo, changes the preset's own step in place: the moves of
+    /// the view stay above it, and Undo walks back through them before the preset.
+    #[test]
+    fn preset_amount_after_a_visit_replaces_the_preset_step_under_the_moves() {
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        h.request("ui.set", json!({"view": "detail"}), t);
+        h.request("engine.execute", json!({"command": "panel.presets"}), t);
+        open_preset_group(&mut h, "lc.warm-glow");
+        h.settle(SETTLE);
+        let a = h.app.session.active().unwrap();
+        let b = h.app.session.visible_cloned().into_iter().find(|id| *id != a).unwrap();
+        let before = h.app.session.develop_of(a).unwrap();
+        let r = h.request("ui.clickWidget", json!({"id": "preset:lc.warm-glow"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let full = h.app.session.develop_of(a).unwrap();
+        for photo in [b, a] {
+            h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [photo.0]}}), t);
+            h.settle(SETTLE);
+            h.step();
+        }
+        let moves = |h: &Headless| h.app.session.undo.iter().filter(|e| e.is_navigation()).count();
+        let presets = |h: &Headless| h.app.session.undo.iter().filter(|e| e.label.starts_with("Preset: ")).count();
+        let (moves_before, undo_before) = (moves(&h), h.app.session.undo.len());
+        assert!(h.app.session.undo.last().is_some_and(|e| e.is_navigation()), "the visit left moves on top");
+        let r = h.request("ui.dragWidget", json!({"id": "slider:presetAmount", "dx": -60.0}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        h.step();
+        assert_ne!(h.app.session.develop_of(a).unwrap(), full, "the new amount changed the photo");
+        assert_eq!(presets(&h), 1, "one Preset step, replaced in place");
+        assert_eq!(moves(&h), moves_before, "the moves stay");
+        assert_eq!(h.app.session.undo.len(), undo_before, "no step added or lost");
+        assert!(h.app.session.undo.last().is_some_and(|e| e.is_navigation()), "the moves are still on top, in order");
+        assert!(h.app.widgets.iter().any(|(id, _)| id == "slider:presetAmount"), "the slider stays");
+        let top_moves = h.app.session.undo.iter().rev().take_while(|e| e.is_navigation()).count();
+        assert!(top_moves >= 1, "the moves are on top of the preset");
+        h.request("engine.execute", json!({"command": "edit.undo"}), t);
+        h.settle(SETTLE);
+        assert_eq!(
+            h.app.session.undo.iter().rev().take_while(|e| e.is_navigation()).count(),
+            top_moves - 1,
+            "the first Undo takes back a move, not the preset"
+        );
+        assert_eq!(presets(&h), 1, "the preset step is still there after it");
+        for _ in 0..undo_before {
+            if h.app.session.undo.iter().all(|e| e.is_navigation()) {
+                break;
+            }
+            h.request("engine.execute", json!({"command": "edit.undo"}), t);
+            h.settle(SETTLE);
+        }
+        assert_eq!(h.app.session.develop_of(a).unwrap(), before, "undo ends as it was before the preset");
     }
 
     /// A preset applied while the active photo lies outside the selection changes only the
@@ -3008,6 +3063,28 @@ mod tests {
         let r = h.request("engine.execute", json!({"command": "app.export", "params": {"destinationMode": "chooseLater"}}), t);
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["error"].as_str().is_some_and(|e| e.contains("`dir`")), "{r}");
+
+        // Export with Previous asks again (FX-192): the remembered export has a folder, the one the
+        // first export was given, but its mode is still Choose folder later, so replaying it asks
+        // for a folder and writes into the one given now, not into the earlier one
+        let again = lcc_testkit::TempDir::new("lc-choose-later-again");
+        let (a, folder) = (asked.clone(), again.to_string_lossy().into_owned());
+        h.app.services.pick_folder = Some(Box::new(move || {
+            a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(folder.clone())
+        }));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "asked once so far");
+        let r = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "Export with Previous asked for the folder again");
+        assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
+        let w = written.lock().unwrap().clone();
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert!(w[2..].iter().all(|p| std::path::Path::new(p).starts_with(&again)), "into the folder given now: {w:?}");
+        // and it keeps asking: the folder just given is no more remembered as the answer
+        h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), t);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "asked a third time");
+        assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
     }
 
     /// The Export dialog's sections fold from their headers (Lightroom Classic's order), keep a
@@ -3175,6 +3252,46 @@ mod tests {
         let written = std::fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
         assert!(std::fs::read(&written).unwrap().starts_with(&[0xFF, 0xD8]), "{written:?} is a JPEG");
         let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// FX-187: a foreground `app.export` stops at the first failed photo, and the files it wrote before that are
+    /// still reported (with the failed photo's entry and `stopped: "failed"`) and their photos marked exported. A
+    /// batch that fails at its first photo, having written nothing, is an error as before.
+    #[test]
+    fn a_foreground_export_stopped_by_a_failure_reports_what_it_wrote() {
+        use lcc_catalog::{Op, Photo, PhotoId, Source};
+        let out = lcc_testkit::TempDir::new("lc-export-stopped");
+        let mut h = demo([1200.0, 900.0]);
+        let t = Duration::from_secs(10);
+        h.app.services.write = Some(Box::new(|p: &str, bytes: &[u8]| lcc_engine::export::write_file(p, bytes)));
+        let ok: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        let gone =
+            Photo::new(PhotoId(9_187), Source::File { path: "no/such/dir/gone.jpg".into() }, "gone.jpg", "JPEG", 600, 400, "2026-12-01T00:00:00");
+        h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(gone) }).unwrap();
+        let exported = |h: &Headless, id: u64| h.app.session.catalog.photo(PhotoId(id)).unwrap().exported.is_some();
+        let dir = out.join("stopped");
+        let p = json!({"ids": [ok[0], 9_187, ok[1]], "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
+        let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let files = r["result"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2, "{r}");
+        assert!(std::path::Path::new(files[0]["path"].as_str().unwrap()).is_file(), "{r}");
+        assert_eq!((files[1]["photo"].as_u64(), files[1]["error"].is_string()), (Some(9_187), true), "{r}");
+        assert_eq!(r["result"]["stopped"], "failed", "{r}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing after the failure is written");
+        assert!(exported(&h, ok[0]) && !exported(&h, ok[1]), "only the photo written is marked exported");
+        // failing at the first photo: nothing written, an error
+        let dir = out.join("first");
+        let p = json!({"ids": [9_187, ok[1]], "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
+        let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("gone.jpg"), "{r}");
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().count() == 0, "nothing written");
+        assert!(!exported(&h, ok[1]));
+        // nothing failed: no `stopped`
+        let p = json!({"ids": [ok[1]], "dir": out.join("done").to_string_lossy(), "longEdge": 32, "format": "png"});
+        let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+        assert_eq!((r["ok"].as_bool(), r["result"].get("stopped")), (Some(true), None), "{r}");
     }
 
     #[test]

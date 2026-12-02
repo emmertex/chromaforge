@@ -305,6 +305,25 @@ pub struct Version {
     pub auto: bool,
 }
 
+/// The History label prefix of a step that applied a preset.
+pub const PRESET_STEP_PREFIX: &str = "Preset: ";
+
+/// Whether a history step labelled `label` applied a named preset.
+pub fn is_preset_step(label: &str) -> bool {
+    label.strip_prefix(PRESET_STEP_PREFIX).is_some_and(|n| !n.trim().is_empty())
+}
+
+/// Where a photo's settings stand against the presets applied to it ([`Photo::develop_preset`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevelopPreset {
+    /// No preset applied.
+    Default,
+    /// A named preset is the latest change.
+    Specified,
+    /// Adjusted after a preset.
+    Custom,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryStep {
     pub label: String,
@@ -941,7 +960,14 @@ impl Photo {
     /// Edited by the user: settings differ from what import gave the photo, As Shot's stored numbers and Remove Hot
     /// Pixels aside.
     pub fn is_edited(&self) -> bool {
-        let mut defaults = self.import_defaults();
+        self.differs_from(self.import_defaults())
+    }
+    /// Has adjustments: settings differ from the camera defaults, so a default preset import applied counts, which
+    /// [`Photo::is_edited`] does not.
+    pub fn has_adjustments(&self) -> bool {
+        self.differs_from(self.camera_defaults())
+    }
+    fn differs_from(&self, mut defaults: DevelopSettings) -> bool {
         self.as_shot_normalised(&mut defaults);
         // Remove Hot Pixels is on for raws imported since the box exists and off for older ones
         // (upstream #4390); a photo doesn't record which it had, so neither is an edit.
@@ -953,6 +979,15 @@ impl Photo {
             defaults.optics.lens_profile = true;
         }
         *self.develop != defaults && !self.develop.is_unedited()
+    }
+    /// Which preset the photo's develop settings come from, read from its history (`Preset: <name>` steps, as the
+    /// preset commands and import write them).
+    pub fn develop_preset(&self) -> DevelopPreset {
+        match self.history.iter().rposition(|s| is_preset_step(&s.label)) {
+            None => DevelopPreset::Default,
+            Some(i) if i + 1 == self.history.len() => DevelopPreset::Specified,
+            Some(_) => DevelopPreset::Custom,
+        }
     }
     /// The name a virtual copy is shown with (its Copy Name), and `None` for a photo that isn't one, whatever Copy
     /// Name it carries.

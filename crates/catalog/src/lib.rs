@@ -450,6 +450,21 @@ pub struct Catalog {
     /// Lookups derived from the above (never saved), see [`index`].
     #[serde(skip)]
     index: index::Indexes,
+    /// The photos that have a smart preview on disk, as the engine last listed them (never saved; empty until it
+    /// does), for the Has Smart Preview rule.
+    #[serde(skip)]
+    smart_previews: SmartPreviewSet,
+}
+
+/// [`Catalog::set_smart_previews`]'s photos. Compares equal whatever it holds, like [`index::Indexes`]: it is
+/// what the disk holds, not part of the library.
+#[derive(Clone, Debug, Default)]
+struct SmartPreviewSet(Arc<std::collections::HashSet<PhotoId>>);
+
+impl PartialEq for SmartPreviewSet {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// What of a photo an op changed: enough to tell which tallies of the library an edit leaves as they were (a
@@ -647,14 +662,58 @@ impl Catalog {
     /// Albums (regular and smart) that contain the photo.
     pub fn albums_of(&self, id: PhotoId) -> Vec<AlbumId> {
         let Some(p) = self.photos.get(&id) else { return Vec::new() };
-        self.albums.values().filter(|a| self.album_contains(a.id, p)).map(|a| a.id).collect()
+        self.albums.values().filter(|a| !a.folder && self.album_contains(a.id, p)).map(|a| a.id).collect()
+    }
+
+    /// The collections inside folder `id`, at any depth (not the folders themselves), worked out
+    /// for every folder on first use and kept until an album comes, goes, moves or gets other rules. A saved loop of
+    /// parents ends the walk: each folder is visited once, and the depth is bounded.
+    fn folder_collections(&self, id: AlbumId) -> &[AlbumId] {
+        const MAX_DEPTH: usize = 64;
+        let all = self.index.folder_collections.get_or_init(|| {
+            let mut kids: std::collections::HashMap<AlbumId, Vec<&Album>> = std::collections::HashMap::new();
+            for a in self.albums.values() {
+                if let Some(p) = a.parent {
+                    kids.entry(p).or_default().push(a);
+                }
+            }
+            let mut all = std::collections::HashMap::new();
+            for f in self.albums.values().filter(|a| a.folder) {
+                let mut seen: std::collections::HashSet<AlbumId> = std::collections::HashSet::from([f.id]);
+                let mut out = Vec::new();
+                let mut level = vec![f.id];
+                for _ in 0..MAX_DEPTH {
+                    let mut next = Vec::new();
+                    for a in level.iter().filter_map(|l| kids.get(l)).flatten() {
+                        if !seen.insert(a.id) {
+                            continue;
+                        }
+                        if a.folder {
+                            next.push(a.id);
+                        } else {
+                            out.push(a.id);
+                        }
+                    }
+                    if next.is_empty() {
+                        break;
+                    }
+                    level = next;
+                }
+                out.sort_unstable();
+                all.insert(f.id, out);
+            }
+            all
+        });
+        all.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// Whether album `id` contains `p` (a smart album evaluates its rules; deleted photos are in
-    /// no smart album).
+    /// no smart album; a collection set holds what the collections inside it hold, at any depth).
     pub fn album_contains(&self, id: AlbumId, p: &Photo) -> bool {
         match self.albums.get(&id) {
             Some(Album { smart: Some(rules), .. }) => self.smart_album_has(id, rules, &rules.prepare_one(), p),
+            // a folder (a collection set) holds what its collections hold, at any depth
+            Some(a) if a.folder => self.folder_collections(a.id).iter().any(|c| self.album_contains(*c, p)),
             Some(a) => self.album_lists(a.id, p.id),
             None => false,
         }
@@ -720,6 +779,11 @@ impl Catalog {
                 let prepared = rules.prepare();
                 self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).map(|p| p.id).collect()
             }
+            Some(a) if a.folder => {
+                // each photo once, in id order
+                let held: std::collections::BTreeSet<PhotoId> = self.folder_collections(a.id).iter().flat_map(|c| self.album_photos(*c)).collect();
+                held.into_iter().collect()
+            }
             Some(a) => a.photos.clone(),
             None => Vec::new(),
         }
@@ -749,6 +813,21 @@ impl Catalog {
             return Err(CatalogError::Invalid("smart collection rules can't reference another smart collection".into()));
         }
         Ok(())
+    }
+
+    /// Tell the catalog which photos have a smart preview on disk (the engine lists them: the catalog never
+    /// reads files). Changes what the Has Smart Preview rule matches, so it counts as a change for what is
+    /// keyed by [`Catalog::revision`].
+    pub fn set_smart_previews(&mut self, ids: std::collections::HashSet<PhotoId>) {
+        if *self.smart_previews.0 != ids {
+            self.smart_previews = SmartPreviewSet(Arc::new(ids));
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Whether `id` is among the photos last given to [`Catalog::set_smart_previews`].
+    pub fn has_smart_preview(&self, id: PhotoId) -> bool {
+        self.smart_previews.0.contains(&id)
     }
 
     /// The name of a colour label: its custom name, else the colour (`Red`).
@@ -944,7 +1023,7 @@ impl Catalog {
             _ => None,
         }
         .filter(|_| self.follows_contents());
-        let albums = matches!(op, Op::AddAlbum { .. } | Op::RemoveAlbum { .. } | Op::SetAlbumRules { .. });
+        let albums = matches!(op, Op::AddAlbum { .. } | Op::RemoveAlbum { .. } | Op::MoveAlbum { .. } | Op::SetAlbumRules { .. });
         let before = photo.and_then(|id| self.content_of(id));
         let inv = self.apply_op(op)?;
         if let Some(id) = photo {
@@ -1949,6 +2028,8 @@ mod tests_custom_order;
 mod tests_folder_index;
 #[cfg(test)]
 mod tests_folder_records;
+#[cfg(test)]
+mod tests_folder_union;
 #[cfg(test)]
 mod tests_folders;
 #[cfg(test)]

@@ -96,7 +96,7 @@ fn an_update_keeps_the_version_it_replaces_and_going_back_restores_it() {
 
     let back = m.rollback(ID).unwrap();
     assert_eq!(back.plugin.manifest().version, "1.0.0");
-    assert_eq!(back.log.back().map(String::as_str), Some("rolled back from 1.1.0 to 1.0.0"), "{:?}", back.log);
+    assert_eq!(back.log.back().map(|l| l.text.as_str()), Some("rolled back from 1.1.0 to 1.0.0"), "{:?}", back.log);
     assert_eq!(back.effective(), Permissions { catalog: true, ..Default::default() }, "the grant as it was, never more");
     assert_eq!(values(&mut m), json!({"a": "A", "b": "B"}), "its settings as they were before the update");
     let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("settings").join(format!("{ID}.json"))).unwrap()).unwrap();
@@ -163,7 +163,7 @@ fn going_back_keeps_programs_only_from_the_plugins_page() {
             assert_eq!(programs_of(&m), 1, "from the page: kept");
         } else {
             assert_eq!(programs_of(&m), 0, "from a command: dropped");
-            assert!(m.get(ID).unwrap().log.iter().any(|l| l.contains("code is different")), "and the log says why");
+            assert!(m.get(ID).unwrap().log.iter().any(|l| l.text.contains("code is different")), "and the log says why");
         }
         assert!(m.get(ID).unwrap().effective().catalog, "the other permissions stay");
     }

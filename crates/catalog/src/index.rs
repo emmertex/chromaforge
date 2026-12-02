@@ -24,6 +24,9 @@ pub(crate) struct Indexes {
     stacks: OnceLock<Option<HashMap<PhotoId, StackId>>>,
     /// Album → its photos (regular albums; a smart album's list is empty).
     albums: OnceLock<HashMap<AlbumId, HashSet<PhotoId>>>,
+    /// Collection set → the collections inside it, at any depth ([`Catalog::folder_collections`]);
+    /// dropped by any op that adds, removes or moves an album, or changes rules.
+    pub(crate) folder_collections: OnceLock<HashMap<AlbumId, Vec<AlbumId>>>,
     /// Folder ([`photo_folder_index_key`], lower-cased) → the photos whose file is directly in it,
     /// whatever their state (library, Recently Deleted, browsed in Local). Demo photos have none.
     folders: OnceLock<HashMap<String, HashSet<PhotoId>>>,
@@ -213,6 +216,7 @@ impl Indexes {
     /// An album came, went or got other rules: whether a smart album asks about contents is asked again.
     pub(crate) fn albums_changed(&mut self) {
         self.contents_asked = OnceLock::new();
+        self.folder_collections = OnceLock::new();
     }
 }
 

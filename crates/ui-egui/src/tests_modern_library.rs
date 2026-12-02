@@ -91,6 +91,48 @@ fn memories_are_available_from_view_and_the_modern_date_controls_step_days() {
     assert!(has(&h, "button:memoriesPrevious") && has(&h, "memories:date") && has(&h, "button:memoriesNext") && has(&h, "button:memoriesSlideshow"));
     assert_eq!(ask(&mut h, "ui.clickWidget", json!({"id": "button:memoriesNext"}))["ok"], true);
     assert_eq!(h.app.session.memories_day(), "10-01");
+
+    // from Develop, the command shows the Library's grid
+    exec(&mut h, "library.source", json!({"kind": "all"}));
+    let first = h.app.session.visible_cloned()[0].0;
+    exec(&mut h, "library.select", json!({"ids": [first]}));
+    exec(&mut h, "module.develop", json!({}));
+    assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop);
+    crate::menubar::run_item(&mut h.app, "library.memories", json!({"day": "09-30"})).unwrap();
+    assert_eq!(h.app.ui.module, crate::module::ModuleId::Library);
+    assert!(h.app.ui.view.is_grid(), "{:?}", h.app.ui.view);
+    assert_eq!(h.app.session.memories_day(), "09-30");
+}
+
+/// On This Day's controls are a row of the grid, under its header, in Classic as in Modern: they
+/// cover neither the title nor the count, and step the day.
+#[test]
+fn the_memories_controls_are_a_row_under_the_header_in_every_layout() {
+    for modern in [false, true] {
+        let mut h = library();
+        exec(&mut h, "view.modernLayout", json!({"on": modern}));
+        exec(&mut h, "library.memories", json!({"day": "12-31"}));
+        ask(&mut h, "ui.widgets", json!({}));
+        let r = |h: &Headless, id: &str| {
+            h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} (modern {modern})"))
+        };
+        let (bar, title, count) = (r(&h, "memories:bar"), r(&h, "grid:title"), r(&h, "grid:count"));
+        for what in [title, count] {
+            assert!(bar.top() >= what.bottom() - 0.5, "modern {modern}: the bar {bar:?} starts under the header {:?} {count:?}", what);
+        }
+        assert!(bar.bottom() <= h.size.y + 0.5 && bar.left() >= 0.0 && bar.right() <= h.size.x + 0.5, "modern {modern}: {bar:?}");
+        for id in ["button:memoriesPrevious", "memories:date", "button:memoriesNext", "button:memoriesSlideshow"] {
+            assert!(bar.contains_rect(r(&h, id)), "modern {modern}: {id} sits in the bar");
+        }
+        // focusing the day field and leaving it as it is changes nothing
+        ask(&mut h, "ui.clickWidget", json!({"id": "memories:date"}));
+        ask(&mut h, "ui.clickWidget", json!({"id": "memories:bar"}));
+        assert_eq!(h.app.session.memories_day(), "12-31", "modern {modern}");
+        ask(&mut h, "ui.clickWidget", json!({"id": "button:memoriesNext"}));
+        assert_eq!(h.app.session.memories_day(), "01-01", "modern {modern}: over the year's end");
+        assert_eq!(exec(&mut h, "library.source", json!({"kind": "all"}))["ok"], true);
+        assert!(!has(&h, "memories:bar"), "modern {modern}: gone with the source");
+    }
 }
 
 #[test]

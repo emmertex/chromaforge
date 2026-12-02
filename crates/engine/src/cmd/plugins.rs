@@ -135,6 +135,22 @@ fn engine_ids(params: &Value) -> std::result::Result<Value, String> {
     Ok(p)
 }
 
+/// `metadata.setStandard`'s params as `photo.setMeta` takes them: ids as numbers, only the standard fields.
+pub(super) fn standard_params(params: &Value) -> std::result::Result<Value, String> {
+    let params = &engine_ids(params)?;
+    let ids = params.get("ids").and_then(Value::as_array).filter(|a| !a.is_empty()).ok_or("metadata.setStandard needs `ids`")?;
+    let mut p = serde_json::Map::new();
+    p.insert("ids".into(), Value::Array(ids.clone()));
+    for (k, v) in params.as_object().into_iter().flatten() {
+        if STANDARD_FIELDS.contains(&k.as_str()) {
+            p.insert(k.clone(), v.clone());
+        } else if k != "ids" {
+            return Err(format!("metadata.setStandard: `{k}` is not a standard field"));
+        }
+    }
+    Ok(Value::Object(p))
+}
+
 impl HostApi for SessionHost<'_> {
     fn catalog(&mut self, method: &str, params: &Value) -> std::result::Result<Value, String> {
         // lcc-plugins only forwards the read-only methods; check again: this is the boundary
@@ -146,18 +162,8 @@ impl HostApi for SessionHost<'_> {
     }
 
     fn set_metadata(&mut self, params: &Value) -> std::result::Result<Value, String> {
-        let params = &engine_ids(params)?;
-        let ids = params.get("ids").and_then(Value::as_array).filter(|a| !a.is_empty()).ok_or("metadata.setStandard needs `ids`")?;
-        let mut p = serde_json::Map::new();
-        p.insert("ids".into(), Value::Array(ids.clone()));
-        for (k, v) in params.as_object().into_iter().flatten() {
-            if STANDARD_FIELDS.contains(&k.as_str()) {
-                p.insert(k.clone(), v.clone());
-            } else if k != "ids" {
-                return Err(format!("metadata.setStandard: `{k}` is not a standard field"));
-            }
-        }
-        self.0.execute("photo.setMeta", &Value::Object(p)).map_err(|e| e.to_string())
+        let p = standard_params(params)?;
+        self.0.execute("photo.setMeta", &p).map_err(|e| e.to_string())
     }
 
     fn library_add(&mut self, params: &Value) -> std::result::Result<Value, String> {
@@ -422,7 +428,7 @@ pub(crate) fn install_module(
     let lib = s.plugin_library.clone();
     let r = with_library(&lib, |m| {
         let plugin = m.load(bytes).map_err(|e| plugin_err(cmd, e))?;
-        if let Some(e) = filter_has_id(plugin.id()) {
+        if let Some(e) = filter_has_id(m, plugin.id()) {
             return Err(bad(cmd, e));
         }
         check(Loaded::Plugin(m, &plugin)).map_err(|e| bad(cmd, e))?;
@@ -556,10 +562,20 @@ fn plugin_has_id(m: &Manager, id: &str) -> Option<String> {
     Some(format!("{id:?} is the id of the installed plug-in \"{name}\"; a pixel filter can't share it (remove the plug-in first)"))
 }
 
-/// [`plugin_has_id`] the other way round: why a plug-in with `id` can't be installed.
-fn filter_has_id(id: &str) -> Option<String> {
-    let f = crate::filter_plugins::registry().get(id)?;
-    Some(format!("{id:?} is the id of the installed pixel filter \"{}\"; a plug-in can't share it (remove the filter first)", f.manifest().name))
+/// [`plugin_has_id`] the other way round: why a plug-in with `id` can't be installed. A filter
+/// with its id is installed, or a filter module (one the registry refused too) is the file the
+/// plug-in would be written to, `<id>.wasm`. A refused module with the id elsewhere in the folder
+/// stays: it holds no id and nothing is written over it.
+fn filter_has_id(m: &Manager, id: &str) -> Option<String> {
+    if let Some(f) = crate::filter_plugins::registry().get(id) {
+        return Some(format!(
+            "{id:?} is the id of the installed pixel filter \"{}\"; a plug-in can't share it (remove the filter first)",
+            f.manifest().name
+        ));
+    }
+    let file = m.dir()?.join(format!("{id}.wasm"));
+    (crate::filter_plugins::filter_file_cached(&file) != crate::filter_plugins::FilterFile::No)
+        .then(|| format!("{} is a pixel filter module; installing the plug-in {id:?} would replace it (remove the filter first)", file.display()))
 }
 
 /// Filter `f` is older than the installed filter with its id: the error installing it without
@@ -625,7 +641,7 @@ fn inspect_file(_: &mut Session, p: &Value) -> Result<Value> {
             })
             .or_else(|| m.unloaded(id).map(|(version, grant)| json!({"version": version, "granted": grant, "loaded": false})));
         let (missing, version_error, downgrade) = m.install_check(&plugin_manifest);
-        let conflict = filter_has_id(id);
+        let conflict = filter_has_id(m, id);
         let (unknown, dropped) = (&plugin_manifest.unknown_fields, &plugin_manifest.dropped);
         // who signed it, and whether that's the key pinned for the installed plug-in
         let pin = m.pin(id);
@@ -658,10 +674,23 @@ fn uninstall(s: &mut Session, p: &Value) -> Result<Value> {
         return uninstall_file(s, file, keep_data);
     }
     let id = id_param(p, C)?;
+    let lib = s.plugin_library.clone();
+    // a filter and a plug-in with one id (copied into the folder): by id, which would it be? neither
+    if let Some(filter) = crate::filter_plugins::registry().get(id) {
+        let plugin_file = with_library(&lib, |m| Ok(plugin_has_id(m, id).map(|_| plugin_file(m, id))))?;
+        if let Some(plugin_file) = plugin_file {
+            let filter_file = filter.source().map_or_else(|| "(no file)".to_string(), str::to_string);
+            return Err(bad(
+                C,
+                format!(
+                    "{id:?} is the id of both the pixel filter {filter_file} and the plug-in {plugin_file}; nothing was removed. Remove one by its file: plugin.uninstall {{file}}"
+                ),
+            ));
+        }
+    }
     if crate::filter_plugins::uninstall(id).map_err(|e| bad(C, e))? {
         return Ok(Value::Null);
     }
-    let lib = s.plugin_library.clone();
     let filter_files = crate::filter_plugins::sources();
     with_library(&lib, |m| {
         // a pixel filter's module fails to load here too: it's only removed through the filter registry
@@ -682,12 +711,22 @@ fn uninstall(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// `plugin.uninstall {file}`: a module that didn't load. Another module with its id loaded (or
-/// stands in for it): only this file goes. Otherwise it is the plug-in's only module, and the
-/// plug-in is removed as by its id, data and all.
+/// The module file of plug-in `id`, as a message names it.
+fn plugin_file(m: &Manager, id: &str) -> String {
+    let loaded = m.get(id).and_then(|i| i.path().map(|p| p.display().to_string()));
+    loaded.or_else(|| m.failed.iter().find(|f| f.id == id).map(|f| f.file.clone())).unwrap_or_else(|| format!("{id}.wasm"))
+}
+
+/// `plugin.uninstall {file}`: a pixel filter's file removes that filter. Otherwise a module that
+/// didn't load: another module with its id loaded (or stands in for it): only this file goes.
+/// Otherwise it is the plug-in's only module, and the plug-in is removed as by its id, data and all.
 fn uninstall_file(s: &mut Session, file: &str, keep_data: bool) -> Result<Value> {
     const C: &str = "plugin.uninstall";
     let lib = s.plugin_library.clone();
+    if let Some(f) = crate::filter_plugins::registry().list().iter().find(|f| f.source() == Some(file)) {
+        crate::filter_plugins::uninstall(f.id()).map_err(|e| bad(C, e))?;
+        return Ok(Value::Null);
+    }
     with_library(&lib, |m| {
         let Some(row) = m.failed.iter().find(|f| f.file == file).cloned() else {
             return Err(bad(C, format!("{file}: no module that didn't load is listed with this file")));
@@ -758,7 +797,9 @@ fn set_grant(_: &mut Session, p: &Value) -> Result<Value> {
 fn log(_: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.log";
     let id = id_param(p, C)?;
-    with_manager(|m| m.get(id).map(|i| json!(i.log)).ok_or_else(|| bad(C, format!("no plug-in {id:?} is installed"))))
+    with_manager(|m| {
+        m.get(id).map(|i| json!(i.log.iter().map(|l| l.json()).collect::<Vec<_>>())).ok_or_else(|| bad(C, format!("no plug-in {id:?} is installed")))
+    })
 }
 
 fn picture(_: &mut Session, p: &Value) -> Result<Value> {
@@ -1469,6 +1510,8 @@ pub(super) enum Relayed {
     LibraryAdd,
     /// `library.remove`.
     LibraryRemove,
+    /// A job's held writes, to apply as one undo step ([`super::plugin_held`]).
+    ApplyHeld(super::plugin_held::Handoff),
     /// `photo.pixels`: `{photo, longEdge}`, already checked. The session's thread only finds the
     /// source and leaves it here; the caller decodes it on its own thread.
     Pixels(std::sync::Arc<std::sync::Mutex<Option<super::plugin_develop::PixelsSource>>>),
@@ -1545,6 +1588,7 @@ impl HostRequest {
             Relayed::SetMetadata => host.set_metadata(&self.params),
             Relayed::LibraryAdd => host.library_add(&self.params),
             Relayed::LibraryRemove => host.library_remove(&self.params),
+            Relayed::ApplyHeld(slot) => super::plugin_held::apply_handoff(host.0, slot),
             Relayed::Pixels(slot) => relayed_pixels(host.0, &self.params, slot),
             Relayed::SetCrop => relayed_crop(&mut host, &self.params),
             Relayed::VirtualCopy => relayed_copy(&mut host, &self.params),
@@ -1943,7 +1987,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "plugin.grant", "Set Plug-in Permissions", [], None, "{id, grant}: replaces the grant with one that may repeat or leave out what is granted (revoking what it leaves out), never add to it: a permission, host, folder (or its write), program or wider program entry the plug-in doesn't have is an error and changes nothing. Only the user allows, when the plug-in asks or in the Plug-in Manager → granted", always, set_grant),
         cmd!(query "plugin.revoke", "Revoke Plug-in Permission", [], None, "{id, group: catalog|metadataWrite|libraryAdd|pixels|crop|virtualCopy|network|fs|programs, value?: the host, folder or program id (none: all of the group)}: takes back one permission; the plug-in may ask for it again → granted", always, revoke),
         cmd!(query "plugin.picture", "Plug-in Picture", [], None, "{id, picture?: header|icon (header), theme?: dark|light (dark)}: a plug-in's or pixel filter's own picture: its header for that interface theme, or its icon (the manifest's `header` and `icon`) → {svg: SVG text | null}", always, picture),
-        cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [lines]", always, log),
+        cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [{source, text}]", always, log),
         cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),
         cmd!(query "plugin.prepare", "Prepare Plug-in Command", [], None, "{plugin, command, ids?, source?: {kind: album|smartAlbum|folder|allPhotos|other, id?, name?, path?} (default: the Library source shown)}: asks a command with `prepare` how to run on ids / the selection (others: their dialog as declared) → {dialog: [field + value], error: why the plug-in's own options are missing | null} | {run: args} | {message}; runs nothing", always, prepare),
         cmd!(query "plugin.run", "Run Plug-in Command", [], None, "{plugin, command, args?: dialog values, ids?, source?: as plugin.prepare, wait?: a job runs to its end}: runs a plug-in menu command on ids / the selection, telling it the Library source it was started from (`source`, default: the one shown) → its result; args given are remembered for its dialog. A command with `prepare` is asked first: a message → {message, ran: false} and nothing runs; its own args are used when `args` is missing; args are checked against its dialog as prepared. A job (a command with `job`) runs on a worker with a row in the activity stack and returns at once → {job: its activity id (activity.list, activity.cancel), running: true, plugin, command}; with `wait: true` it runs here to its end → its result (a cancelled job is an error). Headless sessions answer a job's catalog reads only with `wait`", always, run),
@@ -2037,7 +2081,7 @@ pub(crate) mod tests {
     }
 
     /// An export hook plug-in `id` that answers `{seen: true}` (no catalog access).
-    fn hook_module(id: &str) -> Vec<u8> {
+    pub(crate) fn hook_module(id: &str) -> Vec<u8> {
         let manifest =
             format!(r#"{{"id":"{id}","name":"Hook","version":"1.0.0","hooks":{{"export":true}},"exportDestinations":[{{"id":"d","name":"D"}}]}}"#);
         let reply = r#"{"ok":{"seen":true}}"#;
@@ -2378,7 +2422,7 @@ pub(crate) mod tests {
             let r = s.execute("plugin.install", &json!({"path": v11.path(), "allowDowngrade": true})).unwrap();
             assert_eq!(r["version"], "1.1.0");
             let log = s.execute("plugin.log", &json!({"id": "test.ver"})).unwrap();
-            assert!(log.as_array().unwrap().iter().any(|l| l == "downgraded from 1.2.0 to 1.1.0"), "{log}");
+            assert!(log.as_array().unwrap().iter().any(|l| l["text"] == "downgraded from 1.2.0 to 1.1.0" && l["source"] == "host"), "{log}");
             s.execute("plugin.uninstall", &json!({"id": "test.ver"})).unwrap();
         }
         // The install dialog learns whether a file is exactly what is installed (`installed.same`):
@@ -2479,6 +2523,70 @@ pub(crate) mod tests {
             assert!(r.unwrap_err().to_string().contains("pixel filter"));
             assert!(kept, "the filter's row is untouched");
         }
+    }
+
+    #[test]
+    fn a_filter_and_a_plugin_sharing_an_id_are_removed_only_by_their_files() {
+        let _turn = turn();
+        let mut s = Session::with_demo();
+        let dir = lcc_testkit::TempDir::new("lcc-engine-id-clash");
+        let (filter_file, plugin_file) = (dir.join("a.wasm"), dir.join("b.wasm"));
+        let bytes = crate::tests_plugin_filters::invert_module("test.clash");
+        std::fs::write(&filter_file, &bytes).unwrap();
+        std::fs::write(&plugin_file, b"a plug-in that didn't load").unwrap();
+        let filter = lcc_filters::Filter::load(&bytes, lcc_filters::Limits::default()).unwrap().with_source(filter_file.display().to_string());
+        crate::filter_plugins::registry().install(filter);
+        let row = lcc_plugins::Failed {
+            file: plugin_file.display().to_string(),
+            error: "didn't load".into(),
+            missing: vec![],
+            id: "test.clash".into(),
+            path: Some(plugin_file.clone()),
+        };
+        manager().get_or_insert_with(Manager::in_memory).failed.push(row);
+
+        // by id: which one? neither goes, and the error names both files and `file`
+        let e = s.execute("plugin.uninstall", &json!({"id": "test.clash"})).unwrap_err().to_string();
+        let (still_filter, still_row) =
+            (crate::filter_plugins::registry().get("test.clash").is_some(), manager().as_ref().unwrap().failed.iter().any(|f| f.id == "test.clash"));
+        let (a, b) = (filter_file.display().to_string(), plugin_file.display().to_string());
+        let kept = (filter_file.exists(), plugin_file.exists());
+        // each by its file
+        let by_plugin = s.execute("plugin.uninstall", &json!({"file": b}));
+        let after_plugin = (crate::filter_plugins::registry().get("test.clash").is_some(), filter_file.exists(), plugin_file.exists());
+        let by_filter = s.execute("plugin.uninstall", &json!({"file": a}));
+        let after_filter = (crate::filter_plugins::registry().get("test.clash").is_some(), filter_file.exists());
+        manager().as_mut().unwrap().failed.retain(|f| f.id != "test.clash");
+        crate::filter_plugins::registry().remove("test.clash");
+
+        assert!(e.contains(&a) && e.contains(&b) && e.contains("file"), "{e}");
+        assert!(still_filter && still_row && kept == (true, true), "nothing was removed");
+        by_plugin.unwrap();
+        assert_eq!(after_plugin, (true, true, false), "the plug-in's file went, the filter stayed");
+        by_filter.unwrap();
+        assert_eq!(after_filter, (false, false), "then the filter by its file");
+    }
+
+    #[test]
+    fn a_plugin_is_not_installed_over_a_filter_module_in_its_file() {
+        let _turn = turn();
+        let mut s = Session::with_demo();
+        let dir = lcc_testkit::TempDir::new("lcc-engine-id-clash-file");
+        // a pixel filter copied in under the file name the plug-in would be written to; the manager
+        // opened on the folder (the filter registry has none of it: it wasn't loaded from there)
+        let filter_bytes = crate::tests_plugin_filters::invert_module("test.clashfile.filter");
+        std::fs::write(dir.join("test.clashfile.plugin.wasm"), &filter_bytes).unwrap();
+        let before = manager().replace(Manager::open(&dir).unwrap());
+        let manifest = json!({"id": "test.clashfile.plugin", "name": "P", "version": "1.0.0"});
+        let module = module_file("clashfile", &manifest);
+        let r = s.execute("plugin.install", &json!({"path": module.path()}));
+        let info = s.execute("plugin.inspectFile", &json!({"path": module.path()}));
+        let left = std::fs::read(dir.join("test.clashfile.plugin.wasm")).unwrap();
+        *manager() = before;
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("test.clashfile.plugin.wasm") && e.contains("pixel filter"), "{e}");
+        assert_eq!(left, filter_bytes, "the filter module is left as it was");
+        assert!(info.unwrap()["conflict"].is_string(), "the install dialog says so before");
     }
 
     /// A plug-in with `manifest` that answers every call with `reply`, written to `<name>.wasm` in a
@@ -2630,7 +2738,7 @@ pub(crate) mod tests {
         manager()
             .get_or_insert_with(Manager::in_memory)
             .get("test.prog")
-            .map_or(0, |p| p.log.iter().filter(|l| l.starts_with("program.end failed")).count())
+            .map_or(0, |p| p.log.iter().filter(|l| l.text.starts_with("program.end failed")).count())
     }
 
     /// A run: recorded start with its folder, a row in the activity stack, ✕ ends it without
@@ -2742,7 +2850,8 @@ pub(crate) mod tests {
         }
         let mut g = manager();
         let m = g.get_or_insert_with(Manager::in_memory);
-        let failed: Vec<String> = m.get("test.prog").unwrap().log.iter().filter(|l| l.starts_with("program.start failed")).cloned().collect();
+        let failed: Vec<String> =
+            m.get("test.prog").unwrap().log.iter().filter(|l| l.text.starts_with("program.start failed")).map(|l| l.text.clone()).collect();
         assert_eq!(failed.len(), 2, "each start fails, and the second isn't refused as already running: {failed:?}");
         assert!(failed[0].contains("exited at once"), "{failed:?}");
         assert!(s.activity.list().iter().all(|t| t.kind != "pluginProgram"), "no row");
@@ -2861,7 +2970,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .log
                 .iter()
-                .filter(|l| l.starts_with("program.start failed") && l.contains("start the program from a command"))
+                .filter(|l| l.text.starts_with("program.start failed") && l.text.contains("start the program from a command"))
                 .count();
             assert_eq!(refused, 5, "each hook's start is refused: {:?}", m.get("test.prog").unwrap().log);
             m.uninstall("test.prog").unwrap();
