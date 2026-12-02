@@ -2104,6 +2104,8 @@ mod tests_follow;
 #[cfg(test)]
 mod tests_format_version;
 #[cfg(test)]
+mod tests_id_guards;
+#[cfg(test)]
 mod tests_index;
 #[cfg(test)]
 mod tests_journal;
