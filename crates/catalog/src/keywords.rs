@@ -1364,6 +1364,108 @@ mod tests {
         assert_eq!(tree_paths(&c.keyword_tree()), [("travel".to_string(), 1), ("travel|italy".to_string(), 1)]);
     }
 
+    /// `is_under` is "the keyword, or one of its levels below": a keyword that merely starts with the parent's letters
+    /// (`travelogue` for `travel`) is a sibling, whatever the case.
+    #[test]
+    fn a_keyword_that_only_starts_with_the_parents_letters_is_not_under_it() {
+        for (k, parent, under) in [
+            ("travel", "travel", true),
+            ("travel|italy", "travel", true),
+            ("travel|italy|rome", "travel", true),
+            ("Travel|Italy", "travel", true),
+            ("TRAVEL|ITALY", "tRaVeL", true),
+            ("travel|italy|rome", "travel|italy", true),
+            ("travelogue", "travel", false),
+            ("travelogue|italy", "travel", false),
+            ("travel2", "travel", false),
+            ("travel-italy", "travel", false),
+            ("Travelogue", "travel", false),
+            ("travel|italy", "travel|ita", false),
+            ("travel|italy", "travel|italy|rome", false),
+            ("travel", "travel|italy", false),
+            ("trave", "travel", false),
+        ] {
+            assert_eq!(is_under(k, parent), under, "{k:?} under {parent:?}");
+        }
+        let from = ["cat".to_string(), "dog|pup".to_string()];
+        assert_eq!(closest("catalog", &from), None, "a sibling is not the closest parent");
+        assert_eq!(closest("cat|tiger", &from).map(String::as_str), Some("cat"));
+        assert_eq!(closest("dog|pupil", &from), None);
+    }
+
+    /// Every command that acts on "the keyword and what is below it" leaves a keyword that only starts with its letters
+    /// alone: the keyword (and its levels, any case) is taken, `catalog` is not.
+    #[test]
+    fn keyword_commands_leave_a_sibling_that_starts_with_the_same_letters_alone() {
+        let fresh = || lib(&[&["cat", "beach"], &["Cat|tiger"], &["catalog"], &["catalog|index", "cat|lion"], &["cats"]]);
+        // delete
+        let (mut c, ids) = fresh();
+        let op = c.delete_keyword_ops("CAT").unwrap();
+        c.apply(op).unwrap();
+        assert_eq!(kws(&c, ids[0]), ["beach"]);
+        assert!(kws(&c, ids[1]).is_empty());
+        assert_eq!(kws(&c, ids[2]), ["catalog"], "delete: catalog stays");
+        assert_eq!(kws(&c, ids[3]), ["catalog|index"], "delete: catalog|index stays, cat|lion goes");
+        assert_eq!(kws(&c, ids[4]), ["cats"], "delete: cats stays");
+        let (mut c, ids) = fresh();
+        let op = c.delete_keywords_ops(&["cat".to_string()]).unwrap();
+        c.apply(op).unwrap();
+        assert_eq!((kws(&c, ids[2]), kws(&c, ids[3]), kws(&c, ids[4])), (vec!["catalog".into()], vec!["catalog|index".into()], vec!["cats".into()]));
+        assert!(kws(&c, ids[1]).is_empty(), "delete several: the levels below go");
+        // rename: only the keyword and its levels, and `cat` may become `catalog` (not "below itself")
+        let (mut c, ids) = fresh();
+        let op = c.rename_keyword_ops("cat", "dog").unwrap();
+        c.apply(op).unwrap();
+        assert_eq!(kws(&c, ids[0]), ["dog", "beach"]);
+        assert_eq!(kws(&c, ids[1]), ["dog|tiger"]);
+        assert_eq!(
+            (kws(&c, ids[2]), kws(&c, ids[3]), kws(&c, ids[4])),
+            (vec!["catalog".into()], vec!["catalog|index".into(), "dog|lion".into()], vec!["cats".into()])
+        );
+        let (mut c, ids) = fresh();
+        let op = c.rename_keyword_ops("cat", "catalog").expect("a longer name that starts with the old one is not below it");
+        c.apply(op).unwrap();
+        assert_eq!(kws(&c, ids[1]), ["catalog|tiger"]);
+        assert_eq!(kws(&c, ids[4]), ["cats"]);
+        // merge: into a keyword that starts with the same letters
+        let (mut c, ids) = fresh();
+        let op = c.merge_keywords_ops(&["cat".to_string()], "catalog").expect("catalog is not below cat");
+        c.apply(op).unwrap();
+        assert_eq!(kws(&c, ids[0]), ["catalog", "beach"]);
+        assert_eq!(kws(&c, ids[1]), ["catalog|tiger"]);
+        assert_eq!(kws(&c, ids[4]), ["cats"], "merge: cats is not cat's child");
+        assert!(c.merge_keywords_ops(&["cat".to_string()], "cat|tiger").is_err(), "a real child is refused");
+        // move: `cat` inside `catalog`, and `catalog` is not inside itself
+        let (c, _) = fresh();
+        assert!(c.move_keyword_ops("cat", Some("catalog"), false).is_ok(), "cat can go inside catalog");
+        assert!(c.move_keyword_ops("cat", Some("cat|tiger"), false).is_err(), "not inside its own child");
+        // purge: `cat` is used by cat|lion and Cat|tiger, `ca` by nothing (catalog is not below it)
+        let (mut c, _) = lib(&[&["catalog|index"]]);
+        for path in ["cat", "catalog", "catalog|index"] {
+            c.apply(Op::SetKeyword { path: path.into(), info: Some(KeywordInfo::default()) }).unwrap();
+        }
+        let op = c.purge_unused_keywords_ops();
+        c.apply(op).unwrap();
+        assert_eq!(listed(&c).iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["catalog", "catalog|index"], "cat has no photo below it");
+    }
+
+    /// The filter bar's keyword (one, or a list) finds photos with the keyword or a level below it, and not a keyword
+    /// that starts with the same letters.
+    #[test]
+    fn the_keyword_filter_does_not_take_a_keyword_that_starts_with_the_same_letters() {
+        let (c, ids) = lib(&[&["cat"], &["Cat|tiger"], &["catalog"], &["cats", "dog"], &["catalog|index"]]);
+        let sort = crate::Sort::default();
+        let one = Filter { keyword: Some("cat".into()), ..Default::default() };
+        assert_eq!(c.query(&one, &sort), vec![ids[0], ids[1]]);
+        let list = Filter { keywords: vec!["cat".into()], ..Default::default() };
+        assert_eq!(c.query(&list, &sort), vec![ids[0], ids[1]]);
+        let either = Filter { keywords: vec!["cat".into(), "dog".into()], ..Default::default() };
+        assert_eq!(c.query(&either, &sort), vec![ids[0], ids[1], ids[3]]);
+        let both = Filter { keywords: vec!["cat".into(), "catalog".into()], keyword_op: crate::MatchOp::All, ..Default::default() };
+        assert!(c.query(&both, &sort).is_empty(), "no photo has both");
+        assert_eq!(c.count(&Filter { keyword: Some("catalog".into()), ..Default::default() }), 2);
+    }
+
     /// Renaming matches names whatever their case, also where a letter's case changes its length
     /// (ẞ is three bytes, ß two): the levels below are kept whole, never cut mid-letter.
     #[test]
