@@ -2398,6 +2398,43 @@ fn navigator_panel_presets_and_click_to_pan() {
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "navigator:image"));
 }
 
+/// A collection set's context menu duplicates it with what is inside (a set is not a source, so none is shown), and one undo removes it.
+#[test]
+fn duplicating_a_collection_set_from_its_menu_copies_it_and_undoes_in_one_step() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
+    let set = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026").unwrap().id;
+    let inside = h.app.session.catalog.album_children(Some(set)).len();
+    assert!(inside > 0);
+    let before = h.app.session.catalog.albums().count();
+    right_click(&mut h, &format!("source:folder:{}", set.0));
+    click(&mut h, &format!("albumDuplicate:{}", set.0));
+    let copy = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026 copy").expect("the copy is beside the set").id;
+    assert_eq!(h.app.session.catalog.album_children(Some(copy)).len(), inside, "everything inside is copied");
+    assert!(!h.app.ui.status.contains("no such collection"), "a set can't be shown as a source, so none is asked for: {}", h.app.ui.status);
+    assert!(!popup_open(&h));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.catalog.albums().count(), before, "one undo removes the whole copy");
+    assert!(h.app.session.catalog.album(copy).is_none());
+}
+
+/// A smart collection's context menu duplicates it with the same rules and shows the copy.
+#[test]
+fn duplicating_a_smart_collection_from_its_menu_shows_the_copy() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
+    let set = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026").unwrap().id;
+    let smart = h.app.run("album.createSmart", json!({"name": "Fives", "parent": set.0, "rules": {"rating": 5}})).unwrap()["id"].as_u64().unwrap();
+    h.step();
+    h.step();
+    right_click(&mut h, &format!("source:album:{smart}"));
+    click(&mut h, &format!("albumDuplicate:{smart}"));
+    let copy = h.app.session.catalog.albums().find(|a| a.name == "Fives copy").expect("the copy is beside the original");
+    assert_eq!(copy.smart, h.app.session.catalog.album(lcc_catalog::AlbumId(smart)).unwrap().smart, "same rules");
+    assert_eq!(copy.parent, Some(set));
+    assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(copy.id), "the copy is shown");
+}
+
 /// Issue #501: use the actual context-menu button on the populated demo folder.
 #[test]
 fn deleting_a_populated_album_folder_from_its_menu_is_undoable() {

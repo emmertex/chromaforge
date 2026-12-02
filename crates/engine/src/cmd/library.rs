@@ -586,7 +586,7 @@ fn step(s: &mut Session, d: isize) -> Result<Value> {
 }
 
 /// ↑ / ↓ (`library.up` / `library.down`): a step with no photo active takes the view's last photo for a downward step
-/// and its first for an upward one (F-66C0), whatever the row distance.
+/// and its first for an upward one, whatever the row distance.
 fn step_vertical(s: &mut Session, d: isize) -> Result<Value> {
     step_from(s, d, false, d > 0)
 }
@@ -1565,7 +1565,7 @@ pub fn specs() -> Vec<CommandSpec> {
             select_by
         ),
         cmd!("library.selectNone", "Deselect All", ["Edit"], Some("Cmd+Shift+A"), "{}", always, |s, _| {
-            // nothing selected and no active photo: the arrows then start again from the view's ends (F-66C0)
+            // nothing selected and no active photo: the arrows then start again from the view's ends
             s.end_interaction()?;
             s.selection = Selection::default();
             s.all_selected = None;
@@ -2273,34 +2273,33 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Collection",
             [],
             None,
-            "{id, name?}: a new regular album beside it with the same photos and Custom Order (a second order of the same photos) → {id}",
+            "{id, name?}: a copy beside the original: a regular collection (same photos and Custom Order), a smart collection (same rules) or a collection set (everything inside it, same order and nesting, as one undo step; saved creations are not copied) → {id, skipped} (skipped: creations left out of a set copy)",
             always,
             |s, p| {
                 const C: &str = "album.duplicate";
                 let id = p.get("id").and_then(Value::as_u64).map(AlbumId).ok_or_else(|| bad(C, "missing `id`"))?;
                 let a = s.catalog.album(id).cloned().ok_or_else(|| bad(C, format!("no collection {}", id.0)))?;
-                if a.folder || a.smart.is_some() || a.quick {
-                    return Err(bad(C, "only a regular collection can be duplicated"));
+                if a.quick {
+                    return Err(bad(C, "the Quick Collection can't be duplicated"));
+                }
+                if a.creation.is_some() {
+                    return Err(bad(C, "a saved creation can't be duplicated"));
                 }
                 let name =
                     str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| format!("{} copy", a.name));
-                let new = s.catalog.alloc_album_id();
-                let photo_order = s.catalog.album_photo_order(id);
-                let album = Album {
-                    id: new,
-                    name,
-                    parent: a.parent,
-                    folder: false,
-                    photos: a.photos.clone(),
-                    cover: a.cover,
-                    smart: None,
-                    quick: false,
-                    order: None,
-                    creation: None,
-                    photo_order,
+                let mut ops = Vec::new();
+                let mut skipped = 0usize;
+                let first = s.catalog.alloc_album_id();
+                let root = copy_album(&s.catalog, first, &a, a.parent, Some(name), 0, &mut ops, &mut skipped)?;
+                let label = if a.folder {
+                    "Duplicate Collection Set"
+                } else if a.smart.is_some() {
+                    "Duplicate Smart Collection"
+                } else {
+                    "Duplicate Collection"
                 };
-                s.commit("Duplicate Collection", Op::AddAlbum { album })?;
-                Ok(json!({"id": new.0}))
+                s.commit(label, if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } })?;
+                Ok(json!({"id": root.0, "skipped": skipped}))
             }
         ),
         cmd!(
@@ -3630,4 +3629,62 @@ pub(crate) fn tried_stamp(path: &str, size: u64) -> u64 {
         Some(t) => size ^ t.rotate_left(29).wrapping_mul(0x9e37_79b9_7f4a_7c15),
         None => size,
     }
+}
+
+/// How deep a collection set may nest and how many collections one copy may hold: a copy past either
+/// is refused whole, so nothing half-copied is left behind.
+const COPY_MAX_DEPTH: usize = 32;
+#[cfg(not(test))]
+const COPY_MAX_ALBUMS: usize = 20_000;
+/// Small under test, so the cap can be reached.
+#[cfg(test)]
+const COPY_MAX_ALBUMS: usize = 50;
+
+/// Pushes the `AddAlbum` ops that copy `src` under `parent` (a set's contents after it, parents first),
+/// numbering new ids up from `first`; returns the copy's id. Saved creations inside a set are left out
+/// and counted in `skipped`.
+fn copy_album(
+    c: &lcc_catalog::Catalog,
+    first: AlbumId,
+    src: &Album,
+    parent: Option<AlbumId>,
+    name: Option<String>,
+    depth: usize,
+    ops: &mut Vec<Op>,
+    skipped: &mut usize,
+) -> Result<AlbumId> {
+    if depth >= COPY_MAX_DEPTH {
+        return Err(bad("album.duplicate", format!("sets nested more than {COPY_MAX_DEPTH} deep can't be duplicated")));
+    }
+    if ops.len() >= COPY_MAX_ALBUMS {
+        return Err(bad("album.duplicate", format!("more than {COPY_MAX_ALBUMS} collections can't be duplicated at once")));
+    }
+    // the ops are not applied yet, so each new id is one past the last handed out
+    let new = AlbumId(first.0.checked_add(ops.len() as u64).ok_or_else(|| bad("album.duplicate", "collection id out of range"))?);
+    let photo_order = if src.folder || src.smart.is_some() { Vec::new() } else { c.album_photo_order(src.id) };
+    ops.push(Op::AddAlbum {
+        album: Album {
+            id: new,
+            name: name.unwrap_or_else(|| src.name.clone()),
+            parent,
+            folder: src.folder,
+            photos: src.photos.clone(),
+            cover: src.cover,
+            smart: src.smart.clone(),
+            quick: false,
+            order: if depth == 0 { None } else { src.order },
+            creation: None,
+            photo_order,
+        },
+    });
+    if src.folder {
+        for kid in c.album_children(Some(src.id)) {
+            if kid.creation.is_some() {
+                *skipped += 1;
+            } else {
+                copy_album(c, first, kid, Some(new), None, depth + 1, ops, skipped)?;
+            }
+        }
+    }
+    Ok(new)
 }

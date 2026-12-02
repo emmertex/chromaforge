@@ -912,6 +912,8 @@
   "Drop a .wasm file here to install it": "Eine .wasm-Datei hier ablegen, um sie zu installieren",
   "Drop to install the plug-in": "Ablegen, um das Zusatzmodul zu installieren",
   "Duplicate Collection": "Sammlung duplizieren",
+  "Duplicate Collection Set": "Sammlungsgruppe duplizieren",
+  "Duplicate Smart Collection": "Smart-Sammlung duplizieren",
   "Duplicates": "Duplikate",
   "Duration": "Dauer",
   "Duration (seconds)": "Dauer (Sekunden)",

@@ -1823,23 +1823,34 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
             });
             crate::widgets::register(ui.ctx(), "button:albumImport", menu.response.rect);
         }
-        if !a.folder
-            && !a.is_smart()
-            && !a.quick
-            && ui
-                .button(crate::i18n::tr("Duplicate Collection"))
-                .on_hover_text(crate::i18n::tr("Another collection with the same photos, to arrange in its own order"))
-                .clicked()
-        {
-            match app.run("album.duplicate", json!({"id": a.id.0})) {
-                Ok(r) => {
-                    if let Some(n) = r.field("id").as_u64() {
-                        let _ = app.run("library.source", json!({"kind": "album", "id": n}));
-                    }
-                }
-                Err(e) => app.toast_error(ui.ctx(), e),
+        if !a.quick {
+            let label = if a.folder {
+                "Duplicate Collection Set"
+            } else if a.is_smart() {
+                "Duplicate Smart Collection"
+            } else {
+                "Duplicate Collection"
+            };
+            let mut b = ui.button(crate::i18n::tr(label));
+            register(ui.ctx(), format!("albumDuplicate:{}", a.id.0), b.rect);
+            if label == "Duplicate Collection" {
+                b = b.on_hover_text(crate::i18n::tr("Another collection with the same photos, to arrange in its own order"));
             }
-            ui.close();
+            if b.clicked() {
+                match app.run("album.duplicate", json!({"id": a.id.0})) {
+                    Ok(r) => {
+                        // a set isn't a source of its own: only a collection is shown
+                        if let Some(n) = r.field("id").as_u64().filter(|_| !a.folder) {
+                            let _ = app.run("library.source", json!({"kind": "album", "id": n}));
+                        }
+                        if let Some(n) = r.field("skipped").as_u64().filter(|n| *n > 0) {
+                            app.toast(ui.ctx(), crate::i18n::tr_format!("Saved creations not copied: {n}", n = n));
+                        }
+                    }
+                    Err(e) => app.toast_error(ui.ctx(), e),
+                }
+                ui.close();
+            }
         }
         if !a.folder && !a.is_smart() {
             let is_target = app.session.target_album == Some(a.id) || (app.session.target_album.is_none() && a.quick);
