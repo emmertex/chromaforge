@@ -858,7 +858,7 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
         contact: p.meta.contact.clone(),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
-        rating: Some(p.rating.min(5) as i8),
+        rating: Some(file_rating(p.rating)),
         label: p.label.map(|l| cat.label_name(l)),
         // (never the file's modification time standing in for a capture time nobody stated)
         capture_time: p.captured_stated().and_then(lcc_meta::DateTime::parse_iso),
@@ -892,29 +892,30 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
     // the pixel-filter stack goes in its own namespace, not in `lc:settings`
     let filters: Vec<lcc_meta::XmpPluginFilter> = p.develop.plugin_filters.iter().map(crate::cmd::plugin_filters::to_xmp).collect();
     // (a lens picked from the lens database goes with the settings as `optics.lens`, issue #307)
+    // (`None`: the settings can't be written as JSON, so the packet carries no `lc:settings` rather than an empty one)
     let settings = if filters.is_empty() {
-        serde_json::to_string(&*p.develop).unwrap_or_default()
+        settings_json(&*p.develop)
     } else {
         let mut d = (*p.develop).clone();
         d.plugin_filters.clear();
-        serde_json::to_string(&d).unwrap_or_default()
+        settings_json(&d)
     };
     // portable: the flat-field map goes with the settings (another catalog reads it back); settings without one are
     // written exactly as before
-    let settings = match p.develop.optics.vignetting_calibration.as_ref().and_then(|id| cat.vignetting_map(id)) {
-        Some(r) => {
+    let settings = match (settings, p.develop.optics.vignetting_calibration.as_ref().and_then(|id| cat.vignetting_map(id))) {
+        (Some(settings), Some(r)) => {
             let mut v: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
             lcc_develop::embed_portable(&mut v, |_| Some(r.map.clone()));
-            serde_json::to_string(&v).unwrap_or(settings)
+            Some(serde_json::to_string(&v).unwrap_or(settings))
         }
-        None => settings,
+        (settings, _) => settings,
     };
     let flag = match p.flag {
         Flag::None => "none",
         Flag::Pick => "pick",
         Flag::Reject => "reject",
     };
-    let mut lc = vec![("settings", settings.as_str())];
+    let mut lc: Vec<(&str, &str)> = settings.as_deref().map(|j| ("settings", j)).into_iter().collect();
     if all {
         lc.push(("flag", flag));
     }
@@ -942,6 +943,20 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
     }
     let video: Vec<(&str, &str)> = video.iter().map(|(k, v)| (*k, v.as_str())).collect();
     lcc_meta::write_xmp_filters(&meta, &lc, &fields, &video, &filters)
+}
+
+/// `settings` as the JSON a sidecar's `lc:settings` carries. A value that can't be serialised (a map keyed by
+/// something other than a string, a failing `Serialize`) is logged and left out, not written as an empty string that
+/// reads back as "no settings" without a word.
+fn settings_json<T: Serialize + ?Sized>(settings: &T) -> Option<String> {
+    serde_json::to_string(settings).map_err(|e| log::warn!("the develop settings can't be written to the sidecar ({e}); it carries none")).ok()
+}
+
+/// A photo's star rating as a file stores it: 0 to 5 (a larger stored value is five, as the reader's `clamp(0, 5)`
+/// takes it; a bare `as i8` made 128 and up negative, which the reader takes for Reject). The one place that
+/// narrows a rating for a sidecar or an export.
+pub(crate) fn file_rating(rating: u8) -> i8 {
+    i8::try_from(rating.min(5)).unwrap_or(5)
 }
 
 /// The properties the app writes and owns in a sidecar: replaced on every save (removed when
@@ -2069,6 +2084,31 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// Settings that can't be written as JSON are left out of the packet (and logged), not written as an empty
+    /// string; ones that can, including a non-finite number (JSON has `null` for it), are written whole.
+    #[test]
+    fn settings_that_cant_be_serialised_are_left_out_not_written_empty() {
+        use std::collections::BTreeMap;
+        struct Failing;
+        impl serde::Serialize for Failing {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("refuses"))
+            }
+        }
+        // a map keyed by a pair has no JSON form
+        let pair_keys: BTreeMap<(u8, u8), u8> = BTreeMap::from([((1, 2), 3)]);
+        assert_eq!(super::settings_json(&Failing), None);
+        assert_eq!(super::settings_json(&pair_keys), None);
+        assert_eq!(super::settings_json(&BTreeMap::from([("a", 1)])).as_deref(), Some(r#"{"a":1}"#));
+        assert_eq!(super::settings_json(&[f64::NAN, f64::INFINITY, 1.5]).as_deref(), Some("[null,null,1.5]"));
+        assert_eq!(super::settings_json(&()).as_deref(), Some("null"));
+        // the photo's own settings are written, and the packet carries them
+        let p = photo();
+        let packet = super::sidecar_packet(&p, &lcc_catalog::Catalog::new());
+        assert!(packet.contains("<lc:settings>"), "{packet}");
+        assert!(matches!(super::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().develop, Some(DevelopPatch::Full(_))));
+    }
+
     /// Issue #2674: a WebP keeps its EXIF and XMP chunks after the image data, a TIFF's first IFD can follow its strips
     /// and a JPEG's Exif other long segments, so the orientation can be past the first [`super::ORIENTATION_SPAN`] of
     /// the file. Every file gives what the import gives reading it whole: Exif over XMP wherever each is, a WebP's last
