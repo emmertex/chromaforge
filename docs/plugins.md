@@ -584,11 +584,17 @@ looks two seconds apart find it with the same size and modification time, so a f
 copied in waits; empty files, hidden names (a leading `.`, as many programs name their partial
 files) and links are left out, and with `recursive` its subfolders are looked in too (32 levels
 deep). Files already there when the watch starts, or when it resumes at the next start, are not
-handed over; a file written again later is. A look lists at most 50,000 files.
+handed over; a file written again later is. Names that aren't UTF-8 are left out. A look lists at
+most 50,000 files: in a folder holding more, a look that stops short reports nothing (the plug-in's
+log says so once), so new files there may not be handed over. Each look runs on a thread of its
+own, so a folder on a share that stopped answering holds up nothing else.
 
 - **`{"hook": "watch", "watch", "path", "files": [{path, size}]}`** (SDK `req.watch_id()`,
   `req.path()`, `req.watched_files()`): the watch's id and folder, and up to 1,000 files (more come
-  in the next call), each lent to the call for reading. One call per watch runs at a time: files
+  in the next call), each lent to the call for reading. When the call is made the folder must
+  still be one the plug-in may read, where it leads now (else the call is not made), and only
+  regular files whose real place is still inside it are handed over, by that real place: a file
+  swapped for a link meanwhile is left out. One call per watch runs at a time: files
   that settle meanwhile wait for the next (up to 10,000 per watch; past that, new files are left
   out and the plug-in's log says how many). A failed call is logged in the plug-in's log; its files
   aren't offered again. Long work goes to the job handler with `job.spawn`.
@@ -598,10 +604,12 @@ handed over; a file written again later is. A look lists at most 50,000 files.
 - Each call shows a row in the activity stack while it runs ("Handling new files (Plug-in)",
   "Running a timer (Plug-in)", kind `pluginBackground`), and waits while the plug-in is busy (a
   slice of its queued work, another hook) for up to ten minutes. Its catalog requests are answered
-  by the window between frames, as a `program.end` hook's are; a session with no window (headless
+  by the window, which a call wakes when it is idle, as a `program.end` hook's are; a session with no window (headless
   CLI or MCP) runs no background work.
 - A folder that can't be read (a disk unplugged) is noted once in the plug-in's log and looked at
-  again every 10 seconds; when it is back, the log says so and watching goes on.
+  again every 10 seconds, and its watch is kept meanwhile; when it is back, the log says so and
+  watching goes on, files new since then handed over. A watched folder swapped for a link to
+  another is not looked in.
 
 SDK: `background::watch(id, folder, recursive, patterns)`, `background::stop_watch(id)`,
 `background::timer(id, every_seconds)` → the interval it runs at, `background::stop_timer(id)`,

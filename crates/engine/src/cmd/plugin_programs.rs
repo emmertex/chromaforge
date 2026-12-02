@@ -79,6 +79,29 @@ pub(super) fn answer_pending(s: &mut Session) {
     }
 }
 
+/// Wakes whatever answers relayed requests ([`set_waker`]).
+static WAKER: Mutex<Option<crate::availability::Waker>> = Mutex::new(None);
+
+/// What to call when a plug-in call on a worker relays a request, or a background hook starts:
+/// the app asks for a frame, so [`answer_requests`] runs even while its window is idle (a
+/// background hook fires with nobody at the window). Set once; later calls replace it.
+pub fn set_waker(wake: crate::availability::Waker) {
+    *WAKER.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
+}
+
+/// Whether [`set_waker`] has been called.
+pub fn has_waker() -> bool {
+    WAKER.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+}
+
+/// Calls the waker ([`set_waker`]), if any.
+pub(super) fn wake() {
+    let w = WAKER.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(w) = w {
+        w();
+    }
+}
+
 /// Whether something answers relayed requests in this process ([`answer_requests`] has run).
 pub(super) fn answered() -> bool {
     ANSWERED.load(Ordering::Relaxed)
@@ -366,6 +389,8 @@ impl BackgroundTo {
         let guard = self.activity.start("pluginBackground", label, Cancel::No);
         guard.name("plugin", plugin_name);
         HOOKS.fetch_add(1, Ordering::Relaxed);
+        // the window draws its row, and looks for the hook's requests from now on
+        wake();
         let r = self.deliver_now(plugin, event);
         HOOKS.fetch_sub(1, Ordering::Relaxed);
         drop(guard);
@@ -398,7 +423,10 @@ pub(crate) fn background_log(id: &str, line: &str) {
     super::plugins::plugin_log(id, line);
 }
 
-/// What should run in the background now ([`lcc_plugins::Manager::background_plan`]).
+/// What should run in the background now ([`lcc_plugins::Manager::background_plan`]): taken under
+/// the plug-in manager's lock, the folders checked after it is released (resolving a path on a
+/// share that stopped answering can take long; the UI's plug-in commands wait on that lock).
 pub(crate) fn background_plan() -> Vec<lcc_plugins::background::Planned> {
-    super::plugins::manager().as_ref().map(Manager::background_plan).unwrap_or_default()
+    let candidates = super::plugins::manager().as_ref().map(Manager::background_candidates).unwrap_or_default();
+    candidates.into_iter().filter_map(lcc_plugins::background::Candidate::checked).collect()
 }

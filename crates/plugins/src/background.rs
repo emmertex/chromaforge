@@ -21,11 +21,15 @@
 //! background work keeps going after the call, so it begins where the user chose it. Stopping and
 //! listing work in any call but a prepare step (which only reads; listing works there too).
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::permissions::Permissions;
 
 /// Shortest interval a timer runs at, in seconds: `everySeconds` below it is raised to it.
 pub const MIN_TIMER_SECONDS: u64 = 5;
@@ -175,6 +179,85 @@ pub struct Planned {
     pub plugin_name: String,
     pub watches: Vec<WatchSpec>,
     pub timers: Vec<TimerSpec>,
+}
+
+/// One plug-in's background work before its folders are checked ([`crate::Manager::background_candidates`]):
+/// taken under the manager's lock without touching the filesystem, checked after it is released
+/// ([`Candidate::checked`]), so a folder on a share that stopped answering holds nobody else up.
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    /// Its watches (the plug-in is enabled and declares the hook) and timers, unchecked.
+    pub planned: Planned,
+    /// What its calls may reach ([`crate::Installed::effective`]).
+    pub perms: Permissions,
+}
+
+impl Candidate {
+    /// [`Planned`] with only the watches whose folder the plug-in may read ([`may_watch`]); `None`
+    /// when nothing is left to run. Each answer is kept for `plugin.list` ([`shown_state`]).
+    pub fn checked(self) -> Option<Planned> {
+        let Candidate { mut planned, perms } = self;
+        let mut granted = Vec::new();
+        planned.watches.retain(|w| {
+            let ok = may_watch(&perms, &w.path);
+            granted.push((w.id.clone(), w.path.clone(), ok));
+            ok
+        });
+        {
+            let mut g = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+            g.retain(|(p, _, _), _| *p != planned.plugin);
+            for (id, path, ok) in granted {
+                g.insert((planned.plugin.clone(), id, path), ok);
+            }
+        }
+        (!planned.watches.is_empty() || !planned.timers.is_empty()).then_some(planned)
+    }
+}
+
+/// The last answer of [`Candidate::checked`] per `(plugin, watch, path)`.
+#[allow(clippy::type_complexity)]
+static SHOWN: Mutex<BTreeMap<(String, String, String), bool>> = Mutex::new(BTreeMap::new());
+
+/// Whether a plug-in with `perms` may watch folder `path`: inside one of its roots as written
+/// ([`lexically_granted`], so a drive or share that is away for now keeps its watch: the service
+/// tries it again), or where it leads now ([`Permissions::check_path`]). What a hook may read is
+/// checked again where the folder leads when it is called ([`crate::Manager::watch_call`]).
+pub fn may_watch(perms: &Permissions, path: &str) -> bool {
+    lexically_granted(perms, path) || perms.check_path(path, false, &[]).is_ok()
+}
+
+/// Whether `path` is inside one of `perms`' folders as both are written (Windows' `\\?\` prefix
+/// aside, letters in either case there), without looking at the filesystem.
+pub fn lexically_granted(perms: &Permissions, path: &str) -> bool {
+    let p = plain(path);
+    let p = Path::new(&p);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    perms.fs.iter().any(|r| {
+        let r = plain(&r.path);
+        let r = Path::new(&r);
+        r.is_absolute() && !r.components().any(|c| matches!(c, Component::ParentDir)) && p.starts_with(r)
+    })
+}
+
+/// `path` without Windows' verbatim prefix (`\\?\C:\x` → `C:\x`, `\\?\UNC\server\x` →
+/// `\\server\x`), lower-cased on Windows (its file names ignore case); as it is elsewhere.
+pub fn plain(path: &str) -> String {
+    let p =
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") { format!(r"\\{rest}") } else { path.strip_prefix(r"\\?\").unwrap_or(path).to_string() };
+    if cfg!(windows) { p.to_lowercase() } else { p }
+}
+
+/// How `plugin.list` shows watch `w` of plug-in `plugin`, given it may run otherwise: `active`
+/// when the plug-in's folders hold it as written, else what the service found when it last
+/// planned (no filesystem look here: `plugin.list` runs under the manager's lock).
+pub(crate) fn shown_state(plugin: &str, perms: &Permissions, w: &WatchSpec) -> &'static str {
+    if lexically_granted(perms, &w.path) {
+        return "active";
+    }
+    let g = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if g.get(&(plugin.to_string(), w.id.clone(), w.path.clone())).copied().unwrap_or(false) { "active" } else { "notGranted" }
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);

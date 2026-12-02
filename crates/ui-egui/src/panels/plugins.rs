@@ -787,7 +787,12 @@ pub fn export_hooks_running() -> bool {
 /// date and, when they finish, report how they went.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     poll_updates(app, ctx);
-    // a plug-in's program.end hook, or a job, asks for the catalog from its own thread
+    // a plug-in's program.end hook, a job or a background hook asks for the catalog from its own
+    // thread; it wakes the window to have it answered (a background hook fires while it is idle)
+    if !lcc_engine::cmd::plugin_programs::has_waker() {
+        let ctx = ctx.clone();
+        lcc_engine::cmd::plugin_programs::set_waker(std::sync::Arc::new(move || ctx.request_repaint()));
+    }
     lcc_engine::cmd::plugin_programs::answer_requests(&mut app.session);
     if lcc_engine::cmd::plugin_programs::hooks_running() || lcc_engine::cmd::plugin_jobs::running() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));

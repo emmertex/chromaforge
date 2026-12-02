@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -51,6 +52,9 @@ pub const POLL_UNWATCHED: Duration = Duration::from_secs(10);
 pub const MAX_SCAN_FILES: usize = 50_000;
 /// Most entries (files and folders) one look reads.
 pub const MAX_SCAN_ENTRIES: usize = 200_000;
+/// How long the service waits for a look it just started; one taking longer is taken at a later
+/// tick, so a folder that stopped answering holds up nothing else.
+pub const SCAN_WAIT: Duration = Duration::from_secs(1);
 /// Deepest subfolder a recursive watch looks in.
 pub const MAX_DEPTH: usize = 32;
 /// Most settled files one watch keeps waiting for its hook.
@@ -76,11 +80,25 @@ pub struct Due {
 /// A file's size and modification time: it settled when two looks agree.
 type Sig = (u64, Option<SystemTime>);
 
+/// One look at a folder: its files with their [`Sig`], and whether the look stopped at
+/// [`MAX_SCAN_FILES`] or [`MAX_SCAN_ENTRIES`] (the listing is then not the whole folder).
+struct Listing {
+    files: Vec<(PathBuf, Sig)>,
+    truncated: bool,
+}
+
 /// The regular files below `root` (in its subfolders too when `recursive`, to [`MAX_DEPTH`])
 /// whose names match `patterns`, with their [`Sig`]. Hidden names (a leading `.`, as many programs
-/// write their partial files) and links are left out. An error only when `root` itself can't be
-/// read; past [`MAX_SCAN_FILES`] files or [`MAX_SCAN_ENTRIES`] entries the listing stops.
-fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Vec<(PathBuf, Sig)>, String> {
+/// write their partial files), names that aren't UTF-8 (a plug-in can't be told them) and links
+/// are left out. An error when `root` itself can't be read, or now leads elsewhere than it says
+/// (it was stored resolved: a folder swapped for a link is not looked in); past
+/// [`MAX_SCAN_FILES`] files or [`MAX_SCAN_ENTRIES`] entries the listing stops.
+fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Listing, String> {
+    let real = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
+    let said = root.to_str().map(lcc_plugins::background::plain);
+    if said.is_none() || said != real.to_str().map(lcc_plugins::background::plain) {
+        return Err(format!("{} now leads to {}; it isn't looked in", root.display(), real.display()));
+    }
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut entries = 0usize;
@@ -95,10 +113,11 @@ fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Vec<(
         for e in rd.flatten() {
             entries += 1;
             if entries > MAX_SCAN_ENTRIES || out.len() >= MAX_SCAN_FILES {
-                return Ok(out);
+                return Ok(Listing { files: out, truncated: true });
             }
             let name = e.file_name();
-            let name = name.to_string_lossy();
+            // a name a plug-in can't be told (it gets text) is left out
+            let Some(name) = name.to_str() else { continue };
             if name.starts_with('.') {
                 continue;
             }
@@ -113,14 +132,14 @@ fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Vec<(
                 }
                 continue;
             }
-            if !ft.is_file() || !matches(patterns, &name) {
+            if !ft.is_file() || !matches(patterns, name) {
                 continue;
             }
             let Ok(m) = e.metadata() else { continue };
             out.push((e.path(), (m.len(), m.modified().ok())));
         }
     }
-    Ok(out)
+    Ok(Listing { files: out, truncated: false })
 }
 
 /// The "same size across two looks" rule for one folder.
@@ -139,9 +158,17 @@ impl Settle {
         self.seen.clear();
     }
 
-    /// The files of `listing` that settled since the last look (not empty, size and time as the
-    /// last look saw them): `(path, size)`. Files that went are forgotten, so one written there
-    /// again is news again.
+    /// A look that didn't list the whole folder: which files it shows shifts from look to look,
+    /// so it says nothing about what is new or gone. What it shows is taken as known (never
+    /// reported), nothing is forgotten.
+    fn absorb(&mut self, listing: Vec<(PathBuf, Sig)>) {
+        self.known.extend(listing);
+        self.seen.clear();
+    }
+
+    /// The files of `listing` (a whole folder) that settled since the last look (not empty, size
+    /// and time as the last look saw them): `(path, size)`. Files that went are forgotten, so one
+    /// written there again is news again.
     fn fresh(&mut self, listing: Vec<(PathBuf, Sig)>) -> Vec<(PathBuf, u64)> {
         let mut out = Vec::new();
         let mut seen = HashMap::new();
@@ -169,18 +196,28 @@ impl Settle {
     }
 }
 
+/// A look running on a thread of its own ([`LiveWatch::look`]): a folder on a share that stopped
+/// answering holds up only its own watch, never the service's other watches and timers.
+type Scanning = Receiver<Result<Listing, String>>;
+
 struct LiveWatch {
     spec: WatchSpec,
     plugin_name: String,
     os: Option<OsWatch>,
     settle: Settle,
+    /// The first look (what is there when the watch starts) has come back.
+    baselined: bool,
     next_scan: Instant,
+    /// The look running now.
+    scanning: Option<Scanning>,
     /// Its hook is running.
     busy: Arc<AtomicBool>,
     /// Settled files waiting for the hook.
     held: Vec<(PathBuf, u64)>,
     /// The folder couldn't be read at the last look (said once in the plug-in's log).
     failing: bool,
+    /// The last look stopped short of the whole folder (said once in the plug-in's log).
+    truncated: bool,
 }
 
 impl LiveWatch {
@@ -188,21 +225,18 @@ impl LiveWatch {
         let mut w = LiveWatch {
             os: None,
             settle: Settle::default(),
+            baselined: false,
             next_scan: now + POLL_UNWATCHED,
+            scanning: None,
             busy: Arc::new(AtomicBool::new(false)),
             held: Vec::new(),
             failing: false,
+            truncated: false,
             plugin_name: plugin_name.to_string(),
             spec,
         };
         w.watch_os();
-        match list_files(Path::new(&w.spec.path), w.spec.recursive, &w.spec.patterns) {
-            Ok(l) => {
-                w.settle.baseline(l);
-                w.next_scan = now + w.poll();
-            }
-            Err(e) => w.fail(plugin, &e),
-        }
+        w.look(plugin, now);
         w
     }
 
@@ -225,20 +259,70 @@ impl LiveWatch {
         self.os = None;
     }
 
-    fn scan(&mut self, plugin: &str, now: Instant) {
-        match list_files(Path::new(&self.spec.path), self.spec.recursive, &self.spec.patterns) {
+    /// Starts a look at the folder on a thread of its own, and takes its answer if it comes within
+    /// [`SCAN_WAIT`] (a folder that answers at all does); [`LiveWatch::collect`] takes it later
+    /// otherwise.
+    fn look(&mut self, plugin: &str, now: Instant) {
+        let (tx, rx) = mpsc::channel();
+        let (path, recursive, patterns) = (self.spec.path.clone(), self.spec.recursive, self.spec.patterns.clone());
+        let work = move || {
+            // the watch may have stopped meanwhile: then nobody is told
+            let _ = tx.send(list_files(Path::new(&path), recursive, &patterns));
+        };
+        match std::thread::Builder::new().name("plugin-watch-look".into()).spawn(work) {
+            Ok(_) => {
+                self.scanning = Some(rx);
+                self.collect(plugin, now, SCAN_WAIT);
+            }
+            Err(e) => {
+                self.fail(plugin, &format!("no thread to look at its folder ({e})"));
+                self.next_scan = now + POLL_UNWATCHED;
+            }
+        }
+    }
+
+    /// Takes the running look's answer, waiting up to `wait` for it.
+    fn collect(&mut self, plugin: &str, now: Instant, wait: Duration) {
+        let Some(rx) = &self.scanning else { return };
+        let got = match rx.recv_timeout(wait) {
+            Ok(r) => r,
+            Err(RecvTimeoutError::Timeout) => return,
+            Err(RecvTimeoutError::Disconnected) => Err("the look at its folder stopped".to_string()),
+        };
+        self.scanning = None;
+        self.scanned(plugin, got, now);
+    }
+
+    fn scanned(&mut self, plugin: &str, got: Result<Listing, String>, now: Instant) {
+        let first = !self.baselined;
+        self.baselined = true;
+        match got {
             Ok(l) => {
                 if self.failing {
                     self.failing = false;
                     background_log(plugin, &format!("watch {:?}: its folder can be read again", self.spec.id));
                     self.watch_os();
                 }
-                let fresh = self.settle.fresh(l);
-                let room = MAX_HELD.saturating_sub(self.held.len());
-                if fresh.len() > room {
-                    background_log(plugin, &format!("watch {:?}: {} new files left out (too many waiting)", self.spec.id, fresh.len() - room));
+                if l.truncated && !self.truncated {
+                    let id = &self.spec.id;
+                    background_log(
+                        plugin,
+                        &format!("watch {id:?}: its folder holds more than {MAX_SCAN_FILES} files; new files there may not be reported"),
+                    );
                 }
-                self.held.extend(fresh.into_iter().take(room));
+                self.truncated = l.truncated;
+                if first {
+                    self.settle.baseline(l.files);
+                } else if l.truncated {
+                    self.settle.absorb(l.files);
+                } else {
+                    let fresh = self.settle.fresh(l.files);
+                    let room = MAX_HELD.saturating_sub(self.held.len());
+                    if fresh.len() > room {
+                        background_log(plugin, &format!("watch {:?}: {} new files left out (too many waiting)", self.spec.id, fresh.len() - room));
+                    }
+                    self.held.extend(fresh.into_iter().take(room));
+                }
                 self.next_scan = now + if self.settle.pending() { SETTLE_GAP } else { self.poll() };
             }
             Err(e) => {
@@ -307,8 +391,11 @@ impl Service {
             if w.os.as_ref().is_some_and(OsWatch::any_change) {
                 w.next_scan = w.next_scan.min(now + DEBOUNCE);
             }
-            if now >= w.next_scan {
-                w.scan(plugin, now);
+            if w.scanning.is_some() {
+                // a look still running from an earlier tick (a slow share)
+                w.collect(plugin, now, Duration::ZERO);
+            } else if now >= w.next_scan {
+                w.look(plugin, now);
             }
             if !w.held.is_empty() && !w.busy.load(Ordering::Acquire) {
                 let n = w.held.len().min(MAX_WATCH_FILES);
@@ -533,6 +620,91 @@ mod tests {
         s.plan(&[], t0 + Duration::from_secs(201));
         assert!(s.running().is_empty());
         assert!(s.due(t0 + Duration::from_secs(1000)).is_empty());
+    }
+
+    /// A look that stops short of the whole folder (past the most one look lists) reports nothing
+    /// and forgets nothing: files there at the start, which a later look shows only because the
+    /// listing shifted, are never reported. A whole look afterwards reports only what is new.
+    #[test]
+    fn truncated_looks_report_nothing_old() {
+        let d = dir("truncated");
+        let t0 = Instant::now();
+        let mut w = LiveWatch::start("test.bg", "Bg", planned(&d, false, &[], None)[0].watches[0].clone(), t0);
+        let sig = |n: u64| (n, Some(SystemTime::UNIX_EPOCH));
+        let (a, b, c, new) = (d.join("a"), d.join("b"), d.join("c"), d.join("new"));
+        // the first look: a, b and c are there (it saw only a and b)
+        w.scanned("test.bg", Ok(Listing { files: vec![(a.clone(), sig(1)), (b.clone(), sig(1))], truncated: true }), t0);
+        for k in 1..4u32 {
+            let files = vec![(b.clone(), sig(1)), (c.clone(), sig(1))];
+            w.scanned("test.bg", Ok(Listing { files, truncated: true }), t0 + SETTLE_GAP * k);
+            w.scanned("test.bg", Ok(Listing { files: vec![(a.clone(), sig(1)), (c.clone(), sig(1))], truncated: true }), t0 + SETTLE_GAP * k);
+        }
+        assert!(w.held.is_empty(), "{:?}", w.held);
+        // whole again: only the new file is reported
+        let whole = vec![(a, sig(1)), (b, sig(1)), (c, sig(1)), (new.clone(), sig(5))];
+        w.scanned("test.bg", Ok(Listing { files: whole.clone(), truncated: false }), t0 + SETTLE_GAP * 10);
+        w.scanned("test.bg", Ok(Listing { files: whole, truncated: false }), t0 + SETTLE_GAP * 11);
+        assert_eq!(w.held, vec![(new, 5)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A watched folder that goes away (a card taken out) and comes back keeps its watch: files
+    /// there before are not news, a new one is.
+    #[test]
+    fn a_folder_that_comes_back_is_watched_again() {
+        let d = dir("back");
+        let inn = d.join("in");
+        std::fs::create_dir_all(&inn).unwrap();
+        let inn = inn.canonicalize().unwrap();
+        std::fs::write(inn.join("old.jpg"), b"old").unwrap();
+        let t0 = Instant::now();
+        let mut s = Service::default();
+        s.plan(&planned(&inn, false, &[], None), t0);
+        let away = d.join("away");
+        std::fs::rename(&inn, &away).unwrap();
+        let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        assert!(files(&s.due(t1)).is_empty());
+        std::fs::rename(&away, &inn).unwrap();
+        std::fs::write(inn.join("shot.jpg"), b"new shot").unwrap();
+        let t2 = t1 + POLL_UNWATCHED;
+        assert!(files(&s.due(t2)).is_empty());
+        assert_eq!(files(&s.due(t2 + SETTLE_GAP)), ["shot.jpg"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file whose name isn't UTF-8 is left out (a plug-in can't be told it), and a watched
+    /// folder swapped for a link isn't looked in; nothing panics.
+    #[cfg(unix)]
+    #[test]
+    fn odd_names_and_swapped_folders_never_panic() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = dir("odd");
+        let inn = d.join("in");
+        std::fs::create_dir_all(&inn).unwrap();
+        let t0 = Instant::now();
+        let mut s = Service::default();
+        s.plan(&planned(&inn, false, &[], None), t0);
+        // (a file system that takes only UTF-8 names refuses it: nothing to leave out then)
+        let _ = std::fs::write(inn.join(std::ffi::OsStr::from_bytes(b"bad\xff.jpg")), b"raw");
+        std::fs::write(inn.join("good.jpg"), b"raw").unwrap();
+        let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        let _ = s.due(t1);
+        let due = s.due(t1 + SETTLE_GAP);
+        assert_eq!(files(&due), ["good.jpg"]);
+        for x in due {
+            x.busy.store(false, Ordering::Release);
+        }
+        // the folder swapped for a link to another: not looked in
+        let other = d.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("secret.jpg"), b"secret").unwrap();
+        std::fs::remove_dir_all(&inn).unwrap();
+        std::os::unix::fs::symlink(&other, &inn).unwrap();
+        assert!(list_files(&inn, false, &[]).is_err());
+        let t2 = t1 + SETTLE_GAP + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        let _ = s.due(t2);
+        assert!(files(&s.due(t2 + SETTLE_GAP)).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A watch on a folder that isn't there (or a file) starts, reports nothing and never panics.

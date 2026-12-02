@@ -2115,6 +2115,7 @@ impl RelayHost {
         self.0
             .send(HostRequest { method, params: params.clone(), reply, library: self.3, state })
             .map_err(|_| "the catalog is closed".to_string())?;
+        super::plugin_programs::wake();
         rx.recv().map_err(|_| "the catalog is closed".to_string())?
     }
 
@@ -2140,6 +2141,7 @@ impl RelayHost {
         let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(WAITING));
         let request = HostRequest { method, params: params.clone(), reply, library: self.3, state: state.clone() };
         self.0.send(request).map_err(|_| "the catalog is closed".to_string())?;
+        super::plugin_programs::wake();
         match rx.recv_timeout(limit) {
             Ok(r) => r,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the catalog is closed".into()),

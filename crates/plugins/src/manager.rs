@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::background::{Background, Planned, WatchSpec};
+use crate::background::{Background, Candidate, Planned, WatchSpec};
 use crate::context::{CallContext, HostApi, JobReporter, Unwatched};
 use crate::manifest::{Field, dialog_args, parse_version, version_order};
 use crate::permissions::{Permissions, Request, refused_root};
@@ -133,21 +133,20 @@ impl Installed {
         self.background.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Whether watch `w` runs now: the plug-in is enabled, declares the hook, and may read the
-    /// folder (else why not: `disabled`, `noHook`, `notGranted`).
-    fn watch_state(&self, w: &WatchSpec) -> &'static str {
+    /// Whether watch `w` may run: the plug-in is enabled and declares the hook (else why not:
+    /// `disabled`, `noHook`); whether it may read the folder is checked apart
+    /// ([`crate::background::may_watch`]).
+    fn watch_hook_state(&self) -> &'static str {
         if !self.enabled {
             "disabled"
         } else if !self.plugin.manifest().hooks.watch {
             "noHook"
-        } else if self.effective().check_path(&w.path, false, &[]).is_err() {
-            "notGranted"
         } else {
             "active"
         }
     }
 
-    /// [`Installed::watch_state`] for a timer.
+    /// [`Installed::watch_hook_state`] for a timer.
     fn timer_state(&self) -> &'static str {
         if !self.enabled {
             "disabled"
@@ -158,13 +157,22 @@ impl Installed {
         }
     }
 
+    /// How `plugin.list` shows watch `w`: [`Installed::watch_hook_state`], then whether it may
+    /// read the folder ([`crate::background::shown_state`]: no filesystem look under the lock).
+    fn watch_shown(&self, w: &WatchSpec) -> &'static str {
+        match self.watch_hook_state() {
+            "active" => crate::background::shown_state(self.plugin.manifest().id.as_str(), &self.effective(), w),
+            other => other,
+        }
+    }
+
     /// Its background work as `plugin.list` gives it: `[{kind: "watch", id, path, recursive,
     /// patterns, state} | {kind: "timer", id, everySeconds, state}]`, `state` `active` or why it
-    /// doesn't run ([`Installed::watch_state`]).
+    /// doesn't run (`disabled`, `noHook`, `notGranted`).
     pub fn background_info(&self) -> Vec<Value> {
         let b = self.background();
         let watches = b.watches.iter().map(
-            |w| json!({"kind": "watch", "id": w.id, "path": w.path, "recursive": w.recursive, "patterns": w.patterns, "state": self.watch_state(w)}),
+            |w| json!({"kind": "watch", "id": w.id, "path": w.path, "recursive": w.recursive, "patterns": w.patterns, "state": self.watch_shown(w)}),
         );
         let timers = b.timers.iter().map(|t| json!({"kind": "timer", "id": t.id, "everySeconds": t.every_seconds, "state": self.timer_state()}));
         watches.chain(timers).collect()
@@ -849,6 +857,20 @@ impl PendingCall {
         }
         outcome
     }
+}
+
+/// `file` as a watch hook may get it: a regular file (not a link), its real place inside `root`
+/// (resolved already) and named in UTF-8: `(real place, as text)`.
+fn confined(file: &Path, root: &Path) -> Option<(PathBuf, String)> {
+    if !std::fs::symlink_metadata(file).ok()?.file_type().is_file() {
+        return None;
+    }
+    let real = file.canonicalize().ok()?;
+    if !real.starts_with(root) || real == root {
+        return None;
+    }
+    let text = real.to_str()?.to_string();
+    Some((real, text))
 }
 
 /// Why setting `f` (a folder, host or secret field) can't be set by a command or the plug-in.
@@ -2200,20 +2222,24 @@ impl Manager {
 
     /// What should run in the background now ([`crate::background`]): per enabled plug-in, its
     /// watches whose folder it may read and that declare the `watch` hook, and its timers when it
-    /// declares the `timer` hook. Plug-ins with nothing to run are left out.
+    /// declares the `timer` hook. Plug-ins with nothing to run are left out. Looks at the
+    /// filesystem: a caller holding a lock others wait on takes [`Manager::background_candidates`]
+    /// under it and checks them after.
     pub fn background_plan(&self) -> Vec<Planned> {
+        self.background_candidates().into_iter().filter_map(crate::background::Candidate::checked).collect()
+    }
+
+    /// [`Manager::background_plan`] before the folders are checked, without touching the
+    /// filesystem.
+    pub fn background_candidates(&self) -> Vec<Candidate> {
         self.plugins
             .iter()
             .filter_map(|(id, p)| {
                 let b = p.background();
-                let watches: Vec<WatchSpec> = b.watches.into_iter().filter(|w| p.watch_state(w) == "active").collect();
+                let watches = if p.watch_hook_state() == "active" { b.watches } else { Vec::new() };
                 let timers = if p.timer_state() == "active" { b.timers } else { Vec::new() };
-                (!watches.is_empty() || !timers.is_empty()).then(|| Planned {
-                    plugin: id.clone(),
-                    plugin_name: p.plugin.manifest().name.clone(),
-                    watches,
-                    timers,
-                })
+                let planned = Planned { plugin: id.clone(), plugin_name: p.plugin.manifest().name.clone(), watches, timers };
+                (!planned.watches.is_empty() || !planned.timers.is_empty()).then(|| Candidate { planned, perms: p.effective() })
             })
             .collect()
     }
@@ -2221,7 +2247,11 @@ impl Manager {
     /// The `watch` call for plug-in `id`'s watch `watch`: `{"hook": "watch", "watch", "path",
     /// "files": [{path, size}]}` (at most [`crate::background::MAX_WATCH_FILES`]; `path`: the
     /// watched folder), the files lent for reading. Refused when the watch is no longer the
-    /// plug-in's, or it doesn't declare the hook.
+    /// plug-in's, it doesn't declare the hook, or it may no longer read the folder where it leads
+    /// now. Only regular files (not links) whose real place is inside that folder now, with a
+    /// name in UTF-8, are lent and listed (by that real place), so a file swapped for a link after
+    /// the folder was looked at, or one left from a folder the watch no longer has, is never lent;
+    /// refused when none is left.
     pub fn watch_call(&mut self, id: &str, watch: &str, files: &[(PathBuf, u64)]) -> Result<PendingCall> {
         let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
         if !p.plugin.manifest().hooks.watch {
@@ -2229,10 +2259,16 @@ impl Manager {
         }
         let spec = p.background().watches.into_iter().find(|w| w.id == watch);
         let spec = spec.ok_or_else(|| Error::Params(format!("plug-in {id} no longer watches {watch:?}")))?;
+        // where the folder leads now, which must still be the plug-in's to read
+        let root = p.effective().check_path(&spec.path, false, &[]).map_err(|e| Error::Params(format!("plug-in {id}: watch {watch:?}: {e}")))?;
         let files = files.get(..crate::background::MAX_WATCH_FILES).unwrap_or(files);
-        let list: Vec<Value> = files.iter().map(|(path, size)| json!({"path": path, "size": size})).collect();
+        let lent: Vec<(PathBuf, String, u64)> = files.iter().filter_map(|(f, size)| confined(f, &root).map(|(real, s)| (real, s, *size))).collect();
+        if lent.is_empty() {
+            return Err(Error::Params(format!("plug-in {id}: watch {watch:?}: none of its files is still a file inside {}", spec.path)));
+        }
+        let list: Vec<Value> = lent.iter().map(|(_, path, size)| json!({"path": path, "size": size})).collect();
         let req = json!({"hook": "watch", "watch": watch, "path": spec.path, "files": list});
-        self.begin_as(id, req, Lent { read: files.iter().map(|(f, _)| f.clone()).collect(), ..Lent::default() }, None)
+        self.begin_as(id, req, Lent { read: lent.into_iter().map(|(f, _, _)| f).collect(), ..Lent::default() }, None)
     }
 
     /// The `timer` call for plug-in `id`'s timer `timer`: `{"hook": "timer", "timer",

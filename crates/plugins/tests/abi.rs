@@ -2033,22 +2033,71 @@ fn background_hooks_lend_their_files() {
     m.install_bytes_by_user(&bytes, Some(grant), false).unwrap();
     assert!(m.watch_call("test.plugin", "in", &[]).is_err(), "not started yet");
     m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost).unwrap();
-    let elsewhere = std::env::temp_dir().join("lent-elsewhere.cr3");
-    let files: Vec<(std::path::PathBuf, u64)> = (0..lcc_plugins::background::MAX_WATCH_FILES + 5)
-        .map(|k| (root.join("in").join(format!("{k}.cr3")), k as u64))
-        .chain([(elsewhere.clone(), 9)])
-        .collect();
+    // `in` lies in the granted root; `elsewhere` lies outside every root
+    let elsewhere = std::env::temp_dir().canonicalize().unwrap().join(format!("lent-elsewhere-{}.cr3", std::process::id()));
+    std::fs::write(&elsewhere, b"x").unwrap();
+    let in_file = |k: usize| root.join("in").join(format!("{k}.cr3"));
+    for k in [0, 3] {
+        std::fs::write(in_file(k), b"raw").unwrap();
+    }
+    let files: Vec<(std::path::PathBuf, u64)> =
+        (0..lcc_plugins::background::MAX_WATCH_FILES + 5).map(|k| (in_file(k), k as u64)).chain([(elsewhere.clone(), 9)]).collect();
     let call = m.watch_call("test.plugin", "in", &files).unwrap();
-    assert!(!call.may_read(&elsewhere.display().to_string()), "past the most one call takes");
-    assert!(!call.may_write(&root.join("in").join("3.cr3").display().to_string()), "lent for reading");
+    assert!(!call.may_write(&in_file(3).display().to_string()), "lent for reading");
     let _ = m.end(call, None);
-    let call = m.watch_call("test.plugin", "in", &[(elsewhere.clone(), 9)]).unwrap();
-    assert!(call.may_read(&elsewhere.display().to_string()), "lent");
+    // a file outside the watched folder (or not there) is never lent: nothing left, refused
+    assert!(m.watch_call("test.plugin", "in", &[(elsewhere.clone(), 9)]).is_err(), "outside the watched folder");
+    assert!(m.watch_call("test.plugin", "in", &[(in_file(7), 9)]).is_err(), "not there");
+    let call = m.watch_call("test.plugin", "in", &[(elsewhere.clone(), 9), (in_file(0), 3)]).unwrap();
+    assert!(!call.may_read(&elsewhere.display().to_string()), "not lent");
+    assert!(call.may_read(&in_file(0).display().to_string()), "lent");
     let _ = m.end(call, None);
+    // a watched folder that is away for now (a card taken out) keeps its watch planned
+    let away = root.join("in").with_file_name("in-away");
+    std::fs::rename(root.join("in"), &away).unwrap();
+    assert_eq!(m.background_plan()[0].watches.len(), 1, "away for now: still planned");
+    assert!(m.watch_call("test.plugin", "in", &[(in_file(0), 3)]).is_err(), "nothing there to lend");
+    std::fs::rename(&away, root.join("in")).unwrap();
+    // revoked between the look and the call: refused, nothing lent
+    let fs = lcc_plugins::Request::value(lcc_plugins::Group::Fs, root.display().to_string());
+    m.revoke("test.plugin", &fs).unwrap();
+    assert!(m.watch_call("test.plugin", "in", &[(in_file(0), 3)]).is_err(), "no longer granted");
+    let _ = std::fs::remove_file(&elsewhere);
     let call = m.timer_call("test.plugin", "tick").unwrap();
     let _ = m.end(call, None);
     assert!(m.timer_call("test.plugin", "nope").is_err());
     assert!(m.watch_call("test.plugin", "tick", &[]).is_err(), "a timer isn't a watch");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A watched file swapped for a link (to a file outside every granted folder) between the look
+/// and the hook is not lent, nor is one whose name isn't UTF-8 (and nothing panics on it).
+#[cfg(unix)]
+#[test]
+fn background_hooks_never_lend_links_or_odd_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = background_root("links");
+    let requests = [json!({"method": "watch.start", "params": {"id": "in", "path": root.join("in").display().to_string()}})];
+    let mut m = Manager::in_memory();
+    let (bytes, grant) = background_plugin(&root, &requests);
+    m.install_bytes_by_user(&bytes, Some(grant), false).unwrap();
+    m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost).unwrap();
+    let secret = std::env::temp_dir().canonicalize().unwrap().join(format!("lcc-bg-secret-{}", std::process::id()));
+    std::fs::write(&secret, b"secret").unwrap();
+    let swapped = root.join("in").join("a.cr3");
+    std::os::unix::fs::symlink(&secret, &swapped).unwrap();
+    let odd = root.join("in").join(std::ffi::OsStr::from_bytes(b"b\xff.cr3"));
+    // (a file system that takes only UTF-8 names refuses it)
+    let _ = std::fs::write(&odd, b"raw");
+    let real = root.join("in").join("c.cr3");
+    std::fs::write(&real, b"raw").unwrap();
+    assert!(m.watch_call("test.plugin", "in", &[(swapped.clone(), 6), (odd.clone(), 3)]).is_err(), "nothing to lend");
+    let call = m.watch_call("test.plugin", "in", &[(swapped.clone(), 6), (odd.clone(), 3), (real.clone(), 3)]).unwrap();
+    assert!(!call.may_read(&swapped.display().to_string()), "a link is not lent");
+    assert!(!call.may_read(&secret.display().to_string()));
+    assert!(call.may_read(&real.display().to_string()));
+    let _ = m.end(call, None);
+    let _ = std::fs::remove_file(&secret);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2080,7 +2129,9 @@ fn background_requests_carry_their_names() {
     let b = m.get("test.plugin").unwrap().background();
     assert_eq!((b.watches.len(), b.timers.len()), (1, 1), "{b:?} {:?} {:?}", m.failed, m.get("test.plugin").map(|p| p.enabled));
     let file = root.join("in").join("a.cr3");
-    let mut call = m.watch_call("test.plugin", "in", &[(file.clone(), 7)]).unwrap();
+    std::fs::write(&file, b"raw").unwrap();
+    let file = file.canonicalize().unwrap().display().to_string();
+    let mut call = m.watch_call("test.plugin", "in", &[(root.join("in").join("a.cr3"), 7)]).unwrap();
     let outcome = call.run(&mut NoHost);
     let got = m.end(call, Some(outcome)).unwrap();
     assert_eq!(got, json!({"hook": "watch", "watch": "in", "path": inn, "files": [{"path": file, "size": 7}]}));
