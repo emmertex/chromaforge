@@ -135,6 +135,22 @@ fn engine_ids(params: &Value) -> std::result::Result<Value, String> {
     Ok(p)
 }
 
+/// `metadata.setStandard`'s params as `photo.setMeta` takes them: ids as numbers, only the standard fields.
+pub(super) fn standard_params(params: &Value) -> std::result::Result<Value, String> {
+    let params = &engine_ids(params)?;
+    let ids = params.get("ids").and_then(Value::as_array).filter(|a| !a.is_empty()).ok_or("metadata.setStandard needs `ids`")?;
+    let mut p = serde_json::Map::new();
+    p.insert("ids".into(), Value::Array(ids.clone()));
+    for (k, v) in params.as_object().into_iter().flatten() {
+        if STANDARD_FIELDS.contains(&k.as_str()) {
+            p.insert(k.clone(), v.clone());
+        } else if k != "ids" {
+            return Err(format!("metadata.setStandard: `{k}` is not a standard field"));
+        }
+    }
+    Ok(Value::Object(p))
+}
+
 impl HostApi for SessionHost<'_> {
     fn catalog(&mut self, method: &str, params: &Value) -> std::result::Result<Value, String> {
         // lcc-plugins only forwards the read-only methods; check again: this is the boundary
@@ -146,18 +162,8 @@ impl HostApi for SessionHost<'_> {
     }
 
     fn set_metadata(&mut self, params: &Value) -> std::result::Result<Value, String> {
-        let params = &engine_ids(params)?;
-        let ids = params.get("ids").and_then(Value::as_array).filter(|a| !a.is_empty()).ok_or("metadata.setStandard needs `ids`")?;
-        let mut p = serde_json::Map::new();
-        p.insert("ids".into(), Value::Array(ids.clone()));
-        for (k, v) in params.as_object().into_iter().flatten() {
-            if STANDARD_FIELDS.contains(&k.as_str()) {
-                p.insert(k.clone(), v.clone());
-            } else if k != "ids" {
-                return Err(format!("metadata.setStandard: `{k}` is not a standard field"));
-            }
-        }
-        self.0.execute("photo.setMeta", &Value::Object(p)).map_err(|e| e.to_string())
+        let p = standard_params(params)?;
+        self.0.execute("photo.setMeta", &p).map_err(|e| e.to_string())
     }
 
     fn library_add(&mut self, params: &Value) -> std::result::Result<Value, String> {
@@ -1502,6 +1508,8 @@ pub(super) enum Relayed {
     LibraryAdd,
     /// `library.remove`.
     LibraryRemove,
+    /// A job's held writes, to apply as one undo step ([`super::plugin_held`]).
+    ApplyHeld(super::plugin_held::Handoff),
     /// `photo.pixels`: `{photo, longEdge}`, already checked. The session's thread only finds the
     /// source and leaves it here; the caller decodes it on its own thread.
     Pixels(std::sync::Arc<std::sync::Mutex<Option<super::plugin_develop::PixelsSource>>>),
@@ -1578,6 +1586,7 @@ impl HostRequest {
             Relayed::SetMetadata => host.set_metadata(&self.params),
             Relayed::LibraryAdd => host.library_add(&self.params),
             Relayed::LibraryRemove => host.library_remove(&self.params),
+            Relayed::ApplyHeld(slot) => super::plugin_held::apply_handoff(host.0, slot),
             Relayed::Pixels(slot) => relayed_pixels(host.0, &self.params, slot),
             Relayed::SetCrop => relayed_crop(&mut host, &self.params),
             Relayed::VirtualCopy => relayed_copy(&mut host, &self.params),

@@ -377,17 +377,35 @@ manifest error.
   nothing and logs "command cancelled".
 - **Busy:** while a job runs, other calls of the same plug-in (its other commands, its hooks) are
   refused with an error that names the job.
-- **Reading, not writing:** a job may read the catalog (`catalog.query`, `photo.inspect`, …), and
-  read and write its own namespace (`ns.set`) and settings, files and the network as granted. It
-  may not change the catalog:
-  `metadata.setStandard`, `library.add`, `library.remove`, `develop.setCrop` and `photo.virtualCopy` fail with "writes to the catalog aren't available in a
-  job yet", and `program.start` fails too. The catalog reads are answered by the window between
-  frames; a session with no window (headless CLI or MCP) refuses them, so run a job there with
-  **`plugin.run {…, wait: true}`**: it runs to its end on the caller's thread and returns the
-  job's last reply (a stopped job is an error, "cancelled"). Without `wait`, a one-shot CLI run
-  returns the job's id and exits, which ends the job with it. Sent to the running app (its control
-  channel, `mcp --connect`), `wait` holds the window until the job ends, and its ✕ can't be
-  clicked meanwhile: leave `wait` out there and follow the row (`activity.list`).
+- **Reading, and holding writes:** a job may read the catalog (`catalog.query`, `photo.inspect`, …),
+  and read and write its own namespace (`ns.set`) and settings, files and the network as granted.
+  Its catalog writes are **held**: `metadata.setStandard` and `library.add` succeed at once
+  (`library.add` returns `{held: true}` instead of the new photo's id: nothing exists yet) but
+  change nothing until the job ends. When it ends with a reply, the host applies them together as
+  **one undo step named after the command and the plug-in** ("Go Far (My Plug-in)"). A job that
+  fails, or is stopped, applies none of them, and its report says how many were dropped.
+  - A later call of the same job sees its held `metadata.setStandard` edits: `photo.inspect`
+    shows the edited `meta`, and the `title` and `keywords` of a `catalog.query` row too. A query
+    still matches on what the catalog holds, and a photo added by a held `library.add` can't be
+    read until the job ends.
+  - A photo the user changed after the job first wrote it (its metadata isn't what the job saw)
+    is skipped when the writes are applied, and named in the summary; the rest still apply. A
+    held `library.add` that fails at the end (a file that went away) is named too, and doesn't stop
+    the other writes.
+  - A job holds at most 10,000 photo edits and added files, and 8 MB of parameters, in all: a
+    call that would pass that fails with an error that says so and holds nothing.
+  - The end's summary is `held: {applied, skipped, failed, note}` in the job's last reply (with
+    `wait`, and in the report of a background job), or `held: {discarded, note}` for a job that
+    didn't apply. With `wait`, a failed or stopped job's error names them too.
+  - `library.remove`, `develop.setCrop` and `photo.virtualCopy` still fail with "writes to the
+    catalog aren't available in a job yet", and
+    `program.start` fails too. The catalog reads are answered by the window between
+    frames; a session with no window (headless CLI or MCP) refuses them, so run a job there with
+    **`plugin.run {…, wait: true}`**: it runs to its end on the caller's thread and returns the
+    job's last reply (a stopped job is an error, "cancelled"). Without `wait`, a one-shot CLI run
+    returns the job's id and exits, which ends the job with it. Sent to the running app (its control
+    channel, `mcp --connect`), `wait` holds the window until the job ends, and its ✕ can't be
+    clicked meanwhile: leave `wait` out there and follow the row (`activity.list`).
 
 The `job-tools` example works through the selected photos ten per call, reporting each one.
 
@@ -1386,8 +1404,8 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
 
 ## Not done yet
 
-- Jobs can't change the catalog yet: writes held for the job and applied as one undo step when it
-  ends come later. `job.progress` moves only a job's row, not an export hook's or a program wait's.
+- A job can't yet hold `library.remove`, `develop.setCrop` or `photo.virtualCopy`.
+  `job.progress` moves only a job's row, not an export hook's or a program wait's.
 - A job that keeps replying `continue` runs until it is stopped; nothing caps the number of its
   calls. With `wait` from the CLI, only ending the process stops it.
 - While a job holds its plug-in busy, a `program.end` hook of that plug-in waits up to ten
