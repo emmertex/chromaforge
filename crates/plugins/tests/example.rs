@@ -215,51 +215,86 @@ fn export_tools_example_hook_and_destination() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
+/// The publish-folder example (`publishBatch`, with `folderSettings` and `fsFiles`): with no
+/// gallery folder chosen, `publish.begin` fails the run before anything is sent; with one, the
+/// context names the folder for every call of the run (granting nothing: a folder no longer chosen
+/// is refused), uploads leave notes, and `publish.end` writes the index once and answers its
+/// address, after a cancel too.
 #[test]
 fn publish_folder_example_publishes_and_removes() {
+    use lcc_plugins::publish::{RunCounts, RunResult};
     let Some(wasm) = build_sdk_example("publish-folder") else { return };
     let dir = temp("publish-folder");
-    let root = Path::new("/tmp/lcc-gallery");
+    let root = temp("publish-folder-gallery");
+    let other = temp("publish-folder-other");
     let mut m = Manager::open(&dir).unwrap();
     let id = "org.example.publish-folder";
-    let grant = Permissions { fs: vec![lcc_plugins::FsRoot { path: root.display().to_string(), write: true }], ..Default::default() };
-    m.install_bytes_by_user(&wasm, Some(grant), false).unwrap();
-    std::fs::create_dir_all(root).unwrap();
+    m.install_bytes_by_user(&wasm, None, false).unwrap();
     let src = dir.join("render.jpg");
     std::fs::write(&src, [0u8, 1, 2, 255]).unwrap();
-    let mut host = lcc_plugins::NoHost;
-    let mut p = PluginPublisher::new(&mut m, id).unwrap();
-    assert_eq!(p.label(), "Local Gallery");
-    use lcc_plugins::publish::{RunCounts, RunResult};
-    assert!(p.has_batch(), "the example is told about whole runs");
+    let mut host = CopyHost;
     let index = || -> Value { serde_json::from_str(&std::fs::read_to_string(root.join("index.json")).unwrap_or_default()).unwrap_or(Value::Null) };
-
-    // a run: begin gives the context, uploads leave notes, end writes the index once
-    let ctx = p.begin(&mut host, &RunCounts { new: 1, update: 0, remove: 0 }).unwrap();
-    assert_eq!(ctx, Some(json!({"sending": 1, "removing": 0})));
     let photo = format!("g{}", std::process::id());
     let item = PublishItem { path: src.display().to_string(), photo: photo.clone(), title: "T".into(), ..Default::default() };
+
+    // no folder chosen: the run fails at its start and says what to do
+    {
+        let mut p = PluginPublisher::new(&mut m, id).unwrap();
+        assert_eq!(p.label(), "Local Gallery");
+        assert!(p.has_batch(), "the example is told about whole runs");
+        let e = p.begin(&mut host, &RunCounts { new: 1, update: 0, remove: 0 }).unwrap_err().to_string();
+        assert!(e.contains("Choose the gallery folder"), "{e}");
+    }
+    m.set_chosen_by_user(id, "gallery", Some(&root.display().to_string())).unwrap();
+    let mut p = PluginPublisher::new(&mut m, id).unwrap();
+
+    // a run: begin gives the context, uploads leave notes, end writes the index once
+    let ctx = p.begin(&mut host, &RunCounts { new: 1, update: 0, remove: 0 }).unwrap().unwrap();
+    assert_eq!((ctx["folder"].as_str(), ctx["sending"].as_u64()), (Some(root.display().to_string().as_str()), Some(1)), "{ctx}");
     let r = p.upload(&mut host, &item).unwrap();
     let published = root.join(&r.remote_id);
     assert_eq!(std::fs::read(&published).unwrap(), [0u8, 1, 2, 255], "binary copy");
     assert!(index()[&r.remote_id].is_null(), "the index waits for the run's end");
     let done = [RunResult { photo: photo.clone(), remote_id: Some(r.remote_id.clone()), ..Default::default() }];
-    let url = p.end(&mut host, &done, false).unwrap();
-    assert!(url.is_some_and(|u| u.ends_with("index.json")));
+    let url = p.end(&mut host, &done, false).unwrap().unwrap_or_default();
+    assert!(url.starts_with("file:///") && url.ends_with("/index.json") && !url.contains('\\'), "{url}");
     assert_eq!(index()[&r.remote_id]["title"], "T");
     assert!(!root.join(format!(".pending-{}.json", r.remote_id)).exists(), "the run's notes are folded in");
+    drop(p);
 
+    // a run keeps the folder its begin named. The context grants nothing: when the user picks
+    // another folder mid-run, the rest of the run fails instead of splitting the collection
+    let mut p = PluginPublisher::new(&mut m, id).unwrap();
+    let ctx = p.begin(&mut host, &RunCounts { new: 0, update: 0, remove: 1 }).unwrap();
+    drop(p);
+    m.set_chosen_by_user(id, "gallery", Some(&other.display().to_string())).unwrap();
+    let mut p = PluginPublisher::new(&mut m, id).unwrap().with_context(ctx.clone());
+    let e = p.delete(&mut host, &r.remote_id).unwrap_err().to_string();
+    assert!(e.contains("not inside a folder"), "{e}");
+    assert!(published.exists() && std::fs::read_dir(&other).unwrap().next().is_none(), "nothing removed, nothing written elsewhere");
+    drop(p);
     // a cancelled run that removed the photo still ends, and the index follows
-    p.begin(&mut host, &RunCounts { new: 0, update: 0, remove: 1 }).unwrap();
+    m.set_chosen_by_user(id, "gallery", Some(&root.display().to_string())).unwrap();
+    let mut p = PluginPublisher::new(&mut m, id).unwrap().with_context(ctx);
     p.delete(&mut host, &r.remote_id).unwrap();
-    assert!(!published.exists());
+    assert!(!published.exists(), "removed from the run's folder");
     let removed = [RunResult { photo, removed: true, ..Default::default() }];
     p.end(&mut host, &removed, true).unwrap();
     assert!(index()[&r.remote_id].is_null(), "a removed photo leaves the index");
     // a hostile remote id can't reach outside the folder
     assert!(p.delete(&mut host, "..").is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+    for d in [&dir, &root, &other] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// The app's side of `fs.copy` for the publish-folder example: a plain copy.
+struct CopyHost;
+
+impl HostApi for CopyHost {
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, _: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        std::fs::copy(&req.from, &req.to).map_err(|e| e.to_string())
+    }
 }
 
 #[test]
