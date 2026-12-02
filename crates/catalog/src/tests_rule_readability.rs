@@ -1,7 +1,8 @@
 //! A smart album's rule that the matcher can't give a meaning (a field this build doesn't know, an operator the field
-//! doesn't have, text with nothing to look for, a collection that is gone) makes the whole rule set list no photo,
-//! whatever group it sits in: it is never "everyone" because a `none` group or an `isn't` wraps it. The same
-//! after a replayed log, an undo and a collection removed.
+//! doesn't have, text with nothing to look for, an "isn't" of a collection that is gone) answers "unknown", and groups
+//! combine the answers as Kleene's logic does: a photo is listed only on a yes, so such a rule is never "everyone"
+//! because a `none` group or an `isn't` wraps it, and never takes away what another rule of an any-group lists. The
+//! same after a replayed log, an undo and a collection removed.
 
 use std::collections::BTreeSet;
 
@@ -51,11 +52,12 @@ fn library() -> (Catalog, [PhotoId; 3]) {
     (c, ids)
 }
 
-/// Every rule below is one the check refuses and the matcher can't evaluate: no photo comes of it, alone or wrapped
-/// in a group of any match (the none group and the "not all" shape are the ones that turned it into everyone).
+/// Every rule below is one the check refuses and the matcher can't evaluate: it answers unknown, so alone or in a none
+/// group it lists no photo, and beside a rule another photo meets in an any-group it lists what that rule lists.
 #[test]
 fn a_rule_that_cannot_be_read_lists_no_photo_whatever_group_it_is_in() {
-    let (mut c, _) = library();
+    let (mut c, ids) = library();
+    let everyone: BTreeSet<u64> = ids.iter().map(|p| p.0).collect();
     let unreadable = [
         ("unknown field", json!({"field": "aFieldFromANewerBuild", "op": "contains", "value": "x"})),
         ("operator the field lacks, choice", json!({"field": "flag", "op": "startsWith", "value": "pick"})),
@@ -74,28 +76,34 @@ fn a_rule_that_cannot_be_read_lists_no_photo_whatever_group_it_is_in() {
         ("album with no collection", json!({"field": "album", "op": "isNot", "value": null})),
         ("album that is not a number", json!({"field": "album", "op": "isNot", "value": "the one"})),
     ];
-    let wrap = |rule: &Value| -> Vec<(&'static str, Value)> {
+    let matches_all = json!({"field": "rating", "op": "gte", "value": 0});
+    let matches_none = json!({"field": "rating", "op": "gte", "value": 6});
+    // (shape, rule set, whether it lists every photo: only where another rule settles the group)
+    let wrap = |rule: &Value| -> Vec<(&'static str, Value, bool)> {
         vec![
-            ("alone", all_of(json!([rule]))),
-            ("any", json!({"match": "any", "rules": [rule]})),
-            ("none", json!({"match": "none", "rules": [rule]})),
-            ("none of a group", json!({"match": "none", "rules": [{"group": all_of(json!([rule]))}]})),
-            (
-                "beside a rule that matches",
-                all_of(json!([{"field": "rating", "op": "gte", "value": 0}, {"group": {"match": "none", "rules": [rule]}}])),
-            ),
-            ("any beside a rule that matches", json!({"match": "any", "rules": [{"field": "rating", "op": "gte", "value": 0}, rule]})),
+            ("alone", all_of(json!([rule])), false),
+            ("any", json!({"match": "any", "rules": [rule]}), false),
+            ("none", json!({"match": "none", "rules": [rule]}), false),
+            ("none of a group", json!({"match": "none", "rules": [{"group": all_of(json!([rule]))}]}), false),
+            ("all beside a rule that matches", all_of(json!([matches_all, rule])), false),
+            ("none beside a rule that matches", all_of(json!([matches_all, {"group": {"match": "none", "rules": [rule]}}])), false),
+            ("any beside a rule that matches", json!({"match": "any", "rules": [matches_all, rule]}), true),
+            ("any beside a rule that fails", json!({"match": "any", "rules": [matches_none, rule]}), false),
+            // not all of (a rule that fails, this one): the first settles it, whatever this one says
+            ("not all, beside a rule that fails", json!({"match": "none", "rules": [{"group": all_of(json!([matches_none, rule]))}]}), true),
+            ("not all, beside a rule that matches", json!({"match": "none", "rules": [{"group": all_of(json!([matches_all, rule]))}]}), false),
         ]
     };
     let mut wrong = Vec::new();
     for (what, rule) in &unreadable {
-        for (shape, set) in wrap(rule) {
+        for (shape, set, lists_all) in wrap(rule) {
             let id = smart(&mut c, &format!("{what}, {shape}"), set);
             let found = listed(&c, id);
-            if !found.is_empty() {
+            let want = if lists_all { everyone.clone() } else { BTreeSet::new() };
+            if found != want {
                 wrong.push(format!("{what}, {shape}: lists {found:?}"));
             }
-            assert_eq!(c.album_count(id), 0, "{what}, {shape}: counts none");
+            assert_eq!(c.album_count(id), want.len(), "{what}, {shape}: counts what it lists");
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -204,8 +212,6 @@ fn removing_a_collection_does_not_widen_the_smart_albums_that_test_it() {
     let before = (listed(&c, rated_not_excluded), listed(&c, in_excluded), listed(&c, not_in_either));
     assert_eq!(before.0, BTreeSet::from([ids[1].0, ids[2].0]));
     assert_eq!(before.1, BTreeSet::from([ids[0].0]));
-    assert_eq!(c.smart_albums_testing(excluded), vec![rated_not_excluded, in_excluded, not_in_either]);
-    assert!(c.smart_albums_testing(unrelated).is_empty());
 
     let undo = c.apply(Op::RemoveAlbum { id: excluded }).unwrap();
     for (name, album) in [("isn't", rated_not_excluded), ("is", in_excluded), ("none of is", not_in_either)] {
@@ -260,4 +266,210 @@ fn replaying_the_removal_of_a_tested_collection_matches_the_live_apply() {
     assert_eq!(loaded.album_photos(id), c.album_photos(id));
     assert!(loaded.album_photos(id).is_empty());
     assert_eq!(loaded.to_snapshot(), c.to_snapshot(), "replay and live agree");
+}
+
+/// Three collections of one photo each, and the photos: 1 in A, 2 in B, 3 in C (C is deleted by the tests).
+fn three_collections() -> (Catalog, [PhotoId; 3], [AlbumId; 3]) {
+    let (mut c, ids) = library();
+    for id in ids {
+        c.apply(Op::SetRating { id, rating: 4 }).unwrap();
+    }
+    let a = plain(&mut c, "A", &ids[..1]);
+    let b = plain(&mut c, "B", &ids[1..2]);
+    let d = plain(&mut c, "C", &ids[2..]);
+    (c, ids, [a, b, d])
+}
+
+fn is(album: AlbumId) -> Value {
+    json!({"field": "album", "op": "is", "value": album.0})
+}
+
+fn is_not(album: AlbumId) -> Value {
+    json!({"field": "album", "op": "isNot", "value": album.0})
+}
+
+fn set(ids: &[PhotoId]) -> BTreeSet<u64> {
+    ids.iter().map(|p| p.0).collect()
+}
+
+/// A collection that is gone is no for "is in it" and unknown for "isn't in it": a group that lists photos of the
+/// collections that are left (Lightroom's imported "collection is A, B or C", any-group) still does, and a group that
+/// would list the photos the gone one held (isn't, none of, not all) lists nothing.
+#[test]
+fn an_any_group_with_a_collection_that_is_gone_still_lists_the_others() {
+    let (mut c, ids, [a, b, gone]) = three_collections();
+    let any = smart(&mut c, "Any of three", json!({"match": "any", "rules": [is(a), is(b), is(gone)]}));
+    let nested = smart(
+        &mut c,
+        "Rated, in any of three",
+        all_of(json!([{"field": "rating", "op": "gte", "value": 3}, {"group": {"match": "any", "rules": [is(a), is(b), is(gone)]}}])),
+    );
+    let isnt = smart(&mut c, "Rated, not in C", all_of(json!([{"field": "rating", "op": "gte", "value": 3}, is_not(gone)])));
+    let none_of = smart(&mut c, "None of C", json!({"match": "none", "rules": [is(gone)]}));
+    let none_of_group =
+        smart(&mut c, "None of (in C, in A)", json!({"match": "none", "rules": [{"group": {"match": "any", "rules": [is(gone), is(a)]}}]}));
+    let not_all = smart(
+        &mut c,
+        "Not all of (rated, in C)",
+        json!({"match": "none", "rules": [{"group": all_of(json!([{"field": "rating", "op": "gte", "value": 3}, is(gone)]))}]}),
+    );
+    let any_isnt = smart(&mut c, "Any of (in A, not in C)", json!({"match": "any", "rules": [is(a), is_not(gone)]}));
+    let all_is = smart(&mut c, "All of (in A, not in C)", all_of(json!([is(a), is_not(gone)])));
+    assert_eq!(listed(&c, any), set(&ids), "before: all three");
+    assert_eq!(listed(&c, isnt), set(&ids[..2]), "before: rated and not in C");
+    c.apply(Op::RemoveAlbum { id: gone }).unwrap();
+    assert_eq!(listed(&c, any), set(&ids[..2]), "any of: the two that are left");
+    assert_eq!(listed(&c, nested), set(&ids[..2]), "any of, in an all-group");
+    assert!(listed(&c, isnt).is_empty(), "rated and not in the gone one: unknown, so nothing");
+    assert!(listed(&c, none_of).is_empty(), "none of a gone one: unknown, so nothing");
+    assert!(listed(&c, none_of_group).is_empty(), "none of (in a gone one, in A): the first is unknown for everyone A's photo is not in");
+    assert!(listed(&c, not_all).is_empty(), "not all of (rated, in a gone one): unknown, so nothing");
+    assert_eq!(listed(&c, any_isnt), set(&ids[..1]), "any of (in A, not in a gone one): A's photo is a yes, the rest unknown");
+    assert!(listed(&c, all_is).is_empty(), "all of (in A, not in a gone one): never a yes");
+}
+
+/// An any-group keeps what its other rules list, and an all-group loses nothing it did not already lose, with a rule
+/// the matcher can't read beside them; and the opposite of unknown stays unknown, so a none group around one lists
+/// nothing, while a none group around a rule that fails for sure still lists everyone.
+#[test]
+fn an_unreadable_rule_in_an_any_group_leaves_the_photos_the_others_list() {
+    let (mut c, ids) = library();
+    let unknown = json!({"field": "aFieldFromANewerBuild", "op": "is", "value": "x"});
+    let blank = json!({"field": "title", "op": "contains", "value": " "});
+    let picked = json!({"field": "flag", "op": "is", "value": "pick"});
+    let rejected = json!({"field": "flag", "op": "is", "value": "reject"});
+    let lists = |c: &mut Catalog, rs: Value| {
+        let id = smart(c, "shape", rs);
+        listed(c, id)
+    };
+    // any
+    assert_eq!(lists(&mut c, json!({"match": "any", "rules": [unknown, picked]})), set(&ids[..1]));
+    assert_eq!(lists(&mut c, json!({"match": "any", "rules": [blank, picked, rejected]})), set(&ids[..2]));
+    // a group inside an all-group (an imported collection list) beside another rule
+    assert_eq!(
+        lists(
+            &mut c,
+            all_of(json!([{"group": {"match": "any", "rules": [unknown, picked, rejected]}}, {"field": "rating", "op": "gte", "value": 0}]))
+        ),
+        set(&ids[..2])
+    );
+    // all: unknown with a no is a no, with a yes is unknown: never a yes
+    assert!(lists(&mut c, all_of(json!([unknown, picked]))).is_empty());
+    // none of (an any-group with an unknown member): the photos another member lists are out, the rest unknown
+    assert!(lists(&mut c, json!({"match": "none", "rules": [{"group": {"match": "any", "rules": [unknown, picked]}}]})).is_empty());
+    // not all of (a no, unknown) is a yes for everyone: the no settles it
+    assert_eq!(
+        lists(&mut c, json!({"match": "none", "rules": [{"group": all_of(json!([{"field": "rating", "op": "is", "value": 9}, unknown]))}]})),
+        set(&ids)
+    );
+    // a group nested three deep keeps the same logic
+    let deep = json!({"match": "any", "rules": [{"group": {"match": "any", "rules": [{"group": {"match": "any", "rules": [unknown, rejected]}}]}}]});
+    assert_eq!(lists(&mut c, deep), set(&ids[1..2]));
+}
+
+/// A smart album whose own album field names a collection that is gone lists nothing, and so is unknown to a smart
+/// album that says "isn't in it" (the collection view saved as a smart collection, then the collection deleted).
+#[test]
+fn a_smart_albums_own_album_field_counts_for_the_smart_albums_that_test_it() {
+    let (mut c, ids, [a, ..]) = three_collections();
+    let view = |c: &mut Catalog, name: &str, album: AlbumId| {
+        let id = c.alloc_album_id();
+        let filter: Filter =
+            serde_json::from_value(json!({"album": album.0, "ruleSet": all_of(json!([{"field": "rating", "op": "gte", "value": 3}]))})).unwrap();
+        c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(filter)), ..Album::new(id, name) } }).unwrap();
+        id
+    };
+    let of_a = view(&mut c, "Rated in A", a);
+    let not_in_view = smart(&mut c, "Not in the view", all_of(json!([is_not(of_a)])));
+    assert_eq!(listed(&c, of_a), set(&ids[..1]));
+    assert_eq!(listed(&c, not_in_view), set(&ids[1..]), "before: the others");
+    let undo = c.apply(Op::RemoveAlbum { id: a }).unwrap();
+    assert!(listed(&c, of_a).is_empty(), "the view of a gone collection lists nothing");
+    assert!(listed(&c, not_in_view).is_empty(), "and not being in it is unknown, not everyone");
+    c.apply(undo).unwrap();
+    assert_eq!(listed(&c, not_in_view), set(&ids[1..]), "undo: back");
+}
+
+/// Smart albums that test one another: one that can't be read as a whole (here, one of its collections is gone) still
+/// lists what its readable rules list, to the albums that say "in it"; "isn't in it" and a none group are unknown;
+/// and so on through a second level.
+#[test]
+fn smart_albums_testing_a_smart_album_that_lost_a_collection() {
+    let (mut c, ids, [a, b, gone]) = three_collections();
+    let s = smart(&mut c, "A or C", json!({"match": "any", "rules": [is(a), is(gone)]}));
+    let in_s_or_b = smart(&mut c, "In that, or B", json!({"match": "any", "rules": [is(s), is(b)]}));
+    let in_that = smart(&mut c, "In the one before", all_of(json!([is(in_s_or_b)])));
+    let not_in_s = smart(&mut c, "Not in A or C", all_of(json!([is_not(s)])));
+    let none_of_s = smart(&mut c, "None of A or C", json!({"match": "none", "rules": [is(s)]}));
+    assert_eq!(listed(&c, in_s_or_b), set(&ids));
+    assert_eq!(listed(&c, not_in_s), set(&ids[1..2]));
+    c.apply(Op::RemoveAlbum { id: gone }).unwrap();
+    assert_eq!(listed(&c, s), set(&ids[..1]));
+    assert_eq!(listed(&c, in_s_or_b), set(&ids[..2]), "in S (A's photo) or in B");
+    assert_eq!(listed(&c, in_that), set(&ids[..2]), "a level further");
+    assert!(listed(&c, not_in_s).is_empty(), "not in a smart album that lost a collection: unknown");
+    assert!(listed(&c, none_of_s).is_empty());
+}
+
+/// A plug-in number field tested with `is` or `isn't` and a value that is no number is unreadable: it is a number
+/// operator, so the value is checked as a number, and it is not "everyone who has no value" in a none group.
+#[test]
+fn a_plugin_number_field_with_a_value_that_is_no_number_is_unknown() {
+    rules::set_numeric_plugin_fields(["com.ex.num/rank".to_string()]);
+    let (mut c, ids) = library();
+    let mut p = (**c.photo(ids[0]).unwrap()).clone();
+    p.plugin_fields.insert("com.ex.num/rank".into(), json!(10));
+    c.set_plugin_fields(ids[0], p.plugin_fields).unwrap();
+    let field = rules::plugin_field_id("com.ex.num", "rank");
+    let lists = |c: &mut Catalog, mode: &str, op: &str, value: Value| {
+        let id = smart(c, "rank", json!({"match": mode, "rules": [{"field": field, "op": op, "value": value}]}));
+        listed(c, id)
+    };
+    for (mode, op) in [("all", "is"), ("all", "isNot"), ("none", "is"), ("none", "isNot"), ("any", "isNot")] {
+        assert!(lists(&mut c, mode, op, json!("n/a")).is_empty(), "{mode} {op} \"n/a\"");
+    }
+    // the same rules with a number, and the text operators, keep their meaning
+    assert_eq!(lists(&mut c, "all", "is", json!(10)), set(&ids[..1]));
+    assert_eq!(lists(&mut c, "all", "isNot", json!(10)), set(&ids[1..]));
+    assert_eq!(lists(&mut c, "all", "contains", json!("10")), set(&ids[..1]));
+}
+
+/// A chain of smart albums, each in the one before: read to the depth evaluation goes. At 31 albums below the one that
+/// asks, "not in the last" is a real answer; one further and the innermost would hold nothing, so it is unknown.
+#[test]
+fn a_chain_of_smart_albums_is_read_to_the_depth_evaluation_goes() {
+    for (depth, widens) in [(31usize, false), (32, true)] {
+        let (mut c, ids) = library();
+        let base = plain(&mut c, "Base", &ids[..1]);
+        let mut last = base;
+        for i in 0..depth {
+            last = smart(&mut c, &format!("level {i}"), all_of(json!([is(last)])));
+        }
+        let top = smart(&mut c, "Not in the last", all_of(json!([is_not(last)])));
+        let found = listed(&c, top);
+        if widens {
+            assert!(found.is_empty(), "{depth} deep: too deep to be sure, so unknown (not everyone): {found:?}");
+        } else {
+            assert_eq!(found, set(&ids[1..]), "{depth} deep: a real answer");
+        }
+    }
+}
+
+/// How smart albums are read is kept for a revision, and not past an edit: one photo after another asked "in it?" gets
+/// the answer for the catalog as it is.
+#[test]
+fn asking_one_photo_after_another_follows_edits_to_the_albums_and_photos() {
+    let (mut c, ids, [a, ..]) = three_collections();
+    let s = smart(&mut c, "Picks not in A", all_of(json!([{"field": "flag", "op": "is", "value": "pick"}, is_not(a)])));
+    let p = |c: &Catalog, i: usize| c.photo(ids[i]).unwrap().clone();
+    assert!(!c.album_contains(s, &p(&c, 1)));
+    c.apply(Op::SetFlag { id: ids[1], flag: Flag::Pick }).unwrap();
+    assert!(c.album_contains(s, &p(&c, 1)), "a photo edit is seen");
+    assert!(!c.album_contains(s, &p(&c, 0)), "photo 0 is a pick, but in A");
+    c.apply(Op::SetAlbumPhotos { id: a, photos: vec![ids[1]] }).unwrap();
+    assert!(!c.album_contains(s, &p(&c, 1)) && c.album_contains(s, &p(&c, 0)), "an edit to the collection is seen");
+    let undo = c.apply(Op::RemoveAlbum { id: a }).unwrap();
+    assert!(!c.album_contains(s, &p(&c, 1)) && !c.album_contains(s, &p(&c, 0)), "a gone collection: unknown");
+    c.apply(undo).unwrap();
+    assert!(c.albums_of(ids[1]).contains(&a));
 }

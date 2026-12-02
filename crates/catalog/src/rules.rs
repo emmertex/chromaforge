@@ -1296,9 +1296,12 @@ fn date_op(op: &str, have: Option<&str>, value: &Value) -> bool {
 fn unreadable_rule(field: &str, op: &str, value: &Value) -> bool {
     let Some(kind) = field_kind(field) else { return true };
     // an Album rule saved when Album was a number field (≥, between…) always matched as "isn't": `upgrade` rewrites
-    // it, and the matcher keeps reading it that way; a plug-in's number field tested with a text operator is
-    // tested as text
-    let text_on_plugin = kind == Kind::Number && plugin_field(field).is_some() && ops_for(Kind::Text).iter().any(|o| o.0 == op);
+    // it, and the matcher keeps reading it that way; a plug-in's number field tested with an operator only text
+    // has (contains…) is tested as text, while `is` and `isn't` stay numbers (a value that is none is unreadable)
+    let text_on_plugin = kind == Kind::Number
+        && plugin_field(field).is_some()
+        && ops_for(Kind::Text).iter().any(|o| o.0 == op)
+        && !ops_for(Kind::Number).iter().any(|o| o.0 == op);
     if kind != Kind::Album && !text_on_plugin && !ops_for(kind).iter().any(|o| o.0 == op) {
         return true;
     }
@@ -1315,7 +1318,8 @@ fn unreadable_rule(field: &str, op: &str, value: &Value) -> bool {
         },
         // (reversed dates are a rule that matches nothing, which is a meaning)
         Kind::Date => date_problem(field, op, value).is_some_and(|(issue, _)| issue != Issue::DatesReversed),
-        // a value that is none of the choices names no photo, which is a meaning too
+        // a value that is none of the choices names no photo, which is a meaning too (so a colour label's custom name
+        // that was removed or renamed is a rule that matches none, and `isn't` of it every photo: not read as unknown)
         Kind::Choice(_) => false,
         Kind::Text | Kind::Keywords | Kind::Number => match value {
             Value::String(s) => s.trim().is_empty(),
@@ -1325,33 +1329,102 @@ fn unreadable_rule(field: &str, op: &str, value: &Value) -> bool {
     }
 }
 
-/// One look at whether a rule set can be read ([`RuleSet::unreadable`]): the smart albums its Album rules lead to are
-/// looked at once each, and never deeper than the evaluation goes ([`MAX_ALBUM_DEPTH`]).
+/// A rule's answer for one photo, in three values: a rule the matcher can't give a meaning answers "unknown", which is
+/// neither a yes nor a no. Groups combine them as Kleene's logic does: a no in an all-group is a no whatever else is
+/// unknown, a yes in an any-group is a yes, and the opposite of unknown is unknown, so a none-group (the opposite of
+/// an any-group) around an unknown rule is unknown too. Only a yes lists a photo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tri {
+    True,
+    False,
+    Unknown,
+}
+
+impl Tri {
+    fn of(b: bool) -> Tri {
+        if b { Tri::True } else { Tri::False }
+    }
+
+    fn not(self) -> Tri {
+        match self {
+            Tri::True => Tri::False,
+            Tri::False => Tri::True,
+            Tri::Unknown => Tri::Unknown,
+        }
+    }
+}
+
+/// How the matcher reads one rule, decided once per pass over many photos (never per photo).
+#[derive(Debug)]
+enum Reading {
+    /// An ordinary rule: the matcher's answer is the answer.
+    Read,
+    /// A rule that can't be given a meaning (a field this build doesn't know, an operator the field lacks, a value
+    /// that is none of its kind, an "isn't" of a collection that is gone or can't be read): unknown for every photo.
+    Unknown,
+    /// "In" a collection that is gone: nobody is, so no.
+    False,
+    /// "In" a smart album that can't be read as a whole: the photos it lists (its own rules answered in three values),
+    /// kept in the [`Nested`] map of the pass.
+    Nested(crate::AlbumId),
+}
+
+#[derive(Debug)]
+enum Kid {
+    Rule(Reading),
+    Group(Plan),
+}
+
+/// A rule set read once for a pass ([`Walk::plan`]): what each rule and group of it answers by, beside the rules.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    mode: Match,
+    kids: Vec<Kid>,
+    /// Every rule in it is an ordinary one: the plain evaluation gives the same answer.
+    plain: bool,
+}
+
+impl Plan {
+    /// Every rule in it is an ordinary one: the plain evaluation gives the same answer.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.plain
+    }
+}
+
+/// The smart albums a pass tests that can't be read as a whole, each prepared as a filter of its own.
+pub(crate) type Nested = std::collections::HashMap<crate::AlbumId, std::sync::Arc<crate::query::Prepared>>;
+
+/// One look at a rule set, for a pass: which collections its rules lead to are gone or can't be read ([`Walk::degraded`]),
+/// and, from that, how each rule is read ([`Walk::plan`]). Smart albums are looked at once each, and never deeper than
+/// the evaluation goes ([`MAX_ALBUM_DEPTH`]).
 #[derive(Default)]
-struct Walk {
+pub(crate) struct Walk {
     /// The smart albums being looked at, outermost first (a loop is not looked at again).
     chain: Vec<crate::AlbumId>,
     /// What was found of each album already looked at.
     done: std::collections::HashMap<crate::AlbumId, bool>,
+    /// The prepared filters of the smart albums that are read as "in it" only.
+    subs: Nested,
 }
 
 impl Walk {
-    fn set_unreadable(&mut self, rules: &RuleSet, cat: &Catalog) -> bool {
-        rules.rules.iter().any(|r| self.rule_unreadable(r, cat))
+    fn set_degraded(&mut self, rules: &RuleSet, cat: &Catalog) -> bool {
+        rules.rules.iter().any(|r| self.rule_degraded(r, cat))
     }
 
-    fn rule_unreadable(&mut self, rule: &Rule, cat: &Catalog) -> bool {
+    fn rule_degraded(&mut self, rule: &Rule, cat: &Catalog) -> bool {
         match rule {
-            Rule::Group { group } => self.set_unreadable(group, cat),
+            Rule::Group { group } => self.set_degraded(group, cat),
             Rule::Field { field, op, value } => {
-                unreadable_rule(field, op, value) || (field == "album" && album_rule_id(value).is_some_and(|id| self.album_unreadable(id, cat)))
+                unreadable_rule(field, op, value) || (field == "album" && album_rule_id(value).is_some_and(|id| self.album_degraded(id, cat)))
             }
         }
     }
 
-    /// Whether collection `id` is gone, or is a smart album whose own rules can't be read: it then holds nothing,
-    /// and "isn't in it" would hold for every photo.
-    fn album_unreadable(&mut self, id: crate::AlbumId, cat: &Catalog) -> bool {
+    /// Whether collection `id` is gone, or is a smart album that can't be read as a whole (a rule it can't read, a
+    /// collection its rules or its album field test that is gone or can't be read in turn, a Memories day it can't
+    /// read): what it holds then says nothing about who is not in it.
+    pub(crate) fn album_degraded(&mut self, id: crate::AlbumId, cat: &Catalog) -> bool {
         let Some(album) = cat.album(id) else { return true };
         let Some(filter) = album.smart.as_deref() else { return false };
         if let Some(known) = self.done.get(&id) {
@@ -1361,40 +1434,89 @@ impl Walk {
         if self.chain.contains(&id) {
             return false;
         }
-        if self.chain.len() >= MAX_ALBUM_DEPTH {
+        // (the album asked about is on the evaluation's stack too)
+        if self.chain.len() + 1 >= MAX_ALBUM_DEPTH {
             return true;
         }
         self.chain.push(id);
-        let bad = filter.memories_problem().is_some() || filter.rule_set.as_ref().is_some_and(|rs| self.set_unreadable(rs, cat));
+        let bad = filter.memories_problem().is_some()
+            || filter.album.is_some_and(|a| self.album_degraded(a, cat))
+            || filter.rule_set.as_ref().is_some_and(|rs| self.set_degraded(rs, cat));
         self.chain.pop();
         self.done.insert(id, bad);
         bad
     }
 
-    /// Whether `filter` can't be read: its rules, or the smart album its album field names ([`Filter::album`]).
-    fn filter_unreadable(&mut self, filter: &crate::Filter, cat: &Catalog) -> bool {
-        filter.rule_set.as_ref().is_some_and(|rs| self.set_unreadable(rs, cat)) || filter.album.is_some_and(|a| self.album_unreadable(a, cat))
+    /// `rules` read for a pass. `negated`: the answer of the set is used as the opposite (it sits in a none-group, an
+    /// odd number of times), where "in a collection that is gone" can't be taken for a plain no.
+    pub(crate) fn plan(&mut self, rules: &RuleSet, cat: &Catalog, negated: bool) -> Plan {
+        let inner = negated != (rules.mode == Match::None);
+        let kids: Vec<Kid> = rules
+            .rules
+            .iter()
+            .map(|r| match r {
+                Rule::Group { group } => Kid::Group(self.plan(group, cat, inner)),
+                Rule::Field { .. } => Kid::Rule(self.reading(r, cat, inner)),
+            })
+            .collect();
+        let plain = kids.iter().all(|k| match k {
+            Kid::Rule(r) => matches!(r, Reading::Read),
+            Kid::Group(g) => g.plain,
+        });
+        Plan { mode: rules.mode, kids, plain }
     }
-}
 
-/// Whether `filter`'s rules, or the album its album field names, can't be read, so that it matches no photo
-/// ([`RuleSet::unreadable`]).
-pub(crate) fn filter_unreadable(filter: &crate::Filter, cat: &Catalog) -> bool {
-    Walk::default().filter_unreadable(filter, cat)
+    fn reading(&mut self, rule: &Rule, cat: &Catalog, negated: bool) -> Reading {
+        let Rule::Field { field, op, value } = rule else { return Reading::Read };
+        if unreadable_rule(field, op, value) {
+            return Reading::Unknown;
+        }
+        let Some(id) = (field == "album").then(|| album_rule_id(value)).flatten() else { return Reading::Read };
+        // (an Album rule with any operator but "is" always meant "isn't")
+        let is = op == "is";
+        match cat.album(id) {
+            None if is && !negated => Reading::False,
+            None => Reading::Unknown,
+            Some(a) if a.smart.is_some() && !self.chain.contains(&id) && self.album_degraded(id, cat) => {
+                if is && !negated {
+                    self.sub(id, cat).map_or(Reading::False, |()| Reading::Nested(id))
+                } else {
+                    Reading::Unknown
+                }
+            }
+            Some(_) => Reading::Read,
+        }
+    }
+
+    /// Prepare smart album `id`'s filter for being asked "is it in you" ([`Reading::Nested`]); `None` when it is too deep.
+    fn sub(&mut self, id: crate::AlbumId, cat: &Catalog) -> Option<()> {
+        if self.subs.contains_key(&id) {
+            return Some(());
+        }
+        let filter = cat.album(id)?.smart.as_deref()?;
+        if self.chain.len() + 1 >= MAX_ALBUM_DEPTH {
+            return None;
+        }
+        self.chain.push(id);
+        let prepared = filter.prepare_in(cat, self);
+        self.chain.pop();
+        self.subs.insert(id, std::sync::Arc::new(prepared));
+        Some(())
+    }
+
+    /// What the walk found to prepare: the smart albums read as "in it" only.
+    pub(crate) fn into_nested(self) -> Nested {
+        self.subs
+    }
 }
 
 impl Rule {
-    /// Whether `p` meets the rule: false for every photo when the rule, or a rule inside it, can't be read
-    /// ([`RuleSet::unreadable`]).
+    /// Whether `p` meets the rule. A rule that can't be read is unknown, not a no: see [`RuleSet::matches`].
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
-        let unreadable = match self {
-            Rule::Group { group } => group.unreadable(cat),
-            Rule::Field { .. } => Walk::default().rule_unreadable(self, cat),
-        };
-        !unreadable && self.eval(p, cat)
+        RuleSet { mode: Match::All, rules: vec![self.clone()] }.matches(p, cat)
     }
 
-    /// [`Rule::matches`] for rules already known to be readable (a pass over many photos asks once).
+    /// The matcher's own answer for a rule it can read: a group is its set's, a rule its field's.
     pub(crate) fn eval(&self, p: &Photo, cat: &Catalog) -> bool {
         let (field, op, value) = match self {
             Rule::Group { group } => return group.eval(p, cat),
@@ -1615,14 +1737,21 @@ impl Rule {
 }
 
 impl RuleSet {
-    /// Whether `p` meets the rules. A rule set with a rule that can't be read ([`RuleSet::unreadable`]) is met by no
-    /// photo, whatever its mode: a rule that can't say who it describes is not turned into "everyone" by a `none`
-    /// group around it.
+    /// Whether `p` meets the rules. A rule the matcher can't give a meaning (a field this build doesn't know, an
+    /// operator the field lacks, a value that is none of its kind, an "isn't" of a collection that is gone) answers
+    /// "unknown", and groups combine the three answers as Kleene's logic does ([`Tri`]): a photo another rule of an
+    /// any-group meets is still listed, one an all-group's other rule rules out is out, and a none-group or an
+    /// "isn't" around an unknown rule lists nothing instead of everyone. Only a yes lists a photo.
+    ///
+    /// Read once per call: a pass over many photos reads the rules once ([`crate::Filter`]'s queries do).
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
-        !self.unreadable(cat) && self.eval(p, cat)
+        let mut walk = Walk::default();
+        let plan = walk.plan(self, cat, false);
+        let nested = walk.into_nested();
+        self.eval3(&plan, &nested, p, cat) == Tri::True
     }
 
-    /// [`RuleSet::matches`] for a rule set already known to be readable (a pass over many photos asks once).
+    /// The matcher's own answer for a set it can read throughout (a pass over many photos asks once).
     pub(crate) fn eval(&self, p: &Photo, cat: &Catalog) -> bool {
         if self.rules.is_empty() {
             return self.mode != Match::Any;
@@ -1634,15 +1763,44 @@ impl RuleSet {
         }
     }
 
-    /// Whether some rule (nested groups included) can't be given a meaning, so that the set matches no photo: a
-    /// field this build doesn't know (a newer build's, a hand edit), an operator the field doesn't have, a value
-    /// that is no value of its kind (text with nothing to look for, a number, date or yes/no that isn't one), or
-    /// an Album rule whose collection is gone, whose value names none, or which is a smart album that can't be
-    /// read in turn. The matcher can only say "not this one" for such a rule, which inside a `none` group, or for
-    /// "isn't", would list every photo. [`RuleSet::check`] reports these (and more) to people; this is what the
-    /// matcher itself needs, so it holds for rules from a replayed log, an import or another build too.
+    /// The answer in three values, by how each rule was read for the pass ([`Walk::plan`]).
+    pub(crate) fn eval3(&self, plan: &Plan, nested: &Nested, p: &Photo, cat: &Catalog) -> Tri {
+        if self.rules.is_empty() {
+            return Tri::of(self.mode != Match::Any);
+        }
+        let answer = |rule: &Rule, kid: &Kid| match (rule, kid) {
+            (Rule::Group { group }, Kid::Group(plan)) => group.eval3(plan, nested, p, cat),
+            (rule, Kid::Rule(Reading::Read)) => Tri::of(rule.eval(p, cat)),
+            (_, Kid::Rule(Reading::False)) => Tri::False,
+            (_, Kid::Rule(Reading::Nested(id))) => Tri::of(cat.member_of_unreadable(*id, p, nested)),
+            _ => Tri::Unknown,
+        };
+        // (stops at the first answer that settles the group)
+        let mut unknown = false;
+        let (settles, otherwise) = match plan.mode {
+            Match::All => (Tri::False, Tri::True),
+            Match::Any | Match::None => (Tri::True, Tri::False),
+        };
+        let mut result = None;
+        for (rule, kid) in self.rules.iter().zip(&plan.kids) {
+            match answer(rule, kid) {
+                t if t == settles => {
+                    result = Some(settles);
+                    break;
+                }
+                Tri::Unknown => unknown = true,
+                _ => {}
+            }
+        }
+        let any_or_all = result.unwrap_or(if unknown { Tri::Unknown } else { otherwise });
+        if plan.mode == Match::None { any_or_all.not() } else { any_or_all }
+    }
+
+    /// Whether some rule (nested groups included) can't be given a meaning, or tests a collection that is gone or a
+    /// smart album that can't be read in turn. Such a rule answers "unknown" ([`RuleSet::matches`]), or, for "is in" a
+    /// collection that is gone, no. [`RuleSet::check`] reports these (and more) to people.
     pub fn unreadable(&self, cat: &Catalog) -> bool {
-        Walk::default().set_unreadable(self, cat)
+        Walk::default().set_degraded(self, cat)
     }
 
     /// Whether matches depend on the clock ("in the last…" rules, nested groups included): the

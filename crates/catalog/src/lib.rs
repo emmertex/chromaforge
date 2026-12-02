@@ -200,11 +200,11 @@ pub enum Op {
     AddAlbum {
         album: Album,
     },
-    /// Removes a collection. The smart albums that test it (`album isNot X`) are left as they are and list nothing
-    /// from then on: a rule that names a collection that is gone can't be read ([`RuleSet::unreadable`]), so it is not
-    /// "in no collection" for every photo. Undo brings the collection back, and with it what they list. The removal is
-    /// never refused for them, so that an undo, a replayed log and the commands that remove several collections at
-    /// once end the same way; [`Catalog::smart_albums_testing`] says who is affected, for a command that wants to ask.
+    /// Removes a collection. The smart albums that test it are left as they are: "in it" is then no for every photo,
+    /// and "isn't in it" is unknown, not yes ([`RuleSet::matches`]), so "rated 3+ and not in Excluded" lists nothing
+    /// instead of the photos Excluded held. Undo brings the collection back, and with it what they list. The removal
+    /// is never refused for them, so that an undo, a replayed log and the commands that remove several collections at
+    /// once end the same way.
     RemoveAlbum {
         id: AlbumId,
     },
@@ -449,6 +449,9 @@ pub struct Catalog {
     /// Whole-catalog sort orders kept between queries (see [`query::SortCache`]).
     #[serde(skip)]
     sort_cache: query::SortCache,
+    /// How smart albums' rules were read for a pass, kept per revision ([`query::PreparedCache`]).
+    #[serde(skip)]
+    prepared: query::PreparedCache,
     /// Which photos the latest ops touched ([`Catalog::touched_since`]).
     #[serde(skip)]
     changes: Changes,
@@ -732,10 +735,11 @@ impl Catalog {
         self.album_test(id)(p)
     }
 
-    /// [`Catalog::album_contains`] asked once for many photos: the smart album's rules are looked at once, here.
+    /// [`Catalog::album_contains`] asked once for many photos: the smart album's rules are read once, here (and kept
+    /// for the revision, so asking for one photo after another does not read them again).
     pub(crate) fn album_test(&self, id: AlbumId) -> impl Fn(&Photo) -> bool + '_ {
         let smart = match self.albums.get(&id) {
-            Some(Album { smart: Some(rules), .. }) => Some((&**rules, rules.prepare_one(self))),
+            Some(Album { smart: Some(rules), .. }) => Some((&**rules, self.prepared.get(self.revision, id, || rules.prepare_one(self)))),
             _ => None,
         };
         move |p| match &smart {
@@ -744,8 +748,9 @@ impl Catalog {
         }
     }
 
-    /// [`Catalog::album_contains`] for the Album rule of a rule set that was read as a whole already
-    /// ([`RuleSet::unreadable`] looks through the smart albums it tests).
+    /// [`Catalog::album_contains`] for the Album rule of a rule set whose rules were read as a whole already
+    /// ([`rules::Walk`] looks through the smart albums they test, and reads the ones that can't be read as a whole
+    /// apart): a smart album here is one that can be.
     pub(crate) fn album_contains_nested(&self, id: AlbumId, p: &Photo) -> bool {
         match self.albums.get(&id) {
             Some(Album { smart: Some(rules), .. }) => self.smart_album_has(id, rules, &rules.prepare_nested(), p),
@@ -754,6 +759,13 @@ impl Catalog {
             Some(a) => self.album_lists(a.id, p.id),
             None => false,
         }
+    }
+
+    /// Whether smart album `id`, which can't be read as a whole, lists `p` (its rules answered in three values; only
+    /// a yes lists). `nested` has the filters of such albums, prepared with the rules that test them.
+    pub(crate) fn member_of_unreadable(&self, id: AlbumId, p: &Photo, nested: &rules::Nested) -> bool {
+        let (Some(Album { smart: Some(filter), .. }), Some(prepared)) = (self.albums.get(&id), nested.get(&id)) else { return false };
+        !p.deleted && rules::evaluating(id, || filter.matches_in_with(p, self, prepared, nested)).unwrap_or(false)
     }
 
     /// Whether smart album `id` with `rules` (as [`Filter::prepare`]d) holds `p`.
@@ -837,19 +849,6 @@ impl Catalog {
             Some(a) => a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count(),
             None => 0,
         }
-    }
-
-    /// The smart albums that test collection `id`, by their rules or their album field, in id order: what a removal of
-    /// it leaves listing nothing (see [`Op::RemoveAlbum`]).
-    pub fn smart_albums_testing(&self, id: AlbumId) -> Vec<AlbumId> {
-        let mut out: Vec<AlbumId> = self
-            .albums
-            .values()
-            .filter(|a| a.id != id && a.smart.as_deref().is_some_and(|f| f.albums_tested().contains(&id)))
-            .map(|a| a.id)
-            .collect();
-        out.sort();
-        out
     }
 
     /// Smart-album rules must not reference another smart album (no recursion) or deleted photos.
@@ -973,6 +972,7 @@ impl Catalog {
 
     /// What is remembered of the latest changes is of another past when the revision was set from outside.
     fn forget_other_past(&mut self) {
+        self.prepared.clear();
         if self.changes.seen != self.revision {
             self.changes = Changes { floor: self.revision, seen: self.revision, ..Default::default() };
         }

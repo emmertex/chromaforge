@@ -354,6 +354,43 @@ impl std::fmt::Debug for SortCache {
     }
 }
 
+/// How smart albums' rules were read ([`Filter::prepare_one`]), kept for the revision they were read at, so asking
+/// whether one photo after another is in an album reads them once.
+#[derive(Default)]
+pub(crate) struct PreparedCache(std::sync::Mutex<(u64, std::collections::HashMap<crate::AlbumId, std::sync::Arc<Prepared>>)>);
+
+impl PreparedCache {
+    pub(crate) fn get(&self, revision: u64, id: crate::AlbumId, read: impl FnOnce() -> Prepared) -> std::sync::Arc<Prepared> {
+        let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.0 != revision {
+            *g = (revision, Default::default());
+        }
+        g.1.entry(id).or_insert_with(|| std::sync::Arc::new(read())).clone()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).1.clear();
+    }
+}
+
+impl Clone for PreparedCache {
+    fn clone(&self) -> Self {
+        PreparedCache::default()
+    }
+}
+
+impl PartialEq for PreparedCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for PreparedCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreparedCache")
+    }
+}
+
 /// Orders worth keeping: below this a sort is cheaper than the bookkeeping.
 const CACHE_SORT_FROM: usize = 2_000;
 
@@ -370,6 +407,13 @@ impl SortCache {
     /// The Image Quality scans changed: the kept Quality order is retired, the other kept orders are not.
     pub(crate) fn bump_quality(&mut self) {
         self.quality = self.quality.wrapping_add(1);
+    }
+
+    /// The kept order of `key` (shuffle `seed`) if it is still served, for tests that ask what an op retired.
+    #[cfg(test)]
+    pub(crate) fn kept(&self, key: SortKey, seed: u64, len: usize) -> Option<std::sync::Arc<Sorted>> {
+        let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.iter().find(|e| self.valid(e, key, seed, len)).cloned()
     }
 
     fn valid(&self, e: &Sorted, key: SortKey, seed: u64, len: usize) -> bool {
@@ -662,23 +706,37 @@ pub(crate) struct Prepared {
     /// The Memories fields hold something that can't be read ([`Filter::memories_problem`]): no photo matches,
     /// rather than the filter dropping what it can't read and matching every one.
     memories_unreadable: bool,
-    /// The rules, or the smart album the filter's album field names, can't be read ([`crate::rules::filter_unreadable`]):
-    /// no photo matches.
+    /// The filter's album field names a collection that is gone, or a smart album that can't be read as a whole: no
+    /// photo is in it.
     rules_unreadable: bool,
+    /// How the rules were read for the pass ([`crate::rules::Walk::plan`]); `None` when every rule is an ordinary one.
+    plan: Option<crate::rules::Plan>,
+    /// The smart albums the rules test that can't be read as a whole, prepared as filters of their own.
+    nested: crate::rules::Nested,
 }
 
 impl Prepared {
     /// What every filter has, whatever the pass: the library folder and the calendar day asked for.
-    fn base(filter: &Filter, rules_unreadable: bool) -> Self {
+    fn base(filter: &Filter, rules_unreadable: bool, plan: Option<crate::rules::Plan>) -> Self {
         let memories_unreadable = filter.memories_problem().is_some();
         let month_day = filter.capture_month_day.as_deref().filter(|_| !memories_unreadable).and_then(month_day_of);
-        Prepared { root: filter.library_root(), only: None, whole: false, month_day, memories_unreadable, rules_unreadable }
+        Prepared {
+            root: filter.library_root(),
+            only: None,
+            whole: false,
+            month_day,
+            memories_unreadable,
+            rules_unreadable,
+            plan,
+            nested: Default::default(),
+        }
     }
 }
 
 /// Whether `day` is a calendar day written `MM-DD`: two digits, a hyphen, two digits, naming a day that exists in a
-/// leap year (so `02-29` is one, `02-30` and `13-01` are not). The one reading of the Memories day: the matcher, the
-/// catalog's own check ([`Filter::memories_problem`]) and the commands that take one all use it.
+/// leap year (so `02-29` is one, `02-30` and `13-01` are not). The one reading of the Memories day in the catalog: the
+/// matcher and [`Filter::memories_problem`] use it. (The engine's commands still carry a copy of it, `valid_memories_day`,
+/// until they call this.)
 pub fn valid_month_day(day: &str) -> bool {
     month_day_of(day).is_some()
 }
@@ -697,8 +755,8 @@ fn month_day_of(day: &str) -> Option<(u32, u32)> {
 impl Filter {
     /// What is wrong with the Memories (On This Day) fields, if anything: a day that is not a calendar day
     /// (`MM-DD`, February 29 included), a year outside 1 to 9999, or a year without a day. A filter with such a
-    /// problem matches no photo (a day it can't read must not widen the view to every photo); the engine's commands
-    /// refuse it with the same words.
+    /// problem matches no photo (a day it can't read must not widen the view to every photo). The engine's commands refuse
+    /// the same three things, with their own copy of the check until they call this.
     pub fn memories_problem(&self) -> Option<&'static str> {
         if self.capture_month_day.as_deref().is_some_and(|day| !valid_month_day(day)) {
             return Some("captureMonthDay must be a valid MM-DD date");
@@ -1167,13 +1225,24 @@ impl Filter {
 
     /// [`Filter::prepare`] for testing one photo (the `only` ids are looked through, not hashed).
     pub(crate) fn prepare_one(&self, cat: &Catalog) -> Prepared {
-        Prepared::base(self, crate::rules::filter_unreadable(self, cat))
+        let mut walk = crate::rules::Walk::default();
+        let mut prepared = self.prepare_in(cat, &mut walk);
+        prepared.nested = walk.into_nested();
+        prepared
     }
 
-    /// [`Filter::prepare_one`] for the filter of a smart album tested by an Album rule: the rule set that holds the
-    /// rule was read as a whole, the smart albums it leads to with it.
+    /// [`Filter::prepare_one`] as a part of a walk over the albums that test one another: the rules read (each once),
+    /// the album field checked.
+    pub(crate) fn prepare_in(&self, cat: &Catalog, walk: &mut crate::rules::Walk) -> Prepared {
+        let rules_unreadable = self.album.is_some_and(|a| walk.album_degraded(a, cat));
+        let plan = self.rule_set.as_ref().map(|rs| walk.plan(rs, cat, false)).filter(|plan| !plan.is_plain());
+        Prepared::base(self, rules_unreadable, plan)
+    }
+
+    /// [`Filter::prepare_one`] for the filter of a smart album tested by an Album rule that can be read as a whole
+    /// (the rule set that holds the rule was read, the smart albums it leads to with it): every rule is an ordinary one.
     pub(crate) fn prepare_nested(&self) -> Prepared {
-        Prepared::base(self, false)
+        Prepared::base(self, false, None)
     }
 
     /// What [`Filter::matches_in`] needs worked out once for a pass over many photos rather than
@@ -1192,7 +1261,13 @@ impl Filter {
     /// [`Filter::matches`] with what [`Filter::prepare`] works out done already, so a query over a
     /// big library does that once, not once per photo.
     pub(crate) fn matches_in(&self, p: &Photo, cat: &Catalog, prepared: &Prepared) -> bool {
-        if prepared.rules_unreadable || p.deleted != self.deleted {
+        self.matches_in_with(p, cat, prepared, &prepared.nested)
+    }
+
+    /// [`Filter::matches_in`] with the prepared filters of the smart albums that can't be read as a whole, kept by the
+    /// pass that asked.
+    pub(crate) fn matches_in_with(&self, p: &Photo, cat: &Catalog, prepared: &Prepared, nested: &crate::rules::Nested) -> bool {
+        if prepared.rules_unreadable || prepared.memories_unreadable || p.deleted != self.deleted {
             return false;
         }
         if self.in_library.is_some_and(|want| p.in_library() != want) {
@@ -1228,10 +1303,15 @@ impl Filter {
         if self.edited.is_some_and(|e| e != p.is_edited()) {
             return false;
         }
-        if let Some(rs) = &self.rule_set
-            && !rs.eval(p, cat)
-        {
-            return false;
+        if let Some(rs) = &self.rule_set {
+            // (only a yes lists a photo: a rule the matcher can't read answers unknown, see `RuleSet::matches`)
+            let listed = match &prepared.plan {
+                Some(plan) => rs.eval3(plan, nested, p, cat) == crate::rules::Tri::True,
+                None => rs.eval(p, cat),
+            };
+            if !listed {
+                return false;
+            }
         }
         if !self.flags.is_empty() && !self.flags.contains(&p.flag) {
             return false;
@@ -1310,9 +1390,6 @@ impl Filter {
         // strict `YYYY-MM-DD` of ASCII digits (so nothing is allocated per photo, and chrono's
         // lenient `%Y-%m-%d`, which also reads `+2025-1-3`, lets no oddity through); malformed and
         // non-ASCII metadata simply won't match.
-        if prepared.memories_unreadable {
-            return false;
-        }
         if let Some((want_month, want_day)) = prepared.month_day {
             let Some(c) = p.captured.as_deref().and_then(|c| c.get(..10)) else { return false };
             let b = c.as_bytes();
