@@ -3713,6 +3713,8 @@ pub struct Caches {
     pub faces_next_pump: f64,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,
+    /// When to ask the source-colour reader again (`focus_scan::pump`).
+    pub colour_next_pump: f64,
     /// When to ask the background ML indexer again (`focus_scan::pump`).
     pub ml_next_pump: f64,
     /// When the user last dragged, typed or scrolled, and when they last moved the pointer (egui time).

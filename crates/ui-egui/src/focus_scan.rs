@@ -1,4 +1,4 @@
-//! Keeps the engine's focus-point reader (`focus.pump`) and shared ML indexer (`ml.pump`, which also finishes Auto
+//! Keeps the engine's focus-point reader (`focus.pump`), source-colour reader (`sourceColour.pump`) and shared ML indexer (`ml.pump`, which also finishes Auto
 //! Orient runs) going at the pace the face scan uses (nothing new while the user drags, types or scrolls). Their
 //! progress is their rows in the activity stack.
 
@@ -20,6 +20,13 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         && v.field("active") == true
     {
         app.caches.focus_next_pump = now + BUSY_SECS;
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(BUSY_SECS));
+    }
+    if now >= app.caches.colour_next_pump
+        && let Ok(v) = app.session.execute("sourceColour.pump", &json!({"pace": pace}))
+        && v.field("active") == true
+    {
+        app.caches.colour_next_pump = now + BUSY_SECS;
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(BUSY_SECS));
     }
     if now >= app.caches.ml_next_pump
