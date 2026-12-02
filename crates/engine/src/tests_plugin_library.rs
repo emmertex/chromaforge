@@ -564,23 +564,26 @@ fn before_import_hook_replaces_and_skips_on_library_import() {
     let mut s = Session::new().with_fs();
     use_in_memory_manager();
 
-    // every file is replaced by first.png (in a folder it may read): one photo, imported from it
-    let fs = json!([{"path": dir.display().to_string()}]);
+    // every file is replaced by conv.png (in a folder it may read): one photo, imported from it
+    // (each replacement stands for one file: the others import as they are)
+    let conv = temp_dir("before-import-conv");
+    write_png(&conv.join("conv.png"), 9, 16, 16);
+    let fs = json!([{"path": dir.display().to_string()}, {"path": conv.display().to_string()}]);
     let manifest = json!({"id": "t.before", "name": "B", "version": "1.0.0", "requires": ["beforeImport"], "hooks": {"beforeImport": true},
         "permissions": {"fs": fs}})
     .to_string();
     let manifest = manifest.as_str();
     let grant: lcc_plugins::Permissions = serde_json::from_value(json!({"fs": fs})).unwrap();
-    let reply = json!({"replace": dir.join("first.png").display().to_string()}).to_string();
+    let reply = json!({"replace": conv.join("conv.png").display().to_string()}).to_string();
     install_all(&[(reply_module(manifest, &reply), grant.clone())]);
 
-    let r = s.execute("library.import", &json!({"paths": [dir.display().to_string()]})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("first.png").display().to_string()]})).unwrap();
     assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
     let file = match &s.catalog.photo(PhotoId(r["imported"][0].as_u64().unwrap())).unwrap().source {
         lcc_catalog::Source::File { path } => path.clone(),
         _ => panic!("a file"),
     };
-    assert!(file.ends_with("first.png"), "{file}");
+    assert!(file.ends_with("conv.png"), "{file}");
 
     // skip: nothing is asked again (nothing to import now, and no error)
     let reply = r#"{"skip":true}"#.to_string();
@@ -609,6 +612,7 @@ fn before_import_hook_replaces_and_skips_on_library_import() {
     assert!(file_of(&s, &r).ends_with("fourth.png"), "the file itself: {r}");
     assert!(elsewhere.join("private.png").exists());
     let _ = std::fs::remove_dir_all(&elsewhere);
+    let _ = std::fs::remove_dir_all(&conv);
     s.execute("plugin.uninstall", &json!({"id": "t.before"})).unwrap();
     crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
     let _ = std::fs::remove_dir_all(&dir);
@@ -808,6 +812,265 @@ fn temporary_replacements_are_cleaned_up_after_a_copying_import() {
     assert!(work.join("conv.png").exists(), "not the plug-in's to delete");
     uninstall_all(&["t.temp.conv", "t.temp.after"]);
     crate::cmd::plugins::manager().get_or_insert_with(lcc_plugins::Manager::in_memory).set_runs_root(None);
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A replacement imports with the XMP sidecar of the file the import found (it is beside that
+/// one, not beside the replacement in a folder of the plug-in's), and the afterImport hooks are
+/// told about that sidecar.
+#[test]
+fn a_replacement_takes_the_originals_sidecar() {
+    use crate::cmd::plugins::{TEST_PLUGINS, use_in_memory_manager};
+    let _guard = TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(true));
+    use_in_memory_manager();
+    let dir = temp_dir("before-sidecar");
+    let (src, work, lib) = (dir.join("src"), dir.join("work"), dir.join("lib"));
+    for d in [&src, &work] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    write_png(&src.join("shot.png"), 1, 16, 16);
+    let xmp = r#"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>
+<rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/'><xmp:Rating>4</xmp:Rating></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(src.join("shot.xmp"), xmp).unwrap();
+    write_png(&work.join("conv.png"), 3, 16, 16);
+    let conv = work.join("conv.png").display().to_string();
+    let after = json!({"id": "t.side.after", "name": "After", "version": "1.0.0", "requires": ["afterImport", "importFiles"],
+        "hooks": {"afterImport": true}, "permissions": {}});
+    install_all(&[
+        hook_plugin("t.side.conv", &json!({"replace": conv, "temporary": true}), Some(&work)),
+        (echo_module(&after), lcc_plugins::Permissions::default()),
+    ]);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let shot = src.join("shot.png").display().to_string();
+    let r = s.execute("library.import", &json!({"paths": [shot], "mode": "copy"})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap_or_else(|| panic!("{r}")));
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4, "the original's sidecar was read: {r}");
+    let after = r["pluginResults"].as_array().and_then(|a| a.iter().find(|v| v["plugin"] == "t.side.after")).unwrap_or_else(|| panic!("{r}"));
+    let told = &after["ok"]["photos"][0]["import"];
+    assert!(told["replacedFrom"].as_str().is_some_and(|f| f.ends_with("shot.png")), "{r}");
+    let sidecars: Vec<&str> = told["sidecars"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    assert!(sidecars.len() == 1 && sidecars[0].ends_with("shot.xmp"), "{r}");
+    uninstall_all(&["t.side.conv", "t.side.after"]);
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A replacement that passed the checks but can't be imported (not the image it claims to be)
+/// never fails the file: the file the import found is imported instead, the afterImport hooks
+/// are told it was not replaced, and a temporary replacement is deleted all the same.
+#[test]
+fn a_replacement_that_fails_to_import_falls_back_to_the_original() {
+    use crate::cmd::plugins::{TEST_PLUGINS, use_in_memory_manager};
+    let _guard = TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(true));
+    use_in_memory_manager();
+    let dir = temp_dir("before-fallback");
+    let (src, work, lib) = (dir.join("src"), dir.join("work"), dir.join("lib"));
+    for d in [&src, &work] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    write_png(&src.join("shot.png"), 1, 16, 16);
+    std::fs::write(work.join("broken.png"), b"not a png at all").unwrap();
+    let broken = work.join("broken.png").display().to_string();
+    let after = json!({"id": "t.fall.after", "name": "After", "version": "1.0.0", "requires": ["afterImport", "importFiles"],
+        "hooks": {"afterImport": true}, "permissions": {}});
+    install_all(&[
+        hook_plugin("t.fall.conv", &json!({"replace": broken, "temporary": true}), Some(&work)),
+        (echo_module(&after), lcc_plugins::Permissions::default()),
+    ]);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let shot = src.join("shot.png").display().to_string();
+    let r = s.execute("library.import", &json!({"paths": [shot], "mode": "copy"})).unwrap();
+    assert!(r["failed"].as_array().is_some_and(Vec::is_empty), "{r}");
+    let stored = file_of(&s, &r);
+    assert!(Path::new(&stored).starts_with(&lib) && stored.ends_with("shot.png"), "the original's copy: {stored}");
+    assert!(!work.join("broken.png").exists(), "the temporary replacement is deleted");
+    let after = r["pluginResults"].as_array().and_then(|a| a.iter().find(|v| v["plugin"] == "t.fall.after")).unwrap_or_else(|| panic!("{r}"));
+    let told = &after["ok"]["photos"][0]["import"];
+    assert!(told["from"].as_str().is_some_and(|f| f.ends_with("shot.png")) && told.get("replacedFrom").is_none(), "{r}");
+    uninstall_all(&["t.fall.conv", "t.fall.after"]);
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The app's own Import (the hook asked batch by batch while the files stream in): a replacement
+/// takes the original's sidecar, and one that fails to import falls back to the original.
+#[test]
+fn streamed_import_takes_the_originals_sidecar_and_falls_back() {
+    use crate::cmd::plugins::{TEST_PLUGINS, use_in_memory_manager};
+    let _guard = TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(true));
+    use_in_memory_manager();
+    let dir = temp_dir("before-streamed");
+    let (src, work, lib) = (dir.join("src"), dir.join("work"), dir.join("lib"));
+    for d in [&src, &work] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    write_png(&src.join("shot.png"), 1, 16, 16);
+    let xmp = r#"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>
+<rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/'><xmp:Rating>3</xmp:Rating></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(src.join("shot.xmp"), xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let after = json!({"id": "t.stream.after", "name": "After", "version": "1.0.0", "requires": ["afterImport", "importFiles"],
+        "hooks": {"afterImport": true}, "permissions": {}});
+    let run = |s: &mut Session, replacement: &Path| -> crate::import::ImportReport {
+        let r = replacement.display().to_string();
+        install_all(&[
+            hook_plugin("t.stream.conv", &json!({"replace": r, "temporary": true}), Some(&work)),
+            (echo_module(&after), lcc_plugins::Permissions::default()),
+        ]);
+        let p = json!({"paths": [src.join("shot.png").display().to_string()], "mode": "copy"});
+        let req = crate::cmd::library::import_params(s, &p).unwrap();
+        let mut job = crate::import::ImportJob::new(s, req.opts).unwrap();
+        job.before_import = crate::cmd::plugins::before_import_hook(s, json!({"kind": "allPhotos"}), true);
+        assert!(job.before_import.is_some());
+        let files = job.expand(&[src.join("shot.png").display().to_string()]);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut batches = Vec::new();
+        job.prepare_stream(files, &cancel, |b| {
+            batches.push(b);
+            true
+        });
+        let mut out = crate::import::ImportReport::default();
+        for b in batches {
+            let rep = crate::import::commit_prepared(s, &job.opts, job.now(), b).unwrap();
+            crate::import::remove_temporaries(&rep.temporaries);
+            out.imported.extend(rep.imported);
+            out.failed.extend(rep.failed);
+            out.origins.extend(rep.origins);
+        }
+        out
+    };
+
+    // a replacement that imports: the original's sidecar is read and reported
+    write_png(&work.join("conv.png"), 3, 16, 16);
+    let r = run(&mut s, &work.join("conv.png"));
+    assert_eq!(r.imported.len(), 1, "{:?}", r.failed);
+    assert_eq!(s.catalog.photo(PhotoId(r.imported[0])).unwrap().rating, 3, "the original's sidecar");
+    let o = &r.origins[0].1;
+    assert!(o.replaced_from.as_deref().is_some_and(|f| f.ends_with("shot.png")), "{o:?}");
+    assert!(o.sidecars.len() == 1 && o.sidecars[0].ends_with("shot.xmp"), "{o:?}");
+
+    // one that can't be imported: the original is, and the replacement is deleted
+    std::fs::write(work.join("broken.png"), b"not a png").unwrap();
+    write_png(&src.join("shot.png"), 9, 16, 16);
+    let r = run(&mut s, &work.join("broken.png"));
+    assert!(r.failed.is_empty() && r.imported.len() == 1, "{:?}", r.failed);
+    let o = &r.origins[0].1;
+    assert!(o.from.ends_with("shot.png") && o.replaced_from.is_none(), "{o:?}");
+    assert!(!work.join("broken.png").exists(), "the temporary replacement is deleted");
+    uninstall_all(&["t.stream.conv", "t.stream.after"]);
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A raw whose replacement fails to copy falls back with its companion JPEG: the claim the
+/// replacement made on the JPEG goes back, so a Move carries the original raw and its JPEG
+/// together and the record points at the moved JPEG. The report warns of the fallback and the
+/// afterImport hooks are told which replacement failed.
+#[test]
+fn a_failed_replacement_falls_back_with_the_raws_companion() {
+    use crate::cmd::plugins::{TEST_PLUGINS, use_in_memory_manager};
+    let _guard = TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(true));
+    use_in_memory_manager();
+    let dir = temp_dir("before-fallback-companion");
+    let (src, work, lib) = (dir.join("src"), dir.join("work"), dir.join("lib"));
+    for d in [&src, &work, &lib] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let dng = |title: &str| crate::tests_xmp::synthetic_dng_with(None, lcc_meta::Metadata { title: Some(title.into()), ..Default::default() });
+    let (raw, jpg) = (src.join("IMG_0001.DNG"), src.join("IMG_0001.JPG"));
+    std::fs::write(&raw, dng("original")).unwrap();
+    write_png(&dir.join("pixels.png"), 7, 4, 4);
+    let jpeg = lcc_codecs::encode_jpeg(
+        &lcc_codecs::EncodeImage::new(2, 2, 3, lcc_codecs::Samples::U8(&[90u8; 12])),
+        90,
+        Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    std::fs::write(&jpg, jpeg).unwrap();
+    // the replacement: a good DNG whose copy fails ([`crate::import_move::Fault::FailWriteMarked`])
+    let replacement = work.join("unwritable.DNG");
+    std::fs::write(&replacement, dng("replacement")).unwrap();
+    let after = json!({"id": "t.fallc.after", "name": "After", "version": "1.0.0", "requires": ["afterImport", "importFiles"],
+        "hooks": {"afterImport": true}, "permissions": {}});
+    install_all(&[
+        hook_plugin("t.fallc.conv", &json!({"replace": replacement.display().to_string()}), Some(&work)),
+        (echo_module(&after), lcc_plugins::Permissions::default()),
+    ]);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    crate::import_move::inject(crate::import_move::Fault::FailWriteMarked);
+    let r = s.execute(
+        "library.import",
+        &json!({"paths": [src.display().to_string()], "mode": "move", "destination": dir.join("Originals").display().to_string()}),
+    );
+    crate::import_move::inject(crate::import_move::Fault::None);
+    let r = r.unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "the original raw only: {r}");
+    assert!(r["failed"].as_array().is_some_and(Vec::is_empty), "{r}");
+    let id = r["imported"][0].as_u64().unwrap();
+    let p = s.catalog.photo(PhotoId(id)).unwrap();
+    let companion = p.companion_jpeg.clone().unwrap_or_else(|| panic!("the companion travelled with the original: {r}"));
+    assert!(Path::new(&companion).is_file() && !Path::new(&companion).starts_with(&src), "moved along: {companion}");
+    assert!(!raw.exists() && !jpg.exists(), "both sources moved");
+    assert!(replacement.is_file(), "a replacement that isn't temporary stays");
+    assert_eq!(r["companions"][0]["raw"], id, "{r}");
+    assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w["code"] == "replacementFailed" && w["photo"] == id)), "{r}");
+    let after = r["pluginResults"].as_array().and_then(|a| a.iter().find(|v| v["plugin"] == "t.fallc.after")).unwrap_or_else(|| panic!("{r}"));
+    let told = &after["ok"]["photos"][0]["import"];
+    assert!(told["replacementFailed"].as_str().is_some_and(|f| f.ends_with("unwritable.DNG")) && told.get("replacedFrom").is_none(), "{r}");
+    uninstall_all(&["t.fallc.conv", "t.fallc.after"]);
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plug-in can't name another file the import found as a file's replacement (that one would
+/// take the other's sidecar and, temporary, could be deleted): the reply is refused and each file
+/// imports as itself, with its own sidecar.
+#[test]
+fn another_found_file_is_never_a_replacement() {
+    use crate::cmd::plugins::{TEST_PLUGINS, use_in_memory_manager};
+    let _guard = TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(true));
+    use_in_memory_manager();
+    let dir = temp_dir("before-sibling");
+    let (src, lib) = (dir.join("src"), dir.join("lib"));
+    std::fs::create_dir_all(&src).unwrap();
+    let rating = |n: u8| {
+        format!(
+            "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/'><xmp:Rating>{n}</xmp:Rating></rdf:Description></rdf:RDF></x:xmpmeta>"
+        )
+    };
+    write_png(&src.join("a.png"), 1, 16, 16);
+    std::fs::write(src.join("a.xmp"), rating(4)).unwrap();
+    write_png(&src.join("b.png"), 2, 16, 16);
+    std::fs::write(src.join("b.xmp"), rating(2)).unwrap();
+    // every file "replaced" with b.png, temporary: b.png is a file of this import
+    let b = src.join("b.png").display().to_string();
+    install_all(&[hook_plugin("t.sibling", &json!({"replace": b, "temporary": true}), Some(&src))]);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [src.display().to_string()], "mode": "copy"})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    assert_eq!(ids.len(), 2, "each file as itself: {r}");
+    let mut ratings: Vec<(String, u8)> = ids.iter().map(|i| s.catalog.photo(PhotoId(*i)).unwrap()).map(|p| (p.file_name.clone(), p.rating)).collect();
+    ratings.sort();
+    assert_eq!(ratings, [("a.png".to_string(), 4), ("b.png".to_string(), 2)], "each with its own sidecar: {r}");
+    assert!(src.join("b.png").is_file(), "never deleted as a temporary replacement");
+    uninstall_all(&["t.sibling"]);
     crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|c| c.set(false));
     let _ = std::fs::remove_dir_all(&dir);
 }

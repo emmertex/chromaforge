@@ -1,5 +1,6 @@
 //! What an import couldn't carry over from other editors' XMP sidecars, and the raws Copy as DNG
-//! didn't convert, in a window instead of a toast: a large folder from Lightroom gave one toast
+//! didn't convert (and the files a plug-in's replacement for failed to import), in a window
+//! instead of a toast: a large folder from Lightroom gave one toast
 //! line per photo, thousands of them, gone in eight seconds. The window groups the warnings by reason with counts, selects the photos of a
 //! group, and copies or saves the full list; File ▸ More Imports ▸ Import Warnings… opens it again.
 //! Fork-owned.
@@ -37,8 +38,18 @@ pub struct Group {
     pub note: String,
     /// (path, photo), one per photo, in import order
     pub photos: Vec<(String, Option<u64>)>,
-    /// A Copy as DNG that wasn't made (else XMP settings that didn't carry over).
-    pub dng: bool,
+    pub kind: Kind,
+}
+
+/// What a group's warnings are about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// XMP settings that didn't carry over.
+    Xmp,
+    /// A Copy as DNG that wasn't made.
+    Dng,
+    /// A plug-in's replacement that couldn't be imported: the file itself was.
+    Replacement,
 }
 
 impl Report {
@@ -53,6 +64,7 @@ impl Report {
                 ImportWarningCode::DngCancelled => (3, "cancelled".into()),
                 ImportWarningCode::DngMemoryHeld => (3, "memory".into()),
                 ImportWarningCode::DngFailed => (3, "failed".into()),
+                ImportWarningCode::ReplacementFailed => (4, String::new()),
             };
             let entry = by.entry(key).or_default();
             if !entry.0.iter().any(|(p, _)| *p == w.path) {
@@ -78,9 +90,15 @@ impl Report {
                         let list = fields.iter().map(|(f, n)| format!("{f} ({n})")).collect::<Vec<_>>().join(", ");
                         (tr("Settings with no equivalent here").to_string(), format!("{}: {list}.", tr("Left out")))
                     }
-                    _ => (tr("Copy as DNG: not converted").to_string(), dng_note(&detail).to_string()),
+                    3 => (tr("Copy as DNG: not converted").to_string(), dng_note(&detail).to_string()),
+                    _ => (tr("Plug-in's replacement not imported").to_string(), replacement_note().to_string()),
                 };
-                Group { title, note, photos, dng: kind == 3 }
+                let kind = match kind {
+                    3 => Kind::Dng,
+                    4 => Kind::Replacement,
+                    _ => Kind::Xmp,
+                };
+                Group { title, note, photos, kind }
             })
             .collect();
         groups.sort_by_key(|g| std::cmp::Reverse(g.photos.len()));
@@ -92,20 +110,23 @@ impl Report {
         self.groups.iter().flat_map(|g| g.photos.iter().map(|(p, _)| p.as_str())).collect::<BTreeSet<_>>().len()
     }
 
-    /// Photos with a warning of the XMP groups (`dng` false) or of Copy as DNG's (true).
-    fn photos_of(&self, dng: bool) -> usize {
-        self.groups.iter().filter(|g| g.dng == dng).flat_map(|g| g.photos.iter().map(|(p, _)| p.as_str())).collect::<BTreeSet<_>>().len()
+    /// Photos with a warning of the groups of `kind`.
+    fn photos_of(&self, kind: Kind) -> usize {
+        self.groups.iter().filter(|g| g.kind == kind).flat_map(|g| g.photos.iter().map(|(p, _)| p.as_str())).collect::<BTreeSet<_>>().len()
     }
 
     /// One line for a toast.
     pub fn summary(&self) -> String {
-        let (xmp, dng) = (self.photos_of(false), self.photos_of(true));
+        let (xmp, dng, replaced) = (self.photos_of(Kind::Xmp), self.photos_of(Kind::Dng), self.photos_of(Kind::Replacement));
         let mut parts = Vec::new();
-        if xmp > 0 || dng == 0 {
+        if xmp > 0 || dng == 0 && replaced == 0 {
             parts.push(format!("{}: {xmp}", tr("Photos with settings that didn't carry over")));
         }
         if dng > 0 {
             parts.push(format!("{}: {dng}", tr("Raws imported without their DNG")));
+        }
+        if replaced > 0 {
+            parts.push(format!("{}: {replaced}", tr("Photos imported without a plug-in's replacement")));
         }
         parts.join(" · ")
     }
@@ -124,9 +145,9 @@ impl Report {
 
     fn intro(&self) -> String {
         let n = self.photos();
-        let (xmp, dng) = (self.photos_of(false), self.photos_of(true));
+        let (xmp, dng, replaced) = (self.photos_of(Kind::Xmp), self.photos_of(Kind::Dng), self.photos_of(Kind::Replacement));
         let mut out = format!("{}: {}", tr("Photos imported"), self.imported.max(n));
-        if xmp > 0 || dng == 0 {
+        if xmp > 0 || dng == 0 && replaced == 0 {
             out.push_str(&format!(
                 "\n{}: {xmp}\n{}",
                 tr("With settings that didn't carry over"),
@@ -142,8 +163,18 @@ impl Report {
                 tr("Copy as DNG was on, but these raws were imported as raw files: Convert Photo to DNG… converts them later."),
             ));
         }
+        if replaced > 0 {
+            out.push_str(&format!("\n{}: {replaced}\n{}", tr("Photos imported without a plug-in's replacement"), replacement_note()));
+        }
         out
     }
+}
+
+/// Why a plug-in's replacement group's photos are the files as found.
+fn replacement_note() -> &'static str {
+    tr(
+        "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.",
+    )
 }
 
 /// Why Copy as DNG didn't convert a group's raws (the group's detail).
@@ -353,7 +384,7 @@ mod tests {
     fn a_dng_not_made_is_its_own_group() {
         let xmp = vec![warning("/a/1.nef", ImportWarningCode::UnmappedXmp)];
         let r = super::Report::new(3, &xmp);
-        assert!(r.groups.iter().all(|g| !g.dng));
+        assert!(r.groups.iter().all(|g| g.kind == super::Kind::Xmp));
         assert_eq!(r.summary(), format!("{}: 1", super::tr("Photos with settings that didn't carry over")));
         assert!(!r.intro().contains(super::tr("Raws imported without their DNG")));
 
@@ -362,7 +393,7 @@ mod tests {
         both.push(warning("/a/3.nef", ImportWarningCode::DngMemoryHeld));
         both.push(warning("/a/4.nef", ImportWarningCode::DngMemoryHeld));
         let r = super::Report::new(4, &both);
-        let dng: Vec<(usize, &str)> = r.groups.iter().filter(|g| g.dng).map(|g| (g.photos.len(), g.note.as_str())).collect();
+        let dng: Vec<(usize, &str)> = r.groups.iter().filter(|g| g.kind == super::Kind::Dng).map(|g| (g.photos.len(), g.note.as_str())).collect();
         assert_eq!(dng.len(), 2, "one group per reason");
         assert!(dng.iter().any(|(n, note)| *n == 2 && note.contains("not returning")));
         assert_eq!(r.photos(), 4);
@@ -372,6 +403,21 @@ mod tests {
         let only = super::Report::new(1, &[warning("/a/5.nef", ImportWarningCode::DngFailed)]);
         assert_eq!(only.summary(), format!("{}: 1", super::tr("Raws imported without their DNG")));
         assert!(!only.intro().contains(super::tr("With settings that didn't carry over")));
+    }
+
+    /// A file imported in place of a plug-in's replacement that failed has its own group, and the
+    /// summary says so without counting it as settings that didn't carry over.
+    #[test]
+    fn a_failed_replacement_is_its_own_group() {
+        let r = super::Report::new(2, &[warning("/a/1.nef", ImportWarningCode::ReplacementFailed)]);
+        assert!(r.groups.iter().all(|g| g.kind == super::Kind::Replacement));
+        assert_eq!(r.summary(), format!("{}: 1", super::tr("Photos imported without a plug-in's replacement")));
+        assert!(!r.intro().contains(super::tr("With settings that didn't carry over")));
+        let mut both = vec![warning("/a/2.nef", ImportWarningCode::UnmappedXmp)];
+        both.push(warning("/a/1.nef", ImportWarningCode::ReplacementFailed));
+        let r = super::Report::new(2, &both);
+        assert!(r.summary().starts_with(super::tr("Photos with settings that didn't carry over")), "{}", r.summary());
+        assert_eq!(r.photos(), 2);
     }
 
     #[test]

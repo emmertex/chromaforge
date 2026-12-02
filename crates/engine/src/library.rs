@@ -1115,6 +1115,11 @@ impl Session {
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
         stages.mark("smart previews");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::cmd::publish::refresh_service_names(self);
+            stages.mark("publish services");
+        }
         // an import still being finished when the app closed picks up where it stopped
         self.load_finishing();
         stages.mark("unfinished import");

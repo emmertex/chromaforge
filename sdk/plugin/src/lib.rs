@@ -231,6 +231,13 @@ impl Request {
     pub fn import_mode(&self) -> &str {
         self.0.get("mode").and_then(Value::as_str).unwrap_or("add")
     }
+    /// Whether someone started this import and is there for it (`hook == "beforeImport"`,
+    /// `importFiles`): `false` for Auto Import, a watched folder, tethering and imports other
+    /// plug-ins or agents start, so a plug-in can leave those alone when its setting says so.
+    /// `true` from a host that doesn't say.
+    pub fn attended(&self) -> bool {
+        self.0.get("attended").and_then(Value::as_bool).unwrap_or(true)
+    }
     /// What the plug-in asked before this one answered: `{plugin, replace?, temporary?, failed?}`
     /// (`hook == "beforeImport"`, `importFiles`; `None` for the first one asked).
     pub fn previous(&self) -> Option<&Value> {
@@ -327,9 +334,13 @@ pub struct ImportOrigin {
     pub from: String,
     /// The file the import found, when a plug-in's `beforeImport` hook replaced it.
     pub replaced_from: Option<String>,
-    /// The XMP sidecars beside `from`.
+    /// A plug-in's replacement that failed to import: `from` (the file the import found) was
+    /// imported in its place. Named only: a temporary one is gone by then.
+    pub replacement_failed: Option<String>,
+    /// The XMP sidecars the import took along: beside the file it found (the original, when a
+    /// plug-in replaced it).
     pub sidecars: Vec<String>,
-    /// The companion JPEG the import took along with a raw.
+    /// The companion JPEG the import took along with a raw (beside the file it found).
     pub companion: Option<String>,
 }
 
@@ -343,6 +354,7 @@ pub fn imported_from(photo: &Value) -> Option<ImportOrigin> {
     Some(ImportOrigin {
         from: text("from")?,
         replaced_from: text("replacedFrom"),
+        replacement_failed: text("replacementFailed"),
         sidecars: i
             .get("sidecars")
             .and_then(Value::as_array)

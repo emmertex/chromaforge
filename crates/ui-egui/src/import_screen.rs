@@ -23,6 +23,7 @@ use crate::import::{DEFAULT_FOLDER_TEMPLATE, ImportDialog};
 use crate::state::Dialog;
 use crate::theme::Tokens;
 use crate::widgets::register;
+use lcc_engine::rename::TemplateKind;
 
 const HEADER_H: f32 = 56.0;
 const RAIL_WIDE: f32 = 200.0;
@@ -592,13 +593,13 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
                 .inner
             });
             if open {
-                crate::import::tag_help(ui, "importFolders", &mut d.folder_template, folders_id);
+                crate::import::tag_help(ui, "importFolders", &mut d.folder_template, folders_id, TemplateKind::Rename);
             }
             match lcc_engine::rename::folder_template_error(&d.folder_template) {
                 Some(e) => {
                     ui.label(egui::RichText::new(e).color(t.caution));
                 }
-                None => crate::import::unknown_tags_warning(ui, &d.folder_template),
+                None => crate::import::unknown_tags_warning(ui, &d.folder_template, TemplateKind::Rename),
             }
         }
         let rename_id = Id::new("import-rename");
@@ -612,9 +613,9 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
             .inner
         });
         if open {
-            crate::import::tag_help(ui, "importRename", &mut d.rename, rename_id);
+            crate::import::tag_help(ui, "importRename", &mut d.rename, rename_id, TemplateKind::Rename);
         }
-        crate::import::unknown_tags_warning(ui, &d.rename);
+        crate::import::unknown_tags_warning(ui, &d.rename, TemplateKind::Rename);
         if let Some(example) = crate::import::example_destination(app, d) {
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim).small());
             register(ui.ctx(), "label:importExample", r.rect);
