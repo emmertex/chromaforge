@@ -1,0 +1,2 @@
+### A file and its sidecars are written together
+- If an export's sidecar can't be written (a full disk, a name that is a folder), **Overwrite** no longer leaves a new copy without its edits and says nothing: a copy the export just created is removed again, and a copy that replaced an earlier file stays, with the message naming the sidecar and the files that stay. Add number and Skip already wrote a file with its sidecars or not at all.
