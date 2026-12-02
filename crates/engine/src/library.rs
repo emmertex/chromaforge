@@ -1354,7 +1354,8 @@ impl Session {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         // (ops a failed log write lost count with the queued ones: the snapshot saves both)
         let before = lib.journal.seq().saturating_add(lib.journal.lost());
-        let snapshot = lib.journal.snapshot_with_unlogged(&self.catalog, unlogged);
+        // (a short log is only made durable, a catalog the store already holds writes nothing, else the closing snapshot)
+        let snapshot = lib.journal.close_with_unlogged(&self.catalog, unlogged);
         if snapshot.is_err() {
             // at least everything handed to the log's thread is written and synced
             let _ = lib.journal.flush();
