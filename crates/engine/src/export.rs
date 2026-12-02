@@ -2524,12 +2524,15 @@ pub struct Exported {
 }
 
 impl Exported {
-    /// Write the export to `path` (the movie moved there, else the bytes; sidecars not included).
-    pub fn save(&self, path: &str) -> Result<(), String> {
-        match &self.video_file {
-            Some(f) => f.move_to(path),
-            None => write_file(path, &self.bytes),
-        }
+    /// Write the export to `path` with its sidecars (named like the Placer names them, [`sidecar_path`]), replacing
+    /// earlier files of those names: the one writer for an export to a single path outside a batch (the CLI's
+    /// `render`). `guard` is asked about every file first, so nothing is written over a catalogued original or its
+    /// sidecar, however it is spelled, and a failure writes nothing the caller didn't see ([`write_group_replacing`]).
+    /// Returns the sidecars written.
+    pub fn save(&self, path: &str, guard: &crate::originals::OriginalGuard) -> Result<Vec<String>, String> {
+        let files = group_files(self, path);
+        check_not_originals(guard, &files, &|_| false)?;
+        write_group_replacing(&mut write_file, self, &files, true).map_err(|f| f.error)
     }
 
     /// The exported file's size in bytes.
@@ -3692,7 +3695,9 @@ pub(crate) fn export_batch_tuned(
 /// replaced atomically ([`lcc_catalog::safe_file::write_atomic_nosync`]: a temp file
 /// renamed into place), so a failure part-way leaves any previous file intact and no truncated
 /// one. Not synced to disk (issue #134): an export can always be made again from the original.
-/// The native writer behind exports, renders and screenshots (app, CLI, MCP).
+/// The native writer behind exports, renders and screenshots (app, CLI, MCP). It writes the path it is given and asks
+/// nothing about it: an export's files go through the Placer or [`Exported::save`], which refuse a catalogued original
+/// and name the sidecars (FX-216).
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     write_with(path, bytes, false)
 }
@@ -4524,9 +4529,21 @@ fn remove_own(main: &str, sidecars: &[String]) {
 }
 
 /// The files of one exported photo named `main`: it first, then its sidecars, named like it ([`sidecar_path`]). The one
-/// place an export's file names are made.
+/// place an export's file names are made, for a batch and for [`Exported::save`].
 fn group_files(e: &Exported, main: &str) -> Vec<String> {
     std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x))).collect()
+}
+
+/// Never over an original: `guard` refuses a catalogued original or its sidecar among `files`, however it is
+/// spelled. `restored` names the files let through (a missing original an export puts back on purpose,
+/// [`Destination::restores`]).
+fn check_not_originals(guard: &crate::originals::OriginalGuard, files: &[String], restored: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    for f in files {
+        if !restored(f) {
+            guard.check(std::path::Path::new(f))?;
+        }
+    }
+    Ok(())
 }
 
 /// A photo's files that could not all be written: why, and which of them are on disk anyway.
@@ -4723,11 +4740,7 @@ impl<'a> Placer<'a> {
                 let files = group(&path);
                 // never over an original, whatever the conflict policy or the exact path said
                 // (rechecked for the selected main file too: collision probes can outlive its early validation)
-                for f in &files {
-                    if !(restores.contains(f) && !exists(f)) {
-                        guard.check(std::path::Path::new(f))?;
-                    }
-                }
+                check_not_originals(guard, &files, &|f| restores.iter().any(|r| r == f) && !exists(f))?;
                 let Some(write_new) = write_new else {
                     // Overwrite, and a sink with no folder of its own: the files replace earlier ones, all or none of
                     // what this call created (FX-214)

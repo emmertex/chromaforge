@@ -1,10 +1,10 @@
-//! FX-214: a photo's file and its sidecars are written as a group also under Overwrite (and for a sink with no folder of
-//! its own).
+//! FX-214 and FX-216: a photo's file and its sidecars are written as a group also under Overwrite (and for a sink with no
+//! folder of its own), and `Exported::save` writes an export to a path as the Placer does: the same guard, the same names.
 
 use serde_json::json;
 
 use crate::Session;
-use crate::export::{Conflict, Destination, ExportFormat, ExportOptions, export_batch_outcome, write_file};
+use crate::export::{Conflict, Destination, ExportFormat, ExportOptions, export_batch_outcome, export_photo, write_file};
 use crate::tests_xmp::temp_dir;
 
 fn jpeg(level: u8) -> Vec<u8> {
@@ -119,6 +119,59 @@ fn a_sink_without_a_folder_reports_the_file_that_stays() {
     assert!(outcome.files[0]["error"].as_str().unwrap().contains("IMG_7.xmp: disk full"), "{:?}", outcome.files);
     assert_eq!(outcome.files[0]["kept"].as_array().map(Vec::len), Some(1), "{:?}", outcome.files);
     assert_eq!(names(&out), ["IMG_7.jpg"]);
+}
+
+/// FX-216: `Exported::save` names the sidecar as the Placer does (the stem rule: everything before the last dot), writes
+/// the file and the sidecar, and replaces what it finds.
+#[test]
+fn save_writes_the_file_and_its_sidecar_as_the_placer_names_them() {
+    let (mut s, id, dir, _) = library("save-names");
+    let e = export_photo(&mut s, id, &ExportOptions { format: ExportFormat::Original, ..Default::default() }, 1).unwrap();
+    assert_eq!(e.sidecars.len(), 1);
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let target = out.join("album.v1.final.jpg");
+    std::fs::write(out.join("album.v1.final.xmp"), b"earlier").unwrap();
+    let sidecars = e.save(&target.to_string_lossy(), &s.original_guard()).unwrap();
+    assert_eq!(sidecars, [out.join("album.v1.final.xmp").to_string_lossy()]);
+    assert_eq!(names(&out), ["album.v1.final.jpg", "album.v1.final.xmp"]);
+    assert_eq!(std::fs::read(&target).unwrap(), e.bytes);
+    assert_eq!(std::fs::read(out.join("album.v1.final.xmp")).unwrap(), e.sidecars[0].1, "replaced");
+}
+
+/// FX-216: `Exported::save` never writes over a catalogued original or its sidecar, and writes nothing when one of its
+/// files would: `IMG_7.tif` is free, but its sidecar `IMG_7.xmp` is the original's (once it exists), so nothing is
+/// written, not even the `.tif`. Before, `save` had no guard (each caller kept its own).
+#[test]
+fn save_refuses_an_original_and_its_sidecar_and_writes_nothing() {
+    let (mut s, id, dir, src) = library("save-guard");
+    let e = export_photo(&mut s, id, &ExportOptions { format: ExportFormat::Original, ..Default::default() }, 1).unwrap();
+    let sidecar = src.with_extension("xmp");
+    std::fs::write(&sidecar, b"the original's sidecar").unwrap();
+    let before = std::fs::read(&src).unwrap();
+    let guard = s.original_guard();
+    // the original itself, its sidecar named as a file, and a new file whose sidecar is the original's
+    for target in [src.clone(), sidecar.clone(), src.with_extension("tif")] {
+        let err = e.save(&target.to_string_lossy(), &guard).unwrap_err();
+        assert!(err.contains("original"), "{target:?}: {err}");
+    }
+    assert_eq!(std::fs::read(&src).unwrap(), before);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"the original's sidecar");
+    assert!(!src.with_extension("tif").exists(), "nothing written for a group one of whose files is refused");
+    drop(dir);
+}
+
+/// FX-216 / FX-214: `Exported::save` is all or none for what it creates too: a sidecar that can't be written (its name is
+/// a folder) leaves no copy of the file.
+#[test]
+fn save_whose_sidecar_fails_leaves_no_new_file() {
+    let (mut s, id, dir, _) = library("save-sidecar-fails");
+    let e = export_photo(&mut s, id, &ExportOptions { format: ExportFormat::Original, ..Default::default() }, 1).unwrap();
+    let out = dir.join("out");
+    std::fs::create_dir_all(out.join("copy.xmp")).unwrap();
+    let err = e.save(&out.join("copy.jpg").to_string_lossy(), &s.original_guard()).unwrap_err();
+    assert!(err.contains("copy.xmp"), "names the sidecar: {err}");
+    assert_eq!(names(&out), ["copy.xmp"], "no copy without its sidecar");
 }
 
 /// FX-214: a file that stays although its photo failed is taken: the next photo of the batch, with the same file name,
