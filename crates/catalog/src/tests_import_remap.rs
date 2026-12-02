@@ -177,15 +177,16 @@ fn what_cannot_be_named_here_is_left_out_and_counted() {
     let mut here = here();
     let plan = import(&mut here, &other);
     let tested = |name: &str| named(&here, name).smart.unwrap();
-    // an Album rule that names no collection says so (the editor shows "choose a collection"), and still holds what it
-    // held: nothing for `is`, everything for `isNot`
-    let ghost = tested("Ghost rule");
-    assert!(ghost.albums_tested().is_empty());
-    let count = |name: &str| here.query(&Filter { album: Some(named(&here, name).id), ..Default::default() }, &Sort::default()).len();
-    assert_eq!(count("Ghost rule"), 0);
-    assert_eq!(count("Ghost not"), here.photos().count());
-    assert_eq!(count("Ghost field"), 0, "a filter on a missing collection matched nothing there");
-    assert_eq!(count("Ghost photos"), 0, "a list of photos that are gone shows nothing: it never widens to everything");
+    // no id of the other catalog survives: an Album rule that names no collection has a null value (what it evaluates
+    // to is the rule engine's business, not the import's), and a filter that named one has none and shows nothing
+    let rule_value = |name: &str| serde_json::to_value(tested(name).rule_set.unwrap()).unwrap()["rules"][0]["value"].clone();
+    assert_eq!(rule_value("Ghost rule"), serde_json::Value::Null);
+    assert_eq!(rule_value("Ghost not"), serde_json::Value::Null);
+    assert!(tested("Ghost rule").albums_tested().is_empty() && tested("Ghost not").albums_tested().is_empty());
+    let field = tested("Ghost field");
+    assert_eq!((field.album, field.only_none), (None, true));
+    let photos = tested("Ghost photos");
+    assert_eq!((photos.only.is_empty(), photos.only_none), (true, true), "a list of photos that are gone never becomes no list at all");
     assert_eq!(file_names(&here, &tested("Half ghost").only), ["a.jpg"]);
     assert_eq!(plan.dropped.album_refs, 3);
     assert_eq!(plan.dropped.filter_photos, 3);

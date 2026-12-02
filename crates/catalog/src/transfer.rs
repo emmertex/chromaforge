@@ -436,8 +436,8 @@ struct Lookup<'a> {
 ///
 /// - its photos and cover, as the photos they are here; its Custom Order, of the members only, each once;
 /// - a smart collection's list of photos and its Album rules and collection filter (a list left empty by this shows
-///   nothing, as it did, rather than everything; an Album rule that names no collection has no value, which the rule
-///   editor shows as "choose a collection" and which matches as a missing collection does);
+///   nothing, as it did, rather than everything; an Album rule that names no collection gets a null value, which the
+///   rule editor shows as "choose a collection"; what such a rule then matches is the rule engine's to say);
 /// - the photos of a saved layout (an empty slot where the photo is in no catalog; a layout that can't be read goes).
 fn remap_album(mut a: Album, to: &Lookup<'_>, dropped: &mut ImportDropped) -> Album {
     a.photos = a.photos.iter().filter_map(|p| (to.photo)(*p)).collect();
