@@ -944,6 +944,8 @@
   "Drop a .wasm file here to install it": "Přetáhněte sem soubor .wasm a nainstalujte jej",
   "Drop to install the plug-in": "Pusťte pro instalaci zásuvného modulu",
   "Duplicate Collection": "Duplikovat kolekci",
+  "Duplicate Collection Set": "Duplikovat sadu kolekcí",
+  "Duplicate Smart Collection": "Duplikovat chytrou kolekci",
   "Duplicates": "Duplikáty",
   "Duration (seconds)": "Délka (sekundy)",
   "Dust, hairs and scratches block infrared light. Check the Infrared or Mask view, then switch it on.": "Prach, vlasy a škrábance blokují infračervené světlo. Zkontrolujte zobrazení Infračervené nebo Maska a pak ho zapněte.",
