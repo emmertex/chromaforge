@@ -188,6 +188,13 @@ x1, y1}, mode?, area?, tracking?}`, normalized to the upright photo (absent when
 file, on a background job (activity kind `focus`); `wait: true` returns the run's counts when done. The app calls
 `focus.pump {pace}` every frame to drive it.
 
+`photo.readSourceColour {ids?, wait?}` reads each photo's bit depth, colour model and embedded profile name (what the
+Smart Album fields Bits Per Channel, Source Color Mode and Source Color Profile test) for photos imported before they were read: from the
+first 8 MiB of header-first formats, the whole file for TIFF and raws, on a background job (activity kind
+`sourceColour`). Without `ids`, every photo not read by the current reader; with `ids`, those photos again. `wait: true`
+returns `{queued, last: {total, done, unavailable, ...}}`; a file that can't be opened stays unread and is retried. The
+app calls `sourceColour.pump {pace}` every frame to drive it, which also starts the job once per library opening.
+
 The interface theme is `view.appearance {mode?: "auto" | "light" | "dark"}` (no mode: the next one,
 Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) and `view.theme {theme:
 "charcoal" | "midnight" | "silver" | "paper"}`, which picks a theme and fixes the mode to its family.
