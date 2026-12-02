@@ -266,3 +266,329 @@ fn a_checkpoint_that_changes_nothing_writes_nothing() {
     drop(j);
     assert_untouched(&before, s.path(), "checkpoints of a catalog the store holds");
 }
+
+// ---- the close leaves the store alone only when the log carries every change
+
+use std::collections::BTreeMap;
+
+fn base_library(tag: &str, n: u64) -> Scratch {
+    let s = Scratch::new(tag);
+    let (mut j, mut c, _) = open(s.path());
+    crate::tests_v4::fill(&mut j, &mut c, n);
+    j.snapshot(&c).unwrap();
+    s
+}
+
+fn vignetting_op() -> Op {
+    use lcc_develop::{EmbeddedVignettingMap, VignettingMapId, VignettingMapOrigin};
+    let source = VignettingMapOrigin {
+        sha1: Some("a9993e364706816aba3e25717850c26c9cd0d89d".into()),
+        file_name: Some("REF.NEF".into()),
+        ..Default::default()
+    };
+    let m = EmbeddedVignettingMap::from_ev([40, 30], [4, 3], None, source, &(0..12).map(|i| f64::from(i) / 11.0).collect::<Vec<_>>()).unwrap();
+    Op::AddVignettingMap {
+        id: VignettingMapId::of(&m),
+        record: Box::new(VignettingMapRecord { map: m, photo: None, added: "2026-11-11T00:00:00".into(), withdrawn: false }),
+    }
+}
+
+/// One change of each kind of persisted state, as an op the test applies to the live catalog WITHOUT logging it.
+fn unlogged_changes(c: &mut Catalog, ids: &[PhotoId]) -> BTreeMap<&'static str, Op> {
+    // (ids made up, not allocated: an allocation would move the head's counters and make every kind look like a head change)
+    let (album, stack) = (AlbumId(900), StackId(900));
+    let mut meta = c.photo(ids[0]).unwrap().meta.clone();
+    meta.keywords.push("added|unlogged".into());
+    let mut kinds: BTreeMap<&'static str, Op> = BTreeMap::new();
+    kinds.insert("photo rating", Op::SetRating { id: ids[1], rating: 4 });
+    kinds.insert("photo metadata", Op::SetMeta { id: ids[0], meta: Box::new(meta) });
+    kinds.insert("collection", Op::AddAlbum { album: Album::new(album, "Unlogged") });
+    kinds.insert("stack", Op::AddStack { stack: Stack { id: stack, photos: vec![ids[6], ids[7]], collapsed: false } });
+    // existing collections and stacks changed without moving a counter
+    let (existing_album, existing_stack) = (c.albums().next().map(|a| a.id), c.stacks().next().map(|s| s.id));
+    if let Some(id) = existing_album {
+        kinds.insert("collection photos", Op::SetAlbumPhotos { id, photos: ids[4..8].to_vec() });
+    }
+    if let Some(id) = existing_stack {
+        kinds.insert("stack members", Op::SetStack { id, photos: vec![ids[4], ids[3], ids[9]], collapsed: true });
+    }
+    kinds.insert("label name", Op::SetLabelName { label: ColorLabel::Yellow, name: Some("Unlogged".into()) });
+    kinds.insert("keyword list", Op::SetKeyword { path: "listed|unlogged".into(), info: Some(Default::default()) });
+    kinds.insert("browsed", Op::SetBrowsed { folder: "/pics/new".into(), at: Some("2026-01-01T00:00:00".into()) });
+    kinds.insert("folder record", c.folder_label_op("/pics/2021", Some(ColorLabel::Blue)));
+    kinds.insert(
+        "saved location",
+        Op::SetSavedLocation { name: "Work".into(), location: Some(lcc_geo::SavedLocation::new("Work", 1.0, 2.0, 100.0, false).unwrap()) },
+    );
+    kinds.insert(
+        "preview entry",
+        Op::SetPreview {
+            id: ids[2],
+            entry: Some(PreviewEntry { size: 1024, one_to_one: true, settings_hash: 9, built_at: "2026-02-01T00:00:00".into() }),
+        },
+    );
+    kinds.insert(
+        "remote link",
+        Catalog::link_remote_op(RemoteIdentity {
+            photo_id: ids[3],
+            service: "immich".into(),
+            account_id: "acct".into(),
+            remote_id: "r-unlogged".into(),
+            remote_checksum: None,
+            remote_updated_at: None,
+            last_synced_at: None,
+            sync_state: SyncState::Synced,
+        }),
+    );
+    kinds.insert("flat-field map", vignetting_op());
+    kinds
+}
+
+/// The store is left alone at close only when the log carries every change since the last checkpoint. A change applied to the
+/// catalog with no log record (nothing in the engine does this today; every persisted change is an op, and this is what makes
+/// that invariant safe to rely on) is saved by the close even when the session also logged a record, for each kind of persisted
+/// state.
+#[test]
+fn a_change_with_no_log_record_is_saved_even_beside_a_logged_one_for_every_kind_of_state() {
+    let probe = base_library("close-kinds-probe", 12);
+    let ids: Vec<PhotoId> = {
+        let (_, c, _) = open(probe.path());
+        c.photos().map(|p| p.id).collect()
+    };
+    let kinds: Vec<&'static str> = {
+        let (_, mut c, _) = open(probe.path());
+        unlogged_changes(&mut c, &ids).into_keys().collect()
+    };
+    assert!(kinds.len() >= 12, "{kinds:?}");
+    for kind in kinds {
+        let s = base_library("close-kinds", 12);
+        let (mut j, mut c, _) = open(s.path());
+        edit(&mut j, &mut c, vec![Op::SetRating { id: ids[5], rating: 2 }]);
+        let op = unlogged_changes(&mut c, &ids).remove(kind).unwrap();
+        c.apply(op).unwrap();
+        let want = c.to_snapshot();
+        close(j, &c, 0);
+        let (_, again, report) = open(s.path());
+        assert_eq!(report.failed, 0, "{kind}: {report:?}");
+        assert_eq!(again.to_snapshot(), want, "{kind}: a change with no log record is saved by the close");
+    }
+}
+
+/// An id handed out and never used by an op is a change the log doesn't hold: the close saves the counters, so the next
+/// session doesn't hand the same id out again.
+#[test]
+fn an_id_allocated_and_never_used_is_not_handed_out_again_after_the_close() {
+    let s = base_library("close-burned", 12);
+    let (mut j, mut c, _) = open(s.path());
+    let ids: Vec<PhotoId> = c.photos().map(|p| p.id).collect();
+    edit(&mut j, &mut c, vec![Op::SetRating { id: ids[0], rating: 3 }]);
+    let burned: Vec<PhotoId> = (0..5).map(|_| c.alloc_photo_id()).collect();
+    let (album, stack) = (c.alloc_album_id(), c.alloc_stack_id());
+    close(j, &c, 0);
+    let (_, mut again, _) = open(s.path());
+    let next = again.alloc_photo_id();
+    assert!(next.0 > burned.last().unwrap().0, "photo id {} was handed out before", next.0);
+    assert!(again.alloc_album_id().0 > album.0 && again.alloc_stack_id().0 > stack.0);
+}
+
+/// A log write that failed after the last command's record was queued is rescued by the closing checkpoint, as before the
+/// close learned to leave the store alone: the edit is on disk, whatever the log thread did.
+#[test]
+fn a_failed_log_write_at_close_is_saved_by_the_checkpoint() {
+    use crate::log_writer::FAIL_WRITES;
+    for round in 0..20 {
+        let s = base_library("close-failed-write", 8);
+        let (mut j, mut c, _) = open(s.path());
+        let id = c.photos().next().unwrap().id;
+        edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 1 }]);
+        j.flush().unwrap();
+        FAIL_WRITES.lock().unwrap().push(s.path().join(LOG));
+        // handed to the writer, which fails it; the engine's close doesn't flush first
+        edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 5 }]);
+        let result = j.close_with_unlogged(&c, 0);
+        FAIL_WRITES.lock().unwrap().retain(|p| !p.starts_with(s.path()));
+        drop(j);
+        let (_, again, _) = open(s.path());
+        assert_eq!(again.photo(id).unwrap().rating, 5, "round {round}: the edit is on disk (the close returned {result:?})");
+    }
+}
+
+/// The checkpoint is made at the policy's limits and not below them: 2,000 records or 16 MiB in the session's own terms,
+/// here the same comparison with small limits (`<`, not `<=`, so the limit itself checkpoints).
+#[test]
+fn the_close_checkpoints_at_the_records_limit_and_not_below_it() {
+    for (n, written) in [(49usize, false), (50, true), (51, true)] {
+        let s = base_library("close-limit-records", 12);
+        let before = state(s.path())[DB_FILE].clone();
+        pause();
+        let (mut j, mut c, _) = open(s.path());
+        j.policy = SnapshotPolicy { max_records: 50, max_bytes: u64::MAX };
+        let id = c.photos().next().unwrap().id;
+        edit(&mut j, &mut c, (0..n).map(|i| Op::SetRating { id, rating: (i % 6) as u8 }).collect());
+        close(j, &c, 0);
+        assert_eq!(state(s.path())[DB_FILE] != before, written, "{n} records");
+    }
+}
+
+#[test]
+fn the_close_checkpoints_at_the_bytes_limit_and_not_below_it() {
+    for (slack, written) in [(1i64, false), (0, true), (-1, true)] {
+        let s = base_library("close-limit-bytes", 12);
+        let before = state(s.path())[DB_FILE].clone();
+        pause();
+        let (mut j, mut c, _) = open(s.path());
+        let id = c.photos().next().unwrap().id;
+        edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 4 }]);
+        let bytes = j.log_bytes() as i64;
+        j.policy = SnapshotPolicy { max_records: u64::MAX, max_bytes: (bytes + slack) as u64 };
+        close(j, &c, 0);
+        assert_eq!(state(s.path())[DB_FILE] != before, written, "limit {slack:+} bytes from the log's {bytes}");
+    }
+}
+
+/// Queued changes that never reached the log (`unlogged`, after a failed persist) are saved by the closing checkpoint also
+/// when the session logged records: the log doesn't hold them.
+#[test]
+fn queued_changes_are_saved_by_the_close_beside_logged_records() {
+    let s = base_library("close-queued", 12);
+    let (mut j, mut c, _) = open(s.path());
+    let ids: Vec<PhotoId> = c.photos().map(|p| p.id).collect();
+    edit(&mut j, &mut c, vec![Op::SetRating { id: ids[0], rating: 2 }]);
+    // applied and queued, never appended (the engine's `pending_log` after a failed log write)
+    c.apply(Op::SetRating { id: ids[1], rating: 5 }).unwrap();
+    let want = c.to_snapshot();
+    close(j, &c, 1);
+    let (_, again, report) = open(s.path());
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(again.to_snapshot(), want);
+}
+
+/// The checkpoint of an unchanged catalog is skipped only when the store holds that very `seq`: a logged op that changes
+/// nothing (the same rating again) still moves `seq`, and the next records must follow it.
+#[test]
+fn a_logged_op_that_changes_nothing_still_moves_the_stored_seq() {
+    let s = base_library("close-seq", 12);
+    let (mut j, mut c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    let same = c.photo(id).unwrap().rating;
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: same }]);
+    j.snapshot(&c).unwrap();
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 4 }]);
+    let want = c.to_snapshot();
+    close(j, &c, 0);
+    let (_, again, report) = open(s.path());
+    assert_eq!((report.damaged, report.failed), (None, 0), "the log follows the store");
+    assert_eq!(again.to_snapshot(), want);
+}
+
+/// A checkpoint that wrote the store remembers it: the next checkpoint of the same catalog writes nothing.
+#[test]
+fn a_checkpoint_after_a_checkpoint_writes_nothing() {
+    let s = base_library("close-twice", 12);
+    let (mut j, mut c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 4 }]);
+    j.snapshot(&c).unwrap();
+    let before = state(s.path());
+    pause();
+    j.snapshot(&c).unwrap();
+    drop(j);
+    assert_untouched(&before, s.path(), "a second checkpoint of the same catalog");
+}
+
+/// A checkpoint writes a change of any kind of state even when `seq` didn't move (every term of the no-op test counts).
+#[test]
+fn a_checkpoint_writes_a_change_of_every_kind_of_state_that_moved_no_seq() {
+    let probe = base_library("close-noop-probe", 12);
+    let ids: Vec<PhotoId> = {
+        let (_, c, _) = open(probe.path());
+        c.photos().map(|p| p.id).collect()
+    };
+    let kinds: Vec<&'static str> = {
+        let (_, mut c, _) = open(probe.path());
+        unlogged_changes(&mut c, &ids).into_keys().collect()
+    };
+    for kind in kinds {
+        let s = base_library("close-noop", 12);
+        let (mut j, mut c, _) = open(s.path());
+        let op = unlogged_changes(&mut c, &ids).remove(kind).unwrap();
+        c.apply(op).unwrap();
+        let want = c.to_snapshot();
+        j.snapshot(&c).unwrap();
+        drop(j);
+        let (_, again, _) = open(s.path());
+        assert_eq!(again.to_snapshot(), want, "{kind}");
+    }
+}
+
+/// A log that holds bytes is reset by a checkpoint even when the journal thinks it is empty (something else wrote to it).
+#[test]
+fn a_checkpoint_empties_a_log_that_holds_bytes_the_journal_did_not_write() {
+    let s = base_library("close-log-bytes", 6);
+    let (mut j, c, _) = open(s.path());
+    std::fs::write(s.path().join(LOG), b"not a record\n").unwrap();
+    j.snapshot_with_unlogged(&c, 0).unwrap();
+    assert_eq!(std::fs::metadata(s.path().join(LOG)).unwrap().len(), 0);
+}
+
+/// A store restored from an older copy over the log of a later state doesn't silently lose that log: it is kept as a damaged
+/// copy (the records can't follow the restored store).
+#[test]
+fn an_old_store_restored_over_a_pending_log_keeps_a_copy_of_the_log() {
+    let s = base_library("close-restore", 12);
+    let old_store = std::fs::read(s.path().join(DB_FILE)).unwrap();
+    let (mut j, mut c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 2 }]);
+    j.snapshot(&c).unwrap();
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 5 }]);
+    close(j, &c, 0);
+    assert!(std::fs::metadata(s.path().join(LOG)).unwrap().len() > 0, "setup: a record is pending");
+    // the user restores catalog.redb alone from the older copy
+    std::fs::write(s.path().join(DB_FILE), old_store).unwrap();
+    let (_, again, report) = open(s.path());
+    let kept = report.damaged.expect("the log is kept as a damaged copy");
+    assert!(s.path().join(&kept).exists(), "{kept}");
+    assert_ne!(again.photo(id).unwrap().rating, 5, "the restored store is what was restored");
+}
+
+/// The plug-in field index the engine builds after the open is in memory only (not stored): it doesn't make the close
+/// rewrite the photos, and setting the same index again changes nothing.
+#[test]
+fn a_plugin_field_index_built_after_the_open_does_not_defeat_the_no_op_close() {
+    let s = base_library("close-plugin-fields", 12);
+    let before = state(s.path());
+    pause();
+    let (j, mut c, _) = open(s.path());
+    for p in c.photos().map(|p| p.id).collect::<Vec<_>>() {
+        let fields = std::collections::BTreeMap::from([("plugin.field".to_string(), serde_json::json!(p.0))]);
+        c.set_plugin_fields(p, fields.clone()).unwrap();
+        let revision = c.revision;
+        c.set_plugin_fields(p, fields).unwrap();
+        assert_eq!(c.revision, revision, "the same index again is no change");
+    }
+    close(j, &c, 0);
+    assert_untouched(&before, s.path(), "a close after building the plug-in field index");
+}
+
+/// A catalog read for an import follows the log as an open does: it stops at a record that doesn't follow, and counts what it
+/// left out.
+#[test]
+fn a_catalog_read_for_an_import_stops_at_a_gap_in_its_log() {
+    let s = base_library("close-import-gap", 8);
+    let (j, c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    let seq = j.seq();
+    drop(j);
+    let log = [
+        crate::journal::encode_record(seq + 1, &Op::SetRating { id, rating: 2 }),
+        crate::journal::encode_record(seq + 3, &Op::SetRating { id, rating: 5 }),
+        crate::journal::encode_record(seq + 4, &Op::SetRating { id, rating: 4 }),
+    ]
+    .map(|l| l + "\n")
+    .concat();
+    std::fs::write(s.path().join(LOG), log).unwrap();
+    let (other, report) = transfer::load_readonly_with_report(s.path()).unwrap();
+    assert_eq!(other.photo(id).unwrap().rating, 2, "the records before the gap are applied");
+    assert_eq!(report.log_records_failed, 2, "the one that doesn't follow and the one after it: {report:?}");
+}

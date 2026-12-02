@@ -266,16 +266,29 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
             log::warn!("{}: {r}", dir.display());
         }
         let mut report = ReadReport { unreadable_records: unreadable, ..Default::default() };
+        // the log as `Journal::open` follows it: records after the store's, in order, up to the first that is damaged or
+        // doesn't follow (what comes after it is left out, and counted)
         let log = std::fs::read(dir.join(LOG)).unwrap_or_default();
-        for line in log.split(|b| *b == b'\n') {
-            let Ok(line) = std::str::from_utf8(line) else { continue };
-            if let Some((s, op)) = decode_record(line.trim_end_matches('\r'))
-                && s > seq
-                && cat.apply(op).is_err()
-            {
+        let mut next = seq.saturating_add(1);
+        let mut lines = log.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace));
+        for line in lines.by_ref() {
+            let Some((s, op)) = std::str::from_utf8(line).ok().and_then(|l| decode_record(l.trim_end_matches('\r'))) else {
+                report.log_records_failed += 1;
+                break;
+            };
+            if s < next {
+                continue;
+            }
+            if s != next {
+                report.log_records_failed += 1;
+                break;
+            }
+            next = next.saturating_add(1);
+            if cat.apply(op).is_err() {
                 report.log_records_failed += 1;
             }
         }
+        report.log_records_failed += lines.count();
         if report.any_loss() {
             log::warn!("{}: {report:?}", dir.display());
         }

@@ -108,6 +108,12 @@ impl Head {
     }
 }
 
+/// Whether two photo records are the same as far as the store holds them: the very `Arc`, or the same serialised record
+/// (what is not serialised, such as a plug-in field index built after the open, makes no difference to the store).
+fn photo_same(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
+    Arc::ptr_eq(a, b) || serde_json::to_vec(a.as_ref()).ok().is_some_and(|x| serde_json::to_vec(b.as_ref()).ok().is_some_and(|y| x == y))
+}
+
 /// A secondary index to look photos up by.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Index<'a> {
@@ -763,18 +769,69 @@ impl CatalogDb {
     }
 
     /// Whether `cat` is what the store holds as of the last load or checkpoint, as far as a checkpoint writes it: every
-    /// photo is the very `Arc` that was read or written, and the collections, stacks, previews, remote links, flat-field
-    /// maps and the head record are equal.
+    /// photo is the very `Arc` that was read or written (or serialises as the same record), and the collections, stacks,
+    /// previews, remote links, flat-field maps and the head record are equal.
     fn matches_baseline(&self, cat: &Catalog) -> bool {
         cat.photos.len() == self.base.photos.len()
-            && cat.photos.iter().all(|(id, p)| self.base.photos.get(id).is_some_and(|b| Arc::ptr_eq(b, p)))
+            && cat.photos.iter().all(|(id, p)| self.base.photos.get(id).is_some_and(|b| photo_same(b, p)))
             && self.base.albums == cat.albums
             && self.base.stacks == cat.stacks
             && self.base.previews == cat.previews
             && self.base.remote == cat.remote
             && self.base.vignetting_maps.len() == cat.vignetting_maps.len()
-            && cat.vignetting_maps.iter().all(|(id, r)| self.base.vignetting_maps.get(id).is_some_and(|b| Arc::ptr_eq(b, r)))
+            && cat.vignetting_maps.iter().all(|(id, r)| self.base.vignetting_maps.get(id).is_some_and(|b| Arc::ptr_eq(b, r) || **b == **r))
             && self.base.head == Head::of(cat)
+    }
+
+    /// Whether `live` holds no change that the records of `log` (as appended after the store's `seq`) do not carry: the
+    /// store's baseline with those records applied is `live`, as far as a checkpoint writes it. This is what lets a close
+    /// leave the store alone and rely on the log: every change since the last checkpoint is in the log, the id counters
+    /// included (an id handed out and never used is a change the log does not hold, so it is not skipped). `false` when
+    /// the log can't be followed (a record out of order, one that doesn't apply, one that stops short of `last_seq`).
+    pub(crate) fn log_carries_every_change(&self, log: &[u8], last_seq: u64, live: &Catalog) -> bool {
+        let mut shadow = Catalog::new();
+        shadow.photos = self.base.photos.iter().map(|(k, v)| (*k, v.clone())).collect();
+        shadow.albums = self.base.albums.clone();
+        shadow.stacks = self.base.stacks.clone();
+        shadow.previews = self.base.previews.clone();
+        shadow.remote = self.base.remote.clone();
+        shadow.vignetting_maps = self.base.vignetting_maps.clone();
+        let h = self.base.head.clone();
+        (shadow.next_photo, shadow.next_album, shadow.next_stack) = (h.next_photo, h.next_album, h.next_stack);
+        shadow.label_names = h.label_names;
+        shadow.browsed = h.browsed;
+        shadow.keyword_list = h.keyword_list;
+        shadow.folder_records = h.folder_records;
+        shadow.saved_locations = h.saved_locations;
+        let mut next = self.stored_seq.saturating_add(1);
+        for line in log.split(|b| *b == b'\n') {
+            let Ok(line) = std::str::from_utf8(line) else { return false };
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some((seq, op)) = crate::journal::decode_record(line) else { return false };
+            if seq < next {
+                // (already in the store: a crash between a checkpoint and the log's reset)
+                continue;
+            }
+            if seq != next || shadow.apply(op).is_err() {
+                return false;
+            }
+            next = next.saturating_add(1);
+        }
+        if next.saturating_sub(1) != last_seq {
+            return false;
+        }
+        shadow.photos.len() == live.photos.len()
+            && shadow.photos.iter().all(|(id, p)| live.photos.get(id).is_some_and(|q| photo_same(p, q)))
+            && shadow.albums == live.albums
+            && shadow.stacks == live.stacks
+            && shadow.previews == live.previews
+            && shadow.remote == live.remote
+            && shadow.vignetting_maps.len() == live.vignetting_maps.len()
+            && live.vignetting_maps.iter().all(|(id, r)| shadow.vignetting_maps.get(id).is_some_and(|b| Arc::ptr_eq(b, r) || **b == **r))
+            && Head::of(&shadow) == Head::of(live)
     }
 
     fn write_tables(&mut self, cat: &Catalog, seq: u64, mut full: bool) -> Result<CheckpointStats> {

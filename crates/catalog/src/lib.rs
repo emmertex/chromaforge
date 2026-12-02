@@ -948,6 +948,10 @@ impl Catalog {
         if !self.photos.contains_key(&id) {
             return Err(CatalogError::NoPhoto(id));
         }
+        // (the same index again changes nothing: the photo keeps its record, which a checkpoint tells from an edited one)
+        if self.photos.get(&id).is_some_and(|p| p.plugin_fields == fields) {
+            return Ok(());
+        }
         self.forget_other_past();
         // (rules can test plug-in fields: followed like a metadata edit)
         self.changes.now = Aspects::META;

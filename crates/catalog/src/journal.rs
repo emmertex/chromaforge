@@ -732,7 +732,12 @@ impl Journal {
                 }
                 _ => {
                     // bad record (or a gap): torn tail if nothing good follows, else damage
-                    let mut rest_has_good = false;
+                    // A well-formed record that doesn't follow the store (its number is past the next one) is not a torn
+                    // tail: the log belongs to a later state than the store holds (a store restored from an older copy
+                    // over a log that now routinely holds records). It is kept as a damaged copy, as when good records
+                    // follow a bad one, not dropped unannounced.
+                    let gap = matches!(record, Some((seq, _)) if seq > j.seq.saturating_add(1));
+                    let mut rest_has_good = gap;
                     for l in log[next..].split(|b| *b == b'\n') {
                         match std::str::from_utf8(l).map(|l| decode_line(l.trim_end_matches('\r'))) {
                             Ok(Line::Record(..)) => rest_has_good = true,
@@ -987,23 +992,40 @@ impl Journal {
             && self.store.read(LOG).is_ok_and(|l| l.is_none_or(|b| b.is_empty()))
     }
 
-    /// What closing a library does with the catalog. A v4 library whose log is short and whose queued changes are all in
-    /// it only makes the log durable ([`Journal::flush`]) and leaves the store alone: the next open replays the log to the
-    /// state at close, and a store the close doesn't touch isn't copied again by a file-level backup. The checkpoint
-    /// that closing used to make always is made when the log has grown to what compacts it mid-session
-    /// ([`SnapshotPolicy`], as [`Journal::wants_snapshot`]), when changes are queued that the log doesn't hold
-    /// (`unlogged`, or a failed log write), and for a library that isn't a v4 store. A checkpoint of a catalog the store
-    /// already holds writes nothing (`CatalogDb::matches_baseline`), so a close with no edit changes no file.
+    /// What closing a library does with the catalog. A v4 library whose log is short, with nothing queued that the log
+    /// doesn't hold, only makes the log durable ([`Journal::flush`]) and leaves the store alone: the next open replays the
+    /// log to the state at close, and a store the close doesn't touch isn't copied again by a file-level backup. That is
+    /// done only when it is shown that the log carries EVERY change since the last checkpoint (the store's baseline with the
+    /// log's records applied is the live catalog, id counters included: [`crate::db::CatalogDb::log_carries_every_change`]),
+    /// so a change made without an op (an id allocated and unused, a catalog edited without being logged) is saved too, and
+    /// a failed log write is still rescued by the checkpoint, as before. The checkpoint is made when the log has grown to
+    /// what compacts it mid-session ([`SnapshotPolicy`], as [`Journal::wants_snapshot`]: at 2,000 records or 16 MiB, not
+    /// below), when changes are queued that the log doesn't hold (`unlogged`, or a lost log write), when the log can't be
+    /// followed, and for a library that isn't a v4 store. A checkpoint of a catalog the store already holds writes nothing
+    /// (`CatalogDb::matches_baseline`), so a close with no edit changes no file.
     pub fn close_with_unlogged(&mut self, catalog: &Catalog, unlogged: u64) -> Result<()> {
         if let Err(e) = self.wait() {
             log::warn!("catalog: background snapshot failed ({e}); writing one now");
         }
         let _ = self.check_log();
         let short = self.log_records < self.policy.max_records && self.log_bytes < self.policy.max_bytes;
-        if self.v4 && unlogged == 0 && self.lost == 0 && self.log_records > 0 && short {
-            return self.flush();
+        // (`unlogged == 0` and `lost == 0` are also what `log_is_all_there_is` finds out, a change not in the log being a change
+        // the catalog has beyond store + log: they only save reading the log)
+        if self.v4 && unlogged == 0 && self.lost == 0 && self.log_records > 0 && short && self.log_is_all_there_is(catalog) {
+            return Ok(());
         }
+        // (a log write that failed shows in `flush`; the checkpoint saves what the log lost, `check_log` folds it in)
         self.snapshot_with_unlogged(catalog, unlogged)
+    }
+
+    /// The log is durable and carries every change since the last checkpoint.
+    fn log_is_all_there_is(&mut self, catalog: &Catalog) -> bool {
+        if self.flush().is_err() || self.lost > 0 {
+            return false;
+        }
+        let Some(log) = self.store.read(LOG).ok().flatten() else { return false };
+        let seq = self.seq;
+        self.db.as_ref().is_some_and(|db| db.log_carries_every_change(&log, seq, catalog))
     }
 
     /// Compact like [`Journal::snapshot`], but write the snapshot on a worker thread from a copy

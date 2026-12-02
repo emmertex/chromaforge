@@ -246,7 +246,13 @@ both). Photos match by file path and virtual-copy name, so a photo whose origina
   the dialog names it. The problem window words each failure by its cause (damaged only after a failed integrity
   check; in use, newer, another app's, missing, permission).
 - **Backup**: engine commands `catalog.backup {dir?}`, `catalog.checkIntegrity`, `catalog.optimize` and
-  `catalog.backupIfDue`, which the desktop app runs on exit before the closing checkpoint.
+  `catalog.backupIfDue`, which the desktop app runs on exit before the closing step. **What close does:** a library that was not
+  changed is left exactly as it is (no file is written, so a file-level backup copies nothing); after a short session the close only
+  makes `catalog.log` durable and the next open replays it, and the store (`catalog.redb`) is checkpointed at close only when the
+  log has reached the size that compacts it during a session (2,000 records or 16 MiB), when a change isn't in the log (it is
+  saved), or after a failed log write. The catalog is therefore **`catalog.redb` plus `catalog.log`**: copy the folder (or both
+  files together) by hand; `catalog.redb` alone can lag the log by up to that size, and restoring only an older `catalog.redb` over
+  the folder's log keeps the log as `catalog.log.damaged-<seq>`. The backup, the integrity test and Optimise save everything first.
 - **Catalog Settings…** (Edit menu, `dialog.catalogSettings` → `catalog.settings`): backup schedule, folder, integrity
   test, optimise after backup; standard preview size, 1:1 discard, previews at import. The preview settings live in
   `catalog-settings.json` (`previews`), no longer in the library's `prefs.json` (read from there once, moved on the next
