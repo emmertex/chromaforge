@@ -3557,6 +3557,8 @@ impl Session {
     /// Use the system clock for import/edit times (native hosts).
     pub fn with_system_clock(mut self) -> Self {
         self.clock = Box::new(system_clock);
+        // On This Day opens on today's date, not on the test clock's
+        self.memories_day = crate::cmd::library::today_month_day(&self);
         self
     }
 }

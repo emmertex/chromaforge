@@ -139,7 +139,7 @@ fn run(root: &Path, grant: Permissions, requests: &[Value], host: &mut Fake) -> 
     let mut m = Manager::in_memory();
     m.install_bytes_by_user(&module(&manifest(root), requests), Some(grant), false).unwrap();
     let _ = m.run_command(ID, "go", &json!({}), &[], host);
-    m.get(ID).unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    m.get(ID).unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect()
 }
 
 fn run_asking(m: &mut Manager, host: &mut Fake) -> (lcc_plugins::Result<Value>, Vec<Request>) {
@@ -211,7 +211,7 @@ fn m_log_lines(root: &Path, host: &mut Fake) -> Vec<String> {
     let req = json!({"method": "print.send", "params": {"printer": "ipp://office.local/", "file": at(root, "page.pdf")}});
     m.install_bytes_by_user(&module(&manifest(root), &[req]), Some(grant(root)), false).unwrap();
     let _ = m.run_command(ID, "go", &json!({}), &[], host);
-    m.get(ID).unwrap().log.iter().cloned().collect()
+    m.get(ID).unwrap().log.iter().map(|l| l.text.clone()).collect()
 }
 
 /// An `ipps://` printer whose certificate nobody trusts: nothing is sent; with nobody to ask the
@@ -386,7 +386,7 @@ fn without_printing_in_the_host_every_call_is_an_error() {
     let mut m = Manager::in_memory();
     m.install_bytes_by_user(&module(&manifest(&root), &reqs), Some(grant(&root)), false).unwrap();
     let _ = m.run_command(ID, "go", &json!({}), &[], &mut lcc_plugins::NoHost);
-    let r: Vec<Value> = m.get(ID).unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let r: Vec<Value> = m.get(ID).unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect();
     assert_eq!(r.len(), 4);
     for reply in &r {
         assert!(reply["error"].as_str().unwrap().contains("not available"), "{reply}");

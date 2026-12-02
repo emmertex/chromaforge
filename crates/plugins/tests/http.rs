@@ -91,7 +91,7 @@ fn at(root: &Path, rest: &str) -> String {
 
 /// The replies the plug-in logged, in order.
 fn replies(m: &Manager) -> Vec<Value> {
-    m.get(ID).unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    m.get(ID).unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect()
 }
 
 /// Installs `requests` as a plug-in with `root` and 127.0.0.1 granted and runs its command: each

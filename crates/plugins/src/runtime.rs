@@ -139,11 +139,63 @@ impl Inspection {
     }
 }
 
+/// Who wrote a log line: the host (its own notes on a plug-in) or the plug-in (`host.log`). The host sets it; a
+/// plug-in can't choose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogSource {
+    Host,
+    Plugin,
+}
+
+impl LogSource {
+    /// The name in `plugin.log` and the prefix of a copied line.
+    pub fn name(self) -> &'static str {
+        match self {
+            LogSource::Host => "host",
+            LogSource::Plugin => "plugin",
+        }
+    }
+}
+
+/// One line of a plug-in's log, on one line of text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogLine {
+    pub source: LogSource,
+    pub text: String,
+}
+
+impl LogLine {
+    pub fn host(text: impl Into<String>) -> Self {
+        Self { source: LogSource::Host, text: text.into() }
+    }
+
+    /// A line the plug-in wrote: each line break (also Unicode's separators) becomes a space, so it stays one line.
+    pub fn plugin(text: impl AsRef<str>) -> Self {
+        let text = text.as_ref().replace(['\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], " ");
+        Self { source: LogSource::Plugin, text }
+    }
+
+    /// Whether the plug-in wrote it.
+    pub fn by_plugin(&self) -> bool {
+        self.source == LogSource::Plugin
+    }
+
+    /// `host: text` or `plugin: text`, as the Log tab shows and copies it.
+    pub fn prefixed(&self) -> String {
+        format!("{}: {}", self.source.name(), self.text)
+    }
+
+    /// The line in `plugin.log`.
+    pub fn json(&self) -> Value {
+        serde_json::json!({"source": self.source.name(), "text": self.text})
+    }
+}
+
 /// What one call returned, and what it logged (also when it failed).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
     pub value: Result<Value>,
-    pub logs: Vec<String>,
+    pub logs: Vec<LogLine>,
 }
 
 struct Deadline {
@@ -453,7 +505,7 @@ impl Plugin {
     pub(crate) fn invoke(&self, request: &Value, ctx: &mut CallContext<'_>) -> Outcome {
         let mut logs = Vec::new();
         let value = self.invoke_inner(request, ctx, &mut logs);
-        Outcome { value, logs }
+        Outcome { value, logs: logs.iter().map(LogLine::plugin).collect() }
     }
 
     fn invoke_inner(&self, request: &Value, ctx: &mut CallContext<'_>, logs: &mut Vec<String>) -> Result<Value> {

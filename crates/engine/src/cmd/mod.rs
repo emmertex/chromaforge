@@ -81,8 +81,9 @@ pub(crate) mod plugin_filters;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_fs;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod plugin_jobs;
+pub(crate) mod plugin_held;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod plugin_jobs;
 pub(crate) mod plugin_library;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_print;

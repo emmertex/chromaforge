@@ -61,7 +61,7 @@ pub use manifest::{
 };
 pub use permissions::{FsRoot, Group, Permissions, Request, cert_key, cert_value, host_key_key, host_key_value, local_network_host, refused_root};
 pub use programs::{EndStatus, Exit, Found, ProgramDecl, Ran, Reservation, RunDir, Running, StartRequest};
-pub use runtime::{ABI_VERSION, Inspection, Limits, MANIFEST_SECTION, ManifestSource, Outcome, Plugin};
+pub use runtime::{ABI_VERSION, Inspection, Limits, LogLine, LogSource, MANIFEST_SECTION, ManifestSource, Outcome, Plugin};
 pub use safe_io::open_checked;
 pub use settings::SettingsStore;
 pub use signature::{MAX_SIGNATURE_BYTES, SIGNATURE_SECTION, Signature, Signer};

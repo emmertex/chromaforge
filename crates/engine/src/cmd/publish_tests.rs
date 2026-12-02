@@ -458,7 +458,7 @@ fn plugin_publish_service_gets_account_collection_and_metadata_and_answers_comme
     assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 1, "{r}");
 
     let log = s.execute("plugin.log", &json!({"id": "test.flickrish"})).unwrap();
-    let upload = log.as_array().unwrap().iter().filter_map(Value::as_str).find(|l| l.contains("publish.upload")).unwrap().to_string();
+    let upload = log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).find(|l| l.contains("publish.upload")).unwrap().to_string();
     for want in ["\"user\":\"ann\"", "\"name\":\"My Site\"", "\"name\":\"Harbours\"", "Harbour at dusk", "\"caption\":\"Boats\"", "\"sea\""] {
         assert!(upload.contains(want), "{want} missing from {upload}");
     }
@@ -467,14 +467,20 @@ fn plugin_publish_service_gets_account_collection_and_metadata_and_answers_comme
     assert_eq!(c["comments"][0]["author"], "Ann", "{c}");
     assert_eq!(c["comments"][0]["text"], "Lovely light");
     let log = s.execute("plugin.log", &json!({"id": "test.flickrish"})).unwrap();
-    assert!(log.as_array().unwrap().iter().filter_map(Value::as_str).any(|l| l.contains("publish.comments") && l.contains("remote-1")), "{log}");
+    assert!(
+        log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).any(|l| l.contains("publish.comments") && l.contains("remote-1")),
+        "{log}"
+    );
 
     // taking the photo out removes it through the plug-in, with the same remote id
     s.execute("album.removePhotos", &json!({"id": coll, "ids": [ids[0]]})).unwrap();
     let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
     assert_eq!(r["runs"][0]["removed"].as_array().map(Vec::len), Some(1), "{r}");
     let log = s.execute("plugin.log", &json!({"id": "test.flickrish"})).unwrap();
-    assert!(log.as_array().unwrap().iter().filter_map(Value::as_str).any(|l| l.contains("publish.delete") && l.contains("remote-1")), "{log}");
+    assert!(
+        log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).any(|l| l.contains("publish.delete") && l.contains("remote-1")),
+        "{log}"
+    );
 }
 
 /// #1775: a plug-in service with `batch: true` hears `publish.begin` with the run's counts, its
@@ -500,7 +506,7 @@ fn plugin_batch_service_hears_the_run_and_its_context_travels() {
     assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 1, "{r}");
 
     let log = s.execute("plugin.log", &json!({"id": "test.batchy"})).unwrap();
-    let lines: Vec<&str> = log.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let lines: Vec<&str> = log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).collect();
     let at = |hook: &str| lines.iter().position(|l| l.contains(&format!("\"hook\":\"{hook}\""))).unwrap_or_else(|| panic!("no {hook} in {lines:?}"));
     let (begin, upload, end) = (at("publish.begin"), at("publish.upload"), at("publish.end"));
     assert!(begin < upload && upload < end, "{lines:?}");

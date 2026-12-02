@@ -226,6 +226,7 @@
   "Restore {} ignored faces": "Khôi phục {} khuôn mặt đã bỏ qua",
   "Reviewed by {reviewer}, a marketplace maintainer, on {date}.": "Đã được {reviewer}, người bảo trì chợ, xem xét vào {date}.",
   "Reviewed by {reviewer}, a marketplace maintainer.": "Đã được {reviewer}, người bảo trì chợ, xem xét.",
+  "Saved creations not copied: {n}": "Các tác phẩm đã lưu không được sao chép: {n}",
   "Saved template {name}": "Đã lưu mẫu {name}",
   "Search online for “{q}”…": "Tìm “{q}” trực tuyến…",
   "Second graphics card not used: {why}": "Không dùng card đồ họa thứ hai: {why}",

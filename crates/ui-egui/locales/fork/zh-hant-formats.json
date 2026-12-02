@@ -193,6 +193,7 @@
   "Reviewed by {reviewer}, a marketplace maintainer.": "已由市集維護者 {reviewer} 審查。",
   "Running on the processor: {}.": "在處理器上執行：{}。",
   "Running on {}.": "在 {} 上執行。",
+  "Saved creations not copied: {n}": "未複製已儲存的作品:{n}",
   "Search online for “{q}”…": "線上搜尋「{q}」…",
   "Second graphics card not used: {why}": "未使用第二張顯示卡：{why}",
   "Select {n} look-alikes": "選取 {n} 張相似臉孔",

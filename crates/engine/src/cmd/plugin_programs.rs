@@ -52,6 +52,12 @@ pub fn answer_requests(s: &mut Session) {
     answer_pending(s);
 }
 
+/// Tests: back to a process nobody answers for, as before the first [`answer_requests`].
+#[cfg(test)]
+pub(super) fn forget_answered() {
+    ANSWERED.store(false, Ordering::Relaxed);
+}
+
 /// Answers the requests waiting now from `s`, without telling calls that the session answers
 /// them from now on (a hook on the session's thread waiting for its plug-in: see
 /// [`lcc_plugins::HostApi::waiting`]).

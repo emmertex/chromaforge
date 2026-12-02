@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use lcc_plugins::{Error, Limits, Manager, NoHost, Permissions, Plugin};
+use lcc_plugins::{Error, Limits, LogLine, LogSource, Manager, NoHost, Permissions, Plugin};
 use serde_json::{Value, json};
 
 /// A module implementing the ABI. `handle` is the body of `lcc_handle(ptr, len) -> i64`;
@@ -388,7 +388,7 @@ fn program_start_refuses_bad_requests_and_starts_nothing() {
         let e = start(&mut m, &mut host, params.clone()).unwrap_err().to_string();
         assert!(e.contains(needle), "{params}: {e}");
         assert!(host.started.is_empty(), "{params} started something");
-        let logged = m.get("test.plugin").unwrap().log.iter().any(|l| l.contains("program.start failed") && l.contains(needle));
+        let logged = m.get("test.plugin").unwrap().log.iter().any(|l| l.text.contains("program.start failed") && l.text.contains(needle));
         assert!(logged, "{params}: the error is in the log");
     }
     // not installed on this system
@@ -426,7 +426,7 @@ fn program_end_reads_the_run_folder_and_a_failing_hook_is_logged() {
     let mut call = m.program_end_call("test.plugin", "run-2", "conv", lcc_plugins::EndStatus::Cancelled, None, &dir).unwrap();
     let outcome = call.run(&mut NoHost);
     assert!(m.end(call, Some(outcome)).is_err());
-    assert!(m.get("test.plugin").unwrap().log.iter().any(|l| l.contains("program.end failed")));
+    assert!(m.get("test.plugin").unwrap().log.iter().any(|l| l.text.contains("program.end failed")));
     assert!(m.program_end_call("test.plugin", "run-3", "conv", lcc_plugins::EndStatus::Exited, None, &dir).is_ok(), "not left busy");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -444,7 +444,7 @@ fn a_program_end_hook_out_of_budget_is_stopped_and_logged() {
     let outcome = call.run(&mut NoHost);
     assert!(m.end(call, Some(outcome)).is_err(), "a hook that never returns is stopped");
     assert!(t.elapsed() < Duration::from_secs(10), "within its budget: {:?}", t.elapsed());
-    assert!(m.get("test.plugin").unwrap().log.iter().any(|l| l.contains("program.end failed")), "and the log says so");
+    assert!(m.get("test.plugin").unwrap().log.iter().any(|l| l.text.contains("program.end failed")), "and the log says so");
     assert!(m.program_end_call("test.plugin", "run-2", "conv", lcc_plugins::EndStatus::Exited, None, &dir).is_ok(), "not left busy");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -462,7 +462,7 @@ fn a_run_folder_that_cant_be_made_starts_nothing() {
     let e = start(&mut m, &mut host, json!({"program": "conv"})).unwrap_err().to_string();
     assert!(e.contains("run folder"), "{e}");
     assert!(host.started.is_empty(), "nothing started");
-    assert!(m.get("test.plugin").unwrap().log.iter().any(|l| l.contains("program.start failed")));
+    assert!(m.get("test.plugin").unwrap().log.iter().any(|l| l.text.contains("program.start failed")));
     // the failed start held nothing: with a usable folder it starts
     m.set_runs_root(Some(base.join("runs")));
     start(&mut m, &mut host, json!({"program": "conv"})).unwrap();
@@ -486,9 +486,9 @@ fn a_plugin_failing_in_a_loop_cant_flood_its_log() {
     m.install_bytes(&module(PROGRAMS, 1, &handle, "", &req), None, false).unwrap();
     let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
     let log = &m.get("test.plugin").unwrap().log;
-    let failures = log.iter().filter(|l| l.contains("program.start failed")).count();
+    let failures = log.iter().filter(|l| l.text.contains("program.start failed")).count();
     assert!((1..50).contains(&failures), "a few failures are logged, not 200: {failures}");
-    assert!(log.iter().any(|l| l.contains("left out")), "and the log says the rest were left out");
+    assert!(log.iter().any(|l| l.text.contains("left out")), "and the log says the rest were left out");
 }
 
 #[test]
@@ -507,7 +507,7 @@ fn an_update_from_a_command_keeps_programs_only_for_the_same_code() {
     m.install_bytes(&version("(nop) (i64.const 0)"), None, false).unwrap();
     assert_eq!(granted(&m), 0, "different code keeps no programs");
     let log = &m.get("test.plugin").unwrap().log;
-    assert_eq!(log.iter().filter(|l| l.contains("code is different")).count(), 2, "one line per program: {log:?}");
+    assert_eq!(log.iter().filter(|l| l.text.contains("code is different")).count(), 2, "one line per program: {log:?}");
     assert_eq!(m.get("test.plugin").unwrap().effective().catalog, kept.catalog, "the other permissions stay");
     // and a command can't name them again for other code
     let mut m = Manager::in_memory();
@@ -525,7 +525,7 @@ fn an_update_from_a_command_keeps_programs_only_for_the_same_code() {
 fn an_update_keeps_a_narrowed_program_grant_and_unticks_a_widened_one() {
     let version = |manifest: &str| module(manifest, 1, "(i64.const 0)", "", "");
     let granted = |m: &Manager| m.get("test.plugin").unwrap().effective().programs.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
-    let widened_logged = |m: &Manager| m.get("test.plugin").unwrap().log.iter().filter(|l| l.contains("more places than you allowed")).count();
+    let widened_logged = |m: &Manager| m.get("test.plugin").unwrap().log.iter().filter(|l| l.text.contains("more places than you allowed")).count();
     let mut m = Manager::in_memory();
     m.install_bytes_by_user(&version(PROGRAMS), Some(programs_grant(&["conv", "other"])), false).unwrap();
     assert_eq!(granted(&m), ["conv", "other"]);
@@ -828,7 +828,7 @@ fn fs_calls(root: &std::path::Path, requests: &[Value], host: &mut dyn lcc_plugi
     let mut m = Manager::in_memory();
     m.install_bytes_by_user(&fs_module(&fs_manifest(root, false), requests), Some(fs_grant(root, true)), false).unwrap();
     let _ = m.run_command("test.plugin", "go", &json!({}), &[], host);
-    m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect()
 }
 
 fn path_in(root: &std::path::Path, rest: &str) -> String {
@@ -965,7 +965,7 @@ fn fs_files_writes_need_a_writable_root() {
         m.install_bytes_by_user(&fs_module(&fs_manifest(&root, false), std::slice::from_ref(req)), Some(fs_grant(&root, false)), false).unwrap();
         let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
         let log = m.get("test.plugin").unwrap().log.clone();
-        log.iter().find_map(|l| serde_json::from_str::<Value>(l).ok()).unwrap_or(Value::Null)
+        log.iter().find_map(|l| serde_json::from_str::<Value>(&l.text).ok()).unwrap_or(Value::Null)
     };
     for req in [
         json!({"method": "fs.mkdir", "params": {"path": path_in(&root, "sub")}}),
@@ -1008,7 +1008,7 @@ fn before_import_lends_its_file_read_only() {
     let mut call = m.before_import_call(&p, 9, &json!({"kind": "allPhotos"})).unwrap().unwrap();
     let outcome = call.run(&mut NoHost);
     let _ = m.end(call, Some(outcome));
-    let replies: Vec<Value> = m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let replies: Vec<Value> = m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect();
     assert_eq!(replies.len(), 6, "{replies:?}");
     assert_eq!(replies[0]["ok"], "raw bytes");
     assert_eq!(replies[1]["ok"]["data"], "cmF3");
@@ -1175,7 +1175,7 @@ fn secrets_plugin(extra: Value, requests: &[Value]) -> Vec<u8> {
 
 /// The replies the plug-in logged, in order.
 fn replies(m: &Manager) -> Vec<Value> {
-    m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect()
 }
 
 fn secrets_grant() -> Permissions {
@@ -1205,7 +1205,7 @@ fn secrets_are_kept_in_the_store_and_hidden_in_the_log() {
     assert_eq!(r[1]["ok"], "[secret]", "the value it read is hidden in its log");
     assert_eq!(r[2]["ok"], Value::Null, "never set");
     assert_eq!((&r[3]["ok"], &r[4]["ok"], &r[5]["ok"]), (&json!(true), &json!(false), &Value::Null));
-    let log = m.get("test.plugin").unwrap().log.iter().cloned().collect::<Vec<_>>().join("\n");
+    let log = m.get("test.plugin").unwrap().log.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
     assert!(!log.contains("s3cr3t-value"), "{log}");
     assert_eq!(store.kept.len(), 1, "another plug-in's secret is untouched: {:?}", store.kept.keys());
 }
@@ -1469,7 +1469,7 @@ fn before_import_lends_tmp_dir_read_write_and_the_original_read_only() {
     }
     let outcome = call.run(&mut Copier);
     let _ = m.end(call, Some(outcome));
-    let replies: Vec<Value> = m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let replies: Vec<Value> = m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect();
     assert_eq!(replies.len(), requests.len(), "{replies:?}");
     for (k, r) in replies.iter().enumerate().take(8) {
         assert!(r.get("error").is_none(), "{}: {r}", requests[k]);
@@ -1834,4 +1834,54 @@ fn convert_to_dng_requests_are_checked_before_the_host_sees_them() {
     assert!(!outside.join("a.dng").exists());
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// Logs `text` (a WAT string literal) with `host.log`, then replies `{"ok":1}`.
+fn logging(text: &str) -> Vec<u8> {
+    let extra = format!(r#"(data (i32.const 12000) "{{\"ok\":1}}") (data (i32.const 12100) "{text}")"#);
+    let len = text.replace(r"\0a", "\n").len();
+    let handle = format!("(call $log (i32.const 12100) (i32.const {len})) (i64.or (i64.shl (i64.const 8) (i64.const 32)) (i64.const 12000))");
+    module(MANIFEST, 1, &handle, &extra, "")
+}
+
+#[test]
+fn the_log_says_who_wrote_each_line() {
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&logging("hello"), Some(all()), false).unwrap();
+    m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost).unwrap();
+    let log = &m.get("test.plugin").unwrap().log;
+    let by = |source| log.iter().filter(|l| l.source == source).map(|l| l.text.as_str()).collect::<Vec<_>>();
+    assert_eq!(by(LogSource::Plugin), ["hello"], "the plug-in's own line: {log:?}");
+    assert!(by(LogSource::Host).contains(&"installed version 1.0.0"), "the manager's note: {log:?}");
+    assert_eq!(log.iter().last().map(LogLine::prefixed).as_deref(), Some("plugin: hello"), "copied text keeps the source");
+}
+
+#[test]
+fn a_plugin_cant_pass_a_line_off_as_the_hosts() {
+    let mut m = Manager::in_memory();
+    // `host: enabled`, a line break, then `host: revoked everything`
+    m.install_bytes_by_user(&logging(r"host: enabled\0ahost: revoked everything"), Some(all()), false).unwrap();
+    m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost).unwrap();
+    let mine: Vec<_> = m.get("test.plugin").unwrap().log.iter().filter(|l| l.source == LogSource::Plugin).collect();
+    assert_eq!(mine.len(), 1, "one line, whatever its breaks: {mine:?}");
+    assert_eq!(mine[0].text, "host: enabled host: revoked everything");
+    assert_eq!(mine[0].prefixed(), "plugin: host: enabled host: revoked everything", "it still reads as the plug-in's");
+    assert_eq!(LogLine::plugin("a\u{2028}b\u{85}c\rd").text, "a b c d", "Unicode's separators too");
+}
+
+#[test]
+fn both_sources_share_one_capped_log() {
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&logging("again"), Some(all()), false).unwrap();
+    for _ in 0..300 {
+        m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost).unwrap();
+        m.note("test.plugin", "a note");
+    }
+    let log = &m.get("test.plugin").unwrap().log;
+    assert_eq!(log.len(), 500, "the cap holds with both sources in the list");
+    assert_eq!(
+        (log.iter().filter(|l| l.source == LogSource::Host).count(), log.iter().filter(|l| l.source == LogSource::Plugin).count()),
+        (250, 250)
+    );
+    assert!(!m.note("nobody.here", "x"), "a plug-in that isn't installed takes no note");
 }

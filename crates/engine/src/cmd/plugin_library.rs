@@ -71,7 +71,7 @@ pub(super) fn checked_source(v: &Value) -> std::result::Result<Value, String> {
 }
 
 /// One photo id: a number, or the decimal string the SDK hands out.
-fn id_of(v: Option<&Value>, key: &str) -> std::result::Result<u64, String> {
+pub(super) fn id_of(v: Option<&Value>, key: &str) -> std::result::Result<u64, String> {
     let v = v.ok_or_else(|| format!("missing `{key}`"))?;
     v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).ok_or_else(|| format!("`{key}`: {v} is not an id"))
 }
@@ -232,7 +232,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> std::result::Result<Value, S
 
 /// How many undo steps were added since [`Session::undo_mark`] was `mark` (as many as the undo
 /// history still holds).
-fn steps_since(s: &Session, mark: u64) -> usize {
+pub(super) fn steps_since(s: &Session, mark: u64) -> usize {
     usize::try_from(s.undo_mark().wrapping_sub(mark)).unwrap_or(usize::MAX).min(s.undo.len())
 }
 

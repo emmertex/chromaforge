@@ -225,7 +225,7 @@ fn a_check_stands_for_a_day_and_is_kept_across_a_restart() {
     run_checks(&mut m, Some(ID), None, now + DAY);
     let info = updates(&m);
     assert!(info["error"].as_str().unwrap().contains("isn't JSON") && info["offer"].is_null(), "{info}");
-    assert!(m.get(ID).unwrap().log.iter().any(|l| l.starts_with("update check failed")));
+    assert!(m.get(ID).unwrap().log.iter().any(|l| l.text.starts_with("update check failed")));
 }
 
 /// AC-6, AC-4: an update installs through the install path once its SHA-256, manifest and signer
@@ -366,7 +366,8 @@ fn each_check_that_runs_logs_one_line() {
     m.set_fetcher(served.clone());
     install(&mut m, &signed("1.0.0", 1));
     m.set_update_check(ID, true).unwrap();
-    let checks = |m: &Manager| m.get(ID).unwrap().log.iter().filter(|l| l.starts_with("update check")).cloned().collect::<Vec<_>>();
+    let checks =
+        |m: &Manager| m.get(ID).unwrap().log.iter().filter(|l| l.text.starts_with("update check")).map(|l| l.text.clone()).collect::<Vec<_>>();
     let before = checks(&m);
 
     let same = signed("1.0.0", 1);
