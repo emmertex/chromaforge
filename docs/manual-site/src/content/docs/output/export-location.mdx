@@ -8,7 +8,7 @@ sidebar:
 import { Aside } from '@astrojs/starlight/components';
 
 ## Export Location
-- **Export to**: **Choose folder later** (default; asks when the export starts), **Specific folder**, or **Same folder as original photo**.
+- **Export to**: **Choose folder later** (default; asks when the export starts, every time, also for Export with Previous), **Specific folder**, or **Same folder as original photo**.
 - **Subfolder**: one folder name inside the destination. `..`, path separators, a leading or trailing dot or space, and Windows-reserved names and characters are refused. A destination whose `..` leads back to an original is refused too.
 - **If file exists**: **Add number** (-2, -3…), **Overwrite** or **Skip**. A file and its sidecars follow the same rule. **Add number** and **Skip** never replace a file, also not one that appears in the folder while the export runs (another export, a sync app): the photo then takes the next number, or is skipped.
 - A catalogued original is never overwritten, whatever the policy. Nor is its place taken while its file is missing: a photo exported there under the same name would be read back as that photo, so **Add number** moves on to the next number, **Skip** skips it, and **Overwrite** refuses it.

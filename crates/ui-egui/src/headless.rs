@@ -3063,6 +3063,28 @@ mod tests {
         let r = h.request("engine.execute", json!({"command": "app.export", "params": {"destinationMode": "chooseLater"}}), t);
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["error"].as_str().is_some_and(|e| e.contains("`dir`")), "{r}");
+
+        // Export with Previous asks again (FX-192): the remembered export has a folder, the one the
+        // first export was given, but its mode is still Choose folder later, so replaying it asks
+        // for a folder and writes into the one given now, not into the earlier one
+        let again = lcc_testkit::TempDir::new("lc-choose-later-again");
+        let (a, folder) = (asked.clone(), again.to_string_lossy().into_owned());
+        h.app.services.pick_folder = Some(Box::new(move || {
+            a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(folder.clone())
+        }));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "asked once so far");
+        let r = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "Export with Previous asked for the folder again");
+        assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
+        let w = written.lock().unwrap().clone();
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert!(w[2..].iter().all(|p| std::path::Path::new(p).starts_with(&again)), "into the folder given now: {w:?}");
+        // and it keeps asking: the folder just given is no more remembered as the answer
+        h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), t);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "asked a third time");
+        assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
     }
 
     /// The Export dialog's sections fold from their headers (Lightroom Classic's order), keep a
