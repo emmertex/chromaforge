@@ -188,9 +188,11 @@ impl Prepared {
         self.steps.is_empty()
     }
 
-    /// The photos of the run, in order: what Previous Export holds afterwards ([`crate::Session::record_export`]).
+    /// The photos of the run, each once, in the order of their first step: what Previous Export holds afterwards
+    /// ([`crate::Session::record_export`], which keeps what it is given as it is).
     pub fn photos(&self) -> Vec<lcc_catalog::PhotoId> {
-        self.steps.iter().map(|s| s.photo).collect()
+        let mut seen = std::collections::HashSet::new();
+        self.steps.iter().map(|s| s.photo).filter(|id| seen.insert(*id)).collect()
     }
 
     /// The plug-in export destination the whole run was given (`pluginDestination`): it gets every file of every
@@ -370,6 +372,27 @@ mod tests {
         // list over the cap
         let twice = prepare(&mut s, &json!({"presetIds": vec![names[0].as_str(); MAX_PRESETS + 1], "ids": [id]})).err().unwrap();
         assert!(twice.contains("at most 32"), "the cap is checked first: {twice}");
+    }
+
+    /// Previous Export holds each photo of a run once, in the run's order, however many presets exported it (and
+    /// whatever the steps hold: the same photo twice, or in several steps, is one photo).
+    #[test]
+    fn previous_export_holds_each_photo_of_a_run_once_in_order() {
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-once");
+        let mut s = session_with_presets(&dir);
+        let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
+        // exported by two presets each, asked for in an order that is not the catalog's, one photo named twice
+        let order = [ids[2], ids[0], ids[2], ids[1]];
+        s.execute("export.runPresets", &json!({"presetIds": ["Small", "Smaller"], "ids": order})).unwrap();
+        let prev: Vec<u64> = s.previous_export.iter().map(|p| p.0).collect();
+        assert_eq!(prev, vec![ids[2], ids[0], ids[1]], "once each, first-seen order");
+        // the photos of a run set up with a photo in several steps
+        let mut prepared = prepare(&mut s, &json!({"presetIds": ["Small", "Smaller"], "ids": [ids[0], ids[1]]})).unwrap();
+        for photo in [ids[1], ids[0], ids[1], ids[2]] {
+            prepared.steps.push(Step { photo: lcc_catalog::PhotoId(photo), label: String::new(), items: Vec::new() });
+        }
+        let photos: Vec<u64> = prepared.photos().iter().map(|p| p.0).collect();
+        assert_eq!(photos, vec![ids[0], ids[1], ids[2]]);
     }
 
     #[test]
