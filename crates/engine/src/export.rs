@@ -1917,13 +1917,27 @@ pub fn encode_image(img: &Rgba8, o: &ExportOptions) -> Result<Vec<u8>, String> {
 
 /// Like [`encode_image`], embedding `meta` (already filtered by the policy) as EXIF + XMP.
 pub fn encode_with_metadata(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
-    encode_8bit(img, o, meta).map(|(bytes, _)| bytes)
+    encode_8bit(img, o, meta, &never_cancelled).map(|(bytes, _)| bytes)
+}
+
+/// The cancel check of an encode nobody can cancel (the public encoders: a caller that has a cancel passes its own).
+fn never_cancelled() -> Result<(), String> {
+    Ok(())
 }
 
 /// [`encode_with_metadata`], with the JPEG quality a file-size limit settled on (None without one).
-fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Result<(Vec<u8>, Option<u8>), String> {
+///
+/// `check` is polled between the stages (sharpening and watermark, the repack, each full-size encode of a file-size fit)
+/// and answers [`CANCELLED`] once the export is: an encoder call itself is never interrupted (FX-219).
+fn encode_8bit(
+    img: &Rgba8,
+    o: &ExportOptions,
+    meta: Option<&Metadata>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(Vec<u8>, Option<u8>), String> {
     note_encode();
     let img = finish_8bit(img, o);
+    check()?;
     let space = o.effective_space();
     let profile = icc::write_named(named_space(space));
     let exif = exif_block(meta)?;
@@ -1938,12 +1952,19 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
         Some(data) => EncodeImage::new(img.width as u32, img.height as u32, 3, Samples::U8(data)),
         None => EncodeImage::rgba8(&img),
     };
+    // (a JPEG polls before each of its encodes)
+    if o.format != ExportFormat::Jpeg {
+        check()?;
+    }
     let r = match o.format {
         ExportFormat::Jpeg => {
             // 4:4:4 normally; 4:2:0 when targeting a file size (much smaller at equal visual quality).
             let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
             let fixed = profile.len() + exif.as_ref().map_or(0, Vec::len) + xmp.as_ref().map_or(0, String::len);
-            return encode_jpeg_with_limit(o, &img, sub, fixed, &mut |q| encode::encode_jpeg(&e, q, sub, &meta).map_err(|e| e.to_string()));
+            return encode_jpeg_with_limit(o, &img, sub, fixed, &mut |q| {
+                check()?;
+                encode::encode_jpeg(&e, q, sub, &meta).map_err(|e| e.to_string())
+            });
         }
         ExportFormat::Png => encode::encode_png(&e, &meta),
         ExportFormat::Tiff => encode::encode_tiff_associated(&e, o.tiff_compression, &meta),
@@ -2140,9 +2161,15 @@ fn finish_deep_over<'a>(img: &'a DeepImage, alpha: Option<&mut Plane>, o: &Expor
 /// Encode a gain map file of `o.format` (JPEG, AVIF or JPEG XL; see [`ExportOptions::gain_map`])
 /// from an SDR and an HDR rendition: the JPEG path with its file-size limit, or the single encode
 /// of AVIF and JPEG XL (their gain map is written once, with the base).
-fn encode_gain_map_file(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: Option<&Metadata>) -> Result<(Vec<u8>, Option<u8>), String> {
+fn encode_gain_map_file(
+    sdr: &Rgba8,
+    hdr: &DeepImage,
+    o: &ExportOptions,
+    meta: Option<&Metadata>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(Vec<u8>, Option<u8>), String> {
     match o.format {
-        ExportFormat::Jpeg => encode_gain_map_with_quality(sdr, hdr, o, meta),
+        ExportFormat::Jpeg => encode_gain_map_with_quality(sdr, hdr, o, meta, check),
         ExportFormat::Avif | ExportFormat::Jxl => {
             note_encode();
             use lcc_codecs::gainmap;
@@ -2150,6 +2177,7 @@ fn encode_gain_map_file(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: O
             let base = finish_8bit(sdr, o);
             let hdr = finish_deep(hdr, o);
             lap("gain map: output sharpening and watermark", &mut t);
+            check()?;
             let DeepSamples::F32(hv) = &hdr.samples else {
                 return Err("HDR export needs a float HDR render".into());
             };
@@ -2161,11 +2189,13 @@ fn encode_gain_map_file(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: O
             let sdr_lin = linear_of_8bit(&base, space.trc());
             let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
             lap("gain map: SDR to linear", &mut t);
+            check()?;
             // the map is measured against the base as written (decoded from its 8-bit codes)
             let (map, gm) =
                 gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
             drop(sdr_lin);
             lap("gain map: compute", &mut t);
+            check()?;
             let profile = icc::write_named(named_space(space));
             let exif = exif_block(meta)?;
             let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
@@ -2188,17 +2218,24 @@ fn encode_gain_map_file(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: O
 /// and the HDR rendition `hdr` (float linear, same space and size). The gain map is measured
 /// against the base as written, so its 8-bit rounding is handed back by the map.
 pub fn encode_gain_map_jpeg(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
-    encode_gain_map_with_quality(sdr, hdr, o, meta).map(|(bytes, _)| bytes)
+    encode_gain_map_with_quality(sdr, hdr, o, meta, &never_cancelled).map(|(bytes, _)| bytes)
 }
 
 /// [`encode_gain_map_jpeg`], with the JPEG quality a file-size limit settled on (None without one).
-fn encode_gain_map_with_quality(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: Option<&Metadata>) -> Result<(Vec<u8>, Option<u8>), String> {
+fn encode_gain_map_with_quality(
+    sdr: &Rgba8,
+    hdr: &DeepImage,
+    o: &ExportOptions,
+    meta: Option<&Metadata>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(Vec<u8>, Option<u8>), String> {
     note_encode();
     use lcc_codecs::gainmap;
     let mut t = lap_clock();
     let base = finish_8bit(sdr, o);
     let hdr = finish_deep(hdr, o);
     lap("gain map: output sharpening and watermark", &mut t);
+    check()?;
     let DeepSamples::F32(hv) = &hdr.samples else {
         return Err("HDR export needs a float HDR render".into());
     };
@@ -2210,9 +2247,11 @@ fn encode_gain_map_with_quality(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions,
     let sdr_lin = linear_of_8bit(&base, space.trc());
     let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
     lap("gain map: SDR to linear", &mut t);
+    check()?;
     let (map, gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
     drop(sdr_lin);
     lap("gain map: compute", &mut t);
+    check()?;
     let profile = icc::write_named(named_space(space));
     let exif = exif_block(meta)?;
     let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
@@ -2222,7 +2261,11 @@ fn encode_gain_map_with_quality(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions,
     let gain_jpeg = gainmap::encode_gain(&map, &gm, o.quality).map_err(|e| e.to_string())?;
     let e = EncodeImage::rgba8(&base);
     let fixed = gain_jpeg.len() + profile.len() + exif.as_ref().map_or(0, Vec::len) + xmp.as_ref().map_or(0, String::len);
-    let r = encode_jpeg_with_limit(o, &base, sub, fixed, &mut |q| gainmap::encode_with_gain(&e, &gain_jpeg, q, sub, &em).map_err(|e| e.to_string()));
+    check()?;
+    let r = encode_jpeg_with_limit(o, &base, sub, fixed, &mut |q| {
+        check()?;
+        gainmap::encode_with_gain(&e, &gain_jpeg, q, sub, &em).map_err(|e| e.to_string())
+    });
     lap("gain map: JPEG encode", &mut t);
     r
 }
@@ -2274,17 +2317,22 @@ pub fn srgb8_in(space: OutputSpace, c: [u8; 3]) -> [u8; 3] {
 /// A render with alpha ([`lcc_pipeline::Rendered::alpha`]) keeps it in the formats that
 /// can ([`ExportFormat::keeps_alpha`]) when it is not opaque everywhere (issue #2976).
 pub fn encode_rendered(r: &lcc_pipeline::Rendered, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
-    encode_rendered_with_quality(r, o, meta).map(|(bytes, _)| bytes)
+    encode_rendered_with_quality(r, o, meta, &never_cancelled).map(|(bytes, _)| bytes)
 }
 
 /// [`encode_rendered`], with the JPEG quality a file-size limit settled on (None without one).
-fn encode_rendered_with_quality(r: &lcc_pipeline::Rendered, o: &ExportOptions, meta: Option<&Metadata>) -> Result<(Vec<u8>, Option<u8>), String> {
+fn encode_rendered_with_quality(
+    r: &lcc_pipeline::Rendered,
+    o: &ExportOptions,
+    meta: Option<&Metadata>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(Vec<u8>, Option<u8>), String> {
     let alpha = r.alpha.as_ref().filter(|_| o.format.keeps_alpha());
     match &r.deep {
-        Some(d) if o.effective_depth() != OutputDepth::U8 => encode_deep_with_alpha(d, alpha, o, meta).map(|bytes| (bytes, None)),
+        Some(d) if o.effective_depth() != OutputDepth::U8 => encode_deep_with_alpha(d, alpha, o, meta, check).map(|bytes| (bytes, None)),
         _ => match alpha {
-            Some(a) => encode_8bit(&with_alpha(&r.image, a)?, o, meta),
-            None => encode_8bit(&r.image, o, meta),
+            Some(a) => encode_8bit(&with_alpha(&r.image, a)?, o, meta, check),
+            None => encode_8bit(&r.image, o, meta, check),
         },
     }
 }
@@ -2303,18 +2351,27 @@ fn with_alpha(img: &Rgba8, a: &Plane) -> Result<Rgba8, String> {
 
 /// Encode a high-bit-depth image (see [`encode_rendered`]).
 pub fn encode_deep(img: &DeepImage, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
-    encode_deep_with_alpha(img, None, o, meta)
+    encode_deep_with_alpha(img, None, o, meta, &never_cancelled)
 }
 
 /// [`encode_deep`] keeping straight alpha `alpha` (the image's size) in PNG and TIFF when it is
 /// not opaque everywhere (associated in TIFF).
-fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
+///
+/// `check` is polled after the sharpening and watermark and before the encode itself, which is never interrupted (FX-219).
+fn encode_deep_with_alpha(
+    img: &DeepImage,
+    alpha: Option<&Plane>,
+    o: &ExportOptions,
+    meta: Option<&Metadata>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
     let meta_src = meta;
     let mut alpha = match alpha {
         Some(a) if (a.width, a.height) != (img.width, img.height) => return Err("export: the transparency does not match the rendered image".into()),
         a => a.cloned(),
     };
     let img = finish_deep_over(img, alpha.as_mut(), o);
+    check()?;
     let alpha = alpha.filter(|a| match img.samples {
         DeepSamples::U16(_) => a.data.iter().any(|&v| (v.clamp(0.0, 1.0) * 65535.0).round() < 65535.0),
         DeepSamples::F32(_) => a.data.iter().any(|&v| v < 1.0),
@@ -2349,6 +2406,7 @@ fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOpti
         (DeepSamples::U16(v), None) => EncodeImage::new(w, h, 3, Samples::U16(v)),
         (DeepSamples::F32(v), None) => EncodeImage::new(w, h, 3, Samples::F32(v)),
     };
+    check()?;
     let r = match (o.format, &img.samples) {
         (ExportFormat::Png, DeepSamples::F32(v)) if img.space == OutputSpace::Rec2020 => lcc_codecs::encode_png_pq(w, h, v, &meta),
         (ExportFormat::Png, _) => encode::encode_png(&e, &meta),
@@ -3232,8 +3290,8 @@ impl PreparedExport {
                 // 3. The encode, on this lane's thread after its turn (the next photo renders meanwhile)
                 check()?;
                 let (bytes, limit_quality) = match &hdr {
-                    Some(hdr) => encode_gain_map_file(&r.image, hdr, &opts, meta.as_ref())?,
-                    None => encode_rendered_with_quality(&r, &opts, meta.as_ref())?,
+                    Some(hdr) => encode_gain_map_file(&r.image, hdr, &opts, meta.as_ref(), &check)?,
+                    None => encode_rendered_with_quality(&r, &opts, meta.as_ref(), &check)?,
                 };
                 lap("encode", &mut t);
                 let mut warnings = r.warnings.clone();
@@ -3274,6 +3332,8 @@ impl PreparedExport {
                     Some(r) => r(&path)?,
                     None => read_source_file(&path, &check)?,
                 };
+                // (each step below can take seconds on a large file: a cancel is seen between them, FX-219)
+                check()?;
                 let Some(dng) = dng else {
                     // the file is copied byte for byte: refuse rather than leak a location it embeds.
                     // What decides is the file's own location, not the library's (FX-140): the
@@ -3284,11 +3344,14 @@ impl PreparedExport {
                         && lcc_meta::extract(&bytes)
                             .gps
                             .is_some_and(|g| private_places.iter().any(|l| l.contains(lcc_geo::LatLon::new(g.latitude, g.longitude))));
+                    check()?;
                     if remove_location || in_private_place {
                         // fail closed: a PSD whose metadata can't be read might hide a location
                         let metadata = lcc_meta::try_extract(&bytes)
                             .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
+                        check()?;
                         let embeds_xmp_location = original_embeds_xmp_location(&bytes, &label, lcc_meta::is_location_property)?;
+                        check()?;
                         if metadata.has_location() || embeds_xmp_location || lcc_meta::embeds_location(&bytes) {
                             return Err(format!(
                                 "{label}: can't remove the location from this original file: it contains GPS or place names, or its location metadata could not be fully checked; export as {} instead",
@@ -3299,6 +3362,7 @@ impl PreparedExport {
                         // the position was cleared in the library: the copy must not bring it back
                         let metadata = lcc_meta::try_extract(&bytes)
                             .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
+                        check()?;
                         if metadata.gps.is_some() || original_embeds_xmp_location(&bytes, &label, lcc_meta::is_gps_property)? {
                             return Err(format!(
                                 "{label}: its GPS position was cleared in the library, but this original file still holds one; export as {} instead",
@@ -3322,10 +3386,13 @@ impl PreparedExport {
                     return Err(format!("{label}: DNG export needs a raw photo"));
                 }
                 // read by the camera's chosen decoder, as every other raw read is, so the DNG holds the mosaic the photo shows (FX-194)
+                check()?;
                 let mut raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
+                check()?;
                 // the colour the photo renders with: its chosen .dcp or calibration look, else the starting colour
                 crate::colour_export::with_photo_colour(&mut raw, &bytes, &camera);
                 drop(bytes);
+                check()?;
                 let compression = match dng {
                     DngCompression::Lossless => lcc_raw::DngCompression::Lj92 { tile: 256 },
                     DngCompression::Deflate => lcc_raw::DngCompression::Deflate { tile: 256, half: false },
@@ -4840,6 +4907,24 @@ mod tests {
         assert_eq!(FIT_ENCODES.with(|c| c.get()), 1);
     }
 
+    /// A cancel made while a file-size fit encodes ends the photo before its next full-size encode, not after it (FX-219):
+    /// the fit makes up to two encodes of a large photo, each a long call that can't itself be interrupted.
+    #[test]
+    fn a_cancel_between_the_encodes_of_a_file_size_fit_stops_the_photo() {
+        let img = detailed(1600, 1100);
+        let full = encode_image(&img, &ExportOptions { quality: 90, limit_kb: None, ..Default::default() }).unwrap();
+        // a limit the first encode misses, so that a second one follows
+        let o = ExportOptions { quality: 90, limit_kb: Some((full.len() as f64 * 0.3 / 1024.0) as u32), ..Default::default() };
+        FIT_ENCODES.with(|c| c.set(0));
+        encode_8bit(&img, &o, None, &never_cancelled).unwrap();
+        assert_eq!(FIT_ENCODES.with(|c| c.get()), 2, "not cancelled: the fit needs its second encode");
+        // the cancel arrives while the first encode runs (the check sees the count the encode made)
+        FIT_ENCODES.with(|c| c.set(0));
+        let seen = || if FIT_ENCODES.with(|c| c.get()) >= 1 { Err(CANCELLED.to_string()) } else { Ok(()) };
+        assert_eq!(encode_8bit(&img, &o, None, &seen).map(|(b, _)| b.len()), Err(CANCELLED.to_string()));
+        assert_eq!(FIT_ENCODES.with(|c| c.get()), 1, "no second encode after the cancel");
+    }
+
     /// The limit holds for a gain map JPEG too (it used to only switch to 4:2:0), in at most two
     /// encodes of the primary image and one of the gain map.
     #[test]
@@ -4996,14 +5081,17 @@ mod tests {
         let img = test_image();
         let full = encode_image(&img, &ExportOptions { quality: 90, ..Default::default() }).unwrap();
         let kb = (full.len() / 1024 / 3).max(2) as u32;
-        let (bytes, q) = encode_8bit(&img, &ExportOptions { quality: 90, limit_kb: Some(kb), ..Default::default() }, None).unwrap();
+        let (bytes, q) = encode_8bit(&img, &ExportOptions { quality: 90, limit_kb: Some(kb), ..Default::default() }, None, &never_cancelled).unwrap();
         assert!(bytes.len() <= kb as usize * 1024);
         assert!(q.is_some_and(|q| (1..90).contains(&q)), "{q:?}");
-        let (_, roomy) = encode_8bit(&img, &ExportOptions { quality: 90, limit_kb: Some(u32::MAX), ..Default::default() }, None).unwrap();
+        let (_, roomy) =
+            encode_8bit(&img, &ExportOptions { quality: 90, limit_kb: Some(u32::MAX), ..Default::default() }, None, &never_cancelled).unwrap();
         assert_eq!(roomy, Some(90), "a limit that changed nothing keeps the requested quality");
-        let (_, plain) = encode_8bit(&img, &ExportOptions { quality: 90, ..Default::default() }, None).unwrap();
+        let (_, plain) = encode_8bit(&img, &ExportOptions { quality: 90, ..Default::default() }, None, &never_cancelled).unwrap();
         assert_eq!(plain, None);
-        let (_, png) = encode_8bit(&img, &ExportOptions { format: ExportFormat::Png, limit_kb: Some(kb), ..Default::default() }, None).unwrap();
+        let (_, png) =
+            encode_8bit(&img, &ExportOptions { format: ExportFormat::Png, limit_kb: Some(kb), ..Default::default() }, None, &never_cancelled)
+                .unwrap();
         assert_eq!(png, None, "only JPEG has a quality to report");
     }
 
@@ -5030,7 +5118,8 @@ mod tests {
         let opts = ExportOptions { hdr: true, quality: 100, limit_kb: Some(u32::MAX), ..Default::default() };
         let full = encode_gain_map_jpeg(&img, &hdr, &opts, None).unwrap();
         let kb = (full.len() / 2048) as u32;
-        let (limited, q) = encode_gain_map_with_quality(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None).unwrap();
+        let (limited, q) =
+            encode_gain_map_with_quality(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None, &never_cancelled).unwrap();
         assert!(limited.len() <= kb as usize * 1024, "{} bytes exceeds {kb} KB", limited.len());
         assert!(q.is_some_and(|q| q < 100), "the limit lowered the quality: {q:?}");
         let decoded = lcc_codecs::gainmap::read_jpeg(&limited).unwrap();
@@ -5074,7 +5163,7 @@ mod tests {
             let o = ExportOptions { format, hdr: true, hdr_mode: HdrMode::GainMap, quality: 95, ..Default::default() };
             assert!(o.gain_map() && o.hdr_output(), "{format:?}");
             assert_eq!((o.effective_depth(), o.effective_space()), (OutputDepth::U8, OutputSpace::Srgb));
-            let (bytes, limit_quality) = encode_gain_map_file(&img, &hdr, &o, None).unwrap();
+            let (bytes, limit_quality) = encode_gain_map_file(&img, &hdr, &o, None, &never_cancelled).unwrap();
             assert!(limit_quality.is_none(), "no file size limit for {format:?}");
             // an ordinary SDR image of the format to every reader
             let d = lcc_codecs::decode(&bytes, lcc_codecs::DecodeOptions::default()).unwrap();
