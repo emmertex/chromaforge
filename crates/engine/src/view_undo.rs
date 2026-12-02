@@ -189,6 +189,20 @@ impl Session {
         r
     }
 
+    /// Take the navigation steps off the top of the undo stack and return them, oldest first: what a
+    /// person did to the view after their last edit. Give them back with
+    /// [`Session::restore_navigation`], so a change to that edit can replace its step in place.
+    pub fn set_aside_navigation(&mut self) -> Vec<UndoEntry> {
+        let keep = self.undo.iter().rposition(|e| !e.is_navigation()).map_or(0, |i| i + 1);
+        self.undo.split_off(keep)
+    }
+
+    /// Put the steps [`Session::set_aside_navigation`] returned back on top of the undo stack.
+    pub fn restore_navigation(&mut self, held: Vec<UndoEntry>) {
+        self.undo.extend(held);
+        self.trim_undo();
+    }
+
     /// Whether changes of the view are steps; returns what it was. Off, the app moves the view by itself (an
     /// import showing the photos it brought in), which is not the person's navigation.
     pub fn record_navigation(&mut self, on: bool) -> bool {

@@ -146,6 +146,76 @@ fn a_preset_depth_is_judged_against_the_format_written() {
     }
 }
 
+/// FX-191: a preset's format against the extension of the caller's exact path is refused, not
+/// written as a file named one thing with another's bytes (`{preset: "JPEG (Small)", path:
+/// "a.png"}` wrote JPEG bytes to `a.png`). A path naming no format, the same format under another
+/// spelling, a preset without `format`, and the call's own `format` (theirs to set beside their
+/// own `path`, as before) are unchanged.
+#[test]
+fn a_preset_format_is_refused_against_a_path_naming_another() {
+    let mut s = Session::with_demo();
+    s.export_presets.push(crate::export::ExportPreset { name: "Plain".into(), params: json!({"quality": 70}), ..Default::default() });
+    s.export_presets.push(crate::export::ExportPreset { name: "Raw".into(), params: json!({"format": "original"}), ..Default::default() });
+    s.export_presets.push(crate::export::ExportPreset { name: "Tiff".into(), params: json!({"format": "tiff"}), ..Default::default() });
+    let run = |p: serde_json::Value| s.export_params(&p).and_then(|p| ExportOptions::from_params(&p).map_err(|e| e.to_string()));
+    for (preset, path) in [("JPEG (Small)", "/x/a.png"), ("JPEG (Small)", "/x/a.tif"), ("JPEG (Small)", "/x/a.JXL"), ("Tiff", "/x/a.jpg")] {
+        let e = run(json!({"preset": preset, "path": path})).unwrap_err();
+        assert!(e.contains(&format!("preset `{preset}`")) && e.contains("`path` ends in"), "{preset} {path}: {e}");
+    }
+    // the refusal names the extension to give
+    let e = run(json!({"preset": "JPEG (Small)", "path": "/x/a.png"})).unwrap_err();
+    assert!(e.contains("ends in `.png`") && e.contains("`.jpg`"), "{e}");
+    // the preset's format with a path that agrees, whatever the spelling or case
+    for (preset, path, format) in [
+        ("JPEG (Small)", "/x/a.jpg", ExportFormat::Jpeg),
+        ("JPEG (Small)", "/x/a.JPEG", ExportFormat::Jpeg),
+        ("Tiff", "/x/a.tif", ExportFormat::Tiff),
+        ("Tiff", "/x/a.tiff", ExportFormat::Tiff),
+        // a path naming no format keeps the preset's; the dots of a folder are not an extension
+        ("JPEG (Small)", "/x/a", ExportFormat::Jpeg),
+        ("JPEG (Small)", "/x/a.xyz", ExportFormat::Jpeg),
+        ("JPEG (Small)", "/x.png/a", ExportFormat::Jpeg),
+        ("JPEG (Small)", "/x/a.", ExportFormat::Jpeg),
+        // Original takes the source's own extension, which a path can't know
+        ("Raw", "/x/a.jpg", ExportFormat::Original),
+    ] {
+        assert_eq!(run(json!({"preset": preset, "path": path})).unwrap().format, format, "{preset} {path}");
+    }
+    // a folder export has no path to compare; a null path is "not given"
+    assert_eq!(run(json!({"preset": "JPEG (Small)", "dir": "/x"})).unwrap().format, ExportFormat::Jpeg);
+    assert_eq!(run(json!({"preset": "JPEG (Small)", "path": null})).unwrap().format, ExportFormat::Jpeg);
+    // a preset without `format` follows the path
+    assert_eq!(run(json!({"preset": "Plain", "path": "/x/a.png"})).unwrap().format, ExportFormat::Png);
+    // the call's own `format` beside its own `path` is unchanged: the format named wins; `null` is the default
+    assert_eq!(run(json!({"preset": "JPEG (Small)", "format": "png", "path": "/x/a.jpg"})).unwrap().format, ExportFormat::Png);
+    assert_eq!(run(json!({"format": "png", "path": "/x/a.jpg"})).unwrap().format, ExportFormat::Png);
+    assert!(run(json!({"preset": "JPEG (Small)", "format": null, "path": "/x/a.png"})).unwrap_err().contains("`path` ends in"));
+}
+
+/// FX-192: the folder a Choose folder later export was given is not part of what is remembered of
+/// it. Saved as a preset or replayed, it keeps the mode and asks again; before, `dir` stayed and the
+/// preset (and Export with Previous) wrote into the old folder without asking. Any other mode keeps
+/// its folder, a setting as in Lightroom's presets.
+#[test]
+fn choose_folder_later_keeps_the_mode_not_the_folder() {
+    let mut s = Session::with_demo();
+    s.last_export = Some(json!({"format": "jpeg", "quality": 80, "destinationMode": "chooseLater", "dir": "/out"}));
+    s.execute("export.savePreset", &json!({"name": "Ask"})).unwrap();
+    assert_eq!(s.export_presets[0].params, json!({"format": "jpeg", "quality": 80, "destinationMode": "chooseLater"}));
+    // the previous export keeps its folder (it prefills the dialog and Settings); only a replay drops it
+    assert_eq!(s.last_export.as_ref().unwrap()["dir"], "/out");
+    for (mode, keeps) in [("specificFolder", true), ("sameAsOriginal", true), ("chooseLater", false)] {
+        let p = ExportOptions::without_chosen_folder(json!({"destinationMode": mode, "dir": "/out", "quality": 80}));
+        assert_eq!(p.get("dir").is_some(), keeps, "{mode}: {p}");
+        assert_eq!(p["destinationMode"], mode);
+        assert_eq!(p["quality"], 80, "everything else stays");
+    }
+    // no mode stored: the default, a specific folder, keeps its folder; no `dir` to drop is fine
+    assert_eq!(ExportOptions::without_chosen_folder(json!({"dir": "/out"}))["dir"], "/out");
+    assert_eq!(ExportOptions::without_chosen_folder(json!({"destinationMode": "chooseLater"})), json!({"destinationMode": "chooseLater"}));
+    assert_eq!(ExportOptions::without_chosen_folder(json!(null)), json!(null));
+}
+
 /// FX-139: a caller that fills every field (a script, an agent) and passes `null` for a key the
 /// preset sets keeps the preset's value. Before, `null` was copied over the preset and then read
 /// as "not given", so the default replaced the preset's privacy settings: Remove Location off and
