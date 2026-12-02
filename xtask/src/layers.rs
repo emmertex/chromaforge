@@ -51,6 +51,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("opendocs", Class::Layer(0)),
     // LibRaw (C++, opt-in) behind a C shim: the raw mosaic for `lcc_engine::raw_decoder`
     ("libraw", Class::Layer(0)),
+    // dnglab's rawler (pure Rust, LGPL-2.1, opt-in): the raw mosaic for `lcc_engine::raw_decoder`
+    ("dnglab", Class::Layer(0)),
     ("android-host", Class::Layer(0)),
     ("peer", Class::Layer(0)),
     ("sync", Class::Layer(0)),
