@@ -960,7 +960,11 @@ impl Journal {
         self.lost = 0;
         let t2 = web_time::Instant::now();
         // A crash here leaves old records in the log; they are skipped by seq on load.
-        self.store.write_atomic(LOG, b"").map_err(io)?;
+        // (A log that is empty already is left as it is: replacing it with another empty file gives it a new inode and
+        // modification time, which a backup copies again.)
+        if !self.log_is_empty() {
+            self.store.write_atomic(LOG, b"").map_err(io)?;
+        }
         timing.reset_ms = ms_since(t2);
         timing.total_ms = ms_since(t0);
         timing.blocking_ms = timing.total_ms;
@@ -972,6 +976,34 @@ impl Journal {
         self.tail_dirty = false;
         self.mark_all_durable();
         Ok(())
+    }
+
+    /// Whether the log holds nothing: nothing appended since it was reset (or opened empty) and the file is empty or absent.
+    fn log_is_empty(&mut self) -> bool {
+        self.log_bytes == 0
+            && self.log_records == 0
+            && !self.tail_dirty
+            && self.pending.is_none()
+            && self.store.read(LOG).is_ok_and(|l| l.is_none_or(|b| b.is_empty()))
+    }
+
+    /// What closing a library does with the catalog. A v4 library whose log is short and whose queued changes are all in
+    /// it only makes the log durable ([`Journal::flush`]) and leaves the store alone: the next open replays the log to the
+    /// state at close, and a store the close doesn't touch isn't copied again by a file-level backup. The checkpoint
+    /// that closing used to make always is made when the log has grown to what compacts it mid-session
+    /// ([`SnapshotPolicy`], as [`Journal::wants_snapshot`]), when changes are queued that the log doesn't hold
+    /// (`unlogged`, or a failed log write), and for a library that isn't a v4 store. A checkpoint of a catalog the store
+    /// already holds writes nothing (`CatalogDb::matches_baseline`), so a close with no edit changes no file.
+    pub fn close_with_unlogged(&mut self, catalog: &Catalog, unlogged: u64) -> Result<()> {
+        if let Err(e) = self.wait() {
+            log::warn!("catalog: background snapshot failed ({e}); writing one now");
+        }
+        let _ = self.check_log();
+        let short = self.log_records < self.policy.max_records && self.log_bytes < self.policy.max_bytes;
+        if self.v4 && unlogged == 0 && self.lost == 0 && self.log_records > 0 && short {
+            return self.flush();
+        }
+        self.snapshot_with_unlogged(catalog, unlogged)
     }
 
     /// Compact like [`Journal::snapshot`], but write the snapshot on a worker thread from a copy

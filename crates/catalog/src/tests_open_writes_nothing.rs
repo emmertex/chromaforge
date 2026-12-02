@@ -15,7 +15,7 @@ use crate::tests_v4::{Scratch, fill};
 use crate::*;
 
 /// Every file under `dir` (relative path): its bytes and its modification time.
-fn state(dir: &Path) -> BTreeMap<String, (Vec<u8>, SystemTime)> {
+pub(crate) fn state(dir: &Path) -> BTreeMap<String, (Vec<u8>, SystemTime)> {
     fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, (Vec<u8>, SystemTime)>) {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             let p = e.path();
@@ -67,7 +67,7 @@ fn tables(dir: &Path) -> BTreeMap<&'static str, Vec<(String, Vec<u8>)>> {
 }
 
 /// A library of 12 photos with collections and stacks, a few edits left in its log (not yet compacted), closed.
-fn sound_library(s: &Scratch) {
+pub(crate) fn sound_library(s: &Scratch) {
     let (mut j, mut c, _) = open(s.path());
     fill(&mut j, &mut c, 12);
     j.snapshot(&c).unwrap();
@@ -81,7 +81,7 @@ fn sound_library(s: &Scratch) {
 }
 
 /// A file's bytes and its modification time are what they were: nothing was written, not even the same bytes again.
-fn assert_untouched(before: &BTreeMap<String, (Vec<u8>, SystemTime)>, dir: &Path, what: &str) {
+pub(crate) fn assert_untouched(before: &BTreeMap<String, (Vec<u8>, SystemTime)>, dir: &Path, what: &str) {
     let after = state(dir);
     assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "{what}: the same files");
     for (name, (bytes, mtime)) in before {

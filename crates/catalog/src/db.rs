@@ -193,6 +193,8 @@ pub struct CatalogDb {
     misfiled: usize,
     /// Whether the last load moved an id counter past the keys in the store.
     counters_lifted: bool,
+    /// The `seq` the store holds (`meta.seq`) as of the last open, load or checkpoint.
+    stored_seq: u64,
 }
 
 /// What a checkpoint wrote.
@@ -400,13 +402,14 @@ impl CatalogDb {
             unreadable: 0,
             misfiled: 0,
             counters_lifted: false,
+            stored_seq: 0,
         }
     }
 
     /// Open an existing store (without loading the catalog: see [`CatalogDb::load`]).
     fn open_inner(path: &Path) -> Result<CatalogDb> {
         let mut me = CatalogDb::at(path);
-        (_, me.generation, me.version) = me.check_format()?;
+        (me.stored_seq, me.generation, me.version) = me.check_format()?;
         Ok(me)
     }
 
@@ -704,6 +707,7 @@ impl CatalogDb {
         self.counters_lifted = (cat.next_photo, cat.next_album, cat.next_stack) != before;
         self.unreadable = bad;
         self.misfiled = misfiled;
+        self.stored_seq = seq;
         self.base = Baseline {
             photos: cat.photos.iter().map(|(k, v)| (*k, v.clone())).collect(),
             albums: cat.albums.clone(),
@@ -758,6 +762,21 @@ impl CatalogDb {
         Ok((records, settings))
     }
 
+    /// Whether `cat` is what the store holds as of the last load or checkpoint, as far as a checkpoint writes it: every
+    /// photo is the very `Arc` that was read or written, and the collections, stacks, previews, remote links, flat-field
+    /// maps and the head record are equal.
+    fn matches_baseline(&self, cat: &Catalog) -> bool {
+        cat.photos.len() == self.base.photos.len()
+            && cat.photos.iter().all(|(id, p)| self.base.photos.get(id).is_some_and(|b| Arc::ptr_eq(b, p)))
+            && self.base.albums == cat.albums
+            && self.base.stacks == cat.stacks
+            && self.base.previews == cat.previews
+            && self.base.remote == cat.remote
+            && self.base.vignetting_maps.len() == cat.vignetting_maps.len()
+            && cat.vignetting_maps.iter().all(|(id, r)| self.base.vignetting_maps.get(id).is_some_and(|b| Arc::ptr_eq(b, r)))
+            && self.base.head == Head::of(cat)
+    }
+
     fn write_tables(&mut self, cat: &Catalog, seq: u64, mut full: bool) -> Result<CheckpointStats> {
         let t0 = web_time::Instant::now();
         let mut stats = CheckpointStats::default();
@@ -780,6 +799,15 @@ impl CatalogDb {
             }
             log::warn!("catalog: {} changed since it was loaded; rewriting it whole", self.path.display());
             full = true;
+        }
+        // Nothing changed since the store was read or last written, and it already holds this `seq`: there is nothing to
+        // write. (A commit would still rewrite `meta.seq` and `meta.generation` and so change the file, which every backup
+        // of it copies again; this is what makes a close with no edit, a backup or an integrity test of an unchanged catalog
+        // leave the file alone.)
+        if !full && seq == self.stored_seq && self.matches_baseline(cat) {
+            stats.bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+            self.last = stats;
+            return Ok(stats);
         }
         if full {
             self.base = Baseline::default();
@@ -912,6 +940,7 @@ impl CatalogDb {
         drop(db);
         self.generation = generation;
         self.version = crate::journal::VERSION;
+        self.stored_seq = seq;
         stats.bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
         stats.commit_ms = t1.elapsed().as_secs_f64() * 1e3;
 
