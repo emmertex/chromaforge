@@ -783,6 +783,12 @@ impl CatalogDb {
             && self.base.head == Head::of(cat)
     }
 
+    /// Whether the store file is still the one this session read or last wrote: its generation is the one held. A store that
+    /// something else replaced or changed (a restore, a sync tool) is not what the baseline describes.
+    pub(crate) fn is_as_left(&self) -> bool {
+        self.check_format().is_ok_and(|(_, generation, _)| generation == self.generation)
+    }
+
     /// Whether `live` holds no change that the records of `log` (as appended after the store's `seq`) do not carry: the
     /// store's baseline with those records applied is `live`, as far as a checkpoint writes it. This is what lets a close
     /// leave the store alone and rely on the log: every change since the last checkpoint is in the log, the id counters

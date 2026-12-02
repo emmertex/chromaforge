@@ -334,6 +334,13 @@ pub fn decode_record(line: &str) -> Option<(u64, Op)> {
     }
 }
 
+/// A log line's record as `Journal::open` reads it: the record itself, or the one that retried a failed append after the torn
+/// fragment on the same line (`resync`); `last` is the number of the last record read. For the readers that follow a log
+/// without opening the library.
+pub(crate) fn decode_line_or_resync(line: &[u8], last: u64) -> Option<(u64, Op)> {
+    std::str::from_utf8(line).ok().and_then(|l| decode_record(l.trim_end_matches('\r'))).or_else(|| resync(line, last).map(|(_, record)| record))
+}
+
 /// One log line, decoded.
 enum Line {
     Record(u64, Op),
@@ -1009,8 +1016,9 @@ impl Journal {
         }
         let _ = self.check_log();
         let short = self.log_records < self.policy.max_records && self.log_bytes < self.policy.max_bytes;
-        // (`unlogged == 0` and `lost == 0` are also what `log_is_all_there_is` finds out, a change not in the log being a change
-        // the catalog has beyond store + log: they only save reading the log)
+        // (`unlogged == 0` matters even when the proof holds: a queued change that changes nothing leaves `seq` where it was, and
+        // the engine, which keeps its queue until `seq` has moved by `unlogged`, would keep reporting the queue as unsaved;
+        // `lost == 0` only saves reading the log: `flush` fails when a write was lost)
         if self.v4 && unlogged == 0 && self.lost == 0 && self.log_records > 0 && short && self.log_is_all_there_is(catalog) {
             return Ok(());
         }
@@ -1025,7 +1033,8 @@ impl Journal {
         }
         let Some(log) = self.store.read(LOG).ok().flatten() else { return false };
         let seq = self.seq;
-        self.db.as_ref().is_some_and(|db| db.log_carries_every_change(&log, seq, catalog))
+        // (the baseline the proof starts from is the store this session loaded or wrote: a store replaced under it is not that)
+        self.db.as_ref().is_some_and(|db| db.is_as_left() && db.log_carries_every_change(&log, seq, catalog))
     }
 
     /// Compact like [`Journal::snapshot`], but write the snapshot on a worker thread from a copy

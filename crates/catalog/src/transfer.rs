@@ -16,7 +16,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::db::{CatalogDb, DB_FILE};
-use crate::journal::{LOG, SNAPSHOT, decode_record};
+use crate::journal::{LOG, SNAPSHOT};
 use crate::library;
 use crate::query::folder_within;
 use crate::store::{MemStore, Store};
@@ -272,7 +272,7 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         let mut next = seq.saturating_add(1);
         let mut lines = log.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace));
         for line in lines.by_ref() {
-            let Some((s, op)) = std::str::from_utf8(line).ok().and_then(|l| decode_record(l.trim_end_matches('\r'))) else {
+            let Some((s, op)) = crate::journal::decode_line_or_resync(line, next.saturating_sub(1)) else {
                 report.log_records_failed += 1;
                 break;
             };

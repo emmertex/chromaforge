@@ -592,3 +592,131 @@ fn a_catalog_read_for_an_import_stops_at_a_gap_in_its_log() {
     assert_eq!(other.photo(id).unwrap().rating, 2, "the records before the gap are applied");
     assert_eq!(report.log_records_failed, 2, "the one that doesn't follow and the one after it: {report:?}");
 }
+
+// ---- the review's remaining cases
+
+/// The store file is not what the session loaded (replaced by an older copy, a restore or a sync tool): the close doesn't
+/// leave it to the log, whose records can't follow it, but writes the catalog whole, as a checkpoint always did.
+#[test]
+fn a_store_replaced_while_the_library_is_open_is_rewritten_by_the_close_and_the_last_edit_survives() {
+    let s = base_library("close-replaced", 12);
+    let old_store = std::fs::read(s.path().join(DB_FILE)).unwrap();
+    let (mut j, mut c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 2 }]);
+    j.snapshot(&c).unwrap();
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 5 }]);
+    // an older copy of catalog.redb put in place while the app is open
+    std::fs::write(s.path().join(DB_FILE), old_store).unwrap();
+    close(j, &c, 0);
+    let (_, again, report) = open(s.path());
+    assert_eq!(report.damaged, None, "nothing was set aside");
+    assert_eq!(again.photo(id).unwrap().rating, 5, "the last edit survives");
+}
+
+/// A queued change that changes nothing leaves `seq` where it was; the close still advances it by `unlogged`, which is how
+/// the engine knows its queue is saved.
+#[test]
+fn a_queued_change_that_changes_nothing_still_advances_seq_at_close() {
+    let s = base_library("close-queued-noop", 12);
+    let (mut j, mut c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 3 }]);
+    // the same rating set again, applied and queued but never appended
+    c.apply(Op::SetRating { id, rating: 3 }).unwrap();
+    let before = j.seq().saturating_add(j.lost());
+    j.flush().unwrap();
+    j.close_with_unlogged(&c, 1).unwrap();
+    assert_eq!(j.seq(), before + 1, "the closing checkpoint holds the queued change");
+}
+
+/// A log whose records stop short of the journal's `seq` (the last record is not in the file) is not enough, even when the
+/// missing record changed nothing.
+#[test]
+fn a_log_that_ends_before_the_last_appended_record_is_not_enough_for_the_close() {
+    let s = base_library("close-short-log", 12);
+    let (mut j, mut c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    let same = c.photo(id).unwrap().rating;
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 3 }]);
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 3 }]);
+    j.flush().unwrap();
+    let _ = same;
+    // the file loses its last record
+    let log = std::fs::read(s.path().join(LOG)).unwrap();
+    let lines: Vec<&[u8]> = log.split_inclusive(|b| *b == b'\n').collect();
+    std::fs::write(s.path().join(LOG), lines[..lines.len() - 1].concat()).unwrap();
+    let before = state(s.path())[DB_FILE].clone();
+    pause();
+    j.close_with_unlogged(&c, 0).unwrap();
+    assert_ne!(state(s.path())[DB_FILE], before, "the store was checkpointed: the log was not enough");
+}
+
+/// A hole in the log, with a repeated record that makes the count come out, is not followed either (each record must be the
+/// next one).
+#[test]
+fn a_log_with_a_hole_is_not_enough_for_the_close() {
+    let s = base_library("close-hole", 12);
+    let (mut j, mut c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    for r in [3, 3, 3] {
+        edit(&mut j, &mut c, vec![Op::SetRating { id, rating: r }]);
+    }
+    j.flush().unwrap();
+    // records n+1, n+2, n+3 become n+1, n+3, n+3
+    let log = std::fs::read(s.path().join(LOG)).unwrap();
+    let lines: Vec<&[u8]> = log.split_inclusive(|b| *b == b'\n').collect();
+    std::fs::write(s.path().join(LOG), [lines[0], lines[2], lines[2]].concat()).unwrap();
+    let before = state(s.path())[DB_FILE].clone();
+    pause();
+    j.close_with_unlogged(&c, 0).unwrap();
+    assert_ne!(state(s.path())[DB_FILE], before, "the store was checkpointed: the log has a hole");
+}
+
+/// Records at or below the store's `seq` (what a crash between a checkpoint and the log's reset leaves) are skipped by the
+/// proof as they are by the open: they don't make a session's close checkpoint.
+#[test]
+fn a_stale_tail_in_the_log_does_not_make_the_close_checkpoint() {
+    let s = base_library("close-stale", 12);
+    let (mut j, mut c, _) = open(s.path());
+    let id = c.alloc_album_id();
+    edit(&mut j, &mut c, vec![Op::AddAlbum { album: Album::new(id, "Stale") }]);
+    j.flush().unwrap();
+    let stale_log = std::fs::read(s.path().join(LOG)).unwrap();
+    j.snapshot(&c).unwrap();
+    drop(j);
+    // the crash: the checkpoint is done, the log was not reset
+    std::fs::write(s.path().join(LOG), stale_log).unwrap();
+    let (mut j, mut c, report) = open(s.path());
+    assert_eq!(report.stale, 1, "{report:?}");
+    let photo = c.photos().next().unwrap().id;
+    edit(&mut j, &mut c, vec![Op::SetRating { id: photo, rating: 4 }]);
+    let want = c.to_snapshot();
+    let before = state(s.path())[DB_FILE].clone();
+    pause();
+    close(j, &c, 0);
+    assert_eq!(state(s.path())[DB_FILE], before, "the stale record is skipped by the proof: the store is left alone");
+    let (_, again, report) = open(s.path());
+    assert_eq!((report.failed, report.damaged), (0, None));
+    assert_eq!(again.to_snapshot(), want);
+}
+
+/// A catalog read for an import follows the log as an open does, a line that holds a torn fragment and the record that
+/// retried it included.
+#[test]
+fn a_catalog_read_for_an_import_follows_a_retried_record_after_a_torn_fragment() {
+    let s = base_library("close-import-resync", 8);
+    let (j, c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    let seq = j.seq();
+    drop(j);
+    let rate = |n: u64, rating: u8| crate::journal::encode_record(n, &Op::SetRating { id, rating });
+    let log = format!("{}\n{}{}\n{}\n", rate(seq + 1, 2), "{\"seq\":99,\"crc\":123,\"op\":{\"op\":\"setRat", rate(seq + 2, 3), rate(seq + 3, 4));
+    std::fs::write(s.path().join(LOG), log).unwrap();
+    let (other, report) = transfer::load_readonly_with_report(s.path()).unwrap();
+    assert_eq!(other.photo(id).unwrap().rating, 4, "all three records are applied");
+    assert_eq!(report.log_records_failed, 0, "{report:?}");
+    // and the library itself opens the same log to the same state
+    let (_, opened, r) = open(s.path());
+    assert_eq!((opened.photo(id).unwrap().rating, r.torn_fragments), (4, 1));
+}
