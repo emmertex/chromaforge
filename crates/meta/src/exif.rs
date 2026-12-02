@@ -860,10 +860,7 @@ fn exif_ifd0(meta: &Metadata) -> lcc_tiff::IfdBuilder {
         }
     }
     if let Some(d) = meta.capture_time {
-        let offset = d.offset_minutes.map(|o| {
-            let sign = if o < 0 { '-' } else { '+' };
-            format!("{sign}{:02}:{:02}", o.abs() / 60, o.abs() % 60)
-        });
+        let offset = d.offset_minutes.map(offset_text);
         let subsec = (d.millis != 0).then(|| format!("{:03}", d.millis));
         for (tag, v) in [(t::OFFSET_TIME, &offset), (t::OFFSET_TIME_ORIGINAL, &offset), (t::SUBSEC_TIME, &subsec), (t::SUBSEC_TIME_ORIGINAL, &subsec)]
         {
@@ -899,6 +896,14 @@ fn exif_ifd0(meta: &Metadata) -> lcc_tiff::IfdBuilder {
     ifd0
 }
 
+/// The Exif `OffsetTime` text (`+HH:MM`) of a UTC offset in minutes. The magnitude is taken as unsigned, so `i16::MIN`
+/// has one (an out-of-range `-546:08` that the reader refuses) instead of overflowing.
+fn offset_text(o: i16) -> String {
+    let sign = if o < 0 { '-' } else { '+' };
+    let m = o.unsigned_abs();
+    format!("{sign}{:02}:{:02}", m / 60, m % 60)
+}
+
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
 mod write_tests {
@@ -924,6 +929,23 @@ mod write_tests {
         let m = Metadata { copyright: Some("C".into()), ..Default::default() };
         let ok = write_exif(&m).unwrap();
         assert_eq!(read_exif(&ok).copyright.as_deref(), Some("C"));
+    }
+
+    /// `i16::MIN` has no positive counterpart: its offset text must not overflow (it panicked in debug builds, wrapped in
+    /// release). The text of every other value is pinned too, and a capture time carrying one writes without a panic.
+    #[test]
+    fn offset_text_survives_the_extreme_offsets() {
+        for (o, want) in
+            [(0i16, "+00:00"), (1, "+00:01"), (-1, "-00:01"), (90, "+01:30"), (-210, "-03:30"), (i16::MAX, "+546:07"), (i16::MIN, "-546:08")]
+        {
+            assert_eq!(offset_text(o), want, "{o}");
+        }
+        for o in [i16::MIN, -1, 0, 1, i16::MAX] {
+            let mut d = DateTime::parse_iso("2026-09-20T05:40:00").unwrap();
+            d.offset_minutes = Some(o);
+            let m = Metadata { capture_time: Some(d), ..Default::default() };
+            assert!(write_exif(&m).is_ok(), "{o}");
+        }
     }
 
     /// A position the reader refuses (not a number, or off the globe) is not written: no GPS block at all, never a block of
