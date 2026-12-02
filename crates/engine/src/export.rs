@@ -3148,12 +3148,17 @@ impl PreparedExport {
     /// of the items that reads the same pixels: several presets then cost one decode of the photo,
     /// not one each. A source that fails to decode is left alone (each export reports the error
     /// itself); stops with [`CANCELLED`] once `stop()` says so. Returns how many decodes it made.
+    ///
+    /// Each decode holds its export's working memory from [`crate::memory::export_gate`] and runs under the panic
+    /// guard, as the export itself does ([`run_gated`]): a decoder that panics leaves that source undecoded, so
+    /// each export of the photo that reads it fails with the panic as its own error, and the run goes on (FX-220).
     pub fn share_decodes(items: &mut [PreparedExport], stop: &dyn Fn() -> bool) -> Result<usize, String> {
         use crate::media::{DecodedSource, SourceLevel, SourceRef};
         let mut done: Vec<(SourceLevel, Option<lcc_preview::Hash128>, Option<DecodedSource>)> = Vec::new();
         let mut decodes = 0;
         for it in items.iter_mut() {
             let Work::Render(w) = &mut it.work else { continue };
+            let (weight, what) = (it.weight, format!("decoding {}", it.file_name));
             let RenderWork { job, hdr_job, .. } = &mut **w;
             for job in std::iter::once(job).chain(hdr_job.as_mut()) {
                 if matches!(job.source, SourceRef::Loaded(_)) {
@@ -3165,7 +3170,12 @@ impl PreparedExport {
                         if stop() {
                             return Err(CANCELLED.to_string());
                         }
-                        let d = job.source.load_source_of(job.source_key).ok();
+                        // (a cancel ends the wait for memory too)
+                        let Some(held) = crate::memory::export_gate().acquire_until(weight, stop) else {
+                            return Err(CANCELLED.to_string());
+                        };
+                        let d = crate::guard::catch(&what, || job.source.load_source_of(job.source_key)).and_then(|r| r).ok();
+                        drop(held);
                         decodes += usize::from(d.is_some());
                         done.push((job.level, job.source_key, d.clone()));
                         d
@@ -7103,6 +7113,32 @@ mod tests {
         });
         let r = rx.recv_timeout(std::time::Duration::from_secs(60));
         assert!(matches!(r, Ok(Err(_))), "the batch returns an error instead of hanging: {r:?}");
+    }
+
+    /// FX-220: a panic inside one photo's export (here its decoder) is that photo's error, in its place in the results,
+    /// while the other photos are exported, whether the photos run one at a time or side by side. The panic guard of
+    /// [`run_gated`] is what turns it into an error: without it the batch ends in the panic, or never ends.
+    #[test]
+    fn a_panic_inside_one_photos_export_is_that_photos_error() {
+        for lanes in [1, 3] {
+            let o = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 32}));
+            let (mut s, ids, _dir) = crate::tests_export::library_of_jpegs("export-panic", 3);
+            crate::tests_export::decoder_panics_on(&mut s, "IMG_2.jpg", |_| {});
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (files, written, _) = lanes_batch(&mut s, &ids, &o, lanes, false, usize::MAX);
+                tx.send((files, written.len(), ids)).ok();
+            });
+            let r = rx.recv_timeout(std::time::Duration::from_secs(60));
+            let Ok((files, written, ids)) = r else { panic!("{lanes} lanes: the batch neither ends nor fails: {r:?}") };
+            let files = files.unwrap_or_else(|e| panic!("{lanes} lanes: the batch ended in {e}"));
+            assert_eq!(files.len(), 3, "{lanes} lanes: {files:?}");
+            assert_eq!((files[1]["photo"].as_u64(), files[1]["file"].as_str()), (Some(ids[1].0), Some("IMG_2.jpg")), "{files:?}");
+            let why = files[1]["error"].as_str().unwrap_or_default();
+            assert!(why.contains("failed unexpectedly") && why.contains("decoder bug"), "{lanes} lanes: {files:?}");
+            assert!([0, 2].iter().all(|&i| files[i]["path"].is_string() && files[i].get("error").is_none()), "{lanes} lanes: {files:?}");
+            assert_eq!(written, 2, "{lanes} lanes: the other photos are written");
+        }
     }
 
     // A photo that fails is reported in its place while the others are exported; with
