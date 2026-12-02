@@ -166,8 +166,101 @@ impl ExportFormat {
     /// Formats whose exports keep a transparent source's alpha (straight in PNG and WebP,
     /// associated in TIFF); the others composite it onto white (issue #2976).
     pub fn keeps_alpha(self) -> bool {
-        matches!(self, Self::Png | Self::Tiff | Self::Webp)
+        self.caps().keeps_alpha
     }
+
+    /// What the format does with bit depth, alpha and HDR: the one table every question about it is answered from
+    /// ([`ExportOptions::effective_depth`], [`ExportOptions::bit_depths`], [`ExportOptions::hdr_output`],
+    /// [`ExportOptions::gain_map`], [`ExportOptions::effective_space`], [`ExportFormat::keeps_alpha`], the stored
+    /// `bitDepth` a format lacks, the encoders' alpha) (FX-236).
+    fn caps(self) -> FormatCaps {
+        use OutputDepth::{F32Linear, U8, U16};
+        const D8: &[(u8, &str)] = &[(8, "8-bit")];
+        match self {
+            Self::Jpeg => FormatCaps { depths: D8, samples: |_| U8, keeps_alpha: false, hdr: HdrKind::GainMap, hdr_rec2020: false },
+            Self::Webp => FormatCaps { depths: D8, samples: |_| U8, keeps_alpha: true, hdr: HdrKind::None, hdr_rec2020: false },
+            Self::Original | Self::Dng => FormatCaps { depths: D8, samples: |_| U8, keeps_alpha: false, hdr: HdrKind::None, hdr_rec2020: false },
+            Self::Png => FormatCaps {
+                depths: &[(8, "8-bit"), (16, "16-bit")],
+                samples: |d| if matches!(d, Some(16 | 32)) { U16 } else { U8 },
+                keeps_alpha: true,
+                hdr: HdrKind::Float,
+                hdr_rec2020: true,
+            },
+            Self::Tiff => FormatCaps {
+                depths: &[(16, "16-bit"), (8, "8-bit"), (32, "32-bit float")],
+                samples: |d| match d {
+                    Some(8) => U8,
+                    Some(32) => F32Linear,
+                    _ => U16,
+                },
+                keeps_alpha: true,
+                hdr: HdrKind::FloatAt32,
+                hdr_rec2020: false,
+            },
+            Self::Psd => FormatCaps {
+                depths: &[(16, "16-bit"), (8, "8-bit")],
+                samples: |d| if d == Some(8) { U8 } else { U16 },
+                keeps_alpha: false,
+                hdr: HdrKind::None,
+                hdr_rec2020: false,
+            },
+            Self::RenderedDng => {
+                FormatCaps { depths: &[(16, "16-bit float")], samples: |_| F32Linear, keeps_alpha: false, hdr: HdrKind::Float, hdr_rec2020: false }
+            }
+            Self::Exr => FormatCaps {
+                depths: &[(16, "16-bit half float"), (32, "32-bit float")],
+                samples: |_| F32Linear,
+                keeps_alpha: false,
+                hdr: HdrKind::Float,
+                hdr_rec2020: false,
+            },
+            Self::Avif => FormatCaps {
+                depths: &[(8, "8-bit"), (10, "10-bit")],
+                samples: |d| if matches!(d, Some(10 | 16 | 32)) { U16 } else { U8 },
+                keeps_alpha: false,
+                hdr: HdrKind::GainMapOrFloat,
+                hdr_rec2020: true,
+            },
+            Self::Jxl => FormatCaps {
+                depths: &[(8, "8-bit"), (16, "16-bit")],
+                samples: |d| if matches!(d, Some(10 | 16 | 32)) { U16 } else { U8 },
+                keeps_alpha: false,
+                hdr: HdrKind::GainMapOrFloat,
+                hdr_rec2020: true,
+            },
+        }
+    }
+}
+
+/// One row of [`ExportFormat::caps`].
+struct FormatCaps {
+    /// The bit depths the format offers (value, label); the first is its default.
+    depths: &'static [(u8, &'static str)],
+    /// The sample format a bit depth request is written with when the file is not HDR (a request the format doesn't
+    /// offer falls back to the closest it writes).
+    samples: fn(Option<u8>) -> OutputDepth,
+    /// Whether the export keeps a transparent source's alpha.
+    keeps_alpha: bool,
+    /// How the format writes HDR, when asked.
+    hdr: HdrKind,
+    /// Whether an HDR file is written in Rec. 2020 (single layer; a gain map's base image stays in the ordinary space).
+    hdr_rec2020: bool,
+}
+
+/// How a format writes HDR ([`FormatCaps::hdr`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HdrKind {
+    /// No HDR output: `hdr` is ignored.
+    None,
+    /// An SDR base image with a gain map, always (JPEG).
+    GainMap,
+    /// A float HDR render (PNG as PQ, OpenEXR, Render to DNG).
+    Float,
+    /// A float HDR render at 32 bits only (TIFF).
+    FloatAt32,
+    /// A gain map or a single HDR image, as [`ExportOptions::hdr_mode`] says (AVIF, JPEG XL).
+    GainMapOrFloat,
 }
 
 /// How the output size is chosen (see [`Resize`]).
@@ -1030,6 +1123,17 @@ impl Default for ExportOptions {
     }
 }
 
+/// The refusal of a command that runs a whole export on the calling thread while another export is in flight: the
+/// desktop app's own exports run on workers and hold a row of kind `export`, and a second job writing to the same
+/// folders at once would only race the first (the same rule as the front end's `an export is already running`).
+pub fn ensure_none_running(activity: &crate::activity::Activity) -> Result<(), String> {
+    if activity.is_running("export") {
+        Err("an export is already running: wait for it to finish, or stop it (activity.cancel)".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// The `app.export` params that are not export options: which photos, where to, a preset to start
 /// from, and the desktop app's background flag.
 pub const TARGET_PARAMS: &[&str] = &["id", "ids", "path", "dir", "preset", "background", "pluginDestination"];
@@ -1653,55 +1757,29 @@ impl ExportOptions {
 
     /// The sample format the file is written with (unsupported requests fall back to the closest).
     pub fn effective_depth(&self) -> OutputDepth {
-        match (self.format, self.bit_depth) {
-            (ExportFormat::Jpeg | ExportFormat::Webp | ExportFormat::Original | ExportFormat::Dng, _) => OutputDepth::U8,
-            (ExportFormat::Png, _) if self.hdr => OutputDepth::F32Hdr,
-            (ExportFormat::Png, Some(16 | 32)) => OutputDepth::U16,
-            (ExportFormat::Png, _) => OutputDepth::U8,
-            (ExportFormat::Tiff, Some(8)) => OutputDepth::U8,
-            (ExportFormat::Tiff, Some(32)) if self.hdr => OutputDepth::F32Hdr,
-            (ExportFormat::Tiff, Some(32)) => OutputDepth::F32Linear,
-            (ExportFormat::Tiff, _) => OutputDepth::U16,
-            (ExportFormat::RenderedDng, _) if self.hdr => OutputDepth::F32Hdr,
-            (ExportFormat::RenderedDng, _) => OutputDepth::F32Linear,
-            (ExportFormat::Exr, _) if self.hdr => OutputDepth::F32Hdr,
-            (ExportFormat::Exr, _) => OutputDepth::F32Linear,
-            (ExportFormat::Psd, Some(8)) => OutputDepth::U8,
-            (ExportFormat::Psd, _) => OutputDepth::U16,
-            (ExportFormat::Avif, _) if self.gain_map() => OutputDepth::U8,
-            (ExportFormat::Avif, _) if self.hdr => OutputDepth::F32Hdr,
-            (ExportFormat::Avif, Some(10 | 16 | 32)) => OutputDepth::U16,
-            (ExportFormat::Avif, _) => OutputDepth::U8,
-            (ExportFormat::Jxl, _) if self.gain_map() => OutputDepth::U8,
-            (ExportFormat::Jxl, _) if self.hdr => OutputDepth::F32Hdr,
-            (ExportFormat::Jxl, Some(10 | 16 | 32)) => OutputDepth::U16,
-            (ExportFormat::Jxl, _) => OutputDepth::U8,
+        if self.gain_map() {
+            OutputDepth::U8
+        } else if self.hdr_output() {
+            OutputDepth::F32Hdr
+        } else {
+            (self.format.caps().samples)(self.bit_depth)
         }
     }
 
     /// The bit depths `format` offers (value, label); the first is its default.
     pub fn bit_depths(format: ExportFormat) -> &'static [(u8, &'static str)] {
-        match format {
-            ExportFormat::Jpeg | ExportFormat::Webp | ExportFormat::Original | ExportFormat::Dng => &[(8, "8-bit")],
-            ExportFormat::Png => &[(8, "8-bit"), (16, "16-bit")],
-            ExportFormat::Tiff => &[(16, "16-bit"), (8, "8-bit"), (32, "32-bit float")],
-            ExportFormat::Psd => &[(16, "16-bit"), (8, "8-bit")],
-            ExportFormat::RenderedDng => &[(16, "16-bit float")],
-            ExportFormat::Exr => &[(16, "16-bit half float"), (32, "32-bit float")],
-            ExportFormat::Avif => &[(8, "8-bit"), (10, "10-bit")],
-            ExportFormat::Jxl => &[(8, "8-bit"), (16, "16-bit")],
-        }
+        format.caps().depths
     }
 
     /// Whether these options write HDR files (for photos edited in HDR): JPEG (gain map), AVIF,
-    /// PNG or JPEG XL (PQ) or 32-bit float TIFF with [`ExportOptions::hdr`].
+    /// PNG or JPEG XL (PQ), OpenEXR, Render to DNG, or 32-bit float TIFF with [`ExportOptions::hdr`].
     pub fn hdr_output(&self) -> bool {
         self.hdr
-            && matches!(
-                (self.format, self.bit_depth),
-                (ExportFormat::Jpeg | ExportFormat::Avif | ExportFormat::Png | ExportFormat::Jxl | ExportFormat::Exr, _)
-                    | (ExportFormat::Tiff, Some(32))
-            )
+            && match self.format.caps().hdr {
+                HdrKind::None => false,
+                HdrKind::FloatAt32 => self.bit_depth == Some(32),
+                HdrKind::GainMap | HdrKind::Float | HdrKind::GainMapOrFloat => true,
+            }
     }
 
     /// Whether these options write an SDR base image with an ISO 21496-1 gain map: JPEG with
@@ -1709,10 +1787,10 @@ impl ExportOptions {
     /// [`ExportOptions::hdr`], as every HDR output does).
     pub fn gain_map(&self) -> bool {
         self.hdr
-            && match self.format {
-                ExportFormat::Jpeg => true,
-                ExportFormat::Avif | ExportFormat::Jxl => self.hdr_mode == HdrMode::GainMap,
-                _ => false,
+            && match self.format.caps().hdr {
+                HdrKind::GainMap => true,
+                HdrKind::GainMapOrFloat => self.hdr_mode == HdrMode::GainMap,
+                HdrKind::None | HdrKind::Float | HdrKind::FloatAt32 => false,
             }
     }
 
@@ -1722,7 +1800,7 @@ impl ExportOptions {
     /// format's ordinary space.
     pub fn effective_space(&self) -> OutputSpace {
         match self.format {
-            ExportFormat::Avif | ExportFormat::Png | ExportFormat::Jxl if self.hdr && !self.gain_map() => OutputSpace::Rec2020,
+            f if f.caps().hdr_rec2020 && self.hdr && !self.gain_map() => OutputSpace::Rec2020,
             // rendered in the working primaries; ACEScg is converted to when the file is written
             ExportFormat::Exr => OutputSpace::Rec2020,
             ExportFormat::Avif => OutputSpace::Srgb,
@@ -1950,15 +2028,12 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
     note_encode();
     let img = finish_8bit(img, o);
     let space = o.effective_space();
-    let profile = icc::write_named(named_space(space));
-    let exif = exif_block(meta)?;
-    let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
-    let meta = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
+    let embedded = Embedded::of_metadata(space, None, meta, o.ppi)?;
+    let meta = embedded.encode_meta();
     // Opaque photo exports need no alpha channel (#1670). Keep real transparency for
     // callers of this encoder, and leave unrelated formats on their existing path.
-    let rgb: Option<Vec<u8>> = (matches!(o.format, ExportFormat::Png | ExportFormat::Tiff | ExportFormat::Webp)
-        && img.data.iter().all(|p| p.last() == Some(&255)))
-    .then(|| img.data.iter().flat_map(|p| p.iter().take(3).copied()).collect());
+    let rgb: Option<Vec<u8>> = (o.format.keeps_alpha() && img.data.iter().all(|p| p.last() == Some(&255)))
+        .then(|| img.data.iter().flat_map(|p| p.iter().take(3).copied()).collect());
     let e = match &rgb {
         Some(data) => EncodeImage::new(img.width as u32, img.height as u32, 3, Samples::U8(data)),
         None => EncodeImage::rgba8(&img),
@@ -1967,7 +2042,7 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
         ExportFormat::Jpeg => {
             // 4:4:4 normally; 4:2:0 when targeting a file size (much smaller at equal visual quality).
             let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
-            let fixed = profile.len() + exif.as_ref().map_or(0, Vec::len) + xmp.as_ref().map_or(0, String::len);
+            let fixed = embedded.len();
             return encode_jpeg_with_limit(o, &img, sub, fixed, &mut |q| encode::encode_jpeg(&e, q, sub, &meta).map_err(|e| e.to_string()));
         }
         ExportFormat::Png => encode::encode_png(&e, &meta),
@@ -1990,6 +2065,47 @@ pub(crate) fn exif_block(meta: Option<&Metadata>) -> Result<Option<Vec<u8>>, Str
     meta.map(lcc_meta::write_exif)
         .transpose()
         .map_err(|e| format!("the photo's Exif metadata could not be written ({e}); export with Metadata set to None to leave it out"))
+}
+
+/// What a file embeds beside its pixels: the colour profile, the Exif block and the XMP packet, and the print
+/// resolution. The one place the three are put together for every encoder of the export and of Edit In, so a rule on
+/// what goes into a file (a strip, a size limit) is written once (FX-237). Owned: [`Embedded::encode_meta`] borrows it
+/// for an encoder, [`Embedded::len`] measures it for a file-size limit.
+pub(crate) struct Embedded {
+    profile: Vec<u8>,
+    exif: Option<Vec<u8>>,
+    xmp: Option<String>,
+    ppi: Option<u16>,
+}
+
+impl Embedded {
+    /// The profile `icc` when the render has one of its own, else the named profile of `space`, with the Exif block
+    /// and XMP packet already built.
+    pub(crate) fn new(space: OutputSpace, icc: Option<Vec<u8>>, exif: Option<Vec<u8>>, xmp: Option<String>, ppi: Option<u16>) -> Self {
+        Self { profile: icc.unwrap_or_else(|| icc::write_named(named_space(space))), exif, xmp, ppi }
+    }
+
+    /// [`Embedded::new`] with the Exif block and XMP packet of `meta` (none of either when `meta` is none); the
+    /// export's error when the Exif block can't be serialised ([`exif_block`]).
+    pub(crate) fn of_metadata(space: OutputSpace, icc: Option<Vec<u8>>, meta: Option<&Metadata>, ppi: u16) -> Result<Self, String> {
+        let exif = exif_block(meta)?;
+        let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
+        Ok(Self::new(space, icc, exif, xmp, Some(ppi)))
+    }
+
+    /// The embedded parts as the codecs take them.
+    pub(crate) fn encode_meta(&self) -> EncodeMeta<'_> {
+        EncodeMeta { icc: Some(&self.profile), exif: self.exif.as_deref(), xmp: self.xmp.as_deref(), ppi: self.ppi }
+    }
+
+    pub(crate) fn xmp(&self) -> Option<&str> {
+        self.xmp.as_deref()
+    }
+
+    /// The bytes of the profile, Exif block and XMP packet: what a file-size limit can't shrink.
+    pub(crate) fn len(&self) -> usize {
+        self.profile.len() + self.exif.as_ref().map_or(0, Vec::len) + self.xmp.as_ref().map_or(0, String::len)
+    }
 }
 
 /// The warning for a file `name` written without metadata the policy included (`meta`), for the formats that can't hold
@@ -2202,10 +2318,8 @@ fn encode_gain_map_file(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: O
                 gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
             drop(sdr_lin);
             lap("gain map: compute", &mut t);
-            let profile = icc::write_named(named_space(space));
-            let exif = exif_block(meta)?;
-            let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
-            let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
+            let embedded = Embedded::of_metadata(space, None, meta, o.ppi)?;
+            let em = embedded.encode_meta();
             let e = EncodeImage::rgba8(&base);
             // AVIF is always sRGB (`effective_space`), so the map measured in the output space fits
             let bytes = match o.format {
@@ -2249,15 +2363,13 @@ fn encode_gain_map_with_quality(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions,
     let (map, gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
     drop(sdr_lin);
     lap("gain map: compute", &mut t);
-    let profile = icc::write_named(named_space(space));
-    let exif = exif_block(meta)?;
-    let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
-    let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
+    let embedded = Embedded::of_metadata(space, None, meta, o.ppi)?;
+    let em = embedded.encode_meta();
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
     // the gain map is encoded once; a file size limit only encodes the primary image again
     let gain_jpeg = gainmap::encode_gain(&map, &gm, o.quality).map_err(|e| e.to_string())?;
     let e = EncodeImage::rgba8(&base);
-    let fixed = gain_jpeg.len() + profile.len() + exif.as_ref().map_or(0, Vec::len) + xmp.as_ref().map_or(0, String::len);
+    let fixed = gain_jpeg.len() + embedded.len();
     let r = encode_jpeg_with_limit(o, &base, sub, fixed, &mut |q| gainmap::encode_with_gain(&e, &gain_jpeg, q, sub, &em).map_err(|e| e.to_string()));
     lap("gain map: JPEG encode", &mut t);
     r
@@ -2355,13 +2467,13 @@ fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOpti
         DeepSamples::U16(_) => a.data.iter().any(|&v| (v.clamp(0.0, 1.0) * 65535.0).round() < 65535.0),
         DeepSamples::F32(_) => a.data.iter().any(|&v| v < 1.0),
     });
-    let profile = match img.samples {
-        DeepSamples::F32(_) => icc::write_matrix_trc(&img.space.rgb_space(), &lcc_codecs::Trc::Linear),
-        DeepSamples::U16(_) => icc::write_named(named_space(img.space)),
+    // float samples are linear light: the matrix profile of the render's primaries; 16-bit ones the named profile
+    let linear = match img.samples {
+        DeepSamples::F32(_) => Some(icc::write_matrix_trc(&img.space.rgb_space(), &lcc_codecs::Trc::Linear)),
+        DeepSamples::U16(_) => None,
     };
-    let exif = exif_block(meta)?;
-    let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
-    let meta = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
+    let embedded = Embedded::of_metadata(img.space, linear, meta, o.ppi)?;
+    let meta = embedded.encode_meta();
     let (w, h) = (img.width as u32, img.height as u32);
     // RGB plus the alpha as a fourth sample
     fn rgba<T: Copy>(v: &[T], a: &Plane, alpha: impl Fn(f32) -> T) -> Vec<T> {
@@ -2373,7 +2485,7 @@ fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOpti
             .collect()
     }
     let (rgba16, rgba32);
-    let e = match (&img.samples, alpha.as_ref().filter(|_| matches!(o.format, ExportFormat::Png | ExportFormat::Tiff))) {
+    let e = match (&img.samples, alpha.as_ref().filter(|_| o.format.keeps_alpha())) {
         (DeepSamples::U16(v), Some(a)) => {
             rgba16 = rgba(v, a, |av| (av * 65535.0).round() as u16);
             EncodeImage::new(w, h, 4, Samples::U16(&rgba16))
@@ -2392,7 +2504,8 @@ fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOpti
         (ExportFormat::Psd, _) => encode::encode_psd(&e, &meta),
         (ExportFormat::RenderedDng, DeepSamples::F32(v)) => {
             let m = meta_src.cloned().unwrap_or_default();
-            return lcc_raw::write_rendered_dng(img.width, img.height, v, &img.space.rgb_space(), &m, xmp.clone()).map_err(|e| e.to_string());
+            return lcc_raw::write_rendered_dng(img.width, img.height, v, &img.space.rgb_space(), &m, embedded.xmp().map(str::to_string))
+                .map_err(|e| e.to_string());
         }
         (ExportFormat::Exr, DeepSamples::F32(v)) => {
             let primaries = o.exr_primaries.rgb_space();
@@ -2560,12 +2673,15 @@ pub struct Exported {
 }
 
 impl Exported {
-    /// Write the export to `path` (the movie moved there, else the bytes; sidecars not included).
-    pub fn save(&self, path: &str) -> Result<(), String> {
-        match &self.video_file {
-            Some(f) => f.move_to(path),
-            None => write_file(path, &self.bytes),
-        }
+    /// Write the export to `path` with its sidecars (named like the Placer names them, [`sidecar_path`]), replacing
+    /// earlier files of those names: the one writer for an export to a single path outside a batch (the CLI's
+    /// `render`). `guard` is asked about every file first, so nothing is written over a catalogued original or its
+    /// sidecar, however it is spelled, and a failure writes nothing the caller didn't see ([`write_group_replacing`]).
+    /// Returns the sidecars written.
+    pub fn save(&self, path: &str, guard: &crate::originals::OriginalGuard) -> Result<Vec<String>, String> {
+        let files = group_files(self, path);
+        check_not_originals(guard, &files, &|_| false)?;
+        write_group_replacing(&mut write_file, self, &files, true).map_err(|f| f.error)
     }
 
     /// The exported file's size in bytes.
@@ -3310,12 +3426,17 @@ impl PreparedExport {
                 let (r, hdr, gpu_fallback) = render_pair(job, hdr_job, src_px, mix, gpu, &check, &mut t)?;
                 // 3. The encode, on this lane's thread after its turn (the next photo renders meanwhile)
                 check()?;
+                // a JPEG holds one Exif and one XMP segment: text too long for them is left out and named, not a
+                // failed export (FX-215); a gain map JPEG's packet also takes its container description
+                let xmp_reserve = if hdr.is_some() { lcc_codecs::gainmap::XMP_RESERVE } else { 0 };
+                let (meta, too_long) = crate::export_jpeg_meta::fit_for_export(meta, &opts, xmp_reserve, &file_name);
                 let (bytes, limit_quality) = match &hdr {
                     Some(hdr) => encode_gain_map_file(&r.image, hdr, &opts, meta.as_ref())?,
                     None => encode_rendered_with_quality(&r, &opts, meta.as_ref())?,
                 };
                 lap("encode", &mut t);
                 let mut warnings = r.warnings.clone();
+                warnings.extend(too_long);
                 warnings.extend(metadata_left_out(&opts, meta.as_ref(), &file_name));
                 Ok(Exported {
                     file_name,
@@ -3781,7 +3902,9 @@ pub(crate) fn export_batch_tuned(
 /// replaced atomically ([`lcc_catalog::safe_file::write_atomic_nosync`]: a temp file
 /// renamed into place), so a failure part-way leaves any previous file intact and no truncated
 /// one. Not synced to disk (issue #134): an export can always be made again from the original.
-/// The native writer behind exports, renders and screenshots (app, CLI, MCP).
+/// The native writer behind exports, renders and screenshots (app, CLI, MCP). It writes the path it is given and asks
+/// nothing about it: an export's files go through the Placer or [`Exported::save`], which refuse a catalogued original
+/// and name the sidecars (FX-216).
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     write_with(path, bytes, false)
 }
@@ -3841,10 +3964,8 @@ fn sidecar_path(main: &str, ext: &str) -> String {
 /// hidden file's) starts no extension (upstream #1415).
 fn split_file_name(path: &str) -> (&str, &str, Option<&str>) {
     let (folder, name) = path.split_at(path.rfind(['/', '\\']).map_or(0, |i| i + 1));
-    match name.rfind('.').filter(|&i| i > 0) {
-        Some(i) => (folder, name.get(..i).unwrap_or(name), name.get(i + 1..)),
-        None => (folder, name, None),
-    }
+    let (stem, ext) = lcc_catalog::safe_file::split_extension(name);
+    (folder, stem, ext)
 }
 
 #[cfg(test)]
@@ -4612,6 +4733,77 @@ fn remove_own(main: &str, sidecars: &[String]) {
     }
 }
 
+/// The files of one exported photo named `main`: it first, then its sidecars, named like it ([`sidecar_path`]). The one
+/// place an export's file names are made, for a batch and for [`Exported::save`].
+fn group_files(e: &Exported, main: &str) -> Vec<String> {
+    std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x))).collect()
+}
+
+/// Never over an original: `guard` refuses a catalogued original or its sidecar among `files`, however it is
+/// spelled. `restored` names the files let through (a missing original an export puts back on purpose,
+/// [`Destination::restores`]).
+fn check_not_originals(guard: &crate::originals::OriginalGuard, files: &[String], restored: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    for f in files {
+        if !restored(f) {
+            guard.check(std::path::Path::new(f))?;
+        }
+    }
+    Ok(())
+}
+
+/// A photo's files that could not all be written: why, and which of them are on disk anyway.
+struct GroupFailed {
+    error: String,
+    kept: Vec<String>,
+}
+
+/// Write `e`'s file and sidecars as `files` (main first), replacing files of those names. The main file is written
+/// first, each file atomically, so a failing write leaves the file it was to replace as it was. When a later file
+/// fails, a photo is still not left half written where it can be helped: files this call created (`remove_new`, a
+/// folder on disk: the ones that were not there before) are removed again, so the photo has all its files or none.
+/// Files this call *replaced* can't be put back, so they stay: the error names the file that failed and says which
+/// ones stay ([`GroupFailed::kept`]), never reporting a photo that has a new main file beside an old sidecar as
+/// written (FX-214). Returns the sidecars written.
+fn write_group_replacing(
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    e: &Exported,
+    files: &[String],
+    remove_new: bool,
+) -> Result<Vec<String>, GroupFailed> {
+    let Some(main) = files.first() else { return Err(GroupFailed { error: "no file name to write".into(), kept: Vec::new() }) };
+    // (a name that is a link counts as there: it is replaced through, not created)
+    let was_there: Vec<bool> = files.iter().map(|f| std::fs::symlink_metadata(f).is_ok()).collect();
+    let first = match &e.video_file {
+        Some(f) => f.move_to(main),
+        None => write(main, &e.bytes),
+    };
+    first.map_err(|error| GroupFailed { error, kept: Vec::new() })?;
+    let mut written = vec![main.clone()];
+    for ((_, bytes), sc) in e.sidecars.iter().zip(files.iter().skip(1)) {
+        if let Err(err) = write(sc, bytes) {
+            let (mut kept, mut removed) = (Vec::new(), Vec::new());
+            // (`written[i]` is `files[i]`)
+            for (i, f) in written.into_iter().enumerate() {
+                let new = was_there.get(i).is_some_and(|there| !there);
+                if remove_new && new && std::fs::remove_file(&f).is_ok() {
+                    removed.push(f);
+                } else {
+                    kept.push(f);
+                }
+            }
+            let list = |v: &[String]| v.join(", ");
+            let error = match (kept.is_empty(), removed.is_empty()) {
+                (_, true) => format!("{err} (written and kept: {})", list(&kept)),
+                (true, false) => format!("{err} ({} removed again: a photo is written with its sidecars or not at all)", list(&removed)),
+                (false, false) => format!("{err} (written and kept: {}; removed again: {})", list(&kept), list(&removed)),
+            };
+            return Err(GroupFailed { error, kept });
+        }
+        written.push(sc.clone());
+    }
+    Ok(written.split_off(1))
+}
+
 fn join_path(a: &str, b: &str) -> String {
     if a.is_empty() { b.to_string() } else { format!("{}/{b}", a.trim_end_matches('/')) }
 }
@@ -4677,7 +4869,7 @@ impl<'a> Placer<'a> {
         };
         let dir = dir.as_str();
         // the exported file and its sidecars
-        let group = |main: &str| std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x))).collect::<Vec<_>>();
+        let group = |main: &str| group_files(&e, main);
         let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_string);
         // An explicitly requested folder or original is an error, not a candidate for renaming or skipping.
         let refused = if exact.is_some() { exact_target_refusal(&requested, guard) } else { Ok(()) };
@@ -4692,10 +4884,10 @@ impl<'a> Placer<'a> {
         let busy = |main: &str| group(main).iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || exists(p) || claimed(p));
         // the requested name numbered `-2`, `-3`, …, keeping its folder and basename, split as the sidecars' names are
         let (folder, stem, ext) = split_file_name(&requested);
-        let numbered = |n: usize| ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
-        // the first numbered name that `ok` accepts
-        let next_name =
-            |ok: &dyn Fn(&str) -> bool| (2..1_000_000).map(numbered).find(|p| ok(p)).ok_or_else(|| format!("{requested}: no free file name"));
+        let folder_and_stem = format!("{folder}{stem}");
+        // the first numbered name that `ok` accepts (one rule and one limit with every other place that numbers a clash)
+        let first_numbered = |ok: &dyn Fn(&str) -> bool| lcc_catalog::safe_file::first_free_numbered(&folder_and_stem, ext, 2, ok);
+        let next_name = |ok: &dyn Fn(&str) -> bool| first_numbered(ok).ok_or_else(|| format!("{requested}: no free file name"));
         let unique = || next_name(&|p| !busy(p));
         // a file this run wrote has the name (or a sidecar's)
         let ours = |main: &str| group(main).iter().any(|p| taken.contains(p));
@@ -4723,7 +4915,7 @@ impl<'a> Placer<'a> {
                 // Skip skips for a file from before the export, never for one this run wrote: the photo takes
                 // the first number the run hasn't written either, and is skipped only when a file from before
                 // has that name, so running the export again skips it there (FX-190)
-                Conflict::Skip if ours(&requested) => match (2..1_000_000).map(numbered).find(|p| !ours(p)) {
+                Conflict::Skip if ours(&requested) => match first_numbered(&|p| !ours(p)) {
                     Some(p) if busy(&p) => {
                         self.out.push(json!({"photo": photo.0, "skipped": p}));
                         return Ok(());
@@ -4740,6 +4932,10 @@ impl<'a> Placer<'a> {
         };
         let file = path.clone().unwrap_or_else(|_| exact.map_or_else(|| name.clone(), str::to_string));
         let write = &mut *self.write;
+        // files an Overwrite wrote that stay although the photo failed (a sidecar that could not be written)
+        let kept = std::cell::RefCell::new(Vec::<String>::new());
+        // a folder on this computer's disk: files this export created may be removed again
+        let on_disk = self.to.write_new.is_some();
         // Unique and Skip promise never to replace a file: `busy` looked a moment ago, so on disk
         // the file and its sidecars are written as new ones, and a name taken meanwhile (another
         // export into the folder, a sync client) is the next free name (Unique) or a skip (FX-143)
@@ -4749,22 +4945,17 @@ impl<'a> Placer<'a> {
                 let files = group(&path);
                 // never over an original, whatever the conflict policy or the exact path said
                 // (rechecked for the selected main file too: collision probes can outlive its early validation)
-                for f in &files {
-                    if !(restores.contains(f) && !exists(f)) {
-                        guard.check(std::path::Path::new(f))?;
-                    }
-                }
+                check_not_originals(guard, &files, &|f| restores.iter().any(|r| r == f) && !exists(f))?;
                 let Some(write_new) = write_new else {
-                    match &e.video_file {
-                        Some(f) => f.move_to(&path)?,
-                        None => write(&path, &e.bytes)?,
-                    }
-                    let mut sidecars = Vec::new();
-                    for ((_, bytes), sc) in e.sidecars.iter().zip(files.iter().skip(1)) {
-                        write(sc, bytes)?;
-                        sidecars.push(sc.clone());
-                    }
-                    return Ok(Placed::Written(path, files, sidecars));
+                    // Overwrite, and a sink with no folder of its own: the files replace earlier ones, all or none of
+                    // what this call created (FX-214)
+                    return match write_group_replacing(&mut *write, &e, &files, on_disk) {
+                        Ok(sidecars) => Ok(Placed::Written(path, files, sidecars)),
+                        Err(failed) => {
+                            *kept.borrow_mut() = failed.kept;
+                            Err(failed.error)
+                        }
+                    };
                 };
                 if let Some(sidecars) = write_group_new(write_new, &e, &files)? {
                     return Ok(Placed::Written(path, files, sidecars));
@@ -4797,7 +4988,14 @@ impl<'a> Placer<'a> {
                 self.out.push(entry);
             }
             Err(err) => {
-                self.out.push(json!({"photo": photo.0, "file": file, "error": &err}));
+                let kept = kept.into_inner();
+                let mut entry = json!({"photo": photo.0, "file": file, "error": &err});
+                if !kept.is_empty() {
+                    // (the photo failed, but these files are on disk: a later photo of this batch never takes their names)
+                    entry["kept"] = json!(kept);
+                    self.taken.extend(kept);
+                }
+                self.out.push(entry);
                 if self.stop_on_error {
                     return Err(err);
                 }
@@ -6662,6 +6860,91 @@ mod tests {
         assert!(encode_rendered(&ramp(OutputDepth::U16, OutputSpace::DisplayP3), &lossy, None).is_ok());
     }
 
+    /// What an export embeds beside the pixels (FX-237): every path that writes a file puts in the colour profile of
+    /// the space it wrote (the named profile of the output space; for float samples the linear matrix profile), the
+    /// EXIF block and the XMP packet of the metadata it was given, and nothing when it was given none.
+    #[test]
+    fn every_encode_path_embeds_the_profile_of_the_space_it_wrote_and_the_metadata_it_was_given() {
+        let meta = Metadata { copyright: Some("Synthetic export test".into()), make: Some("Make".into()), ..Default::default() };
+        let spaces = [OutputSpace::Srgb, OutputSpace::AdobeRgb, OutputSpace::DisplayP3, OutputSpace::ProPhoto, OutputSpace::Rec2020];
+        let named = |s: OutputSpace| icc::write_named(named_space(s));
+        // what a decoder finds in `bytes`: (profile, has EXIF, has XMP)
+        let found = |bytes: &[u8]| {
+            let d = lcc_codecs::decode(bytes, Default::default()).expect("decodes");
+            (d.icc, d.exif.is_some(), d.xmp.is_some())
+        };
+        for space in spaces {
+            for with in [Some(&meta), None] {
+                let want = |profile: Vec<u8>, exif: bool| (Some(profile), exif && with.is_some(), with.is_some());
+                // 8-bit: JPEG and PNG carry EXIF beside the packet (a TIFF's EXIF is its own structure)
+                for format in [ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff] {
+                    let o = ExportOptions { format, color_space: space, bit_depth: Some(8), ..Default::default() };
+                    let bytes = encode_rendered(&ramp(OutputDepth::U8, o.effective_space()), &o, with).unwrap();
+                    let (icc, exif, xmp) = found(&bytes);
+                    let (wicc, wexif, wxmp) = want(named(o.effective_space()), format != ExportFormat::Tiff);
+                    assert!(icc == wicc, "{format:?} 8-bit in {space:?}: the profile");
+                    assert_eq!((exif, xmp), (wexif, wxmp), "{format:?} 8-bit in {space:?}");
+                }
+                // 16-bit: the same named profile
+                for format in [ExportFormat::Png, ExportFormat::Tiff] {
+                    let o = ExportOptions { format, color_space: space, bit_depth: Some(16), ..Default::default() };
+                    let bytes = encode_rendered(&ramp(OutputDepth::U16, o.effective_space()), &o, with).unwrap();
+                    let (icc, exif, xmp) = found(&bytes);
+                    let (wicc, wexif, wxmp) = want(named(o.effective_space()), format != ExportFormat::Tiff);
+                    assert!(icc == wicc, "{format:?} 16-bit in {space:?}: the profile");
+                    assert_eq!((exif, xmp), (wexif, wxmp), "{format:?} 16-bit in {space:?}");
+                }
+                // float TIFF: linear light, so the matrix profile with a linear curve, of the space the render has
+                let o = ExportOptions { format: ExportFormat::Tiff, color_space: space, bit_depth: Some(32), ..Default::default() };
+                let r = ramp(OutputDepth::F32Linear, o.effective_space());
+                let linear = icc::write_matrix_trc(&r.deep.as_ref().unwrap().space.rgb_space(), &lcc_codecs::Trc::Linear);
+                let bytes = encode_rendered(&r, &o, with).unwrap();
+                let (icc, _, xmp) = found(&bytes);
+                assert!(icc == Some(linear), "float TIFF in {space:?}: the profile");
+                assert_eq!(xmp, with.is_some(), "float TIFF in {space:?}");
+                // a gain map JPEG: the base image's space, as the SDR JPEG has it
+                let o = ExportOptions { format: ExportFormat::Jpeg, color_space: space, hdr: true, ..Default::default() };
+                assert!(o.gain_map());
+                let sdr = ramp(OutputDepth::U8, o.effective_space());
+                let hdr = ramp(OutputDepth::F32Hdr, o.effective_space());
+                let bytes = encode_gain_map_jpeg(&sdr.image, hdr.deep.as_ref().unwrap(), &o, with).unwrap();
+                let (icc, exif, xmp) = found(&bytes);
+                let (wicc, wexif, _) = want(named(o.effective_space()), true);
+                // (the XMP is there either way: a gain map file carries its own packet)
+                assert!(icc == wicc, "gain map JPEG in {space:?}: the profile");
+                assert_eq!((exif, xmp), (wexif, true), "gain map JPEG in {space:?}");
+            }
+        }
+        // the pixel density goes into the file the same way: JPEG's JFIF header holds it
+        let o = ExportOptions { format: ExportFormat::Jpeg, ppi: 123, ..Default::default() };
+        let bytes = encode_rendered(&ramp(OutputDepth::U8, OutputSpace::Srgb), &o, None).unwrap();
+        let jfif = bytes.windows(5).position(|w| w == b"JFIF\0").expect("a JFIF header");
+        assert_eq!(u16::from_be_bytes([bytes[jfif + 8], bytes[jfif + 9]]), 123, "x density");
+    }
+
+    /// The embedded parts as the encoders take them, and the bytes a file-size limit can't shrink (FX-237).
+    #[test]
+    fn embedded_parts_are_what_the_encoders_get_and_what_a_size_limit_counts() {
+        let meta = Metadata { copyright: Some("c".into()), ..Default::default() };
+        let named = icc::write_named(named_space(OutputSpace::DisplayP3));
+        // the named profile of the space, the metadata's Exif and XMP, the density
+        let e = Embedded::of_metadata(OutputSpace::DisplayP3, None, Some(&meta), 300).unwrap();
+        let m = e.encode_meta();
+        assert_eq!((m.icc, m.ppi), (Some(named.as_slice()), Some(300)));
+        let (exif, xmp) = (lcc_meta::write_exif(&meta).unwrap(), lcc_meta::write_xmp(&meta, None));
+        assert_eq!((m.exif, m.xmp), (Some(exif.as_slice()), Some(xmp.as_str())));
+        assert_eq!(e.len(), named.len() + exif.len() + xmp.len());
+        assert_eq!(e.xmp(), Some(xmp.as_str()));
+        // no metadata: the profile alone; a render's own profile replaces the named one; given parts are kept as they are
+        let e = Embedded::of_metadata(OutputSpace::Srgb, Some(vec![1, 2, 3]), None, 240).unwrap();
+        let m = e.encode_meta();
+        assert_eq!((m.icc, m.exif, m.xmp, e.len()), (Some([1u8, 2, 3].as_slice()), None, None, 3));
+        let e = Embedded::new(OutputSpace::Srgb, None, Some(vec![9]), Some("<x/>".into()), None);
+        let m = e.encode_meta();
+        assert_eq!((m.exif, m.xmp, m.ppi), (Some([9u8].as_slice()), Some("<x/>"), None));
+        assert_eq!(e.len(), icc::write_named(named_space(OutputSpace::Srgb)).len() + 1 + 4);
+    }
+
     #[test]
     fn bit_depth_options_per_format() {
         let d = |format, bit_depth| ExportOptions { format, bit_depth, ..Default::default() }.effective_depth();
@@ -6678,6 +6961,98 @@ mod tests {
             let first = ExportOptions::bit_depths(f)[0].0;
             let def = d(f, None);
             assert_eq!(d(f, Some(first)), def, "{f:?}: the first choice is the default");
+        }
+    }
+
+    /// Every format x requested bit depth x HDR setting answers one table ([`ExportFormat::caps`]): the depth written,
+    /// whether HDR is written, whether it is a gain map and the output space, and the depths and alpha it offers
+    /// (FX-236). The requests are `None`, 0, 8, 10, 12, 16, 32 and 255 (what the Export dialog offers, what `from_json`
+    /// admits, and what no format has), in that order; per request a letter or digit in each string. The three
+    /// settings: HDR off, HDR on as a single layer, HDR on as a gain map. Depth letters: `b` 8-bit, `s` 16-bit, `l` float
+    /// linear, `h` float HDR; space letters: `S` sRGB, `R` Rec. 2020.
+    #[test]
+    fn every_format_answers_depth_hdr_alpha_and_space_from_one_table() {
+        use ExportFormat as F;
+        type Setting = (&'static str, &'static str, &'static str, &'static str);
+        #[rustfmt::skip]
+        let table: &[(F, &[u8], bool, [Setting; 3])] = &[
+        (ExportFormat::Jpeg, &[8], false, [("bbbbbbbb", "00000000", "00000000", "SSSSSSSS"), ("bbbbbbbb", "11111111", "11111111", "SSSSSSSS"), ("bbbbbbbb", "11111111", "11111111", "SSSSSSSS")]),
+        (ExportFormat::Png, &[8,16], true, [("bbbbbssb", "00000000", "00000000", "SSSSSSSS"), ("hhhhhhhh", "11111111", "00000000", "RRRRRRRR"), ("hhhhhhhh", "11111111", "00000000", "RRRRRRRR")]),
+        (ExportFormat::Tiff, &[16,8,32], true, [("ssbsssls", "00000000", "00000000", "SSSSSSSS"), ("ssbssshs", "00000010", "00000000", "SSSSSSSS"), ("ssbssshs", "00000010", "00000000", "SSSSSSSS")]),
+        (ExportFormat::Psd, &[16,8], false, [("ssbsssss", "00000000", "00000000", "SSSSSSSS"), ("ssbsssss", "00000000", "00000000", "SSSSSSSS"), ("ssbsssss", "00000000", "00000000", "SSSSSSSS")]),
+        (ExportFormat::Webp, &[8], true, [("bbbbbbbb", "00000000", "00000000", "SSSSSSSS"), ("bbbbbbbb", "00000000", "00000000", "SSSSSSSS"), ("bbbbbbbb", "00000000", "00000000", "SSSSSSSS")]),
+        (ExportFormat::Avif, &[8,10], false, [("bbbsbssb", "00000000", "00000000", "SSSSSSSS"), ("hhhhhhhh", "11111111", "00000000", "RRRRRRRR"), ("bbbbbbbb", "11111111", "11111111", "SSSSSSSS")]),
+        (ExportFormat::Jxl, &[8,16], false, [("bbbsbssb", "00000000", "00000000", "SSSSSSSS"), ("hhhhhhhh", "11111111", "00000000", "RRRRRRRR"), ("bbbbbbbb", "11111111", "11111111", "SSSSSSSS")]),
+        (ExportFormat::Original, &[8], false, [("bbbbbbbb", "00000000", "00000000", "SSSSSSSS"), ("bbbbbbbb", "00000000", "00000000", "SSSSSSSS"), ("bbbbbbbb", "00000000", "00000000", "SSSSSSSS")]),
+        (ExportFormat::Dng, &[8], false, [("bbbbbbbb", "00000000", "00000000", "SSSSSSSS"), ("bbbbbbbb", "00000000", "00000000", "SSSSSSSS"), ("bbbbbbbb", "00000000", "00000000", "SSSSSSSS")]),
+        (ExportFormat::RenderedDng, &[16], false, [("llllllll", "00000000", "00000000", "SSSSSSSS"), ("hhhhhhhh", "11111111", "00000000", "SSSSSSSS"), ("hhhhhhhh", "11111111", "00000000", "SSSSSSSS")]),
+        (ExportFormat::Exr, &[16,32], false, [("llllllll", "00000000", "00000000", "RRRRRRRR"), ("hhhhhhhh", "11111111", "00000000", "RRRRRRRR"), ("hhhhhhhh", "11111111", "00000000", "RRRRRRRR")]),
+        ];
+        let reqs: [Option<u8>; 8] = [None, Some(0), Some(8), Some(10), Some(12), Some(16), Some(32), Some(255)];
+        let settings = [(false, HdrMode::SingleLayer), (true, HdrMode::SingleLayer), (true, HdrMode::GainMap)];
+        let letter = |d: OutputDepth| match d {
+            OutputDepth::U8 => 'b',
+            OutputDepth::U16 => 's',
+            OutputDepth::F32Linear => 'l',
+            OutputDepth::F32Hdr => 'h',
+        };
+        let bit = |b: bool| if b { '1' } else { '0' };
+        let space = |s: OutputSpace| match s {
+            OutputSpace::Srgb => 'S',
+            OutputSpace::Rec2020 => 'R',
+            _ => '?',
+        };
+        assert_eq!(table.len(), 11, "every format has a row");
+        for (f, depths, alpha, expected) in table {
+            assert_eq!(&ExportOptions::bit_depths(*f).iter().map(|d| d.0).collect::<Vec<_>>(), depths, "{f:?}: offered depths");
+            assert_eq!(f.keeps_alpha(), *alpha, "{f:?}: keeps alpha");
+            for ((hdr, mode), want) in settings.iter().zip(expected) {
+                let os: Vec<ExportOptions> =
+                    reqs.iter().map(|r| ExportOptions { format: *f, bit_depth: *r, hdr: *hdr, hdr_mode: *mode, ..Default::default() }).collect();
+                let got = (
+                    os.iter().map(|o| letter(o.effective_depth())).collect::<String>(),
+                    os.iter().map(|o| bit(o.hdr_output())).collect::<String>(),
+                    os.iter().map(|o| bit(o.gain_map())).collect::<String>(),
+                    os.iter().map(|o| space(o.effective_space())).collect::<String>(),
+                );
+                assert_eq!(
+                    (got.0.as_str(), got.1.as_str(), got.2.as_str(), got.3.as_str()),
+                    *want,
+                    "{f:?} hdr={hdr} {mode:?}: depth, hdr output, gain map, space"
+                );
+            }
+        }
+        // the formats whose HDR file `effective_depth` writes as float are the ones `hdr_output` says write HDR, bar
+        // gain maps (an 8-bit base image) and TIFF below 32 bits: a Render to DNG with HDR on is one (FX-236)
+        let dng = ExportOptions { format: F::RenderedDng, hdr: true, ..Default::default() };
+        assert!(dng.hdr_output() && dng.effective_depth() == OutputDepth::F32Hdr);
+        for f in table.iter().map(|r| r.0) {
+            for r in reqs {
+                let o = ExportOptions { format: f, bit_depth: r, hdr: true, ..Default::default() };
+                assert_eq!(
+                    o.effective_depth() == OutputDepth::F32Hdr,
+                    o.hdr_output() && !o.gain_map(),
+                    "{f:?} {r:?}: float HDR depth <=> HDR output without a gain map"
+                );
+            }
+        }
+        // a depth the format offers is written as that depth: 8 is 8-bit wherever it is offered, 16 is 16-bit
+        for f in table.iter().map(|r| r.0) {
+            for &(d, _) in ExportOptions::bit_depths(f) {
+                let o = ExportOptions { format: f, bit_depth: Some(d), ..Default::default() };
+                let got = o.effective_depth();
+                match (f, d) {
+                    (F::Exr | F::RenderedDng, _) => assert_eq!(got, OutputDepth::F32Linear, "{f:?} {d}"),
+                    (F::Tiff, 32) => assert_eq!(got, OutputDepth::F32Linear, "{f:?} {d}"),
+                    (_, 8) => assert_eq!(got, OutputDepth::U8, "{f:?} {d}"),
+                    (_, _) => assert_eq!(got, OutputDepth::U16, "{f:?} {d}"),
+                }
+            }
+        }
+        // Edit In offers a format's depths as Export does
+        use crate::cmd::edit_in::Format as E;
+        for (e, f) in [(E::Tiff, F::Tiff), (E::Psd, F::Psd), (E::Png, F::Png), (E::Exr, F::Exr)] {
+            assert_eq!(e.bit_depths(), ExportOptions::bit_depths(f).iter().map(|d| d.0).collect::<Vec<_>>().as_slice(), "{e:?}: Edit In's depths");
         }
     }
 

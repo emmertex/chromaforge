@@ -27,7 +27,9 @@ mod reader;
 pub mod tags;
 pub mod writer;
 
-pub use reader::{DirectoryEntries, EntrySpan, ParseOptions, decode as decode_value, directory_entries, entry_span, parse_ifd_at};
+pub use reader::{
+    DEFAULT_MAX_ENTRIES, DirectoryEntries, EntrySpan, ParseOptions, decode as decode_value, directory_entries, entry_span, parse_ifd_at,
+};
 pub use writer::{IfdBuilder, ImageData, TiffWriter};
 
 use serde::{Deserialize, Serialize};

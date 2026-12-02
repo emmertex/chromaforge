@@ -2702,6 +2702,43 @@ fn preset_export_rejects_malformed_ids_without_replacing_the_output() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// FX-215: a caption too long for a JPEG's one XMP segment no longer fails the photo's export. The JPEG is written
+/// without the caption, the result's warnings name it and its size, the rest of the metadata is kept, and the formats
+/// that hold the whole text still carry it. Before, the export failed with an error naming no field.
+#[test]
+fn a_caption_too_long_for_a_jpeg_is_left_out_with_a_warning_naming_it() {
+    let dir = temp_dir("export-long-caption");
+    let src = dir.join("IMG_1.jpg");
+    std::fs::write(&src, jpeg_with_xmp(&lcc_meta::Metadata::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.caption = "word ".repeat(14_000);
+    meta.copyright = "(c) The Photographer".into();
+    meta.keywords = vec!["tern".into(), "harbour".into()];
+    s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+
+    let e = export_photo(&mut s, id, &ExportOptions::default(), 1).expect("a JPEG export of a long caption");
+    let back = lcc_meta::extract(&e.bytes);
+    assert_eq!(back.caption, None, "the caption did not fit one XMP segment");
+    assert_eq!(back.copyright.as_deref(), Some("(c) The Photographer"));
+    assert_eq!(back.keywords, ["tern", "harbour"], "what fits stays");
+    let w = e.warnings.iter().find(|w| w.contains("caption")).unwrap_or_else(|| panic!("no warning names the caption: {:?}", e.warnings));
+    assert!(w.contains("(69 KB)") && w.contains("a JPEG holds 64 KB at most") && w.contains(&e.file_name), "{w}");
+
+    // formats without the one-segment limit keep the whole caption, and say nothing
+    let o = ExportOptions { format: ExportFormat::Png, ..Default::default() };
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    // (the trailing space of the last word is trimmed on the way in)
+    assert!(lcc_meta::extract(&e.bytes).caption.is_some_and(|c| c.len() >= 69_990), "the whole caption");
+    assert!(e.warnings.is_empty(), "{:?}", e.warnings);
+
+    // under Metadata: None there is nothing to leave out
+    let o = ExportOptions { metadata: crate::export::MetadataPolicy::None, ..Default::default() };
+    assert!(export_photo(&mut s, id, &o, 1).unwrap().warnings.is_empty());
+}
+
 /// FX-231: the Export screen's preview takes no guard over the library's originals (it writes nothing, and the UI
 /// thread made one, about fifteen entries per photo, for every refresh); an export does.
 #[test]

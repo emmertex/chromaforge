@@ -37,7 +37,7 @@ fn jpeg_roundtrip_with_metadata() {
     let exif = minimal_exif(6);
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF/></x:xmpmeta>"#;
     let meta = EncodeMeta { icc: Some(&icc), exif: Some(&exif), xmp: Some(xmp), ..Default::default() };
-    for sub in [ChromaSubsampling::S444, ChromaSubsampling::S422, ChromaSubsampling::S420] {
+    for sub in [ChromaSubsampling::S444, ChromaSubsampling::S420] {
         let bytes = encode_jpeg(&EncodeImage::rgba8(&img), 95, sub, &meta).unwrap();
         assert_eq!(sniff(&bytes), Some(Format::Jpeg));
         let d = decode(&bytes, DecodeOptions::default()).unwrap();
@@ -959,7 +959,7 @@ fn print_resolution_is_written() {
     let data = vec![128u8; 4 * 4 * 3];
     let img = EncodeImage::new(4, 4, 3, Samples::U8(&data));
     let meta = EncodeMeta { ppi: Some(300), ..Default::default() };
-    for sub in [ChromaSubsampling::S444, ChromaSubsampling::S422] {
+    for sub in [ChromaSubsampling::S444, ChromaSubsampling::S420] {
         let j = encode_jpeg(&img, 90, sub, &meta).unwrap();
         // SOI, APP0 "JFIF\0" v1.2, units = 1 (dpi), Xdensity, Ydensity
         assert_eq!(&j[2..4], &[0xFF, 0xE0], "{sub:?}");

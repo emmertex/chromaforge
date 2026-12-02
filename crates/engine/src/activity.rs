@@ -424,6 +424,12 @@ impl Activity {
         lock(&self.inner.tasks).iter().find(|e| e.parent.is_none() && (e.batch || KINDS.contains(&e.kind))).map(|e| e.kind)
     }
 
+    /// Whether a task of `kind` that is not a photo's row under a batch is in flight (one being stopped counts: it
+    /// holds its files until it ends).
+    pub fn is_running(&self, kind: &str) -> bool {
+        lock(&self.inner.tasks).iter().any(|e| e.parent.is_none() && e.kind == kind)
+    }
+
     /// Register a task; it is listed until the returned guard is dropped. `label` is English (the frontend
     /// translates it).
     pub fn start(&self, kind: &'static str, label: &str, cancel: Cancel) -> TaskGuard {

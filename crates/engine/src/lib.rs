@@ -60,6 +60,7 @@ pub mod enhance;
 mod errors;
 pub mod expand;
 pub mod export;
+mod export_jpeg_meta;
 pub mod export_video;
 pub mod eye_cull;
 pub mod eye_prep;
@@ -3024,6 +3025,8 @@ mod tests_export;
 mod tests_export_batch;
 #[cfg(test)]
 mod tests_export_binning;
+#[cfg(test)]
+mod tests_export_group;
 #[cfg(test)]
 mod tests_export_new_files;
 #[cfg(test)]

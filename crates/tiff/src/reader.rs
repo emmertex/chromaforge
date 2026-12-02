@@ -3,6 +3,10 @@
 use crate::{ByteOrder, Entry, FieldType, Ifd, Result, Tiff, TiffError, Value, tags};
 use std::collections::HashSet;
 
+/// The default [`ParseOptions::max_entries`]: the most entries read from one IFD. Every reader of IFDs in the workspace
+/// takes its limit from here (the image decoders' EXIF walker in `lcc-codecs` does), so one directory reads the same in all of them.
+pub const DEFAULT_MAX_ENTRIES: usize = 8192;
+
 /// Limits applied while parsing. The defaults are generous for real files and safe for hostile ones.
 #[derive(Clone, Debug)]
 pub struct ParseOptions {
@@ -34,7 +38,7 @@ impl Default for ParseOptions {
         Self {
             max_ifds: 1024,
             max_depth: 10,
-            max_entries: 8192,
+            max_entries: DEFAULT_MAX_ENTRIES,
             max_entries_total: 65536,
             value_budget: None,
             follow_children: true,
