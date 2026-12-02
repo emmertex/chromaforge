@@ -4247,5 +4247,8 @@
   "↑ Apply This and All Above": "↑ Zastosuj do tej i wszystkich powyżej",
   "↑ This device has changes still to send": "↑ To urządzenie ma jeszcze zmiany do wysłania",
   "↓ Another device has changes still to fetch": "↓ Inne urządzenie ma jeszcze zmiany do pobrania",
-  "★ Favorites": "★ Ulubione"
+  "★ Favorites": "★ Ulubione",
+  "Plug-in's replacement not imported": "Zamiennik z wtyczki nie został zaimportowany",
+  "Photos imported without a plug-in's replacement": "Zdjęcia zaimportowane bez zamiennika z wtyczki",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Wtyczka podała plik do zaimportowania zamiast każdego z tych zdjęć, ale tego pliku nie udało się zaimportować (powód jest w dzienniku): zdjęcie zaimportowano w postaci, w jakiej znalazł je import."
 }

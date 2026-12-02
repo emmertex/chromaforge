@@ -3859,5 +3859,8 @@
   "‹ Library": "‹ Bibliothek",
   "↑ Apply This and All Above": "↑ Diese und alle darüber anwenden",
   "↑ This device has changes still to send": "↑ Dieses Gerät hat noch Änderungen zu senden",
-  "↓ Another device has changes still to fetch": "↓ Ein anderes Gerät hat noch Änderungen zum Abrufen"
+  "↓ Another device has changes still to fetch": "↓ Ein anderes Gerät hat noch Änderungen zum Abrufen",
+  "Plug-in's replacement not imported": "Ersatz eines Zusatzmoduls nicht importiert",
+  "Photos imported without a plug-in's replacement": "Ohne den Ersatz eines Zusatzmoduls importierte Fotos",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Ein Zusatzmodul hat für jedes dieser Fotos eine Datei zum Importieren an seiner Stelle geliefert, aber diese Datei konnte nicht importiert werden (das Protokoll nennt den Grund): Das Foto wurde so importiert, wie der Import es gefunden hat."
 }

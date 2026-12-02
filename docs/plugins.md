@@ -15,7 +15,7 @@ plug-ins are not supported.
 | Metadata and keyword suggestions | `hooks.metadata: true` | `{"hook":"metadata","photos":[photo.inspect JSON]}` → `{"suggestions":[{photo, fields?, keywords?}]}` |
 | Import preparation (each file, before it is read) | `hooks.beforeImport: true` | `{"hook":"beforeImport","path","size","source"}`, with `importFiles` also `"mode"`, `"attended"`, `"tmpDir"`, `"original"?`, `"previous"?`; the reply may replace the file or skip it (see [Import hooks](#import-hooks)) |
 | Queued work (a job handler) | `hooks.job: true` (host feature `jobSpawn`) | `{"hook":"job","label","state"}` for each item queued with `job.spawn`, run as a job; a reply `{"continue": state}` calls it again (see [Queued work](#queued-work-jobspawn)) |
-| Imported batches | `hooks.afterImport: true` | `{"hook":"afterImport","photos":[photo.inspect JSON],"source"}`, each photo with `import {from, replacedFrom?, sidecars, companion}` (`importFiles`; see [Import hooks](#import-hooks)) |
+| Imported batches | `hooks.afterImport: true` | `{"hook":"afterImport","photos":[photo.inspect JSON],"source"}`, each photo with `import {from, replacedFrom?, replacementFailed?, sidecars, companion}` (`importFiles`; see [Import hooks](#import-hooks)) |
 | A publish service (kind `plugin:<id>` in `publish.addService`) | `publish: {id, name}` | `{"hook":"publish.upload","service","item":{path, photo, title, caption, keywords, remoteId?}}` → `{remoteId, url?}`; `{"hook":"publish.delete","service","remoteId"}` |
 | Export destinations ("Then send to" in the Export dialog) | `exportDestinations: [{id, name, dialog}]` | `{"hook":"export.destination","destination","args","files":[{path, photo}]}` after the files are written and the export hooks ran; the files are lent to the call; a `message` in the reply is shown |
 | Programs it starts (an installed tool, such as a raw converter) | `permissions.programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `{"hook":"program.end","run","program","status","code","tmpDir"}` when a run started with `program.start` ends; `program.run` waits for the run instead (see [Programs](#programs)) |
@@ -569,8 +569,11 @@ temporary replacements, several plug-ins asked in turn, where each photo came fr
   - `{}`: import the file as it is;
   - `{"replace": "/abs/path"}`: import that file instead. The host checks it is absolute, a
     file of a supported kind that the plug-in may read (below its roots, in its `tmpDir`, or a file
-    lent to the call), and not the file itself; an invalid answer is logged and the file the
-    plug-in was asked about stays. An import that moves (`mode` `move`) takes the replacement away
+    lent to the call), and not the file itself, nor another file the same import found (it
+    would carry this file's sidecar and companion), nor a file that already stands in for
+    another file of the import; an invalid answer is logged and the file the plug-in was asked
+    about stays. Whether the replacement is in `tmpDir` is judged on the canonical paths, so a
+    long name the plug-in chose (past Windows' classic 260-character limit) counts as in it too. An import that moves (`mode` `move`) takes the replacement away
     from where it is, so there it must be in `tmpDir` or in a folder the plug-in may write. A replacement in `tmpDir` only works in an import
     that copies (`mode` `copy` or `move`): in one that adds files where they are, it would be gone
     after the import, so the host refuses it; write such a file to a folder of your own;
@@ -587,8 +590,11 @@ temporary replacements, several plug-ins asked in turn, where each photo came fr
   A replacement that is gone by the time the last plug-in has answered (a later plug-in removed it,
   say) is passed over: the file the import found is imported. So is one that passed these checks
   but then fails to import (it can't be read as the photo it claims to be, its copy fails): the
-  import logs it and imports the file it found instead, without asking the plug-ins again; its
-  `afterImport` photo has no `replacedFrom`, and a temporary replacement is deleted all the same.
+  import logs it and imports the file it found instead, without asking the plug-ins again (with
+  its sidecar and its companion JPEG, which a Move carries along with it); the import's warnings
+  list the file (`replacementFailed`, shown in **Import Warnings…**), its `afterImport` photo has
+  no `replacedFrom` but `replacementFailed` (the replacement's path), and a temporary replacement
+  is deleted all the same.
   The XMP sidecar and the companion JPEG of a replaced file are the ones beside the file the import
   found, never beside the replacement (which may be in `tmpDir`): its metadata and settings are
   read from that sidecar, and a raw's JPEG companion is taken along with the replacement. The files are lent to the call for
@@ -619,9 +625,11 @@ temporary replacements, several plug-ins asked in turn, where each photo came fr
   (the app's imports commit in batches, so a large import may call it several times), on the
   session's thread, with `photos` (each photo as `photo.inspect` JSON, as the metadata hook's)
   and `source`. With `importFiles`, each photo the import read a file for carries
-  `import: {from, replacedFrom?, sidecars, companion}`: `from` is the file the import read (in a
-  copying import, the source it copied; a plug-in's replacement when there was one),
-  `replacedFrom` the file the import found when a plug-in replaced it, `sidecars` the XMP files
+  `import: {from, replacedFrom?, replacementFailed?, sidecars, companion}`: `from` is the file
+  the import read (in a copying import, the source it copied; a plug-in's replacement when there
+  was one), `replacedFrom` the file the import found when a plug-in replaced it,
+  `replacementFailed` a plug-in's replacement that failed to import (`from` was imported in its
+  place; named only, not lent: a temporary one is gone by then), `sidecars` the XMP files
   the import took along (beside `replacedFrom` when there is one, else beside `from`),
   `companion` the companion JPEG it took along with a raw (or null). A photo
   brought back from Recently Deleted has no `import`. The photos' own files and the files `import`
@@ -985,7 +993,7 @@ The manifest fields:
 | `export.destination` | `req.destination()`, `req.arg(key)`, `req.files()` | anything; `message` is shown |
 | `metadata` | `photos`: `photo.inspect` JSON | `{suggestions: [{photo, fields?, keywords?}]}` |
 | `beforeImport` | `req.path()`, `req.size()`, `req.source()`; with `importFiles` `req.import_mode()`, `req.attended()`, `req.tmp_dir()`, `req.original()`, `req.previous()` | exactly one of `{}` (import as is), `{"replace": "/abs/path"}` (`replace_with(path, temporary)`), `{"skip": true}`; a failure keeps the file |
-| `afterImport` | `req.imported()` → photos (`photo.inspect` JSON), `req.source()`; `imported_from(photo)` → `ImportOrigin {from, replaced_from, sidecars, companion}` (`importFiles`) | anything; `message` is shown |
+| `afterImport` | `req.imported()` → photos (`photo.inspect` JSON), `req.source()`; `imported_from(photo)` → `ImportOrigin {from, replaced_from, replacement_failed, sidecars, companion}` (`importFiles`) | anything; `message` is shown |
 | `publish.upload` | `item: {path, photo, title, caption, keywords, remoteId?}` | `{remoteId, url?}`; the same `remoteId` comes back on a re-publish and on removal |
 | `publish.delete` | `remoteId` | anything |
 | `publish.comments` | `remoteId` (only with `comments: true`) | `{comments: [{author, text, date?}]}` |

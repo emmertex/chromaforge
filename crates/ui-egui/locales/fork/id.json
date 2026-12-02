@@ -4203,5 +4203,8 @@
   "↑ Apply This and All Above": "↑ Terapkan ke ini dan semua di atasnya",
   "↑ This device has changes still to send": "↑ Perangkat ini masih punya perubahan untuk dikirim",
   "↓ Another device has changes still to fetch": "↓ Perangkat lain masih punya perubahan untuk diambil",
-  "★ Favorites": "★ Favorit"
+  "★ Favorites": "★ Favorit",
+  "Plug-in's replacement not imported": "Pengganti dari plug-in tidak diimpor",
+  "Photos imported without a plug-in's replacement": "Foto yang diimpor tanpa pengganti dari plug-in",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Sebuah plug-in memberikan file untuk diimpor sebagai pengganti masing-masing foto ini, tetapi file itu tidak dapat diimpor (log menyebutkan alasannya): foto diimpor seperti yang ditemukan oleh impor."
 }

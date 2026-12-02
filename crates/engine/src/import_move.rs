@@ -64,6 +64,8 @@ pub(crate) enum Fault {
     NoLink,
     /// Writing the copy fails half-way (implies `NoLink`).
     FailWrite,
+    /// [`Fault::FailWrite`] for a file whose name holds `unwritable` only (one file of an import).
+    FailWriteMarked,
     /// The copy comes out different from the original, caught by the verification (implies `NoLink`).
     Corrupt,
     /// Removing the source fails (as on a read-only card).
@@ -164,6 +166,11 @@ fn wait_open(g: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
     while !*open {
         open = g.1.wait(open).unwrap_or_else(std::sync::PoisonError::into_inner);
     }
+}
+
+/// [`Fault::FailWriteMarked`] holds for a copy from `src`.
+fn marked_to_fail(src: &Source<'_>) -> bool {
+    injected(Fault::FailWriteMarked) && matches!(src, Source::Path(p) if p.file_name().is_some_and(|n| n.to_string_lossy().contains("unwritable")))
 }
 
 fn injected(f: Fault) -> bool {
@@ -455,7 +462,7 @@ fn create_dir_durable(dir: &Path) -> io::Result<()> {
 /// `dst` = `src` without touching `src`: a hard link, else a verified copy. Never overwrites
 /// (`AlreadyExists` when `dst` is taken).
 fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt);
+    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt) || marked_to_fail(&Source::Path(src));
     if !force_copy && !is_symlink(src) {
         on(Side::Dest);
         match fs::hard_link(src, dst) {
@@ -568,7 +575,7 @@ fn copy_verified_from(
             }
         };
         let mut inp = Watched { inner: file, watch: watch.unwrap_or(&unwatched) };
-        if injected(Fault::FailWrite) {
+        if injected(Fault::FailWrite) || marked_to_fail(&src) {
             out.write_all(b"partial")?;
             return Err(io::Error::other("write failed (injected)"));
         }

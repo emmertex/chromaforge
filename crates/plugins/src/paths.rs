@@ -47,6 +47,12 @@ pub fn from_plugin(path: &str) -> PathBuf {
 
 /// Text (an error, a log line) with every Windows verbatim prefix that can go ([`plain`]) gone.
 /// Only the prefixes change: the rest of the text is left alone.
+///
+/// Where a path ends in a message is a guess, so a prefix goes only when every place it might
+/// end gives a plain path naming the same file: the longest run of text that could be the path
+/// (up to a character no path holds) is judged, along with each shorter run that stops before a
+/// space or punctuation. `\\?\C:\a\NUL) busy` keeps its prefix, as does a path that may run
+/// past the classic length limit.
 pub fn plain_in_text(text: &str) -> String {
     if !cfg!(windows) || !text.contains(r"\\?\") {
         return text.to_string();
@@ -57,9 +63,12 @@ pub fn plain_in_text(text: &str) -> String {
     while let Some(at) = rest.find(r"\\?\") {
         let (before, tail) = rest.split_at_checked(at).unwrap_or((rest, ""));
         out.push_str(before);
-        // the path runs to the next character that can't be in one (or a `: ` / `; ` / `, `)
+        // the path runs at most to the next character that can't be in one
         let (path, after) = tail.split_at_checked(path_end(tail)).unwrap_or((tail, ""));
-        out.push_str(&plain_text(path).unwrap_or_else(|| path.to_string()));
+        match plain_wherever_it_ends(path) {
+            Some(p) => out.push_str(&p),
+            None => out.push_str(path),
+        }
         if after.len() >= rest.len() {
             // never: `path` holds at least the prefix
             out.push_str(after);
@@ -71,19 +80,35 @@ pub fn plain_in_text(text: &str) -> String {
     out
 }
 
-/// Where the verbatim path at the start of `tail` ends in a message.
+/// The furthest the verbatim path at the start of `tail` can run in a message: up to a character
+/// no Windows path holds (a `:` other than the drive's among them).
 fn path_end(tail: &str) -> usize {
-    let mut prev: Option<char> = None;
     for (i, c) in tail.char_indices() {
-        if i >= 4 && (matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | '|' | '\n' | '\r' | '\t') || c.is_control()) {
+        if i >= 4 && (matches!(c, '"' | '<' | '>' | '|' | '?' | '*') || c.is_control() || (c == ':' && i != 5)) {
             return i;
         }
-        if i > 4 && c == ' ' && matches!(prev, Some(':' | ';' | ',')) {
-            return i - 1;
-        }
-        prev = Some(c);
     }
     tail.len()
+}
+
+/// The plain form of `run` (verbatim path text that may be followed by more of a message) when
+/// every place the path might end in it gives a plain path naming the same file (see
+/// [`plain_in_text`]); else `None`.
+fn plain_wherever_it_ends(run: &str) -> Option<String> {
+    // (a run longer than the limit is a path that may be too: and this bounds the work)
+    let plain = plain_text(run)?;
+    // (not before a `(`: names hold brackets, `Program Files (x86)`; the cut before the space
+    // ahead of one is judged, which misses only a path that itself ends in that space)
+    // (and never inside the root, `\\?\C:\` or `\\?\UNC\server\share`: no path ends there)
+    let root = match run.strip_prefix(r"\\?\UNC\") {
+        Some(unc) => unc.match_indices('\\').nth(1).map_or(run.len(), |(i, _)| i.saturating_add(8)),
+        None => 6,
+    };
+    let ends_before = run.char_indices().filter(|&(i, c)| i > root && matches!(c, ' ' | ')' | '\'' | ',' | ';' | '.' | ']'));
+    for (i, _) in ends_before {
+        plain_text(run.get(..i)?)?;
+    }
+    Some(plain)
 }
 
 fn is_verbatim(s: &str) -> bool {
@@ -105,10 +130,11 @@ fn plain_text(s: &str) -> Option<String> {
         // `\\?\C:\…` → `C:\…` (a drive letter, then a separator or nothing)
         let b = rest.as_bytes();
         let drive = b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':');
-        if !drive || !(b.len() == 2 || b.get(2) == Some(&b'\\')) {
+        // (`\\?\C:` alone is the volume, not its root folder `C:\`: it stays)
+        if !drive || b.get(2) != Some(&b'\\') {
             return None;
         }
-        if b.len() == 2 { format!(r"{rest}\") } else { rest.to_string() }
+        rest.to_string()
     };
     if plain.chars().count() > MAX_PLAIN {
         return None;
@@ -130,10 +156,11 @@ fn safe_component(c: &str) -> bool {
     }
     // a device name, with or without an extension (`NUL`, `nul.txt`, `COM1.log`)
     let stem = c.split('.').next().unwrap_or(c).trim_end().to_ascii_uppercase();
+    // (counted in characters: `¹ ² ³` take two bytes each)
     let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || (stem.len() == 4
+        || (stem.chars().count() == 4
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.get(3..).unwrap_or_default().chars().all(|d| d.is_ascii_digit() || matches!(d, '¹' | '²' | '³')));
+            && stem.chars().skip(3).all(|d| d.is_ascii_digit() || matches!(d, '¹' | '²' | '³')));
     !device
 }
 
@@ -144,7 +171,7 @@ mod tests {
     #[test]
     fn verbatim_drive_and_unc_paths_become_plain() {
         assert_eq!(plain_text(r"\\?\C:\Users\a\tmp\x.dng").as_deref(), Some(r"C:\Users\a\tmp\x.dng"));
-        assert_eq!(plain_text(r"\\?\C:").as_deref(), Some(r"C:\"));
+        assert_eq!(plain_text(r"\\?\C:"), None, "the volume, not its root folder");
         assert_eq!(plain_text(r"\\?\C:\").as_deref(), Some(r"C:\"));
         assert_eq!(plain_text(r"\\?\UNC\server\share\a.dng").as_deref(), Some(r"\\server\share\a.dng"));
     }
@@ -154,6 +181,8 @@ mod tests {
         for s in [
             r"\\?\C:\a\NUL",
             r"\\?\C:\a\com1.txt",
+            r"\\?\C:\a\COM¹",
+            r"\\?\C:\a\lpt³.txt",
             r"\\?\C:\a\trailing.",
             r"\\?\C:\a\trailing ",
             r"\\?\C:\a\..\b",
@@ -192,6 +221,20 @@ mod tests {
         );
         assert_eq!(plain_in_text(r"\\?\C:\a\x.dng: not a file"), r"C:\a\x.dng: not a file");
         assert_eq!(plain_in_text("nothing here"), "nothing here");
+        // a path with a bracket or a comma in it is taken whole
+        assert_eq!(
+            plain_in_text(r"can't read \\?\C:\Program Files (x86)\a, b\x.dng: denied"),
+            r"can't read C:\Program Files (x86)\a, b\x.dng: denied"
+        );
+        // wherever the path might end, the plain text must name the same file: else it stays
+        for s in [r"busy (\\?\C:\a\NUL) now", r"\\?\C:\a\b, c\NUL: gone", r"\\?\C:\a\b. then more", r"\\?\C:\a\x.dng."] {
+            assert_eq!(plain_in_text(s), s, "{s}");
+        }
+        assert_eq!(plain_in_text(r"\\?\UNC\my.server\sh.are\x.dng: gone"), r"\\my.server\sh.are\x.dng: gone");
+        let long = format!(r"\\?\C:\a\x.dng: then {}", "y ".repeat(200));
+        assert!(plain_in_text(&long).starts_with(r"C:\a\x.dng: "), "the run ends at the colon");
+        let long = format!(r"\\?\C:\a\x.dng then {}", "y ".repeat(200));
+        assert!(plain_in_text(&long).starts_with(r"\\?\"), "it may be a path past the limit");
     }
 
     /// A lent folder joined with `/`, as plug-ins do, names a file the system can open, and one

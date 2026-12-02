@@ -4271,5 +4271,8 @@
   "‹ Library": "‹ Bibliotek",
   "↑ Apply This and All Above": "↑ Tillämpa på den här och alla ovanför",
   "↑ This device has changes still to send": "↑ Den här enheten har ändringar kvar att skicka",
-  "↓ Another device has changes still to fetch": "↓ En annan enhet har ändringar kvar att hämta"
+  "↓ Another device has changes still to fetch": "↓ En annan enhet har ändringar kvar att hämta",
+  "Plug-in's replacement not imported": "Tilläggets ersättning importerades inte",
+  "Photos imported without a plug-in's replacement": "Foton importerade utan ett tilläggs ersättning",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Ett tillägg angav en fil att importera i stället för vart och ett av dessa foton, men den filen kunde inte importeras (loggen säger varför): fotot importerades som importen hittade det."
 }

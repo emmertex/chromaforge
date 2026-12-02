@@ -3977,5 +3977,8 @@
   "↑ Apply This and All Above": "↑ Applica a questo e a tutti quelli sopra",
   "↑ This device has changes still to send": "↑ Questo dispositivo ha ancora modifiche da inviare",
   "↓ Another device has changes still to fetch": "↓ Un altro dispositivo ha ancora modifiche da scaricare",
-  "★ Favorites": "★ Preferiti"
+  "★ Favorites": "★ Preferiti",
+  "Plug-in's replacement not imported": "Sostituto del plug-in non importato",
+  "Photos imported without a plug-in's replacement": "Foto importate senza il sostituto di un plug-in",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Un plug-in ha fornito un file da importare al posto di ciascuna di queste foto, ma quel file non è stato importato (il registro dice perché): la foto è stata importata così come l'importazione l'ha trovata."
 }

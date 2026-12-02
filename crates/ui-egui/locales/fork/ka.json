@@ -4409,5 +4409,8 @@
   "↑ Apply This and All Above": "↑ ამაზე და ზემოთ ყველაზე გამოყენება",
   "↑ This device has changes still to send": "↑ ამ მოწყობილობას ჯერ კიდევ აქვს გასაგზავნი ცვლილებები",
   "↓ Another device has changes still to fetch": "↓ სხვა მოწყობილობას ჯერ კიდევ აქვს ჩამოსატვირთი ცვლილებები",
-  "★ Favorites": "★ რჩეულები"
+  "★ Favorites": "★ რჩეულები",
+  "Plug-in's replacement not imported": "დანამატის ჩანაცვლება არ შემოვიდა",
+  "Photos imported without a plug-in's replacement": "დანამატის ჩანაცვლების გარეშე შემოტანილი ფოტოები",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "დანამატმა თითოეული მათგანის ნაცვლად შემოსატანი ფაილი მისცა, მაგრამ ის ფაილი ვერ შემოვიდა (მიზეზი ჟურნალშია): ფოტო შემოვიდა ისე, როგორც შემოტანამ იპოვა."
 }

@@ -3858,5 +3858,8 @@
   "↑ Apply This and All Above": "↑ Appliquer à celui-ci et à tous ceux au-dessus",
   "↑ This device has changes still to send": "↑ Cet appareil a encore des modifications à envoyer",
   "↓ Another device has changes still to fetch": "↓ Un autre appareil a encore des modifications à récupérer",
-  "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-glisser pour redresser, ⇧G Upright guidé, une grille pendant la transformation."
+  "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-glisser pour redresser, ⇧G Upright guidé, une grille pendant la transformation.",
+  "Plug-in's replacement not imported": "Remplacement d'un module externe non importé",
+  "Photos imported without a plug-in's replacement": "Photos importées sans le remplacement d'un module externe",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Un module externe a fourni un fichier à importer à la place de chacune de ces photos, mais ce fichier n'a pas pu être importé (le journal indique pourquoi) : la photo a été importée telle que l'importation l'a trouvée."
 }

@@ -4465,5 +4465,8 @@
   "↑ Apply This and All Above": "↑ Áp dụng cho nhóm này và tất cả ở trên",
   "↑ This device has changes still to send": "↑ Thiết bị này còn thay đổi cần gửi",
   "↓ Another device has changes still to fetch": "↓ Một thiết bị khác còn thay đổi cần tải về",
-  "★ Favorites": "★ Yêu thích"
+  "★ Favorites": "★ Yêu thích",
+  "Plug-in's replacement not imported": "Không nhập được tệp thay thế của plugin",
+  "Photos imported without a plug-in's replacement": "Ảnh được nhập không có tệp thay thế của plugin",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Một plugin đã đưa ra tệp để nhập thay cho từng ảnh này, nhưng không thể nhập tệp đó (nhật ký ghi lý do): ảnh được nhập đúng như khi quá trình nhập tìm thấy."
 }

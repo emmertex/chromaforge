@@ -4210,5 +4210,8 @@
   "↑ This device has changes still to send": "↑ Tällä laitteella on vielä lähetettäviä muutoksia",
   "↓ Another device has changes still to fetch": "↓ Toisella laitteella on vielä haettavia muutoksia",
   "日本語": "日本語",
-  "繁體中文（台灣）": "繁體中文（台灣）"
+  "繁體中文（台灣）": "繁體中文（台灣）",
+  "Plug-in's replacement not imported": "Laajennuksen korvaavaa tiedostoa ei tuotu",
+  "Photos imported without a plug-in's replacement": "Ilman laajennuksen korvaavaa tiedostoa tuodut kuvat",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Laajennus antoi kunkin näistä tilalle tuotavan tiedoston, mutta sitä ei voitu tuoda (syy on lokissa): kuva tuotiin sellaisena kuin tuonti sen löysi."
 }

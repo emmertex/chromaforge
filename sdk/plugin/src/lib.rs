@@ -256,6 +256,9 @@ pub struct ImportOrigin {
     pub from: String,
     /// The file the import found, when a plug-in's `beforeImport` hook replaced it.
     pub replaced_from: Option<String>,
+    /// A plug-in's replacement that failed to import: `from` (the file the import found) was
+    /// imported in its place. Named only: a temporary one is gone by then.
+    pub replacement_failed: Option<String>,
     /// The XMP sidecars the import took along: beside the file it found (the original, when a
     /// plug-in replaced it).
     pub sidecars: Vec<String>,
@@ -273,6 +276,7 @@ pub fn imported_from(photo: &Value) -> Option<ImportOrigin> {
     Some(ImportOrigin {
         from: text("from")?,
         replaced_from: text("replacedFrom"),
+        replacement_failed: text("replacementFailed"),
         sidecars: i
             .get("sidecars")
             .and_then(Value::as_array)

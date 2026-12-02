@@ -3970,5 +3970,8 @@
   "‹ Library": "‹ Knihovna",
   "↑ Apply This and All Above": "↑ Použít na tuto a všechny výše",
   "↑ This device has changes still to send": "↑ Toto zařízení má ještě změny k odeslání",
-  "↓ Another device has changes still to fetch": "↓ Jiné zařízení má ještě změny ke stažení"
+  "↓ Another device has changes still to fetch": "↓ Jiné zařízení má ještě změny ke stažení",
+  "Plug-in's replacement not imported": "Náhrada ze zásuvného modulu nenaimportována",
+  "Photos imported without a plug-in's replacement": "Fotografie importované bez náhrady ze zásuvného modulu",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Zásuvný modul dodal soubor k importu místo každé z těchto fotografií, ale ten soubor nešlo importovat (důvod je v protokolu): fotografie byla importována tak, jak ji import našel."
 }

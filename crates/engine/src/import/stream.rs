@@ -276,18 +276,28 @@ impl ImportJob {
     /// `beforeImport` hook gave them) failed to import, prepared as they are
     /// ([`Prepared::take_failed_replacements`]).
     pub(crate) fn prepare_streamed(&mut self, ctx: &Arc<IoContext>, files: Vec<String>, cancel: &Arc<AtomicBool>, look: Lookahead, emit: Emit<'_>) {
-        let mut retry = Vec::new();
+        self.note_found_files(&files);
+        let mut fell = Vec::new();
         let mut refused = false;
         self.prepare_streamed_once(ctx, files, cancel, look, &mut |mut p| {
-            retry.extend(p.take_failed_replacements());
+            fell.extend(p.take_failed_replacements());
             let taken = emit(p);
             refused |= !taken;
             taken
         });
-        if retry.is_empty() || refused || cancel.load(Relaxed) {
+        if fell.is_empty() || refused || cancel.load(Relaxed) {
             return;
         }
-        self.without_hooks(|j| j.prepare_streamed_once(ctx, retry, cancel, look, emit));
+        // (the companion JPEG a failed replacement claimed goes back to its original)
+        self.fell_back(&fell);
+        let retry = fell.iter().map(|f| f.original.clone()).collect();
+        // each batch of the files prepared again knows why (the report and `afterImport` say so)
+        self.without_hooks(|j| {
+            j.prepare_streamed_once(ctx, retry, cancel, look, &mut |mut p| {
+                p.fell_back.clone_from(&fell);
+                emit(p)
+            })
+        });
     }
 
     fn prepare_streamed_once(&mut self, ctx: &Arc<IoContext>, files: Vec<String>, cancel: &Arc<AtomicBool>, look: Lookahead, emit: Emit<'_>) {

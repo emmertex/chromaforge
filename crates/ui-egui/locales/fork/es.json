@@ -4218,5 +4218,8 @@
   "↑ This device has changes still to send": "↑ Este dispositivo aún tiene cambios por enviar",
   "↓ Another device has changes still to fetch": "↓ Otro dispositivo aún tiene cambios por obtener",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-arrastrar para enderezar, ⇧G Upright guiado, una cuadrícula al transformar.",
-  "★ Favorites": "★ Favoritos"
+  "★ Favorites": "★ Favoritos",
+  "Plug-in's replacement not imported": "Sustituto del complemento no importado",
+  "Photos imported without a plug-in's replacement": "Fotos importadas sin el sustituto de un complemento",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Un complemento proporcionó un archivo para importar en lugar de cada una de estas fotos, pero ese archivo no se pudo importar (el registro indica el motivo): la foto se importó tal como la encontró la importación."
 }

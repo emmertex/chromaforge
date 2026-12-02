@@ -4224,5 +4224,8 @@
   "≥  at least": "≥  не менее",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-перетаскивание для выравнивания, ⇧G Upright по направляющим, сетка во время трансформации.",
   "日本語": "日本語",
-  "繁體中文（台灣）": "繁體中文（台灣）"
+  "繁體中文（台灣）": "繁體中文（台灣）",
+  "Plug-in's replacement not imported": "Замена от подключаемого модуля не импортирована",
+  "Photos imported without a plug-in's replacement": "Фото, импортированные без замены от подключаемого модуля",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Подключаемый модуль указал файл для импорта вместо каждого из этих фото, но этот файл не удалось импортировать (причина в журнале): фото импортировано в том виде, в каком его нашёл импорт."
 }

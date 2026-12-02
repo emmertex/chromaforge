@@ -4140,5 +4140,8 @@
   "↑ This device has changes still to send": "↑ 此设备仍有更改待发送",
   "↓ Another device has changes still to fetch": "↓ 另一台设备仍有更改待获取",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘ 拖动以拉直，⇧G 引导式垂直，变换时显示网格。",
-  "★ Favorites": "★ 收藏"
+  "★ Favorites": "★ 收藏",
+  "Plug-in's replacement not imported": "插件的替换文件未导入",
+  "Photos imported without a plug-in's replacement": "未使用插件替换文件而导入的照片",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "插件为其中每张照片提供了要代替导入的文件，但该文件无法导入（原因见日志）：照片按导入时找到的原样导入。"
 }

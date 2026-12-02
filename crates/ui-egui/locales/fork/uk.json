@@ -3969,5 +3969,8 @@
   "↑ Apply This and All Above": "↑ Застосувати до цієї та всіх вище",
   "↑ This device has changes still to send": "↑ Цей пристрій має ще не надіслані зміни",
   "↓ Another device has changes still to fetch": "↓ Інший пристрій має зміни для завантаження",
-  "★ Favorites": "★ Улюблені"
+  "★ Favorites": "★ Улюблені",
+  "Plug-in's replacement not imported": "Заміну від плагіна не імпортовано",
+  "Photos imported without a plug-in's replacement": "Фото, імпортовані без заміни від плагіна",
+  "A plug-in gave a file to import in place of each of these, but that file couldn't be imported (the log says why): the photo was imported as the import found it.": "Плагін указав файл для імпорту замість кожного з цих фото, але цей файл не вдалося імпортувати (причина в журналі): фото імпортовано таким, яким його знайшов імпорт."
 }
