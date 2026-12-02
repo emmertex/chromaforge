@@ -2535,12 +2535,15 @@ pub struct Exported {
 }
 
 impl Exported {
-    /// Write the export to `path` (the movie moved there, else the bytes; sidecars not included).
-    pub fn save(&self, path: &str) -> Result<(), String> {
-        match &self.video_file {
-            Some(f) => f.move_to(path),
-            None => write_file(path, &self.bytes),
-        }
+    /// Write the export to `path` with its sidecars (named like the Placer names them, [`sidecar_path`]), replacing
+    /// earlier files of those names: the one writer for an export to a single path outside a batch (the CLI's
+    /// `render`). `guard` is asked about every file first, so nothing is written over a catalogued original or its
+    /// sidecar, however it is spelled, and a failure writes nothing the caller didn't see ([`write_group_replacing`]).
+    /// Returns the sidecars written.
+    pub fn save(&self, path: &str, guard: &crate::originals::OriginalGuard) -> Result<Vec<String>, String> {
+        let files = group_files(self, path);
+        check_not_originals(guard, &files, &|_| false)?;
+        write_group_replacing(&mut write_file, self, &files, true).map_err(|f| f.error)
     }
 
     /// The exported file's size in bytes.
@@ -3713,7 +3716,9 @@ pub(crate) fn export_batch_tuned(
 /// replaced atomically ([`lcc_catalog::safe_file::write_atomic_nosync`]: a temp file
 /// renamed into place), so a failure part-way leaves any previous file intact and no truncated
 /// one. Not synced to disk (issue #134): an export can always be made again from the original.
-/// The native writer behind exports, renders and screenshots (app, CLI, MCP).
+/// The native writer behind exports, renders and screenshots (app, CLI, MCP). It writes the path it is given and asks
+/// nothing about it: an export's files go through the Placer or [`Exported::save`], which refuse a catalogued original
+/// and name the sidecars (FX-216).
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     write_with(path, bytes, false)
 }
@@ -4542,6 +4547,77 @@ fn remove_own(main: &str, sidecars: &[String]) {
     }
 }
 
+/// The files of one exported photo named `main`: it first, then its sidecars, named like it ([`sidecar_path`]). The one
+/// place an export's file names are made, for a batch and for [`Exported::save`].
+fn group_files(e: &Exported, main: &str) -> Vec<String> {
+    std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x))).collect()
+}
+
+/// Never over an original: `guard` refuses a catalogued original or its sidecar among `files`, however it is
+/// spelled. `restored` names the files let through (a missing original an export puts back on purpose,
+/// [`Destination::restores`]).
+fn check_not_originals(guard: &crate::originals::OriginalGuard, files: &[String], restored: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    for f in files {
+        if !restored(f) {
+            guard.check(std::path::Path::new(f))?;
+        }
+    }
+    Ok(())
+}
+
+/// A photo's files that could not all be written: why, and which of them are on disk anyway.
+struct GroupFailed {
+    error: String,
+    kept: Vec<String>,
+}
+
+/// Write `e`'s file and sidecars as `files` (main first), replacing files of those names. The main file is written
+/// first, each file atomically, so a failing write leaves the file it was to replace as it was. When a later file
+/// fails, a photo is still not left half written where it can be helped: files this call created (`remove_new`, a
+/// folder on disk: the ones that were not there before) are removed again, so the photo has all its files or none.
+/// Files this call *replaced* can't be put back, so they stay: the error names the file that failed and says which
+/// ones stay ([`GroupFailed::kept`]), never reporting a photo that has a new main file beside an old sidecar as
+/// written (FX-214). Returns the sidecars written.
+fn write_group_replacing(
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    e: &Exported,
+    files: &[String],
+    remove_new: bool,
+) -> Result<Vec<String>, GroupFailed> {
+    let Some(main) = files.first() else { return Err(GroupFailed { error: "no file name to write".into(), kept: Vec::new() }) };
+    // (a name that is a link counts as there: it is replaced through, not created)
+    let was_there: Vec<bool> = files.iter().map(|f| std::fs::symlink_metadata(f).is_ok()).collect();
+    let first = match &e.video_file {
+        Some(f) => f.move_to(main),
+        None => write(main, &e.bytes),
+    };
+    first.map_err(|error| GroupFailed { error, kept: Vec::new() })?;
+    let mut written = vec![main.clone()];
+    for ((_, bytes), sc) in e.sidecars.iter().zip(files.iter().skip(1)) {
+        if let Err(err) = write(sc, bytes) {
+            let (mut kept, mut removed) = (Vec::new(), Vec::new());
+            // (`written[i]` is `files[i]`)
+            for (i, f) in written.into_iter().enumerate() {
+                let new = was_there.get(i).is_some_and(|there| !there);
+                if remove_new && new && std::fs::remove_file(&f).is_ok() {
+                    removed.push(f);
+                } else {
+                    kept.push(f);
+                }
+            }
+            let list = |v: &[String]| v.join(", ");
+            let error = match (kept.is_empty(), removed.is_empty()) {
+                (_, true) => format!("{err} (written and kept: {})", list(&kept)),
+                (true, false) => format!("{err} ({} removed again: a photo is written with its sidecars or not at all)", list(&removed)),
+                (false, false) => format!("{err} (written and kept: {}; removed again: {})", list(&kept), list(&removed)),
+            };
+            return Err(GroupFailed { error, kept });
+        }
+        written.push(sc.clone());
+    }
+    Ok(written.split_off(1))
+}
+
 fn join_path(a: &str, b: &str) -> String {
     if a.is_empty() { b.to_string() } else { format!("{}/{b}", a.trim_end_matches('/')) }
 }
@@ -4607,7 +4683,7 @@ impl<'a> Placer<'a> {
         };
         let dir = dir.as_str();
         // the exported file and its sidecars
-        let group = |main: &str| std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x))).collect::<Vec<_>>();
+        let group = |main: &str| group_files(&e, main);
         let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_string);
         // An explicitly requested folder or original is an error, not a candidate for renaming or skipping.
         let refused = if exact.is_some() { exact_target_refusal(&requested, guard) } else { Ok(()) };
@@ -4670,6 +4746,10 @@ impl<'a> Placer<'a> {
         };
         let file = path.clone().unwrap_or_else(|_| exact.map_or_else(|| name.clone(), str::to_string));
         let write = &mut *self.write;
+        // files an Overwrite wrote that stay although the photo failed (a sidecar that could not be written)
+        let kept = std::cell::RefCell::new(Vec::<String>::new());
+        // a folder on this computer's disk: files this export created may be removed again
+        let on_disk = self.to.write_new.is_some();
         // Unique and Skip promise never to replace a file: `busy` looked a moment ago, so on disk
         // the file and its sidecars are written as new ones, and a name taken meanwhile (another
         // export into the folder, a sync client) is the next free name (Unique) or a skip (FX-143)
@@ -4679,22 +4759,17 @@ impl<'a> Placer<'a> {
                 let files = group(&path);
                 // never over an original, whatever the conflict policy or the exact path said
                 // (rechecked for the selected main file too: collision probes can outlive its early validation)
-                for f in &files {
-                    if !(restores.contains(f) && !exists(f)) {
-                        guard.check(std::path::Path::new(f))?;
-                    }
-                }
+                check_not_originals(guard, &files, &|f| restores.iter().any(|r| r == f) && !exists(f))?;
                 let Some(write_new) = write_new else {
-                    match &e.video_file {
-                        Some(f) => f.move_to(&path)?,
-                        None => write(&path, &e.bytes)?,
-                    }
-                    let mut sidecars = Vec::new();
-                    for ((_, bytes), sc) in e.sidecars.iter().zip(files.iter().skip(1)) {
-                        write(sc, bytes)?;
-                        sidecars.push(sc.clone());
-                    }
-                    return Ok(Placed::Written(path, files, sidecars));
+                    // Overwrite, and a sink with no folder of its own: the files replace earlier ones, all or none of
+                    // what this call created (FX-214)
+                    return match write_group_replacing(&mut *write, &e, &files, on_disk) {
+                        Ok(sidecars) => Ok(Placed::Written(path, files, sidecars)),
+                        Err(failed) => {
+                            *kept.borrow_mut() = failed.kept;
+                            Err(failed.error)
+                        }
+                    };
                 };
                 if let Some(sidecars) = write_group_new(write_new, &e, &files)? {
                     return Ok(Placed::Written(path, files, sidecars));
@@ -4727,7 +4802,14 @@ impl<'a> Placer<'a> {
                 self.out.push(entry);
             }
             Err(err) => {
-                self.out.push(json!({"photo": photo.0, "file": file, "error": &err}));
+                let kept = kept.into_inner();
+                let mut entry = json!({"photo": photo.0, "file": file, "error": &err});
+                if !kept.is_empty() {
+                    // (the photo failed, but these files are on disk: a later photo of this batch never takes their names)
+                    entry["kept"] = json!(kept);
+                    self.taken.extend(kept);
+                }
+                self.out.push(entry);
                 if self.stop_on_error {
                     return Err(err);
                 }

@@ -378,7 +378,7 @@ file writer, and there are no partial files to delete. The photos written are st
 exported and passed to plug-in export hooks (not to Apple Photos, as for an export cancelled in
 the app); the backend's result lists them with `stopped: "cancelled"`. Unrelated outputs and earlier exports
 are untouched. In a headless batch export, a failed photo is listed as `{photo, file, error}` in
-`files` and later photos continue exporting. A failed single-photo export is an `isError` tool
+`files` (plus `kept`, the photo's files that stay on disk, when its sidecar failed after Overwrite replaced its file) and later photos continue exporting. A failed single-photo export is an `isError` tool
 result. Transport mutexes recover poisoning.
 
 If a protocol write or flush fails, the CLI reports the output error and shuts down without
