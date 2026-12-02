@@ -79,8 +79,9 @@ pub mod marketplace;
 pub(crate) mod plugin_develop;
 pub(crate) mod plugin_filters;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod plugin_jobs;
+pub(crate) mod plugin_held;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod plugin_jobs;
 pub(crate) mod plugin_library;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_programs;

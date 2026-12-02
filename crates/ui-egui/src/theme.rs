@@ -1194,7 +1194,7 @@ mod tests {
         assert!(strong > regular, "strong Latin stays wider than regular: {strong} px, {regular} px");
     }
 
-    /// A Latin-only build (`CRAFT_FONTS_LANGUAGE=en`, F-F6BC) embeds no craft-fonts. Text in a script
+    /// A Latin-only build (`CRAFT_FONTS_LANGUAGE=en`) embeds no craft-fonts. Text in a script
     /// with no face still lays out and paints Inter's missing-glyph boxes, and never panics.
     #[test]
     fn text_in_a_script_without_a_face_paints_boxes_and_never_panics() {

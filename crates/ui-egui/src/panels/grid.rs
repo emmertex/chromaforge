@@ -726,7 +726,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     });
     if empty_click {
-        // no photo selected and no active photo (the active photo goes too, as B-C9D3 decides for Cmd+D)
+        // no photo selected and no active photo (Cmd+D clears the active photo too)
         let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
     }
     // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls
