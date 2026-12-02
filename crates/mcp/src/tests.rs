@@ -200,6 +200,25 @@ fn a_preset_depth_is_judged_against_the_format_written() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// FX-191: a preset's format against the extension of the caller's exact path. JPEG bytes were
+/// written to `a.png`; now the call is refused and nothing is written, while a path that agrees
+/// (or names no format) exports as before.
+#[test]
+fn a_preset_format_never_writes_a_file_named_for_another() {
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-preset-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let e = b.call("app.export", json!({"preset": "JPEG (Small)", "path": base.join("a.png").to_string_lossy(), "longEdge": 32})).unwrap_err();
+    assert!(e.contains("preset `JPEG (Small)`") && e.contains("ends in `.png`") && e.contains("`.jpg`"), "{e}");
+    let r = call_tool(&mut b, "export", &json!({"preset": "JPEG (Small)", "path": base.join("b.png").to_string_lossy(), "longEdge": 32}));
+    assert!(r.is_error, "{r:?}");
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0, "nothing written");
+    b.call("app.export", json!({"preset": "JPEG (Small)", "path": base.join("a.jpg").to_string_lossy(), "longEdge": 32})).unwrap();
+    assert!(std::fs::read(base.join("a.jpg")).unwrap().starts_with(&[0xFF, 0xD8]), "a JPEG");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Every option the `export` tool advertises reaches `app.export` (they were accepted, then dropped).
 #[test]
 fn export_tool_forwards_its_advertised_options() {

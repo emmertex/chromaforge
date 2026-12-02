@@ -1196,6 +1196,19 @@ impl ExportOptions {
         p
     }
 
+    /// Stored export settings of a Choose folder later export, replayed (Export with Previous) or
+    /// saved as a preset: without the folder that export was given. The folder is the answer to one
+    /// question; with it kept, `app.export` found a `dir` and never asked again (FX-192), so the
+    /// mode stays and the folder goes. Any other mode keeps its `dir`, a setting as in Lightroom's
+    /// presets.
+    pub fn without_chosen_folder(mut p: serde_json::Value) -> serde_json::Value {
+        let choose_later = Self::from_json(&p).destination_mode == DestinationMode::ChooseLater;
+        if let Some(o) = p.as_object_mut().filter(|_| choose_later) {
+            o.remove("dir");
+        }
+        p
+    }
+
     /// [`ExportOptions::known_keys_only`] keeping `bitDepth`, for a preset whose format may only be
     /// known once the call's own params (`path`) are merged in.
     pub(crate) fn known_keys(p: &serde_json::Value) -> serde_json::Value {
@@ -1238,6 +1251,18 @@ impl ExportOptions {
         // every `{text:…}` of the naming needs its text (asked in the dialog)
         crate::rename::texts_param(&o.naming, p.get("texts")).map_err(|e| crate::EngineError::BadParams { cmd: "app.export".into(), msg: e })?;
         Ok(o)
+    }
+
+    /// The extension of `path` when it names a format other than `format` (FX-191): a file with
+    /// that name would hold the bytes of one format under the name of another. `None` for a path
+    /// naming no format (or none: `output`), the same format under another spelling (`jpg`,
+    /// `jpeg`; `dng` for either DNG), and for `Original`, which takes the source's own extension
+    /// that a path can't know.
+    pub(crate) fn extension_naming_another_format(path: &str, format: ExportFormat) -> Option<String> {
+        let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str())?;
+        let named = ExportFormat::parse(ext)?;
+        let same = matches!(named, ExportFormat::Original) || matches!(format, ExportFormat::Original) || named.extension() == format.extension();
+        (!same).then(|| ext.to_string())
     }
 
     /// The format `app.export` writes: `format` (`null`: the default), else the one the extension of
