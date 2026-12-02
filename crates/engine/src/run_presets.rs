@@ -200,9 +200,11 @@ impl Prepared {
     }
 
     /// Export photo by photo, each decoded once for all recipes; `progress(done, file)` before each
-    /// photo. A set `cancel` stops it between steps; the files written so far stay. The run is one export as far
-    /// as its own files go: one never replaces another, whichever photo and preset wrote it ([`TakenNames`]).
-    pub fn run(self, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(usize, &str)) -> Report {
+    /// photo. A set `cancel` stops it at once: between photos and presets, and within the one in flight, which gives
+    /// up at its next step (decode, render, encode) and writes nothing; the files written so far stay (FX-218). The
+    /// run is one export as far as its own files go: one never replaces another, whichever photo and preset wrote it
+    /// ([`TakenNames`]).
+    pub fn run(self, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>, progress: &mut dyn FnMut(usize, &str)) -> Report {
         use std::sync::atomic::Ordering;
         let Prepared { recipes, steps, failed, .. } = self;
         let mut per: Vec<Vec<Value>> = vec![Vec::new(); recipes.len()];
@@ -212,7 +214,6 @@ impl Prepared {
             }
         }
         let stopped = || cancel.load(Ordering::Relaxed);
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (mut decodes, photos) = (0, steps.len());
         let mut cancelled = false;
         let mut taken = TakenNames::default();
@@ -236,7 +237,8 @@ impl Prepared {
                     break;
                 }
                 let (Some(r), Some(out)) = (recipes.get(ri), per.get_mut(ri)) else { continue };
-                flag.store(false, Ordering::Relaxed);
+                // (the run's own cancel flag, so a cancel reaches the photo in flight; with a flag the batch's one photo
+                // renders on a lane thread of its own, which is what lets the run leave at once)
                 let outcome = run_batch_sharing(
                     vec![item],
                     &r.opts,
@@ -245,7 +247,7 @@ impl Prepared {
                     &|path| std::path::Path::new(path).exists(),
                     false,
                     &mut |_, _| !stopped(),
-                    Some(flag.clone()),
+                    Some(cancel.clone()),
                     &mut taken,
                 );
                 // (a failed photo is an entry of `files`: the run doesn't stop at a failure)
@@ -444,7 +446,7 @@ mod tests {
         let mut s = session_with_presets(&dir);
         let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
         let prepared = prepare(&mut s, &json!({"presetIds": ["Small", "Smaller"], "ids": ids})).unwrap();
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let report = prepared.run(&cancel, &mut |done, _| {
             if done == 1 {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -452,5 +454,56 @@ mod tests {
         });
         assert!(report.cancelled);
         assert_eq!(report.json()["written"], 2);
+    }
+
+    /// A cancel reaches the photo in flight (FX-218): the run leaves at once though that photo's decode is stuck, and
+    /// writes nothing more. The run used to hand its photos a flag of its own that nothing set, so it waited for the
+    /// photo in flight to finish, however long that took.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancel_interrupts_the_photo_in_flight() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-inflight");
+        let (mut s, ids, _lib) = crate::tests_export::library_of_jpegs("run-presets-inflight", 2);
+        let out = dir.join("Small");
+        s.execute("export.savePreset", &json!({"name": "Small", "params": {"format": "jpeg", "longEdge": 64, "dir": out.to_string_lossy()}}))
+            .unwrap();
+        // the first decode (the run's shared one) fails, which leaves the photo to its own export, whose decode then
+        // blocks, so the photo is in flight when the cancel comes
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+        let calls = AtomicUsize::new(0);
+        let inner = s.media.file_loader.clone().expect("a session with file hooks");
+        s.media.file_loader = Some(Arc::new(move |path: &str, edge, options| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Err("the shared decode fails".to_string()),
+            1 => {
+                entered_tx.lock().unwrap().send(()).ok();
+                release_rx.lock().unwrap().recv_timeout(Duration::from_secs(30)).ok();
+                Err("released".to_string())
+            }
+            _ => inner(path, edge, options),
+        }));
+        let raw: Vec<u64> = ids.iter().map(|p| p.0).collect();
+        let prepared = prepare(&mut s, &json!({"presetIds": ["Small"], "ids": raw})).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+        let c = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let report = prepared.run(&c, &mut |_, _| {});
+            done_tx.send((report.cancelled, report.files.len())).ok();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(30)).expect("the first photo is in flight");
+        cancel.store(true, Ordering::Relaxed);
+        let result = done_rx.recv_timeout(Duration::from_secs(10));
+        // (let the photo in flight go whatever happened, so the run ends)
+        release_tx.send(()).ok();
+        let (cancelled, files) = result.expect("the run leaves within moments of the cancel, the photo in flight still stuck");
+        worker.join().unwrap();
+        assert!(cancelled);
+        assert_eq!(files, 0, "the photo in flight wrote nothing");
+        assert!(std::fs::read_dir(&out).map(|d| d.count()).unwrap_or(0) == 0, "nothing was written");
     }
 }
