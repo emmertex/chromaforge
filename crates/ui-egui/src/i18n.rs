@@ -1826,6 +1826,8 @@ mod tests {
         labels.extend([rules::bool_label(true), rules::bool_label(false)]);
         labels.extend(lcc_engine::rename::TOKENS.iter().map(|token| token.meaning));
         labels.extend(lcc_engine::rename::TEMPLATE_NOTES);
+        labels.extend(lcc_engine::rename::EXPORT_ONLY_TOKENS.iter().map(|token| token.meaning));
+        labels.extend(lcc_engine::rename::EXPORT_NOTES);
         labels.extend(crate::date_picker::WEEKDAY_SHORT);
         labels.extend(["Pick a date", "Year", "Month", "Day", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]);
         // the album pickers
