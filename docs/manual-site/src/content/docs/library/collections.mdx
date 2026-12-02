@@ -12,6 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 import Shot from '../../../components/Shot.astro';
 
 - **Collections** panel (left): collections, **collection sets** (folders of collections) and smart collections. Drag photos onto one to add them.
+- Click a collection set's name to show every photo in the collections inside it, at any depth. Only its triangle opens or folds it.
 - **Library ▸ New Collection…** (`Cmd/Ctrl+N`), **New Collection Set…** (`Cmd/Ctrl+Shift+N`), **New Smart Collection…**.
 - Per collection: **Rename**, **Move**, **Duplicate Collection**, **Delete**, **Set as Collection Cover**, **Sort Collections by Name**, **Add to / Remove from Collection**.
 - **Duplicate Smart Collection** makes a copy with the same rules, and **Duplicate Collection Set** copies a set with every collection, smart collection and set inside it, in the same order and nesting. The copy is named "<name> copy", sits beside the original and is one **Undo** step. Saved prints, books, slideshows and web galleries inside a set are not copied; a toast says how many were left out. A smart rule that names another collection keeps pointing at the original, also inside a copied set.
