@@ -473,15 +473,33 @@ fn out_dir(src: &Source, p: &Value, cmd: &str) -> Result<String> {
 
 /// `dir/stem.ext`, or `dir/stem-2.ext`, … when taken.
 fn unique_path(dir: &str, stem: &str, ext: &str) -> Result<PathBuf> {
+    unique_path_group(dir, stem, &[ext])
+}
+
+/// [`unique_path`] for a file with sidecars: `dir/stem.ext` with `dir/stem.<sidecar>` for each of `exts[1..]`, or the
+/// first `stem-N` at which none of the names `exts` gives is taken, so a sidecar is named for the file it goes with
+/// (FX-235). `exts[0]` is the file's own; the path returned is that file's.
+fn unique_path_group(dir: &str, stem: &str, exts: &[&str]) -> Result<PathBuf> {
+    unique_path_below(dir, stem, exts, lcc_catalog::safe_file::NUMBERED_NAME_TRIES)
+}
+
+/// [`unique_path_group`] trying the numbers below `below` only.
+fn unique_path_below(dir: &str, stem: &str, exts: &[&str], below: u32) -> Result<PathBuf> {
+    use lcc_catalog::safe_file::{first_free_numbered_below, split_extension};
     let d = Path::new(dir);
-    for i in 1..10_000u32 {
-        let name = if i == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{i}.{ext}") };
-        let p = d.join(name);
-        if !p.exists() {
-            return Ok(p);
-        }
+    let first = exts.first().copied().unwrap_or_default();
+    // whether the file `name` (`stem.first`, `stem-N.first`) or a sidecar named for it is there
+    let taken = |name: &str| {
+        let sidecar_stem = split_extension(name).0;
+        d.join(name).exists() || exts.iter().skip(1).any(|x| d.join(format!("{sidecar_stem}.{x}")).exists())
+    };
+    let plain = format!("{stem}.{first}");
+    if !taken(&plain) {
+        return Ok(d.join(plain));
     }
-    Err(bad("photo.editIn", format!("no free file name for {stem}.{ext} in {dir}")))
+    first_free_numbered_below(stem, Some(first), 2, below, |n| !taken(n))
+        .map(|n| d.join(n))
+        .ok_or_else(|| bad("photo.editIn", format!("no free file name for {stem}.{first} in {dir}")))
 }
 
 /// The file name stem (no extension) of the copy an editor gets of `ph`, from the naming template:
@@ -876,15 +894,15 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
                     dest
                 }
                 Format::Exr => {
-                    let dest = unique_path(&dir, &stem, "exr")?;
+                    // (the sidecar's name is reserved with the file's: the link goes with the file it is named for)
+                    let dest = unique_path_group(&dir, &stem, &["exr", "xmp"])?;
                     let bytes = exr_copy(s, id, pr.bit_depth, C)?;
                     write_durable(&dest, &bytes, C)?;
                     // EXR carries no metadata packet: the linked XMP goes to a sidecar beside it
                     if let Some(x) = linked_xmp(s, id, &dest.to_string_lossy())
                         && !x.is_empty()
                     {
-                        let side = unique_path(&dir, &stem, "xmp")?;
-                        write_durable(&side, x.as_bytes(), C)?;
+                        write_durable(&dest.with_extension("xmp"), x.as_bytes(), C)?;
                     }
                     dest
                 }
@@ -1188,6 +1206,39 @@ pub(super) fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy takes the first free `stem-N`, and a file with a sidecar takes a number at which neither the file's name
+    /// nor its sidecar's is taken: the sidecar is named for its file, never for an older one (FX-235).
+    #[test]
+    fn a_copy_takes_the_first_free_number_and_a_sidecar_goes_with_its_file() {
+        let d = std::env::temp_dir().join(format!("lcc-editin-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let dir = d.to_string_lossy().to_string();
+        let put = |n: &str| std::fs::write(d.join(n), b"x").unwrap();
+        assert_eq!(unique_path(&dir, "lake-Edit", "tif").unwrap(), d.join("lake-Edit.tif"));
+        put("lake-Edit.tif");
+        put("lake-Edit-3.tif");
+        assert_eq!(unique_path(&dir, "lake-Edit", "tif").unwrap(), d.join("lake-Edit-2.tif"));
+        // an OpenEXR copy and its XMP: the sidecar name taken (by another file) moves the pair to the next number
+        assert_eq!(unique_path_group(&dir, "lake-Edit", &["exr", "xmp"]).unwrap(), d.join("lake-Edit.exr"));
+        put("lake-Edit.xmp");
+        assert_eq!(unique_path_group(&dir, "lake-Edit", &["exr", "xmp"]).unwrap(), d.join("lake-Edit-2.exr"));
+        put("lake-Edit-2.xmp");
+        assert_eq!(unique_path_group(&dir, "lake-Edit", &["exr", "xmp"]).unwrap(), d.join("lake-Edit-3.exr"));
+        // …and the file's name taken with the sidecar's free: the pair still moves on together
+        put("lake-Edit-3.exr");
+        assert_eq!(unique_path_group(&dir, "lake-Edit", &["exr", "xmp"]).unwrap(), d.join("lake-Edit-4.exr"));
+        // the bound: below / at / above the last number tried
+        put("lake-Edit-2.tif");
+        put("lake-Edit-4.tif");
+        put("lake-Edit-5.tif");
+        assert_eq!(unique_path_below(&dir, "lake-Edit", &["tif"], 7).unwrap(), d.join("lake-Edit-6.tif"));
+        put("lake-Edit-6.tif");
+        assert!(unique_path_below(&dir, "lake-Edit", &["tif"], 7).is_err(), "every number below the bound is taken");
+        assert!(unique_path_below(&dir, "lake-Edit", &["tif"], 8).is_ok(), "one more number to try");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn command_line_places_the_file_and_the_default_opener_takes_it_without_a_shell() {
