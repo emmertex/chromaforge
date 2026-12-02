@@ -763,13 +763,12 @@ fn linked_tiff(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, d
         // 32-bit float TIFF is linear light (as an editor's float files are): rendered through
         // the float export and encoded with the metadata
         let r = render32(s, id, space, cmd)?;
-        let profile = r.icc.clone().unwrap_or_else(|| lcc_codecs::icc::write_named(crate::export::named_space(space)));
+        let embedded = crate::export::Embedded::new(space, r.icc.clone(), exif, xmp, None);
         let img = lcc_codecs::EncodeImage::new(r.width, r.height, 3, lcc_codecs::Samples::F32(&r.rgb));
-        let em = lcc_codecs::EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: None };
-        return lcc_codecs::encode_tiff(&img, lcc_codecs::TiffCompression::Deflate, &em).map_err(|e| bad(cmd, e.to_string()));
+        return lcc_codecs::encode_tiff(&img, lcc_codecs::TiffCompression::Deflate, &embedded.encode_meta()).map_err(|e| bad(cmd, e.to_string()));
     }
     let r = render16(s, id, space, cmd)?;
-    let profile = r.icc.clone().unwrap_or_else(|| lcc_codecs::icc::write_named(crate::export::named_space(space)));
+    let embedded = crate::export::Embedded::new(space, r.icc.clone(), exif, xmp, None);
     let eight: Vec<u8>;
     let img = if depth == 8 {
         eight = r.rgb.iter().map(|x| ((u32::from(*x) * 255 + 32_767) / 65_535) as u8).collect();
@@ -777,8 +776,7 @@ fn linked_tiff(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, d
     } else {
         lcc_codecs::EncodeImage::new(r.width, r.height, 3, lcc_codecs::Samples::U16(&r.rgb))
     };
-    let em = lcc_codecs::EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: None };
-    lcc_codecs::encode_tiff(&img, lcc_codecs::TiffCompression::Deflate, &em).map_err(|e| bad(cmd, e.to_string()))
+    lcc_codecs::encode_tiff(&img, lcc_codecs::TiffCompression::Deflate, &embedded.encode_meta()).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A PNG of `id` rendered with its edits (8 or 16 bits in `space`), with the export metadata
@@ -789,8 +787,7 @@ fn linked_png(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, de
     let meta = crate::export::export_metadata(&ph, &s.catalog, &crate::export::ExportOptions::default());
     let exif = crate::export::exif_block(meta.as_ref()).map_err(|e| bad(cmd, e))?;
     let xmp = linked_xmp(s, id, seed);
-    let profile = r.icc.clone().unwrap_or_else(|| lcc_codecs::icc::write_named(crate::export::named_space(space)));
-    let em = lcc_codecs::EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: None };
+    let embedded = crate::export::Embedded::new(space, r.icc.clone(), exif, xmp, None);
     let eight: Vec<u8>;
     let img = if depth == 8 {
         eight = r.rgb.iter().map(|x| ((u32::from(*x) * 255 + 32_767) / 65_535) as u8).collect();
@@ -798,7 +795,7 @@ fn linked_png(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, de
     } else {
         lcc_codecs::EncodeImage::new(r.width, r.height, 3, lcc_codecs::Samples::U16(&r.rgb))
     };
-    lcc_codecs::encode_png(&img, &em).map_err(|e| bad(cmd, e.to_string()))
+    lcc_codecs::encode_png(&img, &embedded.encode_meta()).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A scene-linear OpenEXR of `id` with its edits: Rec. 2020 primaries (the pipeline's working

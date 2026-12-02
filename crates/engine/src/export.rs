@@ -1992,10 +1992,8 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
     note_encode();
     let img = finish_8bit(img, o);
     let space = o.effective_space();
-    let profile = icc::write_named(named_space(space));
-    let exif = exif_block(meta)?;
-    let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
-    let meta = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
+    let embedded = Embedded::of_metadata(space, None, meta, o.ppi)?;
+    let meta = embedded.encode_meta();
     // Opaque photo exports need no alpha channel (#1670). Keep real transparency for
     // callers of this encoder, and leave unrelated formats on their existing path.
     let rgb: Option<Vec<u8>> = (o.format.keeps_alpha() && img.data.iter().all(|p| p.last() == Some(&255)))
@@ -2008,7 +2006,7 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
         ExportFormat::Jpeg => {
             // 4:4:4 normally; 4:2:0 when targeting a file size (much smaller at equal visual quality).
             let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
-            let fixed = profile.len() + exif.as_ref().map_or(0, Vec::len) + xmp.as_ref().map_or(0, String::len);
+            let fixed = embedded.len();
             return encode_jpeg_with_limit(o, &img, sub, fixed, &mut |q| encode::encode_jpeg(&e, q, sub, &meta).map_err(|e| e.to_string()));
         }
         ExportFormat::Png => encode::encode_png(&e, &meta),
@@ -2031,6 +2029,47 @@ pub(crate) fn exif_block(meta: Option<&Metadata>) -> Result<Option<Vec<u8>>, Str
     meta.map(lcc_meta::write_exif)
         .transpose()
         .map_err(|e| format!("the photo's Exif metadata could not be written ({e}); export with Metadata set to None to leave it out"))
+}
+
+/// What a file embeds beside its pixels: the colour profile, the Exif block and the XMP packet, and the print
+/// resolution. The one place the three are put together for every encoder of the export and of Edit In, so a rule on
+/// what goes into a file (a strip, a size limit) is written once (FX-237). Owned: [`Embedded::encode_meta`] borrows it
+/// for an encoder, [`Embedded::len`] measures it for a file-size limit.
+pub(crate) struct Embedded {
+    profile: Vec<u8>,
+    exif: Option<Vec<u8>>,
+    xmp: Option<String>,
+    ppi: Option<u16>,
+}
+
+impl Embedded {
+    /// The profile `icc` when the render has one of its own, else the named profile of `space`, with the Exif block
+    /// and XMP packet already built.
+    pub(crate) fn new(space: OutputSpace, icc: Option<Vec<u8>>, exif: Option<Vec<u8>>, xmp: Option<String>, ppi: Option<u16>) -> Self {
+        Self { profile: icc.unwrap_or_else(|| icc::write_named(named_space(space))), exif, xmp, ppi }
+    }
+
+    /// [`Embedded::new`] with the Exif block and XMP packet of `meta` (none of either when `meta` is none); the
+    /// export's error when the Exif block can't be serialised ([`exif_block`]).
+    pub(crate) fn of_metadata(space: OutputSpace, icc: Option<Vec<u8>>, meta: Option<&Metadata>, ppi: u16) -> Result<Self, String> {
+        let exif = exif_block(meta)?;
+        let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
+        Ok(Self::new(space, icc, exif, xmp, Some(ppi)))
+    }
+
+    /// The embedded parts as the codecs take them.
+    pub(crate) fn encode_meta(&self) -> EncodeMeta<'_> {
+        EncodeMeta { icc: Some(&self.profile), exif: self.exif.as_deref(), xmp: self.xmp.as_deref(), ppi: self.ppi }
+    }
+
+    pub(crate) fn xmp(&self) -> Option<&str> {
+        self.xmp.as_deref()
+    }
+
+    /// The bytes of the profile, Exif block and XMP packet: what a file-size limit can't shrink.
+    pub(crate) fn len(&self) -> usize {
+        self.profile.len() + self.exif.as_ref().map_or(0, Vec::len) + self.xmp.as_ref().map_or(0, String::len)
+    }
 }
 
 /// The warning for a file `name` written without metadata the policy included (`meta`), for the formats that can't hold
@@ -2232,10 +2271,8 @@ fn encode_gain_map_file(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: O
                 gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
             drop(sdr_lin);
             lap("gain map: compute", &mut t);
-            let profile = icc::write_named(named_space(space));
-            let exif = exif_block(meta)?;
-            let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
-            let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
+            let embedded = Embedded::of_metadata(space, None, meta, o.ppi)?;
+            let em = embedded.encode_meta();
             let e = EncodeImage::rgba8(&base);
             // AVIF is always sRGB (`effective_space`), so the map measured in the output space fits
             let bytes = match o.format {
@@ -2279,15 +2316,13 @@ fn encode_gain_map_with_quality(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions,
     let (map, gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
     drop(sdr_lin);
     lap("gain map: compute", &mut t);
-    let profile = icc::write_named(named_space(space));
-    let exif = exif_block(meta)?;
-    let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
-    let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
+    let embedded = Embedded::of_metadata(space, None, meta, o.ppi)?;
+    let em = embedded.encode_meta();
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
     // the gain map is encoded once; a file size limit only encodes the primary image again
     let gain_jpeg = gainmap::encode_gain(&map, &gm, o.quality).map_err(|e| e.to_string())?;
     let e = EncodeImage::rgba8(&base);
-    let fixed = gain_jpeg.len() + profile.len() + exif.as_ref().map_or(0, Vec::len) + xmp.as_ref().map_or(0, String::len);
+    let fixed = gain_jpeg.len() + embedded.len();
     let r = encode_jpeg_with_limit(o, &base, sub, fixed, &mut |q| gainmap::encode_with_gain(&e, &gain_jpeg, q, sub, &em).map_err(|e| e.to_string()));
     lap("gain map: JPEG encode", &mut t);
     r
@@ -2385,13 +2420,13 @@ fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOpti
         DeepSamples::U16(_) => a.data.iter().any(|&v| (v.clamp(0.0, 1.0) * 65535.0).round() < 65535.0),
         DeepSamples::F32(_) => a.data.iter().any(|&v| v < 1.0),
     });
-    let profile = match img.samples {
-        DeepSamples::F32(_) => icc::write_matrix_trc(&img.space.rgb_space(), &lcc_codecs::Trc::Linear),
-        DeepSamples::U16(_) => icc::write_named(named_space(img.space)),
+    // float samples are linear light: the matrix profile of the render's primaries; 16-bit ones the named profile
+    let linear = match img.samples {
+        DeepSamples::F32(_) => Some(icc::write_matrix_trc(&img.space.rgb_space(), &lcc_codecs::Trc::Linear)),
+        DeepSamples::U16(_) => None,
     };
-    let exif = exif_block(meta)?;
-    let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
-    let meta = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
+    let embedded = Embedded::of_metadata(img.space, linear, meta, o.ppi)?;
+    let meta = embedded.encode_meta();
     let (w, h) = (img.width as u32, img.height as u32);
     // RGB plus the alpha as a fourth sample
     fn rgba<T: Copy>(v: &[T], a: &Plane, alpha: impl Fn(f32) -> T) -> Vec<T> {
@@ -2422,7 +2457,8 @@ fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOpti
         (ExportFormat::Psd, _) => encode::encode_psd(&e, &meta),
         (ExportFormat::RenderedDng, DeepSamples::F32(v)) => {
             let m = meta_src.cloned().unwrap_or_default();
-            return lcc_raw::write_rendered_dng(img.width, img.height, v, &img.space.rgb_space(), &m, xmp.clone()).map_err(|e| e.to_string());
+            return lcc_raw::write_rendered_dng(img.width, img.height, v, &img.space.rgb_space(), &m, embedded.xmp().map(str::to_string))
+                .map_err(|e| e.to_string());
         }
         (ExportFormat::Exr, DeepSamples::F32(v)) => {
             let primaries = o.exr_primaries.rgb_space();
@@ -6569,6 +6605,91 @@ mod tests {
         // lossy 16-bit encodes too
         let lossy = ExportOptions { jxl_lossless: false, ..o };
         assert!(encode_rendered(&ramp(OutputDepth::U16, OutputSpace::DisplayP3), &lossy, None).is_ok());
+    }
+
+    /// What an export embeds beside the pixels (FX-237): every path that writes a file puts in the colour profile of
+    /// the space it wrote (the named profile of the output space; for float samples the linear matrix profile), the
+    /// EXIF block and the XMP packet of the metadata it was given, and nothing when it was given none.
+    #[test]
+    fn every_encode_path_embeds_the_profile_of_the_space_it_wrote_and_the_metadata_it_was_given() {
+        let meta = Metadata { copyright: Some("Synthetic export test".into()), make: Some("Make".into()), ..Default::default() };
+        let spaces = [OutputSpace::Srgb, OutputSpace::AdobeRgb, OutputSpace::DisplayP3, OutputSpace::ProPhoto, OutputSpace::Rec2020];
+        let named = |s: OutputSpace| icc::write_named(named_space(s));
+        // what a decoder finds in `bytes`: (profile, has EXIF, has XMP)
+        let found = |bytes: &[u8]| {
+            let d = lcc_codecs::decode(bytes, Default::default()).expect("decodes");
+            (d.icc, d.exif.is_some(), d.xmp.is_some())
+        };
+        for space in spaces {
+            for with in [Some(&meta), None] {
+                let want = |profile: Vec<u8>, exif: bool| (Some(profile), exif && with.is_some(), with.is_some());
+                // 8-bit: JPEG and PNG carry EXIF beside the packet (a TIFF's EXIF is its own structure)
+                for format in [ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff] {
+                    let o = ExportOptions { format, color_space: space, bit_depth: Some(8), ..Default::default() };
+                    let bytes = encode_rendered(&ramp(OutputDepth::U8, o.effective_space()), &o, with).unwrap();
+                    let (icc, exif, xmp) = found(&bytes);
+                    let (wicc, wexif, wxmp) = want(named(o.effective_space()), format != ExportFormat::Tiff);
+                    assert!(icc == wicc, "{format:?} 8-bit in {space:?}: the profile");
+                    assert_eq!((exif, xmp), (wexif, wxmp), "{format:?} 8-bit in {space:?}");
+                }
+                // 16-bit: the same named profile
+                for format in [ExportFormat::Png, ExportFormat::Tiff] {
+                    let o = ExportOptions { format, color_space: space, bit_depth: Some(16), ..Default::default() };
+                    let bytes = encode_rendered(&ramp(OutputDepth::U16, o.effective_space()), &o, with).unwrap();
+                    let (icc, exif, xmp) = found(&bytes);
+                    let (wicc, wexif, wxmp) = want(named(o.effective_space()), format != ExportFormat::Tiff);
+                    assert!(icc == wicc, "{format:?} 16-bit in {space:?}: the profile");
+                    assert_eq!((exif, xmp), (wexif, wxmp), "{format:?} 16-bit in {space:?}");
+                }
+                // float TIFF: linear light, so the matrix profile with a linear curve, of the space the render has
+                let o = ExportOptions { format: ExportFormat::Tiff, color_space: space, bit_depth: Some(32), ..Default::default() };
+                let r = ramp(OutputDepth::F32Linear, o.effective_space());
+                let linear = icc::write_matrix_trc(&r.deep.as_ref().unwrap().space.rgb_space(), &lcc_codecs::Trc::Linear);
+                let bytes = encode_rendered(&r, &o, with).unwrap();
+                let (icc, _, xmp) = found(&bytes);
+                assert!(icc == Some(linear), "float TIFF in {space:?}: the profile");
+                assert_eq!(xmp, with.is_some(), "float TIFF in {space:?}");
+                // a gain map JPEG: the base image's space, as the SDR JPEG has it
+                let o = ExportOptions { format: ExportFormat::Jpeg, color_space: space, hdr: true, ..Default::default() };
+                assert!(o.gain_map());
+                let sdr = ramp(OutputDepth::U8, o.effective_space());
+                let hdr = ramp(OutputDepth::F32Hdr, o.effective_space());
+                let bytes = encode_gain_map_jpeg(&sdr.image, hdr.deep.as_ref().unwrap(), &o, with).unwrap();
+                let (icc, exif, xmp) = found(&bytes);
+                let (wicc, wexif, _) = want(named(o.effective_space()), true);
+                // (the XMP is there either way: a gain map file carries its own packet)
+                assert!(icc == wicc, "gain map JPEG in {space:?}: the profile");
+                assert_eq!((exif, xmp), (wexif, true), "gain map JPEG in {space:?}");
+            }
+        }
+        // the pixel density goes into the file the same way: JPEG's JFIF header holds it
+        let o = ExportOptions { format: ExportFormat::Jpeg, ppi: 123, ..Default::default() };
+        let bytes = encode_rendered(&ramp(OutputDepth::U8, OutputSpace::Srgb), &o, None).unwrap();
+        let jfif = bytes.windows(5).position(|w| w == b"JFIF\0").expect("a JFIF header");
+        assert_eq!(u16::from_be_bytes([bytes[jfif + 8], bytes[jfif + 9]]), 123, "x density");
+    }
+
+    /// The embedded parts as the encoders take them, and the bytes a file-size limit can't shrink (FX-237).
+    #[test]
+    fn embedded_parts_are_what_the_encoders_get_and_what_a_size_limit_counts() {
+        let meta = Metadata { copyright: Some("c".into()), ..Default::default() };
+        let named = icc::write_named(named_space(OutputSpace::DisplayP3));
+        // the named profile of the space, the metadata's Exif and XMP, the density
+        let e = Embedded::of_metadata(OutputSpace::DisplayP3, None, Some(&meta), 300).unwrap();
+        let m = e.encode_meta();
+        assert_eq!((m.icc, m.ppi), (Some(named.as_slice()), Some(300)));
+        let (exif, xmp) = (lcc_meta::write_exif(&meta).unwrap(), lcc_meta::write_xmp(&meta, None));
+        assert_eq!((m.exif, m.xmp), (Some(exif.as_slice()), Some(xmp.as_str())));
+        assert_eq!(e.len(), named.len() + exif.len() + xmp.len());
+        assert_eq!(e.xmp(), Some(xmp.as_str()));
+        // no metadata: the profile alone; a render's own profile replaces the named one; given parts are kept as they are
+        let e = Embedded::of_metadata(OutputSpace::Srgb, Some(vec![1, 2, 3]), None, 240).unwrap();
+        let m = e.encode_meta();
+        assert_eq!((m.icc, m.exif, m.xmp, e.len()), (Some([1u8, 2, 3].as_slice()), None, None, 3));
+        let e = Embedded::new(OutputSpace::Srgb, None, Some(vec![9]), Some("<x/>".into()), None);
+        let m = e.encode_meta();
+        assert_eq!((m.exif, m.xmp, m.ppi), (Some([9u8].as_slice()), Some("<x/>"), None));
+        assert_eq!(e.len(), icc::write_named(named_space(OutputSpace::Srgb)).len() + 1 + 4);
     }
 
     #[test]
