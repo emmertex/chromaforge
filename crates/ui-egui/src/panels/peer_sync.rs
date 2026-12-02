@@ -6,8 +6,8 @@
 //!
 //! [`pump`] runs every frame, Settings open or not: it starts the service once when devices are
 //! paired, keeps the status known (slowly while the tab is closed) and runs `sync.tick` once a
-//! second while sync runs. [`dialogs`] asks how to share a collection created while the catalog
-//! syncs, and [`waiting`] counts what needs an answer (the top bar's cloud shows it).
+//! second while sync runs (every 0.15 s while an exchange is going). [`dialogs`] asks how to share a
+//! collection created while the catalog syncs, and [`waiting`] counts what needs an answer (the top bar's cloud shows it).
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
@@ -31,6 +31,12 @@ const POLL_EVERY: f64 = 0.4;
 const POLL_CLOSED: f64 = 2.0;
 /// How often `sync.tick` runs while sync is running (seconds).
 const TICK_EVERY: f64 = 1.0;
+/// How often it runs while an exchange is going: each round waits for the next tick of both apps,
+/// so a long exchange would otherwise crawl (seconds).
+const TICK_BUSY: f64 = 0.15;
+/// How long after a tick that answered an exchange (or started one) the fast ticks go on, to carry
+/// the exchange over the rounds where this app has no job to answer (seconds).
+const BUSY_FOR: f64 = 2.0;
 /// After this long looking with nothing found, the tab says what to check (seconds).
 const HINT_AFTER: f64 = 10.0;
 
@@ -60,6 +66,8 @@ pub struct PeerSyncUi {
     errors: BTreeMap<String, String>,
     /// When `sync.tick` last ran.
     ticked: f64,
+    /// Until when ticks run at [`TICK_BUSY`]: an exchange is going.
+    busy_until: f64,
     setup: Option<Setup>,
     /// A paired device waiting for "Remove?" to be confirmed.
     confirm_remove: Option<String>,
@@ -132,15 +140,28 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
             app.peer_sync.status = v;
         }
     }
-    if running(&app.peer_sync.status) && now - app.peer_sync.ticked >= TICK_EVERY {
+    let every = if exchanging(&app.peer_sync.status) || now < app.peer_sync.busy_until { TICK_BUSY } else { TICK_EVERY };
+    if running(&app.peer_sync.status) && now - app.peer_sync.ticked >= every {
         app.peer_sync.ticked = now;
-        if let Err(e) = app.session.execute("sync.tick", &json!({})) {
-            log::info!("sync tick: {e}");
+        match app.session.execute("sync.tick", &json!({})) {
+            // (the tick says whether it answered an exchange's jobs or started one: no status call needed)
+            Ok(v) => {
+                if v.get("jobs").and_then(Value::as_u64).unwrap_or(0) + v.get("started").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                    app.peer_sync.busy_until = now + BUSY_FOR;
+                }
+            }
+            Err(e) => log::info!("sync tick: {e}"),
         }
     }
     if running(&app.peer_sync.status) {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(TICK_EVERY));
+        let next = if exchanging(&app.peer_sync.status) || now < app.peer_sync.busy_until { TICK_BUSY } else { TICK_EVERY };
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(next));
     }
+}
+
+/// Whether the last status shows an exchange with some device running.
+fn exchanging(status: &Value) -> bool {
+    status.get("links").and_then(Value::as_object).is_some_and(|l| l.values().any(|d| d.get("running").and_then(Value::as_bool) == Some(true)))
 }
 
 /// Whether the open catalog syncs with other devices (as last known; [`pump`] keeps it fresh).
@@ -960,5 +981,18 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
     // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fast tick follows the status's own word that an exchange runs, and idle stays slow.
+    #[test]
+    fn an_exchange_in_the_status_is_seen_and_an_idle_one_is_not() {
+        assert!(!exchanging(&json!({"running": true})));
+        assert!(!exchanging(&json!({"running": true, "links": {"d1": {"running": false}, "d2": {}}})));
+        assert!(exchanging(&json!({"running": true, "links": {"d1": {"running": false}, "d2": {"running": true}}})));
     }
 }
