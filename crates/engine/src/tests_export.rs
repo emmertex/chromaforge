@@ -427,6 +427,37 @@ fn library_with_jpeg(tag: &str) -> (Session, lcc_catalog::PhotoId, lcc_testkit::
     (s, id, dir, src, bytes)
 }
 
+/// A library of `n` small JPEG files named `IMG_1.jpg` … `IMG_<n>.jpg`, imported in that order: the session (which
+/// decodes through its file loader) and the photos' ids in file order.
+pub(crate) fn library_of_jpegs(tag: &str, n: usize) -> (Session, Vec<lcc_catalog::PhotoId>, lcc_testkit::TempDir) {
+    let dir = temp_dir(tag);
+    let paths: Vec<String> = (1..=n)
+        .map(|i| {
+            // (each file differs: the import skips a file it already has)
+            let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8, (y * 7) as u8, (40 * i) as u8, 255]);
+            let bytes = crate::export::encode_image(&img, &ExportOptions::default()).unwrap();
+            let path = dir.join(format!("IMG_{i}.jpg"));
+            std::fs::write(&path, &bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids = (1..=n).map(|i| s.catalog.photos().find(|p| p.file_name == format!("IMG_{i}.jpg")).map(|p| p.id).expect("imported")).collect();
+    (s, ids, dir)
+}
+
+/// From now on the session's decoder panics on the file named `file` (a decoder bug), and `seen(held)` is called with the
+/// bytes the export memory gate holds each time any file is decoded.
+pub(crate) fn decoder_panics_on(s: &mut Session, file: &'static str, seen: impl Fn(usize) + Send + Sync + 'static) {
+    let inner = s.media.file_loader.clone().expect("a session with file hooks");
+    s.media.file_loader = Some(std::sync::Arc::new(move |path: &str, edge, options| {
+        seen(crate::memory::export_gate().usage().0);
+        assert!(!path.ends_with(file), "decoder bug");
+        inner(path, edge, options)
+    }));
+}
+
 /// An Original export of a large file stops within the file when the export is cancelled, rather
 /// than reading all of it first (a movie may be gigabytes).
 #[test]
