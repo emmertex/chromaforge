@@ -223,11 +223,12 @@ pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
         cmd!(query "export.contactSheet", "Export Contact Sheet PDF", [], None,
-            "{path, ids?: photo ids (default selection), paper?: a4|letter, landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes}; replaces an existing output, never an original",
+            "{path, ids?: photo ids (default selection), paper?: a4|letter, landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes}; replaces an existing output, never an original; one activity row (✕ stops it between photos, and then no file is written); refused while another export is running",
             always, |s, p| {
                 let path = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad("export.contactSheet", "missing path"))?;
                 s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
-                let doc = crate::contact_sheet::prepare(s, p).and_then(|work| work.run(&mut |_, _| true)).map_err(|e| bad("export.contactSheet", e))?;
+                crate::export::ensure_none_running(&s.activity).map_err(|e| bad("export.contactSheet", e))?;
+                let doc = crate::contact_sheet::prepare(s, p).and_then(|work| work.run_with_row(&s.activity)).map_err(|e| bad("export.contactSheet", e))?;
                 s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
                 crate::export::write_file(path, &doc.bytes).map_err(|e| bad("export.contactSheet", e))?;
                 Ok(json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()}))
@@ -281,7 +282,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export with Several Presets",
         [],
         None,
-        "{presetIds: [export preset names, 1..32, distinct], ids?: photo ids (default: the selection), dir?: one folder for every preset (default: each preset's own), fallbackDir?: the folder for the presets that name none (the others keep theirs), pluginDestination?: {plugin, destination, args?}: a plug-in export destination that gets every file of every preset} → {presets: [{preset, files}], photos, decodes, written, cancelled, plugins?: [{plugin, destination?, ok | error}] (the enabled export hooks, then the destination)}; photo by photo, each decoded once and rendered with every preset; one activity row (✕ stops it between steps, the files written stay); afterwards the photos are marked exported and become Previous Export, and the plug-in export hooks run (not Export with Previous: a run has no single set of options to repeat); every argument is checked before anything is written; no file of the run replaces another of the run (names compared ignoring case and Unicode form); a preset that adds to Apple Photos is refused",
+        "{presetIds: [export preset names, 1..32, distinct], ids?: photo ids (default: the selection), dir?: one folder for every preset (default: each preset's own), fallbackDir?: the folder for the presets that name none (the others keep theirs), pluginDestination?: {plugin, destination, args?}: a plug-in export destination that gets every file of every preset} → {presets: [{preset, files}], photos, decodes, written, cancelled, plugins?: [{plugin, destination?, ok | error}] (the enabled export hooks, then the destination)}; photo by photo, each decoded once and rendered with every preset; one activity row (✕ stops it between steps, the files written stay); refused while another export is running; afterwards the photos are marked exported and become Previous Export, and the plug-in export hooks run (not Export with Previous: a run has no single set of options to repeat); every argument is checked before anything is written; no file of the run replaces another of the run (names compared ignoring case and Unicode form); a preset that adds to Apple Photos is refused",
         always,
         |s, p| crate::run_presets::run_command(s, p).map_err(|e| bad("export.runPresets", e))
     ));
