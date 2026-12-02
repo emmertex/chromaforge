@@ -260,3 +260,54 @@ fn here_with_regular_trip() -> Catalog {
     album(&mut c, "Trip", &[]);
     c
 }
+
+/// `other` with `edit` applied to its snapshot JSON (what the ops can't store: a damaged catalog).
+fn damaged(other: &Catalog, edit: impl FnOnce(&mut serde_json::Value)) -> Catalog {
+    let mut v: serde_json::Value = serde_json::from_str(&other.to_snapshot()).unwrap();
+    edit(&mut v);
+    Catalog::from_snapshot(&v.to_string()).unwrap()
+}
+
+#[test]
+fn a_smart_collection_tests_a_collection_both_catalogs_have_as_this_library_names_it() {
+    // "Trip" is here already (found by name and place, not created): the other's smart collection tests that one
+    let (mut other, trip, _) = other_with_trip();
+    smart(&mut other, "InTrip", rules(json!({"match": "all", "rules": [{"field": "album", "op": "is", "value": trip.0}]})));
+    let mut here = here();
+    let mine = album(&mut here, "Trip", &[]);
+    assert_ne!(mine, trip, "setup: the ids differ");
+    import(&mut here, &other);
+    assert_eq!(named(&here, "InTrip").smart.unwrap().albums_tested(), [mine]);
+    assert_eq!(here.albums().filter(|a| a.name == "Trip").count(), 1, "no second Trip");
+}
+
+#[test]
+fn a_damaged_custom_order_lists_each_member_once() {
+    // an order that names a photo twice and a photo that is not a member (the ops normalise these away, so the
+    // damaged catalog is made from its snapshot)
+    let (mut other, trip, [a, b, c]) = other_with_trip();
+    let d = photo(&mut other, "d.jpg", 4);
+    let other = damaged(&other, |v| v["albums"][trip.0.to_string()]["photo_order"] = json!([c.0, c.0, a.0, d.0, b.0, 404]));
+    let mut here = here();
+    let plan = import(&mut here, &other);
+    assert_eq!(file_names(&here, &named(&here, "Trip").photo_order), ["c.jpg", "a.jpg", "b.jpg"]);
+    assert_eq!(plan.dropped.order_photos, 3, "the repeat, the non-member and the photo that is in no catalog");
+}
+
+#[test]
+fn photos_a_collection_lists_that_are_in_no_catalog_are_counted() {
+    let (mut other, trip, [a, b, c]) = other_with_trip();
+    let extra = album(&mut other, "Extra", &[a]);
+    let other = damaged(&other, |v| {
+        v["albums"][trip.0.to_string()]["photos"] = json!([a.0, b.0, c.0, 404]);
+        v["albums"][trip.0.to_string()]["cover"] = json!(405);
+        v["albums"][extra.0.to_string()]["photos"] = json!([a.0, 406]);
+    });
+    // "Extra" is here already: its dangling entry is left out too, and counted
+    let mut here = here();
+    album(&mut here, "Extra", &[]);
+    let plan = import(&mut here, &other);
+    assert_eq!(file_names(&here, &named(&here, "Trip").photos), ["a.jpg", "b.jpg", "c.jpg"]);
+    assert_eq!(named(&here, "Trip").cover, None);
+    assert_eq!(plan.dropped.album_photos, 3, "one photo and one cover of the new collection, one photo of the one both have");
+}

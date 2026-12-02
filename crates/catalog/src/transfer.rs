@@ -320,6 +320,9 @@ pub struct ImportPlan {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportDropped {
+    /// Entries of a collection's list of photos (and covers) that name no photo, in new collections and in the ones both
+    /// catalogs have.
+    pub album_photos: usize,
     /// Custom Order entries that name no photo of the collection.
     pub order_photos: usize,
     /// Photos named by a smart collection's list of photos.
@@ -410,7 +413,12 @@ pub fn plan_import(cat: &Catalog, other: &Catalog) -> ImportPlan {
                 plan.new_albums.push(name);
                 remap_album(a.clone(), &lookup, &mut plan.dropped);
             }
-            Some(h) if !h.is_smart() && !a.is_smart() && !a.photos.is_empty() => plan.extended_albums.push(name),
+            Some(h) if !h.folder && !h.is_smart() && !a.is_smart() => {
+                plan.dropped.album_photos += a.photos.iter().filter(|p| photo_of(**p).is_none()).count();
+                if !a.photos.is_empty() {
+                    plan.extended_albums.push(name);
+                }
+            }
             Some(_) => {}
         }
     }
@@ -440,8 +448,10 @@ struct Lookup<'a> {
 ///   rule editor shows as "choose a collection"; what such a rule then matches is the rule engine's to say);
 /// - the photos of a saved layout (an empty slot where the photo is in no catalog; a layout that can't be read goes).
 fn remap_album(mut a: Album, to: &Lookup<'_>, dropped: &mut ImportDropped) -> Album {
+    let listed = a.photos.len() + usize::from(a.cover.is_some());
     a.photos = a.photos.iter().filter_map(|p| (to.photo)(*p)).collect();
     a.cover = a.cover.and_then(|c| (to.photo)(c));
+    dropped.album_photos += listed.saturating_sub(a.photos.len() + usize::from(a.cover.is_some()));
     a.quick = false;
     let members: HashSet<PhotoId> = a.photos.iter().copied().collect();
     let mut seen: HashSet<PhotoId> = HashSet::with_capacity(a.photo_order.len());
@@ -674,6 +684,7 @@ impl ImportPlan {
                         let have: HashSet<PhotoId> = h.photos.iter().copied().collect();
                         let mut all = h.photos.clone();
                         all.extend(a.photos.iter().filter_map(|p| map.get(p).copied()).filter(|p| !have.contains(p)));
+                        dropped.album_photos += a.photos.iter().filter(|p| !map.contains_key(p)).count();
                         if all.len() != h.photos.len() {
                             ops.push(Op::SetAlbumPhotos { id: h.id, photos: all });
                         }
