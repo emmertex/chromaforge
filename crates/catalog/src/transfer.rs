@@ -258,10 +258,11 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         let mut db = CatalogDb::open(&db_path)?;
         let (mut cat, seq, unreadable) = db.load()?;
         drop(db);
-        // (as when the library itself opens: what a damaged store holds inconsistently would fail the import's batch. In full
-        // even when records were unreadable: nothing is written back to this store, and a record that wasn't read can't be
-        // imported, so a stack or folder that named one is only as complete as what can be brought across.)
-        for r in cat.repair() {
+        // (the copy read here is only imported from, nothing is written back to the store, and what a damaged store holds
+        // inconsistently (a photo in two stacks, a folder loop) would fail the import's batch: it is put right in memory,
+        // without trimming any photo's History. A record that wasn't read can't be imported, so a stack or folder that named
+        // one is only as complete as what can be brought across.)
+        for r in cat.repair_structure() {
             log::warn!("{}: {r}", dir.display());
         }
         let mut report = ReadReport { unreadable_records: unreadable, ..Default::default() };
@@ -347,6 +348,9 @@ pub struct ImportDropped {
     /// Entries of a collection's list of photos (and covers) that name no photo, in new collections and in the ones both
     /// catalogs have.
     pub album_photos: usize,
+    /// Photos of the other catalog's regular collection whose place here is a smart collection or a folder, which hold
+    /// no photos of their own: they come in with the rest of the import, not into that collection.
+    pub membership: usize,
     /// Custom Order entries that name no photo of the collection.
     pub order_photos: usize,
     /// Photos named by a smart collection's list of photos.
@@ -443,6 +447,8 @@ pub fn plan_import(cat: &Catalog, other: &Catalog) -> ImportPlan {
                     plan.extended_albums.push(name);
                 }
             }
+            // a regular collection whose place here holds no photos of its own (a smart collection, a folder)
+            Some(_) if !a.is_smart() => plan.dropped.membership += a.photos.iter().filter(|p| photo_of(**p).is_some()).count(),
             Some(_) => {}
         }
     }
@@ -712,6 +718,8 @@ impl ImportPlan {
                         if all.len() != h.photos.len() {
                             ops.push(Op::SetAlbumPhotos { id: h.id, photos: all });
                         }
+                    } else if !a.is_smart() {
+                        dropped.membership += a.photos.iter().filter(|p| map.contains_key(p)).count();
                     }
                 }
                 Place::New(id, parent) => {

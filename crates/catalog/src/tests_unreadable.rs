@@ -186,80 +186,151 @@ fn damage_key(dir: &Path, table: redb::TableDefinition<u64, &[u8]>, key: u64) {
     w.commit().unwrap();
 }
 
-/// A record the load could not read is not a record that is gone: the repair that runs on opening must not take the
-/// stack it belonged to, or the folder it was, for damaged, or the next save would delete them for good (the record
-/// stays in the store, the grouping would not). The report says the repair was partial.
-#[test]
-fn the_repair_on_opening_keeps_what_an_unreadable_record_belongs_to() {
-    let s = library("unreadable-repair", 6);
-    // a folder with an album in it, saved with the rest
-    let (folder, child) = {
-        let (mut j, mut c, _) = open(s.path());
-        let (f, a) = (c.alloc_album_id(), c.alloc_album_id());
-        let folder = Album { folder: true, ..Album::new(f, "Folder") };
-        let child = Album { parent: Some(f), ..Album::new(a, "Inside") };
-        for album in [folder, child] {
-            c.apply(Op::AddAlbum { album }).unwrap();
-        }
-        j.append(&[]).unwrap();
-        j.snapshot(&c).unwrap();
-        (f, a)
-    };
-    let (stack_id, member) = {
-        let (_, c, _) = open(s.path());
-        let st = c.stacks().next().expect("the library has a stack").clone();
-        (st.id, st.photos[1])
-    };
-    damage_key(s.path(), PHOTOS, member.0);
-    damage_key(s.path(), COLLECTIONS, folder.0);
-    let stacks_before = stored(s.path(), STACKS, stack_id.0).expect("the stack is stored");
-    let child_before = stored(s.path(), COLLECTIONS, child.0).expect("the album is stored");
+const META: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
 
-    let (mut j, mut c, r) = open(s.path());
-    assert_eq!(r.unreadable, 2, "{r:?}");
-    assert!(r.repair_partial, "the report says the repair was partial: {r:?}");
-    assert!(r.repaired.iter().all(|m| !m.contains("stack") && !m.contains("moved to the top level")), "{:?}", r.repaired);
-    assert_eq!(c.stack_of(c.stacks().next().unwrap().photos[0]).map(|s| s.photos.len()), Some(2), "the stack keeps its members");
-    assert_eq!(c.album(child).unwrap().parent, Some(folder), "the album keeps its folder");
-    // an ordinary edit and save, then again after reopening
+/// Open, make an edit, save and reopen: the edit is written and what the unreadable record belongs to is not touched.
+fn edit_save_reopen(dir: &Path) -> (LoadReport, LoadReport) {
+    let (mut j, mut c, first) = open(dir);
     let id = c.photos().next().unwrap().id;
     let op = Op::SetRating { id, rating: 3 };
     c.apply(op.clone()).unwrap();
     j.append(&[op]).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
-    assert_eq!(stored(s.path(), STACKS, stack_id.0), Some(stacks_before), "the stack record is still stored, unchanged");
-    assert_eq!(stored(s.path(), COLLECTIONS, child.0), Some(child_before), "the album record is still stored, unchanged");
-    assert_eq!(stored(s.path(), PHOTOS, member.0).as_deref(), Some(DAMAGED));
-    let (_, c, r) = open(s.path());
-    assert_eq!(c.album(child).unwrap().parent, Some(folder));
-    assert!(r.repair_partial);
-    // a store the load read whole is repaired in full, as before
-    let whole = library("unreadable-repair-whole", 6);
-    let (_, _, r) = open(whole.path());
-    assert!(!r.repair_partial);
+    let (_, _, second) = open(dir);
+    (first, second)
 }
 
-/// What does not depend on the unreadable records is still repaired in a partial repair: counters and a folder loop.
+/// A record the load could not read is not a record that is gone: the open prunes, cuts and renumbers nothing, so the
+/// stack a photo belonged to (one unreadable member), or the folder an album sits in (one unreadable folder), is exactly as
+/// stored after an edit, a save and a reopen. One record is enough: the commonest case of damage.
 #[test]
-fn a_partial_repair_still_does_what_the_unreadable_records_cannot_change() {
-    let mut c = Catalog::new();
-    let folder = |id: u64, parent: u64| Album { folder: true, parent: Some(AlbumId(parent)), ..Album::new(AlbumId(id), "F") };
-    let mut v: serde_json::Value = serde_json::from_str(&c.to_snapshot()).unwrap();
-    v["albums"] = serde_json::json!({
-        "10": serde_json::to_value(folder(10, 11)).unwrap(),
-        "11": serde_json::to_value(folder(11, 10)).unwrap(),
-        "12": serde_json::to_value(folder(12, 404)).unwrap(),
-    });
-    v["next_album"] = serde_json::json!(1);
-    c = serde_json::from_value(v).unwrap();
-    let changed = c.repair_keeping_unread();
-    assert_eq!(c.album(AlbumId(10)).unwrap().parent, None, "a loop among folders that were read is cut: {changed:?}");
-    assert_eq!(c.album(AlbumId(11)).unwrap().parent, None);
-    assert_eq!(c.album(AlbumId(12)).unwrap().parent, Some(AlbumId(404)), "a folder that isn't there may be one that wasn't read");
-    assert!(c.alloc_album_id().0 > 12, "the counters are moved past the ids in use");
+fn one_unreadable_record_leaves_the_stack_and_the_folder_it_belonged_to_alone() {
+    // an unreadable stack member
+    let s = library("unreadable-stack-member", 6);
+    let (stack, member) = {
+        let (_, c, _) = open(s.path());
+        let st = c.stacks().next().expect("the library has a stack").clone();
+        (st.id, st.photos[1])
+    };
+    let before = stored(s.path(), STACKS, stack.0).expect("the stack is stored");
+    damage_key(s.path(), PHOTOS, member.0);
+    let (first, second) = edit_save_reopen(s.path());
+    assert_eq!((first.unreadable, second.unreadable), (1, 1));
+    assert_eq!(stored(s.path(), STACKS, stack.0), Some(before), "the stack record is as it was");
+    assert_eq!(stored(s.path(), PHOTOS, member.0).as_deref(), Some(DAMAGED));
+
+    // an unreadable folder with an album in it
+    let s = library("unreadable-folder", 6);
+    let (folder, child) = {
+        let (mut j, mut c, _) = open(s.path());
+        let (f, a) = (c.alloc_album_id(), c.alloc_album_id());
+        for album in [Album { folder: true, ..Album::new(f, "Folder") }, Album { parent: Some(f), ..Album::new(a, "Inside") }] {
+            c.apply(Op::AddAlbum { album }).unwrap();
+        }
+        j.snapshot(&c).unwrap();
+        (f, a)
+    };
+    let before = stored(s.path(), COLLECTIONS, child.0).expect("the album is stored");
+    damage_key(s.path(), COLLECTIONS, folder.0);
+    let (first, _) = edit_save_reopen(s.path());
+    assert_eq!(first.unreadable, 1);
+    assert_eq!(stored(s.path(), COLLECTIONS, child.0), Some(before), "the album record is as it was, still inside its folder");
+    assert_eq!(stored(s.path(), COLLECTIONS, folder.0).as_deref(), Some(DAMAGED));
+    let (_, c, _) = open(s.path());
+    assert_eq!(c.album(child).unwrap().parent, Some(folder));
 }
 
+/// The head record's id counters can lag behind the store (damage to it, or a store a foreign writer touched). An id
+/// that belongs to a record the load could not read is still in use: the counters are lifted past every key of the
+/// photos, collections and stacks tables, so the next ids are new and the next save doesn't write over those records.
+#[test]
+fn the_counters_lie_past_the_ids_of_records_that_could_not_be_read() {
+    let s = library("unreadable-counters", 6);
+    let (photo, album, stack) = (damage(s.path(), PHOTOS), damage(s.path(), COLLECTIONS), damage(s.path(), STACKS));
+    // a head record whose counters are behind everything
+    {
+        let db = redb::Database::open(s.path().join(DB_FILE)).unwrap();
+        let w = db.begin_write().unwrap();
+        {
+            let mut t = w.open_table(META).unwrap();
+            let head: serde_json::Value = serde_json::from_slice(t.get("head").unwrap().unwrap().value()).unwrap();
+            let mut head = head;
+            for k in ["next_photo", "next_album", "next_stack"] {
+                head[k] = serde_json::json!(1);
+            }
+            t.insert("head", serde_json::to_vec(&head).unwrap().as_slice()).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let (mut j, mut c, r) = open(s.path());
+    assert_eq!(r.unreadable, 3, "{r:?}");
+    assert!(r.damage_found.iter().any(|n| n.kind == crate::RepairKind::Counters), "{:?}", r.damage_found);
+    let (p, a, st) = (c.alloc_photo_id(), c.alloc_album_id(), c.alloc_stack_id());
+    assert!(
+        p.0 > photo && a.0 > album && st.0 > stack,
+        "new ids ({}, {}, {}) are past the unreadable records ({photo}, {album}, {stack})",
+        p.0,
+        a.0,
+        st.0
+    );
+    let ids: Vec<PhotoId> = c.photos().map(|p| p.id).take(2).collect();
+    let mut ops = vec![
+        Op::AddPhoto { photo: Box::new(Photo::new(p, Source::File { path: "/new.jpg".into() }, "new.jpg", "JPEG", 4, 3, "2026-01-01")) },
+        Op::AddAlbum { album: Album::new(a, "New") },
+    ];
+    ops.push(Op::AddStack { stack: Stack { id: st, photos: ids, collapsed: false } });
+    for op in &ops {
+        c.apply(op.clone()).unwrap();
+    }
+    j.append(&ops).unwrap();
+    j.snapshot(&c).unwrap();
+    drop(j);
+    for (table, key) in [(PHOTOS, photo), (COLLECTIONS, album), (STACKS, stack)] {
+        assert_eq!(stored(s.path(), table, key).as_deref(), Some(DAMAGED), "the unreadable record {key} is kept as it was");
+    }
+}
+
+/// A collection or stack filed under a key that is not its own id is left in the store, counted, and never put over the
+/// record of its real key (the later key used to win silently).
+#[test]
+fn a_misfiled_record_never_replaces_the_record_of_its_real_key() {
+    let s = library("misfiled", 6);
+    let (album, stack) = {
+        let (_, c, _) = open(s.path());
+        (c.albums().next().unwrap().id, c.stacks().next().unwrap().id)
+    };
+    for (table, real) in [(COLLECTIONS, album.0), (STACKS, stack.0)] {
+        let db = redb::Database::open(s.path().join(DB_FILE)).unwrap();
+        let w = db.begin_write().unwrap();
+        {
+            let mut t = w.open_table(table).unwrap();
+            let mut rec: serde_json::Value = serde_json::from_slice(t.get(real).unwrap().unwrap().value()).unwrap();
+            if let Some(name) = rec.get_mut("name") {
+                *name = serde_json::json!("Impostor");
+            } else {
+                rec["photos"] = serde_json::json!([]);
+            }
+            t.insert(real + 8, serde_json::to_vec(&rec).unwrap().as_slice()).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let real_album = stored(s.path(), COLLECTIONS, album.0).unwrap();
+    let real_stack = stored(s.path(), STACKS, stack.0).unwrap();
+    let (mut j, mut c, r) = open(s.path());
+    assert_eq!((r.misfiled, r.unreadable), (2, 2), "{r:?}");
+    assert_eq!(c.album(album).unwrap().name, "Best", "the album of its real key is the one loaded");
+    assert_eq!(c.stack(stack).unwrap().photos.len(), 2);
+    assert!(c.albums().count() == 1 && c.stacks().count() == 1, "the misfiled records are not loaded");
+    let op = Op::RenameAlbum { id: album, name: "Renamed".into() };
+    c.apply(op.clone()).unwrap();
+    j.append(&[op]).unwrap();
+    j.snapshot(&c).unwrap();
+    drop(j);
+    assert_ne!(stored(s.path(), COLLECTIONS, album.0), Some(real_album), "the real album was renamed");
+    assert!(String::from_utf8_lossy(&stored(s.path(), COLLECTIONS, album.0 + 8).unwrap()).contains("Impostor"), "the misfiled record is kept");
+    assert_eq!(stored(s.path(), STACKS, stack.0), Some(real_stack));
+}
 /// What reading another native catalog could not read is kept in the report, next to the LightCraft counters: an import
 /// from a store with unreadable records brings less, and says so.
 #[test]

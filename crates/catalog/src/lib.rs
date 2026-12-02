@@ -1728,68 +1728,78 @@ impl Catalog {
     /// [`HISTORY_LIMIT`] History steps. Returns what was changed (nothing, for a catalog this build
     /// wrote).
     pub fn repair(&mut self) -> Vec<String> {
-        self.repair_inner(false)
+        self.repair_inner(true).into_iter().map(|n| n.message).collect()
     }
 
-    /// [`Catalog::repair`] for a catalog loaded from a store that holds records the load could not read (they are kept
-    /// there, and nothing may delete them): what such a record might be the other end of is left as it is, since "not
-    /// read" is not "not there". Stacks keep their members and are not removed, and an album whose folder is missing
-    /// keeps its folder link; the rest of the repair (ids filed under another id, counters, History, a folder that is
-    /// not a folder, loops among the folders that were read) is independent of them and is done.
-    pub fn repair_keeping_unread(&mut self) -> Vec<String> {
-        self.repair_inner(true)
+    /// [`Catalog::repair`] without the History trim: what a catalog read only to be imported from needs to hold together
+    /// (nothing is written back to it, and the photos' own History is theirs to keep).
+    pub(crate) fn repair_structure(&mut self) -> Vec<String> {
+        self.repair_inner(false).into_iter().map(|n| n.message).collect()
     }
 
-    fn repair_inner(&mut self, keep_unread: bool) -> Vec<String> {
-        let mut changed = Vec::new();
+    /// What [`Catalog::repair`] would change, found on a copy: the catalog itself is not touched. For a store that is
+    /// opened as it is (the v4 load) and reports the damage instead of putting it right.
+    pub fn damage_found(&self) -> Vec<RepairNote> {
+        self.clone().repair_inner(true)
+    }
+
+    fn repair_inner(&mut self, trim_history: bool) -> Vec<RepairNote> {
+        let mut changed: Vec<RepairNote> = Vec::new();
         for (id, p) in self.photos.iter_mut() {
             if p.id != *id {
-                changed.push(format!("photo {} was filed as {}", p.id.0, id.0));
+                changed.push(RepairNote::new(RepairKind::FiledAs, format!("photo {} was filed as {}", p.id.0, id.0)));
                 Arc::make_mut(p).id = *id;
             }
-            if p.history.len() > HISTORY_LIMIT {
+            if trim_history && p.history.len() > HISTORY_LIMIT {
                 let n = Arc::make_mut(p).trim_history();
-                changed.push(format!("photo {}: {n} History step(s) beyond the newest {HISTORY_LIMIT} dropped", id.0));
+                changed.push(RepairNote::new(
+                    RepairKind::History,
+                    format!("photo {}: {n} History step(s) beyond the newest {HISTORY_LIMIT} dropped", id.0),
+                ));
             }
         }
         for (id, a) in self.albums.iter_mut() {
             if a.id != *id {
-                changed.push(format!("collection {} was filed as {}", a.id.0, id.0));
+                changed.push(RepairNote::new(RepairKind::FiledAs, format!("collection {} was filed as {}", a.id.0, id.0)));
                 a.id = *id;
             }
         }
         for (id, st) in self.stacks.iter_mut() {
             if st.id != *id {
-                changed.push(format!("stack {} was filed as {}", st.id.0, id.0));
+                changed.push(RepairNote::new(RepairKind::FiledAs, format!("stack {} was filed as {}", st.id.0, id.0)));
                 st.id = *id;
             }
         }
-        if !keep_unread {
-            let photos = &self.photos;
-            self.stacks.retain(|id, st| {
-                let mut seen = std::collections::HashSet::new();
-                let before = st.photos.len();
-                st.photos.retain(|p| photos.contains_key(p) && seen.insert(*p));
-                if st.photos.len() != before {
-                    changed.push(format!("stack {}: {} missing or repeated photo(s) left out", id.0, before - st.photos.len()));
-                }
-                let keep = st.photos.len() >= 2;
-                if !keep {
-                    changed.push(format!("stack {} had fewer than two photos: removed", id.0));
-                }
-                keep
-            });
-            // a photo in two stacks stays in the first
-            let mut stacked = std::collections::HashSet::new();
-            self.stacks.retain(|id, st| {
-                let before = st.photos.len();
-                st.photos.retain(|p| stacked.insert(*p));
-                if st.photos.len() != before {
-                    changed.push(format!("stack {}: {} photo(s) already in another stack left out", id.0, before - st.photos.len()));
-                }
-                st.photos.len() >= 2
-            });
-        }
+        let photos = &self.photos;
+        self.stacks.retain(|id, st| {
+            let mut seen = std::collections::HashSet::new();
+            let before = st.photos.len();
+            st.photos.retain(|p| photos.contains_key(p) && seen.insert(*p));
+            if st.photos.len() != before {
+                changed.push(RepairNote::new(
+                    RepairKind::StackMembers,
+                    format!("stack {}: {} missing or repeated photo(s) left out", id.0, before - st.photos.len()),
+                ));
+            }
+            let keep = st.photos.len() >= 2;
+            if !keep {
+                changed.push(RepairNote::new(RepairKind::StackRemoved, format!("stack {} had fewer than two photos: removed", id.0)));
+            }
+            keep
+        });
+        // a photo in two stacks stays in the first
+        let mut stacked = std::collections::HashSet::new();
+        self.stacks.retain(|id, st| {
+            let before = st.photos.len();
+            st.photos.retain(|p| stacked.insert(*p));
+            if st.photos.len() != before {
+                changed.push(RepairNote::new(
+                    RepairKind::StackShared,
+                    format!("stack {}: {} photo(s) already in another stack left out", id.0, before - st.photos.len()),
+                ));
+            }
+            st.photos.len() >= 2
+        });
         // Which albums' folder link must go: the folder is missing or not a folder, or the link is on a loop of folders
         // (every album on a loop goes, so the result doesn't depend on which one a walk reached first). Each album is
         // walked up once and then counts as judged for every walk that reaches it, so this is linear in the number of
@@ -1812,9 +1822,6 @@ impl Catalog {
                 let Some(parent) = self.albums.get(&cur).and_then(|a| a.parent) else { break };
                 if self.albums.get(&parent).is_some_and(|f| f.folder) {
                     cur = parent;
-                } else if keep_unread && !self.albums.contains_key(&parent) {
-                    // (a folder the load could not read may be what it names: not judged)
-                    break;
                 } else {
                     cut.push(cur);
                     break;
@@ -1827,7 +1834,10 @@ impl Catalog {
             if let Some(a) = self.albums.get_mut(&id)
                 && let Some(p) = a.parent.take()
             {
-                changed.push(format!("collection {}: its folder {} is missing, not a folder or inside it: moved to the top level", id.0, p.0));
+                changed.push(RepairNote::new(
+                    RepairKind::FolderLink,
+                    format!("collection {}: its folder {} is missing, not a folder or inside it: moved to the top level", id.0, p.0),
+                ));
             }
         }
         let past = |last: Option<u64>| last.map_or(1, |v| v.saturating_add(1));
@@ -1837,7 +1847,7 @@ impl Catalog {
             past(self.stacks.keys().last().map(|k| k.0)),
         );
         if self.next_photo < photo || self.next_album < album || self.next_stack < stack {
-            changed.push("id counters behind the ids in use: moved past them".into());
+            changed.push(RepairNote::new(RepairKind::Counters, "id counters behind the ids in use: moved past them".into()));
             self.next_photo = self.next_photo.max(photo);
             self.next_album = self.next_album.max(album);
             self.next_stack = self.next_stack.max(stack);
@@ -1959,6 +1969,39 @@ fn foresee<'a>(graph: &mut AlbumGraph, op: &'a Op, edited: &mut Vec<(AlbumId, Op
         }
         Op::Batch { ops } => ops.iter().for_each(|op| foresee(graph, op, edited)),
         _ => {}
+    }
+}
+
+/// What a repair changes (or, for [`Catalog::damage_found`], would change), by kind, so that whoever shows it needs no
+/// reading of the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RepairKind {
+    /// A photo, collection or stack filed under an id that isn't its own.
+    FiledAs,
+    /// A photo with more History steps than [`HISTORY_LIMIT`].
+    History,
+    /// A stack naming a photo that isn't there, or naming one twice.
+    StackMembers,
+    /// A stack with fewer than two photos.
+    StackRemoved,
+    /// A photo in more than one stack.
+    StackShared,
+    /// A collection whose folder is missing, not a folder, or inside itself.
+    FolderLink,
+    /// An id counter behind the ids in use.
+    Counters,
+}
+
+/// One change of a repair: what kind, and the sentence for a log or a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepairNote {
+    pub kind: RepairKind,
+    pub message: String,
+}
+
+impl RepairNote {
+    fn new(kind: RepairKind, message: String) -> RepairNote {
+        RepairNote { kind, message }
     }
 }
 

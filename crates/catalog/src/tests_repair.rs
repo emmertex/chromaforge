@@ -256,7 +256,7 @@ fn folder_loops_and_missing_parents_are_repaired_whatever_the_ids() {
     }
 }
 
-// ---- the v4 store is repaired as it loads
+// ---- the v4 store is used as it is, and reports what a repair would change
 
 mod v4 {
     use std::path::Path;
@@ -267,9 +267,13 @@ mod v4 {
     use crate::tests_v4::{Scratch, fill, photo};
     use crate::*;
 
+    const COLLECTIONS: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("collections");
+    const STACKS: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("stacks");
+    const PHOTOS: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("photos");
+
     /// A v4 store holding a catalog that doesn't hold together, written as a damaged or foreign-written one would be:
-    /// stack 1 has no members, stack 2 one that is gone, stack 4 shares a photo with stack 3, and a folder loop. Returns
-    /// the photos.
+    /// stack 1 has no members, stack 2 one that is gone, stack 4 shares a photo with stack 3, and a folder loop. Photo 1
+    /// has 250 History steps with the cursor on step 10. Returns the photos.
     fn damaged_store(dir: &Path) -> Vec<PhotoId> {
         let mut c = Catalog::new();
         let mut ids = Vec::new();
@@ -278,7 +282,12 @@ mod v4 {
             ids.push(p.id);
             c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
         }
+        let step = HistoryStep { label: "s".into(), settings: std::sync::Arc::new(lcc_develop::DevelopSettings::default()), batch: None };
+        c.apply(Op::PushHistory { id: ids[0], step }).unwrap();
         let mut v: serde_json::Value = serde_json::from_str(&c.to_snapshot()).unwrap();
+        let one = v["photos"][ids[0].0.to_string()]["history"][0].clone();
+        v["photos"][ids[0].0.to_string()]["history"] = (0..HISTORY_LIMIT + 50).map(|_| one.clone()).collect();
+        v["photos"][ids[0].0.to_string()]["history_cursor"] = json!(10);
         let stack = |id: u64, photos: Vec<u64>| json!({"id": id, "photos": photos, "collapsed": false});
         let n = |i: usize| ids[i].0;
         v["stacks"] = json!({
@@ -307,43 +316,6 @@ mod v4 {
         c.stacks().map(|s| (s.id.0, s.photos.iter().map(|p| p.0).collect())).collect()
     }
 
-    /// The store was loaded as it stood: a stack with no member (a stack `top()` and every stack walk assume two or
-    /// more), one whose member is gone, a photo in two stacks, a folder loop and counters behind the ids in use were all
-    /// used as they were. The JSON open repaired the same damage.
-    #[test]
-    fn a_damaged_v4_store_is_repaired_as_it_opens_and_says_so() {
-        let s = Scratch::new("v4repair");
-        let ids = damaged_store(s.path());
-        let (_, c, report) = open(s.path());
-        assert_eq!(
-            stacks(&c),
-            [(3, vec![ids[4].0, ids[5].0]), (4, vec![ids[0].0, ids[1].0])],
-            "empty and one-member stacks go, a photo stays in the first"
-        );
-        assert!(c.albums().all(|a| a.parent.is_none()), "the folder loop is cut: {:?}", c.albums().map(|a| (a.id, a.parent)).collect::<Vec<_>>());
-        assert!(report.repaired.len() >= 5, "what was put right is reported: {:?}", report.repaired);
-        assert!(report.repaired.iter().any(|r| r.contains("id counters")), "{:?}", report.repaired);
-        let mut c = c;
-        assert!(c.alloc_album_id().0 > 11 && c.alloc_stack_id().0 > 4, "new ids don't collide with the ones in use");
-    }
-
-    /// The repair is kept by the next save and not repeated: reopened, nothing is left to put right.
-    #[test]
-    fn the_repair_of_a_v4_store_is_saved_and_not_repeated() {
-        let s = Scratch::new("v4repair-saved");
-        damaged_store(s.path());
-        let (mut j, c, report) = open(s.path());
-        assert!(!report.repaired.is_empty());
-        j.snapshot(&c).unwrap();
-        drop(j);
-        let (_, again, report) = open(s.path());
-        assert!(report.repaired.is_empty(), "{:?}", report.repaired);
-        assert_eq!(again.to_snapshot(), c.to_snapshot());
-        // and repairing a repaired catalog changes nothing
-        let mut again = again;
-        assert!(again.repair().is_empty());
-    }
-
     /// Every record of `table` as it is on disk now.
     fn dump(dir: &Path, table: redb::TableDefinition<u64, &[u8]>) -> Vec<(u64, String)> {
         use redb::{ReadableDatabase, ReadableTable};
@@ -353,13 +325,61 @@ mod v4 {
         t.iter().unwrap().map(|e| e.unwrap()).map(|(k, v)| (k.value(), String::from_utf8_lossy(v.value()).into_owned())).collect()
     }
 
-    /// A sound store is opened as it is: nothing is reported, and the first save writes no photo and changes no
-    /// collection or stack record (the checkpoint's own counts cover photos only, so the tables are compared). The
-    /// library has nested folders, a smart collection and two stacks, which a repair that rewrote one would show in.
+    fn kinds(report: &LoadReport) -> std::collections::BTreeSet<String> {
+        report.damage_found.iter().map(|n| format!("{:?}", n.kind)).collect()
+    }
+
+    /// A store that doesn't hold together is used as it is: no stack is pruned, no folder link cut, no History trimmed, and
+    /// nothing is reported as repaired. What a repair would change is found on a copy and reported by kind. (Repairing it
+    /// on opening was wrong for stores a repair doesn't understand: a record the load could not read, an old log written
+    /// against the unrepaired state, History a user is deep in.)
+    #[test]
+    fn a_damaged_v4_store_is_used_as_it_is_and_the_damage_is_reported() {
+        let s = Scratch::new("v4damage");
+        let ids = damaged_store(s.path());
+        let (_, c, report) = open(s.path());
+        assert_eq!(stacks(&c), [(1, vec![]), (2, vec![ids[2].0, 999]), (3, vec![ids[4].0, ids[5].0]), (4, vec![ids[5].0, ids[0].0, ids[1].0])]);
+        assert_eq!(c.album(AlbumId(10)).unwrap().parent, Some(AlbumId(11)), "the folder loop is left as it is");
+        let p = c.photo(ids[0]).unwrap();
+        assert_eq!((p.history.len(), p.history_cursor), (HISTORY_LIMIT + 50, Some(10)), "History is not trimmed on opening");
+        assert!(report.repaired.is_empty(), "{:?}", report.repaired);
+        assert_eq!(
+            kinds(&report),
+            ["Counters", "FolderLink", "History", "StackMembers", "StackRemoved", "StackShared"].map(String::from).into_iter().collect(),
+            "{:?}",
+            report.damage_found
+        );
+        // the copy is not the catalog: reporting changed nothing in it, and a repair of a copy of it still finds the same
+        assert_eq!(c.damage_found().len() + 1, report.damage_found.len(), "(the report adds the counters the load lifted)");
+    }
+
+    /// Opening, editing and saving writes none of what a repair would have changed: the stack and collection records are
+    /// the bytes they were, and the next open reports the same.
+    #[test]
+    fn a_damaged_v4_store_is_not_rewritten_by_opening_and_saving() {
+        let s = Scratch::new("v4damage-saved");
+        let ids = damaged_store(s.path());
+        let (stacks_before, collections_before, photo_before) = (dump(s.path(), STACKS), dump(s.path(), COLLECTIONS), dump(s.path(), PHOTOS));
+        let (mut j, mut c, first) = open(s.path());
+        let op = Op::SetRating { id: ids[3], rating: 5 };
+        c.apply(op.clone()).unwrap();
+        j.append(&[op]).unwrap();
+        j.snapshot(&c).unwrap();
+        drop(j);
+        assert_eq!(dump(s.path(), STACKS), stacks_before);
+        assert_eq!(dump(s.path(), COLLECTIONS), collections_before);
+        let (after, before): (Vec<_>, Vec<_>) = (dump(s.path(), PHOTOS), photo_before);
+        let changed: Vec<u64> = after.iter().zip(&before).filter(|(a, b)| a != b).map(|(a, _)| a.0).collect();
+        assert_eq!(changed, [ids[3].0], "only the photo that was edited is written");
+        let (_, _, second) = open(s.path());
+        assert_eq!(second.damage_found, first.damage_found, "the same damage is found again: nothing was written for it");
+    }
+
+    /// A sound store is opened as it is: no damage is reported, and the first save writes no photo and changes no collection
+    /// or stack record (the checkpoint's counts cover photos only, so the tables are compared). The library has nested
+    /// folders, a smart collection and two stacks, which a change to one would show in.
     #[test]
     fn a_sound_v4_store_opens_with_nothing_to_write() {
-        const COLLECTIONS: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("collections");
-        const STACKS: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("stacks");
         let s = Scratch::new("v4sound");
         {
             let (mut j, mut c, _) = open(s.path());
@@ -382,7 +402,7 @@ mod v4 {
         let (collections, stacks) = (dump(s.path(), COLLECTIONS), dump(s.path(), STACKS));
         assert!(collections.len() >= 5 && stacks.len() == 2, "setup: the library has what the test needs");
         let (mut j, c, report) = open(s.path());
-        assert!(report.repaired.is_empty() && !report.repair_partial, "{:?}", report.repaired);
+        assert!(report.repaired.is_empty() && report.damage_found.is_empty() && report.misfiled == 0, "{report:?}");
         j.snapshot(&c).unwrap();
         let wrote = j.db().unwrap().last_checkpoint();
         assert_eq!((wrote.photos_written, wrote.photos_removed, wrote.settings_written), (0, 0, 0));
@@ -391,90 +411,48 @@ mod v4 {
         assert_eq!(dump(s.path(), STACKS), stacks, "no stack record changed");
     }
 
-    /// A catalog read for Import from Another Catalog is made to hold together as well (a photo in two stacks would fail
-    /// the whole import's batch).
+    /// A log written by an older build against the store as it was (not repaired) applies as it did: the open changes
+    /// nothing a log could name. (Repairing first made this op fail and lost the user's last grouping.)
     #[test]
-    fn a_damaged_v4_store_read_for_import_is_repaired_too() {
-        let s = Scratch::new("v4import");
-        let ids = damaged_store(s.path());
-        let other = transfer::load_readonly(s.path()).unwrap();
-        assert_eq!(stacks(&other), [(3, vec![ids[4].0, ids[5].0]), (4, vec![ids[0].0, ids[1].0])]);
-        let mut here = Catalog::new();
-        let plan = transfer::plan_import(&here, &other);
-        let op = plan.ops(&mut here, &other, transfer::ConflictRule::Keep);
-        here.apply(op).unwrap();
-        assert_eq!(here.stacks().count(), 2);
-    }
-
-    /// The repair runs before the log is replayed over the store, as the JSON open repairs the snapshot before its log. A
-    /// log written before the repair that names what the repair took away (an op on a stack with a member gone) then
-    /// fails to apply: it is counted in `failed`, nothing else of the open is lost and the catalog stays sound. (Repairing
-    /// after the replay would apply such an op to the damaged state, but then an op of the log that relies on the
-    /// damage would also let ops build on a state the rest of the code assumes it never sees, such as a stack of one.)
-    #[test]
-    fn a_log_that_names_a_repaired_away_stack_fails_that_op_only() {
-        let s = Scratch::new("v4repair-log");
+    fn an_old_log_applies_to_a_damaged_v4_store_as_it_always_did() {
+        let s = Scratch::new("v4damage-log");
         let ids = damaged_store(s.path());
         let log = [
-            crate::journal::encode_record(1, &Op::RemoveStack { id: StackId(2) }),
+            crate::journal::encode_record(1, &Op::SetStack { id: StackId(2), photos: vec![ids[2], ids[3]], collapsed: false }),
             crate::journal::encode_record(2, &Op::SetRating { id: ids[0], rating: 5 }),
         ]
         .map(|l| l + "\n")
         .concat();
         std::fs::write(s.path().join(crate::journal::LOG), log).unwrap();
         let (_, c, report) = open(s.path());
-        assert_eq!((report.replayed, report.failed), (1, 1), "{report:?}");
-        assert_eq!(c.photo(ids[0]).unwrap().rating, 5, "the rest of the log is applied");
-        assert_eq!(stacks(&c), [(3, vec![ids[4].0, ids[5].0]), (4, vec![ids[0].0, ids[1].0])]);
+        assert_eq!((report.replayed, report.failed), (2, 0), "{report:?}");
+        assert_eq!(c.stack(StackId(2)).map(|s| s.photos.clone()), Some(vec![ids[2], ids[3]]), "the user's last grouping is kept");
     }
 
-    /// A stack with no member has no top (it is repaired away on load, but nothing may index into it).
+    /// A catalog read for Import from Another Catalog is made to hold together in memory (a photo in two stacks would fail
+    /// the whole import's batch), without trimming History. Nothing is written back to the store.
+    #[test]
+    fn a_damaged_v4_store_read_for_import_is_put_right_in_memory_only() {
+        let s = Scratch::new("v4import");
+        let ids = damaged_store(s.path());
+        let stored = (dump(s.path(), STACKS), dump(s.path(), COLLECTIONS), dump(s.path(), PHOTOS));
+        let other = transfer::load_readonly(s.path()).unwrap();
+        assert_eq!(stacks(&other), [(3, vec![ids[4].0, ids[5].0]), (4, vec![ids[0].0, ids[1].0])]);
+        assert_eq!(other.photo(ids[0]).unwrap().history.len(), HISTORY_LIMIT + 50, "its History is the photo's own");
+        let mut here = Catalog::new();
+        let plan = transfer::plan_import(&here, &other);
+        let op = plan.ops(&mut here, &other, transfer::ConflictRule::Keep);
+        here.apply(op).unwrap();
+        assert_eq!(here.stacks().count(), 2);
+        assert_eq!((dump(s.path(), STACKS), dump(s.path(), COLLECTIONS), dump(s.path(), PHOTOS)), stored, "the store is as it was");
+    }
+
+    /// A stack with no member has no top (nothing may index into it).
     #[test]
     fn the_top_of_a_stack_with_no_members_is_none() {
         let empty = Stack { id: StackId(1), photos: vec![], collapsed: false };
         assert_eq!(empty.top(), None);
         let two = Stack { id: StackId(2), photos: vec![PhotoId(7), PhotoId(8)], collapsed: false };
         assert_eq!(two.top(), Some(PhotoId(7)));
-    }
-}
-
-/// Putting folders right takes time in proportion to the number of albums, whatever their chains look like and however
-/// they are numbered (CWE-407): a walk that judged only the album it started from walked every chain to its end again, and
-/// 60,000 folders in one chain took well over a minute where this takes a few milliseconds. The bound is 100 times what
-/// the walk needs, so it is far from a noisy run and far under the quadratic one.
-#[test]
-fn repairing_a_long_folder_chain_is_linear_in_either_id_direction() {
-    const N: u64 = 60_000;
-    let folder = |id: u64, parent: Option<u64>| (id.to_string(), serde_json::to_value(album(id, parent, true, vec![])).unwrap());
-    let build = |albums: Vec<(String, serde_json::Value)>| -> Catalog {
-        serde_json::from_value(
-            serde_json::json!({"photos": {}, "albums": albums.into_iter().collect::<serde_json::Map<_, _>>(), "next_photo": 1, "next_album": N + 10}),
-        )
-        .unwrap()
-    };
-    let bound = std::time::Duration::from_secs(5);
-    // each folder inside the next higher id, then each inside the next lower id; the top of the chain is sound
-    for up in [true, false] {
-        let albums = (1..=N).map(|i| if up { folder(i, (i < N).then_some(i + 1)) } else { folder(i, (i > 1).then_some(i - 1)) }).collect();
-        let mut c = build(albums);
-        let t = std::time::Instant::now();
-        let changed = c.repair();
-        assert!(t.elapsed() < bound, "a sound chain of {N} folders took {:?} (ids going {})", t.elapsed(), if up { "up" } else { "down" });
-        assert!(changed.iter().all(|m| m.contains("counters")), "a sound chain is left as it is: {:?}", &changed[..changed.len().min(3)]);
-    }
-    // the same chain closed into one loop: every folder on it goes to the top level
-    for up in [true, false] {
-        let albums = (1..=N)
-            .map(|i| {
-                let next = if up { i % N + 1 } else { (i + N - 2) % N + 1 };
-                folder(i, Some(next))
-            })
-            .collect();
-        let mut c = build(albums);
-        let t = std::time::Instant::now();
-        let changed = c.repair();
-        assert!(t.elapsed() < bound, "a loop of {N} folders took {:?}", t.elapsed());
-        assert_eq!(changed.iter().filter(|m| m.contains("moved to the top level")).count() as u64, N);
-        assert!(c.albums().all(|a| a.parent.is_none()));
     }
 }

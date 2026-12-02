@@ -189,6 +189,10 @@ pub struct CatalogDb {
     last: CheckpointStats,
     /// Records the last load could not decode (see [`CatalogDb::unreadable`]).
     unreadable: usize,
+    /// Of those, the photos, collections and stacks filed under a key other than their own id.
+    misfiled: usize,
+    /// Whether the last load moved an id counter past the keys in the store.
+    counters_lifted: bool,
 }
 
 /// What a checkpoint wrote.
@@ -394,6 +398,8 @@ impl CatalogDb {
             base: Baseline::default(),
             last: CheckpointStats::default(),
             unreadable: 0,
+            misfiled: 0,
+            counters_lifted: false,
         }
     }
 
@@ -550,7 +556,9 @@ impl CatalogDb {
         // photos, in batches decoded in parallel (bounded extra memory)
         let pt = r.open_table(PHOTOS).map_err(dberr)?;
         let mut batch: Vec<(u64, Vec<u8>)> = Vec::new();
-        let flush = |batch: &mut Vec<(u64, Vec<u8>)>, cat: &mut Catalog, bad: &mut usize| -> Result<()> {
+        let mut misfiled = 0usize;
+        let mut last_photo: Option<u64> = None;
+        let flush = |batch: &mut Vec<(u64, Vec<u8>)>, cat: &mut Catalog, bad: &mut usize, misfiled: &mut usize| -> Result<()> {
             let res = resolver.clone();
             let out = par_map(batch, 2048, |(id, json)| (*id, settings_ref::decode_scope(res.clone(), || serde_json::from_slice::<Photo>(json))))?;
             for (id, p) in out {
@@ -561,6 +569,7 @@ impl CatalogDb {
                     Ok(_) => {
                         log::warn!("catalog: photo record {id} holds another id; skipped");
                         *bad += 1;
+                        *misfiled += 1;
                     }
                     Err(e) => {
                         log::warn!("catalog: unreadable photo record {id}: {e}");
@@ -573,36 +582,58 @@ impl CatalogDb {
         };
         for e in pt.iter().map_err(dberr)? {
             let (k, v) = e.map_err(dberr)?;
+            // (the largest key counts whether or not the record reads: its id is in use)
+            last_photo = last_photo.max(Some(k.value()));
             batch.push((k.value(), v.value().to_vec()));
             if batch.len() >= 65_536 {
-                flush(&mut batch, &mut cat, &mut bad)?;
+                flush(&mut batch, &mut cat, &mut bad, &mut misfiled)?;
             }
         }
-        flush(&mut batch, &mut cat, &mut bad)?;
+        flush(&mut batch, &mut cat, &mut bad, &mut misfiled)?;
 
+        /// Read the records of `t`; `put` gets each one with its key and says whether it is filed under the id it holds
+        /// (a record that isn't is left alone in the store and counted, never put over the record of the real key).
+        /// Returns the largest key, read or not.
         fn each<V: serde::de::DeserializeOwned>(
             t: &impl ReadableTable<u64, &'static [u8]>,
             what: &str,
             bad: &mut usize,
-            mut put: impl FnMut(V),
-        ) -> Result<()> {
+            misfiled: &mut usize,
+            mut put: impl FnMut(u64, V) -> bool,
+        ) -> Result<Option<u64>> {
+            let mut last: Option<u64> = None;
             for e in t.iter().map_err(dberr)? {
                 let (k, v) = e.map_err(dberr)?;
+                last = last.max(Some(k.value()));
                 match serde_json::from_slice::<V>(v.value()) {
-                    Ok(x) => put(x),
+                    Ok(x) => {
+                        if !put(k.value(), x) {
+                            log::warn!("catalog: {what} record {} holds another id; skipped", k.value());
+                            *bad += 1;
+                            *misfiled += 1;
+                        }
+                    }
                     Err(err) => {
                         log::warn!("catalog: unreadable {what} record {}: {err}", k.value());
                         *bad += 1;
                     }
                 }
             }
-            Ok(())
+            Ok(last)
         }
-        each::<Album>(&r.open_table(COLLECTIONS).map_err(dberr)?, "collection", &mut bad, |a| {
-            cat.albums.insert(a.id, a);
+        let last_album = each::<Album>(&r.open_table(COLLECTIONS).map_err(dberr)?, "collection", &mut bad, &mut misfiled, |key, a| {
+            let ok = a.id.0 == key;
+            if ok {
+                cat.albums.insert(a.id, a);
+            }
+            ok
         })?;
-        each::<Stack>(&r.open_table(STACKS).map_err(dberr)?, "stack", &mut bad, |s| {
-            cat.stacks.insert(s.id, s);
+        let last_stack = each::<Stack>(&r.open_table(STACKS).map_err(dberr)?, "stack", &mut bad, &mut misfiled, |key, s| {
+            let ok = s.id.0 == key;
+            if ok {
+                cat.stacks.insert(s.id, s);
+            }
+            ok
         })?;
         let pv = r.open_table(PREVIEWS).map_err(dberr)?;
         for e in pv.iter().map_err(dberr)? {
@@ -645,8 +676,18 @@ impl CatalogDb {
             }
         }
         cat.remote = links.into_iter().collect();
-        cat.next_photo = cat.next_photo.max(cat.photos.keys().next_back().map_or(1, |k| k.0 + 1));
+        // No id counter lies at or below a key in the store: the next id issued must not be that of a record, one the load
+        // couldn't read included (the next save would write over it). The head record is the counters' own place, and a
+        // stale one is the damage this protects against.
+        cat.next_photo = cat.next_photo.max(cat.photos.keys().next_back().map_or(1, |k| k.0.saturating_add(1)));
+        let before = (cat.next_photo, cat.next_album, cat.next_stack);
+        let past = |last: Option<u64>| last.map_or(0, |k| k.saturating_add(1));
+        cat.next_photo = cat.next_photo.max(past(last_photo));
+        cat.next_album = cat.next_album.max(past(last_album));
+        cat.next_stack = cat.next_stack.max(past(last_stack));
+        self.counters_lifted = (cat.next_photo, cat.next_album, cat.next_stack) != before;
         self.unreadable = bad;
+        self.misfiled = misfiled;
         self.base = Baseline {
             photos: cat.photos.iter().map(|(k, v)| (*k, v.clone())).collect(),
             albums: cat.albums.clone(),
@@ -1101,6 +1142,16 @@ impl CatalogDb {
     /// the store whole from memory ([`CatalogDb::rewrite`], the rewrite after another writer).
     pub fn unreadable(&self) -> usize {
         self.unreadable
+    }
+
+    /// Of [`CatalogDb::unreadable`], the records filed under a key other than their own id (left in the store).
+    pub fn misfiled(&self) -> usize {
+        self.misfiled
+    }
+
+    /// Whether the last load moved an id counter past the keys in the store (the head record was behind them).
+    pub fn counters_lifted(&self) -> bool {
+        self.counters_lifted
     }
     /// "N records … could not be read", for the refusals.
     fn unreadable_records(&self) -> String {

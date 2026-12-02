@@ -151,12 +151,18 @@ pub struct LoadReport {
     /// With [`Self::upgraded_from`] on disk: the verified copy of the library as it was before the
     /// upgrade (`backups/before-v<N> <time>/`), which the older version still opens.
     pub upgrade_backup: Option<std::path::PathBuf>,
-    /// What [`Catalog::repair`] changed in a damaged snapshot or a v4 store that doesn't hold together (empty for a sound
-    /// one): one line per change, so a stack that lost a member and then went counts twice.
+    /// What [`Catalog::repair`] changed in a damaged JSON snapshot (empty for a sound one): one line per change, so a stack
+    /// that lost a member and then went counts twice. The v4 store is not repaired as it opens: see [`Self::damage_found`].
     pub repaired: Vec<String>,
-    /// The v4 store held records the load could not read ([`Self::unreadable`]), so the repair left alone what they
-    /// might belong to (stack members and stacks, an album's missing folder) instead of taking them for gone.
-    pub repair_partial: bool,
+    /// For a v4 store: what [`Catalog::repair`] would change in the catalog as loaded (a stack with fewer than two photos,
+    /// a photo in two stacks, a folder loop, History beyond the limit…), found on a copy and by kind
+    /// ([`crate::RepairKind`]); empty for a sound store. Nothing is changed or written for it: user data is not
+    /// rewritten on opening, so this is for whoever shows the library's state ("this library has N inconsistencies").
+    /// Counters lifted past the store's ids are reported as [`crate::RepairKind::Counters`].
+    pub damage_found: Vec<crate::RepairNote>,
+    /// Collections and stacks of the v4 store filed under a key other than their own id: left in the store, not loaded
+    /// (the record under the real key, when there is one, is the one kept), and counted in [`Self::unreadable`] too.
+    pub misfiled: usize,
 }
 
 /// Where persistence time goes (reported by `library.info` → `persistence`; printed to stderr

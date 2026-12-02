@@ -311,3 +311,22 @@ fn photos_a_collection_lists_that_are_in_no_catalog_are_counted() {
     assert_eq!(named(&here, "Trip").cover, None);
     assert_eq!(plan.dropped.album_photos, 3, "one photo and one cover of the new collection, one photo of the one both have");
 }
+
+#[test]
+fn photos_of_a_collection_whose_place_here_holds_none_are_counted() {
+    // the other catalog's regular "Trip" (3 photos) meets a smart collection, and a folder, of that name here: the photos
+    // come in, the collection can't hold them, and the plan says how many were left out of it
+    let (other, _, _) = other_with_trip();
+    let mut here_smart = here();
+    smart(&mut here_smart, "Trip", Filter { rating: 1, ..Default::default() });
+    let plan = import(&mut here_smart, &other);
+    assert_eq!((plan.dropped.membership, here_smart.photos().count()), (3, 5));
+    let mut here_folder = here();
+    let f = here_folder.alloc_album_id();
+    here_folder.apply(Op::AddAlbum { album: Album { folder: true, ..Album::new(f, "Trip") } }).unwrap();
+    let plan = import(&mut here_folder, &other);
+    assert_eq!(plan.dropped.membership, 3);
+    // nothing is counted when the place holds photos
+    let mut here_plain = here_with_regular_trip();
+    assert_eq!(import(&mut here_plain, &other).dropped.membership, 0);
+}
