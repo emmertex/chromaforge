@@ -222,7 +222,7 @@ pub fn load_readonly(path: &Path) -> Result<Catalog> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadReport {
-    /// For a LightCraft library (converted as it is read): what that left out or put right
+    /// For a legacy-format library (converted as it is read): what that left out or put right
     /// ([`crate::legacy::LegacyReport`]). `None` for any other catalog.
     pub legacy: Option<crate::legacy::LegacyReport>,
     /// Records of a native store that could not be read, so the photos, collections and stacks they held are not in

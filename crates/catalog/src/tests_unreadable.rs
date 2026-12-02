@@ -331,7 +331,7 @@ fn a_misfiled_record_never_replaces_the_record_of_its_real_key() {
     assert!(String::from_utf8_lossy(&stored(s.path(), COLLECTIONS, album.0 + 8).unwrap()).contains("Impostor"), "the misfiled record is kept");
     assert_eq!(stored(s.path(), STACKS, stack.0), Some(real_stack));
 }
-/// What reading another native catalog could not read is kept in the report, next to the LightCraft counters: an import
+/// What reading another native catalog could not read is kept in the report, next to the legacy-library counters: an import
 /// from a store with unreadable records brings less, and says so.
 #[test]
 fn reading_another_catalog_reports_the_records_it_could_not_read() {
