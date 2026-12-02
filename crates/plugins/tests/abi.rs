@@ -334,7 +334,9 @@ fn program_start_writes_the_files_then_starts_one_run_at_a_time() {
         assert_eq!(run.found.bundle_id.as_deref(), Some("org.example.conv"), "the first installed bundle id in the entry's order");
     }
     let job = run.dir.path().join("job.txt");
-    // `{tmpDir}` is replaced as written: on Windows that is `C:…un/job.txt`, a valid path
+    // `{tmpDir}` is replaced as written: on Windows a plain path (never a verbatim one), so
+    // `{tmpDir}/job.txt` names a file the program can open
+    assert!(!run.dir.path().to_string_lossy().starts_with(r"\\?\"), "lent plain: {}", run.dir.path().display());
     assert_eq!(run.args, vec!["-i".to_string(), format!("{}/job.txt", run.dir.path().display())]);
     assert_eq!(std::fs::read_to_string(&job).unwrap(), "a\nb\n");
 
@@ -467,7 +469,8 @@ fn a_run_folder_that_cant_be_made_starts_nothing() {
     m.set_runs_root(Some(base.join("runs")));
     start(&mut m, &mut host, json!({"program": "conv"})).unwrap();
     let run = host.started.pop().unwrap();
-    assert!(run.dir.path().starts_with(std::fs::canonicalize(base.join("runs")).unwrap()));
+    // the canonical folder, in the plain form plug-ins are lent
+    assert!(run.dir.path().starts_with(lcc_plugins::paths::plain(&std::fs::canonicalize(base.join("runs")).unwrap())));
     run.dir.remove();
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -1414,6 +1417,7 @@ fn before_import_lends_tmp_dir_read_write_and_the_original_read_only() {
         source: &source,
         tmp_dir: Some(&tmp),
         mode: "copy",
+        attended: true,
         previous: Some(json!({"plugin": "other", "replace": c})),
     };
     let mut call = m.before_import_call_for("test.plugin", &ask).unwrap();
@@ -1475,9 +1479,10 @@ fn before_import_requests_say_what_came_before() {
         source: &source,
         tmp_dir: None,
         mode: "add",
+        attended: false,
         previous: None,
     });
-    assert_eq!(first, json!({"hook": "beforeImport", "path": "/card/a.cr3", "size": 7, "source": source, "mode": "add"}));
+    assert_eq!(first, json!({"hook": "beforeImport", "path": "/card/a.cr3", "size": 7, "source": source, "mode": "add", "attended": false}));
     let tmp = std::path::Path::new("/scratch/0-test.plugin");
     let later = ask(&lcc_plugins::BeforeImportAsk {
         path: "/scratch/a.dng",
@@ -1486,11 +1491,13 @@ fn before_import_requests_say_what_came_before() {
         source: &source,
         tmp_dir: Some(tmp),
         mode: "copy",
+        attended: true,
         previous: Some(json!({"plugin": "conv", "replace": "/scratch/a.dng", "temporary": true})),
     });
     assert_eq!(later["original"], "/card/a.cr3");
     assert_eq!(later["previous"]["plugin"], "conv");
     assert_eq!(later["mode"], "copy");
+    assert_eq!(later["attended"], true);
     assert_eq!(later["tmpDir"], json!(tmp));
 }
 
@@ -1782,7 +1789,8 @@ fn convert_to_dng_requests_are_checked_before_the_host_sees_them() {
     let mut host = Dngs::default();
     let r = fs_calls(&root, &requests, &mut host);
     assert_eq!(r.len(), requests.len(), "{r:?}");
-    assert_eq!(r[0]["ok"], json!({"path": root.join("out").join("a.dng"), "size": 3}));
+    // (as plug-ins are lent paths: plain, never a Windows verbatim one)
+    assert_eq!(r[0]["ok"], json!({"path": lcc_plugins::paths::shown(root.join("out").join("a.dng")), "size": 3}));
     for (k, v) in r.iter().enumerate().skip(1) {
         assert!(v["error"].is_string(), "{}: {v}", requests[k]);
     }

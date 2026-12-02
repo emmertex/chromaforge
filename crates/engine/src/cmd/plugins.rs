@@ -1356,7 +1356,8 @@ fn before_import_reply(
             if !Path::new(p).is_absolute() {
                 return Err(format!("{p}: not an absolute path"));
             }
-            let real = std::fs::canonicalize(p).map_err(|e| format!("{p} can't be found ({e})"))?;
+            // canonical, in the plain form the scratch folder has (and the library records)
+            let real = canonical(p).map_err(|e| format!("{p} can't be found ({e})"))?;
             if !real.is_file() {
                 return Err(format!("{p}: not a file"));
             }
@@ -1364,7 +1365,7 @@ fn before_import_reply(
                 return Err(format!("{p}: the library doesn't import this format"));
             }
             // the file asked about, or the one the import found, under another name
-            let same = |f: &str| std::fs::canonicalize(f).is_ok_and(|c| c == real);
+            let same = |f: &str| canonical(f).is_ok_and(|c| c == real);
             if same(asked) || same(original) {
                 if temporary {
                     return Err(format!("{p}: the file the import found (or the one asked about) can't be a temporary replacement"));
@@ -1394,6 +1395,12 @@ fn before_import_reply(
         }
         Some(_) => Err("`replace` must be a path".into()),
     }
+}
+
+/// `p` (as a plug-in wrote it: a lent Windows verbatim path may hold `/`) with links resolved, in
+/// the plain form plug-ins are lent ([`lcc_plugins::paths::plain`]).
+fn canonical(p: &str) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(lcc_plugins::paths::from_plugin(p)).map(|c| lcc_plugins::paths::plain(&c))
 }
 
 /// An import's scratch folder for its `beforeImport` hooks: one private folder under the run
@@ -1429,6 +1436,8 @@ struct ImportAsk<'a> {
     source: &'a Value,
     scratch: Option<&'a ImportScratch>,
     mode: crate::import::HookMode,
+    /// Someone started the import and is there for it (the request's `attended`).
+    attended: bool,
     /// Until when a plug-in busy with a slice of its queued work is waited for
     /// ([`super::plugin_jobs::begin_hook`]): one deadline for the whole batch.
     until: std::time::Instant,
@@ -1448,7 +1457,8 @@ fn before_import_one(
 ) -> std::result::Result<BeforeImportDecision, String> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut call = {
-        let req = lcc_plugins::BeforeImportAsk { path, original, size, source: ask.source, tmp_dir, mode: ask.mode.name, previous };
+        let req =
+            lcc_plugins::BeforeImportAsk { path, original, size, source: ask.source, tmp_dir, mode: ask.mode.name, attended: ask.attended, previous };
         // a plug-in busy with a slice of its queued work is waited for
         super::plugin_jobs::begin_hook(ask.library, id, host, ask.until, |m| m.before_import_call_for(id, &req)).map_err(|e| e.to_string())?
     };
@@ -1588,6 +1598,7 @@ pub struct BeforeImportHook {
     source: Value,
     host: std::sync::Mutex<RelayHost>,
     scratch: Option<ImportScratch>,
+    attended: bool,
 }
 
 impl BeforeImportHook {
@@ -1603,7 +1614,7 @@ impl BeforeImportHook {
     ) -> (Vec<String>, Vec<crate::import::Replaced>) {
         let mut host = self.host.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let until = std::time::Instant::now() + super::plugin_jobs::HOOK_WAIT;
-        let ask = ImportAsk { library: &self.library, source: &self.source, scratch: self.scratch.as_ref(), mode, until };
+        let ask = ImportAsk { library: &self.library, source: &self.source, scratch: self.scratch.as_ref(), mode, attended: self.attended, until };
         before_import_batch(&ask, &mut *host, files, cancel, skipped)
     }
 }
@@ -1640,7 +1651,7 @@ pub fn before_import_hook(s: &Session, source: Value, attended: bool) -> Option<
         if attended { relay.allowing_program_start() } else { relay }
     };
     let scratch = ImportScratch::create(&library);
-    Some(std::sync::Arc::new(BeforeImportHook { library, source, host: std::sync::Mutex::new(host), scratch }))
+    Some(std::sync::Arc::new(BeforeImportHook { library, source, host: std::sync::Mutex::new(host), scratch, attended }))
 }
 
 /// What [`before_import_files`] made of a batch.
@@ -1677,7 +1688,7 @@ pub(crate) fn before_import_files(
     let scratch = ImportScratch::create(&library);
     let mut host = HookSession(SessionHost(s), attended);
     let until = std::time::Instant::now() + super::plugin_jobs::SESSION_HOOK_WAIT;
-    let ask = ImportAsk { library: &library, source: &source, scratch: scratch.as_ref(), mode, until };
+    let ask = ImportAsk { library: &library, source: &source, scratch: scratch.as_ref(), mode, attended, until };
     let (files, replaced) = before_import_batch(&ask, &mut host, files, cancel, skipped);
     HookedFiles { files, replaced, scratch: scratch.map(std::sync::Arc::new) }
 }
@@ -3576,6 +3587,37 @@ pub(crate) mod tests {
         assert!(reply(json!({"replace": other}), &asked, &asked, moves, read).is_err(), "moved away: only a file it may write");
         assert!(matches!(reply(json!({"replace": other}), &asked, &asked, moves, write), Ok(BeforeImportDecision::Replace { .. })));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The scratch folder an import lends as `tmpDir` is a plain path (on Windows never a
+    /// verbatim `\\?\` one, where `/` is no separator): a replacement the plug-in wrote at
+    /// `{tmpDir}/name`, as plug-ins join names, is found, counts as in the scratch folder (so it
+    /// may be temporary without write access elsewhere) and is imported by its plain path. One
+    /// named in the verbatim form, `/`-joined, is read as meant too.
+    #[test]
+    fn a_replacement_joined_with_a_slash_in_tmp_dir_is_taken() {
+        let root = std::env::temp_dir().join(format!("lcc-before-slash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let scratch = lcc_plugins::RunDir::create(&root).unwrap();
+        let tmp = scratch.path().display().to_string();
+        assert!(!tmp.starts_with(r"\\?\"), "lent plain: {tmp}");
+        let original = root.join("a.png");
+        std::fs::write(&original, b"x").unwrap();
+        let replacement = format!("{tmp}/a.png");
+        std::fs::write(&replacement, b"y").unwrap();
+        let copy = crate::import::HookMode { name: "copy", copies: true };
+        let read = ReplyAccess { readable: true, writable: false };
+        let orig = original.display().to_string();
+        let got = before_import_reply(&json!({"replace": replacement, "temporary": true}), &orig, &orig, Some(scratch.path()), copy, read);
+        let Ok(BeforeImportDecision::Replace { path, temporary: true }) = got else { panic!("{got:?}") };
+        assert!(!path.starts_with(r"\\?\") && Path::new(&path).starts_with(scratch.path()), "{path}");
+        if cfg!(windows) {
+            let verbatim = format!("{}/a.png", std::fs::canonicalize(scratch.path()).unwrap().display());
+            let got = before_import_reply(&json!({"replace": verbatim, "temporary": true}), &orig, &orig, Some(scratch.path()), copy, read);
+            assert!(matches!(&got, Ok(BeforeImportDecision::Replace { path: p, .. }) if *p == path), "{got:?}");
+        }
+        drop(scratch);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `program.run` from a hook runs only a program whose entry says `hooks: true`, attended

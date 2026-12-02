@@ -525,7 +525,8 @@ pub(crate) fn copy_verified_watched(src: &Path, dst: &Path, expect: Option<lcc_p
 /// so a link swapped in for its path afterwards is never followed): the copy is verified against
 /// that open file, never the path. `check_dst` runs on the new file `dst` before anything is
 /// written to it (a folder swapped for a link: refused, the file it made removed). → the bytes
-/// copied.
+/// copied. (Not in the web build, which has no `fs.copy`.)
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn copy_verified_open(
     src: &File,
     dst: &Path,
@@ -539,6 +540,8 @@ pub(crate) fn copy_verified_open(
 /// Where [`copy_verified_from`] reads.
 enum Source<'a> {
     Path(&'a Path),
+    /// An open file ([`copy_verified_open`]; not in the web build).
+    #[cfg(not(target_arch = "wasm32"))]
     File(&'a File),
 }
 
@@ -557,6 +560,7 @@ fn copy_verified_from(
         let unwatched = CopyWatch::default();
         let file = match src {
             Source::Path(p) => File::open(p)?,
+            #[cfg(not(target_arch = "wasm32"))]
             Source::File(f) => {
                 let mut f = f.try_clone()?;
                 io::Seek::rewind(&mut f)?;
@@ -589,6 +593,7 @@ fn copy_verified_from(
         on(Side::Source);
         let modified = match src {
             Source::Path(p) => fs::metadata(p).and_then(|m| m.modified()),
+            #[cfg(not(target_arch = "wasm32"))]
             Source::File(f) => f.metadata().and_then(|m| m.modified()),
         };
         if let Ok(m) = modified {
@@ -598,6 +603,7 @@ fn copy_verified_from(
         let same = match (expect, src) {
             (Some(h), _) => hash_file(dst)? == h,
             (None, Source::Path(p)) => same_bytes(p, dst)?,
+            #[cfg(not(target_arch = "wasm32"))]
             (None, Source::File(f)) => {
                 let mut f = f.try_clone()?;
                 io::Seek::rewind(&mut f)?;

@@ -417,7 +417,8 @@ impl Plugin {
                         Ok(req) => match req.get("method").and_then(Value::as_str) {
                             Some(method) => match ctx.dispatch(method, req.get("params").unwrap_or(&Value::Null)) {
                                 Ok(v) => json!({"ok": v}),
-                                Err(e) => json!({"error": e}),
+                                // (paths in it as the plug-in was lent them: plain, never verbatim ones)
+                                Err(e) => json!({"error": crate::paths::plain_in_text(&e)}),
                             },
                             None => json!({"error": "request needs a `method`"}),
                         },

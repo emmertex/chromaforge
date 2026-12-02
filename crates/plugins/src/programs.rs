@@ -351,7 +351,9 @@ pub fn runs_root() -> PathBuf {
 /// Makes `root` (when missing) and checks only this user can use it: a real folder, not a link,
 /// that the user can make private (only its owner can change its mode). Another user's folder
 /// at that path, or a link, is refused, so no one else can reach into a run. Returns the folder's
-/// canonical path, checked again, so swapping `root` for a link afterwards changes nothing.
+/// canonical path, checked again, so swapping `root` for a link afterwards changes nothing; on
+/// Windows in its plain form ([`crate::paths::plain`]: the same folder, without the verbatim
+/// prefix), as it is lent to plug-ins, which join names to it with `/`.
 fn private_root(root: &Path) -> std::result::Result<PathBuf, String> {
     let refuse = |why: &str| format!("the run folder parent {} {why}", root.display());
     if let Some(parent) = root.parent() {
@@ -378,7 +380,7 @@ fn private_root(root: &Path) -> std::result::Result<PathBuf, String> {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| refuse(&format!("belongs to someone else ({e})")))?;
         }
     }
-    Ok(real)
+    Ok(crate::paths::plain(&real))
 }
 
 /// A run's private folder: the program's temp folder, the plug-in's handoff files. Deleted when

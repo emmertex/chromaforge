@@ -33,6 +33,7 @@ mod context;
 pub mod manager;
 pub mod manifest;
 pub mod marketplace;
+pub mod paths;
 pub mod permissions;
 pub mod programs;
 pub mod publish;

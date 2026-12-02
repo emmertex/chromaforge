@@ -272,7 +272,25 @@ impl ImportJob {
         out.unwrap_or_default()
     }
 
+    /// [`ImportJob::prepare_streamed_once`], then the files whose replacements (a plug-in's
+    /// `beforeImport` hook gave them) failed to import, prepared as they are
+    /// ([`Prepared::take_failed_replacements`]).
     pub(crate) fn prepare_streamed(&mut self, ctx: &Arc<IoContext>, files: Vec<String>, cancel: &Arc<AtomicBool>, look: Lookahead, emit: Emit<'_>) {
+        let mut retry = Vec::new();
+        let mut refused = false;
+        self.prepare_streamed_once(ctx, files, cancel, look, &mut |mut p| {
+            retry.extend(p.take_failed_replacements());
+            let taken = emit(p);
+            refused |= !taken;
+            taken
+        });
+        if retry.is_empty() || refused || cancel.load(Relaxed) {
+            return;
+        }
+        self.without_hooks(|j| j.prepare_streamed_once(ctx, retry, cancel, look, emit));
+    }
+
+    fn prepare_streamed_once(&mut self, ctx: &Arc<IoContext>, files: Vec<String>, cancel: &Arc<AtomicBool>, look: Lookahead, emit: Emit<'_>) {
         if files.is_empty() {
             return;
         }
@@ -281,7 +299,7 @@ impl ImportJob {
         // the companion pairing (issue #1692) is the whole import's: computed once over every
         // file, so a JPEG and its raw in different batches still come out as one photo
         if !self.companion_planned {
-            self.companion_plan = if self.companions { companion_plan(library.as_ref(), &files) } else { Default::default() };
+            self.companion_plan = if self.companions { companion_plan(library.as_ref(), &files, &self.originals) } else { Default::default() };
             self.companion_planned = true;
         }
         let mut run = Run::new(ctx, look.checked(), cancel, files, self.file_bytes.clone());
@@ -362,7 +380,8 @@ impl ImportJob {
         }
         let probed: Vec<Probed> = todo.iter().map(|(pos, _)| run.take(*pos)).collect();
         crate::memory::release();
-        let stems = import_stems(library.as_ref(), &paths, &probed);
+        // (each replacement as the file it stands for: its sidecars are beside that one)
+        let stems = import_stems(library.as_ref(), &self.found_all(&paths), &probed);
         let mut listing = crate::sidecar::FolderListing::default();
         for ((pos, path), info) in todo.into_iter().zip(probed) {
             run.pump(self, None, emit);

@@ -526,6 +526,10 @@ pub struct BeforeImportAsk<'a> {
     pub tmp_dir: Option<&'a Path>,
     /// How the import takes files: `add` (where they are), `copy` or `move`.
     pub mode: &'a str,
+    /// Whether someone started this import and is there for it (`false`: Auto Import, a watched
+    /// folder, tethering, a plug-in's `library.import`), so a plug-in can honour a setting such as
+    /// "convert unattended imports too".
+    pub attended: bool,
     /// What the plug-in asked before this one answered (`{plugin, replace?, temporary?}`).
     pub previous: Option<Value>,
 }
@@ -2041,7 +2045,7 @@ impl Manager {
         code: Option<i32>,
         dir: &Path,
     ) -> Result<PendingCall> {
-        let req = json!({"hook": "program.end", "run": run, "program": program, "status": status.as_str(), "code": code, "tmpDir": dir});
+        let req = json!({"hook": "program.end", "run": run, "program": program, "status": status.as_str(), "code": code, "tmpDir": crate::paths::shown(dir)});
         self.begin_with_dirs(id, req, Vec::new(), vec![dir.to_path_buf()])
     }
 
@@ -2140,21 +2144,26 @@ impl Manager {
 
     /// The before-import call for one file: the first enabled plug-in with the `beforeImport`
     /// hook ([`Manager::before_import_plugins`]) is asked `{"hook": "beforeImport", "path",
-    /// "size", "source", "mode": "add"}`, with the file lent for reading. `None` when there is no
+    /// "size", "source", "mode": "add", "attended": true}`, with the file lent for reading. `None` when there is no
     /// such plug-in; nothing runs. An import asks each of them in turn with
     /// [`Manager::before_import_call_for`].
     pub fn before_import_call(&mut self, path: &str, size: u64, source: &Value) -> Option<Result<PendingCall>> {
         let id = self.before_import_plugins().into_iter().next()?;
-        Some(self.before_import_call_for(&id, &BeforeImportAsk { path, original: path, size, source, tmp_dir: None, mode: "add", previous: None }))
+        Some(self.before_import_call_for(
+            &id,
+            &BeforeImportAsk { path, original: path, size, source, tmp_dir: None, mode: "add", attended: true, previous: None },
+        ))
     }
 
     /// The before-import call of plug-in `id` for one file ([`BeforeImportAsk`]): `{"hook":
-    /// "beforeImport", "path", "size", "source", "mode", "tmpDir"?, "original"?, "previous"?}`
+    /// "beforeImport", "path", "size", "source", "mode", "attended", "tmpDir"?, "original"?,
+    /// "previous"?}`
     /// (`original` when an earlier plug-in replaced the file, `previous` once one was asked). The
     /// file and the original are lent for reading only; `tmpDir` is lent for reading and writing
     /// below it. Nothing runs.
     pub fn before_import_call_for(&mut self, id: &str, ask: &BeforeImportAsk) -> Result<PendingCall> {
-        let mut req = json!({"hook": "beforeImport", "path": ask.path, "size": ask.size, "source": ask.source, "mode": ask.mode});
+        let mut req =
+            json!({"hook": "beforeImport", "path": ask.path, "size": ask.size, "source": ask.source, "mode": ask.mode, "attended": ask.attended});
         let mut read = vec![PathBuf::from(ask.path)];
         if ask.original != ask.path {
             req["original"] = json!(ask.original);
@@ -2162,7 +2171,8 @@ impl Manager {
         }
         let mut write_dirs = Vec::new();
         if let Some(d) = ask.tmp_dir {
-            req["tmpDir"] = json!(d);
+            // plain: plug-ins join names to it with `/`
+            req["tmpDir"] = json!(crate::paths::shown(d));
             write_dirs.push(d.to_path_buf());
         }
         if let Some(p) = &ask.previous {
