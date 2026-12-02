@@ -2701,3 +2701,24 @@ fn preset_export_rejects_malformed_ids_without_replacing_the_output() {
     assert_eq!(s.execute("preset.export", &json!({"path": path_text, "ids": ["lc.warm-glow"], "group": "Nope"})).unwrap()["count"], 1);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// FX-228: a preview made smaller than its file says by how much (the output sharpening and the watermark's smallest
+/// size are in the file's pixels). At the cap and below it, or for an export, it is the file's own size.
+#[test]
+fn a_preview_over_the_cap_knows_its_size_against_the_files() {
+    use crate::export::{PREVIEW_LONG_EDGE, Resize, prepare_export, prepare_preview};
+    let (mut s, id, _dir, _src, _) = library_with_jpeg("export-preview-scale");
+    let long = |px: u32| ExportOptions { resize: Some(Resize { dont_enlarge: false, ..Resize::long_edge(px) }), ..Default::default() };
+    let mut scale = |o: &ExportOptions| prepare_preview(&mut s, id, o).unwrap().preview_scale();
+    let cap = PREVIEW_LONG_EDGE;
+    assert_eq!(scale(&long(cap - 1)), 1.0, "under the cap");
+    assert_eq!(scale(&long(cap)), 1.0, "at the cap the preview is the file's size");
+    assert_eq!(scale(&long(cap + 1)), cap as f32 / (cap + 1) as f32, "one over");
+    assert_eq!(scale(&long(2 * cap)), 0.5);
+    assert_eq!(scale(&ExportOptions::default()), 1.0, "a full-size export of a small photo");
+    // a file copied unchanged is previewed as the photo developed, at its own size
+    let original = ExportOptions { format: crate::export::ExportFormat::Original, ..long(2 * cap) };
+    assert_eq!(scale(&original), 1.0);
+    // an export is the file
+    assert_eq!(prepare_export(&mut s, id, &long(2 * cap), 1).unwrap().preview_scale(), 1.0);
+}

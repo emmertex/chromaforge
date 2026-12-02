@@ -598,12 +598,12 @@ pub fn draw_watermark_in(img: &mut Rgba8, wm: &Watermark, x0: usize, y0: usize, 
 /// Draw `wm` onto a high-bit-depth image (`wm.color` is in the image's space, 8-bit encoded; float
 /// images are linear and blend in linear light).
 pub fn draw_watermark_deep(img: &mut DeepImage, wm: &Watermark) {
-    draw_watermark_deep_over(img, None, wm);
+    draw_watermark_deep_over(img, None, wm, 1.0);
 }
 
 /// [`draw_watermark_deep`] onto an image with straight alpha `alpha` (its size): the mark
 /// composites over transparent pixels and raises their alpha, as [`draw_watermark`] does.
-fn draw_watermark_deep_over(img: &mut DeepImage, mut alpha: Option<&mut Plane>, wm: &Watermark) {
+fn draw_watermark_deep_over(img: &mut DeepImage, mut alpha: Option<&mut Plane>, wm: &Watermark, floor_scale: f32) {
     let (width, trc) = (img.width, img.space.trc());
     // over a transparent pixel `i`: the weights of the mark and of the pixel, its alpha raised
     // (`None`: an opaque pixel, blended as without alpha)
@@ -618,7 +618,7 @@ fn draw_watermark_deep_over(img: &mut DeepImage, mut alpha: Option<&mut Plane>, 
         Some(if out <= 0.0 { (0.0, 1.0) } else { (k / out, before * (1.0 - k) / out) })
     };
     match &mut img.samples {
-        DeepSamples::U16(v) => watermark_coverage(img.width, img.height, wm, crate::fonts::craft_fonts(), 1.0, |x, y, k, col| {
+        DeepSamples::U16(v) => watermark_coverage(img.width, img.height, wm, crate::fonts::craft_fonts(), floor_scale, |x, y, k, col| {
             let w = over(y * width + x, k);
             let i = (y * width + x) * 3;
             for c in 0..3 {
@@ -631,7 +631,7 @@ fn draw_watermark_deep_over(img: &mut DeepImage, mut alpha: Option<&mut Plane>, 
                 v[i + c] = blended.round().clamp(0.0, 65535.0) as u16;
             }
         }),
-        DeepSamples::F32(v) => watermark_coverage(img.width, img.height, wm, crate::fonts::craft_fonts(), 1.0, |x, y, k, col| {
+        DeepSamples::F32(v) => watermark_coverage(img.width, img.height, wm, crate::fonts::craft_fonts(), floor_scale, |x, y, k, col| {
             let w = over(y * width + x, k);
             let i = (y * width + x) * 3;
             for c in 0..3 {
@@ -1789,11 +1789,16 @@ pub(crate) fn portable_stem(name: &str) -> String {
 
 /// Output sharpening of an 8-bit image encoded in `space`: an unsharp mask on its luma ([`unsharp`]).
 pub fn output_sharpen(img: &mut Rgba8, space: OutputSpace, target: SharpenFor, amount: SharpenAmount) {
+    output_sharpen_at(img, space, target, amount, 1.0);
+}
+
+/// [`output_sharpen`] of a picture made at `scale` times the size of the file it previews ([`unsharp`]).
+fn output_sharpen_at(img: &mut Rgba8, space: OutputSpace, target: SharpenFor, amount: SharpenAmount, scale: f32) {
     if !sharpens(img.width, img.height, target) {
         return;
     }
     let src: Vec<[f32; 3]> = img.data.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
-    if let Some(out) = unsharp(img.width, img.height, &src, space.luma(), target, amount) {
+    if let Some(out) = unsharp(img.width, img.height, &src, space.luma(), target, amount, scale) {
         for (p, v) in img.data.iter_mut().zip(out) {
             for c in 0..3 {
                 p[c] = v[c].round().clamp(0.0, 255.0) as u8;
@@ -1806,6 +1811,11 @@ pub fn output_sharpen(img: &mut Rgba8, space: OutputSpace, target: SharpenFor, a
 /// sharpened on the sRGB curve's (perceptual) axis, extended past 1.0, so a float export gets the
 /// same sharpening as an 8- or 16-bit one rather than more in the shadows and less in the highlights.
 pub fn output_sharpen_deep(img: &mut DeepImage, target: SharpenFor, amount: SharpenAmount) {
+    output_sharpen_deep_at(img, target, amount, 1.0);
+}
+
+/// [`output_sharpen_deep`] of a picture made at `scale` times the size of the file it previews ([`unsharp`]).
+fn output_sharpen_deep_at(img: &mut DeepImage, target: SharpenFor, amount: SharpenAmount, scale: f32) {
     let (w, h) = (img.width, img.height);
     let weights = img.space.luma();
     if !sharpens(w, h, target) {
@@ -1814,7 +1824,7 @@ pub fn output_sharpen_deep(img: &mut DeepImage, target: SharpenFor, amount: Shar
     match &mut img.samples {
         DeepSamples::U16(v) => {
             let src: Vec<[f32; 3]> = v.as_chunks::<3>().0.iter().map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
-            if let Some(out) = unsharp(w, h, &src, weights, target, amount) {
+            if let Some(out) = unsharp(w, h, &src, weights, target, amount, scale) {
                 for (d, s) in v.iter_mut().zip(out.as_flattened()) {
                     *d = s.round().clamp(0.0, 65535.0) as u16;
                 }
@@ -1824,7 +1834,7 @@ pub fn output_sharpen_deep(img: &mut DeepImage, target: SharpenFor, amount: Shar
             // A NaN or infinite sample would poison its neighbours' blur and local range; treat it as black.
             let encode = |x: f32| if x.is_finite() { lcc_color::transfer::linear_to_srgb(x.max(0.0)) } else { 0.0 };
             let src: Vec<[f32; 3]> = v.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]].map(encode)).collect();
-            if let Some(out) = unsharp(w, h, &src, weights, target, amount) {
+            if let Some(out) = unsharp(w, h, &src, weights, target, amount, scale) {
                 for (d, s) in v.iter_mut().zip(out.as_flattened()) {
                     *d = lcc_color::transfer::srgb_to_linear(s.max(0.0));
                 }
@@ -1844,18 +1854,33 @@ fn sharpens(w: usize, h: usize, target: SharpenFor) -> bool {
 /// a plain unsharp mask draws along strong edges.
 const SHARPEN_OVERSHOOT: f32 = 0.1;
 
+/// The radius, in a picture's own pixels, of a mask of `sigma` file pixels when the picture is `scale` times the
+/// file's size (a preview made smaller): `sigma × scale`, but never below [`MIN_SHARPEN_SIGMA`]. A mask under a
+/// pixel across blurs nothing, so a preview far smaller than its file shows little of the file's sharpening, as the
+/// file shown at that size would. A `scale` outside 0 to 1 (or not a number) is the file's own, 1.
+fn sharpen_sigma(sigma: f32, scale: f32) -> f32 {
+    let scale = if scale.is_finite() { scale.clamp(0.0, 1.0) } else { 1.0 };
+    (sigma * scale).max(MIN_SHARPEN_SIGMA)
+}
+
+/// The smallest mask radius ([`sharpen_sigma`]): a kernel of one tap, which sharpens nothing, and never a division by zero.
+const MIN_SHARPEN_SIGMA: f32 = 0.05;
+
 /// The sharpened values of `src` (`w × h`), or `None` when nothing is to be done: an unsharp mask
 /// at the output's own pixel scale (a Gaussian of radius `sigma` output pixels), on luma only (no
 /// colour fringes), with its overshoot past the local range limited ([`SHARPEN_OVERSHOOT`]). Print
 /// media blur more than a screen and get a wider, stronger mask. The values may be on any scale;
-/// `weights` are the luminance weights of their RGB primaries.
-fn unsharp(w: usize, h: usize, src: &[[f32; 3]], weights: [f32; 3], target: SharpenFor, amount: SharpenAmount) -> Option<Vec<[f32; 3]>> {
+/// `weights` are the luminance weights of their RGB primaries. `scale` is `src`'s size over the file's when `src` is a
+/// preview made smaller than the file (1 for the file): the radius is in the file's pixels, so it shrinks with it
+/// ([`sharpen_sigma`]).
+fn unsharp(w: usize, h: usize, src: &[[f32; 3]], weights: [f32; 3], target: SharpenFor, amount: SharpenAmount, scale: f32) -> Option<Vec<[f32; 3]>> {
     let (sigma, base) = match target {
         SharpenFor::None => return None,
         SharpenFor::Screen => (0.7f32, 0.65f32),
         SharpenFor::Glossy => (0.8, 0.85),
         SharpenFor::Matte => (1.0, 1.05),
     };
+    let sigma = sharpen_sigma(sigma, scale);
     let k = base
         * match amount {
             SharpenAmount::Low => 0.5,
@@ -2105,15 +2130,21 @@ fn sample_mosaic(img: &Rgba8) -> Rgba8 {
 /// Output sharpening and the watermark on an 8-bit render in `o.effective_space()`: the render itself when
 /// there is neither (a copy is ~100 MB at 24 MP).
 fn finish_8bit<'a>(img: &'a Rgba8, o: &ExportOptions) -> std::borrow::Cow<'a, Rgba8> {
+    finish_8bit_at(img, o, 1.0)
+}
+
+/// [`finish_8bit`] of a preview made at `scale` times the file's size: the sharpening and the watermark's smallest
+/// size, which are in the file's pixels, are scaled to it ([`unsharp`], [`blend_watermark`]).
+fn finish_8bit_at<'a>(img: &'a Rgba8, o: &ExportOptions, scale: f32) -> std::borrow::Cow<'a, Rgba8> {
     if o.watermark.is_none() && !sharpens(img.width, img.height, o.sharpen) {
         return std::borrow::Cow::Borrowed(img);
     }
     let mut img = img.clone();
     let space = o.effective_space();
-    output_sharpen(&mut img, space, o.sharpen, o.sharpen_amount);
+    output_sharpen_at(&mut img, space, o.sharpen, o.sharpen_amount, scale);
     if let Some(wm) = &o.watermark {
         let wm = Watermark { color: srgb8_in(space, wm.color), target: Some(space), ..wm.clone() };
-        draw_watermark(&mut img, &wm);
+        blend_watermark(&mut img, &wm, scale);
     }
     std::borrow::Cow::Owned(img)
 }
@@ -2125,14 +2156,19 @@ fn finish_deep<'a>(img: &'a DeepImage, o: &ExportOptions) -> std::borrow::Cow<'a
 
 /// [`finish_deep`] of an image with straight alpha `alpha`, which the watermark raises.
 fn finish_deep_over<'a>(img: &'a DeepImage, alpha: Option<&mut Plane>, o: &ExportOptions) -> std::borrow::Cow<'a, DeepImage> {
+    finish_deep_over_at(img, alpha, o, 1.0)
+}
+
+/// [`finish_deep_over`] of a preview made at `scale` times the file's size ([`finish_8bit_at`]).
+fn finish_deep_over_at<'a>(img: &'a DeepImage, alpha: Option<&mut Plane>, o: &ExportOptions, scale: f32) -> std::borrow::Cow<'a, DeepImage> {
     if o.watermark.is_none() && !sharpens(img.width, img.height, o.sharpen) {
         return std::borrow::Cow::Borrowed(img);
     }
     let mut img = img.clone();
-    output_sharpen_deep(&mut img, o.sharpen, o.sharpen_amount);
+    output_sharpen_deep_at(&mut img, o.sharpen, o.sharpen_amount, scale);
     if let Some(wm) = &o.watermark {
         let wm = Watermark { color: srgb8_in(img.space, wm.color), target: Some(img.space), ..wm.clone() };
-        draw_watermark_deep_over(&mut img, alpha, &wm);
+        draw_watermark_deep_over(&mut img, alpha, &wm, scale);
     }
     std::borrow::Cow::Owned(img)
 }
@@ -2615,6 +2651,10 @@ struct RenderWork {
     opts: ExportOptions,
     /// Source pixels the render reads (its GPU memory, for a gain map's turn at the device).
     src_px: usize,
+    /// A preview's render size over the file's, below 1 when the preview is made smaller than the file
+    /// ([`prepare_preview`]); 1 for an export. [`PreparedExport::preview_until`] scales the output sharpening and the
+    /// watermark's smallest size by it.
+    preview_scale: f32,
 }
 
 enum Work {
@@ -2770,7 +2810,7 @@ fn prepare_as(
         // stages the two renders share
         let weight = if gain_map { weight.saturating_add(w.saturating_mul(h).saturating_mul(GAIN_MAP_BYTES_PER_PX)) } else { weight };
         let src_px = source_px(full_px, long, job.level);
-        (Work::Render(Box::new(RenderWork { job, hdr_job, sdr_job: None, meta, opts: o.clone(), src_px })), weight)
+        (Work::Render(Box::new(RenderWork { job, hdr_job, sdr_job: None, meta, opts: o.clone(), src_px, preview_scale: 1.0 })), weight)
     } else {
         let lcc_catalog::Source::File { path } = &p.source else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
@@ -3052,21 +3092,26 @@ pub const PREVIEW_LONG_EDGE: u32 = 4096;
 pub fn prepare_preview(session: &mut crate::Session, id: lcc_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
     let developed;
     let capped;
+    // the preview's size over the file's: 1 unless the preview is made smaller than the file (FX-228)
+    let mut preview_scale = 1.0f32;
+    let edge = usize::try_from(PREVIEW_LONG_EDGE).unwrap_or(usize::MAX);
+    let too_big =
+        if o.format.is_rendered() { session.catalog.photo(id).map(|p| output_size(p, o)).filter(|(w, h)| (*w).max(*h) > edge) } else { None };
     let o = if !o.format.is_rendered() {
         developed = ExportOptions { format: ExportFormat::Jpeg, hdr: false, ..o.clone() };
         &developed
-    } else if session.catalog.photo(id).is_some_and(|p| {
-        let (w, h) = output_size(p, o);
-        w.max(h) > usize::try_from(PREVIEW_LONG_EDGE).unwrap_or(usize::MAX)
-    }) {
-        // a full-size export of a large photo is previewed at a smaller size (a preview needn't
-        // hold a 50 MP float image): with the export's own resize, so its resampling is the same
+    } else if let Some((w, h)) = too_big {
+        // a full-size export of a large photo is previewed at a smaller size (a preview needn't hold a 50 MP float
+        // image): with the export's own resize, so its resampling is the same. Its output sharpening and the
+        // watermark's smallest size are in the file's pixels, so they are scaled to the preview's (`preview_until`).
+        preview_scale = PREVIEW_LONG_EDGE as f32 / w.max(h) as f32;
         capped = ExportOptions { resize: Some(Resize::long_edge(PREVIEW_LONG_EDGE)), ..o.clone() };
         &capped
     } else {
         o
     };
     let mut prepared = prepare_export(session, id, o, 1)?;
+    prepared.set_preview_scale(preview_scale);
     // a PQ or float HDR file renders in HDR only: its SDR rendition is a render of its own
     if let Work::Render(w) = &mut prepared.work
         && w.opts.hdr_output()
@@ -3107,6 +3152,21 @@ pub fn set_video_hooks(items: &mut [PreparedExport], hooks: &crate::export_video
 }
 
 impl PreparedExport {
+    /// A preview's render size over the file's ([`prepare_preview`]); 1 for an export or a video.
+    #[cfg(test)]
+    pub(crate) fn preview_scale(&self) -> f32 {
+        match &self.work {
+            Work::Render(w) => w.preview_scale,
+            _ => 1.0,
+        }
+    }
+
+    fn set_preview_scale(&mut self, scale: f32) {
+        if let Work::Render(w) = &mut self.work {
+            w.preview_scale = scale;
+        }
+    }
+
     /// Check what it writes against `guard`, built now, instead of the library as it was when it was prepared: an
     /// export that waited its turn (issue #2965) may write after more photos were catalogued, and must not write
     /// over their originals either.
@@ -3225,7 +3285,7 @@ impl PreparedExport {
                 })
             }
             Work::Render(w) => {
-                let RenderWork { job, hdr_job, meta, opts, src_px, sdr_job: _ } = *w;
+                let RenderWork { job, hdr_job, meta, opts, src_px, sdr_job: _, preview_scale: _ } = *w;
                 let mut t = lap_clock();
                 check()?;
                 let (r, hdr, gpu_fallback) = render_pair(job, hdr_job, src_px, mix, gpu, &check, &mut t)?;
@@ -3360,7 +3420,7 @@ impl PreparedExport {
     /// so. An export that copies a file or writes a movie has none: an error saying so.
     pub fn preview_until(self, stop: &dyn Fn() -> bool) -> Result<ExportPreview, String> {
         let check = || if stop() { Err(CANCELLED.to_string()) } else { Ok(()) };
-        let RenderWork { job, hdr_job, sdr_job, opts, src_px, .. } = match self.work {
+        let RenderWork { job, hdr_job, sdr_job, opts, src_px, preview_scale, .. } = match self.work {
             Work::Render(w) => *w,
             _ => return Err("this export copies its file unchanged or writes a movie: there is no picture to preview".into()),
         };
@@ -3380,13 +3440,13 @@ impl PreparedExport {
             Some(ref a) => lcc_raster::Rgba8 { width: sdr.width, height: sdr.height, data: over_white(&sdr, a)? },
             None => sdr,
         };
-        let sdr = finish_8bit(&sdr, &opts).into_owned();
+        let sdr = finish_8bit_at(&sdr, &opts, preview_scale).into_owned();
         let hdr = match hdr.filter(|_| opts.hdr_output()) {
             Some(h) => Some(h),
             None if opts.hdr_output() && opts.effective_depth() == OutputDepth::F32Hdr => r.deep,
             None => None,
         };
-        let hdr = hdr.map(|h| finish_deep_over(&h, None, &opts).into_owned());
+        let hdr = hdr.map(|h| finish_deep_over_at(&h, None, &opts, preview_scale).into_owned());
         Ok(ExportPreview { space: opts.effective_space(), sdr, hdr, warnings: r.warnings })
     }
 }
@@ -4985,7 +5045,7 @@ mod tests {
         // straight-alpha deep images: the plane is raised the same way
         let mut deep = DeepImage { width: 200, height: 100, space: OutputSpace::Srgb, samples: DeepSamples::U16(vec![0; 200 * 100 * 3]) };
         let mut alpha = Plane::new(200, 100);
-        draw_watermark_deep_over(&mut deep, Some(&mut alpha), &wm);
+        draw_watermark_deep_over(&mut deep, Some(&mut alpha), &wm, 1.0);
         assert!(alpha.data.iter().any(|&a| a > 0.99) && alpha.data.contains(&0.0));
     }
 
@@ -5665,6 +5725,84 @@ mod tests {
         let mut same = Rgba8::new(200, 150);
         draw_watermark_preview(&mut same, &wm, 150);
         assert_eq!(same.data, export.data);
+    }
+
+    /// The preview of a file larger than the preview is made smaller than the file (FX-228): the file's smallest
+    /// text size and the shadow's offset are in its own pixels, so they shrink with the picture, as the finished
+    /// file shown at that size would have them: the same share of the picture, at 8 bits and in float.
+    #[test]
+    fn a_preview_smaller_than_its_file_keeps_the_watermark_floor_as_a_share() {
+        let wm = Watermark { text: "Watermark".into(), size: 0.01, opacity: 1.0, shadow: false, ..Default::default() };
+        let o = ExportOptions { watermark: Some(wm), ..Default::default() };
+        let rows = |img: &Rgba8| (0..img.height).filter(|&y| (0..img.width).any(|x| img.get(x, y)[0] > 64)).count() as f32;
+        let (big, small) = (Rgba8::new(200, 150), Rgba8::new(100, 75));
+        let file = finish_8bit(&big, &o);
+        let preview = finish_8bit_at(&small, &o, 0.5);
+        let unscaled = finish_8bit(&small, &o);
+        let (file_share, preview_share) = (rows(&file) / 150.0, rows(&preview) / 75.0);
+        assert!((preview_share - file_share).abs() < 0.03, "file {file_share}, preview {preview_share}");
+        assert!(
+            rows(&unscaled) > rows(&preview),
+            "the file's own 6 px floor would draw it too large on the preview: {} against {}",
+            rows(&unscaled),
+            rows(&preview)
+        );
+        // a scale of 1 is the file's own
+        assert_eq!(finish_8bit_at(&big, &o, 1.0).data, file.data);
+        // the float rendition of an HDR file the same
+        let lit = |scale: f32| {
+            let deep = DeepImage { width: 100, height: 75, space: OutputSpace::Srgb, samples: DeepSamples::U16(vec![0; 100 * 75 * 3]) };
+            let DeepSamples::U16(v) = &finish_deep_over_at(&deep, None, &o, scale).samples else { panic!("kept as 16-bit") };
+            v.iter().filter(|s| **s > 0).count()
+        };
+        assert!(lit(0.5) * 3 < lit(1.0) * 2, "the float watermark's floor scales too: {} against {}", lit(0.5), lit(1.0));
+    }
+
+    /// The preview of a file larger than the preview is sharpened with the file's radius scaled to its own size
+    /// ([`sharpen_sigma`], FX-228): a mask of 0.7 file pixels is under a pixel across at half the size and does less,
+    /// and none at a small enough share, never more than the file's own.
+    #[test]
+    fn a_smaller_preview_is_sharpened_with_the_files_radius_scaled_to_it() {
+        // the radius at, below and above the file's size; a scale that is not a share is the file's own
+        let sigma = |scale: f32| sharpen_sigma(0.7, scale);
+        assert_eq!(sigma(1.0), 0.7);
+        assert_eq!(sigma(0.5), 0.35);
+        assert_eq!(sigma(1.5), 0.7, "never wider than the file's");
+        assert_eq!(sigma(f32::NAN), 0.7);
+        assert_eq!(sigma(f32::INFINITY), 0.7);
+        assert_eq!(sigma(0.0), MIN_SHARPEN_SIGMA, "never zero: that would divide by it");
+        assert_eq!(sigma(-1.0), MIN_SHARPEN_SIGMA);
+        let edge = || {
+            let mut img = Rgba8::new(32, 8);
+            for (i, p) in img.data.iter_mut().enumerate() {
+                let v = if i % 32 < 16 { 40 } else { 220 };
+                *p = [v, v, v, 255];
+            }
+            img
+        };
+        let change = |scale: f32| {
+            let mut img = edge();
+            output_sharpen_at(&mut img, OutputSpace::Srgb, SharpenFor::Screen, SharpenAmount::High, scale);
+            img.data.iter().zip(edge().data).map(|(a, b)| a[0].abs_diff(b[0]) as u32).sum::<u32>()
+        };
+        let mut file = edge();
+        output_sharpen(&mut file, OutputSpace::Srgb, SharpenFor::Screen, SharpenAmount::High);
+        let mut at_one = edge();
+        output_sharpen_at(&mut at_one, OutputSpace::Srgb, SharpenFor::Screen, SharpenAmount::High, 1.0);
+        assert_eq!(at_one.data, file.data, "a scale of 1 is the file's sharpening");
+        assert!(change(1.0) > change(0.5) && change(0.5) > 0, "{} / {}", change(1.0), change(0.5));
+        assert_eq!(change(0.1), 0, "a mask far under a pixel across changes nothing");
+        // the float rendition is scaled the same way
+        let deep_change = |scale: f32| {
+            let samples: Vec<f32> = (0..32 * 8).flat_map(|i| [if i % 32 < 16 { 0.05f32 } else { 0.7 }; 3]).collect();
+            let mut deep = DeepImage { width: 32, height: 8, space: OutputSpace::Srgb, samples: DeepSamples::F32(samples.clone()) };
+            output_sharpen_deep_at(&mut deep, SharpenFor::Screen, SharpenAmount::High, scale);
+            let DeepSamples::F32(v) = deep.samples else { panic!("kept as float") };
+            v.iter().zip(&samples).map(|(a, b)| (a - b).abs()).sum::<f32>()
+        };
+        assert!(deep_change(1.0) > deep_change(0.5) && deep_change(0.5) > 0.0);
+        // (a float image goes through the sRGB curve and back: a hair of rounding is no sharpening)
+        assert!(deep_change(0.1) < deep_change(1.0) * 1e-3, "{} against {}", deep_change(0.1), deep_change(1.0));
     }
 
     fn vertical_japanese() -> Watermark {
