@@ -2070,7 +2070,7 @@ pub(crate) mod tests {
     }
 
     /// An export hook plug-in `id` that answers `{seen: true}` (no catalog access).
-    fn hook_module(id: &str) -> Vec<u8> {
+    pub(crate) fn hook_module(id: &str) -> Vec<u8> {
         let manifest =
             format!(r#"{{"id":"{id}","name":"Hook","version":"1.0.0","hooks":{{"export":true}},"exportDestinations":[{{"id":"d","name":"D"}}]}}"#);
         let reply = r#"{"ok":{"seen":true}}"#;

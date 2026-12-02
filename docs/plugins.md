@@ -1175,6 +1175,11 @@ Preset / Previous, the CLI, the control channel and MCP) and, with
 `pluginDestination: {plugin, destination, args?}`, hands the written files to that destination;
 the results come back as `plugins: [{plugin, destination?, ok | error}]`.
 
+Export with Several Presets (`export.runPresets`, and File ▸ More Exports) runs the same hooks once, with the files of every
+preset of the run, and takes the same `pluginDestination` (it applies to the whole run, not to one preset); a run from a
+command caller (MCP, the CLI, the control channel) returns the results as `plugins`, and the app runs them on the worker
+like a background export.
+
 In the app, a background export (the Export dialog, Export with Preset / Previous) runs them on a
 worker thread once the files are written, with a row in the activity stack ("Running plug-in
 export hooks", kind `plugins`; detail: the plug-in in progress), so a long upload doesn't hold

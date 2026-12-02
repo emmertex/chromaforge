@@ -32,6 +32,8 @@ pub struct Prepared {
     steps: Vec<Step>,
     /// Photos that couldn't be prepared for a recipe: `{photo, preset, error}`.
     failed: Vec<Value>,
+    /// The plug-in export destination every file of the run goes to (`pluginDestination`), if one was named.
+    destination: Option<Value>,
 }
 
 /// What a run did.
@@ -107,7 +109,16 @@ fn folder_arg(p: &Value, key: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Set up `export.runPresets {presetIds, ids?, dir?, fallbackDir?}`: every argument is checked and every recipe's
+/// The plug-in export destination of `p.pluginDestination` (`{plugin, destination, args?}`): absent, or well formed.
+fn destination_arg(p: &Value) -> Result<Option<Value>, String> {
+    match p.get("pluginDestination") {
+        None | Some(Value::Null) => Ok(None),
+        Some(d) if crate::export::is_plugin_destination(d) => Ok(Some(d.clone())),
+        Some(v) => Err(format!("`pluginDestination` must be {{plugin, destination, args?: object}}, got {v}")),
+    }
+}
+
+/// Set up `export.runPresets {presetIds, ids?, dir?, fallbackDir?, pluginDestination?}`: every argument is checked and every recipe's
 /// folder known before anything is decoded or written. `dir` replaces every preset's folder; `fallbackDir` is the
 /// folder of the presets that name none (and export to a specific folder), the others keep their own.
 pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
@@ -115,6 +126,7 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
     let ids = photo_ids(s, p)?;
     let dir = folder_arg(p, "dir")?;
     let fallback = folder_arg(p, "fallbackDir")?;
+    let destination = destination_arg(p)?;
     let mut recipes = Vec::with_capacity(names.len());
     for name in &names {
         let mut call = json!({"preset": name});
@@ -163,7 +175,7 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
             }
         }
     }
-    Ok(Prepared { recipes, steps, failed })
+    Ok(Prepared { recipes, steps, failed, destination })
 }
 
 impl Prepared {
@@ -176,12 +188,23 @@ impl Prepared {
         self.steps.is_empty()
     }
 
+    /// The photos of the run, in order: what Previous Export holds afterwards ([`crate::Session::record_export`]).
+    pub fn photos(&self) -> Vec<lcc_catalog::PhotoId> {
+        self.steps.iter().map(|s| s.photo).collect()
+    }
+
+    /// The plug-in export destination the whole run was given (`pluginDestination`): it gets every file of every
+    /// preset, after the export hooks.
+    pub fn plugin_destination(&self) -> Option<&Value> {
+        self.destination.as_ref()
+    }
+
     /// Export photo by photo, each decoded once for all recipes; `progress(done, file)` before each
     /// photo. A set `cancel` stops it between steps; the files written so far stay. The run is one export as far
     /// as its own files go: one never replaces another, whichever photo and preset wrote it ([`TakenNames`]).
     pub fn run(self, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(usize, &str)) -> Report {
         use std::sync::atomic::Ordering;
-        let Prepared { recipes, steps, failed } = self;
+        let Prepared { recipes, steps, failed, .. } = self;
         let mut per: Vec<Vec<Value>> = vec![Vec::new(); recipes.len()];
         for f in failed {
             if let Some(ri) = recipes.iter().position(|r| f.get("preset").and_then(Value::as_str) == Some(r.name.as_str())) {
@@ -243,9 +266,15 @@ impl Prepared {
     }
 }
 
-/// `export.runPresets`: prepare, run with one activity row (✕ stops it), mark the photos exported.
+/// `export.runPresets`: prepare, run with one activity row (✕ stops it), then what a single `app.export` does once
+/// its files are written: mark the photos exported, make them Previous Export, run the plug-in export hooks and the
+/// plug-in destination (`pluginDestination`; results in `plugins`).
+///
+/// Not done, because they can't mean one thing for several presets: Apple Photos (a preset that adds to it is
+/// refused by [`prepare`]) and Export with Previous (`last_export` holds one preset's options, and a run has several).
 pub fn run_command(s: &mut crate::Session, p: &Value) -> Result<Value, String> {
     let prepared = prepare(s, p)?;
+    let (photos, destination) = (prepared.photos(), prepared.plugin_destination().cloned());
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let row = s.activity.start_batch("export", "Exporting", crate::activity::Cancel::Flag(cancel.clone()));
     let total = prepared.len() as u64;
@@ -258,7 +287,17 @@ pub fn run_command(s: &mut crate::Session, p: &Value) -> Result<Value, String> {
     });
     drop(row);
     crate::export::mark_exported(s, &report.files);
-    Ok(report.json())
+    // the Previous Export source in the Library panel, as after `app.export`
+    s.record_export(&photos);
+    let mut out = report.json();
+    // plug-in export hooks, then the destination the run named: given every file the presets wrote
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(plugins) = crate::cmd::plugins::after_export(s, &report.files, destination.as_ref()) {
+        out["plugins"] = json!(plugins);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = destination;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -328,6 +367,75 @@ mod tests {
         assert!(s.activity.list().is_empty(), "the row ends with the run");
         // the photos are marked exported
         assert!(ids.iter().all(|id| s.catalog.photo(lcc_catalog::PhotoId(*id)).unwrap().exported.is_some()));
+    }
+
+    /// What a single `app.export` does once its files are written (FX-193): the photos become Previous Export, the
+    /// plug-in export hooks get the files, and a plug-in destination the run names gets them after the hooks.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_run_makes_previous_export_and_runs_the_plugin_hooks_and_destination() {
+        use crate::cmd::plugins::{
+            manager,
+            tests::{hook_module, turn},
+        };
+        let _plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        manager().get_or_insert_with(lcc_plugins::Manager::in_memory).install_bytes(&hook_module("test.runpresets"), None, false).unwrap();
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-after");
+        let mut s = session_with_presets(&dir);
+        let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        assert!(s.previous_export.is_empty());
+        let dest = json!({"plugin": "test.runpresets", "destination": "d"});
+        let r = s.execute("export.runPresets", &json!({"presetIds": ["Small", "Smaller"], "ids": ids, "pluginDestination": dest}));
+        let r = r.unwrap();
+        assert_eq!(r["written"], 4, "{r}");
+        // Previous Export is the run's photos
+        let mut prev: Vec<u64> = s.previous_export.iter().map(|p| p.0).collect();
+        prev.sort_unstable();
+        let mut want = ids.clone();
+        want.sort_unstable();
+        assert_eq!(prev, want);
+        // the export hook ran, then the destination (the last entry)
+        let plugins = r["plugins"].as_array().unwrap_or_else(|| panic!("no plug-in results: {r}"));
+        assert_eq!(plugins.len(), 2, "{plugins:?}");
+        assert!(plugins[0]["plugin"] == "test.runpresets" && plugins[0]["ok"]["seen"] == true, "{plugins:?}");
+        assert!(plugins[1]["destination"] == "d" && plugins[1]["ok"]["seen"] == true, "{plugins:?}");
+        // without a destination only the hook runs; a destination that isn't there is reported, not skipped
+        let r = s.execute("export.runPresets", &json!({"presetIds": ["Small"], "ids": ids})).unwrap();
+        assert_eq!(r["plugins"].as_array().unwrap().len(), 1, "{r}");
+        let gone = json!({"plugin": "test.runpresets", "destination": "nope"});
+        let r = s.execute("export.runPresets", &json!({"presetIds": ["Small"], "ids": ids, "pluginDestination": gone})).unwrap();
+        assert!(r["plugins"].as_array().unwrap().last().unwrap()["error"].is_string(), "{r}");
+        manager().get_or_insert_with(lcc_plugins::Manager::in_memory).uninstall("test.runpresets").unwrap();
+        // no plug-in, no `plugins`; the photos are still Previous Export
+        let r = s.execute("export.runPresets", &json!({"presetIds": ["Small"], "ids": [ids[0]]})).unwrap();
+        assert!(r.get("plugins").is_none(), "{r}");
+        assert_eq!(s.previous_export.iter().map(|p| p.0).collect::<Vec<_>>(), vec![ids[0]]);
+    }
+
+    #[test]
+    fn a_malformed_plugin_destination_is_refused_before_anything_is_written() {
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-dest");
+        let mut s = session_with_presets(&dir);
+        let id = s.visible_cloned()[0].0;
+        for d in [
+            json!("d"),
+            json!(5),
+            json!([]),
+            json!({}),
+            json!({"plugin": "p"}),
+            json!({"destination": "d"}),
+            json!({"plugin": 1, "destination": "d"}),
+            json!({"plugin": "p", "destination": "d", "args": 3}),
+        ] {
+            let p = json!({"presetIds": ["Small"], "ids": [id], "pluginDestination": d});
+            assert!(s.execute("export.runPresets", &p).is_err(), "{d}");
+        }
+        assert!(!dir.join("Small").exists());
+        assert!(s.previous_export.is_empty(), "a refused run leaves Previous Export alone");
+        // null is "none"
+        let p = json!({"presetIds": ["Small"], "ids": [id], "pluginDestination": null});
+        assert!(s.execute("export.runPresets", &p).is_ok());
     }
 
     #[test]
