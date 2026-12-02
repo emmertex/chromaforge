@@ -650,21 +650,58 @@ pub(crate) struct Prepared {
     only: Option<std::collections::HashSet<PhotoId>>,
     /// A pass over many photos: the catalog's kept search text is made when missing.
     whole: bool,
-    /// [`Filter::capture_month_day`] as numbers (month, day); `None` without it.
+    /// [`Filter::capture_month_day`] as numbers (month, day); `None` without it, or when the Memories fields
+    /// can't be read ([`Prepared::memories_unreadable`]).
     month_day: Option<(u32, u32)>,
+    /// The Memories fields hold something that can't be read ([`Filter::memories_problem`]): no photo matches,
+    /// rather than the filter dropping what it can't read and matching every one.
+    memories_unreadable: bool,
 }
 
 impl Prepared {
     /// What every filter has, whatever the pass: the library folder and the calendar day asked for.
     fn base(filter: &Filter) -> Self {
-        Prepared { root: filter.library_root(), only: None, whole: false, month_day: filter.capture_month_day.as_deref().and_then(month_day_of) }
+        let memories_unreadable = filter.memories_problem().is_some();
+        let month_day = filter.capture_month_day.as_deref().filter(|_| !memories_unreadable).and_then(month_day_of);
+        Prepared { root: filter.library_root(), only: None, whole: false, month_day, memories_unreadable }
     }
 }
 
-/// `MM-DD` as (month, day) when it is well-formed (the callers that take it from a command check it first).
+/// Whether `day` is a calendar day written `MM-DD`: two digits, a hyphen, two digits, naming a day that exists in a
+/// leap year (so `02-29` is one, `02-30` and `13-01` are not). The one reading of the Memories day: the matcher, the
+/// catalog's own check ([`Filter::memories_problem`]) and the commands that take one all use it.
+pub fn valid_month_day(day: &str) -> bool {
+    month_day_of(day).is_some()
+}
+
+/// `MM-DD` as (month, day) when it is a calendar day ([`valid_month_day`]).
 fn month_day_of(day: &str) -> Option<(u32, u32)> {
-    let (m, d) = day.split_once('-')?;
-    Some((m.parse().ok()?, d.parse().ok()?))
+    let b = day.as_bytes();
+    if b.len() != 5 || b.get(2) != Some(&b'-') || !b.iter().enumerate().all(|(i, c)| i == 2 || c.is_ascii_digit()) {
+        return None;
+    }
+    let month = day.get(..2)?.parse::<u32>().ok()?;
+    let date = day.get(3..)?.parse::<u32>().ok()?;
+    chrono::NaiveDate::from_ymd_opt(2000, month, date).map(|_| (month, date))
+}
+
+impl Filter {
+    /// What is wrong with the Memories (On This Day) fields, if anything: a day that is not a calendar day
+    /// (`MM-DD`, February 29 included), a year outside 1 to 9999, or a year without a day. A filter with such a
+    /// problem matches no photo (a day it can't read must not widen the view to every photo); the engine's commands
+    /// refuse it with the same words.
+    pub fn memories_problem(&self) -> Option<&'static str> {
+        if self.capture_month_day.as_deref().is_some_and(|day| !valid_month_day(day)) {
+            return Some("captureMonthDay must be a valid MM-DD date");
+        }
+        if self.capture_before_year.is_some_and(|year| !(1..=9999).contains(&year)) {
+            return Some("captureBeforeYear must be a year from 1 to 9999");
+        }
+        if self.capture_before_year.is_some() && self.capture_month_day.is_none() {
+            return Some("captureBeforeYear needs captureMonthDay");
+        }
+        None
+    }
 }
 
 /// A photo's place in the shuffle for `seed`.
@@ -1258,6 +1295,9 @@ impl Filter {
         // strict `YYYY-MM-DD` of ASCII digits (so nothing is allocated per photo, and chrono's
         // lenient `%Y-%m-%d`, which also reads `+2025-1-3`, lets no oddity through); malformed and
         // non-ASCII metadata simply won't match.
+        if prepared.memories_unreadable {
+            return false;
+        }
         if let Some((want_month, want_day)) = prepared.month_day {
             let Some(c) = p.captured.as_deref().and_then(|c| c.get(..10)) else { return false };
             let b = c.as_bytes();
