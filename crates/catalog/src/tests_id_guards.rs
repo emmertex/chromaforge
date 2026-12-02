@@ -8,11 +8,11 @@ fn photo(id: u64, name: &str) -> Photo {
     Photo::new(PhotoId(id), Source::File { path: format!("/pics/{name}") }, name, "JPEG", 60, 40, "2026-05-01T10:00:00")
 }
 
-/// A library of three photos, an album holding the first and a stack of the first two, with what a photo carries that a
+/// A library of five photos, an album holding the first and a stack of the first two, with what a photo carries that a
 /// replacement would lose (a rating, a keyword).
 fn library() -> Catalog {
     let mut c = Catalog::new();
-    for (i, name) in ["a.jpg", "b.jpg", "c.jpg"].into_iter().enumerate() {
+    for (i, name) in ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"].into_iter().enumerate() {
         c.apply(Op::AddPhoto { photo: Box::new(photo(i as u64 + 1, name)) }).unwrap();
     }
     c.apply(Op::SetRating { id: PhotoId(1), rating: 4 }).unwrap();
@@ -31,7 +31,7 @@ fn reused_ids() -> Vec<(&'static str, Op)> {
     vec![
         ("photo", Op::AddPhoto { photo: Box::new(photo(1, "another.jpg")) }),
         ("collection", Op::AddAlbum { album: Album::new(AlbumId(1), "Another trip") }),
-        ("stack", Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(3)], collapsed: false } }),
+        ("stack", Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(3), PhotoId(4)], collapsed: false } }),
     ]
 }
 
@@ -52,7 +52,7 @@ fn an_add_under_an_id_in_use_is_refused_and_changes_nothing() {
         assert!(c.apply(Op::Batch { ops: vec![fresh, add] }).is_err(), "{what}: a batch with it is refused");
         // (the counters that hand out ids don't go back, which is why the snapshots are not compared here)
         assert!(c.photo(PhotoId(9)).is_none(), "{what}: the photo before it in the batch is not left behind");
-        assert_eq!((c.photos().count(), c.albums().count()), (3, 1), "{what}: nothing else came or went");
+        assert_eq!((c.photos().count(), c.albums().count()), (5, 1), "{what}: nothing else came or went");
         assert_eq!(c.photo(PhotoId(1)).unwrap().file_name, "a.jpg");
         assert_eq!(c.album(AlbumId(1)).unwrap().name, "Trip");
         assert_eq!(c.stack(StackId(1)).unwrap().photos, [PhotoId(1), PhotoId(2)]);
@@ -78,7 +78,7 @@ fn undoing_the_add_does_not_depend_on_a_refused_one() {
 fn an_id_freed_by_a_removal_can_be_used_again() {
     let mut c = library();
     let undo_stack = c.apply(Op::RemoveStack { id: StackId(1) }).unwrap();
-    c.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(2), PhotoId(3)], collapsed: false } }).unwrap();
+    c.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(3), PhotoId(4)], collapsed: false } }).unwrap();
     assert!(c.apply(undo_stack).is_err(), "the old stack can't come back over the new one");
     let undo_album = c.apply(Op::RemoveAlbum { id: AlbumId(1) }).unwrap();
     c.apply(Op::AddAlbum { album: Album::new(AlbumId(1), "Second trip") }).unwrap();
@@ -101,7 +101,7 @@ fn a_replayed_add_under_an_id_in_use_is_skipped_and_counted() {
         c.apply(op.clone()).unwrap();
         j.append(&[op]).unwrap();
     };
-    for (i, name) in ["a.jpg", "b.jpg", "c.jpg"].into_iter().enumerate() {
+    for (i, name) in ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"].into_iter().enumerate() {
         live(Op::AddPhoto { photo: Box::new(photo(i as u64 + 1, name)) }, &mut c);
     }
     live(Op::SetRating { id: PhotoId(1), rating: 4 }, &mut c);

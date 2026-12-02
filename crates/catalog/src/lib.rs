@@ -2094,13 +2094,13 @@ mod tests_custom_order;
 #[cfg(test)]
 mod tests_folder_index;
 #[cfg(test)]
+mod tests_folder_moves;
+#[cfg(test)]
 mod tests_folder_records;
 #[cfg(test)]
 mod tests_folder_union;
 #[cfg(test)]
 mod tests_folders;
-#[cfg(test)]
-mod tests_folder_moves;
 #[cfg(test)]
 mod tests_follow;
 #[cfg(test)]
