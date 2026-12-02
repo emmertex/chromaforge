@@ -182,3 +182,82 @@ fn replay_keeps_a_smart_album_with_a_rule_it_cannot_read_and_lists_nothing() {
     assert!(loaded.album_photos(id).is_empty());
     assert_eq!(loaded.smart_album_problems(id).len(), 1, "and the check still says what is wrong with it");
 }
+
+/// Removing a collection that a smart album says "isn't in" must not make the smart album list the photos the
+/// collection held. The collection comes back with an undo, and the smart album lists what it did.
+#[test]
+fn removing_a_collection_does_not_widen_the_smart_albums_that_test_it() {
+    let (mut c, ids) = library();
+    for id in ids {
+        c.apply(Op::SetRating { id, rating: 4 }).unwrap();
+    }
+    let excluded = plain(&mut c, "Excluded", &ids[..1]);
+    let rated_not_excluded = smart(
+        &mut c,
+        "Rated, not excluded",
+        all_of(json!([{"field": "rating", "op": "gte", "value": 3}, {"field": "album", "op": "isNot", "value": excluded.0}])),
+    );
+    let in_excluded = smart(&mut c, "In Excluded", all_of(json!([{"field": "album", "op": "is", "value": excluded.0}])));
+    let not_in_either =
+        smart(&mut c, "Not in Excluded (none of)", json!({"match": "none", "rules": [{"field": "album", "op": "is", "value": excluded.0}]}));
+    let unrelated = smart(&mut c, "Picks", all_of(json!([{"field": "flag", "op": "is", "value": "pick"}])));
+    let before = (listed(&c, rated_not_excluded), listed(&c, in_excluded), listed(&c, not_in_either));
+    assert_eq!(before.0, BTreeSet::from([ids[1].0, ids[2].0]));
+    assert_eq!(before.1, BTreeSet::from([ids[0].0]));
+    assert_eq!(c.smart_albums_testing(excluded), vec![rated_not_excluded, in_excluded, not_in_either]);
+    assert!(c.smart_albums_testing(unrelated).is_empty());
+
+    let undo = c.apply(Op::RemoveAlbum { id: excluded }).unwrap();
+    for (name, album) in [("isn't", rated_not_excluded), ("is", in_excluded), ("none of is", not_in_either)] {
+        assert!(listed(&c, album).is_empty(), "{name}: a rule naming a collection that is gone lists nothing");
+        assert_eq!(c.album_count(album), 0);
+    }
+    assert_eq!(listed(&c, unrelated), BTreeSet::from([ids[0].0]), "a smart album that tests nothing removed is unchanged");
+    // what the smart albums say is wrong with them is still said
+    assert_eq!(c.smart_album_problems(rated_not_excluded).len(), 1);
+    // a view of a collection that is gone, and one tested through a smart album that tests it
+    assert!(c.query(&Filter { album: Some(excluded), ..Default::default() }, &Sort::default()).is_empty());
+    let through = smart(&mut c, "Not in the smart one", all_of(json!([{"field": "album", "op": "isNot", "value": rated_not_excluded.0}])));
+    assert!(listed(&c, through).is_empty(), "not in a smart album that can't be read is not everyone");
+
+    c.apply(undo).unwrap();
+    assert_eq!(listed(&c, rated_not_excluded), before.0, "undo: the collection is back");
+    assert_eq!(listed(&c, in_excluded), before.1);
+    assert_eq!(listed(&c, not_in_either), before.2);
+    assert_eq!(listed(&c, through), BTreeSet::from([ids[0].0]));
+}
+
+/// A log that removes a collection replays to what the live apply gave: the smart albums that tested it are kept and
+/// list nothing, in both. (A library whose log already holds such a removal, from before, opens the same way.)
+#[test]
+fn replaying_the_removal_of_a_tested_collection_matches_the_live_apply() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
+    let mut live = |op: Op, c: &mut Catalog| {
+        c.apply(op.clone()).unwrap();
+        j.append(&[op]).unwrap();
+    };
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let id = c.alloc_photo_id();
+        let p = Photo::new(id, Source::File { path: format!("/pics/{i}.jpg") }, &format!("{i}.jpg"), "JPEG", 60, 40, "2026-05-01T10:00:00");
+        live(Op::AddPhoto { photo: Box::new(p) }, &mut c);
+        ids.push(id);
+    }
+    let excluded = c.alloc_album_id();
+    live(Op::AddAlbum { album: Album::new(excluded, "Excluded") }, &mut c);
+    live(Op::SetAlbumPhotos { id: excluded, photos: ids[..1].to_vec() }, &mut c);
+    let id = c.alloc_album_id();
+    let filter: Filter = serde_json::from_value(json!({"ruleSet": all_of(json!([{"field": "album", "op": "isNot", "value": excluded.0}]))})).unwrap();
+    live(Op::AddAlbum { album: Album { smart: Some(Box::new(filter)), ..Album::new(id, "Not excluded") } }, &mut c);
+    assert_eq!(c.album_photos(id).len(), 2);
+    live(Op::RemoveAlbum { id: excluded }, &mut c);
+    j.flush().unwrap();
+    drop(j);
+    let (_, loaded, report) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!(report.failed, 0);
+    assert!(loaded.album(excluded).is_none() && loaded.album(id).is_some_and(Album::is_smart));
+    assert_eq!(loaded.album_photos(id), c.album_photos(id));
+    assert!(loaded.album_photos(id).is_empty());
+    assert_eq!(loaded.to_snapshot(), c.to_snapshot(), "replay and live agree");
+}

@@ -1352,7 +1352,7 @@ impl Walk {
     /// Whether collection `id` is gone, or is a smart album whose own rules can't be read: it then holds nothing,
     /// and "isn't in it" would hold for every photo.
     fn album_unreadable(&mut self, id: crate::AlbumId, cat: &Catalog) -> bool {
-        let Some(album) = cat.album(id) else { return false };
+        let Some(album) = cat.album(id) else { return true };
         let Some(filter) = album.smart.as_deref() else { return false };
         if let Some(known) = self.done.get(&id) {
             return *known;
