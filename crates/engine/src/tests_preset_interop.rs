@@ -966,3 +966,30 @@ fn lightroom_existing_files_setting_ask_is_reported_and_the_others_are_not() {
     assert!(s.export_presets[0].unmapped.iter().any(|u| u.contains("Ask what to do")), "{:?}", s.export_presets[0].unmapped);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Lightroom writes `naming_sequenceNumber_*` (Sequence #), `naming_operationSequence_*` (Image #) and
+/// `naming_sequenceTotal_*` (Total #). Only the first has a counterpart (`{seq:N}`); the other two are reported as unknown
+/// file name tokens. The spellings `naming_imageNumber_*` and `naming_totalNumber_*` are not ones Lightroom writes
+/// (it renders the second as nothing), so they are no longer read as the sequence number: they are reported like any
+/// unknown token (before, a total came out as `{seq}`).
+#[test]
+fn lightroom_numbering_tokens_map_only_the_sequence_number() {
+    let name = |t: &str| export_preset_files::lr_naming(t);
+    for (digits, ours) in [("1Digit", "{seq:1}"), ("3Digits", "{seq:3}"), ("9Digits", "{seq:9}")] {
+        let (n, unknown) = name(&format!("{{{{naming_sequenceNumber_{digits}}}}}"));
+        assert_eq!((n.as_str(), unknown.is_empty()), (ours, true), "{digits}");
+    }
+    // Image # and Total # as Lightroom writes them: reported, left out of the name
+    let (n, unknown) = name("{{image_name}}-{{naming_operationSequence_3Digits}}-of-{{naming_sequenceTotal_2Digits}}");
+    assert_eq!(n, "{name}--of-");
+    assert_eq!(unknown, ["naming_operationSequence_3Digits", "naming_sequenceTotal_2Digits"]);
+    // spellings Lightroom does not write: reported, never `{seq}`
+    let (n, unknown) = name("{{naming_imageNumber_4Digits}}|{{naming_totalNumber_2Digits}}|{{naming_imageNumber}}");
+    assert_eq!(n, "||", "{n}");
+    assert_eq!(unknown, ["naming_imageNumber_4Digits", "naming_totalNumber_2Digits", "naming_imageNumber"]);
+    // and through a whole preset the report names them
+    let (_, unmapped) = crate::cmd::export_preset_files::lr_export_params(&lr_value(
+        r#"format = "JPEG", renamingTokensOn = true, tokens = "{{naming_totalNumber_2Digits}}{{naming_sequenceTotal_2Digits}}""#,
+    ));
+    assert_eq!(unmapped, ["file name token `naming_totalNumber_2Digits`", "file name token `naming_sequenceTotal_2Digits`"]);
+}

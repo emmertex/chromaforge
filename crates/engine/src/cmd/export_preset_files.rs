@@ -105,7 +105,8 @@ pub fn lr_naming(tokens: &str) -> (String, Vec<String>) {
         rest = after.get(j + 2..).unwrap_or_default();
         let t = tok.strip_prefix("com.adobe.").unwrap_or(tok);
         let lower = t.to_ascii_lowercase();
-        // sequence numbers: `naming_sequenceNumber_3Digits`, `naming_imageNumber_5Digits`, …
+        // the digit count of a sequence number: `naming_sequenceNumber_3Digits`. Lightroom's Image # and Total # are
+        // `naming_operationSequence_*` and `naming_sequenceTotal_*`: no counterpart, so they are reported as unknown
         let digits = |s: &str| -> Option<usize> {
             let n = s.rsplit('_').next()?.trim_end_matches("digits").trim_end_matches("digit");
             n.parse::<usize>().ok().filter(|n| (1..=9).contains(n))
@@ -149,17 +150,10 @@ pub fn lr_naming(tokens: &str) -> (String, Vec<String>) {
                 "date_hour" => Some("{date:%H}".into()),
                 "date_minute" => Some("{date:%M}".into()),
                 "date_second" => Some("{date:%S}".into()),
-                s if s.starts_with("naming_sequencenumber")
-                    || s.starts_with("naming_imagenumber")
-                    || s.starts_with("naming_totalnumber")
-                    || s.starts_with("sequencenumber")
-                    || s.starts_with("imagenumber") =>
-                {
-                    Some(match digits(s) {
-                        Some(n) => format!("{{seq:{n}}}"),
-                        None => "{seq:1}".into(),
-                    })
-                }
+                s if s.starts_with("naming_sequencenumber") || s.starts_with("sequencenumber") => Some(match digits(s) {
+                    Some(n) => format!("{{seq:{n}}}"),
+                    None => "{seq:1}".into(),
+                }),
                 _ => None,
             }
         };
