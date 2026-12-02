@@ -151,8 +151,12 @@ pub struct LoadReport {
     /// With [`Self::upgraded_from`] on disk: the verified copy of the library as it was before the
     /// upgrade (`backups/before-v<N> <time>/`), which the older version still opens.
     pub upgrade_backup: Option<std::path::PathBuf>,
-    /// What [`Catalog::repair`] changed in a damaged snapshot (empty for a sound one).
+    /// What [`Catalog::repair`] changed in a damaged snapshot or a v4 store that doesn't hold together (empty for a sound
+    /// one): one line per change, so a stack that lost a member and then went counts twice.
     pub repaired: Vec<String>,
+    /// The v4 store held records the load could not read ([`Self::unreadable`]), so the repair left alone what they
+    /// might belong to (stack members and stacks, an album's missing folder) instead of taking them for gone.
+    pub repair_partial: bool,
 }
 
 /// Where persistence time goes (reported by `library.info` → `persistence`; printed to stderr
@@ -614,6 +618,7 @@ impl Journal {
                 refuse_unknown_layout(store.as_mut(), Some(bytes.as_slice()))?;
                 let s: SnapFile = serde_json::from_slice(&bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
                 let mut catalog = s.catalog;
+                // (a snapshot is read whole or refused: it has no records the load skipped, so the full repair applies)
                 report.repaired = catalog.repair();
                 for r in &report.repaired {
                     log::warn!("{SNAPSHOT}: {r}");

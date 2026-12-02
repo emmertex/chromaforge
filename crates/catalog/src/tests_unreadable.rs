@@ -173,3 +173,89 @@ fn the_scheduled_backup_keeps_a_record_the_load_could_not_read() {
     drop(j);
     assert_eq!(stored(s.path(), COLLECTIONS, key).as_deref(), Some(DAMAGED), "the record is still there, as it was");
 }
+
+/// Replace record `key` of `table` with bytes no build decodes.
+fn damage_key(dir: &Path, table: redb::TableDefinition<u64, &[u8]>, key: u64) {
+    let db = redb::Database::open(dir.join(DB_FILE)).unwrap();
+    let w = db.begin_write().unwrap();
+    {
+        let mut t = w.open_table(table).unwrap();
+        assert!(t.get(key).unwrap().is_some(), "setup: record {key} exists");
+        t.insert(key, DAMAGED).unwrap();
+    }
+    w.commit().unwrap();
+}
+
+/// A record the load could not read is not a record that is gone: the repair that runs on opening must not take the
+/// stack it belonged to, or the folder it was, for damaged, or the next save would delete them for good (the record
+/// stays in the store, the grouping would not). The report says the repair was partial.
+#[test]
+fn the_repair_on_opening_keeps_what_an_unreadable_record_belongs_to() {
+    let s = library("unreadable-repair", 6);
+    // a folder with an album in it, saved with the rest
+    let (folder, child) = {
+        let (mut j, mut c, _) = open(s.path());
+        let (f, a) = (c.alloc_album_id(), c.alloc_album_id());
+        let folder = Album { folder: true, ..Album::new(f, "Folder") };
+        let child = Album { parent: Some(f), ..Album::new(a, "Inside") };
+        for album in [folder, child] {
+            c.apply(Op::AddAlbum { album }).unwrap();
+        }
+        j.append(&[]).unwrap();
+        j.snapshot(&c).unwrap();
+        (f, a)
+    };
+    let (stack_id, member) = {
+        let (_, c, _) = open(s.path());
+        let st = c.stacks().next().expect("the library has a stack").clone();
+        (st.id, st.photos[1])
+    };
+    damage_key(s.path(), PHOTOS, member.0);
+    damage_key(s.path(), COLLECTIONS, folder.0);
+    let stacks_before = stored(s.path(), STACKS, stack_id.0).expect("the stack is stored");
+    let child_before = stored(s.path(), COLLECTIONS, child.0).expect("the album is stored");
+
+    let (mut j, mut c, r) = open(s.path());
+    assert_eq!(r.unreadable, 2, "{r:?}");
+    assert!(r.repair_partial, "the report says the repair was partial: {r:?}");
+    assert!(r.repaired.iter().all(|m| !m.contains("stack") && !m.contains("moved to the top level")), "{:?}", r.repaired);
+    assert_eq!(c.stack_of(c.stacks().next().unwrap().photos[0]).map(|s| s.photos.len()), Some(2), "the stack keeps its members");
+    assert_eq!(c.album(child).unwrap().parent, Some(folder), "the album keeps its folder");
+    // an ordinary edit and save, then again after reopening
+    let id = c.photos().next().unwrap().id;
+    let op = Op::SetRating { id, rating: 3 };
+    c.apply(op.clone()).unwrap();
+    j.append(&[op]).unwrap();
+    j.snapshot(&c).unwrap();
+    drop(j);
+    assert_eq!(stored(s.path(), STACKS, stack_id.0), Some(stacks_before), "the stack record is still stored, unchanged");
+    assert_eq!(stored(s.path(), COLLECTIONS, child.0), Some(child_before), "the album record is still stored, unchanged");
+    assert_eq!(stored(s.path(), PHOTOS, member.0).as_deref(), Some(DAMAGED));
+    let (_, c, r) = open(s.path());
+    assert_eq!(c.album(child).unwrap().parent, Some(folder));
+    assert!(r.repair_partial);
+    // a store the load read whole is repaired in full, as before
+    let whole = library("unreadable-repair-whole", 6);
+    let (_, _, r) = open(whole.path());
+    assert!(!r.repair_partial);
+}
+
+/// What does not depend on the unreadable records is still repaired in a partial repair: counters and a folder loop.
+#[test]
+fn a_partial_repair_still_does_what_the_unreadable_records_cannot_change() {
+    let mut c = Catalog::new();
+    let folder = |id: u64, parent: u64| Album { folder: true, parent: Some(AlbumId(parent)), ..Album::new(AlbumId(id), "F") };
+    let mut v: serde_json::Value = serde_json::from_str(&c.to_snapshot()).unwrap();
+    v["albums"] = serde_json::json!({
+        "10": serde_json::to_value(folder(10, 11)).unwrap(),
+        "11": serde_json::to_value(folder(11, 10)).unwrap(),
+        "12": serde_json::to_value(folder(12, 404)).unwrap(),
+    });
+    v["next_album"] = serde_json::json!(1);
+    c = serde_json::from_value(v).unwrap();
+    let changed = c.repair_keeping_unread();
+    assert_eq!(c.album(AlbumId(10)).unwrap().parent, None, "a loop among folders that were read is cut: {changed:?}");
+    assert_eq!(c.album(AlbumId(11)).unwrap().parent, None);
+    assert_eq!(c.album(AlbumId(12)).unwrap().parent, Some(AlbumId(404)), "a folder that isn't there may be one that wasn't read");
+    assert!(c.alloc_album_id().0 > 12, "the counters are moved past the ids in use");
+}

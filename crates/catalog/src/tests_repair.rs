@@ -376,6 +376,28 @@ mod v4 {
         assert_eq!(here.stacks().count(), 2);
     }
 
+    /// The repair runs before the log is replayed over the store, as the JSON open repairs the snapshot before its log. A
+    /// log written before the repair that names what the repair took away (an op on a stack with a member gone) then
+    /// fails to apply: it is counted in `failed`, nothing else of the open is lost and the catalog stays sound. (Repairing
+    /// after the replay would apply such an op to the damaged state, but then an op of the log that relies on the
+    /// damage would also let ops build on a state the rest of the code assumes it never sees, such as a stack of one.)
+    #[test]
+    fn a_log_that_names_a_repaired_away_stack_fails_that_op_only() {
+        let s = Scratch::new("v4repair-log");
+        let ids = damaged_store(s.path());
+        let log = [
+            crate::journal::encode_record(1, &Op::RemoveStack { id: StackId(2) }),
+            crate::journal::encode_record(2, &Op::SetRating { id: ids[0], rating: 5 }),
+        ]
+        .map(|l| l + "\n")
+        .concat();
+        std::fs::write(s.path().join(crate::journal::LOG), log).unwrap();
+        let (_, c, report) = open(s.path());
+        assert_eq!((report.replayed, report.failed), (1, 1), "{report:?}");
+        assert_eq!(c.photo(ids[0]).unwrap().rating, 5, "the rest of the log is applied");
+        assert_eq!(stacks(&c), [(3, vec![ids[4].0, ids[5].0]), (4, vec![ids[0].0, ids[1].0])]);
+    }
+
     /// A stack with no member has no top (it is repaired away on load, but nothing may index into it).
     #[test]
     fn the_top_of_a_stack_with_no_members_is_none() {

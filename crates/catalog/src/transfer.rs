@@ -238,7 +238,9 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, Option<crate::
         let mut db = CatalogDb::open(&db_path)?;
         let (mut cat, seq, _) = db.load()?;
         drop(db);
-        // (as when the library itself opens: what a damaged store holds inconsistently would fail the import's batch)
+        // (as when the library itself opens: what a damaged store holds inconsistently would fail the import's batch. In full
+        // even when records were unreadable: nothing is written back to this store, and a record that wasn't read can't be
+        // imported, so a stack or folder that named one is only as complete as what can be brought across.)
         for r in cat.repair() {
             log::warn!("{}: {r}", dir.display());
         }

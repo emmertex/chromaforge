@@ -300,7 +300,10 @@ impl Journal {
         // than two photos, a photo in two stacks, a folder loop, counters behind the ids in use) is made to hold together,
         // before the log is replayed over it. Nothing is written here: the store's baseline is what was read, so the next
         // save writes the records this changed, and a sound store changes none.
-        report.repaired = catalog.repair();
+        // (a store the load skipped records of is repaired without the steps that would take them for gone: they are
+        // kept in the store, and the stacks and folders that name them must stay as they are)
+        report.repair_partial = bad > 0;
+        report.repaired = if bad > 0 { catalog.repair_keeping_unread() } else { catalog.repair() };
         for r in &report.repaired {
             log::warn!("{}: {r}", db_path.display());
         }

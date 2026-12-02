@@ -1728,6 +1728,19 @@ impl Catalog {
     /// [`HISTORY_LIMIT`] History steps. Returns what was changed (nothing, for a catalog this build
     /// wrote).
     pub fn repair(&mut self) -> Vec<String> {
+        self.repair_inner(false)
+    }
+
+    /// [`Catalog::repair`] for a catalog loaded from a store that holds records the load could not read (they are kept
+    /// there, and nothing may delete them): what such a record might be the other end of is left as it is, since "not
+    /// read" is not "not there". Stacks keep their members and are not removed, and an album whose folder is missing
+    /// keeps its folder link; the rest of the repair (ids filed under another id, counters, History, a folder that is
+    /// not a folder, loops among the folders that were read) is independent of them and is done.
+    pub fn repair_keeping_unread(&mut self) -> Vec<String> {
+        self.repair_inner(true)
+    }
+
+    fn repair_inner(&mut self, keep_unread: bool) -> Vec<String> {
         let mut changed = Vec::new();
         for (id, p) in self.photos.iter_mut() {
             if p.id != *id {
@@ -1745,34 +1758,38 @@ impl Catalog {
                 a.id = *id;
             }
         }
-        let photos = &self.photos;
-        self.stacks.retain(|id, st| {
+        for (id, st) in self.stacks.iter_mut() {
             if st.id != *id {
                 changed.push(format!("stack {} was filed as {}", st.id.0, id.0));
                 st.id = *id;
             }
-            let mut seen = std::collections::HashSet::new();
-            let before = st.photos.len();
-            st.photos.retain(|p| photos.contains_key(p) && seen.insert(*p));
-            if st.photos.len() != before {
-                changed.push(format!("stack {}: {} missing or repeated photo(s) left out", id.0, before - st.photos.len()));
-            }
-            let keep = st.photos.len() >= 2;
-            if !keep {
-                changed.push(format!("stack {} had fewer than two photos: removed", id.0));
-            }
-            keep
-        });
-        // a photo in two stacks stays in the first
-        let mut stacked = std::collections::HashSet::new();
-        self.stacks.retain(|id, st| {
-            let before = st.photos.len();
-            st.photos.retain(|p| stacked.insert(*p));
-            if st.photos.len() != before {
-                changed.push(format!("stack {}: {} photo(s) already in another stack left out", id.0, before - st.photos.len()));
-            }
-            st.photos.len() >= 2
-        });
+        }
+        if !keep_unread {
+            let photos = &self.photos;
+            self.stacks.retain(|id, st| {
+                let mut seen = std::collections::HashSet::new();
+                let before = st.photos.len();
+                st.photos.retain(|p| photos.contains_key(p) && seen.insert(*p));
+                if st.photos.len() != before {
+                    changed.push(format!("stack {}: {} missing or repeated photo(s) left out", id.0, before - st.photos.len()));
+                }
+                let keep = st.photos.len() >= 2;
+                if !keep {
+                    changed.push(format!("stack {} had fewer than two photos: removed", id.0));
+                }
+                keep
+            });
+            // a photo in two stacks stays in the first
+            let mut stacked = std::collections::HashSet::new();
+            self.stacks.retain(|id, st| {
+                let before = st.photos.len();
+                st.photos.retain(|p| stacked.insert(*p));
+                if st.photos.len() != before {
+                    changed.push(format!("stack {}: {} photo(s) already in another stack left out", id.0, before - st.photos.len()));
+                }
+                st.photos.len() >= 2
+            });
+        }
         // Which albums' folder link must go: the folder is missing or not a folder, or the link is on a loop of folders
         // (every album on a loop goes, so the result doesn't depend on which one a walk reached first). Each album is
         // walked up once and then counts as judged for every walk that reaches it, so this is linear in the number of
@@ -1795,6 +1812,9 @@ impl Catalog {
                 let Some(parent) = self.albums.get(&cur).and_then(|a| a.parent) else { break };
                 if self.albums.get(&parent).is_some_and(|f| f.folder) {
                     cur = parent;
+                } else if keep_unread && !self.albums.contains_key(&parent) {
+                    // (a folder the load could not read may be what it names: not judged)
+                    break;
                 } else {
                     cut.push(cur);
                     break;
