@@ -1823,7 +1823,48 @@ impl LccApp {
                 // no detector yet: offer it (its terms first) instead of only saying so
                 if id == "faces.detect" && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);
+                } else if id == "photo.autoOrient" {
+                    let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
+                    match e.kind {
+                        ErrorKind::ModelMissing(AiModel::OrientationClassifier) => {
+                            let text = crate::i18n::tr(
+                                "Auto Orient (AI) needs an orientation classifier. Fit one on your open library in Settings ▸ AI Models.",
+                            )
+                            .to_string();
+                            let until = now + toast::stay_seconds(ToastKind::Action, &text, self.ui.settings.messages.info_seconds());
+                            self.ui.toast_action = Some(state::ToastAction {
+                                text,
+                                button: crate::i18n::tr("AI Models…").to_string(),
+                                command: "app.settings".into(),
+                                params: serde_json::json!({"section": "autoOrient"}),
+                                until,
+                            });
+                            if let Some(ctx) = self.tasks.repaint.as_ref() {
+                                ctx.request_repaint();
+                            }
+                        }
+                        ErrorKind::ModelMissing(AiModel::Clip) => {
+                            let text = crate::i18n::tr("Auto Orient (AI) needs the CLIP model. Download it in Settings ▸ AI Models.").to_string();
+                            let until = now + toast::stay_seconds(ToastKind::Action, &text, self.ui.settings.messages.info_seconds());
+                            self.ui.toast_action = Some(state::ToastAction {
+                                text,
+                                button: crate::i18n::tr("AI Models…").to_string(),
+                                command: "app.settings".into(),
+                                params: serde_json::json!({"section": "semanticSearch"}),
+                                until,
+                            });
+                            if let Some(ctx) = self.tasks.repaint.as_ref() {
+                                ctx.request_repaint();
+                            }
+                        }
+                        _ => {
+                            self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                        }
+                    }
                 }
+            }
+            Ok(v) if id == "photo.autoOrient" && v["done"] == false => {
+                self.caches.ml_next_pump = 0.0;
             }
             Ok(v) if matches!(id, "faces.detect" | "faces.clearAndRescan") && v["done"] == false => {
                 let n = v["photos"].as_u64().unwrap_or(0);

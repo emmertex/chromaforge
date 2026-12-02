@@ -1568,6 +1568,11 @@ impl Session {
         let mut last_failure = None;
         for f in finished {
             #[cfg(not(target_arch = "wasm32"))]
+            if f.key == orient::FIT_TRAIN_KEY {
+                self.orient_fit_train_finished(f.outcome);
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(rest) = f.key.strip_prefix(orient::KEY)
                 && let Ok(raw_id) = rest.parse::<u64>()
             {
@@ -1807,9 +1812,11 @@ impl Session {
         let active = ready && self.ml.enabled && !self.ml.paused_by_user && !self.ml.paused;
         let oriented = std::mem::take(&mut self.ml.orient.turned_unseen);
         let orient_busy = self.ml.orient.busy();
+        let orient_fit_done = self.ml.orient.fit_done_unseen.take();
         Ok(json!({
             "oriented": oriented,
             "orientBusy": orient_busy,
+            "orientFitDone": orient_fit_done,
             "active": active,
             "ready": ready,
             "enabled": self.ml.enabled,
@@ -2118,6 +2125,7 @@ impl Session {
         Ok(json!({
             "oriented": 0,
             "orientBusy": false,
+            "orientFitDone": null,
             "active": false,
             "ready": false,
             "enabled": self.ml_enabled(),
@@ -2150,9 +2158,22 @@ impl Session {
         Err(bad("ml.orientation.fit", "AI orientation detection is not available in the web build"))
     }
 
+    pub(crate) fn ml_orientation_clear(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.orientation.clear", "AI orientation detection is not available in the web build"))
+    }
+
     pub(crate) fn ml_orientation_status(&mut self, _p: &Value) -> crate::Result<Value> {
-        Ok(
-            json!({"classifier": {"available": false, "reason": "AI orientation detection is not available in the web build"}, "running": null, "last": null}),
-        )
+        Ok(json!({
+            "classifier": {
+                "available": false,
+                "modelInstalled": false,
+                "reason": "AI orientation detection is not available in the web build",
+            },
+            "running": null,
+            "fitting": null,
+            "last": null,
+            "lastFit": null,
+            "libraryPhotos": 0,
+        }))
     }
 }

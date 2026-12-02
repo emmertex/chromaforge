@@ -269,6 +269,10 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
   has the same pause button and a gear that opens this page.
 - **AI embedding device**: Automatic, CPU or a GPU. See [Search by description](../../ai/search/).
 
+### Orientation classifier
+- Shows whether the AI orientation classifier is **Not fitted**, **Fitting…**, **Fitted** (photo count, held-out accuracy, date, and saved file), or **Built-in**.
+- **Fit from Open Library** / **Re-fit from Open Library** fits the classifier in the background on the open library's upright photos (with a progress row in the activity stack and a **Cancel** button); **Clear…** removes the saved classifier file after confirming. See [AI auto orientation](../../ai/orientation/).
+
 ## Generative Fill
 - One card per image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or
   logs), **Get an API key**, the service's **Data policy**, and **Withdraw Consent**. See
