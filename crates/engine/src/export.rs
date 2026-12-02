@@ -713,25 +713,28 @@ fn draw_watermark_deep_over(img: &mut DeepImage, mut alpha: Option<&mut Plane>, 
     match &mut img.samples {
         DeepSamples::U16(v) => watermark_coverage(img.width, img.height, wm, crate::fonts::craft_fonts(), 1.0, |x, y, k, col| {
             let w = over(y * width + x, k);
-            let i = (y * width + x) * 3;
-            for c in 0..3 {
-                let p = v[i + c] as f32;
-                let t = col[c] as f32 * 257.0;
+            // a sample buffer shorter than `width × height × 3` (a hand-built image) is clipped, not indexed past
+            let i = y.saturating_mul(width).saturating_add(x).saturating_mul(3);
+            let Some(px) = v.get_mut(i..i.saturating_add(3)) else { return };
+            for (p, &col) in px.iter_mut().zip(&col) {
+                let before = *p as f32;
+                let t = col as f32 * 257.0;
                 let blended = match w {
-                    Some((wk, wp)) => p * wp + t * wk,
-                    None => p + (t - p) * k,
+                    Some((wk, wp)) => before * wp + t * wk,
+                    None => before + (t - before) * k,
                 };
-                v[i + c] = blended.round().clamp(0.0, 65535.0) as u16;
+                *p = blended.round().clamp(0.0, 65535.0) as u16;
             }
         }),
         DeepSamples::F32(v) => watermark_coverage(img.width, img.height, wm, crate::fonts::craft_fonts(), 1.0, |x, y, k, col| {
             let w = over(y * width + x, k);
-            let i = (y * width + x) * 3;
-            for c in 0..3 {
-                let target = trc.decode(col[c] as f32 / 255.0);
-                v[i + c] = match w {
-                    Some((wk, wp)) => v[i + c] * wp + target * wk,
-                    None => v[i + c] + (target - v[i + c]) * k,
+            let i = y.saturating_mul(width).saturating_add(x).saturating_mul(3);
+            let Some(px) = v.get_mut(i..i.saturating_add(3)) else { return };
+            for (p, &col) in px.iter_mut().zip(&col) {
+                let target = trc.decode(col as f32 / 255.0);
+                *p = match w {
+                    Some((wk, wp)) => *p * wp + target * wk,
+                    None => *p + (target - *p) * k,
                 };
             }
         }),
@@ -5185,6 +5188,38 @@ mod tests {
         let mut alpha = Plane::new(200, 100);
         draw_watermark_deep_over(&mut deep, Some(&mut alpha), &wm);
         assert!(alpha.data.iter().any(|&a| a > 0.99) && alpha.data.contains(&0.0));
+    }
+
+    /// The deep watermark path is clipped to the samples it has: a buffer shorter than `width × height × 3` (empty,
+    /// cut mid-pixel, or one sample short) is marked as far as it goes, never indexed past its end; a full buffer
+    /// is still marked.
+    #[test]
+    fn deep_watermark_survives_a_sample_buffer_shorter_than_its_size() {
+        let wm = Watermark { text: "LC".into(), size: 0.3, opacity: 1.0, shadow: false, color: [255, 255, 255], ..Default::default() };
+        let (w, h) = (200usize, 100usize);
+        let full = w * h * 3;
+        for len in [0, 1, 2, 3, full / 2, full / 2 + 1, full - 2, full - 1, full] {
+            let mut u16s = DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples: DeepSamples::U16(vec![0; len]) };
+            draw_watermark_deep(&mut u16s, &wm);
+            let mut f32s = DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples: DeepSamples::F32(vec![0.0; len]) };
+            draw_watermark_deep(&mut f32s, &wm);
+            let (len16, marked16) = match &u16s.samples {
+                DeepSamples::U16(v) => (v.len(), v.iter().any(|&s| s > 0)),
+                DeepSamples::F32(v) => (v.len(), false),
+            };
+            let (len32, marked32) = match &f32s.samples {
+                DeepSamples::F32(v) => (v.len(), v.iter().any(|&s| s > 0.0)),
+                DeepSamples::U16(v) => (v.len(), false),
+            };
+            assert_eq!((len16, len32), (len, len), "the buffers keep their length");
+            if len == full {
+                assert!(marked16 && marked32, "a full buffer is marked");
+            }
+        }
+        // a transparent area too (the alpha plane is a separate buffer)
+        let mut short = DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples: DeepSamples::U16(vec![0; full / 3]) };
+        let mut alpha = Plane::new(w, h);
+        draw_watermark_deep_over(&mut short, Some(&mut alpha), &wm);
     }
 
     /// A size limit can cut the quality far below the requested one, so each file says what it
