@@ -27,24 +27,24 @@ SC-COPYNAME-SET	s = { { criteria = "copyname", operation = "any", value = "Alt",
 SC-COPYRIGHT-STATUS	s = { { criteria = "copyrightState", operation = "==", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"copyrightStatus","op":"is","value":"copyrighted"}]}
 SC-CREATOR	s = { { criteria = "creator", operation = "==", value = "Test Photographer", }, combine = "intersect", }	{"match":"all","rules":[{"field":"creator","op":"is","value":"Test Photographer"}]}
 SC-DEV-ADJ	s = { { criteria = "hasAdjustments", operation = "isTrue", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hasAdjustments","op":"is","value":true}]}
-SC-DEV-AI	s = { { criteria = "hasAI", operation = "isTrue", value = true, }, combine = "intersect", }	static: rule `hasAI isTrue` has no equivalent
-SC-DEV-AI-EDIT	s = { { criteria = "aiEditStatus", operation = "==", value = "denoise", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
+SC-DEV-AI	s = { { criteria = "hasAI", operation = "isTrue", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hasAi","op":"is","value":true}]}
+SC-DEV-AI-EDIT	s = { { criteria = "aiEditStatus", operation = "==", value = "denoise", }, combine = "intersect", }	{"match":"all","rules":[{"field":"aiEdit","op":"is","value":"denoise"}]}
 SC-DEV-AI-EDIT-UPD	s = { { criteria = "aiUpdateRequiredStatus", operation = "==", value = "rawDetails", }, combine = "intersect", }	static: rule `aiUpdateRequiredStatus ==` has no equivalent
 SC-DEV-CA	s = { { criteria = "removeChromaticAberration", operation = "isTrue", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"removeCa","op":"is","value":true}]}
 SC-DEV-CROPPED	s = { { criteria = "cropped", operation = "isTrue", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"cropped","op":"is","value":true}]}
 SC-DEV-DEPTH	s = { { criteria = "depthMap", operation = "isTrue", value = true, }, combine = "intersect", }	static: rule `depthMap isTrue` has no equivalent
 SC-DEV-EDITS	s = { { criteria = "edit", operation = "isTrue", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"edited","op":"is","value":true}]}
-SC-DEV-GENAI	s = { { criteria = "hasGenAI", operation = "isTrue", value = true, }, combine = "intersect", }	static: rule `hasGenAI isTrue` has no equivalent
+SC-DEV-GENAI	s = { { criteria = "hasGenAI", operation = "isTrue", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hasGenAi","op":"is","value":true}]}
 SC-DEV-HDR	s = { { criteria = "hdrEditMode", operation = "isTrue", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hdrEdit","op":"is","value":true}]}
 SC-DEV-LENSCORR	s = { { criteria = "profileCorrections", operation = "isTrue", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"lensCorrections","op":"is","value":true}]}
-SC-DEV-MASKING	s = { { criteria = "maskTypeStatus", operation = "==", value = "subject", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
+SC-DEV-MASKING	s = { { criteria = "maskTypeStatus", operation = "==", value = "subject", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"subject"}]}
 SC-DEV-NEEDS-UPDATE	s = { { criteria = "needsAIUpdate", operation = "==", value = 1, }, combine = "intersect", }	static: rule `needsAIUpdate ==` has no equivalent
 SC-DEV-POINTCOLOR	s = { { criteria = "hasPointColor", operation = "isTrue", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hasPointColor","op":"is","value":true}]}
 SC-DEV-PRESET-CUSTOM	s = { { criteria = "developPreset", operation = "==", value = "custom", }, combine = "intersect", }	{"match":"all","rules":[{"field":"developPreset","op":"is","value":"custom"}]}
 SC-DEV-PRESET-DEFAULT	s = { { criteria = "developPreset", operation = "==", value = "default", }, combine = "intersect", }	{"match":"all","rules":[{"field":"developPreset","op":"is","value":"default"}]}
 SC-DEV-PRESET-SPEC	s = { { criteria = "developPreset", operation = "==", value = "specified", }, combine = "intersect", }	{"match":"all","rules":[{"field":"developPreset","op":"is","value":"specified"}]}
 SC-DEV-PROOF	s = { { criteria = "isProofCopy", operation = "isTrue", value = true, }, combine = "intersect", }	static: rule `isProofCopy isTrue` has no equivalent
-SC-DEV-REMOVE	s = { { criteria = "hasRetouch", operation = "==", value = "car", }, combine = "intersect", }	static: rule `hasRetouch ==` has no equivalent
+SC-DEV-REMOVE	s = { { criteria = "hasRetouch", operation = "==", value = "car", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"any","rules":[{"field":"manualRemove","op":"is","value":"remove"},{"field":"manualRemove","op":"is","value":"fill"}]}}]}
 SC-DEV-TREATMENT-BW	s = { { criteria = "treatment", operation = "==", value = "grayscale", }, combine = "intersect", }	{"match":"all","rules":[{"field":"treatment","op":"is","value":"monochrome"}]}
 SC-EDIT-LAST-7	s = { { criteria = "touchTime", operation = "inLast", value = 7, value_units = "days", }, combine = "intersect", }	{"match":"all","rules":[{"field":"editDate","op":"inLast","value":{"n":7.0,"unit":"day"}}]}
 SC-EDIT-TODAY	s = { { criteria = "touchTime", operation = "==", value = "2026-11-20", value2 = "2026-11-20", }, combine = "intersect", }	{"match":"all","rules":[{"field":"editDate","op":"is","value":"2026-11-20"}]}
@@ -103,8 +103,8 @@ SC-SIZE-WIDTH	s = { { criteria = "widthCropped", operation = ">", value = 3000, 
 SC-SIZE-WIDTH-UNCROPPED	s = { { criteria = "width", operation = ">", value = 3000, value2 = 2000, }, combine = "intersect", }	static: rule `width >` has no equivalent
 SC-SRC-COLLECTION	s = { { criteria = "collection", operation = "any", value = "Holiday", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"any","rules":[{"field":"album","op":"is","value":1},{"field":"album","op":"is","value":2}]}}]}
 SC-SRC-FOLDER	s = { { criteria = "folder", operation = "any", value = "local images", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"any","rules":[{"field":"folder","op":"contains","value":"local"},{"field":"folder","op":"contains","value":"images"}]}}]}
-SC-SRC-PUBLISH-COLL	s = { { criteria = "publishCollection", operation = "any", value = "Shared", value2 = "", }, combine = "intersect", }	static: rule `publishCollection any` has no equivalent
-SC-SRC-PUBLISHED-VIA	s = { { criteria = "publishedVia", operation = "any", value = "TestHD", value2 = "", }, combine = "intersect", }	static: rule `publishedVia any` has no equivalent
+SC-SRC-PUBLISH-COLL	s = { { criteria = "publishCollection", operation = "any", value = "Shared", value2 = "", }, combine = "intersect", }	{"match":"all","rules":[{"field":"publishCollection","op":"contains","value":"Shared"}]}
+SC-SRC-PUBLISHED-VIA	s = { { criteria = "publishedVia", operation = "any", value = "TestHD", value2 = "", }, combine = "intersect", }	{"match":"all","rules":[{"field":"publishedVia","op":"contains","value":"TestHD"}]}
 SC-TITLE-EMPTY	s = { { criteria = "title", operation = "empty", value = "", }, combine = "intersect", }	{"match":"all","rules":[{"field":"title","op":"isEmpty","value":null}]}
 SC-TITLE-SET	s = { { criteria = "title", operation = "any", value = "Sunset", }, combine = "intersect", }	{"match":"all","rules":[{"field":"title","op":"contains","value":"Sunset"}]}
 SC-OP-adjustments-isfalse	s = { { criteria = "hasAdjustments", operation = "isFalse", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hasAdjustments","op":"is","value":false}]}
@@ -161,8 +161,8 @@ SC-OP-focal-isnot	s = { { criteria = "focalLength", operation = "!=", value = 24
 SC-OP-focal-le	s = { { criteria = "focalLength", operation = "<=", value = 240, value2 = 200, }, combine = "intersect", }	{"match":"all","rules":[{"field":"focalLength","op":"lte","value":240.0}]}
 SC-OP-focal-lt	s = { { criteria = "focalLength", operation = "<", value = 241, value2 = 200, }, combine = "intersect", }	{"match":"all","rules":[{"field":"focalLength","op":"lt","value":241.0}]}
 SC-OP-gps-isnot	s = { { criteria = "hasGPSData", operation = "!=", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hasGps","op":"is","value":false}]}
-SC-OP-hasai-isfalse	s = { { criteria = "hasAI", operation = "isFalse", value = true, }, combine = "intersect", }	static: rule `hasAI isFalse` has no equivalent
-SC-OP-hasgenai-isfalse	s = { { criteria = "hasGenAI", operation = "isFalse", value = true, }, combine = "intersect", }	static: rule `hasGenAI isFalse` has no equivalent
+SC-OP-hasai-isfalse	s = { { criteria = "hasAI", operation = "isFalse", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hasAi","op":"is","value":false}]}
+SC-OP-hasgenai-isfalse	s = { { criteria = "hasGenAI", operation = "isFalse", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hasGenAi","op":"is","value":false}]}
 SC-OP-hdr-isfalse	s = { { criteria = "hdrEditMode", operation = "isFalse", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hdrEdit","op":"is","value":false}]}
 SC-OP-iso-between	s = { { criteria = "isoSpeedRating", operation = "in", value = 250, value2 = 1000, }, combine = "intersect", }	{"match":"all","rules":[{"field":"iso","op":"between","value":[250.0,1000.0]}]}
 SC-OP-iso-gt	s = { { criteria = "isoSpeedRating", operation = ">", value = 499, }, combine = "intersect", }	{"match":"all","rules":[{"field":"iso","op":"gt","value":499.0}]}
@@ -216,7 +216,7 @@ SC-VAL-aiedit-dust	s = { { criteria = "aiEditStatus", operation = "==", value = 
 SC-VAL-aiedit-expand	s = { { criteria = "aiEditStatus", operation = "==", value = "expand", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
 SC-VAL-aiedit-lensblur	s = { { criteria = "aiEditStatus", operation = "==", value = "lensBlur", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
 SC-VAL-aiedit-masking	s = { { criteria = "aiEditStatus", operation = "==", value = "masking", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
-SC-VAL-aiedit-none	s = { { criteria = "aiEditStatus", operation = "==", value = "none", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
+SC-VAL-aiedit-none	s = { { criteria = "aiEditStatus", operation = "==", value = "none", }, combine = "intersect", }	{"match":"all","rules":[{"field":"aiEdit","op":"is","value":"none"}]}
 SC-VAL-aiedit-people	s = { { criteria = "aiEditStatus", operation = "==", value = "people", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
 SC-VAL-aiedit-rawdetails	s = { { criteria = "aiEditStatus", operation = "==", value = "rawDetails", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
 SC-VAL-aiedit-reflections	s = { { criteria = "aiEditStatus", operation = "==", value = "reflections", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
@@ -228,16 +228,16 @@ SC-VAL-filetype-video	s = { { criteria = "fileFormat", operation = "==", value =
 SC-VAL-label-green	s = { { criteria = "labelColor", operation = "==", value = 3, }, combine = "intersect", }	{"match":"all","rules":[{"field":"label","op":"is","value":"green"}]}
 SC-VAL-label-purple	s = { { criteria = "labelColor", operation = "==", value = 5, }, combine = "intersect", }	{"match":"all","rules":[{"field":"label","op":"is","value":"purple"}]}
 SC-VAL-label-yellow	s = { { criteria = "labelColor", operation = "==", value = 2, }, combine = "intersect", }	{"match":"all","rules":[{"field":"label","op":"is","value":"yellow"}]}
-SC-VAL-mask-background	s = { { criteria = "maskTypeStatus", operation = "==", value = "background", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-brush	s = { { criteria = "maskTypeStatus", operation = "==", value = "brush", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-colorrange	s = { { criteria = "maskTypeStatus", operation = "==", value = "colorRange", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-depthrange	s = { { criteria = "maskTypeStatus", operation = "==", value = "depthRange", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-landscape	s = { { criteria = "maskTypeStatus", operation = "==", value = "landscape", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-lineargradient	s = { { criteria = "maskTypeStatus", operation = "==", value = "linearGradient", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-luminancerange	s = { { criteria = "maskTypeStatus", operation = "==", value = "luminanceRange", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-none	s = { { criteria = "maskTypeStatus", operation = "==", value = "none", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-people	s = { { criteria = "maskTypeStatus", operation = "==", value = "people", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-radialgradient	s = { { criteria = "maskTypeStatus", operation = "==", value = "radialGradient", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-scribble	s = { { criteria = "maskTypeStatus", operation = "==", value = "scribble", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
-SC-VAL-mask-sky	s = { { criteria = "maskTypeStatus", operation = "==", value = "sky", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent
+SC-VAL-mask-background	s = { { criteria = "maskTypeStatus", operation = "==", value = "background", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"background"}]}
+SC-VAL-mask-brush	s = { { criteria = "maskTypeStatus", operation = "==", value = "brush", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"brush"}]}
+SC-VAL-mask-colorrange	s = { { criteria = "maskTypeStatus", operation = "==", value = "colorRange", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"colorRange"}]}
+SC-VAL-mask-depthrange	s = { { criteria = "maskTypeStatus", operation = "==", value = "depthRange", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"depthRange"}]}
+SC-VAL-mask-landscape	s = { { criteria = "maskTypeStatus", operation = "==", value = "landscape", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"landscape"}]}
+SC-VAL-mask-lineargradient	s = { { criteria = "maskTypeStatus", operation = "==", value = "linearGradient", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"linear"}]}
+SC-VAL-mask-luminancerange	s = { { criteria = "maskTypeStatus", operation = "==", value = "luminanceRange", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"luminanceRange"}]}
+SC-VAL-mask-none	s = { { criteria = "maskTypeStatus", operation = "==", value = "none", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"none"}]}
+SC-VAL-mask-people	s = { { criteria = "maskTypeStatus", operation = "==", value = "people", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"people"}]}
+SC-VAL-mask-radialgradient	s = { { criteria = "maskTypeStatus", operation = "==", value = "radialGradient", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"radial"}]}
+SC-VAL-mask-scribble	s = { { criteria = "maskTypeStatus", operation = "==", value = "scribble", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"object"}]}
+SC-VAL-mask-sky	s = { { criteria = "maskTypeStatus", operation = "==", value = "sky", }, combine = "intersect", }	{"match":"all","rules":[{"field":"maskType","op":"is","value":"sky"}]}
 SC-VAL-mask-unknown	s = { { criteria = "maskTypeStatus", operation = "==", value = "unknown", }, combine = "intersect", }	static: rule `maskTypeStatus ==` has no equivalent

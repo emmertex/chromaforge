@@ -348,6 +348,9 @@ pub fn subfolder_problem(name: &str) -> Option<&'static str> {
     if t.chars().all(|c| c == '.') {
         return Some("the subfolder can't be `.` or `..`");
     }
+    if t.len() > crate::rename::MAX_NAME_BYTES {
+        return Some("the subfolder name is longer than a file system takes (255 bytes)");
+    }
     // a name every file system takes: no character Windows refuses (`* ? " < > |`), no leading or trailing dot or space, and no
     // device name Windows reserves (`CON`, `NUL`, `COM1`…, also before a dot), as for a file name
     if portable_stem(t) != t {
@@ -1104,6 +1107,19 @@ pub const WATERMARK_INSET_RANGE: (f32, f32) = (0.0, 0.4);
 /// A graphic's width as a fraction of the photo's width.
 pub const WATERMARK_IMAGE_WIDTH_RANGE: (f32, f32) = (0.01, 1.0);
 
+/// First `{seq}` value ([`ExportOptions::start_number`]): `0` is accepted (the Lightroom importer passes it) and names
+/// from 1 like `1` does. The accepted ranges of the numeric options are one set for [`ExportOptions::validate`],
+/// [`ExportOptions::from_json`], the Lightroom preset importer and the Export dialog (whose sliders stay inside them;
+/// a test checks), as the watermark's are (FX-238).
+pub const START_NUMBER_RANGE: (u32, u32) = (0, 999_999);
+/// Resolution written into the file (pixels per inch); the file's own field is 16 bits.
+pub const PPI_RANGE: (u32, u32) = (1, u16::MAX as u32);
+/// JPEG file-size limit in KB; `0` is no limit.
+pub const LIMIT_KB_RANGE: (u32, u32) = (0, u32::MAX);
+/// An output size value (`longEdge`, `shortEdge`, `width`, `height`, `megapixels`, `percent`): the size an export
+/// actually gets is bounded by [`Resize::scale`] (65,535 px an edge, 512 megapixels).
+pub const RESIZE_VALUE_RANGE: (f64, f64) = (0.0, 1.0e9);
+
 /// Levenshtein distance, for "did you mean" on a misspelled key (both inputs are short).
 fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
@@ -1311,13 +1327,13 @@ impl ExportOptions {
                     }
                 }
                 "ppi" => {
-                    int(k, v, 1, u16::MAX as i64)?;
+                    int(k, v, i64::from(PPI_RANGE.0), i64::from(PPI_RANGE.1))?;
                 }
                 "limitKb" => {
-                    int(k, v, 0, u32::MAX as i64)?;
+                    int(k, v, i64::from(LIMIT_KB_RANGE.0), i64::from(LIMIT_KB_RANGE.1))?;
                 }
                 "startNumber" => {
-                    int(k, v, 0, 999_999)?;
+                    int(k, v, i64::from(START_NUMBER_RANGE.0), i64::from(START_NUMBER_RANGE.1))?;
                 }
                 "bitDepth" => {
                     if !matches!(whole(v), Some(8 | 10 | 16 | 32)) {
@@ -1325,7 +1341,7 @@ impl ExportOptions {
                     }
                 }
                 "longEdge" | "shortEdge" | "width" | "height" | "megapixels" | "percent" => {
-                    num(k, v, 0.0, 1.0e9)?;
+                    num(k, v, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1)?;
                 }
                 "fit" => parses(k, v, |s| fit_bounds_each_edge(s).is_some(), &["dimensions", "widthHeight"])?,
                 "resize" => {
@@ -1517,12 +1533,12 @@ impl ExportOptions {
             format: s("format").and_then(ExportFormat::parse).unwrap_or(d.format),
             quality: u("quality").map_or(d.quality, |q| q.clamp(1, 100) as u8),
             resize: Self::resize_from_json(p),
-            ppi: u("ppi").filter(|v| *v > 0).map_or(d.ppi, |v| v.min(u16::MAX as u64) as u16),
-            limit_kb: u("limitKb").filter(|v| *v > 0).map(|v| v.min(u32::MAX as u64) as u32),
+            ppi: u("ppi").filter(|v| *v > 0).map_or(d.ppi, |v| v.min(u64::from(PPI_RANGE.1)) as u16),
+            limit_kb: u("limitKb").filter(|v| *v > 0).map(|v| v.min(u64::from(LIMIT_KB_RANGE.1)) as u32),
             sharpen: s("sharpen").and_then(SharpenFor::parse).unwrap_or(d.sharpen),
             sharpen_amount: s("sharpenAmount").and_then(SharpenAmount::parse).unwrap_or(d.sharpen_amount),
             naming: s("naming").map_or(d.naming, str::to_string),
-            start_number: u("startNumber").map_or(d.start_number, |v| v.min(999_999) as u32),
+            start_number: u("startNumber").map_or(d.start_number, |v| v.min(u64::from(START_NUMBER_RANGE.1)) as u32),
             custom_text: s("customText").map_or(d.custom_text, str::to_string),
             texts: p
                 .get("texts")
@@ -1732,14 +1748,19 @@ impl ExportOptions {
     /// Output file name for photo `p` at 1-based position `seq` in a batch (the original's
     /// extension is kept for [`ExportFormat::Original`]).
     pub fn file_name_for(&self, p: &lcc_catalog::Photo, seq: usize) -> String {
+        self.file_name_and_cut(p, seq).0
+    }
+
+    /// [`Self::file_name_for`], and whether the name had to be cut to fit a file system's name length
+    /// ([`crate::rename::MAX_NAME_BYTES`], less what is added after naming): a long `{title}`, `{creator}`
+    /// or `{folder}` would otherwise fail at write time with a bare "File name too long" (FX-224).
+    pub fn file_name_and_cut(&self, p: &lcc_catalog::Photo, seq: usize) -> (String, bool) {
         let base = if self.naming.trim().is_empty() { "{name}" } else { self.naming.as_str() };
         let n = seq + self.start_number.max(1) as usize - 1;
         let base = crate::rename::fill_texts(base, &|l| self.texts.get(l).cloned());
         // `{custom}` is one of the expansion's tokens, so its text counts toward the expansion's cap
         // however often the template repeats it; like a `{text:…}` text, it is at most `MAX_TEXT` characters
-        let custom: String = self.custom_text.trim().chars().take(crate::rename::MAX_TEXT).collect();
-        let custom_token = |token: &str, _: Option<&str>, _: &str| (token == "custom").then(|| custom.clone());
-        let name = crate::rename::expand_tokens_with(&base, p, n, 3, &custom_token);
+        let name = crate::rename::expand_tokens_with(&base, p, n, 3, &crate::rename::custom_token(&self.custom_text));
         let mut name = portable_stem(&name);
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         // the catalog's own file name is cleaned like the expansion: a supplied catalog may hold separators
@@ -1749,11 +1770,13 @@ impl ExportOptions {
             // every token came out empty (no title, no capture time…): keep the original name
             name = portable_stem(stem);
         }
+        let out_ext = if self.format == ExportFormat::Original { ext } else { self.format.extension() };
+        let (name, cut) = crate::rename::cap_stem_bytes(name, out_ext.len());
         if self.format == ExportFormat::Original {
             let base = name.trim_end_matches('.');
-            if ext.is_empty() { base.to_string() } else { format!("{base}.{ext}") }
+            (if ext.is_empty() { base.to_string() } else { format!("{base}.{ext}") }, cut)
         } else {
-            format!("{name}.{}", self.format.extension())
+            (format!("{name}.{}", self.format.extension()), cut)
         }
     }
 }
@@ -2578,6 +2601,8 @@ pub struct PreparedExport {
     gpu: bool,
     /// [`Self::preview_until`] also renders an HDR file's HDR rendition ([`Self::keep_hdr`]).
     want_hdr: bool,
+    /// Said in the result's warnings when the file name was cut to fit a file system (FX-224).
+    name_cut: Option<String>,
 }
 
 struct RenderWork {
@@ -2668,7 +2693,8 @@ fn prepare_as(
     movie: bool,
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
-    let mut file_name = o.file_name_for(p, seq);
+    let (mut file_name, cut) = o.file_name_and_cut(p, seq);
+    let name_cut = cut.then(|| name_cut_warning(&p.file_name, &file_name));
     let source_dir = original_folder(&p.source);
     if let Some(v) = p.video.as_ref().filter(|_| movie && o.format.is_rendered()) {
         let lcc_catalog::Source::File { path } = &p.source else {
@@ -2699,6 +2725,7 @@ fn prepare_as(
             mix: false,
             gpu: export_gpu(),
             want_hdr: true,
+            name_cut,
         });
     }
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
@@ -2716,6 +2743,10 @@ fn prepare_as(
         let (nw, nh) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
         let label = p.file_name.clone();
+        // a WebP side past the format's limit fails after the whole render: refuse before it (FX-226)
+        if let Some(why) = webp_size_refusal(o, (w, h)) {
+            return Err(format!("{label}: {why}"));
+        }
         let meta = export_metadata(p, &session.catalog, o);
         let gain_map = o.gain_map();
         // (HDR files are written without alpha: their transparent areas stay on white)
@@ -2774,7 +2805,7 @@ fn prepare_as(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, work, guard, weight, mix: export_mix(), gpu: export_gpu(), want_hdr: true })
+    Ok(PreparedExport { photo: id, file_name, source_dir, work, guard, weight, mix: export_mix(), gpu: export_gpu(), want_hdr: true, name_cut })
 }
 
 /// Why video clip `p`'s original file can't be copied under `o`: a movie's location can sit in places no reader here
@@ -2789,6 +2820,14 @@ fn video_location_refusal(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog
     })
 }
 
+/// The warning for a file name cut to fit the file system's name length (FX-224).
+fn name_cut_warning(original: &str, written: &str) -> String {
+    format!(
+        "{original}: the file name from the naming template was longer than a file system takes ({} bytes), so it was cut to {written}; shorten the template or the title, creator or folder it uses",
+        crate::rename::MAX_NAME_BYTES
+    )
+}
+
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
 /// photo, and on the web, where an original lives in the browser's storage, not in a folder.
 fn original_folder(source: &lcc_catalog::Source) -> Option<String> {
@@ -2798,6 +2837,21 @@ fn original_folder(source: &lcc_catalog::Source) -> Option<String> {
     }
     let dir = std::path::Path::new(path).parent()?.to_string_lossy().to_string();
     (!dir.is_empty()).then_some(dir)
+}
+
+/// Why a WebP export (`o`) of `out` pixels can't be written, if it can't: a side past the format's limit
+/// (16,383 px for lossy WebP, 16,384 for lossless). Other formats have none here.
+fn webp_size_refusal(o: &ExportOptions, out: (usize, usize)) -> Option<String> {
+    if o.format != ExportFormat::Webp {
+        return None;
+    }
+    let max = lcc_codecs::webp_max_side(o.webp_lossy());
+    (out.0.max(out.1) > max as usize).then(|| {
+        format!(
+            "WebP files are at most {max} pixels a side and this export would be {} × {}; choose a smaller size (Resize to) or another format",
+            out.0, out.1
+        )
+    })
 }
 
 /// Why an export of `out` pixels (`w`, `h`), from a photo of `native_px` pixels at its own size,
@@ -3133,7 +3187,14 @@ impl PreparedExport {
 
     /// [`Self::run`], giving up ([`CANCELLED`]) between its steps (decode, renders, encode) once
     /// `stop()` says so: a cancelled export stops within a step, not after the photo.
-    pub fn run_until(self, stop: &dyn Fn() -> bool) -> Result<Exported, String> {
+    pub fn run_until(mut self, stop: &dyn Fn() -> bool) -> Result<Exported, String> {
+        let name_cut = self.name_cut.take();
+        let mut done = self.run_named(stop)?;
+        done.warnings.extend(name_cut);
+        Ok(done)
+    }
+
+    fn run_named(self, stop: &dyn Fn() -> bool) -> Result<Exported, String> {
         let check = || if stop() { Err(CANCELLED.to_string()) } else { Ok(()) };
         let file_name = self.file_name;
         let mix = self.mix;
@@ -5921,6 +5982,132 @@ mod tests {
             let name = o(naming.clone(), custom).file_name_for(&p, 1);
             assert!(name.len() <= MAX_EXPANDED_BYTES + ".jpg".len() && !name.contains(['/', '\\', '\0']), "{} bytes", name.len());
         }
+    }
+
+    /// A name built from a long `{title}` is cut at a character boundary so that the file fits the
+    /// 255 bytes a file system takes, with room left for a collision number and a sidecar; the cut is
+    /// reported (FX-224). Boundary: the longest stem that fits, one byte less, one byte more, and a
+    /// multi-byte character straddling the cut.
+    #[test]
+    fn a_long_title_is_cut_to_the_file_system_name_length() {
+        use crate::rename::{MAX_NAME_BYTES, NAME_SPARE_BYTES};
+        let mut p = named("a.jpg");
+        let o = ExportOptions { naming: "{title}".into(), ..Default::default() };
+        let room = MAX_NAME_BYTES - NAME_SPARE_BYTES - ".jpg".len();
+        let mut at = |title: String| {
+            p.meta.title = title;
+            o.file_name_and_cut(&p, 1)
+        };
+        let (name, cut) = at("x".repeat(room));
+        assert_eq!((name.len(), cut), (room + 4, false), "exactly the room: kept whole");
+        let (name, cut) = at("x".repeat(room - 1));
+        assert_eq!((name.len(), cut), (room + 3, false), "one byte below: kept whole");
+        let (name, cut) = at("x".repeat(room + 1));
+        assert_eq!((name, cut), (format!("{}.jpg", "x".repeat(room)), true), "one byte above: cut to the room");
+        // a two-byte character that starts at the last byte of the room goes whole or not at all
+        let (name, cut) = at(format!("{}é", "x".repeat(room - 1)));
+        assert_eq!((name, cut), (format!("{}.jpg", "x".repeat(room - 1)), true), "é straddles the cut: dropped");
+        let (name, cut) = at(format!("{}é", "x".repeat(room - 2)));
+        assert_eq!((name.len(), cut), (room + 4, false), "é ends at the cut: kept");
+        // a cut that leaves a dot or space at the end drops it (a name can't end in one)
+        let (name, cut) = at(format!("{}. . y", "x".repeat(room - 1)));
+        assert_eq!((name, cut), (format!("{}.jpg", "x".repeat(room - 1)), true), "trailing dot dropped");
+        // every format: the whole name, extension included, fits with the spare
+        for format in [ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Original] {
+            let o = ExportOptions { naming: "{title}{creator}{folder}".into(), format, ..Default::default() };
+            let mut p = named("DSC_1.NEF");
+            p.meta.title = "t".repeat(1 << 20);
+            p.meta.creator = "ü".repeat(1 << 19);
+            let (name, cut) = o.file_name_and_cut(&p, 1);
+            assert!(cut && name.len() <= MAX_NAME_BYTES - NAME_SPARE_BYTES, "{format:?}: {} bytes", name.len());
+            assert_eq!(o.file_name_for(&p, 1), name);
+        }
+        // a name that never reaches the limit is not reported
+        assert!(!ExportOptions::default().file_name_and_cut(&named("a.jpg"), 1).1);
+    }
+
+    /// A subfolder name is refused past the 255 bytes a file system takes (FX-224): at, below and above the limit, and a
+    /// multi-byte character straddling it.
+    #[test]
+    fn a_subfolder_name_is_at_most_the_file_system_length() {
+        let max = crate::rename::MAX_NAME_BYTES;
+        assert_eq!(subfolder_problem(&"a".repeat(max)), None, "exactly 255 bytes");
+        assert_eq!(subfolder_problem(&"a".repeat(max - 1)), None);
+        assert!(subfolder_problem(&"a".repeat(max + 1)).is_some_and(|w| w.contains("255")), "one byte over");
+        assert!(subfolder_problem(&format!("{}é", "a".repeat(max - 1))).is_some(), "é straddles the limit: 256 bytes");
+        assert_eq!(subfolder_problem(&format!("{}é", "a".repeat(max - 2))), None, "é ends at the limit");
+    }
+
+    /// A WebP export past the format's side limit is refused before anything is rendered (FX-226): at the limit,
+    /// one pixel below, one above, on either side, for lossy (16,383) and lossless (16,384) files, and never for
+    /// another format.
+    #[test]
+    fn a_webp_past_its_side_limit_is_refused_before_rendering() {
+        let o = |format, webp_lossless| ExportOptions { format, webp_lossless, ..Default::default() };
+        for (lossless, max) in [(true, 16_384usize), (false, if lcc_codecs::WEBP_LOSSY { 16_383 } else { 16_384 })] {
+            let webp = o(ExportFormat::Webp, lossless);
+            assert_eq!(webp_size_refusal(&webp, (max, 100)), None, "lossless {lossless}: at the limit");
+            assert_eq!(webp_size_refusal(&webp, (max - 1, max - 1)), None, "one below");
+            for size in [(max + 1, 100), (100, max + 1), (max + 1, max + 1)] {
+                let why = webp_size_refusal(&webp, size).unwrap_or_default();
+                assert!(why.contains(&max.to_string()) && why.contains(&format!("{} × {}", size.0, size.1)), "{size:?}: {why:?}");
+            }
+        }
+        assert_eq!(lcc_codecs::webp_max_side(true), 16_383);
+        assert_eq!(lcc_codecs::webp_max_side(false), 16_384);
+        for format in [ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Original] {
+            assert_eq!(webp_size_refusal(&o(format, false), (60_000, 60_000)), None, "{format:?}");
+        }
+    }
+
+    /// The accepted ranges of the numeric options are one set: `validate` takes each end and refuses one past it,
+    /// `from_json` clamps to it, and a start number of 0 names from 1 like 1 does (the Lightroom importer passes it)
+    /// (FX-238). Pinned at, below and above each end.
+    #[test]
+    fn the_numeric_export_options_share_their_accepted_ranges() {
+        let ok = |p: serde_json::Value| ExportOptions::validate("app.export", &p).is_ok();
+        for (key, (lo, hi)) in [("startNumber", START_NUMBER_RANGE), ("ppi", PPI_RANGE), ("limitKb", LIMIT_KB_RANGE)] {
+            assert!(ok(json!({ key: lo })) && ok(json!({ key: hi })), "{key}: the ends");
+            assert!(ok(json!({ key: lo + 1 })) && ok(json!({ key: hi - 1 })), "{key}: just inside");
+            assert!(!ok(json!({ key: u64::from(hi) + 1 })), "{key}: above");
+            assert!(!ok(json!({ key: i64::from(lo) - 1 })), "{key}: below");
+        }
+        assert_eq!(START_NUMBER_RANGE, (0, 999_999));
+        assert_eq!(ExportOptions::from_json(&json!({"startNumber": 5_000_000})).start_number, START_NUMBER_RANGE.1);
+        assert_eq!(ExportOptions::from_json(&json!({"ppi": 70_000})).ppi, PPI_RANGE.1 as u16);
+        assert_eq!(ExportOptions::from_json(&json!({"limitKb": 1u64 << 40})).limit_kb, Some(LIMIT_KB_RANGE.1));
+        let size = |v: f64| ok(json!({ "longEdge": v }));
+        assert!(size(RESIZE_VALUE_RANGE.0) && size(RESIZE_VALUE_RANGE.1) && !size(RESIZE_VALUE_RANGE.1 * 2.0) && !size(-1.0));
+        // start number 0 is accepted and names like 1: the first and second files get the same names as with 1
+        let p = named("a.jpg");
+        let o = |start_number| ExportOptions { naming: "{seq}".into(), start_number, ..Default::default() };
+        for seq in [1, 2, 3] {
+            assert_eq!(o(0).file_name_for(&p, seq), o(1).file_name_for(&p, seq), "seq {seq}");
+        }
+        assert_eq!(
+            (o(0).file_name_for(&p, 1), o(0).file_name_for(&p, 2), o(2).file_name_for(&p, 1)),
+            ("001.jpg".into(), "002.jpg".into(), "002.jpg".into())
+        );
+    }
+
+    /// What the Export dialog's naming help says is what an export does (FX-225): its examples are the names it writes,
+    /// forbidden characters become `_`, the format's extension is added, and a title that contains the text `{custom}` is
+    /// not replaced by the Custom text.
+    #[test]
+    fn the_export_naming_help_describes_what_export_writes() {
+        use crate::rename::{TemplateKind, sample_photo};
+        let p = sample_photo();
+        let name = |naming: &str, custom: &str| {
+            ExportOptions { naming: naming.into(), custom_text: custom.into(), ..Default::default() }.file_name_for(&p, 1)
+        };
+        for tag in ["{seq}", "{seq:2}", "{custom}", "{name}", "{date}", "{title}", "{ext}"] {
+            assert_eq!(name(tag, "Gallery"), format!("{}.jpg", TemplateKind::Export.example(tag)), "{tag}");
+        }
+        assert_eq!(name("{camera}:{seq}", ""), "Canon EOS R5_001.jpg", "a forbidden character becomes _, a file gets the format's extension");
+        let mut titled = sample_photo();
+        titled.meta.title = "About {custom} {Custom}".into();
+        let o = ExportOptions { naming: "{title}-{custom}".into(), custom_text: "Trip".into(), ..Default::default() };
+        assert_eq!(o.file_name_for(&titled, 1), "About {custom} {Custom}-Trip.jpg", "the literal text in a title stays");
     }
 
     #[test]

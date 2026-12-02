@@ -623,6 +623,47 @@ fn an_export_batch_reports_written_then_skipped_with_its_photo() {
     assert!(matches!(FileOutcome::of(&again[0]), FileOutcome::Skipped { photo: Some(p), .. } if p == id), "{again:?}");
 }
 
+/// A title too long for a file system gives a file with a cut name and a warning saying so, not a bare
+/// "File name too long" from the write (FX-224).
+#[test]
+fn a_title_too_long_for_a_file_name_is_cut_and_reported() {
+    use crate::export::Destination;
+    let (mut s, id, dir, _src, _original) = library_with_jpeg("export-long-title");
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "é".repeat(4000)})).unwrap();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = Destination { dir: out.to_string_lossy().into(), exact: None, ..Default::default() };
+    let o = ExportOptions { naming: "{title}".into(), ..Default::default() };
+    let done = disk_batch(&mut s, id, &o, &to).unwrap();
+    assert!(done[0].get("error").is_none(), "{done:?}");
+    let written = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect::<Vec<_>>();
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert!(written[0].len() <= crate::rename::MAX_NAME_BYTES && written[0].ends_with(".jpg"), "{} bytes", written[0].len());
+    let warnings = done[0]["warnings"].to_string();
+    assert!(warnings.contains("file name") && warnings.contains("cut"), "the cut is reported: {done:?}");
+    // an ordinary name carries no such warning
+    let plain = disk_batch(&mut s, id, &ExportOptions { naming: "{name}".into(), ..Default::default() }, &to).unwrap();
+    assert!(plain[0].get("warnings").is_none(), "{plain:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A WebP export larger than the format takes is refused before the render, naming the limit and the size, and leaves
+/// the rest of the batch alone (FX-226).
+#[test]
+fn a_webp_larger_than_the_format_takes_is_refused_before_it_renders() {
+    let (mut s, id, _dir, _src, _original) = library_with_jpeg("export-webp-limit");
+    for lossless in [true, false] {
+        let o = ExportOptions {
+            format: ExportFormat::Webp,
+            webp_lossless: lossless,
+            resize: Some(crate::export::Resize { dont_enlarge: false, ..crate::export::Resize::long_edge(16_385) }),
+            ..Default::default()
+        };
+        let why = crate::export::prepare_export(&mut s, id, &o, 1).err().unwrap_or_default();
+        assert!(why.contains("IMG_1.jpg") && why.contains("at most") && why.contains("16385 × "), "lossless {lossless}: {why:?}");
+    }
+}
+
 /// Upstream #1405: explicit paths honour the same conflict policy as folder exports, sidecars included, and an
 /// original or a folder named as the path is refused under every policy.
 #[test]

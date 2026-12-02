@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::metadata_files::{FreeNames, ext_of, stem_of, strings};
 use super::{CommandSpec, always, bad, cmd, str_param};
-use crate::export::{ExportOptions, ExportPreset, OutputSpace, builtin_presets, subfolder_problem};
+use crate::export::{ExportOptions, ExportPreset, LIMIT_KB_RANGE, OutputSpace, PPI_RANGE, START_NUMBER_RANGE, builtin_presets, subfolder_problem};
 use crate::preset_import::{Lua, delocalize, parse_lua, read_zip};
 use crate::{Result, Session};
 
@@ -437,7 +437,8 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
         if let Some(c) = src.str("tokenCustomString") {
             o.insert("customText".into(), json!(c));
         }
-        if let Some(n) = src.num("initialSequenceNumber").filter(|n| (0.0..=999_999.0).contains(n)) {
+        if let Some(n) = src.num("initialSequenceNumber").filter(|n| (f64::from(START_NUMBER_RANGE.0)..=f64::from(START_NUMBER_RANGE.1)).contains(n))
+        {
             o.insert("startNumber".into(), json!(n.round() as i64));
         }
     }
@@ -501,7 +502,7 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
         src.quiet(&["jpeg_limitSize"]);
     }
     if src.bool("jpeg_useLimitSize") == Some(true)
-        && let Some(kb) = src.num("jpeg_limitSize").filter(|k| *k >= 1.0 && *k <= u32::MAX as f64)
+        && let Some(kb) = src.num("jpeg_limitSize").filter(|k| *k >= 1.0 && *k <= f64::from(LIMIT_KB_RANGE.1))
     {
         o.insert("limitKb".into(), json!(kb.round() as i64));
     }
@@ -554,7 +555,7 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
     });
     let ppi = res.map(|r| if per_cm { r * 2.54 } else { r });
     if let Some(p) = ppi {
-        o.insert("ppi".into(), json!(p.round().clamp(1.0, u16::MAX as f64) as i64));
+        o.insert("ppi".into(), json!(p.round().clamp(f64::from(PPI_RANGE.0), f64::from(PPI_RANGE.1)) as i64));
     }
     let constrain = src.bool("size_doConstrain").or_else(|| src.bool("size_userWantsConstrain"));
     // the other spelling of the switch, and the sizes of the kinds of resizing not asked for

@@ -454,6 +454,20 @@ pub struct Catalog {
     /// does), for the Has Smart Preview rule.
     #[serde(skip)]
     smart_previews: SmartPreviewSet,
+    /// The names of the publish services, by service id, as the engine last listed them (never saved; empty until it
+    /// does), for the Published Via rule: the names live in `publish.json`, which the catalog never reads.
+    #[serde(skip)]
+    publish_services: PublishServiceNames,
+}
+
+/// [`Catalog::set_publish_services`]'s names. Compares equal whatever it holds, like [`SmartPreviewSet`].
+#[derive(Clone, Debug, Default)]
+struct PublishServiceNames(Arc<BTreeMap<String, String>>);
+
+impl PartialEq for PublishServiceNames {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// [`Catalog::set_smart_previews`]'s photos. Compares equal whatever it holds, like [`index::Indexes`]: it is
@@ -828,6 +842,21 @@ impl Catalog {
     /// Whether `id` is among the photos last given to [`Catalog::set_smart_previews`].
     pub fn has_smart_preview(&self, id: PhotoId) -> bool {
         self.smart_previews.0.contains(&id)
+    }
+
+    /// Tell the catalog the name of each publish service, by service id (the engine reads them from `publish.json`:
+    /// the catalog never reads files). Changes what the Published Via rule matches, so it counts as a change for what
+    /// is keyed by [`Catalog::revision`].
+    pub fn set_publish_services(&mut self, names: BTreeMap<String, String>) {
+        if *self.publish_services.0 != names {
+            self.publish_services = PublishServiceNames(Arc::new(names));
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// The name of publish service `id`, as last given to [`Catalog::set_publish_services`].
+    pub fn publish_service_name(&self, id: &str) -> Option<&str> {
+        self.publish_services.0.get(id).map(String::as_str)
     }
 
     /// The name of a colour label: its custom name, else the colour (`Red`).

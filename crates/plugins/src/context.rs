@@ -802,8 +802,8 @@ impl CallContext<'_> {
             }
             "fs.readText" => {
                 let path = self.path(str_arg(p, "path")?, false, true)?;
-                let bytes = crate::safe_io::read_checked(&path, MAX_IO_BYTES as u64).map_err(|e| format!("{}: {e}", path.display()))?;
-                String::from_utf8(bytes).map(Value::from).map_err(|_| format!("{}: not UTF-8 text", path.display()))
+                let bytes = crate::safe_io::read_checked(&path, MAX_IO_BYTES as u64).map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))?;
+                String::from_utf8(bytes).map(Value::from).map_err(|_| format!("{}: not UTF-8 text", crate::paths::shown(&path)))
             }
             "fs.writeText" => {
                 let path = self.path(str_arg(p, "path")?, true, true)?;
@@ -811,13 +811,15 @@ impl CallContext<'_> {
                 if text.len() > MAX_IO_BYTES {
                     return Err(format!("larger than {MAX_IO_BYTES} bytes"));
                 }
-                crate::safe_io::write_checked(&path, text.as_bytes()).map(|_| Value::Null).map_err(|e| format!("{}: {e}", path.display()))
+                crate::safe_io::write_checked(&path, text.as_bytes())
+                    .map(|_| Value::Null)
+                    .map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))
             }
             "fs.readBytes" => {
                 let path = self.path(str_arg(p, "path")?, false, true)?;
                 crate::safe_io::read_checked(&path, MAX_IO_BYTES as u64)
                     .map(|b| Value::from(crate::b64::encode(&b)))
-                    .map_err(|e| format!("{}: {e}", path.display()))
+                    .map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))
             }
             "fs.writeBytes" => {
                 let path = self.path(str_arg(p, "path")?, true, true)?;
@@ -826,14 +828,14 @@ impl CallContext<'_> {
                     return Err(format!("larger than {MAX_IO_BYTES} bytes"));
                 }
                 let bytes = crate::b64::decode(text)?;
-                crate::safe_io::write_checked(&path, &bytes).map(|_| Value::Null).map_err(|e| format!("{}: {e}", path.display()))
+                crate::safe_io::write_checked(&path, &bytes).map(|_| Value::Null).map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))
             }
             "fs.remove" => {
                 let path = self.path(str_arg(p, "path")?, true, false)?;
                 if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-                    return Err(format!("{}: not a file", path.display()));
+                    return Err(format!("{}: not a file", crate::paths::shown(&path)));
                 }
-                std::fs::remove_file(&path).map(|_| Value::Null).map_err(|e| format!("{}: {e}", path.display()))
+                std::fs::remove_file(&path).map(|_| Value::Null).map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))
             }
             "fs.exists" => {
                 let path = self.path(str_arg(p, "path")?, false, true)?;
@@ -841,7 +843,7 @@ impl CallContext<'_> {
             }
             "fs.list" => {
                 let path = self.path(str_arg(p, "path")?, false, true)?;
-                let rd = std::fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let rd = std::fs::read_dir(&path).map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))?;
                 let mut names: Vec<Value> = rd
                     .filter_map(|e| e.ok())
                     .take(MAX_LIST)
@@ -916,9 +918,10 @@ impl CallContext<'_> {
             // a move removes the source: only from where the plug-in may write
             let real = self.path(path, mode == "move", true)?;
             if !real.exists() {
-                return Err(format!("{M}: {} can't be found", real.display()));
+                return Err(format!("{M}: {} can't be found", crate::paths::shown(&real)));
             }
-            resolved.push(Value::from(real.to_string_lossy().into_owned()));
+            // plain: the library records it, and shows it
+            resolved.push(Value::from(crate::paths::shown(&real)));
         }
         let mut params = json!({"paths": resolved, "mode": mode});
         if let Some(a) = album {
@@ -1031,17 +1034,17 @@ impl CallContext<'_> {
         let out = self.path(str_arg(p, "out").map_err(|e| format!("{M}: {e}"))?, true, true)?;
         match std::fs::symlink_metadata(&from) {
             Ok(m) if m.is_file() => {}
-            Ok(_) => return Err(format!("{M}: {}: not a file", from.display())),
-            Err(e) => return Err(format!("{M}: {}: {e}", from.display())),
+            Ok(_) => return Err(format!("{M}: {}: not a file", crate::paths::shown(&from))),
+            Err(e) => return Err(format!("{M}: {e} ({})", crate::paths::shown(&from))),
         }
         if !out.extension().is_some_and(|x| x.eq_ignore_ascii_case("dng")) {
-            return Err(format!("{M}: {}: `out` must name a .dng file", out.display()));
+            return Err(format!("{M}: {}: `out` must name a .dng file", crate::paths::shown(&out)));
         }
         if std::fs::symlink_metadata(&out).is_ok() {
-            return Err(format!("{M}: {}: a file is there already (a DNG is never written over one)", out.display()));
+            return Err(format!("{M}: {}: a file is there already (a DNG is never written over one)", crate::paths::shown(&out)));
         }
         if !out.parent().is_some_and(std::path::Path::is_dir) {
-            return Err(format!("{M}: {}: its folder doesn't exist (make it with fs.mkdir)", out.display()));
+            return Err(format!("{M}: {}: its folder doesn't exist (make it with fs.mkdir)", crate::paths::shown(&out)));
         }
         let req = DngRequest { from, out };
         let started = std::time::Instant::now();
@@ -1050,7 +1053,7 @@ impl CallContext<'_> {
             self.paused = self.paused.saturating_add(started.elapsed());
         }
         let size = r.map_err(|e| format!("{M}: {e}"))?;
-        Ok(json!({"path": req.out, "size": size}))
+        Ok(json!({"path": crate::paths::shown(&req.out), "size": size}))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1062,8 +1065,8 @@ impl CallContext<'_> {
     /// chunked writes.
     fn fs_files(&mut self, method: &str, p: &Value) -> Result<Value, String> {
         let at = |path: &std::path::Path| {
-            let shown = path.display().to_string();
-            move |e: std::io::Error| format!("{shown}: {e}")
+            let shown = crate::paths::shown(path);
+            move |e: std::io::Error| format!("{e} ({shown})")
         };
         match method {
             "fs.stat" => {
@@ -1092,7 +1095,7 @@ impl CallContext<'_> {
             "fs.mkdir" => {
                 let path = self.path(str_arg(p, "path")?, true, false)?;
                 if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_dir()) {
-                    return Err(format!("{}: a file is there", path.display()));
+                    return Err(format!("{}: a file is there", crate::paths::shown(&path)));
                 }
                 std::fs::create_dir_all(&path).map_err(at(&path))?;
                 if let Some(parent) = path.parent() {
@@ -1106,13 +1109,13 @@ impl CallContext<'_> {
                 let overwrite = bool_arg(p, method, "overwrite")?;
                 std::fs::symlink_metadata(&from).map_err(at(&from))?;
                 if self.perms.is_root(&from) {
-                    return Err(format!("{}: a folder this plug-in was granted can't be renamed", from.display()));
+                    return Err(format!("{}: a folder this plug-in was granted can't be renamed", crate::paths::shown(&from)));
                 }
                 if from == to {
                     return Ok(Value::Null);
                 }
                 if to.starts_with(&from) {
-                    return Err(format!("{}: can't move a folder into itself", from.display()));
+                    return Err(format!("{}: can't move a folder into itself", crate::paths::shown(&from)));
                 }
                 crate::safe_io::exists_check(&to, overwrite).map_err(at(&to))?;
                 std::fs::rename(&from, &to).map_err(at(&from))?;
@@ -1215,13 +1218,13 @@ impl CallContext<'_> {
         };
         let size = match std::fs::symlink_metadata(&from) {
             Ok(m) if m.is_file() => m.len(),
-            Ok(_) => return Err(format!("{}: not a file", from.display())),
-            Err(e) => return Err(format!("{}: {e}", from.display())),
+            Ok(_) => return Err(format!("{}: not a file", crate::paths::shown(&from))),
+            Err(e) => return Err(format!("{e} ({})", crate::paths::shown(&from))),
         };
         if from == to {
-            return Err(format!("{}: can't copy a file onto itself", from.display()));
+            return Err(format!("{}: can't copy a file onto itself", crate::paths::shown(&from)));
         }
-        crate::safe_io::exists_check(&to, overwrite).map_err(|e| format!("{}: {e}", to.display()))?;
+        crate::safe_io::exists_check(&to, overwrite).map_err(|e| format!("{e} ({})", crate::paths::shown(&to)))?;
         let req = CopyRequest { from, to, expect_hash, overwrite };
         let (job, deadline) = (self.job, self.deadline);
         let mut out_of_time = false;
@@ -1242,11 +1245,11 @@ impl CallContext<'_> {
         }
         if out_of_time && r.is_err() {
             return Err(format!(
-                "fs.copy {}: the call's time budget ran out (a command declared as a job (\"job\": true) may copy for as long as it takes)",
-                req.from.display()
+                "fs.copy: the call's time budget ran out (a command declared as a job (\"job\": true) may copy for as long as it takes; copying {})",
+                crate::paths::shown(&req.from)
             ));
         }
-        let n = r.map_err(|e| format!("fs.copy {}: {e}", req.from.display()))?;
+        let n = r.map_err(|e| format!("fs.copy failed: {e} (copying {})", crate::paths::shown(&req.from)))?;
         Ok(json!({"size": n}))
     }
 

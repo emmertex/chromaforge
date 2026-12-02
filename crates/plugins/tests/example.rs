@@ -1058,7 +1058,8 @@ fn convert_tools_example_end_to_end() {
     let mut host = ConvertHost::default();
     let ask = |m: &mut Manager, name: &str, mode: &str, host: &mut ConvertHost| -> Value {
         let path = photos.join(name).display().to_string();
-        let a = BeforeImportAsk { path: &path, original: &path, size: 3, source: &source, tmp_dir: Some(&scratch), mode, previous: None };
+        let a =
+            BeforeImportAsk { path: &path, original: &path, size: 3, source: &source, tmp_dir: Some(&scratch), mode, attended: true, previous: None };
         let mut call = m.before_import_call_for(id, &a).unwrap();
         let outcome = call.run(host);
         m.end(call, Some(outcome)).unwrap()

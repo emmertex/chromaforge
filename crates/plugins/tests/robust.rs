@@ -548,7 +548,9 @@ impl lcc_plugins::HostApi for Accepts {
     fn library_import(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         for p in params["paths"].as_array().unwrap() {
             let p = std::path::Path::new(p.as_str().unwrap());
-            assert!(p.starts_with(&self.0), "an import outside the granted folder: {params}");
+            // (plain paths, as the library records them: never a Windows verbatim one)
+            assert!(!p.as_os_str().to_string_lossy().starts_with(r"\\?\"), "{params}");
+            assert!(p.starts_with(lcc_plugins::paths::plain(&self.0)), "an import outside the granted folder: {params}");
         }
         assert!(matches!(params["mode"].as_str(), Some("add" | "copy" | "move")), "{params}");
         assert!(params.get("album").is_none_or(|a| a.is_u64()), "{params}");

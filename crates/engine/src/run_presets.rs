@@ -289,6 +289,7 @@ pub fn run_command(s: &mut crate::Session, p: &Value) -> Result<Value, String> {
     crate::export::mark_exported(s, &report.files);
     // the Previous Export source in the Library panel, as after `app.export`
     s.record_export(&photos);
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut out = report.json();
     // plug-in export hooks, then the destination the run named: given every file the presets wrote
     #[cfg(not(target_arch = "wasm32"))]
