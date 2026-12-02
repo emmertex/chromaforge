@@ -603,6 +603,19 @@ fn webp_lossy_close_with_metadata() {
     assert!(encode_webp_lossy(&EncodeImage::new(4, 4, 3, Samples::U16(&deep)), 90, &meta).is_err());
 }
 
+/// Lossless WebP takes 16,384 pixels a side, one more than lossy WebP's [`WEBP_MAX_SIDE`]; one more pixel is refused.
+#[test]
+fn lossless_webp_takes_one_pixel_more_than_lossy() {
+    let meta = EncodeMeta::default();
+    assert_eq!(WEBP_LOSSLESS_MAX_SIDE, WEBP_MAX_SIDE + 1);
+    for side in [WEBP_MAX_SIDE, WEBP_LOSSLESS_MAX_SIDE] {
+        let row = vec![0u8; side as usize * 3];
+        assert!(encode_webp_lossless(&EncodeImage::new(side, 1, 3, Samples::U8(&row)), &meta).is_ok(), "{side} wide");
+    }
+    let row = vec![0u8; (WEBP_LOSSLESS_MAX_SIDE as usize + 1) * 3];
+    assert!(encode_webp_lossless(&EncodeImage::new(WEBP_LOSSLESS_MAX_SIDE + 1, 1, 3, Samples::U8(&row)), &meta).is_err());
+}
+
 /// The chunks of a WebP file after `RIFF size WEBP`, as (tag, payload).
 fn riff_chunks(file: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
     assert_eq!((&file[0..4], &file[8..12]), (&b"RIFF"[..], &b"WEBP"[..]));

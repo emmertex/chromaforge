@@ -81,6 +81,8 @@ pub(crate) mod plugin_filters;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_fs;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_held;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_jobs;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_library;
@@ -106,10 +108,19 @@ pub mod plugins {
     }
     /// The web build has no plug-ins, so no import hook: every file imports as is.
     pub struct BeforeImportHook;
+    /// No import hooks, so nothing to check replacements against.
+    #[derive(Debug, Default)]
+    pub(crate) struct FoundFiles;
+    impl FoundFiles {
+        pub(crate) fn new(_files: &[String]) -> FoundFiles {
+            FoundFiles
+        }
+    }
     impl BeforeImportHook {
-        pub fn filter(
+        pub(crate) fn filter(
             &self,
             files: Vec<String>,
+            _found: Option<&FoundFiles>,
             _mode: crate::import::HookMode,
             _cancel: &std::sync::atomic::AtomicBool,
             _skipped: &mut usize,

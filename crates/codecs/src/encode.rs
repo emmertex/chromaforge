@@ -404,8 +404,17 @@ pub fn encode_webp_lossless(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<
 /// Whether this build writes lossy WebP ([`encode_webp_lossy`]): desktop builds with the `webp-lossy` feature.
 pub const WEBP_LOSSY: bool = cfg!(all(feature = "webp-lossy", not(any(target_arch = "wasm32", target_os = "android"))));
 
-/// Longest side a WebP file can have.
+/// Longest side a lossy WebP file can have (VP8 stores a side in 14 bits, less one pixel than lossless).
 pub const WEBP_MAX_SIDE: u32 = 16383;
+
+/// Longest side a lossless WebP file can have (VP8L stores a side less one in 14 bits).
+pub const WEBP_LOSSLESS_MAX_SIDE: u32 = 16384;
+
+/// Longest side of the WebP file [`encode_webp_lossy`] (`lossy`) or [`encode_webp_lossless`] writes: what an export
+/// checks before it renders, not after.
+pub const fn webp_max_side(lossy: bool) -> u32 {
+    if lossy { WEBP_MAX_SIDE } else { WEBP_LOSSLESS_MAX_SIDE }
+}
 
 /// Encode lossy WebP (VP8, and VP8L-compressed alpha when the image has some) at `quality` 1..=100 through libwebp,
 /// with `meta`'s ICC profile, EXIF and XMP in an extended (`VP8X`) file. Grey images are written as RGB. An error

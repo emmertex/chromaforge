@@ -187,7 +187,11 @@ fn a_damaged_settings_file_gives_defaults_and_a_log_line() {
     std::fs::write(dir.join("settings").join(format!("{id}.json")), b"\xff\xfe not json").unwrap();
     let mut m = Manager::open(&dir).unwrap();
     assert_eq!(values(&mut m, id), json!({"b": true}));
-    assert!(m.get(id).unwrap().log.iter().any(|l| l.contains("settings") && l.contains("using the defaults")), "{:?}", m.get(id).unwrap().log);
+    assert!(
+        m.get(id).unwrap().log.iter().any(|l| l.text.contains("settings") && l.text.contains("using the defaults")),
+        "{:?}",
+        m.get(id).unwrap().log
+    );
     m.set_settings(id, &json!({"b": false}), &mut NoHost).unwrap();
     assert!(dir.join("settings").join(format!("{id}.json.bad")).exists(), "the damaged file is kept aside");
 }
@@ -331,7 +335,7 @@ fn failing_prepare_steps_never_run_the_command_on_a_bad_answer() {
             panic!("{what}: the declared dialog")
         };
         assert_eq!(serde_json::to_value(&fields[0]).unwrap()["options"], json!(["2.0"]), "{what}");
-        assert!(m.get(id).unwrap().log.iter().any(|l| l.contains("prepare")), "{what}: logged: {e}");
+        assert!(m.get(id).unwrap().log.iter().any(|l| l.text.contains("prepare")), "{what}: logged: {e}");
         assert_eq!(
             ran_with(m.run_command(id, "go", &json!({"version": "2.0"}), &sel, &mut NoHost)),
             json!({"version": "2.0", "stack": false}),

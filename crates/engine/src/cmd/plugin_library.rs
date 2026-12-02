@@ -71,7 +71,7 @@ pub(super) fn checked_source(v: &Value) -> std::result::Result<Value, String> {
 }
 
 /// One photo id: a number, or the decimal string the SDK hands out.
-fn id_of(v: Option<&Value>, key: &str) -> std::result::Result<u64, String> {
+pub(super) fn id_of(v: Option<&Value>, key: &str) -> std::result::Result<u64, String> {
     let v = v.ok_or_else(|| format!("missing `{key}`"))?;
     v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).ok_or_else(|| format!("`{key}`: {v} is not an id"))
 }
@@ -102,7 +102,8 @@ pub(super) fn add(s: &mut Session, p: &Value) -> std::result::Result<Value, Stri
     if !Path::new(path).is_absolute() {
         return Err(format!("{path}: not an absolute path"));
     }
-    let target = std::fs::canonicalize(path).map_err(|e| format!("{path} can't be found ({e})"))?;
+    // (a Windows verbatim path the host lent, names joined with `/`, read as meant)
+    let target = std::fs::canonicalize(lcc_plugins::paths::from_plugin(path)).map_err(|e| format!("{path} can't be found ({e})"))?;
     if !target.is_file() {
         return Err(format!("{path}: not a file"));
     }
@@ -111,7 +112,7 @@ pub(super) fn add(s: &mut Session, p: &Value) -> std::result::Result<Value, Stri
         .and_then(|d| std::fs::canonicalize(d).ok())
         .ok_or_else(|| format!("the folder of photo {}'s original ({original}) can't be found", from.0))?;
     if !target.starts_with(&folder) {
-        return Err(format!("{path} is not in the folder of photo {}'s original ({}) or below it", from.0, folder.display()));
+        return Err(format!("{path} is not in the folder of photo {}'s original ({}) or below it", from.0, lcc_plugins::paths::shown(&folder)));
     }
     if std::fs::canonicalize(original).is_ok_and(|o| o == target) {
         return Err(format!("{path} is photo {}'s own original", from.0));
@@ -232,7 +233,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> std::result::Result<Value, S
 
 /// How many undo steps were added since [`Session::undo_mark`] was `mark` (as many as the undo
 /// history still holds).
-fn steps_since(s: &Session, mark: u64) -> usize {
+pub(super) fn steps_since(s: &Session, mark: u64) -> usize {
     usize::try_from(s.undo_mark().wrapping_sub(mark)).unwrap_or(usize::MAX).min(s.undo.len())
 }
 

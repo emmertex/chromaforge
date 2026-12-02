@@ -86,7 +86,7 @@ fn example_plugin_end_to_end() {
     assert_eq!(host.calls, vec!["catalog.stats"]);
     let r = m.run_command(id, "count", &json!({"label": "All"}), &[], &mut host).unwrap();
     assert_eq!(r["message"], "All: 42");
-    assert!(m.get(id).unwrap().log.iter().any(|l| l.contains("counted photos for All")), "{:?}", m.get(id).unwrap().log);
+    assert!(m.get(id).unwrap().log.iter().any(|l| l.text.contains("counted photos for All")), "{:?}", m.get(id).unwrap().log);
 
     // own namespace
     let r = m.run_command(id, "mark", &json!({}), &["p1".into(), "p2".into()], &mut host).unwrap();
@@ -424,7 +424,7 @@ fn program_tools_example_starts_its_program_and_reads_what_it_made() {
     let mut call = m.program_end_call(id, again.run(), "converter", lcc_plugins::EndStatus::Exited, Some(2), again.dir.path()).unwrap();
     let outcome = call.run(&mut host);
     assert_eq!(m.end(call, Some(outcome)).unwrap()["converted"], json!([]), "a failed run converts nothing");
-    assert!(m.get(id).unwrap().log.iter().any(|l| l.contains("exit code 2")), "the plug-in sees the exit code");
+    assert!(m.get(id).unwrap().log.iter().any(|l| l.text.contains("exit code 2")), "the plug-in sees the exit code");
     again.dir.remove();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -712,7 +712,7 @@ fn import_tools_example_end_to_end() {
     m.set_settings(id, &json!({"transcodeExt": "jxl", "skipExt": ".CR2"}), &mut host).unwrap();
     assert_eq!(ask(&mut m, "/x/IMG_0001.CR2", 100, &mut host), json!({"skip": true}));
     assert_eq!(ask(&mut m, "/x/IMG_0002.NEF", 200, &mut host), json!({"replace": "/x/IMG_0002.jxl"}));
-    assert!(m.get(id).unwrap().log.iter().any(|l| l.contains("IMG_0002.NEF")));
+    assert!(m.get(id).unwrap().log.iter().any(|l| l.text.contains("IMG_0002.NEF")));
     // a bad rule (not an extension) is ignored; junk replies are the host's to refuse
     m.set_settings(id, &json!({"transcodeExt": "not an ext!", "skipExt": ""}), &mut host).unwrap();
     assert_eq!(ask(&mut m, "/x/IMG_0003.CR2", 0, &mut host), json!({}));
@@ -840,7 +840,7 @@ fn archive_tools_example_end_to_end() {
     assert!(message(&r).contains("archive.example.com") && !message(&r).contains("tok-"), "{r}");
     let session = host.secrets.get("session").cloned().unwrap();
     assert!(session.starts_with("session-archive.example.com"), "{session}");
-    let log = m.get(id).unwrap().log.iter().cloned().collect::<Vec<_>>().join("\n");
+    let log = m.get(id).unwrap().log.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
     assert!(log.contains("[secret]") && !log.contains(&session) && !log.contains("tok-123456789"), "{log}");
     assert!(host.services.iter().all(|s| s == "plugin:org.example.archive-tools"));
     assert!(message(&run(&mut m, "forget", &[], &mut host)).contains("forgotten"));
@@ -920,7 +920,8 @@ fn convert_tools_example_end_to_end() {
     let mut host = ConvertHost::default();
     let ask = |m: &mut Manager, name: &str, mode: &str, host: &mut ConvertHost| -> Value {
         let path = photos.join(name).display().to_string();
-        let a = BeforeImportAsk { path: &path, original: &path, size: 3, source: &source, tmp_dir: Some(&scratch), mode, previous: None };
+        let a =
+            BeforeImportAsk { path: &path, original: &path, size: 3, source: &source, tmp_dir: Some(&scratch), mode, attended: true, previous: None };
         let mut call = m.before_import_call_for(id, &a).unwrap();
         let outcome = call.run(host);
         m.end(call, Some(outcome)).unwrap()
@@ -943,7 +944,7 @@ fn convert_tools_example_end_to_end() {
     assert_eq!(ask(&mut m, "IMG_3.JPG", "copy", &mut host), json!({}));
     assert_eq!(ask(&mut m, "IMG_2.NEF", "add", &mut host), json!({}));
     assert_eq!(ask(&mut m, "bad.CR2", "copy", &mut host), json!({}));
-    assert!(m.get(id).unwrap().log.iter().any(|l| l.contains("bad.CR2") && l.contains("original imports")));
+    assert!(m.get(id).unwrap().log.iter().any(|l| l.text.contains("bad.CR2") && l.text.contains("original imports")));
     assert_eq!(host.dngs.len(), 3, "the add-mode file was never converted");
 
     // the program: run to its end, its out.dng copied out of the run's folder before it goes
@@ -1128,7 +1129,7 @@ fn transfer_tools_example_end_to_end() {
 
     // a form: the file streamed from disk, the photo's id, a JSON part from memory
     let r = m.run_command(id, "send", &json!({}), &sel(&["1", "2"]), &mut host).unwrap();
-    let log = m.get(id).unwrap().log.iter().cloned().collect::<Vec<_>>().join(
+    let log = m.get(id).unwrap().log.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(
         "
 ",
     );
@@ -1140,7 +1141,7 @@ fn transfer_tools_example_end_to_end() {
         assert!(text.contains("name=\"file\"") && text.contains("a.jpg") && text.contains("meta.json"), "{text}");
         assert!(seen[1].2.windows(3000).any(|w| w.iter().all(|b| *b == 2)), "the raw went whole");
     }
-    let log = m.get(id).unwrap().log.iter().cloned().collect::<Vec<_>>().join("\n");
+    let log = m.get(id).unwrap().log.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
     assert!(log.contains("/files/42"), "the Location header is read: {log}");
     // a PUT with the file as the body
     m.set_settings(id, &json!({"uploadAs": "put"}), &mut host).unwrap();

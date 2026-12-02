@@ -93,8 +93,8 @@ pub const HOST_FEATURES: &[&str] = &[
     // read/write for the import, removed when it ends), `mode` and, past the first plug-in,
     // `original` and `previous`; every plug-in with the hook is asked in install order; a reply
     // may say `temporary: true` (the host deletes the replacement once a copying import has
-    // catalogued its copy); `afterImport` photos carry `import {from, replacedFrom?, sidecars,
-    // companion}`, those files lent for reading
+    // catalogued its copy); `afterImport` photos carry `import {from, replacedFrom?,
+    // replacementFailed?, sidecars, companion}`, those files lent for reading
     "importFiles",
     // `libraryImport` in the permissions and the `library.import` host call (files or folders the
     // plug-in may read, imported without its own import hooks)

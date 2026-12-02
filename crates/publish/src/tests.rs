@@ -261,3 +261,8 @@ fn hard_drive_adopts_a_file_an_interrupted_run_left() {
     assert_eq!(other.remote_id, "a-2.jpg");
     assert_eq!(std::fs::read(d.join("Web/a.jpg")).unwrap(), b"one");
 }
+
+#[test]
+fn the_catalogs_publish_service_name_is_ours() {
+    assert_eq!(lcc_catalog::remote::PUBLISH_SERVICE, crate::SERVICE);
+}

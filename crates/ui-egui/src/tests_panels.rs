@@ -1086,6 +1086,72 @@ fn album_folders_have_a_disclosure_triangle() {
     assert!(has(&h, &format!("source:album:{best}")), "Alt-click on a folded folder opens everything inside it");
 }
 
+/// Clicking a collection set's name shows the photos of its collections, at any depth and each once,
+/// whether the set is open or folded; only the triangle folds it.
+#[test]
+fn a_collection_sets_name_shows_the_photos_of_its_children() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
+    let make = |h: &mut Headless, params: serde_json::Value| h.app.session.execute("album.create", &params).unwrap()["id"].as_u64().unwrap();
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    assert!(ids.len() >= 4, "the demo library has photos");
+    let trips = make(&mut h, json!({"name": "Trips", "folder": true}));
+    let europe = make(&mut h, json!({"name": "Europe", "folder": true, "parent": trips}));
+    let paris = make(&mut h, json!({"name": "Paris", "parent": europe, "addSelected": false}));
+    let best = make(&mut h, json!({"name": "Best", "parent": trips, "addSelected": false}));
+    let empty = make(&mut h, json!({"name": "Empty", "folder": true}));
+    make(&mut h, json!({"name": "Nothing", "parent": empty, "addSelected": false}));
+    let add = |h: &mut Headless, album: u64, photos: &[u64]| {
+        h.app.session.execute("album.addPhotos", &json!({"id": album, "ids": photos})).unwrap();
+    };
+    add(&mut h, paris, &[ids[0], ids[1]]);
+    add(&mut h, best, &[ids[1], ids[2]]);
+    h.step();
+    h.step();
+    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    let click = |h: &mut Headless, id: String| {
+        let r = h.request("ui.clickWidget", json!({"id": id}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..3 {
+            h.step();
+        }
+    };
+    let shown = |h: &mut Headless| {
+        let mut v: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+        v.sort_unstable();
+        v
+    };
+    let mut want = vec![ids[0], ids[1], ids[2]];
+    want.sort_unstable();
+    // the name: the set is the source, its photos are the union of its children's, a photo in two once
+    click(&mut h, format!("source:folder:{trips}"));
+    assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(lcc_catalog::AlbumId(trips)));
+    assert_eq!(shown(&mut h), want, "the set's photos, at any depth, each once");
+    assert!(has(&h, &format!("source:album:{best}")), "the name does not fold the set");
+    // Delete with the set shown removes nothing and says nothing: the set holds no photos of its own
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]]}}), T);
+    h.app.ui.toasts.clear();
+    let r = h.request("ui.key", json!({"key": "Delete"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(h.app.ui.toasts.is_empty(), "no error for Delete on a set: {:?}", h.app.ui.toasts);
+    assert_eq!(shown(&mut h), want, "Delete took nothing out of the set");
+    assert_eq!(h.app.session.catalog.album(lcc_catalog::AlbumId(paris)).unwrap().photos.len(), 2);
+    // folded, the union is the same; the triangle folds without changing the source
+    click(&mut h, format!("albumToggle:{trips}"));
+    assert!(!has(&h, &format!("source:album:{best}")), "the triangle folds it");
+    assert_eq!(shown(&mut h), want, "folded or open, the same photos");
+    // the name of a folded set doesn't open it either, and the set stays the source
+    click(&mut h, format!("source:folder:{empty}"));
+    click(&mut h, format!("source:folder:{trips}"));
+    assert!(!has(&h, &format!("source:album:{best}")), "the name does not open a folded set");
+    assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(lcc_catalog::AlbumId(trips)));
+    assert_eq!(shown(&mut h), want);
+    // a set whose collections hold no photos shows an empty grid
+    click(&mut h, format!("source:folder:{empty}"));
+    assert!(shown(&mut h).is_empty(), "nothing in it, nothing shown");
+}
+
 /// Survey's bottom bar has a filmstrip size slider that sets the filmstrip height within 100-240.
 #[test]
 fn survey_filmstrip_size_slider_sets_the_filmstrip_height() {
@@ -2396,6 +2462,43 @@ fn navigator_panel_presets_and_click_to_pan() {
     h.step();
     h.step();
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "navigator:image"));
+}
+
+/// A collection set's context menu duplicates it with what is inside (a set is not a source, so none is shown), and one undo removes it.
+#[test]
+fn duplicating_a_collection_set_from_its_menu_copies_it_and_undoes_in_one_step() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
+    let set = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026").unwrap().id;
+    let inside = h.app.session.catalog.album_children(Some(set)).len();
+    assert!(inside > 0);
+    let before = h.app.session.catalog.albums().count();
+    right_click(&mut h, &format!("source:folder:{}", set.0));
+    click(&mut h, &format!("albumDuplicate:{}", set.0));
+    let copy = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026 copy").expect("the copy is beside the set").id;
+    assert_eq!(h.app.session.catalog.album_children(Some(copy)).len(), inside, "everything inside is copied");
+    assert!(!h.app.ui.status.contains("no such collection"), "a set can't be shown as a source, so none is asked for: {}", h.app.ui.status);
+    assert!(!popup_open(&h));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.catalog.albums().count(), before, "one undo removes the whole copy");
+    assert!(h.app.session.catalog.album(copy).is_none());
+}
+
+/// A smart collection's context menu duplicates it with the same rules and shows the copy.
+#[test]
+fn duplicating_a_smart_collection_from_its_menu_shows_the_copy() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
+    let set = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026").unwrap().id;
+    let smart = h.app.run("album.createSmart", json!({"name": "Fives", "parent": set.0, "rules": {"rating": 5}})).unwrap()["id"].as_u64().unwrap();
+    h.step();
+    h.step();
+    right_click(&mut h, &format!("source:album:{smart}"));
+    click(&mut h, &format!("albumDuplicate:{smart}"));
+    let copy = h.app.session.catalog.albums().find(|a| a.name == "Fives copy").expect("the copy is beside the original");
+    assert_eq!(copy.smart, h.app.session.catalog.album(lcc_catalog::AlbumId(smart)).unwrap().smart, "same rules");
+    assert_eq!(copy.parent, Some(set));
+    assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(copy.id), "the copy is shown");
 }
 
 /// Issue #501: use the actual context-menu button on the populated demo folder.

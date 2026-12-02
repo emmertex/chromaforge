@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::context::{CallContext, HostApi, JobReporter, Unwatched};
 use crate::manifest::{Field, dialog_args, parse_version, version_order};
 use crate::permissions::{Permissions, Request, refused_root};
-use crate::runtime::{Limits, ManifestSource, Plugin};
+use crate::runtime::{Limits, LogLine, ManifestSource, Plugin};
 use crate::settings::{MAX_SETTINGS_BYTES, SettingsStore, command_scope, destination_scope};
 use crate::signature::{Signature, Signer};
 use crate::store::{NamespaceStore, write_atomic};
@@ -49,7 +49,7 @@ pub struct Installed {
     pub denied: Vec<Denial>,
     /// Folders the manifest asks for that can't be granted, with why ([`refused_root`]).
     refused: Vec<(String, String)>,
-    pub log: VecDeque<String>,
+    pub log: VecDeque<LogLine>,
     store: Option<NamespaceStore>,
     /// Its settings and remembered dialog values (shared with a call running off the lock).
     settings: Arc<Mutex<SettingsStore>>,
@@ -295,7 +295,12 @@ impl Installed {
         *self.live.lock().unwrap_or_else(PoisonError::into_inner) = perms;
     }
 
+    /// A note of the host's.
     fn push_log(&mut self, line: String) {
+        self.push_line(LogLine::host(line));
+    }
+
+    fn push_line(&mut self, line: LogLine) {
         if self.log.len() >= MAX_LOG {
             self.log.pop_front();
         }
@@ -561,6 +566,10 @@ pub struct BeforeImportAsk<'a> {
     pub tmp_dir: Option<&'a Path>,
     /// How the import takes files: `add` (where they are), `copy` or `move`.
     pub mode: &'a str,
+    /// Whether someone started this import and is there for it (`false`: Auto Import, a watched
+    /// folder, tethering, a plug-in's `library.import`), so a plug-in can honour a setting such as
+    /// "convert unattended imports too".
+    pub attended: bool,
     /// What the plug-in asked before this one answered (`{plugin, replace?, temporary?}`).
     pub previous: Option<Value>,
 }
@@ -688,7 +697,7 @@ impl PendingCall {
             }
             return outcome;
         }
-        let mut logs: Vec<String> = Vec::new();
+        let mut logs: Vec<LogLine> = Vec::new();
         loop {
             let outcome = self.call_once(host, Some(job));
             logs.extend(outcome.logs);
@@ -770,12 +779,12 @@ impl PendingCall {
         // what the host did on the plug-in's behalf that the user should see in its log
         let notes = std::mem::take(&mut ctx.notes);
         drop(ctx);
-        outcome.logs.extend(notes);
+        outcome.logs.extend(notes.into_iter().map(LogLine::host));
         // no secret it handled reaches its log, or the error shown for the call
         let seen = self.seen_secrets.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if !seen.is_empty() {
             for line in &mut outcome.logs {
-                *line = crate::redact(line, &seen);
+                line.text = crate::redact(&line.text, &seen);
             }
             if let Err(Error::Failed(e)) = &mut outcome.value {
                 *e = crate::redact(e, &seen);
@@ -995,10 +1004,10 @@ impl Manager {
             let order = state.plugins.get(&id).map_or(0, |e| e.order);
             let mut log = VecDeque::new();
             if let Err(e) = p.manifest().semver() {
-                log.push_back(format!("loaded without a valid version ({e}); installing a new version will need one"));
+                log.push_back(LogLine::host(format!("loaded without a valid version ({e}); installing a new version will need one")));
             }
             let (settings, damaged) = m.open_settings(&id);
-            log.extend(damaged);
+            log.extend(damaged.into_iter().map(LogLine::host));
             let live = Arc::new(Mutex::new(Permissions::default()));
             let mut installed = Installed {
                 plugin: Arc::new(p),
@@ -1377,8 +1386,8 @@ impl Manager {
         self.unloaded.remove(&id);
         let old = self.plugins.remove(&id);
         let mut log = old.as_ref().map(|i| i.log.clone()).unwrap_or_default();
-        log.extend(stale_error);
-        log.extend(kept_error);
+        log.extend(stale_error.into_iter().map(LogLine::host));
+        log.extend(kept_error.into_iter().map(LogLine::host));
         // a call still running keeps the cell, and gets the new version's grant on its next call
         let live = old.as_ref().map_or_else(|| Arc::new(Mutex::new(Permissions::default())), |i| i.live.clone());
         let seen_secrets = old.as_ref().map(|i| i.seen_secrets.clone()).unwrap_or_default();
@@ -1386,7 +1395,7 @@ impl Manager {
             Some(s) => s,
             None => {
                 let (s, damaged) = self.open_settings(&id);
-                log.extend(damaged);
+                log.extend(damaged.into_iter().map(LogLine::host));
                 s
             }
         };
@@ -1397,7 +1406,7 @@ impl Manager {
             s.save()
         };
         if let Err(e) = pruned {
-            log.push_back(format!("settings: {e}"));
+            log.push_back(LogLine::host(format!("settings: {e}")));
         }
         let mut installed = Installed {
             plugin: Arc::new(plugin),
@@ -1972,6 +1981,14 @@ impl Manager {
         requested.fs.iter().filter_map(|f| refused_root(&f.path, &protected, self.dir.as_deref()).map(|why| (f.path.clone(), why))).collect()
     }
 
+    /// A note of the host's in plug-in `id`'s log (what the Plug-in Manager tells the user about it: a refused click, a
+    /// failed update). False when nothing is installed under `id`.
+    pub fn note(&mut self, id: &str, text: impl Into<String>) -> bool {
+        let Some(p) = self.plugins.get_mut(id) else { return false };
+        p.push_log(text.into());
+        true
+    }
+
     pub fn get(&self, id: &str) -> Option<&Installed> {
         self.plugins.get(id)
     }
@@ -2097,7 +2114,7 @@ impl Manager {
         code: Option<i32>,
         dir: &Path,
     ) -> Result<PendingCall> {
-        let req = json!({"hook": "program.end", "run": run, "program": program, "status": status.as_str(), "code": code, "tmpDir": dir});
+        let req = json!({"hook": "program.end", "run": run, "program": program, "status": status.as_str(), "code": code, "tmpDir": crate::paths::shown(dir)});
         self.begin_with_dirs(id, req, Vec::new(), vec![dir.to_path_buf()])
     }
 
@@ -2149,7 +2166,7 @@ impl Manager {
         };
         let what = request.get("hook").and_then(Value::as_str).unwrap_or("call");
         for l in outcome.logs {
-            p.push_log(l);
+            p.push_line(l);
         }
         match &outcome.value {
             Err(Error::Cancelled) => p.push_log(format!("{what} cancelled")),
@@ -2196,21 +2213,26 @@ impl Manager {
 
     /// The before-import call for one file: the first enabled plug-in with the `beforeImport`
     /// hook ([`Manager::before_import_plugins`]) is asked `{"hook": "beforeImport", "path",
-    /// "size", "source", "mode": "add"}`, with the file lent for reading. `None` when there is no
+    /// "size", "source", "mode": "add", "attended": true}`, with the file lent for reading. `None` when there is no
     /// such plug-in; nothing runs. An import asks each of them in turn with
     /// [`Manager::before_import_call_for`].
     pub fn before_import_call(&mut self, path: &str, size: u64, source: &Value) -> Option<Result<PendingCall>> {
         let id = self.before_import_plugins().into_iter().next()?;
-        Some(self.before_import_call_for(&id, &BeforeImportAsk { path, original: path, size, source, tmp_dir: None, mode: "add", previous: None }))
+        Some(self.before_import_call_for(
+            &id,
+            &BeforeImportAsk { path, original: path, size, source, tmp_dir: None, mode: "add", attended: true, previous: None },
+        ))
     }
 
     /// The before-import call of plug-in `id` for one file ([`BeforeImportAsk`]): `{"hook":
-    /// "beforeImport", "path", "size", "source", "mode", "tmpDir"?, "original"?, "previous"?}`
+    /// "beforeImport", "path", "size", "source", "mode", "attended", "tmpDir"?, "original"?,
+    /// "previous"?}`
     /// (`original` when an earlier plug-in replaced the file, `previous` once one was asked). The
     /// file and the original are lent for reading only; `tmpDir` is lent for reading and writing
     /// below it. Nothing runs.
     pub fn before_import_call_for(&mut self, id: &str, ask: &BeforeImportAsk) -> Result<PendingCall> {
-        let mut req = json!({"hook": "beforeImport", "path": ask.path, "size": ask.size, "source": ask.source, "mode": ask.mode});
+        let mut req =
+            json!({"hook": "beforeImport", "path": ask.path, "size": ask.size, "source": ask.source, "mode": ask.mode, "attended": ask.attended});
         let mut read = vec![PathBuf::from(ask.path)];
         if ask.original != ask.path {
             req["original"] = json!(ask.original);
@@ -2218,7 +2240,8 @@ impl Manager {
         }
         let mut write_dirs = Vec::new();
         if let Some(d) = ask.tmp_dir {
-            req["tmpDir"] = json!(d);
+            // plain: plug-ins join names to it with `/`
+            req["tmpDir"] = json!(crate::paths::shown(d));
             write_dirs.push(d.to_path_buf());
         }
         if let Some(p) = &ask.previous {

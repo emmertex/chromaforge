@@ -453,7 +453,7 @@ fn plugin_publish_service_gets_account_collection_and_metadata_and_answers_comme
     assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 1, "{r}");
 
     let log = s.execute("plugin.log", &json!({"id": "test.flickrish"})).unwrap();
-    let upload = log.as_array().unwrap().iter().filter_map(Value::as_str).find(|l| l.contains("publish.upload")).unwrap().to_string();
+    let upload = log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).find(|l| l.contains("publish.upload")).unwrap().to_string();
     for want in ["\"user\":\"ann\"", "\"name\":\"My Site\"", "\"name\":\"Harbours\"", "Harbour at dusk", "\"caption\":\"Boats\"", "\"sea\""] {
         assert!(upload.contains(want), "{want} missing from {upload}");
     }
@@ -462,18 +462,107 @@ fn plugin_publish_service_gets_account_collection_and_metadata_and_answers_comme
     assert_eq!(c["comments"][0]["author"], "Ann", "{c}");
     assert_eq!(c["comments"][0]["text"], "Lovely light");
     let log = s.execute("plugin.log", &json!({"id": "test.flickrish"})).unwrap();
-    assert!(log.as_array().unwrap().iter().filter_map(Value::as_str).any(|l| l.contains("publish.comments") && l.contains("remote-1")), "{log}");
+    assert!(
+        log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).any(|l| l.contains("publish.comments") && l.contains("remote-1")),
+        "{log}"
+    );
 
     // taking the photo out removes it through the plug-in, with the same remote id
     s.execute("album.removePhotos", &json!({"id": coll, "ids": [ids[0]]})).unwrap();
     let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
     assert_eq!(r["runs"][0]["removed"].as_array().map(Vec::len), Some(1), "{r}");
     let log = s.execute("plugin.log", &json!({"id": "test.flickrish"})).unwrap();
-    assert!(log.as_array().unwrap().iter().filter_map(Value::as_str).any(|l| l.contains("publish.delete") && l.contains("remote-1")), "{log}");
+    assert!(
+        log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).any(|l| l.contains("publish.delete") && l.contains("remote-1")),
+        "{log}"
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn s_install(bytes: &[u8]) {
     let mut g = crate::cmd::plugins::manager();
     g.get_or_insert_with(lcc_plugins::Manager::in_memory).install_bytes(bytes, None, false).unwrap();
+}
+
+/// The photos a smart collection holds, sorted.
+fn held(s: &Session, smart: u64) -> Vec<u64> {
+    let mut v: Vec<u64> = s.catalog.photos().filter(|p| s.catalog.album_contains(lcc_catalog::AlbumId(smart), p)).map(|p| p.id.0).collect();
+    v.sort();
+    v
+}
+
+fn smart(s: &mut Session, name: &str, field: &str, op: &str, value: &str) -> u64 {
+    let rules = json!({"ruleSet": {"match": "all", "rules": [{"field": field, "op": op, "value": value}]}});
+    s.execute("album.createSmart", &json!({"name": name, "rules": rules})).unwrap()["id"].as_u64().unwrap()
+}
+
+/// The Published Via and Publish Collection criteria follow the publish links, two services apart; a
+/// renamed service matches under its new name, and a photo taken out of its collection or a service that is
+/// deleted stops matching.
+#[test]
+fn smart_collections_match_publish_services_and_collections() {
+    let (root, mut s) = library("smart");
+    let ids = import(&mut s, &root, 3);
+    let export = json!({"format": "jpeg", "longEdge": 20, "naming": "{name}"});
+    for (name, dir) in [("Disk A", "a"), ("Disk B", "b")] {
+        let dir = root.join(dir);
+        s.execute("publish.createService", &json!({"name": name, "dir": dir.to_string_lossy(), "export": export})).unwrap();
+    }
+    let collection = |s: &mut Session, service: &str, name: &str, photos: &[u64]| {
+        s.execute("library.select", &json!({"ids": photos})).unwrap();
+        let c = s.execute("publish.createCollection", &json!({"service": service, "name": name, "addSelected": true})).unwrap();
+        c["collection"].as_u64().unwrap()
+    };
+    let web = collection(&mut s, "Disk A", "Web", &[ids[0], ids[1]]);
+    collection(&mut s, "Disk B", "Print", &[ids[1]]);
+
+    let via_a = smart(&mut s, "via A", "publishedVia", "is", "Disk A");
+    let via_b = smart(&mut s, "via B", "publishedVia", "contains", "disk b");
+    let in_web = smart(&mut s, "in Web", "publishCollection", "is", "Web");
+    let in_print = smart(&mut s, "in Print", "publishCollection", "contains", "print");
+    let not_a = smart(&mut s, "not via A", "publishedVia", "isNot", "Disk A");
+    let nowhere = smart(&mut s, "unknown", "publishedVia", "is", "Nowhere");
+    // nothing is published yet: the links appear with the first run
+    assert_eq!(held(&s, via_a), Vec::<u64>::new());
+    for service in ["Disk A", "Disk B"] {
+        s.execute("publish.run", &json!({"service": service})).unwrap();
+    }
+    assert_eq!(held(&s, via_a), vec![ids[0], ids[1]]);
+    assert_eq!(held(&s, via_b), vec![ids[1]]);
+    assert_eq!(held(&s, in_web), vec![ids[0], ids[1]]);
+    assert_eq!(held(&s, in_print), vec![ids[1]]);
+    assert_eq!(held(&s, not_a), vec![ids[2]], "a photo in two services isn't 'not via' one of them");
+    assert_eq!(held(&s, nowhere), Vec::<u64>::new(), "an unknown name matches nothing");
+
+    // a rename follows: the new name matches, the old one no longer does
+    s.execute("publish.updateService", &json!({"service": "Disk A", "name": "Archive"})).unwrap();
+    assert_eq!(held(&s, via_a), Vec::<u64>::new());
+    let via_archive = smart(&mut s, "via Archive", "publishedVia", "is", "Archive");
+    assert_eq!(held(&s, via_archive), vec![ids[0], ids[1]]);
+
+    // the link decides, not the collection: taken out, a photo matches until the run removes its link
+    s.execute("album.removePhotos", &json!({"id": web, "ids": [ids[1]]})).unwrap();
+    assert_eq!(held(&s, in_web), vec![ids[0], ids[1]]);
+    s.execute("publish.run", &json!({"collection": web})).unwrap();
+    assert_eq!(held(&s, in_web), vec![ids[0]]);
+    assert_eq!(held(&s, via_archive), vec![ids[0]]);
+    assert_eq!(held(&s, via_b), vec![ids[1]], "the other service's link is kept");
+
+    // a renamed collection matches under its new name
+    s.execute("album.rename", &json!({"id": web, "name": "Gallery"})).unwrap();
+    assert_eq!(held(&s, in_web), Vec::<u64>::new());
+    let in_gallery = smart(&mut s, "in Gallery", "publishCollection", "is", "Gallery");
+    assert_eq!(held(&s, in_gallery), vec![ids[0]]);
+
+    // a deleted service takes its links, and names, with it
+    s.execute("publish.deleteService", &json!({"service": "Disk B"})).unwrap();
+    assert_eq!(held(&s, via_b), Vec::<u64>::new());
+    assert_eq!(held(&s, in_print), Vec::<u64>::new());
+
+    // names survive a reopen (they are read from publish.json, not remembered)
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    assert_eq!(held(&s, via_archive), vec![ids[0]]);
 }

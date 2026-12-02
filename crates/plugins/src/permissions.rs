@@ -434,7 +434,8 @@ impl Permissions {
         lent_dirs: &[PathBuf],
         write_dirs: &[PathBuf],
     ) -> std::result::Result<PathBuf, String> {
-        let p = Path::new(path);
+        // a verbatim Windows path the host lent, with names joined by `/`
+        let p = &crate::paths::from_plugin(path);
         if !p.is_absolute() || has_parent_refs(p) {
             return Err(format!("{path}: must be an absolute path without `..`"));
         }

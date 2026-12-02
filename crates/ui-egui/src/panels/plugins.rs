@@ -150,7 +150,10 @@ struct State {
     removing: Option<Removing>,
     /// The permission prompt on screen.
     asking: Option<Asking>,
+    /// What the last action has to say, delivered once it is done ([`deliver_message`]).
     message: String,
+    /// The plug-in `message` concerns, if one.
+    message_plugin: Option<String>,
     /// The update checks due when the window opened have been started (cleared when it closes).
     checked_open: bool,
     /// An update that asks for permission groups its feed didn't declare: the question on screen.
@@ -243,6 +246,11 @@ pub(crate) fn modal_open(app: &LccApp) -> bool {
     shown || !app.session.plugin_asks.is_empty()
 }
 
+#[cfg(test)]
+pub(crate) fn app_context(app: &LccApp) -> egui::Context {
+    app_ctx(app)
+}
+
 fn app_ctx(app: &LccApp) -> egui::Context {
     app.tasks.repaint.clone().unwrap_or_default()
 }
@@ -294,6 +302,7 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
         "plugins.openLink" => open_link(app, p),
         _ => return None,
     };
+    deliver_message(app, &mut s);
     set_state(&ctx, s);
     ctx.request_repaint();
     Some(r)
@@ -356,6 +365,7 @@ pub fn take_drop(app: &mut LccApp, ctx: &egui::Context, paths: &[String]) -> boo
         Ok(v) => s.message = v.field("message").as_str().unwrap_or_default().to_string(),
         Err(e) => s.message = e,
     }
+    deliver_message(app, &mut s);
     set_state(ctx, s);
     ctx.request_repaint();
     true
@@ -482,6 +492,7 @@ fn begin_install(app: &mut LccApp, s: &mut State, path: &str) -> Result<Value, S
             select(app, s, id, None)?;
         }
         s.message.clone_from(&message);
+        s.message_plugin = Some(id.to_string());
         return Ok(json!({"installed": id, "message": message}));
     }
     s.pending = Some(Pending { path: path.to_string(), info });
@@ -807,13 +818,22 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
 }
 
 /// A plug-in job ended (`plugin_jobs::take_finished`): its last reply's `message` as a toast, or
-/// its error; a cancelled job says nothing (its row was stopped on purpose).
+/// its error; a cancelled job says nothing (its row was stopped on purpose) unless it held writes.
 fn job_ended(app: &mut LccApp, ctx: &egui::Context, ended: &Value) {
+    // what became of the writes the job held (the engine words it; like the job's own message, it isn't translated)
+    let held = ended.field("held").field("note").as_str().map(str::to_string);
     if let Some(e) = ended["error"].as_str() {
         let label = ended["label"].as_str().unwrap_or("");
-        app.toast_error(ctx, format!("{} {label}: {e}", tr("Plug-in command failed:")));
+        let note = held.map(|n| format!(" ({n})")).unwrap_or_default();
+        app.toast_error(ctx, format!("{} {label}: {e}{note}", tr("Plug-in command failed:")));
+    } else if ended["cancelled"] == true {
+        if let Some(n) = held {
+            app.toast(ctx, n);
+        }
     } else if let Some(m) = ended.field("ok").field("message").as_str() {
-        app.toast(ctx, m.to_string());
+        app.toast(ctx, held.map_or_else(|| m.to_string(), |n| format!("{m} ({n})")));
+    } else if let Some(n) = held {
+        app.toast(ctx, n);
     }
 }
 
@@ -1082,6 +1102,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 && let Err(e) = select(app, &mut s, &first, None)
             {
                 s.message = e;
+                deliver_message(app, &mut s);
             }
         }
         let selected = entries.iter().find(|e| s.selected.as_deref() == Some(e.id.as_str()));
@@ -1121,9 +1142,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         ui.visuals().error_fg_color,
                         format!("{}: {}", f["file"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or("")),
                     );
-                }
-                if !s.message.is_empty() {
-                    ui.colored_label(ui.visuals().warn_fg_color, &s.message);
                 }
                 ui.separator();
                 ui.horizontal_top(|ui| {
@@ -1178,6 +1196,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     update_ask_ui(ctx, &mut s, &mut actions);
     for (id, p) in actions {
         s.message.clear();
+        // what the action says goes to the log of the plug-in it names (`id`, `plugin` or `entry`)
+        s.message_plugin = ["id", "plugin", "entry"].iter().find_map(|k| p.field(k).as_str()).map(str::to_string);
         match id {
             "plugins.pick" => match one_install_at_a_time(&s).and_then(|()| pick_module(app, &json!({}))) {
                 Ok(Some(path)) => match begin_install(app, &mut s, &path) {
@@ -1226,7 +1246,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             "plugins.runItem" => {
                 let (plugin, command) = (p.field("plugin").as_str().unwrap_or("").to_string(), p.field("command").as_str().unwrap_or("").to_string());
                 match start_command(app, &mut s, &plugin, &command) {
-                    Ok(v) if !v.is_null() => toast_result(app, ctx, &mut s, &v),
+                    Ok(v) if !v.is_null() => toast_result(app, ctx, &v),
                     Ok(_) => {}
                     Err(e) => s.message = e,
                 }
@@ -1303,13 +1323,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
             }
             "plugin.run" => match run_as_user(app, &p) {
-                Ok(v) => toast_result(app, ctx, &mut s, &v),
+                Ok(v) => toast_result(app, ctx, &v),
                 Err(e) => s.message = e,
             },
             _ => {
                 exec(app, id, p, &mut s.message);
             }
         }
+        deliver_message(app, &mut s);
     }
     set_state(ctx, s);
 }
@@ -1403,13 +1424,13 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
                 // a prepare step's ask starts the command again as from its menu item
                 Ok(_) if asking.ask.prepare => {
                     match start_command(app, s, &asking.ask.plugin, asking.ask.rerun.field("command").as_str().unwrap_or_default()) {
-                        Ok(v) if !v.is_null() => toast_result(app, ctx, s, &v),
+                        Ok(v) if !v.is_null() => toast_result(app, ctx, &v),
                         Ok(_) => {}
                         Err(e) => app.toast_error(ctx, e),
                     }
                 }
                 Ok(_) => match run_as_user(app, &asking.ask.rerun) {
-                    Ok(v) => toast_result(app, ctx, s, &v),
+                    Ok(v) => toast_result(app, ctx, &v),
                     Err(e) => app.toast_error(ctx, e),
                 },
                 Err(e) => app.toast_error(ctx, e.to_string()),
@@ -1424,13 +1445,13 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
     }
 }
 
-fn toast_result(app: &mut LccApp, ctx: &egui::Context, s: &mut State, v: &Value) {
+fn toast_result(app: &mut LccApp, ctx: &egui::Context, v: &Value) {
     // a job started: its row shows it, and its message comes when it ends
     if v["running"] == true && v["job"].is_u64() {
         return;
     }
-    s.message = v.get("message").and_then(Value::as_str).map_or_else(|| v.to_string(), str::to_string);
-    app.toast(ctx, s.message.clone());
+    // a toast only: the plug-in logs what it reports (`docs/plugins.md`), the app doesn't log it again
+    app.toast(ctx, v.get("message").and_then(Value::as_str).map_or_else(|| v.to_string(), str::to_string));
 }
 
 /// The install dialog: each permission the plug-in may ask for, for information; new ones marked.
@@ -2618,8 +2639,12 @@ fn poll_updates(app: &mut LccApp, ctx: &egui::Context) {
     let mut s = state(ctx);
     match done {
         UpdateDone::Checked(Ok(_)) => {}
+        // names no plug-in, so it is a notice (the plug-in's own log has its `update check failed` line)
         UpdateDone::Checked(Err(e)) => s.message = e,
-        UpdateDone::Downloaded { bytes: Err(e), .. } => s.message = e,
+        UpdateDone::Downloaded { id, bytes: Err(e), .. } => {
+            s.message = e;
+            s.message_plugin = Some(id);
+        }
         UpdateDone::Downloaded { id, accept, by_user, bytes: Ok(bytes) } => {
             match lcc_engine::cmd::plugins::install_update(&mut app.session, &id, &bytes, accept, by_user) {
                 Ok(v) if *v.field("updated") == json!(true) => {
@@ -2635,24 +2660,49 @@ fn poll_updates(app: &mut LccApp, ctx: &egui::Context) {
                     let requests = v.field("requests").as_array().into_iter().flatten().map(request_label).collect();
                     s.update_ask = Some(UpdateAsk { id, name, requests });
                 }
-                Err(e) => s.message = e.to_string(),
+                Err(e) => {
+                    s.message = e.to_string();
+                    s.message_plugin = Some(id);
+                }
             }
         }
     }
+    deliver_message(app, &mut s);
     set_state(ctx, s);
     ctx.request_repaint();
 }
 
-/// What the plug-in has logged.
+/// Where what an action says goes now that the window has no header line: into the log of the plug-in it
+/// concerns (as a `host` line, so it is there to find later), or, with no plug-in to log to (a file that wouldn't
+/// install, a failed check that names none), a message that stays until it is dismissed.
+fn deliver_message(app: &mut LccApp, s: &mut State) {
+    let text = std::mem::take(&mut s.message);
+    let plugin = s.message_plugin.take();
+    if text.is_empty() {
+        return;
+    }
+    let logged = plugin.is_some_and(|id| lcc_engine::cmd::plugins::manager().as_mut().is_some_and(|m| m.note(&id, text.clone())));
+    if !logged {
+        app.ui.show_toast(crate::Toast::sticky(format!("plugins:{text}"), text));
+    }
+}
+
+/// What the plug-in has logged, and what the host noted about it. Each line starts with its source (`host:` or
+/// `plugin:`) and is tinted by it, so the prefix still tells them apart in copied text.
 fn log_tab(ui: &mut egui::Ui, id: &str) {
     let g = lcc_engine::cmd::plugins::manager();
-    let lines: Vec<String> = g.as_ref().and_then(|m| m.get(id)).map(|i| i.log.iter().cloned().collect()).unwrap_or_default();
+    // (written by the plug-in, line as shown and copied)
+    let lines: Vec<(bool, String)> =
+        g.as_ref().and_then(|m| m.get(id)).map(|i| i.log.iter().map(|l| (l.by_plugin(), l.prefixed())).collect()).unwrap_or_default();
     drop(g);
     if lines.is_empty() {
         ui.weak(tr("Nothing logged yet."));
     }
-    for l in &lines {
-        ui.monospace(l);
+    let v = ui.visuals();
+    let (host, plugin) = (v.weak_text_color(), v.text_color());
+    for (by_plugin, line) in lines {
+        let colour = if by_plugin { plugin } else { host };
+        ui.label(egui::RichText::new(line).monospace().color(colour));
     }
 }
 

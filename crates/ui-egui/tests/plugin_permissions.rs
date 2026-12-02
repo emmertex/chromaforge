@@ -181,7 +181,13 @@ fn only_the_users_click_allows_on_the_permissions_tab() {
     let allow = format!("pluginAllow:{id}:0");
     agent_click(&mut h, &allow);
     assert_eq!(state(&mut h, id, "catalog")["state"], "never", "an agent's click allows nothing");
-    assert!(painted(&h, "Only you can allow a permission"), "it says why: {:?}", h.painted_text());
+    let notes = exec(&mut h, "plugin.log", json!({"id": id}));
+    let says_why = notes
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["source"] == "host" && l["text"].as_str().is_some_and(|t| t.contains("Only you can allow a permission")));
+    assert!(says_why, "the plug-in's log says why: {notes}");
     assert!(h.click_as_user(&allow));
     assert_eq!(state(&mut h, id, "catalog")["state"], "allowed", "the user's click allows");
     agent_click(&mut h, &format!("pluginRevoke:{id}:0"));
@@ -252,7 +258,7 @@ fn a_prepare_step_asks_and_allow_starts_the_command_again() {
     assert!(has_widget(&mut h, "button:pluginAskAllow"), "the prepare step left a prompt");
     assert!(painted(&h, "Preparer asks to: Read the catalog"), "it names the plug-in and the permission: {:?}", h.painted_text());
     let log = |h: &mut Headless| -> Vec<String> {
-        exec(h, "plugin.log", json!({"id": id})).as_array().unwrap().iter().filter_map(|l| l.as_str().map(str::to_string)).collect()
+        exec(h, "plugin.log", json!({"id": id})).as_array().unwrap().iter().filter_map(|l| l["text"].as_str().map(str::to_string)).collect()
     };
     assert!(log(&mut h).last().is_some_and(|l| l.contains("permission `catalog` not granted")), "the prepare step was refused: {:?}", log(&mut h));
     agent_click(&mut h, "button:pluginAskAllow");

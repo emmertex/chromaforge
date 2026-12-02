@@ -235,6 +235,7 @@
   "Restore {} ignored faces": "{} უგულებელყოფილი სახის აღდგენა",
   "Reviewed by {reviewer}, a marketplace maintainer, on {date}.": "გადახედა {reviewer}, მარკეტპლეისის მეურვე, {date}.",
   "Reviewed by {reviewer}, a marketplace maintainer.": "გადახედა {reviewer}, მარკეტპლეისის მეურვე.",
+  "Saved creations not copied: {n}": "შენახული ნამუშევრები არ დაკოპირდა: {n}",
   "Saved template {name}": "შაბლონი {name} შენახულია",
   "Saved {path}": "შენახულია: {path}",
   "Search online for “{q}”…": "„{q}“-ის ძიება ონლაინ…",
