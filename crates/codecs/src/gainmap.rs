@@ -614,8 +614,6 @@ pub fn encode_with_gain(base: &EncodeImage, gain_jpeg: &[u8], quality: u8, sub: 
     if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
         return Err(Error::Encode("JPEG dimensions are limited to 65535".into()));
     }
-    // jpeg_par writes 4:4:4 or 4:2:0
-    let sub = if sub == ChromaSubsampling::S422 { ChromaSubsampling::S420 } else { sub };
 
     let xmp = merge_xmp(meta.xmp, &primary_description(gain_jpeg.len()));
     let mut segs = jpeg_app_segments(&EncodeMeta { xmp: Some(&xmp), ..*meta })?;

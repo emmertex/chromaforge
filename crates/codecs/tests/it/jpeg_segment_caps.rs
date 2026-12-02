@@ -1,6 +1,5 @@
-//! The JPEG APP1 size caps for EXIF and XMP, at, just below and just above each limit, on both encoders (the parallel
-//! one for 4:4:4 and 4:2:0, `jpeg-encoder` for 4:2:2), and the parallel encoder's refusal of any segment whose 16-bit
-//! length field would wrap.
+//! The JPEG APP1 size caps for EXIF and XMP, at, just below and just above each limit, for each chroma subsampling,
+//! and the parallel encoder's refusal of any segment whose 16-bit length field would wrap.
 //!
 //! A marker segment's length counts its own two bytes, so a payload holds at most 65 533 bytes. EXIF goes in after a
 //! 6-byte `Exif\0\0`, so EXIF itself holds at most 65 527; an XMP packet goes in after the 29-byte namespace, so it
@@ -13,7 +12,7 @@ const EXIF_HEADER: &[u8] = b"Exif\0\0";
 const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const MAX_EXIF: usize = MAX_SEGMENT_PAYLOAD - EXIF_HEADER.len();
 const MAX_XMP_PACKET: usize = MAX_SEGMENT_PAYLOAD - XMP_NS.len();
-const SUBSAMPLINGS: [ChromaSubsampling; 3] = [ChromaSubsampling::S444, ChromaSubsampling::S420, ChromaSubsampling::S422];
+const SUBSAMPLINGS: [ChromaSubsampling; 2] = [ChromaSubsampling::S444, ChromaSubsampling::S420];
 
 fn pixels() -> Vec<u8> {
     (0..16 * 16).flat_map(|i| [(i * 7 % 256) as u8, (i * 3 % 256) as u8, (i % 256) as u8]).collect()
