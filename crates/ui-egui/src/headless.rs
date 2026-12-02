@@ -2504,14 +2504,69 @@ mod tests {
             h.settle(SETTLE);
             h.step();
             assert_eq!(marked(&h).as_deref(), want, "on photo {photo:?}");
-            // the move to another photo is a step now, on top of the preset's: the Amount slider replaces the newest
-            // step, so it stays away (it would undo the move) while the preset is still marked
-            assert!(!has(&h, "slider:presetAmount"), "the Amount slider waits for the preset's own step to be the newest");
+            assert_eq!(has(&h, "slider:presetAmount"), want.is_some(), "the Amount slider follows the mark, on photo {photo:?}");
         }
         h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), t);
         h.settle(SETTLE);
         h.step();
         assert_eq!(marked(&h), None, "an edit after the preset drops the mark");
+        assert!(!has(&h, "slider:presetAmount"), "an edit after the preset takes the Amount slider away");
+    }
+
+    /// The Amount slider, back after a visit to another photo, changes the preset's own step in place: the moves of
+    /// the view stay above it, and Undo walks back through them before the preset.
+    #[test]
+    fn preset_amount_after_a_visit_replaces_the_preset_step_under_the_moves() {
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        h.request("ui.set", json!({"view": "detail"}), t);
+        h.request("engine.execute", json!({"command": "panel.presets"}), t);
+        open_preset_group(&mut h, "lc.warm-glow");
+        h.settle(SETTLE);
+        let a = h.app.session.active().unwrap();
+        let b = h.app.session.visible_cloned().into_iter().find(|id| *id != a).unwrap();
+        let before = h.app.session.develop_of(a).unwrap();
+        let r = h.request("ui.clickWidget", json!({"id": "preset:lc.warm-glow"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let full = h.app.session.develop_of(a).unwrap();
+        for photo in [b, a] {
+            h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [photo.0]}}), t);
+            h.settle(SETTLE);
+            h.step();
+        }
+        let moves = |h: &Headless| h.app.session.undo.iter().filter(|e| e.is_navigation()).count();
+        let presets = |h: &Headless| h.app.session.undo.iter().filter(|e| e.label.starts_with("Preset: ")).count();
+        let (moves_before, undo_before) = (moves(&h), h.app.session.undo.len());
+        assert!(h.app.session.undo.last().is_some_and(|e| e.is_navigation()), "the visit left moves on top");
+        let r = h.request("ui.dragWidget", json!({"id": "slider:presetAmount", "dx": -60.0}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        h.step();
+        assert_ne!(h.app.session.develop_of(a).unwrap(), full, "the new amount changed the photo");
+        assert_eq!(presets(&h), 1, "one Preset step, replaced in place");
+        assert_eq!(moves(&h), moves_before, "the moves stay");
+        assert_eq!(h.app.session.undo.len(), undo_before, "no step added or lost");
+        assert!(h.app.session.undo.last().is_some_and(|e| e.is_navigation()), "the moves are still on top, in order");
+        assert!(h.app.widgets.iter().any(|(id, _)| id == "slider:presetAmount"), "the slider stays");
+        let top_moves = h.app.session.undo.iter().rev().take_while(|e| e.is_navigation()).count();
+        assert!(top_moves >= 1, "the moves are on top of the preset");
+        h.request("engine.execute", json!({"command": "edit.undo"}), t);
+        h.settle(SETTLE);
+        assert_eq!(
+            h.app.session.undo.iter().rev().take_while(|e| e.is_navigation()).count(),
+            top_moves - 1,
+            "the first Undo takes back a move, not the preset"
+        );
+        assert_eq!(presets(&h), 1, "the preset step is still there after it");
+        for _ in 0..undo_before {
+            if h.app.session.undo.iter().all(|e| e.is_navigation()) {
+                break;
+            }
+            h.request("engine.execute", json!({"command": "edit.undo"}), t);
+            h.settle(SETTLE);
+        }
+        assert_eq!(h.app.session.develop_of(a).unwrap(), before, "undo ends as it was before the preset");
     }
 
     /// A preset applied while the active photo lies outside the selection changes only the
