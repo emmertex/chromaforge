@@ -216,6 +216,7 @@
   "Tagged {n} photos from the tracklog": "トラックログから {n} 枚の写真にタグ付けしました",
   "Target: {name}": "ターゲット: {name}",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "アクティブな写真のチェックした設定を、選択中の他の {n} 枚にコピーします",
+  "The collection is at {url}": "コレクションの場所: {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "インストール済みのバージョンは {old} で署名されていましたが、このファイルは {new} で署名されています。入手元を信頼できる場合にのみインストールしてください。",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "インストール済みのバージョンは {old} で署名されていましたが、このファイルは署名されていません。入手元を信頼できる場合にのみインストールしてください。",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "画面上のオーバーレイは {settings} → {notifications} で設定します。",

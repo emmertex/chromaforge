@@ -216,6 +216,7 @@
   "Tagged {n} photos from the tracklog": "{n} Fotos aus dem Tracklog getaggt",
   "Target: {name}": "Ziel: {name}",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Die markierten Einstellungen des aktiven Fotos werden auf {n} weitere ausgewählte Foto(s) übertragen",
+  "The collection is at {url}": "Die Sammlung liegt unter {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "Die installierte Version wurde von {old} signiert, diese Datei aber von {new}. Installieren Sie sie nur, wenn Sie ihrer Herkunft vertrauen.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "Die installierte Version wurde von {old} signiert, diese Datei ist aber nicht signiert. Installieren Sie sie nur, wenn Sie ihrer Herkunft vertrauen.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "Die Bildschirmeinblendung wird unter {settings} → {notifications} eingerichtet.",

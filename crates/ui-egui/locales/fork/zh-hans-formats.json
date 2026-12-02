@@ -216,6 +216,7 @@
   "Tagged {n} photos from the tracklog": "已根据轨迹日志标记 {n} 张照片",
   "Target: {name}": "目标：{name}",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "当前照片勾选的设置将复制到其他 {n} 张选中的照片",
+  "The collection is at {url}": "收藏集位于 {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "已安装的版本由 {old} 签名，但此文件由 {new} 签名。请仅在信任其来源时安装。",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "已安装的版本由 {old} 签名，但此文件未签名。请仅在信任其来源时安装。",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "屏幕叠加显示在 {settings} → {notifications} 中设置。",

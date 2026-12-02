@@ -272,6 +272,7 @@
   "The area is larger than {name} takes at full resolution: it will be softer than the rest of the photo ({}%).": "არე უფრო დიდია, ვიდრე {name} იღებს სრული გარჩევადობით: დანარჩენ ფოტოზე რბილი იქნება ({}%).",
   "The chart's greys measure about {cct:.0} K": "სამიზნის ნაცრისფრების გაზომილი ტემპერატურა: დაახლ. {cct:.0} K",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "აქტიური ფოტოს მონიშნული პარამეტრები დაკოპირდება {n} სხვა არჩეულ ფოტოზე",
+  "The collection is at {url}": "კოლექცია აქ არის: {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "დაინსტალირებული ვერსია ხელმოწერილი იყო გასაღებით {old}, ეს ფაილი კი ხელმოწერილია გასაღებით {new}. დააყენეთ მხოლოდ მაშინ, თუ ენდობით მის წყაროს.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "დაინსტალირებული ვერსია ხელმოწერილი იყო გასაღებით {old}, ეს ფაილი კი ხელმოუწერელია. დააყენეთ მხოლოდ მაშინ, თუ ენდობით მის წყაროს.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "ეკრანზე გამოსახული ფენა მოწყობილია აქ: {settings} → {notifications}.",

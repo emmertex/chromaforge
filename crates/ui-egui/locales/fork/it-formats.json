@@ -223,6 +223,7 @@
   "Target: {name}": "Destinazione: {name}",
   "The XMP sidecars of {n} photos couldn't be written (is their folder offline?). {app} keeps trying.": "Impossibile scrivere i file XMP collaterali di alcune foto (la loro cartella è offline?): {n}. {app} continua a riprovare.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Le impostazioni selezionate della foto attiva vengono copiate su altre {n} foto selezionate",
+  "The collection is at {url}": "La raccolta si trova in {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "La versione installata era firmata da {old}, ma questo file è firmato da {new}. Installalo solo se ti fidi della sua provenienza.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "La versione installata era firmata da {old}, ma questo file non è firmato. Installalo solo se ti fidi della sua provenienza.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "La sovrapposizione sullo schermo si imposta in {settings} → {notifications}.",

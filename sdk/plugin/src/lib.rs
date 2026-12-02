@@ -275,6 +275,11 @@ impl Request {
     pub fn cancelled(&self) -> bool {
         self.0.get("cancelled").and_then(Value::as_bool).unwrap_or(false)
     }
+    /// [`run_results`](Self::run_results) was cut short: the run had more results than the host
+    /// sends (10,000), so the list is not the whole run (`hook == "publish.end"`).
+    pub fn truncated(&self) -> bool {
+        self.0.get("truncated").and_then(Value::as_bool).unwrap_or(false)
+    }
 }
 
 /// What a publish run is about to do, from [`Request::run_counts`].
@@ -1389,7 +1394,8 @@ mod tests_publish_run {
         assert_eq!(begin.run_counts(), RunCounts { new: 2, update: 1, remove: 0 });
         let end = Request(json!({"hook": "publish.end", "context": {"n": 3}, "cancelled": true,
             "results": [{"photo": "7", "error": "offline"}, {"photo": "8", "removed": true}, {"photo": "9", "remoteId": "r9"}, 5]}));
-        assert!(end.cancelled());
+        assert!(end.cancelled() && !end.truncated());
+        assert!(Request(json!({"hook": "publish.end", "truncated": true})).truncated());
         assert_eq!(end.context()["n"], 3);
         let r = end.run_results();
         assert_eq!(r.len(), 4, "a malformed entry reads as an empty result");

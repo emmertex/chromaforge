@@ -1197,7 +1197,7 @@ The manifest fields:
 | `publish.delete` | `remoteId`; with `batch: true` `req.context()` | anything |
 | `publish.comments` | `remoteId` (only with `comments: true`) | `{comments: [{author, text, date?}]}` |
 | `publish.begin` | `req.run_counts()` → `RunCounts {new, update, remove}` (only with `batch: true`, `publishBatch`) | `{}` or `publish_begun(context)` → `{context}`; a failure fails every photo of the run |
-| `publish.end` | `req.run_results()` → `[RunResult {photo, remote_id, removed, error}]`, `req.cancelled()`, `req.context()` (only with `batch: true`) | `{}` or `publish_ended(Some(url))` → `{url}`; a failure is a warning, the photos stay published |
+| `publish.end` | `req.run_results()` → `[RunResult {photo, remote_id, removed, error}]`, `req.cancelled()`, `req.truncated()` (the results were cut at 10,000), `req.context()` (only with `batch: true`) | `{}` or `publish_ended(Some(url))` → `{url}`; a failure is a warning, the photos stay published |
 | `program.end` | `req.run()`, `req.program()`, `req.status()` (`exited`, `cancelled`, `failed`), `req.code()` (the exit code, when known), `req.tmp_dir()` (readable during the call) | anything; failures go to the log |
 | `job` | `req.label()`, `req.state()` (`jobSpawn`, [Queued work](#queued-work-jobspawn)) | as a job's: anything (`message` is shown), or `job::continue_with(state)` |
 

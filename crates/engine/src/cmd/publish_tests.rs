@@ -513,6 +513,112 @@ fn plugin_batch_service_hears_the_run_and_its_context_travels() {
     );
 }
 
+/// A plug-in publish service whose `publish.upload` copies the render it is lent into `dest`
+/// with `fs.copy` (the `"path"` of its request, copied as it stands into the call), the way the
+/// publish-folder example does. `dest` is in its `gallery` folder setting.
+#[cfg(not(target_arch = "wasm32"))]
+fn copying_plugin(dest: &Path) -> Vec<u8> {
+    let manifest = r#"{"id":"test.copier","name":"Copier","version":"1.0.0","requires":["settings","fsFiles","folderSettings","publishBatch"],"settings":[{"key":"gallery","label":"Gallery","type":"folder","write":true}],"publish":{"id":"site","name":"Copier","batch":true}}"#;
+    let reply = r#"{"ok":{"remoteId":"sent.jpg"}}"#;
+    let pattern = r#""path":""#;
+    let prefix = r#"{"method":"fs.copy","params":{"from":""#;
+    let dest = serde_json::to_string(&dest.to_string_lossy()).unwrap();
+    let suffix = format!(r#","to":{dest},"overwrite":true}}}}"#);
+    let suffix = format!("\"{suffix}");
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let src = format!(
+        r#"(module
+  (import "host" "call" (func $call (param i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 16) "{m}") (data (i32.const 4096) "{pat}") (data (i32.const 12288) "{suf}")
+  (data (i32.const 16384) "{r}") (data (i32.const 20480) "{pre}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
+  (func $at (param $i i32) (result i32) (local $k i32)
+    (loop $l
+      (if (i32.ge_u (local.get $k) (i32.const {pl})) (then (return (i32.const 1))))
+      (if (i32.ne (i32.load8_u (i32.add (local.get $i) (local.get $k))) (i32.load8_u (i32.add (i32.const 4096) (local.get $k))))
+        (then (return (i32.const 0))))
+      (local.set $k (i32.add (local.get $k) (i32.const 1)))
+      (br $l))
+    (i32.const 0))
+  (func (export "lcc_handle") (param $p i32) (param $n i32) (result i64) (local $i i32) (local $end i32) (local $o i32) (local $c i32) (local $k i32)
+    (local.set $end (i32.sub (i32.add (local.get $p) (local.get $n)) (i32.const {pl})))
+    (local.set $i (local.get $p))
+    (block $done
+      (loop $scan
+        (br_if $done (i32.gt_s (local.get $i) (local.get $end)))
+        (if (call $at (local.get $i)) (then
+          (local.set $i (i32.add (local.get $i) (i32.const {pl})))
+          (local.set $end (i32.add (local.get $p) (local.get $n)))
+          (local.set $o (i32.const {after}))
+          (block $str (loop $copy
+            (br_if $str (i32.ge_u (local.get $i) (local.get $end)))
+            (local.set $c (i32.load8_u (local.get $i)))
+            (br_if $str (i32.eq (local.get $c) (i32.const 34)))
+            (i32.store8 (local.get $o) (local.get $c))
+            (local.set $o (i32.add (local.get $o) (i32.const 1)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (if (i32.eq (local.get $c) (i32.const 92)) (then
+              (i32.store8 (local.get $o) (i32.load8_u (local.get $i)))
+              (local.set $o (i32.add (local.get $o) (i32.const 1)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))))
+            (br $copy)))
+          (local.set $k (i32.const 0))
+          (block $s (loop $sl
+            (br_if $s (i32.ge_u (local.get $k) (i32.const {sl})))
+            (i32.store8 (i32.add (local.get $o) (local.get $k)) (i32.load8_u (i32.add (i32.const 12288) (local.get $k))))
+            (local.set $k (i32.add (local.get $k) (i32.const 1)))
+            (br $sl)))
+          (drop (call $call (i32.const 20480) (i32.sub (i32.add (local.get $o) (i32.const {sl})) (i32.const 20480))))
+          (br $done)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))
+    (i64.or (i64.shl (i64.const {rl}) (i64.const 32)) (i64.const 16384))))"#,
+        m = esc(manifest),
+        pat = esc(pattern),
+        suf = esc(&suffix),
+        r = esc(reply),
+        pre = esc(prefix),
+        ml = manifest.len(),
+        pl = pattern.len(),
+        sl = suffix.len(),
+        rl = reply.len(),
+        after = 20480 + prefix.len(),
+    );
+    wat::parse_str(&src).unwrap()
+}
+
+/// #1775 review: the app's publish calls run against a host that copies (`fs.copy`), so a plug-in
+/// can copy the render it is lent into its gallery, as the publish-folder example does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plugin_publish_upload_can_copy_the_render_it_is_lent() {
+    let _turn = crate::cmd::plugins::tests::turn();
+    let (root, mut s) = library("plugin-copy");
+    let gallery = root.join("gallery");
+    std::fs::create_dir_all(&gallery).unwrap();
+    let dest = gallery.join("sent.jpg");
+    s_install(&copying_plugin(&dest));
+    {
+        let mut g = crate::cmd::plugins::manager();
+        let m = g.get_or_insert_with(lcc_plugins::Manager::in_memory);
+        m.set_chosen_by_user("test.copier", "gallery", Some(&gallery.to_string_lossy())).unwrap();
+    }
+    let ids = import(&mut s, &root, 1);
+    s.execute("publish.createService", &json!({"kind": "plugin:test.copier", "name": "Copier", "export": {"format": "jpeg", "longEdge": 20}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Copier", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["published"].as_array().map(Vec::len), Some(1), "{r}");
+    let copied = std::fs::read(&dest).unwrap_or_default();
+    assert!(copied.starts_with(&[0xFF, 0xD8]), "the lent JPEG render was copied into the gallery ({} bytes); {r}", copied.len());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn s_install(bytes: &[u8]) {
     let mut g = crate::cmd::plugins::manager();

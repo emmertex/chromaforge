@@ -1192,6 +1192,17 @@ pub struct PluginService {
     context: Option<Value>,
 }
 
+/// The host a publish service's calls run against: `fs.copy` (the same verified copy every
+/// other host gives), so a plug-in can copy the render it is lent. It holds no session: a publish
+/// runs on a worker, and [`PluginService::with_publisher`] holds the manager lock.
+struct PublishHost;
+
+impl HostApi for PublishHost {
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> std::result::Result<u64, String> {
+        super::plugin_fs::copy_file(req, tick)
+    }
+}
+
 fn pub_err(e: lcc_plugins::Error) -> lcc_publish::PublishError {
     lcc_publish::PublishError::Service(e.to_string())
 }
@@ -1237,14 +1248,14 @@ impl lcc_publish::PublishService for PluginService {
             keywords: meta.keywords,
             remote_id: up.previous.map(str::to_string),
         };
-        let r = self.with_publisher(|p| p.upload(&mut lcc_plugins::NoHost, &item));
+        let r = self.with_publisher(|p| p.upload(&mut PublishHost, &item));
         let _ = std::fs::remove_file(&path);
         r.map(|r| lcc_publish::Published::new(r.remote_id))
     }
 
     fn remove(&mut self, remote_id: &str) -> std::result::Result<(), lcc_publish::PublishError> {
         use lcc_plugins::publish::PublishProvider;
-        self.with_publisher(|p| p.delete(&mut lcc_plugins::NoHost, remote_id))
+        self.with_publisher(|p| p.delete(&mut PublishHost, remote_id))
     }
 
     fn comments(&mut self, remote_id: &str) -> std::result::Result<Vec<lcc_publish::Comment>, lcc_publish::PublishError> {
@@ -1252,7 +1263,7 @@ impl lcc_publish::PublishService for PluginService {
         if !self.comments {
             return Ok(Vec::new());
         }
-        let list = self.with_publisher(|p| p.comments(&mut lcc_plugins::NoHost, remote_id))?;
+        let list = self.with_publisher(|p| p.comments(&mut PublishHost, remote_id))?;
         Ok(list.into_iter().map(|c| lcc_publish::Comment { author: c.author, text: c.text, date: c.date }).collect())
     }
 
@@ -1263,7 +1274,7 @@ impl lcc_publish::PublishService for PluginService {
             return Ok(());
         }
         let counts = RunCounts { new: run.new, update: run.update, remove: run.remove };
-        self.context = self.with_publisher(|p| p.begin(&mut lcc_plugins::NoHost, &counts))?;
+        self.context = self.with_publisher(|p| p.begin(&mut PublishHost, &counts))?;
         Ok(())
     }
 
@@ -1277,7 +1288,7 @@ impl lcc_publish::PublishService for PluginService {
             .iter()
             .map(|r| RunResult { photo: r.photo.0.to_string(), remote_id: r.remote_id.clone(), removed: r.removed, error: r.error.clone() })
             .collect();
-        let url = self.with_publisher(|p| p.end(&mut lcc_plugins::NoHost, &results, summary.cancelled));
+        let url = self.with_publisher(|p| p.end(&mut PublishHost, &results, summary.cancelled));
         self.context = None;
         url
     }

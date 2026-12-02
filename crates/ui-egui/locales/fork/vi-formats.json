@@ -259,6 +259,7 @@
   "The XMP sidecars of {n} photos couldn't be written (is their folder offline?). {app} keeps trying.": "Không thể ghi sidecar XMP của {n} ảnh (thư mục của chúng đang ngoại tuyến?). {app} sẽ tiếp tục thử.",
   "The area is larger than {name} takes at full resolution: it will be softer than the rest of the photo ({}%).": "Vùng này lớn hơn mức {name} nhận ở độ phân giải đầy đủ: nó sẽ mềm hơn phần còn lại của ảnh ({}%).",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Các thiết lập được đánh dấu của ảnh hiện hoạt sẽ được sao chép sang {n} ảnh đã chọn khác",
+  "The collection is at {url}": "Bộ sưu tập ở {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "Phiên bản đã cài được ký bởi {old}, nhưng tệp này được ký bởi {new}. Chỉ cài nếu bạn tin tưởng nguồn gốc của nó.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "Phiên bản đã cài được ký bởi {old}, nhưng tệp này chưa được ký. Chỉ cài nếu bạn tin tưởng nguồn gốc của nó.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "Lớp phủ trên màn hình được thiết lập trong {settings} → {notifications}.",
