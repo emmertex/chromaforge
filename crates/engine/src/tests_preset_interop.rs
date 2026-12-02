@@ -561,6 +561,293 @@ fn an_export_preset_import_adds_at_most_the_cap() {
     assert!(r["failed"].to_string().contains("many.zip"), "{}", r["failed"]);
 }
 
+/// An `.lcexport` file of the given preset entries.
+fn export_preset_file(presets: Vec<Value>) -> Vec<u8> {
+    json!({"format": "photo.exportPresets", "version": 1, "presets": presets}).to_string().into_bytes()
+}
+
+/// The `failed` rows of a report as `file: reason` lines.
+fn failed_lines(r: &Value) -> Vec<String> {
+    r["failed"].as_array().unwrap().iter().map(|f| format!("{}: {}", f[0].as_str().unwrap_or("?"), f[1].as_str().unwrap_or("?"))).collect()
+}
+
+/// FX-221: a preset the import leaves out is named in `failed` with its reason, in a file and in a
+/// zip entry; a file whose presets were all refused is not "nothing imported, nothing failed".
+#[test]
+fn skipped_export_presets_are_reported_with_their_reasons() {
+    let dir = temp_dir("export-preset-skipped");
+    let good = json!({"name": "Good", "params": {"format": "jpeg", "quality": 80}});
+    let blank = json!({"name": "  ", "params": {"format": "jpeg"}});
+    let no_params = json!({"name": "Flat", "params": [1, 2]});
+    let refused = json!({"name": "Refused", "params": {"quality": "high"}});
+    // all rejected
+    let all_bad = dir.join("all-bad.lcexport");
+    std::fs::write(&all_bad, export_preset_file(vec![blank.clone(), no_params.clone(), refused.clone()])).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [all_bad.to_string_lossy()]})).unwrap();
+    assert!(r["imported"].as_array().unwrap().is_empty() && s.export_presets.is_empty(), "{r}");
+    let lines = failed_lines(&r);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].contains("no name"), "{lines:?}");
+    assert!(lines[1].contains("`Flat`") && lines[1].contains("params"), "{lines:?}");
+    assert!(lines[2].contains("`Refused`") && lines[2].contains("refuse") && lines[2].contains("quality"), "{lines:?}");
+    assert!(lines.iter().all(|l| l.contains("all-bad.lcexport")), "{lines:?}");
+    // the general import reports them too
+    let mut s = Session::new();
+    let r = s.execute("preset.import", &json!({"paths": [all_bad.to_string_lossy()]})).unwrap();
+    assert_eq!((r["failed"].as_array().unwrap().len(), r["exportPresets"].as_array().unwrap().len()), (3, 0), "{r}");
+    // one good among them: it imports, the others are named
+    let mixed = dir.join("mixed.lcexport");
+    std::fs::write(&mixed, export_preset_file(vec![blank.clone(), good.clone(), refused.clone()])).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [mixed.to_string_lossy()]})).unwrap();
+    assert_eq!((s.export_presets.len(), failed_lines(&r).len()), (1, 2), "{r}");
+    // a file that lists no presets at all says so
+    let empty = dir.join("empty.lcexport");
+    std::fs::write(&empty, export_preset_file(vec![])).unwrap();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [empty.to_string_lossy()]})).unwrap();
+    assert!(failed_lines(&r).iter().any(|l| l.contains("no export presets")), "{r}");
+    // an empty file is not an export preset file (unchanged)
+    let nothing = dir.join("nothing.lcexport");
+    std::fs::write(&nothing, b"").unwrap();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [nothing.to_string_lossy()]})).unwrap();
+    assert_eq!(failed_lines(&r).len(), 1, "{r}");
+
+    // zip: a good entry, an entry that fails, a zip inside a zip, an entry with every preset refused,
+    // and a file that is not a preset (not reported: bundles hold other things)
+    let broken = b"s = { type = \"export\" }".to_vec();
+    let all_refused = export_preset_file(vec![blank, refused]);
+    let nested = crate::preset_import::tests::zip(&[("in.lcexport", &export_preset_file(vec![good.clone()]))], false);
+    let entries: &[(&str, &[u8])] = &[
+        ("good.lcexport", &export_preset_file(vec![good.clone()])),
+        ("broken.lrtemplate", &broken),
+        ("inner.zip", &nested),
+        ("refused.lcexport", &all_refused),
+        ("README.txt", b"hello"),
+    ];
+    let z = dir.join("bundle.zip");
+    std::fs::write(&z, crate::preset_import::tests::zip(entries, true)).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [z.to_string_lossy()]})).unwrap();
+    assert_eq!(s.export_presets.len(), 1, "{r}");
+    let lines = failed_lines(&r).join("\n");
+    for want in ["bundle.zip/broken.lrtemplate", "bundle.zip/inner.zip", "bundle.zip/refused.lcexport"] {
+        assert!(lines.contains(want), "missing {want}: {lines}");
+    }
+    assert!(!lines.contains("README"), "{lines}");
+    // a zip where nothing imports still reports why, instead of "not an export preset"
+    let z2 = dir.join("allfail.zip");
+    std::fs::write(&z2, crate::preset_import::tests::zip(&[("refused.lcexport", &all_refused), ("broken.lrtemplate", &broken)], true)).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [z2.to_string_lossy()]})).unwrap();
+    let lines = failed_lines(&r);
+    assert!(s.export_presets.is_empty() && lines.len() == 3, "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("not an export preset")), "{lines:?}");
+    // a zip with no export presets in it stays "not an export preset"
+    let z3 = dir.join("other.zip");
+    std::fs::write(&z3, crate::preset_import::tests::zip(&[("README.txt", b"hello")], true)).unwrap();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [z3.to_string_lossy()]})).unwrap();
+    assert_eq!(failed_lines(&r).len(), 1, "{r}");
+    assert!(failed_lines(&r)[0].contains("not an export preset"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FX-221: the skipped presets a file lists are listed up to `MAX_SKIPPED_LISTED`; the rest are
+/// counted in one line, never dropped.
+#[test]
+fn skipped_export_presets_are_listed_up_to_a_limit() {
+    let max = export_preset_files::MAX_SKIPPED_LISTED;
+    let dir = temp_dir("export-preset-skipped-cap");
+    for (n, more) in [(max - 1, 0), (max, 0), (max + 1, 1), (max + 5, 5)] {
+        let f = dir.join(format!("n{n}.lcexport"));
+        std::fs::write(&f, export_preset_file((0..n).map(|i| json!({"name": format!("P{i}"), "params": {"quality": "high"}})).collect())).unwrap();
+        let r = Session::new().execute("export.importPresets", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+        let lines = failed_lines(&r);
+        assert_eq!(lines.len(), n.min(max) + usize::from(more > 0), "{n}: {}", lines.len());
+        match more {
+            0 => assert!(!lines.iter().any(|l| l.contains("more export presets")), "{n}"),
+            m => assert!(lines.last().unwrap().contains(&format!("and {m} more")), "{n}: {:?}", lines.last()),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FX-221: one file of exactly the cap imports whole; one more is named as left out (before, the
+/// extra preset was dropped without a line).
+#[test]
+fn a_file_at_the_export_preset_cap_reports_only_what_is_past_it() {
+    let max = export_preset_files::MAX_PRESETS;
+    let dir = temp_dir("export-preset-file-cap");
+    for (n, left_out) in [(max - 1, false), (max, false), (max + 1, true)] {
+        let f = dir.join(format!("n{n}.lcexport"));
+        std::fs::write(&f, many_export_presets(n, 0, &|i| format!("P{i}"))).unwrap();
+        let mut s = Session::new();
+        let r = s.execute("export.importPresets", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+        assert_eq!(s.export_presets.len(), n.min(max), "{n}");
+        assert_eq!(failed_lines(&r).iter().any(|l| l.contains(&format!("at most {max}"))), left_out, "{n}: {:?}", failed_lines(&r));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FX-223: a Lightroom colour space the exporter's own parser takes imports as that space (before,
+/// "Adobe RGB (1998) Compatible", "ROMM RGB" and "ITU-R 2020" were reported as unknown and became
+/// sRGB); Lightroom's own spellings still map, and a name nobody knows is reported and left out.
+#[test]
+fn lightroom_colour_space_names_map_through_the_exporters_parser() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    use crate::export::OutputSpace;
+    let space = |name: &str| {
+        let lua = crate::preset_import::parse_lua(&format!("s = {{ value = {{ format = \"JPEG\", export_colorSpace = \"{name}\" }} }}"))
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .clone();
+        let (p, unmapped) = lr_export_params(&lua);
+        (
+            p.get("colorSpace").and_then(Value::as_str).map(str::to_string),
+            unmapped.into_iter().filter(|u| u.starts_with("colour space")).collect::<Vec<_>>(),
+        )
+    };
+    for (name, want) in [
+        ("sRGB", "srgb"),
+        ("sRGB IEC61966-2.1", "srgb"),
+        ("AdobeRGB", "adobeRgb"),
+        ("Adobe RGB (1998)", "adobeRgb"),
+        ("Adobe RGB (1998) Compatible", "adobeRgb"),
+        ("Wide Gamut RGB", "adobeRgb"),
+        ("ProPhotoRGB", "proPhoto"),
+        ("ROMM RGB", "proPhoto"),
+        ("Display P3", "displayP3"),
+        ("P3 D65", "displayP3"),
+        ("Rec. 2020", "rec2020"),
+        ("HDR Rec2020", "rec2020"),
+        ("ITU-R 2020", "rec2020"),
+        ("BT.2020", "rec2020"),
+    ] {
+        assert_eq!(space(name), (Some(want.to_string()), vec![]), "{name}");
+        // what the exporter accepts as a name, the importer takes the same way
+        if let Some(parsed) = OutputSpace::parse(name) {
+            let label = match parsed {
+                OutputSpace::Srgb => "srgb",
+                OutputSpace::DisplayP3 => "displayP3",
+                OutputSpace::AdobeRgb => "adobeRgb",
+                OutputSpace::ProPhoto => "proPhoto",
+                OutputSpace::Rec2020 => "rec2020",
+            };
+            assert_eq!(label, want, "{name}");
+        }
+    }
+    // not known: reported by its own spelling, and no colour space is set
+    let (set, unmapped) = space("Mystery RGB");
+    assert_eq!(set, None);
+    assert!(unmapped.len() == 1 && unmapped[0].contains("Mystery RGB"), "{unmapped:?}");
+    let (set, unmapped) = space("");
+    assert_eq!((set, unmapped.len()), (None, 1));
+}
+
+/// FX-222: every setting of a Lightroom export preset that has no counterpart is named in the
+/// report, the two person-name privacy settings with what they mean; settings that are mapped, or
+/// that belong to a format or a switch this preset doesn't use, are not (before, anything the
+/// importer didn't look up was dropped without a row).
+#[test]
+fn lightroom_export_settings_without_a_counterpart_are_named() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    let lua = |body: &str| crate::preset_import::parse_lua(&format!("s = {{ value = {{ {body} }} }}")).unwrap().get("value").unwrap().clone();
+    let rows = |body: &str| -> Vec<String> {
+        lr_export_params(&lua(body))
+            .1
+            .into_iter()
+            .filter(|u| u.starts_with("setting `") || u.contains("more settings") || u.contains("unnamed"))
+            .collect()
+    };
+    let has = |rows: &[String], key: &str| rows.iter().any(|r| r.starts_with(&format!("setting `{key}`")));
+
+    // the settings a real preset carries for formats and switches it doesn't use are not about it
+    let jpeg = rows(
+        r#"format = "JPEG", jpeg_quality = 0.8, tiff_compressionMethod = "compressionMethod_LZW", tiff_preserveTransparency = false,
+           dng_lossyCompression = true, dng_preview = "medium", png_foo = 1, jxl_effort = 7, avif_quality = 0.5,
+           renamingTokensOn = false, tokens = "{{image_name}}", tokenCustomString = "x", tokensArchivedToString2 = "x", initialSequenceNumber = 3,
+           export_useSubfolder = false, export_destinationPathSuffix = "x", jpeg_useLimitSize = false, jpeg_limitSize = 100,
+           size_doConstrain = false, size_maxWidth = 5, size_units = "inch", size_resizeType = "wh", size_megapixels = 5, size_percentage = 50,
+           outputSharpeningOn = false, outputSharpeningLevel = 2, outputSharpeningMedia = "screen", useWatermark = false, watermarking_id = "abc""#,
+    );
+    assert!(jpeg.is_empty(), "{jpeg:?}");
+    // …but a key of the chosen format that nothing reads is named
+    let dng = rows(r#"format = "DNG", dng_compressed = true, dng_preview = "medium", tiff_foo = 1"#);
+    assert_eq!(dng.len(), 1, "{dng:?}");
+    assert!(has(&dng, "dng_preview"), "{dng:?}");
+    let tokens = rows(
+        r#"format = "JPEG", renamingTokensOn = true, tokens = "{{image_name}}", tokenCustomString = "x", tokensArchivedToString2 = "x", initialSequenceNumber = 3"#,
+    );
+    assert!(tokens.is_empty(), "{tokens:?}");
+
+    // the keys the review named; the person-name ones say what to do
+    let named = rows(
+        r#"format = "JPEG", includeFaceTagsAsKeywords = false, includeFaceTagsInIptc = true, keywordOptions = "all", LR_keywordsExport = true,
+           dng_conversionMethod = "preserveRaw", video_format = "H264", videoCodec = "h264", LR_watermarking_id = "x", gone = nil"#,
+    );
+    for key in [
+        "includeFaceTagsAsKeywords",
+        "includeFaceTagsInIptc",
+        "keywordOptions",
+        "LR_keywordsExport",
+        "video_format",
+        "videoCodec",
+        "LR_watermarking_id",
+    ] {
+        assert!(has(&named, key), "{key} in {named:?}");
+    }
+    assert_eq!(named.len(), 7, "{named:?}");
+    assert!(!has(&named, "dng_conversionMethod") && !has(&named, "gone"), "{named:?}");
+    for key in ["includeFaceTagsAsKeywords", "includeFaceTagsInIptc"] {
+        let row = named.iter().find(|r| r.contains(key)).unwrap();
+        assert!(row.contains("person names") && row.contains("Remove Person Info"), "{row}");
+    }
+    assert!(named.iter().any(|r| r.contains("includeFaceTagsAsKeywords` = false")), "{named:?}");
+
+    // a key spelled two ways is one row; the spelling is the file's; list entries without a name
+    let twice = rows(r#"format = "JPEG", mystery = 1, LR_mystery = 2, export_Mystery = 3, "first", "second""#);
+    assert_eq!(twice.len(), 2, "{twice:?}");
+    assert!(has(&twice, "mystery") && twice.iter().any(|r| r.starts_with("2 unnamed entries")), "{twice:?}");
+    // a very long key is cut at a character boundary
+    let long = rows(&format!("format = \"JPEG\", [\"{}\"] = 1", "é".repeat(200)));
+    assert_eq!(long.len(), 1, "{long:?}");
+    assert!(long[0].chars().count() < 120, "{}", long[0]);
+    // the keys the fixture presets carry are all accounted for, mapped or inert
+    let dir = temp_dir("export-lr-keys");
+    let r = Session::new()
+        .execute("export.importPresets", &json!({"paths": [write(&dir.join("Client JPEG.lrtemplate"), &lr_export("/tmp/x"))]}))
+        .unwrap();
+    let unmapped = r["imported"][0]["unmapped"].to_string();
+    assert!(!unmapped.contains("setting `"), "{unmapped}");
+    // …and a preset with an unmapped key says so in the import report and the stored preset
+    let text = lr_export("/tmp/x").replace("LR_useWatermark = true,", "LR_useWatermark = true,\n\t\tLR_includeFaceTagsAsKeywords = false,");
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [write(&dir.join("Faces.lrtemplate"), &text)]})).unwrap();
+    assert!(r["imported"][0]["unmapped"].to_string().contains("includeFaceTagsAsKeywords"), "{r}");
+    assert!(s.export_presets[0].unmapped.iter().any(|u| u.contains("includeFaceTagsAsKeywords")), "{:?}", s.export_presets[0].unmapped);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FX-222: one preset names at most `MAX_UNREAD_LISTED` settings; the rest are counted in one line.
+#[test]
+fn unmapped_lightroom_settings_are_listed_up_to_a_limit() {
+    use crate::cmd::export_preset_files::{MAX_UNREAD_LISTED, lr_export_params};
+    let max = MAX_UNREAD_LISTED;
+    for n in [0, 1, max - 1, max, max + 1, max + 7] {
+        let keys: String = (0..n).map(|i| format!(", zz_unknown_{i} = {i}")).collect();
+        let v = crate::preset_import::parse_lua(&format!("s = {{ value = {{ format = \"JPEG\"{keys} }} }}")).unwrap().get("value").unwrap().clone();
+        let (_, unmapped) = lr_export_params(&v);
+        let listed = unmapped.iter().filter(|u| u.starts_with("setting `")).count();
+        let more: Vec<&String> = unmapped.iter().filter(|u| u.contains("more settings")).collect();
+        assert_eq!(listed, n.min(max), "{n}");
+        match n.checked_sub(max).filter(|m| *m > 0) {
+            None => assert!(more.is_empty(), "{n}: {more:?}"),
+            Some(m) => assert!(more.len() == 1 && more[0].starts_with(&format!("and {m} more")), "{n}: {more:?}"),
+        }
+    }
+}
+
 /// `FreeNames::claim` gives each name `free_name` gives, one claim after another (case ignored).
 #[test]
 fn free_names_give_what_free_name_gives() {
@@ -572,4 +859,75 @@ fn free_names_give_what_free_name_gives() {
         assert_eq!(names.claim(ask), want, "{ask:?}");
         taken.push(want);
     }
+}
+
+/// FX-184: the privacy options fail closed. A Lightroom preset's metadata option this table doesn't know (or can't
+/// read), or a "remove location" / "remove person info" that is neither on nor off, embeds nothing and removes, and
+/// the import report says what applies; before, the unknown option left everything embedded and an unreadable switch
+/// was dropped without a word. The lenient reader of stored presets and prefs does the same; absent keeps the default.
+#[test]
+fn unreadable_privacy_options_fail_closed() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    use crate::export::{ExportOptions, MetadataPolicy};
+    let lua = |body: &str| {
+        crate::preset_import::parse_lua(&format!("s = {{ value = {{ format = \"JPEG\", {body} }} }}")).unwrap().get("value").unwrap().clone()
+    };
+    for body in [r#"embeddedMetadataOption = "everythingNew""#, "embeddedMetadataOption = 3"] {
+        let (p, unmapped) = lr_export_params(&lua(body));
+        assert_eq!(p.get("metadata"), Some(&json!("none")), "{body}");
+        assert!(unmapped.iter().any(|u| u.starts_with("metadata") && u.contains("no metadata is embedded")), "{body}: {unmapped:?}");
+    }
+    let (p, unmapped) = lr_export_params(&lua(r#"embeddedMetadataOption = "copyrightOnly""#));
+    assert_eq!((p.get("metadata"), unmapped.iter().any(|u| u.starts_with("metadata"))), (Some(&json!("copyright")), false), "a known one maps");
+    let (p, _) = lr_export_params(&lua(""));
+    assert_eq!(p.get("metadata"), None, "absent: the default");
+    for (key, param) in [("removeLocationMetadata", "removeLocation"), ("removeFaceMetadata", "removePersonInfo")] {
+        let (p, unmapped) = lr_export_params(&lua(&format!(r#"{key} = "maybe""#)));
+        assert_eq!(p.get(param), Some(&json!(true)), "{key}");
+        assert!(unmapped.iter().any(|u| u.contains("not readable as on or off")), "{key}: {unmapped:?}");
+        let (p, _) = lr_export_params(&lua(&format!("{key} = true")));
+        assert_eq!(p.get(param), Some(&json!(true)), "{key}");
+        let (p, unmapped) = lr_export_params(&lua(""));
+        assert_eq!(p.get(param), None, "{key} absent");
+        assert!(!unmapped.iter().any(|u| u.contains("not readable")), "{unmapped:?}");
+    }
+    let (p, _) = lr_export_params(&lua("removeLocationMetadata = false"));
+    assert_eq!(p.get("removeLocation"), Some(&json!(false)));
+
+    // the lenient reader (stored presets, last export, dialog prefill)
+    let read = |v: serde_json::Value| ExportOptions::from_json(&v);
+    for bad in [json!("everythingNew"), json!(7), json!({"x": 1})] {
+        assert_eq!(read(json!({"metadata": bad})).metadata, MetadataPolicy::None, "{bad}");
+    }
+    assert_eq!(read(json!({"metadata": "copyright"})).metadata, MetadataPolicy::Copyright);
+    assert_eq!(read(json!({})).metadata, MetadataPolicy::All, "absent: the default");
+    assert_eq!(read(json!({"metadata": null})).metadata, MetadataPolicy::All, "null: the default");
+    for bad in [json!("yes"), json!(0), json!([])] {
+        let o = read(json!({"removeLocation": bad, "removePersonInfo": bad}));
+        assert!(o.remove_location && o.remove_person_info, "{bad}");
+    }
+    let o = read(json!({"removeLocation": false, "removePersonInfo": null}));
+    assert!(!o.remove_location && !o.remove_person_info);
+}
+
+/// A Lightroom export preset's start number is carried over from 0 to the top of the accepted range (FX-238); one past
+/// it is dropped and the Export dialog's default stays.
+#[test]
+fn a_lightroom_start_number_is_taken_across_the_accepted_range() {
+    let dir = temp_dir("export-lr-start-number");
+    let template = |n: usize, name: &str, start: u32| {
+        let text = format!(
+            "s = {{\n\tid = \"3A1B0C55-0000-0000-0000-00000000020{n}\",\n\tinternalName = \"{name}\",\n\ttitle = \"{name}\",\n\ttype = \"Export\",\n\tvalue = {{\n\t\texportServiceProvider = \"com.adobe.ag.export.file\",\n\t\tformat = \"JPEG\",\n\t\tinitialSequenceNumber = {start},\n\t\trenamingTokensOn = true,\n\t\ttokens = \"{{{{naming_sequenceNumber_3Digits}}}}\",\n\t}},\n\tversion = 0,\n}}\n"
+        );
+        write(&dir.join(format!("{name}.lrtemplate")), &text)
+    };
+    let top = crate::export::START_NUMBER_RANGE.1;
+    let paths = [template(0, "Zero", 0), template(1, "Top", top), template(2, "Past", top + 1)];
+    let mut s = Session::new();
+    s.execute("preset.import", &json!({"paths": paths})).unwrap();
+    let start = |name: &str| ExportOptions::from_params(&s.export_params(&json!({"preset": name})).unwrap()).unwrap().start_number;
+    assert_eq!(start("Zero"), 0, "0 is accepted");
+    assert_eq!(start("Top"), top);
+    assert_eq!(start("Past"), 1, "past the range: the default start");
+    let _ = std::fs::remove_dir_all(&dir);
 }

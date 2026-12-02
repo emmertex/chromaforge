@@ -301,7 +301,7 @@ mod tests {
             let xmp = crate::write_xmp(&meta, None);
             assert!(!xmp.contains("DateTimeOriginal"), "{xmp}");
             assert_eq!(crate::parse_xmp(&xmp).unwrap().metadata.capture_time, Some(d), "{xmp}");
-            assert_eq!(crate::read_exif(&crate::write_exif(&meta)).capture_time, None, "Exif can't say {iso}");
+            assert_eq!(crate::read_exif(&crate::write_exif(&meta).unwrap()).capture_time, None, "Exif can't say {iso}");
         }
         for not in ["0000", "1983-00", "1983-13", "1983-04T10:00:00", "1983T10:00"] {
             assert_eq!(DateTime::parse_iso(not), None, "{not}");

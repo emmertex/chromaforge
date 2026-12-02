@@ -119,6 +119,65 @@ fn aperture(op: &str, av: f64, av2: Option<f64>) -> Option<Rule> {
     })
 }
 
+/// Lightroom's stored shutter speed is log2 of 1/seconds (1/100 s is 6.643856), so a larger stored
+/// value is a faster shutter and every comparison flips. The stored numbers are rounded, so each
+/// bound is widened by a hundredth of a stop (an exact `==` / `!=` becomes a band).
+fn shutter(op: &str, ev: f64, ev2: Option<f64>) -> Option<Rule> {
+    const TOL: f64 = 0.01;
+    let secs = |e: f64| (-e).exp2();
+    if !ev.is_finite() || ev2.is_some_and(|e| !e.is_finite()) {
+        return None;
+    }
+    let band = |e: f64| field("shutterSpeed", "between", json!([secs(e + TOL), secs(e - TOL)]));
+    Some(match op {
+        "==" => band(ev),
+        "!=" => Rule::Group { group: RuleSet { mode: Match::None, rules: vec![band(ev)] } },
+        ">=" => field("shutterSpeed", "lte", json!(secs(ev - TOL))),
+        ">" => field("shutterSpeed", "lt", json!(secs(ev + TOL))),
+        "<=" => field("shutterSpeed", "gte", json!(secs(ev + TOL))),
+        "<" => field("shutterSpeed", "gt", json!(secs(ev - TOL))),
+        "in" => {
+            let (a, b) = (ev, ev2?);
+            field("shutterSpeed", "between", json!([secs(a.max(b) + TOL), secs(a.min(b) - TOL)]))
+        }
+        _ => return None,
+    })
+}
+
+/// A yes/no criterion: `isTrue` / `isFalse` (stored with `value = true`), or `==` / `!=` on a
+/// boolean value. `None` when the value is missing or not a boolean (Flash's "Unknown").
+fn yes_no(op: &str, value: Option<&Lua>) -> Option<bool> {
+    let given = match value {
+        Some(Lua::Bool(b)) => Some(*b),
+        Some(Lua::Num(n)) if *n == 0.0 || *n == 1.0 => Some(*n == 1.0),
+        _ => None,
+    };
+    match op {
+        "isTrue" => Some(true),
+        "isFalse" => Some(false),
+        "==" => given,
+        "!=" => given.map(|b| !b),
+        _ => None,
+    }
+}
+
+/// A choice criterion (`==` is, `!=` is not) on one of Cf's choice ids.
+fn choice(target: &str, op: &str, id: &str) -> Option<Rule> {
+    match op {
+        "==" => Some(field(target, "is", json!(id))),
+        "!=" => Some(field(target, "isNot", json!(id))),
+        _ => None,
+    }
+}
+
+fn number_rule(target: &str, op: &str, c: &Lua) -> Option<Rule> {
+    let n = num(c.get("value"))?;
+    if op == "in" {
+        return Some(field(target, "between", json!([n, num(c.get("value2"))?])));
+    }
+    Some(field(target, number_op(op)?, json!(n)))
+}
+
 fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
     let name = c.get("criteria").and_then(Lua::str).unwrap_or_default();
     let op = c.get("operation").and_then(Lua::str).unwrap_or_default();
@@ -144,8 +203,12 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
                 _ => Ok(Rule::Group { group: RuleSet { mode: Match::Any, rules } }),
             }
         }
-        "captureTime" | "touchTime" => {
-            let target = if name == "captureTime" { "captureDate" } else { "editDate" };
+        "captureTime" | "touchTime" | "lastExportTimestamp" => {
+            let target = match name {
+                "captureTime" => "captureDate",
+                "touchTime" => "editDate",
+                _ => "lastExported",
+            };
             match op {
                 "==" => Ok(field(target, "is", json!(date(value).ok_or_else(unsupported)?))),
                 ">" => Ok(field(target, "after", json!(date(value).ok_or_else(unsupported)?))),
@@ -196,28 +259,119 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
             }
         }
         "labelColor" => {
-            let label = value.and_then(Lua::str).map(str::to_ascii_lowercase).ok_or_else(unsupported)?;
-            if !["red", "yellow", "green", "blue", "purple", "none"].contains(&label.as_str()) {
+            // Lightroom stores the five colours as numbers (Red 1 … Purple 5) and "none" / "custom" as text
+            const COLOURS: [&str; 5] = ["red", "yellow", "green", "blue", "purple"];
+            let label = match value {
+                Some(Lua::Num(n)) if n.fract() == 0.0 && (1.0..=5.0).contains(n) => {
+                    (*n as usize).checked_sub(1).and_then(|i| COLOURS.get(i)).copied()
+                }
+                Some(Lua::Str(s)) => {
+                    let s = s.to_ascii_lowercase();
+                    COLOURS.iter().copied().chain(["none"]).find(|l| *l == s)
+                }
+                _ => None,
+            };
+            choice("label", op, label.ok_or_else(unsupported)?).ok_or_else(unsupported)
+        }
+        // Has Edits: the user changed the settings. Has Adjustments: they differ from the camera default.
+        // Is Proof and Device Depth have no field (nothing is stored per photo) and stay static.
+        "edit"
+        | "hasAdjustments"
+        | "profileCorrections"
+        | "removeChromaticAberration"
+        | "hasPointColor"
+        | "hdrEditMode"
+        | "hasAI"
+        | "hasGenAI"
+        | "cropped"
+        | "hasGPSData"
+        | "flashFired"
+        | "proxyStatus"
+        | "snapshots" => {
+            let target = match name {
+                "edit" => "edited",
+                "hasAdjustments" => "hasAdjustments",
+                "profileCorrections" => "lensCorrections",
+                "removeChromaticAberration" => "removeCa",
+                "hasPointColor" => "hasPointColor",
+                "hdrEditMode" => "hdrEdit",
+                "hasAI" => "hasAi",
+                "hasGenAI" => "hasGenAi",
+                "cropped" => "cropped",
+                "hasGPSData" => "hasGps",
+                "proxyStatus" => "smartPreview",
+                "snapshots" => "hasSnapshots",
+                _ => "flash",
+            };
+            let yes = yes_no(op, value).ok_or_else(unsupported)?;
+            Ok(field(target, "is", json!(yes)))
+        }
+        // Only the AI edits Cf records on the photo map; the Enhance ones (Raw Details, Super Resolution) make a
+        // separate file, and Lens Blur, AI Look and the rest have no edit here, so they stay static.
+        "aiEditStatus" => {
+            let id = match value.and_then(Lua::str) {
+                Some("denoise") => "denoise",
+                Some("none") => "none",
+                _ => return Err(unsupported()),
+            };
+            choice("aiEdit", op, id).ok_or_else(unsupported)
+        }
+        "maskTypeStatus" => {
+            let id = match value.and_then(Lua::str) {
+                Some(
+                    v @ ("subject" | "sky" | "background" | "people" | "landscape" | "brush" | "colorRange" | "luminanceRange" | "depthRange"
+                    | "none"),
+                ) => v,
+                Some("scribble") => "object",
+                Some("linearGradient") => "linear",
+                Some("radialGradient") => "radial",
+                _ => return Err(unsupported()),
+            };
+            choice("maskType", op, id).ok_or_else(unsupported)
+        }
+        // "car" is content-aware remove, the only retouch kind seen stored: Cf's Remove and Content-Aware Fill modes
+        "hasRetouch" => {
+            if value.and_then(Lua::str) != Some("car") {
                 return Err(unsupported());
             }
+            let aware = vec![field("manualRemove", "is", json!("remove")), field("manualRemove", "is", json!("fill"))];
             match op {
-                "==" => Ok(field("label", "is", json!(label))),
-                "!=" => Ok(field("label", "isNot", json!(label))),
+                "==" => Ok(Rule::Group { group: RuleSet { mode: Match::Any, rules: aware } }),
+                "!=" => Ok(Rule::Group { group: RuleSet { mode: Match::None, rules: aware } }),
                 _ => Err(unsupported()),
             }
         }
-        "hasAdjustments" => {
-            let yes = match value {
-                Some(Lua::Bool(b)) => *b,
-                Some(Lua::Num(n)) => *n != 0.0,
-                None => true,
+        "developPreset" => {
+            let id = value.and_then(Lua::str).filter(|v| ["default", "specified", "custom"].contains(v)).ok_or_else(unsupported)?;
+            choice("developPreset", op, id).ok_or_else(unsupported)
+        }
+        "treatment" => {
+            let id = match value.and_then(Lua::str) {
+                Some("grayscale") => "monochrome",
+                Some("color") => "color",
                 _ => return Err(unsupported()),
             };
-            match op {
-                "==" | "" => Ok(field("edited", "is", json!(yes))),
-                "!=" => Ok(field("edited", "is", json!(!yes))),
-                _ => Err(unsupported()),
-            }
+            choice("treatment", op, id).ok_or_else(unsupported)
+        }
+        "aspectRatio" => {
+            let id = value.and_then(Lua::str).filter(|v| ["landscape", "portrait", "square"].contains(v)).ok_or_else(unsupported)?;
+            choice("aspect", op, id).ok_or_else(unsupported)
+        }
+        // only "copyrighted" (`true`) is seen stored; the other states aren't known yet
+        "copyrightState" => match (op, value) {
+            ("==", Some(Lua::Bool(true))) => Ok(field("copyrightStatus", "is", json!("copyrighted"))),
+            ("!=", Some(Lua::Bool(true))) => Ok(field("copyrightStatus", "isNot", json!("copyrighted"))),
+            _ => Err(unsupported()),
+        },
+        "shutterSpeed" => shutter(op, num(value).ok_or_else(unsupported)?, num(c.get("value2"))).ok_or_else(unsupported),
+        // the cropped sizes are the shown photo's; the uncropped ones (`longEdge`, `width` …) have no field yet
+        "longEdgeCropped" | "shortEdgeCropped" | "megapixelsCropped" => {
+            let target = match name {
+                "longEdgeCropped" => "longEdge",
+                "shortEdgeCropped" => "shortEdge",
+                _ => "megapixels",
+            };
+            number_rule(target, op, c).ok_or_else(unsupported)
         }
         "fileFormat" => {
             let raw = value.and_then(Lua::str).unwrap_or_default();
@@ -245,14 +399,45 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
                 "title" => "title",
                 "caption" => "caption",
                 "copyname" | "copyName" => "copyName",
+                // the service's or the published collection's name; a photo's publish links decide, as in Lightroom
+                "publishedVia" => "publishedVia",
+                "publishCollection" => "publishCollection",
                 "creator" => "creator",
                 "copyright" => "copyright",
                 "city" => "city",
                 "country" => "country",
-                "location" => "location",
+                // Lightroom's `location` is its Sublocation; Cf's `location` also searches city, state and country
+                "location" => "sublocation",
+                "cameraSN" => "cameraSerial",
+                "altText" => "altText",
+                "extDescr" => "extendedDescription",
+                "labelText" => "labelText",
+                "folder" => "folder",
+                "all" | "metadata" => "text",
+                "iptc" => "iptcText",
+                "exif" => "exifText",
                 "state" => "state",
                 _ => return Err(unsupported()),
             };
+            // Lightroom's Folder holds the folder's name; Cf's holds its whole path, so only a substring test carries over.
+            // Any Searchable Text has no empty or exact test.
+            let allowed: &[&str] = match target {
+                "folder" => &["all", "words", "any"],
+                "text" | "iptcText" | "exifText" => &["all", "words", "any", "noneOf"],
+                // Lightroom offers only is, is not, is empty and isn't empty, and its text is the standard name; a
+                // name the person gave a label isn't one Cf's field holds
+                "labelText" => &["==", "!=", "empty", "notEmpty"],
+                _ => &[],
+            };
+            if !allowed.is_empty() && !allowed.contains(&op) {
+                return Err(unsupported());
+            }
+            if target == "labelText" && matches!(op, "==" | "!=") {
+                let named = value.and_then(Lua::str).unwrap_or_default().to_ascii_lowercase();
+                if !["red", "yellow", "green", "blue", "purple"].contains(&named.as_str()) {
+                    return Err(unsupported());
+                }
+            }
             text_rule(target, op, value.and_then(Lua::str).unwrap_or_default()).ok_or_else(unsupported)
         }
     }
@@ -360,6 +545,31 @@ mod tests {
         }
     }
 
+    /// Label Text maps for the five standard names and for empty / not empty; a name the person gave a label is not
+    /// one Cf's field holds, and Lightroom offers no other operator for it, so those stay static. Job, Metadata
+    /// Status, Plug-in Metadata and Is DNG With Fast Load Data have no Cf field and stay static too.
+    #[test]
+    fn label_text_and_the_criteria_without_a_field() {
+        for (rule, want) in [
+            (r#"criteria = "labelText", operation = "==", value = "Red""#, Some(("labelText", "is", json!("Red")))),
+            (r#"criteria = "labelText", operation = "!=", value = "Purple""#, Some(("labelText", "isNot", json!("Purple")))),
+            (r#"criteria = "labelText", operation = "empty", value = """#, Some(("labelText", "isEmpty", Value::Null))),
+            (r#"criteria = "labelText", operation = "notEmpty", value = """#, Some(("labelText", "isNotEmpty", Value::Null))),
+            (r#"criteria = "labelText", operation = "==", value = "Hero""#, None),
+            (r#"criteria = "labelText", operation = "beginsWith", value = "Re""#, None),
+            (r#"criteria = "jobIdentifier", operation = "==", value = "JOB-042""#, None),
+            (r#"criteria = "metadataStatus", operation = "==", value = "changedOnDisk""#, None),
+            (r#"criteria = "allPluginMetadata", operation = "any", value = "test""#, None),
+            (r#"criteria = "fastLoadDNG", operation = "isTrue", value = true"#, None),
+        ] {
+            let got = smart_rules(&format!("s = {{ {{ {rule} }}, combine = \"intersect\" }}"), &[]);
+            match want {
+                Some((f, op, v)) => assert_eq!(got.unwrap().rules, vec![field(f, op, v)], "{rule}"),
+                None => assert!(got.is_err(), "{rule} stays static"),
+            }
+        }
+    }
+
     #[test]
     fn deep_nesting_is_bounded() {
         let mut s = String::from("{ criteria = \"rating\", operation = \">=\", value = 1 }");
@@ -413,5 +623,159 @@ mod tests {
         let Rule::Field { value, .. } = &set.rules[0] else { panic!("expected Field rule") };
         assert!((value[0].as_f64().unwrap() - 8.0).abs() < 0.1); // APEX 6 -> f/8
         assert!((value[1].as_f64().unwrap() - 16.0).abs() < 0.2); // APEX 8 -> f/16
+    }
+
+    /// One table for the newer criteria: a rule Lightroom stores, and either the rule it
+    /// imports to (field, operator, value) or `None` when it stays a static collection.
+    #[test]
+    fn criteria_map_to_their_fields_or_stay_static() {
+        type Row = (&'static str, Option<(&'static str, &'static str, Value)>);
+        let rows: Vec<Row> = vec![
+            (r#"criteria = "cameraSN", operation = "==", value = "122022003385""#, Some(("cameraSerial", "is", json!("122022003385")))),
+            (r#"criteria = "altText", operation = "empty", value = """#, Some(("altText", "isEmpty", Value::Null))),
+            (r#"criteria = "location", operation = "==", value = "Marina""#, Some(("sublocation", "is", json!("Marina")))),
+            (r#"criteria = "folder", operation = "any", value = "images""#, Some(("folder", "contains", json!("images")))),
+            (r#"criteria = "folder", operation = "==", value = "images""#, None),
+            (r#"criteria = "all", operation = "words", value = "calm""#, Some(("text", "contains", json!("calm")))),
+            (r#"criteria = "metadata", operation = "any", value = "calm""#, Some(("text", "contains", json!("calm")))),
+            (r#"criteria = "all", operation = "empty", value = """#, None),
+            (r#"criteria = "hasGPSData", operation = "==", value = true"#, Some(("hasGps", "is", json!(true)))),
+            (r#"criteria = "hasGPSData", operation = "!=", value = true"#, Some(("hasGps", "is", json!(false)))),
+            (r#"criteria = "flashFired", operation = "==", value = true"#, Some(("flash", "is", json!(true)))),
+            (r#"criteria = "flashFired", operation = "!=", value = true"#, Some(("flash", "is", json!(false)))),
+            (r#"criteria = "flashFired", operation = "==""#, None),
+            (r#"criteria = "cropped", operation = "isTrue", value = true"#, Some(("cropped", "is", json!(true)))),
+            (r#"criteria = "cropped", operation = "isFalse", value = true"#, Some(("cropped", "is", json!(false)))),
+            (r#"criteria = "edit", operation = "isTrue", value = true"#, Some(("edited", "is", json!(true)))),
+            (r#"criteria = "hasAdjustments", operation = "isTrue", value = true"#, Some(("hasAdjustments", "is", json!(true)))),
+            (r#"criteria = "developPreset", operation = "!=", value = "custom""#, Some(("developPreset", "isNot", json!("custom")))),
+            (r#"criteria = "developPreset", operation = "==", value = "other""#, None),
+            (r#"criteria = "isProofCopy", operation = "isTrue", value = true"#, None),
+            (r#"criteria = "aiEditStatus", operation = "!=", value = "denoise""#, Some(("aiEdit", "isNot", json!("denoise")))),
+            (r#"criteria = "aiEditStatus", operation = "==", value = "rawDetails""#, None),
+            (r#"criteria = "aiUpdateRequiredStatus", operation = "==", value = "denoise""#, None),
+            (r#"criteria = "maskTypeStatus", operation = "!=", value = "sky""#, Some(("maskType", "isNot", json!("sky")))),
+            (r#"criteria = "maskTypeStatus", operation = "==", value = "unknown""#, None),
+            (r#"criteria = "hasRetouch", operation = "==", value = "other""#, None),
+            (r#"criteria = "treatment", operation = "==", value = "grayscale""#, Some(("treatment", "is", json!("monochrome")))),
+            (r#"criteria = "treatment", operation = "!=", value = "grayscale""#, Some(("treatment", "isNot", json!("monochrome")))),
+            (r#"criteria = "treatment", operation = "==", value = "sepia""#, None),
+            (r#"criteria = "aspectRatio", operation = "!=", value = "landscape""#, Some(("aspect", "isNot", json!("landscape")))),
+            (r#"criteria = "aspectRatio", operation = "==", value = "wide""#, None),
+            (r#"criteria = "copyrightState", operation = "==", value = true"#, Some(("copyrightStatus", "is", json!("copyrighted")))),
+            (r#"criteria = "copyrightState", operation = "==", value = "unknown""#, None),
+            (r#"criteria = "longEdgeCropped", operation = ">=", value = 4000"#, Some(("longEdge", "gte", json!(4000.0)))),
+            (r#"criteria = "shortEdgeCropped", operation = "<", value = 3000"#, Some(("shortEdge", "lt", json!(3000.0)))),
+            (r#"criteria = "megapixelsCropped", operation = ">", value = 10"#, Some(("megapixels", "gt", json!(10.0)))),
+            (r#"criteria = "widthCropped", operation = ">", value = 3000"#, None),
+            (r#"criteria = "longEdge", operation = ">=", value = 4000"#, None),
+            (
+                r#"criteria = "lastExportTimestamp", operation = "inLast", value = 3"#,
+                Some(("lastExported", "inLast", json!({"n": 3.0, "unit": "day"}))),
+            ),
+            (r#"criteria = "likes", operation = "isTrue", value = true"#, None),
+            (r#"criteria = "comments", operation = "isTrue", value = true"#, None),
+            (r#"criteria = "labelColor", operation = "==", value = 1"#, Some(("label", "is", json!("red")))),
+            (r#"criteria = "labelColor", operation = "==", value = 2"#, Some(("label", "is", json!("yellow")))),
+            (r#"criteria = "labelColor", operation = "==", value = 3"#, Some(("label", "is", json!("green")))),
+            (r#"criteria = "labelColor", operation = "==", value = 4"#, Some(("label", "is", json!("blue")))),
+            (r#"criteria = "labelColor", operation = "!=", value = 5"#, Some(("label", "isNot", json!("purple")))),
+            (r#"criteria = "labelColor", operation = "==", value = "none""#, Some(("label", "is", json!("none")))),
+            (r#"criteria = "labelColor", operation = "==", value = "custom""#, None),
+            (r#"criteria = "labelColor", operation = "==", value = 6"#, None),
+        ];
+        let cat = lcc_catalog::Catalog::default();
+        for (text, want) in rows {
+            let got = smart_rules(&format!("s = {{ {{ {text} }} }}"), &[]);
+            match want {
+                Some((f, op, v)) => {
+                    let set = got.unwrap_or_else(|e| panic!("{text}: {e}"));
+                    assert_eq!(set.rules, vec![field(f, op, v)], "{text}");
+                    assert!(set.check(&cat).is_empty(), "{text}: the rule must pass Cf's own check");
+                }
+                None => assert!(got.is_err(), "{text} stays static"),
+            }
+        }
+    }
+
+    #[test]
+    fn shutter_speed_is_converted_from_log2_of_one_over_seconds() {
+        // 6.643856 stored = 1/100 s; a larger stored value is a faster shutter, so the comparison flips
+        let band = |s: &str| match &smart_rules(s, &[]).unwrap().rules[0] {
+            Rule::Field { op, value, .. } => (op.clone(), value.clone()),
+            other => panic!("{other:?}"),
+        };
+        let (op, v) = band(r#"s = { { criteria = "shutterSpeed", operation = "==", value = 6.643856, value2 = 0 } }"#);
+        assert_eq!(op, "between");
+        let (lo, hi) = (v[0].as_f64().unwrap(), v[1].as_f64().unwrap());
+        assert!(lo < 0.01 && 0.01 < hi && hi - lo < 0.0002, "{lo} {hi}");
+        let (op, v) = band(r#"s = { { criteria = "shutterSpeed", operation = ">", value = 6.643856 } }"#);
+        assert_eq!(op, "lt", "faster than 1/100 s is fewer seconds");
+        assert!(v.as_f64().unwrap() < 0.01);
+        let (op, _) = band(r#"s = { { criteria = "shutterSpeed", operation = "<=", value = 6.643856 } }"#);
+        assert_eq!(op, "gte");
+        // 3.321928 = 1/10 s, 13.287712 = 1/10000 s
+        let (op, v) = band(r#"s = { { criteria = "shutterSpeed", operation = "in", value = 3.321928, value2 = 13.287712 } }"#);
+        assert_eq!(op, "between");
+        assert!((v[0].as_f64().unwrap() - 0.0001).abs() < 1e-6 && (v[1].as_f64().unwrap() - 0.1).abs() < 1e-3, "{v}");
+        let set = smart_rules(r#"s = { { criteria = "shutterSpeed", operation = "!=", value = 6.643856 } }"#, &[]).unwrap();
+        assert!(matches!(&set.rules[0], Rule::Group { group } if group.mode == Match::None));
+    }
+
+    #[test]
+    fn text_operators_lightroom_does_not_offer_still_map_when_a_catalog_carries_them() {
+        for (text, f, op) in [
+            (r#"criteria = "filename", operation = "==", value = "a.jpg""#, "fileName", "is"),
+            (r#"criteria = "filename", operation = "!=", value = "a.jpg""#, "fileName", "isNot"),
+            (r#"criteria = "title", operation = "empty", value = """#, "title", "isEmpty"),
+            (r#"criteria = "title", operation = "notEmpty", value = """#, "title", "isNotEmpty"),
+        ] {
+            let set = smart_rules(&format!("s = {{ {{ {text} }} }}"), &[]).unwrap();
+            let Rule::Field { field, op: got, .. } = &set.rules[0] else { panic!("{text}") };
+            assert_eq!((field.as_str(), got.as_str()), (f, op), "{text}");
+        }
+    }
+
+    /// What the importer makes of a rule set, as one line: its rules as JSON, or `static: <reason>`.
+    fn rendered(lua: &str, collections: &[(&str, AlbumId)]) -> String {
+        match smart_rules(lua, collections) {
+            Ok(set) => serde_json::to_string(&set).unwrap_or_default(),
+            Err(why) => format!("static: {why}"),
+        }
+    }
+
+    /// Every smart collection of the two Lightroom-made test catalogs (109 in the inventory, 134 in the
+    /// combinations; no name in both): its stored rules, and the rule they import to or why they stay
+    /// static. A criterion, operator or value the rows don't cover can't be in the catalogs. Rows are
+    /// `name TAB rules TAB expected`; set `LCC_BLESS_SMART_ROWS=<path>` to write a file with the
+    /// expected column filled from the importer, then review it row by row before copying it in.
+    #[test]
+    fn every_smart_collection_of_the_test_catalogs_imports_as_its_row_says() {
+        let collections = [("Holiday", AlbumId(1)), ("Holiday Photos", AlbumId(2))];
+        let rows: Vec<Vec<&str>> = include_str!("lightroom_smart_rows.tsv").lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 243, "109 + 134 smart collections");
+        let mut names: Vec<&str> = rows.iter().map(|r| r[0]).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 243, "no name twice");
+        if let Ok(path) = std::env::var("LCC_BLESS_SMART_ROWS") {
+            let out: String = rows.iter().map(|r| format!("{}\t{}\t{}\n", r[0], r[1], rendered(r[1], &collections))).collect();
+            std::fs::write(path, out).unwrap();
+            return;
+        }
+        // the collections a `collection` rule names aren't in this empty catalog, so that one problem is expected
+        let cat = lcc_catalog::Catalog::default();
+        for r in &rows {
+            assert_eq!(r.len(), 3, "{}: name, rules, expected", r[0]);
+            assert_eq!(rendered(r[1], &collections), r[2], "{}", r[0]);
+            if let Ok(set) = smart_rules(r[1], &collections) {
+                let problems = set.check(&cat);
+                assert!(
+                    problems.iter().all(|p| p.issue == lcc_catalog::rules::Issue::NoSuchAlbum),
+                    "{}: must pass Cf's own check: {problems:?}",
+                    r[0]
+                );
+            }
+        }
     }
 }

@@ -1435,6 +1435,37 @@ fn smart_previews_stand_in_for_offline_originals() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Has Smart Preview follows the smart previews folder: a photo matches once its proxy is built and stops matching
+/// when the proxies are discarded; a library opened again lists its folder (on a worker thread) and matches again.
+#[test]
+fn has_smart_preview_rule_follows_the_smart_previews_folder() {
+    let src = temp_dir("smartrulesrc");
+    let lib = temp_dir("smartrulelib");
+    write_png(&src.join("a.png"), 7);
+    write_png(&src.join("b.png"), 9);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let a = import_png(&mut s, &src.join("a.png"));
+    let b = import_png(&mut s, &src.join("b.png"));
+    let rule: lcc_catalog::rules::RuleSet = serde_json::from_value(json!({"rules": [{"field": "smartPreview", "op": "is", "value": true}]})).unwrap();
+    let matching = |s: &Session| [a, b].map(|id| rule.matches(s.catalog.photo(id).unwrap(), &s.catalog));
+    assert_eq!(matching(&s), [false, false], "none built yet");
+    s.execute("library.smartPreviews", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(matching(&s), [true, false], "only the photo that has a proxy");
+    // opened again: the folder is listed off the UI thread and applied by the next tick
+    s.open_library(&lib, false).unwrap();
+    let t = std::time::Instant::now();
+    while !matching(&s)[0] && t.elapsed() < std::time::Duration::from_secs(30) {
+        s.finishing_tick();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(matching(&s), [true, false], "listed again at open");
+    s.execute("library.smartPreviews", &json!({"ids": [a.0], "discard": true})).unwrap();
+    assert_eq!(matching(&s), [false, false], "discarded");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// The long edge the grid asks thumbnails for in the tests of missing photos below.
 const CELL: usize = 256;
 

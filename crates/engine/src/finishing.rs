@@ -56,6 +56,7 @@ impl Session {
     /// Advance the finish (cheap; call every frame): take up a plan the library kept, and forget
     /// the plan once its work is done or the user stopped it. → whether a finish is at work.
     pub fn finishing_tick(&mut self) -> bool {
+        self.poll_smart_scan();
         if self.finishing.is_none() && self.finish_pending.is_some() {
             // someone else's preview build: wait for it, then build ours
             if self.preview_build.as_ref().is_some_and(|b| !b.finished.load(Ordering::Relaxed)) {

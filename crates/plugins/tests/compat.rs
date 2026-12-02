@@ -188,7 +188,7 @@ fn a_module_already_installed_without_a_valid_version_still_loads() {
     for id in ["t.old", "t.none"] {
         let p = m.get(id).unwrap_or_else(|| panic!("{id} loads: {:?}", m.failed));
         assert!(p.enabled);
-        assert!(p.log.iter().any(|l| l.contains("without a valid version")), "{id}: {:?}", p.log);
+        assert!(p.log.iter().any(|l| l.text.contains("without a valid version")), "{id}: {:?}", p.log);
     }
     // a new version replaces it without a downgrade check (there's nothing to compare with)
     m.install_bytes(&module(&json!({"id": "t.old", "name": "Old", "version": "0.1.0"})), None, false).unwrap();
@@ -215,7 +215,7 @@ fn a_downgrade_needs_confirming() {
     let p = m.install_bytes(&older, None, true).unwrap();
     assert_eq!(p.plugin.manifest().version, "1.3.0");
     assert_eq!(p.effective(), Permissions { catalog: true, ..Default::default() }, "grant kept, cut back to the request");
-    assert!(p.log.iter().any(|l| l == "downgraded from 1.4.0 to 1.3.0"), "{:?}", p.log);
+    assert!(p.log.iter().any(|l| l.text == "downgraded from 1.4.0 to 1.3.0"), "{:?}", p.log);
 
     // the same version again is a repair; a higher one an update
     m.install_bytes(&older, None, false).unwrap();
@@ -451,7 +451,9 @@ fn unknown_manifest_fields_are_named_and_the_install_goes_ahead() {
     let mut m = Manager::in_memory();
     let p = m.install_bytes(&module(&manifest), None, false).unwrap();
     assert!(
-        p.log.iter().any(|l| l.starts_with("unknown manifest fields: ") && l.contains("descripton") && l.contains("commands[0].lable")),
+        p.log
+            .iter()
+            .any(|l| l.text.starts_with("unknown manifest fields: ") && l.text.contains("descripton") && l.text.contains("commands[0].lable")),
         "{:?}",
         p.log
     );

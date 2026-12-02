@@ -74,7 +74,8 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   back to the built-in decoder when LibRaw can't read a file.
 - LibRaw comes with the desktop app for macOS, Windows and Linux. The web and Android versions don't have it: there
   the LibRaw choice is greyed out, and a camera set to LibRaw on another computer is read by the built-in decoder.
-- Changing a camera's decoder redraws its photos straight away. The choice is saved with the library.
+- Changing a camera's decoder redraws its photos straight away. The choice is saved with the library. Exporting a
+  photo as a DNG reads the raw with the same decoder, so the DNG holds the picture you see.
 
 ### Metadata
 - Metadata added to imported photos that don't already have it, and a **metadata preset** applied on import.

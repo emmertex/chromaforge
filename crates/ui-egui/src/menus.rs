@@ -897,6 +897,17 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     // the app's own context: a toast's time comes from its clock (a fresh context's clock is at 0,
     // and a toast set by it was long over by the app's clock: it never showed)
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    // View ▸ Open On This Day Memories, run from another module, shows the Library's grid: switch
+    // there first, then the engine's own command runs as any other
+    if id == "library.memories" && app.ui.module != crate::module::ModuleId::Library {
+        app.leave_fullscreen_preview();
+        if let Err(e) = app.run("module.library", json!({})) {
+            return Some(Err(e));
+        }
+        if !app.ui.view.is_grid() {
+            app.ui.view = grid_to_return_to(app);
+        }
+    }
     let r: Result<Value, String> = match id {
         "view.eyeFocus" => {
             let on = p.get("on").and_then(Value::as_bool).unwrap_or(!app.eye_focus_on());
@@ -3809,7 +3820,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             crate::links::open(app, url)
         }
         "app.exportPrevious" => match app.session.last_export.clone() {
-            Some(prev) => crate::control::export_active(app, &lcc_engine::export::ExportOptions::known_keys_only(&prev)),
+            // a Choose folder later export asks for its folder again, it doesn't reuse the last one's
+            Some(prev) => {
+                let again = lcc_engine::export::ExportOptions::without_chosen_folder(lcc_engine::export::ExportOptions::known_keys_only(&prev));
+                crate::control::export_active(app, &again)
+            }
             None => Err("nothing exported yet; use Export…".into()),
         },
         _ => return None,
@@ -3988,8 +4003,8 @@ pub fn menu_entries(app: &LccApp) -> Vec<MenuEntry> {
 
 /// The Delete key in an album: a normal album loses the selected photos (`album.removePhotos`),
 /// which stay in the library and their folder; a smart album keeps them (its rules decide) and
-/// says so. True when the key was handled here, false outside albums (then it deletes the photos
-/// from the library). Photo ▸ Delete Photo still deletes from the library everywhere.
+/// says so; a collection set keeps them, quietly. True when the key was handled here, false
+/// outside albums (then it deletes the photos from the library). Photo ▸ Delete Photo still deletes from the library everywhere.
 pub fn delete_in_album(app: &mut LccApp, ctx: &egui::Context) -> bool {
     let lcc_engine::LibrarySource::Album(aid) = app.session.source else { return false };
     let Some(album) = app.session.catalog.album(aid) else { return false };
@@ -3997,7 +4012,8 @@ pub fn delete_in_album(app: &mut LccApp, ctx: &egui::Context) -> bool {
         app.toast(ctx, crate::i18n::tr("Smart collections update automatically: change their rules, or use Photo ▸ Delete Photo"));
         return true;
     }
-    if app.session.selected().is_empty() {
+    // a collection set holds no photos of its own: it shows its collections', so there is nothing to remove
+    if album.folder || app.session.selected().is_empty() {
         return true;
     }
     match app.run("album.removePhotos", json!({"id": aid.0})) {

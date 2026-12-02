@@ -107,6 +107,30 @@ fn several_presets_never_replace_another_file_of_the_run() {
     assert_eq!((files_in(&two).len(), r["written"].as_u64()), (3, Some(2)), "{:?} {r}", files_in(&two));
 }
 
+/// FX-190: under Skip, Export with Several Presets skipped the second of two presets sharing a folder and a naming
+/// (and the second of two photos one preset names alike) as if an earlier run had written the name. They now take a
+/// number, as under Overwrite; a second run skips them all, its files being from before it.
+#[test]
+fn several_presets_under_skip_number_a_name_the_run_wrote() {
+    let dir = lcc_testkit::TempDir::new("lcc-run-presets-skip");
+    let mut s = Session::with_demo();
+    let two = dir.join("two");
+    for (name, edge) in [("A", 32), ("B", 24)] {
+        save_preset(&mut s, name, json!({"format": "jpeg", "longEdge": edge, "naming": "{name}", "conflict": "skip", "dir": two.to_string_lossy()}));
+    }
+    save_preset(
+        &mut s,
+        "Fixed",
+        json!({"format": "jpeg", "longEdge": 32, "naming": "fixed", "conflict": "skip", "dir": dir.join("one").to_string_lossy()}),
+    );
+    let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let r = s.execute("export.runPresets", &json!({"presetIds": ["A", "B", "Fixed"], "ids": ids})).unwrap();
+    assert_eq!((files_in(&two).len(), files_in(&dir.join("one")).len(), r["written"].as_u64()), (4, 2, Some(6)), "{r}");
+    // run again: everything is from before, nothing written or replaced
+    let r = s.execute("export.runPresets", &json!({"presetIds": ["A", "B", "Fixed"], "ids": ids})).unwrap();
+    assert_eq!((files_in(&two).len(), files_in(&dir.join("one")).len(), r["written"].as_u64()), (4, 2, Some(0)), "{r}");
+}
+
 /// `fallbackDir` (what the desktop sends once it asked for a folder) is the folder of the presets that name none; a
 /// preset with its own folder keeps it. `dir` replaces every preset's folder, as documented.
 #[test]

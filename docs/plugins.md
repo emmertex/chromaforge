@@ -472,18 +472,38 @@ manifest error.
 - **Busy:** while a job runs, other calls of the same plug-in (its other commands, its hooks) are
   refused with an error that names the job. Work queued with `job.spawn` ([below](#queued-work-jobspawn))
   lets hooks in between its calls instead.
-- **Reading, not writing:** a job may read the catalog (`catalog.query`, `photo.inspect`, …), and
-  read and write its own namespace (`ns.set`) and settings, files and the network as granted. It
-  may not change the catalog:
-  `metadata.setStandard`, `library.add`, `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` fail with "writes to the catalog aren't available in a
-  job yet", and `program.start` fails too (`program.run` works for a program with `hooks: true`,
-  [Programs](#programs)). The catalog reads are answered by the window between
-  frames; a session with no window (headless CLI or MCP) refuses them, so run a job there with
-  **`plugin.run {…, wait: true}`**: it runs to its end on the caller's thread and returns the
-  job's last reply (a stopped job is an error, "cancelled"). Without `wait`, a one-shot CLI run
-  returns the job's id and exits, which ends the job with it. Sent to the running app (its control
-  channel, `mcp --connect`), `wait` holds the window until the job ends, and its ✕ can't be
-  clicked meanwhile: leave `wait` out there and follow the row (`activity.list`).
+- **Reading, and holding writes:** a job may read the catalog (`catalog.query`, `photo.inspect`, …),
+  and read and write its own namespace (`ns.set`) and settings, files and the network as granted.
+  Its catalog writes are **held**: `metadata.setStandard` and `library.add` succeed at once
+  (`library.add` returns `{held: true}` instead of the new photo's id: nothing exists yet) but
+  change nothing until the job ends. When it ends with a reply, the host applies them together as
+  **one undo step named after the command and the plug-in** ("Go Far (My Plug-in)"). A job that
+  fails, or is stopped, applies none of them, and its report says how many were dropped.
+  - A later call of the same job sees its held `metadata.setStandard` edits: `photo.inspect`
+    shows the edited `meta`, and the `title` and `keywords` of a `catalog.query` row too. A query
+    still matches on what the catalog holds, and a photo added by a held `library.add` can't be
+    read until the job ends.
+  - A photo the user changed after the job first wrote it (its metadata isn't what the job saw)
+    is skipped when the writes are applied, and named in the summary; the rest still apply. A
+    held `library.add` that fails at the end (a file that went away) is named too, and doesn't stop
+    the other writes.
+  - A job holds at most 10,000 photo edits and added files, and 8 MB of parameters, in all: a
+    call that would pass that fails with an error that says so and holds nothing.
+  - The end's summary is `held: {applied, skipped, failed, note}` in the job's last reply (with
+    `wait`, and in the report of a background job), or `held: {discarded, note}` for a job that
+    didn't apply. With `wait`, a failed or stopped job's error names them too.
+  - Queued work ([below](#queued-work-jobspawn)) holds nothing yet: its `metadata.setStandard` and
+    `library.add` fail, saying so.
+  - `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` still fail with
+    "writes to the catalog aren't available in a job yet", and `program.start` fails too
+    (`program.run` works for a program with `hooks: true`, [Programs](#programs)). The catalog
+    reads are answered by the window between
+    frames; a session with no window (headless CLI or MCP) refuses them, so run a job there with
+    **`plugin.run {…, wait: true}`**: it runs to its end on the caller's thread and returns the
+    job's last reply (a stopped job is an error, "cancelled"). Without `wait`, a one-shot CLI run
+    returns the job's id and exits, which ends the job with it. Sent to the running app (its control
+    channel, `mcp --connect`), `wait` holds the window until the job ends, and its ✕ can't be
+    clicked meanwhile: leave `wait` out there and follow the row (`activity.list`).
 
 The `job-tools` example works through the selected photos ten per call, reporting each one.
 
@@ -842,7 +862,11 @@ that needs features this version lacks doesn't hold its id, and keeps that error
 is listed under `failed` ("another module has this id"), and `plugin.uninstall {file}` deletes
 only that file. Removing a plug-in by its id is refused while a pixel filter module that didn't
 load sits at `<id>.wasm` (the file removing the plug-in would delete): remove that module first,
-by its file or its row in the Plug-in Manager.
+by its file or its row in the Plug-in Manager. Likewise installing a plug-in is refused while a
+pixel filter module sits at its `<id>.wasm`, or a module with another plug-in id does (the error names
+the file; nothing is written over it). When a pixel filter and a plug-in that didn't load share an
+id, `plugin.uninstall {id}` removes neither and names both files: remove one by its `file` (a pixel
+filter's module file works too).
 Plug-ins load from the first 256 modules in the folder by file name, pixel filters' modules
 counted too, and pixel filters from the first 1,000; `plugin.list` gives how many modules neither
 loaded as `skipped` (counted only, not listed one by one), and the Plug-in Manager says so.
@@ -1024,7 +1048,7 @@ The manifest fields:
 | `host::settings()`, `host::setting(key)`, `host::set_setting(key, value)` | `settings.get`, `settings.set {key, value}` | nothing (own settings) |
 | `host::chosen_folder(key)`, `host::chosen_host(key)` | `settings.get` (a `folder` or `host` setting) | `"folderSettings"` in `requires`; the user chooses |
 | `host::secret(name)`, `host::secret_set(name, value)`, `host::secret_delete(name)` | `secrets.get`, `secrets.set`, `secrets.delete` ([Secrets](#secrets)) | `"secrets"` in `requires`; `secrets` |
-| `host::log(line)` | `host.log` | nothing; Plug-in Manager ▸ Log |
+| `host::log(line)` | `host.log` | nothing; Plug-in Manager ▸ Log (shown as `plugin: …`, a line break becomes a space; the app's own notes there are `host: …`). The app doesn't log a command's returned `message`: log what you report |
 | `job::progress`, `job::progress_in`, `job::detail`, `job::item_done`, `job::item_failed`, `job::cancelled` | `job.*` ([Jobs](#jobs-long-commands-with-progress)) | a command with `job: true`, or queued work |
 | `job::spawn(label, state)` → the row's id | `job.spawn {label, state?}` → `{job, queued}` ([Queued work](#queued-work-jobspawn)) | `"jobSpawn"` in `requires`; `hooks.job` |
 | `lcc_plugin_sdk::base64::{encode, decode}` | | |
@@ -1362,7 +1386,7 @@ the app's log.
 
 `plugin.list`, `plugin.inspectFile {path, verify?}`, `plugin.install {path, grant?, allowDowngrade?, acceptSigner?, acceptUnsigned?}`,
 `plugin.uninstall {id | file, keepData?}`, `plugin.rollback {id, acceptSigner?, acceptUnsigned?}`, `plugin.enable {id, enabled}`, `plugin.grant {id, grant}` (revokes only), `plugin.revoke {id, group, value?}`,
-`plugin.log {id}`, `plugin.commands`, `plugin.prepare {plugin, command, ids?, source?}`,
+`plugin.log {id}` (`[{source, text}]`: `host` for the app's own notes on the plug-in, `plugin` for what it wrote with `host.log`; at most 500 lines, oldest dropped first), `plugin.commands`, `plugin.prepare {plugin, command, ids?, source?}`,
 `plugin.run {plugin, command, args?, ids?, source?, wait?}` (a job: `{job}` at once, or its result with `wait`), `plugin.settings {id}`, `plugin.setSettings {id, values}`,
 `plugin.suggestMetadata {ids?}`, `plugin.postExport {files}`, `plugin.publishServices`,
 `plugin.exportDestinations`, `plugin.exportTo {plugin, destination, files, args?}`,
@@ -1477,6 +1501,11 @@ links; an unknown id or link, or one the manifest doesn't have, is an error that
 Preset / Previous, the CLI, the control channel and MCP) and, with
 `pluginDestination: {plugin, destination, args?}`, hands the written files to that destination;
 the results come back as `plugins: [{plugin, destination?, ok | error}]`.
+
+Export with Several Presets (`export.runPresets`, and File ▸ More Exports) runs the same hooks once, with the files of every
+preset of the run, and takes the same `pluginDestination` (it applies to the whole run, not to one preset); a run from a
+command caller (MCP, the CLI, the control channel) returns the results as `plugins`, and the app runs them on the worker
+like a background export.
 
 In the app, a background export (the Export dialog, Export with Preset / Previous) runs them on a
 worker thread once the files are written, with a row in the activity stack ("Running plug-in
@@ -1685,8 +1714,8 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
 
 ## Not done yet
 
-- Jobs can't change the catalog yet: writes held for the job and applied as one undo step when it
-  ends come later. `job.progress` moves only a job's row, not an export hook's or a program wait's.
+- A job can't yet hold `library.remove`, `develop.setCrop` or `photo.virtualCopy`.
+  `job.progress` moves only a job's row, not an export hook's or a program wait's.
 - A job that keeps replying `continue` runs until it is stopped; nothing caps the number of its
   calls. With `wait` from the CLI, only ending the process stops it.
 - While a job holds its plug-in busy, a `program.end` hook of that plug-in waits up to ten

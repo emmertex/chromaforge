@@ -48,13 +48,16 @@ impl AppliedPreset {
     }
 
     /// A later edit, undo or redo (on any photo) owns the undo step: the slider may never replace it.
+    /// Moves of the view since the preset (visiting another photo and back) don't: they sit above it.
     fn is_stale(&self, session: &lcc_engine::Session) -> bool {
         !(self.commits == session.commits()
             && session.interaction.is_none()
             && session.redo.is_empty()
             && session
                 .undo
-                .last()
+                .iter()
+                .rev()
+                .find(|entry| !entry.is_navigation())
                 .and_then(|entry| entry.label.strip_prefix("Preset: "))
                 .is_some_and(|name| session.presets.iter().any(|preset| preset.id == self.id && preset.name == name)))
     }
@@ -208,17 +211,20 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bo
                 shade: lcc_develop::Shade::Plain,
             };
             let out = slider(ui, &spec, last.amount, true, None);
-            if let Some(v) = out.value
-                && app.run("edit.undo", json!({})).is_ok()
-            {
-                // Only replace the most recent preset; never undo intervening edits.
-                if app.run("preset.apply", json!({"id": &last.id, "amount": v, "followAutoSync": true})).is_ok() {
-                    AppliedByPhoto::remember(ui.ctx(), &app.session, &last.id);
-                    ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, last.id, v)));
-                } else {
-                    let _ = app.run("edit.redo", json!({}));
-                    ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
+            if let Some(v) = out.value {
+                // the moves of the view since the preset stay above its step
+                let held = app.session.set_aside_navigation();
+                if app.run("edit.undo", json!({})).is_ok() {
+                    // Only replace the most recent preset; never undo intervening edits.
+                    if app.run("preset.apply", json!({"id": &last.id, "amount": v, "followAutoSync": true})).is_ok() {
+                        AppliedByPhoto::remember(ui.ctx(), &app.session, &last.id);
+                        ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, last.id, v)));
+                    } else {
+                        let _ = app.run("edit.redo", json!({}));
+                        ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
+                    }
                 }
+                app.session.restore_navigation(held);
             }
             divider(ui);
         } else if last.as_ref().is_some_and(|last| last.is_stale(&app.session)) {

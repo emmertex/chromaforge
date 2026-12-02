@@ -250,7 +250,16 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
         Ok(())
     };
     // (written durably through `write`, which records the file: no separate new-file writer)
-    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new: None };
+    // the photo's own `-Edit` copies whose file is gone may be written again: the import below relinks them (FX-185)
+    let restores = s
+        .catalog
+        .photos()
+        .filter_map(|c| match &c.source {
+            Source::File { path } if is_edit_copy_name(&ph.file_name, &dir, path) && !Path::new(path).exists() => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new: None, restores };
     crate::export::export_batch(s, &[id], opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(cmd, e))?;
     let ext = format!(".{}", opts.format.extension());
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(cmd, "nothing was written"))?;

@@ -645,7 +645,7 @@ fn panel_resizes_and_filter_toggles_keep_the_selected_photo_in_place() {
 }
 
 /// Shift+↑ / Shift+↓ in the top or bottom row extend the selection toward the ends of the view, the way
-/// Shift+← / Shift+→ do; away from those rows they still run to the cell above / below (B-F3A3).
+/// Shift+← / Shift+→ do; away from those rows they still run to the cell above / below.
 #[test]
 fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
     let mut h = grid(ViewMode::PhotoGrid);
@@ -728,8 +728,8 @@ fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
     assert_eq!(ids.len(), mid - above + 1, "Shift+↑ selects every photo up to the cell above: {ids:?}");
 }
 
-/// F-66C0 (AC-1 to AC-5): with no photo active, ↑ selects the view's first photo and ↓ its last, each made active;
-/// with a photo selected the arrows step from it. Cmd+D leaves no active photo (B-C9D3), so that state is set here.
+/// With no photo active, ↑ selects the view's first photo and ↓ its last, each made active;
+/// with a photo selected the arrows step from it. Cmd+D leaves no active photo, so that state is set here.
 #[test]
 fn arrows_with_no_photo_active_take_the_first_or_last_of_the_view() {
     let mut h = grid(ViewMode::PhotoGrid);
@@ -768,4 +768,45 @@ fn arrows_with_no_photo_active_take_the_first_or_last_of_the_view() {
     let below = h.app.session.selection.active.expect("active");
     assert!(below != vis[10] && below != first && below != last, "↓ steps from the active photo: {below:?}");
     assert_eq!(h.app.session.selection.ids, vec![below]);
+}
+
+/// With no photo active, ← selects the view's first photo and → its last, each made active;
+/// the same arrows with a photo selected step from it.
+#[test]
+fn left_and_right_with_no_photo_active_take_the_first_or_last_of_the_view() {
+    let mut h = grid(ViewMode::PhotoGrid);
+    let vis = h.app.session.visible().to_vec();
+    let (first, last) = (vis[0], *vis.last().unwrap());
+    let nothing = |h: &mut Headless| h.app.session.selection = lcc_engine::Selection { ids: vec![], active: None };
+    let key = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k}), T);
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        h.settle(SETTLE);
+    };
+
+    // AC-1: nothing selected, ← selects the first photo of the view and makes it active
+    nothing(&mut h);
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection.active, Some(first), "← with no photo: the first");
+    assert_eq!(h.app.session.selection.ids, vec![first]);
+
+    // AC-2: nothing selected, → selects the last photo of the view and makes it active
+    nothing(&mut h);
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.session.selection.active, Some(last), "→ with no photo: the last");
+    assert_eq!(h.app.session.selection.ids, vec![last]);
+
+    // AC-4: several photos selected but none active acts the same
+    h.app.session.selection = lcc_engine::Selection { ids: vec![vis[5], vis[6]], active: None };
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.session.selection.active, Some(last), "→ with no active photo: the last");
+    h.app.session.selection = lcc_engine::Selection { ids: vec![vis[5], vis[6]], active: None };
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection.active, Some(first), "← with no active photo: the first");
+
+    // AC-3: with a photo selected, → moves from it to the next photo
+    select(&mut h, vis[10]);
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.session.selection.active, Some(vis[11]), "→ steps from the active photo");
+    assert_eq!(h.app.session.selection.ids, vec![vis[11]]);
 }

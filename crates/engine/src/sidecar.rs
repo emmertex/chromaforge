@@ -2078,7 +2078,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lcc-file-orientation-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let exif = lcc_meta::write_exif(&lcc_meta::Metadata { orientation: Some(lcc_meta::Orientation::Rotate90), ..Default::default() });
+        let exif = lcc_meta::write_exif(&lcc_meta::Metadata { orientation: Some(lcc_meta::Orientation::Rotate90), ..Default::default() }).unwrap();
         let span = super::ORIENTATION_SPAN as usize;
         let (o6, o8) = (Some(lcc_meta::Orientation::Rotate90), Some(lcc_meta::Orientation::Rotate270));
         // a WebP: VP8X, then `chunks`
@@ -2098,7 +2098,7 @@ mod tests {
         let exif_chunk = (&b"EXIF"[..], [&b"Exif\0\0"[..], &exif].concat());
         // an EXIF chunk over the span (orientation 6 too), one stating no orientation, and an XMP packet stating 8
         let huge_exif = (&b"EXIF"[..], [&b"Exif\0\0"[..], &exif, &vec![0; span]].concat());
-        let plain = lcc_meta::write_exif(&lcc_meta::Metadata::default());
+        let plain = lcc_meta::write_exif(&lcc_meta::Metadata::default()).unwrap();
         let plain_chunk = (&b"EXIF"[..], [&b"Exif\0\0"[..], &plain].concat());
         let packet = lcc_meta::write_xmp(&lcc_meta::Metadata { orientation: o8, ..Default::default() }, None);
         let xmp_chunk = (&b"XMP "[..], packet.clone().into_bytes());
