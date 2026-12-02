@@ -229,7 +229,8 @@ pub enum TiffCompression {
 }
 
 /// Encode TIFF: 8/16-bit integer or 32-bit float, gray/RGB with optional (unassociated) alpha.
-/// ICC and XMP are embedded; EXIF is not (write it through the TIFF writer in `lcc-tiff`).
+/// ICC, XMP and EXIF are embedded: the Exif block's IFD0 tags go in the image's IFD0, which points at an Exif IFD
+/// and a GPS IFD of the file's own (`tiff_exif`).
 pub fn encode_tiff(img: &EncodeImage, compression: TiffCompression, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     write_tiff(img, compression, meta, 2)
@@ -311,6 +312,9 @@ fn write_tiff_with(img: &EncodeImage, compression: TiffCompression, meta: &Encod
     let predictor =
         if !float && matches!(compression, TiffCompression::Lzw | TiffCompression::Deflate) { Predictor::Horizontal } else { Predictor::None };
     let mut enc = TiffEncoder::new(&mut cur).map_err(e)?.with_compression(comp).with_predictor(predictor);
+    // the Exif and GPS IFDs are written ahead of the image's IFD, which points at them
+    let exif = meta.exif.map(crate::tiff_exif::TiffExif::parse).transpose()?;
+    let exif_at = exif.as_ref().map(|x| x.write_directories(&mut enc)).transpose()?;
     let (w, h) = (img.width, img.height);
     let n = w as usize * h as usize;
     // Gray + alpha is stored as RGBA (the encoder has no GrayA colour type).
@@ -327,6 +331,9 @@ fn write_tiff_with(img: &EncodeImage, compression: TiffCompression, meta: &Encod
             }
             if let Some(xmp) = meta.xmp {
                 im.encoder().write_tag(tiff::tags::Tag::from_u16_exhaustive(700), xmp.as_bytes()).map_err(e)?;
+            }
+            if let (Some(exif), Some(at)) = (&exif, &exif_at) {
+                exif.write_ifd0(im.encoder(), at)?;
             }
             if $alpha {
                 im.encoder().write_tag(tiff::tags::Tag::ExtraSamples, &[extra_samples][..]).map_err(e)?;
@@ -397,8 +404,17 @@ pub fn encode_webp_lossless(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<
 /// Whether this build writes lossy WebP ([`encode_webp_lossy`]): desktop builds with the `webp-lossy` feature.
 pub const WEBP_LOSSY: bool = cfg!(all(feature = "webp-lossy", not(any(target_arch = "wasm32", target_os = "android"))));
 
-/// Longest side a WebP file can have.
+/// Longest side a lossy WebP file can have (VP8 stores a side in 14 bits, less one pixel than lossless).
 pub const WEBP_MAX_SIDE: u32 = 16383;
+
+/// Longest side a lossless WebP file can have (VP8L stores a side less one in 14 bits).
+pub const WEBP_LOSSLESS_MAX_SIDE: u32 = 16384;
+
+/// Longest side of the WebP file [`encode_webp_lossy`] (`lossy`) or [`encode_webp_lossless`] writes: what an export
+/// checks before it renders, not after.
+pub const fn webp_max_side(lossy: bool) -> u32 {
+    if lossy { WEBP_MAX_SIDE } else { WEBP_LOSSLESS_MAX_SIDE }
+}
 
 /// Encode lossy WebP (VP8, and VP8L-compressed alpha when the image has some) at `quality` 1..=100 through libwebp,
 /// with `meta`'s ICC profile, EXIF and XMP in an extended (`VP8X`) file. Grey images are written as RGB. An error

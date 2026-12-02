@@ -44,6 +44,21 @@ impl Session {
                 o.insert(k.clone(), v.clone());
             }
         }
+        // The preset's format against the caller's exact path: `{preset: "JPEG (Small)", path:
+        // "a.png"}` wrote JPEG bytes to `a.png` (FX-191). The caller's own `format` is theirs to
+        // set beside their own `path`, as it always was; a preset's is refused, not let beat the
+        // path the caller wrote. A preset without `format` follows the path.
+        let own_format = p.get("format").is_some_and(Value::is_string);
+        if let (false, Some(path), Some(format)) = (own_format, p.get("path").and_then(Value::as_str), out.get("format").and_then(Value::as_str)) {
+            let wanted = crate::export::ExportFormat::parse(format);
+            if let Some((w, ext)) = wanted.and_then(|w| crate::export::ExportOptions::extension_naming_another_format(path, w).map(|e| (w, e))) {
+                return Err(format!(
+                    "preset `{}` exports {format}, but `path` ends in `.{ext}`: give a path ending in `.{}`, a preset of that format, or the `format` the path names",
+                    preset.name,
+                    w.extension()
+                ));
+            }
+        }
         // the preset's depth is judged against the format written, known only now (`path`); a
         // depth the call passes itself is the caller's, and validated as such
         if p.get("bitDepth").is_none_or(|d| d.is_null()) {
@@ -87,7 +102,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         // it is judged when the preset exports
         None => {
             let last = s.last_export.as_ref().ok_or_else(|| bad(ID, "no `params` and no previous export to save"))?;
-            let mut last = crate::export::ExportOptions::known_keys(last);
+            let mut last = crate::export::ExportOptions::without_chosen_folder(crate::export::ExportOptions::known_keys(last));
             if last.get("format").is_some_and(Value::is_string) {
                 crate::export::ExportOptions::drop_unfit_depth(&mut last, Default::default());
             }
@@ -266,7 +281,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export with Several Presets",
         [],
         None,
-        "{presetIds: [export preset names, 1..32, distinct], ids?: photo ids (default: the selection), dir?: one folder for every preset (default: each preset's own), fallbackDir?: the folder for the presets that name none (the others keep theirs)} → {presets: [{preset, files}], photos, decodes, written, cancelled}; photo by photo, each decoded once and rendered with every preset; one activity row (✕ stops it between steps, the files written stay); every argument is checked before anything is written; no file of the run replaces another of the run (names compared ignoring case and Unicode form); a preset that adds to Apple Photos is refused",
+        "{presetIds: [export preset names, 1..32, distinct], ids?: photo ids (default: the selection), dir?: one folder for every preset (default: each preset's own), fallbackDir?: the folder for the presets that name none (the others keep theirs), pluginDestination?: {plugin, destination, args?}: a plug-in export destination that gets every file of every preset} → {presets: [{preset, files}], photos, decodes, written, cancelled, plugins?: [{plugin, destination?, ok | error}] (the enabled export hooks, then the destination)}; photo by photo, each decoded once and rendered with every preset; one activity row (✕ stops it between steps, the files written stay); afterwards the photos are marked exported and become Previous Export, and the plug-in export hooks run (not Export with Previous: a run has no single set of options to repeat); every argument is checked before anything is written; no file of the run replaces another of the run (names compared ignoring case and Unicode form); a preset that adds to Apple Photos is refused",
         always,
         |s, p| crate::run_presets::run_command(s, p).map_err(|e| bad("export.runPresets", e))
     ));

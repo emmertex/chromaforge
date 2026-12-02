@@ -164,7 +164,7 @@ fn the_first_signed_install_pins_its_key_and_the_same_signer_keeps_it() {
     let key = Signer::from_base64(plugins_json(&dir)["plugins"][ID]["signer"].as_str().expect("kept in plugins.json")).unwrap();
     assert_eq!(key.fingerprint(), fp(1));
     assert_eq!(m.get(ID).unwrap().info()["signer"], fp(1), "plugin.list shows it");
-    assert!(m.get(ID).unwrap().log.iter().any(|l| l.contains(&fp(1))), "the log says so");
+    assert!(m.get(ID).unwrap().log.iter().any(|l| l.text.contains(&fp(1))), "the log says so");
     // an update and a rollback by the same signer keep it, without asking
     install(&mut m, &signed("1.1.0", 1), &SignerAnswer::None).unwrap();
     assert_eq!(pinned(&m), Some(fp(1)));
@@ -206,7 +206,7 @@ fn another_signer_or_an_unsigned_file_installs_only_on_the_users_yes() {
     let typed = fp(2).replace(' ', "").to_uppercase();
     install(&mut m, &signed("2.1.0", 2), &SignerAnswer::Signer(typed)).unwrap();
     assert_eq!(pinned(&m), Some(fp(2)), "the new signer is pinned");
-    assert!(m.get(ID).unwrap().log.iter().any(|l| l.contains("signer changed") && l.contains(&fp(2))));
+    assert!(m.get(ID).unwrap().log.iter().any(|l| l.text.contains("signer changed") && l.text.contains(&fp(2))));
     // an unsigned file over a signed one
     let e = install(&mut m, &stamped("3.0.0"), &SignerAnswer::None).unwrap_err().to_string();
     assert!(e.contains("isn't signed") && e.contains("acceptUnsigned"), "{e}");
@@ -338,7 +338,7 @@ fn going_back_checks_the_kept_file_against_the_signer_recorded_with_it() {
     assert!(matches!(m.rollback_as(ID, false, &SignerAnswer::Signer(fp(3))), Err(Error::Signer(_))), "a yes to another key");
     m.rollback_as(ID, false, &SignerAnswer::Signer(fp(2))).unwrap();
     assert_eq!((m.get(ID).unwrap().plugin.manifest().version.as_str(), pinned(&m)), ("1.0.0", Some(fp(2))));
-    assert!(m.get(ID).unwrap().log.iter().any(|l| l.contains("went back") && l.contains(&fp(2))), "{:?}", m.get(ID).unwrap().log);
+    assert!(m.get(ID).unwrap().log.iter().any(|l| l.text.contains("went back") && l.text.contains(&fp(2))), "{:?}", m.get(ID).unwrap().log);
 
     // swapped for an unsigned file
     let (d, mut m) = setup("rollback-unsigned");

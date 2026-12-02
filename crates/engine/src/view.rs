@@ -415,6 +415,14 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         (None, Some(b)) => add(format!("Captured until {b}"), json!({"dateTo": Null})),
         _ => {}
     }
+    // the Memories filter (a command's `library.filter`, or a smart collection from such a view)
+    if let Some(day) = &f.capture_month_day {
+        let label = match f.capture_before_year {
+            Some(year) => format!("Captured on {day} before {year}"),
+            None => format!("Captured on {day}"),
+        };
+        add(label, json!({"captureMonthDay": Null, "captureBeforeYear": Null}));
+    }
     if let Some(rs) = f.rule_set.as_ref().filter(|r| !r.rules.is_empty()) {
         add(format!("Rules: {}", rs.describe_with(cat)), json!({"ruleSet": Null}));
     }

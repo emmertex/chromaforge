@@ -146,6 +146,76 @@ fn a_preset_depth_is_judged_against_the_format_written() {
     }
 }
 
+/// FX-191: a preset's format against the extension of the caller's exact path is refused, not
+/// written as a file named one thing with another's bytes (`{preset: "JPEG (Small)", path:
+/// "a.png"}` wrote JPEG bytes to `a.png`). A path naming no format, the same format under another
+/// spelling, a preset without `format`, and the call's own `format` (theirs to set beside their
+/// own `path`, as before) are unchanged.
+#[test]
+fn a_preset_format_is_refused_against_a_path_naming_another() {
+    let mut s = Session::with_demo();
+    s.export_presets.push(crate::export::ExportPreset { name: "Plain".into(), params: json!({"quality": 70}), ..Default::default() });
+    s.export_presets.push(crate::export::ExportPreset { name: "Raw".into(), params: json!({"format": "original"}), ..Default::default() });
+    s.export_presets.push(crate::export::ExportPreset { name: "Tiff".into(), params: json!({"format": "tiff"}), ..Default::default() });
+    let run = |p: serde_json::Value| s.export_params(&p).and_then(|p| ExportOptions::from_params(&p).map_err(|e| e.to_string()));
+    for (preset, path) in [("JPEG (Small)", "/x/a.png"), ("JPEG (Small)", "/x/a.tif"), ("JPEG (Small)", "/x/a.JXL"), ("Tiff", "/x/a.jpg")] {
+        let e = run(json!({"preset": preset, "path": path})).unwrap_err();
+        assert!(e.contains(&format!("preset `{preset}`")) && e.contains("`path` ends in"), "{preset} {path}: {e}");
+    }
+    // the refusal names the extension to give
+    let e = run(json!({"preset": "JPEG (Small)", "path": "/x/a.png"})).unwrap_err();
+    assert!(e.contains("ends in `.png`") && e.contains("`.jpg`"), "{e}");
+    // the preset's format with a path that agrees, whatever the spelling or case
+    for (preset, path, format) in [
+        ("JPEG (Small)", "/x/a.jpg", ExportFormat::Jpeg),
+        ("JPEG (Small)", "/x/a.JPEG", ExportFormat::Jpeg),
+        ("Tiff", "/x/a.tif", ExportFormat::Tiff),
+        ("Tiff", "/x/a.tiff", ExportFormat::Tiff),
+        // a path naming no format keeps the preset's; the dots of a folder are not an extension
+        ("JPEG (Small)", "/x/a", ExportFormat::Jpeg),
+        ("JPEG (Small)", "/x/a.xyz", ExportFormat::Jpeg),
+        ("JPEG (Small)", "/x.png/a", ExportFormat::Jpeg),
+        ("JPEG (Small)", "/x/a.", ExportFormat::Jpeg),
+        // Original takes the source's own extension, which a path can't know
+        ("Raw", "/x/a.jpg", ExportFormat::Original),
+    ] {
+        assert_eq!(run(json!({"preset": preset, "path": path})).unwrap().format, format, "{preset} {path}");
+    }
+    // a folder export has no path to compare; a null path is "not given"
+    assert_eq!(run(json!({"preset": "JPEG (Small)", "dir": "/x"})).unwrap().format, ExportFormat::Jpeg);
+    assert_eq!(run(json!({"preset": "JPEG (Small)", "path": null})).unwrap().format, ExportFormat::Jpeg);
+    // a preset without `format` follows the path
+    assert_eq!(run(json!({"preset": "Plain", "path": "/x/a.png"})).unwrap().format, ExportFormat::Png);
+    // the call's own `format` beside its own `path` is unchanged: the format named wins; `null` is the default
+    assert_eq!(run(json!({"preset": "JPEG (Small)", "format": "png", "path": "/x/a.jpg"})).unwrap().format, ExportFormat::Png);
+    assert_eq!(run(json!({"format": "png", "path": "/x/a.jpg"})).unwrap().format, ExportFormat::Png);
+    assert!(run(json!({"preset": "JPEG (Small)", "format": null, "path": "/x/a.png"})).unwrap_err().contains("`path` ends in"));
+}
+
+/// FX-192: the folder a Choose folder later export was given is not part of what is remembered of
+/// it. Saved as a preset or replayed, it keeps the mode and asks again; before, `dir` stayed and the
+/// preset (and Export with Previous) wrote into the old folder without asking. Any other mode keeps
+/// its folder, a setting as in Lightroom's presets.
+#[test]
+fn choose_folder_later_keeps_the_mode_not_the_folder() {
+    let mut s = Session::with_demo();
+    s.last_export = Some(json!({"format": "jpeg", "quality": 80, "destinationMode": "chooseLater", "dir": "/out"}));
+    s.execute("export.savePreset", &json!({"name": "Ask"})).unwrap();
+    assert_eq!(s.export_presets[0].params, json!({"format": "jpeg", "quality": 80, "destinationMode": "chooseLater"}));
+    // the previous export keeps its folder (it prefills the dialog and Settings); only a replay drops it
+    assert_eq!(s.last_export.as_ref().unwrap()["dir"], "/out");
+    for (mode, keeps) in [("specificFolder", true), ("sameAsOriginal", true), ("chooseLater", false)] {
+        let p = ExportOptions::without_chosen_folder(json!({"destinationMode": mode, "dir": "/out", "quality": 80}));
+        assert_eq!(p.get("dir").is_some(), keeps, "{mode}: {p}");
+        assert_eq!(p["destinationMode"], mode);
+        assert_eq!(p["quality"], 80, "everything else stays");
+    }
+    // no mode stored: the default, a specific folder, keeps its folder; no `dir` to drop is fine
+    assert_eq!(ExportOptions::without_chosen_folder(json!({"dir": "/out"}))["dir"], "/out");
+    assert_eq!(ExportOptions::without_chosen_folder(json!({"destinationMode": "chooseLater"})), json!({"destinationMode": "chooseLater"}));
+    assert_eq!(ExportOptions::without_chosen_folder(json!(null)), json!(null));
+}
+
 /// FX-139: a caller that fills every field (a script, an agent) and passes `null` for a key the
 /// preset sets keeps the preset's value. Before, `null` was copied over the preset and then read
 /// as "not given", so the default replaced the preset's privacy settings: Remove Location off and
@@ -551,6 +621,47 @@ fn an_export_batch_reports_written_then_skipped_with_its_photo() {
     let again = disk_batch(&mut s, id, &o, &to).unwrap();
     assert!(matches!(FileOutcome::of(&first[0]), FileOutcome::Written { photo: Some(p), .. } if p == id), "{first:?}");
     assert!(matches!(FileOutcome::of(&again[0]), FileOutcome::Skipped { photo: Some(p), .. } if p == id), "{again:?}");
+}
+
+/// A title too long for a file system gives a file with a cut name and a warning saying so, not a bare
+/// "File name too long" from the write (FX-224).
+#[test]
+fn a_title_too_long_for_a_file_name_is_cut_and_reported() {
+    use crate::export::Destination;
+    let (mut s, id, dir, _src, _original) = library_with_jpeg("export-long-title");
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "é".repeat(4000)})).unwrap();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = Destination { dir: out.to_string_lossy().into(), exact: None, ..Default::default() };
+    let o = ExportOptions { naming: "{title}".into(), ..Default::default() };
+    let done = disk_batch(&mut s, id, &o, &to).unwrap();
+    assert!(done[0].get("error").is_none(), "{done:?}");
+    let written = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect::<Vec<_>>();
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert!(written[0].len() <= crate::rename::MAX_NAME_BYTES && written[0].ends_with(".jpg"), "{} bytes", written[0].len());
+    let warnings = done[0]["warnings"].to_string();
+    assert!(warnings.contains("file name") && warnings.contains("cut"), "the cut is reported: {done:?}");
+    // an ordinary name carries no such warning
+    let plain = disk_batch(&mut s, id, &ExportOptions { naming: "{name}".into(), ..Default::default() }, &to).unwrap();
+    assert!(plain[0].get("warnings").is_none(), "{plain:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A WebP export larger than the format takes is refused before the render, naming the limit and the size, and leaves
+/// the rest of the batch alone (FX-226).
+#[test]
+fn a_webp_larger_than_the_format_takes_is_refused_before_it_renders() {
+    let (mut s, id, _dir, _src, _original) = library_with_jpeg("export-webp-limit");
+    for lossless in [true, false] {
+        let o = ExportOptions {
+            format: ExportFormat::Webp,
+            webp_lossless: lossless,
+            resize: Some(crate::export::Resize { dont_enlarge: false, ..crate::export::Resize::long_edge(16_385) }),
+            ..Default::default()
+        };
+        let why = crate::export::prepare_export(&mut s, id, &o, 1).err().unwrap_or_default();
+        assert!(why.contains("IMG_1.jpg") && why.contains("at most") && why.contains("16385 × "), "lossless {lossless}: {why:?}");
+    }
 }
 
 /// Upstream #1405: explicit paths honour the same conflict policy as folder exports, sidecars included, and an
@@ -1044,6 +1155,26 @@ fn hdr_exports_are_pq_or_hlg_rec2020_and_sdr_edits_stay_plain() {
     assert!(hdr > 1.2 && hdr <= 4.0 + 1e-3, "HDR float TIFF max {hdr}");
 }
 
+/// HDR JPEG XL with Lossless on says its samples are PQ (Rec. 2100), as the lossy file does (FX-195). It used to embed
+/// the linear Rec. 2020 profile made for the float TIFF in place of that, so the file declared its PQ code values
+/// linear light. It still carries its metadata.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn lossless_hdr_jpeg_xl_says_pq() {
+    let mut s = Session::with_demo();
+    let id = sunset(&mut s);
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 2})).unwrap();
+    for lossless in [false, true] {
+        let o = ExportOptions::from_json(&json!({"longEdge": 96, "format": "jxl", "hdr": true, "quality": 90, "jxlLossless": lossless}));
+        assert_eq!(o.jxl_lossless, lossless);
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        let img = jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&e.bytes)).unwrap();
+        let c = format!("{:?}", img.image_header().metadata.colour_encoding);
+        assert!(c.contains("Bt2100") && c.contains("Pq") && !c.contains("IccProfile"), "lossless {lossless}: {c}");
+        assert_eq!(lcc_meta::extract(&e.bytes).title.as_deref(), Some("Golden horizon"), "lossless {lossless}: the title in the XMP box");
+    }
+}
+
 /// An exported AVIF's metadata reads back (issue #693: HEIF-family files had no metadata reader).
 /// avif-serialize writes the EXIF as an `Exif` item in two extents, its offset field and the TIFF.
 #[test]
@@ -1096,7 +1227,7 @@ fn remove_location_holds_for_original_and_dng_exports() {
     // a JPEG with GPS in its EXIF
     let jpg = dir.join("Geo.jpg");
     let img = lcc_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 8) as u8, (y * 10) as u8, 90, 255]);
-    let exif = lcc_meta::write_exif(&gps);
+    let exif = lcc_meta::write_exif(&gps).unwrap();
     let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
     std::fs::write(&jpg, lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap()).unwrap();
     let mut s = Session::new().with_fs();
@@ -1391,7 +1522,7 @@ fn metadata_none_in_any_case_exports_no_metadata() {
 /// the `meta` box's `idat`.
 fn heic_with_gps_in_its_thumbnail() -> Vec<u8> {
     let gps = lcc_meta::Gps { latitude: 48.85, longitude: 2.35, altitude: None };
-    let exif = [&[0u8, 0, 0, 0][..], &lcc_meta::write_exif(&lcc_meta::Metadata { gps: Some(gps), ..Default::default() })].concat();
+    let exif = [&[0u8, 0, 0, 0][..], &lcc_meta::write_exif(&lcc_meta::Metadata { gps: Some(gps), ..Default::default() }).unwrap()].concat();
     heic_with_metadata_in_its_thumbnail(b"Exif", &exif)
 }
 
@@ -1447,7 +1578,7 @@ fn remove_location_refuses_a_heic_whose_gps_cannot_be_ruled_out() {
         }
 
         // Ordinary files without GPS still export, with and without an EXIF item.
-        for exif in [None, Some(lcc_meta::write_exif(&lcc_meta::Metadata { model: Some("Synthetic".into()), ..Default::default() }))] {
+        for exif in [None, Some(lcc_meta::write_exif(&lcc_meta::Metadata { model: Some("Synthetic".into()), ..Default::default() }).unwrap())] {
             let mut spec = lcc_heif::testdata::Spec::new(32, 32, &|_, _| [0, 0, 0]);
             spec.exif = exif;
             let bytes = lcc_heif::testdata::build(&spec);
@@ -1969,6 +2100,57 @@ fn overwrite_never_clobbers_a_file_of_the_same_batch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FX-190: under Skip, a name already written by this same batch was skipped as if an earlier run had left it, so
+/// the second of two photos that render to one name was never exported. It now takes a number, as under Overwrite;
+/// a file from before the export is still skipped, at the numbered name too, so running the export again skips both.
+#[test]
+fn skip_numbers_a_name_the_same_batch_wrote() {
+    use crate::export::{Conflict, Destination, FileOutcome};
+    let (mut s, _, dir, _src, _) = library_with_jpeg("export-skip-collide");
+    let other = dir.join("b").join("IMG_1.jpg");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    let img = lcc_raster::Rgba8::from_fn(48, 32, |x, _| [200, (x * 3) as u8, 10, 255]);
+    std::fs::write(&other, crate::export::encode_image(&img, &ExportOptions::default()).unwrap()).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    assert_eq!(ids.len(), 2);
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = Destination { dir: out.to_string_lossy().to_string(), exact: None, ..Default::default() };
+    let o = ExportOptions { naming: "{name}".into(), conflict: Conflict::Skip, ..Default::default() };
+    let run = |s: &mut Session| {
+        let files = crate::export::export_batch(s, &ids, &o, &to, &mut crate::export::write_file, &|p| std::path::Path::new(p).exists()).unwrap();
+        files
+            .iter()
+            .map(|f| match FileOutcome::of(f) {
+                FileOutcome::Written { path, .. } => format!("written {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
+                FileOutcome::Skipped { path, .. } => format!("skipped {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
+                _ => format!("{f}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // both photos exported: the second at the next number
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "written IMG_1-2.jpg"]);
+    // again: the plain name is from before this export, so the first photo is skipped there; this export then
+    // wrote nothing under that name, so the second is skipped there too (Skip never numbers past a file from before)
+    let first = std::fs::read(out.join("IMG_1.jpg")).unwrap();
+    let second = std::fs::read(out.join("IMG_1-2.jpg")).unwrap();
+    assert_eq!(run(&mut s), ["skipped IMG_1.jpg", "skipped IMG_1.jpg"]);
+    assert_eq!((std::fs::read(out.join("IMG_1.jpg")).unwrap(), std::fs::read(out.join("IMG_1-2.jpg")).unwrap()), (first.clone(), second));
+    // only the numbered file is left from before: the first photo is written, the second still skipped there
+    std::fs::remove_file(out.join("IMG_1.jpg")).unwrap();
+    std::fs::write(out.join("IMG_1-2.jpg"), b"an earlier run").unwrap();
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "skipped IMG_1-2.jpg"]);
+    assert_eq!(std::fs::read(out.join("IMG_1-2.jpg")).unwrap(), b"an earlier run", "a file from before is never replaced");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), first);
+    // nothing from before: both written again, as the first time
+    std::fs::remove_file(out.join("IMG_1.jpg")).unwrap();
+    std::fs::remove_file(out.join("IMG_1-2.jpg")).unwrap();
+    assert_eq!(run(&mut s), ["written IMG_1.jpg", "written IMG_1-2.jpg"]);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A library with one 300 × 200 PNG: transparent, with an opaque red 150 × 100 rectangle in the middle.
 fn library_with_transparent_png(tag: &str) -> (Session, lcc_catalog::PhotoId, lcc_testkit::TempDir) {
     let dir = temp_dir(tag);
@@ -2360,7 +2542,7 @@ fn jpeg_with_iim_city(city: &str) -> Vec<u8> {
 /// (`Metadata::gps` is `None`), yet anyone can read them out of the file.
 fn jpeg_with_refless_exif_gps() -> Vec<u8> {
     let m = lcc_meta::Metadata { gps: Some(lcc_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
-    let mut exif = lcc_meta::write_exif(&m);
+    let mut exif = lcc_meta::write_exif(&m).unwrap();
     let le = exif.starts_with(b"II");
     let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
     // the GPSLatitudeRef (1) and GPSLongitudeRef (3) entries, ASCII (2), become unknown tags

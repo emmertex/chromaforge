@@ -19,7 +19,7 @@ use crate::state::Dialog;
 /// UI commands: (id, label, shortcut, menu).
 pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("dialog.runPresets", "Export with Several Presets…", None, "File>More Exports"),
-    // {presetIds, ids?, dir?}: asks for a folder when a picked preset names none
+    // {presetIds, ids?, dir?, pluginDestination?}: asks for a folder when a picked preset names none
     ("app.runPresets", "Export with Several Presets", None, ""),
 ];
 
@@ -77,6 +77,7 @@ pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     }
     let prepared = lcc_engine::run_presets::prepare(&mut app.session, params)?;
     let total = prepared.len();
+    let (photos, destination) = (prepared.photos(), prepared.plugin_destination().cloned());
     let progress = Arc::new(Mutex::new((0, String::new())));
     let cancel = Arc::new(AtomicBool::new(false));
     let (p, c) = (progress.clone(), cancel.clone());
@@ -95,7 +96,12 @@ pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     work();
     let row = app.session.activity.start("export", "Exporting", lcc_engine::activity::Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
-    app.export = Some(crate::export_task::ExportTask::new(total, progress, cancel, rx, row));
+    let mut task = crate::export_task::ExportTask::new(total, progress, cancel, rx, row);
+    // the plug-in export hooks and the destination run when the files are written ([`crate::export_task::poll`])
+    task.plugin_destination = destination;
+    app.export = Some(task);
+    // the Previous Export source in the Library panel, as for any other export
+    app.session.record_export(&photos);
     Ok(json!({"background": true, "total": total}))
 }
 
@@ -122,7 +128,10 @@ mod tests {
         picked.extend(["A".to_string(), "B".to_string()]);
         let params = dialog_params(app.ui.dialog.as_ref().unwrap()).unwrap();
         app.ui.dialog = None;
+        assert!(app.session.previous_export.is_empty());
         app.run("app.runPresets", params).unwrap();
+        // the photos are Previous Export, as after any other export (FX-193)
+        assert_eq!(app.session.previous_export.iter().map(|p| p.0).collect::<Vec<_>>(), ids);
         let rows = app.session.activity.list();
         assert_eq!(rows.iter().filter(|r| r.label == "Exporting").count(), 1);
         let mut h = crate::headless::Headless::new(app, [1000.0, 800.0], 1.0);
@@ -137,5 +146,23 @@ mod tests {
         }
         // an unknown preset is refused before anything runs
         assert!(h.app.run("app.runPresets", json!({"presetIds": ["Nope"]})).is_err());
+    }
+
+    /// A run names its plug-in export destination like `app.export` does: the task carries it to the hooks step
+    /// that runs when the files are written (FX-193); a malformed one is refused before anything runs.
+    #[test]
+    fn a_run_carries_its_plugin_destination_to_the_task() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-run-presets-dest");
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        app.session
+            .execute("export.savePreset", &json!({"name": "A", "params": {"format": "jpeg", "longEdge": 40, "dir": dir.join("A").to_string_lossy()}}))
+            .unwrap();
+        let id = app.session.visible_cloned()[0].0;
+        let bad = json!({"presetIds": ["A"], "ids": [id], "pluginDestination": "d"});
+        assert!(app.run("app.runPresets", bad).is_err());
+        assert!(app.export.is_none() && app.session.previous_export.is_empty(), "refused before anything runs");
+        let dest = json!({"plugin": "p", "destination": "d"});
+        app.run("app.runPresets", json!({"presetIds": ["A"], "ids": [id], "pluginDestination": dest})).unwrap();
+        assert_eq!(app.export.as_ref().unwrap().plugin_destination, Some(dest));
     }
 }

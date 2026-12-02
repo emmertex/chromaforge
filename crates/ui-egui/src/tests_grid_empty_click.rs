@@ -1,4 +1,4 @@
-//! Headless tests of a click on the grid's empty space (B-8125): below the last row, or in the gap
+//! Headless tests of a click on the grid's empty space: below the last row, or in the gap
 //! beside a photo. It clears the selection and the active photo, with or without a modifier; a click
 //! on a photo or a date header keeps its own behaviour; a press that becomes a drag clears nothing.
 
