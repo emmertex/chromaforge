@@ -2130,6 +2130,8 @@ mod tests_log_thread;
 #[cfg(test)]
 mod tests_non_finite;
 #[cfg(test)]
+mod tests_open_writes_nothing;
+#[cfg(test)]
 mod tests_quality;
 #[cfg(test)]
 mod tests_repair;

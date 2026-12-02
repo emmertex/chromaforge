@@ -258,7 +258,7 @@ fn folder_loops_and_missing_parents_are_repaired_whatever_the_ids() {
 
 // ---- the v4 store is used as it is, and reports what a repair would change
 
-mod v4 {
+pub(crate) mod v4 {
     use std::path::Path;
 
     use serde_json::json;
@@ -274,7 +274,7 @@ mod v4 {
     /// A v4 store holding a catalog that doesn't hold together, written as a damaged or foreign-written one would be:
     /// stack 1 has no members, stack 2 one that is gone, stack 4 shares a photo with stack 3, and a folder loop. Photo 1
     /// has 250 History steps with the cursor on step 10. Returns the photos.
-    fn damaged_store(dir: &Path) -> Vec<PhotoId> {
+    pub(crate) fn damaged_store(dir: &Path) -> Vec<PhotoId> {
         let mut c = Catalog::new();
         let mut ids = Vec::new();
         for i in 0..6 {

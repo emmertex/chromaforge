@@ -445,8 +445,24 @@ impl CatalogDb {
     /// Check the store is a catalog this version reads; its `seq`, generation and format version
     /// (0 when the store has none).
     fn check_format(&self) -> Result<(u64, u64, u32)> {
-        let db = self.handle()?;
-        let r = db.begin_read().map_err(dberr)?;
+        // Read without writing: a writable open makes redb flush (and so change the file's modification time, which the
+        // backup media copy again) even when nothing is written to it. The store is opened writable only when it can't be
+        // read as it is (it wasn't closed cleanly and needs redb's own repair, or it is damaged: what is wrong with it is
+        // then reported by that open).
+        match redb::ReadOnlyDatabase::open(&self.path) {
+            Ok(db) => {
+                let r = db.begin_read().map_err(dberr)?;
+                Self::format_of(&r)
+            }
+            Err(_) => {
+                let db = self.handle()?;
+                let r = db.begin_read().map_err(dberr)?;
+                Self::format_of(&r)
+            }
+        }
+    }
+
+    fn format_of(r: &redb::ReadTransaction) -> Result<(u64, u64, u32)> {
         let t = r.open_table(META).map_err(dberr)?;
         let format = t.get("format").map_err(dberr)?.map(|v| v.value().to_vec()).unwrap_or_default();
         if format != FORMAT.as_bytes() {

@@ -1,4 +1,5 @@
-### Opening a catalog never reuses the id of a record it could not read
+### Opening a catalog writes nothing and never reuses the id of a record it could not read
+- Opening a library and closing it without an edit no longer touches its files (the store was rewritten by every open, so Time Machine and Backblaze copied the whole catalog again each time).
 - A catalog whose id counters have fallen behind the records it holds (including records that could not be read) is opened with the counters moved past them, so the next photo, collection or stack never takes the number of a record that is there and the next save can't write over it.
 - A collection or stack stored under another number than its own is left where it is and no longer replaces the one that really has that number (it used to, silently); it is counted.
 - The open also works out what a repair would change in a catalog that doesn't hold together (stacks of fewer than two photos, a photo in two stacks, collection folders in a loop, more History steps than the limit) and keeps the list, but changes and saves none of it: your stacks, folders and History are used exactly as stored. The open window doesn't show the list yet.
