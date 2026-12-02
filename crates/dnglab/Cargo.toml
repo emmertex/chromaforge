@@ -10,7 +10,7 @@ description = "dnglab (L0, opt-in): reads a raw file's unpacked mosaic and level
 [dependencies]
 # Pinned to a minor version: the decoder's name and version are part of the render cache keys
 # (`lcc_engine::raw_decoder::key`), so a new rawler re-renders thumbnails read by it. Keep RAWLER_VERSION in step.
-rawler = { version = "0.8", default-features = false }
+rawler = { workspace = true }
 
 [lints]
 workspace = true
