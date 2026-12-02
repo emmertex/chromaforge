@@ -281,6 +281,8 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
         | "removeChromaticAberration"
         | "hasPointColor"
         | "hdrEditMode"
+        | "hasAI"
+        | "hasGenAI"
         | "cropped"
         | "hasGPSData"
         | "flashFired"
@@ -293,6 +295,8 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
                 "removeChromaticAberration" => "removeCa",
                 "hasPointColor" => "hasPointColor",
                 "hdrEditMode" => "hdrEdit",
+                "hasAI" => "hasAi",
+                "hasGenAI" => "hasGenAi",
                 "cropped" => "cropped",
                 "hasGPSData" => "hasGps",
                 "proxyStatus" => "smartPreview",
@@ -301,6 +305,41 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
             };
             let yes = yes_no(op, value).ok_or_else(unsupported)?;
             Ok(field(target, "is", json!(yes)))
+        }
+        // Only the AI edits Cf records on the photo map; the Enhance ones (Raw Details, Super Resolution) make a
+        // separate file, and Lens Blur, AI Look and the rest have no edit here, so they stay static.
+        "aiEditStatus" => {
+            let id = match value.and_then(Lua::str) {
+                Some("denoise") => "denoise",
+                Some("none") => "none",
+                _ => return Err(unsupported()),
+            };
+            choice("aiEdit", op, id).ok_or_else(unsupported)
+        }
+        "maskTypeStatus" => {
+            let id = match value.and_then(Lua::str) {
+                Some(
+                    v @ ("subject" | "sky" | "background" | "people" | "landscape" | "brush" | "colorRange" | "luminanceRange" | "depthRange"
+                    | "none"),
+                ) => v,
+                Some("scribble") => "object",
+                Some("linearGradient") => "linear",
+                Some("radialGradient") => "radial",
+                _ => return Err(unsupported()),
+            };
+            choice("maskType", op, id).ok_or_else(unsupported)
+        }
+        // "car" is content-aware remove, the only retouch kind seen stored: Cf's Remove and Content-Aware Fill modes
+        "hasRetouch" => {
+            if value.and_then(Lua::str) != Some("car") {
+                return Err(unsupported());
+            }
+            let aware = vec![field("manualRemove", "is", json!("remove")), field("manualRemove", "is", json!("fill"))];
+            match op {
+                "==" => Ok(Rule::Group { group: RuleSet { mode: Match::Any, rules: aware } }),
+                "!=" => Ok(Rule::Group { group: RuleSet { mode: Match::None, rules: aware } }),
+                _ => Err(unsupported()),
+            }
         }
         "developPreset" => {
             let id = value.and_then(Lua::str).filter(|v| ["default", "specified", "custom"].contains(v)).ok_or_else(unsupported)?;
@@ -609,6 +648,12 @@ mod tests {
             (r#"criteria = "developPreset", operation = "!=", value = "custom""#, Some(("developPreset", "isNot", json!("custom")))),
             (r#"criteria = "developPreset", operation = "==", value = "other""#, None),
             (r#"criteria = "isProofCopy", operation = "isTrue", value = true"#, None),
+            (r#"criteria = "aiEditStatus", operation = "!=", value = "denoise""#, Some(("aiEdit", "isNot", json!("denoise")))),
+            (r#"criteria = "aiEditStatus", operation = "==", value = "rawDetails""#, None),
+            (r#"criteria = "aiUpdateRequiredStatus", operation = "==", value = "denoise""#, None),
+            (r#"criteria = "maskTypeStatus", operation = "!=", value = "sky""#, Some(("maskType", "isNot", json!("sky")))),
+            (r#"criteria = "maskTypeStatus", operation = "==", value = "unknown""#, None),
+            (r#"criteria = "hasRetouch", operation = "==", value = "other""#, None),
             (r#"criteria = "treatment", operation = "==", value = "grayscale""#, Some(("treatment", "is", json!("monochrome")))),
             (r#"criteria = "treatment", operation = "!=", value = "grayscale""#, Some(("treatment", "isNot", json!("monochrome")))),
             (r#"criteria = "treatment", operation = "==", value = "sepia""#, None),

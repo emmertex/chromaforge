@@ -55,6 +55,100 @@ pub enum Kind {
     Bool,
 }
 
+/// The AI edits a photo's own settings can carry ([`ai_edits`]).
+pub const AI_EDITS: &[(&str, &str)] = &[("denoise", "Denoise"), ("generativeFill", "Generative Fill"), ("none", "None")];
+
+/// The mask types a photo can have ([`mask_types`]).
+pub const MASK_TYPES: &[(&str, &str)] = &[
+    ("subject", "Subject"),
+    ("sky", "Sky"),
+    ("background", "Background"),
+    ("people", "People"),
+    ("landscape", "Landscape"),
+    ("object", "Object"),
+    ("prompt", "Prompt"),
+    ("concept", "Remembered Object"),
+    ("brush", "Brush"),
+    ("linear", "Linear Gradient"),
+    ("radial", "Radial Gradient"),
+    ("colorRange", "Color Range"),
+    ("luminanceRange", "Luminance Range"),
+    ("depthRange", "Depth Range"),
+    ("none", "None"),
+];
+
+/// The modes of a photo's retouch spots ([`remove_modes`]).
+pub const REMOVE_MODES: &[(&str, &str)] = &[
+    ("remove", "Remove"),
+    ("heal", "Heal"),
+    ("clone", "Clone"),
+    ("fill", "Content-Aware Fill"),
+    ("flat", "Even Out"),
+    ("generate", "Generative"),
+    ("none", "None"),
+];
+
+/// The AI edits in a photo's settings: a denoise that is on, and a generative fill whose patches were made. Raw Details
+/// and Super Resolution make a separate file and mark nothing here.
+pub fn ai_edits(p: &Photo) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if p.develop.enhance.denoise_enabled() {
+        out.push("denoise");
+    }
+    if p.develop.spots.iter().any(|s| s.mode == lcc_develop::SpotMode::Generate && s.generated.is_some()) {
+        out.push("generativeFill");
+    }
+    out
+}
+
+/// The kinds of mask a photo has, each once.
+pub fn mask_types(p: &Photo) -> Vec<&'static str> {
+    use lcc_develop::MaskShape as S;
+    let mut out: Vec<&'static str> = Vec::new();
+    for c in p.develop.masks.iter().flat_map(|m| m.components.iter()) {
+        let t = match c.shape {
+            S::Subject => "subject",
+            S::Sky => "sky",
+            S::Background => "background",
+            S::People { .. } => "people",
+            S::Landscape { .. } => "landscape",
+            S::Object { .. } => "object",
+            S::Prompt { .. } => "prompt",
+            S::Concept { .. } => "concept",
+            S::Brush { .. } => "brush",
+            S::Linear { .. } => "linear",
+            S::Radial { .. } => "radial",
+            S::ColorRange { .. } => "colorRange",
+            S::LuminanceRange { .. } => "luminanceRange",
+            S::DepthRange { .. } => "depthRange",
+        };
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// The modes of a photo's retouch spots, each once.
+pub fn remove_modes(p: &Photo) -> Vec<&'static str> {
+    use lcc_develop::SpotMode as M;
+    let mut out: Vec<&'static str> = Vec::new();
+    for s in &p.develop.spots {
+        let m = match s.mode {
+            M::Remove => "remove",
+            M::Heal => "heal",
+            M::Clone => "clone",
+            M::Fill => "fill",
+            M::Flat => "flat",
+            M::Generate => "generate",
+        };
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// The fields rules can test: (id, label, kind), in field-menu order ([`TOP_LEVEL_FIELDS`], then
 /// each of [`FIELD_GROUPS`]).
 pub const FIELDS: &[(&str, &str, Kind)] = &[
@@ -144,6 +238,11 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("removeCa", "Remove Chromatic Aberration", Kind::Bool),
     ("hasPointColor", "Has Point Color", Kind::Bool),
     ("hdrEdit", "HDR Edit Mode", Kind::Bool),
+    ("hasAi", "Has AI", Kind::Bool),
+    ("hasGenAi", "Has Generative AI", Kind::Bool),
+    ("aiEdit", "AI Edit", Kind::Choice(AI_EDITS)),
+    ("maskType", "Masking", Kind::Choice(MASK_TYPES)),
+    ("manualRemove", "Manual Remove", Kind::Choice(REMOVE_MODES)),
     ("cropped", "Cropped", Kind::Bool),
     ("hasSnapshots", "Has Snapshots", Kind::Bool),
     ("smartPreview", "Has Smart Preview", Kind::Bool),
@@ -206,6 +305,11 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
             "removeCa",
             "hasPointColor",
             "hdrEdit",
+            "hasAi",
+            "hasGenAi",
+            "aiEdit",
+            "maskType",
+            "manualRemove",
             "cropped",
             "hasSnapshots",
             "smartPreview",
@@ -1065,6 +1169,12 @@ fn capture_part(p: &Photo, at: std::ops::Range<usize>) -> Option<f64> {
     captured.get(at).and_then(|n| n.parse::<u8>().ok()).filter(|n| *n > 0).map(f64::from)
 }
 
+/// Whether `have` holds the choice `want` (any case) for `is`, or lacks it for `isNot`; `none` is an empty list.
+fn member(have: &[&str], want: &str, op: &str) -> bool {
+    let has = if want.eq_ignore_ascii_case("none") { have.is_empty() } else { have.iter().any(|h| h.eq_ignore_ascii_case(want)) };
+    has == (op == "is")
+}
+
 fn date_op(op: &str, have: Option<&str>, value: &Value) -> bool {
     if op == "isEmpty" {
         return have.is_none_or(str::is_empty);
@@ -1142,6 +1252,11 @@ impl Rule {
                 };
                 (state == want) == (op == "is")
             }
+            "hasAi" => yes(!ai_edits(p).is_empty()),
+            "hasGenAi" => yes(ai_edits(p).contains(&"generativeFill")),
+            "aiEdit" => member(&ai_edits(p), &want, op),
+            "maskType" => member(&mask_types(p), &want, op),
+            "manualRemove" => member(&remove_modes(p), &want, op),
             "hasGps" => yes(m.gps.is_some()),
             "virtualCopy" => yes(p.copy_of.is_some()),
             "copyName" => text(p.copy_name.as_deref().unwrap_or("")),
@@ -1817,6 +1932,76 @@ mod tests {
         p.history.push(step("Preset: "));
         assert!(state(&p, "default"), "an unnamed step is no preset");
         assert_eq!(field_group("developPreset"), Some("Develop"));
+    }
+
+    /// Has AI, Has Generative AI, AI Edit, Masking and Manual Remove: each matches a photo with the edit and not one
+    /// without, and AI Edit and the other choices match by membership.
+    #[test]
+    fn ai_edit_mask_and_retouch_fields() {
+        use lcc_develop::{GenFill, Mask, MaskComponent, MaskShape, Spot, SpotMode};
+        use std::sync::Arc;
+        let cat = Catalog::new();
+        let one = |p: &Photo, field: &str, op: &str, value: serde_json::Value| {
+            rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, &cat)
+        };
+        let with = |set: &dyn Fn(&mut lcc_develop::DevelopSettings)| {
+            let mut p = photo(1);
+            set(Arc::make_mut(&mut p.develop));
+            p
+        };
+        let denoised = with(&|d| d.enhance.denoise_on = Some(true));
+        let generative = with(&|d| {
+            d.spots.push(Spot { mode: SpotMode::Generate, generated: Some(GenFill::default()), ..Spot::default() });
+        });
+        let marked_only = with(&|d| d.spots.push(Spot { mode: SpotMode::Generate, ..Spot::default() }));
+        let plain = photo(2);
+
+        // Has AI: any edit Cf records on the photo
+        for (p, want) in [(&plain, false), (&denoised, true), (&generative, true), (&marked_only, false)] {
+            assert_eq!(one(p, "hasAi", "is", json!(true)), want);
+            assert_eq!(one(p, "hasAi", "is", json!(false)), !want);
+        }
+        // Has Generative AI: only the fill
+        assert!(one(&generative, "hasGenAi", "is", json!(true)) && !one(&denoised, "hasGenAi", "is", json!(true)));
+        assert!(one(&denoised, "hasGenAi", "is", json!(false)) && !one(&plain, "hasGenAi", "is", json!(true)));
+
+        // AI Edit: the chosen edit among the applied ones; `none` is no edit
+        let both = with(&|d| {
+            d.enhance.denoise_on = Some(true);
+            d.spots.push(Spot { mode: SpotMode::Generate, generated: Some(GenFill::default()), ..Spot::default() });
+        });
+        assert!(one(&both, "aiEdit", "is", json!("denoise")) && one(&both, "aiEdit", "is", json!("generativeFill")));
+        assert!(!one(&both, "aiEdit", "is", json!("none")) && one(&both, "aiEdit", "isNot", json!("none")));
+        assert!(one(&denoised, "aiEdit", "is", json!("denoise")) && !one(&denoised, "aiEdit", "is", json!("generativeFill")));
+        assert!(one(&plain, "aiEdit", "is", json!("none")) && !one(&plain, "aiEdit", "is", json!("denoise")));
+        assert!(one(&plain, "aiEdit", "isNot", json!("denoise")) && !one(&denoised, "aiEdit", "isNot", json!("denoise")));
+
+        // Masking: the mask types it has
+        let mask = |shape: MaskShape| Mask {
+            components: vec![MaskComponent { name: None, anchor: None, op: Default::default(), invert: false, shape }],
+            ..Mask::default()
+        };
+        let masked = with(&|d| {
+            d.masks.push(mask(MaskShape::Sky));
+            d.masks.push(mask(MaskShape::Linear { start: Default::default(), end: Default::default() }));
+        });
+        assert!(one(&masked, "maskType", "is", json!("sky")) && one(&masked, "maskType", "is", json!("linear")));
+        assert!(!one(&masked, "maskType", "is", json!("subject")) && one(&masked, "maskType", "isNot", json!("subject")));
+        assert!(!one(&masked, "maskType", "is", json!("none")) && one(&plain, "maskType", "is", json!("none")));
+
+        // Manual Remove: the modes of its spots
+        let healed = with(&|d| {
+            d.spots.push(Spot { mode: SpotMode::Heal, ..Spot::default() });
+            d.spots.push(Spot { mode: SpotMode::Clone, ..Spot::default() });
+        });
+        assert!(one(&healed, "manualRemove", "is", json!("heal")) && one(&healed, "manualRemove", "is", json!("clone")));
+        assert!(!one(&healed, "manualRemove", "is", json!("remove")) && one(&healed, "manualRemove", "isNot", json!("remove")));
+        assert!(one(&plain, "manualRemove", "is", json!("none")) && !one(&healed, "manualRemove", "is", json!("none")));
+        assert!(one(&marked_only, "manualRemove", "is", json!("generate")));
+
+        for f in ["hasAi", "hasGenAi", "aiEdit", "maskType", "manualRemove"] {
+            assert_eq!(field_group(f), Some("Develop"), "{f}");
+        }
     }
 
     /// The status and metadata fields (Has Snapshots, Has Smart Preview, Label Text, Extended Description, Any
