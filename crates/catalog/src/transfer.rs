@@ -215,12 +215,23 @@ pub fn export_catalog(cat: &Catalog, opts: &ExportOptions, parent: &Path, name: 
 /// Read the catalog at `path` (entry point or folder) without changing anything there: the v4
 /// store read-only, the log replayed in memory; a v3 library read from copies of its files.
 pub fn load_readonly(path: &Path) -> Result<Catalog> {
+    load_readonly_with_report(path).map(|(cat, _)| cat)
+}
+
+/// [`load_readonly`], and for a LightCraft library (which is converted as it is read) what reading it left out or put
+/// right ([`crate::legacy::LegacyReport`]; `None` for any other catalog). Give it to the plan
+/// ([`ImportPlan::with_legacy`]) so whoever shows the plan can say what did not come across.
+pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, Option<crate::legacy::LegacyReport>)> {
     let dir = library::resolve(path)?;
     // a library in the catalog format of this app's earlier name (crate::legacy), converted as it is read
     if crate::legacy::is_legacy(&dir) {
         let (cat, report) = crate::legacy::load(&dir)?;
-        log::info!("older library {}: {report:?}", dir.display());
-        return Ok(cat);
+        if report.any_loss() {
+            log::warn!("older library {}: {report:?}", dir.display());
+        } else {
+            log::info!("older library {}: {report:?}", dir.display());
+        }
+        return Ok((cat, Some(report)));
     }
     let db_path = dir.join(DB_FILE);
     if db_path.exists() {
@@ -237,7 +248,7 @@ pub fn load_readonly(path: &Path) -> Result<Catalog> {
             }
         }
         cat.revision = 0;
-        return Ok(cat);
+        return Ok((cat, None));
     }
     let m = MemStore::new();
     for f in [SNAPSHOT, LOG] {
@@ -246,7 +257,7 @@ pub fn load_readonly(path: &Path) -> Result<Catalog> {
         }
     }
     let (_, cat, _) = Journal::open_json(Box::new(m) as Box<dyn Store>, false)?;
-    Ok(cat)
+    Ok((cat, None))
 }
 
 /// What to do with a photo both catalogs have, when they differ.
@@ -292,6 +303,9 @@ pub struct ImportPlan {
     pub extended_albums: Vec<String>,
     /// What the new collections held that names nothing in the other catalog (so nothing here either) and is left out.
     pub dropped: ImportDropped,
+    /// For a LightCraft library: what reading it left out or put right ([`load_readonly_with_report`]; set by
+    /// [`ImportPlan::with_legacy`]). `None` for any other catalog.
+    pub legacy: Option<crate::legacy::LegacyReport>,
 }
 
 /// What the import leaves out of the new collections and photos it brings, because it names a photo or a collection
@@ -517,6 +531,12 @@ fn remap_creation(c: Creation, to: &Lookup<'_>, dropped: &mut ImportDropped) -> 
 }
 
 impl ImportPlan {
+    /// The plan carrying what reading the other catalog left out ([`load_readonly_with_report`]).
+    pub fn with_legacy(mut self, report: Option<crate::legacy::LegacyReport>) -> ImportPlan {
+        self.legacy = report;
+        self
+    }
+
     /// The op that carries out the import into `cat` (ids allocated from it), as one undo step.
     pub fn ops(&self, cat: &mut Catalog, other: &Catalog, rule: ConflictRule) -> Op {
         self.ops_counted(cat, other, rule).0

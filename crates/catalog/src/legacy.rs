@@ -14,7 +14,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::journal::{LOG, SNAPSHOT};
@@ -47,6 +47,33 @@ pub struct LegacyReport {
     pub edits_unreadable: usize,
     /// Photos that couldn't be read at all.
     pub photos_unreadable: usize,
+    /// Collections (and folders of collections) that couldn't be read and were left out, each on its own: a smart
+    /// collection whose filter has a field this app lacks, say. Collections under a folder left out come in at the
+    /// top level.
+    pub albums_unreadable: usize,
+    /// Stacks that couldn't be read and were left out.
+    pub stacks_unreadable: usize,
+    /// Entries of the keyword list that couldn't be read and were left out (the photos keep their keywords).
+    pub keywords_unreadable: usize,
+    /// Records about the library's folders (colour label, rating, Custom Order…) that couldn't be read.
+    pub folders_unreadable: usize,
+    /// Other entries that couldn't be read and were left out: colour label names, saved locations, links to remote
+    /// services, the previews index, flat-field maps, the browsed-folders list.
+    pub other_unreadable: usize,
+    /// Ops inside a logged batch that didn't apply (the rest of the batch did).
+    pub skipped_batch_ops: usize,
+    /// Log records after a damaged one, which ends the replay as it does in LightCraft: none of them is applied.
+    pub records_after_damage: usize,
+    /// What the library needed put right to hold together once read (a stack member gone, a folder loop…).
+    pub repaired: usize,
+}
+
+impl LegacyReport {
+    /// Whether anything was left out or put right: what the user is told about.
+    pub fn any_loss(&self) -> bool {
+        let clean = LegacyReport { version: self.version, photos: self.photos, replayed: self.replayed, ..Default::default() };
+        *self != clean
+    }
 }
 
 /// Whether the library folder `dir` is a LightCraft library. Reads only the start of its snapshot.
@@ -91,7 +118,11 @@ pub fn load(path: &Path) -> Result<(Catalog, LegacyReport)> {
     if let Some(log) = log {
         replay(&mut cat, &log, seq, &mut report);
     }
-    cat.repair();
+    let repaired = cat.repair();
+    for r in &repaired {
+        log::warn!("LightCraft library: {r}");
+    }
+    report.repaired = repaired.len();
     cat.revision = 0;
     report.photos = cat.photos().count();
     Ok((cat, report))
@@ -114,17 +145,89 @@ fn catalog_of(mut body: Value, report: &mut LegacyReport) -> Result<Catalog> {
             }
         });
     }
-    match serde_json::from_value::<Catalog>(body.clone()) {
+    match Catalog::deserialize(&body) {
         Ok(c) => Ok(c),
         Err(e) => {
-            // the photos alone (an album, stack or list this app reads differently is left behind)
-            log::warn!("LightCraft library: {e}; importing its photos only");
-            let photos = body.get("photos").cloned().unwrap_or_else(|| Value::Object(Default::default()));
-            let next = body.get("next_photo").cloned().unwrap_or(Value::from(0));
-            let only = serde_json::json!({"photos": photos, "albums": {}, "next_photo": next, "next_album": 0});
-            serde_json::from_value::<Catalog>(only).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))
+            // something in it this app reads differently: each list is read again on its own, and each entry of a
+            // list that fails, so what can't be read costs only itself (and is counted in the report)
+            log::warn!("LightCraft library: {e}; reading it piece by piece");
+            by_piece(body, report)
         }
     }
+}
+
+/// The counter of [`LegacyReport`] that counts the unreadable entries of the catalog's list `section`.
+fn counter<'a>(report: &'a mut LegacyReport, section: &str) -> &'a mut usize {
+    match section {
+        "albums" => &mut report.albums_unreadable,
+        "stacks" => &mut report.stacks_unreadable,
+        "keyword_list" => &mut report.keywords_unreadable,
+        "folder_records" => &mut report.folders_unreadable,
+        _ => &mut report.other_unreadable,
+    }
+}
+
+/// A catalog holding only `section` (and the photos' counters, which every catalog needs), as far as it reads.
+fn reads_alone(section: &str, value: &Value) -> bool {
+    let mut one = serde_json::Map::new();
+    for key in ["photos", "albums"] {
+        one.insert(key.into(), Value::Object(Default::default()));
+    }
+    for key in ["next_photo", "next_album"] {
+        one.insert(key.into(), Value::from(0));
+    }
+    one.insert(section.into(), value.clone());
+    Catalog::deserialize(Value::Object(one)).is_ok()
+}
+
+/// The snapshot's catalog when it doesn't read whole: its photos (already converted one by one), then every other
+/// list on its own, keeping the entries that read.
+fn by_piece(body: Value, report: &mut LegacyReport) -> Result<Catalog> {
+    let Value::Object(body) = body else { return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: no catalog"))) };
+    let mut kept = serde_json::Map::new();
+    for key in ["photos", "next_photo", "next_album", "next_stack"] {
+        if let Some(v) = body.get(key) {
+            kept.insert(key.into(), v.clone());
+        }
+    }
+    kept.entry("next_photo").or_insert(Value::from(0));
+    kept.entry("next_album").or_insert(Value::from(0));
+    kept.insert("albums".into(), Value::Object(Default::default()));
+    for (section, value) in body {
+        if matches!(section.as_str(), "photos" | "next_photo" | "next_album" | "next_stack") {
+            continue;
+        }
+        if reads_alone(&section, &value) {
+            kept.insert(section, value);
+            continue;
+        }
+        let good = match value {
+            Value::Object(items) => {
+                let mut good = serde_json::Map::new();
+                for (k, v) in items {
+                    let one = Value::Object(std::iter::once((k.clone(), v.clone())).collect());
+                    if reads_alone(&section, &one) {
+                        good.insert(k, v);
+                    } else {
+                        *counter(report, &section) += 1;
+                    }
+                }
+                Value::Object(good)
+            }
+            Value::Array(items) => {
+                let (good, bad): (Vec<Value>, Vec<Value>) = items.into_iter().partition(|v| reads_alone(&section, &Value::Array(vec![v.clone()])));
+                *counter(report, &section) += bad.len();
+                Value::Array(good)
+            }
+            // a list that isn't a list or a map at all: left out whole, counted once
+            _ => {
+                *counter(report, &section) += 1;
+                continue;
+            }
+        };
+        kept.insert(section, good);
+    }
+    Catalog::deserialize(Value::Object(kept)).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))
 }
 
 /// One photo record converted, or `None` when even its identity can't be read.
@@ -188,6 +291,7 @@ fn replay(cat: &mut Catalog, log: &[u8], seq: u64, report: &mut LegacyReport) {
             // a torn last record is dropped; damage earlier stops the replay
             report.skipped_records += 1;
             if i < last {
+                report.records_after_damage += last - i;
                 break;
             }
             continue;
@@ -236,7 +340,11 @@ fn apply(cat: &mut Catalog, op: Value, depth: usize, report: &mut LegacyReport) 
             let ops = op.get("ops").and_then(Value::as_array).cloned().unwrap_or_default();
             let mut any = false;
             for o in ops {
-                any |= apply(cat, o, depth + 1, report);
+                if apply(cat, o, depth + 1, report) {
+                    any = true;
+                } else {
+                    report.skipped_batch_ops += 1;
+                }
             }
             any
         }
@@ -445,5 +553,137 @@ mod tests {
         assert!(lightcraft::load(&dir).is_err(), "a snapshot without a catalog");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    /// A LightCraft library made from this app's own catalog (its records are the same shape): two photos, two
+    /// collections (one smart), a stack, a listed keyword, a folder record, a label name and a saved location. `edit`
+    /// changes the snapshot's catalog JSON before it is written.
+    fn write_rich_library(dir: &Path, edit: impl FnOnce(&mut Value)) {
+        use crate::{Album, AlbumId, Catalog, Filter, Op, Photo, Source, Stack};
+        let mut c = Catalog::new();
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let id = c.alloc_photo_id();
+            let p = Photo::new(id, Source::File { path: format!("D:/Shoots/{i}.jpg") }, &format!("{i}.jpg"), "JPEG", 60, 40, "2026-10-03T10:00:00Z");
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            ids.push(id);
+        }
+        let (a, b) = (c.alloc_album_id(), c.alloc_album_id());
+        c.apply(Op::AddAlbum { album: Album { photos: ids.clone(), ..Album::new(a, "Ceremony") } }).unwrap();
+        c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(Filter { rating: 3, ..Default::default() })), ..Album::new(b, "Smart") } })
+            .unwrap();
+        let s = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: s, photos: vec![ids[0], ids[1]], collapsed: false } }).unwrap();
+        c.apply(Op::SetKeyword { path: "Travel|Italy".into(), info: Some(Default::default()) }).unwrap();
+        c.apply(c.folder_label_op("D:/Shoots", Some(ColorLabel::Red))).unwrap();
+        let _ = AlbumId(0);
+        let mut catalog: Value = serde_json::from_str(&c.to_snapshot()).unwrap();
+        edit(&mut catalog);
+        std::fs::write(dir.join("catalog.snap"), snapshot(10, &catalog)).unwrap();
+    }
+
+    /// One smart collection with a filter field this app lacks used to make the whole catalog unreadable, and the import
+    /// kept the photos only: every collection, stack, keyword and folder record was gone, and nothing said so. Each
+    /// entry is read on its own now, and the ones that can't be are counted.
+    #[test]
+    fn one_unreadable_collection_costs_only_itself_and_is_counted() {
+        let dir = temp("piece");
+        write_rich_library(&dir, |c| {
+            c["albums"]["9"] = json!({"id": 9, "name": "Odd", "parent": null, "folder": false, "photos": [], "cover": null,
+                                      "smart": {"rating": 3, "aFieldThisBuildLacks": true}});
+            c["next_album"] = json!(10);
+        });
+        let (cat, report) = lightcraft::load(&dir).unwrap();
+        assert_eq!(cat.photos().count(), 3);
+        let names: Vec<String> = cat.albums().map(|a| a.name.clone()).collect();
+        assert_eq!(names, ["Ceremony", "Smart"], "the readable collections come in");
+        assert_eq!(cat.stacks().count(), 1, "the stack comes in");
+        assert!(cat.keyword_info("travel|italy").is_some(), "the keyword list comes in");
+        assert_eq!(cat.folder_record("D:/Shoots").map(|r| r.label), Some(Some(ColorLabel::Red)), "the folder record comes in");
+        assert_eq!(report.albums_unreadable, 1, "{report:?}");
+        assert!(report.any_loss());
+        assert_eq!(
+            (report.stacks_unreadable, report.keywords_unreadable, report.folders_unreadable, report.other_unreadable),
+            (0, 0, 0, 0),
+            "{report:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every list is read on its own and each entry of it: the unreadable entries are counted by what they are.
+    #[test]
+    fn every_kind_of_unreadable_entry_is_counted_and_the_rest_comes_in() {
+        let dir = temp("kinds");
+        write_rich_library(&dir, |c| {
+            c["stacks"]["7"] = json!({"id": "seven", "photos": []});
+            c["keyword_list"]["bad"] = json!({"path": 5});
+            c["folder_records"]["D:/Bad"] = json!({"label": "ultraviolet"});
+            c["label_names"]["red"] = json!(12);
+            c["saved_locations"]["x"] = json!("not a location");
+            // an album whose folder is the unreadable one comes in at the top level (repaired, and said so)
+            c["albums"]["8"] = json!({"id": 8, "name": 5, "folder": true});
+            c["albums"]["9"] = json!({"id": 9, "name": "Inside", "parent": 8, "folder": false, "photos": [1], "cover": null});
+            c["next_album"] = json!(10);
+        });
+        let (cat, report) = lightcraft::load(&dir).unwrap();
+        assert_eq!(cat.stacks().count(), 1);
+        assert!(cat.keyword_info("travel|italy").is_some());
+        assert!(cat.folder_record("D:/Shoots").is_some());
+        assert_eq!(cat.albums().find(|a| a.name == "Inside").map(|a| a.parent), Some(None), "moved to the top level");
+        assert_eq!(report.stacks_unreadable, 1, "{report:?}");
+        assert_eq!(report.keywords_unreadable, 1, "{report:?}");
+        assert_eq!(report.folders_unreadable, 1, "{report:?}");
+        assert_eq!(report.other_unreadable, 2, "{report:?}");
+        assert_eq!(report.albums_unreadable, 1, "{report:?}");
+        assert_eq!(report.repaired, 1, "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A batch in the log whose ops partly fail, and records after a damaged one, are counted.
+    #[test]
+    fn log_records_that_do_not_apply_are_counted() {
+        let dir = temp("log");
+        write_rich_library(&dir, |_| {});
+        let log = [
+            record(7, &json!({"op": "batch", "ops": [{"op": "setRating", "id": 1, "rating": 2}, {"op": "setRating", "id": 99, "rating": 2}]})),
+            record(8, &json!({"op": "setRating", "id": 2, "rating": 1})),
+        ]
+        .concat();
+        std::fs::write(
+            dir.join("catalog.log"),
+            format!(
+                "{log}garbage\n{}{}",
+                record(10, &json!({"op": "setRating", "id": 3, "rating": 1})),
+                record(11, &json!({"op": "setRating", "id": 3, "rating": 2}))
+            ),
+        )
+        .unwrap();
+        let (cat, report) = lightcraft::load(&dir).unwrap();
+        assert_eq!(cat.photo(PhotoId(1)).unwrap().rating, 2, "the part of the batch that applied");
+        assert_eq!(report.skipped_batch_ops, 1, "{report:?}");
+        assert_eq!(report.replayed, 2, "{report:?}");
+        assert_eq!(report.records_after_damage, 2, "{report:?}");
+        assert_eq!(cat.photo(PhotoId(3)).unwrap().rating, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The report goes along with the catalog to the plan, for whoever shows it.
+    #[test]
+    fn the_import_plan_carries_what_reading_left_out() {
+        let dir = temp("plan");
+        write_rich_library(&dir, |c| {
+            c["albums"]["9"] = json!({"id": 9, "name": "Odd", "smart": {"aFieldThisBuildLacks": true}});
+            c["next_album"] = json!(10);
+        });
+        let (other, report) = transfer::load_readonly_with_report(&dir).unwrap();
+        let plan = transfer::plan_import(&crate::Catalog::new(), &other).with_legacy(report);
+        assert_eq!(plan.legacy.as_ref().map(|r| r.albums_unreadable), Some(1));
+        assert_eq!(plan.new_albums.len(), 2);
+        // a catalog of this app's own kind has no such report
+        let own = temp("own");
+        let entry = crate::library::create(&own, "c").unwrap();
+        assert!(transfer::load_readonly_with_report(&entry).unwrap().1.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&own);
     }
 }
