@@ -344,21 +344,51 @@ mod v4 {
         assert!(again.repair().is_empty());
     }
 
-    /// A sound store is opened as it is: nothing is reported, and the first save finds nothing changed to write (the
-    /// repair marks no record as changed unless it changed something).
+    /// Every record of `table` as it is on disk now.
+    fn dump(dir: &Path, table: redb::TableDefinition<u64, &[u8]>) -> Vec<(u64, String)> {
+        use redb::{ReadableDatabase, ReadableTable};
+        let db = redb::Database::open(dir.join(DB_FILE)).unwrap();
+        let r = db.begin_read().unwrap();
+        let t = r.open_table(table).unwrap();
+        t.iter().unwrap().map(|e| e.unwrap()).map(|(k, v)| (k.value(), String::from_utf8_lossy(v.value()).into_owned())).collect()
+    }
+
+    /// A sound store is opened as it is: nothing is reported, and the first save writes no photo and changes no
+    /// collection or stack record (the checkpoint's own counts cover photos only, so the tables are compared). The
+    /// library has nested folders, a smart collection and two stacks, which a repair that rewrote one would show in.
     #[test]
     fn a_sound_v4_store_opens_with_nothing_to_write() {
+        const COLLECTIONS: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("collections");
+        const STACKS: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("stacks");
         let s = Scratch::new("v4sound");
         {
             let (mut j, mut c, _) = open(s.path());
             fill(&mut j, &mut c, 12);
+            let ids: Vec<PhotoId> = c.photos().map(|p| p.id).collect();
+            let (top, inner, leaf, smart, stack) =
+                (c.alloc_album_id(), c.alloc_album_id(), c.alloc_album_id(), c.alloc_album_id(), c.alloc_stack_id());
+            let folder = |id: AlbumId, parent: Option<AlbumId>| Album { folder: true, parent, ..Album::new(id, format!("F{}", id.0)) };
+            for album in [
+                folder(top, None),
+                folder(inner, Some(top)),
+                Album { parent: Some(inner), photos: ids[..2].to_vec(), ..Album::new(leaf, "Leaf") },
+                Album { smart: Some(Box::new(Filter { rating: 2, ..Default::default() })), ..Album::new(smart, "Smart") },
+            ] {
+                c.apply(Op::AddAlbum { album }).unwrap();
+            }
+            c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[6], ids[7]], collapsed: false } }).unwrap();
             j.snapshot(&c).unwrap();
         }
+        let (collections, stacks) = (dump(s.path(), COLLECTIONS), dump(s.path(), STACKS));
+        assert!(collections.len() >= 5 && stacks.len() == 2, "setup: the library has what the test needs");
         let (mut j, c, report) = open(s.path());
-        assert!(report.repaired.is_empty(), "{:?}", report.repaired);
+        assert!(report.repaired.is_empty() && !report.repair_partial, "{:?}", report.repaired);
         j.snapshot(&c).unwrap();
         let wrote = j.db().unwrap().last_checkpoint();
         assert_eq!((wrote.photos_written, wrote.photos_removed, wrote.settings_written), (0, 0, 0));
+        drop(j);
+        assert_eq!(dump(s.path(), COLLECTIONS), collections, "no collection record changed");
+        assert_eq!(dump(s.path(), STACKS), stacks, "no stack record changed");
     }
 
     /// A catalog read for Import from Another Catalog is made to hold together as well (a photo in two stacks would fail
