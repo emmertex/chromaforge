@@ -330,7 +330,6 @@ mod tests {
             json!({"presetIds": [""]}),
             json!({"presetIds": ["No Such Preset"], "ids": [id]}),
             json!({"presetIds": ["Small", "small"], "ids": [id]}),
-            json!({"presetIds": vec!["Small"; MAX_PRESETS + 1], "ids": [id]}),
             json!({"presetIds": ["Small"], "ids": [u64::MAX]}),
             json!({"presetIds": ["Small"], "ids": [-1]}),
             json!({"presetIds": ["Small"], "ids": "x"}),
@@ -344,6 +343,33 @@ mod tests {
         s.execute("export.savePreset", &json!({"name": "Nowhere", "params": {"format": "jpeg", "longEdge": 32}})).unwrap();
         let err = s.execute("export.runPresets", &json!({"presetIds": ["Nowhere"], "ids": [id]})).unwrap_err().to_string();
         assert!(err.contains("dir"), "{err}");
+    }
+
+    /// The cap is on the number of presets (FX-242): 33 distinct ones are refused, naming the cap, before anything is
+    /// written; 32 are accepted, and so is one fewer. (33 copies of one name are refused too, but by the duplicate
+    /// check, which says nothing of the cap.)
+    #[test]
+    fn at_most_the_cap_of_distinct_presets_are_accepted() {
+        assert_eq!(MAX_PRESETS, 32, "the manual and this test name the number");
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-cap");
+        let mut s = Session::with_demo();
+        let names: Vec<String> = (1..=MAX_PRESETS + 1).map(|i| format!("Preset {i:02}")).collect();
+        for n in &names {
+            let d = dir.join(n);
+            s.execute("export.savePreset", &json!({"name": n, "params": {"format": "jpeg", "longEdge": 32, "dir": d.to_string_lossy()}})).unwrap();
+        }
+        let id = s.visible_cloned()[0].0;
+        let mut try_with = |count: usize| prepare(&mut s, &json!({"presetIds": &names[..count], "ids": [id]})).map(|p| p.recipes.len());
+        for count in [MAX_PRESETS - 1, MAX_PRESETS] {
+            assert_eq!(try_with(count), Ok(count), "{count} presets");
+        }
+        let err = try_with(MAX_PRESETS + 1).expect_err("one past the cap is refused");
+        assert!(err.contains("33 presets") && err.contains("at most 32"), "{err}");
+        assert!(!dir.join(&names[0]).exists(), "nothing written for a refused run");
+        // the cap counts the names given and is checked before the duplicate check: a long list of one name is a
+        // list over the cap
+        let twice = prepare(&mut s, &json!({"presetIds": vec![names[0].as_str(); MAX_PRESETS + 1], "ids": [id]})).err().unwrap();
+        assert!(twice.contains("at most 32"), "the cap is checked first: {twice}");
     }
 
     #[test]
