@@ -417,7 +417,11 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
         Some("skip") => {
             o.insert("conflict".into(), json!("skip"));
         }
-        Some("rename" | "ask") | None => {}
+        // Lightroom's "Rename" is our Add number; "Ask what to do" has no counterpart (we never stop an export to ask)
+        Some("rename") | None => {}
+        Some("ask") => unmapped.push(
+            "existing files `ask` (Lightroom's \"Ask what to do\" has no counterpart here: the preset adds a number to a name that exists, set If file exists in the Export dialog for Overwrite or Skip)".into(),
+        ),
         Some(other) => unmapped.push(format!("existing files `{other}`")),
     }
     // ---- file naming

@@ -931,3 +931,38 @@ fn a_lightroom_start_number_is_taken_across_the_accepted_range() {
     assert_eq!(start("Past"), 1, "past the range: the default start");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Parse the `value` table of a Lightroom export preset written as `body` (a list of `key = value` entries).
+fn lr_value(body: &str) -> crate::preset_import::Lua {
+    crate::preset_import::parse_lua(&format!("s = {{ value = {{ {body} }} }}")).unwrap().get("value").unwrap().clone()
+}
+
+/// The four values Lightroom writes for "If file exists", under its own key `collisionHandling`: "Rename" is our Add
+/// number, so it says nothing; "Ask what to do" has no counterpart (an export never stops to ask), so the report names
+/// it and what the preset does instead; Overwrite and Skip map and say nothing.
+#[test]
+fn lightroom_existing_files_setting_ask_is_reported_and_the_others_are_not() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    let read = |v: &str| lr_export_params(&lr_value(&format!(r#"format = "JPEG", collisionHandling = "{v}""#)));
+    let (p, unmapped) = read("ask");
+    assert!(p.get("conflict").is_none(), "{p:?}");
+    assert_eq!(unmapped.len(), 1, "{unmapped:?}");
+    assert!(unmapped[0].contains("Ask what to do") && unmapped[0].contains("adds a number"), "{unmapped:?}");
+    let (p, unmapped) = read("rename");
+    assert!(p.get("conflict").is_none() && unmapped.is_empty(), "{p:?} {unmapped:?}");
+    let (p, unmapped) = read("overwrite");
+    assert_eq!((p.get("conflict").and_then(Value::as_str), unmapped.is_empty()), (Some("overwrite"), true), "{unmapped:?}");
+    let (p, unmapped) = read("skip");
+    assert_eq!((p.get("conflict").and_then(Value::as_str), unmapped.is_empty()), (Some("skip"), true), "{unmapped:?}");
+    // a value Lightroom does not write is still named, as before
+    let (_, unmapped) = read("mystery");
+    assert!(unmapped.iter().any(|u| u.contains("mystery")), "{unmapped:?}");
+    // the report reaches the import result and the stored preset
+    let dir = temp_dir("export-lr-ask");
+    let text = lr_export("/tmp/x").replace("export_collisionHandling = \"rename\"", "export_collisionHandling = \"ask\"");
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [write(&dir.join("Ask.lrtemplate"), &text)]})).unwrap();
+    assert!(r["imported"][0]["unmapped"].to_string().contains("Ask what to do"), "{r}");
+    assert!(s.export_presets[0].unmapped.iter().any(|u| u.contains("Ask what to do")), "{:?}", s.export_presets[0].unmapped);
+    let _ = std::fs::remove_dir_all(&dir);
+}
