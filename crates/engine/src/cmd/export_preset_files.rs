@@ -476,7 +476,15 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
         Some("none") => {
             o.insert("metadata".into(), json!("none"));
         }
-        Some(other) => unmapped.push(format!("metadata `{other}`")),
+        // an option this table doesn't know fails closed: nothing is embedded, and the report says so (FX-184)
+        Some(other) => {
+            o.insert("metadata".into(), json!("none"));
+            unmapped.push(format!("metadata `{other}` (not known: no metadata is embedded; choose a setting in the Export dialog)"));
+        }
+        None if lget(v, "embeddedMetadataOption").is_some() => {
+            o.insert("metadata".into(), json!("none"));
+            unmapped.push("metadata (not readable: no metadata is embedded; choose a setting in the Export dialog)".into());
+        }
         None => {}
     }
     if lbool(v, "minimizeEmbeddedMetadata") == Some(true)
@@ -484,8 +492,16 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
     {
         o.insert("metadata".into(), json!("copyright"));
     }
-    if let Some(b) = lbool(v, "removeLocationMetadata") {
-        o.insert("removeLocation".into(), json!(b));
+    match lbool(v, "removeLocationMetadata") {
+        Some(b) => {
+            o.insert("removeLocation".into(), json!(b));
+        }
+        // stated but not readable as on or off: location is removed, and the report says so (FX-184)
+        None if lget(v, "removeLocationMetadata").is_some() => {
+            o.insert("removeLocation".into(), json!(true));
+            unmapped.push("remove location info (not readable as on or off: location is removed)".into());
+        }
+        None => {}
     }
     // ---- what the app can't do (reported when it is on)
     if lbool(v, "useWatermark") == Some(true) {
@@ -511,6 +527,10 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
             o.insert("removePersonInfo".into(), json!(true));
         }
         Some(false) => unmapped.push("person info (face regions are never written)".into()),
+        None if lget(v, "removeFaceMetadata").is_some() => {
+            o.insert("removePersonInfo".into(), json!(true));
+            unmapped.push("remove person info (not readable as on or off: person info is removed)".into());
+        }
         None => {}
     }
     if lbool(v, "includeVideoFiles") == Some(false) || lstr(v, "export_videoFileHandling").is_some_and(|s| s.eq_ignore_ascii_case("exclude")) {

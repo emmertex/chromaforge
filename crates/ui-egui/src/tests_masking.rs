@@ -942,7 +942,12 @@ fn double_click_in_crop_box_applies_the_crop() {
 
 #[test]
 fn option_digit_toggles_keyword_from_set() {
-    let mut h = detail("panel.keywords");
+    // Keywording (and its keyword-set buttons) is the Library module's panel
+    let mut h = library_loupe();
+    exec(&mut h, "panel.keywords", json!({}));
+    // ⌘K left the cursor in the Add keyword box: click the photo so ⌥1 reaches the keyword set
+    let c = h.app.image_rect.expect("image on screen").center();
+    assert_eq!(h.request("ui.click", json!({"x": c.x, "y": c.y}), T)["ok"], true);
     exec(&mut h, "photo.setMeta", json!({"addKeywords": ["alpha"]}));
     exec(&mut h, "photo.setMeta", json!({"removeKeywords": ["alpha"]}));
     let has = |h: &Headless| develop_photo_keywords(h).iter().any(|k| k == "alpha");

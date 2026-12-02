@@ -109,7 +109,7 @@ or the control port as giving it this too, and turn the control port on only whe
 
 | What you see | Why, and what to do |
 |---|---|
-| "<app> isn't allowed to control Photos…" | Permission refused (`-1743`). Turn on Photos under the app (or your terminal app) in System Settings ▸ Privacy & Security ▸ Automation, then try again. |
+| "Chromaforge isn't allowed to control Photos…" | Permission refused (`-1743`). Turn on Photos under the app (or your terminal app) in System Settings ▸ Privacy & Security ▸ Automation, then try again. |
 | "Apple Photos couldn't be found…" | Photos isn't installed or couldn't be opened (`-600`, `-10810`, `-10814`, or no `/System/Applications/Photos.app`). |
 | "The import was cancelled in Photos." | Someone pressed Cancel in a Photos dialog (`-128`). |
 | "More than one album at the top level of Photos is named …" | Several top-level albums have that name; nothing was added. Rename one in Photos, or use another name. |
@@ -125,13 +125,13 @@ new empty library first: hold ⌥ while opening Photos ▸ Create New).
 
 1. Package the app (ad-hoc signed unless `MACOS_SIGN_IDENTITY` is set): `packaging/macos/package.sh --arch
    arm64` (or `x64` on an Intel Mac). Check its entitlement: `codesign -d --entitlements -
-   target/macos-package/<app>.app` lists `com.apple.security.automation.apple-events`. With a Developer ID
+   target/macos-package/Chromaforge.app` lists `com.apple.security.automation.apple-events`. With a Developer ID
    build, also run the notarized DMG from `dist/release/`.
-2. Open it from the Finder, or with `open target/macos-package/<app>.app --args --demo` (not by running
+2. Open it from the Finder, or with `open target/macos-package/Chromaforge.app --args --demo` (not by running
    the binary in a terminal, which makes the terminal the app macOS asks about).
-3. Select three photos, choose File ▸ Export…, set a folder (e.g. `~/Pictures/<app> Exports`), tick **Add
+3. Select three photos, choose File ▸ Export…, set a folder (e.g. `~/Pictures/Chromaforge Exports`), tick **Add
    to Apple Photos**, type the album `Trip test "1"` and press OK.
-4. macOS asks whether **<app>** may control Photos, showing the usage text from `Info.plist`: allow it.
+4. macOS asks whether **Chromaforge** may control Photos, showing the usage text from `Info.plist`: allow it.
    Expected: the toast reads "Exported 3 of 3 photos · 3 added to Apple Photos album “Trip test "1"”",
    and a top-level album of that name holds the three images.
 5. Export the same photos again with the same settings. Expected: Photos asks about duplicates or imports them
@@ -147,7 +147,7 @@ new empty library first: hold ⌥ while opening Photos ▸ Create New).
 9. Hostile names: album `-e`, then `a\b`, and an export folder whose name contains `"` and `'`; a name with a
    line break through the CLI: `lcc-cli run --demo app.export dir=/tmp/lc-photos addToPhotos=true
    "photosAlbum=$(printf 'two\nlines')"`. Expected: albums named exactly so; nothing else happens.
-10. The window stays responsive: start the app with `open target/macos-package/<app>.app --args --demo
+10. The window stays responsive: start the app with `open target/macos-package/Chromaforge.app --args --demo
     --control 18999`, then send `{"method": "engine.execute", "params": {"command": "export.addToPhotos",
     "params": {"paths": ["/tmp/lc-photos/<file>.jpg"]}}}` to port 18999 (`docs/control-protocol.md`).
     Expected: an immediate `{"job": …, "running": true}`; the app keeps responding; a toast when Photos is done;

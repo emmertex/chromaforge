@@ -1,6 +1,6 @@
 # Русский интерфейс
 
-> `<PREFIX>`, `<cli>`, `<binary>`: [`brand.toml`](../brand.toml).
+> `CHROMAFORGE`, `chromaforge-cli`, `chromaforge`: [`brand.toml`](../brand.toml).
 
 Выберите **Правка → Язык → Русский** или **Настройки → Общие → Язык**. Выбор применяется сразу
 и сохраняется для следующего запуска (`language: "ru"` в `ui.json`).
@@ -24,5 +24,5 @@
 
 ```sh
 cargo test -p lcc-ui-egui i18n::tests -- --nocapture
-<PREFIX>_LANGUAGE=ru <cli> snapshot --demo -o russian.png --size 1600x1000
+CHROMAFORGE_LANGUAGE=ru chromaforge-cli snapshot --demo -o russian.png --size 1600x1000
 ```

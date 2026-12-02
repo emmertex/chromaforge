@@ -1,2 +1,2 @@
-# The last upstream commit reviewed for porting (`cargo xtask upstream-review`; docs/upstream-merge.md).
+# Historical since 2026-11-30: upstream is reference-only; the last commit reviewed for porting.
 77c0a6adfa7db6e4f79b80843c0c578e5f16dee1

@@ -132,6 +132,30 @@ if has appimage; then
   cp "$STAGE/usr/share/applications/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
   cp "$STAGE/usr/share/icons/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
   ln -s "$APP_ID.png" "$APPDIR/.DirIcon"
+  # Libraries winit opens at run time that a desktop may lack (the AppImage catalog's test system has no
+  # libxkbcommon-x11, and the window then fails to open). They go beside ONNX Runtime in usr/lib/<binary>/,
+  # which the executable's DT_RPATH names (apps/app/build.rs). libxcb, libX11 and the GL/Vulkan drivers are
+  # the host's, as in every AppImage (AppImage's excludelist). Ubuntu: libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1.
+  for soname in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+    lib=""
+    for dir in "/usr/lib/$ARCH-linux-gnu" "/lib/$ARCH-linux-gnu" /usr/lib64 /usr/lib; do
+      if [[ -e "$dir/$soname" ]]; then lib="$dir/$soname"; break; fi
+    done
+    if [[ -z "$lib" ]]; then
+      echo "error: $soname not found; the AppImage bundles it (Ubuntu: apt-get install libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1)" >&2
+      exit 1
+    fi
+    cp -L "$lib" "$APPDIR/usr/lib/$APP/$soname"
+  done
+  # Their licences (MIT/X11) ship beside them (NOTICE); Debian and Ubuntu keep them as copyright files.
+  for pkg in libxkbcommon0:libxkbcommon libxcb-xkb1:libxcb; do
+    copyright="/usr/share/doc/${pkg%%:*}/copyright"
+    if [[ -f "$copyright" ]]; then
+      cp "$copyright" "$APPDIR/usr/lib/$APP/LICENSE-${pkg#*:}.txt"
+    else
+      warn "$copyright not found; add the ${pkg#*:} licence beside the bundled library by hand"
+    fi
+  done
 
   TOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
   if [[ -z "$TOOL" ]]; then

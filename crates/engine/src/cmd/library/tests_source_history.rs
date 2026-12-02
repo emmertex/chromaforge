@@ -1,5 +1,5 @@
 //! Go Back / Go Forward through the sources `library.source` showed.
-use lcc_catalog::{AlbumId, Op, Photo, PhotoId, Source};
+use lcc_catalog::{AlbumId, MediaKind, Op, Photo, PhotoId, Source};
 use serde_json::json;
 
 use crate::{LibrarySource, Session};
@@ -21,6 +21,41 @@ fn can(s: &Session, id: &str) -> bool {
 
 fn show_album(s: &mut Session, id: u64) {
     s.execute("library.source", &json!({"kind": "album", "id": id})).unwrap();
+}
+
+#[test]
+fn memories_filter_previous_years_and_restore_the_chosen_day() {
+    let mut s = Session::new();
+    for (id, date) in [(1, "2023-11-30T12:00:00"), (2, "2025-11-30T12:00:00"), (3, "2026-11-30T12:00:00"), (4, "2025-11-29T12:00:00")] {
+        let mut p = Photo::new(PhotoId(id), Source::File { path: format!("/memories/{id}.jpg") }, "photo.jpg", "JPEG", 40, 30, "2026-11-30");
+        p.captured = Some(date.to_string());
+        if id == 2 {
+            p.kind = MediaKind::Video;
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    s.execute("library.memories", &json!({"day": "11-30"})).unwrap();
+    assert_eq!(s.source, LibrarySource::Memories);
+    assert_eq!(s.memories_day, "11-30");
+    assert_eq!(s.visible(), &[PhotoId(2), PhotoId(1)]);
+    assert_eq!(s.sort.group, lcc_catalog::GroupBy::Year);
+    assert!(s.execute("library.memories", &json!({"day": "02-30"})).is_err());
+    assert_eq!(s.memories_day, "11-30", "invalid dates must not change the source");
+    s.execute("library.memories", &json!({"day": "11-29"})).unwrap();
+    s.execute("library.sourceBack", &json!({})).unwrap();
+    assert_eq!(s.source, LibrarySource::Memories);
+    assert_eq!(s.memories_day, "11-30", "Go Back restores the month/day too");
+}
+
+#[test]
+fn undo_and_redo_restore_the_memories_date() {
+    let mut s = Session::new();
+    s.execute("library.memories", &json!({"day": "11-30"})).unwrap();
+    s.execute("library.memories", &json!({"day": "11-29"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.memories_day(), "11-30");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.memories_day(), "11-29");
 }
 
 #[test]

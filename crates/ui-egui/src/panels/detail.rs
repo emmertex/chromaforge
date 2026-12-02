@@ -1065,6 +1065,22 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let browsing = crate::import_tab::showing(app);
     let right = if fullscreen || browsing { RightPanel::None } else { app.ui.right };
     let crop_tool = right == RightPanel::Crop;
+    // Guided Upright armed from the Edit panel's Transform section (its Guided mode or its icon) draws over that
+    // panel, as it does over the Crop panel (issue #1684). The tool lasts as long as the section is drawn: a
+    // folded section, or a closed Modern card, puts it down rather than leaving a crosshair over the photo with
+    // no switch to click (`app.widgets` is the panel pass before, where the icon is registered). A clip has no
+    // Guided Upright.
+    let guided = right == RightPanel::Edit
+        && app.ui.tool == "guidedUpright"
+        && app.widgets.iter().any(|(w, _)| w == "icon:uprightGuidedTool")
+        && !crate::video_ui::photo_is_video(app, id);
+    if app.ui.tool == "guidedUpright" && right == RightPanel::Edit && !guided {
+        app.ui.tool.clear();
+        app.ui.selected_guide = None;
+        if matches!(app.gesture, Some(Gesture::Guide { .. } | Gesture::GuideEndpoint { .. })) {
+            app.gesture = None;
+        }
+    }
     let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, photo.embedded_lens.as_deref());
     let aspect = frame.aspect() as f32;
     let ppp = ui.ctx().pixels_per_point();
@@ -1116,8 +1132,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         .map(|tex| tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32);
     // Follow the texture only where it really differs (an unsupported raw's embedded JPEG with
     // another crop): a texture's whole-pixel size is a little off the exact aspect, and the crop
-    // tool's overlays need the frame's own geometry.
-    let display_aspect = visible_texture_aspect.filter(|a| !crop_tool && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
+    // tool's overlays (and the guides drawn over the Edit panel) need the frame's own geometry.
+    let display_aspect = visible_texture_aspect.filter(|a| !(crop_tool || guided) && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
     let resp = ui.interact(canvas, egui::Id::new("loupe"), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr("Photo"));
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
@@ -1932,12 +1948,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     }
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
-    if !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
+    if !guided && !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
         general_cursor(app, ui, &resp, img_rect, main_area);
     }
     if !navigating {
         match right {
             RightPanel::Crop => crop_overlay(app, ui, &resp, &map, &frame, &d, id),
+            // the Transform section's Guided Upright: the guides over the Edit panel, no crop box
+            RightPanel::Edit if guided => {
+                guided_tool(app, ui, &resp, &map, &frame, &d, id);
+            }
             RightPanel::Masking => mask_overlay(app, ui, &resp, &map, &d),
             RightPanel::Remove => {
                 remove_overlay(app, ui, &resp, &map, &d);
@@ -3615,13 +3635,7 @@ pub(crate) fn click_zoom_and_pan(app: &mut LccApp, resp: &egui::Response, img: R
 // ------------------------------------------------------------------------ crop
 
 fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, frame: &Frame, d: &DevelopSettings, id: PhotoId) {
-    // the selected guide belongs to this photo and to the Guided Upright tool, and to a guide
-    // that still exists (a Delete after the last one leaves the selection behind)
-    if app.ui.tool != "guidedUpright" || app.ui.selected_guide.is_some_and(|(photo, i)| photo != id.0 || i >= d.geometry.guides.len()) {
-        app.ui.selected_guide = None;
-    }
-    if app.ui.tool == "guidedUpright" {
-        guided_overlay(app, ui, resp, map, frame, d, id);
+    if guided_tool(app, ui, resp, map, frame, d, id) {
         return;
     }
     if app.ui.tool == "straighten" {
@@ -4013,6 +4027,20 @@ fn angle_readout(ui: &egui::Ui, at: Pos2, angle: f64, bounds: Rect) {
     register(ui.ctx(), "cropAngleReadout", rect);
 }
 
+/// Guided Upright while its tool is up, over the Crop panel or the Edit panel's Transform section
+/// (issue #1684); false with the tool down. The selected guide belongs to this photo and to a guide
+/// that still exists (a Delete after the last one leaves the selection behind).
+fn guided_tool(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, frame: &Frame, d: &DevelopSettings, id: PhotoId) -> bool {
+    if app.ui.selected_guide.is_some_and(|(photo, i)| photo != id.0 || i >= d.geometry.guides.len()) {
+        app.ui.selected_guide = None;
+    }
+    if app.ui.tool != "guidedUpright" {
+        return false;
+    }
+    guided_overlay(app, ui, resp, map, frame, d, id);
+    true
+}
+
 /// Guided Upright: draw up to four guides along lines that should be vertical or horizontal. Guides are
 /// stored in lens-corrected (pre-perspective) coordinates, so they stay attached to the image as it warps.
 fn guided_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, frame: &Frame, d: &DevelopSettings, id: PhotoId) {
@@ -4039,7 +4067,8 @@ fn guided_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         draw(sa, sb, selected == Some(i));
     }
     ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-    // double-click on the photo finishes the tool, as in the crop tool (same as Return / Done); issue #297
+    // double-click on the photo finishes the tool, as in the crop tool (same as Return / Done); issue #297.
+    // Over the Edit panel Done only puts the tool down (menus.rs `tool.done`)
     // A press starts a new guide right away (below), so the second click of a double-click has
     // already begun one: a guide that never left its press point is that click, not a drawn guide.
     let here = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())).map(|q| map.norm(q));
@@ -4977,7 +5006,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 app.ui.tool.clear();
             }
             if resp.drag_started() && d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).is_some() {
-                let _ = app.run("develop.beginInteraction", json!({"label": "Edit Mask"}));
+                let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
                 if let Some(original_shape) = current_shape(app, mid, ci)
                     .or_else(|| d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).map(|c| c.shape.clone()))
                 {
@@ -5162,7 +5191,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 let _ = app.run("mask.select", json!({"id": mask}));
             }
             app.ui.active_mask_component = Some(comp);
-            let _ = app.run("develop.beginInteraction", json!({"label": "Edit Mask"}));
+            let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
             // (read after it begins: an old mask is on the photo from then on, in its coordinates)
             if let Some(original_shape) = current_shape(app, mask, comp)
                 .or_else(|| d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).map(|c| c.shape.clone()))
@@ -5421,7 +5450,7 @@ fn mask_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSe
         if app.session.active_mask != Some(mid) {
             let _ = app.run("mask.select", json!({"id": mid}));
         }
-        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Mask"}));
+        let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
         // (read after it begins: an old mask is on the photo from then on, in its coordinates)
         let (shape, map) = match (current_shape(app, mid, ci), current_on_photo(app, mid)) {
             (Some(s), Some(on)) => (s, map.for_mask(on)),
@@ -6768,8 +6797,9 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 }
                 // in the Map module photos are dragged from the strip onto the map to geotag them
                 let map = app.ui.module == crate::module::ModuleId::Map;
-                // in a regular album they are dragged along the strip to put them in Custom Order
-                let reorder = !map && super::grid::custom_order_album(app).is_some();
+                // in a regular album, or in a folder of the Folders panel shown on its own, they are dragged along
+                // the strip to put them in Custom Order
+                let reorder = !map && super::grid::custom_order_source(app).is_some();
                 // cells drawn ahead of the scroll (off view, under the side panels) take no clicks or
                 // keyboard focus: Tab never lands on a thumbnail nobody can see
                 let sense = if !local.intersects(vp) {

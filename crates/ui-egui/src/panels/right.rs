@@ -2,6 +2,7 @@
 //! Keywords, Versions, Activity.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use lcc_catalog::PhotoId;
 use serde_json::json;
@@ -1062,7 +1063,7 @@ pub(crate) fn tool_overlay_options(app: &mut LccApp, ui: &mut egui::Ui) {
             .on_hover_text(crate::i18n::tr("When pins show on the photo (Shift+H cycles)"));
         egui::Popup::menu(&r).show(|ui| {
             for m in ToolOverlay::ALL {
-                let item = ui.selectable_label(m == current, crate::i18n::tr(m.label()));
+                let item = ui.pick_label(m == current, crate::i18n::tr(m.label()));
                 register(ui.ctx(), format!("toolOverlay:{}", m.name()), item.rect);
                 if item.clicked() {
                     let _ = app.run("view.toolOverlay", json!({"mode": m.name()}));
@@ -1152,6 +1153,34 @@ fn red_eye(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
     });
+}
+
+/// `panel.keywords` (⌘K): put the cursor in the Keywording panel's Add keyword box, as Lightroom
+/// Classic's ⌘K does. Keywording is the Library module's panel, so this does nothing elsewhere.
+/// Where the box isn't on screen yet (both sides hidden by `Tab`, the right side folded away, a
+/// different docked panel standing alone, the section folded) the right side and the Keywords panel
+/// are brought back first. The column's layout is otherwise left as it is: the pinned histogram and
+/// the other panels stay put; the command no longer toggles the side panel on and off.
+pub fn focus_add_keyword(app: &mut LccApp, ctx: &egui::Context) {
+    if app.ui.module != crate::module::ModuleId::Library {
+        return;
+    }
+    // a docked panel other than Keywords standing alone: switch it to Keywords
+    if !matches!(app.ui.right, RightPanel::None | RightPanel::Keywords) {
+        app.ui.right = RightPanel::Keywords;
+    }
+    // bring the right side back (Tab, the top bar's button, or a tool may have hidden it)
+    if !app.ui.right_edge || app.ui.right_collapsed {
+        app.ui.right_edge = true;
+        app.ui.right_collapsed = false;
+    }
+    app.ui.hidden_panels.retain(|h| h.right_panel() != Some(RightPanel::Keywords));
+    // the box is drawn by keywording(); unfold it in whichever view is showing (a no-op in the other)
+    crate::panels::classic::set_open(app, crate::module::PanelId::Keywording, true);
+    if app.ui.section_folded("keywording") {
+        app.ui.toggle_folded("keywording");
+    }
+    ctx.memory_mut(|m| m.request_focus(crate::text_field::id("field:keyword")));
 }
 
 fn keywords(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
@@ -1417,7 +1446,7 @@ fn keyword_set(app: &mut LccApp, ui: &mut egui::Ui) {
             .show_ui(ui, |ui| {
                 for set in sets.field("sets").as_array().into_iter().flatten() {
                     let name = set["name"].as_str().unwrap_or_default();
-                    if ui.selectable_label(name == current, crate::i18n::builtin_label(name, name == lcc_engine::cmd::keywords::RECENT)).clicked() {
+                    if ui.pick_label(name == current, crate::i18n::builtin_label(name, name == lcc_engine::cmd::keywords::RECENT)).clicked() {
                         let _ = app.run("keyword.useSet", json!({"name": name}));
                     }
                 }

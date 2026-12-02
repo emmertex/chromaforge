@@ -573,3 +573,52 @@ fn free_names_give_what_free_name_gives() {
         taken.push(want);
     }
 }
+
+/// FX-184: the privacy options fail closed. A Lightroom preset's metadata option this table doesn't know (or can't
+/// read), or a "remove location" / "remove person info" that is neither on nor off, embeds nothing and removes, and
+/// the import report says what applies; before, the unknown option left everything embedded and an unreadable switch
+/// was dropped without a word. The lenient reader of stored presets and prefs does the same; absent keeps the default.
+#[test]
+fn unreadable_privacy_options_fail_closed() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    use crate::export::{ExportOptions, MetadataPolicy};
+    let lua = |body: &str| {
+        crate::preset_import::parse_lua(&format!("s = {{ value = {{ format = \"JPEG\", {body} }} }}")).unwrap().get("value").unwrap().clone()
+    };
+    for body in [r#"embeddedMetadataOption = "everythingNew""#, "embeddedMetadataOption = 3"] {
+        let (p, unmapped) = lr_export_params(&lua(body));
+        assert_eq!(p.get("metadata"), Some(&json!("none")), "{body}");
+        assert!(unmapped.iter().any(|u| u.starts_with("metadata") && u.contains("no metadata is embedded")), "{body}: {unmapped:?}");
+    }
+    let (p, unmapped) = lr_export_params(&lua(r#"embeddedMetadataOption = "copyrightOnly""#));
+    assert_eq!((p.get("metadata"), unmapped.iter().any(|u| u.starts_with("metadata"))), (Some(&json!("copyright")), false), "a known one maps");
+    let (p, _) = lr_export_params(&lua(""));
+    assert_eq!(p.get("metadata"), None, "absent: the default");
+    for (key, param) in [("removeLocationMetadata", "removeLocation"), ("removeFaceMetadata", "removePersonInfo")] {
+        let (p, unmapped) = lr_export_params(&lua(&format!(r#"{key} = "maybe""#)));
+        assert_eq!(p.get(param), Some(&json!(true)), "{key}");
+        assert!(unmapped.iter().any(|u| u.contains("not readable as on or off")), "{key}: {unmapped:?}");
+        let (p, _) = lr_export_params(&lua(&format!("{key} = true")));
+        assert_eq!(p.get(param), Some(&json!(true)), "{key}");
+        let (p, unmapped) = lr_export_params(&lua(""));
+        assert_eq!(p.get(param), None, "{key} absent");
+        assert!(!unmapped.iter().any(|u| u.contains("not readable")), "{unmapped:?}");
+    }
+    let (p, _) = lr_export_params(&lua("removeLocationMetadata = false"));
+    assert_eq!(p.get("removeLocation"), Some(&json!(false)));
+
+    // the lenient reader (stored presets, last export, dialog prefill)
+    let read = |v: serde_json::Value| ExportOptions::from_json(&v);
+    for bad in [json!("everythingNew"), json!(7), json!({"x": 1})] {
+        assert_eq!(read(json!({"metadata": bad})).metadata, MetadataPolicy::None, "{bad}");
+    }
+    assert_eq!(read(json!({"metadata": "copyright"})).metadata, MetadataPolicy::Copyright);
+    assert_eq!(read(json!({})).metadata, MetadataPolicy::All, "absent: the default");
+    assert_eq!(read(json!({"metadata": null})).metadata, MetadataPolicy::All, "null: the default");
+    for bad in [json!("yes"), json!(0), json!([])] {
+        let o = read(json!({"removeLocation": bad, "removePersonInfo": bad}));
+        assert!(o.remove_location && o.remove_person_info, "{bad}");
+    }
+    let o = read(json!({"removeLocation": false, "removePersonInfo": null}));
+    assert!(!o.remove_location && !o.remove_person_info);
+}

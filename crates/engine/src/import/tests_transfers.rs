@@ -70,6 +70,7 @@ fn transfer(src: &Path, dir: &Path, how: How, dng: bool) -> Transfer {
         dng,
         promote: None,
         family: (dir.to_string_lossy().to_lowercase(), name_family(&name)),
+        companion: None,
     }
 }
 

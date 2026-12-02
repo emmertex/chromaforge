@@ -144,6 +144,7 @@ fn plans(s: &Session, ids: &[PhotoId], into: &str) -> Vec<crate::rename::RenameP
                 to: name.clone(),
                 from_path: Some(from),
                 to_path: Some(host(&format!("{into}/{name}"))),
+                companion: None,
             }
         })
         .collect()

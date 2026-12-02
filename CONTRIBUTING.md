@@ -8,9 +8,10 @@ Questions/ideas: [the Discord](https://discord.gg/c3dfYATzsQ), [project channel]
 - [`docs/gaps.md`](docs/gaps.md) (impact-ranked; `B` = beta blocker), [`docs/parity-checklist.md`](docs/parity-checklist.md)
   (one row per feature/menu item/shortcut), or a GitHub issue.
 - **Check nobody has it:** claims live in issue comments; search open PRs for the issue number and checklist id.
-- **Check upstream:** upstream is no longer merged — each round is reviewed and ported by hand
-  ([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md)), landing as one fork PR. Search the log and open PRs
-  for the upstream issue/PR number before starting; the fix may be ported already or due to be.
+- **Upstream:** no code is taken, ever — no PRs, commits, patches or merges, whatever the licence. Use it for ideas
+  and observed behaviour, then rewrite; do not copy code or open intake PRs. Adopted code from other sources must
+  be GPL-3.0-compatible or Apache-2.0; MIT only as a complete, isolated module/library or plugin
+  ([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md)).
 
 ## Claim it
 
@@ -23,7 +24,8 @@ issue. A checklist row with no issue is named in the PR title instead.
   target `main` directly — batches of `staging` land there together, see [`docs/ci.md`](docs/ci.md); `staging`,
   `main` and `release` are permanent and never a PR's head). GitHub merges
   only up-to-date branches: when `staging` moves, merge it in, re-run the checks, push.
-- **Template** ([`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)); one change per PR.
+- **Template** ([`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)); a licence conversion uses
+  [`licence-conversion.md`](.github/PULL_REQUEST_TEMPLATE/licence-conversion.md). One change per PR.
 - **Title:** task/checklist id first, as commits do (`LR-IMP-FORMATS: …`), or `Issue #123: …`.
 - **Description:** `Fixes #123` (or `Part of #123`); what you changed and how you checked it (tests, app,
   screenshots for UI).
@@ -35,7 +37,7 @@ issue. A checklist row with no issue is named in the PR title instead.
 - **One task id per commit**, with the docs it moves (parity-checklist rows, gaps entry, ROADMAP/target-app-parity
   numbers) in the same commit.
 - **Manual:** a user-visible change (feature, menu item, setting, shortcut, default, platform, screenshot) updates the
-  matching page in `docs/manual-site/src/content/docs/` and/or `docs/manual/` in the same commit; see
+  matching page in `docs/manual-site/src/content/docs/` in the same commit; see
   [`docs/manual-site/AUTHORING.md`](docs/manual-site/AUTHORING.md). The PR says which pages, or "none".
 - **Release notes:** user-visible changes add `docs/whats-new/<date>-<slug>.md` (+ `docs/changelog/unreleased/…`);
   the READMEs there say how.
@@ -43,15 +45,12 @@ issue. A checklist row with no issue is named in the PR title instead.
   What may be read: [`AGENTS.md`](AGENTS.md) → third-party policy.
 - **Assets:** every image/icon/font gets an [`assets/ATTRIBUTION.md`](assets/ATTRIBUTION.md) entry in the same
   commit. New fonts go to [craft-fonts](https://github.com/storytold/craft-fonts), not here.
-- **Licence:** contributions are offered under the licence of the code you change — `MIT OR GPL-3.0-or-later`
-  (default; GPL-3.0-or-later share-alike welcome, [`LICENSE-GPL-3.0.txt`](LICENSE-GPL-3.0.txt)); `crates/segment` +
-  `crates/fetch` also offer Apache-2.0.
+- **Licence:** core contributions are offered under `GPL-3.0-or-later` only
+  ([`LICENSE-GPL-3.0.txt`](LICENSE-GPL-3.0.txt)). Adopted code must be GPL-3.0-compatible or Apache-2.0; MIT only as
+  a complete, isolated module/library or plugin. Adopted code keeps its original licence and `NOTICE` entry.
+  If you contributed your own code before 2026-11-30, you can convert it to `GPL-3.0-or-later`: see
+  [`docs/licence-conversion.md`](docs/licence-conversion.md).
 - CI is maintainer-run; a fork PR's result can come back hours after push.
-
-## Credits
-
-The About window credits everyone by GitHub username; add a real/display name via **your own** entry in
-`contributors/people.toml` ([`docs/contributors.md`](docs/contributors.md)). Only ever change your own entry.
 
 ## Working with an agent
 

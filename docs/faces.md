@@ -1,8 +1,5 @@
 # Faces
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 The app reads the face names other apps (Lightroom, digiKam…) write into your photos, shows them in the loupe
 (boxes you can switch off, resize and remove) and groups photos by person in the People view. This page is about the
 *models* that find and recognise faces by themselves.
@@ -73,12 +70,21 @@ one or more collections. Folder scope includes subfolders by default and can be 
 applies only to filesystem folders. Collection sets always include nested collections, and selecting multiple regular or
 smart collections unions their photos. Only photos already in the catalog are included, and folder membership follows
 each photo's current source path.
+In People ▸ Unknown, select faces (or right-click a face and select its look-alikes), then choose **Face Maintenance…**.
+In Suggested, click faces or right-click one to select its whole suggestion group. **Recognize Existing Faces** re-judges
+those faces against the current named gallery and embeds only selected boxes that need it; **Rebuild All Embeddings**
+rebuilds selected boxes. **Clear Selected Face Data** removes only their cached embeddings and suggestions, without
+changing names or decisions; background indexing may recreate the cache. Detection actions run on the entire photos
+containing the selection and may affect other faces.
+Reset remains a separate, explicitly confirmed catalog-wide operation. Continuous background indexing can also process
+other faces independently of the maintenance pass.
 
 The actions are:
 
 - **Detect and Recognize**: search unsearched photos that have no face regions, then embed existing and newly found
   boxes that do not yet have embeddings.
-- **Recognize Existing Faces**: embed existing face boxes that do not yet have an embedding; does not run the detector.
+- **Recognize Existing Faces**: embed existing face boxes that do not yet have an embedding. No faces are looked for and
+  none are added; the face model still runs, so each face is aligned by its landmarks as the background scan does.
 - **Scan New Items**: process only photos not yet marked as searched: detect faces where a photo has no face region and
   embed any existing face boxes that still need it. Already-searched photos are skipped.
 - **Rebuild All Embeddings** / **Rebuild Named Faces**: forget and recompute the selected model's embeddings for all
@@ -88,15 +94,17 @@ The actions are:
   regions, are preserved in either mode.
 
 A recognition model is needed for every scan action; reset does not require a model. Detection actions also need the face
-detector model. The progress is a cancellable activity task. `faces.scanStatus` reports the scoped pass,
+detector model, and every action that embeds faces uses it, when it is installed, to align them (without it they are cut
+by their boxes; see [How much the alignment matters](#how-much-the-alignment-matters)). The progress is a cancellable
+activity task. `faces.scanStatus` reports the scoped pass,
 `activity.cancel {id: taskId}` stops queued work, and `faces.pause` / `faces.resume` stop or restart new photos from being
 queued; photos already in flight are allowed to finish. The same saved pause setting controls the continuous face scan.
 A cancel may let a small number of already-running photos finish. The CLI and MCP use the
 same engine commands. For example:
 
 ```sh
-<cli> run --library DIR faces.maintain mode=detect folder=/Photos/Trip includeSubfolders=true
-<cli> run --library DIR faces.scanStatus
+chromaforge-cli run --library DIR faces.maintain mode=detect folder=/Photos/Trip includeSubfolders=true
+chromaforge-cli run --library DIR faces.scanStatus
 ```
 
 MCP clients can use `cmd_faces_maintain`, `cmd_faces_scanStatus`, `cmd_faces_reset`, or `command_run`.
@@ -173,8 +181,8 @@ vector per face. A bad entry is reported in Settings ▸ Faces and skipped; the 
 (Add a model file…) is recognised by its hash and gets the terms you wrote. Models you cannot or do not want to list can
 still be added by file; non-commercial models are never offered by the built-in list.
 
-The models folder is `<config>/models` (`%APPDATA%\<settings_dir>\models` on Windows, `~/Library/Application Support/<settings_dir>/models`
-on macOS, `~/.config/<settings_dir>/models` on Linux), or `$<PREFIX>_FACE_MODELS`. The desktop app, the CLI and the MCP
+The models folder is `<config>/models` (`%APPDATA%\Chromaforge\models` on Windows, `~/Library/Application Support/Chromaforge/models`
+on macOS, `~/.config/Chromaforge/models` on Linux), or `$CHROMAFORGE_FACE_MODELS`. The desktop app, the CLI and the MCP
 server share it.
 
 ## What is known about the models the app recognises
@@ -236,7 +244,7 @@ The CPU interpreter remains the reference. After a model loads, a background che
 the GPU for faces") runs a 1-probe output check against the CPU (`1e-3` relative tolerance in FP32, `1e-2` in FP16)
 and, when not yet cached for `(driver/adapter, program fingerprint, precision)` in the on-disk plan cache
 (`face-models/.gpu-cache/plan-*.bin`), benchmarks an 8-face batch against the CPU. Until the check succeeds, and
-whenever the GPU is switched off (`<PREFIX>_GPU=0`, `<PREFIX>_GPU_BACKEND=off`, the GPU preference, or **Settings ▸
+whenever the GPU is switched off (`CHROMAFORGE_GPU=0`, `CHROMAFORGE_GPU_BACKEND=off`, the GPU preference, or **Settings ▸
 Faces ▸ Face models device: CPU**), missing, wrong or slower, the model runs on the CPU. The first GPU error, or a
 result of the wrong size or with non-finite values, drops it for that model. Settings ▸ Faces shows which device and
 precision each model runs on (`faces.gpu`, with `card`: `second` or `editing`). When a multi-GPU card stops working,
@@ -333,7 +341,7 @@ suggest names for the ones you have not:
   Naming a face also makes it one of the faces the others are compared with, so the suggestions improve as you go.
 - Faces come from the names other apps wrote into your photos (read from XMP), from Library ▸ Detect Faces, or both. A face is
   aligned using the detector's five landmarks (eyes, nose, mouth corners) when it finds the same face, and cut out by its box
-  otherwise. Each face goes through the model twice, as it is and mirrored left to right, and the two results are averaged
+  otherwise, in every scan (the background one and Face Maintenance alike). Each face goes through the model twice, as it is and mirrored left to right, and the two results are averaged
   (issue #1920): the same person then matches more often. On 1,800 LFW pairs with AuraFace v1, at its match bar of 0.40,
   94.3 % of a person's pairs matched instead of 93.1 % (92.9 % instead of 89.3 % for faces 37 pixels wide, 82.4 % instead
   of 76.8 % at 24 pixels), and no pair of two different people matched either way. It doubles the time the model takes per
@@ -371,10 +379,10 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   when light (2 threads).
 - **Memory** limits the number of photos at once as much as the processor does: a photo in progress holds about 180 MB
   (peak memory grew by that much per extra worker), so at most half of the memory budget (a quarter of the RAM, at most
-  16 GiB, unless `<PREFIX>_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
+  16 GiB, unless `CHROMAFORGE_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
   smaller) is given to them: about four photos per 1.5 GiB of budget,
   whatever the core count. Eight at once was not much faster and needed about twice the memory (a 2.0 GB peak against
-  1.1 GB). `<PREFIX>_FACE_THREADS` replaces these limits with a number of your own. A couple more photos wait behind
+  1.1 GB). `CHROMAFORGE_FACE_THREADS` replaces these limits with a number of your own. A couple more photos wait behind
   the running ones, so a worker that finishes has its next photo at once.
 - **Earlier scan speed (a different runner).** A mixed raw and JPEG library of 184 photos (the raws read through their embedded previews, 73 photos searched
   for faces) took about 29 seconds on that machine at full pace: roughly 6 photos a second, so the first scan of 10,000 photos
@@ -392,10 +400,19 @@ does a person's page.
 **People** has three categories, picked in the row at the top of the view (each shows its count):
 
 - **Unknown**: every face nobody has named and no name is suggested for, as cropped pictures. With recognition running,
-  faces that look alike are next to each other (put in order by looking at every pair, for up to the first 1,500 embedded
-  faces). To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed),
+  faces that look alike appear under numbered **Unknown group** headings, each with a face count and a **Select group**
+  button. The current library filter is grouped in the background using all available embeddings. Faces without a displayed
+  match appear under **Other unknown faces**. To name a group: select it, then click any outliers to deselect them
+  (Shift-click selects a range, **Select all** takes every face listed),
   type a name in the bar that appears (people already named complete as you type), press Enter: all of them are named at
   once, as one undo step. Selecting names nothing.
+  Right-click a face and choose **Select look-alikes** to select its displayed group, then click any outliers to
+  deselect them before naming or ignoring. **Remove from similarity groups** keeps an outlier separate across sessions;
+  use **Restore automatic grouping** on that face or the Undo toast to reverse the decision. **Loose / Balanced / Strict** adjusts the grouping threshold relative to the
+  active recognition model by −0.10 / 0 / +0.10; it does not change recognition's suggestion threshold. Grouping is a
+  preview, not a permanent identity decision. The list displays up to 3,000 faces per page, but groups and group selection
+  include matching faces on other pages. Review all group members before naming or ignoring them. Grouping compares each
+  face with group representatives, not every possible pair; it is heuristic and can take time on a very large library.
 - **Suggested**: the faces recognition has matched to a person, each person's faces under their own name, so one person's
   suggestions are reviewed together. See [Suggested faces](#suggested-faces).
 - **Confirmed**: a card for each named person (their face, with the number of photos they are in on the picture).
@@ -404,6 +421,12 @@ The unnamed faces follow the sidebar: pick a year, a folder or an album and only
 (`faces.unnamed {scope: "filter"}`), as the person cards are. A person filter is left aside here. On a person's page the
 same goes for their faces and the **More** suggestions (`faces.person {scope: "filter"}`), so you can go through one year
 at a time; their faces anywhere still teach the match, and the face count in the header stays the whole library's.
+
+A person's page has a **sort picker** next to its title (kept across restarts, `person.sort` for scripts): **Import
+Order**, the order the photos came into the library; **Oldest First** and **Newest First**, by capture time (to see
+someone grow up or age; photos without a capture time come last either way); **Folder**, path and then file name; and
+**Largest Face**, the biggest close-up first, to pick a good portrait (`faces.person {sort}` orders the faces the same
+ways).
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and
@@ -497,6 +520,24 @@ shot), so check a model on your own photos before trusting it:
 (ignoring shots taken within a few seconds of it, which would make it too easy) and reports, for each threshold, how many
 suggestions it would make and how many were right.
 
+### How much the alignment matters
+
+Recognition models are trained on faces aligned to their landmarks, and some take a face cut by its box much worse than
+others. Measured with the app's own detector, crops and models on 3,360 public photographs (LFW) of 1,680 people, each
+face cut three ways, mirror averaging off, on the CPU. "Stray" pairs are pairs of two different people that pass the
+model's own bar, out of 5,641,440:
+
+| How the face was cut | SFace: a person's own pairs at 0.55 | SFace: stray pairs | AuraFace v1: a person's own pairs at 0.40 | AuraFace v1: stray pairs |
+| --- | ---: | ---: | ---: | ---: |
+| by the detector's landmarks | 91.5 % | 5 | 93.9 % | 146 |
+| by the detector's own box, 1.5× padded | 63.0 % | 77,472 | 91.0 % | 361 |
+| by a box 1.9× the detector's, 1.5× padded | 88.8 % | 2,847,334 | 72.1 % | 1,005,680 |
+
+The second row is what every scan that only embeds faces did from 26.48.1 to 26.48.2 (issue #1616: the detector was only
+attached when faces were looked for). The third is still what a region gets when no detection overlaps it by 0.3, which a
+box from another tool or one drawn by hand can easily be: such faces look alike to the model, so they match whoever else
+was cut that way, while a person's own aligned faces score low against them.
+
 ## Face pictures in the People view
 
 Each face on a person card, in Unnamed faces and on a person's page is a square around the face, about 1.7 times the
@@ -528,11 +569,19 @@ profiles, so an edit, another square or a new renderer makes a new picture, and 
 without reading the originals. Tile sizes are rounded up to a multiple of 16 px, so moving the thumbnail slider
 reuses the pictures of its step instead of rendering every face again.
 
+**Library ▸ Faces ▸ Build Face Thumbnails** (`faces.buildThumbnails`) renders a tile of every face in the library
+(the ignored ones aside) at one tile edge ahead of the scrolling that would otherwise build them one by one — on a
+library with hundreds of people, the slow part of People. `edge` is the size the tiles are asked for now (the app
+passes what the People view is showing; the CLI's default is 256); tiles in the cache already cost a lookup. It runs
+in the background on two lanes (a cancellable row in the activity stack), `wait: true` runs it where the call is,
+`status` reports the last run (`{active, done, total, built, failed, cancelled, edge}`) and `cancel` stops it;
+`lanes` 1..8 chooses how many build side by side with `wait`.
+
 ## Commands
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.maintain {mode?, scope?, ids?, folder?, folders?, album?, albums?, includeSubfolders?, minScore?, behavior?}`, `faces.scanStatus`, `faces.reset {confirmed: true}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?}` (a person's faces and the unnamed faces that look like them), `faces.unnamed {limit?, bySuggestion?, budgetMs?}` (every unnamed face, look-alikes together, with suggested names found across the whole library; `scan` says how far that comparison is), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step), `faces.confirmSuggestions {faces}` and `faces.rejectSuggestions {faces}` (the Suggested category's decisions: name the faces what is suggested for them now, one undo step; or keep them unknown and suggest that person no more), `faces.undoSuggestionDecision {faces}` (forget a decision, so the suggestion is back) and `faces.suggestionDecisions {photo?}` (what was decided, a page at a time), and `faces.evaluate`. `faces.unnamed {bySuggestion: true}` also answers `groups`: the suggested faces under the person suggested, the most faces first. Neither a confirmation nor a rejection writes to a photo's sidecar: a confirmation is a name on a face region (catalog only, undoable), a rejection is a line in `people.json`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.maintain {mode?, scope?, faces?, ids?, folder?, folders?, album?, albums?, includeSubfolders?, minScore?, behavior?}`, `faces.scanStatus`, `faces.reset {confirmed: true}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, sort?, scope?}` (a person's faces and the unnamed faces that look like them; `sort` orders the faces shown: `photo` (import order, the default), `oldest`/`newest` (capture time), `folder` or `faceSize`), `faces.unnamed {limit?, offset?, bySuggestion?, budgetMs?, clusterOffset?}` (every unnamed face, look-alikes together, with suggested names found across the whole library; `scan` says how far that comparison is), `faces.splitUnknown {faces, split?}` (remove unnamed faces from automatic groups or restore them), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step), `faces.confirmSuggestions {faces}` and `faces.rejectSuggestions {faces}` (the Suggested category's decisions: name the faces what is suggested for them now, one undo step; or keep them unknown and suggest that person no more), `faces.undoSuggestionDecision {faces}` (forget a decision, so the suggestion is back) and `faces.suggestionDecisions {photo?}` (what was decided, a page at a time), and `faces.evaluate`, and `faces.buildThumbnails {edge?, lanes?, wait?, status?, cancel?}` (build every face tile into the thumbnail cache ahead of People, see above). `faces.unnamed {bySuggestion: true}` also answers `groups`: the suggested faces under the person suggested, the most faces first. Neither a confirmation nor a rejection writes to a photo's sidecar: a confirmation is a name on a face region (catalog only, undoable), a rejection is a line in `people.json`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

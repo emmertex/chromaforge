@@ -1,6 +1,6 @@
 # Deutsche Oberfläche
 
-> `<PREFIX>`, `<cli>`, `<binary>`: [`brand.toml`](../brand.toml).
+> `CHROMAFORGE`, `chromaforge-cli`, `chromaforge`: [`brand.toml`](../brand.toml).
 
 Wähle **Bearbeiten → Sprache → Deutsch** oder **Einstellungen → Allgemein → Sprache**.
 Die Auswahl gilt sofort und wird für den nächsten Start gespeichert (`language: "de"` in `ui.json`).
@@ -57,7 +57,7 @@ Formulierungen. Das Datum erscheint beispielsweise als `Sonntag, 20.09.2026`.
 
 ```sh
 cargo test -p lcc-ui-egui i18n::tests
-<PREFIX>_LANGUAGE=de <cli> snapshot --demo -o deutsch.png --size 1600x1000
+CHROMAFORGE_LANGUAGE=de chromaforge-cli snapshot --demo -o deutsch.png --size 1600x1000
 ```
 
 Die Tests prüfen Platzhalter, Sprachwechsel per Menü und Steuerkanal, Speicherung,

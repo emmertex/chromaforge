@@ -924,8 +924,12 @@ pub(crate) fn synthetic_dng_with(xmp: Option<&str>, metadata: lcc_meta::Metadata
 
 /// A synthetic Bayer DNG for denoise and cache tests.
 pub(crate) fn synthetic_dng_of(w: usize, h: usize, cfa: &str, data: Vec<u16>, xmp: Option<&str>, metadata: lcc_meta::Metadata) -> Vec<u8> {
+    synthetic_dng_cfa(w, h, lcc_raw::Cfa::bayer(cfa).unwrap(), data, xmp, metadata)
+}
+
+/// [`synthetic_dng_of`] for any colour filter array, Bayer or not (X-Trans).
+pub(crate) fn synthetic_dng_cfa(w: usize, h: usize, cfa: lcc_raw::Cfa, data: Vec<u16>, xmp: Option<&str>, metadata: lcc_meta::Metadata) -> Vec<u8> {
     use lcc_raw::*;
-    let cfa = Cfa::bayer(cfa).unwrap();
     let raw = RawImage {
         format: RawFormat::Dng,
         width: w,
@@ -2763,10 +2767,10 @@ fn a_save_replaces_the_plugin_fields_in_an_existing_sidecar() {
     let meta = lcc_meta::Metadata::default();
     let old = lcc_meta::write_xmp_filters(&meta, &[], &[("plug", "k", "old-value")], &[], &[]);
     let new = lcc_meta::write_xmp_filters(&meta, &[], &[("plug", "k", "new-value")], &[], &[]);
-    let merged = crate::sidecar::merge_packet(&old, &new).unwrap();
+    let merged = crate::sidecar::SavePacket::plain(&new).merge_into(&old).unwrap();
     assert!(merged.contains("new-value") && !merged.contains("old-value"), "{merged}");
     // and a field the app no longer has is removed
     let none = lcc_meta::write_xmp_filters(&meta, &[], &[], &[], &[]);
-    let cleared = crate::sidecar::merge_packet(&old, &none).unwrap();
+    let cleared = crate::sidecar::SavePacket::plain(&none).merge_into(&old).unwrap();
     assert!(!cleared.contains("old-value"), "{cleared}");
 }

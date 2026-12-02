@@ -3,6 +3,7 @@
 //! manifest parameters. Every edit goes through the `develop.pluginFilter.*` commands; a slider drag
 //! is wrapped in `develop.beginInteraction` / `endInteraction`, so it is one History step.
 
+use crate::popup_typeahead::PopupItems;
 use egui::{Color32, RichText};
 use lcc_develop::controls::{ControlSpec, Section, Track};
 use lcc_develop::{DevelopSettings, FilterStage, PLUGIN_FILTERS_SECTION, PluginFilter};
@@ -396,7 +397,7 @@ fn row(ui: &mut egui::Ui, f: &PluginFilter, i: usize, n: usize, st: &RowState, o
         let width = (ui.available_width() - 4.0).max(60.0);
         let r = egui::ComboBox::from_id_salt("stage").width(width).selected_text(name(f.stage)).show_ui(ui, |ui| {
             for (s, key) in [(FilterStage::Source, "source"), (FilterStage::Display, "display")] {
-                if ui.selectable_label(f.stage == s, name(s)).clicked() && f.stage != s {
+                if ui.pick_label(f.stage == s, name(s)).clicked() && f.stage != s {
                     out.push(Action::Run("develop.pluginFilter.set", json!({"uid": uid, "stage": key})));
                 }
             }
@@ -418,12 +419,12 @@ fn row(ui: &mut egui::Ui, f: &PluginFilter, i: usize, n: usize, st: &RowState, o
             let width = (ui.available_width() - 70.0).max(60.0);
             let now = f.mask.map_or_else(|| tr("Whole Photo").to_string(), |m| mask_name(m.id));
             let r = egui::ComboBox::from_id_salt("mask").width(width).selected_text(now).show_ui(ui, |ui| {
-                if ui.selectable_label(f.mask.is_none(), tr("Whole Photo")).clicked() && f.mask.is_some() {
+                if ui.pick_label(f.mask.is_none(), tr("Whole Photo")).clicked() && f.mask.is_some() {
                     out.push(Action::Run("develop.pluginFilter.set", json!({"uid": uid, "mask": null})));
                 }
                 for (id, _) in &st.masks {
                     let on = f.mask.is_some_and(|m| m.id == *id);
-                    if ui.selectable_label(on, mask_name(*id)).clicked() && !on {
+                    if ui.pick_label(on, mask_name(*id)).clicked() && !on {
                         let invert = f.mask.is_some_and(|m| m.invert);
                         out.push(Action::Run("develop.pluginFilter.set", json!({"uid": uid, "mask": {"id": id, "invert": invert}})));
                     }
@@ -639,7 +640,7 @@ fn param(ui: &mut egui::Ui, uid: u32, name: &str, key: &str, s: &Value, cur: Opt
                     let width = (ui.available_width() - 4.0).max(60.0);
                     let r = egui::ComboBox::from_id_salt(("choice", key)).width(width).selected_text(now).show_ui(ui, |ui| {
                         let mut pick = |ui: &mut egui::Ui, o: &str| {
-                            if ui.selectable_label(o == now, o).clicked() && o != now {
+                            if ui.pick_label(o == now, o).clicked() && o != now {
                                 out.push(set(json!(o)));
                             }
                         };

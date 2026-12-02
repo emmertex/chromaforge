@@ -1,8 +1,5 @@
 # Localization
 
-> Names in angle brackets (`<app>`, `<binary>`, `<cli>`, `<PREFIX>`, `<settings_dir>`, …) are the values set in
-> [`brand.toml`](../brand.toml); see the README.
-
 The interface ships in the language it is written in (English) plus every language in the table in
 `crates/ui-egui/src/i18n.rs`. Today that is English, Simplified Chinese (`zh-hans`), Traditional
 Chinese (`zh-hant`, Taiwan), Japanese (`ja`), Brazilian Portuguese (`pt-br`), Spanish (`es`), German (`de`), Russian (`ru`), French (`fr`), Ukrainian (`uk`), Czech (`cs`), Italian (`it`), Georgian (`ka`), Swedish (`sv`), Finnish (`fi`), Indonesian (`id`), Vietnamese (`vi`) and Polish (`pl`). This file is the reference for **adding or maintaining a language**; the per-language notes
@@ -183,7 +180,7 @@ to them. The glyph tests are skipped without `CRAFT_FONTS_DIR` (there are no CJK
 To look at a language, render it headless:
 
 ```sh
-<PREFIX>_LANGUAGE=zh-hans <cli> snapshot --demo --script tour.jsonl -o out.png --size 1600x1000
+CHROMAFORGE_LANGUAGE=zh-hans chromaforge-cli snapshot --demo --script tour.jsonl -o out.png --size 1600x1000
 ```
 
 or, with the app running (`--control 7980`), run the language command
@@ -192,7 +189,7 @@ or, with the app running (`--control 7980`), run the language command
 ## Language codes and settings
 
 The settings file stores the BCP-47 code, never the Rust variant name, so a language can be renamed
-in code without invalidating anyone's saved preference. `<PREFIX>_LANGUAGE` accepts what a system
+in code without invalidating anyone's saved preference. `CHROMAFORGE_LANGUAGE` accepts what a system
 locale looks like (`zh_Hans`, `zh-CN`, `en_US`, `ja_JP.UTF-8`) and falls back to the base language
 when a region has no dedicated entry.
 

@@ -29,7 +29,7 @@ embedding cache store.
 - **Activity row** (`Rows` / `Row`): while the queue has work it holds one batch row; the row's ✕ sets the batch's
   cancel flag (the running job stops, everything waiting ends as cancelled), and the row goes when the queue is empty.
 - **Model manifests & known models** (`manifest.rs`, `known.rs`): each model lives in its own folder under
-  `<config>/ml-models/<id>` (or `<PREFIX>_ML_MODELS`) with a `manifest.json` naming its role (`embedder`,
+  `<config>/ml-models/<id>` (or `CHROMAFORGE_ML_MODELS`) with a `manifest.json` naming its role (`embedder`,
   `aestheticHead`, `orientationHead`), architecture, embedding dimension, input preprocessing (`InputSpec`), licence
   (`Licence`, `Commercial`), and every file's size and SHA-256 digest (`ModelManifest::verify_dir`). The known-models
   catalogue includes `clip-vit-b32-laion2b` (`laion/CLIP-ViT-B-32-laion2B-s34B-b79K`, MIT, `Commercial::Yes`), pinned
@@ -50,10 +50,10 @@ embedding cache store.
 
 **The engine** (`crates/engine/src/ml.rs`, `crates/engine/src/cmd/ml.rs`) integrates `lcc-ml` into `Session`:
 
-- its GPU probe follows the rendering GPU's switches (`<PREFIX>_GPU`, `<PREFIX>_GPU_BACKEND`, `app.gpu`) and the ML device
+- its GPU probe follows the rendering GPU's switches (`CHROMAFORGE_GPU`, `CHROMAFORGE_GPU_BACKEND`, `app.gpu`) and the ML device
   setting (`AppSettings::ml_device`, `ml.status {device}`), using `lcc_gpu::clip` (wgpu on Vulkan, DX12 or Metal) on the
   chosen graphics card (or the automatic AI card);
-- `<PREFIX>_ML_DEVICE=cpu` keeps the AI jobs on the CPU (`auto` is the default);
+- `CHROMAFORGE_ML_DEVICE=cpu` keeps the AI jobs on the CPU (`auto` is the default);
 - its row in the activity stack is a batch: kind `mlIndex`, label "Indexing photos" ("Indexing photos · 37 of 200 ·
   2 failed"), detail the photo's file name;
 - background indexing (`ml.pump`) paces itself with `faces_index::Pace` (`fast` / `idle` / `pause`) and

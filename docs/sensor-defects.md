@@ -60,7 +60,7 @@ corrected or learnt from that photo.
   inside the range it was seen at; after `max(150, 20 × its hits)` such misses it expires (remapped by a camera
   service, or recovered). Each entry keeps the exposure and ISO range and first/last capture time.
 - **Storage:** one JSON file per body in the settings folder, `<config>/sensor-maps/<body>.json`
-  (`<PREFIX>_SENSOR_MAPS` overrides the folder). Settings, not the catalog: a sensor belongs to a camera body, not a
+  (`CHROMAFORGE_SENSOR_MAPS` overrides the folder). Settings, not the catalog: a sensor belongs to a camera body, not a
   library — the map survives new libraries, re-imports and removed folders, and one body shooting into several
   libraries builds one map. Damaged files are renamed `.bad` and a new map starts. No image content is stored.
 - **Commands:** `camera.pixelMap.status {body?|"all", list?}`, `camera.pixelMap.rebuild {body?, ids?, clear?, wait?}`

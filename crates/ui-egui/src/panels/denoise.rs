@@ -7,6 +7,7 @@
 
 use crate::i18n::{tr, tr_format};
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::RichText;
 use lcc_catalog::PhotoId;
 use lcc_engine::denoise::PhotoState;
@@ -461,7 +462,7 @@ fn work_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, list: &Value) {
         let mut choice = current;
         crate::widgets::combo_box("denoise-cache-limit").selected_text(tr_format!("{size} GB", size = current)).show_ui(ui, |ui| {
             for gb in CACHE_LIMITS {
-                ui.selectable_value(&mut choice, gb, tr_format!("{size} GB", size = gb));
+                ui.pick_value(&mut choice, gb, tr_format!("{size} GB", size = gb));
             }
         });
         if choice != current {

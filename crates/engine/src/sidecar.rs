@@ -987,20 +987,54 @@ pub const OWNED: &[&str] = &[
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
 pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
 
-/// Merge the app's fresh packet (`fresh`) into an XMP packet another writer produced (`existing`)
-/// the way a sidecar save does: the app's properties ([`OWNED`], [`OWNED_IF_STATED`]) replace
-/// theirs, everything else — another editor's `crs:` settings, history, unknown namespaces — is
-/// kept. An empty `existing` takes `fresh`; an unreadable one is an error, never a silent
-/// replacement (the caller leaves the other side as it is).
-///
-/// Used by IMM-SIDECARS to fill Immich's sidecar with the app's metadata and develop settings
-/// without dropping what Immich or another writer already had.
-pub fn merge_packet(existing: &str, fresh: &str) -> std::result::Result<String, String> {
-    if existing.trim().is_empty() {
-        return Ok(fresh.to_string());
+/// The app's side of a merge into an XMP packet another writer produced: the photo (whose capture time and cleared
+/// position decide the rules) and its fresh packets. Update DNG Metadata and Immich sidecar sync merge through it, so
+/// they follow the same rules as a sidecar save ([`merge_save`]): a year-only capture time removes the file's older
+/// full `exif:DateTimeOriginal`, and a position cleared here removes the GPS tags still stating it (FX-13).
+#[derive(Clone, Debug)]
+pub(crate) struct SavePacket {
+    pub(crate) photo: Arc<Photo>,
+    pub(crate) packets: Packets,
+}
+
+impl SavePacket {
+    pub(crate) fn of(p: &Arc<Photo>, cat: &lcc_catalog::Catalog) -> SavePacket {
+        SavePacket { photo: p.clone(), packets: Packets::of(p, cat) }
     }
-    let rules = lcc_meta::MergeRules { owned: OWNED, owned_if_present: OWNED_IF_STATED };
-    lcc_meta::merge_xmp(existing, fresh, rules).map_err(|e| e.to_string())
+
+    /// The packet to write over `existing`: the app's properties ([`OWNED`], [`OWNED_IF_STATED`] and the photo's own
+    /// rules) replace theirs, everything else — another editor's `crs:` settings, history, unknown namespaces — is
+    /// kept. An empty `existing` takes the whole fresh packet; an unreadable one is an error, never a silent
+    /// replacement (the caller leaves the other side as it is).
+    pub(crate) fn merge_into(&self, existing: &str) -> std::result::Result<String, String> {
+        if existing.trim().is_empty() {
+            return Ok(self.packets.with_gps.clone());
+        }
+        merge_save(existing, &self.photo, &self.packets).map_err(|e| e.to_string())
+    }
+
+    /// `fresh` as both packets of a photo with a full capture time and no position cleared: only the always-owned
+    /// rules apply.
+    #[cfg(test)]
+    pub(crate) fn plain(fresh: &str) -> SavePacket {
+        let photo =
+            Photo::new(lcc_catalog::PhotoId(1), lcc_catalog::Source::File { path: "/x/a.jpg".into() }, "a.jpg", "JPEG", 1, 1, "2026-01-01T00:00:00");
+        SavePacket { photo: Arc::new(photo), packets: Packets { with_gps: fresh.into(), without_gps: fresh.into() } }
+    }
+}
+
+/// The one set of rules for writing photo `p`'s packets over a packet another writer made (`old`): the app's
+/// properties replace theirs; a position the sidecar already states the same stays in its own form, and one cleared
+/// here goes ([`GpsOnSave`]); a capture time of a year or a month alone is stated in `photoshop:DateCreated` only, so
+/// an `exif:DateTimeOriginal` already there (an earlier full time) is removed rather than left to outrank it on the
+/// next read. Sidecar saves, Update DNG Metadata and Immich sidecar sync all merge through this.
+fn merge_save(old: &str, p: &Photo, packets: &Packets) -> std::result::Result<String, lcc_meta::XmpError> {
+    let gps = GpsOnSave::of(p, old);
+    let partial_capture = p.captured.as_deref().and_then(lcc_catalog::dates::partial_capture).is_some();
+    let owned: Vec<&str> = OWNED.iter().chain(gps.owned_tags()).copied().chain(partial_capture.then_some("exif:DateTimeOriginal")).collect();
+    let rules = lcc_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
+    let fresh = if gps.write() { &packets.with_gps } else { &packets.without_gps };
+    lcc_meta::merge_xmp(old, fresh, rules)
 }
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
@@ -1096,6 +1130,7 @@ fn sidecar_contents(path: &Path, p: &Photo, cat: &lcc_catalog::Catalog, stamp: &
 
 /// A photo's fresh packets: the whole one, and the one without its GPS position (merged into a sidecar that already
 /// states that position, or one cleared here). Made from the catalog, so a background write needs no catalog.
+#[derive(Clone, Debug)]
 pub(crate) struct Packets {
     pub(crate) with_gps: String,
     pub(crate) without_gps: String,
@@ -1107,9 +1142,7 @@ impl Packets {
     }
 }
 
-/// [`sidecar_contents`] from the photo's packets already made. A capture time of a year or a month alone is stated
-/// in `photoshop:DateCreated` only, so an `exif:DateTimeOriginal` already there (an earlier full time) is removed
-/// rather than left to outrank it on the next read.
+/// [`sidecar_contents`] from the photo's packets already made, merged by [`merge_save`].
 fn merged_contents(path: &Path, p: &Photo, packets: &Packets, stamp: &str) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match read_capped(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
@@ -1122,12 +1155,7 @@ fn merged_contents(path: &Path, p: &Photo, packets: &Packets, stamp: &str) -> st
     }
     let why = match std::str::from_utf8(&bytes) {
         Ok(old) => {
-            let gps = GpsOnSave::of(p, old);
-            let partial_capture = p.captured.as_deref().and_then(lcc_catalog::dates::partial_capture).is_some();
-            let owned: Vec<&str> = OWNED.iter().chain(gps.owned_tags()).copied().chain(partial_capture.then_some("exif:DateTimeOriginal")).collect();
-            let rules = lcc_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
-            let fresh = if gps.write() { &packets.with_gps } else { &packets.without_gps };
-            match lcc_meta::merge_xmp(old, fresh, rules) {
+            match merge_save(old, p, packets) {
                 Ok(merged) => return Ok((merged, true, None)),
                 // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
                 // that is valid but over the parser's complexity limits: fail the save and keep the file as it
@@ -2257,6 +2285,8 @@ mod tests {
                 .any(|w| w.code == crate::import::ImportWarningCode::CameraProfile && w.profile.as_deref() == Some("Adobe Vivid"))
         };
         // add a calibrated camera to whatever is installed (the registry is process-wide), and take it out again
+        // (under the lock: another test's save-and-restore of the registry would otherwise drop or revive this entry)
+        let _lock = crate::camera_profiles::test_library_lock();
         let dcp = std::sync::Arc::new(lcc_raw::dcp::Dcp {
             model: "LOOKTEST ONE".into(),
             name: "Adobe Vivid".into(),
@@ -2882,7 +2912,7 @@ mod jpeg_header_tests {
 <xmp:Rating>5</xmp:Rating><lc:settings>{{"version":1}}</lc:settings></rdf:Description></rdf:RDF></x:xmpmeta>"#,
             lcc_meta::LC_NS
         );
-        let out = super::merge_packet(existing, &fresh).unwrap();
+        let out = super::SavePacket::plain(&fresh).merge_into(existing).unwrap();
         let d = lcc_meta::parse_xmp(&out).unwrap();
         assert_eq!(d.metadata.rating, Some(5), "ours replaces theirs");
         assert_eq!(d.metadata.caption.as_deref(), Some("From the catalog"));
@@ -2890,7 +2920,39 @@ mod jpeg_header_tests {
         assert!(out.contains("other:Secret='keep me'"), "unknown namespaces stay:\n{out}");
         assert!(d.lc_settings.is_some(), "the develop settings are there");
         // an empty sidecar takes the fresh packet; an unreadable one is refused, not replaced
-        assert_eq!(super::merge_packet("", &fresh).unwrap(), fresh);
-        assert!(super::merge_packet("<not xmp", &fresh).is_err());
+        assert_eq!(super::SavePacket::plain(&fresh).merge_into("").unwrap(), fresh);
+        assert!(super::SavePacket::plain(&fresh).merge_into("<not xmp").is_err());
+    }
+
+    /// Update DNG Metadata and Immich sidecar sync merge by the sidecar save's rules (FX-13): a capture time of a year
+    /// alone removes the full `exif:DateTimeOriginal` another writer left (it would outrank the year on the next
+    /// read), and a position cleared here removes the GPS tags still stating it. A different position stays.
+    #[test]
+    fn a_merged_packet_drops_an_older_full_date_and_a_cleared_position() {
+        use lcc_catalog::{Photo, PhotoId, Source};
+        use std::sync::Arc;
+        let old = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:other="http://example.invalid/ns/"
+ exif:DateTimeOriginal="2026-01-14T05:58:48" exif:GPSLatitude="48,51.5N" exif:GPSLongitude="2,17.4E" other:Keep="precious"/>
+</rdf:RDF></x:xmpmeta>"#;
+        let stated = lcc_meta::parse_xmp(old).unwrap().metadata.gps.map(|g| (g.latitude, g.longitude)).unwrap();
+        let mut p = Photo::new(PhotoId(1), Source::File { path: "/x/IMG_1.dng".into() }, "IMG_1.dng", "DNG", 4, 3, "2026-01-01T00:00:00");
+        p.captured = Some("1974".into());
+        p.meta.gps_removed = Some(stated);
+        let cat = lcc_catalog::Catalog::default();
+        let save = |p: &Photo| super::SavePacket::of(&Arc::new(p.clone()), &cat).merge_into(old).unwrap();
+        let merged = save(&p);
+        let props = lcc_meta::parse_xmp(&merged).unwrap().properties;
+        assert_eq!(props.get("photoshop:DateCreated"), Some(&vec!["1974".to_string()]), "{merged}");
+        assert_eq!(props.get("exif:DateTimeOriginal"), None, "the older full time is gone: {merged}");
+        assert_eq!(lcc_meta::parse_xmp(&merged).unwrap().metadata.gps, None, "the cleared position is gone: {merged}");
+        assert!(merged.contains("precious"), "another writer's data stays: {merged}");
+        // a position another app wrote after the clear stays, as a full capture time replaces theirs
+        p.meta.gps_removed = Some((stated.0 + 1.0, stated.1));
+        p.captured = Some("1983-04-12T10:00:00".into());
+        let merged = save(&p);
+        let props = lcc_meta::parse_xmp(&merged).unwrap().properties;
+        assert_eq!(props.get("exif:DateTimeOriginal"), Some(&vec!["1983-04-12T10:00:00".to_string()]), "{merged}");
+        assert!(lcc_meta::parse_xmp(&merged).unwrap().metadata.gps.is_some(), "{merged}");
     }
 }

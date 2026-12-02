@@ -6,14 +6,14 @@ members = ["crates/*", "apps/*", "xtask"]
 exclude = ["vendor", "sdk"]
 
 [workspace.package]
-version = "26.49.0"
+version = "26.49.1"
 edition = "2024"
-license = "MIT OR GPL-3.0-or-later"
+license = "GPL-3.0-or-later"
 rust-version = "1.95"
 
 [workspace.dependencies]
 craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "4dc543cb449cc232e4c3d58f78a05c1ab169db9e", features = ["serde"] }
-craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "4dc543cb449cc232e4c3d58f78a05c1ab169db9e" }
+craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "27c2cbf821ccf3842f789484f0234460cfcd07a6" }
 # internal
 lcc-brand = { path = "crates/brand" }
 lcc-notes = { path = "crates/notes" }
@@ -31,6 +31,7 @@ lcc-winspool = { path = "crates/winspool" }
 lcc-winmsi = { path = "crates/winmsi" }
 lcc-winjob = { path = "crates/winjob" }
 lcc-firstclick = { path = "crates/firstclick" }
+lcc-opendocs = { path = "crates/opendocs" }
 lcc-android-host = { path = "crates/android-host" }
 lcc-peer = { path = "crates/peer" }
 lcc-sync = { path = "crates/sync" }

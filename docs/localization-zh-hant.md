@@ -1,6 +1,6 @@
 # 繁體中文（台灣）介面
 
-> `<PREFIX>`, `<cli>`, `<binary>`: [`brand.toml`](../brand.toml).
+> `CHROMAFORGE`, `chromaforge-cli`, `chromaforge`: [`brand.toml`](../brand.toml).
 
 從「編輯 → 語言 → 繁體中文（台灣）」切換，或開啟「設定 → 一般 → 語言」選擇。
 macOS 的設定也可由「應用程式選單 → 設定…」或 `⌘,` 開啟。
@@ -28,7 +28,7 @@ Web 建置在 WASM 中嵌入 BIZ UDPGothic Regular，並另外載入 Noto Sans C
 
 ## 自動化與維護
 
-`<PREFIX>_LANGUAGE=zh-hant <cli> snapshot --demo -o zh-hant.png` 可繪製繁中畫面。
+`CHROMAFORGE_LANGUAGE=zh-hant chromaforge-cli snapshot --demo -o zh-hant.png` 可繪製繁中畫面。
 接受 `zh-hant`、`zh-Hant`、`zh-TW`、`zh_TW.UTF-8` 與 `zh-HK`；儲存時統一使用 `zh-hant`。
 控制通道可切換語言：
 

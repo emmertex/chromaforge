@@ -80,6 +80,9 @@ fn picks_narrow_cascade_take_unknown_and_single_values_and_refuse_bad_ones() {
         json!({"field": "kind", "value": "hologram"}),
         json!({"field": "year", "value": "20x6"}),
         json!({"field": "year", "value": "é202"}),
+        json!({"field": "year", "value": "2026-13"}),
+        json!({"field": "year", "value": "2026-02-30"}),
+        json!({"field": "year", "value": "2026-1-1"}),
         json!({"field": "label", "value": "Ultraviolet"}),
     ] {
         assert!(s.execute("library.facetPick", &p).is_err(), "{p}");
@@ -201,4 +204,41 @@ fn the_face_count_column_counts_and_picks_by_number_of_faces() {
     visible.sort();
     assert_eq!(visible, vec![ids[1], ids[2]]);
     assert!(s.execute("library.facetPick", &json!({"field": "faces", "none": true})).is_err(), "no photo is without a count");
+}
+
+/// Issue #1708: the Date column ("year" facet) returns a Year -> Month -> Day tree and accepts
+/// YYYY, YYYY-MM, and YYYY-MM-DD picks, cascading with other columns and toggling off on re-pick.
+#[test]
+fn date_facet_returns_year_month_day_tree_and_picks_by_day_or_month() {
+    let (mut s, ids) = library();
+    for (id, date) in [(ids[0], "2025-11-10T10:00:00"), (ids[1], "2025-11-11T12:00:00"), (ids[2], "2025-12-01T09:00:00")] {
+        s.catalog.apply(Op::SetCaptured { id, captured: Some(date.into()) }).unwrap();
+    }
+    let facets = s.execute("library.facets", &json!({"fields": ["year"]})).unwrap();
+    let tree = facets["year"]["tree"].as_array().expect("year.tree array");
+    let y2025 = tree.iter().find(|y| y["year"] == "2025").expect("2025 in tree");
+    assert_eq!(y2025["count"], 3);
+    let months = y2025["months"].as_array().unwrap();
+    let m11 = months.iter().find(|m| m["month"] == "2025-11").expect("2025-11 in tree");
+    assert_eq!(m11["count"], 2);
+    let days = m11["days"].as_array().unwrap();
+    assert!(days.iter().any(|d| d["day"] == "2025-11-10" && d["count"] == 1));
+    assert!(days.iter().any(|d| d["day"] == "2025-11-11" && d["count"] == 1));
+
+    // Pick a single day
+    s.execute("library.facetPick", &json!({"field": "year", "value": "2025-11-10"})).unwrap();
+    assert_eq!(s.visible().to_vec(), vec![ids[0]]);
+    assert_eq!(s.execute("library.facets", &json!({"fields": ["year"]})).unwrap()["year"]["chosen"], json!(["2025-11-10"]));
+
+    // Pick a month
+    s.execute("library.facetPick", &json!({"field": "year", "value": "2025-11"})).unwrap();
+    let mut vis = s.visible().to_vec();
+    vis.sort();
+    assert_eq!(vis, vec![ids[0], ids[1]]);
+
+    // Pick the whole year, then click again to clear
+    s.execute("library.facetPick", &json!({"field": "year", "value": "2025"})).unwrap();
+    assert_eq!(s.visible().len(), 3);
+    s.execute("library.facetPick", &json!({"field": "year", "value": "2025"})).unwrap();
+    assert_eq!(s.filter, lcc_catalog::Filter::default());
 }

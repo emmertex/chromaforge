@@ -222,6 +222,6 @@ fn a_malformed_settings_blob_is_left_out_of_history_with_a_warning() {
     let warnings = warnings(&report);
     assert!(warnings.iter().any(|w| w.starts_with("image 1: history step 10: ")), "the reason names the step: {warnings:?}");
     assert!(warnings.iter().any(|w| w.starts_with("image 1: snapshot 5: ")), "and the snapshot: {warnings:?}");
-    assert!(warnings.iter().any(|w| w == "image 1: 1 Lightroom history step(s) could not be read; left out of History"), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == "image 1: 1 Lightroom history step(s) could not be read or applied; left out of History"), "{warnings:?}");
     assert!(warnings.iter().all(|w| !w.contains("kept in the archive")), "nothing claims an unreadable step was kept: {warnings:?}");
 }
