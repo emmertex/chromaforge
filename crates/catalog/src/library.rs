@@ -292,10 +292,18 @@ impl Journal {
             CatalogDb::open(&db_path)?
         };
         let t = web_time::Instant::now();
-        let (catalog, seq, bad) = db.load()?;
+        let (mut catalog, seq, bad) = db.load()?;
         log::info!("catalog: loaded {} photos from {} in {:.0} ms", catalog.len(), db_path.display(), t.elapsed().as_secs_f64() * 1e3);
         report.failed += bad;
         report.unreadable = bad;
+        // As the JSON snapshot is on opening: a store a damaged or foreign-written file left inconsistent (a stack of fewer
+        // than two photos, a photo in two stacks, a folder loop, counters behind the ids in use) is made to hold together,
+        // before the log is replayed over it. Nothing is written here: the store's baseline is what was read, so the next
+        // save writes the records this changed, and a sound store changes none.
+        report.repaired = catalog.repair();
+        for r in &report.repaired {
+            log::warn!("{}: {r}", db_path.display());
+        }
         let log = store.read(LOG).map_err(ioe)?;
         // An older build wrote the store: mark it with this build's format before anything is
         // appended to the log, as the JSON snapshot is upgraded, so the older build refuses the

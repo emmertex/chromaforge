@@ -238,6 +238,10 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, Option<crate::
         let mut db = CatalogDb::open(&db_path)?;
         let (mut cat, seq, _) = db.load()?;
         drop(db);
+        // (as when the library itself opens: what a damaged store holds inconsistently would fail the import's batch)
+        for r in cat.repair() {
+            log::warn!("{}: {r}", dir.display());
+        }
         let log = std::fs::read(dir.join(LOG)).unwrap_or_default();
         for line in log.split(|b| *b == b'\n') {
             let Ok(line) = std::str::from_utf8(line) else { continue };

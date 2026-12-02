@@ -255,3 +255,133 @@ fn folder_loops_and_missing_parents_are_repaired_whatever_the_ids() {
         }
     }
 }
+
+// ---- the v4 store is repaired as it loads
+
+mod v4 {
+    use std::path::Path;
+
+    use serde_json::json;
+
+    use crate::db::{CatalogDb, DB_FILE};
+    use crate::tests_v4::{Scratch, fill, photo};
+    use crate::*;
+
+    /// A v4 store holding a catalog that doesn't hold together, written as a damaged or foreign-written one would be:
+    /// stack 1 has no members, stack 2 one that is gone, stack 4 shares a photo with stack 3, and a folder loop. Returns
+    /// the photos.
+    fn damaged_store(dir: &Path) -> Vec<PhotoId> {
+        let mut c = Catalog::new();
+        let mut ids = Vec::new();
+        for i in 0..6 {
+            let p = photo(&mut c, i);
+            ids.push(p.id);
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let mut v: serde_json::Value = serde_json::from_str(&c.to_snapshot()).unwrap();
+        let stack = |id: u64, photos: Vec<u64>| json!({"id": id, "photos": photos, "collapsed": false});
+        let n = |i: usize| ids[i].0;
+        v["stacks"] = json!({
+            "1": stack(1, vec![]),
+            "2": stack(2, vec![n(2), 999]),
+            "3": stack(3, vec![n(4), n(5)]),
+            "4": stack(4, vec![n(5), n(0), n(1)]),
+        });
+        let folder = |id: u64, parent: u64| json!({"id": id, "name": format!("F{id}"), "parent": parent, "folder": true, "photos": []});
+        v["albums"] = json!({"10": folder(10, 11), "11": folder(11, 10)});
+        // counters behind the ids in use
+        v["next_album"] = json!(1);
+        v["next_stack"] = json!(1);
+        // (read as it stands: no repair, as a store written by something else)
+        let damaged: Catalog = serde_json::from_value(v).unwrap();
+        let mut db = CatalogDb::create(&dir.join(DB_FILE)).unwrap();
+        db.checkpoint(&damaged, 0).unwrap();
+        ids
+    }
+
+    fn open(dir: &Path) -> (Journal, Catalog, LoadReport) {
+        Journal::open(Box::new(FsStore::open(dir).unwrap())).unwrap()
+    }
+
+    fn stacks(c: &Catalog) -> Vec<(u64, Vec<u64>)> {
+        c.stacks().map(|s| (s.id.0, s.photos.iter().map(|p| p.0).collect())).collect()
+    }
+
+    /// The store was loaded as it stood: a stack with no member (a stack `top()` and every stack walk assume two or
+    /// more), one whose member is gone, a photo in two stacks, a folder loop and counters behind the ids in use were all
+    /// used as they were. The JSON open repaired the same damage.
+    #[test]
+    fn a_damaged_v4_store_is_repaired_as_it_opens_and_says_so() {
+        let s = Scratch::new("v4repair");
+        let ids = damaged_store(s.path());
+        let (_, c, report) = open(s.path());
+        assert_eq!(
+            stacks(&c),
+            [(3, vec![ids[4].0, ids[5].0]), (4, vec![ids[0].0, ids[1].0])],
+            "empty and one-member stacks go, a photo stays in the first"
+        );
+        assert!(c.albums().all(|a| a.parent.is_none()), "the folder loop is cut: {:?}", c.albums().map(|a| (a.id, a.parent)).collect::<Vec<_>>());
+        assert!(report.repaired.len() >= 5, "what was put right is reported: {:?}", report.repaired);
+        assert!(report.repaired.iter().any(|r| r.contains("id counters")), "{:?}", report.repaired);
+        let mut c = c;
+        assert!(c.alloc_album_id().0 > 11 && c.alloc_stack_id().0 > 4, "new ids don't collide with the ones in use");
+    }
+
+    /// The repair is kept by the next save and not repeated: reopened, nothing is left to put right.
+    #[test]
+    fn the_repair_of_a_v4_store_is_saved_and_not_repeated() {
+        let s = Scratch::new("v4repair-saved");
+        damaged_store(s.path());
+        let (mut j, c, report) = open(s.path());
+        assert!(!report.repaired.is_empty());
+        j.snapshot(&c).unwrap();
+        drop(j);
+        let (_, again, report) = open(s.path());
+        assert!(report.repaired.is_empty(), "{:?}", report.repaired);
+        assert_eq!(again.to_snapshot(), c.to_snapshot());
+        // and repairing a repaired catalog changes nothing
+        let mut again = again;
+        assert!(again.repair().is_empty());
+    }
+
+    /// A sound store is opened as it is: nothing is reported, and the first save finds nothing changed to write (the
+    /// repair marks no record as changed unless it changed something).
+    #[test]
+    fn a_sound_v4_store_opens_with_nothing_to_write() {
+        let s = Scratch::new("v4sound");
+        {
+            let (mut j, mut c, _) = open(s.path());
+            fill(&mut j, &mut c, 12);
+            j.snapshot(&c).unwrap();
+        }
+        let (mut j, c, report) = open(s.path());
+        assert!(report.repaired.is_empty(), "{:?}", report.repaired);
+        j.snapshot(&c).unwrap();
+        let wrote = j.db().unwrap().last_checkpoint();
+        assert_eq!((wrote.photos_written, wrote.photos_removed, wrote.settings_written), (0, 0, 0));
+    }
+
+    /// A catalog read for Import from Another Catalog is made to hold together as well (a photo in two stacks would fail
+    /// the whole import's batch).
+    #[test]
+    fn a_damaged_v4_store_read_for_import_is_repaired_too() {
+        let s = Scratch::new("v4import");
+        let ids = damaged_store(s.path());
+        let other = transfer::load_readonly(s.path()).unwrap();
+        assert_eq!(stacks(&other), [(3, vec![ids[4].0, ids[5].0]), (4, vec![ids[0].0, ids[1].0])]);
+        let mut here = Catalog::new();
+        let plan = transfer::plan_import(&here, &other);
+        let op = plan.ops(&mut here, &other, transfer::ConflictRule::Keep);
+        here.apply(op).unwrap();
+        assert_eq!(here.stacks().count(), 2);
+    }
+
+    /// A stack with no member has no top (it is repaired away on load, but nothing may index into it).
+    #[test]
+    fn the_top_of_a_stack_with_no_members_is_none() {
+        let empty = Stack { id: StackId(1), photos: vec![], collapsed: false };
+        assert_eq!(empty.top(), None);
+        let two = Stack { id: StackId(2), photos: vec![PhotoId(7), PhotoId(8)], collapsed: false };
+        assert_eq!(two.top(), Some(PhotoId(7)));
+    }
+}
