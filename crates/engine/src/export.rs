@@ -3245,12 +3245,17 @@ impl PreparedExport {
                 let (r, hdr, gpu_fallback) = render_pair(job, hdr_job, src_px, mix, gpu, &check, &mut t)?;
                 // 3. The encode, on this lane's thread after its turn (the next photo renders meanwhile)
                 check()?;
+                // a JPEG holds one Exif and one XMP segment: text too long for them is left out and named, not a
+                // failed export (FX-215); a gain map JPEG's packet also takes its container description
+                let xmp_reserve = if hdr.is_some() { lcc_codecs::gainmap::XMP_RESERVE } else { 0 };
+                let (meta, too_long) = crate::export_jpeg_meta::fit_for_export(meta, &opts, xmp_reserve, &file_name);
                 let (bytes, limit_quality) = match &hdr {
                     Some(hdr) => encode_gain_map_file(&r.image, hdr, &opts, meta.as_ref())?,
                     None => encode_rendered_with_quality(&r, &opts, meta.as_ref())?,
                 };
                 lap("encode", &mut t);
                 let mut warnings = r.warnings.clone();
+                warnings.extend(too_long);
                 warnings.extend(metadata_left_out(&opts, meta.as_ref(), &file_name));
                 Ok(Exported {
                     file_name,

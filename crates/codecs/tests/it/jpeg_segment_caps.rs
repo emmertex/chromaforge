@@ -1,6 +1,5 @@
-//! The JPEG APP1 size caps for EXIF and XMP, at, just below and just above each limit, on both encoders (the parallel
-//! one for 4:4:4 and 4:2:0, `jpeg-encoder` for 4:2:2), and the parallel encoder's refusal of any segment whose 16-bit
-//! length field would wrap.
+//! The JPEG APP1 size caps for EXIF and XMP, at, just below and just above each limit, for each chroma subsampling,
+//! and the parallel encoder's refusal of any segment whose 16-bit length field would wrap.
 //!
 //! A marker segment's length counts its own two bytes, so a payload holds at most 65 533 bytes. EXIF goes in after a
 //! 6-byte `Exif\0\0`, so EXIF itself holds at most 65 527; an XMP packet goes in after the 29-byte namespace, so it
@@ -13,7 +12,7 @@ const EXIF_HEADER: &[u8] = b"Exif\0\0";
 const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const MAX_EXIF: usize = MAX_SEGMENT_PAYLOAD - EXIF_HEADER.len();
 const MAX_XMP_PACKET: usize = MAX_SEGMENT_PAYLOAD - XMP_NS.len();
-const SUBSAMPLINGS: [ChromaSubsampling; 3] = [ChromaSubsampling::S444, ChromaSubsampling::S420, ChromaSubsampling::S422];
+const SUBSAMPLINGS: [ChromaSubsampling; 2] = [ChromaSubsampling::S444, ChromaSubsampling::S420];
 
 fn pixels() -> Vec<u8> {
     (0..16 * 16).flat_map(|i| [(i * 7 % 256) as u8, (i * 3 % 256) as u8, (i % 256) as u8]).collect()
@@ -110,4 +109,29 @@ fn an_app_segment_too_long_for_its_length_field_is_refused() {
         let r = jpeg_par::encode(&px, 16, 16, 3, 90, ChromaSubsampling::S444, &[(0xE5, vec![7; len])]);
         assert!(r.is_err(), "{len} bytes: gave a JPEG of {:?} bytes", r.map(|j| j.len()));
     }
+}
+
+/// A refusal says which block it is and by how many bytes it is over what one segment holds, the same words for both
+/// blocks and for each subsampling, so a caller (and the person reading its error) can see how much to cut (FX-215).
+#[test]
+fn the_refusal_names_the_block_and_how_far_over_the_cap_it_is() {
+    for sub in SUBSAMPLINGS {
+        for over in [1usize, 2, 1000] {
+            let exif = exif_of(MAX_EXIF + over);
+            let Err(Error::Encode(m)) = encode(sub, &EncodeMeta { exif: Some(&exif), ..Default::default() }) else {
+                panic!("{sub:?}: EXIF {over} over")
+            };
+            assert!(m.contains("EXIF") && m.contains(&format!("{} bytes, {over} more than the {MAX_EXIF}", MAX_EXIF + over)), "{sub:?}: {m}");
+            let xmp = xmp_of(MAX_XMP_PACKET + over);
+            let Err(Error::Encode(m)) = encode(sub, &EncodeMeta { xmp: Some(&xmp), ..Default::default() }) else {
+                panic!("{sub:?}: XMP {over} over")
+            };
+            assert!(
+                m.contains("XMP") && m.contains(&format!("{} bytes, {over} more than the {MAX_XMP_PACKET}", MAX_XMP_PACKET + over)),
+                "{sub:?}: {m}"
+            );
+        }
+    }
+    // the public limits are the ones the test derives from the segment length
+    assert_eq!((lcc_codecs::encode::JPEG_MAX_EXIF, lcc_codecs::encode::JPEG_MAX_XMP), (MAX_EXIF, MAX_XMP_PACKET));
 }

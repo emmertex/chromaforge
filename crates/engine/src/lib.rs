@@ -60,6 +60,7 @@ pub mod enhance;
 mod errors;
 pub mod expand;
 pub mod export;
+mod export_jpeg_meta;
 pub mod export_video;
 pub mod eye_cull;
 pub mod eye_prep;
