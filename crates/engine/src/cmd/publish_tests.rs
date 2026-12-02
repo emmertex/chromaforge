@@ -401,6 +401,11 @@ fn a_published_collection_lists_sections_has_no_comments_and_bad_params_are_erro
 fn sample_publish_plugin() -> Vec<u8> {
     let manifest = r#"{"id":"test.flickrish","name":"Sample Photo Site","version":"1.0.0","requires":["publishServices"],"publish":{"id":"site","name":"Sample Site","comments":true}}"#;
     let reply = r#"{"ok":{"remoteId":"remote-1","comments":[{"author":"Ann","text":"Lovely light","date":"2026-11-25T10:00:00Z"}]}}"#;
+    logging_plugin(manifest, reply)
+}
+
+/// A plug-in that logs each request and answers every one with `reply`.
+fn logging_plugin(manifest: &str, reply: &str) -> Vec<u8> {
     let esc = |s: &str| s.replace('"', "\\\"");
     let src = format!(
         r#"(module
@@ -472,8 +477,156 @@ fn plugin_publish_service_gets_account_collection_and_metadata_and_answers_comme
     assert!(log.as_array().unwrap().iter().filter_map(Value::as_str).any(|l| l.contains("publish.delete") && l.contains("remote-1")), "{log}");
 }
 
+/// #1775: a plug-in service with `batch: true` hears `publish.begin` with the run's counts, its
+/// context goes with each upload and with `publish.end` (results and `cancelled`), and the URL
+/// it answers comes back with the run.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plugin_batch_service_hears_the_run_and_its_context_travels() {
+    let _turn = crate::cmd::plugins::tests::turn();
+    let manifest = r#"{"id":"test.batchy","name":"Batch Site","version":"1.0.0","requires":["publishBatch"],"publish":{"id":"site","name":"Batch Site","batch":true}}"#;
+    // one answer serves all: begin takes `context`, upload `remoteId`, end `url`
+    s_install(&logging_plugin(manifest, r#"{"ok":{"remoteId":"remote-1","context":{"run":"r-77"},"url":"https://site.test/web"}}"#));
+    let (root, mut s) = library("plugin-batch");
+    let ids = import(&mut s, &root, 1);
+    s.execute("publish.createService", &json!({"kind": "plugin:test.batchy", "name": "Batch", "export": {"format": "jpeg", "longEdge": 20}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Batch", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["url"], "https://site.test/web", "{r}");
+    assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 1, "{r}");
+
+    let log = s.execute("plugin.log", &json!({"id": "test.batchy"})).unwrap();
+    let lines: Vec<&str> = log.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let at = |hook: &str| lines.iter().position(|l| l.contains(&format!("\"hook\":\"{hook}\""))).unwrap_or_else(|| panic!("no {hook} in {lines:?}"));
+    let (begin, upload, end) = (at("publish.begin"), at("publish.upload"), at("publish.end"));
+    assert!(begin < upload && upload < end, "{lines:?}");
+    assert!(lines[begin].contains("\"counts\":{") && lines[begin].contains("\"new\":1") && !lines[begin].contains("r-77"), "{}", lines[begin]);
+    assert!(lines[upload].contains("\"context\":{\"run\":\"r-77\"}"), "{}", lines[upload]);
+    assert!(
+        lines[end].contains("r-77") && lines[end].contains("\"cancelled\":false") && lines[end].contains("\"remoteId\":\"remote-1\""),
+        "{}",
+        lines[end]
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn s_install(bytes: &[u8]) {
     let mut g = crate::cmd::plugins::manager();
     g.get_or_insert_with(lcc_plugins::Manager::in_memory).install_bytes(bytes, None, false).unwrap();
+}
+
+/// A service that records what a run told it; `begin` and `finish` fail when asked to.
+struct RunRecorder {
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    fail_begin: bool,
+    fail_finish: bool,
+}
+
+impl lcc_publish::PublishService for RunRecorder {
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    fn publish(&mut self, up: &lcc_publish::Upload<'_>) -> Result<lcc_publish::Published, lcc_publish::PublishError> {
+        self.log.lock().unwrap().push(format!("publish {}", up.photo.0));
+        Ok(lcc_publish::Published::new(format!("r{}", up.photo.0)))
+    }
+    fn remove(&mut self, remote_id: &str) -> Result<(), lcc_publish::PublishError> {
+        self.log.lock().unwrap().push(format!("remove {remote_id}"));
+        Ok(())
+    }
+    fn begin(&mut self, run: &lcc_publish::RunInfo) -> Result<(), lcc_publish::PublishError> {
+        self.log.lock().unwrap().push(format!("begin {} {} {}", run.new, run.update, run.remove));
+        if self.fail_begin { Err(lcc_publish::PublishError::Service("the server is offline".into())) } else { Ok(()) }
+    }
+    fn finish(&mut self, summary: &lcc_publish::RunSummary) -> Result<Option<String>, lcc_publish::PublishError> {
+        let sent = summary.results.iter().filter(|r| r.remote_id.is_some()).count();
+        let removed = summary.results.iter().filter(|r| r.removed).count();
+        self.log.lock().unwrap().push(format!("finish sent={sent} removed={removed} cancelled={}", summary.cancelled));
+        if self.fail_finish {
+            Err(lcc_publish::PublishError::Service("index not written".into()))
+        } else {
+            Ok(Some("https://gallery.test/web".into()))
+        }
+    }
+}
+
+/// A Hard Drive collection of `n` photos, its plan's service swapped for a [`RunRecorder`].
+fn recorded_plan(
+    tag: &str,
+    n: u8,
+    fail_begin: bool,
+    fail_finish: bool,
+) -> (lcc_testkit::TempDir, Session, super::Plan, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let (root, mut s) = library(tag);
+    let ids = import(&mut s, &root, n);
+    let out = root.join("published");
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "original", "naming": "{name}"}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap();
+    let coll = lcc_catalog::AlbumId(st["collection"].as_u64().unwrap());
+    let mut plan = super::plan(&mut s, coll).unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let l = log.clone();
+    plan.open = Some(Box::new(move || Ok(Box::new(RunRecorder { log: l, fail_begin, fail_finish }) as Box<dyn lcc_publish::PublishService>)));
+    (root, s, plan, log)
+}
+
+/// #1775: a run tells its service once before the first photo (with its counts) and once after
+/// the last (with every photo's result); the URL it answers comes back with the run.
+#[test]
+fn a_run_tells_its_service_when_it_begins_and_ends() {
+    let (_root, mut s, plan, log) = recorded_plan("run-hooks", 2, false, false);
+    assert_eq!(plan.run_info(), lcc_publish::RunInfo { new: 2, update: 0, remove: 0 });
+    let out = plan.execute(&mut |_, _| true);
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log.first().map(String::as_str), Some("begin 2 0 0"), "{log:?}");
+    assert_eq!(log.last().map(String::as_str), Some("finish sent=2 removed=0 cancelled=false"), "{log:?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("publish ")).count(), 2);
+    let r = super::apply(&mut s, out).unwrap();
+    assert_eq!(r["url"], "https://gallery.test/web", "{r}");
+    assert_eq!(r["published"].as_array().unwrap().len(), 2);
+    assert!(r.get("warnings").is_none(), "{r}");
+}
+
+/// A cancelled run still ends: the service hears `finish` with what was done and `cancelled`.
+#[test]
+fn a_cancelled_run_still_finishes() {
+    let (_root, mut s, plan, log) = recorded_plan("run-cancel", 3, false, false);
+    // stop once the first photo is sent
+    let out = plan.execute(&mut |done, _| done < 1);
+    assert!(out.cancelled);
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log.iter().filter(|l| l.starts_with("publish ")).count(), 1, "{log:?}");
+    assert_eq!(log.last().map(String::as_str), Some("finish sent=1 removed=0 cancelled=true"), "{log:?}");
+    let r = super::apply(&mut s, out).unwrap();
+    assert_eq!(r["cancelled"], true);
+    assert_eq!(r["published"].as_array().unwrap().len(), 1, "{r}");
+}
+
+/// A service that can't begin fails every photo of the run, and isn't asked to finish one that
+/// never began; one that can't finish keeps what it published, with a warning.
+#[test]
+fn begin_failures_fail_every_photo_and_finish_failures_warn() {
+    let (_root, mut s, plan, log) = recorded_plan("run-begin-fails", 2, true, false);
+    let out = plan.execute(&mut |_, _| true);
+    assert_eq!(log.lock().unwrap().clone(), ["begin 2 0 0"], "nothing sent, no finish");
+    let r = super::apply(&mut s, out).unwrap();
+    assert!(r["published"].as_array().unwrap().is_empty());
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 2, "{r}");
+    assert!(failed.iter().all(|f| f["error"].as_str().unwrap().contains("offline")), "{r}");
+
+    let (_root, mut s, plan, log) = recorded_plan("run-finish-fails", 2, false, true);
+    let out = plan.execute(&mut |_, _| true);
+    assert!(log.lock().unwrap().last().unwrap().starts_with("finish"));
+    let r = super::apply(&mut s, out).unwrap();
+    assert_eq!(r["published"].as_array().unwrap().len(), 2, "{r}");
+    assert!(r.get("url").is_none());
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("index not written")), "{r}");
+    assert_eq!(s.execute("publish.status", &json!({"collection": r["collection"]})).unwrap()["pending"], 0, "the photos stay published");
 }

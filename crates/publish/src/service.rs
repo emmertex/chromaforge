@@ -76,7 +76,46 @@ impl Published {
     }
 }
 
+/// What a publish run is about to do, told to the service once before its first photo
+/// ([`PublishService::begin`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInfo {
+    /// Photos sent for the first time.
+    pub new: usize,
+    /// Photos sent again, replacing their previous publication.
+    pub update: usize,
+    /// Photos taken off the service.
+    pub remove: usize,
+}
+
+/// What happened to one photo of a run ([`RunSummary`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunResult {
+    pub photo: PhotoId,
+    /// Where it was published; `None` for a removal or a failure.
+    pub remote_id: Option<String>,
+    /// It was taken off the service.
+    pub removed: bool,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
+/// What a publish run did, told to the service once at its end, after a cancel too
+/// ([`PublishService::finish`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSummary {
+    /// Every photo the run sent, removed or failed (failures first, then removals, then
+    /// publications). Photos a cancelled run never reached are not listed.
+    pub results: Vec<RunResult>,
+    pub cancelled: bool,
+}
+
 /// A publish service, opened for one collection.
+///
+/// A run calls [`begin`](Self::begin) once, then [`publish`](Self::publish) and
+/// [`remove`](Self::remove) per photo, then [`finish`](Self::finish) once (also when the user
+/// cancelled, or every photo failed). `finish` follows only a `begin` that succeeded.
 pub trait PublishService: Send {
     fn kind(&self) -> &'static str;
     fn capabilities(&self) -> Capabilities {
@@ -89,6 +128,16 @@ pub trait PublishService: Send {
     /// Remote comments on a published photo (none for services without them).
     fn comments(&mut self, _remote_id: &str) -> Result<Vec<Comment>, PublishError> {
         Ok(Vec::new())
+    }
+    /// A run is starting (after the service opened). An error fails every photo of the run.
+    fn begin(&mut self, _run: &RunInfo) -> Result<(), PublishError> {
+        Ok(())
+    }
+    /// The run ended; the service may tidy up (write an index, close a remote album). An error is
+    /// reported, but the photos it published stay published. May answer a URL where the
+    /// collection can be seen.
+    fn finish(&mut self, _summary: &RunSummary) -> Result<Option<String>, PublishError> {
+        Ok(None)
     }
 }
 

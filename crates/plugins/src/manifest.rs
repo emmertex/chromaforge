@@ -132,6 +132,12 @@ pub const HOST_FEATURES: &[&str] = &[
     // network or a `network` host; an `ipps://` printer's certificate is trusted by the app's list
     // or, once the user says so, for the plug-in (the `certificate` permission group)
     "print",
+    // `batch` on `publish`: the service is told once when a publish run begins
+    // (`{"hook": "publish.begin", counts: {new, update, remove}}` → `{context?}`) and once when it
+    // ends, after a cancel too (`{"hook": "publish.end", results: [{photo, remoteId?, removed?,
+    // error?}], cancelled}` → `{url?}`); the `context` the begin reply gave goes with every
+    // `publish.upload`, `publish.delete` and `publish.end` of the run
+    "publishBatch",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.
@@ -338,6 +344,10 @@ pub struct PublishDecl {
     /// Needs `"publishServices"` in `requires`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub comments: bool,
+    /// The service hears when a run begins and ends: `{"hook": "publish.begin"}` and
+    /// `{"hook": "publish.end"}`. Needs `"publishBatch"` in `requires`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch: bool,
 }
 
 /// One dialog or settings field.
@@ -693,6 +703,9 @@ impl Manifest {
         }
         if self.publish.as_ref().is_some_and(|p| p.comments) && !self.requires.iter().any(|r| r == "publishServices") {
             return bad("publish service: `comments` needs \"publishServices\" in `requires`".into());
+        }
+        if self.publish.as_ref().is_some_and(|p| p.batch) && !self.requires.iter().any(|r| r == "publishBatch") {
+            return bad("publish service: `batch` needs \"publishBatch\" in `requires`".into());
         }
         if self.export_destinations.len() > MAX_DESTINATIONS {
             return bad(format!("at most {MAX_DESTINATIONS} export destinations"));
@@ -1053,6 +1066,20 @@ mod tests {
         assert!(with(json!(["publishServices"])).unwrap().publish.unwrap().comments);
         let plain = Manifest::parse(json!({"id": "a", "name": "A", "publish": {"id": "s", "name": "S"}}).to_string().as_bytes()).unwrap();
         assert!(!plain.publish.unwrap().comments, "comments are off unless declared");
+    }
+
+    /// A publish service told about whole runs needs the `publishBatch` host feature named.
+    #[test]
+    fn publish_batch_needs_the_publish_batch_feature() {
+        let with = |requires: Value| {
+            Manifest::parse(
+                json!({"id": "a", "name": "A", "requires": requires, "publish": {"id": "s", "name": "S", "batch": true}}).to_string().as_bytes(),
+            )
+        };
+        assert!(with(json!([])).is_err());
+        assert!(with(json!(["publishBatch"])).unwrap().publish.unwrap().batch);
+        let plain = Manifest::parse(json!({"id": "a", "name": "A", "publish": {"id": "s", "name": "S"}}).to_string().as_bytes()).unwrap();
+        assert!(!plain.publish.unwrap().batch, "runs are not told unless declared");
     }
 
     /// A command may also be a quick settings bar button (`quickAction`), a few per plug-in; a

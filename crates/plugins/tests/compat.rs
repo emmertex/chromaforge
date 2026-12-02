@@ -512,6 +512,21 @@ fn the_folder_settings_and_secrets_features_are_known() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn the_publish_batch_feature_is_known() {
+    let dir = folder("publish-batch");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.batch", "1.0.0", &["publishBatch"], false), None, false).unwrap();
+    assert!(m.get("t.batch").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("publish-batch-missing");
+    let mut m = Manager::open_with_features(&dir, &["publishServices"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.batch", "1.0.0", &["publishBatch"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["publishBatch".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A grant written by an older version (no `secrets`) reads as before; the new group round-trips.
 #[test]
 fn the_secrets_group_round_trips() {

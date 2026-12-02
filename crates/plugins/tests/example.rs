@@ -231,14 +231,32 @@ fn publish_folder_example_publishes_and_removes() {
     let mut host = lcc_plugins::NoHost;
     let mut p = PluginPublisher::new(&mut m, id).unwrap();
     assert_eq!(p.label(), "Local Gallery");
-    let item = PublishItem { path: src.display().to_string(), photo: format!("g{}", std::process::id()), title: "T".into(), ..Default::default() };
+    use lcc_plugins::publish::{RunCounts, RunResult};
+    assert!(p.has_batch(), "the example is told about whole runs");
+    let index = || -> Value { serde_json::from_str(&std::fs::read_to_string(root.join("index.json")).unwrap_or_default()).unwrap_or(Value::Null) };
+
+    // a run: begin gives the context, uploads leave notes, end writes the index once
+    let ctx = p.begin(&mut host, &RunCounts { new: 1, update: 0, remove: 0 }).unwrap();
+    assert_eq!(ctx, Some(json!({"sending": 1, "removing": 0})));
+    let photo = format!("g{}", std::process::id());
+    let item = PublishItem { path: src.display().to_string(), photo: photo.clone(), title: "T".into(), ..Default::default() };
     let r = p.upload(&mut host, &item).unwrap();
     let published = root.join(&r.remote_id);
     assert_eq!(std::fs::read(&published).unwrap(), [0u8, 1, 2, 255], "binary copy");
-    let index: Value = serde_json::from_str(&std::fs::read_to_string(root.join("index.json")).unwrap()).unwrap();
-    assert_eq!(index[&r.remote_id]["title"], "T");
+    assert!(index()[&r.remote_id].is_null(), "the index waits for the run's end");
+    let done = [RunResult { photo: photo.clone(), remote_id: Some(r.remote_id.clone()), ..Default::default() }];
+    let url = p.end(&mut host, &done, false).unwrap();
+    assert!(url.is_some_and(|u| u.ends_with("index.json")));
+    assert_eq!(index()[&r.remote_id]["title"], "T");
+    assert!(!root.join(format!(".pending-{}.json", r.remote_id)).exists(), "the run's notes are folded in");
+
+    // a cancelled run that removed the photo still ends, and the index follows
+    p.begin(&mut host, &RunCounts { new: 0, update: 0, remove: 1 }).unwrap();
     p.delete(&mut host, &r.remote_id).unwrap();
     assert!(!published.exists());
+    let removed = [RunResult { photo, removed: true, ..Default::default() }];
+    p.end(&mut host, &removed, true).unwrap();
+    assert!(index()[&r.remote_id].is_null(), "a removed photo leaves the index");
     // a hostile remote id can't reach outside the folder
     assert!(p.delete(&mut host, "..").is_err());
     let _ = std::fs::remove_dir_all(&dir);

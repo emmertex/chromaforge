@@ -1167,9 +1167,10 @@ pub fn open_plugin_service_with(
         return Some(Err(lcc_publish::PublishError::Config(format!("plug-in {id} is not installed, enabled, or a publish service"))));
     }
     let comments = plugin_service_comments(id);
+    let batch = manager().as_ref().is_some_and(|m| m.publish_services().iter().any(|(p, s)| p == id && s.batch));
     let dir =
         std::env::temp_dir().join(format!("plugin-publish-{}-{}", std::process::id(), svc.id.replace(|c: char| !c.is_ascii_alphanumeric(), "_")));
-    Some(Ok(Box::new(PluginService { plugin: id.to_string(), dir, target, meta, comments })))
+    Some(Ok(Box::new(PluginService { plugin: id.to_string(), dir, target, meta, comments, batch, context: None })))
 }
 
 /// Whether plug-in `plugin`'s publish service declares remote comments.
@@ -1185,6 +1186,10 @@ pub struct PluginService {
     target: lcc_plugins::publish::PublishTarget,
     meta: std::collections::HashMap<lcc_catalog::PhotoId, PhotoMeta>,
     comments: bool,
+    /// The service is told when a run begins and ends (`batch: true`, `publishBatch`).
+    batch: bool,
+    /// What its `publish.begin` answered, sent with each call of the run.
+    context: Option<Value>,
 }
 
 fn pub_err(e: lcc_plugins::Error) -> lcc_publish::PublishError {
@@ -1199,7 +1204,7 @@ impl PluginService {
         let mut g = manager();
         let m = g.get_or_insert_with(Manager::in_memory);
         lcc_plugins::publish::PluginPublisher::new(m, &self.plugin)
-            .map(|p| p.with_target(self.target.clone()))
+            .map(|p| p.with_target(self.target.clone()).with_context(self.context.clone()))
             .and_then(|mut p| f(&mut p))
             .map_err(pub_err)
     }
@@ -1249,6 +1254,32 @@ impl lcc_publish::PublishService for PluginService {
         }
         let list = self.with_publisher(|p| p.comments(&mut lcc_plugins::NoHost, remote_id))?;
         Ok(list.into_iter().map(|c| lcc_publish::Comment { author: c.author, text: c.text, date: c.date }).collect())
+    }
+
+    fn begin(&mut self, run: &lcc_publish::RunInfo) -> std::result::Result<(), lcc_publish::PublishError> {
+        use lcc_plugins::publish::{PublishProvider, RunCounts};
+        self.context = None;
+        if !self.batch {
+            return Ok(());
+        }
+        let counts = RunCounts { new: run.new, update: run.update, remove: run.remove };
+        self.context = self.with_publisher(|p| p.begin(&mut lcc_plugins::NoHost, &counts))?;
+        Ok(())
+    }
+
+    fn finish(&mut self, summary: &lcc_publish::RunSummary) -> std::result::Result<Option<String>, lcc_publish::PublishError> {
+        use lcc_plugins::publish::{PublishProvider, RunResult};
+        if !self.batch {
+            return Ok(None);
+        }
+        let results: Vec<RunResult> = summary
+            .results
+            .iter()
+            .map(|r| RunResult { photo: r.photo.0.to_string(), remote_id: r.remote_id.clone(), removed: r.removed, error: r.error.clone() })
+            .collect();
+        let url = self.with_publisher(|p| p.end(&mut lcc_plugins::NoHost, &results, summary.cancelled));
+        self.context = None;
+        url
     }
 }
 

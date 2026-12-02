@@ -368,6 +368,10 @@ pub struct Outcome {
     pub removed: Vec<PhotoId>,
     pub failed: Vec<(PhotoId, String)>,
     pub cancelled: bool,
+    /// Where the collection can be seen, as the service said at the run's end.
+    pub url: Option<String>,
+    /// Problems that didn't fail a photo (the service couldn't finish the run).
+    pub warnings: Vec<String>,
 }
 
 /// Set up the publish of a collection: its new and modified photos rendered with the service's
@@ -436,10 +440,18 @@ impl Plan {
         self.len() == 0
     }
 
+    /// What the run is about to do, as the service is told ([`lcc_publish::PublishService::begin`]).
+    pub fn run_info(&self) -> lcc_publish::RunInfo {
+        let update = self.jobs.iter().filter(|j| j.previous.is_some()).count();
+        lcc_publish::RunInfo { new: self.jobs.len().saturating_sub(update), update, remove: self.removals.len() }
+    }
+
     /// Render and send (no session needed: run it on a worker thread). `progress(done, total)`
-    /// returns false to stop.
+    /// returns false to stop. The opened service is told `begin` first (its failure fails every
+    /// photo) and `finish` last, after a cancel too.
     pub fn execute(self, progress: &mut dyn FnMut(usize, usize) -> bool) -> Outcome {
         let total = self.len();
+        let info = self.run_info();
         let mut out = Outcome {
             service: self.service.id.clone(),
             album: self.collection.album,
@@ -447,6 +459,8 @@ impl Plan {
             removed: Vec::new(),
             failed: self.failed,
             cancelled: false,
+            url: None,
+            warnings: Vec::new(),
         };
         let opened = match self.open {
             Some(open) => open(),
@@ -459,50 +473,82 @@ impl Plan {
                 return out;
             }
         };
-        let mut done = 0;
-        for (photo, remote) in self.removals {
+        if let Err(e) = svc.begin(&info) {
+            let why = e.to_string();
+            out.failed.extend(self.jobs.iter().map(|j| (j.photo, why.clone())));
+            // a removal that didn't happen stays to remove next time
+            out.failed.extend(self.removals.iter().map(|(p, _)| (*p, why.clone())));
+            return out;
+        }
+        out.cancelled = !send(svc.as_mut(), self.removals, self.jobs, progress, &mut out, total);
+        let summary = lcc_publish::RunSummary { results: run_results(&out), cancelled: out.cancelled };
+        match svc.finish(&summary) {
+            Ok(url) => out.url = url,
+            Err(e) => out.warnings.push(format!("the service couldn't finish the run: {e}")),
+        }
+        out
+    }
+}
+
+/// Remove and send a run's photos into `out`; false when `progress` stopped it.
+fn send(
+    svc: &mut dyn lcc_publish::PublishService,
+    removals: Vec<(PhotoId, String)>,
+    jobs: Vec<Job>,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+    out: &mut Outcome,
+    total: usize,
+) -> bool {
+    let mut done = 0;
+    for (photo, remote) in removals {
+        if !progress(done, total) {
+            return false;
+        }
+        match svc.remove(&remote) {
+            Ok(()) => out.removed.push(photo),
+            Err(e) => out.failed.push((photo, e.to_string())),
+        }
+        done += 1;
+    }
+    // renders run a few at a time (P6.1: one at a time left most cores idle between the decode's
+    // serial parts); uploads stay in order on this thread, as the service needs `&mut`
+    let width = render_width();
+    let mut jobs = jobs.into_iter().peekable();
+    while jobs.peek().is_some() {
+        if !progress(done, total) {
+            return false;
+        }
+        let (batch, prepared): (Vec<_>, Vec<_>) = jobs.by_ref().take(width).map(|j| ((j.photo, j.previous, j.fingerprint), j.prepared)).unzip();
+        let rendered = render_batch(prepared);
+        for ((photo, previous, fingerprint), r) in batch.into_iter().zip(rendered) {
             if !progress(done, total) {
-                out.cancelled = true;
-                return out;
+                return false;
             }
-            match svc.remove(&remote) {
-                Ok(()) => out.removed.push(photo),
-                Err(e) => out.failed.push((photo, e.to_string())),
+            let r = r.and_then(|x| {
+                // (a video clip's movie, which its export keeps in a file)
+                let bytes = x.contents()?;
+                let up = Upload { photo, file_name: &x.file_name, bytes: &bytes, sidecars: &x.sidecars, previous: previous.as_deref() };
+                svc.publish(&up).map_err(|e| e.to_string())
+            });
+            match r {
+                Ok(p) => out.published.push((photo, p.remote_id, fingerprint, p.sidecars)),
+                Err(e) => out.failed.push((photo, e)),
             }
             done += 1;
         }
-        // renders run a few at a time (P6.1: one at a time left most cores idle between the decode's
-        // serial parts); uploads stay in order on this thread, as the service needs `&mut`
-        let width = render_width();
-        let mut jobs = self.jobs.into_iter().peekable();
-        while jobs.peek().is_some() {
-            if !progress(done, total) {
-                out.cancelled = true;
-                return out;
-            }
-            let (batch, prepared): (Vec<_>, Vec<_>) = jobs.by_ref().take(width).map(|j| ((j.photo, j.previous, j.fingerprint), j.prepared)).unzip();
-            let rendered = render_batch(prepared);
-            for ((photo, previous, fingerprint), r) in batch.into_iter().zip(rendered) {
-                if !progress(done, total) {
-                    out.cancelled = true;
-                    return out;
-                }
-                let r = r.and_then(|x| {
-                    // (a video clip's movie, which its export keeps in a file)
-                    let bytes = x.contents()?;
-                    let up = Upload { photo, file_name: &x.file_name, bytes: &bytes, sidecars: &x.sidecars, previous: previous.as_deref() };
-                    svc.publish(&up).map_err(|e| e.to_string())
-                });
-                match r {
-                    Ok(p) => out.published.push((photo, p.remote_id, fingerprint, p.sidecars)),
-                    Err(e) => out.failed.push((photo, e)),
-                }
-                done += 1;
-            }
-        }
-        progress(done, total);
-        out
     }
+    progress(done, total);
+    true
+}
+
+/// Every photo of a run so far, for [`lcc_publish::PublishService::finish`]: failures, removals,
+/// then publications.
+fn run_results(out: &Outcome) -> Vec<lcc_publish::RunResult> {
+    let failed = out.failed.iter().map(|(p, e)| lcc_publish::RunResult { photo: *p, remote_id: None, removed: false, error: Some(e.clone()) });
+    let removed = out.removed.iter().map(|p| lcc_publish::RunResult { photo: *p, remote_id: None, removed: true, error: None });
+    let published =
+        out.published.iter().map(|(p, r, _, _)| lcc_publish::RunResult { photo: *p, remote_id: Some(r.clone()), removed: false, error: None });
+    failed.chain(removed).chain(published).collect()
 }
 
 /// How many publish renders run at once: a quarter of the cores, 1..=4 (each 24 MP render holds
@@ -526,7 +572,8 @@ fn render_batch(batch: Vec<crate::export::PreparedExport>) -> Vec<std::result::R
 pub fn apply(s: &mut Session, out: Outcome) -> Result<Value> {
     let acct = lcc_publish::account_id(&out.service, out.album);
     let now = lcc_catalog::rules::now();
-    let warnings = record_sidecars(s, &out, &acct);
+    let mut warnings = record_sidecars(s, &out, &acct);
+    warnings.extend(out.warnings.iter().cloned());
     let mut ops = Vec::new();
     for (photo, remote_id, fp, _) in &out.published {
         if s.catalog.photo(*photo).is_none() {
@@ -563,6 +610,9 @@ pub fn apply(s: &mut Session, out: Outcome) -> Result<Value> {
         "failed": out.failed.iter().map(|(p, e)| json!({"id": p.0, "error": e})).collect::<Vec<_>>(),
         "cancelled": out.cancelled,
     });
+    if let Some(url) = &out.url {
+        r["url"] = json!(url);
+    }
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
     }

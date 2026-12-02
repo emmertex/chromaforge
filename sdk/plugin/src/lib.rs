@@ -116,7 +116,8 @@ pub struct Request(pub Value);
 
 impl Request {
     /// `command`, `command.prepare`, `settings.prepare`, `export`, `export.destination`, `metadata`,
-    /// `publish.upload`, `publish.delete`, `program.end`.
+    /// `publish.upload`, `publish.delete`, `publish.comments`, `publish.begin`, `publish.end`,
+    /// `program.end`, `beforeImport`, `afterImport`, `job`.
     pub fn hook(&self) -> &str {
         self.0.get("hook").and_then(Value::as_str).unwrap_or("")
     }
@@ -239,6 +240,78 @@ impl Request {
     /// metadata hook's `photos`.
     pub fn imported(&self) -> Vec<&Value> {
         self.0.get("photos").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default()
+    }
+    /// The run's context: what this plug-in's `publish.begin` answered with [`publish_begun`]
+    /// (`hook == "publish.upload"`, `"publish.delete"` or `"publish.end"`, `publishBatch`); null
+    /// when it gave none.
+    pub fn context(&self) -> &Value {
+        self.get("context")
+    }
+    /// What a publish run is about to do (`hook == "publish.begin"`, `publishBatch`).
+    pub fn run_counts(&self) -> RunCounts {
+        let c = self.get("counts");
+        let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
+        RunCounts { new: n("new"), update: n("update"), remove: n("remove") }
+    }
+    /// What happened to each photo of the run (`hook == "publish.end"`, `publishBatch`):
+    /// failures, then removals, then publications. A cancelled run lists only the photos it reached.
+    pub fn run_results(&self) -> Vec<RunResult> {
+        self.0
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|r| RunResult {
+                        photo: r.get("photo").and_then(Value::as_str).unwrap_or_default().to_string(),
+                        remote_id: r.get("remoteId").and_then(Value::as_str).map(str::to_string),
+                        removed: r.get("removed").and_then(Value::as_bool).unwrap_or(false),
+                        error: r.get("error").and_then(Value::as_str).map(str::to_string),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// The user stopped the run before every photo was sent (`hook == "publish.end"`).
+    pub fn cancelled(&self) -> bool {
+        self.0.get("cancelled").and_then(Value::as_bool).unwrap_or(false)
+    }
+}
+
+/// What a publish run is about to do, from [`Request::run_counts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunCounts {
+    /// Photos sent for the first time.
+    pub new: u64,
+    /// Photos sent again (their `remoteId` is set).
+    pub update: u64,
+    /// Photos to take off the service.
+    pub remove: u64,
+}
+
+/// What happened to one photo of a publish run, from [`Request::run_results`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunResult {
+    /// Catalog photo id.
+    pub photo: String,
+    /// Where it was published.
+    pub remote_id: Option<String>,
+    /// It was taken off the service.
+    pub removed: bool,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
+/// A `publish.begin` reply: `context` (any JSON, up to 64 KiB) comes back as
+/// [`Request::context`] in every `publish.upload`, `publish.delete` and `publish.end` of the run.
+pub fn publish_begun(context: Value) -> Value {
+    json!({ "context": context })
+}
+
+/// A `publish.end` reply: where the published collection can be seen (shown with the run's result).
+pub fn publish_ended(url: Option<&str>) -> Value {
+    match url {
+        Some(u) => json!({ "url": u }),
+        None => json!({}),
     }
 }
 
@@ -1303,5 +1376,29 @@ mod tests_base64 {
         for bad in ["TWF", "TW!u", "T===", "TQ==TWFu", "TWFu\n"] {
             assert!(decode(bad).is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_publish_run {
+    use super::*;
+
+    #[test]
+    fn run_requests_read_and_replies_shape() {
+        let begin = Request(json!({"hook": "publish.begin", "counts": {"new": 2, "update": 1, "remove": "x"}}));
+        assert_eq!(begin.run_counts(), RunCounts { new: 2, update: 1, remove: 0 });
+        let end = Request(json!({"hook": "publish.end", "context": {"n": 3}, "cancelled": true,
+            "results": [{"photo": "7", "error": "offline"}, {"photo": "8", "removed": true}, {"photo": "9", "remoteId": "r9"}, 5]}));
+        assert!(end.cancelled());
+        assert_eq!(end.context()["n"], 3);
+        let r = end.run_results();
+        assert_eq!(r.len(), 4, "a malformed entry reads as an empty result");
+        assert_eq!(r[0].error.as_deref(), Some("offline"));
+        assert!(r[1].removed);
+        assert_eq!(r[2].remote_id.as_deref(), Some("r9"));
+        assert!(Request(json!({})).run_results().is_empty() && Request(json!({})).context().is_null());
+        assert_eq!(publish_begun(json!(1)), json!({"context": 1}));
+        assert_eq!(publish_ended(None), json!({}));
+        assert_eq!(publish_ended(Some("file:///g")), json!({"url": "file:///g"}));
     }
 }
