@@ -10,6 +10,7 @@ use lcc_meta::{DateTime, Gps, Metadata};
 pub use lcc_pipeline::{DeepImage, DeepSamples, OutputDepth, OutputSpace};
 use lcc_raster::{Plane, Rgba8};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Under `<PREFIX>_PROFILE`: print how long the step since the last lap took (`t` restarts),
 /// with the thread and the time since the first lap (photos side by side overlap or queue).
@@ -1951,7 +1952,7 @@ pub fn encode_image(img: &Rgba8, o: &ExportOptions) -> Result<Vec<u8>, String> {
 
 /// Like [`encode_image`], embedding `meta` (already filtered by the policy) as EXIF + XMP.
 pub fn encode_with_metadata(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
-    encode_8bit(img, o, meta, &never_cancelled).map(|(bytes, _)| bytes)
+    encode_8bit(Cow::Borrowed(img), o, meta, &never_cancelled).map(|(bytes, _)| bytes)
 }
 
 /// The cancel check of an encode nobody can cancel (the public encoders: a caller that has a cancel passes its own).
@@ -1963,8 +1964,11 @@ fn never_cancelled() -> Result<(), String> {
 ///
 /// `check` is polled between the stages (sharpening and watermark, the repack, each full-size encode of a file-size fit)
 /// and answers [`CANCELLED`] once the export is: an encoder call itself is never interrupted (FX-219).
+///
+/// An owned `img` is consumed: sharpening and the watermark are drawn on it, and an opaque PNG, TIFF or WebP packs its
+/// RGB in its own allocation, where a borrowed one is copied for each (FX-234; a copy is ~100 MB at 24 MP).
 fn encode_8bit(
-    img: &Rgba8,
+    img: Cow<'_, Rgba8>,
     o: &ExportOptions,
     meta: Option<&Metadata>,
     check: &dyn Fn() -> Result<(), String>,
@@ -1977,29 +1981,31 @@ fn encode_8bit(
     let exif = exif_block(meta)?;
     let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
     let meta = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
+    if o.format == ExportFormat::Jpeg {
+        // 4:4:4 normally; 4:2:0 when targeting a file size (much smaller at equal visual quality).
+        let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
+        let fixed = profile.len() + exif.as_ref().map_or(0, Vec::len) + xmp.as_ref().map_or(0, String::len);
+        let e = EncodeImage::rgba8(&img);
+        // (a JPEG polls before each of its encodes)
+        return encode_jpeg_with_limit(o, &img, sub, fixed, &mut |q| {
+            check()?;
+            encode::encode_jpeg(&e, q, sub, &meta).map_err(|e| e.to_string())
+        });
+    }
     // Opaque photo exports need no alpha channel (#1670). Keep real transparency for
     // callers of this encoder, and leave unrelated formats on their existing path.
-    let rgb: Option<Vec<u8>> = (matches!(o.format, ExportFormat::Png | ExportFormat::Tiff | ExportFormat::Webp)
-        && img.data.iter().all(|p| p.last() == Some(&255)))
-    .then(|| img.data.iter().flat_map(|p| p.iter().take(3).copied()).collect());
-    let e = match &rgb {
-        Some(data) => EncodeImage::new(img.width as u32, img.height as u32, 3, Samples::U8(data)),
-        None => EncodeImage::rgba8(&img),
+    let (width, height) = (img.width as u32, img.height as u32);
+    let opaque = matches!(o.format, ExportFormat::Png | ExportFormat::Tiff | ExportFormat::Webp) && img.data.iter().all(|p| p.last() == Some(&255));
+    let packed;
+    let e = if opaque {
+        packed = rgb_of(img);
+        EncodeImage::new(width, height, 3, Samples::U8(&packed))
+    } else {
+        EncodeImage::rgba8(&img)
     };
-    // (a JPEG polls before each of its encodes)
-    if o.format != ExportFormat::Jpeg {
-        check()?;
-    }
+    check()?;
     let r = match o.format {
-        ExportFormat::Jpeg => {
-            // 4:4:4 normally; 4:2:0 when targeting a file size (much smaller at equal visual quality).
-            let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
-            let fixed = profile.len() + exif.as_ref().map_or(0, Vec::len) + xmp.as_ref().map_or(0, String::len);
-            return encode_jpeg_with_limit(o, &img, sub, fixed, &mut |q| {
-                check()?;
-                encode::encode_jpeg(&e, q, sub, &meta).map_err(|e| e.to_string())
-            });
-        }
+        ExportFormat::Jpeg => return Err("a JPEG is encoded before the repack".into()),
         ExportFormat::Png => encode::encode_png(&e, &meta),
         ExportFormat::Tiff => encode::encode_tiff_associated(&e, o.tiff_compression, &meta),
         ExportFormat::Psd => encode::encode_psd(&e, &meta),
@@ -2012,6 +2018,21 @@ fn encode_8bit(
         ExportFormat::Exr => return Err("OpenEXR export needs a float render".into()),
     };
     r.map(|bytes| (bytes, None)).map_err(|e| e.to_string())
+}
+
+/// The pixels of `img` as packed RGB bytes, dropping its alpha. An owned image is packed in its own allocation (so the
+/// pixels exist once, not twice), a borrowed one is copied.
+fn rgb_of(img: Cow<'_, Rgba8>) -> Vec<u8> {
+    match img {
+        Cow::Borrowed(img) => img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(),
+        Cow::Owned(img) => {
+            let mut bytes = img.data.into_flattened();
+            // (in order, one pixel's alpha out of every four bytes)
+            let mut keep = [true, true, true, false].into_iter().cycle();
+            bytes.retain(|_| keep.next() == Some(true));
+            bytes
+        }
+    }
 }
 
 /// The Exif block of `meta` for an encoder, or the export's error when it can't be serialised: a file is never written
@@ -2159,18 +2180,20 @@ fn sample_mosaic(img: &Rgba8) -> Rgba8 {
 
 /// Output sharpening and the watermark on an 8-bit render in `o.effective_space()`: the render itself when
 /// there is neither (a copy is ~100 MB at 24 MP).
-fn finish_8bit<'a>(img: &'a Rgba8, o: &ExportOptions) -> std::borrow::Cow<'a, Rgba8> {
+///
+/// An owned `img` is drawn on in place; only a borrowed one is copied first (FX-234).
+fn finish_8bit<'a>(img: Cow<'a, Rgba8>, o: &ExportOptions) -> Cow<'a, Rgba8> {
     if o.watermark.is_none() && !sharpens(img.width, img.height, o.sharpen) {
-        return std::borrow::Cow::Borrowed(img);
+        return img;
     }
-    let mut img = img.clone();
+    let mut img = img.into_owned();
     let space = o.effective_space();
     output_sharpen(&mut img, space, o.sharpen, o.sharpen_amount);
     if let Some(wm) = &o.watermark {
         let wm = Watermark { color: srgb8_in(space, wm.color), target: Some(space), ..wm.clone() };
         draw_watermark(&mut img, &wm);
     }
-    std::borrow::Cow::Owned(img)
+    Cow::Owned(img)
 }
 
 /// Output sharpening and the watermark on a high-bit-depth render (the render itself when there is neither).
@@ -2196,7 +2219,7 @@ fn finish_deep_over<'a>(img: &'a DeepImage, alpha: Option<&mut Plane>, o: &Expor
 /// from an SDR and an HDR rendition: the JPEG path with its file-size limit, or the single encode
 /// of AVIF and JPEG XL (their gain map is written once, with the base).
 fn encode_gain_map_file(
-    sdr: &Rgba8,
+    sdr: Cow<'_, Rgba8>,
     hdr: &DeepImage,
     o: &ExportOptions,
     meta: Option<&Metadata>,
@@ -2252,12 +2275,12 @@ fn encode_gain_map_file(
 /// and the HDR rendition `hdr` (float linear, same space and size). The gain map is measured
 /// against the base as written, so its 8-bit rounding is handed back by the map.
 pub fn encode_gain_map_jpeg(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
-    encode_gain_map_with_quality(sdr, hdr, o, meta, &never_cancelled).map(|(bytes, _)| bytes)
+    encode_gain_map_with_quality(Cow::Borrowed(sdr), hdr, o, meta, &never_cancelled).map(|(bytes, _)| bytes)
 }
 
 /// [`encode_gain_map_jpeg`], with the JPEG quality a file-size limit settled on (None without one).
 fn encode_gain_map_with_quality(
-    sdr: &Rgba8,
+    sdr: Cow<'_, Rgba8>,
     hdr: &DeepImage,
     o: &ExportOptions,
     meta: Option<&Metadata>,
@@ -2356,32 +2379,36 @@ fn srgb8_converter(space: OutputSpace) -> impl Fn([u8; 3]) -> [u8; 3] {
 /// A render with alpha ([`lcc_pipeline::Rendered::alpha`]) keeps it in the formats that
 /// can ([`ExportFormat::keeps_alpha`]) when it is not opaque everywhere (issue #2976).
 pub fn encode_rendered(r: &lcc_pipeline::Rendered, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
-    encode_rendered_with_quality(r, o, meta, &never_cancelled).map(|(bytes, _)| bytes)
+    encode_rendered_with_quality(Cow::Borrowed(&r.image), r.deep.as_ref(), r.alpha.as_ref(), o, meta, &never_cancelled).map(|(bytes, _)| bytes)
 }
 
 /// [`encode_rendered`], with the JPEG quality a file-size limit settled on (None without one).
+///
+/// The parts of a [`lcc_pipeline::Rendered`]: an owned `image` is consumed by the encode (FX-234, see [`encode_8bit`]).
 fn encode_rendered_with_quality(
-    r: &lcc_pipeline::Rendered,
+    image: Cow<'_, Rgba8>,
+    deep: Option<&DeepImage>,
+    alpha: Option<&Plane>,
     o: &ExportOptions,
     meta: Option<&Metadata>,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(Vec<u8>, Option<u8>), String> {
-    let alpha = r.alpha.as_ref().filter(|_| o.format.keeps_alpha());
-    match &r.deep {
+    let alpha = alpha.filter(|_| o.format.keeps_alpha());
+    match deep {
         Some(d) if o.effective_depth() != OutputDepth::U8 => encode_deep_with_alpha(d, alpha, o, meta, check).map(|bytes| (bytes, None)),
         _ => match alpha {
-            Some(a) => encode_8bit(&with_alpha(&r.image, a)?, o, meta, check),
-            None => encode_8bit(&r.image, o, meta, check),
+            Some(a) => encode_8bit(Cow::Owned(with_alpha(image, a)?), o, meta, check),
+            None => encode_8bit(image, o, meta, check),
         },
     }
 }
 
-/// `img` with straight alpha `a` (its size) in its fourth channel.
-fn with_alpha(img: &Rgba8, a: &Plane) -> Result<Rgba8, String> {
+/// `img` with straight alpha `a` (its size) in its fourth channel (an owned `img` is not copied).
+fn with_alpha(img: Cow<'_, Rgba8>, a: &Plane) -> Result<Rgba8, String> {
     if (a.width, a.height) != (img.width, img.height) || a.data.len() != img.data.len() {
         return Err("export: the transparency does not match the rendered image".into());
     }
-    let mut out = img.clone();
+    let mut out = img.into_owned();
     for (p, &av) in out.data.iter_mut().zip(&a.data) {
         p[3] = if av.is_finite() { (av.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 255 };
     }
@@ -3328,24 +3355,16 @@ impl PreparedExport {
                 let (r, hdr, gpu_fallback) = render_pair(job, hdr_job, src_px, mix, gpu, &check, &mut t)?;
                 // 3. The encode, on this lane's thread after its turn (the next photo renders meanwhile)
                 check()?;
+                // (the encode takes the render's pixels: they are not held beside its own copies)
+                let (width, height) = (r.image.width, r.image.height);
+                let lcc_pipeline::Rendered { image, deep, alpha, mut warnings, .. } = r;
                 let (bytes, limit_quality) = match &hdr {
-                    Some(hdr) => encode_gain_map_file(&r.image, hdr, &opts, meta.as_ref(), &check)?,
-                    None => encode_rendered_with_quality(&r, &opts, meta.as_ref(), &check)?,
+                    Some(hdr) => encode_gain_map_file(Cow::Owned(image), hdr, &opts, meta.as_ref(), &check)?,
+                    None => encode_rendered_with_quality(Cow::Owned(image), deep.as_ref(), alpha.as_ref(), &opts, meta.as_ref(), &check)?,
                 };
                 lap("encode", &mut t);
-                let mut warnings = r.warnings.clone();
                 warnings.extend(metadata_left_out(&opts, meta.as_ref(), &file_name));
-                Ok(Exported {
-                    file_name,
-                    bytes,
-                    width: r.image.width,
-                    height: r.image.height,
-                    sidecars: Vec::new(),
-                    gpu_fallback,
-                    limit_quality,
-                    warnings,
-                    video_file: None,
-                })
+                Ok(Exported { file_name, bytes, width, height, sidecars: Vec::new(), gpu_fallback, limit_quality, warnings, video_file: None })
             }
 
             Work::File {
@@ -3486,7 +3505,7 @@ impl PreparedExport {
             Some(ref a) => lcc_raster::Rgba8 { width: sdr.width, height: sdr.height, data: over_white(&sdr, a)? },
             None => sdr,
         };
-        let sdr = finish_8bit(&sdr, &opts).into_owned();
+        let sdr = finish_8bit(Cow::Owned(sdr), &opts).into_owned();
         let hdr = match hdr.filter(|_| opts.hdr_output()) {
             Some(h) => Some(h),
             None if opts.hdr_output() && opts.effective_depth() == OutputDepth::F32Hdr => r.deep,
@@ -5061,6 +5080,68 @@ mod tests {
         assert!(small == drawn(&write("fresh2.png", 240, 4), 200, 150));
     }
 
+    /// An 8-bit render the encoder owns is sharpened, watermarked and packed in its own allocation, not copied for each
+    /// (FX-234): the pixels are where they were, and what is written is what the borrowed render gives.
+    #[test]
+    fn an_owned_render_is_finished_and_packed_where_it_is() {
+        let marked = ExportOptions { watermark: Some(Watermark { text: "W".into(), size: 0.3, ..Default::default() }), ..Default::default() };
+        let sharpened = ExportOptions { sharpen: SharpenFor::Screen, ..Default::default() };
+        let canvas = |w: usize, h: usize| Rgba8::from_fn(w, h, |x, y| [(x * 9 % 251) as u8, (y * 13 % 241) as u8, ((x ^ y) * 5 % 255) as u8, 255]);
+        for o in [&marked, &sharpened] {
+            let img = canvas(40, 30);
+            let before = img.data.as_ptr();
+            let Cow::Owned(done) = finish_8bit(Cow::Owned(img.clone()), o) else { panic!("finishing makes an owned image") };
+            let owned_in = canvas(40, 30);
+            let at = owned_in.data.as_ptr();
+            let Cow::Owned(done_in_place) = finish_8bit(Cow::Owned(owned_in), o) else { panic!("finishing makes an owned image") };
+            assert_eq!(done_in_place.data.as_ptr(), at, "an owned render is drawn on where it is");
+            assert!(done_in_place == done, "the same pixels as a copy of the render finished");
+            // a borrowed render is left as it was, and the finished copy is another allocation
+            let Cow::Owned(copy) = finish_8bit(Cow::Borrowed(&img), o) else { panic!("finishing makes an owned image") };
+            assert!(img == canvas(40, 30) && copy != img && copy.data.as_ptr() != before);
+            assert!(copy == done);
+        }
+        // packing RGB: the same bytes owned or borrowed, from the same allocation when owned
+        for (w, h) in [(0, 0), (1, 1), (3, 1), (1, 5), (7, 3)] {
+            let img = canvas(w, h);
+            let want: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            assert_eq!(rgb_of(Cow::Borrowed(&img)), want, "{w}x{h} borrowed");
+            let at = img.data.as_ptr();
+            let packed = rgb_of(Cow::Owned(img));
+            assert_eq!(packed, want, "{w}x{h} owned");
+            assert!(w * h == 0 || std::ptr::eq(packed.as_ptr(), at.cast::<u8>()), "{w}x{h}: packed in the render's allocation");
+        }
+    }
+
+    /// Every file an 8-bit render makes is the same bytes whether the encoder borrows the render or owns it (FX-234), for
+    /// opaque and transparent renders, with and without sharpening and a watermark.
+    #[test]
+    fn an_owned_render_encodes_to_the_file_a_borrowed_one_does() {
+        let canvas = |opaque: bool| {
+            Rgba8::from_fn(53, 29, |x, y| {
+                [(x * 9 % 251) as u8, (y * 13 % 241) as u8, ((x ^ y) * 5 % 255) as u8, if opaque || (x + y) % 3 != 0 { 255 } else { 90 }]
+            })
+        };
+        let marks = [None, Some(Watermark { text: "W".into(), size: 0.3, ..Default::default() })];
+        for format in [ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Webp, ExportFormat::Jpeg, ExportFormat::Psd] {
+            for (webp_lossless, opaque, watermark, sharpen) in [
+                (true, true, None, SharpenFor::None),
+                (false, true, marks[1].clone(), SharpenFor::None),
+                (true, false, None, SharpenFor::Screen),
+                (false, false, marks[1].clone(), SharpenFor::Matte),
+                (true, true, marks[1].clone(), SharpenFor::Glossy),
+            ] {
+                let o = ExportOptions { format, webp_lossless, watermark, sharpen, ..Default::default() };
+                let img = canvas(opaque);
+                let borrowed = encode_8bit(Cow::Borrowed(&img), &o, None, &never_cancelled).unwrap();
+                let owned = encode_8bit(Cow::Owned(img.clone()), &o, None, &never_cancelled).unwrap();
+                assert!(borrowed == owned, "{format:?} lossless={webp_lossless} opaque={opaque} mark={} {sharpen:?}", o.watermark.is_some());
+                assert!(!borrowed.0.is_empty());
+                assert!(img == canvas(opaque), "the borrowed render is untouched");
+            }
+        }
+    }
+
     /// A cancel made while a file-size fit encodes ends the photo before its next full-size encode, not after it (FX-219):
     /// the fit makes up to two encodes of a large photo, each a long call that can't itself be interrupted.
     #[test]
@@ -5070,12 +5151,12 @@ mod tests {
         // a limit the first encode misses, so that a second one follows
         let o = ExportOptions { quality: 90, limit_kb: Some((full.len() as f64 * 0.3 / 1024.0) as u32), ..Default::default() };
         FIT_ENCODES.with(|c| c.set(0));
-        encode_8bit(&img, &o, None, &never_cancelled).unwrap();
+        encode_8bit(Cow::Borrowed(&img), &o, None, &never_cancelled).unwrap();
         assert_eq!(FIT_ENCODES.with(|c| c.get()), 2, "not cancelled: the fit needs its second encode");
         // the cancel arrives while the first encode runs (the check sees the count the encode made)
         FIT_ENCODES.with(|c| c.set(0));
         let seen = || if FIT_ENCODES.with(|c| c.get()) >= 1 { Err(CANCELLED.to_string()) } else { Ok(()) };
-        assert_eq!(encode_8bit(&img, &o, None, &seen).map(|(b, _)| b.len()), Err(CANCELLED.to_string()));
+        assert_eq!(encode_8bit(Cow::Borrowed(&img), &o, None, &seen).map(|(b, _)| b.len()), Err(CANCELLED.to_string()));
         assert_eq!(FIT_ENCODES.with(|c| c.get()), 1, "no second encode after the cancel");
     }
 
@@ -5235,17 +5316,24 @@ mod tests {
         let img = test_image();
         let full = encode_image(&img, &ExportOptions { quality: 90, ..Default::default() }).unwrap();
         let kb = (full.len() / 1024 / 3).max(2) as u32;
-        let (bytes, q) = encode_8bit(&img, &ExportOptions { quality: 90, limit_kb: Some(kb), ..Default::default() }, None, &never_cancelled).unwrap();
+        let (bytes, q) =
+            encode_8bit(Cow::Borrowed(&img), &ExportOptions { quality: 90, limit_kb: Some(kb), ..Default::default() }, None, &never_cancelled)
+                .unwrap();
         assert!(bytes.len() <= kb as usize * 1024);
         assert!(q.is_some_and(|q| (1..90).contains(&q)), "{q:?}");
         let (_, roomy) =
-            encode_8bit(&img, &ExportOptions { quality: 90, limit_kb: Some(u32::MAX), ..Default::default() }, None, &never_cancelled).unwrap();
-        assert_eq!(roomy, Some(90), "a limit that changed nothing keeps the requested quality");
-        let (_, plain) = encode_8bit(&img, &ExportOptions { quality: 90, ..Default::default() }, None, &never_cancelled).unwrap();
-        assert_eq!(plain, None);
-        let (_, png) =
-            encode_8bit(&img, &ExportOptions { format: ExportFormat::Png, limit_kb: Some(kb), ..Default::default() }, None, &never_cancelled)
+            encode_8bit(Cow::Borrowed(&img), &ExportOptions { quality: 90, limit_kb: Some(u32::MAX), ..Default::default() }, None, &never_cancelled)
                 .unwrap();
+        assert_eq!(roomy, Some(90), "a limit that changed nothing keeps the requested quality");
+        let (_, plain) = encode_8bit(Cow::Borrowed(&img), &ExportOptions { quality: 90, ..Default::default() }, None, &never_cancelled).unwrap();
+        assert_eq!(plain, None);
+        let (_, png) = encode_8bit(
+            Cow::Borrowed(&img),
+            &ExportOptions { format: ExportFormat::Png, limit_kb: Some(kb), ..Default::default() },
+            None,
+            &never_cancelled,
+        )
+        .unwrap();
         assert_eq!(png, None, "only JPEG has a quality to report");
     }
 
@@ -5273,7 +5361,8 @@ mod tests {
         let full = encode_gain_map_jpeg(&img, &hdr, &opts, None).unwrap();
         let kb = (full.len() / 2048) as u32;
         let (limited, q) =
-            encode_gain_map_with_quality(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None, &never_cancelled).unwrap();
+            encode_gain_map_with_quality(Cow::Borrowed(&img), &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None, &never_cancelled)
+                .unwrap();
         assert!(limited.len() <= kb as usize * 1024, "{} bytes exceeds {kb} KB", limited.len());
         assert!(q.is_some_and(|q| q < 100), "the limit lowered the quality: {q:?}");
         let decoded = lcc_codecs::gainmap::read_jpeg(&limited).unwrap();
@@ -5317,7 +5406,7 @@ mod tests {
             let o = ExportOptions { format, hdr: true, hdr_mode: HdrMode::GainMap, quality: 95, ..Default::default() };
             assert!(o.gain_map() && o.hdr_output(), "{format:?}");
             assert_eq!((o.effective_depth(), o.effective_space()), (OutputDepth::U8, OutputSpace::Srgb));
-            let (bytes, limit_quality) = encode_gain_map_file(&img, &hdr, &o, None, &never_cancelled).unwrap();
+            let (bytes, limit_quality) = encode_gain_map_file(Cow::Borrowed(&img), &hdr, &o, None, &never_cancelled).unwrap();
             assert!(limit_quality.is_none(), "no file size limit for {format:?}");
             // an ordinary SDR image of the format to every reader
             let d = lcc_codecs::decode(&bytes, lcc_codecs::DecodeOptions::default()).unwrap();
@@ -5594,12 +5683,12 @@ mod tests {
     fn an_unsharpened_unwatermarked_render_is_not_copied() {
         let img = test_image();
         let plain = ExportOptions { sharpen: SharpenFor::None, watermark: None, ..ExportOptions::default() };
-        assert!(matches!(finish_8bit(&img, &plain), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(finish_8bit(Cow::Borrowed(&img), &plain), Cow::Borrowed(_)));
         let mut same = test_image();
         output_sharpen(&mut same, OutputSpace::Srgb, SharpenFor::None, SharpenAmount::High);
         assert_eq!(same.data, img.data);
         let sharpened = ExportOptions { sharpen: SharpenFor::Screen, ..plain };
-        assert!(matches!(finish_8bit(&img, &sharpened), std::borrow::Cow::Owned(_)));
+        assert!(matches!(finish_8bit(Cow::Borrowed(&img), &sharpened), Cow::Owned(_)));
     }
 
     #[test]
