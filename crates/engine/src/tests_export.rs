@@ -2702,6 +2702,21 @@ fn preset_export_rejects_malformed_ids_without_replacing_the_output() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// FX-231: the Export screen's preview takes no guard over the library's originals (it writes nothing, and the UI
+/// thread made one, about fifteen entries per photo, for every refresh); an export does.
+#[test]
+fn a_preview_takes_no_guard_over_the_library_and_an_export_does() {
+    let (mut s, id, _dir, _src, _) = library_with_jpeg("export-preview-guard");
+    let o = ExportOptions::default();
+    let made = crate::originals::MADE.with(std::cell::Cell::get);
+    let preview = crate::export::prepare_preview(&mut s, id, &o).unwrap();
+    assert_eq!(preview.guarded_originals(), 0, "a preview protects nothing");
+    assert_eq!(crate::originals::MADE.with(std::cell::Cell::get), made, "and builds nothing over the catalog");
+    let export = crate::export::prepare_export(&mut s, id, &o, 1).unwrap();
+    assert_eq!(export.guarded_originals(), 1, "an export protects the library's originals");
+    assert_eq!(crate::originals::MADE.with(std::cell::Cell::get), made + 1);
+}
+
 /// FX-228: a preview made smaller than its file says by how much (the output sharpening and the watermark's smallest
 /// size are in the file's pixels). At the cap and below it, or for an export, it is the file's own size.
 #[test]
@@ -2721,4 +2736,23 @@ fn a_preview_over_the_cap_knows_its_size_against_the_files() {
     assert_eq!(scale(&original), 1.0);
     // an export is the file
     assert_eq!(prepare_export(&mut s, id, &long(2 * cap), 1).unwrap().preview_scale(), 1.0);
+}
+
+/// FX-231: a run of several presets looks at the library's originals once, not for each preset and, when one photo
+/// can't be prepared, for each photo again.
+#[test]
+fn a_run_of_presets_builds_one_guard_over_the_library() {
+    let dir = lcc_testkit::TempDir::new("lcc-run-presets-guard");
+    let mut s = Session::with_demo();
+    // (a demo photo has no file to copy: the preset that copies originals fails to prepare, and its photos are prepared one by one)
+    for (name, format) in [("Small", "jpeg"), ("Copy", "original"), ("Smaller", "jpeg")] {
+        let d = dir.join(name);
+        s.execute("export.savePreset", &json!({"name": name, "params": {"format": format, "longEdge": 48, "dir": d.to_string_lossy()}})).unwrap();
+    }
+    let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let made = crate::originals::MADE.with(std::cell::Cell::get);
+    let prepared = crate::run_presets::prepare(&mut s, &json!({"presetIds": ["Small", "Copy", "Smaller"], "ids": ids})).unwrap();
+    let now = crate::originals::MADE.with(std::cell::Cell::get);
+    drop(prepared);
+    assert_eq!(now, made + 1, "one guard for three presets and the photos prepared one by one");
 }

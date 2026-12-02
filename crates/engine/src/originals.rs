@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 use lcc_catalog::safe_file::same_file;
 use lcc_catalog::{Catalog, Source};
 
+#[cfg(test)]
+thread_local! {
+    /// Guards over a whole catalog made on this thread ([`OriginalGuard::new`]; tests: an export run makes one).
+    pub(crate) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The library's originals and their sidecars, looked up by file name.
 ///
 /// Making a guard only lists the originals (a pass over the catalog); the lookup by file name, about fifteen entries
@@ -31,6 +37,8 @@ pub struct OriginalGuard {
 impl OriginalGuard {
     /// The originals of every photo in `catalog`.
     pub fn new(catalog: &Catalog) -> Self {
+        #[cfg(test)]
+        MADE.with(|m| m.set(m.get() + 1));
         let mut g = Self::default();
         for p in catalog.photos() {
             if let Source::File { path } = &p.source {

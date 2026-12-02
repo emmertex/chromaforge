@@ -2701,6 +2701,17 @@ pub fn prepare_export(session: &mut crate::Session, id: lcc_catalog::PhotoId, o:
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lcc_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
+    prepare_batch_guarded(session, ids, o, &guard)
+}
+
+/// [`prepare_batch`] against a `guard` the caller shares with other batches (a run of several presets prepares one batch
+/// per preset).
+pub(crate) fn prepare_batch_guarded(
+    session: &mut crate::Session,
+    ids: &[lcc_catalog::PhotoId],
+    o: &ExportOptions,
+    guard: &std::sync::Arc<crate::originals::OriginalGuard>,
+) -> Result<Vec<PreparedExport>, String> {
     ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone())).collect()
 }
 
@@ -3110,7 +3121,9 @@ pub fn prepare_preview(session: &mut crate::Session, id: lcc_catalog::PhotoId, o
     } else {
         o
     };
-    let mut prepared = prepare_export(session, id, o, 1)?;
+    // (a preview writes nothing: it takes no guard over the library's originals, which the UI thread would build for
+    // every refresh, FX-231)
+    let mut prepared = prepare_guarded(session, id, o, 1, std::sync::Arc::new(crate::originals::OriginalGuard::default()))?;
     prepared.set_preview_scale(preview_scale);
     // a PQ or float HDR file renders in HDR only: its SDR rendition is a render of its own
     if let Work::Render(w) = &mut prepared.work
@@ -3159,6 +3172,12 @@ impl PreparedExport {
             Work::Render(w) => w.preview_scale,
             _ => 1.0,
         }
+    }
+
+    /// How many originals the guard it checks against protects.
+    #[cfg(test)]
+    pub(crate) fn guarded_originals(&self) -> usize {
+        self.guard.originals_len()
     }
 
     fn set_preview_scale(&mut self, scale: f32) {
