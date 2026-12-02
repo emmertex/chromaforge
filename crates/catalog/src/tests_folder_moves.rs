@@ -74,3 +74,18 @@ fn a_replayed_move_of_a_set_into_its_own_descendant_is_skipped() {
     assert_eq!(loaded.to_snapshot(), cat.to_snapshot());
     assert_eq!(loaded.album(ids[0]).unwrap().parent, None);
 }
+
+/// In a library whose saved folders already hold a loop of parents (a damaged file read without repair), a move walks
+/// the loop for a bounded number of steps and is refused, instead of walking it for ever.
+#[test]
+fn a_move_walking_a_loop_of_parents_ends() {
+    let (cat, [top, a, b, _, other], _) = tree();
+    let mut v: serde_json::Value = serde_json::from_str(&cat.to_snapshot()).unwrap();
+    // top ⊃ a ⊃ b becomes top → b → a → b …: a and b are on a loop that never reaches the top level
+    v["albums"][top.0.to_string()]["parent"] = b.0.into();
+    v["albums"][a.0.to_string()]["parent"] = b.0.into();
+    v["albums"][b.0.to_string()]["parent"] = a.0.into();
+    let mut damaged: Catalog = serde_json::from_value(v).unwrap();
+    assert!(damaged.apply(Op::MoveAlbum { id: other, parent: Some(a) }).is_err(), "the walk up from a never finds `other`: refused when it gives up");
+    assert!(damaged.album(other).unwrap().parent.is_none());
+}

@@ -22,6 +22,8 @@ fn library() -> Catalog {
     c.apply(Op::AddAlbum { album: Album::new(AlbumId(1), "Trip") }).unwrap();
     c.apply(Op::SetAlbumPhotos { id: AlbumId(1), photos: vec![PhotoId(1)] }).unwrap();
     c.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(1), PhotoId(2)], collapsed: false } }).unwrap();
+    // a photo in Recently Deleted still holds its id (the likeliest clash: it is hidden, not gone)
+    c.apply(Op::SetDeleted { id: PhotoId(5), deleted: true }).unwrap();
     c
 }
 
@@ -30,6 +32,7 @@ fn library() -> Catalog {
 fn reused_ids() -> Vec<(&'static str, Op)> {
     vec![
         ("photo", Op::AddPhoto { photo: Box::new(photo(1, "another.jpg")) }),
+        ("deleted photo", Op::AddPhoto { photo: Box::new(photo(5, "another.jpg")) }),
         ("collection", Op::AddAlbum { album: Album::new(AlbumId(1), "Another trip") }),
         ("stack", Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(3), PhotoId(4)], collapsed: false } }),
     ]
@@ -54,6 +57,7 @@ fn an_add_under_an_id_in_use_is_refused_and_changes_nothing() {
         assert!(c.photo(PhotoId(9)).is_none(), "{what}: the photo before it in the batch is not left behind");
         assert_eq!((c.photos().count(), c.albums().count()), (5, 1), "{what}: nothing else came or went");
         assert_eq!(c.photo(PhotoId(1)).unwrap().file_name, "a.jpg");
+        assert!(c.photo(PhotoId(5)).is_some_and(|p| p.deleted && p.file_name == "e.jpg"), "{what}: the trashed photo is still there");
         assert_eq!(c.album(AlbumId(1)).unwrap().name, "Trip");
         assert_eq!(c.stack(StackId(1)).unwrap().photos, [PhotoId(1), PhotoId(2)]);
     }
@@ -105,6 +109,7 @@ fn a_replayed_add_under_an_id_in_use_is_skipped_and_counted() {
         live(Op::AddPhoto { photo: Box::new(photo(i as u64 + 1, name)) }, &mut c);
     }
     live(Op::SetRating { id: PhotoId(1), rating: 4 }, &mut c);
+    live(Op::SetDeleted { id: PhotoId(5), deleted: true }, &mut c);
     live(Op::AddAlbum { album: Album::new(AlbumId(1), "Trip") }, &mut c);
     live(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(1), PhotoId(2)], collapsed: false } }, &mut c);
     let refused: Vec<Op> = reused_ids().into_iter().map(|(_, op)| op).collect();
