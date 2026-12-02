@@ -103,8 +103,8 @@ SC-SIZE-WIDTH	s = { { criteria = "widthCropped", operation = ">", value = 3000, 
 SC-SIZE-WIDTH-UNCROPPED	s = { { criteria = "width", operation = ">", value = 3000, value2 = 2000, }, combine = "intersect", }	static: rule `width >` has no equivalent
 SC-SRC-COLLECTION	s = { { criteria = "collection", operation = "any", value = "Holiday", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"any","rules":[{"field":"album","op":"is","value":1},{"field":"album","op":"is","value":2}]}}]}
 SC-SRC-FOLDER	s = { { criteria = "folder", operation = "any", value = "local images", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"any","rules":[{"field":"folder","op":"contains","value":"local"},{"field":"folder","op":"contains","value":"images"}]}}]}
-SC-SRC-PUBLISH-COLL	s = { { criteria = "publishCollection", operation = "any", value = "Shared", value2 = "", }, combine = "intersect", }	static: rule `publishCollection any` has no equivalent
-SC-SRC-PUBLISHED-VIA	s = { { criteria = "publishedVia", operation = "any", value = "TestHD", value2 = "", }, combine = "intersect", }	static: rule `publishedVia any` has no equivalent
+SC-SRC-PUBLISH-COLL	s = { { criteria = "publishCollection", operation = "any", value = "Shared", value2 = "", }, combine = "intersect", }	{"match":"all","rules":[{"field":"publishCollection","op":"contains","value":"Shared"}]}
+SC-SRC-PUBLISHED-VIA	s = { { criteria = "publishedVia", operation = "any", value = "TestHD", value2 = "", }, combine = "intersect", }	{"match":"all","rules":[{"field":"publishedVia","op":"contains","value":"TestHD"}]}
 SC-TITLE-EMPTY	s = { { criteria = "title", operation = "empty", value = "", }, combine = "intersect", }	{"match":"all","rules":[{"field":"title","op":"isEmpty","value":null}]}
 SC-TITLE-SET	s = { { criteria = "title", operation = "any", value = "Sunset", }, combine = "intersect", }	{"match":"all","rules":[{"field":"title","op":"contains","value":"Sunset"}]}
 SC-OP-adjustments-isfalse	s = { { criteria = "hasAdjustments", operation = "isFalse", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"hasAdjustments","op":"is","value":false}]}

@@ -166,6 +166,8 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("copyName", "Copy Name", Kind::Text),
     ("stacked", "In a Stack", Kind::Bool),
     ("immich", "Immich", Kind::Choice(&[("linked", "Linked"), ("probable", "Probably Linked"), ("notLinked", "Not Linked")])),
+    ("publishedVia", "Published Via", Kind::Text),
+    ("publishCollection", "Publish Collection", Kind::Text),
     // File
     ("fileName", "Filename", Kind::Text),
     ("extension", "File Extension", Kind::Text),
@@ -272,7 +274,7 @@ pub const TOP_LEVEL_FIELDS: &[&str] = &["rating", "flag", "label", "text"];
 /// The field menu's submenus: (label, fields), in order. Every field of [`FIELDS`] is either here
 /// once or in [`TOP_LEVEL_FIELDS`].
 pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
-    ("Source", &["album", "virtualCopy", "copyName", "stacked", "immich"]),
+    ("Source", &["album", "virtualCopy", "copyName", "stacked", "immich", "publishedVia", "publishCollection"]),
     ("File", &["fileName", "extension", "filePath", "folder", "kind", "format", "duration", "fileSize", "sameContent"]),
     ("Date", &["captureDate", "importDate", "editDate", "lastExported", "captureMonth", "captureDay"]),
     ("Keywords & People", &["keywords", "keywordCount", "person", "personCount", "faceCount"]),
@@ -1050,6 +1052,31 @@ fn names_op<S: AsRef<str>>(op: &str, names: &[S], want: &str) -> bool {
     }
 }
 
+/// The names of the publish services and of the published collections `id` has a publish link in (the link, not
+/// the collection's membership now, decides). A service the engine never named, or a collection that is gone,
+/// has no name to match.
+fn publish_link_names(cat: &Catalog, id: crate::PhotoId) -> (Vec<String>, Vec<String>) {
+    let (mut services, mut collections) = (Vec::new(), Vec::new());
+    for l in cat.remote_of(id).filter(|l| l.service == crate::remote::PUBLISH_SERVICE) {
+        let Some((service, album)) = l.account_id.split_once('/') else { continue };
+        if let Some(n) = cat.publish_service_name(service) {
+            services.push(n.to_string());
+        }
+        if let Some(a) = album.parse::<u64>().ok().and_then(|a| cat.album(crate::AlbumId(a))) {
+            collections.push(a.name.clone());
+        }
+    }
+    (services, collections)
+}
+
+/// A text operator over the names of all of a photo's links: `isNot` is the opposite of `is`, not "some link isn't".
+fn text_of_links(op: &str, names: &[String], want: &str) -> bool {
+    match op {
+        "isNot" => !names_op("is", names, want),
+        _ => names_op(op, names, want),
+    }
+}
+
 fn number(v: &Value) -> Option<f64> {
     match v {
         Value::Number(n) => n.as_f64(),
@@ -1266,6 +1293,8 @@ impl Rule {
                 let want = if want == "notlinked" { "notLinked" } else { want.as_str() };
                 crate::query::immich_state_is(cat, p.id, want) == (op == "is")
             }
+            "publishedVia" => text_of_links(op, &publish_link_names(cat, p.id).0, &want),
+            "publishCollection" => text_of_links(op, &publish_link_names(cat, p.id).1, &want),
             "cropped" => yes(p.is_cropped()),
             "treatment" => {
                 let t = if p.develop.treatment == lcc_develop::Treatment::Bw { "monochrome" } else { "color" };
@@ -2002,6 +2031,112 @@ mod tests {
         for f in ["hasAi", "hasGenAi", "aiEdit", "maskType", "manualRemove"] {
             assert_eq!(field_group(f), Some("Develop"), "{f}");
         }
+    }
+
+    /// Published Via and Publish Collection read the photo's publish links: the service's name as the engine last
+    /// gave it, the collection's own name. A photo with no link is empty, an unknown name matches nothing, and a
+    /// number or a date is a problem, not a panic.
+    #[test]
+    fn publish_fields_follow_the_links() {
+        use crate::remote::{PUBLISH_SERVICE, RemoteIdentity, SyncState};
+        use crate::{Album, AlbumId, Op};
+        let mut cat = Catalog::new();
+        let (a, b) = (photo(1), photo(2));
+        cat.apply(Op::AddPhoto { photo: Box::new(a.clone()) }).unwrap();
+        cat.apply(Op::AddPhoto { photo: Box::new(b.clone()) }).unwrap();
+        cat.apply(Op::AddAlbum { album: Album::new(AlbumId(7), "Web") }).unwrap();
+        let link = RemoteIdentity {
+            photo_id: a.id,
+            service: PUBLISH_SERVICE.into(),
+            account_id: "svc-1/7".into(),
+            remote_id: "a.jpg".into(),
+            remote_checksum: None,
+            remote_updated_at: None,
+            last_synced_at: None,
+            sync_state: SyncState::Synced,
+        };
+        cat.apply(Op::SetRemote { photo: a.id, service: link.service.clone(), account_id: link.account_id.clone(), record: Some(Box::new(link)) })
+            .unwrap();
+        let one = |cat: &Catalog, p: &Photo, field: &str, op: &str, value: serde_json::Value| {
+            rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, cat)
+        };
+        // the service has no name until the engine gives one
+        assert!(!one(&cat, &a, "publishedVia", "contains", json!("disk")));
+        cat.set_publish_services([("svc-1".to_string(), "Hard Disk".to_string())].into_iter().collect());
+        assert!(one(&cat, &a, "publishedVia", "is", json!("hard disk")) && one(&cat, &a, "publishedVia", "contains", json!("disk")));
+        assert!(!one(&cat, &b, "publishedVia", "contains", json!("disk")), "no link, no match");
+        assert!(one(&cat, &b, "publishedVia", "isEmpty", json!(null)) && one(&cat, &a, "publishedVia", "isNotEmpty", json!(null)));
+        assert!(one(&cat, &b, "publishedVia", "isNot", json!("Hard Disk")) && !one(&cat, &a, "publishedVia", "isNot", json!("Hard Disk")));
+        assert!(!one(&cat, &a, "publishedVia", "is", json!("Nowhere")));
+        assert!(one(&cat, &a, "publishCollection", "is", json!("Web")) && !one(&cat, &b, "publishCollection", "is", json!("Web")));
+        assert!(one(&cat, &a, "publishCollection", "notContains", json!("print")));
+        // a collection that is gone, or a link whose account isn't ours to read, has no name
+        cat.apply(Op::RemoveAlbum { id: AlbumId(7) }).unwrap();
+        assert!(!one(&cat, &a, "publishCollection", "is", json!("Web")));
+        assert!(one(&cat, &a, "publishCollection", "isEmpty", json!(null)));
+        // bad rules are problems
+        for (field, op, value) in [("publishedVia", "gte", json!(3)), ("publishedVia", "contains", json!(""))] {
+            let r = rs(json!({"rules": [{"field": field, "op": op, "value": value}]}));
+            assert!(!r.check(&cat).is_empty(), "{field} {op} {value}");
+            assert!(!r.matches(&a, &cat) || op == "contains", "{field} {op} {value}");
+        }
+    }
+
+    /// A smart album's cached count follows the publish rules: a link set or removed is followed from the photo, a
+    /// service named, renamed or dropped makes the counts be taken again, and an orphan link (its service gone from
+    /// publish.json) matches nothing.
+    #[test]
+    fn publish_rules_keep_the_counts_current() {
+        use crate::remote::{PUBLISH_SERVICE, RemoteIdentity, SyncState};
+        use crate::tally::AlbumTally;
+        use crate::{Album, AlbumId, Op};
+        let mut cat = Catalog::new();
+        let a = photo(1);
+        cat.apply(Op::AddPhoto { photo: Box::new(a.clone()) }).unwrap();
+        cat.apply(Op::AddAlbum { album: Album { smart: Some(Box::default()), ..Album::new(AlbumId(5), "Via disk") } }).unwrap();
+        let rules = rs(json!({"rules": [{"field": "publishedVia", "op": "is", "value": "Disk"}]}));
+        let filter = crate::Filter { rule_set: Some(rules), ..Default::default() };
+        cat.apply(Op::SetAlbumRules { id: AlbumId(5), rules: Box::new(filter) }).unwrap();
+        let count = |t: &AlbumTally| t.counts().get(&AlbumId(5)).copied();
+        let mut tally = AlbumTally::of(&cat);
+        assert_eq!(count(&tally), Some(0));
+        let link = RemoteIdentity {
+            photo_id: a.id,
+            service: PUBLISH_SERVICE.into(),
+            account_id: "svc-1/9".into(),
+            remote_id: "a.jpg".into(),
+            remote_checksum: None,
+            remote_updated_at: None,
+            last_synced_at: None,
+            sync_state: SyncState::Synced,
+        };
+        // a link alone, with no name for its service: nothing matches
+        cat.apply(Op::SetRemote {
+            photo: a.id,
+            service: link.service.clone(),
+            account_id: link.account_id.clone(),
+            record: Some(Box::new(link.clone())),
+        })
+        .unwrap();
+        if !tally.update(&cat) {
+            tally = AlbumTally::of(&cat);
+        }
+        assert_eq!(count(&tally), Some(0), "an orphan link matches nothing");
+        // naming the service changes the counts without a photo being touched
+        cat.set_publish_services([("svc-1".to_string(), "Disk".to_string())].into_iter().collect());
+        assert!(!tally.update(&cat), "the counts are taken again");
+        tally = AlbumTally::of(&cat);
+        assert_eq!(count(&tally), Some(1));
+        // the service goes: so does the match
+        cat.set_publish_services(Default::default());
+        assert!(!tally.update(&cat));
+        assert_eq!(count(&AlbumTally::of(&cat)), Some(0));
+        // a link removed is followed from the photo
+        cat.set_publish_services([("svc-1".to_string(), "Disk".to_string())].into_iter().collect());
+        tally = AlbumTally::of(&cat);
+        cat.apply(Op::SetRemote { photo: a.id, service: link.service, account_id: link.account_id, record: None }).unwrap();
+        assert!(tally.update(&cat), "a link change is followed");
+        assert_eq!(count(&tally), Some(0));
     }
 
     /// The status and metadata fields (Has Snapshots, Has Smart Preview, Label Text, Extended Description, Any
