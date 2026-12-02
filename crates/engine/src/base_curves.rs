@@ -175,6 +175,10 @@ pub fn list_for(camera: &str) -> Vec<Listed> {
     first
 }
 
+/// Tests that install curves into the shared library take this, one at a time.
+#[cfg(test)]
+pub(crate) static LIBRARY_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +258,7 @@ mod tests {
 
     #[test]
     fn a_curve_matches_the_camera_it_names_and_the_selector_lists_those_first() {
+        let _library = LIBRARY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(matches_camera("Nikon Z 8", "NIKON Z 8"));
         assert!(matches_camera("NikonZ8", "Nikon Z 8"));
         assert!(matches_camera("Nikon Z 8", "NIKON CORPORATION NIKON Z 8"));

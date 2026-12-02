@@ -10,6 +10,7 @@
 //! one undo step.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lcc_engine::import::{ImportCandidate, ImportWarning, ScanInput, ScanOutput, ScanProgress, scan_with_subfolders};
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,16 @@ pub struct ImportDialog {
     /// "Don't Import Suspected Duplicates" unchecked: files whose content the library already has
     /// can be checked and come in as new photos (the `importDuplicates` param).
     pub import_duplicates: bool,
+    /// Treat JPEGs next to raw files as companions of the raw (issue #1692): the review shows
+    /// them attached to their raw and the import is asked to attach them. Not persisted: the
+    /// library setting (`catalog.settings`' `rawJpegCompanions`) is the starting point of every
+    /// session ([`ImportDialog::companions_touched`]).
+    #[serde(skip)]
+    pub companions: bool,
+    /// Whether [`ImportDialog::companions`] was already given the library setting's value in
+    /// this session (the Import tab's options persist; their starting point is the setting).
+    #[serde(skip)]
+    pub companions_touched: bool,
     /// The candidate clicked last: where a Shift-click range starts ([`ImportDialog::click`]).
     #[serde(skip)]
     pub last_clicked: Option<usize>,
@@ -220,13 +231,19 @@ impl ImportDialog {
     pub fn is_browsed(&self, i: usize) -> bool {
         self.candidates.get(i).is_some_and(|c| c.error.is_none() && c.duplicate.is_none() && c.local)
     }
+    /// Candidate `i` is a JPEG the companions setting takes as its raw's (`companionOf`): the
+    /// review shows it attached to the raw, not as a photo of its own.
+    pub fn is_companion(&self, i: usize) -> bool {
+        self.companions && self.candidates.get(i).is_some_and(|c| c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some())
+    }
     /// Candidate `i` can be checked: a readable file the library doesn't have, or one whose photo
     /// is in Recently Deleted — even with "Leave them", a click picks it (issue #1285). A browsed
     /// photo can't be copied or moved: the engine would add it in place, so copying leaves it out.
     pub fn importable(&self, i: usize) -> bool {
-        self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
-            && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
-            || (self.import_duplicates && self.is_suspected_duplicate(i))
+        !self.is_companion(i)
+            && (self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
+                && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
+                || (self.import_duplicates && self.is_suspected_duplicate(i)))
     }
     /// Candidate `i` has the same content as a photo the library has (not in Recently Deleted) or
     /// as a file earlier in the list: Lightroom's "suspected duplicate".
@@ -338,6 +355,7 @@ impl ImportDialog {
         if self.import_duplicates {
             *params.field_mut("importDuplicates") = json!(true);
         }
+        *params.field_mut("companions") = json!(self.companions);
         if !self.preset.is_empty() {
             *params.field_mut("preset") = json!(self.preset);
         }
@@ -755,7 +773,7 @@ pub fn browse(app: &mut LccApp, path: &str, subfolders: Option<bool>, show: Opti
     if app.scan.as_ref().is_some_and(|t| !t.browse) || app.import.as_ref().is_some_and(|t| !t.browse) {
         return Err("an import is running".into());
     }
-    let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+    let dir_s = lcc_engine::import::browse_folder_string(&dir);
     // subfolders: given, it wins; left out, a re-browse of the same folder keeps the choice and a
     // new folder starts with subfolders in — a folder picked to import means the tree under it
     // (the engine's library.browse applies the same rule)
@@ -1631,6 +1649,17 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
         if trashed > 0 {
             ui.label(egui::RichText::new(crate::i18n::tr_format!("· {trashed} in Recently Deleted", trashed = trashed)).color(t.text_dim));
         }
+        let companions = if d.companions {
+            d.candidates.iter().filter(|c| c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some()).count()
+        } else {
+            0
+        };
+        if companions > 0 {
+            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {companions} kept with their RAWs", companions = companions)).color(t.text_dim))
+                .on_hover_text(crate::i18n::tr(
+                    "A JPEG with a raw's name beside it is the raw's companion: one photo, one face scan, one set of metadata. Uncheck the companions option to import JPEGs as photos of their own.",
+                ));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if crate::widgets::text_button(ui, "importNone", crate::i18n::tr("Uncheck All"), false).clicked() {
                 d.checked.iter_mut().for_each(|c| *c = false);
@@ -1776,7 +1805,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             let cur = opts.iter().find(|o| o.0 == key).map_or(opts[0].1, |o| o.1);
             let combo = crate::widgets::combo_box("import-organize").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                 for (k, label) in opts {
-                    let r = ui.selectable_label(key == k, crate::i18n::tr(label));
+                    let r = ui.pick_label(key == k, crate::i18n::tr(label));
                     register(ui.ctx(), format!("button:importOrganize-{k}"), r.rect);
                     if r.clicked() {
                         d.organize = k.to_string();
@@ -1875,7 +1904,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             let mut pick = None;
             crate::widgets::combo_box("import-on-deleted").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                 for (v, label) in [("restore", "Restore them"), ("fresh", "Import as new"), ("", "Leave them")] {
-                    if ui.selectable_label(d.on_deleted == v, crate::i18n::tr(label)).clicked() {
+                    if ui.pick_label(d.on_deleted == v, crate::i18n::tr(label)).clicked() {
                         pick = Some(v);
                     }
                 }
@@ -1904,12 +1933,12 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
                 .width(ui.available_width())
                 .empty_text(empty)
                 .show_with_choices(ui, |ui| {
-                    let none = ui.selectable_label(d.album.is_none() && d.new_album.is_empty(), crate::i18n::tr("None"));
+                    let none = ui.pick_label(d.album.is_none() && d.new_album.is_empty(), crate::i18n::tr("None"));
                     register(ui.ctx(), "importAlbum:none", none.rect);
                     if none.clicked() {
                         extra = Some(false);
                     }
-                    let new = ui.selectable_label(d.album.is_none() && !d.new_album.is_empty(), crate::i18n::tr("New collection…"));
+                    let new = ui.pick_label(d.album.is_none() && !d.new_album.is_empty(), crate::i18n::tr("New collection…"));
                     register(ui.ctx(), "importAlbum:new", new.rect);
                     if new.clicked() {
                         extra = Some(true);
@@ -2048,14 +2077,14 @@ pub(crate) fn metadata_preset_picker(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
                 d.metadata_preset.clone()
             };
             let combo = crate::widgets::combo_box("import-metadata").selected_text(cur).height(300.0).show_ui(ui, |ui| {
-                let none_btn = ui.selectable_label(!d.creating_meta_preset && d.metadata_preset.is_empty(), crate::i18n::tr("None"));
+                let none_btn = ui.pick_label(!d.creating_meta_preset && d.metadata_preset.is_empty(), crate::i18n::tr("None"));
                 register(ui.ctx(), "button:importMetaNone", none_btn.rect);
                 if none_btn.clicked() {
                     d.metadata_preset.clear();
                     d.creating_meta_preset = false;
                 }
                 for m in &app.session.metadata_presets {
-                    let r = ui.selectable_label(!d.creating_meta_preset && d.metadata_preset == m.name, &m.name);
+                    let r = ui.pick_label(!d.creating_meta_preset && d.metadata_preset == m.name, &m.name);
                     register(ui.ctx(), format!("button:importMetaPreset-{}", m.name), r.rect);
                     if r.clicked() {
                         d.metadata_preset = m.name.clone();
@@ -2063,7 +2092,7 @@ pub(crate) fn metadata_preset_picker(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
                     }
                 }
                 ui.separator();
-                let new_btn = ui.selectable_label(d.creating_meta_preset, crate::i18n::tr("New Preset…"));
+                let new_btn = ui.pick_label(d.creating_meta_preset, crate::i18n::tr("New Preset…"));
                 register(ui.ctx(), "button:importMetaNewPreset", new_btn.rect);
                 if new_btn.clicked() {
                     d.creating_meta_preset = true;
@@ -2182,6 +2211,7 @@ pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
         (Some(_), _) if in_trash && on => Some(if d.on_deleted == "fresh" { "Will be replaced" } else { "Will be restored" }),
         (Some(_), _) if in_trash => Some("In Recently Deleted"),
         (Some(r), _) if r == "path" => Some("In catalog"),
+        (None, None) if d.is_companion(i) => Some("Companion"),
         (None, None) if d.copy && d.is_browsed(i) => Some("In catalog"),
         (Some(_), _) if on => Some("Will be copied"),
         (Some(_), _) => Some("Duplicate"),
@@ -2212,7 +2242,13 @@ pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
             ))
             .unwrap_or_default()
     );
-    let resp = resp.on_hover_text(tip);
+    let resp = resp.on_hover_text(if let Some(raw) = &c.companion_of {
+        // the JPEG is shown as its raw's companion (issue #1692): the raw is named
+        let name = std::path::Path::new(raw).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| raw.clone());
+        format!("{}\n\n{}", crate::i18n::tr_format!("Kept with {raw} as its companion: not a photo of its own.", raw = name), tip)
+    } else {
+        tip
+    });
     if resp.clicked() && ok {
         let shift = ui.input(|input| input.modifiers.shift);
         d.click(i, shift);
@@ -2462,7 +2498,7 @@ fn profile_combo(ui: &mut egui::Ui, id: &str, options: &[(String, String)], valu
     let combo = crate::widgets::combo_box(id.to_string()).selected_text(cur).width(width).height(300.0).show_ui(ui, |ui| {
         ui.set_min_width(list_w);
         for (o, name) in options {
-            ui.selectable_value(value, o.clone(), name);
+            ui.pick_value(value, o.clone(), name);
         }
     });
     register(ui.ctx(), format!("combo:{id}"), combo.response.rect);

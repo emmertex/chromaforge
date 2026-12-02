@@ -569,3 +569,18 @@ fn print_module_follows_the_filmstrip_selection() {
     cmd(&mut h, "library.select", json!({"ids": []}));
     assert!(crate::print_ui::job_photos(&mut h.app, false).len() >= ids.len());
 }
+
+// upstream #4484: the contact sheet's Paper box shows the label (A4 / Letter), not the stored id
+#[test]
+fn contact_sheet_paper_box_shows_the_label() {
+    let mut h = demo(Services::default());
+    h.app.ui.language = crate::i18n::Locale::En;
+    for (paper, label) in [("a4", "A4"), ("letter", "Letter")] {
+        let options = lcc_engine::contact_sheet::Options { paper: paper.into(), ..Default::default() };
+        h.app.ui.dialog = Some(Dialog::ContactSheet { options });
+        h.settle(T);
+        let text = h.painted_text();
+        assert!(text.iter().any(|t| t == label), "{paper} not shown as {label}");
+        assert!(!text.iter().any(|t| t == paper), "{paper} shown raw");
+    }
+}

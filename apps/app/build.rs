@@ -25,6 +25,15 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     #[cfg(target_os = "linux")]
     embed_desktop_entry();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        // The libraries winit opens at run time (`libxkbcommon-x11.so.0` and the like) are looked up
+        // in `../lib/<binary>/` beside the executable first, where the AppImage bundles them
+        // (`packaging/linux/package.sh`); a system without them otherwise cannot open the window.
+        // DT_RPATH rather than DT_RUNPATH (`--disable-new-dtags`): only DT_RPATH also covers the
+        // bundled libraries' own dependencies (`libxcb-xkb.so.1`). Packages that bundle nothing there
+        // (deb, rpm, tarball) fall through to the system's libraries as before.
+        println!("cargo:rustc-link-arg-bins=-Wl,--disable-new-dtags,-rpath,$ORIGIN/../lib/{}", lcc_brand::BINARY);
+    }
     println!("cargo:rerun-if-changed=../../assets/app-icon/app.ico");
     let require = lcc_brand::env_var("REQUIRE_WINRES");
     println!("cargo:rerun-if-env-changed={require}");

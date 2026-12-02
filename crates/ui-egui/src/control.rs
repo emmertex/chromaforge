@@ -300,6 +300,49 @@ pub(crate) fn check_gesture_numbers(method: &str, p: &Value) -> Result<(), Strin
     check(method, "", p)
 }
 
+/// Most synthetic events that may wait in `app.synthetic` for the frames that drain them.
+/// `count` and `steps` bound one request; this bounds a script that sends requests faster than
+/// the app takes them, so the queue (and the time it takes to drain) can't grow without end.
+/// Room for several of the largest drags (`steps` 1000 = 1003 events). Adapted from upstream #1736.
+pub const MAX_PENDING_EVENTS: usize = 4096;
+
+/// How many synthetic events `method` with `p` queues, and whether it is a lone release (a
+/// pointer `up`, a key `up`). Invalid arguments count 0: the method's own branch refuses them.
+fn queued_events(method: &str, p: &Value) -> (usize, bool) {
+    let n = |key: &str, default: u64, range: (u64, u64)| usize::try_from(bounded_arg(p, key, default, range).unwrap_or(0)).unwrap_or(usize::MAX);
+    match method {
+        "ui.move" | "ui.hoverWidget" | "ui.text" | "ui.scroll" | "ui.zoom" | "ui.clipboard" => (1, false),
+        "ui.clickWidget" | "ui.click" => (n("count", 1, CLICK_COUNT).saturating_mul(2).saturating_add(1), false),
+        "ui.dragWidget" | "ui.drag" => (n("steps", 10, DRAG_STEPS).saturating_add(3), false),
+        "ui.pointer" => {
+            let events = p.get("events").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let kind = |e: &Value| e.get("kind").and_then(Value::as_str).unwrap_or("move").to_string();
+            let total = events.iter().fold(0usize, |t, e| t.saturating_add(if kind(e) == "down" { 2 } else { 1 }));
+            (total, events.len() == 1 && events.iter().all(|e| kind(e) == "up"))
+        }
+        "ui.key" => match p.get("action").and_then(Value::as_str).unwrap_or("press") {
+            "press" => (2, false),
+            "up" => (1, true),
+            _ => (1, false),
+        },
+        _ => (0, false),
+    }
+}
+
+/// Refuses a request whose events would take the queue past [`MAX_PENDING_EVENTS`]. A lone
+/// release may go one past it, so a held button or key is never left stuck down by a full queue.
+fn event_budget(pending: usize, method: &str, p: &Value) -> Result<(), String> {
+    let (additional, release) = queued_events(method, p);
+    let cap = if release { MAX_PENDING_EVENTS.saturating_add(1) } else { MAX_PENDING_EVENTS };
+    if additional == 0 || pending.saturating_add(additional) <= cap {
+        Ok(())
+    } else {
+        Err(format!(
+            "{method}: {pending} synthetic events still pending, {additional} more would pass the limit of {MAX_PENDING_EVENTS}; wait for the app to catch up"
+        ))
+    }
+}
+
 pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     if let Some(o) = crate::surface::handle(app, req) {
         return o;
@@ -310,6 +353,9 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
         "ui.click" | "ui.move" | "ui.drag" | "ui.clickWidget" | "ui.dragWidget" | "ui.hoverWidget" | "ui.pointer" | "ui.scroll"
     ) && let Err(e) = check_gesture_numbers(&req.method, p)
     {
+        return err(e);
+    }
+    if let Err(e) = event_budget(app.synthetic.len(), &req.method, p) {
         return err(e);
     }
     let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -846,7 +892,7 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         return Err(NO_EXPORT_FOLDER.into());
     }
     // the host's new-file writer: Unique and Skip never replace a file that appears meanwhile
-    let to = Destination { dir: dir.clone(), exact, write_new: app.services.write_new };
+    let to = Destination { dir: dir.clone(), exact, write_new: app.services.write_new, ..Default::default() };
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
     // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965).
@@ -962,6 +1008,37 @@ mod hostile_gesture_tests {
         let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
         app.image_rect = Some(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0)));
         app
+    }
+
+    /// Adapted from upstream #1736: requests sent faster than frames drain them can't grow the
+    /// queue past `MAX_PENDING_EVENTS`; a lone release still gets through, once.
+    #[test]
+    fn the_synthetic_queue_is_bounded_but_a_release_gets_through() {
+        let mut app = app();
+        app.synthetic = vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0)); MAX_PENDING_EVENTS - 1];
+        for (method, params) in [
+            ("ui.click", json!({"x": 1, "y": 1})),
+            ("ui.drag", json!({"x": 1, "y": 1, "toX": 5, "toY": 5, "steps": 1000})),
+            ("ui.pointer", json!({"events": [{"kind": "down"}]})),
+            ("ui.key", json!({"key": "A"})),
+        ] {
+            let r = reply(&mut app, method, params);
+            assert_eq!(r["ok"], false, "{method}: {r}");
+            assert_eq!(app.synthetic.len(), MAX_PENDING_EVENTS - 1, "{method} queued past the limit");
+        }
+        let r = reply(&mut app, "ui.scroll", json!({"dy": 1}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(app.synthetic.len(), MAX_PENDING_EVENTS);
+        assert_eq!(reply(&mut app, "ui.move", json!({"x": 1, "y": 1}))["ok"], false);
+        let up = json!({"events": [{"kind": "up"}]});
+        assert_eq!(reply(&mut app, "ui.pointer", up.clone())["ok"], true, "a lone release goes one past the limit");
+        assert_eq!(app.synthetic.len(), MAX_PENDING_EVENTS + 1);
+        assert_eq!(reply(&mut app, "ui.pointer", up)["ok"], false, "but only one");
+        assert_eq!(reply(&mut app, "ui.key", json!({"key": "A", "action": "up"}))["ok"], false);
+        assert_eq!(app.synthetic.len(), MAX_PENDING_EVENTS + 1);
+        // once the frames drain the queue, requests are taken again
+        app.synthetic.clear();
+        assert_eq!(reply(&mut app, "ui.drag", json!({"x": 1, "y": 1, "toX": 5, "toY": 5, "steps": 1000}))["ok"], true);
     }
 
     #[test]

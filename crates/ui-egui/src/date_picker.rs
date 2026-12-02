@@ -8,6 +8,7 @@
 //! `datePickerPrecision:<year|month|day>:<id>`, `datePickerPrev:<id>`, `datePickerNext:<id>` and
 //! `datePickerCell:<iso>:<id>`.
 
+use crate::popup_typeahead::PopupItems;
 use egui::{Response, RichText, Ui, vec2};
 
 use crate::icons::Icon;
@@ -246,10 +247,12 @@ impl<'a> DatePicker<'a> {
             // as wide as a month of days, however much room the window has
             ui.set_min_width(220.0);
             ui.set_max_width(240.0);
+            // the precision tabs and the days change the calendar in place
+            crate::popup_typeahead::stays_open(ui);
             if precisions.len() > 1 {
                 ui.horizontal(|ui| {
                     for p in precisions {
-                        let r = ui.selectable_label(view.precision == *p, crate::i18n::tr(p.label()));
+                        let r = ui.pick_label(view.precision == *p, crate::i18n::tr(p.label()));
                         register(ui.ctx(), format!("datePickerPrecision:{}:{id}", p.id()), r.rect);
                         if r.clicked() {
                             view.precision = *p;

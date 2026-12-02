@@ -517,16 +517,24 @@ fn make_device_on(backends: wgpu::Backends, card: Card) -> Result<Dev, String> {
     build_dev(adapter, card, key)
 }
 
+/// Whether adapter `idx` in `entries` should be treated as a separate `Card::Second` for face
+/// compute. Only returns `Card::Second` when the chosen adapter does not drive the screen and
+/// another physically distinct usable adapter exists.
+pub(crate) fn auto_card_for(entries: &[AdapterEntry], idx: usize) -> Card {
+    let Some(entry) = entries.get(idx) else { return Card::Editing };
+    if entry.drives_screen {
+        return Card::Editing;
+    }
+    let has_other_card = entries.iter().enumerate().any(|(j, other)| j != idx && other.usable && !crate::cards::same_physical_builtin(entry, other));
+    if has_other_card { Card::Second } else { Card::Editing }
+}
+
 fn make_auto_device(backends: wgpu::Backends) -> Result<Dev, String> {
     let instance = new_compute_instance(backends);
     let adapters = pollster::block_on(instance.enumerate_adapters(backends));
     let entries = crate::remember_adapters(&adapters);
     let wanted_hit = crate::backend::wanted_adapter().and_then(|wanted| {
-        entries
-            .iter()
-            .enumerate()
-            .find(|(_, e)| e.usable && crate::backend::adapter_name_matches(&wanted, &e.name))
-            .map(|(i, e)| (i, e.key.clone(), e.drives_screen))
+        entries.iter().enumerate().find(|(_, e)| e.usable && crate::backend::adapter_name_matches(&wanted, &e.name)).map(|(i, e)| (i, e.key.clone()))
     });
     let chosen = wanted_hit.or_else(|| {
         entries
@@ -534,12 +542,12 @@ fn make_auto_device(backends: wgpu::Backends) -> Result<Dev, String> {
             .enumerate()
             .filter(|(i, e)| e.usable && adapters.get(*i).is_some_and(|a| adapter_limits_ok(a).is_ok()))
             .max_by_key(|(_, e)| auto_adapter_score(e))
-            .map(|(i, e)| (i, e.key.clone(), e.drives_screen))
+            .map(|(i, e)| (i, e.key.clone()))
     });
-    if let Some((idx, key, drives_screen)) = chosen
+    if let Some((idx, key)) = chosen
         && let Some(adapter) = adapters.into_iter().nth(idx)
     {
-        let card = if drives_screen { Card::Editing } else { Card::Second };
+        let card = auto_card_for(&entries, idx);
         return build_dev(adapter, card, key);
     }
     // Fallback to the standard second-then-editing card resolution.
@@ -555,10 +563,9 @@ fn make_named_device(backends: wgpu::Backends, key: AdapterKey) -> Result<Dev, S
     if let Some(why) = entries.get(idx).and_then(|e| e.why_not.as_ref()) {
         return Err(format!("{} cannot run face models: {why}", key.name));
     }
-    let drives_screen = entries.get(idx).is_some_and(|e| e.drives_screen);
     let resolved_key = entries.get(idx).map(|e| e.key.clone()).unwrap_or(key);
+    let card = auto_card_for(&entries, idx);
     let adapter = adapters.into_iter().nth(idx).ok_or_else(|| "graphics card disappeared".to_string())?;
-    let card = if drives_screen { Card::Editing } else { Card::Second };
     build_dev(adapter, card, resolved_key)
 }
 
@@ -1637,8 +1644,12 @@ impl Accelerator for FaceGpu {
     }
 
     fn plan_cached(&self, program_fingerprint: u64) -> bool {
-        let hit = read_cached_plan(&self.dev.driver_sig, self.precision, program_fingerprint) == Some(true);
-        self.cache_hit.store(hit, Ordering::Relaxed);
+        self.cached_plan(program_fingerprint) == Some(true)
+    }
+
+    fn cached_plan(&self, program_fingerprint: u64) -> Option<bool> {
+        let hit = read_cached_plan(&self.dev.driver_sig, self.precision, program_fingerprint);
+        self.cache_hit.store(hit == Some(true), Ordering::Relaxed);
         hit
     }
 
@@ -1708,6 +1719,43 @@ mod tests {
         assert!(auto_adapter_score(&nv_offscreen) > auto_adapter_score(&nv_screen));
         assert!(auto_adapter_score(&nv_screen) > auto_adapter_score(&amd_dgpu));
         assert!(auto_adapter_score(&amd_dgpu) > auto_adapter_score(&intel_igpu));
+    }
+
+    #[test]
+    fn auto_card_for_treats_sole_or_duplicated_igpu_as_editing_card() {
+        let mk = |name: &str, vendor: u32, device: u32, kind: AdapterKind, drives_screen: bool, usable: bool, index: u32| AdapterEntry {
+            key: AdapterKey { backend: "dx12".into(), vendor, device, name: name.into(), index },
+            name: name.into(),
+            kind,
+            memory: None,
+            backend: "dx12".into(),
+            drives_screen,
+            usable,
+            why_not: (!usable).then(|| "unusable".into()),
+        };
+
+        // Sole iGPU (even when screen isn't set yet) and software adapter: never Card::Second.
+        let sole = [
+            mk("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, AdapterKind::BuiltIn, false, true, 1),
+            mk("Microsoft Basic Render Driver", 0x1414, 0x8c, AdapterKind::Software, false, false, 1),
+        ];
+        assert_eq!(auto_card_for(&sole, 0), Card::Editing);
+
+        // Duplicated iGPU (e.g. DX12 enumerates the same iGPU twice): never Card::Second.
+        let dup = [
+            mk("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, AdapterKind::BuiltIn, true, true, 1),
+            mk("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, AdapterKind::BuiltIn, false, true, 2),
+        ];
+        assert_eq!(auto_card_for(&dup, 0), Card::Editing);
+        assert_eq!(auto_card_for(&dup, 1), Card::Editing);
+
+        // Off-screen dedicated GPU alongside an on-screen iGPU: Card::Second.
+        let hybrid = [
+            mk("NVIDIA RTX 4070", VENDOR_NVIDIA, 0x2783, AdapterKind::Dedicated, false, true, 1),
+            mk("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, AdapterKind::BuiltIn, true, true, 1),
+        ];
+        assert_eq!(auto_card_for(&hybrid, 0), Card::Second);
+        assert_eq!(auto_card_for(&hybrid, 1), Card::Editing);
     }
 
     #[test]

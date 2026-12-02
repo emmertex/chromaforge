@@ -202,13 +202,14 @@ fn classic_keys_reach_classic_commands() {
     let mut h = headless();
     key(&mut h, "E", json!({"cmd": true, "shift": true}));
     assert!(h.app.ui.module == ModuleId::Export || h.app.ui.dialog.is_some(), "⇧⌘E opens Export");
-    // ⌘D: Select None (the photo on screen stays the active one)
+    // ⌘D: Select None (nothing stays selected, and no photo is active)
     let mut h = headless();
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
     h.app.run("library.select", json!({"ids": ids, "active": ids[0]})).unwrap();
     assert_eq!(h.app.session.selection.ids.len(), 3);
     key(&mut h, "D", json!({"cmd": true}));
-    assert_eq!(h.app.session.selection.ids.len(), 1, "⌘D selects none but the active photo");
+    assert!(h.app.session.selection.ids.is_empty(), "⌘D selects none");
+    assert_eq!(h.app.session.active(), None, "⌘D leaves no active photo");
 }
 
 // ---- Library / Edit / View / File items that used to be "Coming soon"

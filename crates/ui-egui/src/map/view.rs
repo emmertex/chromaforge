@@ -1,6 +1,7 @@
 //! The map canvas: tiles, tracks, saved-location circles, pins and clusters, attribution; pan,
 //! zoom, pin hover / click / drag, and drops of photos dragged from the filmstrip or grid.
 
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
@@ -652,8 +653,8 @@ fn location_editor(app: &mut LccApp, ctx: &egui::Context, r: Rect) {
                     }
                     let unit_name = if ed.km { "km" } else { "m" };
                     let cb = egui::ComboBox::from_id_salt("map-location-unit").selected_text(unit_name).width(56.0).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut ed.km, false, "m");
-                        ui.selectable_value(&mut ed.km, true, "km");
+                        ui.pick_value(&mut ed.km, false, "m");
+                        ui.pick_value(&mut ed.km, true, "km");
                     });
                     register(ui.ctx(), "combo:mapLocationUnit", cb.response.rect);
                 });

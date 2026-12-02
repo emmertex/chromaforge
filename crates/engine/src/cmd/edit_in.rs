@@ -6,7 +6,8 @@
 //! dialog offers on top:
 //!
 //! - **presets** (`editIn.presets` / `editIn.savePreset` / `editIn.deletePreset`): application,
-//!   arguments, file format (TIFF or layered PSD), colour space, bit depth, mode, naming, stacking;
+//!   arguments, file format (TIFF, layered PSD, PNG, scene-linear OpenEXR, or a raw's DNG), colour
+//!   space, bit depth, mode, naming, stacking, an XMP sidecar for a copy-of/original hand-over;
 //!   kept in `editors.json` in the settings folder. Built in: the system's TIFF editor and
 //!   PhotoCraft (layered PSD). A preset's `menu` says what Photo ▸ Edit In shows for it: one
 //!   *Edit in <name>* (`single`), Lightroom's choices (`choices`), or its own items with their
@@ -126,6 +127,44 @@ pub enum Format {
     Tiff,
     /// Layered Photoshop document (lcc-psd).
     Psd,
+    /// 8- or 16-bit PNG, the linked XMP packet embedded.
+    Png,
+    /// Scene-linear OpenEXR (Rec. 2020 primaries): 16-bit half or 32-bit float; the colour space
+    /// and tone curve choices don't apply. The linked XMP goes to a `.xmp` sidecar (EXR carries
+    /// no metadata packets).
+    Exr,
+    /// The raw data as a DNG, the edits in its XMP (a raw only: a rendered photo has no raw data
+    /// to keep). Bit depth and colour space don't apply.
+    Dng,
+}
+
+impl Format {
+    /// The format's value (case as saved; anything else is `None`).
+    pub fn parse(s: &str) -> Option<Self> {
+        serde_json::from_value::<Self>(serde_json::Value::String(s.into())).ok()
+    }
+
+    /// The bit depths `format` offers (as the export dialog's `ExportFormat::bit_depths`): PNG
+    /// takes 8/16, TIFF 8/16/32, a layered PSD 8/16 (its writer has no float), EXR 16/32, and a
+    /// DNG keeps the raw data's own (no choice). `None` = no choice.
+    pub fn bit_depths(self) -> &'static [u8] {
+        match self {
+            Format::Tiff => &[16, 8, 32],
+            Format::Psd => &[16, 8],
+            Format::Png => &[8, 16],
+            Format::Exr => &[16, 32],
+            Format::Dng => &[],
+        }
+    }
+
+    /// Whether `bit_depth` is one `format` takes (a DNG takes none: any depth is accepted and
+    /// ignored, so an older `editors.json` with a depth next to a DNG still reads).
+    fn takes_depth(self, bit_depth: u8) -> bool {
+        match self {
+            Format::Dng => true,
+            _ => self.bit_depths().contains(&bit_depth),
+        }
+    }
 }
 
 /// A running PhotoCraft to send files to over its control channel.
@@ -149,15 +188,20 @@ pub struct EditorPreset {
     /// Arguments before the file; one containing `{file}` takes the path instead of it going last.
     pub args: Vec<String>,
     pub format: Format,
-    /// `srgb`, `adobeRgb`, `displayP3` or `proPhoto`.
+    /// `srgb`, `adobeRgb`, `displayP3`, `proPhoto` or `rec2020`. Not used by an EXR or DNG copy.
     pub color_space: String,
-    /// 8 or 16.
+    /// 8, 16 or 32 as the format takes ([`Format::bit_depths`]).
     pub bit_depth: u8,
     pub mode: Mode,
     /// File name template (`{name}` = the original's name without extension).
     pub naming: String,
     /// Stack the new file on the original.
     pub stack: bool,
+    /// Hand an Edit a Copy / Edit Original file an XMP sidecar too (metadata and edits, merged
+    /// into one that is already there): a raw developer that reads Lightroom-style sidecars. A
+    /// rendered copy carries its XMP in the file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub xmp: bool,
     /// What its menu shows: `choices`, `single` or `actions` ([`Menu`]).
     pub menu: String,
     /// The items of an `actions` menu.
@@ -178,6 +222,7 @@ impl Default for EditorPreset {
             mode: Mode::CopyWithAdjustments,
             naming: "{name}-Edit".into(),
             stack: true,
+            xmp: false,
             menu: Menu::Choices.as_str().into(),
             actions: Vec::new(),
             control: None,
@@ -189,8 +234,9 @@ impl EditorPreset {
     fn validate(&self) -> std::result::Result<(), String> {
         lcc_actions::validate_name(&self.name)?;
         space(&self.color_space)?;
-        if !matches!(self.bit_depth, 8 | 16) {
-            return Err(format!("bit depth {} (8 or 16)", self.bit_depth));
+        if !self.format.takes_depth(self.bit_depth) {
+            let depths: Vec<String> = self.format.bit_depths().iter().map(|d| d.to_string()).collect();
+            return Err(format!("bit depth {} for {} (one of {})", self.bit_depth, format_name(self.format), depths.join(", ")));
         }
         if self.naming.trim().is_empty() || self.naming.contains(['/', '\\']) || self.naming.len() > 200 {
             return Err("the file name template must be a plain name".into());
@@ -237,8 +283,20 @@ pub(crate) fn space(s: &str) -> std::result::Result<lcc_pipeline::OutputSpace, S
         "adobeRgb" => lcc_pipeline::OutputSpace::AdobeRgb,
         "displayP3" => lcc_pipeline::OutputSpace::DisplayP3,
         "proPhoto" | "prophoto" => lcc_pipeline::OutputSpace::ProPhoto,
-        other => return Err(format!("unknown colour space `{other}` (srgb, adobeRgb, displayP3, proPhoto)")),
+        "rec2020" | "rec.2020" | "bt2020" => lcc_pipeline::OutputSpace::Rec2020,
+        other => return Err(format!("unknown colour space `{other}` (srgb, adobeRgb, displayP3, proPhoto, rec2020)")),
     })
+}
+
+/// The format's name as errors and the commands show it.
+pub(crate) fn format_name(f: Format) -> &'static str {
+    match f {
+        Format::Tiff => "TIFF",
+        Format::Psd => "PSD",
+        Format::Png => "PNG",
+        Format::Exr => "OpenEXR",
+        Format::Dng => "DNG",
+    }
 }
 
 /// The user's presets (read from `editors.json` on first use; a damaged file is an error and is
@@ -388,7 +446,7 @@ fn resolve(s: &mut Session, p: &Value, cmd: &str) -> Result<EditorPreset> {
         None => builtin_presets().into_iter().next().unwrap_or_default(),
     };
     let mut v = serde_json::to_value(&base).map_err(|e| bad(cmd, e.to_string()))?;
-    for k in ["app", "args", "format", "colorSpace", "bitDepth", "mode", "naming", "stack", "control", "menu", "actions"] {
+    for k in ["app", "args", "format", "colorSpace", "bitDepth", "mode", "naming", "stack", "xmp", "control", "menu", "actions"] {
         if let (Some(x), Some(o)) = (p.get(k), v.as_object_mut()) {
             o.insert(k.into(), x.clone());
         }
@@ -585,6 +643,50 @@ fn decode_tiff16(bytes: &[u8]) -> std::result::Result<Rendered16, String> {
     Ok(Rendered16 { width: w, height: h, rgb, icc })
 }
 
+/// A photo rendered with its edits as linear float samples in `space` (a 32-bit float copy's
+/// pixels): rendered through the float export, decoded back.
+struct RenderedF32 {
+    width: u32,
+    height: u32,
+    rgb: Vec<f32>,
+    icc: Option<Vec<u8>>,
+}
+
+fn render32(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, cmd: &str) -> Result<RenderedF32> {
+    let opts = crate::export::ExportOptions {
+        format: crate::export::ExportFormat::Tiff,
+        bit_depth: Some(32),
+        color_space: space,
+        tiff_compression: crate::export::TiffCompression::None,
+        metadata: crate::export::MetadataPolicy::None,
+        ..Default::default()
+    };
+    let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
+    decode_tiff_f32(&e.bytes).map_err(|e| bad(cmd, format!("photo {}: {e}", id.0)))
+}
+
+/// Our own 32-bit float RGB(A) TIFF back to samples (alpha dropped).
+fn decode_tiff_f32(bytes: &[u8]) -> std::result::Result<RenderedF32, String> {
+    use tiff::decoder::{Decoder, DecodingResult, Limits};
+    let mut d = Decoder::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?.with_limits(Limits::unlimited());
+    let (w, h) = d.dimensions().map_err(|e| e.to_string())?;
+    let spp = match d.colortype().map_err(|e| e.to_string())? {
+        tiff::ColorType::RGB(32) => 3,
+        tiff::ColorType::RGBA(32) => 4,
+        other => return Err(format!("unexpected render layout {other:?}")),
+    };
+    let icc = d.get_tag_u8_vec(tiff::tags::Tag::Unknown(34675)).ok();
+    let DecodingResult::F32(v) = d.read_image().map_err(|e| e.to_string())? else {
+        return Err("unexpected render sample format".into());
+    };
+    let n = (w as usize).saturating_mul(h as usize);
+    if v.len() < n.saturating_mul(spp) {
+        return Err("render is short".into());
+    }
+    let rgb = if spp == 3 { v } else { v.as_chunks::<4>().0.iter().flat_map(|p| p.iter().take(3).copied()).collect() };
+    Ok(RenderedF32 { width: w, height: h, rgb, icc })
+}
+
 /// A layered PSD (PSB when a side passes 30 000 px): `layers` bottom to top, each centred on a
 /// canvas as large as the largest, and the composite (layers are opaque: the topmost covering a
 /// pixel shows; uncovered pixels are transparent).
@@ -650,9 +752,38 @@ fn linked_xmp(s: &Session, id: PhotoId, seed: &str) -> Option<String> {
     Some(link::add_link(&packet, &link::new_document_id(seed), &from, &ph.file_name))
 }
 
-/// A TIFF of `id` rendered with its edits (8 or 16 bits in `space`), with the export metadata
-/// (EXIF) and the linked XMP packet.
+/// A TIFF of `id` rendered with its edits (8 or 16 bits in `space`, or 32-bit float linear), with
+/// the export metadata (EXIF) and the linked XMP packet.
 fn linked_tiff(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, depth: u8, seed: &str, cmd: &str) -> Result<Vec<u8>> {
+    let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(cmd, "no photo"))?;
+    let meta = crate::export::export_metadata(&ph, &s.catalog, &crate::export::ExportOptions::default());
+    let exif = meta.as_ref().map(lcc_meta::write_exif);
+    let xmp = linked_xmp(s, id, seed);
+    if depth == 32 {
+        // 32-bit float TIFF is linear light (as an editor's float files are): rendered through
+        // the float export and encoded with the metadata
+        let r = render32(s, id, space, cmd)?;
+        let profile = r.icc.clone().unwrap_or_else(|| lcc_codecs::icc::write_named(crate::export::named_space(space)));
+        let img = lcc_codecs::EncodeImage::new(r.width, r.height, 3, lcc_codecs::Samples::F32(&r.rgb));
+        let em = lcc_codecs::EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: None };
+        return lcc_codecs::encode_tiff(&img, lcc_codecs::TiffCompression::Deflate, &em).map_err(|e| bad(cmd, e.to_string()));
+    }
+    let r = render16(s, id, space, cmd)?;
+    let profile = r.icc.clone().unwrap_or_else(|| lcc_codecs::icc::write_named(crate::export::named_space(space)));
+    let eight: Vec<u8>;
+    let img = if depth == 8 {
+        eight = r.rgb.iter().map(|x| ((u32::from(*x) * 255 + 32_767) / 65_535) as u8).collect();
+        lcc_codecs::EncodeImage::new(r.width, r.height, 3, lcc_codecs::Samples::U8(&eight))
+    } else {
+        lcc_codecs::EncodeImage::new(r.width, r.height, 3, lcc_codecs::Samples::U16(&r.rgb))
+    };
+    let em = lcc_codecs::EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: None };
+    lcc_codecs::encode_tiff(&img, lcc_codecs::TiffCompression::Deflate, &em).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// A PNG of `id` rendered with its edits (8 or 16 bits in `space`), with the export metadata
+/// (EXIF) and the linked XMP packet embedded.
+fn linked_png(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, depth: u8, seed: &str, cmd: &str) -> Result<Vec<u8>> {
     let r = render16(s, id, space, cmd)?;
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(cmd, "no photo"))?;
     let meta = crate::export::export_metadata(&ph, &s.catalog, &crate::export::ExportOptions::default());
@@ -667,7 +798,31 @@ fn linked_tiff(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, d
     } else {
         lcc_codecs::EncodeImage::new(r.width, r.height, 3, lcc_codecs::Samples::U16(&r.rgb))
     };
-    lcc_codecs::encode_tiff(&img, lcc_codecs::TiffCompression::Deflate, &em).map_err(|e| bad(cmd, e.to_string()))
+    lcc_codecs::encode_png(&img, &em).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// A scene-linear OpenEXR of `id` with its edits: Rec. 2020 primaries (the pipeline's working
+/// space), 16-bit half or 32-bit float. The colour space choice doesn't apply (a float render is
+/// linear).
+fn exr_copy(s: &mut Session, id: PhotoId, depth: u8, cmd: &str) -> Result<Vec<u8>> {
+    let opts = crate::export::ExportOptions {
+        format: crate::export::ExportFormat::Exr,
+        bit_depth: Some(depth),
+        color_space: lcc_pipeline::OutputSpace::Rec2020,
+        exr_primaries: crate::export::ExrPrimaries::Rec2020,
+        metadata: crate::export::MetadataPolicy::None,
+        ..Default::default()
+    };
+    let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
+    Ok(e.bytes)
+}
+
+/// The raw data as a DNG, the edits in its XMP (the export's DNG path). A raw only: a rendered
+/// photo has no raw data to keep.
+fn dng_copy(s: &mut Session, id: PhotoId, cmd: &str) -> Result<Vec<u8>> {
+    let opts = crate::export::ExportOptions { format: crate::export::ExportFormat::Dng, ..Default::default() };
+    let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
+    Ok(e.bytes)
 }
 
 /// The mode Lightroom suggests for a photo: Edit Original for a PSD or TIFF (most likely an
@@ -714,6 +869,34 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
                     write_durable(&dest, &bytes, C)?;
                     dest
                 }
+                Format::Png => {
+                    let dest = unique_path(&dir, &stem, "png")?;
+                    let bytes = linked_png(s, id, space, pr.bit_depth, &dest.to_string_lossy(), C)?;
+                    write_durable(&dest, &bytes, C)?;
+                    dest
+                }
+                Format::Exr => {
+                    let dest = unique_path(&dir, &stem, "exr")?;
+                    let bytes = exr_copy(s, id, pr.bit_depth, C)?;
+                    write_durable(&dest, &bytes, C)?;
+                    // EXR carries no metadata packet: the linked XMP goes to a sidecar beside it
+                    if let Some(x) = linked_xmp(s, id, &dest.to_string_lossy())
+                        && !x.is_empty()
+                    {
+                        let side = unique_path(&dir, &stem, "xmp")?;
+                        write_durable(&side, x.as_bytes(), C)?;
+                    }
+                    dest
+                }
+                Format::Dng => {
+                    if ph.kind != lcc_catalog::MediaKind::Raw {
+                        return Err(bad(C, "a DNG copy keeps the raw data: give a raw photo, or choose TIFF, PSD, PNG or OpenEXR"));
+                    }
+                    let dest = unique_path(&dir, &stem, "dng")?;
+                    let bytes = dng_copy(s, id, C)?;
+                    write_durable(&dest, &bytes, C)?;
+                    dest
+                }
                 Format::Psd => {
                     let r = render16(s, id, space, C)?;
                     let icc = r.icc.clone();
@@ -729,15 +912,55 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let edited = new.unwrap_or(id.0);
+    // (+XMP): the file the editor gets also gets the photo's metadata and edits as a sidecar,
+    // merged into one that is already there. A rendered copy carries its XMP in the file (the
+    // EXR's is beside it), so only a copy of, or the, original file takes the sidecar.
+    let mut xmp_error = None;
+    if pr.xmp && matches!(pr.mode, Mode::Copy | Mode::Original) {
+        match write_edit_sidecar(s, PhotoId(edited), id) {
+            Ok(()) => (),
+            Err(e) => xmp_error = Some(e),
+        }
+    }
     let opened = hand_over(s, &pr, &path, edited, p, C)?;
-    Ok(json!({
+    let mut out = json!({
         "path": path.to_string_lossy(),
         "id": edited,
         "original": id.0,
         "mode": pr.mode,
         "openWith": {"path": path.to_string_lossy(), "app": pr.app, "args": pr.args, "reload": [edited], "preset": pr.name, "control": pr.control},
         "opened": opened,
-    }))
+    });
+    if let Some(e) = xmp_error {
+        out["xmpError"] = json!(e);
+    }
+    Ok(out)
+}
+
+/// `photo.saveMetadataToFile` for the file the editor gets: its XMP sidecar (metadata and edits),
+/// merged into one that is already there (an unreadable one is backed up first). A copy's sidecar
+/// also names what it was made from (`xmpMM:DerivedFrom`), so a re-import of the file stacks it.
+fn write_edit_sidecar(s: &mut Session, id: PhotoId, original: PhotoId) -> std::result::Result<(), String> {
+    s.settle_sidecar_writes().map_err(|e| e.to_string())?;
+    let owners = crate::sidecar::StemOwners::among(&s.catalog, &[id]);
+    let saved = s.save_sidecar_with(id, &owners).map_err(|e| e.to_string())?;
+    if id != original
+        && let Some(packet) = (|| {
+            let bytes = std::fs::read(&saved.path).ok()?;
+            if bytes.len() > (1 << 20) {
+                return None;
+            }
+            let text = String::from_utf8(bytes).ok()?;
+            let ph = s.catalog.photo(original)?;
+            let from = link::source_document_id(ph);
+            Some(link::add_link(&text, &link::new_document_id(&saved.path.to_string_lossy()), &from, &ph.file_name))
+        })()
+        && lcc_catalog::safe_file::write_atomic(&saved.path, packet.as_bytes()).is_ok()
+    {
+        s.note_sidecar_write(&saved.path, packet.as_bytes());
+    }
+    s.record_xmp_stamps(&[id], false);
+    Ok(())
 }
 
 fn open_as_layers(s: &mut Session, p: &Value) -> Result<Value> {
@@ -919,13 +1142,13 @@ pub fn control_open(_: &Control, _: &Path) -> std::result::Result<Value, String>
 
 pub(super) fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "editIn.presets", "Edit In Presets", [], None, "{}: external editor presets → {builtin: [preset], user: [preset]}; a preset is {name, app, args, format: tiff|psd, colorSpace, bitDepth: 8|16, mode: copyWithAdjustments|copy|original|sourceFile, naming, stack, control?: {port, tokenFile, root}}", always, presets),
+        cmd!(query "editIn.presets", "Edit In Presets", [], None, "{}: external editor presets → {builtin: [preset], user: [preset]}; a preset is {name, app, args, format: tiff|psd|png|exr|dng, colorSpace, bitDepth: 8|16|32, mode: copyWithAdjustments|copy|original|sourceFile, naming, stack, xmp?, control?: {port, tokenFile, root}}", always, presets),
         cmd!(
             "editIn.savePreset",
             "Save Edit In Preset",
             [],
             None,
-            "{name, app?, args?: [..., \"{file}\"?], format?: tiff|psd, colorSpace?: srgb|adobeRgb|displayP3|proPhoto, bitDepth?: 8|16, mode?: copyWithAdjustments|copy|original|sourceFile, naming?: \"{name}-Edit\", stack?: true, menu?: choices|single|actions, actions?: [{label, args?: [...]}], control?: {port, tokenFile, root}}: add or replace an external editor preset (kept in editors.json in the settings folder); app, args and control choose a program, so over MCP, the control channel or in an action they can't be set or changed → the preset",
+            "{name, app?, args?: [..., \"{file}\"?], format?: tiff|psd|png|exr|dng, colorSpace?: srgb|adobeRgb|displayP3|proPhoto|rec2020, bitDepth?: 8|16|32 (as the format takes), mode?: copyWithAdjustments|copy|original|sourceFile, naming?: \"{name}-Edit\", stack?: true, xmp?: false, menu?: choices|single|actions, actions?: [{label, args?: [...]}], control?: {port, tokenFile, root}}: add or replace an external editor preset (kept in editors.json in the settings folder); app, args and control choose a program, so over MCP, the control channel or in an action they can't be set or changed → the preset",
             always,
             save_preset
         ),
@@ -945,7 +1168,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                 "Edit In…",
                 ["Photo", "Edit In"],
                 None,
-                "{id?, preset?: name (default \"External Editor\"), mode?, format?, colorSpace?, bitDepth?, app?, args?, naming?, stack?, dir?, launch?: false, wait?: false}: Edit In with Lightroom's options: copyWithAdjustments renders the photo with its edits (TIFF, or a layered PSD), copy copies the original file, original edits the file itself (copy/original: JPEG, TIFF, PNG, PSD, WebP only), sourceFile opens the photo's own file, a raw included. A new file is added to the library, stacked directly above the photo it was made from (inside that photo's stack when it has one) and selected; TIFF and PSD copies carry an xmpMM:DerivedFrom link to it, so a re-import stacks them again. launch opens it in the preset's application (or over PhotoCraft's control channel); app and args (and a preset's control) choose a program, so they're for the command line and the Edit In Presets dialog only: over MCP, the control channel or in an action, name a saved preset instead; wait (with launch) starts the application with --wait, returns when it exits and reloads the photo → {path, id, original, mode, openWith: {path, app, args, reload, preset, control}, opened}",
+                "{id?, preset?: name (default \"External Editor\"), mode?, format?: tiff|psd|png|exr|dng, colorSpace?: srgb|adobeRgb|displayP3|proPhoto|rec2020, bitDepth?: 8|16|32 (as the format takes), app?, args?, naming?, stack?, xmp?: false, dir?, launch?: false, wait?: false}: Edit In with Lightroom's options: copyWithAdjustments renders the photo with its edits (TIFF, a layered PSD, PNG, scene-linear OpenEXR in Rec. 2020, or a raw's DNG with the edits in its XMP), copy copies the original file, original edits the file itself (copy/original: JPEG, TIFF, PNG, PSD, WebP only), sourceFile opens the photo's own file, a raw included. xmp (copy/original) writes an XMP sidecar beside the file the editor gets, merged into one that is there. A new file is added to the library, stacked directly above the photo it was made from (inside that photo's stack when it has one) and selected; TIFF, PSD and PNG copies carry an xmpMM:DerivedFrom link to it (OpenEXR's beside the file), so a re-import stacks them again. launch opens it in the preset's application (or over PhotoCraft's control channel); app and args (and a preset's control) choose a program, so they're for the command line and the Edit In Presets dialog only: over MCP, the control channel or in an action, name a saved preset instead; wait (with launch) starts the application with --wait, returns when it exits and reloads the photo → {path, id, original, mode, openWith: {path, app, args, reload, preset, control}, opened, xmpError?}",
                 has_active,
                 edit_in
             )
@@ -1045,7 +1268,7 @@ mod tests {
         // parse or is checked like a preset saved through `editIn.savePreset`.
         {
             let values = [r#""""#, r#""../x""#, r#""{file}{file}""#, r#""\u0000""#, "1e308", "-1", "null", "[]", "{}", r#""a\nb""#, "255", "65536"];
-            let keys = ["name", "app", "args", "format", "colorSpace", "bitDepth", "mode", "naming", "stack", "control", "menu", "actions"];
+            let keys = ["name", "app", "args", "format", "colorSpace", "bitDepth", "mode", "naming", "stack", "xmp", "control", "menu", "actions"];
             let extras = ["", r#","args":["{file}","-x"]"#, r#","control":{"port":99999,"tokenFile":"","root":"/"}"#];
             let mut n = 0;
             for (i, k) in keys.iter().enumerate() {

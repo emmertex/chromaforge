@@ -10,6 +10,7 @@
 //! syncs, and [`waiting`] counts what needs an answer (the top bar's cloud shows it).
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::RichText;
@@ -877,7 +878,7 @@ fn picker(ui: &mut egui::Ui, r: &Row) -> Option<(Value, &'static str)> {
         };
         if r.mine {
             for (g, label, why) in GRANTS {
-                if ui.selectable_label(g == r.grant, tr(label)).clicked() && g != r.grant {
+                if ui.pick_label(g == r.grant, tr(label)).clicked() && g != r.grant {
                     out = Some((json!(g.id()), "sync.allow"));
                 }
                 small(ui, why);
@@ -889,7 +890,7 @@ fn picker(ui: &mut egui::Ui, r: &Row) -> Option<(Value, &'static str)> {
                     (true, Take::FullQuality) => "The originals come from Immich; edits go to your other devices.",
                     _ => why,
                 };
-                if ui.selectable_label(*k == r.take, tr(label)).clicked() && *k != r.take {
+                if ui.pick_label(*k == r.take, tr(label)).clicked() && *k != r.take {
                     out = Some((json!(k.id()), "sync.take"));
                 }
                 small(ui, why);

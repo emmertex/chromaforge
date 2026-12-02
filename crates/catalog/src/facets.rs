@@ -69,8 +69,28 @@ impl FacetPick {
         if self.is_empty() {
             return true;
         }
-        let have = values(p, cat, &self.field);
+        let have = pick_tokens(p, cat, &self.field);
         (self.none && have.is_empty()) || have.iter().any(|h| self.values.iter().any(|v| v.eq_ignore_ascii_case(h)))
+    }
+}
+
+/// What a column pick on `field` is matched against: [`values`], except that a Date pick matches by prefix at any
+/// level (the capture time as `YYYY`, `YYYY-MM` and `YYYY-MM-DD`) and a File Type pick also matches the photo's
+/// merged kind (`hdr`, `panorama`, `hdrPanorama`, `focusStack`, as the Type menu lists them). `values` itself is
+/// what `library.facets` counts, so it stays as it is.
+fn pick_tokens(p: &Photo, cat: &Catalog, field: &str) -> Vec<String> {
+    match field {
+        "year" => {
+            let Some(c) = p.captured.as_deref().filter(|c| !c.trim().is_empty()) else { return Vec::new() };
+            let start = crate::dates::capture_start(c);
+            [4, 7, 10].into_iter().filter_map(|n| start.get(..n)).map(str::to_string).collect()
+        }
+        "kind" => {
+            let mut v = values(p, cat, field);
+            v.extend(crate::query::merged_kind(&p.file_name).map(str::to_string));
+            v
+        }
+        _ => values(p, cat, field),
     }
 }
 
@@ -145,6 +165,11 @@ pub fn shutter_label(secs: f64) -> Option<String> {
     // the one shutter formatter: `1/3 s`, `0.4 s`, `0.3571 s`, never a third-stop time rounded to a whole
     // denominator (upstream #1692)
     lcc_meta::format_exposure_time(secs).map(|text| format!("{text} s"))
+}
+
+/// Whether `field`'s values list by their number rather than by their text.
+pub fn is_numeric(field: &str) -> bool {
+    matches!(field, "rating" | "year" | "iso" | "focal" | "aperture" | "shutter" | "faces")
 }
 
 /// The number a numeric Metadata column's value sorts by: the value itself, an aperture's f-number, a

@@ -14,6 +14,7 @@
 //! collections holding a layout document) land; `book.save` / `book.open` then move there.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -1068,7 +1069,7 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
         ui.horizontal_centered(|ui| {
             for v in BookView::ALL {
                 let on = app.ui.book.view == v;
-                let resp = ui.selectable_label(on, crate::i18n::tr(v.label()));
+                let resp = ui.pick_label(on, crate::i18n::tr(v.label()));
                 register(ui.ctx(), format!("book:view:{}", v.key()), resp.rect);
                 if resp.clicked() {
                     app.ui.book.view = v;
@@ -1381,7 +1382,7 @@ fn combo<T: Copy + PartialEq>(ui: &mut egui::Ui, salt: &str, label: &str, cur: T
         }
         egui::ComboBox::from_id_salt(salt).selected_text(crate::i18n::tr(&name(cur)).to_string()).show_ui(ui, |ui| {
             for v in all {
-                if ui.selectable_label(*v == cur, crate::i18n::tr(&name(*v))).clicked() && *v != cur {
+                if ui.pick_label(*v == cur, crate::i18n::tr(&name(*v))).clicked() && *v != cur {
                     out = Some(*v);
                 }
             }
@@ -1490,7 +1491,7 @@ fn auto_panel(ui: &mut egui::Ui, app: &mut LccApp) {
         ui.label(crate::i18n::tr("Preset"));
         egui::ComboBox::from_id_salt("book-preset").selected_text(crate::i18n::tr(&app.ui.book.preset).to_string()).width(170.0).show_ui(ui, |ui| {
             for n in &names {
-                if ui.selectable_label(*n == app.ui.book.preset, crate::i18n::tr(n)).clicked() {
+                if ui.pick_label(*n == app.ui.book.preset, crate::i18n::tr(n)).clicked() {
                     app.ui.book.preset = n.clone();
                 }
             }
@@ -1740,12 +1741,12 @@ fn type_panel(ui: &mut egui::Ui, app: &mut LccApp) {
         ui.label(crate::i18n::tr("Text Style Preset"));
         egui::ComboBox::from_id_salt("book-tpreset").selected_text("…").show_ui(ui, |ui| {
             for n in &presets {
-                if ui.selectable_label(false, n).clicked() {
+                if ui.pick_label(false, n).clicked() {
                     op(app, &ctx, "book.type", json!({"target": target, "preset": n}));
                 }
             }
             ui.separator();
-            if ui.selectable_label(false, crate::i18n::tr("Save Current Settings as New Preset")).clicked() {
+            if ui.pick_label(false, crate::i18n::tr("Save Current Settings as New Preset")).clicked() {
                 let name = crate::i18n::tr_format!("Style {n}", n = app.ui.book.book.text_presets.len() + 1);
                 op(app, &ctx, "book.textPreset", json!({"name": name, "style": s}));
             }
@@ -1756,11 +1757,11 @@ fn type_panel(ui: &mut egui::Ui, app: &mut LccApp) {
     ui.horizontal(|ui| {
         ui.label(crate::i18n::tr("Font"));
         egui::ComboBox::from_id_salt("book-font").selected_text(font_label).width(170.0).height(300.0).show_ui(ui, |ui| {
-            if ui.selectable_label(s.font.is_empty(), crate::i18n::tr("Inter (default)")).clicked() {
+            if ui.pick_label(s.font.is_empty(), crate::i18n::tr("Inter (default)")).clicked() {
                 set(app, json!({"font": ""}));
             }
             for f in &families {
-                if ui.selectable_label(*f == s.font, f).clicked() {
+                if ui.pick_label(*f == s.font, f).clicked() {
                     set(app, json!({"font": f}));
                 }
             }
@@ -1841,13 +1842,13 @@ fn type_panel(ui: &mut egui::Ui, app: &mut LccApp) {
         for (a, l) in
             [(lcc_book::HAlign::Left, "⇤"), (lcc_book::HAlign::Center, "↔"), (lcc_book::HAlign::Right, "⇥"), (lcc_book::HAlign::Justify, "☰")]
         {
-            if ui.selectable_label(s.align == a, l).on_hover_text(crate::i18n::tr(&format!("{a:?}")).to_string()).clicked() {
+            if ui.pick_label(s.align == a, l).on_hover_text(crate::i18n::tr(&format!("{a:?}")).to_string()).clicked() {
                 set(app, json!({"align": enum_key(a)}));
             }
         }
         ui.separator();
         for (a, l) in [(lcc_book::VAlign::Top, "⤒"), (lcc_book::VAlign::Middle, "↕"), (lcc_book::VAlign::Bottom, "⤓")] {
-            if ui.selectable_label(s.valign == a, l).on_hover_text(crate::i18n::tr(&format!("{a:?}")).to_string()).clicked() {
+            if ui.pick_label(s.valign == a, l).on_hover_text(crate::i18n::tr(&format!("{a:?}")).to_string()).clicked() {
                 set(app, json!({"valign": enum_key(a)}));
             }
         }

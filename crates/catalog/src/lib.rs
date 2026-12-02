@@ -66,7 +66,7 @@ use lcc_develop::DevelopSettings;
 pub use local::{DEFAULT_FORGET_DAYS, ForgetPlan, LocalRecords, folder_of};
 pub use lock::{LibraryLock, LockError, LockOwner};
 pub use model::*;
-pub use query::{DateGroup, Filter, MatchOp, Person, RatingOp, Sort, SortKey, Tally, mix64};
+pub use query::{DateGroup, Filter, MatchOp, Person, RatingOp, Sort, SortKey, Tally, date_groups_from, mix64};
 pub use remote::{PreviewEntry, RemoteIdentity, RemoteKey, RemoteTable, SyncState};
 pub use rules::{Match, Rule, RuleSet};
 use serde::{Deserialize, Serialize};
@@ -182,6 +182,14 @@ pub enum Op {
         id: PhotoId,
         #[serde(default)]
         sources: Option<Box<MergeSources>>,
+    },
+    /// Which JPEG file is the raw's companion (see [`Photo::companion_jpeg`]; `None`: none, or
+    /// cleared). Set by an import that found the pair, and by a rename that took the companion
+    /// along. Format version 23.
+    SetCompanion {
+        id: PhotoId,
+        #[serde(default)]
+        companion: Option<String>,
     },
     /// Move the History cursor (see [`Photo::history_cursor`]) without changing the steps.
     SetHistoryCursor {
@@ -977,9 +985,12 @@ impl Catalog {
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
             Op::SetMeta { .. } | Op::SetXmpStamp { .. } => self.changes.now = Aspects::META,
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
-            Op::SetFile { .. } | Op::Relink { .. } | Op::SetSha1 { .. } | Op::SetExported { .. } | Op::SetMergeSources { .. } => {
-                self.changes.now = Aspects::FILE
-            }
+            Op::SetFile { .. }
+            | Op::Relink { .. }
+            | Op::SetSha1 { .. }
+            | Op::SetExported { .. }
+            | Op::SetMergeSources { .. }
+            | Op::SetCompanion { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
             Op::SetDevelop { .. }
             | Op::SetVersions { .. }
@@ -1155,6 +1166,10 @@ impl Catalog {
             Op::SetMergeSources { id, sources } => {
                 let p = self.photo_mut(id)?;
                 Op::SetMergeSources { id, sources: std::mem::replace(&mut p.merge_sources, sources) }
+            }
+            Op::SetCompanion { id, companion } => {
+                let p = self.photo_mut(id)?;
+                Op::SetCompanion { id, companion: std::mem::replace(&mut p.companion_jpeg, companion) }
             }
             Op::SetHistoryCursor { id, cursor } => {
                 let p = self.photo_mut(id)?;
@@ -1769,6 +1784,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetCaptured { .. }
         | Op::SetFile { .. }
         | Op::Relink { .. }
+        | Op::SetCompanion { .. }
         | Op::SetAnalysis { .. }
         | Op::SetDevelop { .. }
         | Op::SetVersions { .. }

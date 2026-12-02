@@ -17,6 +17,7 @@ pub mod crw;
 pub mod crx;
 pub(crate) mod crx_wavelet;
 pub mod erf;
+pub mod fits;
 pub(crate) mod hasselblad;
 pub mod kodak;
 pub mod mef;

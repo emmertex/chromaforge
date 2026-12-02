@@ -34,7 +34,7 @@ if let Some(update) = lcc_updater::check(&opts, None, None)? {
   not a release of ours. A prerelease is only offered when asked for, and a release outranks its own
   prereleases.
 - **The right file** is picked from the artifact names the pipeline already uses
-  (`<binary>-<version>-<os>-<arch>…`): the MSI on Windows, the DMG on macOS, the AppImage on Linux
+  (`chromaforge-<version>-<os>-<arch>…`): the MSI on Windows, the DMG on macOS, the AppImage on Linux
   x86_64/aarch64, and a tarball (or the portable zip) as a manual install anywhere else. An
   installer always wins over an archive; the `SHA256SUMS.txt` asset is never installed.
 - **Signed checksums** (`signature`). Before a download starts, the release's `SHA256SUMS.txt` and
@@ -48,7 +48,7 @@ if let Some(update) = lcc_updater::check(&opts, None, None)? {
   version as a whole `-<version>-<os>-` token (`signature::names_version`: an older release's signed
   list and file served under a newer tag) stops the update (`UpdateError::Signature`) and deletes
   whatever was staged under that name. Keys are made and releases signed with
-  `cargo xtask update-key` (docs/releasing.md → Update signing key).
+  `cargo xtask update-key` (docs/release-process.md → Update signing key).
 - **Downloads** resume from a `.part` file, are capped, and must match the size the feed states and
   the SHA-256 the signed list records before they are renamed into place. A file that fails its check
   is deleted. A file already there is re-hashed, not trusted by name; a hostile asset name (`../../…`)
@@ -121,7 +121,7 @@ UPDATER_TEST_DMG="$(ls "$S"/b/*.dmg)" UPDATER_TEST_BUNDLE="$S/old/$APP" \
 The ignored test refuses to run unless `$S/cfg/updates.json` turns the start-up check off. It then
 installs, and starts the new bundle on the scratch settings and library: unlike the app's own
 relaunch (a plain `open -n` of the bundle once the app has quit), it passes them with
-`open --env <PREFIX>_CONFIG_DIR=… --args --library …`, because an app started by `open` doesn't
+`open --env CHROMAFORGE_CONFIG_DIR=… --args --library …`, because an app started by `open` doesn't
 inherit the shell's environment.
 
 Afterwards the scratch bundle's `Info.plist` names `$V`, no `.partial` or `.old` is left beside

@@ -334,6 +334,8 @@ pub(crate) fn presets_serialized() -> usize {
 #[serde(default)]
 struct ViewFile {
     source: LibrarySource,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    memories_day: String,
     browse: Option<crate::Browse>,
     /// The folder a `libraryFolder` source shows.
     library_folder: Option<String>,
@@ -997,6 +999,8 @@ impl Session {
         // view state
         if let Some(v) = settings.read::<ViewFile>(files.as_mut(), "view.json") {
             self.source = v.source;
+            self.memories_day =
+                if crate::cmd::library::valid_memories_day(&v.memories_day) { v.memories_day } else { crate::cmd::library::today_month_day(self) };
             self.browse = v.browse;
             self.library_folder = v.library_folder.filter(|f| !f.trim().is_empty());
             self.folder_subfolders = !v.folder_direct;
@@ -1402,6 +1406,7 @@ impl Session {
     fn view_json(&self) -> Vec<u8> {
         let view = ViewFile {
             source: self.source,
+            memories_day: self.memories_day.clone(),
             browse: self.browse.clone(),
             // only while it is shown: a leftover would be a stale choice nobody made
             library_folder: self.library_folder.clone().filter(|_| self.source == LibrarySource::LibraryFolder),
@@ -1692,6 +1697,22 @@ impl Session {
 }
 
 /// Catalog-level operations (native: a catalog is a folder with a v4 store).
+impl Session {
+    /// Whether JPEGs beside raws import as the raw's companions (issue #1692): the open
+    /// catalog's setting (`CatalogSettings::raw_jpeg_companions`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn raw_jpeg_companions(&self) -> bool {
+        self.catalog_settings().raw_jpeg_companions
+    }
+
+    /// Whether JPEGs beside raws import as the raw's companions (issue #1692). The browser keeps
+    /// no catalog settings file, so it is what a library without one has: on.
+    #[cfg(target_arch = "wasm32")]
+    pub fn raw_jpeg_companions(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Session {
     /// The open catalog's folder, when it is one on disk with a v4 store (backup, integrity

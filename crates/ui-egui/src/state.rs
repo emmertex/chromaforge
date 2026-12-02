@@ -60,6 +60,51 @@ impl PeopleCategory {
     }
 }
 
+/// How a person's page orders their faces (`faces.person`'s `sort`, issue #1691): the order the
+/// photos came into the library, their capture time oldest or newest first (to see someone grow up
+/// or age), by folder, or the largest face first (to pick a portrait).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PersonSort {
+    #[default]
+    Photo,
+    Oldest,
+    Newest,
+    Folder,
+    FaceSize,
+}
+
+impl PersonSort {
+    /// What the control channel and the picker's widget id use.
+    pub const fn id(self) -> &'static str {
+        match self {
+            PersonSort::Photo => "photo",
+            PersonSort::Oldest => "oldest",
+            PersonSort::Newest => "newest",
+            PersonSort::Folder => "folder",
+            PersonSort::FaceSize => "faceSize",
+        }
+    }
+
+    /// The sort `id` names, if it names one.
+    pub fn parse(id: &str) -> Option<Self> {
+        [PersonSort::Photo, PersonSort::Oldest, PersonSort::Newest, PersonSort::Folder, PersonSort::FaceSize].into_iter().find(|s| s.id() == id)
+    }
+
+    /// The picker's labels, in order, in English (translated where they are shown).
+    pub const fn title(self) -> &'static str {
+        match self {
+            PersonSort::Photo => "Import Order",
+            PersonSort::Oldest => "Oldest First",
+            PersonSort::Newest => "Newest First",
+            PersonSort::Folder => "Folder",
+            PersonSort::FaceSize => "Largest Face",
+        }
+    }
+
+    /// Every sort, in the picker's order.
+    pub const ALL: [PersonSort; 5] = [PersonSort::Photo, PersonSort::Oldest, PersonSort::Newest, PersonSort::Folder, PersonSort::FaceSize];
+}
+
 impl ViewMode {
     /// The two Library grids ([`Self::PhotoGrid`], [`Self::SquareGrid`]).
     pub fn is_grid(self) -> bool {
@@ -617,6 +662,9 @@ pub struct AppSettings {
     pub photocraft_path: String,
     /// The file Edit in PhotoCraft hands over.
     pub photocraft_file: EditFile,
+    /// Edit in Default Editor: the file handed to the operating system's application for its
+    /// file type (Photo ▸ Edit In ▸ Edit in Default Editor).
+    pub default_file: EditFile,
     /// Memory the caches may hold together, in MB (0 = automatic; `app.memoryBudget`).
     pub memory_mb: u32,
     /// Photos an export renders side by side (0 = automatic; `app.exportTuning`, "Test my machine").
@@ -871,6 +919,7 @@ impl Default for AppSettings {
             external_file: EditFile::default(),
             photocraft_path: String::new(),
             photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },
+            default_file: EditFile::default(),
             memory_mb: 0,
             export_lanes: 0,
             export_cpu_only: false,
@@ -1606,6 +1655,9 @@ pub struct UiState {
     /// The person whose page the People view shows (their faces and the faces that look like them); `None`: everyone.
     #[serde(skip)]
     pub person_page: Option<String>,
+    /// How the person's page orders their faces (issue #1691).
+    #[serde(default)]
+    pub person_sort: PersonSort,
     /// The person page a photo in the loupe was opened from (`None`: the People view's unnamed faces), and that photo:
     /// Escape goes back there (not to the grid).
     #[serde(skip)]
@@ -1635,6 +1687,12 @@ pub struct UiState {
     pub unnamed_anchor: Option<usize>,
     #[serde(skip)]
     pub unnamed_focus: bool,
+    /// Similarity adjustment relative to the active recognition model, in hundredths.
+    #[serde(default)]
+    pub unnamed_cluster_offset: i32,
+    /// First catalog-order face on the current Unknown page.
+    #[serde(skip)]
+    pub unnamed_page_offset: usize,
     /// The "More" faces selected on a person's page (photo, region), the name being typed to assign them to, the face
     /// last clicked (Shift-click selects a range from it) and whether the name box should take the keyboard.
     #[serde(skip)]
@@ -2899,6 +2957,7 @@ impl Default for UiState {
             name_edit: None,
             face_focus: None,
             person_page: None,
+            person_sort: PersonSort::default(),
             person_from: None,
             last_person: None,
             cull_burst: None,
@@ -2908,6 +2967,8 @@ impl Default for UiState {
             unnamed_name: String::new(),
             unnamed_anchor: None,
             unnamed_focus: false,
+            unnamed_cluster_offset: 0,
+            unnamed_page_offset: 0,
             person_selected: Default::default(),
             person_assign: String::new(),
             person_anchor: None,

@@ -17,6 +17,7 @@
 //! db061a0a7, 437ed003f, 6e4fa44d0, 12d31e4fc.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,13 +56,13 @@ pub struct ImportSettings {
 impl Default for ImportSettings {
     fn default() -> Self {
         // add in place, as the review starts: copying is a choice the user makes
-        ImportSettings { take: "picks".into(), previews: "standard".into(), preset_name: String::new(), opts: Default::default() }
+        ImportSettings { take: "selected".into(), previews: "standard".into(), preset_name: String::new(), opts: Default::default() }
     }
 }
 
 impl ImportSettings {
     pub fn take(&self) -> Take {
-        Take::parse(&self.take).unwrap_or(Take::Picks)
+        Take::parse(&self.take).unwrap_or(Take::Selected)
     }
 
     /// These settings from an import preset's (unknown fields keep their defaults).
@@ -69,7 +70,7 @@ impl ImportSettings {
         let mut opts: crate::import::ImportDialog = serde_json::from_value(v.clone()).unwrap_or_default();
         opts.fold_preset();
         let previews = v.get("previews").and_then(Value::as_str).filter(|p| matches!(*p, "none" | "standard" | "full")).unwrap_or("standard");
-        ImportSettings { take: "picks".into(), previews: previews.to_string(), preset_name: name.to_string(), opts: settings_only(opts) }
+        ImportSettings { take: "selected".into(), previews: previews.to_string(), preset_name: name.to_string(), opts: settings_only(opts) }
     }
 
     /// What an import preset keeps of these settings (not what to take, nor any file).
@@ -221,6 +222,15 @@ pub fn keep_in_step(app: &mut LccApp) {
     app.ui.import_was_browsing = browsing;
 }
 
+/// Why an import with `take` would import zero photos from the browsed folder.
+fn empty_take_reason(take: Take) -> &'static str {
+    match take {
+        Take::Picks => "No picks to import: flag the photos you want with P first",
+        Take::Selected => "No photos selected to import",
+        Take::All => "Every photo here is in the catalog already",
+    }
+}
+
 /// The big button: import what the settings take from the browsed folder, in the background,
 /// then show the Library tab as the photos come in (`import.start {what?}`).
 pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
@@ -242,12 +252,7 @@ pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     // a folder still being read: what is in so far is what there is
     let paths = app.session.import_paths(take);
     if paths.is_empty() {
-        return Err(crate::i18n::tr(match take {
-            Take::Picks => "No picks to import: flag the photos you want with P first",
-            Take::Selected => "No photos selected to import",
-            Take::All => "Every photo here is in the catalog already",
-        })
-        .to_string());
+        return Err(crate::i18n::tr(empty_take_reason(take)).to_string());
     }
     let mut params = settings.opts.params()?;
     // a new album named in the settings is made with the first batch (a later batch joins it)
@@ -780,9 +785,15 @@ fn bar(app: &mut LccApp, ui: &mut egui::Ui, wide: bool, pane: &mut Pane) {
     // where: the folder's name, all of it in a tooltip
     let folder = app.session.browse.as_ref().filter(|_| browsing).map(|b| b.path.clone());
     let name = folder.as_ref().map(|f| std::path::Path::new(f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string()));
-    // the button says what it does; how many and where to are in its tooltip
+    // the button says what it does; how many and where to (or why it is disabled) are in its tooltip
     let import_label = crate::i18n::tr("Import").to_string();
-    let import_tip = crate::i18n::tr_format!("Import {n} into {library}", n = n, library = library_name(app));
+    let import_tip = if !browsing {
+        crate::i18n::tr("Choose a folder or card to import from first").to_string()
+    } else if n == 0 {
+        crate::i18n::tr(empty_take_reason(take)).to_string()
+    } else {
+        crate::i18n::tr_format!("Import {n} into {library}", n = n, library = library_name(app))
+    };
     let layout = bar_layout(&row, &import_label, name.as_deref(), folder.as_deref(), wide);
     let mut room = layout.room.max(40.0);
     // the folders above it as a breadcrumb (OneSlips LR-IMP-WINDOW 6e4fa44d0): each opens, those that don't fit
@@ -1019,7 +1030,7 @@ fn take_segments(app: &mut LccApp, ui: &mut egui::Ui) {
         Take::All => 2,
     };
     if let Some(i) = crate::widgets::segments(ui, "importTake", &["Picks", "Selected", "All"], Some(chosen)) {
-        app.ui.settings.import_tab.take = ["picks", "selected", "all"].get(i).copied().unwrap_or("picks").to_string();
+        app.ui.settings.import_tab.take = ["picks", "selected", "all"].get(i).copied().unwrap_or("selected").to_string();
     }
 }
 
@@ -1084,7 +1095,7 @@ fn settings(app: &mut LccApp, ui: &mut egui::Ui) {
                     Take::All => 2,
                 };
                 if let Some(i) = crate::widgets::segments(ui, "importTakeSettings", &["Picks", "Selected", "All"], Some(chosen)) {
-                    s.take = ["picks", "selected", "all"].get(i).copied().unwrap_or("picks").to_string();
+                    s.take = ["picks", "selected", "all"].get(i).copied().unwrap_or("selected").to_string();
                 }
             });
             crate::import_screen::options_for(app, ui, &mut s.opts, true);
@@ -1122,7 +1133,7 @@ fn preset_row(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
         let combo = crate::widgets::combo_box("import-tab-preset").selected_text(shown).width(ui.available_width().max(120.0)).show_ui(ui, |ui| {
             ui.set_min_width(list_w);
             for (i, n) in names.iter().enumerate() {
-                let r = ui.selectable_label(*n == s.preset_name, n);
+                let r = ui.pick_label(*n == s.preset_name, n);
                 register(ui.ctx(), format!("button:importPreset-{i}"), r.rect);
                 if r.clicked() {
                     chosen = Some(n.clone());

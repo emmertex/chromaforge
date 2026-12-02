@@ -23,7 +23,7 @@ import { Aside } from '@astrojs/starlight/components';
 Auto orient puts a small classifier (a few thousand numbers) on top of the CLIP model. You can fit one for your own photos:
 
 1. Open a library whose photos all stand the right way up (several hundred photos or more works best).
-2. Run `ml.orientation.fit` from the command line or a script: `<cli> run --library <path> ml.orientation.fit '{}'`. Each photo is rendered, turned four ways and looked at; one photo in five is held out to measure the result and choose how sure an answer must be. Only the numbers are kept, never the photos.
+2. Run `ml.orientation.fit` from the command line or a script: `chromaforge-cli run --library <path> ml.orientation.fit '{}'`. Each photo is rendered, turned four ways and looked at; one photo in five is held out to measure the result and choose how sure an answer must be. Only the numbers are kept, never the photos.
 3. The classifier is saved next to the models (`orientation-clip-vit-b32-laion2b.json`) and Auto orient uses it from then on. `ml.orientation.status` shows which classifier is in use and how accurate it measured.
 
 ## Limits

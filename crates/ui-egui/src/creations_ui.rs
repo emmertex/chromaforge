@@ -1,7 +1,8 @@
 //! Saved creations in the Collections panel (P3.7): Saved Prints, Books, Slideshows and Web
 //! Galleries are collections carrying a layout or module settings (`lcc_engine::creations`).
 //! The panel marks each kind with its own icon; a double-click (or `creation.open {id}`) shows
-//! the collection and opens the creation in its module.
+//! the collection and opens the creation in its module. A double-click on a smart collection opens
+//! its editor instead.
 //!
 //! Sources: own design.
 
@@ -70,8 +71,15 @@ fn open(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"id": id, "kind": lcc_engine::creations::kind_name(k), "module": module, "result": r}))
 }
 
-/// A double-click on a creation's row in the Collections panel.
+/// A double-click on a row in the Collections panel: a creation opens, a smart collection opens its
+/// editor (as its context menu does), and a regular collection does nothing.
 pub fn double_clicked(app: &mut LccApp, ctx: &egui::Context, a: &Album) {
+    if a.is_smart() {
+        if let Err(e) = app.run("dialog.smartAlbum", json!({"id": a.id.0})) {
+            app.toast_error(ctx, e);
+        }
+        return;
+    }
     if kind(a).is_some()
         && let Err(e) = app.run("creation.open", json!({"id": a.id.0}))
     {
@@ -140,6 +148,68 @@ mod tests {
         // the panel marks creations with their own icons
         let a = h.app.session.catalog.album(lcc_catalog::AlbumId(print.as_u64().unwrap())).unwrap().clone();
         assert_eq!(super::icon(&a), Some(crate::icons::Icon::Printer));
+    }
+
+    /// Press and release the primary button at `at`, as the user's input: one event a frame, so the
+    /// next click comes a frame apart, as a double-click does.
+    fn click_at(h: &mut Headless, at: egui::Pos2) {
+        use egui::{Event, PointerButton};
+        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.app.user_events.extend([press(true), press(false)]);
+        while !h.app.user_events.is_empty() {
+            h.step();
+        }
+    }
+
+    /// Double-clicks the row of album `id` in the Collections panel.
+    fn double_click_row(h: &mut Headless, id: u64) {
+        let row = format!("source:album:{id}");
+        let at = h.app.widgets.iter().find(|(w, _)| *w == row).map(|(_, r)| r.center()).expect("the collection's row is on screen");
+        click_at(h, at);
+        click_at(h, at);
+        h.settle(T);
+    }
+
+    /// A double-click on a smart collection's row opens Edit Smart Collection… with its rules; on a
+    /// regular collection's row it opens nothing. (A saved creation's row goes through the same
+    /// function; `every_kind_of_creation_opens_in_its_module_with_its_photos` covers the opening.)
+    #[test]
+    fn double_clicking_a_collection_row_opens_what_it_is() {
+        use lcc_catalog::AlbumId;
+        // taller than demo(): the Collections rows sit at the foot of the sidebar, under its fold
+        let services = Services { png: None, ..Default::default() };
+        let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1400.0, 1300.0], 1.0);
+        h.settle(Duration::from_secs(120));
+        ok(&mut h, "module.library", json!({}));
+        let r = h.request(
+            "ui.set",
+            json!({"view": "photoGrid", "leftPanel": true, "sidebar": ["albums", {"id": "byDate", "hidden": true}, {"id": "folders", "hidden": true}, {"id": "keywords", "hidden": true}]}),
+            T,
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        let smart = ok(
+            &mut h,
+            "album.createSmart",
+            json!({"name": "Rated", "rules": {"ruleSet": {"rules": [{"field": "rating", "op": "gte", "value": 3}]}}}),
+        )["id"]
+            .as_u64()
+            .expect("smart album id");
+        h.settle(T);
+
+        double_click_row(&mut h, smart);
+        assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(AlbumId(smart)), "the clicks reached the row");
+        assert!(
+            matches!(&h.app.ui.dialog, Some(crate::state::Dialog::SmartRules { id: Some(id), name, rules, .. })
+                if *id == smart && name == "Rated" && !rules.rules.is_empty()),
+            "a double-click on a smart collection opens its editor with its name and rules"
+        );
+        h.app.ui.dialog = None;
+
+        let garden = h.app.session.catalog.albums().find(|a| a.name == "Garden").map(|a| a.id.0).expect("the demo's Garden album");
+        double_click_row(&mut h, garden);
+        assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(AlbumId(garden)), "the clicks reached the row");
+        assert!(h.app.ui.dialog.is_none(), "a double-click on a regular collection opens nothing");
     }
 
     /// P3.7 audit: what MCP sees when it drives the app (`mcp --connect` → `engine.commands` /

@@ -3,6 +3,7 @@
 //! as one of its panels.
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use lcc_catalog::{Album, AlbumId, FolderNode, KeywordNode};
 use lcc_engine::LibrarySource;
@@ -129,7 +130,8 @@ fn row_sensed(
     sense: Sense,
     mark: Option<egui::Color32>,
 ) -> egui::Response {
-    let label = if matches!(id, "all" | "recentlyAdded" | "previousImport" | "quickCollection" | "picks" | "missing" | "recentlyDeleted") {
+    let label = if matches!(id, "all" | "recentlyAdded" | "previousImport" | "quickCollection" | "picks" | "memories" | "missing" | "recentlyDeleted")
+    {
         crate::i18n::tr(label)
     } else {
         label
@@ -679,7 +681,7 @@ fn sections_menu(app: &mut LccApp, ui: &mut egui::Ui, on: Option<SidebarSection>
         ui.separator();
     }
     for s in app.ui.sidebar.sections().iter().filter(|s| s.id.available()) {
-        let shown = ui.selectable_label(!s.hidden, crate::i18n::tr(s.id.title()));
+        let shown = ui.pick_label(!s.hidden, crate::i18n::tr(s.id.title()));
         register(ui.ctx(), format!("sidebarMenu:section:{}", s.id.id()), shown.rect);
         if shown.clicked() {
             run = Some(("view.sidebarSection", json!({"section": s.id.id(), "show": s.hidden})));

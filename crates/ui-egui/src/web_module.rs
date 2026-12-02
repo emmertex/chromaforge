@@ -9,6 +9,7 @@
 //! Export, upload and Share via Immich run on a worker thread ([`run`]: `webui.*`).
 
 use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lcc_webgallery::Server;
 use lcc_webgallery::{GallerySettings, MetadataMode, Template};
@@ -384,8 +385,8 @@ fn settings_column(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
     ui.add(egui::Slider::new(&mut s.output.quality, 1..=100).text(crate::i18n::tr("Quality")));
     ui.horizontal(|ui| {
         ui.label(crate::i18n::tr("Metadata"));
-        ui.selectable_value(&mut s.output.metadata, MetadataMode::All, crate::i18n::tr("All"));
-        ui.selectable_value(&mut s.output.metadata, MetadataMode::CopyrightOnly, crate::i18n::tr("Copyright only"));
+        ui.pick_value(&mut s.output.metadata, MetadataMode::All, crate::i18n::tr("All"));
+        ui.pick_value(&mut s.output.metadata, MetadataMode::CopyrightOnly, crate::i18n::tr("Copyright only"));
     });
     field(ui, "watermark", "Watermark text", &mut s.output.watermark);
     ui.checkbox(&mut s.output.sharpen, crate::i18n::tr("Sharpen for screen"));

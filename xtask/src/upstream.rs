@@ -1,12 +1,8 @@
-//! Upstream tracking (docs/upstream-pr-intake.md, docs/upstream-merge.md):
+//! Historical upstream tracking (retired 2026-11-30; see docs/upstream-merge.md). Kept for provenance; do not use:
 //!
-//! - `cargo xtask upstream-merge [--ref REF] [--no-ci]`: merge upstream on `merge/upstream-YYYYMMDD`, keep our
-//!   version of every owned path (`upstream-owned.txt`), write a review report of what upstream changed there, map
-//!   crate names, report brand findings, then run `ci`.
-//! - `cargo xtask upstream-pr <branch> <commit>…`: replay our commits onto a branch off `upstream/main` with our
-//!   crate names mapped back to upstream's. Never pushes.
-//! - `cargo xtask shared-check [--strict]`: commits since the last upstream merge that change shared paths without
-//!   an `UPSTREAM-PR:` line.
+//! - `cargo xtask upstream-merge [--ref REF] [--no-ci]` (retired): the historical upstream merge.
+//! - `cargo xtask upstream-pr <branch> <commit>…` (retired): the historical replay command.
+//! - `cargo xtask shared-check [--strict]` (historical): the old shared-path check.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;

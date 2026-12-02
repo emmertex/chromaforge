@@ -68,7 +68,10 @@ pub mod eyes;
 pub mod face_download;
 #[cfg(not(target_arch = "wasm32"))]
 mod face_suggestions;
+pub mod face_thumbs;
 pub mod face_tiles;
+#[cfg(not(target_arch = "wasm32"))]
+mod faces_cluster;
 #[cfg(not(target_arch = "wasm32"))]
 mod faces_index;
 #[cfg(not(target_arch = "wasm32"))]
@@ -191,7 +194,7 @@ use lcc_develop::DevelopSettings;
 pub use lcc_filters::analysis_status as plugin_analysis_status;
 pub use media::{RenderJob, SourceLevel};
 use serde_json::Value;
-pub use view::{Browse, FilterChip, LibrarySource, Selection, SelectionState, filter_chips};
+pub use view::{Browse, CustomOrderSource, FilterChip, LibrarySource, Selection, SelectionState, filter_chips};
 pub use {lcc_catalog as catalog, lcc_develop as develop, lcc_gpu as gpu, lcc_pipeline as pipeline};
 
 /// [`Session::before_step`]: the commit count and the length of the queue of ops not yet written to the library's log.
@@ -379,6 +382,8 @@ pub struct Session {
     pub auto_applied: std::collections::HashMap<PhotoId, [f64; 8]>,
     pub catalog: Catalog,
     pub source: LibrarySource,
+    /// The month/day shown by Memories, as `MM-DD`; choosing a Memories source updates this.
+    pub(crate) memories_day: String,
     /// The sources `library.source` showed, for Go Back / Go Forward (`library.sourceBack`); not saved.
     pub(crate) source_history: view::SourceHistory,
     pub filter: Filter,
@@ -707,6 +712,8 @@ pub struct Session {
     pub(crate) face_detect_results: Vec<(PhotoId, std::result::Result<Vec<lcc_faces::yunet::Face>, String>)>,
     /// The last `eyes.analyze` run in the background.
     pub(crate) eye_prep: Option<Arc<eye_prep::EyePrep>>,
+    /// The last `faces.buildThumbnails` run in the background.
+    pub(crate) face_thumbs: Option<Arc<face_thumbs::FaceThumbs>>,
     /// Look-alike signatures by content key (Find Similar).
     pub signatures: std::collections::HashMap<String, [f32; 64]>,
     /// Imported `.cube` LUT profiles.
@@ -900,6 +907,7 @@ impl Session {
             auto_applied: Default::default(),
             catalog: Catalog::new(),
             source: LibrarySource::All,
+            memories_day: "09-30".to_string(),
             source_history: Default::default(),
             filter: Filter::default(),
             shelved_filter: None,
@@ -1048,6 +1056,7 @@ impl Session {
             face_detect: None,
             face_detect_results: Vec::new(),
             eye_prep: None,
+            face_thumbs: None,
             signatures: Default::default(),
             lut_profiles: Vec::new(),
             target_album: None,
@@ -2330,7 +2339,10 @@ impl Session {
         self.reconcile_view();
         let mut key = (
             self.catalog.revision,
-            format!("{:?}|{:?}|{:?}|{:?}|{:?}|{}", self.source, self.filter, self.sort, self.browse, self.library_folder, self.folder_subfolders),
+            format!(
+                "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+                self.source, self.filter, self.sort, self.browse, self.library_folder, self.folder_subfolders, self.memories_day
+            ),
         );
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
         // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
@@ -2374,16 +2386,20 @@ impl Session {
                     self.view_filter(self.source, &Filter::default())
                 }
             });
-            // Views whose order or photos are not the query's alone are worked out whole each time: an album in
-            // its own order, a semantic search (ordered by similarity rank), Recently Added (how far back it
-            // reaches moves with every import), Missing Photos.
-            let own_order = matches!(self.source, LibrarySource::Album(a) if self.sort.key == lcc_catalog::SortKey::Custom
+            // Views whose order or photos are not the query's alone are worked out whole each time: an album or
+            // a folder in its own order, a semantic search (ordered by similarity rank), Recently Added (how far
+            // back it reaches moves with every import), Missing Photos.
+            let own_order = self.sort.key == lcc_catalog::SortKey::Custom
                 && self.filter == Filter::default()
-                && self.catalog.album(a).is_some_and(|al| !al.is_smart()));
+                && match &self.source {
+                    LibrarySource::Album(a) => self.catalog.album(*a).is_some_and(|al| !al.is_smart()),
+                    LibrarySource::LibraryFolder => self.custom_order_source().is_some(),
+                    _ => false,
+                };
             let whole = own_order || self.filter.semantic.is_some() || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
-            let clocked = filter_depends_on_clock(&f, &self.catalog);
+            let clocked = self.source == LibrarySource::Memories || filter_depends_on_clock(&f, &self.catalog);
             let base = self.base.take().filter(|(of, _, _)| *of == view);
             // A small edit to the same view: the photos it touched are taken out, asked about again, and put back
             // at their place in the order. The others neither stopped matching nor moved.
@@ -2545,6 +2561,11 @@ impl Session {
 
     pub(crate) fn view_filter(&self, source: LibrarySource, base: &Filter) -> Filter {
         let mut f = source.to_filter(base, &self.catalog);
+        if source == LibrarySource::Memories {
+            f.capture_month_day = Some(self.memories_day.clone());
+            let year = (self.clock)().get(..4).and_then(|year| year.parse::<i32>().ok()).unwrap_or(i32::MIN);
+            f.capture_before_year = Some(year);
+        }
         if source == LibrarySource::Folder {
             // no folder chosen: nothing (an empty path matches nothing)
             let b = self.browse.clone().unwrap_or_default();
@@ -2577,6 +2598,23 @@ impl Session {
             }
         }
         f
+    }
+
+    /// The album or folder the library shows whose photos can be put in Custom Order
+    /// ([`CustomOrderSource`]), if any: what `library.sort {key: custom}` sorts by here and what
+    /// a drag in the grid rearranges. A folder shown with the photos of the folders inside it has
+    /// no one order (unless nothing is below it: the view is its own photos then), and neither
+    /// does a folder only browsed in Local.
+    pub fn custom_order_source(&self) -> Option<CustomOrderSource> {
+        match &self.source {
+            LibrarySource::Album(a) if self.catalog.has_custom_order(*a) => Some(CustomOrderSource::Album(*a)),
+            LibrarySource::LibraryFolder => self
+                .library_folder
+                .as_deref()
+                .filter(|p| self.catalog.folder_view_has_custom_order(p, self.folder_subfolders))
+                .map(|p| CustomOrderSource::Folder(p.to_string())),
+            _ => None,
+        }
     }
 
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).
@@ -2705,6 +2743,11 @@ impl Session {
     /// (issue #1447: a Local folder kept a library photo active, so Detail and the info showed a
     /// photo the grid didn't).
     /// Names the shown source for [`Session::source_filters`] (a folder or collection by its id/path).
+    /// The selected month/day (`MM-DD`) of the Memories source.
+    pub fn memories_day(&self) -> &str {
+        &self.memories_day
+    }
+
     pub(crate) fn source_key(&self) -> String {
         match self.source {
             LibrarySource::LibraryFolder => format!("folder:{}", lcc_catalog::query::folder_key(self.library_folder.as_deref().unwrap_or_default())),
@@ -2978,7 +3021,12 @@ mod tests_face_models;
 mod tests_face_recognize;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
+mod tests_face_thumbs;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests_face_tiles;
+#[cfg(test)]
+mod tests_facet_multi;
 #[cfg(test)]
 mod tests_facets;
 #[cfg(test)]
@@ -3015,6 +3063,8 @@ mod tests_ids_params;
 mod tests_immich;
 #[cfg(test)]
 mod tests_import;
+#[cfg(test)]
+mod tests_import_companions;
 #[cfg(test)]
 mod tests_import_local;
 #[cfg(test)]

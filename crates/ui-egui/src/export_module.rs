@@ -168,7 +168,8 @@ impl Module for ExportModule {
         if busy {
             foot_ui.label(egui::RichText::new(crate::i18n::tr("Exporting…")).color(t.text_dim));
         }
-        if b.clicked() {
+        // (Return in one of the settings' text fields starts the export too)
+        if b.clicked() || (n > 0 && !busy && crate::panels::dialogs::field_returned(ui.ctx())) {
             // the photos the preview shows now
             let ids = targets(app);
             match crate::panels::dialogs::start_export(

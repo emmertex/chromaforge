@@ -126,7 +126,7 @@ same.
 **No setup:** a control nothing binds does what its label says (Loupedeck's own default layout: the Exposure knob
 moves Exposure, P1–P8 the colour mixer, Undo undoes, the rating keys rate …). **Import:** Settings ▸ Controls ▸
 Loupedeck+ lists the profiles Loupedeck's software keeps for the console on this computer
-(`%LOCALAPPDATA%\Loupedeck\Applications\Loupedeck15\<app>\Profiles\<id>\ProfileInfo.json`, read only) with an
+(`%LOCALAPPDATA%\Loupedeck\Applications\Loupedeck15\Chromaforge\Profiles\<id>\ProfileInfo.json`, read only) with an
 **Import** button each, and **Import a Loupedeck profile…** takes a `ProfileInfo.json` or an exported `.lp5`;
 `cmd:surface.import` takes either too. The editor mode's layout (Loupedeck's `loupe` mode: its first workspace, then
 the Fn workspace for what that leaves empty) goes into every Chromaforge profile (the console has no pages), replacing
@@ -136,21 +136,21 @@ Hue / Sat / Lum mode buttons). Code: `crates/surface/src/loupedeck.rs`.
 
 ### Installing the Logi plugin
 
-The plugin is built in its own repository (`logi-plugin`: `scripts/package.ps1` → `dist/<app>.lplug4`, a
+The plugin is built in its own repository (`logi-plugin`: `scripts/package.ps1` → `dist/Chromaforge.lplug4`, a
 ZIP of the plugin DLL, its `metadata/` and its default profiles `profiles/DefaultProfile70.lp5` / `…71.lp5`).
-Chromaforge looks for **`<app>.lplug4` next to its executable** (or in `plugins/` beside it), or at
-`<PREFIX>_LOGI_PLUGIN`. *Install the plugin* (`cmd:surface.installPlugin`) writes the plugin's
+Chromaforge looks for **`Chromaforge.lplug4` next to its executable** (or in `plugins/` beside it), or at
+`CHROMAFORGE_LOGI_PLUGIN`. *Install the plugin* (`cmd:surface.installPlugin`) writes the plugin's
 `%LOCALAPPDATA%\Logi\LogiPluginService\PluginData\Chromaforge\config.json` (the port Chromaforge listens on) and
-runs `%ProgramFiles%\Logi\LogiPluginService\LogiPluginServiceTool.exe install-plugin <app>.lplug4` — what
+runs `%ProgramFiles%\Logi\LogiPluginService\LogiPluginServiceTool.exe install-plugin Chromaforge.lplug4` — what
 double-clicking a `.lplug4` does. Logi Options+ then asks the user to confirm, installs the plugin into
 `…\LogiPluginService\Plugins\Chromaforge` and its profiles, and reloads its plugin service (Logi restarts it; the
 devices pause for a few seconds). *Remove the plugin* (`cmd:surface.uninstallPlugin`) runs `uninstall-plugin` the same
 way. `cmd:surface.plugin` reports `{status: {host, installed, package, packagePath}, busy, message}`. Nothing else in
 Logi Options+ is touched: other plugins, their profiles and the user's Options+ settings stay as they are. Windows
-only for now; elsewhere the page says to open `<app>.lplug4` by hand.
+only for now; elsewhere the page says to open `Chromaforge.lplug4` by hand.
 
-**Releases (maintainer decision).** A release that ships the plugin builds `<app>.lplug4` from a pinned
-`logi-plugin` commit (a .NET build on Windows) and puts it next to `<binary>.exe` in the Windows package (and
+**Releases (maintainer decision).** A release that ships the plugin builds `Chromaforge.lplug4` from a pinned
+`logi-plugin` commit (a .NET build on Windows) and puts it next to `chromaforge.exe` in the Windows package (and
 the macOS app's `Contents/MacOS` once the macOS path is verified). Without it Chromaforge runs as before and the page
 says no package came with it. Publishing the plugin on the Logi Marketplace instead is the other option; then
 Chromaforge would only link to it.
@@ -163,10 +163,10 @@ Every action of the editor is also a command (`cmd:surface.profile`, `cmd:surfac
 
 ## Settings file
 
-`control-surfaces.json` in Chromaforge's settings folder (next to `ui.json`; `<PREFIX>_CONFIG_DIR` moves it). Written
+`control-surfaces.json` in Chromaforge's settings folder (next to `ui.json`; `CHROMAFORGE_CONFIG_DIR` moves it). Written
 atomically half a second after a change. When the settings folder has none on start, the file is copied (never moved)
 from the first of the previous name's settings folders that has one (`[legacy] settings_dirs` in `brand.toml`); an
-existing file is never overwritten, and a `<PREFIX>_CONFIG_DIR` or portable folder is left alone. A damaged file, or
+existing file is never overwritten, and a `CHROMAFORGE_CONFIG_DIR` or portable folder is left alone. A damaged file, or
 one from a newer Chromaforge, is reported (Settings ▸ Controls and a notice), kept as it is, and Chromaforge runs on
 the defaults until you change something. Every number is clamped into range on reading.
 
