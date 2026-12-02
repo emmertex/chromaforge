@@ -55,7 +55,7 @@ fn edit_in_photocraft_writes_a_stacked_layered_psd() {
     let new = PhotoId(r["id"].as_u64().unwrap());
     assert_eq!(s.active(), Some(new));
     let st = s.catalog.stack_of(new).expect("stacked");
-    assert_eq!((st.top(), st.photos.contains(&orig)), (new, true));
+    assert_eq!((st.top(), st.photos.contains(&orig)), (Some(new), true));
     let ph = s.catalog.photo(new).unwrap();
     assert_eq!((ph.width, ph.height), (40, 24));
     assert_eq!(ph.rating, 4, "metadata carried over through the PSD's XMP");

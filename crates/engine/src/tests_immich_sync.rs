@@ -825,7 +825,7 @@ fn stacks_mirror_both_ways() {
     }
     let r = s.execute("immich.sync", &json!({})).unwrap();
     assert_eq!(r["stacks"]["toCatalog"].as_u64(), Some(2), "{r}");
-    assert_eq!(s.catalog.stack_of(one).unwrap().top(), one);
+    assert_eq!(s.catalog.stack_of(one).unwrap().top(), Some(one));
     // the catalog dissolves it: Immich follows
     s.execute("stack.ungroup", &json!({"ids": [one.0]})).unwrap();
     s.execute("immich.sync", &json!({})).unwrap();
