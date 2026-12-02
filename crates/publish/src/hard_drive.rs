@@ -98,9 +98,17 @@ impl HardDrive {
     /// A file of the wanted name holding exactly these bytes is taken as this photo's too: a run stopped before it
     /// recorded what it sent (a crash, a power cut, the app closed) left it, and the next run would otherwise send the
     /// photo again as `a-2.jpg` beside it (issue #1376). Its sidecars go with it.
-    fn free_name(&self, wanted: &str, up: &Upload<'_>) -> String {
+    ///
+    /// `Err` when every numbered name is taken ([`lcc_catalog::safe_file::NUMBERED_NAME_TRIES`]): the photo is not
+    /// published under a name another photo's file has (FX-235).
+    fn free_name(&self, wanted: &str, up: &Upload<'_>) -> Result<String, PublishError> {
+        self.free_name_below(wanted, up, lcc_catalog::safe_file::NUMBERED_NAME_TRIES)
+    }
+
+    /// [`Self::free_name`] trying the numbers below `below` only.
+    pub(crate) fn free_name_below(&self, wanted: &str, up: &Upload<'_>, below: u32) -> Result<String, PublishError> {
         if up.previous.is_none() && self.holds(wanted, up.bytes) {
-            return wanted.to_string();
+            return Ok(wanted.to_string());
         }
         // the previous publication's file and the sidecars recorded with it. One with no record (published before
         // sidecars were recorded) keeps the old rule, its sidecar named like it: replacing it is checked against the
@@ -114,19 +122,11 @@ impl HardDrive {
         let taken = |n: &str| !own(n) && self.folder.join(n).exists();
         let free = |n: &str| !taken(n) && !up.sidecars.iter().any(|(ext, _)| taken(&with_ext(n, ext)));
         if free(wanted) {
-            return wanted.to_string();
+            return Ok(wanted.to_string());
         }
-        let (stem, ext) = match wanted.rsplit_once('.') {
-            Some((s, e)) if !s.is_empty() => (s, Some(e)),
-            _ => (wanted, None),
-        };
-        (2u32..)
-            .map(|i| match ext {
-                Some(e) => format!("{stem}-{i}.{e}"),
-                None => format!("{stem}-{i}"),
-            })
-            .find(|n| free(n))
-            .unwrap_or_else(|| wanted.to_string())
+        let (stem, ext) = lcc_catalog::safe_file::split_extension(wanted);
+        lcc_catalog::safe_file::first_free_numbered_below(stem, ext, 2, below, free)
+            .ok_or_else(|| PublishError::Io(format!("{wanted}: no free file name in {}", self.folder.display())))
     }
 }
 
@@ -167,7 +167,7 @@ impl PublishService for HardDrive {
     fn publish(&mut self, up: &Upload<'_>) -> Result<Published, PublishError> {
         let wanted = safe_name(up.file_name).ok_or_else(|| PublishError::Config(format!("`{}` can't be a file name", up.file_name)))?;
         std::fs::create_dir_all(&self.folder).map_err(|e| PublishError::Io(format!("{}: {e}", self.folder.display())))?;
-        let name = self.free_name(&wanted, up);
+        let name = self.free_name(&wanted, up)?;
         let path = self.folder.join(&name);
         let sidecars: Vec<String> = up.sidecars.iter().map(|(ext, _)| with_ext(&name, ext)).collect();
         // never over an original or its sidecar, whatever name the folder left free

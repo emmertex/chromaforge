@@ -2771,3 +2771,95 @@ fn preset_export_rejects_malformed_ids_without_replacing_the_output() {
     assert_eq!(s.execute("preset.export", &json!({"path": path_text, "ids": ["lc.warm-glow"], "group": "Nope"})).unwrap()["count"], 1);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// FX-215: a caption too long for a JPEG's one XMP segment no longer fails the photo's export. The JPEG is written
+/// without the caption, the result's warnings name it and its size, the rest of the metadata is kept, and the formats
+/// that hold the whole text still carry it. Before, the export failed with an error naming no field.
+#[test]
+fn a_caption_too_long_for_a_jpeg_is_left_out_with_a_warning_naming_it() {
+    let dir = temp_dir("export-long-caption");
+    let src = dir.join("IMG_1.jpg");
+    std::fs::write(&src, jpeg_with_xmp(&lcc_meta::Metadata::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.caption = "word ".repeat(14_000);
+    meta.copyright = "(c) The Photographer".into();
+    meta.keywords = vec!["tern".into(), "harbour".into()];
+    s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+
+    let e = export_photo(&mut s, id, &ExportOptions::default(), 1).expect("a JPEG export of a long caption");
+    let back = lcc_meta::extract(&e.bytes);
+    assert_eq!(back.caption, None, "the caption did not fit one XMP segment");
+    assert_eq!(back.copyright.as_deref(), Some("(c) The Photographer"));
+    assert_eq!(back.keywords, ["tern", "harbour"], "what fits stays");
+    let w = e.warnings.iter().find(|w| w.contains("caption")).unwrap_or_else(|| panic!("no warning names the caption: {:?}", e.warnings));
+    assert!(w.contains("(69 KB)") && w.contains("a JPEG holds 64 KB at most") && w.contains(&e.file_name), "{w}");
+
+    // formats without the one-segment limit keep the whole caption, and say nothing
+    let o = ExportOptions { format: ExportFormat::Png, ..Default::default() };
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    // (the trailing space of the last word is trimmed on the way in)
+    assert!(lcc_meta::extract(&e.bytes).caption.is_some_and(|c| c.len() >= 69_990), "the whole caption");
+    assert!(e.warnings.is_empty(), "{:?}", e.warnings);
+
+    // under Metadata: None there is nothing to leave out
+    let o = ExportOptions { metadata: crate::export::MetadataPolicy::None, ..Default::default() };
+    assert!(export_photo(&mut s, id, &o, 1).unwrap().warnings.is_empty());
+}
+
+/// FX-231: the Export screen's preview takes no guard over the library's originals (it writes nothing, and the UI
+/// thread made one, about fifteen entries per photo, for every refresh); an export does.
+#[test]
+fn a_preview_takes_no_guard_over_the_library_and_an_export_does() {
+    let (mut s, id, _dir, _src, _) = library_with_jpeg("export-preview-guard");
+    let o = ExportOptions::default();
+    let made = crate::originals::MADE.with(std::cell::Cell::get);
+    let preview = crate::export::prepare_preview(&mut s, id, &o).unwrap();
+    assert_eq!(preview.guarded_originals(), 0, "a preview protects nothing");
+    assert_eq!(crate::originals::MADE.with(std::cell::Cell::get), made, "and builds nothing over the catalog");
+    let export = crate::export::prepare_export(&mut s, id, &o, 1).unwrap();
+    assert_eq!(export.guarded_originals(), 1, "an export protects the library's originals");
+    assert_eq!(crate::originals::MADE.with(std::cell::Cell::get), made + 1);
+}
+
+/// FX-228: a preview made smaller than its file says by how much (the output sharpening and the watermark's smallest
+/// size are in the file's pixels). At the cap and below it, or for an export, it is the file's own size.
+#[test]
+fn a_preview_over_the_cap_knows_its_size_against_the_files() {
+    use crate::export::{PREVIEW_LONG_EDGE, Resize, prepare_export, prepare_preview};
+    let (mut s, id, _dir, _src, _) = library_with_jpeg("export-preview-scale");
+    let long = |px: u32| ExportOptions { resize: Some(Resize { dont_enlarge: false, ..Resize::long_edge(px) }), ..Default::default() };
+    let mut scale = |o: &ExportOptions| prepare_preview(&mut s, id, o).unwrap().preview_scale();
+    let cap = PREVIEW_LONG_EDGE;
+    assert_eq!(scale(&long(cap - 1)), 1.0, "under the cap");
+    assert_eq!(scale(&long(cap)), 1.0, "at the cap the preview is the file's size");
+    assert_eq!(scale(&long(cap + 1)), cap as f32 / (cap + 1) as f32, "one over");
+    assert_eq!(scale(&long(2 * cap)), 0.5);
+    assert_eq!(scale(&ExportOptions::default()), 1.0, "a full-size export of a small photo");
+    // a file copied unchanged is previewed as the photo developed, at its own size
+    let original = ExportOptions { format: crate::export::ExportFormat::Original, ..long(2 * cap) };
+    assert_eq!(scale(&original), 1.0);
+    // an export is the file
+    assert_eq!(prepare_export(&mut s, id, &long(2 * cap), 1).unwrap().preview_scale(), 1.0);
+}
+
+/// FX-231: a run of several presets looks at the library's originals once, not for each preset and, when one photo
+/// can't be prepared, for each photo again.
+#[test]
+fn a_run_of_presets_builds_one_guard_over_the_library() {
+    let dir = lcc_testkit::TempDir::new("lcc-run-presets-guard");
+    let mut s = Session::with_demo();
+    // (a demo photo has no file to copy: the preset that copies originals fails to prepare, and its photos are prepared one by one)
+    for (name, format) in [("Small", "jpeg"), ("Copy", "original"), ("Smaller", "jpeg")] {
+        let d = dir.join(name);
+        s.execute("export.savePreset", &json!({"name": name, "params": {"format": format, "longEdge": 48, "dir": d.to_string_lossy()}})).unwrap();
+    }
+    let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let made = crate::originals::MADE.with(std::cell::Cell::get);
+    let prepared = crate::run_presets::prepare(&mut s, &json!({"presetIds": ["Small", "Copy", "Smaller"], "ids": ids})).unwrap();
+    let now = crate::originals::MADE.with(std::cell::Cell::get);
+    drop(prepared);
+    assert_eq!(now, made + 1, "one guard for three presets and the photos prepared one by one");
+}

@@ -792,8 +792,8 @@ fn cameras(app: &LccApp) -> Vec<String> {
     v
 }
 
-/// The raw decoder per camera: Auto, the built-in decoder (lcc-raw) or LibRaw. LibRaw is greyed out, with a note,
-/// where this build has none (the web, Android, desktop builds made without it).
+/// The raw decoder per camera: Auto, the built-in decoder (lcc-raw), LibRaw or dnglab. LibRaw and dnglab are greyed
+/// out, with a note, where this build has none (the web, Android, desktop builds made without them).
 fn raw_decoder_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     use lcc_engine::raw_decoder::{self, Decoder};
     let cams = cameras(app);
@@ -805,11 +805,11 @@ fn raw_decoder_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         ui,
         t,
         crate::i18n::tr(
-            "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, and LibRaw for files it can't read. Either way {app} develops the picture.",
+            "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.",
         ),
     );
-    let built_in = raw_decoder::libraw_built_in();
-    if !built_in {
+    let (libraw, dnglab) = (raw_decoder::libraw_built_in(), raw_decoder::dnglab_built_in());
+    if !libraw {
         hint(
             ui,
             t,
@@ -818,11 +818,21 @@ fn raw_decoder_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             ),
         );
     }
+    if !dnglab {
+        hint(
+            ui,
+            t,
+            crate::i18n::tr(
+                "dnglab is not part of this version of {app}: it comes with the desktop app for macOS, Windows and Linux, not the web or Android versions. Cameras set to dnglab are read by the built-in decoder here.",
+            ),
+        );
+    }
     let label = |d: Decoder| -> String {
         match d {
             Decoder::Auto => crate::i18n::tr("Auto").to_string(),
             Decoder::Lcc => crate::i18n::tr("Built-in (lcc-raw)").to_string(),
             Decoder::Libraw => "LibRaw".to_string(),
+            Decoder::Dnglab => "dnglab".to_string(),
         }
     };
     let chosen = app.session.raw_decoders.clone();
@@ -835,7 +845,11 @@ fn raw_decoder_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 let mut pick = None;
                 let r = crate::widgets::combo_box(&id).width(240.0).selected_text(label(current)).show_ui(ui, |ui| {
                     for d in Decoder::ALL {
-                        let enabled = d != Decoder::Libraw || built_in;
+                        let enabled = match d {
+                            Decoder::Libraw => libraw,
+                            Decoder::Dnglab => dnglab,
+                            Decoder::Auto | Decoder::Lcc => true,
+                        };
                         let r = ui.add_enabled(enabled, egui::Button::selectable(current == d, label(d)));
                         let r = if enabled { r } else { r.on_disabled_hover_text(crate::i18n::tr("Not available in this version of {app}")) };
                         if r.clicked() {

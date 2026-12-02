@@ -7,7 +7,9 @@
 
 use serde_json::{Value, json};
 
-use crate::export::{BatchStop, Destination, DestinationMode, ExportOptions, PreparedExport, TakenNames, prepare_batch, run_batch_sharing};
+use crate::export::{
+    BatchStop, Destination, DestinationMode, ExportOptions, PreparedExport, TakenNames, prepare_batch_guarded, prepare_guarded, run_batch_sharing,
+};
 
 /// The most presets one run takes.
 pub const MAX_PRESETS: usize = 32;
@@ -156,10 +158,12 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
         .map(|id| Step { photo: *id, label: s.catalog.photo(*id).map(|ph| ph.file_name.clone()).unwrap_or_default(), items: Vec::new() })
         .collect();
     let mut failed = Vec::new();
+    // one guard over the library's originals for the whole run, not one per preset and per photo (FX-231)
+    let guard = std::sync::Arc::new(s.original_guard());
     for (ri, r) in recipes.iter().enumerate() {
         // per photo, so `{seq}` numbers as an export with this preset alone would and one photo's
         // problem (a demo photo exported as its original) doesn't stop the others
-        match prepare_batch(s, &ids, &r.opts) {
+        match prepare_batch_guarded(s, &ids, &r.opts, &guard) {
             Ok(items) => {
                 for (step, item) in steps.iter_mut().zip(items) {
                     step.items.push((ri, item));
@@ -167,7 +171,7 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
             }
             Err(_) => {
                 for (seq, step) in steps.iter_mut().enumerate() {
-                    match crate::export::prepare_export(s, step.photo, &r.opts, seq + 1) {
+                    match prepare_guarded(s, step.photo, &r.opts, seq + 1, guard.clone()) {
                         Ok(item) => step.items.push((ri, item)),
                         Err(e) => failed.push(json!({"photo": step.photo.0, "preset": r.name, "error": e})),
                     }
@@ -274,9 +278,16 @@ impl Prepared {
 /// its files are written: mark the photos exported, make them Previous Export, run the plug-in export hooks and the
 /// plug-in destination (`pluginDestination`; results in `plugins`).
 ///
+/// The run is on the calling thread, as every engine command is (the CLI and the MCP server have no other; the desktop
+/// app's control channel answers on its UI thread, where the row's ✕ can't be clicked until the run is over: a window
+/// that wants the background run uses `app.runPresets`, which goes through [`prepare`] and [`Prepared::run`] on a
+/// worker). Refused while another export is in flight ([`crate::export::ensure_none_running`]), as `app.runPresets` is
+/// (FX-217).
+///
 /// Not done, because they can't mean one thing for several presets: Apple Photos (a preset that adds to it is
 /// refused by [`prepare`]) and Export with Previous (`last_export` holds one preset's options, and a run has several).
 pub fn run_command(s: &mut crate::Session, p: &Value) -> Result<Value, String> {
+    crate::export::ensure_none_running(&s.activity)?;
     let prepared = prepare(s, p)?;
     let (photos, destination) = (prepared.photos(), prepared.plugin_destination().cloned());
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
