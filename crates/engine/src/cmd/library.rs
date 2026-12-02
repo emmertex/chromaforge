@@ -854,7 +854,7 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
         "previousExport" => LibrarySource::PreviousExport,
         "album" => {
             let a = album_param(p, "id", "library.source")?;
-            if s.catalog.album(a).is_none_or(|a| a.folder) {
+            if s.catalog.album(a).is_none() {
                 return Err(bad("library.source", "no such collection"));
             }
             // one album at a time: `to_filter` makes the album shown replace the filter's, and the
