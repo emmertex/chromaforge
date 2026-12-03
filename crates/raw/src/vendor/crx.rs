@@ -1716,6 +1716,28 @@ mod tests {
         assert!(plausible(allowed + 1, &[0u8; 108 + 17], &config).is_err());
     }
 
+    /// A sample shorter than the header its descriptor declares has no coded data to count and no header to read: the
+    /// plausibility rule counts zero coded bytes (not a wrapped length), and every entry point reports an error.
+    #[test]
+    fn a_sample_shorter_than_its_declared_header_is_an_error() {
+        let (sample, config) = zero_craw_coded(64, 32, 32, 32, 0x100, false);
+        let header = config.header_size as usize;
+        assert!(header > 0 && sample.len() >= header);
+        assert!(decode(&sample, &config).is_ok(), "the premise: the whole sample decodes");
+        for cut in [0, 1, header / 2, header - 1] {
+            let short = &sample[..cut];
+            assert!(decode(short, &config).is_err(), "decode of {cut} of {header} header bytes");
+            assert!(validate(short, &config).is_err(), "validate of {cut} of {header} header bytes");
+            assert!(header_ranges(short, &config).is_err(), "header_ranges of {cut} of {header} header bytes");
+        }
+        // a sample of exactly its header, with no coded data at all, still counts zero coded bytes: a picture over the free
+        // allowance is refused as too short, one within it is not refused for its size
+        let mut big = config.clone();
+        (big.width, big.height, big.tile_width, big.tile_height) = (512, 512, 512, 512);
+        assert!(too_short(decode(&sample[..header], &big)));
+        assert!(!too_short(decode(&sample[..header], &config)));
+    }
+
     #[test]
     fn hostile_crx_variants_never_panic() {
         // Every single-byte corruption of the new variants' samples is an error or a picture.

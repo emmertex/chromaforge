@@ -706,11 +706,16 @@ mod tests {
     /// A CRW of `w` x `h` samples: the raw record (optional low bits, 514 bytes, the stream), make and model in a
     /// sub-heap, SensorInfo with a 4-column masked strip, the decoder table and D60-style RGGB levels.
     fn synth(w: u16, h: u16, set: u32, low: Option<&[u8]>, stream: &[u8]) -> Vec<u8> {
+        synth_sensor(&[34, w, h, 1, 1, 4, 0, w.wrapping_sub(1), h.wrapping_sub(1)], set, low, stream)
+    }
+
+    /// [`synth`] with the `SensorInfo` words as given (a sensor of 0 columns, a picture rectangle that is not in it).
+    fn synth_sensor(sensor: &[u16], set: u32, low: Option<&[u8]>, stream: &[u8]) -> Vec<u8> {
         let mut raw = low.map(<[u8]>::to_vec).unwrap_or_default();
         raw.extend(std::iter::repeat_n(0u8, 514));
         raw.extend_from_slice(stream);
         let camera = heap(&[(0x080a, b"Canon\0Canon EOS D60\0".to_vec())]);
-        let sensor = u16s(&[34, w, h, 1, 1, 4, 0, w - 1, h - 1]);
+        let sensor = u16s(sensor);
         let mut table = set.to_le_bytes().to_vec();
         table.extend_from_slice(&[0; 8]);
         table.extend_from_slice(&(stream.len() as u32).to_le_bytes());
@@ -833,6 +838,36 @@ mod tests {
             let want12: Vec<u16> = want.iter().enumerate().map(|(i, &v)| (v << 2) | u16::from((low[i / 4] >> (2 * (i % 4))) & 3)).collect();
             assert_eq!(img.data, RawData::U16(want12), "set {set} with low bits");
         }
+    }
+
+    /// A sensor of no columns or no rows, a picture rectangle outside it, and a pixel count over the cap are errors (not an
+    /// empty picture, a division or a wrapped size); a probe agrees with the decode, and the cap is exact.
+    #[test]
+    fn degenerate_and_oversized_sensors_are_errors() {
+        let stream = encode(0, &blocks(2));
+        let corrupt = |sensor: &[u16]| {
+            let f = synth_sensor(sensor, 0, None, &stream);
+            let (full, probe) = (crate::decode(&f), crate::probe_info(&f));
+            assert!(matches!(&full, Err(RawError::Corrupt(m)) if m.contains("bad sensor geometry")), "{sensor:?}: {:?}", full.map(|_| ()));
+            assert!(probe.is_err(), "{sensor:?}: the probe");
+        };
+        corrupt(&[34, 0, 8, 1, 1, 4, 0, 0, 7]);
+        corrupt(&[34, 16, 0, 1, 1, 4, 0, 15, 0]);
+        corrupt(&[34, 0, 0, 1, 1, 4, 0, 0, 0]);
+        // a width that is not a multiple of 4, and a rectangle that does not fit
+        corrupt(&[34, 18, 8, 1, 1, 4, 0, 17, 7]);
+        corrupt(&[34, 16, 8, 1, 1, 4, 0, 16, 7]);
+        corrupt(&[34, 16, 8, 1, 1, 4, 0, 15, 8]);
+        // the pixel cap: exactly MAX_SAMPLES is a sensor (a probe, which needs no samples, accepts it), one row of 32768 more
+        // is not (the product is exact in usize: no wrap on a 32-bit target either, where 65532 x 65532 would)
+        let (w, h) = (32768usize, crate::MAX_SAMPLES / 32768);
+        let at_cap = synth_sensor(&[34, w as u16, h as u16, 1, 1, 4, 0, w as u16 - 1, h as u16 - 1], 0, None, &stream);
+        assert!(crate::probe_info(&at_cap).is_ok(), "{w} x {h}");
+        let over = synth_sensor(&[34, w as u16, h as u16 + 1, 1, 1, 4, 0, w as u16 - 1, h as u16], 0, None, &stream);
+        assert!(matches!(crate::probe_info(&over), Err(RawError::Limit(_))), "{w} x {}", h + 1);
+        assert!(matches!(crate::decode(&over), Err(RawError::Limit(_))));
+        let huge = synth_sensor(&[34, 65532, 65532, 1, 1, 4, 0, 65531, 65531], 0, None, &stream);
+        assert!(matches!(crate::decode(&huge), Err(RawError::Limit(_))));
     }
 
     #[test]
