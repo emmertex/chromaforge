@@ -48,7 +48,7 @@ const MAX_CRX_EDGE: u32 = 65_536;
 /// (a flat lossless row costs about two bits once the run index saturates, so thousands of samples a byte; empty
 /// wavelet bands cost none) and is refused above it: no camera writes one.
 const MAX_SAMPLES_PER_CODED_BYTE: usize = 4096;
-/// Samples a sample may claim whatever its size (a flat test card, a tiny synthetic file).
+/// Samples a picture may claim whatever the size of its coded data (a flat test card, a tiny synthetic file).
 const FREE_SAMPLES: usize = 1 << 16;
 /// Unary QP-map prefix length that announces an 8-bit escaped symbol.
 const QP_ESCAPE_ZEROS: u32 = 23;
