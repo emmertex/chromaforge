@@ -373,7 +373,11 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "vignettingCalibration.create";
     let id = photo_arg(s, p, C)?;
     let (path, file_name, captured) = reference_file(s, id)?;
-    let task = s.activity.start("vignettingCalibration", "Measuring the vignetting reference", crate::activity::Cancel::No);
+    let task = s.activity.start(
+        "vignettingCalibration",
+        "Measuring the vignetting reference",
+        crate::activity::Cancel::Drop("measures inside the command; the map is kept only after the row ends"),
+    );
     let flag = |key: &str| match p.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),

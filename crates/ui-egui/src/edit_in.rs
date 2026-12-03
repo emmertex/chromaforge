@@ -526,7 +526,11 @@ fn start_editor(app: &mut LccApp, tool: String, args: Vec<String>, label: String
         }
         let line = editor::wait_command_line(&tool, &args, &path, caps);
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let task = activity.start("editIn", &format!("Editing {name} in {label}…"), lcc_engine::activity::Cancel::No);
+        let task = activity.start(
+            "editIn",
+            &format!("Editing {name} in {label}…"),
+            lcc_engine::activity::Cancel::MustFinish("the editor has the photo; cut off, its saved edits are not reloaded"),
+        );
         let r = desktop.run_and_wait(&line);
         drop(task);
         match r {

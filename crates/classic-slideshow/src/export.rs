@@ -390,8 +390,9 @@ impl Prepared {
         Err("slideshow video export is not available in the web build".into())
     }
 
-    /// Render, compose and write every frame; `progress(done, label)` returning false cancels
-    /// (frames already written stay). Returns the written paths.
+    /// Render, compose and write every frame; `progress(done, label)` returning false cancels,
+    /// and removes the frames this run already wrote: a stopped export leaves no partial set.
+    /// Returns the written paths.
     pub fn run(mut self, progress: &mut dyn FnMut(usize, &str) -> bool) -> Result<Vec<String>, String> {
         if let Some(spec) = self.video.take() {
             return self.run_video(spec, progress);
@@ -417,6 +418,9 @@ impl Prepared {
                 Segment::Slide(i) => items.get(*i).and_then(|x| x.as_ref()).map(|x| x.info.filename.clone()).unwrap_or_default(),
             };
             if !progress(k, &label) {
+                for f in &written {
+                    let _ = std::fs::remove_file(f);
+                }
                 return Err("Slideshow export cancelled".into());
             }
             let img = match seg {
@@ -503,6 +507,23 @@ mod tests {
         let mut bad = s.clone();
         bad.backdrop.image = "/nonexistent/backdrop.png".into();
         assert!(prepare(&mut session, &[id], &bad, 320, 180, 85, &dir, "x", "").is_err(), "a missing backdrop");
+    }
+
+    /// A JPEG sequence stopped part way removes the frames it wrote: no partial set is left.
+    #[test]
+    fn a_stopped_jpeg_export_leaves_no_frames() {
+        let mut session = Session::with_demo();
+        let ids: Vec<PhotoId> = session.catalog.photos().take(3).map(|p| p.id).collect();
+        let dir = std::env::temp_dir().join(format!("lcc-slideshow-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = prepare(&mut session, &ids, &Settings::default(), 160, 90, 85, &dir, "Show", "").unwrap();
+        assert!(p.len() >= 3);
+        // two frames written, then stopped before the third
+        let e = p.run(&mut |done, _| done < 2).unwrap_err();
+        assert!(e.contains("cancelled"), "{e}");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

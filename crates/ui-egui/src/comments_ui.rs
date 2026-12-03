@@ -104,7 +104,7 @@ pub fn refresh(app: &mut LccApp) -> Result<(), String> {
         };
         ctx.request_repaint();
     };
-    crate::tasks::spawn(app, TASK, Some(KIND), work, done)
+    crate::tasks::spawn(app, TASK, Some((KIND, lcc_engine::activity::Cancel::Drop("fetches the comments; writes nothing"))), work, done)
 }
 
 /// Choose a collection (the first with comments by default) and ask.

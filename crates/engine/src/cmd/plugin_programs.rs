@@ -28,6 +28,10 @@ use crate::activity::Cancel;
 const QUICK_FAILURE: Duration = Duration::from_millis(300);
 /// How long a hook waits for a plug-in that is busy (an export still running its hooks).
 const BUSY_WAIT: Duration = Duration::from_secs(600);
+
+/// Why a background hook didn't run: it was stopped (its row's ✕, Quit) while it waited for the plug-in.
+pub(crate) const HOOK_STOPPED: &str = "stopped before the plug-in was free to run it";
+
 /// How long a relayed catalog request waits for the session's thread.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
@@ -378,7 +382,8 @@ impl BackgroundTo {
     /// Calls plug-in `plugin`'s hook for `event` here (a worker of the background service), with a
     /// row in the activity stack while it runs; waits while the plug-in is busy (a slice of its
     /// queued work, another hook), up to [`BUSY_WAIT`]. Failures go to its log (the manager logs a
-    /// failed hook), and come back for the service's own log.
+    /// failed hook), and come back for the service's own log. The row's ✕ (and Quit) stops it while it waits
+    /// ([`HOOK_STOPPED`]); once the call runs it can't be interrupted, so the row loses its ✕ and Quit waits for it.
     pub(crate) fn deliver(&self, plugin: &str, plugin_name: &str, event: &crate::plugin_background::Event) -> Result<(), String> {
         use crate::plugin_background::Event;
         let label = match event {
@@ -386,33 +391,55 @@ impl BackgroundTo {
             Event::Watch { .. } => "Handling new files ({plugin})",
             Event::Timer { .. } => "Running a timer ({plugin})",
         };
-        let guard = self.activity.start("pluginBackground", label, Cancel::No);
+        let guard = self.activity.start("pluginBackground", label, Cancel::Yes);
         guard.name("plugin", plugin_name);
         HOOKS.fetch_add(1, Ordering::Relaxed);
         // the window draws its row, and looks for the hook's requests from now on
         wake();
-        let r = self.deliver_now(plugin, event);
+        let r = self.deliver_now(plugin, event, &|| guard.is_cancelled(), &|| guard.set_cancellable(false));
         HOOKS.fetch_sub(1, Ordering::Relaxed);
         drop(guard);
         r
     }
 
-    fn deliver_now(&self, plugin: &str, event: &crate::plugin_background::Event) -> Result<(), String> {
+    /// `stopped()`: the wait for the plug-in ends; `running()`: called as the hook starts, when it
+    /// can no longer be stopped (`stopped()` is asked once more after it, for a stop that came just before).
+    pub(crate) fn deliver_now(
+        &self,
+        plugin: &str,
+        event: &crate::plugin_background::Event,
+        stopped: &dyn Fn() -> bool,
+        running: &dyn Fn(),
+    ) -> Result<(), String> {
         use crate::plugin_background::Event;
         let mut host = HookHost(self.host.clone());
         let started = std::time::Instant::now();
         let mut pending = loop {
             let until = std::time::Instant::now() + super::plugin_jobs::HOOK_WAIT;
-            let r = super::plugin_jobs::begin_hook(&self.library, plugin, &mut host, until, |m| match event {
-                Event::Watch { id, files, .. } => m.watch_call(plugin, id, files),
-                Event::Timer { id } => m.timer_call(plugin, id),
+            // (asked again on every look while the plug-in is busy: a stop ends the wait there)
+            let r = super::plugin_jobs::begin_hook(&self.library, plugin, &mut host, until, |m| {
+                if stopped() {
+                    return Err(lcc_plugins::Error::Failed(HOOK_STOPPED.into()));
+                }
+                match event {
+                    Event::Watch { id, files, .. } => m.watch_call(plugin, id, files),
+                    Event::Timer { id } => m.timer_call(plugin, id),
+                }
             });
             match r {
                 Ok(p) => break p,
-                Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < BUSY_WAIT => std::thread::sleep(Duration::from_millis(200)),
+                Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < BUSY_WAIT && !stopped() => std::thread::sleep(Duration::from_millis(200)),
+                Err(lcc_plugins::Error::Busy(..)) if stopped() => return Err(HOOK_STOPPED.into()),
                 Err(e) => return Err(e.to_string()),
             }
         };
+        // a call that has started can't be interrupted: the row loses its ✕, and Quit waits for it
+        running();
+        // a ✕ that came in before the row lost it: the call is handed back unrun
+        if stopped() {
+            let _ = manager_for(&self.library).get_or_insert_with(Manager::in_memory).end(pending, None);
+            return Err(HOOK_STOPPED.into());
+        }
         let outcome = pending.run(&mut host);
         manager_for(&self.library).get_or_insert_with(Manager::in_memory).end(pending, Some(outcome)).map(|_| ()).map_err(|e| e.to_string())
     }

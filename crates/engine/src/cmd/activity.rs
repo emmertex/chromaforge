@@ -73,7 +73,7 @@ mod tests {
         // cancel all and errors
         {
             let mut s = Session::new();
-            let (_a, _b) = (s.activity.start("export", "E", Cancel::Yes), s.activity.start("faces", "F", Cancel::No));
+            let (_a, _b) = (s.activity.start("export", "E", Cancel::Yes), s.activity.start("faces", "F", Cancel::Drop("test")));
             assert_eq!(s.execute("activity.cancel", &json!({"all": true})).unwrap()["cancelled"], 1);
             assert!(s.execute("activity.cancel", &json!({"id": 999})).is_err());
             assert!(s.execute("activity.cancel", &json!({})).is_err());
@@ -84,7 +84,7 @@ mod tests {
     fn a_task_with_controls_lists_them_and_others_cannot_be_paused() {
         let mut s = Session::new();
         let plain = s.activity.start("export", "Exporting", Cancel::Yes);
-        let scan = s.activity.start("faces", "Finding faces", Cancel::No);
+        let scan = s.activity.start("faces", "Finding faces", Cancel::Drop("test"));
         scan.set_controls(Some(crate::activity::Controls {
             paused: false,
             pause: "faces.pause",

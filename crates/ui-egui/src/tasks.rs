@@ -6,6 +6,8 @@
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use lcc_engine::activity::Cancel;
+
 use crate::LccApp;
 
 /// Applies a task's result to the app (on the UI thread).
@@ -24,6 +26,9 @@ pub struct Tasks {
     running: Vec<Task>,
     /// Repaints the window when a task finishes (set every frame).
     pub(crate) repaint: Option<egui::Context>,
+    /// Tests: how long [`spawn_tracked`]'s work waits before it starts, so a stop lands first.
+    #[cfg(test)]
+    pub(crate) start_delay: Option<std::time::Duration>,
 }
 
 impl Tasks {
@@ -42,16 +47,17 @@ impl Tasks {
 }
 
 /// Run `work` on a worker thread, then `done(app, ctx, result)` on the UI thread (in the browser
-/// build, which has no threads, `work` runs at once and `done` on the next frame). With `kind`, the
-/// activity stack shows `label` meanwhile, without a count and without ✕ (the work can't be stopped).
+/// build, which has no threads, `work` runs at once and `done` on the next frame). With `row` (a kind, and
+/// [`Cancel::MustFinish`] or [`Cancel::Drop`] saying why it can't be stopped), the activity stack shows `label`
+/// meanwhile, without a count and without ✕. Work that has a step to stop at goes through [`spawn_tracked`] instead.
 pub fn spawn<T: Send + 'static>(
     app: &mut LccApp,
     label: &str,
-    kind: Option<&'static str>,
+    row: Option<(&'static str, Cancel)>,
     work: impl FnOnce() -> T + Send + 'static,
     done: impl FnOnce(&mut LccApp, &egui::Context, T) + Send + 'static,
 ) -> Result<(), String> {
-    let guard = kind.map(|k| app.session.activity.start(k, label, lcc_engine::activity::Cancel::No));
+    let guard = row.map(|(kind, cancel)| app.session.activity.start(kind, label, cancel));
     start(app, label, guard, work, done)
 }
 
@@ -66,9 +72,23 @@ pub fn spawn_tracked<T: Send + 'static>(
     work: impl FnOnce(lcc_engine::activity::TaskHandle) -> T + Send + 'static,
     done: impl FnOnce(&mut LccApp, &egui::Context, T) + Send + 'static,
 ) -> Result<(), String> {
-    let guard = app.session.activity.start(kind, label, lcc_engine::activity::Cancel::Flag(cancel));
+    let guard = app.session.activity.start(kind, label, Cancel::Flag(cancel));
     let handle = guard.handle();
-    start(app, label, Some(guard), move || work(handle), done)
+    #[cfg(test)]
+    let delay = app.tasks.start_delay;
+    start(
+        app,
+        label,
+        Some(guard),
+        move || {
+            #[cfg(test)]
+            if let Some(d) = delay {
+                std::thread::sleep(d);
+            }
+            work(handle)
+        },
+        done,
+    )
 }
 
 /// Run `work` on a worker thread and list it in `app.tasks` with its activity row (if any).

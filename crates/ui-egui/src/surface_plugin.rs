@@ -159,7 +159,7 @@ pub fn start(app: &mut LccApp, install: bool) -> Result<Value, String> {
     }
     let port = app.surface.listening.unwrap_or(app.surface.settings().port);
     let label = if install { "Installing the surface plugin" } else { "Removing the surface plugin" };
-    let guard = app.session.activity.start("surfacePlugin", label, Cancel::No);
+    let guard = app.session.activity.start("surfacePlugin", label, Cancel::MustFinish("installs or removes files in another app's plug-in folder"));
     guard.detail(&i.name());
     let (tx, rx) = channel();
     let repaint = app.tasks.repaint.clone();

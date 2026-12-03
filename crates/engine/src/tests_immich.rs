@@ -55,6 +55,8 @@ struct Fake {
     /// Answer the locked-folder endpoints as a real Immich does an API key that lacks `all`: 403
     /// "Missing required permission: all".
     key_without_all: bool,
+    /// Milliseconds each `/api/assets/…` request takes (a slow server), settable while it runs.
+    slow_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn read_req(s: impl Read) -> Option<(String, String, Option<String>, Vec<u8>)> {
@@ -102,6 +104,9 @@ fn serve(fake: Fake) -> (String, Arc<Mutex<Vec<String>>>) {
             let Some((m, t, key, body)) = read_req(&mut s) else { continue };
             seen2.lock().unwrap().push(format!("{m} {t}"));
             let path = t.split('?').next().unwrap_or_default().to_string();
+            if path.starts_with("/api/assets/") {
+                std::thread::sleep(Duration::from_millis(fake.slow_ms.load(std::sync::atomic::Ordering::Relaxed)));
+            }
             let query = t.split_once('?').map(|(_, q)| q).unwrap_or_default();
             let param = |name: &str| {
                 query.split('&').find_map(|kv| {
@@ -855,6 +860,105 @@ fn sidecars_pull_respects_local_edits_runs_in_the_background_and_push_sends_immi
     let requests = seen.lock().unwrap();
     assert!(requests.iter().any(|x| x == "PUT /api/assets/asset-push"), "{requests:?}");
     assert!(requests.iter().any(|x| x == "PUT /api/tags"), "{requests:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stopping a sidecar pull (its row's ✕, Quit) ends it between photos, soon: each photo it reached is pulled whole, the
+/// rest are left as they were, and the run says it was stopped.
+#[test]
+fn a_stopped_sidecar_pull_ends_between_photos_and_leaves_the_rest_alone() {
+    let dir = scratch("sidecars-stop");
+    let xmp = |rating: u8| {
+        format!(
+            "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+             <rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/'><xmp:Rating>{rating}</xmp:Rating></rdf:Description></rdf:RDF></x:xmpmeta>"
+        )
+    };
+    let mut fake = Fake::default();
+    let slow = fake.slow_ms.clone();
+    let mut paths = Vec::new();
+    for (k, name) in ["a.png", "b.png", "c.png", "d.png"].into_iter().enumerate() {
+        let bytes = png(50 + k as u8);
+        let f = dir.join(name);
+        std::fs::write(&f, &bytes).unwrap();
+        paths.push(f.to_string_lossy().to_string());
+        let id = format!("asset-{k}");
+        fake.assets.push((asset(&id, name, &bytes, json!({"updatedAt": "2026-10-01T00:00:00.000Z"})), bytes));
+        fake.sidecars.insert(id, xmp(4).into_bytes());
+    }
+    let (url, _) = serve(fake);
+    let mut s = session();
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    s.execute("immich.connect", &json!({"url": url, "apiKey": KEY})).unwrap();
+    s.execute("immich.link", &json!({})).unwrap();
+    pump_until(&mut s, |_, v| v["links"].as_object().is_some_and(|m| m.values().all(|l| l["active"] == false)));
+    // each photo's requests now take a while, so the stop lands while the first is out
+    slow.store(300, std::sync::atomic::Ordering::Relaxed);
+    let r = s.execute("immich.pullSidecars", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "background": true})).unwrap();
+    assert_eq!(r["started"], true, "{r}");
+    let row = s.activity.list().into_iter().find(|t| t.kind == "immich").expect("the pull has a row");
+    assert!(row.cancellable, "its row has a ✕");
+    s.activity.cancel(row.id).unwrap();
+    let t0 = Instant::now();
+    let v = pump_until(&mut s, |_, v| v["sidecars"]["active"] == false && v["sidecars"]["last"].is_object());
+    assert!(t0.elapsed() < Duration::from_secs(5), "it stopped within a few seconds: {:?}", t0.elapsed());
+    let last = &v["sidecars"]["last"];
+    assert_eq!(last["stopped"], true, "{v}");
+    let pulled = last["pulled"].as_u64().unwrap_or(0);
+    assert!(pulled < ids.len() as u64, "it didn't go on to every photo: {v}");
+    let ratings: Vec<u8> = ids.iter().map(|i| s.catalog.photo(*i).unwrap().rating).collect();
+    assert!(ratings.iter().all(|r| *r == 0 || *r == 4), "each photo pulled whole or not at all: {ratings:?}");
+    assert_eq!(ratings.iter().filter(|r| **r == 4).count() as u64, last["applied"].as_u64().unwrap_or(0), "{ratings:?} {v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stopping a sidecar push ends it between photos: each asset it reached got the push whole, the
+/// rest are as they were, and the run says it was stopped.
+#[test]
+fn a_stopped_sidecar_push_ends_between_photos_and_leaves_the_rest_alone() {
+    let dir = scratch("sidecars-push-stop");
+    let mut fake = Fake::default();
+    let slow = fake.slow_ms.clone();
+    let mut paths = Vec::new();
+    for (k, name) in ["a.png", "b.png", "c.png", "d.png"].into_iter().enumerate() {
+        let bytes = png(60 + k as u8);
+        let f = dir.join(name);
+        std::fs::write(&f, &bytes).unwrap();
+        paths.push(f.to_string_lossy().to_string());
+        fake.assets.push((asset(&format!("asset-{k}"), name, &bytes, json!({"updatedAt": "2026-10-01T00:00:00.000Z"})), bytes));
+    }
+    let (url, seen) = serve(fake);
+    let mut s = session();
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    s.execute("immich.connect", &json!({"url": url, "apiKey": KEY})).unwrap();
+    s.execute("immich.link", &json!({})).unwrap();
+    pump_until(&mut s, |_, v| v["links"].as_object().is_some_and(|m| m.values().all(|l| l["active"] == false)));
+    s.execute("photo.rate", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rating": 3})).unwrap();
+    // each photo's requests now take a while: the stop lands once the first photo is out
+    slow.store(300, std::sync::atomic::Ordering::Relaxed);
+    seen.lock().unwrap().clear();
+    let r = s.execute("immich.pushSidecars", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "background": true})).unwrap();
+    assert_eq!(r["started"], true, "{r}");
+    let row = s.activity.list().into_iter().find(|t| t.kind == "immich").expect("the push has a row");
+    assert!(row.cancellable, "its row has a ✕");
+    let until = Instant::now() + Duration::from_secs(10);
+    while !seen.lock().unwrap().iter().any(|x| x.starts_with("GET /api/assets/asset-")) {
+        assert!(Instant::now() < until, "the push reached its first photo");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    s.activity.cancel(row.id).unwrap();
+    let t0 = Instant::now();
+    let v = pump_until(&mut s, |_, v| v["sidecars"]["active"] == false && v["sidecars"]["last"].is_object());
+    assert!(t0.elapsed() < Duration::from_secs(5), "it stopped within a few seconds: {:?}", t0.elapsed());
+    let last = &v["sidecars"]["last"];
+    assert_eq!(last["stopped"], true, "{v}");
+    let c = lcc_immich::Client::new(&url, lcc_credentials::Secret::new(KEY), &lcc_immich::ServerOptions::standard()).unwrap();
+    slow.store(0, std::sync::atomic::Ordering::Relaxed);
+    let rated = (0..4).filter(|k| c.asset(&format!("asset-{k}")).unwrap().exif_info.unwrap_or_default().rating == Some(3)).count();
+    assert_eq!(rated, 1, "the photo that was out was pushed whole, the others not at all: {v}");
+    assert_eq!(last["pushed"].as_u64(), Some(1), "{v}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -150,6 +150,7 @@ fn pull(s: &mut Session, p: &Value) -> Result<Value> {
         local_written: Vec::new(),
         local_failed: Vec::new(),
         local_skipped: Vec::new(),
+        stopped: false,
     };
     start(s, account, done, Work::Pull(items), client, bool_or(p, "background", false))
 }
@@ -361,6 +362,7 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
         local_written: written,
         local_failed: failed,
         local_skipped: skipped,
+        stopped: false,
     };
     let (_, client) = match s.immich_client(&account) {
         Ok(x) => x,
@@ -385,11 +387,13 @@ fn start(s: &mut Session, account: String, done: SidecarsDone, work: Work, clien
     };
     s.remote.sidecars.active = true;
     s.remote.sidecars.direction = done.direction.name();
-    let task = s.activity.start("immich", label, crate::activity::Cancel::No);
+    // stops between photos: each photo's sidecar is pulled or pushed whole
+    let task = s.activity.start("immich", label, crate::activity::Cancel::Yes);
     let run = move || {
+        let stopped = || task.is_cancelled();
         let d = match work {
-            Work::Pull(items) => pull_work(&client, items, done),
-            Work::Push(items) => push_work(&client, items, done),
+            Work::Pull(items) => pull_work(&client, items, done, &stopped),
+            Work::Push(items) => push_work(&client, items, done, &stopped),
         };
         drop(task);
         d
@@ -407,9 +411,13 @@ fn start(s: &mut Session, account: String, done: SidecarsDone, work: Work, clien
 }
 
 /// The pull's worker: download the sidecars (the catalog is touched in [`finish`]).
-fn pull_work(c: &lcc_immich::Client, work: Vec<SidecarPull>, mut done: SidecarsDone) -> SidecarsDone {
+fn pull_work(c: &lcc_immich::Client, work: Vec<SidecarPull>, mut done: SidecarsDone, stopped: &dyn Fn() -> bool) -> SidecarsDone {
     let mut total = 0u64;
     for it in work {
+        if stopped() {
+            done.stopped = true;
+            break;
+        }
         let item = pull_item(c, it, &mut total);
         let stop = item.fatal.is_some();
         if let Some(e) = &item.fatal {
@@ -424,9 +432,13 @@ fn pull_work(c: &lcc_immich::Client, work: Vec<SidecarPull>, mut done: SidecarsD
 }
 
 /// The push's worker: send the metadata updates and tags, then ask Immich to re-read the
-/// external-library sidecars just written by the session.
-fn push_work(c: &lcc_immich::Client, work: Vec<SidecarPush>, mut done: SidecarsDone) -> SidecarsDone {
+/// external-library sidecars just written by the session (also when stopped: those files are written).
+fn push_work(c: &lcc_immich::Client, work: Vec<SidecarPush>, mut done: SidecarsDone, stopped: &dyn Fn() -> bool) -> SidecarsDone {
     for it in work {
+        if stopped() {
+            done.stopped = true;
+            break;
+        }
         let mut item = SidecarItem { photo: it.photo, asset: it.asset.clone(), ..SidecarItem::default() };
         let a = match c.asset(&it.asset) {
             Ok(a) => a,
@@ -598,12 +610,14 @@ pub(crate) fn finish(s: &mut Session, d: SidecarsDone) -> Value {
     s.remote.sidecars.active = false;
     s.remote.sidecars.direction = d.direction.name();
     let direction = d.direction.name();
+    let stopped = d.stopped;
     let now = (s.clock)();
     let mut out = match d.direction {
         SidecarDirection::Pull => finish_pull(s, d),
         SidecarDirection::Push => summarize_push(d),
     };
     out["direction"] = json!(direction);
+    out["stopped"] = json!(stopped);
     s.remote.sidecars.last = Some(summary(&out, &now));
     out
 }
@@ -761,6 +775,7 @@ fn summary(out: &Value, now: &str) -> Value {
         "errors": errors,
         "dryRun": out.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
         "truncated": out.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+        "stopped": out.get("stopped").and_then(Value::as_bool).unwrap_or(false),
         "finishedAt": now,
     })
 }
@@ -781,7 +796,8 @@ managed assets, which Immich merges into the sidecar it holds; `full` replaces a
 instead: Immich's sidecar is read and the app's packet merged into it, uploaded on a temporary placeholder, copied \
 onto the asset (`PUT /assets/copy`) and the placeholder deleted (needs assetFile.read, asset.upload, asset.copy, \
 asset.delete; creates and removes one tiny asset per photo). `externalOnly` writes only the external-library files \
-→ {written, paths, pushed, unchanged, skipped, failed, refreshErrors} or {started}",
+→ {written, paths, pushed, unchanged, skipped, failed, refreshErrors, stopped: a background run's row ✕ ended it \
+between photos, the rest left as they were} or {started}",
             always,
             push
         ),
@@ -794,7 +810,8 @@ asset.delete; creates and removes one tiny asset per photo). `externalOnly` writ
 download each linked asset's XMP sidecar (v3.2.0+; the one Immich stored, with the app's `lc:settings` when it was \
 sent), apply it to the catalog as one undo step and write it beside the original; a photo edited here after the \
 asset changed is left alone unless `overwrite` (needs `assetFile.read`) → {pulled, applied, written, skipped, \
-noSidecar, failed, items, dryRun} or {started}",
+noSidecar, failed, items, dryRun, stopped: a background run's row ✕ ended it between photos, the rest left as they \
+were} or {started}",
             always,
             pull
         ),
