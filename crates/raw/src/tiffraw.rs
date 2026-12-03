@@ -57,7 +57,10 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     let (w, h) = (info.width as usize, info.height as usize);
     let cpp = info.samples_per_pixel as usize;
     let total = w.checked_mul(h).and_then(|v| v.checked_mul(cpp)).ok_or(RawError::Limit("image too large"))?;
-    if total > MAX_SAMPLES || total == 0 {
+    if total == 0 {
+        return Err(RawError::Corrupt("image with no samples (a zero width, height or samples per pixel)".into()));
+    }
+    if total > MAX_SAMPLES {
         return Err(RawError::Limit("image too large"));
     }
     let bits = info.bits() as u32;
@@ -769,6 +772,23 @@ mod lossy_tests {
     }
 
     /// A missing strip or a strip that fails to decode is an error, not a black band in a "successful" image.
+    /// A zero-sample `ImageInfo` (not reachable from a parsed TIFF) is "no samples", not "too large"; the cap itself is
+    /// exact: `MAX_SAMPLES` passes the size check (and is then refused for missing data), one more is "too large".
+    #[test]
+    fn zero_samples_are_not_too_large() {
+        let data = [0u8; 8];
+        for (w, h, cpp) in [(0u32, 4u32, 1u16), (4, 0, 1), (4, 4, 0)] {
+            let mut info = strip_info(comp::NONE, vec![0], vec![8]);
+            (info.width, info.height, info.samples_per_pixel) = (w, h, cpp);
+            assert!(matches!(check_image(&data, &info), Err(RawError::Corrupt(ref m)) if m.contains("no samples")), "{w}x{h}x{cpp}");
+        }
+        let mut info = strip_info(comp::NONE, vec![0], vec![8]);
+        (info.width, info.height, info.samples_per_pixel) = (MAX_SAMPLES as u32 / 2, 2, 1);
+        assert!(!matches!(check_image(&data, &info), Err(RawError::Limit(_))), "exactly the cap is not 'too large'");
+        info.height = 3;
+        assert_eq!(check_image(&data, &info), Err(RawError::Limit("image too large")), "one row over the cap");
+    }
+
     #[test]
     fn missing_or_failed_chunks_are_errors() {
         let file = vec![9u8; 8 + 8];
