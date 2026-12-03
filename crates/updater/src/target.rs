@@ -153,18 +153,7 @@ impl Target {
         if !lower.contains(&format!("-{}-", self.os.slug())) {
             return false;
         }
-        lower.contains(&format!("-{}-{}", self.os.slug(), self.arch)) || self.is_fallback(&lower)
-    }
-
-    /// Whether `name` is a file this platform takes only when the release has none for its own
-    /// architecture: on macOS, the universal image (Apple silicon and Intel in one app).
-    ///
-    /// The per-architecture images are `-macos-arm64` and `-macos-x64`, not `-macos-aarch64` and
-    /// `-macos-x86_64`: builds before them took any of `-macos-universal`, `-macos-aarch64` and
-    /// `-macos-x86_64` as the one macOS file and picked the smallest, so they would install the
-    /// Apple silicon image on an Intel Mac.
-    pub fn is_fallback(&self, name: &str) -> bool {
-        self.os == Os::Macos && name.to_ascii_lowercase().contains("-macos-universal")
+        lower.contains(&format!("-{}-{}", self.os.slug(), self.arch))
     }
 
     /// [`Target::matches_name`] for a portable copy: the portable zip is its file, and an installer
@@ -250,14 +239,12 @@ mod tests {
             assert!(mac.matches_name("app-1.2.3-macos-arm64.dmg"));
             assert!(mac.matches_name("app-1.2.3-rc.1-macos-arm64.dmg"));
             assert!(!mac.matches_name("app-1.2.3-macos-x64.dmg"), "the Intel image is not Apple silicon's");
-            assert!(mac.matches_name("app-1.2.3-macos-universal.dmg"), "the universal image runs on both");
-            assert!(mac.is_fallback("app-1.2.3-macos-universal.dmg") && !mac.is_fallback("app-1.2.3-macos-arm64.dmg"));
+            assert!(!mac.matches_name("app-1.2.3-macos-universal.dmg"), "there is no universal image to take (#1269)");
             assert!(!mac.matches_name("app-1.2.3-windows-x64.msi"));
             let intel = Target { os: Os::Macos, arch: "x64" };
             assert!(intel.matches_name("app-1.2.3-macos-x64.dmg"));
             assert!(!intel.matches_name("app-1.2.3-macos-arm64.dmg"), "an Intel Mac can't run the Apple silicon image");
-            assert!(intel.matches_name("app-1.2.3-macos-universal.dmg"));
-            assert!(!win.is_fallback("app-1.2.3-macos-universal.dmg"), "only macOS has a universal file");
+            assert!(!intel.matches_name("app-1.2.3-macos-universal.dmg"));
             let lin = Target { os: Os::Linux, arch: "aarch64" };
             assert!(lin.matches_name("app-1.2.3-linux-aarch64.AppImage"));
             assert!(!lin.matches_name("app-1.2.3-linux-x86_64.AppImage"));

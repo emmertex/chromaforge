@@ -6,10 +6,11 @@
 # the app's executable, which runs as the CLI when started under that name. The craft-fonts faces
 # are files in Contents/Resources/fonts/, read by both.
 #
-# Usage: packaging/macos/package.sh [--arch universal|arm64|x64] [--skip-build]
-#   arm64 (Apple silicon) and x64 (Intel) hold one build each; universal holds both. The names are
-#   arm64 and x64, never aarch64 and x86_64: earlier builds take any `-macos-universal`,
-#   `-macos-aarch64` or `-macos-x86_64` image as theirs and pick the smallest (issue #1228).
+# Usage: packaging/macos/package.sh --arch arm64|x64 [--skip-build]
+#   arm64 (Apple silicon) and x64 (Intel) hold one build each. The names are arm64 and x64, never
+#   aarch64 and x86_64: builds before the per-architecture images took any `-macos-aarch64` or
+#   `-macos-x86_64` image as theirs and picked the smallest (issue #1228). No universal image is
+#   built any more (issue #1269).
 # Fonts: use CRAFT_FONTS_DIR or ../craft-fonts; download the pinned checkout if absent.
 #
 # Signing (env):
@@ -23,11 +24,11 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 HERE="$ROOT/packaging/macos"
 
-ARCH=universal
+ARCH=
 SKIP_BUILD=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --arch) ARCH="$2"; shift 2 ;;
+    --arch) [[ $# -ge 2 ]] || { echo "--arch needs arm64 or x64" >&2; exit 2; }; ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -35,10 +36,9 @@ while [[ $# -gt 0 ]]; do
 done
 # LIPO_ARCHS: what `lipo -archs` must print for each binary, sorted
 case "$ARCH" in
-  universal) TARGETS=(aarch64-apple-darwin x86_64-apple-darwin) LIPO_ARCHS="arm64 x86_64" ;;
   arm64) TARGETS=(aarch64-apple-darwin) LIPO_ARCHS="arm64" ;;
   x64) TARGETS=(x86_64-apple-darwin) LIPO_ARCHS="x86_64" ;;
-  *) echo "unknown --arch $ARCH (universal, arm64 or x64)" >&2; exit 2 ;;
+  *) echo "unknown or missing --arch '${ARCH}' (arm64 or x64)" >&2; exit 2 ;;
 esac
 
 # Keep in sync with LSMinimumSystemVersion in Info.plist.in.
