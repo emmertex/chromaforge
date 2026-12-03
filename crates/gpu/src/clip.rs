@@ -109,7 +109,7 @@ fn dev_for(card_key: Option<&str>) -> Result<Arc<Dev>, String> {
 
 fn dev_on(card: Card) -> Result<Arc<Dev>, String> {
     if let Some(why) = broken_reason_on(card) {
-        return Err(format!("stopped after a GPU failure: {why}"));
+        return Err(crate::Unavailable::Stopped(why).to_string());
     }
     if let Some(why) = crate::switched_off() {
         return Err(why);
@@ -130,7 +130,7 @@ fn dev_named(key: AdapterKey) -> Result<Arc<Dev>, String> {
     if let Some(existing) = map.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned() {
         let d = existing?;
         if let Some(why) = dev_broken_reason(&d) {
-            return Err(format!("stopped after a GPU failure: {why}"));
+            return Err(crate::Unavailable::Stopped(why).to_string());
         }
         return Ok(d);
     }
@@ -140,7 +140,7 @@ fn dev_named(key: AdapterKey) -> Result<Arc<Dev>, String> {
     let res = guard.entry(key).or_insert(created).clone();
     let d = res?;
     if let Some(why) = dev_broken_reason(&d) {
-        return Err(format!("stopped after a GPU failure: {why}"));
+        return Err(crate::Unavailable::Stopped(why).to_string());
     }
     Ok(d)
 }

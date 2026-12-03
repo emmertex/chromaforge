@@ -21,7 +21,7 @@ pub fn logic(app: &mut LccApp) {
     if app.gpu_notice && app.gpu_applied == Some(true) && gpu::ready() {
         app.gpu_notice = false;
         if !gpu::available() {
-            app.notices.extend(gpu_notice(gpu::unavailable_reason().as_deref(), app.ui.settings.gpu));
+            app.notices.extend(gpu_notice(gpu::unavailable().as_ref(), app.ui.settings.gpu));
         }
     }
 }
@@ -72,11 +72,13 @@ pub fn font_notice(problems: &[lcc_engine::fonts::FontProblem]) -> Option<String
 }
 
 /// What to tell the user when GPU rendering is on (`enabled`) but the GPU could not be used for `reason`: only when no
-/// graphics adapter was found at all ("no GPU adapter among …", e.g. no Vulkan loader on Linux), which makes every
-/// render much slower without saying so. Nothing when it was turned off (preference, `<PREFIX>_GPU`), a software
-/// adapter was skipped, or it failed later; Settings ▸ Performance and Help ▸ System Info show those.
-pub fn gpu_notice(reason: Option<&str>, enabled: bool) -> Option<String> {
-    if !enabled || !reason?.starts_with("no GPU adapter") {
+/// graphics adapter was found at all ([`lcc_engine::gpu::Unavailable::NoAdapter`], e.g. no Vulkan loader on Linux),
+/// which makes every render much slower without saying so. Nothing when it was turned off (preference,
+/// `<PREFIX>_GPU`), a software adapter was skipped, or it failed later; Settings ▸ Performance and Help ▸ System Info
+/// show those.
+pub fn gpu_notice(reason: Option<&lcc_engine::gpu::Unavailable>, enabled: bool) -> Option<String> {
+    use lcc_engine::gpu::Unavailable;
+    if !enabled || !matches!(reason, Some(Unavailable::NoAdapter(_))) {
         return None;
     }
     let mut text =
@@ -358,17 +360,25 @@ mod tests {
 
     #[test]
     fn the_gpu_notice_is_only_for_a_missing_adapter() {
-        let none = "no GPU adapter among Backends(VULKAN | GL) (No suitable graphics adapter found)";
-        let text = gpu_notice(Some(none), true).expect("no adapter: say so");
+        use lcc_engine::gpu::Unavailable;
+        let none = Unavailable::NoAdapter("no GPU adapter among Backends(VULKAN | GL) (No suitable graphics adapter found)".into());
+        let text = gpu_notice(Some(&none), true).expect("no adapter: say so");
         assert!(text.starts_with("No graphics processor found") && text.contains("System Info"), "{text}");
         assert_eq!(text.contains("nix develop"), cfg!(target_os = "linux"), "{text}");
-        assert_eq!(gpu_notice(Some(none), false), None, "the preference is off");
+        assert_eq!(gpu_notice(Some(&none), false), None, "the preference is off");
+        // the kind decides, not the words: the same text under any other kind says nothing, and a reworded
+        // no-adapter reason still says it
+        assert!(gpu_notice(Some(&Unavailable::NoAdapter("the graphics stack is missing".into())), true).is_some(), "a reworded reason");
         for reason in [
-            format!("disabled by {}=0", lcc_brand::env_var("GPU")),
-            format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND")),
-            "disabled by the GPU rendering preference (app.gpu)".to_string(),
-            "software adapter (llvmpipe (LLVM 19.1.7, 256 bits)) skipped: the CPU pipeline is faster".to_string(),
-            "stopped after a GPU failure: device lost".to_string(),
+            Unavailable::SwitchedOffByEnvironment(format!("disabled by {}=0", lcc_brand::env_var("GPU"))),
+            Unavailable::SwitchedOffByEnvironment(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))),
+            Unavailable::SwitchedOffByPreference,
+            Unavailable::Closing,
+            Unavailable::CouldNotStart("software adapter (llvmpipe (LLVM 19.1.7, 256 bits)) skipped: the CPU pipeline is faster".into()),
+            Unavailable::CouldNotStart("no GPU adapter among Backends(VULKAN) (the text, under another kind)".into()),
+            Unavailable::Stopped("device lost".into()),
+            Unavailable::Paused("device lost".into()),
+            Unavailable::NoBrowserPath,
         ] {
             assert_eq!(gpu_notice(Some(&reason), true), None, "{reason}");
         }

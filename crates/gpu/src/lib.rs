@@ -681,36 +681,93 @@ fn record_fallback(reason: String) {
     *LAST_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
 }
 
-/// Why renders do not use the GPU, or `None` when they do (or will, once the device is created).
+/// Why renders do not use the GPU, by kind (what the app tells the user depends on it: a value to match on, not a text to
+/// be read back; [`Unavailable`]'s `Display` is the text of [`unavailable_reason`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unavailable {
+    /// `{ENV_PREFIX}_GPU=0` or `{ENV_PREFIX}_GPU_BACKEND=off` ([`env_off_reason`]: the whole text).
+    SwitchedOffByEnvironment(String),
+    /// The GPU rendering preference (`app.gpu`) is off.
+    SwitchedOffByPreference,
+    /// The app is closing.
+    Closing,
+    /// A device failed and none will be made again: the processor renders until the app is started again. The driver's
+    /// reason.
+    Stopped(String),
+    /// A device failed and a replacement is on its way after a pause. The driver's reason.
+    Paused(String),
+    /// No graphics adapter at all (no driver, no Vulkan loader): every render is on the processor. The text of the
+    /// failure.
+    NoAdapter(String),
+    /// The device could not be made for another reason (a software adapter skipped, a card too limited, kernels that
+    /// did not build, a driver that did not answer). The text of the failure.
+    CouldNotStart(String),
+    /// The browser build has no GPU path.
+    NoBrowserPath,
+}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unavailable::SwitchedOffByEnvironment(why) | Unavailable::NoAdapter(why) | Unavailable::CouldNotStart(why) => f.write_str(why),
+            Unavailable::SwitchedOffByPreference => f.write_str("disabled by the GPU rendering preference (app.gpu)"),
+            Unavailable::Closing => f.write_str("the app is closing"),
+            Unavailable::Stopped(why) => write!(f, "stopped after a GPU failure: {why}"),
+            Unavailable::Paused(why) => write!(f, "paused after a GPU failure, restarting the graphics card: {why}"),
+            Unavailable::NoBrowserPath => f.write_str("the browser build has no GPU path yet"),
+        }
+    }
+}
+
+/// A lost device: stopped for good when no replacement will be tried ([`slot::stopped_for_good`]), else paused.
+#[cfg(not(target_arch = "wasm32"))]
+fn lost_kind(reason: String, stopped_for_good: bool) -> Unavailable {
+    if stopped_for_good { Unavailable::Stopped(reason) } else { Unavailable::Paused(reason) }
+}
+
+/// What a device that could not be made at the start is, by the kind its producer gave it.
+#[cfg(not(target_arch = "wasm32"))]
+impl From<backend::CreateFailure> for Unavailable {
+    fn from(failure: backend::CreateFailure) -> Self {
+        match failure {
+            backend::CreateFailure::NoAdapter(text) => Unavailable::NoAdapter(text),
+            backend::CreateFailure::Other(text) => Unavailable::CouldNotStart(text),
+        }
+    }
+}
+
+/// Why renders do not use the GPU, as text, or `None` when they do (or will, once the device is created).
 /// E.g. "disabled by {ENV_PREFIX}_GPU=0", "software adapter (llvmpipe …) skipped", "device lost …".
-/// Never blocks.
+/// Never blocks. [`unavailable`] is the same by kind.
 pub fn unavailable_reason() -> Option<String> {
+    unavailable().map(|u| u.to_string())
+}
+
+/// Why renders do not use the GPU, by kind ([`Unavailable`]), or `None` when they do (or will, once the device is
+/// created). Never blocks.
+pub fn unavailable() -> Option<Unavailable> {
     if let Some(why) = env_off_reason() {
-        return Some(why);
+        return Some(Unavailable::SwitchedOffByEnvironment(why));
     }
     if !ENABLED.load(Ordering::Relaxed) {
-        return Some("disabled by the GPU rendering preference (app.gpu)".into());
+        return Some(Unavailable::SwitchedOffByPreference);
     }
     if shutting_down() {
-        return Some("the app is closing".into());
+        return Some(Unavailable::Closing);
     }
     if let Some(r) = broken_here() {
-        return Some(format!("stopped after a GPU failure: {r}"));
+        return Some(Unavailable::Stopped(r));
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Some(r) = slot::lost_reason() {
-            return Some(if slot::stopped_for_good() {
-                format!("stopped after a GPU failure: {r}")
-            } else {
-                format!("paused after a GPU failure, restarting the graphics card: {r}")
-            });
+            return Some(lost_kind(r, slot::stopped_for_good()));
         }
-        slot::creation_error()
+        slot::creation_error().map(Unavailable::from)
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Some("the browser build has no GPU path yet".into())
+        Some(Unavailable::NoBrowserPath)
     }
 }
 
@@ -928,18 +985,43 @@ pub(crate) fn device() -> Option<Arc<ctx::Gpu>> {
 /// display server that never answers leaves the GPU unavailable instead of every render waiting
 /// forever (#3068).
 #[cfg(not(target_arch = "wasm32"))]
-fn new_device() -> Result<ctx::Gpu, String> {
-    let Some(backends) = backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+fn new_device() -> Result<ctx::Gpu, backend::CreateFailure> {
+    use backend::CreateFailure;
+    let Some(backends) = backend::compute_backends() else {
+        return Err(CreateFailure::Other(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))));
+    };
     // the window's device, when the host offered it, the editing card is the screen's and this
     // isn't a replacement after a loss (that is always one of our own)
     let window = WINDOW_DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().filter(|_| slot::lost_reason().is_none());
-    init::create(backends, move || editing_device(backends, window))
+    kind_across(backends, move || editing_device(backends, window), init::create)
+}
+
+/// Make something with `make`, through `create` (the time-limited creation of `init.rs`: `make` runs on a thread of its
+/// own and only text comes back). The kind of failure `make` gave ([`backend::CreateFailure`]) is kept beside it: a
+/// failure `make` reported keeps its kind, one `create` reports itself (a timeout, a panic) is of none.
+#[cfg(not(target_arch = "wasm32"))]
+fn kind_across<T: Send + 'static>(
+    backends: wgpu::Backends,
+    make: impl FnOnce() -> Result<T, backend::CreateFailure> + Send + 'static,
+    create: impl FnOnce(wgpu::Backends, Box<dyn FnOnce() -> Result<T, String> + Send>) -> Result<T, String>,
+) -> Result<T, backend::CreateFailure> {
+    use backend::CreateFailure;
+    let no_adapter = Arc::new(AtomicBool::new(false));
+    let seen = no_adapter.clone();
+    let made = Box::new(move || {
+        make().map_err(|e| {
+            seen.store(matches!(e, CreateFailure::NoAdapter(_)), Ordering::Relaxed);
+            e.to_string()
+        })
+    });
+    create(backends, made)
+        .map_err(|text| if no_adapter.load(Ordering::Relaxed) { CreateFailure::NoAdapter(text) } else { CreateFailure::Other(text) })
 }
 
 /// The editing card's device ([`cards::resolve_card`]): on the window's device when it is that
 /// card and suits, else one of its own on it.
 #[cfg(not(target_arch = "wasm32"))]
-fn editing_device(backends: wgpu::Backends, window: Option<WindowDevice>) -> Result<ctx::Gpu, String> {
+fn editing_device(backends: wgpu::Backends, window: Option<WindowDevice>) -> Result<ctx::Gpu, backend::CreateFailure> {
     let instance = ctx::instance(backends);
     let adapters = pollster::block_on(instance.enumerate_adapters(backends));
     let entries = remember_adapters(&adapters);
@@ -978,7 +1060,7 @@ fn editing_device(backends: wgpu::Backends, window: Option<WindowDevice>) -> Res
         }
     }
     match chosen {
-        Some((_, a)) => ctx::Gpu::on_adapter(a),
+        Some((_, a)) => Ok(ctx::Gpu::on_adapter(a)?),
         // (no card chosen or the screen's unknown: wgpu's high-performance pick, which says why it
         // can't render)
         None => {
@@ -1108,7 +1190,7 @@ pub(crate) fn ai_adapter(instance: &wgpu::Instance, backends: wgpu::Backends) ->
             log::info!("gpu: AI models on {}", a.get_info().name);
             Ok(a)
         }
-        None => backend::pick_adapter(instance, backends),
+        None => backend::pick_adapter(instance, backends).map_err(|e| e.to_string()),
     }
 }
 
@@ -1130,7 +1212,7 @@ pub(crate) fn ai_adapter_on(instance: &wgpu::Instance, backends: wgpu::Backends,
     }
     match primary.and_then(|i| adapters.into_iter().nth(i)) {
         Some(a) => Ok(a),
-        None => backend::pick_adapter(instance, backends),
+        None => backend::pick_adapter(instance, backends).map_err(|e| e.to_string()),
     }
 }
 
@@ -1846,6 +1928,56 @@ pub(crate) fn validate_wgsl(name: &str, src: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use lcc_pipeline::{OutputDepth, Overlay};
+
+    /// The text of every kind of "unavailable" is what people have read all along (the kind is a value now; the
+    /// words are only its `Display`).
+    #[test]
+    fn each_kind_of_unavailable_reads_as_it_always_did() {
+        use super::Unavailable::*;
+        assert_eq!(SwitchedOffByEnvironment("disabled by X_GPU=0".into()).to_string(), "disabled by X_GPU=0");
+        assert_eq!(SwitchedOffByPreference.to_string(), "disabled by the GPU rendering preference (app.gpu)");
+        assert_eq!(Closing.to_string(), "the app is closing");
+        assert_eq!(Stopped("device lost".into()).to_string(), "stopped after a GPU failure: device lost");
+        assert_eq!(Paused("device lost".into()).to_string(), "paused after a GPU failure, restarting the graphics card: device lost");
+        assert_eq!(NoAdapter("no GPU adapter among Backends(VULKAN) (x)".into()).to_string(), "no GPU adapter among Backends(VULKAN) (x)");
+        assert_eq!(CouldNotStart("software adapter (llvmpipe) skipped".into()).to_string(), "software adapter (llvmpipe) skipped");
+        assert_eq!(NoBrowserPath.to_string(), "the browser build has no GPU path yet");
+    }
+
+    /// The kind comes from the producer, not from the words: a failure that is only text is "could not start" even when
+    /// it says "no GPU adapter" (the app tells the user of a missing graphics adapter only for the kind), a lost device is
+    /// stopped or paused by the slot's count, and a failure of the adapter pick is the no-adapter kind.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_kind_of_unavailable_follows_its_producer() {
+        use super::{Unavailable, backend::CreateFailure, lost_kind as lost};
+        assert_eq!(Unavailable::from(CreateFailure::NoAdapter("t".into())), Unavailable::NoAdapter("t".into()));
+        assert_eq!(Unavailable::from(CreateFailure::Other("t".into())), Unavailable::CouldNotStart("t".into()));
+        let worded = "no GPU adapter among Backends(VULKAN) (x)".to_string();
+        assert_eq!(CreateFailure::from(worded.clone()), CreateFailure::Other(worded.clone()), "text alone is of no kind");
+        assert_eq!(Unavailable::from(CreateFailure::from(worded.clone())), Unavailable::CouldNotStart(worded), "and is not a missing adapter");
+        // across the creation that hands back only text: the producer's kind survives, a creation's own failure has none
+        let across = |make: Result<u32, CreateFailure>, own: Option<&str>| {
+            super::kind_across(
+                wgpu::Backends::all(),
+                move || make,
+                |_, run| match own {
+                    Some(text) => Err(text.to_string()),
+                    None => run(),
+                },
+            )
+        };
+        assert_eq!(across(Err(CreateFailure::NoAdapter("a".into())), None), Err(CreateFailure::NoAdapter("a".into())));
+        assert_eq!(across(Err(CreateFailure::Other("b".into())), None), Err(CreateFailure::Other("b".into())));
+        assert_eq!(across(Ok(7), None), Ok(7));
+        assert_eq!(
+            across(Ok(7), Some("did not finish in 30 s")),
+            Err(CreateFailure::Other("did not finish in 30 s".into())),
+            "a timeout is of no kind"
+        );
+        assert_eq!(lost("r".into(), true), Unavailable::Stopped("r".into()));
+        assert_eq!(lost("r".into(), false), Unavailable::Paused("r".into()));
+    }
 
     /// The helper refuses what a driver would: a function defined twice (what an automatic merge of two branches
     /// touching the same kernel can leave).

@@ -387,7 +387,7 @@ fn dev() -> Result<&'static Dev, String> {
     match cached {
         Some(Ok(d)) if dev_broken_reason(d).is_none() => Ok(d),
         Some(Ok(d)) if d.card == Card::Second => dev_on(Card::Editing),
-        Some(Ok(d)) => Err(format!("stopped after a GPU failure: {}", dev_broken_reason(d).unwrap_or_default())),
+        Some(Ok(d)) => Err(crate::Unavailable::Stopped(dev_broken_reason(d).unwrap_or_default()).to_string()),
         Some(Err(e)) => Err(e),
         None => Err("no face GPU device".into()),
     }
@@ -426,7 +426,7 @@ fn dev_named(key: AdapterKey) -> Result<&'static Dev, String> {
     if let Some(existing) = map.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned() {
         let d = existing?;
         if let Some(why) = dev_broken_reason(d) {
-            return Err(format!("stopped after a GPU failure: {why}"));
+            return Err(crate::Unavailable::Stopped(why).to_string());
         }
         return Ok(d);
     }
@@ -440,7 +440,7 @@ fn dev_named(key: AdapterKey) -> Result<&'static Dev, String> {
 /// `card`'s face device, made on first use; `Err` when it can't be used (GPU switched off, no such card, it failed).
 fn dev_on(card: Card) -> Result<&'static Dev, String> {
     if let Some(why) = broken_reason_on(card) {
-        return Err(format!("stopped after a GPU failure: {why}"));
+        return Err(crate::Unavailable::Stopped(why).to_string());
     }
     if let Some(why) = crate::switched_off() {
         return Err(why);

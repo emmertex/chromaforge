@@ -902,11 +902,11 @@ fn keep_staging<T>(pool: &std::sync::Mutex<Vec<T>>, buf: T, size: impl Fn(&T) ->
 
 impl Gpu {
     /// Create a device on the best available adapter (no software fallback), or why there is none.
-    pub fn new(backends: wgpu::Backends) -> Result<Gpu, String> {
+    pub fn new(backends: wgpu::Backends) -> Result<Gpu, crate::backend::CreateFailure> {
         let instance = instance(backends);
         // the card `<PREFIX>_GPU_ADAPTER` names, else the high-performance one
         let adapter = crate::backend::pick_adapter(&instance, backends)?;
-        Gpu::on_adapter(&adapter)
+        Ok(Gpu::on_adapter(&adapter)?)
     }
 
     /// Create a device on `adapter` (not a software one), or why it can't be.

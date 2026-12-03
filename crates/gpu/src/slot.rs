@@ -16,6 +16,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::backend::CreateFailure;
 use crate::ctx::Gpu;
 
 /// The most times a lost device is replaced in one run of losses (see [`STABLE_FOR`]).
@@ -31,7 +32,7 @@ enum State {
     NotTried,
     Ready(Arc<Gpu>),
     /// Creating it failed at the start (no adapter, software adapter, …): the CPU renders.
-    Failed(String),
+    Failed(CreateFailure),
 }
 
 struct Slot {
@@ -88,7 +89,7 @@ pub(crate) fn tried() -> bool {
 }
 
 /// Why creating the device failed at the start, if it did.
-pub(crate) fn creation_error() -> Option<String> {
+pub(crate) fn creation_error() -> Option<CreateFailure> {
     match &slot().state {
         State::Failed(e) => Some(e.clone()),
         _ => None,
@@ -103,7 +104,7 @@ pub(crate) fn lost_reason() -> Option<String> {
 /// The device, created with `create` the first time; after a loss, a new one once the pause is
 /// over (`None` meanwhile: render on the CPU). The first one is made on this thread (others wait for it), a
 /// replacement on a thread of its own.
-pub(crate) fn get(create: fn() -> Result<Gpu, String>) -> Option<Arc<Gpu>> {
+pub(crate) fn get(create: fn() -> Result<Gpu, CreateFailure>) -> Option<Arc<Gpu>> {
     {
         let s = slot();
         match (&s.state, &s.lost) {
@@ -148,7 +149,7 @@ pub(crate) fn get(create: fn() -> Result<Gpu, String>) -> Option<Arc<Gpu>> {
 static RECOVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Make a new device for the lost one on a thread of its own (once at a time).
-fn start_recovery(create: fn() -> Result<Gpu, String>) {
+fn start_recovery(create: fn() -> Result<Gpu, CreateFailure>) {
     use std::sync::atomic::Ordering;
     if RECOVERING.swap(true, Ordering::AcqRel) {
         return;
@@ -175,7 +176,7 @@ fn start_recovery(create: fn() -> Result<Gpu, String>) {
 /// Put `made` in place of the device in use (another graphics card was chosen for editing): renders
 /// move over to it; the old one goes once the renders on it finish. When it failed, the device in
 /// use stays.
-pub(crate) fn swap(made: Result<Gpu, String>) {
+pub(crate) fn swap(made: Result<Gpu, CreateFailure>) {
     match made {
         Ok(g) => {
             let mut s = slot();
@@ -184,13 +185,13 @@ pub(crate) fn swap(made: Result<Gpu, String>) {
         }
         Err(why) => {
             log::warn!("gpu: the chosen graphics card can't render ({why}); the one in use stays");
-            event(EventKind::Lost, format!("The graphics card chosen for editing can't be used ({}); the one in use stays.", short(&why)));
+            event(EventKind::Lost, format!("The graphics card chosen for editing can't be used ({}); the one in use stays.", short(why.text())));
         }
     }
 }
 
 /// Put a new device in place of the lost one, or count the failed attempt.
-fn replace(made: Result<Gpu, String>) {
+fn replace(made: Result<Gpu, CreateFailure>) {
     let mut s = slot();
     match made {
         Ok(g) => {

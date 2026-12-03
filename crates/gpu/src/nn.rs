@@ -97,7 +97,7 @@ pub(crate) fn dev() -> Result<&'static Dev, String> {
 /// `card`'s denoise device, made on first use; `Err` when it can't be used (GPU switched off, no such card, it failed).
 pub(crate) fn dev_on(card: Card) -> Result<&'static Dev, String> {
     if let Some(why) = broken_reason_on(card) {
-        return Err(format!("stopped after a GPU failure: {why}"));
+        return Err(crate::Unavailable::Stopped(why).to_string());
     }
     if let Some(why) = crate::switched_off() {
         return Err(why);
