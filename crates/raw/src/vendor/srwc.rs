@@ -124,7 +124,22 @@ pub(crate) fn decode_v0(bytes: &[u8], strip: usize, table: usize, width: usize, 
             d.swap(row * w + col + 1, (row + 1) * w + col);
         }
     }
-    Ok(d.chunks_exact(w).flat_map(|r| &r[..width]).copied().collect())
+    Ok(trim_rows(d, w, width))
+}
+
+/// `d`, rows of `w` samples, with each row cut to its first `width` (the padding the block codings decode past the
+/// stored width), done in place: no second picture-sized buffer beside the first, and nothing indexed by `width`.
+fn trim_rows(mut d: Vec<u16>, w: usize, width: usize) -> Vec<u16> {
+    if w == 0 || w == width {
+        return d;
+    }
+    let mut i = 0usize;
+    d.retain(|_| {
+        let keep = i % w < width;
+        i += 1;
+        keep
+    });
+    d
 }
 
 /// The 32772 code table: (code length, difference length) in code order.
@@ -262,10 +277,7 @@ pub(crate) fn decode_v2(src: &[u8], width: usize, h: usize) -> Result<(Vec<u16>,
         }
         pos = bits.pos;
     }
-    if w != width {
-        d = d.chunks_exact(w).flat_map(|r| &r[..width]).copied().collect();
-    }
-    Ok((d, depth))
+    Ok((trim_rows(d, w, width), depth))
 }
 
 /// The four Bayer layouts (colour of each 2x2 site, row-major from the stored array's first sample).
@@ -559,6 +571,19 @@ mod tests {
 
     /// A width that is not a multiple of 16 is coded in whole blocks: the last `width % 16` columns of each row decode (they
     /// stayed zero, and shifted every row after the first), and a row under 16 wide decodes (it came back all zero).
+    /// The padding cut off each row: the first `width` samples of every row of `w`, whatever the two are (the row at its
+    /// full width, one short, one sample, none, and a width over the row, which keeps all of it).
+    #[test]
+    fn trimming_rows_keeps_the_first_width_samples_of_each() {
+        let d: Vec<u16> = (0..12).collect(); // 3 rows of 4
+        assert_eq!(trim_rows(d.clone(), 4, 4), d, "nothing to trim");
+        assert_eq!(trim_rows(d.clone(), 4, 3), [0, 1, 2, 4, 5, 6, 8, 9, 10]);
+        assert_eq!(trim_rows(d.clone(), 4, 1), [0, 4, 8]);
+        assert!(trim_rows(d.clone(), 4, 0).is_empty());
+        assert_eq!(trim_rows(d.clone(), 4, 5), d, "a width past the row keeps the row");
+        assert!(trim_rows(Vec::new(), 0, 3).is_empty() && trim_rows(Vec::new(), 16, 3).is_empty());
+    }
+
     #[test]
     fn a_width_that_is_not_a_whole_number_of_blocks_decodes_every_column() {
         for width in [10usize, 15, 16, 17, 50, 63] {
