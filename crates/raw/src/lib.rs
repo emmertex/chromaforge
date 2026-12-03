@@ -1046,7 +1046,7 @@ mod tests {
     fn the_sample_cap_keeps_its_buffers_legal_allocations() {
         let max = isize::MAX as usize;
         assert!(MAX_SAMPLES.checked_mul(12).is_some_and(|b| b <= max), "3 x f32 per sample");
-        assert!(MAX_SAMPLES >= 100_000_000, "a 100 MP sensor still decodes");
+        const { assert!(MAX_SAMPLES >= 100_000_000, "a 100 MP sensor still decodes") };
     }
 
     /// A sample count no allocator can satisfy is a `Limit`, not an abort: `normalized` reserves its output (and the

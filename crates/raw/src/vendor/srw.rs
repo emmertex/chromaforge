@@ -654,7 +654,8 @@ mod tests {
         }
         // 1024 samples a byte plus 2^20 are allowed: 76 bytes allow 1,048,576 + 76 x 1024 = 1,126,400 = 1024 x 1100 samples
         let at = |strip: usize| {
-            let f = srw(Spec { w: 1024, h: 1100, compression: 32773, strip: vec![0u8; strip], pattern: Some([0, 1, 1, 2]), note: None, picture: None });
+            let f =
+                srw(Spec { w: 1024, h: 1100, compression: 32773, strip: vec![0u8; strip], pattern: Some([0, 1, 1, 2]), note: None, picture: None });
             matches!(super::decode(&f, Mode::Header), Err(RawError::Corrupt(m)) if m.contains("too short for the image size"))
         };
         assert!(!at(76), "exactly enough");

@@ -1129,7 +1129,7 @@ pub(crate) mod tests {
         let mut twice = enc[..dht].to_vec();
         twice.extend_from_slice(&enc[sof..dht]);
         twice.extend_from_slice(&enc[dht..]);
-        assert_eq!(frame_info(&twice).map(|(w, h, nc, p)| (w, h, nc, p)).ok(), frame_info(&enc).map(|(w, h, nc, p)| (w, h, nc, p)).ok());
+        assert_eq!(frame_info(&twice).ok(), frame_info(&enc).ok());
         assert!(frame_info(&twice).is_ok());
     }
 

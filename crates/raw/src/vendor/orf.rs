@@ -1139,7 +1139,7 @@ mod tests {
         for s in &at {
             assert!(!too_short(decode_compressed(s, 8, 1)), "6 bytes for 8 samples");
         }
-        assert!(too_short(decode_compressed(&vec![0u8; 7 + 5], 8, 1)), "5 bytes for 8 samples");
+        assert!(too_short(decode_compressed(&[0u8; 7 + 5], 8, 1)), "5 bytes for 8 samples");
         // zero samples need no stream at all beyond the header
         assert!(!too_short(decode_compressed(&[0u8; 7], 0, 5)));
     }
