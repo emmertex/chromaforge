@@ -1,2 +1,0 @@
-## Export
-- A JPEG export whose caption, keywords, alt text or other metadata text exceeds what a JPEG's EXIF and XMP segments hold (about 64 KB each) is written without the largest fields and the result names them with their sizes, instead of failing without saying which field was too long. A gain map JPEG keeps room for its container description. When an encoder is still handed a block that is too large, its error gives the block, its size and how far over it is.
