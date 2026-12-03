@@ -1205,10 +1205,35 @@ fn chroma_plane(img: &Rgb32f) -> Vec<[f32; 3]> {
 /// [`stamp_dabs`] with the image's chromaticity given ([`chroma_plane`]; empty for a stroke
 /// without Auto Mask).
 fn stamp_dabs_with(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[[f32; 3]], out: &mut Plane) {
+    stamp_dabs_budgeted(bd, w, h, log_l, chroma, out, MAX_STAMP_WORK);
+}
+
+/// Most pixel visits one stroke's stamping may cost before its dabs are thinned (see [`stamp_step`]): a few seconds on
+/// a 24 MP plane. The dab count is capped ([`MAX_STROKE_DABS`]), but a dab covers up to the whole plane, and `size`
+/// is not bounded: 100,000 points a pixel apart at size 0.5 are about 10^12 visits and no way to cancel them.
+const MAX_STAMP_WORK: f64 = 4.0e9;
+
+/// Every how-many-th dab to stamp so that the stroke's visits stay within `budget`: 1 (all of them) for any stroke
+/// that fits it, as every realistic stroke does. A stroke over it is thinned evenly (the dabs of a dense path overlap
+/// ever more, so its coverage barely changes). The work is counted per dab at its full disc, not clipped to the plane,
+/// so a zoomed window thins exactly as the whole frame does.
+fn stamp_step(bd: &BrushDabs, budget: f64) -> usize {
+    let work: f64 = (0..bd.dabs.len())
+        .map(|k| {
+            let side = 2.0 * bd.dab(k).0.max(0.0) + 2.0;
+            if side.is_finite() { side * side } else { f64::MAX / 4.0 }
+        })
+        .sum();
+    if work <= budget { 1 } else { (work / budget.max(1.0)).ceil().min(usize::MAX as f64) as usize }
+}
+
+fn stamp_dabs_budgeted(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[[f32; 3]], out: &mut Plane, budget: f64) {
     use rayon::prelude::*;
     if w == 0 || h == 0 || out.data.len() < w * h {
         return;
     }
+    let step = stamp_step(bd, budget);
+    let last = bd.dabs.len().saturating_sub(1);
     let (dens, auto) = (bd.density, bd.auto);
     let bands = h.div_ceil(BRUSH_BAND);
     // per dab: radius, hard core, flow and (Auto Mask) the colour under its centre
@@ -1225,10 +1250,12 @@ fn stamp_dabs_with(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[
         info.push((r, hard, flow, refc));
         // (NaN fails these too)
         let reaches = d.x + r > 0.0 && d.x - r < w as f64 && d.y + r > 0.0 && d.y - r < h as f64;
-        let Ok(k) = u32::try_from(k) else { break };
-        if !reaches || (auto && refc.is_none()) {
+        let Ok(k32) = u32::try_from(k) else { break };
+        // (thinned strokes keep their first and last dab, and the rest at an even step)
+        if !reaches || (auto && refc.is_none()) || (step > 1 && k % step != 0 && k != last) {
             continue;
         }
+        let k = k32;
         let b0 = ((d.y - r).floor().max(0.0) as usize) / BRUSH_BAND;
         let b1 = (((d.y + r).ceil().max(0.0) as usize).min(h).saturating_sub(1) / BRUSH_BAND).min(bands - 1);
         for list in lists.iter_mut().take(b1 + 1).skip(b0) {
@@ -1920,6 +1947,39 @@ mod tests {
         assert_eq!(pressure_radius(10.0, f32::NAN), 10.0);
         assert_eq!(pressure_radius(10.0, 0.0), 1.0);
         assert_eq!(pressure_flow(0.8, 2.0), 0.8);
+    }
+
+    /// A stroke whose stamping would cost far more than the budget is thinned to it (a crafted sidecar: 100,000 points
+    /// of size 0.5 were about 10^12 pixel visits, with no way to cancel); one inside the budget is stamped dab by dab as
+    /// ever; and the thinned stroke of a dense path covers what the whole one does.
+    #[test]
+    fn a_stroke_over_the_stamping_budget_is_thinned_and_one_inside_it_is_not() {
+        use lcc_develop::BrushStroke;
+        let (w, h) = (400usize, 300usize);
+        let frame = Frame::new(w, h, &lcc_develop::DevelopSettings::default(), true);
+        // (a plain stroke reads no image: the luminance plane is only for Auto Mask)
+        let l = Plane::new(w, h);
+        // 20,000 points 0.05 px apart along a line: ever more dabs at the same place
+        let points: Vec<Point> = (0..20_000).map(|i| Point::new(0.2 + 0.6 * i as f64 / 20_000.0, 0.5)).collect();
+        let stroke = BrushStroke { points, size: 0.05, feather: 0.0, flow: 100.0, density: 100.0, ..Default::default() };
+        let bd = brush_dabs(&stroke, &frame, w, h);
+        let r = bd.dab(0).0;
+        let per_dab = (2.0 * r + 2.0) * (2.0 * r + 2.0);
+        assert!(bd.dabs.len() > 10_000, "the stroke is dense: {} dabs", bd.dabs.len());
+        // all of them when the budget allows (and the exact boundary of "allows")
+        let all = per_dab * bd.dabs.len() as f64;
+        assert_eq!(stamp_step(&bd, all), 1);
+        assert_eq!(stamp_step(&bd, all * 0.999), 2);
+        assert_eq!(stamp_step(&bd, all / 7.0), 7);
+        // thinned: the coverage of a dense flat stroke is what it was
+        let mut full = Plane::new(w, h);
+        stamp_dabs_budgeted(&bd, w, h, &l, &[], &mut full, f64::MAX);
+        let mut thin = Plane::new(w, h);
+        let t = std::time::Instant::now();
+        stamp_dabs_budgeted(&bd, w, h, &l, &[], &mut thin, all / 50.0);
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        let worst = full.data.iter().zip(&thin.data).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 0.1, "thinning a dense hard stroke by 50x moved its coverage by up to {worst}");
     }
 
     #[test]
