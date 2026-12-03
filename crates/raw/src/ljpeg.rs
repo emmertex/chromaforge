@@ -294,6 +294,9 @@ fn parse_header(d: &[u8]) -> Result<Header, RawError> {
                 if seg.len() < 6 {
                     return Err(err("short SOF3"));
                 }
+                // a later SOF3 replaces the frame header; its components must not pile onto the first one's
+                h.comps.clear();
+                h.sampling.clear();
                 h.precision = seg[0];
                 h.height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
                 h.width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
@@ -754,6 +757,10 @@ impl Scan<'_> {
                         }
                     };
                     let ssss = tables[c].decode(br)?;
+                    // (T.81 lossless categories are 0..=16: `diff_value` would read 16 bits for a table symbol of 17..=255)
+                    if ssss > 16 {
+                        return Err(err("invalid difference category"));
+                    }
                     let diff = diff_value(br, ssss);
                     cur[i] = ((p + diff) & mask) as u16;
                 }
@@ -1094,6 +1101,36 @@ pub(crate) mod tests {
         bw.flush();
         bw.out.extend_from_slice(&[0xff, 0xd9]);
         bw.out
+    }
+
+    /// A Huffman table symbol over 16 is no lossless difference category: it is an error on the interleaved path as
+    /// on the subsampled one (it read 16 bits and returned a wrong sample).
+    #[test]
+    fn a_difference_category_over_16_is_an_error() {
+        let mut enc = fixture_subsampled(4, 4, 0x11, &[-31768; 48]);
+        assert!(decode(&enc, 48).is_ok(), "the unpatched frame decodes");
+        // DHT: marker (2), length (2), class/id (1), 16 counts, then the symbols; a difference of -31768 is category 15,
+        // the 16th symbol
+        let dht = enc.windows(2).position(|w| w == [0xff, 0xc4]).unwrap();
+        let at = dht + 2 + 2 + 1 + 16 + 15;
+        assert_eq!(enc[at], 15);
+        enc[at] = 0x20;
+        let e = decode(&enc, 48).unwrap_err();
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("difference category")), "{e:?}");
+    }
+
+    /// A second SOF3 replaces the first frame header: its components are not added to the first one's (the frame
+    /// came back with more than the four components the module allows).
+    #[test]
+    fn a_second_frame_header_replaces_the_first() {
+        let enc = fixture_subsampled(4, 4, 0x11, &[1; 48]);
+        let sof = enc.windows(2).position(|w| w == [0xff, 0xc3]).unwrap();
+        let dht = enc.windows(2).position(|w| w == [0xff, 0xc4]).unwrap();
+        let mut twice = enc[..dht].to_vec();
+        twice.extend_from_slice(&enc[sof..dht]);
+        twice.extend_from_slice(&enc[dht..]);
+        assert_eq!(frame_info(&twice).map(|(w, h, nc, p)| (w, h, nc, p)).ok(), frame_info(&enc).map(|(w, h, nc, p)| (w, h, nc, p)).ok());
+        assert!(frame_info(&twice).is_ok());
     }
 
     #[test]

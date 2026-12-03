@@ -374,6 +374,11 @@ fn decode_stream(src: &[u8], w: usize, h: usize, set: usize, out: &mut [u16]) ->
             }
         }
     }
+    // the blocks cover the picture exactly or the stream is no picture of this size: a width that is not a multiple of
+    // 8 floors its block count and used to return Ok with the rest left zero
+    if Some(p) != w.checked_mul(h) {
+        return Err(RawError::Corrupt(format!("CRW: the blocks decoded {p} samples of the {w} x {h} picture")));
+    }
     Ok(())
 }
 
@@ -703,6 +708,18 @@ mod tests {
                 d
             })
             .collect()
+    }
+
+    /// Blocks that do not tile the picture are an error, not a partly zero picture: 12 x 8 floors to one block of 64
+    /// of its 96 samples.
+    #[test]
+    fn a_stream_that_leaves_samples_undecoded_is_an_error() {
+        let enc = encode(0, &blocks(1));
+        let mut exact = vec![0u16; 64];
+        assert!(decode_stream(&enc, 8, 8, 0, &mut exact).is_ok(), "8 x 8 is exactly one block");
+        let mut short = vec![0u16; 96];
+        let e = decode_stream(&enc, 12, 8, 0, &mut short).unwrap_err();
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("decoded 64 samples")), "{e:?}");
     }
 
     #[test]
