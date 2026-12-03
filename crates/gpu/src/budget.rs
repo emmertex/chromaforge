@@ -143,10 +143,14 @@ impl Budget {
         st.limit = (st.limit / 2).max(FLOOR);
     }
 
-    /// A render succeeded: grow the budget back by a sixteenth of its ceiling.
-    pub fn succeeded(&self) {
+    /// A render that held `bytes` succeeded: grow the budget back by a sixteenth of its ceiling, if it held at least half of
+    /// the budget as it stands. A thumbnail that held a few megabytes says nothing about whether two large renders fit
+    /// together, and eight of them used to undo a halving that two large renders had just earned.
+    pub fn succeeded(&self, bytes: u64) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.limit = st.limit.saturating_add(st.ceiling / 16).min(st.ceiling);
+        if bytes.saturating_mul(2) >= st.limit {
+            st.limit = st.limit.saturating_add(st.ceiling / 16).min(st.ceiling);
+        }
     }
 
     /// (bytes in flight, renders in flight, current budget).
@@ -257,9 +261,25 @@ mod tests {
         }
         assert_eq!(b.snapshot().2, FLOOR, "never below the floor");
         for _ in 0..100 {
-            b.succeeded();
+            b.succeeded(4 * GIB);
         }
         assert_eq!(b.snapshot().2, 4 * GIB, "never above where it started");
+    }
+
+    /// Small renders do not undo an out-of-memory backoff: only a render that held at least half the budget grows it.
+    #[test]
+    fn only_a_render_of_some_size_earns_the_budget_back() {
+        let b = Budget::new(4 * GIB);
+        b.out_of_memory();
+        assert_eq!(b.snapshot().2, 2 * GIB);
+        for _ in 0..100 {
+            b.succeeded(8 << 20); // thumbnails
+        }
+        assert_eq!(b.snapshot().2, 2 * GIB, "a hundred thumbnails changed nothing");
+        b.succeeded(GIB - 1);
+        assert_eq!(b.snapshot().2, 2 * GIB, "one byte under half the limit");
+        b.succeeded(GIB);
+        assert_eq!(b.snapshot().2, 2 * GIB + 4 * GIB / 16, "exactly half the limit grows it a sixteenth of the ceiling");
     }
 
     #[test]

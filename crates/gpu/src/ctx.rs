@@ -900,6 +900,12 @@ impl Gpu {
         }
     }
 
+    /// Whether this device has been lost (the device-lost callback or a poll that panicked set it): the device of a
+    /// render, not whichever the process uses for editing.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
     /// Process finished GPU work: `device.poll`, with its failure typed ([`PollFailure`]). Never panics (#1858): once a
     /// device is lost, wgpu 30 panics in `poll` rather than returning an error (a device error is
     /// not a `PollError`), and the buffer pool polls from destructors ([`Gpu::trim`]), where a

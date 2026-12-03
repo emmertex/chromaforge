@@ -1775,11 +1775,14 @@ fn try_render_inner(
                     reason
                 }
                 // a device error on another thread or a lost device during the render
-                (Ok(Some(_)), None) if lost().is_some() => {
+                // (this render's own device: `lost()` is the editing card's slot, so a good render on the second card was
+                // thrown away, and redone on the CPU, whenever the other card was waiting out its pause)
+                (Ok(Some(_)), None) if gpu.is_lost() => {
                     format!("device failure during the render: {}", unavailable_reason().unwrap_or_default())
                 }
                 (Ok(Some(r)), None) => {
-                    budget.succeeded();
+                    budget.succeeded(need);
+                    gate::note_success();
                     count_render(on_helper);
                     return Ok(r);
                 }
