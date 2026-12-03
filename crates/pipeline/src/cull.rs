@@ -5,7 +5,7 @@
 use lcc_raster::Rgb32f;
 
 /// Long edge the measurements run at.
-const EDGE: usize = 512;
+pub(crate) const EDGE: usize = 512;
 
 /// Display-ish luminance (sRGB-encoded) of `img` resampled to fit `EDGE` (box filter). Also the
 /// Image Quality Scanner's starting point (`crate::quality`), so a scan and a cull of one photo
