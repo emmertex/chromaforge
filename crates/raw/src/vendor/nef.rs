@@ -62,7 +62,70 @@ fn nrw_wb(mn: Option<&makernote::MakerNote>) -> Option<[f32; 3]> {
     let at = |i: usize| -> Option<u32> { Some(order.u32(b.get(0x34 + 4 * i..0x38 + 4 * i)?.try_into().ok()?)) };
     let (kelvin, r, g1, g2, bl) = (at(0)?, at(1)?, at(2)?, at(3)?, at(4)?);
     let sane = |v: u32| (64..=2560).contains(&v);
-    ((2000..=12000).contains(&kelvin) && g1 == 512 && g2.abs_diff(512) <= 8 && sane(r) && sane(bl)).then(|| [r as f32 / 256.0, 1.0, bl as f32 / 256.0])
+    ((2000..=12000).contains(&kelvin) && g1 == 512 && g2.abs_diff(512) <= 8 && sane(r) && sane(bl))
+        .then(|| [r as f32 / 256.0, 1.0, bl as f32 / 256.0])
+}
+
+/// Exclusive upper bound of a maker-note black level (`0x003d`): the 14-bit range, the units of the tag.
+const MAKER_BLACK_LIMIT: f64 = 16384.0;
+/// Exclusive bounds of an as-shot white-balance gain (`0x000c`, and the ColorBalance levels as a ratio to green):
+/// outside them the field is some other quantity, not a gain.
+const GAIN_MIN: f64 = 0.1;
+const GAIN_MAX: f64 = 10.0;
+
+/// A black level a maker note can state: from 0 up to the limit, not at it. NaN and the infinities fail the range.
+fn plausible_black(v: f64) -> bool {
+    (0.0..MAKER_BLACK_LIMIT).contains(&v)
+}
+
+/// A white-balance gain: strictly between [`GAIN_MIN`] and [`GAIN_MAX`] (NaN is out).
+fn plausible_gain(v: f64) -> bool {
+    v > GAIN_MIN && v < GAIN_MAX
+}
+
+/// Maker note `0x003d`, the as-shot black levels in colour order `[R, G1, G2, B]` (G1 the green on the red's row, G2
+/// the one on the blue's; 14-bit units whatever the sample depth), or `None` unless the tag holds exactly four values
+/// that are all [`plausible_black`]. The one reading of the tag, shared by the camera NEF ([`black_in_mosaic_order`])
+/// and the merged NEFX (which keeps the colours apart), so the two cannot disagree on what a level is.
+pub(super) fn maker_black(mn: Option<&makernote::MakerNote>) -> Option<[f64; 4]> {
+    let values = mn?.ifd.f64s(BLACK_LEVEL)?;
+    let [r, g1, g2, b] = <[f64; 4]>::try_from(values.as_slice()).ok()?;
+    [r, g1, g2, b].into_iter().all(plausible_black).then_some([r, g1, g2, b])
+}
+
+/// Maker note `0x000c`, the as-shot red and blue multipliers (relative to green, which is 1), or `None` unless the
+/// tag starts with two [`plausible_gain`]s. Shared by the camera NEF and the NEFX.
+pub(super) fn maker_wb(mn: Option<&makernote::MakerNote>) -> Option<[f32; 3]> {
+    let values = mn?.ifd.f64s(WB_RB_LEVELS)?;
+    let [r, b, ..] = values.as_slice() else { return None };
+    (plausible_gain(*r) && plausible_gain(*b)).then(|| [*r as f32, 1.0, *b as f32])
+}
+
+/// The colour-ordered levels of [`maker_black`] as the four values of a 2 x 2 repeat over the mosaic `cfa`: each
+/// colour's level at its own sites (the maker note names colours, not positions: on RGGB the two orders coincide, on
+/// BGGR the first site is the blue's). A mosaic that isn't one red, one blue and a green on each of their rows has no
+/// such reading, and gets the mean of the four at every site.
+fn black_in_mosaic_order(levels: [f64; 4], cfa: &Cfa) -> [f64; 4] {
+    let [r, g1, g2, b] = levels;
+    let sites = |colour: u8| -> Vec<usize> { cfa.pattern.iter().enumerate().filter(|(_, c)| **c == colour).map(|(i, _)| i).collect() };
+    let row = |site: usize| site / 2;
+    if cfa.width == 2
+        && cfa.height == 2
+        && let ([red], [green_a, green_b], [blue]) = (sites(0).as_slice(), sites(1).as_slice(), sites(2).as_slice())
+    {
+        // the green sharing the red's row is G1, the one sharing the blue's row G2
+        let (on_red_row, on_blue_row) = if row(*green_a) == row(*red) { (*green_a, *green_b) } else { (*green_b, *green_a) };
+        if row(*red) != row(*blue) && row(on_red_row) == row(*red) && row(on_blue_row) == row(*blue) {
+            let mut out = [0.0; 4];
+            for (site, level) in [(*red, r), (on_red_row, g1), (on_blue_row, g2), (*blue, b)] {
+                if let Some(slot) = out.get_mut(site) {
+                    *slot = level;
+                }
+            }
+            return out;
+        }
+    }
+    [(r + g1 + g2 + b) / 4.0; 4]
 }
 
 /// As-shot multipliers from the plain ColorBalance layouts ([`COLOR_BALANCE`]), for the bodies that write no
@@ -76,9 +139,9 @@ fn color_balance_wb(mn: Option<&makernote::MakerNote>) -> Option<[f32; 3]> {
         _ => return None,
     };
     let level = |i: usize| Some(f32::from(m.order.u16(b.get(at + 2 * i..at + 2 * i + 2)?.try_into().ok()?)));
-    let g = (level(g1)? + level(g2)?) / 2.0;
-    let (r, bl) = (level(r)? / g, level(bl)? / g);
-    (g > 0.0 && [r, bl].iter().all(|v| *v > 0.1 && *v < 10.0)).then_some([r, 1.0, bl])
+    let g = f64::from(level(g1)? + level(g2)?) / 2.0;
+    let (r, bl) = (f64::from(level(r)?) / g, f64::from(level(bl)?) / g);
+    (g > 0.0 && plausible_gain(r) && plausible_gain(bl)).then_some([r as f32, 1.0, bl as f32])
 }
 
 /// Nikon CropArea is `[left, top, width, height]` in sensor pixels (maker-note tag documentation).
@@ -397,32 +460,25 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     // D7500 and Z 50 store 600 / 1008 / 400 / 400 / 1008 while their darkest samples are 150 / ~252 / 99 / 99 / ~250
     // (our measurements on CC0 raw.pixls.us samples; the same bodies' 14-bit files match the tag as is).
     let black_scale = if bits == 12 { 0.25 } else { 1.0 };
+    // a NEF names its colour-filter layout; one that doesn't (no tag, another repeat, an index past blue) is read as
+    // RGGB, the layout of every Nikon body measured (nothing in the file says it was assumed)
+    let cfa = super::cfa_2x2(raw).unwrap_or_else(|| Cfa::bayer_static("RGGB"));
     let black = if let Some(black) = he_black {
         BlackLevel::uniform(black as f32)
-    } else {
-        match mn.as_ref().and_then(|m| m.ifd.f64s(BLACK_LEVEL)).as_deref() {
-            Some([a, b, c, d]) if [a, b, c, d].iter().all(|v| **v < 16384.0) => BlackLevel {
-                repeat_rows: 2,
-                repeat_cols: 2,
-                values: [a, b, c, d].iter().map(|v| (**v * black_scale) as f32).collect(),
-                ..Default::default()
-            },
-            _ => BlackLevel::uniform(nrw_black(mn.as_ref(), bits).unwrap_or_else(|| be16_black(&info, bytes.len() as u64, mn.as_ref(), samples))),
+    } else if !cygm && let Some(levels) = maker_black(mn.as_ref()) {
+        // (the CYGM conversion has folded the four mosaic sites into three colours: its levels are not read here)
+        BlackLevel {
+            repeat_rows: 2,
+            repeat_cols: 2,
+            values: black_in_mosaic_order(levels, &cfa).iter().map(|v| (*v * black_scale) as f32).collect(),
+            ..Default::default()
         }
+    } else {
+        BlackLevel::uniform(nrw_black(mn.as_ref(), bits).unwrap_or_else(|| be16_black(&info, bytes.len() as u64, mn.as_ref(), samples)))
     };
-    let wb = mn
-        .as_ref()
-        .and_then(|m| m.ifd.f64s(WB_RB_LEVELS))
-        .filter(|v| v.len() >= 2 && v[0] > 0.1 && v[1] > 0.1 && v[0] < 10.0 && v[1] < 10.0)
-        .map(|v| [v[0] as f32, 1.0, v[1] as f32])
-        .or_else(|| nrw_wb(mn.as_ref()))
-        .or_else(|| color_balance_wb(mn.as_ref()));
+    let wb = maker_wb(mn.as_ref()).or_else(|| nrw_wb(mn.as_ref())).or_else(|| color_balance_wb(mn.as_ref()));
     // the converted CYGM data is already balanced
     let wb = if cygm { Some([1.0; 3]) } else { wb };
-    let cfa = match (raw.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(t::CFA_PATTERN_EP)) {
-        (Some([2, 2]), Some(p)) if p.len() == 4 && p.iter().all(|&c| c <= 2) => Cfa { width: 2, height: 2, pattern: p.to_vec() },
-        _ => Cfa::bayer_static("RGGB"),
-    };
     let body = measured_body(&model, w, h, bits);
     let active_w = if cygm { w } else { stored_active_w };
     let measured = match body {
@@ -820,7 +876,7 @@ fn small_raw(bytes: &[u8], tiff: &Tiff, info: &ImageInfo, strip: lcc_tiff::image
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use lcc_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
 
@@ -923,7 +979,11 @@ mod tests {
         rps: u32,
         note: Option<IfdBuilder>,
     ) -> Vec<u8> {
-        let raw = cfa_ifd(compression, bits, strips, w, h, rps);
+        nef_raw_in(order, model, cfa_ifd(compression, bits, strips, w, h, rps), note)
+    }
+
+    /// A NEF of camera `model` around the raw SubIFD `raw` (and the maker note `note`, when given).
+    fn nef_raw_in(order: ByteOrder, model: &str, raw: IfdBuilder, note: Option<IfdBuilder>) -> Vec<u8> {
         let mut ifd0 = IfdBuilder::new();
         ifd0.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
         ifd0.set(t::MODEL, Value::Ascii(model.into()));
@@ -940,6 +1000,14 @@ mod tests {
 
     /// The raw CFA SubIFD that [`nef_model_in`] writes.
     fn cfa_ifd(compression: u16, bits: u16, strips: Vec<Vec<u8>>, w: u32, h: u32, rps: u32) -> IfdBuilder {
+        let mut raw = raw_ifd_without_layout(compression, bits, strips, w, h, rps);
+        raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![2, 1, 1, 0]));
+        raw
+    }
+
+    /// [`cfa_ifd`] without its colour-filter tags.
+    fn raw_ifd_without_layout(compression: u16, bits: u16, strips: Vec<Vec<u8>>, w: u32, h: u32, rps: u32) -> IfdBuilder {
         let mut raw = IfdBuilder::new();
         raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
         raw.set(t::IMAGE_WIDTH, Value::Long(vec![w]));
@@ -947,8 +1015,6 @@ mod tests {
         raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![bits]));
         raw.set(t::COMPRESSION, Value::Short(vec![compression]));
         raw.set(t::PHOTOMETRIC, Value::Short(vec![photometric::CFA]));
-        raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
-        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![2, 1, 1, 0]));
         raw.set_image(ImageData::Strips { rows_per_strip: rps, strips });
         raw
     }
@@ -1313,9 +1379,231 @@ mod tests {
             mn.set(BLACK_LEVEL, Value::Short(vec![400, 404, 408, 412]));
             mn
         };
+        // the fixture's mosaic is BGGR: the tag's colours R, G1, G2, B land on its sites as 100, 101, 102, 103 at 12 bit
         let black = |bits| crate::decode(&nef_with_note(1, bits, vec![words.clone()], w as u32, h as u32, h as u32, Some(note()))).unwrap().black;
-        assert_eq!(black(12).values, vec![100.0, 101.0, 102.0, 103.0]);
-        assert_eq!(black(14).values, vec![400.0, 404.0, 408.0, 412.0]);
+        assert_eq!(black(12).values, vec![103.0, 102.0, 101.0, 100.0]);
+        assert_eq!(black(14).values, vec![412.0, 408.0, 404.0, 400.0]);
+    }
+
+    /// A 16 x 4 14-bit RGGB camera NEF's raw SubIFD, for the NEFX parity test.
+    pub(crate) fn cfa_ifd_for_parity(w: usize, h: usize) -> IfdBuilder {
+        let words: Vec<u8> = (0..w * h).flat_map(|i| (100 + i as u16).to_be_bytes()).collect();
+        let mut raw = cfa_ifd(1, 14, vec![words], w as u32, h as u32, h as u32);
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+        raw
+    }
+
+    /// A camera NEF around `raw` with a maker note holding `0x000c` as `wb` and `0x003d` as `black`.
+    pub(crate) fn nef_for_parity(raw: IfdBuilder, wb: Value, black: Value) -> Vec<u8> {
+        let mut mn = IfdBuilder::new();
+        mn.set(WB_RB_LEVELS, wb);
+        mn.set(BLACK_LEVEL, black);
+        nef_raw_in(ByteOrder::Little, "NIKON TEST", raw, Some(mn))
+    }
+
+    /// The maker note of a NEF written around `note`, parsed as the decoder does.
+    fn parsed_note(note: IfdBuilder) -> makernote::MakerNote {
+        let bytes = nef_with_note(1, 14, vec![vec![0; 128]], 8, 8, 8, Some(note));
+        let tiff = Tiff::parse(&bytes).unwrap();
+        let e = tiff.exif().unwrap().get(t::MAKER_NOTE).unwrap();
+        makernote::parse_makernote(&bytes, e.offset, e.count() as u64, tiff.order, "NIKON CORPORATION").unwrap()
+    }
+
+    fn note_with(tag: u16, value: Value) -> makernote::MakerNote {
+        let mut mn = IfdBuilder::new();
+        mn.set(tag, value);
+        parsed_note(mn)
+    }
+
+    /// The black-level window (`0 <= v < 16384`, finite) at each edge, in each of the four slots, and the counts
+    /// that are not a black level at all.
+    #[test]
+    fn maker_black_window_is_pinned_at_each_edge() {
+        let black = |v: Vec<f64>| maker_black(Some(&note_with(BLACK_LEVEL, Value::Double(v))));
+        let good = [100.0, 101.0, 102.0, 103.0];
+        assert_eq!(black(good.to_vec()), Some(good));
+        for slot in 0..4 {
+            for (v, accepted) in [
+                (0.0, true),
+                (-0.5, false),
+                (-1e30, false),
+                (16383.5, true),
+                (16384.0, false),
+                (16384.5, false),
+                (f64::NAN, false),
+                (f64::INFINITY, false),
+                (f64::NEG_INFINITY, false),
+            ] {
+                let mut levels = good;
+                levels[slot] = v;
+                assert_eq!(black(levels.to_vec()).is_some(), accepted, "slot {slot}, value {v}");
+            }
+        }
+        // anything but four values is no black level; so is no tag and no maker note
+        for n in [1, 2, 3, 5, 8] {
+            assert_eq!(black(vec![100.0; n]), None, "{n} values");
+        }
+        assert_eq!(maker_black(Some(&note_with(CROP_AREA, Value::Short(vec![1, 2, 3, 4])))), None);
+        assert_eq!(maker_black(None), None);
+    }
+
+    /// The white-balance gain window (`0.1 < v < 10`, strict) for red and for blue, the count, and that extra
+    /// values are ignored.
+    #[test]
+    fn maker_wb_window_is_pinned_at_each_edge() {
+        let wb = |v: Vec<f64>| maker_wb(Some(&note_with(WB_RB_LEVELS, Value::Double(v))));
+        assert_eq!(wb(vec![1.5, 1.25]), Some([1.5, 1.0, 1.25]));
+        assert_eq!(wb(vec![1.5, 1.25, 7.0, -3.0]), Some([1.5, 1.0, 1.25]), "values after the pair are not read");
+        for slot in 0..2 {
+            for (v, accepted) in [
+                (0.0, false),
+                (-1.5, false),
+                (0.1, false),
+                (0.100_000_1, true),
+                (9.999_999, true),
+                (10.0, false),
+                (10.000_001, false),
+                (f64::NAN, false),
+                (f64::INFINITY, false),
+            ] {
+                let mut pair = [1.5, 1.25];
+                pair[slot] = v;
+                assert_eq!(wb(pair.to_vec()).is_some(), accepted, "slot {slot}, value {v}");
+            }
+        }
+        assert_eq!(wb(vec![1.5]), None);
+        assert_eq!(maker_wb(None), None);
+    }
+
+    /// A black level with 1 to 3 or 5 values, or a white balance with one value or out of its window, is not read
+    /// and the next source takes over (silently, by design: pinned here).
+    #[test]
+    fn unreadable_maker_levels_fall_through_to_the_next_source() {
+        let (w, h) = (16usize, 6usize);
+        let px: Vec<u16> = (0..w * h).map(|i| (200 + i * 131 % 3800) as u16).collect();
+        let strip = words32(&px, w, ByteOrder::Little);
+        let decode = |mn| crate::decode(&nef_in(ByteOrder::Little, 1, 12, vec![strip.clone()], w as u32, h as u32, h as u32, Some(mn))).unwrap();
+        for n in [1usize, 2, 3, 5] {
+            let mut mn = nrw_note(200);
+            mn.set(BLACK_LEVEL, Value::Short(vec![400; n]));
+            assert_eq!(decode(mn).black.values, vec![200.0], "{n} black values: the NRW block's level");
+        }
+        let mut mn = nrw_note(200);
+        mn.set(BLACK_LEVEL, Value::Short(vec![400, 404, 408, 16384]));
+        assert_eq!(decode(mn).black.values, vec![200.0], "one value at the limit");
+        // ColorBalance `0103` (levels R, G, B, G from byte 20): 555 / 256 and 388 / 256
+        let color_balance = |levels: [u16; 4]| {
+            let mut b = b"0103".to_vec();
+            b.resize(20, 0);
+            b.extend(levels.iter().flat_map(|v| v.to_le_bytes()));
+            b.resize(140, 0);
+            b
+        };
+        let with = |rb: Option<Value>, levels: [u16; 4]| {
+            let mut mn = IfdBuilder::new();
+            mn.set(COLOR_BALANCE, Value::Undefined(color_balance(levels)));
+            if let Some(rb) = rb {
+                mn.set(WB_RB_LEVELS, rb);
+            }
+            decode(mn).wb_multipliers
+        };
+        let from_block = Some([555.0 / 256.0, 1.0, 388.0 / 256.0]);
+        let good = [555, 256, 388, 256];
+        assert_eq!(with(None, good), from_block);
+        assert_eq!(with(Some(Value::Rational(vec![(3, 2)])), good), from_block, "one value");
+        assert_eq!(with(Some(Value::Rational(vec![(3, 2), (10, 1)])), good), from_block, "blue at the limit");
+        assert_eq!(with(Some(Value::Rational(vec![(1, 10), (5, 4)])), good), from_block, "red at the limit");
+        assert_eq!(with(Some(Value::Rational(vec![(3, 2), (5, 4)])), good), Some([1.5, 1.0, 1.25]));
+        // the ColorBalance ratios have the same window: 25 / 250 = 0.1 and 2500 / 250 = 10 are out, a step inside is in
+        assert_eq!(with(None, [25, 250, 388, 250]), None);
+        assert_eq!(with(None, [26, 250, 388, 250]), Some([26.0 / 250.0, 1.0, 388.0 / 250.0]));
+        assert_eq!(with(None, [555, 250, 2500, 250]), None);
+        assert_eq!(with(None, [555, 250, 2499, 250]), Some([555.0 / 250.0, 1.0, 2499.0 / 250.0]));
+    }
+
+    /// The NRW block's black level is taken below a quarter of the sample range and not at it (1024 of 12 bits).
+    #[test]
+    fn nrw_black_window_is_a_quarter_of_the_range() {
+        let (w, h) = (16usize, 6usize);
+        let px: Vec<u16> = (0..w * h).map(|i| (200 + i * 131 % 3800) as u16).collect();
+        let strip = words32(&px, w, ByteOrder::Little);
+        let black = |v: u32| {
+            crate::decode(&nef_in(ByteOrder::Little, 1, 12, vec![strip.clone()], w as u32, h as u32, h as u32, Some(nrw_note(v))))
+                .unwrap()
+                .black
+                .values
+        };
+        assert_eq!(black(1023), vec![1023.0]);
+        assert_eq!(black(1024), vec![0.0]);
+        assert_eq!(black(1025), vec![0.0]);
+        assert_eq!(black(0), vec![0.0]);
+        assert_eq!(black(1), vec![1.0]);
+    }
+
+    /// The four levels are colours (R, G1, G2, B); on any mosaic they land on that colour's sites, G1 being the green
+    /// that shares a row with the red. A layout that isn't a Bayer cell gets their mean everywhere.
+    #[test]
+    fn maker_black_is_laid_out_by_colour_on_every_mosaic() {
+        let (w, h) = (16usize, 4usize);
+        let words: Vec<u8> = (0..w * h).flat_map(|i| (100 + i as u16).to_be_bytes()).collect();
+        let black = |pattern: [u8; 4], bits: u16| {
+            let mut raw = cfa_ifd(1, bits, vec![words.clone()], w as u32, h as u32, h as u32);
+            raw.set(t::CFA_PATTERN_EP, Value::Byte(pattern.to_vec()));
+            let mut mn = IfdBuilder::new();
+            // R, G1, G2, B
+            mn.set(BLACK_LEVEL, Value::Short(vec![400, 404, 408, 412]));
+            let img = crate::decode(&nef_raw_in(ByteOrder::Big, "NIKON TEST", raw, Some(mn))).unwrap();
+            assert_eq!((img.black.repeat_rows, img.black.repeat_cols), (2, 2));
+            img.black.values
+        };
+        // sites in raster order
+        assert_eq!(black([0, 1, 1, 2], 14), vec![400.0, 404.0, 408.0, 412.0], "RGGB");
+        assert_eq!(black([2, 1, 1, 0], 14), vec![412.0, 408.0, 404.0, 400.0], "BGGR");
+        assert_eq!(black([1, 0, 2, 1], 14), vec![404.0, 400.0, 412.0, 408.0], "GRBG");
+        assert_eq!(black([1, 2, 0, 1], 14), vec![408.0, 412.0, 400.0, 404.0], "GBRG");
+        // 12-bit files carry the same tag in 14-bit units
+        assert_eq!(black([0, 1, 1, 2], 12), vec![100.0, 101.0, 102.0, 103.0]);
+        // not one red, one blue and a green on each row: the mean, 406
+        assert_eq!(black([0, 0, 1, 2], 14), vec![406.0; 4]);
+        assert_eq!(black([0, 2, 1, 1], 14), vec![406.0; 4], "red and blue in one row");
+        assert_eq!(black([1, 1, 0, 2], 14), vec![406.0; 4], "both greens in one row");
+    }
+
+    /// A missing or malformed colour-filter layout reads as RGGB (the layout of every measured body); a valid one,
+    /// whatever it is, is kept. Pinned, since nothing in the file says the layout was assumed.
+    #[test]
+    fn an_absent_or_malformed_colour_filter_layout_is_read_as_rggb() {
+        let (w, h) = (16usize, 4usize);
+        let words: Vec<u8> = (0..w * h).flat_map(|i| (100 + i as u16).to_be_bytes()).collect();
+        let layout = |dim: Option<Vec<u16>>, pattern: Option<Vec<u8>>| {
+            let mut raw = raw_ifd_without_layout(1, 14, vec![words.clone()], w as u32, h as u32, h as u32);
+            if let Some(d) = dim {
+                raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(d));
+            }
+            if let Some(p) = pattern {
+                raw.set(t::CFA_PATTERN_EP, Value::Byte(p));
+            }
+            let img = crate::decode(&nef_raw_in(ByteOrder::Big, "NIKON TEST", raw, None)).unwrap();
+            img.cfa.map(|c| c.name())
+        };
+        let name = |s: &str| Some(s.to_string());
+        assert_eq!(layout(Some(vec![2, 2]), Some(vec![0, 1, 1, 2])), name("RGGB"));
+        for (dim, pattern, expected) in
+            [(vec![2, 2], vec![2, 1, 1, 0], "BGGR"), (vec![2, 2], vec![1, 0, 2, 1], "GRBG"), (vec![2, 2], vec![1, 2, 0, 1], "GBRG")]
+        {
+            assert_eq!(layout(Some(dim), Some(pattern)), name(expected));
+        }
+        // each malformation, against a pattern that is not RGGB, so a silent substitute shows
+        let bggr = vec![2u8, 1, 1, 0];
+        assert_eq!(layout(None, None), name("RGGB"), "no tags");
+        assert_eq!(layout(Some(vec![2, 2]), None), name("RGGB"), "no pattern");
+        assert_eq!(layout(None, Some(bggr.clone())), name("RGGB"), "no repeat dimensions");
+        assert_eq!(layout(Some(vec![2, 2]), Some(vec![2, 1, 0])), name("RGGB"), "pattern of length 3");
+        assert_eq!(layout(Some(vec![2, 2]), Some(vec![2, 1, 1, 0, 1])), name("RGGB"), "pattern of length 5");
+        assert_eq!(layout(Some(vec![2, 2]), Some(vec![2, 1, 1, 3])), name("RGGB"), "colour index 3");
+        assert_eq!(layout(Some(vec![2, 4]), Some(bggr.clone())), name("RGGB"), "a 2 x 4 repeat");
+        assert_eq!(layout(Some(vec![4, 4]), Some(bggr.clone())), name("RGGB"), "a 4 x 4 repeat");
+        assert_eq!(layout(Some(vec![2]), Some(bggr)), name("RGGB"), "one repeat dimension");
     }
 
     #[test]
@@ -1402,7 +1690,8 @@ mod tests {
         // the maker-note black level (14-bit units) wins when present
         let mut both = nrw_note(200);
         both.set(BLACK_LEVEL, Value::Short(vec![400, 404, 408, 412]));
-        assert_eq!(decode(Some(both)).black.values, vec![100.0, 101.0, 102.0, 103.0]);
+        // (this fixture's mosaic is BGGR, so the colour order R, G1, G2, B runs backwards over its sites)
+        assert_eq!(decode(Some(both)).black.values, vec![103.0, 102.0, 101.0, 100.0]);
     }
 
     /// Issue #1273: the D2H (ColorBalance `0102`, RGGB from byte 10) and the D70 / D70s (`0103`, RGBG from byte 20)

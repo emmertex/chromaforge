@@ -16,7 +16,7 @@
 //! - Orientation is the raw IFD's own `Orientation` (6 on the sample, a portrait shot).
 //! - No white-balance tag was found (the maker note holds an ICC-like profile), so the as-shot gains are measured
 //!   from that preview's neutral pixels ([`crate::wb_estimate`]).
-use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
+use crate::{BlackLevel, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
 use lcc_tiff::image::chunk_bytes;
 use lcc_tiff::{Ifd, Tiff, tags as t};
@@ -71,10 +71,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let info = raw.image()?;
     let (w, h) = (info.width as usize, info.height as usize);
     let n = w.checked_mul(h).filter(|n| *n > 0 && *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
-    let cfa = match (raw.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(t::CFA_PATTERN_EP)) {
-        (Some([2, 2]), Some(p)) if p.len() == 4 && p.iter().all(|&c| c <= 2) => Cfa { width: 2, height: 2, pattern: p.to_vec() },
-        _ => return Err(RawError::Unsupported("Mef raw without a 2x2 CFAPattern".into())),
-    };
+    let cfa = super::cfa_2x2(raw).ok_or_else(|| RawError::Unsupported("Mef raw without a 2x2 CFAPattern".into()))?;
     let preview = rgb_preview(&tiff, bytes);
     let crop = match preview {
         Some((_, pw, ph)) => {

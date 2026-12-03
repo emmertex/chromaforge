@@ -23,7 +23,7 @@
 //!
 //! The result is an ordinary three-sample [`RawImage`] (no CFA), which skips demosaicing like a LinearRaw DNG.
 
-use super::nef::{BLACK_LEVEL, WB_RB_LEVELS, default_crop};
+use super::nef::{default_crop, maker_black, maker_wb};
 use crate::{BlackLevel, ColorData, MAX_SAMPLES, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
 use lcc_tiff::tags::{self as t, photometric};
@@ -90,18 +90,14 @@ pub(super) fn decode(bytes: &[u8], tiff: &Tiff, raw: &Ifd, mode: Mode) -> Result
     let model = ifd0.string(t::MODEL).unwrap_or_default();
     let mn =
         tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make));
-    // maker note 0x003d: R, G1, G2, B (14-bit units, which these 14-bit samples are)
-    let black = match mn.as_ref().and_then(|m| m.ifd.f64s(BLACK_LEVEL)).as_deref() {
-        Some([r, g1, g2, b]) if [r, g1, g2, b].iter().all(|v| (0.0..16384.0).contains(*v)) => {
-            vec![*r as f32, ((*g1 + *g2) / 2.0) as f32, *b as f32]
-        }
-        _ => vec![0.0; 3],
+    // maker note 0x003d: R, G1, G2, B (14-bit units, which these 14-bit samples are); the planes are colours, so the
+    // greens are averaged
+    let black = match maker_black(mn.as_ref()) {
+        Some([r, g1, g2, b]) => vec![r as f32, ((g1 + g2) / 2.0) as f32, b as f32],
+        None => vec![0.0; 3],
     };
     let black = BlackLevel { repeat_rows: 1, repeat_cols: 1, values: black, ..Default::default() };
-    let wb = mn.as_ref().and_then(|m| m.ifd.f64s(WB_RB_LEVELS)).and_then(|v| match v.as_slice() {
-        [r, b, ..] if *r > 0.1 && *r < 10.0 && *b > 0.1 && *b < 10.0 => Some([*r as f32, 1.0, *b as f32]),
-        _ => None,
-    });
+    let wb = maker_wb(mn.as_ref());
     let active = Rect::new(0, 0, w, h);
     let crop = default_crop(mn.as_ref(), w, h);
     let mut metadata = lcc_meta::from_tiff(tiff);
@@ -197,11 +193,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn nefx_with(raw: IfdBuilder, w: usize, h: usize) -> Vec<u8> {
+        let wb = Value::Rational(vec![(948, 512), (730, 512), (512, 512), (512, 512)]);
+        nefx_with_levels(raw, w, h, wb, Value::Short(vec![1008, 1008, 1008, 1008]))
+    }
+
+    /// [`nefx_with`] with the maker note's `0x000c` and `0x003d` as given.
+    pub(crate) fn nefx_with_levels(raw: IfdBuilder, w: usize, h: usize, wb: Value, black: Value) -> Vec<u8> {
         let order = ByteOrder::Little;
         let mut mn = IfdBuilder::new();
-        mn.set(0x000c, Value::Rational(vec![(948, 512), (730, 512), (512, 512), (512, 512)]));
+        mn.set(0x000c, wb);
         mn.set(0x001b, Value::Short(vec![11, 8280, 5520, 8280, 5520, 0, 0]));
-        mn.set(0x003d, Value::Short(vec![1008, 1008, 1008, 1008]));
+        mn.set(0x003d, black);
         mn.set(0x0045, Value::Short(vec![0, 0, w as u16, h as u16]));
         let mut note = b"Nikon\0\x02\x11\0\0".to_vec();
         note.extend(TiffWriter::new(order, false).write(&[mn]).unwrap());
@@ -242,6 +244,48 @@ pub(crate) mod tests {
         assert!((wb[0] - 948.0 / 512.0).abs() < 1e-4 && wb[1] == 1.0 && (wb[2] - 730.0 / 512.0).abs() < 1e-4, "{wb:?}");
         assert_eq!(img.orientation, lcc_geom::Orientation::from_exif(8));
         assert_eq!((img.active_area.width, img.active_area.height), (w, h));
+    }
+
+    /// The same maker note into a camera NEF and a NEFX: the levels they read are the same ones, the NEFX keeping
+    /// the colours apart (the greens averaged) where the NEF lays them over its mosaic; a value either refuses, both
+    /// refuse. (The two used to carry hand-copied windows that had already diverged.)
+    #[test]
+    fn a_camera_nef_and_a_nefx_read_the_same_maker_note_the_same_way() {
+        use crate::vendor::nef::tests::{cfa_ifd_for_parity, nef_for_parity};
+        let (w, h) = (16usize, 4usize);
+        let rb = |r: f64, b: f64| Value::Double(vec![r, b, 1.0, 1.0]);
+        let levels = |v: [f64; 4]| Value::Double(v.to_vec());
+        let read = |wb: Value, black: Value| {
+            let nefx =
+                crate::decode(&nefx_with_levels(raw_ifd(w as u32, h as u32, pack(&samples(w, h), w)), w, h, wb.clone(), black.clone())).unwrap();
+            let nef = crate::decode(&nef_for_parity(cfa_ifd_for_parity(w, h), wb, black)).unwrap();
+            (nefx, nef)
+        };
+        // distinct colours: R 1000, G1 1010, G2 1020, B 1030; the NEF's mosaic is RGGB here
+        let (nefx, nef) = read(rb(1.9, 1.4), levels([1000.0, 1010.0, 1020.0, 1030.0]));
+        assert_eq!(nef.black.values, vec![1000.0, 1010.0, 1020.0, 1030.0]);
+        assert_eq!(nefx.black.values, vec![1000.0, 1015.0, 1030.0]);
+        assert_eq!(nef.wb_multipliers, Some([1.9, 1.0, 1.4]));
+        assert_eq!(nefx.wb_multipliers, nef.wb_multipliers);
+        // values outside the windows are read by neither: no black (0), no white balance
+        for (wb, black) in [
+            (rb(0.1, 1.4), levels([1000.0, 1010.0, 1020.0, 16384.0])),
+            (rb(1.9, 10.0), levels([-1.0, 1010.0, 1020.0, 1030.0])),
+            (rb(f64::NAN, 1.4), levels([1000.0, f64::NAN, 1020.0, 1030.0])),
+            (rb(1.9, f64::INFINITY), levels([1000.0, 1010.0, f64::NEG_INFINITY, 1030.0])),
+        ] {
+            let (nefx, nef) = read(wb, black);
+            assert_eq!(nef.wb_multipliers, None);
+            assert_eq!(nefx.wb_multipliers, None);
+            assert_eq!(nef.black.values, vec![0.0]);
+            assert_eq!(nefx.black.values, vec![0.0; 3]);
+        }
+        // at the edges the windows share: 16383.5 and 9.999 are in
+        let (nefx, nef) = read(rb(9.999, 0.100_1), levels([16383.5, 0.0, 0.0, 0.0]));
+        assert_eq!(nef.wb_multipliers, nefx.wb_multipliers);
+        assert!(nef.wb_multipliers.is_some());
+        assert_eq!(nef.black.values[0], 16383.5);
+        assert_eq!(nefx.black.values[0], 16383.5);
     }
 
     #[test]

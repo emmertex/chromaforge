@@ -20,7 +20,7 @@
 //!   gives red 2.68 and blue 1.31.
 //! - The preview is the maker note's tag `0x0280`, a JPEG whose first byte is stored as `ee` (found by the
 //!   structural scan in `preview::scan_for_jpeg`).
-use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
+use crate::{BlackLevel, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
 use lcc_tiff::image::chunk_bytes;
 use lcc_tiff::{Ifd, Tiff, tags as t};
@@ -79,10 +79,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let info = raw.image()?;
     let (w, h) = (info.width as usize, info.height as usize);
     let n = w.checked_mul(h).filter(|n| *n > 0 && *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
-    let cfa = match (raw.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(t::CFA_PATTERN_EP)) {
-        (Some([2, 2]), Some(p)) if p.len() == 4 && p.iter().all(|&c| c <= 2) => Cfa { width: 2, height: 2, pattern: p.to_vec() },
-        _ => return Err(RawError::Unsupported("Erf raw without a 2x2 CFAPattern".into())),
-    };
+    let cfa = super::cfa_2x2(raw).ok_or_else(|| RawError::Unsupported("Erf raw without a 2x2 CFAPattern".into()))?;
     let mn = maker_note(bytes, &tiff);
     let black = match mn.as_ref().and_then(|m| m.u64s(MN_BLACK)).as_deref() {
         Some(v @ [_, _, _, _]) if v.iter().all(|&b| b < 4095) => {
@@ -140,6 +137,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Cfa;
     use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
 
     /// Pack ten-sample groups into 16-byte blocks, MSB first, zero pad.
