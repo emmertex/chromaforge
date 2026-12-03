@@ -54,6 +54,10 @@ impl Lut3d {
         if size == 0 {
             return Err("not a 3D .cube LUT (no LUT_3D_SIZE)".into());
         }
+        // an input domain with no width (or backwards) would turn the LUT into a step function (`span.max(1e-6)`)
+        if min.iter().zip(&max).any(|(lo, hi)| hi <= lo) {
+            return Err(format!("DOMAIN_MAX {max:?} must be above DOMAIN_MIN {min:?} in every channel"));
+        }
         if data.len() != size * size * size {
             return Err(format!("expected {} entries, found {}", size * size * size, data.len()));
         }

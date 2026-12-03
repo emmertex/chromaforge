@@ -1000,3 +1000,28 @@ fn the_range_pickers_refuse_hostile_places_without_panicking() {
     }
     assert!(crate::range_area_pixels(&src, &info, &s, &req, [0.4, 0.4, 0.6, 0.6]).is_some(), "an area inside the photo has pixels");
 }
+
+/// A `.cube` whose input domain has no width is refused (it made the LUT a step function), at its exact boundary.
+#[test]
+fn a_cube_domain_must_have_width() {
+    use crate::lut::Lut3d;
+    let body = |min: &str, max: &str| format!("LUT_3D_SIZE 2\nDOMAIN_MIN {min}\nDOMAIN_MAX {max}\n{}", "0 0 0\n".repeat(8));
+    assert!(Lut3d::parse_cube(&body("0 0 0", "1 1 1")).is_ok());
+    assert!(Lut3d::parse_cube(&body("0 0 0", "0.000001 1 1")).is_ok(), "a tiny width is a width");
+    assert!(Lut3d::parse_cube(&body("0.5 0.5 0.5", "0.5 0.5 0.5")).is_err(), "no width");
+    assert!(Lut3d::parse_cube(&body("0 0 0", "1 0 1")).is_err(), "no width in one channel");
+    assert!(Lut3d::parse_cube(&body("1 0 0", "0 1 1")).is_err(), "backwards");
+}
+
+/// The automatic B&W mix of a photo with an infinite or NaN pixel is numbers (it was NaN in every band).
+#[test]
+fn the_auto_bw_mix_ignores_pixels_that_are_not_numbers() {
+    let mut src = scene();
+    let clean = crate::auto::auto_bw_mix(&src, &SourceInfo::default(), &DevelopSettings::default());
+    src.data[100] = [f32::INFINITY, 0.2, 0.2];
+    src.data[200] = [f32::NAN, f32::NAN, f32::NAN];
+    let dirty = crate::auto::auto_bw_mix(&src, &SourceInfo::default(), &DevelopSettings::default());
+    assert!(dirty.iter().all(|v| v.is_finite()), "{dirty:?}");
+    // two pixels of 38,400 do not change what the picture's colours separate into
+    assert!(clean.iter().zip(&dirty).all(|(a, b)| (a - b).abs() <= 3.0), "{clean:?} vs {dirty:?}");
+}

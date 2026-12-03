@@ -176,6 +176,11 @@ pub fn auto_bw_mix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> [f64
     let (mut all_l, mut n) = (0f64, 0usize);
     for p in &img.data {
         let lch = lab_to_lch(oklab_from_2020(p.map(|v| (v * gain).max(0.0))));
+        // (a pixel with no colour to speak of, +inf or NaN from a damaged float file: left out, as `scene_luminances` does,
+        // or one makes all eight sliders NaN)
+        if !lch.iter().all(|v| v.is_finite()) {
+            continue;
+        }
         all_l += lch[0] as f64;
         n += 1;
         let k = (lch[1] / 0.2).min(1.0) as f64; // as in the B&W conversion
