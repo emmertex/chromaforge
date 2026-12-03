@@ -4,8 +4,9 @@
 //! renders in flight leave too little; a render always gets in when nothing else is in flight,
 //! however large it is (the device's own limits still apply). wgpu reports no memory size, so the
 //! budget starts from the largest buffer the device allows and adapts to the device it meets:
-//! it is halved when a render runs out of device memory and grows back a step with each render
-//! that succeeds (the additive-increase / multiplicative-decrease rule of TCP congestion control).
+//! it is halved when a render runs out of device memory and grows back a step when a render that
+//! held at least half the limit succeeds (the additive-increase / multiplicative-decrease rule of
+//! TCP congestion control; a small render that succeeds says nothing, see [`Budget::succeeded`]).
 //! A 2 GB card settles near what it holds instead of failing every render past its memory.
 //! Renders get in in the order they asked (a fair semaphore): a large preview is not passed over
 //! for ever by a stream of thumbnails that each fit.
@@ -280,6 +281,31 @@ mod tests {
         assert_eq!(b.snapshot().2, 2 * GIB, "one byte under half the limit");
         b.succeeded(GIB);
         assert_eq!(b.snapshot().2, 2 * GIB + 4 * GIB / 16, "exactly half the limit grows it a sixteenth of the ceiling");
+    }
+
+    /// `succeeded` doubles the size it is told (saturating) to compare it with the limit: a size past half of u64 reads as
+    /// "held at least half", it does not wrap round to a small number that says nothing, and the limit never passes its
+    /// ceiling or overflows.
+    #[test]
+    fn a_render_of_any_size_can_report_success() {
+        let halved = || {
+            let b = Budget::new(4 * GIB);
+            b.out_of_memory();
+            b
+        };
+        let step = 4 * GIB / 16;
+        for bytes in [u64::MAX, u64::MAX / 2 + 1, u64::MAX / 2] {
+            let b = halved();
+            b.succeeded(bytes);
+            assert_eq!(b.snapshot().2, 2 * GIB + step, "{bytes}: held more than half of the limit");
+        }
+        // the limit stops at the ceiling and cannot overflow
+        let b = Budget::new(u64::MAX);
+        b.succeeded(u64::MAX);
+        assert_eq!(b.snapshot().2, u64::MAX);
+        let b = halved();
+        b.succeeded(0);
+        assert_eq!(b.snapshot().2, 2 * GIB, "a render that held nothing says nothing");
     }
 
     #[test]
