@@ -103,7 +103,7 @@ fn decode_capped(bytes: &[u8], opts: &DecodeOptions, alloc_cap_px: usize) -> Res
     if rgb.len() < total || (has_alpha && alpha.len() < total) {
         return Err(malformed("the image data is short"));
     }
-    let alpha = has_alpha.then(|| Plane { width: w as usize, height: h as usize, data: alpha });
+    let alpha = has_alpha.then_some(Plane { width: w as usize, height: h as usize, data: alpha });
     Ok(Decoded {
         format: F,
         image: Rgb32f { width: w as usize, height: h as usize, data: rgb },

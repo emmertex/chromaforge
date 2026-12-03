@@ -2269,7 +2269,7 @@ mod tests {
             v["light"]["exposure"] = serde_json::json!("a lot");
             v["effects"]["clarity"] = serde_json::json!(40.0);
         });
-        let mut sc = super::parse_sidecar(&wrong, crate::crs::Target::Rendered).unwrap();
+        let sc = super::parse_sidecar(&wrong, crate::crs::Target::Rendered).unwrap();
         assert!(matches!(sc.develop, Some(DevelopPatch::Readable { .. })), "{:?}", sc.develop);
         assert_eq!(sc.settings_dropped, ["lc:settings.light"]);
         let why = sc.settings_error.clone().expect("it says why");
@@ -2290,7 +2290,15 @@ mod tests {
         assert!(line.contains("/shots/a.xmp") && line.contains("keys that could be read are used"), "{line}");
         // a block that reads whole: no error, no warning, nothing dropped
         let whole = super::parse_sidecar(&good, crate::crs::Target::Rendered).unwrap();
-        assert_eq!(whole.settings_warning(|| unreachable!("a context made for nothing")), None);
+        let made = std::cell::Cell::new(false);
+        assert_eq!(
+            whole.settings_warning(|| {
+                made.set(true);
+                String::new()
+            }),
+            None
+        );
+        assert!(!made.get(), "the context is made only when there is something to say");
         assert!(whole.settings_error.is_none() && whole.settings_dropped.is_empty() && whole.warnings.is_empty(), "{:?}", whole.warnings);
         // JSON that is not settings at all (a number) is refused whole, and the line says the photo's settings stay
         let number = packet_with_settings(&good, |v| *v = serde_json::json!(7));
