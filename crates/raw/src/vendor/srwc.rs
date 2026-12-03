@@ -186,7 +186,7 @@ pub(crate) fn decode_v1(src: &[u8], w: usize, h: usize, bits_per_sample: u32) ->
 }
 
 /// Compression 32773: the strip at `src`. Returns the samples and the header's bit depth.
-pub(crate) fn decode_v2(src: &[u8], w: usize, h: usize) -> Result<(Vec<u16>, u32)> {
+pub(crate) fn decode_v2(src: &[u8], width: usize, h: usize) -> Result<(Vec<u16>, u32)> {
     let header = src.get(..16).ok_or_else(|| RawError::Corrupt("SRW compressed header truncated".into()))?;
     let depth = u32::from(header[1] & 15) + 1;
     let opt = u32::from(header[9] & 15);
@@ -195,6 +195,9 @@ pub(crate) fn decode_v2(src: &[u8], w: usize, h: usize) -> Result<(Vec<u16>, u32
         return Err(RawError::Unsupported(format!("Samsung compressed raw with {depth}-bit samples")));
     }
     let max = (1i32 << depth) - 1;
+    // rows are whole 16-sample blocks, as in `decode_v0`: decode into rows padded to that, keep the stored width (the
+    // last `width % 16` columns of every row used to be left zero, and a row under 16 wide decoded nothing)
+    let w = width.checked_next_multiple_of(16).ok_or(RawError::Limit("image too large"))?;
     let mut d = vec![0u16; crate::checked_samples(&[w, h])?];
     let mut pos = 16usize;
     for row in 0..h {
@@ -258,6 +261,9 @@ pub(crate) fn decode_v2(src: &[u8], w: usize, h: usize) -> Result<(Vec<u16>, u32
             }
         }
         pos = bits.pos;
+    }
+    if w != width {
+        d = d.chunks_exact(w).flat_map(|r| &r[..width]).copied().collect();
     }
     Ok((d, depth))
 }
@@ -549,6 +555,26 @@ mod tests {
         assert_eq!((d.len(), depth), (w, 14));
         let wrong = d.iter().position(|&v| v != 16383);
         assert_eq!(wrong, None, "every sample is clamped to the maximum; the first that is not is column {wrong:?}");
+    }
+
+    /// A width that is not a multiple of 16 is coded in whole blocks: the last `width % 16` columns of each row decode (they
+    /// stayed zero, and shifted every row after the first), and a row under 16 wide decodes (it came back all zero).
+    #[test]
+    fn a_width_that_is_not_a_whole_number_of_blocks_decodes_every_column() {
+        for width in [10usize, 15, 16, 17, 50, 63] {
+            let (h, padded) = (5, width.next_multiple_of(16));
+            let img = image(width, h);
+            let mut wide = vec![0u16; padded * h];
+            for r in 0..h {
+                wide[r * padded..r * padded + width].copy_from_slice(&img[r * width..(r + 1) * width]);
+            }
+            let (d, depth) = decode_v2(&encode_v2(&wide, padded, h), width, h).unwrap();
+            assert_eq!(depth, 14);
+            assert_eq!(d.len(), width * h, "{width} wide");
+            assert_eq!(d, img, "{width} wide");
+            // the picture is not all zero (so a decode that stopped at the last whole block is told from a flat one)
+            assert!(d.iter().any(|&v| v != 0));
+        }
     }
 
     #[test]
