@@ -35,10 +35,17 @@ use serde_json::Value;
 /// tone curve or look table) the photo develops with that look, "As profile".
 pub const DEFAULT_LOOK: &str = "lc.color";
 
+/// `v` held to `lo..=hi`, or `or` when it is not a number (NaN or infinite): the one "finite, then clamp, else the
+/// fallback" rule every range check of settings that arrive as JSON uses, each passing the fallback that is its own
+/// (0, the struct's default). `lo` and `hi` are the caller's constants (`lo <= hi`).
+pub(crate) fn clamp_finite(v: f64, lo: f64, hi: f64, or: f64) -> f64 {
+    if v.is_finite() { v.clamp(lo, hi) } else { or }
+}
+
 /// A curve point held to the unit square (a coordinate that is not a number is 0): the one rule for the photo's own curve
 /// and the masks'.
 fn unit_point(p: lcc_geom::Point) -> lcc_geom::Point {
-    let unit = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let unit = |v: f64| clamp_finite(v, 0.0, 1.0, 0.0);
     lcc_geom::Point::new(unit(p.x), unit(p.y))
 }
 
@@ -138,7 +145,7 @@ impl DevelopSettings {
             m.adjust = m.adjust.clamped();
             // Refine Edges and Feather are 0..100 where they are used (`masks::evaluate_one`)
             for v in [&mut m.refine, &mut m.feather] {
-                *v = if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 };
+                *v = clamp_finite(*v, 0.0, 100.0, 0.0);
             }
             for p in &mut m.point_colors {
                 *p = p.clamped();
@@ -164,7 +171,7 @@ impl DevelopSettings {
                 &mut mixer.magenta,
             ] {
                 for v in [&mut band.hue, &mut band.sat, &mut band.lum] {
-                    *v = if v.is_finite() { v.clamp(-100.0, 100.0) } else { 0.0 };
+                    *v = clamp_finite(*v, -100.0, 100.0, 0.0);
                 }
             }
         }
@@ -176,7 +183,7 @@ impl DevelopSettings {
         }
         let hsl = &mut self.hsl_curves;
         for p in [&mut hsl.hue, &mut hsl.sat, &mut hsl.lum].into_iter().flatten() {
-            let unit = |v: f64, lo: f64| if v.is_finite() { v.clamp(lo, 1.0) } else { 0.0 };
+            let unit = |v: f64, lo: f64| clamp_finite(v, lo, 1.0, 0.0);
             *p = lcc_geom::Point::new(unit(p.x, 0.0), unit(p.y, -1.0));
         }
         let g = &mut self.crop.geometry;

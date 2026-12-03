@@ -309,3 +309,65 @@ fn the_photos_curves_hold_no_nan_after_the_range_check() {
         }
     }
 }
+
+/// The one clamp rule: inside is kept, the ends are kept, just past either end is held to it, a value that is not a number
+/// is the fallback (never clamped into range), and a degenerate range (`lo == hi`) holds everything to its one value.
+#[test]
+fn clamp_finite_holds_to_the_range_and_substitutes_the_fallback() {
+    use crate::clamp_finite;
+    assert_eq!(clamp_finite(0.5, 0.0, 1.0, 9.0), 0.5);
+    assert_eq!((clamp_finite(0.0, 0.0, 1.0, 9.0), clamp_finite(1.0, 0.0, 1.0, 9.0)), (0.0, 1.0));
+    assert_eq!((clamp_finite(-1e-9, 0.0, 1.0, 9.0), clamp_finite(1.0 + 1e-9, 0.0, 1.0, 9.0)), (0.0, 1.0));
+    assert_eq!((clamp_finite(1e300, 0.0, 1.0, 9.0), clamp_finite(-1e300, 0.0, 1.0, 9.0)), (1.0, 0.0));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(clamp_finite(bad, 0.0, 1.0, 9.0), 9.0, "{bad}");
+    }
+    assert_eq!(clamp_finite(5.0, 2.0, 2.0, 9.0), 2.0);
+}
+
+/// A Point Color sample's sliders are held to the ranges of the INDEXED control specs the sliders use (the one source: a
+/// slider widened there is widened here): at either end kept, just past it held, not a number the slider's default; and
+/// every spec of the family names a field of the sample (one that did not would be a control nothing clamps).
+#[test]
+fn point_color_ranges_are_the_ranges_of_the_indexed_control_specs() {
+    use crate::controls::{INDEXED, point_color_field};
+    let specs: Vec<_> = INDEXED.iter().filter(|c| c.id.starts_with("pointColor.")).collect();
+    assert_eq!(specs.len(), 11, "the shifts, variance, uniformities and ranges");
+    for spec in specs {
+        let field = spec.id.strip_prefix("pointColor.").unwrap();
+        let held = |v: f64| {
+            let mut p = PointColor::default();
+            *point_color_field(&mut p, field).unwrap_or_else(|| panic!("{} names no field", spec.id)) = v;
+            *point_color_field(&mut p.clamped(), field).unwrap()
+        };
+        let just = |v: f64| v.abs().max(1.0) * 1e-9;
+        assert_eq!(held(spec.max), spec.max, "{}", spec.id);
+        assert_eq!(held(spec.min), spec.min, "{}", spec.id);
+        assert_eq!(held(spec.max + just(spec.max)), spec.max, "{}: just above", spec.id);
+        assert_eq!(held(spec.min - just(spec.min)), spec.min, "{}: just below", spec.id);
+        assert_eq!(held(1e300), spec.max, "{}", spec.id);
+        assert_eq!(held(-1e300), spec.min, "{}", spec.id);
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(held(bad), spec.default, "{}: {bad}", spec.id);
+        }
+    }
+    // the sample's own colour: lightness and chroma 0..1 (the default's when not a number)
+    let d = PointColor::default();
+    for (given, want) in [(-0.001, 0.0), (0.0, 0.0), (1.0, 1.0), (1.001, 1.0)] {
+        let p = PointColor { lum: given, chroma: given, ..Default::default() }.clamped();
+        assert_eq!((p.lum, p.chroma), (want, want), "{given}");
+    }
+    let p = PointColor { lum: f64::NAN, chroma: f64::NAN, hue: f64::NAN, ..Default::default() }.clamped();
+    assert_eq!((p.lum, p.chroma, p.hue), (d.lum, d.chroma, d.hue));
+}
+
+/// The hue window is wider than any slider (the one range not taken from the specs): -360..=720 is kept as it is, a hue
+/// just outside it names the same colour wrapped into 0..360.
+#[test]
+fn a_point_colors_hue_window_edges() {
+    let hue = |v: f64| PointColor { hue: v, ..Default::default() }.clamped().hue;
+    assert_eq!((hue(-360.0), hue(720.0)), (-360.0, 720.0), "the edges are kept");
+    assert_eq!((hue(-359.5), hue(719.5)), (-359.5, 719.5), "just inside");
+    assert_eq!(hue(-360.5), 359.5, "just below: wrapped");
+    assert_eq!(hue(720.5), 0.5, "just above: wrapped");
+}

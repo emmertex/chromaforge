@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::DevelopSettings;
+use crate::settings::{DevelopSettings, PointColor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -614,26 +614,28 @@ fn split_indexed(id: &str) -> Option<(&str, usize, &str)> {
     Some((fam, i.parse().ok()?, field))
 }
 
+/// The number of a Point Color sample a `pointColor.<field>` control reads and writes (`hueShift`, `range`, ...).
+pub(crate) fn point_color_field<'a>(p: &'a mut PointColor, field: &str) -> Option<&'a mut f64> {
+    Some(match field {
+        "hueShift" => &mut p.hue_shift,
+        "satShift" => &mut p.sat_shift,
+        "lumShift" => &mut p.lum_shift,
+        "variance" => &mut p.variance,
+        "hueUniformity" => &mut p.hue_uniformity,
+        "satUniformity" => &mut p.sat_uniformity,
+        "lumUniformity" => &mut p.lum_uniformity,
+        "range" => &mut p.range,
+        "hueRange" => &mut p.hue_range,
+        "satRange" => &mut p.sat_range,
+        "lumRange" => &mut p.lum_range,
+        _ => return None,
+    })
+}
+
 fn indexed_field<'a>(s: &'a mut DevelopSettings, id: &str) -> Option<&'a mut f64> {
     let (fam, i, field) = split_indexed(id)?;
     match fam {
-        "pointColor" => {
-            let p = s.point_colors.get_mut(i)?;
-            Some(match field {
-                "hueShift" => &mut p.hue_shift,
-                "satShift" => &mut p.sat_shift,
-                "lumShift" => &mut p.lum_shift,
-                "variance" => &mut p.variance,
-                "hueUniformity" => &mut p.hue_uniformity,
-                "satUniformity" => &mut p.sat_uniformity,
-                "lumUniformity" => &mut p.lum_uniformity,
-                "range" => &mut p.range,
-                "hueRange" => &mut p.hue_range,
-                "satRange" => &mut p.sat_range,
-                "lumRange" => &mut p.lum_range,
-                _ => return None,
-            })
-        }
+        "pointColor" => point_color_field(s.point_colors.get_mut(i)?, field),
         "redEye" => {
             let e = s.red_eye.get_mut(i)?;
             Some(match field {

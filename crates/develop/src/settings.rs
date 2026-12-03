@@ -6,6 +6,8 @@
 use lcc_geom::{CropGeometry, Homography, Orientation, Point};
 use serde::{Deserialize, Serialize};
 
+use crate::clamp_finite;
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 // Most items each list of the settings holds (issue #2121). Every one costs per-pixel work or a
@@ -1058,9 +1060,8 @@ impl PointColor {
     #[must_use]
     pub fn clamped(mut self) -> PointColor {
         let d = PointColor::default();
-        let c = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
-        self.lum = c(self.lum, 0.0, 1.0, d.lum);
-        self.chroma = c(self.chroma, 0.0, 1.0, d.chroma);
+        self.lum = clamp_finite(self.lum, 0.0, 1.0, d.lum);
+        self.chroma = clamp_finite(self.chroma, 0.0, 1.0, d.chroma);
         // (a hue in range is kept as it is, 360 and negatives included: only a stray value is wrapped)
         self.hue = if !self.hue.is_finite() {
             d.hue
@@ -1069,16 +1070,15 @@ impl PointColor {
         } else {
             self.hue.rem_euclid(360.0)
         };
-        for v in [&mut self.hue_shift, &mut self.sat_shift, &mut self.lum_shift, &mut self.variance] {
-            *v = c(*v, -100.0, 100.0, 0.0);
+        // (the shifts, variance, uniformities and ranges are the Point Color sliders: held to the very specs the sliders
+        // use, `controls::INDEXED`, a value that is not a number to the slider's default)
+        for spec in crate::controls::INDEXED {
+            if let Some(field) = spec.id.strip_prefix("pointColor.")
+                && let Some(v) = crate::controls::point_color_field(&mut self, field)
+            {
+                *v = spec.clamp(*v);
+            }
         }
-        for v in [&mut self.hue_uniformity, &mut self.sat_uniformity, &mut self.lum_uniformity] {
-            *v = c(*v, 0.0, 100.0, 0.0);
-        }
-        self.range = c(self.range, 0.0, 100.0, d.range);
-        self.hue_range = c(self.hue_range, 0.0, 100.0, d.hue_range);
-        self.sat_range = c(self.sat_range, 0.0, 100.0, d.sat_range);
-        self.lum_range = c(self.lum_range, 0.0, 100.0, d.lum_range);
         self
     }
 
@@ -2042,7 +2042,7 @@ impl LocalAdjustments {
     /// turn the pixels it touches to NaN.
     pub fn clamped(mut self) -> LocalAdjustments {
         let a = &mut self;
-        let c = |v: &mut f64, lo: f64, hi: f64| *v = if v.is_finite() { v.clamp(lo, hi) } else { 0.0 };
+        let c = |v: &mut f64, lo: f64, hi: f64| *v = clamp_finite(*v, lo, hi, 0.0);
         c(&mut a.exposure, -4.0, 4.0);
         for v in [
             &mut a.temp,
@@ -2208,7 +2208,7 @@ impl BrushStroke {
     /// it is: the renderer skips such a stroke rather than paint it at a made-up size.
     pub fn keep_in_range(&mut self) {
         let d = BrushStroke::default();
-        let c = |v: f64, or: f64| if v.is_finite() { v.clamp(0.0, 100.0) } else { or };
+        let c = |v: f64, or: f64| clamp_finite(v, 0.0, 100.0, or);
         self.feather = c(self.feather, d.feather);
         self.flow = c(self.flow, d.flow);
         self.density = c(self.density, d.density);
