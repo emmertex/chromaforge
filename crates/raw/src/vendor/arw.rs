@@ -389,11 +389,22 @@ fn read_quad_tiles(bytes: &[u8], info: &ImageInfo) -> Result<Vec<u16>> {
             .par_iter()
             .map(|c| {
                 let src = chunk_bytes(bytes, c).ok_or_else(|| RawError::Corrupt("tile offset past end of file".into()))?;
+                // a tile cut off by the end of the file is no tile: the decoder tolerates a stream that runs out a few
+                // bytes early (zeros fill the rest of the frame), which would show as a black patch
+                if (src.len() as u64) < c.len {
+                    return Err(RawError::Corrupt(format!("lossless ARW tile {} is cut off: {} of {} bytes are in the file", c.index, src.len(), c.len)));
+                }
                 // a tile's frame is half its nominal width and height with four components, so it holds the tile's
                 // samples: no more are decoded, however small the tile (adapted from craft-libs #2232)
                 let f = ljpeg::decode(src, (c.width as usize).saturating_mul(c.height as usize))?;
-                // a frame of another shape is no Sony tile (upstream #3700)
-                if f.components != 4 || f.data.len() < f.width * f.height * 4 || f.width * 2 > c.width as usize || f.height * 2 > c.height as usize {
+                // a frame of another shape is no Sony tile (upstream #3700): exactly half the tile's width and height, as
+                // `read_ycbcr_tiles` requires of its tiles (edge tiles are coded whole and clipped when copied); a smaller
+                // one would leave the cells it does not cover black
+                if f.components != 4
+                    || f.data.len() < f.width * f.height * 4
+                    || f.width.checked_mul(2) != Some(c.width as usize)
+                    || f.height.checked_mul(2) != Some(c.height as usize)
+                {
                     return Err(RawError::Corrupt(format!(
                         "lossless ARW tile: {} samples in a {}×{}×{} frame",
                         f.data.len(),
@@ -1787,6 +1798,36 @@ mod tests {
             let mut corrupt = file.clone();
             corrupt[at..at + len].fill(0xa5);
             assert!(read_quad_tiles(&corrupt, &info).is_err(), "tile {t} corrupt");
+            // the headers intact and the entropy data replaced by one bits (FF 00 pairs), which no Huffman code of the table is
+            let sos = file[at..at + len].windows(2).position(|p| p == [0xff, 0xda]).unwrap() + at;
+            let entropy = sos + 2 + usize::from(u16::from_be_bytes([file[sos + 2], file[sos + 3]]));
+            let mut damaged = file.clone();
+            for pair in damaged[entropy..at + len - 2].chunks_mut(2) {
+                pair.copy_from_slice(&[0xff, 0x00][..pair.len()]);
+            }
+            assert!(read_quad_tiles(&damaged, &info).is_err(), "tile {t} with damaged entropy data");
+            // the file cut off inside the tile (its copy placed last in the file, `lost` bytes short of the length the
+            // table records): by a few bytes, which the decoder alone tolerates, and by half the tile
+            for lost in [1, 3, len / 2] {
+                let mut cut = file.clone();
+                let mut table = info.clone();
+                table.offsets[t] = cut.len() as u64;
+                cut.extend_from_slice(&file[at..at + len - lost]);
+                assert!(read_quad_tiles(&file, &info).is_ok());
+                let e = read_quad_tiles(&cut, &table);
+                assert!(matches!(&e, Err(RawError::Corrupt(m)) if m.contains("cut off")), "tile {t} short by {lost}: {e:?}");
+            }
+            // a frame smaller than half the tile in either direction leaves cells black, as one larger does not fit
+            for (fw, fh) in [(3usize, 4usize), (4, 3), (2, 2)] {
+                let tile = ljpeg::encode(&vec![500u16; fw * fh * 4], fw, fh, 4, 14, 1, 0);
+                let mut small = file.clone();
+                let mut table = info.clone();
+                table.offsets[t] = small.len() as u64;
+                table.byte_counts[t] = tile.len() as u64;
+                small.extend_from_slice(&tile);
+                let e = read_quad_tiles(&small, &table);
+                assert!(matches!(&e, Err(RawError::Corrupt(m)) if m.contains("lossless ARW tile")), "tile {t} with a {fw}x{fh} frame: {e:?}");
+            }
             // the tile's offset moved past the end of the file
             let mut moved = info.clone();
             moved.offsets[t] = file.len() as u64 + 100;
