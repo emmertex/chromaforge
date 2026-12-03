@@ -433,7 +433,6 @@ fn smart_albums_testing_a_smart_album_that_lost_a_collection() {
 /// operator, so the value is checked as a number, and it is not "everyone who has no value" in a none group.
 #[test]
 fn a_plugin_number_field_with_a_value_that_is_no_number_is_unknown() {
-    let _lock = rules::NUMERIC_FIELDS_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     rules::set_numeric_plugin_fields(["com.ex.num/rank".to_string()]);
     let (mut c, ids) = library();
     let mut p = (**c.photo(ids[0]).unwrap()).clone();
@@ -732,7 +731,6 @@ fn groups_answer_as_the_three_valued_rules_say() {
 /// engine says a field holds numbers, the rule on it is read again for the photo asked about next.
 #[test]
 fn a_change_of_the_plugin_number_fields_is_read_again_by_single_photo_callers() {
-    let _lock = rules::NUMERIC_FIELDS_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     rules::set_numeric_plugin_fields(["com.ex.num/rank".to_string()]);
     let (mut c, ids) = library();
     let field = rules::plugin_field_id("com.ex.gen", "rank");
@@ -743,4 +741,201 @@ fn a_change_of_the_plugin_number_fields_is_read_again_by_single_photo_callers() 
     assert!(!c.album_contains(s, &photo), "a number field with a value that is no number: unknown");
     rules::set_numeric_plugin_fields(["com.ex.num/rank".to_string()]);
     assert!(c.album_contains(s, &photo), "and back");
+}
+
+/// One collection asked every way: its list, the grid view, the count of the view, its sidebar count (alone and in the
+/// whole tally), and each photo on its own. They must be one answer; returns how many photos it lists.
+fn asked_every_way(c: &Catalog, id: AlbumId, what: &str) -> usize {
+    let list = listed(c, id);
+    let filter = Filter { album: Some(id), ..Default::default() };
+    let view: BTreeSet<u64> = c.query(&filter, &Sort::default()).iter().map(|p| p.0).collect();
+    let single: BTreeSet<u64> = c.photos().filter(|p| c.album_contains(id, p)).map(|p| p.id.0).collect();
+    let tally = crate::tally::AlbumTally::of(c);
+    assert_eq!(view, list, "{what}: the grid view");
+    assert_eq!(single, list, "{what}: one photo at a time");
+    assert_eq!(c.count(&filter), list.len(), "{what}: the count of the view");
+    assert_eq!(c.album_count(id), list.len(), "{what}: the sidebar count of the one");
+    assert_eq!(tally.counts().get(&id).copied(), Some(list.len()), "{what}: the sidebar count in the whole tally");
+    list.len()
+}
+
+/// A ladder of `levels` smart albums, each `all[in the one below]`, over `base`; `through_sets` puts each album in a
+/// collection set of its own that the next level tests instead. Returns the top (and the last set).
+fn ladder(c: &mut Catalog, base: AlbumId, levels: usize, through_sets: bool) -> (AlbumId, AlbumId) {
+    let (mut below, mut tested) = (base, base);
+    for i in 0..levels {
+        below = smart(c, &format!("level {i}"), all_of(json!([is(tested)])));
+        tested = below;
+        if through_sets {
+            let set_id = c.alloc_album_id();
+            c.apply(Op::AddAlbum { album: Album { folder: true, ..Album::new(set_id, format!("set {i}")) } }).unwrap();
+            c.apply(Op::MoveAlbum { id: below, parent: Some(set_id) }).unwrap();
+            tested = set_id;
+        }
+    }
+    (below, tested)
+}
+
+fn degraded_base(c: &mut Catalog) -> AlbumId {
+    smart(
+        c,
+        "base",
+        json!({"match": "any", "rules": [{"field": "aFieldFromANewerBuild", "op": "is", "value": 1}, {"field": "flag", "op": "is", "value": "pick"}]}),
+    )
+}
+
+fn plain_base(c: &mut Catalog, ids: &[PhotoId]) -> AlbumId {
+    plain(c, "Base", &ids[..2])
+}
+
+/// At the depth evaluation goes to (32 smart albums on the stack, the one asked about the last) every way of asking
+/// agrees: the view as the list, the counts and one photo at a time, for a ladder over an album that can't be read as a
+/// whole, over a plain one, and with "isn't in" at the top.
+#[test]
+fn every_way_of_asking_agrees_at_the_depth_limit() {
+    for (levels, positive_over_degraded, positive_over_plain, isnt_over_plain) in
+        [(30usize, 2usize, 2usize, 3usize), (31, 2, 2, 3), (32, 0, 2, 0), (33, 0, 0, 0)]
+    {
+        let (mut c, ids) = library();
+        for id in ids {
+            c.apply(Op::SetRating { id, rating: 4 }).unwrap();
+        }
+        let base = degraded_base(&mut c);
+        let (top, _) = ladder(&mut c, base, levels, false);
+        // (the library has two picked photos less than it has: one picked)
+        let picked = 1;
+        assert_eq!(
+            asked_every_way(&c, top, &format!("{levels} levels over an album that can't be read")),
+            if positive_over_degraded > 0 { picked } else { 0 }
+        );
+        let (mut c, ids) = library();
+        let base = plain_base(&mut c, &ids);
+        let (top, _) = ladder(&mut c, base, levels, false);
+        assert_eq!(asked_every_way(&c, top, &format!("{levels} levels over a plain collection")), if positive_over_plain > 0 { 2 } else { 0 });
+        let not_in = smart(&mut c, "isn't in the last", all_of(json!([is_not(top)])));
+        assert_eq!(asked_every_way(&c, not_in, &format!("isn't in {levels} levels")), if isnt_over_plain > 0 { 1 } else { 0 });
+    }
+}
+
+/// A collection set between the levels is no step of evaluation: a ladder with a set at every level is read as deep as
+/// the smart albums in it, and the answer is the same every way, the sidebar count included.
+#[test]
+fn a_set_between_the_levels_of_a_chain_is_no_extra_depth() {
+    // over an album that can't be read as a whole: 31 levels and the base are 32 albums
+    for (levels, lists) in [(15usize, 1usize), (16, 1), (17, 1), (30, 1), (31, 1), (32, 0), (33, 0), (36, 0)] {
+        let (mut c, _ids) = library();
+        let base = degraded_base(&mut c);
+        let (top, _) = ladder(&mut c, base, levels, true);
+        assert_eq!(asked_every_way(&c, top, &format!("{levels} levels with a set at each, over an album that can't be read")), lists);
+    }
+    // "isn't in the last set" over plain collections, nothing unreadable anywhere
+    for levels in [8usize, 15, 16, 17, 24, 30] {
+        let (mut c, ids) = library();
+        let base = plain_base(&mut c, &ids);
+        let (top, last_set) = ladder(&mut c, base, levels, true);
+        let not_in = smart(&mut c, "isn't in the last set", all_of(json!([is_not(last_set)])));
+        assert_eq!(asked_every_way(&c, top, &format!("{levels} sets")), 2);
+        assert_eq!(asked_every_way(&c, not_in, &format!("isn't in {levels} sets")), 1, "{levels} sets: the photo outside the chain");
+    }
+}
+
+/// What a smart album reads inside an evaluation (one that asks about a collection inside a set) continues the count of
+/// the albums above it: an `isn't in` of an album deeper than evaluation goes is unknown, not "everyone".
+#[test]
+fn reading_inside_an_evaluation_continues_its_depth() {
+    for (levels, lists) in [(29usize, 1usize), (30, 1), (31, 0), (32, 0)] {
+        let (mut c, ids) = library();
+        let base = plain_base(&mut c, &ids);
+        // the album that holds nothing once it is the 33rd on the stack: its "isn't in" would be everyone
+        let deep = smart(&mut c, "In the base", all_of(json!([is(base)])));
+        let mut below = smart(&mut c, "Not in the deep one", all_of(json!([is_not(deep)])));
+        let mut tested = below;
+        for i in 0..levels {
+            let set_id = c.alloc_album_id();
+            c.apply(Op::AddAlbum { album: Album { folder: true, ..Album::new(set_id, format!("set {i}")) } }).unwrap();
+            c.apply(Op::MoveAlbum { id: below, parent: Some(set_id) }).unwrap();
+            tested = set_id;
+            below = smart(&mut c, &format!("level {i}"), all_of(json!([is(tested)])));
+        }
+        let _ = tested;
+        assert_eq!(asked_every_way(&c, below, &format!("{levels} levels above an isn't")), lists);
+    }
+}
+
+/// The sidebar count and a filter's count are not kept across a change of the plug-in number fields: how a rule on a
+/// plug-in field reads changed with no op.
+#[test]
+fn counts_made_before_a_change_of_the_plugin_number_fields_are_made_again() {
+    rules::set_numeric_plugin_fields(Vec::<String>::new());
+    let (mut c, _) = library();
+    let field = rules::plugin_field_id("com.ex.gen", "rank");
+    let rule = json!({"field": field, "op": "isNot", "value": "n/a"});
+    let s = smart(&mut c, "Not n/a", all_of(json!([rule.clone()])));
+    let filter = Filter { rule_set: Some(serde_json::from_value(all_of(json!([rule]))).unwrap()), ..Default::default() };
+    let mut tally = crate::tally::AlbumTally::of(&c);
+    let mut counted = crate::tally::FilterTally::of(&c, &filter);
+    assert_eq!((tally.counts()[&s], counted.len()), (3, 3), "a text field: no photo has the text");
+    rules::set_numeric_plugin_fields(["com.ex.gen/rank".to_string()]);
+    assert!(!tally.update(&c), "not followed: made again");
+    assert!(!counted.update(&c, &filter));
+    assert_eq!(crate::tally::AlbumTally::of(&c).counts()[&s], 0, "a number field with a value that is no number: unknown");
+    assert_eq!(crate::tally::FilterTally::of(&c, &filter).len(), 0);
+    // made again under the new setting, they follow edits as before
+    let (mut tally, mut counted) = (crate::tally::AlbumTally::of(&c), crate::tally::FilterTally::of(&c, &filter));
+    c.apply(Op::SetRating { id: PhotoId(1), rating: 2 }).unwrap();
+    assert!(tally.update(&c) && counted.update(&c, &filter));
+}
+
+/// A plug-in text rule with a yes/no value reads the field's text, as it did: `done is true` finds "true".
+#[test]
+fn a_plugin_text_rule_with_a_yes_no_value_reads_the_text() {
+    let (mut c, ids) = library();
+    let fields = std::collections::BTreeMap::from([("com.ex.flag/done".to_string(), json!(true))]);
+    c.set_plugin_fields(ids[0], fields).unwrap();
+    let field = rules::plugin_field_id("com.ex.flag", "done");
+    let is_true = smart(&mut c, "Done", all_of(json!([{"field": field, "op": "is", "value": true}])));
+    let not_done = smart(&mut c, "Not done", json!({"match": "none", "rules": [{"field": field, "op": "is", "value": true}]}));
+    assert_eq!(listed(&c, is_true), set(&ids[..1]));
+    assert_eq!(listed(&c, not_done), set(&ids[1..]));
+}
+
+/// Rule groups nest only so deep in a smart album's rules: a deeper set is refused (an actionable error) before anything
+/// walks it, so no walk can run out of stack on one; the depth that is allowed is.
+#[test]
+fn rules_nested_past_the_limit_are_refused_and_never_walked() {
+    let nested = |depth: usize| {
+        let mut rs = RuleSet { mode: Match::All, rules: vec![Rule::Field { field: "rating".into(), op: "gte".into(), value: json!(0) }] };
+        for i in 1..depth {
+            rs = RuleSet {
+                mode: if depth > rules::MAX_RULE_NESTING { [Match::None, Match::All, Match::Any][i % 3] } else { Match::All },
+                rules: vec![Rule::Group { group: rs }],
+            };
+        }
+        rs
+    };
+    let (mut c, _) = library();
+    let album = |c: &mut Catalog, name: &str, rs: RuleSet| {
+        let id = c.alloc_album_id();
+        let filter = Filter { rule_set: Some(rs), ..Default::default() };
+        (id, c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(filter)), ..Album::new(id, name) } }))
+    };
+    assert_eq!(nested(1).nesting(), 1);
+    assert_eq!(nested(rules::MAX_RULE_NESTING).nesting(), rules::MAX_RULE_NESTING);
+    let (at_limit, added) = album(&mut c, "at the limit", nested(rules::MAX_RULE_NESTING));
+    added.unwrap();
+    assert_eq!(c.album_photos(at_limit).len(), 3);
+    let (past, refused) = album(&mut c, "past the limit", nested(rules::MAX_RULE_NESTING + 1));
+    assert!(refused.is_err_and(|e| e.to_string().contains("nest")), "an error that says why");
+    assert!(c.album(past).is_none());
+    // far past it (a replayed log, a direct op): refused, and nothing recursed over it
+    for depth in [1_000usize, 7_000] {
+        let rs = nested(depth);
+        assert_eq!(rs.nesting(), depth);
+        let (id, refused) = album(&mut c, "hostile", nested(depth));
+        assert!(refused.is_err());
+        assert!(c.album(id).is_none());
+        let set_rules = c.apply(Op::SetAlbumRules { id: at_limit, rules: Box::new(Filter { rule_set: Some(rs), ..Default::default() }) });
+        assert!(set_rules.is_err());
+    }
+    assert_eq!(c.album_photos(at_limit).len(), 3, "the album is as it was");
 }

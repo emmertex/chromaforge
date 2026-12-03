@@ -740,7 +740,13 @@ impl Catalog {
     pub(crate) fn album_test(&self, id: AlbumId) -> impl Fn(&Photo) -> bool + '_ {
         let smart = match self.albums.get(&id) {
             Some(Album { smart: Some(rules), .. }) => {
-                Some((&**rules, self.prepared.get((self.revision, rules::numeric_fields_generation()), id, || rules.prepare_one(self))))
+                // (what is read inside an evaluation counts from the depth it is at: that reading is not kept)
+                let prepared = if rules::evaluating_depth() == 0 {
+                    self.prepared.get((self.revision, rules::numeric_fields_generation()), id, || rules.prepare_album_one(self))
+                } else {
+                    std::sync::Arc::new(rules.prepare_album_one(self))
+                };
+                Some((&**rules, prepared))
             }
             _ => None,
         };
@@ -828,7 +834,7 @@ impl Catalog {
     pub fn album_photos(&self, id: AlbumId) -> Vec<PhotoId> {
         match self.albums.get(&id) {
             Some(Album { smart: Some(rules), .. }) => {
-                let prepared = rules.prepare(self);
+                let prepared = rules.prepare_album(self);
                 self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).map(|p| p.id).collect()
             }
             Some(a) if a.folder => {
@@ -846,7 +852,7 @@ impl Catalog {
         match self.albums.get(&id) {
             // counted in place: no id list is built just for its length
             Some(Album { smart: Some(rules), .. }) => {
-                let prepared = rules.prepare(self);
+                let prepared = rules.prepare_album(self);
                 self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).count()
             }
             Some(a) => a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count(),
@@ -858,6 +864,11 @@ impl Catalog {
     fn validate_rules(&self, rules: &Filter) -> Result<()> {
         if rules.deleted {
             return Err(CatalogError::Invalid("smart collection rules can't select deleted photos".into()));
+        }
+        if let Some(rs) = &rules.rule_set
+            && rs.nesting() > rules::MAX_RULE_NESTING
+        {
+            return Err(CatalogError::Invalid(format!("smart collection rules nest more than {} groups deep", rules::MAX_RULE_NESTING)));
         }
         if let Some(a) = rules.album
             && self.albums.get(&a).is_some_and(Album::is_smart)
@@ -2126,6 +2137,8 @@ mod tests_log_thread;
 mod tests_non_finite;
 #[cfg(test)]
 mod tests_quality;
+#[cfg(test)]
+mod tests_random_worlds;
 #[cfg(test)]
 mod tests_repair;
 #[cfg(test)]

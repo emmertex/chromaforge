@@ -132,6 +132,8 @@ impl Members {
 #[derive(Clone, Debug)]
 pub struct AlbumTally {
     revision: u64,
+    /// The plug-in number fields' setting the counts were made under ([`crate::rules::numeric_fields_generation`]).
+    generation: u64,
     counts: HashMap<AlbumId, usize>,
     /// The smart albums' photos.
     members: HashMap<AlbumId, Members>,
@@ -180,7 +182,7 @@ impl AlbumTally {
         for album in cat.albums().filter(|a| !a.is_smart()) {
             counts.insert(album.id, cat.album_count(album.id));
         }
-        AlbumTally { revision: cat.revision, counts, members }
+        AlbumTally { revision: cat.revision, generation: crate::rules::numeric_fields_generation(), counts, members }
     }
 
     /// The count of each album.
@@ -201,6 +203,10 @@ impl AlbumTally {
     /// its revisions: a library that is loaded takes a range of its own (and then nothing is followed), but two
     /// catalogs both counting from 0 look like one.
     pub fn update(&mut self, cat: &Catalog) -> bool {
+        // (rules on a plug-in field are read another way once the engine says it holds numbers, with no op: not followed)
+        if self.generation != crate::rules::numeric_fields_generation() {
+            return false;
+        }
         if self.revision == cat.revision {
             return true;
         }
@@ -241,6 +247,8 @@ impl AlbumTally {
 #[derive(Clone, Debug)]
 pub struct FilterTally {
     revision: u64,
+    /// As [`AlbumTally`]'s: the setting of the plug-in number fields the count was made under.
+    generation: u64,
     members: Members,
 }
 
@@ -252,13 +260,13 @@ impl FilterTally {
         for p in cat.photos().filter(|p| filter.matches_in(p, cat, &prepared)) {
             members.set(p.id, true);
         }
-        FilterTally { revision: cat.revision, members }
+        FilterTally { revision: cat.revision, generation: crate::rules::numeric_fields_generation(), members }
     }
 
     /// What a pass that already listed the photos matching the filter at `revision` knows: those photos, not asked
     /// again. `matching` has to be every photo `filter` matches at that revision, each once, and no other, in any order.
     pub fn from_matching(revision: u64, matching: &[PhotoId]) -> FilterTally {
-        FilterTally { revision, members: Members::of_ids(matching) }
+        FilterTally { revision, generation: crate::rules::numeric_fields_generation(), members: Members::of_ids(matching) }
     }
 
     /// How many photos match.
@@ -281,6 +289,9 @@ impl FilterTally {
     /// [`MAX_FOLLOWED`] photos or more than photos, or is not remembered. The count is then untouched and to be made
     /// again with [`FilterTally::of`]. `cat` has to be the catalog counted, further along (see [`AlbumTally::update`]).
     pub fn update(&mut self, cat: &Catalog, filter: &Filter) -> bool {
+        if self.generation != crate::rules::numeric_fields_generation() {
+            return false;
+        }
         if self.revision == cat.revision {
             return true;
         }
@@ -304,9 +315,19 @@ fn chain_heights(cat: &Catalog) -> HashMap<AlbumId, Option<usize>> {
         tallest: usize,
         loops: bool,
     }
+    // (a smart album that tests a collection set tests the smart albums inside it: a set is no step of evaluation, but
+    // what it holds is)
     let tests = |id: AlbumId| -> Vec<AlbumId> {
         let tested = cat.album(id).and_then(|a| a.smart.as_deref()).map(Filter::albums_tested).unwrap_or_default();
-        tested.into_iter().filter(|t| cat.album(*t).is_some_and(Album::is_smart)).collect()
+        let mut out = Vec::new();
+        for t in tested {
+            match cat.album(t) {
+                Some(a) if a.is_smart() => out.push(t),
+                Some(a) if a.folder => out.extend(cat.folder_collections(t).iter().copied().filter(|c| cat.album(*c).is_some_and(Album::is_smart))),
+                _ => {}
+            }
+        }
+        out
     };
     let frame = |id: AlbumId| Frame { id, tests: tests(id), next: 0, tallest: 0, loops: false };
     let mut done: HashMap<AlbumId, Option<usize>> = HashMap::new();

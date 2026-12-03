@@ -765,6 +765,10 @@ pub(crate) fn smart_album_holds(id: crate::AlbumId, photo: crate::PhotoId, match
 /// How deep smart albums may test smart albums before the innermost counts as holding nothing.
 pub(crate) const MAX_ALBUM_DEPTH: usize = 32;
 
+/// How deep rule groups may nest in a smart album's rules ([`RuleSet::nesting`]): far past anything a person builds, and
+/// well inside what the walks over the rules (recursion on the nesting) carry on a small stack.
+pub const MAX_RULE_NESTING: usize = 64;
+
 /// Run `f` as the evaluation of smart album `id`'s rules: `None` (so it holds nothing) when `id`
 /// is already being evaluated (a loop the check would refuse, saved anyway) or the chain is
 /// deeper than [`MAX_ALBUM_DEPTH`]. Loops cost one pass round them, never a stack overflow.
@@ -901,33 +905,75 @@ pub fn plugin_field(field: &str) -> Option<&str> {
 /// The plug-in metadata fields that hold numbers (`"<plug-in id>/<key>"`): rules compare them as
 /// numbers (is ≥, is between, …). The catalog doesn't know plug-ins: the engine says which, from
 /// the installed plug-ins' manifests ([`set_numeric_plugin_fields`]); others are text.
-static NUMERIC_PLUGIN_FIELDS: std::sync::RwLock<std::collections::BTreeSet<String>> = std::sync::RwLock::new(std::collections::BTreeSet::new());
-
-/// Which plug-in metadata fields hold numbers (`"<plug-in id>/<key>"`, as in [`crate::Photo::plugin_fields`]).
 pub fn set_numeric_plugin_fields(keys: impl IntoIterator<Item = String>) {
-    let keys: std::collections::BTreeSet<String> = keys.into_iter().collect();
-    let mut g = NUMERIC_PLUGIN_FIELDS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if *g != keys {
-        *g = keys;
-        // how a rule on a plug-in field is read changed: what was read before is read again
-        NUMERIC_FIELDS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    numeric_fields::replace(keys.into_iter().collect());
+}
+
+fn is_numeric_plugin_field(key: &str) -> bool {
+    numeric_fields::contains(key)
+}
+
+/// Counts the changes [`set_numeric_plugin_fields`] made: rules read for a pass, and counts made of them, are kept only
+/// for one count (how a rule on a plug-in field is read changes with no op).
+pub(crate) fn numeric_fields_generation() -> u64 {
+    numeric_fields::generation()
+}
+
+/// The plug-in number fields: one setting for the process (the engine says which fields hold numbers).
+#[cfg(not(test))]
+mod numeric_fields {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{PoisonError, RwLock};
+
+    static FIELDS: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn replace(keys: BTreeSet<String>) {
+        let mut g = FIELDS.write().unwrap_or_else(PoisonError::into_inner);
+        if *g != keys {
+            *g = keys;
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn contains(key: &str) -> bool {
+        FIELDS.read().unwrap_or_else(PoisonError::into_inner).contains(key)
+    }
+
+    pub(super) fn generation() -> u64 {
+        GENERATION.load(Ordering::Relaxed)
     }
 }
 
-/// Counts the changes [`set_numeric_plugin_fields`] made: rules read for a pass are kept only for one count.
-static NUMERIC_FIELDS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(crate) fn numeric_fields_generation() -> u64 {
-    NUMERIC_FIELDS_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Held by the tests that change [`set_numeric_plugin_fields`] (a process-wide setting), so they don't change it under
-/// one another.
+/// In the tests the setting is the test thread's own, so tests that change it can't change it under tests that run beside
+/// them (and a tally of another test is not told its plug-in fields changed).
 #[cfg(test)]
-pub(crate) static NUMERIC_FIELDS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod numeric_fields {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
 
-fn is_numeric_plugin_field(key: &str) -> bool {
-    NUMERIC_PLUGIN_FIELDS.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(key)
+    thread_local! {
+        static FIELDS: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+        static GENERATION: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn replace(keys: BTreeSet<String>) {
+        FIELDS.with_borrow_mut(|g| {
+            if *g != keys {
+                *g = keys;
+                GENERATION.set(GENERATION.get() + 1);
+            }
+        });
+    }
+
+    pub(super) fn contains(key: &str) -> bool {
+        FIELDS.with_borrow(|g| g.contains(key))
+    }
+
+    pub(super) fn generation() -> u64 {
+        GENERATION.get()
+    }
 }
 
 /// A plug-in field's value as rules and searches see it: text, `true` / `false`, a number as written.
@@ -1337,7 +1383,8 @@ fn unreadable_rule(field: &str, op: &str, value: &Value) -> bool {
         Kind::Choice(_) => false,
         Kind::Text | Kind::Keywords | Kind::Number => match value {
             Value::String(s) => s.trim().is_empty(),
-            Value::Number(_) => false,
+            // (a number or a yes/no is read as its text: `plugin:x/done is true` finds "true")
+            Value::Number(_) | Value::Bool(_) => false,
             _ => true,
         },
     }
@@ -1413,15 +1460,44 @@ pub(crate) type Nested = std::collections::HashMap<crate::AlbumId, std::sync::Ar
 /// the evaluation goes ([`MAX_ALBUM_DEPTH`]).
 #[derive(Default)]
 pub(crate) struct Walk {
-    /// The smart albums being looked at, outermost first (a loop is not looked at again).
+    /// How many smart albums are on the evaluation's stack where the walked rules are evaluated, the album they belong
+    /// to included ([`Walk::at`]): the depth the albums below them are counted from.
+    base: usize,
+    /// The smart albums being looked at, outermost first (a loop is not looked at again). Only smart albums: that is
+    /// what evaluation counts toward its depth.
     chain: Vec<crate::AlbumId>,
+    /// The collection sets being looked at, to end a loop through one (a set holds no depth of its own).
+    set_chain: Vec<crate::AlbumId>,
     /// What was found of each album already looked at.
     done: std::collections::HashMap<crate::AlbumId, bool>,
     /// The prepared filters of the smart albums that are read as "in it" only.
     subs: Nested,
 }
 
+/// How many smart albums are being evaluated on this thread right now (`0` outside an evaluation).
+pub(crate) fn evaluating_depth() -> usize {
+    EVALUATING.with_borrow(Vec::len)
+}
+
 impl Walk {
+    /// A walk over rules that are evaluated with `base` smart albums on the evaluation's stack (the album they belong
+    /// to counted): `evaluating_depth()` for a filter of someone's, one more for the rules of an album. A pass that
+    /// reads rules in the middle of an evaluation continues its count instead of starting again.
+    pub(crate) fn at(base: usize) -> Walk {
+        Walk { base, ..Walk::default() }
+    }
+
+    /// Whether `id` is being looked at already (a loop).
+    fn on_path(&self, id: crate::AlbumId) -> bool {
+        self.chain.contains(&id) || self.set_chain.contains(&id)
+    }
+
+    /// Whether a smart album looked at now, below the ones on the chain, would be deeper than evaluation goes
+    /// ([`MAX_ALBUM_DEPTH`] smart albums on the stack, the one asked about the last).
+    fn too_deep(&self) -> bool {
+        self.base + self.chain.len() + 1 > MAX_ALBUM_DEPTH
+    }
+
     fn set_degraded(&mut self, rules: &RuleSet, cat: &Catalog) -> bool {
         rules.rules.iter().any(|r| self.rule_degraded(r, cat))
     }
@@ -1440,22 +1516,22 @@ impl Walk {
     /// read), or a collection set that holds one: what it holds then says nothing about who is not in it.
     pub(crate) fn album_degraded(&mut self, id: crate::AlbumId, cat: &Catalog) -> bool {
         let Some(album) = cat.album(id) else { return true };
-        let is_set = album.folder;
-        if album.smart.is_none() && !is_set {
+        let smart = album.smart.is_some();
+        if !smart && !album.folder {
             return false;
         }
         if let Some(known) = self.done.get(&id) {
             return *known;
         }
         // a loop is evaluated as holding nothing, and refused when edited: it is not looked at again here
-        if self.chain.contains(&id) {
+        if self.on_path(id) {
             return false;
         }
-        // (the album asked about is on the evaluation's stack too)
-        if self.chain.len() + 1 >= MAX_ALBUM_DEPTH {
+        // (only smart albums count toward the depth: a set is no step of evaluation)
+        if smart && self.too_deep() {
             return true;
         }
-        self.chain.push(id);
+        if smart { &mut self.chain } else { &mut self.set_chain }.push(id);
         let bad = match album.smart.as_deref() {
             Some(filter) => {
                 filter.memories_problem().is_some()
@@ -1464,7 +1540,7 @@ impl Walk {
             }
             None => cat.folder_collections(id).to_vec().into_iter().any(|c| self.album_degraded(c, cat)),
         };
-        self.chain.pop();
+        if smart { &mut self.chain } else { &mut self.set_chain }.pop();
         self.done.insert(id, bad);
         bad
     }
@@ -1473,6 +1549,7 @@ impl Walk {
     /// "in it" only)`. A collection that is gone has nobody; a smart album that can't be read as a whole is the photos
     /// it lists ([`Reading::Nested`]), the same as an `album is` rule gives, so a view of it, its list and its count agree.
     pub(crate) fn album_field(&mut self, id: crate::AlbumId, cat: &Catalog) -> (bool, Option<crate::AlbumId>) {
+        // (a collection that is gone: the same listing as a plain "in it" would give, nobody; said here as what it means)
         let Some(album) = cat.album(id) else { return (true, None) };
         if album.smart.is_some() && !self.chain.contains(&id) && self.album_degraded(id, cat) {
             return match self.sub(id, cat) {
@@ -1515,7 +1592,7 @@ impl Walk {
             // a yes; it is kept apart for what it says: nobody is in a collection that is gone)
             None if is && !negated => Reading::False,
             None => Reading::Unknown,
-            Some(a) if (a.smart.is_some() || a.folder) && !self.chain.contains(&id) && self.album_degraded(id, cat) => {
+            Some(a) if (a.smart.is_some() || a.folder) && !self.on_path(id) && self.album_degraded(id, cat) => {
                 if !is || negated {
                     Reading::Unknown
                 } else if a.smart.is_some() {
@@ -1529,13 +1606,15 @@ impl Walk {
         }
     }
 
-    /// Prepare smart album `id`'s filter for being asked "is it in you" ([`Reading::Nested`]); `None` when it is too deep.
+    /// Prepare smart album `id`'s filter for being asked "is it in you" ([`Reading::Nested`]); `None` when it is deeper
+    /// than evaluation goes. (That is a bound for the walk: evaluation cuts at the same depth and holds nothing there,
+    /// so what a deeper album would have said can't show.)
     fn sub(&mut self, id: crate::AlbumId, cat: &Catalog) -> Option<()> {
         if self.subs.contains_key(&id) {
             return Some(());
         }
         let filter = cat.album(id)?.smart.as_deref()?;
-        if self.chain.len() + 1 >= MAX_ALBUM_DEPTH {
+        if self.too_deep() {
             return None;
         }
         self.chain.push(id);
@@ -1786,7 +1865,7 @@ impl RuleSet {
     ///
     /// Read once per call: a pass over many photos reads the rules once ([`crate::Filter`]'s queries do).
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
-        let mut walk = Walk::default();
+        let mut walk = Walk::at(evaluating_depth());
         let plan = walk.plan(self, cat, false);
         let nested = walk.into_nested();
         self.eval3(&plan, &nested, p, cat) == Tri::True
@@ -1837,11 +1916,26 @@ impl RuleSet {
         if plan.mode == Match::None { any_or_all.not() } else { any_or_all }
     }
 
+    /// How deep the groups nest: 1 for rules with no group in them. Counted without recursion, so a set nested thousands of
+    /// levels deep (a replayed log, a direct op) can be asked.
+    pub fn nesting(&self) -> usize {
+        let mut deepest = 0;
+        let mut open = vec![(self, 1usize)];
+        while let Some((set, level)) = open.pop() {
+            deepest = deepest.max(level);
+            open.extend(set.rules.iter().filter_map(|r| match r {
+                Rule::Group { group } => Some((group, level.saturating_add(1))),
+                Rule::Field { .. } => None,
+            }));
+        }
+        deepest
+    }
+
     /// Whether some rule (nested groups included) can't be given a meaning, or tests a collection that is gone or a
     /// smart album that can't be read in turn. Such a rule answers "unknown" ([`RuleSet::matches`]), or, for "is in" a
     /// collection that is gone, no. [`RuleSet::check`] reports these (and more) to people.
     pub fn unreadable(&self, cat: &Catalog) -> bool {
-        Walk::default().set_degraded(self, cat)
+        Walk::at(evaluating_depth()).set_degraded(self, cat)
     }
 
     /// Whether matches depend on the clock ("in the last…" rules, nested groups included): the
@@ -2171,7 +2265,6 @@ mod tests {
     /// rules check as numbers, and an absent value matches no comparison.
     #[test]
     fn numeric_plugin_fields_compare_as_numbers() {
-        let _lock = NUMERIC_FIELDS_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         set_numeric_plugin_fields(["com.ex.num/rank".to_string()]);
         let cat = Catalog::new();
         let mut ten = photo(1);

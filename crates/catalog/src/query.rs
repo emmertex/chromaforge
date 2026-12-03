@@ -1230,7 +1230,17 @@ impl Filter {
 
     /// [`Filter::prepare`] for testing one photo (the `only` ids are looked through, not hashed).
     pub(crate) fn prepare_one(&self, cat: &Catalog) -> Prepared {
-        let mut walk = crate::rules::Walk::default();
+        self.prepare_one_at(cat, crate::rules::evaluating_depth())
+    }
+
+    /// [`Filter::prepare_one`] for the rules of a smart album that is itself evaluated (its listing, its count, a
+    /// question whether a photo is in it): one more album on the evaluation's stack than the filter of someone's has.
+    pub(crate) fn prepare_album_one(&self, cat: &Catalog) -> Prepared {
+        self.prepare_one_at(cat, crate::rules::evaluating_depth() + 1)
+    }
+
+    fn prepare_one_at(&self, cat: &Catalog, base: usize) -> Prepared {
+        let mut walk = crate::rules::Walk::at(base);
         let mut prepared = self.prepare_in(cat, &mut walk);
         prepared.nested = walk.into_nested();
         prepared
@@ -1253,7 +1263,16 @@ impl Filter {
     /// What [`Filter::matches_in`] needs worked out once for a pass over many photos rather than
     /// once per photo: the library folder's identity and the `only` ids as a set.
     pub(crate) fn prepare(&self, cat: &Catalog) -> Prepared {
-        Prepared { only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()), whole: true, ..self.prepare_one(cat) }
+        self.whole(self.prepare_one(cat))
+    }
+
+    /// [`Filter::prepare`] for the rules of a smart album that is itself evaluated ([`Filter::prepare_album_one`]).
+    pub(crate) fn prepare_album(&self, cat: &Catalog) -> Prepared {
+        self.whole(self.prepare_album_one(cat))
+    }
+
+    fn whole(&self, prepared: Prepared) -> Prepared {
+        Prepared { only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()), whole: true, ..prepared }
     }
 
     /// [`Filter::library_folder`] as a folder identity ([`folder_key`]); `None` without a choice.
