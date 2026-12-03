@@ -167,9 +167,11 @@ pub struct DecodeOptions {
     pub max_size: Option<(u32, u32)>,
     /// Refuse images with more pixels than this (default [`DEFAULT_MAX_PIXELS`], 512 × 2^20 pixels).
     pub max_pixels: u64,
-    /// Refuse images whose samples, in the file's own layout (before conversion to float), need more
-    /// bytes than this (default [`DEFAULT_MAX_BYTES`], 4 GiB): the buffer a format decoder allocates
-    /// from the header alone, which a few-KB compressed file can make huge (issues #2116, #2125).
+    /// Refuse images whose decode storage needs more bytes than this (default [`DEFAULT_MAX_BYTES`], 4 GiB): the buffer
+    /// a format decoder allocates from the header alone, which a few-KB compressed file can make huge (issues #2116,
+    /// #2125). Most formats are counted in the file's own sample layout; an EXR is counted as what its decode holds,
+    /// 16 bytes a pixel (`f32` colour and alpha), whatever its half or float samples take in the file, so the default
+    /// refuses an EXR above about 268 MP (2^28 pixels).
     #[serde(default = "default_max_bytes")]
     pub max_bytes: u64,
 }

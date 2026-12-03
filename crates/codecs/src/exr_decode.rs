@@ -12,7 +12,7 @@ use exr::meta::attribute::{Chromaticities, SampleType};
 use exr::prelude::traits::*;
 use lcc_raster::{Plane, Rgb32f};
 
-use crate::convert::check_budget;
+use crate::convert::{check_budget, try_filled};
 use crate::{DecodeOptions, Decoded, Error, Format, NamedSpace, Result, SourceSpace, SpaceOrigin, Trc};
 
 const F: Format = Format::Exr;
@@ -30,32 +30,62 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     Ok((w, h, sample_bits(&meta)))
 }
 
-/// Bytes a pixel the EXR reader's buffer holds (R, G, B and A as `f32`), counted against [`DecodeOptions::max_bytes`].
-const EXR_READ_BYTES_PER_PIXEL: u64 = 16;
+/// Bytes a pixel the decode holds at its peak, counted against [`DecodeOptions::max_bytes`]: the colour (`Rgb32f`, 12) and
+/// the alpha plane (`f32`, 4) the reader fills directly. Nothing else is held beside them: no whole-image reader buffer
+/// is made and then copied from (the first version did, a peak of about 32 B/px, twice what it counted), and a file without
+/// alpha is still charged the 4 B/px (conservative, and the charge does not depend on a header attribute).
+const EXR_PEAK_BYTES_PER_PIXEL: u64 = 16;
 
 /// Decode a flat RGB(A) EXR: the first valid layer's largest resolution level, its samples
 /// linear. The `exr` crate reads the header again before the pixels, so a hostile size is
-/// refused before the storage is made.
+/// refused before the storage is made, and the storage is allocated fallibly: when the machine
+/// cannot give it, that is [`Error::TooLarge`], not an abort.
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
+    decode_capped(bytes, opts, usize::MAX)
+}
+
+/// [`decode`], where the storage may hold at most `alloc_cap_px` pixels: past that the allocation is treated as failed
+/// (production passes `usize::MAX`; a test passes a small cap to stand in for a machine that cannot give the memory).
+fn decode_capped(bytes: &[u8], opts: &DecodeOptions, alloc_cap_px: usize) -> Result<Decoded> {
     let meta = MetaData::read_from_buffered(&mut Cursor::new(bytes), true).map_err(malformed)?;
     let hdr = meta.headers.first().ok_or_else(|| malformed("the file has no layer"))?;
     let (w, h) = dims(hdr.layer_size.0, hdr.layer_size.1)?;
-    // (the reader's own buffer: four f32 samples a pixel, allocated whole from the header's size, before the copies below)
-    check_budget(F, u64::from(w), u64::from(h), EXR_READ_BYTES_PER_PIXEL, opts)?;
+    check_budget(F, u64::from(w), u64::from(h), EXR_PEAK_BYTES_PER_PIXEL, opts)?;
     let bits = sample_bits(&meta);
     let has_alpha = hdr.channels.list.iter().any(|c| c.name.to_string().eq_ignore_ascii_case("a"));
     let space = space_of(hdr.shared_attributes.chromaticities);
 
     let total = (w as usize).saturating_mul(h as usize);
     let stride = w as usize;
+    // the reader's creation closure cannot return an error: a failed allocation hands it empty storage (which its
+    // writes skip) and sets this, and the error is raised once the read returns
+    let alloc_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failed = std::sync::Arc::clone(&alloc_failed);
     let image = exr::prelude::read()
         .no_deep_data()
         .largest_resolution_level()
         .rgba_channels(
-            move |_, _| vec![0.0f32; total.saturating_mul(4)],
-            move |px: &mut Vec<f32>, at: exr::math::Vec2<usize>, c: (f32, f32, f32, f32)| {
-                if let Some(slot) = px.get_mut((at.1 * stride + at.0) * 4..(at.1 * stride + at.0) * 4 + 4) {
-                    slot.copy_from_slice(&[c.0, c.1, c.2, c.3]);
+            move |_, _| {
+                let made = (total <= alloc_cap_px)
+                    .then(|| {
+                        let rgb = try_filled(total, [0.0f32; 3], (w as usize, h as usize)).ok()?;
+                        let alpha = try_filled(if has_alpha { total } else { 0 }, 0.0f32, (w as usize, h as usize)).ok()?;
+                        Some((rgb, alpha))
+                    })
+                    .flatten();
+                made.unwrap_or_else(|| {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    (Vec::new(), Vec::new())
+                })
+            },
+            move |px: &mut (Vec<[f32; 3]>, Vec<f32>), at: exr::math::Vec2<usize>, c: (f32, f32, f32, f32)| {
+                let i = at.1.saturating_mul(stride).saturating_add(at.0);
+                if let Some(slot) = px.0.get_mut(i) {
+                    *slot = [c.0, c.1, c.2];
+                }
+                // the reader hands straight (unassociated) alpha in the fourth sample
+                if let Some(slot) = px.1.get_mut(i) {
+                    *slot = c.3;
                 }
             },
         )
@@ -63,14 +93,14 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         .all_attributes()
         .from_buffered(Cursor::new(bytes))
         .map_err(malformed)?;
-    let px = image.layer_data.channel_data.pixels;
-    if px.len() < total.saturating_mul(4) {
+    if alloc_failed.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Error::TooLarge(u64::from(w), u64::from(h)));
+    }
+    let (rgb, alpha) = image.layer_data.channel_data.pixels;
+    if rgb.len() < total || (has_alpha && alpha.len() < total) {
         return Err(malformed("the image data is short"));
     }
-
-    // the reader hands straight (unassociated) alpha in the fourth sample
-    let alpha = has_alpha.then(|| Plane { width: w as usize, height: h as usize, data: px.as_chunks::<4>().0.iter().map(|c| c[3]).collect() });
-    let rgb = px.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
+    let alpha = has_alpha.then(|| Plane { width: w as usize, height: h as usize, data: alpha });
     Ok(Decoded {
         format: F,
         image: Rgb32f { width: w as usize, height: h as usize, data: rgb },
@@ -185,20 +215,56 @@ mod tests {
         let _ = header(&good);
     }
 
-    /// The reader's buffer (four f32 a pixel, made whole from the header's size) is counted against `max_bytes` as a TIFF's
-    /// is: a 3 x 3 file is read at exactly 9 x 16 bytes, refused one byte under.
+    /// The decode holds the colour (12 B/px) and the alpha plane (4 B/px) and nothing else: a 3 x 3 file is read at exactly
+    /// 9 x 16 = 144 bytes and refused one byte under, one over is read, and a file with alpha is charged the same.
     #[test]
-    fn the_readers_buffer_is_held_to_max_bytes() {
+    fn the_budget_is_the_peak_the_decode_holds() {
         let px: Vec<[f32; 3]> = vec![[0.1, 0.2, 0.3]; 9];
+        let px4: Vec<[f32; 4]> = vec![[0.1, 0.2, 0.3, 0.5]; 9];
         let options = crate::ExrOptions { half: false, primaries: lcc_color::REC2020 };
-        let bytes = crate::encode_exr(3, 3, 3, bytemuck::cast_slice(&px), &options).unwrap();
-        let exactly = 9 * EXR_READ_BYTES_PER_PIXEL;
-        assert_eq!(EXR_READ_BYTES_PER_PIXEL, 16, "four f32 samples");
-        assert!(decode(&bytes, &DecodeOptions { max_bytes: exactly, ..Default::default() }).is_ok(), "at the budget");
-        assert!(decode(&bytes, &DecodeOptions { max_bytes: exactly + 1, ..Default::default() }).is_ok(), "above it");
-        assert!(
-            matches!(decode(&bytes, &DecodeOptions { max_bytes: exactly - 1, ..Default::default() }), Err(Error::TooLarge(3, 3))),
-            "one byte under"
-        );
+        let rgb = crate::encode_exr(3, 3, 3, bytemuck::cast_slice(&px), &options).unwrap();
+        let rgba = crate::encode_exr(3, 3, 4, bytemuck::cast_slice(&px4), &options).unwrap();
+        for bytes in [&rgb, &rgba] {
+            let at = |max_bytes| decode(bytes, &DecodeOptions { max_bytes, ..Default::default() });
+            assert!(at(144).is_ok(), "at the budget");
+            assert!(at(145).is_ok(), "above it");
+            assert!(matches!(at(143), Err(Error::TooLarge(3, 3))), "one byte under");
+        }
+    }
+
+    /// Storage the machine cannot give is an error, not an abort: the same file reads with room for its 9 pixels, and with
+    /// room for 8 it is `TooLarge` (not a "short image" or a panic), with or without alpha.
+    #[test]
+    fn storage_that_cannot_be_allocated_is_an_error() {
+        let px: Vec<[f32; 3]> = vec![[0.1, 0.2, 0.3]; 9];
+        let px4: Vec<[f32; 4]> = vec![[0.1, 0.2, 0.3, 0.5]; 9];
+        let options = crate::ExrOptions { half: false, primaries: lcc_color::REC2020 };
+        let rgb = crate::encode_exr(3, 3, 3, bytemuck::cast_slice(&px), &options).unwrap();
+        let rgba = crate::encode_exr(3, 3, 4, bytemuck::cast_slice(&px4), &options).unwrap();
+        for bytes in [&rgb, &rgba] {
+            let d = decode_capped(bytes, &DecodeOptions::default(), 9).unwrap();
+            assert!((d.image.data[8][2] - 0.3).abs() < 1e-6, "the last pixel is in place");
+            assert!(matches!(decode_capped(bytes, &DecodeOptions::default(), 8), Err(Error::TooLarge(3, 3))));
+        }
+        // and the allocator itself reports instead of aborting
+        assert!(matches!(try_filled(usize::MAX / 2, [0.0f32; 3], (3, 3)), Err(Error::TooLarge(3, 3))));
+    }
+
+    /// The alpha plane is the file's A channel pixel for pixel, and a file without one has none (the reader fills a
+    /// default alpha that is never kept).
+    #[test]
+    fn alpha_is_kept_pixel_for_pixel_and_absent_without_a_channel() {
+        let px4: Vec<[f32; 4]> = (0..6).map(|i| [0.5, 0.5, 0.5, i as f32 / 8.0]).collect();
+        let options = crate::ExrOptions { half: false, primaries: lcc_color::REC2020 };
+        let bytes = crate::encode_exr(3, 2, 4, bytemuck::cast_slice(&px4), &options).unwrap();
+        let d = decode(&bytes, &DecodeOptions::default()).unwrap();
+        let a = d.alpha.unwrap();
+        assert_eq!((a.width, a.height), (3, 2));
+        for i in 0..6 {
+            assert!((a.data[i] - i as f32 / 8.0).abs() < 1e-6, "pixel {i}");
+        }
+        let px3: Vec<[f32; 3]> = vec![[0.1, 0.2, 0.3]; 6];
+        let bytes = crate::encode_exr(3, 2, 3, bytemuck::cast_slice(&px3), &options).unwrap();
+        assert!(decode(&bytes, &DecodeOptions::default()).unwrap().alpha.is_none());
     }
 }
