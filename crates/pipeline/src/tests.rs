@@ -982,3 +982,21 @@ fn a_draft_has_the_large_scale_tone_of_the_full_render() {
         }
     }
 }
+
+/// The Colour / Luminance Range pickers take what a control channel or an agent sends: a point that is not a place is
+/// no pixel (NaN floored to the photo's top-left pixel), and an area far outside the photo is nothing, not an overflow
+/// of the pixel indexes (`[1e30; 4]` saturates to i64::MAX, and the click's one-pixel margin wrapped or panicked).
+#[test]
+fn the_range_pickers_refuse_hostile_places_without_panicking() {
+    use lcc_geom::Point;
+    let src = scene();
+    let (info, s, req) = (SourceInfo::default(), DevelopSettings::default(), RenderRequest::fit(120, 80));
+    for (x, y) in [(f64::NAN, 0.5), (0.5, f64::NAN), (f64::INFINITY, 0.5), (f64::NEG_INFINITY, f64::NAN), (1e300, 1e300), (-1e300, 0.5)] {
+        assert_eq!(crate::color_range_sample(&src, &info, &s, &req, Point::new(x, y)), None, "({x}, {y})");
+    }
+    assert!(crate::color_range_sample(&src, &info, &s, &req, Point::new(0.5, 0.5)).is_some(), "the middle of the photo is a place");
+    for area in [[1e30; 4], [-1e30; 4], [1e300, 1e300, 1e300, 1e300], [f64::NAN, 0.0, 0.5, 0.5], [0.0, f64::INFINITY, 0.5, 0.5]] {
+        assert_eq!(crate::range_area_pixels(&src, &info, &s, &req, area), None, "{area:?}");
+    }
+    assert!(crate::range_area_pixels(&src, &info, &s, &req, [0.4, 0.4, 0.6, 0.6]).is_some(), "an area inside the photo has pixels");
+}

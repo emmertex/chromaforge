@@ -1387,6 +1387,10 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
 /// exposed scene colours, as [`MaskShape::ColorRange`](lcc_develop::MaskShape) compares
 /// them), averaged over 3 × 3 pixels of a render fitting `req`. `None` outside the image.
 pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, p: lcc_geom::Point) -> Option<[f64; 3]> {
+    // (a point that is not a place: NaN would floor to 0 below, the photo's top-left pixel, instead of nothing)
+    if !(p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
     // Pick from the same settings as the render: disabled panels contribute nothing, and an
     // SDR preview of an HDR edit includes the SDR rendition's exposure offset.
     let effective = s.effective();
@@ -1442,7 +1446,8 @@ pub fn range_area_pixels(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, r
     let (mut y0, mut y1) = (a.y.min(b.y).floor() as i64, a.y.max(b.y).floor() as i64);
     if x0 == x1 && y0 == y1 {
         // a click: the pixels round it
-        (x0, x1, y0, y1) = (x0 - 1, x1 + 1, y0 - 1, y1 + 1);
+        // (saturating: a point far outside the photo saturates `as i64` to i64::MAX or MIN)
+        (x0, x1, y0, y1) = (x0.saturating_sub(1), x1.saturating_add(1), y0.saturating_sub(1), y1.saturating_add(1));
     }
     let (x0, y0) = (x0.max(0), y0.max(0));
     let (x1, y1) = (x1.min(plan.w as i64 - 1), y1.min(plan.h as i64 - 1));
