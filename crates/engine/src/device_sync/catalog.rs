@@ -138,13 +138,14 @@ fn incoming_key(s: &mut Session, lib: &mut Lib, key: &str, info: &Value) -> Stri
 
 /// The photos this device should hold more of than it does.
 fn wanting(lib: &mut Lib) {
-    let r = &lib.replica;
-    lib.wanting = r
-        .photos
-        .iter()
-        .filter(|(k, e)| e.ghost.is_none() && lib.keys.contains_key(*k) && e.have < r.depth_wanted(k))
-        .map(|(k, _)| k.clone())
-        .collect();
+    let (r, opened) = (&lib.replica, &lib.opened);
+    // (an opened photo is wanted at a preview at least: `Lib::depth_wanted`)
+    let wanted = |k: &String| {
+        let d = r.depth_wanted(k);
+        if opened.contains(k) { d.max(Depth::Preview) } else { d }
+    };
+    lib.wanting =
+        r.photos.iter().filter(|(k, e)| e.ghost.is_none() && lib.keys.contains_key(*k) && e.have < wanted(k)).map(|(k, _)| k.clone()).collect();
 }
 
 fn in_group(lib: &Lib) -> Option<Mode> {
@@ -707,7 +708,9 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
     let smart_dir = s.media.smart_dir.clone();
     let thumb_dir = s.media.thumb_dir.clone();
     let mut out = Vec::new();
-    for key in &lib.wanting {
+    // photos opened in the editor first (latest first), then the rest in order
+    let opened = lib.opened.iter().filter(|k| lib.wanting.contains(*k));
+    for key in opened.chain(lib.wanting.iter().filter(|k| !lib.opened.contains(*k))) {
         if out.len() >= WANTS {
             break;
         }
@@ -716,7 +719,7 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
         }
         let Some(p) = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)) else { continue };
         let Source::File { path } = &p.source else { continue };
-        match lib.replica.depth_from_peers(key) {
+        match lib.depth_from_peers(key) {
             // (a link-only photo's original comes from Immich, and its file here is the preview)
             Depth::Full if !path.is_empty() && !crate::remote::is_link_only(p) => {
                 out.push(Want { key: key.clone(), depth: Depth::Full, dest: PathBuf::from(path) })

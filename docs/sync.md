@@ -88,6 +88,30 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
   asked for before it is built goes to the front of the queue and is answered "later"; one whose original
   can't be read is answered "not here" and tried again after 10 minutes.
 
+## Opening a thumbnail-only photo
+
+- `Session::sync_open(id)` (the loupe and Develop call it for the photo on screen; a map lookup) asks for the
+  photo's smart preview when this device holds only its thumbnail (`sync_thumbnail_only`). The photo goes first in
+  `Lib::opened` (memory only, the latest 16, most recent first). `Lib::depth_wanted` / `Lib::depth_from_peers` raise
+  an opened photo to `Depth::Preview`; the collection's take, the replica and the Sync screen's counts are not
+  touched (`progress` counts by what the collections take), so the preview is an extra, not a change of level.
+- `catalog::wants` puts the opened photos first (latest first), ahead of the bulk thumbnails, in the next batch of
+  an exchange (an exchange already fetching asks again after its batch). `sync_open` calls `sync_now`, and `tick`
+  starts an exchange with each reachable device that has not said it lacks an opened photo
+  (`Lib::open_pending`; again every 5 s while one stays unanswered, `OPEN_RETRY`). A device that says "not
+  here" (`Job::Missing`) is not asked again for 10 minutes or until the photo is opened again.
+- The keeper sends it: `Collection::may_fetch` lets a device that takes Thumbnails be sent the preview (the owner's
+  grant already allows previews); never the original. A preview not built yet is built at once (`build::urgent`).
+- When it arrives (`Job::Got`) the photo is `Depth::Preview` for good (nothing puts it back to a thumbnail), leaves
+  `opened`, and the caches learn at once: `Availability::found` for the file's path, the decoded thumbnail source is
+  dropped (`MediaCache::forget`), and `MediaCache::arrival` is part of a non-grid render's key, so the open editor
+  renders again from the smart preview. Edits are stored in normalized coordinates (crop, masks, spots, gradients)
+  or as fractions of the long edge, so they mean the same on the larger picture.
+- `Session::sync_preview_state(id)` says what the editor's badge shows for a thumbnail-only photo
+  (`PreviewFetch`): `Thumbnail` (not asked yet), `Fetching` (a device of the group is reachable and hasn't said it
+  lacks the photo) or `Offline` (none is: edits go on the thumbnail and sync back as usual). `None` once the preview
+  is held. The loupe draws it as a small pill at the top of the canvas.
+
 ## Files on disk
 
 - `Chromaforge/sync/peers.json`: device identity and paired peers.

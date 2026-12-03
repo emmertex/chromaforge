@@ -2861,7 +2861,11 @@ impl crate::Session {
             ^ (level as u64) << 60
             ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ content.rotate_left(17)
-            ^ salt;
+            ^ salt
+            // a file another device sent (a smart preview where a thumbnail stood in) renders afresh: what is
+            // shown from the old one is not this key's picture any more. Not for grid thumbnails (cached by
+            // their own key, and the better file changes little of them)
+            ^ if level == SourceLevel::Thumb { 0 } else { self.media.arrival(id).wrapping_mul(0x2545_f491_4f6c_dd1d) };
         let version = self.media.thumb_version;
         let sensor = sensor_key(&p);
         // (a thumbnail read from the preview source is cached apart from one read from the thumbnail

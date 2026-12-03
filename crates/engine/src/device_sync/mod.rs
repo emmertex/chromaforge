@@ -56,6 +56,10 @@ const EXCHANGE_EVERY: Duration = Duration::from_secs(20);
 const SOON: Duration = Duration::from_secs(2);
 /// How long changes to the replica may wait to be written.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// How many opened photos wait for their preview at most ([`Lib::opened`]).
+const OPENED_KEEP: usize = 16;
+/// How soon a device is tried again for opened photos it hasn't sent yet.
+const OPEN_RETRY: Duration = Duration::from_secs(5);
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -67,6 +71,18 @@ pub(crate) fn now_ms() -> u64 {
 
 fn other(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
+}
+
+/// Where the smart preview of a photo that holds only its thumbnail stands (the editor's badge).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewFetch {
+    /// The thumbnail is all there is here; the preview hasn't been asked for.
+    Thumbnail,
+    /// Asked for from a device that is reachable.
+    Fetching,
+    /// No device that could send it is reachable (or none has it): edits go on the thumbnail and sync back;
+    /// the preview is asked for again when a device is reachable.
+    Offline,
 }
 
 /// A file the session wants from a device.
@@ -206,6 +222,13 @@ pub(crate) struct Lib {
     pub base: HashMap<String, BTreeSet<String>>,
     /// The photos this device should hold more of than it does.
     pub wanting: BTreeSet<String>,
+    /// Photos opened in the editor while only their thumbnail is here, most recent first (at most
+    /// [`OPENED_KEEP`]): each is wanted at a smart preview, whatever the collection takes, and
+    /// fetched ahead of the rest ([`Session::sync_open`]). Memory only; a photo leaves it once the
+    /// preview (or better) is held.
+    pub opened: Vec<String>,
+    /// The devices of the group that were reachable at the last tick.
+    pub online: Vec<String>,
     /// Files a device said it doesn't have (not asked again for a while).
     pub missing: HashMap<(String, String), Instant>,
     pub dirty: bool,
@@ -248,6 +271,31 @@ impl Drop for Lib {
 }
 
 impl Lib {
+    /// How much of photo `key` this device should hold: what its collections take, and a smart preview
+    /// for a photo opened in the editor ([`Lib::opened`]).
+    pub(crate) fn depth_wanted(&self, key: &str) -> Depth {
+        let d = self.replica.depth_wanted(key);
+        if self.opened.iter().any(|k| k == key) { d.max(Depth::Preview) } else { d }
+    }
+
+    /// [`Lib::depth_wanted`] of what other devices send (not Immich).
+    pub(crate) fn depth_from_peers(&self, key: &str) -> Depth {
+        let d = self.replica.depth_from_peers(key);
+        if d >= Depth::Thumb && self.opened.iter().any(|k| k == key) { d.max(Depth::Preview) } else { d }
+    }
+
+    /// `key` was opened: first of [`Lib::opened`], which keeps the latest [`OPENED_KEEP`].
+    pub(crate) fn push_opened(&mut self, key: &str) {
+        self.opened.retain(|k| k != key);
+        self.opened.insert(0, key.to_string());
+        self.opened.truncate(OPENED_KEEP);
+    }
+
+    /// Whether an opened photo is still to be asked of `peer` (not held, and `peer` hasn't said it lacks it).
+    fn open_pending(&self, peer: &str) -> bool {
+        self.opened.iter().any(|k| self.wanting.contains(k) && !self.missing.contains_key(&(peer.to_string(), k.clone())))
+    }
+
     fn new(dir: PathBuf, replica: Replica) -> Lib {
         Lib {
             dir,
@@ -267,6 +315,8 @@ impl Lib {
             roll: Default::default(),
             base: HashMap::new(),
             wanting: BTreeSet::new(),
+            opened: Vec::new(),
+            online: Vec::new(),
             missing: HashMap::new(),
             dirty: false,
             saved_at: Instant::now(),
@@ -437,6 +487,44 @@ impl Session {
     /// Whether photo `id` holds only a thumbnail from another device ([`Session::sync_holds`]).
     pub fn sync_thumbnail_only(&self, id: PhotoId) -> bool {
         self.sync_holds(id) == Some(Depth::Thumb)
+    }
+
+    /// Photo `id` was opened in the editor. When this device holds only its thumbnail, a smart preview
+    /// is wanted from a device that has it, ahead of the bulk transfer and whatever the collection
+    /// takes (not written to the collection's take or the replica), and an exchange is started now. Up to
+    /// [`OPENED_KEEP`] such photos wait, the latest first. Cheap (map lookups) and safe to call every
+    /// frame: a photo already first, or not thumbnail-only, changes nothing.
+    pub fn sync_open(&mut self, id: PhotoId) {
+        let Some(lib) = self.device_sync.lib.as_mut() else { return };
+        let Some(key) = lib.ids.get(&id) else { return };
+        if lib.opened.first() == Some(key) || lib.replica.photos.get(key).map(|e| e.have) != Some(Depth::Thumb) {
+            return;
+        }
+        let key = key.clone();
+        if lib.replica.depth_from_peers(&key) < Depth::Thumb {
+            return;
+        }
+        lib.push_opened(&key);
+        // (asked afresh: what a device said it lacked is tried again)
+        lib.missing.retain(|(_, k), _| *k != key);
+        lib.wanting.insert(key);
+        lib.generation = lib.generation.wrapping_add(1);
+        sync_now(self);
+    }
+
+    /// What photo `id` is waiting for, when this device holds only its thumbnail ([`PreviewFetch`]); `None`
+    /// for any other photo. Cheap (map lookups): for the editor's badge.
+    pub fn sync_preview_state(&self, id: PhotoId) -> Option<PreviewFetch> {
+        let lib = self.device_sync.lib.as_ref()?;
+        let key = lib.ids.get(&id)?;
+        if lib.replica.photos.get(key)?.have != Depth::Thumb {
+            return None;
+        }
+        if !lib.opened.contains(key) {
+            return Some(PreviewFetch::Thumbnail);
+        }
+        let asked = |peer: &String| !lib.missing.contains_key(&(peer.clone(), key.clone()));
+        Some(if lib.online.iter().any(asked) { PreviewFetch::Fetching } else { PreviewFetch::Offline })
     }
 
     /// The pill of the catalogue's collection `album`: `None` when it isn't shared.
@@ -1073,7 +1161,16 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
     let every = s.device_sync.exchange_every.unwrap_or(EXCHANGE_EVERY);
     let soon = s.device_sync.exchange_every.map_or(SOON, |e| e.min(SOON));
     let mut started = 0;
-    for peer in svc.online_peers() {
+    let online = svc.online_peers();
+    if let Some(lib) = &mut s.device_sync.lib {
+        let ids: Vec<String> = online.iter().filter(|p| lib.replica.in_group_with(&p.device_id)).map(|p| p.device_id.clone()).collect();
+        if ids != lib.online {
+            lib.online = ids;
+            // (the editor's badge reads it)
+            lib.generation = lib.generation.wrapping_add(1);
+        }
+    }
+    for peer in online {
         let Some(lib) = &s.device_sync.lib else { break };
         let r = &lib.replica;
         let member = r.in_group_with(&peer.device_id);
@@ -1086,10 +1183,12 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
         let owes = relevant
             && lib.changed_at.is_some_and(|t| t.elapsed() >= soon)
             && (r.has_outgoing(&peer.device_id) || r.invited.contains(&peer.device_id) || (member && !lib.wanting.is_empty()));
+        // photos opened in the editor wait for their preview: asked at once, and again whenever a device is reachable
+        let opened = member && lib.open_pending(&peer.device_id);
         let since = lock(&hub.tried).get(&peer.device_id).map(Instant::elapsed);
         let due = match since {
-            None => me < peer.device_id || owes,
-            Some(t) => (me < peer.device_id && t >= every) || (owes && t >= soon.max(Duration::from_millis(500))),
+            None => me < peer.device_id || owes || opened,
+            Some(t) => (me < peer.device_id && t >= every) || (owes && t >= soon.max(Duration::from_millis(500))) || (opened && t >= OPEN_RETRY),
         };
         if !due {
             continue;
@@ -1118,6 +1217,23 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
         }
     }
     Ok(json!({"running": true, "jobs": handled, "started": started}))
+}
+
+/// A thumbnail or smart preview of `p` came from another device: the cache of what is there learns of it at
+/// once (not at its next look), and the decoded sources of a photo that had only its thumbnail go, so the
+/// open editor renders from the better file (`old`: what the photo held; `depth`: what came).
+fn arrived_file(media: &mut crate::media::MediaCache, p: &lcc_catalog::Photo, old: Depth, depth: Depth) {
+    let dir = match depth {
+        Depth::Thumb => media.thumb_dir.clone(),
+        Depth::Preview => media.smart_dir.clone(),
+        _ => None,
+    };
+    if let Some(dir) = dir {
+        media.availability.found(&crate::smart::sharded_file_path(&dir, p).to_string_lossy());
+    }
+    if old == Depth::Thumb && depth >= Depth::Preview {
+        media.forget(p.id);
+    }
 }
 
 fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
@@ -1231,12 +1347,19 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
                 let old = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
                 let have = old.max(depth);
                 lib.replica.set_have(&key, have);
-                if have >= lib.replica.depth_wanted(&key) {
+                // (an opened photo's preview is held now: it stays, and the photo is no longer waited for)
+                if have >= Depth::Preview {
+                    lib.opened.retain(|k| *k != key);
+                }
+                if have >= lib.depth_wanted(&key) {
                     lib.wanting.remove(&key);
                 }
                 // a grid cell that failed while the preview (or the original) was not there asks again
                 if let Some(id) = lib.keys.get(&key) {
                     s.media.note_arrived(*id);
+                    if let Some(p) = s.catalog.photo(*id) {
+                        arrived_file(&mut s.media, p, old, depth);
+                    }
                 }
                 // (what the replica holds: it may not know the photo)
                 let held = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);

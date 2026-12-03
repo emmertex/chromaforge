@@ -185,8 +185,9 @@ impl Collection {
         }
     }
 
+    /// A device taking thumbnails may also be sent the smart preview of a photo it opens.
     pub fn may_fetch(&self, device: &str, depth: Depth) -> bool {
-        depth != Depth::None && self.depth_for(device) >= depth
+        depth != Depth::None && (self.depth_for(device) >= depth || (depth == Depth::Preview && self.depth_for(device) == Depth::Thumb))
     }
 
     pub fn merge(&mut self, other: &Collection) -> bool {
@@ -306,7 +307,7 @@ mod tests {
     }
 
     /// Thumbnails sit between nothing and previews: a preview grant allows them, and a device that
-    /// takes them may be sent thumbnails but not previews.
+    /// takes them may be sent thumbnails, and a preview of a photo it opens, but not originals.
     #[test]
     fn thumbnails_are_taken_below_previews() {
         assert_eq!(Take::ALL.map(Take::depth), [Depth::None, Depth::Thumb, Depth::Preview, Depth::Full, Depth::Full]);
@@ -317,7 +318,8 @@ mod tests {
         c.takes.insert("tablet".into(), Lww::new(Take::Thumbnails, Stamp { t: 2, c: 0, d: 0 }));
         assert_eq!(c.take_of("tablet"), Take::Thumbnails);
         assert_eq!(c.depth_for("tablet"), Depth::Thumb);
-        assert!(c.may_fetch("tablet", Depth::Thumb) && !c.may_fetch("tablet", Depth::Preview));
+        assert!(c.may_fetch("tablet", Depth::Thumb) && c.may_fetch("tablet", Depth::Preview), "a photo it opens gets its preview");
+        assert!(!c.may_fetch("tablet", Depth::Full));
         // a device that takes previews may also be sent the smaller file
         c.takes.insert("phone".into(), Lww::new(Take::Previews, Stamp { t: 2, c: 0, d: 0 }));
         assert!(c.may_fetch("phone", Depth::Thumb) && c.may_fetch("phone", Depth::Preview));
