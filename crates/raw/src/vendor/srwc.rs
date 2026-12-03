@@ -21,6 +21,41 @@
 //!   difference lengths updated like 32770's.
 use crate::{RawError, Result};
 
+/// How a coding lays the picture out in the buffer it decodes into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rows {
+    /// Rows of the stored width (32772's [`decode_v1`]).
+    Stored,
+    /// Rows padded to whole [`ROW_BLOCK`]-sample blocks, cut back to the stored width afterwards (32770's [`decode_v0`]
+    /// and 32773's [`decode_v2`]).
+    Blocks,
+}
+
+/// The samples of a block of the row-block codings (the width a row is padded to a multiple of).
+const ROW_BLOCK: usize = 16;
+
+/// The one rule of what a decode allocates for a `width` x `height` picture: its row stride and total samples, or a
+/// `Limit` error past [`crate::MAX_SAMPLES`] (or on overflow). Every decoder here sizes its buffer through it, and the
+/// container reader's plausibility bound (`srw::Coding::allocated_samples`) asks the same function, so what is bounded
+/// is what is allocated.
+pub(crate) fn buffer_shape(rows: Rows, width: usize, height: usize) -> Result<(usize, usize)> {
+    let stride = match rows {
+        Rows::Stored => width,
+        Rows::Blocks => width.checked_next_multiple_of(ROW_BLOCK).ok_or(RawError::Limit("image too large"))?,
+    };
+    let len = crate::checked_samples(&[stride, height])?;
+    #[cfg(test)]
+    ALLOCATED_FOR_TEST.with(|a| a.set(Some(len)));
+    Ok((stride, len))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The samples of the last buffer [`buffer_shape`] sized on this thread (what a decoder allocated), for the test that
+    /// holds the container reader's bound to the decoders.
+    pub(super) static ALLOCATED_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// MSB-first bits from little-endian 32-bit words, loaded only when needed (so a row's end position is a word
 /// boundary after its last used bit).
 struct Words<'a> {
@@ -76,8 +111,8 @@ pub(crate) fn decode_v0(bytes: &[u8], strip: usize, table: usize, width: usize, 
         return Err(RawError::Corrupt(format!("Samsung compressed raw {width}x{h}")));
     }
     // rows are whole 16-sample blocks: decode into rows padded to that, keep the stored width
-    let w = width.checked_next_multiple_of(16).ok_or(RawError::Limit("image too large"))?;
-    let mut d = vec![0u16; crate::checked_samples(&[w, h])?];
+    let (w, len) = buffer_shape(Rows::Blocks, width, h)?;
+    let mut d = vec![0u16; len];
     for row in 0..h {
         let off = table
             .checked_add(row.saturating_mul(4))
@@ -159,7 +194,7 @@ pub(crate) fn decode_v1(src: &[u8], w: usize, h: usize, bits_per_sample: u32) ->
             n += 1;
         }
     }
-    let mut d = vec![0u16; crate::checked_samples(&[w, h])?];
+    let mut d = vec![0u16; buffer_shape(Rows::Stored, w, h)?.1];
     let (mut pos, mut buf, mut have) = (0usize, 0u64, 0u32);
     let mut vpred = [[0i32; 2]; 2];
     let limit = 1i64 << bits_per_sample.clamp(8, 16);
@@ -212,8 +247,8 @@ pub(crate) fn decode_v2(src: &[u8], width: usize, h: usize) -> Result<(Vec<u16>,
     let max = (1i32 << depth) - 1;
     // rows are whole 16-sample blocks, as in `decode_v0`: decode into rows padded to that, keep the stored width (the
     // last `width % 16` columns of every row used to be left zero, and a row under 16 wide decoded nothing)
-    let w = width.checked_next_multiple_of(16).ok_or(RawError::Limit("image too large"))?;
-    let mut d = vec![0u16; crate::checked_samples(&[w, h])?];
+    let (w, len) = buffer_shape(Rows::Blocks, width, h)?;
+    let mut d = vec![0u16; len];
     let mut pos = 16usize;
     for row in 0..h {
         pos = pos.next_multiple_of(16);

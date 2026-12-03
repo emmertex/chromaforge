@@ -88,6 +88,18 @@ enum Coding {
     Blocks16,
 }
 
+impl Coding {
+    /// The samples a decode of a `width` x `height` picture allocates, from [`super::srwc::buffer_shape`] (the rule the
+    /// decoders themselves size with), or its `Limit` refusal. The uncompressed codings are exactly `width * height`.
+    fn allocated_samples(self, width: usize, height: usize) -> Result<usize> {
+        let rows = match self {
+            Coding::RowBlocks(_) | Coding::Blocks16 => super::srwc::Rows::Blocks,
+            Coding::Words | Coding::Packed12 | Coding::Huffman => super::srwc::Rows::Stored,
+        };
+        super::srwc::buffer_shape(rows, width, height).map(|(_, len)| len)
+    }
+}
+
 /// Most samples a compressed SRW strip may claim per byte, and the samples it may claim whatever its size. A
 /// hostile-input bound far above what the coders reach on a real picture (the cheapest coding spends over a bit per 16
 /// samples, about 128 samples a byte, and the test of it pins only the arithmetic at 76 and 75 bytes), not a measured one.
@@ -127,12 +139,9 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     // sized), so a header naming 2^30 samples with a hundred bytes of data would allocate for all of them first: the
     // cheapest coding spends over a bit per 16 samples, this allows 1024 per byte (see MAX_COMPRESSED_SAMPLES_PER_BYTE).
     if matches!(coding, Coding::RowBlocks(_) | Coding::Huffman | Coding::Blocks16) {
-        // the row-block codings decode into rows padded to whole 16-sample blocks (`decode_v0`, `decode_v2`), so what
-        // they allocate is the padded picture: a 1 to 15 sample wide one of many rows costs up to 16 times its `n`
-        let allocated = match coding {
-            Coding::RowBlocks(_) | Coding::Blocks16 => w.checked_next_multiple_of(16).and_then(|padded| padded.checked_mul(h)).unwrap_or(usize::MAX),
-            _ => n,
-        };
+        // what the decoders allocate (the row-block codings pad rows to whole blocks: a 1 to 15 sample wide picture of many
+        // rows costs up to 16 times its `n`), from the one rule they size their buffers with
+        let allocated = coding.allocated_samples(w, h)?;
         crate::check_samples_fit_bytes(allocated as u64, strip, MAX_COMPRESSED_SAMPLES_PER_BYTE, FREE_COMPRESSED_SAMPLES, || {
             RawError::Corrupt("SRW strip is too short for the image size".into())
         })?;
@@ -685,6 +694,52 @@ mod tests {
         // no padding in 32772: its stored count is what it allocates
         assert!(!refused(32772, 287_744), "stored count at the bound");
         assert!(refused(32772, 287_745), "one row over");
+    }
+
+    /// The plausibility bound counts what each coding's real decoder allocates, at widths either side of the 16-sample
+    /// block (1 to 17), several heights and every coding: the samples the decoder sized its buffer to (recorded by the
+    /// one function they all size through) equal `Coding::allocated_samples`, which the bound uses. Row-block codings
+    /// (32770, 32773) pad a 1 to 15 wide row to 16; Huffman (32772) does not (a finder claimed it did: it is exact);
+    /// the uncompressed ones are `w * h`.
+    #[test]
+    fn the_bound_counts_what_each_decoder_allocates() {
+        use super::super::srwc::{self, ALLOCATED_FOR_TEST};
+        let recorded = |run: &dyn Fn()| {
+            ALLOCATED_FOR_TEST.with(|a| a.set(None));
+            run();
+            ALLOCATED_FOR_TEST.with(|a| a.get())
+        };
+        // a v2 header of 8-bit depth, so the decoder gets as far as allocating, then fails on the empty rows
+        let mut v2 = vec![0u8; 16];
+        v2[1] = 7;
+        for w in 1..=17usize {
+            for h in [1usize, 2, 3, 5, 33] {
+                let padded = w.next_multiple_of(16) * h;
+                // 32770: refused before allocating below 2 x 2
+                let got = recorded(&|| drop(srwc::decode_v0(&[], 0, 0, w, h)));
+                if w < 2 || h < 2 {
+                    assert_eq!(got, None, "v0 {w}x{h} is refused before it allocates");
+                } else {
+                    assert_eq!(got, Some(padded), "v0 {w}x{h}");
+                    assert_eq!(Coding::RowBlocks(0).allocated_samples(w, h), Ok(padded), "RowBlocks {w}x{h}");
+                }
+                let got = recorded(&|| drop(srwc::decode_v1(&[], w, h, 12)));
+                assert_eq!(got, Some(w * h), "v1 {w}x{h}: Huffman rows are not padded");
+                assert_eq!(Coding::Huffman.allocated_samples(w, h), Ok(w * h), "Huffman {w}x{h}");
+                let got = recorded(&|| drop(srwc::decode_v2(&v2, w, h)));
+                assert_eq!(got, Some(padded), "v2 {w}x{h}");
+                assert_eq!(Coding::Blocks16.allocated_samples(w, h), Ok(padded), "Blocks16 {w}x{h}");
+                for uncompressed in [Coding::Words, Coding::Packed12] {
+                    assert_eq!(uncompressed.allocated_samples(w, h), Ok(w * h), "{uncompressed:?} {w}x{h}");
+                }
+            }
+        }
+        // past the sample cap the padded picture is refused (as the decoder refuses it), not wrapped
+        assert!(matches!(Coding::Blocks16.allocated_samples(usize::MAX - 3, 1), Err(RawError::Limit(_))));
+        let rows = crate::MAX_SAMPLES / 16;
+        assert_eq!(Coding::Blocks16.allocated_samples(1, rows), Ok(crate::MAX_SAMPLES), "16 x rows is exactly the cap");
+        assert!(matches!(Coding::Blocks16.allocated_samples(1, rows + 1), Err(RawError::Limit(_))), "one row of padding over the cap");
+        assert_eq!(Coding::Huffman.allocated_samples(1, rows + 1), Ok(rows + 1), "unpadded, far under it");
     }
 
     #[test]
