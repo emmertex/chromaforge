@@ -260,7 +260,7 @@ fn skin_combine(@builtin(global_invocation_id) g: vec3<u32>) {
     }
     if (pu(15u) == 0u) {
         let o = owner(f32(gx) + 0.5, f32(gy) + 0.5, pu(16u), f0 + 16u);
-        if (o >= 64u) {
+        if (o >= SKIN_FACES) {
             return;
         }
         if (((pu(17u + o / 32u) >> (o % 32u)) & 1u) == 0u) {

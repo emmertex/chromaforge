@@ -623,6 +623,8 @@ fn constants() -> String {
         LIGHT_FADE[1]
     );
     s += &format!("const POINT_WORDS: u32 = {}u;\n", lcc_pipeline::colorops::POINT_WORDS);
+    // the HSL curves' table length and Smooth Skin's face limit: one source with the CPU's (`HslK`, the settings' limit)
+    s += &format!("const HSL_N: u32 = {}u;\nconst SKIN_FACES: u32 = {}u;\n", lcc_pipeline::colorops::HSL_LUT_N, lcc_develop::MAX_SKIN_FACES);
     s += &format!("const LOCAL_POINT_WORDS: u32 = {}u;\n", crate::params::LOCAL_POINT_WORDS);
     s += &format!("const LOCAL_POINT_SAMPLES: u32 = {}u;\n", crate::params::LOCAL_POINT_SAMPLES);
     s += &format!("const EYE_WORDS: u32 = {}u;\n", lcc_pipeline::redeye::EYE_WORDS);

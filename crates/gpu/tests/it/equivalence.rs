@@ -2123,15 +2123,25 @@ fn the_8_bit_image_of_an_hdr_render_is_rounded_not_dithered_on_both() {
     let ramp = Arc::new(Rgb32f::from_fn(1024, 16, |x, _| [0.02 + 0.5 * x as f32 / 1024.0; 3]));
     let mut s = DevelopSettings::default();
     s.hdr.enabled = true;
+    let mut compared = 0;
     for depth in [lcc_pipeline::OutputDepth::F32Hdr, lcc_pipeline::OutputDepth::U16] {
         let req = RenderRequest { depth, ..RenderRequest::fit(1024, 16) };
         let cpu = render(&ramp, &SourceInfo::default(), &s, &req).image;
         let gpu = lcc_gpu::try_render(&ramp, &SourceInfo::default(), &s, &req, None);
-        let Ok(gpu) = gpu else { continue }; // (16-bit renders are the CPU's: only the HDR one is compared)
+        if depth == lcc_pipeline::OutputDepth::U16 {
+            // (16-bit renders are the CPU's: the GPU declines them, which is no failure of this test)
+            assert!(matches!(gpu, Err(lcc_gpu::Fallback::NotTried)), "16-bit renders are not the GPU's: {:?}", gpu.map(|_| ()));
+            continue;
+        }
+        // the HDR render must come from the GPU while the device is available: a declined render would otherwise pass
+        // this test with nothing compared
+        let gpu = gpu.unwrap_or_else(|f| panic!("{depth:?}: the GPU renders HDR requests: {f:?}"));
+        compared += 1;
         let differing = cpu.data.iter().zip(&gpu.image.data).map(|(p, q)| (0..3).filter(|&c| p[c] != q[c]).count()).sum::<usize>();
         let share = differing as f64 / (cpu.data.len() * 3) as f64;
         assert!(share < 0.01, "{depth:?}: {:.1}% of the 8-bit samples differ (the dither moves about a quarter of them)", share * 100.0);
     }
+    assert!(compared >= 1, "no HDR render was compared");
 }
 
 /// HDR render time, CPU vs GPU (`cargo test -p lcc-gpu --test equivalence hdr_render_time -- --ignored --nocapture`).
