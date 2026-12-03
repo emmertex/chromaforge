@@ -392,18 +392,12 @@ pub enum CreateFailure {
     Other(String),
 }
 
-impl CreateFailure {
-    /// The text a person reads.
-    pub fn text(&self) -> &str {
-        match self {
-            CreateFailure::NoAdapter(t) | CreateFailure::Other(t) => t,
-        }
-    }
-}
-
+/// The text a person reads.
 impl std::fmt::Display for CreateFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.text())
+        match self {
+            CreateFailure::NoAdapter(t) | CreateFailure::Other(t) => f.write_str(t),
+        }
     }
 }
 
