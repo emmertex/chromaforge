@@ -1770,7 +1770,7 @@ fn try_render_inner(
                             }
                             format!("{what}: {}", f.reason)
                         }
-                        ctx::FailKind::Limit | ctx::FailKind::Blank | ctx::FailKind::Busy => format!("{what}: {}", f.reason),
+                        ctx::FailKind::Limit | ctx::FailKind::Blank | ctx::FailKind::Busy | ctx::FailKind::Caller => format!("{what}: {}", f.reason),
                     };
                     log::warn!("gpu: rendering on the CPU instead: {reason}");
                     if render::profiling() {

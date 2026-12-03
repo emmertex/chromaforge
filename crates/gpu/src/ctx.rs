@@ -1210,9 +1210,15 @@ impl Gpu {
     /// [`Self::finish_and_read`] of consecutive parts of `src` (the first `lens[0]` values, the
     /// `lens[1]` after them, …), each into its own vector, with one submission and one mapping.
     pub fn finish_and_read_parts<T: bytemuck::Pod>(&self, mut enc: wgpu::CommandEncoder, src: &Buf, lens: &[usize]) -> Vec<Vec<T>> {
-        let len: usize = lens.iter().sum();
         // (lengths are in 32-bit values, as for `finish_and_read`; a part holds as many `T` as fit)
-        let count = |l: usize| l * 4 / std::mem::size_of::<T>().max(1);
+        let count = |l: usize| l.saturating_mul(4) / std::mem::size_of::<T>().max(1);
+        // the parts' total, and its size in bytes, must be representable: a caller's sizes that are not fail the render
+        // (the CPU redoes it; the device did nothing wrong), with no allocation sized by them
+        let Some(len) = lens.iter().try_fold(0usize, |n, &l| n.checked_add(l)).filter(|n| n.checked_mul(4).is_some_and(|b| u64::try_from(b).is_ok()))
+        else {
+            fail(FailKind::Caller, format!("readback of {} parts does not fit in memory", lens.len()));
+            return lens.iter().map(|_| Vec::new()).collect();
+        };
         let zeros = || lens.iter().map(|&l| vec![<T as bytemuck::Zeroable>::zeroed(); count(l)]).collect::<Vec<_>>();
         if failed() {
             return zeros();
@@ -1226,7 +1232,7 @@ impl Gpu {
         }
         if len > src.len {
             // a caller bug would read past the buffer: fail this render over to the CPU
-            fail(FailKind::Fatal, format!("readback of {len} values from a buffer of {}", src.len));
+            fail(FailKind::Caller, format!("readback of {len} values from a buffer of {}", src.len));
             return zeros();
         }
         let size = (len * 4) as u64;
@@ -1287,15 +1293,16 @@ impl Gpu {
             Ok(d) => d,
             Err(e) => return failed(format!("{e:?}")),
         };
-        let mut at = 0;
+        let mut at = 0usize;
         let out = lens
             .iter()
             .map(|&l| {
-                let part = data.get(at..at + 4 * l).and_then(|b| bytemuck::try_cast_slice::<u8, T>(b).ok()).map(<[T]>::to_vec);
-                at += 4 * l;
+                let end = l.checked_mul(4).and_then(|b| at.checked_add(b));
+                let part = end.and_then(|e| data.get(at..e)).and_then(|b| bytemuck::try_cast_slice::<u8, T>(b).ok()).map(<[T]>::to_vec);
+                at = end.unwrap_or(at);
                 part.unwrap_or_else(|| {
                     // (cannot happen with the sizes above; if it did, zeros must not pass for samples: the render is redone)
-                    fail(FailKind::Fatal, format!("readback part of {l} values does not fit what was mapped"));
+                    fail(FailKind::Caller, format!("readback part of {l} values does not fit what was mapped"));
                     vec![<T as bytemuck::Zeroable>::zeroed(); count(l)]
                 })
             })
@@ -1426,6 +1433,9 @@ pub(crate) enum FailKind {
     Blank,
     /// The GPU took too long (busy with other work): this render only.
     Busy,
+    /// A request the host itself got wrong (a readback longer than its buffer, sizes that overflow): this render goes to
+    /// the CPU, and the device, which did nothing wrong, is kept.
+    Caller,
     /// Device error or loss, readback failure, incomplete image: the device is replaced
     /// ([`crate::device`] recovers after a pause), the render redone on the CPU.
     Fatal,
@@ -1689,7 +1699,20 @@ mod tests {
 
         let past: Vec<u32> = g.finish_and_read(g.encoder(), &b, 1 << 20);
         assert!(past.iter().all(|v| *v == 0));
-        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Fatal), "a readback past the buffer fails the render");
+        assert_eq!(
+            super::take_failure().map(|f| f.kind),
+            Some(super::FailKind::Caller),
+            "a readback past the buffer fails the render, not the device"
+        );
+        assert!(crate::available(), "and the device stays in use: {:?}", crate::unavailable_reason());
+        // sizes that overflow fail the render the same way, without a huge allocation of zeros
+        let huge: Vec<Vec<u32>> = g.finish_and_read_parts(g.encoder(), &b, &[usize::MAX, 2]);
+        assert!(huge.iter().all(Vec::is_empty), "nothing sized by the overflowing lengths");
+        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Caller), "overflowing part lengths fail the render");
+        let huge: Vec<Vec<u32>> = g.finish_and_read_parts(g.encoder(), &b, &[usize::MAX / 4 + 1]);
+        assert!(huge.iter().all(Vec::is_empty));
+        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Caller), "a byte size past usize fails it too");
+        assert!(crate::available(), "{:?}", crate::unavailable_reason());
 
         let mut enc = g.encoder();
         let kernel = super::MODULES.iter().flat_map(|m| m.entries.iter().copied()).next().unwrap_or("?");
