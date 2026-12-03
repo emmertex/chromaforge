@@ -16,7 +16,7 @@ plug-ins are not supported.
 | Import preparation (each file, before it is read) | `hooks.beforeImport: true` | `{"hook":"beforeImport","path","size","source"}`, with `importFiles` also `"mode"`, `"attended"`, `"tmpDir"`, `"original"?`, `"previous"?`; the reply may replace the file or skip it (see [Import hooks](#import-hooks)) |
 | Queued work (a job handler) | `hooks.job: true` (host feature `jobSpawn`) | `{"hook":"job","label","state"}` for each item queued with `job.spawn`, run as a job; a reply `{"continue": state}` calls it again (see [Queued work](#queued-work-jobspawn)) |
 | Imported batches | `hooks.afterImport: true` | `{"hook":"afterImport","photos":[photo.inspect JSON],"source"}`, each photo with `import {from, replacedFrom?, replacementFailed?, sidecars, companion}` (`importFiles`; see [Import hooks](#import-hooks)) |
-| A publish service (kind `plugin:<id>` in `publish.addService`) | `publish: {id, name}` | `{"hook":"publish.upload","service","item":{path, photo, title, caption, keywords, remoteId?}}` → `{remoteId, url?}`; `{"hook":"publish.delete","service","remoteId"}` |
+| A publish service (kind `plugin:<id>` in `publish.addService`) | `publish: {id, name}` | `{"hook":"publish.upload","service","item":{path, photo, title, caption, keywords, remoteId?}}` → `{remoteId, url?}`; `{"hook":"publish.delete","service","remoteId"}`; with `batch: true` (host feature `publishBatch`) also `{"hook":"publish.begin","service","counts"}` → `{context?}` before a run and `{"hook":"publish.end","service","results","cancelled"}` → `{url?}` after it (see [Whole runs](#whole-runs-publishbatch)) |
 | Export destinations ("Then send to" in the Export dialog) | `exportDestinations: [{id, name, dialog}]` | `{"hook":"export.destination","destination","args","files":[{path, photo}]}` after the files are written and the export hooks ran; the files are lent to the call; a `message` in the reply is shown |
 | Programs it starts (an installed tool, such as a raw converter) | `permissions.programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `{"hook":"program.end","run","program","status","code","tmpDir"}` when a run started with `program.start` ends; `program.run` waits for the run instead (see [Programs](#programs)) |
 | Custom metadata fields (Metadata panel ▸ Plug-in fields) | `metadataFields: [{key, label, type, …, readOnly?}]` | none: the values are the plug-in's namespace entries under each field's `key` (`ns.set {photo, key, value}`); the user edits them in the panel on every selected photo (`plugin.setField {ids}`; differing values read `< mixed >`), read-only ones only the plug-in sets. The plug-in's data stays the source; the app keeps an in-memory index of it (`Photo.plugin_fields`, never saved with the catalog, so its format is unchanged: rebuilt when a library opens and after every plug-in command and export hook): Library filter text search finds the values (`key:value` for one field), smart-album and filter rules test them as `plugin:<id>/<key>` (Rules ▸ Plug-in Fields; text operators, number fields compare as numbers: is ≥, is between, …), and XMP sidecars carry them as `lcpf:fields` (a bag of `{lcpf:plugin, lcpf:key, lcpf:value}`, namespace `<homepage>/ns/plugin-fields/1.0/`, from `homepage` in `brand.toml`) when metadata is saved, and give them back to the plug-in's data on import, Synchronize Folder and Read Metadata from File (installed, enabled plug-ins only; read-only fields included; values the field doesn't take are skipped) |
@@ -494,12 +494,9 @@ manifest error.
   - The end's summary is `held: {applied, skipped, failed, note}` in the job's last reply (with
     `wait`, and in the report of a background job), or `held: {discarded, note}` for a job that
     didn't apply. With `wait`, a failed or stopped job's error names them too.
-  - Queued work ([below](#queued-work-jobspawn)) holds nothing yet: its `metadata.setStandard` and
-    `library.add` fail, saying so.
   - `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` still fail with
     "writes to the catalog aren't available in a job yet", and `program.start` fails too
-    (`program.run` works for a program with `hooks: true`, [Programs](#programs)). The catalog
-    reads are answered by the window between
+    (`program.run` works for a program with `hooks: true`, [Programs](#programs)). The catalog reads are answered by the window between
     frames; a session with no window (headless CLI or MCP) refuses them, so run a job there with
     **`plugin.run {…, wait: true}`**: it runs to its end on the caller's thread and returns the
     job's last reply (a stopped job is an error, "cancelled"). Without `wait`, a one-shot CLI run
@@ -530,8 +527,9 @@ as a job, off the thread that asked:
   included). A plug-in may have at most 256 items queued. A plug-in without `hooks.job` gets an
   error, and nothing is queued.
 - **The handler** gets `{"hook": "job", "label", "state"}` for each item (`req.label()`,
-  `req.state()`), as a job: the `job.*` calls work, the catalog is read-only, and its row's ✕ stops
-  it. A plug-in's items run one after another, in the order they were queued, on a worker of their
+  `req.state()`), as a job: the `job.*` calls work, its catalog writes are held like a job's
+  (applied when the item ends, as one undo step named after its label and the plug-in), and its
+  row's ✕ stops it. A plug-in's items run one after another, in the order they were queued, on a worker of their
   own; each item gets its row when it is queued, and ✕ on one still waiting drops it.
 - **Slices:** a reply `{"continue": state}` calls the handler again with that `state`, as a job's
   does. Between two calls the plug-in is free: a hook that arrives while one runs (the next
@@ -1024,7 +1022,7 @@ hook that's never called, a host call that fails as an unknown method).
 
 - **The host's list** is `lcc_plugins::HOST_FEATURES`, and `plugin.list` returns it as
   `host: {abi, features}`. Everything the host had when `requires` arrived is the baseline and
-  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `attended`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)), `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)), `httpFiles` (`bodyFile`, `multipart`, `saveTo`, `responseBase64`, response `headers`, `timeout` and trusted server certificates on `http.request`, [Network](#network-httpfiles)), `sftp` (the `sftp` permission, trusted host keys and the `sftp.*` host calls, [SFTP](#sftp-sftp)) and `print` (the `print` permission, trusted printer certificates and the `print.*` host calls, [Printing](#printing-print)). Every manifest field, permission group or host call added
+  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `attended`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)), `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)), `httpFiles` (`bodyFile`, `multipart`, `saveTo`, `responseBase64`, response `headers`, `timeout` and trusted server certificates on `http.request`, [Network](#network-httpfiles)), `sftp` (the `sftp` permission, trusted host keys and the `sftp.*` host calls, [SFTP](#sftp-sftp)) and `print` (the `print` permission, trusted printer certificates and the `print.*` host calls, [Printing](#printing-print)), and `publishBatch` (`batch` on `publish`, the `publish.begin` and `publish.end` hooks and the run's `context`, [Whole runs](#whole-runs-publishbatch)). Every manifest field, permission group or host call added
   from then on gets a name there in the change that adds it, and its documentation here says
   which name to require.
 - **Names** are `[A-Za-z0-9._-]{1,64}`, at most 64, none repeated; anything else is a manifest
@@ -1128,7 +1126,7 @@ The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Twelve examples, each a comple
 | `sdk/examples/catalog-tools` | every hook in one place: a menu command with a dialog, the plug-in's own namespace, a metadata provider, an export hook and a publish service |
 | `sdk/examples/batch-metadata` | a small useful tool (`catalog` + `metadataWrite`): *Title / Caption from Template…* fills the title or caption of the selected photos from a template with tokens (`{name}`, `{file}`, `{date}`, `{year}`, `{camera}`, `{n}` with a start number); *Add Keywords…* adds comma-separated keywords. Every write goes through `metadata.setStandard` |
 | `sdk/examples/export-tools` | **export hooks**: a post-process hook that reads each exported file (binary, `host::read_bytes`) and records its CRC-32; an **export destination** "WebDAV Upload" that `PUT`s the files to a server (`host::http_bytes`, basic auth, a dry-run switch) |
-| `sdk/examples/publish-folder` | a **publish service** "Local Gallery": copies each rendered photo into a gallery folder (one writable `fs` root), keeps an `index.json`, replaces on re-publish and deletes on removal |
+| `sdk/examples/publish-folder` | a **publish service** "Local Gallery" (`requires: ["settings", "fsFiles", "folderSettings", "publishBatch"]`): copies each rendered photo (`fs.copy`, any size) into the gallery folder the user chooses on its Settings tab, replaces on re-publish and deletes on removal; told about whole runs, it checks the folder once in `publish.begin` (a run with none chosen fails before anything is sent), passes it to the run's calls in the `context`, and writes its `index.json` once per run in `publish.end`, answering the index's address |
 | `sdk/examples/program-tools` | **programs and adding files** (`requires: ["programs", "libraryAdd"]`): *Send to Converter* writes the selected photos' ids and originals, and the album it was started from, into the run's folder and starts a granted program on that list (`host::program_start`); its **`program.end`** hook reads the program's `result.txt` and adds each result to the library, stacked on its photo and in that album (`host::library_add`), or logs the exit code when the program failed |
 | `sdk/examples/import-tools` | **the import hooks** (`requires: ["beforeImport", "afterImport", "libraryRemove", "settings"]`): *beforeImport* replaces a file with a twin of another extension (the host checks the twin) or skips it, by the rule its settings set; *afterImport* tags each imported photo with its import date in the plug-in's namespace; *Remove from Library…* moves the selection to Recently Deleted with `library.remove` |
 | `sdk/examples/keyword-picker` | **settings, remembered values and a prepare step** (`requires: ["settings"]`): *Apply Keyword…* adds (or, with a switch that is never remembered, removes) one keyword on the selected photos, picked from the keywords in use. Its prepare step offers the keywords used on at least *n* photos (a setting), most used first or A to Z (another), runs at once when only one qualifies and explains when none does |
@@ -1221,7 +1219,7 @@ The manifest fields:
 | `commands` | `[{id, label, menu?, dialog?, prepare?, job?, quickAction?}]`, File ▸ Plug-ins ▸ `name` ▸ `menu` ▸ `label`; dialog fields may say `remember: false`; `quickAction: true` adds a quick settings bar button ([Quick actions](#quick-actions)) |
 | `settings` | `[{key, label, type, …, prepare?}]`, at most 32; needs `requires: ["settings"]` |
 | `hooks` | `{export?: true, metadata?: true, beforeImport?: true, afterImport?: true, job?: true}` (`job`: the handler for queued work, needs `requires: ["jobSpawn"]`, [Queued work](#queued-work-jobspawn)) |
-| `publish` | `{id, name, comments?}`: one publish service; `comments: true` needs `requires: ["publishServices"]` ([Publish services](#publish-services)) |
+| `publish` | `{id, name, comments?, batch?}`: one publish service; `comments: true` needs `requires: ["publishServices"]` ([Publish services](#publish-services)), `batch: true` needs `requires: ["publishBatch"]` ([Whole runs](#whole-runs-publishbatch)) |
 | `exportDestinations` | `[{id, name, dialog?}]`, at most 16 |
 | `metadataFields` | `[{key, label, type, …, readOnly?}]`, at most 32; `type` and its options as for dialog fields |
 
@@ -1237,9 +1235,11 @@ The manifest fields:
 | `metadata` | `photos`: `photo.inspect` JSON | `{suggestions: [{photo, fields?, keywords?}]}` |
 | `beforeImport` | `req.path()`, `req.size()`, `req.source()`; with `importFiles` `req.import_mode()`, `req.attended()`, `req.tmp_dir()`, `req.original()`, `req.previous()` | exactly one of `{}` (import as is), `{"replace": "/abs/path"}` (`replace_with(path, temporary)`), `{"skip": true}`; a failure keeps the file |
 | `afterImport` | `req.imported()` → photos (`photo.inspect` JSON), `req.source()`; `imported_from(photo)` → `ImportOrigin {from, replaced_from, replacement_failed, sidecars, companion}` (`importFiles`) | anything; `message` is shown |
-| `publish.upload` | `item: {path, photo, title, caption, keywords, remoteId?}` | `{remoteId, url?}`; the same `remoteId` comes back on a re-publish and on removal |
-| `publish.delete` | `remoteId` | anything |
+| `publish.upload` | `item: {path, photo, title, caption, keywords, remoteId?}`; with `batch: true` `req.context()` | `{remoteId, url?}`; the same `remoteId` comes back on a re-publish and on removal |
+| `publish.delete` | `remoteId`; with `batch: true` `req.context()` | anything |
 | `publish.comments` | `remoteId` (only with `comments: true`) | `{comments: [{author, text, date?}]}` |
+| `publish.begin` | `req.run_counts()` → `RunCounts {new, update, remove}` (only with `batch: true`, `publishBatch`) | `{}` or `publish_begun(context)` → `{context}`; a failure fails every photo of the run |
+| `publish.end` | `req.run_results()` → `[RunResult {photo, remote_id, removed, error}]`, `req.cancelled()`, `req.truncated()` (the results were cut at 10,000), `req.context()` (only with `batch: true`) | `{}` or `publish_ended(Some(url))` → `{url}`; a failure is a warning, the photos stay published |
 | `program.end` | `req.run()`, `req.program()`, `req.status()` (`exited`, `cancelled`, `failed`), `req.code()` (the exit code, when known), `req.tmp_dir()` (readable during the call) | anything; failures go to the log |
 | `job` | `req.label()`, `req.state()` (`jobSpawn`, [Queued work](#queued-work-jobspawn)) | as a job's: anything (`message` is shown), or `job::continue_with(state)` |
 
@@ -1329,9 +1329,46 @@ publish request also carries:
 and `publish.comments` / `publish.reviewComments` ask the plug-in with `{"hook":
 "publish.comments", remoteId}`, and it answers `{comments: [{author, text, date?}]}`.
 
+### Whole runs (`publishBatch`)
+
+`publish: {id, name, batch: true}` (with `"publishBatch"` in `requires`) tells the service about
+each publish run as a whole, so it can set up once (open a remote album, log in, read an index)
+and tidy up once (write the index, close the album) instead of on every photo:
+
+- `{"hook": "publish.begin", "service", "account", "collection", "counts": {new, update,
+  remove}}` comes once, after the service is opened and before its first photo. `new` photos are
+  sent for the first time, `update` ones again (their `remoteId` is set), `remove` ones are taken
+  off. The reply may give a `context` (any JSON up to 64 KiB, `publish_begun(context)` in the
+  SDK): every `publish.upload`, `publish.delete` and `publish.end` of the run carries it back as
+  `context` (`req.context()`), since each call runs in a fresh instance. A failed
+  `publish.begin` fails every photo of the run with its message, and nothing is sent: no photo
+  is uploaded and none is removed (removals stay queued for the next run).
+- `{"hook": "publish.end", "service", "account", "collection", "context"?, "results": [{photo,
+  remoteId?, removed?, error?}], "cancelled"}` comes once when the run ends, also when the user
+  cancelled it (then `cancelled` is true and `results` lists only the photos it reached) or every
+  photo failed. `results` lists failures, then removals, then publications, at most 10,000
+  (`truncated: true` past that), each error cut at 1 KiB. The reply may give a `url` where the
+  collection can be seen (`publish_ended(Some(url))`), returned as `url` in `publish.run`'s
+  result. A failed `publish.end` is reported in `publish.run`'s `warnings` ("the service couldn't
+  finish the run: …"); the photos it published stay published. `publish.end` follows only a `publish.begin` that succeeded.
+
+Each hook is a call of its own, with its own time budget. The context is the plug-in's own
+data, handed back as it was given: it grants nothing (a folder or host named in it is checked
+against the plug-in's grants on every call like any other) and it is not kept after the run. If
+the app quits or stops in the middle of a run, no `publish.end` comes, so tidy up what an earlier
+run left behind in the next `publish.begin` or `publish.end`. Built-in services and plug-in
+services without `batch` publish as before.
+
+`sdk/examples/publish-folder` uses it: `publish.begin` checks the gallery folder the user chose
+(none chosen fails the run with "Choose the gallery folder…") and puts it in the context, each
+upload copies its render there with `fs.copy` and leaves a note beside it, and `publish.end` folds
+the notes into `index.json` once per run (notes an interrupted run left too) and answers the
+index's address.
+
 The host checks the replies: a `remoteId` is 1–1024 bytes without control characters; at most
 1,000 comments are kept per photo, each text and author cut at 8 KiB, control characters
-dropped, empty ones left out. The network hosts the service talks to are named in the manifest's
+dropped, empty ones left out; a run's `context` is at most 64 KiB of JSON and its `url` 1–2048
+bytes without control characters. The network hosts the service talks to are named in the manifest's
 `network` permission, as for any plug-in.
 
 The app ships no Flickr or SmugMug service of its own: those need an API key registered with

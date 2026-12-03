@@ -600,3 +600,44 @@ fn job_spawn_needs_a_handler_not_a_permission() {
     assert!(e.contains("job handler"), "{e}");
     assert!(needs.is_empty() && q.0.is_empty(), "nothing asked, nothing queued");
 }
+
+/// `publishBatch` asks for no permission of its own: `publish.begin` and `publish.end` are hooks,
+/// so a call they make needs its group like any hook's (with nobody to ask, it fails and says where
+/// to allow it), and the run's `context` grants nothing, even when it names a folder.
+#[test]
+fn publish_run_hooks_need_what_their_calls_need() {
+    use lcc_plugins::publish::{PluginPublisher, PublishProvider, RunCounts};
+    let service = |requests: Value| {
+        json!({
+            "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["publishBatch"],
+            "permissions": requests, "publish": {"id": "s", "name": "S", "batch": true}
+        })
+        .to_string()
+    };
+    let counts = RunCounts { new: 1, update: 0, remove: 0 };
+    // a begin that reads the catalog: refused until the user allows `catalog`
+    let mut m = Manager::in_memory();
+    m.install_bytes(&module(&service(json!({"catalog": true})), r#"{"method":"catalog.stats","params":{}}"#), None, false).unwrap();
+    let mut host = Host::default();
+    let e = PluginPublisher::new(&mut m, ID).unwrap().begin(&mut host, &counts).unwrap_err().to_string();
+    assert!(e.contains("needs `catalog`") && e.contains("allow it in the Plug-in Manager"), "{e}");
+    let e = PluginPublisher::new(&mut m, ID).unwrap().end(&mut host, &[], false).unwrap_err().to_string();
+    assert!(e.contains("needs `catalog`"), "{e}");
+    assert!(host.seen.is_empty(), "checked before the host sees it");
+    m.allow_by_user(ID, &Request::group(Group::Catalog)).unwrap();
+    let mut p = PluginPublisher::new(&mut m, ID).unwrap();
+    assert_eq!(p.begin(&mut host, &counts).unwrap(), None, "a reply without a context");
+    assert_eq!(p.end(&mut host, &[], false).unwrap(), None);
+    assert_eq!(host.seen, vec!["catalog.stats".to_string(), "catalog.stats".to_string()]);
+
+    // a context naming a folder grants nothing
+    let elsewhere = folder("publish-context");
+    std::fs::write(elsewhere.join("index.json"), "{}").unwrap();
+    let read = json!({"method": "fs.readText", "params": {"path": elsewhere.join("index.json").display().to_string()}}).to_string();
+    let mut m = Manager::in_memory();
+    m.install_bytes(&module(&service(json!({})), &read), None, false).unwrap();
+    let ctx = Some(json!({"folder": elsewhere.display().to_string()}));
+    let e = PluginPublisher::new(&mut m, ID).unwrap().with_context(ctx).end(&mut host, &[], true).unwrap_err().to_string();
+    assert!(e.contains("not inside a folder"), "{e}");
+    let _ = std::fs::remove_dir_all(&elsewhere);
+}

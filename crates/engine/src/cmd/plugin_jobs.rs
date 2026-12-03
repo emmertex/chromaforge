@@ -17,7 +17,7 @@
 //! Work a plug-in queues with `job.spawn` ([`spawn`]) runs the same way, on its job handler
 //! (`{"hook": "job", "label", "state"}`): each item gets its row when it is queued (✕ on a
 //! waiting one drops it), and a plug-in's items run one after another on a `plugin-job` thread
-//! of their own. Each reply `{continue: state}` ends a slice: the call goes back to the manager
+//! of their own, holding their catalog writes like a job until the item ends. Each reply `{continue: state}` ends a slice: the call goes back to the manager
 //! before the next one begins, so a hook that arrives meanwhile ([`begin_hook`]) waits for the
 //! slice to end and runs before the next, instead of failing because the plug-in is busy. Hooks
 //! on the session's thread wait at most [`SESSION_HOOK_WAIT`] in all (over one import or
@@ -244,7 +244,9 @@ impl Drop for Served {
 /// Runs one queued item to its end, slice by slice (see the module docs), and reports how it went
 /// for [`take_finished`].
 fn run_queued(library: &str, id: &str, item: Queued) {
-    let Queued { label, plugin_name, mut request, row, activity, mut host } = item;
+    let Queued { label, plugin_name, mut request, row, activity, host } = item;
+    // its catalog writes are held across its slices and applied when the item ends, as a job's are
+    let mut host = Holding::new(host);
     let r = loop {
         if row.cancelled() {
             break Err(lcc_plugins::Error::Cancelled);
@@ -273,7 +275,12 @@ fn run_queued(library: &str, id: &str, item: Queued) {
             Err(e) => break Err(e),
         }
     };
-    let mut ended = report(row.guard.id(), id, &plugin_name, "", &label, &r, None);
+    let Holding { inner: job, held } = host;
+    let settled = settle(held, r.is_ok(), &format!("{label} ({plugin_name})"), |h, l| {
+        job.reachable()?;
+        job.0.ask_within(Relayed::ApplyHeld(plugin_held::handoff(h, l.to_string())), &Value::Null, ANSWER_WAIT)
+    });
+    let mut ended = report(row.guard.id(), id, &plugin_name, "", &label, &r, settled);
     ended["command"] = Value::Null;
     ended["spawned"] = json!(true);
     // the row goes before the report, so whoever reads the report sees the row gone
@@ -411,8 +418,6 @@ impl JobHost {
 }
 
 const NO_WRITES: &str = "writes to the catalog other than metadata.setStandard and library.add aren't available in a job yet";
-/// A command's job holds these two ([`Holding`] wraps its host); queued work doesn't, yet.
-const NOT_QUEUED: &str = "not available in queued work (job.spawn) yet: a command's job can make it";
 
 impl HostApi for JobHost {
     fn catalog(&mut self, method: &str, params: &Value) -> Result<Value, String> {
@@ -420,10 +425,10 @@ impl HostApi for JobHost {
         self.0.ask_within(Relayed::Catalog(method.to_string()), params, ANSWER_WAIT)
     }
     fn set_metadata(&mut self, _: &Value) -> Result<Value, String> {
-        Err(format!("metadata.setStandard: {NOT_QUEUED}"))
+        Err(format!("metadata.setStandard: {NO_WRITES}"))
     }
     fn library_add(&mut self, _: &Value) -> Result<Value, String> {
-        Err(format!("library.add: {NOT_QUEUED}"))
+        Err(format!("library.add: {NO_WRITES}"))
     }
     fn library_remove(&mut self, _: &Value) -> Result<Value, String> {
         Err(format!("library.remove: {NO_WRITES}"))
@@ -774,127 +779,6 @@ mod tests {
         }
     }
 
-    /// Plug-in `id` whose command `go` queues `spawns` items of work (`job.spawn {label: "Spin"}`)
-    /// and whose job handler answers `job_reply` to each slice; its `afterImport` hook answers
-    /// `{seen: true}`. Which request it got is read from the hook name's first letter.
-    fn spawner_module(id: &str, spawns: usize, job_reply: &str) -> Vec<u8> {
-        spawner_module_with(id, spawns, None, job_reply)
-    }
-
-    /// [`spawner_module`] whose job handler first sends `job_call` (it may read the catalog).
-    fn spawner_module_with(id: &str, spawns: usize, job_call: Option<&str>, job_reply: &str) -> Vec<u8> {
-        let manifest = format!(
-            r#"{{"id":"{id}","name":"Spawn Test","version":"1.0.0","requires":["jobSpawn","afterImport"],"permissions":{{"catalog":true}},"commands":[{{"id":"go","label":"Go"}}],"hooks":{{"job":true,"afterImport":true}}}}"#
-        );
-        let job_call = job_call.unwrap_or("");
-        let in_job =
-            if job_call.is_empty() { String::new() } else { format!("(drop (call $call (i32.const 12288) (i32.const {})))", job_call.len()) };
-        let spawn = r#"{"method":"job.spawn","params":{"label":"Spin","state":{"n":1}}}"#;
-        let (seen, ok) = (r#"{"ok":{"seen":true}}"#, r#"{"ok":{"message":"queued"}}"#);
-        let esc = |s: &str| s.replace('"', "\\\"");
-        let reply = |at: usize, r: &str| format!("(i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const {at}))", r.len());
-        let calls = format!("(drop (call $call (i32.const 8192) (i32.const {})))", spawn.len()).repeat(spawns);
-        let src = format!(
-            r#"(module (import "host" "call" (func $call (param i32 i32) (result i32))) (memory (export "memory") 2)
-  (data (i32.const 16) "{m}") (data (i32.const 4096) "{j}") (data (i32.const 5120) "{seen}") (data (i32.const 6144) "{ok}") (data (i32.const 8192) "{spawn}") (data (i32.const 12288) "{jc}")
-  (func (export "lcc_abi_version") (result i32) (i32.const 1))
-  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
-  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
-  (func (export "lcc_handle") (param $ptr i32) (param $len i32) (result i64)
-    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 9))) (i32.const 106)) (then {in_job} (return {rj})))
-    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 9))) (i32.const 97)) (then (return {rs})))
-    {calls} {ro}))"#,
-            m = esc(&manifest),
-            j = esc(job_reply),
-            seen = esc(seen),
-            ok = esc(ok),
-            spawn = esc(spawn),
-            jc = esc(job_call),
-            ml = manifest.len(),
-            rj = reply(4096, job_reply),
-            rs = reply(5120, seen),
-            ro = reply(6144, ok),
-        );
-        wat::parse_str(&src).unwrap()
-    }
-
-    /// Work queued with `job.spawn` runs on a worker with a row of its own, slice after slice, and
-    /// an `afterImport` hook arriving meanwhile waits for the slice to end and runs, instead of
-    /// failing because the plug-in is busy; ✕ stops it.
-    #[test]
-    fn queued_work_runs_in_slices_and_hooks_get_in_between() {
-        let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _turn = turn();
-        install(&spawner_module("test.spawnspin", 1, r#"{"ok":{"continue":1}}"#));
-        let mut s = Session::with_demo();
-        let r = s.execute("plugin.run", &json!({"plugin": "test.spawnspin", "command": "go"})).unwrap();
-        assert_eq!(r["message"], "queued", "{r}");
-        let row = within("the queued work's row", || {
-            let list = s.execute("activity.list", &json!({})).unwrap();
-            list["tasks"].as_array()?.iter().find(|t| t["label"] == "Spin (Spawn Test)").cloned()
-        });
-        assert_eq!(row["cancellable"], true, "{row}");
-        let photo = s.catalog.photos().next().map(|p| p.id.0).unwrap();
-        crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|h| h.set(true));
-        for _ in 0..20 {
-            let told = crate::cmd::plugins::after_import(&mut s, &[photo], &[]);
-            let mine = told.iter().find(|v| v["plugin"] == "test.spawnspin");
-            assert_eq!(mine.map(|v| &v["ok"]["seen"]), Some(&json!(true)), "the hook waited for the slice and ran: {told:?}");
-        }
-        crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|h| h.set(false));
-        assert!(s.activity.list().iter().any(|t| t.id == row["id"]), "the work goes on");
-        s.execute("activity.cancel", &json!({"id": row["id"]})).unwrap();
-        let ended = within("the stopped work", || take_finished(&mut s).into_iter().find(|v| v["job"] == row["id"]));
-        assert_eq!((ended["cancelled"].as_bool(), ended["spawned"].as_bool()), (Some(true), Some(true)), "{ended}");
-        assert_eq!(ended["label"], "Spin", "{ended}");
-        within("its worker gone", || (!running()).then_some(()));
-    }
-
-    /// A plug-in's queued items run one after another, each reporting how it ended.
-    #[test]
-    fn queued_items_run_in_turn() {
-        let _turn = turn();
-        install(&spawner_module("test.spawnturn", 3, r#"{"ok":{"message":"Spun"}}"#));
-        let mut s = Session::with_demo();
-        s.execute("plugin.run", &json!({"plugin": "test.spawnturn", "command": "go"})).unwrap();
-        let mut ended = Vec::new();
-        within("three items", || {
-            ended.extend(take_finished(&mut s).into_iter().filter(|v| v["plugin"] == "test.spawnturn"));
-            (ended.len() == 3).then_some(())
-        });
-        assert!(ended.iter().all(|v| v["ok"]["message"] == "Spun" && v["spawned"] == true), "{ended:?}");
-        let ids: Vec<u64> = ended.iter().filter_map(|v| v["job"].as_u64()).collect();
-        assert!(ids.windows(2).all(|w| w[0] < w[1]), "in the order they were queued: {ids:?}");
-        // the plug-in takes calls again
-        let r = s.execute("plugin.run", &json!({"plugin": "test.spawnturn", "command": "go"})).unwrap();
-        assert_eq!(r["message"], "queued");
-        within("the next three", || {
-            ended.extend(take_finished(&mut s).into_iter().filter(|v| v["plugin"] == "test.spawnturn"));
-            (ended.len() == 6).then_some(())
-        });
-    }
-
-    /// Queued work whose slice reads the catalog in a session nobody answers for (headless): the
-    /// read fails at once instead of waiting for an answer that never comes, the item ends, and
-    /// the plug-in takes calls again.
-    #[test]
-    fn queued_work_reading_the_catalog_unanswered_fails_at_once_and_frees_its_plugin() {
-        let _turn = turn();
-        // (nobody answers here: a test before this one, under the same turn, may have)
-        super::super::plugin_programs::forget_answered();
-        let bytes = spawner_module_with("test.spawnread", 1, Some(r#"{"method":"catalog.query","params":{}}"#), r#"{"ok":{"message":"Read"}}"#);
-        let read = lcc_plugins::Permissions { catalog: true, ..Default::default() };
-        manager().get_or_insert_with(Manager::in_memory).install_bytes_by_user(&bytes, Some(read), false).unwrap();
-        let mut s = Session::with_demo();
-        for round in 0..2 {
-            let r = s.execute("plugin.run", &json!({"plugin": "test.spawnread", "command": "go"})).unwrap();
-            assert_eq!(r["message"], "queued", "round {round}: the plug-in takes calls: {r}");
-            let ended = within("the item's end", || take_finished(&mut s).into_iter().find(|v| v["plugin"] == "test.spawnread"));
-            assert_eq!(ended["ok"]["message"], "Read", "{ended}");
-        }
-        within("its worker gone", || (!running()).then_some(()));
-    }
-
     /// Installs the job module `bytes` with the catalog and metadata writes granted.
     fn install_writing(bytes: &[u8]) {
         let grant = lcc_plugins::Permissions { catalog: true, metadata_write: true, library_add: true, ..Default::default() };
@@ -1137,6 +1021,150 @@ mod tests {
         assert_eq!(s.catalog.photos().count(), before);
         assert_eq!(s.undo_mark() - mark, 1, "{r}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Plug-in `id` whose command `go` queues `spawns` items of work (`job.spawn {label: "Spin"}`)
+    /// and whose job handler answers `job_reply` to each slice; its `afterImport` hook answers
+    /// `{seen: true}`. Which request it got is read from the hook name's first letter.
+    fn spawner_module(id: &str, spawns: usize, job_reply: &str) -> Vec<u8> {
+        spawner_module_with(id, spawns, None, job_reply)
+    }
+
+    /// [`spawner_module`] whose job handler first sends `job_call` (it may read the catalog).
+    fn spawner_module_with(id: &str, spawns: usize, job_call: Option<&str>, job_reply: &str) -> Vec<u8> {
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"Spawn Test","version":"1.0.0","requires":["jobSpawn","afterImport"],"permissions":{{"catalog":true,"metadataWrite":true}},"commands":[{{"id":"go","label":"Go"}}],"hooks":{{"job":true,"afterImport":true}}}}"#
+        );
+        let job_call = job_call.unwrap_or("");
+        let in_job =
+            if job_call.is_empty() { String::new() } else { format!("(drop (call $call (i32.const 12288) (i32.const {})))", job_call.len()) };
+        let spawn = r#"{"method":"job.spawn","params":{"label":"Spin","state":{"n":1}}}"#;
+        let (seen, ok) = (r#"{"ok":{"seen":true}}"#, r#"{"ok":{"message":"queued"}}"#);
+        let esc = |s: &str| s.replace('"', "\\\"");
+        let reply = |at: usize, r: &str| format!("(i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const {at}))", r.len());
+        let calls = format!("(drop (call $call (i32.const 8192) (i32.const {})))", spawn.len()).repeat(spawns);
+        let src = format!(
+            r#"(module (import "host" "call" (func $call (param i32 i32) (result i32))) (memory (export "memory") 2)
+  (data (i32.const 16) "{m}") (data (i32.const 4096) "{j}") (data (i32.const 5120) "{seen}") (data (i32.const 6144) "{ok}") (data (i32.const 8192) "{spawn}") (data (i32.const 12288) "{jc}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
+  (func (export "lcc_handle") (param $ptr i32) (param $len i32) (result i64)
+    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 9))) (i32.const 106)) (then {in_job} (return {rj})))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 9))) (i32.const 97)) (then (return {rs})))
+    {calls} {ro}))"#,
+            m = esc(&manifest),
+            j = esc(job_reply),
+            seen = esc(seen),
+            ok = esc(ok),
+            spawn = esc(spawn),
+            jc = esc(job_call),
+            ml = manifest.len(),
+            rj = reply(4096, job_reply),
+            rs = reply(5120, seen),
+            ro = reply(6144, ok),
+        );
+        wat::parse_str(&src).unwrap()
+    }
+
+    /// Work queued with `job.spawn` runs on a worker with a row of its own, slice after slice, and
+    /// an `afterImport` hook arriving meanwhile waits for the slice to end and runs, instead of
+    /// failing because the plug-in is busy; ✕ stops it.
+    #[test]
+    fn queued_work_runs_in_slices_and_hooks_get_in_between() {
+        let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        install(&spawner_module("test.spawnspin", 1, r#"{"ok":{"continue":1}}"#));
+        let mut s = Session::with_demo();
+        let r = s.execute("plugin.run", &json!({"plugin": "test.spawnspin", "command": "go"})).unwrap();
+        assert_eq!(r["message"], "queued", "{r}");
+        let row = within("the queued work's row", || {
+            let list = s.execute("activity.list", &json!({})).unwrap();
+            list["tasks"].as_array()?.iter().find(|t| t["label"] == "Spin (Spawn Test)").cloned()
+        });
+        assert_eq!(row["cancellable"], true, "{row}");
+        let photo = s.catalog.photos().next().map(|p| p.id.0).unwrap();
+        crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|h| h.set(true));
+        for _ in 0..20 {
+            let told = crate::cmd::plugins::after_import(&mut s, &[photo], &[]);
+            let mine = told.iter().find(|v| v["plugin"] == "test.spawnspin");
+            assert_eq!(mine.map(|v| &v["ok"]["seen"]), Some(&json!(true)), "the hook waited for the slice and ran: {told:?}");
+        }
+        crate::cmd::plugins::TEST_IMPORT_HOOKS.with(|h| h.set(false));
+        assert!(s.activity.list().iter().any(|t| t.id == row["id"]), "the work goes on");
+        s.execute("activity.cancel", &json!({"id": row["id"]})).unwrap();
+        let ended = within("the stopped work", || take_finished(&mut s).into_iter().find(|v| v["job"] == row["id"]));
+        assert_eq!((ended["cancelled"].as_bool(), ended["spawned"].as_bool()), (Some(true), Some(true)), "{ended}");
+        assert_eq!(ended["label"], "Spin", "{ended}");
+        within("its worker gone", || (!running()).then_some(()));
+    }
+
+    /// A plug-in's queued items run one after another, each reporting how it ended.
+    #[test]
+    fn queued_items_run_in_turn() {
+        let _turn = turn();
+        install(&spawner_module("test.spawnturn", 3, r#"{"ok":{"message":"Spun"}}"#));
+        let mut s = Session::with_demo();
+        s.execute("plugin.run", &json!({"plugin": "test.spawnturn", "command": "go"})).unwrap();
+        let mut ended = Vec::new();
+        within("three items", || {
+            ended.extend(take_finished(&mut s).into_iter().filter(|v| v["plugin"] == "test.spawnturn"));
+            (ended.len() == 3).then_some(())
+        });
+        assert!(ended.iter().all(|v| v["ok"]["message"] == "Spun" && v["spawned"] == true), "{ended:?}");
+        let ids: Vec<u64> = ended.iter().filter_map(|v| v["job"].as_u64()).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "in the order they were queued: {ids:?}");
+        // the plug-in takes calls again
+        let r = s.execute("plugin.run", &json!({"plugin": "test.spawnturn", "command": "go"})).unwrap();
+        assert_eq!(r["message"], "queued");
+        within("the next three", || {
+            ended.extend(take_finished(&mut s).into_iter().filter(|v| v["plugin"] == "test.spawnturn"));
+            (ended.len() == 6).then_some(())
+        });
+    }
+
+    /// Queued work whose slice reads the catalog in a session nobody answers for (headless): the
+    /// read fails at once instead of waiting for an answer that never comes, the item ends, and
+    /// the plug-in takes calls again.
+    #[test]
+    fn queued_work_reading_the_catalog_unanswered_fails_at_once_and_frees_its_plugin() {
+        let _turn = turn();
+        // (a test before this one may have answered: this process answers nobody now)
+        super::super::plugin_programs::forget_answered();
+        let bytes = spawner_module_with("test.spawnread", 1, Some(r#"{"method":"catalog.query","params":{}}"#), r#"{"ok":{"message":"Read"}}"#);
+        let read = lcc_plugins::Permissions { catalog: true, ..Default::default() };
+        manager().get_or_insert_with(Manager::in_memory).install_bytes_by_user(&bytes, Some(read), false).unwrap();
+        let mut s = Session::with_demo();
+        for round in 0..2 {
+            let r = s.execute("plugin.run", &json!({"plugin": "test.spawnread", "command": "go"})).unwrap();
+            assert_eq!(r["message"], "queued", "round {round}: the plug-in takes calls: {r}");
+            let ended = within("the item's end", || take_finished(&mut s).into_iter().find(|v| v["plugin"] == "test.spawnread"));
+            assert_eq!(ended["ok"]["message"], "Read", "{ended}");
+        }
+        within("its worker gone", || (!running()).then_some(()));
+    }
+
+    /// Queued work holds its catalog writes like a job, and they are applied when the item ends.
+    #[test]
+    fn queued_work_holds_its_writes_until_the_item_ends() {
+        let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned().first().map(|p| p.0).unwrap();
+        install_writing(&spawner_module_with("test.spawnhold", 1, Some(&set_title(id, "Queued")), r#"{"ok":{"message":"Held"}}"#));
+        // the session answers the item's reads (its held write reads the photo first)
+        super::super::plugin_programs::answer_requests(&mut s);
+        s.execute("plugin.run", &json!({"plugin": "test.spawnhold", "command": "go"})).unwrap();
+        let ended = within("the item's end", || {
+            super::super::plugin_programs::answer_requests(&mut s);
+            take_finished(&mut s).into_iter().find(|v| v["plugin"] == "test.spawnhold")
+        });
+        assert_eq!(ended["ok"]["message"], "Held", "{ended}");
+        assert_eq!(ended["held"]["applied"], 1, "{ended}");
+        assert_eq!(title_of(&mut s, id), "Queued", "applied when the item ended");
+        assert_eq!(s.undo.last().map(|u| u.label.as_str()), Some("Spin (Spawn Test)"));
+        within("its worker gone", || (!running()).then_some(()));
+        super::super::plugin_programs::forget_answered();
     }
 
     /// A host that breaks on a catalog read.

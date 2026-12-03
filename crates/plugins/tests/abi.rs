@@ -612,6 +612,49 @@ fn commands_and_prepare_steps_get_their_source() {
     assert!(host.0[2].get("source").is_none(), "no source given, none sent: {}", host.0[2]);
 }
 
+/// A batch publish service hears `publish.begin` with the run's counts (and no context yet), and
+/// every upload, delete and end of the run carries the context; `publish.end` gets the results
+/// and whether the run was cancelled. A service without `batch` is never asked either.
+#[test]
+fn publish_runs_carry_counts_results_and_context() {
+    use lcc_plugins::publish::{PluginPublisher, PublishItem, PublishProvider, RunCounts, RunResult};
+    let manifest = r#"{"id":"test.plugin","name":"Test","version":"1.0.0","requires":["publishBatch"],"permissions":{"catalog":true},"publish":{"id":"svc","name":"Svc","batch":true}}"#;
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&request_echo(manifest), Some(all()), false).unwrap();
+    let mut host = Seen::default();
+    let mut p = PluginPublisher::new(&mut m, "test.plugin").unwrap();
+    assert!(p.has_batch());
+    // the echo answers {message}: no context
+    assert_eq!(p.begin(&mut host, &RunCounts { new: 2, update: 1, remove: 0 }).unwrap(), None);
+    assert_eq!(host.0[0]["hook"], "publish.begin");
+    assert_eq!(host.0[0]["counts"], json!({"new": 2, "update": 1, "remove": 0}));
+    assert!(host.0[0].get("context").is_none());
+
+    let ctx = json!({"album": "a1"});
+    let mut p = p.with_context(Some(ctx.clone()));
+    let item = PublishItem { path: "/tmp/x.jpg".into(), photo: "1".into(), ..Default::default() };
+    assert!(p.upload(&mut host, &item).is_err(), "{{message}} is no remote id");
+    let _ = p.delete(&mut host, "r1");
+    let results = [RunResult { photo: "1".into(), error: Some("offline".into()), ..Default::default() }];
+    assert_eq!(p.end(&mut host, &results, true).unwrap(), None);
+    let hooks: Vec<&str> = host.0.iter().map(|r| r["hook"].as_str().unwrap_or_default()).collect();
+    assert_eq!(hooks, ["publish.begin", "publish.upload", "publish.delete", "publish.end"]);
+    assert!(host.0[1..].iter().all(|r| r["context"] == ctx), "every call of the run carries the context");
+    assert_eq!(host.0[3]["results"], json!([{"photo": "1", "error": "offline"}]));
+    assert_eq!(host.0[3]["cancelled"], true);
+
+    // without `batch`, runs are not told
+    let plain = manifest.replace(r#","batch":true"#, "").replace(r#""requires":["publishBatch"],"#, "");
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&request_echo(&plain), Some(all()), false).unwrap();
+    let mut host = Seen::default();
+    let mut p = PluginPublisher::new(&mut m, "test.plugin").unwrap();
+    assert!(!p.has_batch());
+    assert_eq!(p.begin(&mut host, &RunCounts::default()).unwrap(), None);
+    assert_eq!(p.end(&mut host, &[], false).unwrap(), None);
+    assert!(host.0.is_empty(), "{:?}", host.0);
+}
+
 const LOOKS: &str = r#"{"id":"test.plugin","name":"Test","version":"1.0.0","requires":["pixels","crop"],"permissions":{"pixels":true,"crop":true},"commands":[{"id":"go","label":"Go"}]}"#;
 
 /// The app's side of `photo.pixels` and `develop.setCrop`: what reached it.

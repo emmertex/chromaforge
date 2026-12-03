@@ -214,6 +214,7 @@
   "Tagged {n} photos from the tracklog": "{n} photos marquées depuis le tracé",
   "Target: {name}": "Cible : {name}",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Les paramètres cochés de la photo active sont copiés vers {n} autre(s) photo(s) sélectionnée(s)",
+  "The collection is at {url}": "La collection se trouve à {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "La version installée était signée par {old}, mais ce fichier est signé par {new}. Ne l’installez que si vous faites confiance à sa provenance.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "La version installée était signée par {old}, mais ce fichier n’est pas signé. Ne l’installez que si vous faites confiance à sa provenance.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "La superposition à l’écran se configure dans {settings} → {notifications}.",

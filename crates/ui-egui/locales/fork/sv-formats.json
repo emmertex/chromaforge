@@ -242,6 +242,7 @@
   "Target: {name}": "Mål: {name}",
   "The area is larger than {name} takes at full resolution: it will be softer than the rest of the photo ({}%).": "Området är större än {name} tar emot i full upplösning: det blir mjukare än resten av fotot ({} %).",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "De markerade inställningarna för det aktiva fotot kopieras till övriga valda foton: {n}",
+  "The collection is at {url}": "Samlingen finns på {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "Den installerade versionen signerades av {old}, men den här filen är signerad av {new}. Installera den bara om du litar på varifrån den kommer.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "Den installerade versionen signerades av {old}, men den här filen är inte signerad. Installera den bara om du litar på varifrån den kommer.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "Skärmvisningen ställs in i {settings} → {notifications}.",

@@ -214,6 +214,7 @@
   "Tagged {n} photos from the tracklog": "Позначено фото за треком: {n}",
   "Target: {name}": "Ціль: {name}",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Позначені налаштування активного фото копіюються на інші вибрані фото: {n}",
+  "The collection is at {url}": "Колекція розташована за адресою {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "Встановлену версію було підписано ключем {old}, а цей файл підписано ключем {new}. Встановлюйте його, лише якщо довіряєте його джерелу.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "Встановлену версію було підписано ключем {old}, а цей файл не підписано. Встановлюйте його, лише якщо довіряєте його джерелу.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "Екранна підказка налаштовується в розділі {settings} → {notifications}.",

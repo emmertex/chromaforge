@@ -238,6 +238,7 @@
   "Target: {name}": "Kohde: {name}",
   "The area is larger than {name} takes at full resolution: it will be softer than the rest of the photo ({}%).": "Alue on suurempi kuin {name} ottaa täydellä tarkkuudella: se on pehmeämpi kuin muu kuva ({} %).",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Aktiivisen kuvan valitut asetukset kopioidaan muihin valittuihin kuviin ({n})",
+  "The collection is at {url}": "Kokoelma on osoitteessa {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "Asennetun version allekirjoitti {old}, mutta tämän tiedoston on allekirjoittanut {new}. Asenna se vain, jos luotat sen alkuperään.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "Asennetun version allekirjoitti {old}, mutta tätä tiedostoa ei ole allekirjoitettu. Asenna se vain, jos luotat sen alkuperään.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "Näytöllä näkyvä ilmoitus määritetään kohdassa {settings} → {notifications}.",

@@ -32,10 +32,9 @@
 //! | `print.printers`, `print.info`, `print.send`, `print.status` | `print`; the printer on the local network or a `network` host; `send`'s file readable; an untrusted `ipps://` certificate trusted by the app or the user | [`HostApi::print_send`], [`crate::print`] |
 //! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled` | a job only | [`JobReporter`] |
 //!
-//! In a job, `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` are
-//! refused (its host holds `metadata.setStandard` and `library.add` until the job ends), and once
-//! the job is cancelled every call but `job.cancelled` fails with "cancelled". `job.spawn` works in
-//! any call but a prepare step, a job's included.
+//! In a job, `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` are refused (its host holds
+//! `metadata.setStandard` and `library.add` until the job ends), and once the job is cancelled every call but
+//! `job.cancelled` fails with "cancelled". `job.spawn` works in any call but a prepare step, a job's included.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};

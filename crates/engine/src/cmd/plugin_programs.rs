@@ -52,6 +52,12 @@ pub fn answer_requests(s: &mut Session) {
     answer_pending(s);
 }
 
+/// Tests: back to a process nobody answers for, as before the first [`answer_requests`].
+#[cfg(test)]
+pub(super) fn forget_answered() {
+    ANSWERED.store(false, Ordering::Relaxed);
+}
+
 /// Answers the requests waiting now from `s`, without telling calls that the session answers
 /// them from now on (a hook on the session's thread waiting for its plug-in: see
 /// [`lcc_plugins::HostApi::waiting`]).
@@ -74,13 +80,6 @@ pub(super) fn answer_pending(s: &mut Session) {
 /// Whether something answers relayed requests in this process ([`answer_requests`] has run).
 pub(super) fn answered() -> bool {
     ANSWERED.load(Ordering::Relaxed)
-}
-
-/// Forgets that a session answers the relayed requests (tests: another test's
-/// [`answer_requests`] set it for the whole process).
-#[cfg(test)]
-pub(super) fn forget_answered() {
-    ANSWERED.store(false, Ordering::Relaxed);
 }
 
 /// Whether a `program.end` hook is running (the app then looks for its requests often).

@@ -2,11 +2,14 @@
 //! (commands and the publish hook), `plugins.json` and the per-plug-in store files are errors,
 //! never a panic or a hang.
 
-use lcc_plugins::publish::{PluginPublisher, PublishItem, PublishProvider};
+use lcc_plugins::publish::{PluginPublisher, PublishItem, PublishProvider, RunCounts, RunResult};
 use lcc_plugins::{Limits, Manager, Manifest, NamespaceStore, NoHost, Permissions, Plugin};
 use serde_json::json;
 
 const MANIFEST: &str = r#"{"id":"test.plugin","name":"Test","version":"1.0.0","permissions":{"catalog":true},"commands":[{"id":"go","label":"Go"}],"publish":{"id":"svc","name":"Svc"}}"#;
+
+const BATCH_MANIFEST: &str =
+    r#"{"id":"test.batch","name":"Batch","version":"1.0.0","requires":["publishBatch"],"publish":{"id":"svc","name":"Svc","batch":true}}"#;
 
 /// A module whose manifest is `manifest` and whose `lcc_handle` returns `reply`.
 fn module(manifest: &str, reply: &str) -> Vec<u8> {
@@ -307,7 +310,11 @@ fn hostile_requires_and_versions_are_errors() {
 /// Replies of a plug-in's command and publish hooks (the plug-in is untrusted code).
 #[test]
 fn hostile_replies_never_panic() {
-    let seeds = [r#"{"remoteId":"r1","url":"https://x/1"}"#, r#"{"result":{"photos":["1","2"],"metadata":[{"photo":"1","title":"t"}]}}"#];
+    let seeds = [
+        r#"{"remoteId":"r1","url":"https://x/1"}"#,
+        r#"{"context":{"a":[1,2]},"url":"u"}"#,
+        r#"{"result":{"photos":["1","2"],"metadata":[{"photo":"1","title":"t"}]}}"#,
+    ];
     lcc_fuzzkit::run_json("plugins.reply", &seeds, 150, |reply| {
         let mut m = Manager::in_memory();
         m.set_limits(limits());
@@ -321,6 +328,17 @@ fn hostile_replies_never_panic() {
             let item = PublishItem { path: "/tmp/x.jpg".into(), photo: "1".into(), ..Default::default() };
             let _ = p.upload(&mut NoHost, &item);
             let _ = p.delete(&mut NoHost, "r1");
+        }
+        // a service told about whole runs: its begin and end replies are as untrusted
+        let mut m = Manager::in_memory();
+        m.set_limits(limits());
+        if m.install_bytes_by_user(&module(BATCH_MANIFEST, reply), Some(grant()), false).is_ok()
+            && m.set_enabled("test.batch", true).is_ok()
+            && let Ok(mut p) = PluginPublisher::new(&mut m, "test.batch")
+        {
+            let _ = p.begin(&mut NoHost, &RunCounts { new: usize::MAX, update: 0, remove: 3 });
+            let results = [RunResult { photo: "1".into(), error: Some("x\u{0}".repeat(5000)), ..Default::default() }];
+            let _ = p.end(&mut NoHost, &results, true);
         }
     });
 }

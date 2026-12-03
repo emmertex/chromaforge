@@ -236,6 +236,10 @@ history/snapshots remain source data, and smart collections import current membe
 database is read-only; the app owns subsequent edits. See `docs/lightroom-catalog-import.md`.
 
 ## Log
+- 2026-12-02: plug-in publish services are told when a publish run begins and ends: they set up and tidy up
+  once, pass a context to the run's calls, and may answer the collection's address; a service that can't start
+  fails the run before anything is sent (`publishBatch`; #1775, gap 19 narrows; LRC-SHELL-PLUGINS and
+  LRC-LIB-PUBLISH stay 🟡, the numbers are unchanged).
 - 2026-12-02: plug-ins transfer files over HTTP (streamed uploads and forms, downloads saved whole, binary answers,
   headers, timeouts) and reach servers whose certificates the user trusts, use SFTP with host keys the user trusts, and
   print ready-made PDFs and JPEGs on network printers (`httpFiles`, `sftp`, `print`; #1774, gap 19 narrows;

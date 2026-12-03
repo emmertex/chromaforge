@@ -221,6 +221,7 @@
   "Tagged {n} photos from the tracklog": "{n} fotos etiquetadas desde el registro de ruta",
   "Target: {name}": "Destino: {name}",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Los ajustes marcados de la foto activa se copian a {n} foto(s) seleccionada(s) más",
+  "The collection is at {url}": "La colección está en {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "La versión instalada estaba firmada por {old}, pero este archivo está firmado por {new}. Instálalo solo si confías en su procedencia.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "La versión instalada estaba firmada por {old}, pero este archivo no está firmado. Instálalo solo si confías en su procedencia.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "La superposición en pantalla se configura en {settings} → {notifications}.",

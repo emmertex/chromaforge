@@ -237,6 +237,7 @@
   "Target: {name}": "Tujuan: {name}",
   "The area is larger than {name} takes at full resolution: it will be softer than the rest of the photo ({}%).": "Area lebih besar dari yang diterima {name} pada resolusi penuh: hasilnya akan lebih lembut dari bagian foto lainnya ({}%).",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Pengaturan yang dicentang dari foto aktif disalin ke {n} foto lain yang dipilih",
+  "The collection is at {url}": "Koleksi ada di {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "Versi yang terinstal ditandatangani oleh {old}, tetapi file ini ditandatangani oleh {new}. Instal hanya jika Anda memercayai asalnya.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "Versi yang terinstal ditandatangani oleh {old}, tetapi file ini tidak ditandatangani. Instal hanya jika Anda memercayai asalnya.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "Overlay di layar diatur di {settings} → {notifications}.",

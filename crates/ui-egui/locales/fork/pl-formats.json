@@ -227,6 +227,7 @@
   "Target: {name}": "Cel: {name}",
   "The XMP sidecars of {n} photos couldn't be written (is their folder offline?). {app} keeps trying.": "Nie udało się zapisać plików pomocniczych XMP niektórych zdjęć (czy ich folder jest niedostępny?). Liczba zdjęć: {n}. {app} ponawia próby.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Zaznaczone ustawienia aktywnego zdjęcia zostaną skopiowane do innych zaznaczonych zdjęć (liczba: {n})",
+  "The collection is at {url}": "Kolekcja jest pod adresem {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "Zainstalowana wersja była podpisana kluczem {old}, a ten plik jest podpisany kluczem {new}. Instaluj go tylko wtedy, gdy ufasz jego źródłu.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "Zainstalowana wersja była podpisana kluczem {old}, a ten plik nie jest podpisany. Instaluj go tylko wtedy, gdy ufasz jego źródłu.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "Nakładkę na ekranie ustawia się w {settings} → {notifications}.",

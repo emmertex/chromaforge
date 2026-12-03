@@ -179,7 +179,7 @@ impl<H: HostApi> HostApi for Holding<H> {
         self.inner.start_program(run)
     }
 
-    // the rest is no catalog write: as the job's own host does it
+    // everything else is the job's own host's, as without the hold
 
     fn library_import(&mut self, params: &Value) -> Result<Value, String> {
         self.inner.library_import(params)

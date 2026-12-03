@@ -227,6 +227,7 @@
   "Target: {name}": "Cíl: {name}",
   "The XMP sidecars of {n} photos couldn't be written (is their folder offline?). {app} keeps trying.": "Přidružené soubory XMP se nepodařilo zapsat u tolika fotografií: {n} (není jejich složka offline?). Aplikace {app} to zkouší dál.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Zaškrtnutá nastavení aktivní fotky se zkopírují na další vybrané fotky: {n}",
+  "The collection is at {url}": "Kolekce je na adrese {url}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "Nainstalovaná verze byla podepsána klíčem {old}, ale tento soubor je podepsán klíčem {new}. Instalujte ho, jen pokud důvěřujete jeho původu.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "Nainstalovaná verze byla podepsána klíčem {old}, ale tento soubor podepsán není. Instalujte ho, jen pokud důvěřujete jeho původu.",
   "The on-screen overlay is set up in {settings} ▸ {notifications}.": "Zobrazení na obrazovce se nastavuje v {settings} → {notifications}.",
