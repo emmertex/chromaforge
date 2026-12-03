@@ -386,9 +386,10 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
     if (pu(F_HSL) != 0u) {
         let n = 128u;
         let x = rem_euclid(h / TAU, 1.0);
-        let f = clamp(x, 0.0, 0.999999) * f32(n - 1u);
+        // (as `HslK::at`: the last cell is held flat, `min(.., n - 2)`, not interpolated towards the pinned end)
+        let f = min(clamp(x, 0.0, 0.999999) * f32(n - 1u), f32(n - 2u));
         let i0 = u32(f);
-        let i1 = min(i0 + 1u, n - 1u);
+        let i1 = i0 + 1u;
         let t = f - f32(i0);
         let dh = mix(pf(F_HSL_LUT + i0), pf(F_HSL_LUT + i1), t);
         let ds = mix(pf(F_HSL_LUT + n + i0), pf(F_HSL_LUT + n + i1), t);

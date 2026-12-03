@@ -72,6 +72,41 @@ fn a_gpu_render_carries_the_warnings_of_the_cpu_render() {
     assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
 }
 
+/// HSL curves read their last table cell flat on the CPU (`HslK::at`: `min(x * 127, 126)`) and used to interpolate it
+/// towards the pinned end on the GPU: up to 5-10 levels in the hue sliver just below the red end when a curve point sits
+/// near 1.0. A sweep of every hue at full width shows it.
+#[test]
+fn hsl_curves_agree_across_the_whole_hue_circle() {
+    if !gpu() {
+        return;
+    }
+    let hue_sweep = Arc::new(Rgb32f::from_fn(1440, 16, |x, _| {
+        let h = x as f32 / 1440.0 * 6.0;
+        let (i, f) = (h.floor() as i32, h - h.floor());
+        let (v, s) = (0.6f32, 0.8f32);
+        let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+        let c = match i % 6 {
+            0 => [v, t, p],
+            1 => [q, v, p],
+            2 => [p, v, t],
+            3 => [p, q, v],
+            4 => [t, p, v],
+            _ => [v, p, q],
+        };
+        c.map(|u| u * u)
+    }));
+    for (name, curve) in [("sat", 0), ("hue", 1), ("lum", 2)] {
+        let mut s = DevelopSettings::default();
+        let points = vec![Point::new(0.97, 1.0)];
+        match curve {
+            0 => s.hsl_curves.sat = points,
+            1 => s.hsl_curves.hue = points,
+            _ => s.hsl_curves.lum = points,
+        }
+        check(&format!("hsl {name} curve at 0.97"), &hue_sweep, &SourceInfo::default(), &s, &RenderRequest::fit(1440, 16));
+    }
+}
+
 #[test]
 fn camera_tone_and_relative_wb() {
     if !gpu() {
