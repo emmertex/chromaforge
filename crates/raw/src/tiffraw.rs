@@ -845,7 +845,7 @@ mod lossy_tests {
 
     /// Through the uncompressed decode (not only the pure rule): a strip claiming over 256 MiB that holds more than a
     /// sixty-fourth but under a quarter of it is refused before its samples are allocated. 16384 × 8200 16-bit samples
-    /// are 256 MiB + 6.4 MiB; 8 MiB is over a sixty-fourth (4.2 MiB) and under a quarter (64.1 MiB).
+    /// are 268,697,600 bytes (256 MiB + 256 KiB); 8 MiB is over a sixty-fourth (4 MiB) and under a quarter (64 MiB).
     #[test]
     fn a_big_uncompressed_strip_that_is_mostly_missing_is_refused() {
         let (data, info) = one_strip(16384, 8200, 16, 8 << 20);
