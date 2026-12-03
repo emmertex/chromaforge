@@ -5,8 +5,10 @@
 //! and every later photo rendered on the CPU. Now the failed render is redone on the CPU (as
 //! before), the device is marked lost ([`lose`]), and after a short pause ([`backoff`]) the next
 //! render creates a new device and goes on using it. Each step is told in plain words
-//! ([`events`]); after [`MAX_RECOVERIES`] failed recoveries the GPU stays off until the app is
-//! started again.
+//! ([`events`]); after [`MAX_RECOVERIES`] failed recoveries, or that many losses within [`STABLE_FOR`] of
+//! one another, the GPU stays off until the app is started again. A replacement that then ran for
+//! [`STABLE_FOR`] is forgiven (the count of recoveries starts again at the next loss): five hiccups a day
+//! apart over a week of uptime are not a broken card.
 //!
 //! Buffers and cached stages made on a replaced device are never used on its successor: each device
 //! has its own generation number ([`crate::ctx::Gpu::generation`]).
@@ -16,8 +18,12 @@ use std::time::{Duration, Instant};
 
 use crate::ctx::Gpu;
 
-/// The most times a lost device is replaced in one session.
+/// The most times a lost device is replaced in one run of losses (see [`STABLE_FOR`]).
 pub const MAX_RECOVERIES: u32 = 5;
+
+/// How long a replacement must have been in use for the losses before it to be forgiven: a card that fails again
+/// within this long of its replacement keeps counting towards [`MAX_RECOVERIES`], one that has worked for it does not.
+pub const STABLE_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// What the render device is now.
 enum State {
@@ -32,8 +38,10 @@ struct Slot {
     state: State,
     /// The device failed and is to be replaced (the GPU is not used meanwhile).
     lost: Option<Lost>,
-    /// Devices created after a loss so far.
+    /// Devices created after a loss in the current run of losses (forgiven after [`STABLE_FOR`]: see [`forgiven`]).
     recoveries: u32,
+    /// When the latest replacement took over.
+    recovered_at: Option<Instant>,
 }
 
 struct Lost {
@@ -44,7 +52,7 @@ struct Lost {
     attempts: u32,
 }
 
-static SLOT: Mutex<Slot> = Mutex::new(Slot { state: State::NotTried, lost: None, recoveries: 0 });
+static SLOT: Mutex<Slot> = Mutex::new(Slot { state: State::NotTried, lost: None, recoveries: 0, recovered_at: None });
 /// One thread creates a device at a time (the others render on the CPU meanwhile, or wait for the first one).
 static CREATING: Mutex<()> = Mutex::new(());
 
@@ -173,6 +181,8 @@ pub(crate) fn swap(made: Result<Gpu, String>) {
             let mut s = slot();
             s.state = State::Ready(Arc::new(g));
             s.lost = None;
+            // (a card chosen on purpose is a fresh start, not a recovery)
+            (s.recoveries, s.recovered_at) = (0, None);
         }
         Err(why) => {
             log::warn!("gpu: the chosen graphics card can't render ({why}); the one in use stays");
@@ -187,6 +197,7 @@ fn replace(made: Result<Gpu, String>) {
     match made {
         Ok(g) => {
             s.state = State::Ready(Arc::new(g));
+            s.recovered_at = Some(Instant::now());
             if let Some(l) = s.lost.take() {
                 s.recoveries += 1;
                 drop(s);
@@ -206,6 +217,16 @@ fn replace(made: Result<Gpu, String>) {
                 event(EventKind::GaveUp, given_up_text());
             }
         }
+    }
+}
+
+/// `recoveries` as the next loss counts them: none when the latest replacement (`recovered_at`) has been in use for
+/// [`STABLE_FOR`] by `now`, else as they were. Without it the count of successful replacements only grew, and the
+/// sixth loss of a week-long session left the GPU off for good, however far apart they were.
+fn forgiven(recoveries: u32, recovered_at: Option<Instant>, now: Instant) -> u32 {
+    match recovered_at {
+        Some(at) if now.saturating_duration_since(at) >= STABLE_FOR => 0,
+        _ => recoveries,
     }
 }
 
@@ -231,6 +252,7 @@ pub(crate) fn lose(generation: u64, reason: &str) {
     if s.lost.is_some() {
         return;
     }
+    s.recoveries = forgiven(s.recoveries, s.recovered_at, Instant::now());
     s.lost = Some(Lost { reason: reason.to_string(), at: Instant::now(), attempts: 0 });
     *LAST_LOSS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason.to_string());
     let left = MAX_RECOVERIES.saturating_sub(s.recoveries);
@@ -318,6 +340,35 @@ mod tests {
         assert_eq!(backoff(0), Duration::from_secs(3));
         assert_eq!(backoff(1), Duration::from_secs(6));
         assert_eq!(backoff(100), Duration::from_secs(3 << 6));
+    }
+
+    /// Losses far apart are not a run of failures: a replacement that held for `STABLE_FOR` is forgiven, one that
+    /// failed again sooner still counts, and the count never forgives by itself (no replacement yet: nothing to forgive).
+    #[test]
+    fn a_replacement_that_held_is_forgiven_at_the_next_loss() {
+        let now = Instant::now();
+        let before = |d: Duration| now.checked_sub(d).expect("an instant that far back");
+        assert_eq!(forgiven(4, Some(before(STABLE_FOR)), now), 0, "held for exactly STABLE_FOR");
+        assert_eq!(forgiven(4, Some(before(STABLE_FOR + Duration::from_secs(1))), now), 0);
+        assert_eq!(forgiven(4, Some(before(STABLE_FOR - Duration::from_millis(1))), now), 4, "a moment short of it");
+        assert_eq!(forgiven(4, Some(now), now), 4, "failed again at once");
+        assert_eq!(forgiven(4, None, now), 4, "no replacement has run");
+        assert_eq!(forgiven(0, Some(before(STABLE_FOR)), now), 0);
+        // five quick losses are still the end of it, one stable stretch in between starts the count again
+        // (`held[i]`: how long the replacement before loss `i` had been in use when it failed; the first loss has none)
+        let run = |held: &[Duration]| {
+            let mut n = 0u32;
+            for (i, gap) in held.iter().enumerate() {
+                let since = (i > 0).then(|| before(*gap));
+                n = forgiven(n, since, now);
+                n += 1; // the loss and its replacement
+            }
+            n
+        };
+        let quick = Duration::from_secs(5);
+        assert_eq!(run(&[quick; 5]), 5, "five losses within moments of each other: the cap");
+        assert_eq!(run(&[quick, quick, quick, quick, STABLE_FOR]), 1, "a stable stretch before the fifth: the count had started again");
+        assert_eq!(run(&[quick, quick, STABLE_FOR, quick, quick]), 3, "and the quick ones after it count from there");
     }
 
     #[test]
