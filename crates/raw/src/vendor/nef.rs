@@ -1857,7 +1857,20 @@ pub(crate) mod tests {
     }
 
     fn coolpix_file_with_preview(model: &str, pattern: [u8; 4], w: usize, h: usize, strip_px: &[u16], preview_px: &[u16]) -> Vec<u8> {
-        let mut bytes = coolpix_file(model, pattern, w, h, strip_px);
+        coolpix_file_with_preview_tweaked(model, pattern, w, h, strip_px, preview_px, &|_, _| {})
+    }
+
+    /// [`coolpix_file_with_preview`] with `tweak` applied to IFD0 and the raw SubIFD (in that order) before they are written.
+    fn coolpix_file_with_preview_tweaked(
+        model: &str,
+        pattern: [u8; 4],
+        w: usize,
+        h: usize,
+        strip_px: &[u16],
+        preview_px: &[u16],
+        tweak: &dyn Fn(&mut IfdBuilder, &mut IfdBuilder),
+    ) -> Vec<u8> {
+        let mut bytes = coolpix_file_tweaked(model, pattern, w, h, strip_px, &[0, 2, 0, 0], tweak);
         let mut rgb = Vec::new();
         for y in 0..h {
             for x in 0..w {
@@ -1893,6 +1906,19 @@ pub(crate) mod tests {
     }
 
     fn coolpix_file_version(model: &str, pattern: [u8; 4], w: usize, h: usize, strip_px: &[u16], version: &[u8]) -> Vec<u8> {
+        coolpix_file_tweaked(model, pattern, w, h, strip_px, version, &|_, _| {})
+    }
+
+    /// [`coolpix_file_version`] with `tweak` applied to IFD0 and the raw SubIFD (in that order) before they are written.
+    fn coolpix_file_tweaked(
+        model: &str,
+        pattern: [u8; 4],
+        w: usize,
+        h: usize,
+        strip_px: &[u16],
+        version: &[u8],
+        tweak: &dyn Fn(&mut IfdBuilder, &mut IfdBuilder),
+    ) -> Vec<u8> {
         let mut packed = Vec::new();
         for pair in strip_px.chunks(2) {
             let v = (pair[0] as u32) << 12 | pair.get(1).copied().unwrap_or(0) as u32;
@@ -1919,6 +1945,7 @@ pub(crate) mod tests {
         let mut exif = IfdBuilder::new();
         exif.set(t::MAKER_NOTE, Value::Undefined(maker));
         ifd0.set_child(t::EXIF_IFD, exif);
+        tweak(&mut ifd0, &mut raw);
         ifd0.add_sub_ifd(raw);
         TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
     }
@@ -2184,6 +2211,36 @@ pub(crate) mod tests {
         let shifted: Vec<u16> = (0..w * h).map(|i| image[((i / w + h / 4) % h) * w + (i % w + w / 4) % w]).collect();
         let mismatch = coolpix_file_with_preview("E8400", [2, 1, 1, 0], w, h, &stored, &shifted);
         assert!(crate::decode(&mismatch).unwrap().data == RawData::U16(stored));
+    }
+
+    /// The field de-interlacing is for an upright frame (orientation 1 in IFD0 as well as in the raw SubIFD) of an
+    /// uncompressed strip; each of those guards, with the unguarded control in the same file.
+    #[test]
+    fn field_interlacing_needs_an_upright_uncompressed_frame() {
+        let (w, h) = (160usize, 256usize);
+        let image = smooth_scene(w, h);
+        let stored = two_fields(&image, w, h, true);
+        let data = |bytes: &[u8]| crate::decode(bytes).unwrap().data;
+        // control: nothing tweaked, the fields are interleaved
+        let plain = coolpix_file_with_preview_tweaked("E8400", [2, 1, 1, 0], w, h, &stored, &image, &|_, _| {});
+        assert!(data(&plain) == RawData::U16(image.clone()));
+        // IFD0 says the frame is rotated (the raw SubIFD says upright): rows stay as stored
+        for code in [2u16, 3, 6, 8] {
+            let rotated = coolpix_file_with_preview_tweaked("E8400", [2, 1, 1, 0], w, h, &stored, &image, &|ifd0, _| {
+                ifd0.set(t::ORIENTATION, Value::Short(vec![code]));
+            });
+            assert!(data(&rotated) == RawData::U16(stored.clone()), "IFD0 orientation {code}");
+        }
+        let upright = coolpix_file_with_preview_tweaked("E8400", [2, 1, 1, 0], w, h, &stored, &image, &|ifd0, _| {
+            ifd0.set(t::ORIENTATION, Value::Short(vec![1]));
+        });
+        assert!(data(&upright) == RawData::U16(image.clone()), "IFD0 orientation 1 is upright");
+        // the same samples as a table-less "compressed" LSB-packed strip of the same size: not the measured dialect
+        let lsb = coolpix_file_with_preview_tweaked("E8400", [2, 1, 1, 0], w, h, &stored, &image, &|_, raw| {
+            raw.set(t::COMPRESSION, Value::Short(vec![t::compression::NIKON]));
+            raw.set_image(ImageData::Strips { rows_per_strip: h as u32, strips: vec![pack_lsb(&stored, 12, w * 12 / 8, w)] });
+        });
+        assert!(data(&lsb) == RawData::U16(stored), "compression 34713 is left as stored");
     }
 
     /// A small raw strip of `[Y0 Y1 Cb Cr]` groups, rows of `3 * w` bytes, LSB-first 12-bit.
