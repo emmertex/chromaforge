@@ -1119,6 +1119,36 @@ pub(crate) mod tests {
         assert!(matches!(&e, RawError::Corrupt(m) if m.contains("difference category")), "{e:?}");
     }
 
+    /// Offset of the `index`th symbol of the first DHT of a [`fixture_subsampled`] stream (marker 2, length 2, class/id 1,
+    /// counts 16).
+    fn fixture_symbol_at(enc: &[u8], index: usize) -> usize {
+        enc.windows(2).position(|w| w == [0xff, 0xc4]).unwrap() + 2 + 2 + 1 + 16 + index
+    }
+
+    /// The edge of the valid categories: 16 (a difference of 32768, no extra bits) decodes on the interleaved and the
+    /// subsampled path; the table symbol 17 is the first one refused on both. The table's symbol 16 is the 17th.
+    #[test]
+    fn category_16_is_a_difference_and_17_is_the_first_error() {
+        // interleaved (Scan::decode): 48 differences of 32768 are category 16; the first sample is 32768 + 32768 mod 2^16
+        let ok = fixture_subsampled(4, 4, 0x11, &[32768; 48]);
+        let frame = decode(&ok, 48).unwrap();
+        assert_eq!((frame.data[0], frame.data[3]), (0, 32768), "category 16 adds 32768 and reads no extra bits");
+        let mut over = ok.clone();
+        let at = fixture_symbol_at(&over, 16);
+        assert_eq!(over[at], 16);
+        over[at] = 17;
+        let e = decode(&over, 48).unwrap_err();
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("difference category")), "17: {e:?}");
+        // subsampled (decode_subsampled): the same two streams in 4:2:0 (a 2 x 2 grid of MCUs of six differences)
+        let ok = fixture_subsampled(4, 4, 0x22, &[32768; 24]);
+        assert!(decode_subsampled(&ok, 24, Prediction::Geometric).is_ok(), "category 16 decodes");
+        let mut over = ok.clone();
+        let at = fixture_symbol_at(&over, 16);
+        over[at] = 17;
+        let Err(e) = decode_subsampled(&over, 24, Prediction::Geometric) else { panic!("17 decoded") };
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("difference category")), "17: {e:?}");
+    }
+
     /// A second SOF3 replaces the first frame header: its components are not added to the first one's (the frame
     /// came back with more than the four components the module allows).
     #[test]
