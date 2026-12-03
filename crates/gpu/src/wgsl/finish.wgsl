@@ -380,15 +380,16 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
         c *= max(1.0 + ds, 0.0);
         l += dl * chroma_w * sqrt(max(l, 0.05));
     }
-    // `HslK` (the HSL curves): the hue picks the place on each LUT — hue[128], sat[128], lum[128]
-    // in that order (HSL_WORDS in `lcc_pipeline::colorops`) — and the mixer's own scales apply the
+    // `HslK` (the HSL curves): the hue picks the place on each LUT — hue[HSL_N], sat[HSL_N], lum[HSL_N]
+    // in that order (HSL_WORDS in `lcc_pipeline::colorops`; `HSL_N` is its `HSL_LUT_N`, injected) — and the mixer's own scales apply the
     // deltas, fading hue and luminance towards neutrals as the mixer does
     if (pu(F_HSL) != 0u) {
-        let n = 128u;
+        let n = HSL_N;
         let x = rem_euclid(h / TAU, 1.0);
-        let f = clamp(x, 0.0, 0.999999) * f32(n - 1u);
+        // (as `HslK::at`: the last cell is held flat, `min(.., n - 2)`, not interpolated towards the pinned end)
+        let f = min(clamp(x, 0.0, 0.999999) * f32(n - 1u), f32(n - 2u));
         let i0 = u32(f);
-        let i1 = min(i0 + 1u, n - 1u);
+        let i1 = i0 + 1u;
         let t = f - f32(i0);
         let dh = mix(pf(F_HSL_LUT + i0), pf(F_HSL_LUT + i1), t);
         let ds = mix(pf(F_HSL_LUT + n + i0), pf(F_HSL_LUT + n + i1), t);
@@ -1371,6 +1372,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     e = vec3<f32>(out_encode(e.x), out_encode(e.y), out_encode(e.z));
     var dither8 = 0.5;
+    // (a deep render's 8-bit companion is `DeepImage::to_rgba8` on the CPU: rounded, not dithered; the host passes DITHER
+    // as 0 for a deep render, so the kernel holds no copy of that rule)
     if (pu(F_DITHER) != 0u) {
         let ox = u32(max(floor(pf(F_VIG_VIEW)), 0.0));
         let oy = u32(max(floor(pf(F_VIG_VIEW + 1u)), 0.0));

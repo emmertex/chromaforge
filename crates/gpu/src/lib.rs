@@ -608,7 +608,10 @@ pub fn last_loss() -> Option<String> {
     }
 }
 
-/// Lost devices replaced so far in this session.
+/// Lost devices replaced in the current run of losses: after five of them,
+/// or that many failed attempts, the GPU stays off until the app is started again. A replacement that then worked for ten
+/// minutes is forgiven when the next device fails, and the count starts again there, so five hiccups a day apart over a
+/// week are not "five restarts"; until that next loss this still shows the previous run's count.
 pub fn recoveries() -> u32 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -697,7 +700,7 @@ pub fn unavailable_reason() -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Some(r) = slot::lost_reason() {
-            return Some(if slot::recoveries() >= slot::MAX_RECOVERIES {
+            return Some(if slot::stopped_for_good() {
                 format!("stopped after a GPU failure: {r}")
             } else {
                 format!("paused after a GPU failure, restarting the graphics card: {r}")
@@ -754,6 +757,9 @@ pub enum Fault {
     /// Every buffer the render asks for finds the device out of memory, on the first attempt
     /// only: the retry with the device to itself succeeds.
     OutOfMemory,
+    /// The device raises an error outside the render's error scopes while the render runs (what the uncaptured-error
+    /// handler sees on another thread): the render itself finds nothing wrong, and its picture is not to be trusted.
+    DeviceError,
 }
 
 thread_local! {
@@ -1691,6 +1697,7 @@ fn try_render_inner(
             e.adopt_generation(gpu.generation);
         }
         let mut fault = take_fault();
+        let injected_error = fault == Some(Fault::DeviceError);
         // A simulated failure stops GPU use on this thread only (see `BROKEN_HERE`).
         let simulated = fault.is_some();
         let stop = |reason: &str| if simulated { mark_broken_here(reason) } else { mark_broken(gpu.generation, reason) };
@@ -1766,7 +1773,7 @@ fn try_render_inner(
                             }
                             format!("{what}: {}", f.reason)
                         }
-                        ctx::FailKind::Limit | ctx::FailKind::Blank | ctx::FailKind::Busy => format!("{what}: {}", f.reason),
+                        ctx::FailKind::Limit | ctx::FailKind::Blank | ctx::FailKind::Busy | ctx::FailKind::Caller => format!("{what}: {}", f.reason),
                     };
                     log::warn!("gpu: rendering on the CPU instead: {reason}");
                     if render::profiling() {
@@ -1774,15 +1781,14 @@ fn try_render_inner(
                     }
                     reason
                 }
-                // a device error on another thread or a lost device during the render
-                (Ok(Some(_)), None) if lost().is_some() => {
-                    format!("device failure during the render: {}", unavailable_reason().unwrap_or_default())
-                }
-                (Ok(Some(r)), None) => {
-                    budget.succeeded();
-                    count_render(on_helper);
-                    return Ok(r);
-                }
+                // a render that came back with a picture: accepted unless its device failed meanwhile
+                (Ok(Some(r)), None) => match settle(device_failure_of(&gpu, injected_error), budget, need) {
+                    Ok(()) => {
+                        count_render(on_helper);
+                        return Ok(r);
+                    }
+                    Err(why) => why,
+                },
                 // every path of `render::render` that gives up records a failure first; should one
                 // not, the CPU renders it rather than nothing
                 (Ok(None), None) => "GPU render: no image came back".to_string(),
@@ -1798,6 +1804,30 @@ fn try_render_inner(
         let _ = (src, info, s, req, stages, fit, texels);
         Err(Fallback::NotTried)
     }
+}
+
+/// What this render's own device says went wrong with it that no error scope of the render saw: an error it raised
+/// outside them (on another thread) or its loss. The device's own record, not the editing slot's state
+/// ([`unavailable_reason`] describes that): a second card's error cannot discard this card's render, and this
+/// card's error is never missed because the other one is fine. `injected`: [`Fault::DeviceError`].
+#[cfg(not(target_arch = "wasm32"))]
+fn device_failure_of(gpu: &ctx::Gpu, injected: bool) -> Option<String> {
+    if injected {
+        return Some("a simulated device error".into());
+    }
+    (gpu.is_lost() || gpu.has_device_error()).then(|| gpu.device_error().unwrap_or_else(|| "the device is lost".into()))
+}
+
+/// A render came back with a picture: when its device failed meanwhile it is redone on the CPU (the reason, `Err`);
+/// otherwise it earns the budget what it held (`need`) and the turn a success for the card's measured speed.
+#[cfg(not(target_arch = "wasm32"))]
+fn settle(device_failure: Option<String>, budget: &budget::Budget, need: u64) -> Result<(), String> {
+    if let Some(why) = device_failure {
+        return Err(format!("device failure during the render: {why}"));
+    }
+    budget.succeeded(need);
+    gate::note_success();
+    Ok(())
 }
 
 /// Tests: parse and validate a WGSL module with naga, as wgpu does before it hands a shader to the driver. Needs no
@@ -1825,6 +1855,37 @@ mod tests {
         assert_eq!(super::validate_wgsl("ok", ok), Ok(()));
         let twice = format!("fn f() -> f32 {{ return 2.0; }}\n{ok}");
         assert!(super::validate_wgsl("twice", &twice).is_err());
+    }
+
+    /// What a render that came back with a picture earns: nothing, and the CPU redoes it, when its device failed
+    /// meanwhile; otherwise the budget grows by what the render held (a render that held less than half the budget says
+    /// nothing, see `Budget::succeeded`) and the turn counts as work done for the card's measured speed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_render_is_accepted_only_when_its_device_did_not_fail() {
+        use super::{budget::Budget, gate, settle};
+        const GIB: u64 = 1 << 30;
+        let halved = || {
+            let b = Budget::new(4 * GIB);
+            b.out_of_memory(); // 2 GiB now, ceiling 4 GiB
+            b
+        };
+        let before = gate::successes();
+        // the device failed: the render is redone, nothing is earned
+        let b = halved();
+        let limit = b.snapshot().2;
+        let why = settle(Some("Buffer is destroyed".into()), &b, limit).expect_err("a failed device's render is not accepted");
+        assert!(why.contains("device failure") && why.contains("Buffer is destroyed"), "{why}");
+        assert_eq!(b.snapshot().2, limit, "the budget did not grow");
+        assert_eq!(gate::successes(), before, "no success was counted");
+        // it succeeded and held at least half the budget: the budget grows by a sixteenth of the ceiling, once
+        assert_eq!(settle(None, &b, limit / 2), Ok(()));
+        assert_eq!(b.snapshot().2, limit + 4 * GIB / 16, "the render's real size reached the budget");
+        assert_eq!(gate::successes(), before + 1, "one success counted");
+        // ... and a render that held nothing (a `0` passed in place of its size) does not
+        let b = halved();
+        assert_eq!(settle(None, &b, 0), Ok(()));
+        assert_eq!(b.snapshot().2, 2 * GIB, "a render that held next to nothing says nothing about the budget");
     }
 
     // Given a request the kernel can't draw (16-bit or SDR float, a soft proof, Visualize HDR),

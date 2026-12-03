@@ -51,6 +51,62 @@ fn gpu() -> bool {
     ok
 }
 
+/// Lens Blur without a depth model works from the subject and says so: the warning is the render's on the GPU as on
+/// the CPU (the GPU's list was always empty, so an export on a GPU machine never carried it).
+#[test]
+fn a_gpu_render_carries_the_warnings_of_the_cpu_render() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 240, 160);
+    let mut s = DevelopSettings::default();
+    s.lens_blur.enabled = true;
+    s.lens_blur.amount = 100.0;
+    let (info, req) = (SourceInfo::default(), RenderRequest::fit(240, 160));
+    let cpu = render(&src, &info, &s, &req);
+    let g = lcc_gpu::render(&src, &info, &s, &req, None).unwrap_or_else(|| panic!("gpu render ({:?})", lcc_gpu::last_fallback()));
+    assert!(cpu.warnings.iter().any(|w| w == lcc_pipeline::lens_blur::NO_MODEL_WARNING), "{:?}", cpu.warnings);
+    assert_eq!(g.warnings, cpu.warnings);
+    // and without Lens Blur there is nothing to say
+    let plain = lcc_gpu::render(&src, &info, &DevelopSettings::default(), &req, None).unwrap();
+    assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
+}
+
+/// HSL curves read their last table cell flat on the CPU (`HslK::at`: `min(x * 127, 126)`) and used to interpolate it
+/// towards the pinned end on the GPU: up to 5-10 levels in the hue sliver just below the red end when a curve point sits
+/// near 1.0. A sweep of every hue at full width shows it.
+#[test]
+fn hsl_curves_agree_across_the_whole_hue_circle() {
+    if !gpu() {
+        return;
+    }
+    let hue_sweep = Arc::new(Rgb32f::from_fn(1440, 16, |x, _| {
+        let h = x as f32 / 1440.0 * 6.0;
+        let (i, f) = (h.floor() as i32, h - h.floor());
+        let (v, s) = (0.6f32, 0.8f32);
+        let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+        let c = match i % 6 {
+            0 => [v, t, p],
+            1 => [q, v, p],
+            2 => [p, v, t],
+            3 => [p, q, v],
+            4 => [t, p, v],
+            _ => [v, p, q],
+        };
+        c.map(|u| u * u)
+    }));
+    for (name, curve) in [("sat", 0), ("hue", 1), ("lum", 2)] {
+        let mut s = DevelopSettings::default();
+        let points = vec![Point::new(0.97, 1.0)];
+        match curve {
+            0 => s.hsl_curves.sat = points,
+            1 => s.hsl_curves.hue = points,
+            _ => s.hsl_curves.lum = points,
+        }
+        check(&format!("hsl {name} curve at 0.97"), &hue_sweep, &SourceInfo::default(), &s, &RenderRequest::fit(1440, 16));
+    }
+}
+
 #[test]
 fn camera_tone_and_relative_wb() {
     if !gpu() {
@@ -348,8 +404,11 @@ fn diff(a: &Rgba8, b: &Rgba8) -> (f64, u8, f64) {
 }
 
 fn check(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> (f64, u8) {
-    let cpu = render(src, info, s, req).image;
+    let cpu_render = render(src, info, s, req);
+    let cpu = cpu_render.image;
     let gpu = lcc_gpu::render(src, info, s, req, None).unwrap_or_else(|| panic!("gpu render ({:?})", lcc_gpu::last_fallback()));
+    // (what a render says besides its picture is the CPU's too: the GPU's list was always empty)
+    assert_eq!(gpu.warnings, cpu_render.warnings, "{name}: the render's warnings");
     let (mean, max, over) = diff(&cpu, &gpu.image);
     eprintln!("{name:<28} {}x{}  mean {mean:.4}  max {max}  >1: {:.4}%", cpu.width, cpu.height, over * 100.0);
     assert!(mean < mean_lsb() && max <= max_lsb(), "{name}: mean {mean:.4} LSB, max {max} LSB");
@@ -2051,6 +2110,38 @@ fn hdr_renders_match() {
     check_hdr("hdr camera tone", &src, &SourceInfo { raw: true, camera_tone: Some(curve), ..Default::default() }, &s, 320, 240);
     // an HDR request of an SDR edit: the float render clipped at SDR white, as on the CPU
     check_hdr("hdr request, SDR edit", &src, &raw, &DevelopSettings { light: s.light, ..Default::default() }, 320, 240);
+}
+
+/// The 8-bit image that comes with a deep render (`Rendered::image`, and the histogram made of it) is the float samples
+/// rounded to 8 bits on the CPU (`DeepImage::to_rgba8`); the GPU dithered it (a Bayer offset on a quarter of a smooth
+/// gradient's pixels), using up half of `hdr_renders_match`'s mean allowance.
+#[test]
+fn the_8_bit_image_of_an_hdr_render_is_rounded_not_dithered_on_both() {
+    if !gpu() {
+        return;
+    }
+    let ramp = Arc::new(Rgb32f::from_fn(1024, 16, |x, _| [0.02 + 0.5 * x as f32 / 1024.0; 3]));
+    let mut s = DevelopSettings::default();
+    s.hdr.enabled = true;
+    let mut compared = 0;
+    for depth in [lcc_pipeline::OutputDepth::F32Hdr, lcc_pipeline::OutputDepth::U16] {
+        let req = RenderRequest { depth, ..RenderRequest::fit(1024, 16) };
+        let cpu = render(&ramp, &SourceInfo::default(), &s, &req).image;
+        let gpu = lcc_gpu::try_render(&ramp, &SourceInfo::default(), &s, &req, None);
+        if depth == lcc_pipeline::OutputDepth::U16 {
+            // (16-bit renders are the CPU's: the GPU declines them, which is no failure of this test)
+            assert!(matches!(gpu, Err(lcc_gpu::Fallback::NotTried)), "16-bit renders are not the GPU's: {:?}", gpu.map(|_| ()));
+            continue;
+        }
+        // the HDR render must come from the GPU while the device is available: a declined render would otherwise pass
+        // this test with nothing compared
+        let gpu = gpu.unwrap_or_else(|f| panic!("{depth:?}: the GPU renders HDR requests: {f:?}"));
+        compared += 1;
+        let differing = cpu.data.iter().zip(&gpu.image.data).map(|(p, q)| (0..3).filter(|&c| p[c] != q[c]).count()).sum::<usize>();
+        let share = differing as f64 / (cpu.data.len() * 3) as f64;
+        assert!(share < 0.01, "{depth:?}: {:.1}% of the 8-bit samples differ (the dither moves about a quarter of them)", share * 100.0);
+    }
+    assert!(compared >= 1, "no HDR render was compared");
 }
 
 /// HDR render time, CPU vs GPU (`cargo test -p lcc-gpu --test equivalence hdr_render_time -- --ignored --nocapture`).

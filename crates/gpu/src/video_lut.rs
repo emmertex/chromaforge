@@ -88,8 +88,7 @@ impl LutTarget {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(10)) })
+        crate::ctx::poll_device(device, wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(10)) })
             .map_err(|e| format!("GPU readback: {e}"))?;
         rx.recv_timeout(std::time::Duration::from_secs(10)).map_err(|e| format!("GPU readback: {e}"))?.map_err(|e| format!("GPU readback: {e}"))?;
         let data = slice.get_mapped_range().map_err(|e| format!("GPU readback: {e:?}"))?;
@@ -193,6 +192,12 @@ impl VideoLut {
         if [img.width, img.height] != target.size || img.data.len() != w.saturating_mul(h) {
             return Err(format!("video frame of {}×{} for a {w}×{h} target", img.width, img.height));
         }
+        // (a frame whose dispatch is past the device's limit fails this frame, not the device)
+        crate::ctx::check_groups(
+            &device.limits(),
+            "video_lut",
+            &[[u32::try_from(w.div_ceil(16)).unwrap_or(u32::MAX), u32::try_from(h.div_ceil(16)).unwrap_or(u32::MAX), 1]],
+        )?;
         let scopes = Scopes::push(device);
         if self.lut_key != Some(lut_key) {
             let table: Vec<[f32; 4]> = lut.table().iter().map(|c| [c[0], c[1], c[2], 1.0]).collect();
@@ -232,13 +237,15 @@ impl VideoLut {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("video_lut"), timestamp_writes: None });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16) as u32, h.div_ceil(16) as u32, 1);
+            pass.dispatch_workgroups(u32::try_from(w.div_ceil(16)).unwrap_or(u32::MAX), u32::try_from(h.div_ceil(16)).unwrap_or(u32::MAX), 1);
         }
         queue.submit([enc.finish()]);
         let r = scopes.pop();
         if r.is_err() {
-            // the upload may not have happened: upload the table again next time
+            // the upload may not have happened: upload the table again next time (and the frame buffer made under the
+            // scope: kept, an invalid one failed every later frame of its size until a larger one arrived)
             self.lut_key = None;
+            self.src = None;
         }
         r
     }
@@ -308,6 +315,8 @@ mod tests {
         img.data[0] = [f32::NAN, 2.0, -1.0];
         img.data[1] = [1.0, 1.0, 1.0];
         img.data[2] = [0.0, 0.0, 0.0];
+        // +inf is black on the CPU (not finite: 0), where the kernel clamped it to white
+        img.data[3] = [f32::INFINITY, 0.5, f32::NEG_INFINITY];
         let cpu = lut.apply(&img, Quality::Full);
         let mut g = VideoLut::new(&device).unwrap();
         let target = LutTarget::new(&device, img.width, img.height).unwrap();

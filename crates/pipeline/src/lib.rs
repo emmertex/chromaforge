@@ -1189,6 +1189,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     let plan = plan(src_img, info, s, req);
     let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, nr_key, .. } = plan;
     let s = &*plan.settings;
+    // (what the plan alone says about the render: the GPU renderer reports the same ones, `plan_warnings`)
     let mut warnings = plan_warnings(&plan);
 
     let shared = match (&src, cache) {

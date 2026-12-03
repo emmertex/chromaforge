@@ -17,6 +17,11 @@ use lcc_raster::{Histogram, Plane, Rgb32f, Rgba8};
 use crate::ctx::{Buf, FailKind, Gpu, fail, groups1, groups2};
 use crate::params::{Present, finish_block};
 
+// Smooth Skin's member mask is two 32-bit words and the kernel stops at 64 faces (`o >= 64u`): a larger settings limit would
+// make the card drop faces 65 and up (the CPU keeps them) without a word.
+const _: () =
+    assert!(lcc_develop::MAX_SKIN_FACES == 64, "the GPU's skin kernel holds 64 faces: widen the member mask and `skin.wgsl` with the limit");
+
 /// Device-resident stages of one view, kept next to the CPU [`lcc_pipeline::StageCache`]
 /// (as its extension). Holds the last two output sizes, like the CPU cache.
 #[derive(Default)]
@@ -247,8 +252,11 @@ impl<'a> Cx<'a> {
     pub fn run(&mut self, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
         let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
         self.gpu.run(enc, name, p, bufs, groups);
+        if crate::ctx::failed() {
+            return; // refused (over the device's limit, or the render had failed): nothing was recorded to flush
+        }
         // every kernel runs 256 invocations per workgroup
-        self.pending += groups.iter().map(|g| *g as u64).product::<u64>() * 256;
+        self.pending = self.pending.saturating_add(groups.iter().fold(1u64, |n, g| n.saturating_mul(u64::from(*g))).saturating_mul(256));
         if self.pending >= FLUSH_INVOCATIONS {
             self.flush();
         }
@@ -906,6 +914,10 @@ pub fn render(
     let mut fp = FinishParams::new(s, &plan.frame, info, w, h, plan.px_per_long, prep.air, req.space);
     // soft proofing as the CPU's `finish` sets it up (an output-device table never gets here: see `render`)
     fp.proof = req.proof.map(|pr| pr.params(req.space));
+    // (a deep render's 8-bit companion is rounded, not dithered: `DeepImage::to_rgba8`; the kernel dithers whenever told to)
+    if deep {
+        fp.dither = false;
+    }
     // (a deep render is in the output space, as on the CPU: `finish::finish_deep`)
     if let Some(d) = req.display.as_ref().filter(|_| !deep) {
         fp.for_display(d, req.proof);
@@ -938,8 +950,14 @@ pub fn render(
     // the histogram's words follow the image (one readback for both)
     let out = cx.zeroed(n + HIST_WORDS + if deep { 3 * n } else { 0 });
     if fault == Some(crate::Fault::Validation) {
-        // a dispatch the device rejects (too many workgroups)
-        cx.run("box_h", &[0; 5], &[Some(&aux), Some(&out)], [gpu.device.limits().max_compute_workgroups_per_dimension + 1, 1, 1]);
+        // a command the device rejects whatever its limits (a buffer that can be used for nothing): the render's error scope
+        // takes it for a device error, as a validation error raised by a real command
+        drop(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("injected validation fault"),
+            size: 16,
+            usage: wgpu::BufferUsages::empty(),
+            mapped_at_creation: false,
+        }));
     }
     // in bands of rows: each dispatch (and submission) stays short on a slow GPU
     let mut rows = (BAND_PIXELS / w.max(1) / 16 * 16).max(16); // whole workgroups: bands never overlap
@@ -1004,6 +1022,8 @@ pub fn render(
             groups2(w, rows.min(h - y0), [16, 16]),
         );
     }
+    // (the plan's warnings: worked out once, for whichever way the render returns)
+    let warnings = lcc_pipeline::plan_warnings(plan);
     if let Some(slot) = display.filter(|_| can_display(gpu, plan, req)) {
         // (the canvas a fill covers past the photo's edge counts as the photo, as on the CPU)
         let filled_past_edge = lcc_pipeline::genpatch::edge_fill(s, info.generated.as_ref()).is_some();
@@ -1011,18 +1031,11 @@ pub fn render(
         let (frame, histogram) = to_texture(&mut cx, &out, w, h, coverage.as_deref())?;
         lap("finish + present", &mut t, &mut cx);
         *slot = Some(frame);
-        return Some(Rendered {
-            image: Rgba8 { width: 0, height: 0, data: Vec::new() },
-            histogram,
-            deep: None,
-            warnings: Vec::new(),
-            coverage,
-            alpha: None,
-        });
+        return Some(Rendered { image: Rgba8 { width: 0, height: 0, data: Vec::new() }, histogram, deep: None, warnings, coverage, alpha: None });
     }
     // the alpha a mask overlay shows: copied out before the readback below submits
     let overlay_mask = req.overlay.mask(s).map(|m| {
-        let list = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(w, h));
+        let list = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1));
         match list.map(|m| m.id).position(|id| id == m.id).zip(masks.as_ref()).and_then(|(mi, all)| all.plane(&mut cx, mi, n)) {
             Some(plane) => Ok(plane),
             None => Err(m),
@@ -1034,7 +1047,7 @@ pub fn render(
     // on the CPU, instead of one synchronous readback per mask (which stalls the pipeline N times).
     let all_overlay_alphas: Option<Vec<Plane>> = if matches!(req.overlay, lcc_pipeline::Overlay::AllMasks { .. }) {
         masks.as_ref().map(|all| {
-            let list: Vec<_> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(w, h)).collect();
+            let list: Vec<_> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1)).collect();
             if list.is_empty() {
                 return Vec::new();
             }
@@ -1174,7 +1187,7 @@ pub fn render(
         if let Some(k) = plan.keep {
             image = image.crop(k.x, k.y, k.w, k.h);
         }
-        return Some(Rendered { image, histogram, deep: None, warnings: Vec::new(), coverage, alpha: None });
+        return Some(Rendered { image, histogram, deep: None, warnings, coverage, alpha: None });
     }
     if deep {
         if samples.len() != 3 * n {
@@ -1188,7 +1201,7 @@ pub fn render(
             Some(k) => (deep.crop(k.x, k.y, k.w, k.h), image.crop(k.x, k.y, k.w, k.h)),
             None => (deep, image),
         };
-        return Some(Rendered { image, histogram, deep: Some(deep), warnings: Vec::new(), coverage, alpha: None });
+        return Some(Rendered { image, histogram, deep: Some(deep), warnings, coverage, alpha: None });
     }
     lcc_pipeline::visualize::apply(&mut image, req.overlay, plan, overlay_mask.as_ref(), all_overlay_alphas.as_deref());
     // a Sharpening view is drawn on the CPU from the sharpening band: two planes read back, only
@@ -1202,7 +1215,7 @@ pub fn render(
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
     }
-    Some(Rendered { image, histogram, deep: None, warnings: Vec::new(), coverage, alpha: None })
+    Some(Rendered { image, histogram, deep: None, warnings, coverage, alpha: None })
 }
 
 /// Words of the `hist_k` kernel's output: five 256-bin channels, the total, the vectorscope grid and
@@ -1458,13 +1471,13 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
                 *word |= 1 << (m % 32);
             }
         }
-        let faces = work.faces.len().min(64);
+        let faces = work.faces.len().min(lcc_develop::MAX_SKIN_FACES);
         let mut p = vec![w as u32, rx0 as u32, ry0 as u32, rw as u32, rh as u32, ox as u32, oy as u32, cw as u32, ch as u32];
         p.extend([mf, mw, mh, lf, lw, lh].map(|v| v as u32));
         p.extend([b.all as u32, faces as u32, mask[0], mask[1]]);
         p.extend(consts.map(f32::to_bits));
         p.extend([skin::MIN_COVER, skin::SHINE[0], skin::SHINE[1], kr, kg, kb, eps].map(f32::to_bits));
-        p.extend(work.faces.iter().take(64).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
+        p.extend(work.faces.iter().take(lcc_develop::MAX_SKIN_FACES).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
         cx.run("skin_combine", &p, &[Some(img), Some(&cov), Some(&lab), Some(&fine), Some(&mid), Some(&low)], groups);
     }
     if let Some(t) = t {
@@ -2343,9 +2356,9 @@ fn masks(
     planes: &mut Planes,
 ) -> (Option<Arc<MaskAlpha>>, Vec<[f32; MASK_TERMS]>, Vec<Option<[Lut1; 3]>>) {
     let s = &*plan.settings;
-    // as the CPU path keeps them: the first `max_masks`, so over-cap documents render the same
+    // as the CPU path keeps them: the first `max_masks` of the WHOLE frame (a zoomed window keeps the export's masks), so over-cap documents render the same
     let list: Vec<_> =
-        s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(plan.w, plan.h)).collect();
+        s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1)).collect();
     if list.is_empty() {
         return (None, Vec::new(), Vec::new());
     }
@@ -2620,6 +2633,32 @@ fn mask_plane(
 mod tests {
     use super::*;
     use lcc_develop::DevelopSettings;
+
+    /// A dispatch the device's limit refuses records nothing, so it is not counted towards the next flush (a refused huge
+    /// dispatch used to push `pending` past `FLUSH_INVOCATIONS` and cost an extra submission, and its product could
+    /// overflow); one that is recorded counts, saturating.
+    #[test]
+    fn a_refused_dispatch_is_not_counted_as_pending_work() {
+        let Some(gpu) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        let max = gpu.device.limits().max_compute_workgroups_per_dimension;
+        let Some(over) = max.checked_add(1) else {
+            lcc_testkit::skip!(Gpu, "the adapter's workgroup limit is u32::MAX: no dispatch is over it");
+            return;
+        };
+        let _scope = crate::ctx::RenderScope::new(&gpu);
+        let _ = crate::ctx::take_failure();
+        let (a, out) = (gpu.upload(&[0u32; 64]), gpu.upload(&[0u32; 64]));
+        let mut cx = Cx::new(&gpu);
+        cx.run("box_h", &[0; 5], &[Some(&a), Some(&out)], [1, 1, 1]);
+        assert_eq!(cx.pending, 256, "a recorded dispatch counts its invocations");
+        cx.run("box_h", &[0; 5], &[Some(&a), Some(&out)], [over, over, over]);
+        assert_eq!(cx.pending, 256, "a refused one adds nothing");
+        assert!(crate::ctx::take_failure().is_some_and(|f| f.kind == FailKind::Limit), "and is the render's failure");
+        drop(cx);
+    }
 
     /// The colour NR of processes V1–V7 (`local::colour_nr`) on the device matches the CPU: the 3 × 3
     /// chromaticity median exactly (it is a selection), the whole step to float rounding. The median's

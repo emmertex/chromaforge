@@ -8,6 +8,11 @@ use lcc_pipeline::finish::{CURVE_LUT_N, FinishParams, MASK_TERMS, srgb_lut};
 
 use crate::ctx::{FailKind, fail};
 
+// The parameter block holds `("PC", 8 * POINT_WORDS)` and `LOCAL_POINT_WORDS` is built from 8: raising the settings'
+// limit without growing the block would make the card silently drop samples 9 and up (the CPU keeps them).
+const _: () =
+    assert!(lcc_develop::MAX_POINT_COLORS == 8, "the GPU's Point Color block holds 8 samples: grow `PC` and `LOCAL_POINT_WORDS` with the limit");
+
 /// Entries per tone-curve table (`lcc_pipeline::finish` builds them at this size).
 pub const CURVE_N: u32 = CURVE_LUT_N as u32;
 
@@ -344,14 +349,14 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
         for m in 0..masks.len() {
             let mut rec = [0.0f32; LOCAL_POINT_WORDS];
             let points: &[lcc_pipeline::colorops::PointK] = if points_ok { fp.local_points.get(m).map_or(&[], Vec::as_slice) } else { &[] };
-            rec[0] = points.len().min(8) as f32;
+            rec[0] = points.len().min(lcc_develop::MAX_POINT_COLORS) as f32;
             if let Some(mk) = fp.local_mixers.get(m).copied().flatten().filter(|_| mixers_ok) {
                 rec[1] = 1.0;
                 for (slot, v) in rec.iter_mut().skip(2).zip(mk.words()) {
                     *slot = v;
                 }
             }
-            for (slot, v) in rec.iter_mut().skip(LOCAL_POINT_SAMPLES).zip(points.iter().take(8).flat_map(|k| k.words())) {
+            for (slot, v) in rec.iter_mut().skip(LOCAL_POINT_SAMPLES).zip(points.iter().take(lcc_develop::MAX_POINT_COLORS).flat_map(|k| k.words())) {
                 *slot = v;
             }
             aux.extend_from_slice(&rec);
@@ -422,8 +427,8 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
     p.fs("MIX_HUE", &ops.hue);
     p.fs("MIX_SAT", &ops.sat);
     p.fs("MIX_LUM", &ops.lum);
-    p.u("NPC", ops.points.len().min(8) as u32);
-    let pc: Vec<f32> = ops.points.iter().take(8).flat_map(|k| k.words()).collect();
+    p.u("NPC", ops.points.len().min(lcc_develop::MAX_POINT_COLORS) as u32);
+    let pc: Vec<f32> = ops.points.iter().take(lcc_develop::MAX_POINT_COLORS).flat_map(|k| k.words()).collect();
     p.fs("PC", &pc);
     p.b("BW", ops.bw.is_some());
     p.fs("BW_MIX", &ops.bw.unwrap_or([0.0; 8]));

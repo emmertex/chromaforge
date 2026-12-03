@@ -1251,7 +1251,7 @@ impl FaceGpu {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let waited = d.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(TIMEOUT) });
+        let waited = crate::ctx::poll_device(&d.device, wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(TIMEOUT) });
         let [oom, validation] = scopes;
         let (validation, oom) = (pollster::block_on(validation.pop()), pollster::block_on(oom.pop()));
         if let Some(e) = oom {
@@ -1263,10 +1263,9 @@ impl FaceGpu {
             mark_dev_broken(d, &format!("device error: {e}"));
             return Err(format!("the GPU reported an error: {e}"));
         }
-        if let Err(e) = waited {
+        if let Err(why) = crate::ctx::wait_outcome(waited, "a face model", |why| mark_dev_broken(d, why)) {
             self.pool.lock().unwrap_or_else(PoisonError::into_inner).clear();
-            mark_dev_broken(d, &format!("the GPU did not finish a face model: {e}"));
-            return Err(format!("the GPU did not finish: {e}"));
+            return Err(why);
         }
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(())) => {}

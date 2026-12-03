@@ -1062,6 +1062,8 @@ impl NetRunner {
             let Some(pipe) = pipe else { return Err(Error::Runtime("a kernel is missing".into())) };
             calls.push((pipe, groups, bg));
         }
+        // (a dispatch past the device's limit is this tile's failure, not a validation error that retires the device)
+        crate::ctx::check_groups(&d.limits, "denoise tile", &calls.iter().map(|(_, g, _)| **g).collect::<Vec<_>>()).map_err(Error::Runtime)?;
         let scopes = [
             d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
             d.device.push_error_scope(wgpu::ErrorFilter::Validation),
@@ -1086,7 +1088,7 @@ impl NetRunner {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let waited = d.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
+        let waited = crate::ctx::poll_device(&d.device, wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
         let [oom, validation, internal] = scopes;
         let errors = [pollster::block_on(internal.pop()), pollster::block_on(validation.pop()), pollster::block_on(oom.pop())];
         let [internal, validation, oom] = errors;
@@ -1098,10 +1100,7 @@ impl NetRunner {
             mark_broken(d.card, &format!("device error: {e}"));
             return Err(Error::Runtime(format!("the GPU reported an error: {e}")));
         }
-        if let Err(e) = waited {
-            mark_broken(d.card, &format!("the GPU did not finish a tile: {e}"));
-            return Err(Error::Runtime(format!("the GPU did not finish: {e}")));
-        }
+        crate::ctx::wait_outcome(waited, "a tile", |why| mark_broken(d.card, why)).map_err(Error::Runtime)?;
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(Error::Runtime(format!("reading the result back failed: {e}"))),
