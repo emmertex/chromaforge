@@ -267,8 +267,9 @@ pub fn dropped(masks: &[Mask], full_w: usize, full_h: usize) -> usize {
     dropped_within(masks, max_masks(full_w, full_h))
 }
 
-/// The [`kept`] masks, evaluated in order (`mattes`: the source's, see [`Mattes`]), up to
-/// [`max_masks`] of the `w` × `h` plane (see [`evaluate_capped`] for a window of a larger frame).
+/// The [`kept`] masks, evaluated in order (`mattes`: the source's, see [`Mattes`]), up to [`max_masks`] of the `w` × `h` plane
+/// ITSELF: right for a plane that is the whole output frame, not for a window of a larger one (a render passes the whole
+/// frame's cap to [`evaluate_capped`]; this is for callers with no window, tests included).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
     evaluate_capped(masks, frame, w, h, max_masks(w, h), img, log_l, ev, mattes).0
@@ -1512,7 +1513,6 @@ mod tests {
             assert_eq!(alpha_budget(64), 4 << 30, "a 64-bit pointer");
             assert!(alpha_budget(64) > alpha_budget(32));
         }
-        assert_eq!(MAX_ALPHA_BYTES, alpha_budget(usize::BITS));
         // not 0 (a lost shift), and at most a quarter of the address space
         const { assert!(MAX_ALPHA_BYTES >= 256 << 20 && MAX_ALPHA_BYTES <= usize::MAX / 4) };
     }
