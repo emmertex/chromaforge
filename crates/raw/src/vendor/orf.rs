@@ -423,6 +423,10 @@ fn magnitude_bits(st: &[i32; 3]) -> u32 {
     nbits
 }
 
+/// Fewest bits one compressed sample takes: the 3-bit head, at least the terminating one bit of the zero run, and the
+/// 2 magnitude bits `magnitude_bits` never goes below.
+const MIN_SAMPLE_BITS: u64 = 6;
+
 /// The prediction for sample (x, y) from already decoded same-colour neighbours.
 fn predict(out: &[u16], w: usize, x: usize, y: usize) -> i32 {
     let at = |xx: usize, yy: usize| i32::from(out.get(yy * w + xx).copied().unwrap_or(0));
@@ -452,6 +456,12 @@ fn predict(out: &[u16], w: usize, x: usize, y: usize) -> i32 {
 pub(crate) fn decode_compressed(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
     let n = w.checked_mul(h).ok_or(RawError::Limit("image too large"))?;
     let stream = src.get(7..).ok_or_else(|| RawError::Corrupt("ORF compressed strip too short".into()))?;
+    // Every sample codes at least `MIN_SAMPLE_BITS` (3 head bits, the terminating one of the run, and the two-bit
+    // minimum of `magnitude_bits`): a stream that cannot hold one code per sample is refused before anything is
+    // sized from the header, so a file of a hundred bytes cannot claim 2^30 samples (`out` and the decode loop).
+    if (stream.len() as u64).saturating_mul(8) < (n as u64).saturating_mul(MIN_SAMPLE_BITS) {
+        return Err(RawError::Corrupt("ORF compressed data is too short for the image".into()));
+    }
     let mut out = vec![0u16; n];
     let mut bits = Bits::new(stream);
     for y in 0..h {
@@ -1097,5 +1107,39 @@ mod tests {
         for cut in [good.len() - 1, good.len() / 2, 50] {
             let _ = crate::decode(&good[..cut]);
         }
+    }
+
+    fn too_short(r: Result<Vec<u16>>) -> bool {
+        matches!(r, Err(RawError::Corrupt(m)) if m.contains("too short for the image"))
+    }
+
+    /// A header that names more samples than the stream can code is refused before the image is sized from it: a
+    /// file of a few dozen bytes claiming 2^30 samples must neither allocate them nor loop over them (it took about
+    /// 2 GiB and tens of seconds, also in header mode when the Exif CFA pattern is missing).
+    #[test]
+    fn compressed_header_claiming_more_samples_than_the_stream_holds_is_refused() {
+        let strip = vec![0u8; 16];
+        for (w, h) in [(1usize << 30, 1usize), (1, 1 << 30), (32768, 32768), (usize::MAX, 2)] {
+            assert!(decode_compressed(&strip, w, h).is_err(), "{w}x{h}");
+        }
+        let bytes = orf_with(1 << 30, 1, 12, strip, None);
+        for mode in [Mode::Header, Mode::Full] {
+            let t = std::time::Instant::now();
+            assert!(super::decode(&bytes, mode).is_err(), "{mode:?}");
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "{mode:?}: {:?}", t.elapsed());
+        }
+    }
+
+    /// The boundary of that rule: 8 samples need 48 bits, so a stream of 6 bytes after the 7-byte header is enough
+    /// (whatever it decodes to) and one of 5 is not.
+    #[test]
+    fn compressed_stream_of_exactly_six_bits_per_sample_is_not_refused_for_its_size() {
+        let at = [vec![0u8; 7 + 6], vec![0xffu8; 7 + 6]];
+        for s in &at {
+            assert!(!too_short(decode_compressed(s, 8, 1)), "6 bytes for 8 samples");
+        }
+        assert!(too_short(decode_compressed(&vec![0u8; 7 + 5], 8, 1)), "5 bytes for 8 samples");
+        // zero samples need no stream at all beyond the header
+        assert!(!too_short(decode_compressed(&[0u8; 7], 0, 5)));
     }
 }
