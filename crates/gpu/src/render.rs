@@ -250,15 +250,13 @@ impl<'a> Cx<'a> {
 
     /// Record kernel `name` (see [`Gpu::run`]).
     pub fn run(&mut self, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
-        self.run_with(name, p, bufs, groups, true);
-    }
-
-    /// [`Cx::run`], the check of `groups` against the device's limit optional (the injected validation fault only).
-    fn run_with(&mut self, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3], check: bool) {
         let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
-        self.gpu.run_with(enc, name, p, bufs, groups, check);
+        self.gpu.run(enc, name, p, bufs, groups);
+        if crate::ctx::failed() {
+            return; // refused (over the device's limit, or the render had failed): nothing was recorded to flush
+        }
         // every kernel runs 256 invocations per workgroup
-        self.pending += groups.iter().map(|g| *g as u64).product::<u64>() * 256;
+        self.pending = self.pending.saturating_add(groups.iter().fold(1u64, |n, g| n.saturating_mul(u64::from(*g))).saturating_mul(256));
         if self.pending >= FLUSH_INVOCATIONS {
             self.flush();
         }
@@ -952,10 +950,14 @@ pub fn render(
     // the histogram's words follow the image (one readback for both)
     let out = cx.zeroed(n + HIST_WORDS + if deep { 3 * n } else { 0 });
     if fault == Some(crate::Fault::Validation) {
-        // a dispatch the device rejects (too many workgroups)
-        // (`+ 1` in u64: an adapter that reports 2^32 - 1 as its limit overflowed the u32 sum, so the fault never fired)
-        let over = u32::try_from(u64::from(gpu.device.limits().max_compute_workgroups_per_dimension) + 1).unwrap_or(u32::MAX);
-        cx.run_with("box_h", &[0; 5], &[Some(&aux), Some(&out)], [over, 1, 1], false);
+        // a command the device rejects whatever its limits (a buffer that can be used for nothing): the render's error scope
+        // takes it for a device error, as a validation error raised by a real command
+        drop(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("injected validation fault"),
+            size: 16,
+            usage: wgpu::BufferUsages::empty(),
+            mapped_at_creation: false,
+        }));
     }
     // in bands of rows: each dispatch (and submission) stays short on a slow GPU
     let mut rows = (BAND_PIXELS / w.max(1) / 16 * 16).max(16); // whole workgroups: bands never overlap
@@ -2636,6 +2638,32 @@ fn mask_plane(
 mod tests {
     use super::*;
     use lcc_develop::DevelopSettings;
+
+    /// A dispatch the device's limit refuses records nothing, so it is not counted towards the next flush (a refused huge
+    /// dispatch used to push `pending` past `FLUSH_INVOCATIONS` and cost an extra submission, and its product could
+    /// overflow); one that is recorded counts, saturating.
+    #[test]
+    fn a_refused_dispatch_is_not_counted_as_pending_work() {
+        let Some(gpu) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        let max = gpu.device.limits().max_compute_workgroups_per_dimension;
+        let Some(over) = max.checked_add(1) else {
+            lcc_testkit::skip!(Gpu, "the adapter's workgroup limit is u32::MAX: no dispatch is over it");
+            return;
+        };
+        let _scope = crate::ctx::RenderScope::new(&gpu);
+        let _ = crate::ctx::take_failure();
+        let (a, out) = (gpu.upload(&[0u32; 64]), gpu.upload(&[0u32; 64]));
+        let mut cx = Cx::new(&gpu);
+        cx.run("box_h", &[0; 5], &[Some(&a), Some(&out)], [1, 1, 1]);
+        assert_eq!(cx.pending, 256, "a recorded dispatch counts its invocations");
+        cx.run("box_h", &[0; 5], &[Some(&a), Some(&out)], [over, over, over]);
+        assert_eq!(cx.pending, 256, "a refused one adds nothing");
+        assert!(crate::ctx::take_failure().is_some_and(|f| f.kind == FailKind::Limit), "and is the render's failure");
+        drop(cx);
+    }
 
     /// The colour NR of processes V1–V7 (`local::colour_nr`) on the device matches the CPU: the 3 × 3
     /// chromaticity median exactly (it is a selection), the whole step to float rounding. The median's

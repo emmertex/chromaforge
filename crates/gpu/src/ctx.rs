@@ -1156,18 +1156,12 @@ impl Gpu {
 
     /// Record kernel `name` with parameters `p` over buffers `bufs` (None = unused binding).
     pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
-        self.run_with(enc, name, p, bufs, groups, true);
-    }
-
-    /// [`Gpu::run`] with the check of `groups` against the device's limit optional: the injected validation fault
-    /// dispatches past it on purpose (`check: false`) to give the device a command it rejects.
-    pub(crate) fn run_with(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3], check: bool) {
         if failed() {
             return; // the render is redone on the CPU: don't spend the GPU on it
         }
         // A dispatch over the device's limit is a validation error, which a render takes for a failed device (and
         // retires it): an image of a million pixels on one side is a Limit for this render, as an oversized buffer is.
-        if check && let Some(why) = groups_over_limit(self.max_groups, name, groups) {
+        if let Some(why) = groups_over_limit(self.max_groups, name, groups) {
             fail(FailKind::Limit, why);
             return;
         }
