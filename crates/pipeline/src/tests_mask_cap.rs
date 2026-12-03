@@ -161,6 +161,25 @@ fn the_plan_grows_and_keys_for_lens_blur_on_the_kept_masks_only() {
     assert_ne!(key2, key0, "and the key of the blurred image follows the mask");
 }
 
+/// A windowed render measures the frame's airlight for a mask that dehazes, and only for one the render applies: not
+/// for a hidden one, nor one past the cap.
+#[test]
+fn the_plan_measures_the_airlight_for_dehaze_on_the_kept_masks_only() {
+    let src = tiny_src();
+    let cap = 16;
+    let dehaze = |m: &mut Mask| m.adjust.dehaze = 40.0;
+    let air = |s: &DevelopSettings| huge_window_plan_grown(&src, s).fixed_air.is_some();
+    assert!(air(&plain_with(cap + 1, cap - 1, dehaze)), "on the last kept mask");
+    assert!(!air(&plain_with(cap + 1, cap, dehaze)), "on the first mask past the cap");
+    assert!(
+        !air(&plain_with(cap + 1, 3, |m| {
+            dehaze(m);
+            m.visible = false;
+        })),
+        "on a hidden mask"
+    );
+}
+
 /// [`huge_window_plan`] without the check that the window is not grown (Lens Blur grows it).
 fn huge_window_plan_grown<'a>(src: &Rgb32f, s: &'a DevelopSettings) -> crate::Plan<'a> {
     let req = crate::RenderRequest {
