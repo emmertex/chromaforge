@@ -15,7 +15,7 @@ workspace = true
 
 [features]
 # The upstream project's own AI Denoise model (MIT OR Apache-2.0) is offered as a download
-default = ["denoise", "own-model", "heif", "onnxruntime", "libraw"]
+default = ["denoise", "own-model", "heif", "onnxruntime", "libraw", "dnglab"]
 denoise = ["lcc-engine/denoise", "lcc-cli/denoise"]
 rawnind-model = ["denoise", "lcc-engine/rawnind-model", "lcc-cli/rawnind-model"]
 realesrgan-model = ["denoise", "lcc-engine/realesrgan-model", "lcc-cli/realesrgan-model"]
@@ -33,6 +33,8 @@ audio-out = ["lcc-engine/audio-out"]
 # LibRaw as a per-camera raw decoder (C++; linked only when LIBRAW_DIR or LIBRAW_SYSTEM=1 is set, see
 # crates/libraw/build.rs; otherwise Settings shows it unavailable).
 libraw = ["lcc-engine/libraw", "lcc-cli/libraw"]
+# dnglab's decoder (rawler, pure Rust) as a per-camera raw decoder.
+dnglab = ["lcc-engine/dnglab", "lcc-cli/dnglab"]
 
 [dependencies]
 # the command-line tool, run when the program is started as `<cli>` (`main`); its features follow

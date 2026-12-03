@@ -1,7 +1,7 @@
 //! The Export screen's preview: the first photo to be exported, as its file will be. It is made
 //! by the export's own rendering ([`lcc_engine::export::prepare_preview`],
 //! [`lcc_engine::export::PreparedExport::preview_until`]): the photo at the export's size, with
-//! its output sharpening and watermark. So it shows the SDR rendition for an SDR file, and for an
+//! its output sharpening and watermark (a file over 4096 px long is previewed at 4096 px, with those scaled to it). So it shows the SDR rendition for an SDR file, and for an
 //! HDR file either the HDR rendition (on an HDR display: the same upload the loupe uses) or its
 //! SDR rendition with a line saying why HDR isn't shown.
 //!

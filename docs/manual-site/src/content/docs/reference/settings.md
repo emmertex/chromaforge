@@ -68,12 +68,16 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 
 ### Raw decoder
 - Which decoder reads each camera's raw files, per camera seen in the catalog: **Auto** (the default), **Built-in
-  (lcc-raw)** or **LibRaw**. Whichever reads the file, the app demosaics and develops the picture itself.
-- **Auto** reads with the built-in decoder, and hands LibRaw only the files the built-in decoder can't read (which
-  otherwise open as their embedded preview). **Built-in** never uses LibRaw. **LibRaw** reads with LibRaw and falls
-  back to the built-in decoder when LibRaw can't read a file.
-- LibRaw comes with the desktop app for macOS, Windows and Linux. The web and Android versions don't have it: there
-  the LibRaw choice is greyed out, and a camera set to LibRaw on another computer is read by the built-in decoder.
+  (lcc-raw)**, **LibRaw** or **dnglab**. Whichever reads the file, the app demosaics and develops the picture itself.
+- **Auto** reads with the built-in decoder, and hands a file the built-in decoder can't read (which otherwise opens as
+  its embedded preview) to LibRaw, then to dnglab. **Built-in** never uses another decoder. **LibRaw** and **dnglab**
+  read with that decoder and fall back to the built-in decoder when it can't read a file.
+- dnglab is the decoder of the open-source [dnglab](https://github.com/dnglab/dnglab) project (its rawler library).
+  Choosing it for a camera is a way to compare decoders, or to open a camera whose files the built-in decoder reads
+  wrongly.
+- LibRaw and dnglab come with the desktop app for macOS, Windows and Linux. The web and Android versions don't have
+  them: there those choices are greyed out, and a camera set to one of them on another computer is read by the
+  built-in decoder.
 - Changing a camera's decoder redraws its photos straight away. The choice is saved with the library. Exporting a
   photo as a DNG reads the raw with the same decoder, so the DNG holds the picture you see.
 
@@ -264,6 +268,10 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
   **Restart…** (deletes it and indexes every photo again). Both ask first. The activity stack's "Indexing photos" row
   has the same pause button and a gear that opens this page.
 - **AI embedding device**: Automatic, CPU or a GPU. See [Search by description](../../ai/search/).
+
+### Orientation classifier
+- Shows whether the AI orientation classifier is **Not fitted**, **Fitting…**, **Fitted** (photo count, held-out accuracy, date, and saved file), or **Built-in**.
+- **Fit from Open Library** / **Re-fit from Open Library** fits the classifier in the background on the open library's upright photos (with a progress row in the activity stack and a **Cancel** button); **Clear…** removes the saved classifier file after confirming. See [AI auto orientation](../../ai/orientation/).
 
 ## Generative Fill
 - One card per image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or

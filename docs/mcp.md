@@ -266,7 +266,7 @@ import can't skip duplicates by content before reading them.
 |---|---|
 | `chromaforge://library` | Source, filter, sort, selection, undo/redo labels (`library.state`) |
 | `chromaforge://photos` | Photos in the current view (`catalog.query`) |
-| `chromaforge://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `run_command photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file) |
+| `chromaforge://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `run_command photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file; `photo.readSourceColour {wait: true}` fills the bit depth, colour model and profile the Smart Album colour fields test) |
 | `chromaforge://develop/active` | The active photo's develop settings (`develop.get`) |
 | `chromaforge://controls` | Every develop control with its current value (`develop.controls`) |
 
@@ -378,7 +378,7 @@ file writer, and there are no partial files to delete. The photos written are st
 exported and passed to plug-in export hooks (not to Apple Photos, as for an export cancelled in
 the app); the backend's result lists them with `stopped: "cancelled"`. Unrelated outputs and earlier exports
 are untouched. In a headless batch export, a failed photo is listed as `{photo, file, error}` in
-`files` and later photos continue exporting. A failed single-photo export is an `isError` tool
+`files` (plus `kept`, the photo's files that stay on disk, when its sidecar failed after Overwrite replaced its file) and later photos continue exporting. A failed single-photo export is an `isError` tool
 result. Transport mutexes recover poisoning.
 
 If a protocol write or flush fails, the CLI reports the output error and shuts down without
