@@ -1679,6 +1679,8 @@ mod tests_mask_cap;
 #[cfg(test)]
 mod tests_mask_geometry;
 #[cfg(test)]
+mod tests_mask_ranges;
+#[cfg(test)]
 mod tests_mask_point_color;
 #[cfg(test)]
 mod tests_nr_scale;

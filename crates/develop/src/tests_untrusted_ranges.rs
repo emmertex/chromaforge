@@ -423,3 +423,87 @@ fn a_point_colors_hue_window_edges() {
     assert_eq!(hue(-360.5), 359.5, "just below: wrapped");
     assert_eq!(hue(720.5), 0.5, "just above: wrapped");
 }
+
+fn shaped(shape: MaskShape) -> MaskShape {
+    let mut s = after(masked(|m| m.components.push(MaskComponent { anchor: None, name: None, op: crate::MaskOp::Add, invert: false, shape })));
+    s.masks.remove(0).components.remove(0).shape
+}
+
+/// A mask shape's numbers arrive in range: at the limit kept, past it held, a hostile value on the limit, and a value that is
+/// not a number the neutral one. (The pipeline's own test evaluates the held shapes: their alpha is finite.)
+#[test]
+fn a_mask_shapes_numbers_are_kept_in_range() {
+    use crate::{MASK_POINT_LIMIT as P, MASK_RADIUS_LIMIT as R, MASK_SAMPLE_LIMIT as S};
+    // luminance range: bounds and falloffs 0..1
+    for (given, want) in [(-0.001, 0.0), (0.0, 0.0), (1.0, 1.0), (1.001, 1.0), (1e300, 1.0), (-1e300, 0.0)] {
+        let MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } =
+            shaped(MaskShape::LuminanceRange { lo: given, hi: given, lo_feather: given, hi_feather: given })
+        else {
+            panic!()
+        };
+        assert_eq!((lo, hi, lo_feather, hi_feather), (want, want, want, want), "luminance {given}");
+        let MaskShape::DepthRange { lo, hi, feather } = shaped(MaskShape::DepthRange { lo: given, hi: given, feather: given }) else { panic!() };
+        assert_eq!((lo, hi, feather), (want, want, want), "depth {given}");
+    }
+    let MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } =
+        shaped(MaskShape::LuminanceRange { lo: f64::NAN, hi: f64::NAN, lo_feather: f64::NAN, hi_feather: f64::INFINITY })
+    else {
+        panic!()
+    };
+    assert_eq!((lo, hi, lo_feather, hi_feather), (0.0, 1.0, 0.1, 0.1));
+    // gradients: points within the limit, radii 0..R, the angle within a turn, Feather 0..100
+    for (given, want) in [(P, P), (P + 0.001, P), (-P - 0.001, -P), (1e300, P), (-1e300, -P), (0.5, 0.5)] {
+        let MaskShape::Linear { start, end } = shaped(MaskShape::Linear { start: Point::new(given, given), end: Point::new(given, -given) }) else { panic!() };
+        assert_eq!((start.x, start.y, end.x, end.y), (want, want, want, -want), "linear {given}");
+        let MaskShape::Radial { center, .. } =
+            shaped(MaskShape::Radial { center: Point::new(given, given), rx: 1.0, ry: 1.0, angle: 0.0, feather: 0.0, invert: false })
+        else {
+            panic!()
+        };
+        assert_eq!((center.x, center.y), (want, want), "radial {given}");
+    }
+    for (given, want) in [(-0.001, 0.0), (0.0, 0.0), (R, R), (R + 0.001, R), (1e300, R), (-1e300, 0.0)] {
+        let MaskShape::Radial { rx, ry, .. } =
+            shaped(MaskShape::Radial { center: Point::new(0.5, 0.5), rx: given, ry: given, angle: 0.0, feather: 0.0, invert: false })
+        else {
+            panic!()
+        };
+        assert_eq!((rx, ry), (want, want), "radius {given}");
+    }
+    for (given, want) in [(-0.001, 0.0), (100.0, 100.0), (100.001, 100.0), (1e300, 100.0)] {
+        let MaskShape::Radial { feather, .. } =
+            shaped(MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 1.0, ry: 1.0, angle: 0.0, feather: given, invert: false })
+        else {
+            panic!()
+        };
+        assert_eq!(feather, want, "feather {given}");
+    }
+    // (a rotation names the same orientation a turn later: kept as it is inside a turn, wrapped outside it)
+    for (given, want) in [(0.0, 0.0), (359.0, 359.0), (-359.0, -359.0), (360.0, 0.0), (450.0, 90.0), (-450.0, -90.0), (f64::NAN, 0.0), (f64::INFINITY, 0.0)] {
+        let MaskShape::Radial { angle, .. } =
+            shaped(MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 1.0, ry: 1.0, angle: given, feather: 0.0, invert: false })
+        else {
+            panic!()
+        };
+        assert_eq!(angle, want, "angle {given}");
+        assert!(angle.is_finite());
+    }
+    // colour range: Refine 0..100, samples within S, pins within P (-1, "no pin", for a value that is not a number)
+    for (given, refine, sample, pin) in [(-0.001, 0.0, -0.001, -0.001), (100.001, 100.0, S, P), (1e300, 100.0, S, P), (-1e300, 0.0, -S, -P)] {
+        let MaskShape::ColorRange { samples, refine: r, areas } =
+            shaped(MaskShape::ColorRange { samples: vec![[given, given, given]], refine: given, areas: vec![[given; 4]] })
+        else {
+            panic!()
+        };
+        assert_eq!(r, refine, "refine {given}");
+        assert_eq!(samples[0], [sample; 3], "sample {given}");
+        assert_eq!(areas[0], [pin; 4], "pin {given}");
+    }
+    let MaskShape::ColorRange { samples, areas, .. } =
+        shaped(MaskShape::ColorRange { samples: vec![[S + 0.001, -S - 0.001, S], [f64::NAN, 0.0, 0.0]], refine: 50.0, areas: vec![[f64::NAN, P + 1.0, -P - 1.0, 0.5]] })
+    else {
+        panic!()
+    };
+    assert_eq!((samples[0], samples[1]), ([S, -S, S], [0.0, 0.0, 0.0]));
+    assert_eq!(areas[0], [-1.0, P, -P, 0.5]);
+}

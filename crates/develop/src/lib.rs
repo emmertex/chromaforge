@@ -151,9 +151,7 @@ impl DevelopSettings {
                 *p = p.clamped();
             }
             for comp in &mut m.components {
-                if let MaskShape::Brush { strokes } = &mut comp.shape {
-                    strokes.iter_mut().for_each(BrushStroke::keep_in_range);
-                }
+                comp.shape.keep_in_range();
             }
             let curve = &mut m.curve;
             for p in [&mut curve.master, &mut curve.red, &mut curve.green, &mut curve.blue].into_iter().flatten() {

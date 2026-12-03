@@ -2379,6 +2379,77 @@ pub enum MaskShape {
     },
 }
 
+/// How far from the photo a mask's gradient points may lie (normalized coordinates: 0..1 is the photo): a gradient
+/// anchored sixteen photo-lengths away still means what it says on any frame, and a larger number only makes the
+/// per-pixel arithmetic overflow ([`MaskShape::keep_in_range`]).
+pub const MASK_POINT_LIMIT: f64 = 16.0;
+/// The largest radius of a radial gradient (a fraction of the long edge): from any point within [`MASK_POINT_LIMIT`] a
+/// circle this wide covers every frame.
+pub const MASK_RADIUS_LIMIT: f64 = 64.0;
+/// The largest value of a colour-range sample's OkLab components (either sign): HDR lightness reaches about 4.
+pub const MASK_SAMPLE_LIMIT: f64 = 4.0;
+
+impl MaskShape {
+    /// The shape's numbers held to the ranges the renderer uses them in, so a hand-written value (`lo: 1e300`) cannot
+    /// reach per-pixel arithmetic as infinity and turn the mask's alpha to NaN: gradient points within
+    /// [`MASK_POINT_LIMIT`] of the photo, radii `0..=`[`MASK_RADIUS_LIMIT`], the rotation within a turn (the same
+    /// orientation), Feather 0..100, a luminance or depth bound 0..1 with a falloff 0..1, a colour range's Refine
+    /// 0..100 and its samples within [`MASK_SAMPLE_LIMIT`]; a brush stroke's own values ([`BrushStroke::keep_in_range`]).
+    /// A number that is not finite is the neutral one (a bound 0, or 1 for an upper bound; the falloff 0.1 of the
+    /// Smoothness slider's default).
+    pub fn keep_in_range(&mut self) {
+        let point = |p: &mut Point| {
+            p.x = clamp_finite(p.x, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, 0.0);
+            p.y = clamp_finite(p.y, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, 0.0);
+        };
+        match self {
+            MaskShape::Brush { strokes } => strokes.iter_mut().for_each(BrushStroke::keep_in_range),
+            MaskShape::Linear { start, end } => {
+                point(start);
+                point(end);
+            }
+            MaskShape::Radial { center, rx, ry, angle, feather, .. } => {
+                point(center);
+                for r in [rx, ry] {
+                    *r = clamp_finite(*r, 0.0, MASK_RADIUS_LIMIT, 0.0);
+                }
+                *angle = if angle.is_finite() { *angle % 360.0 } else { 0.0 };
+                *feather = clamp_finite(*feather, 0.0, 100.0, 0.0);
+            }
+            MaskShape::ColorRange { samples, refine, areas } => {
+                *refine = clamp_finite(*refine, 0.0, 100.0, 0.0);
+                for v in samples.iter_mut().flatten() {
+                    *v = clamp_finite(*v, -MASK_SAMPLE_LIMIT, MASK_SAMPLE_LIMIT, 0.0);
+                }
+                // (-1 is "no pin": the place of a sample picked before pins existed)
+                for v in areas.iter_mut().flatten() {
+                    *v = clamp_finite(*v, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, -1.0);
+                }
+            }
+            MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
+                *lo = clamp_finite(*lo, 0.0, 1.0, 0.0);
+                *hi = clamp_finite(*hi, 0.0, 1.0, 1.0);
+                for f in [lo_feather, hi_feather] {
+                    *f = clamp_finite(*f, 0.0, 1.0, 0.1);
+                }
+            }
+            MaskShape::DepthRange { lo, hi, feather } => {
+                *lo = clamp_finite(*lo, 0.0, 1.0, 0.0);
+                *hi = clamp_finite(*hi, 0.0, 1.0, 1.0);
+                *feather = clamp_finite(*feather, 0.0, 1.0, 0.1);
+            }
+            MaskShape::Subject
+            | MaskShape::Sky
+            | MaskShape::Background
+            | MaskShape::Object { .. }
+            | MaskShape::Prompt { .. }
+            | MaskShape::People { .. }
+            | MaskShape::Landscape { .. }
+            | MaskShape::Concept { .. } => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MaskComponent {
     /// A name given in the Masking panel (Rename); `None` shows the shape's kind.
