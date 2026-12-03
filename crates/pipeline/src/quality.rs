@@ -10,7 +10,7 @@
 //! did not.
 //!
 //! The luminance is made once per photo and the factors are finished from it by
-//! [`factors_with`], so the factors are computed once from a plane every caller shares rather
+//! [`factors_from_luma`], so the factors are computed once from a plane every caller shares rather
 //! than twice from the pixels.
 
 use lcc_raster::Rgb32f;
@@ -77,10 +77,7 @@ impl QualityFactors {
     #[must_use]
     pub fn measure(img: &Rgb32f, weights: QualityWeights, jpeg: bool) -> QualityFactors {
         let (l, w, h) = luma(img);
-        // JPEG's 8-pixel grid lives at the photo's own resolution: on the 512 px copy it is 8 x (512 / long edge)
-        // pixels wide (2.6 at 4000 px), where `compression_luma` looks for steps on a grid of 8
-        let native = (jpeg && img.width.max(img.height) > crate::cull::EDGE).then(|| native_compression(img));
-        factors_with(&l, w, h, weights, jpeg, native)
+        factors_from_luma(&l, w, h, weights, jpeg)
     }
 
     /// The combined score again from other weights (the factors are stored as measured, so a
@@ -94,19 +91,12 @@ impl QualityFactors {
 /// The factors of a luminance copy already made (box-filtered to fit 512 px by [`luma`]: `l` is
 /// `w` × `h`, row-major, 0..=1 once encoded; every sample not finite is read as 0). `weights`,
 /// `jpeg` and the weights' refusal of nothing-to-score behave as in [`QualityFactors::measure`].
-/// [`QualityFactors::measure`] finishes through `factors_with`, so a plane measured on its own and a photo
+/// [`QualityFactors::measure`] finishes through here, so a plane measured on its own and a photo
 /// measured from its pixels cannot diverge in the factors (issue #1362).
 ///
 /// `l` shorter than `w` × `h` measures only what is there.
 #[must_use]
-#[cfg(test)]
 fn factors_from_luma(l: &[f32], w: usize, h: usize, weights: QualityWeights, jpeg: bool) -> QualityFactors {
-    factors_with(l, w, h, weights, jpeg, None)
-}
-
-/// The factors of a luminance copy (as described above), with the blockiness already measured at the photo's own
-/// resolution (`native`, see [`native_compression`]) instead of on the plane.
-fn factors_with(l: &[f32], w: usize, h: usize, weights: QualityWeights, jpeg: bool, native: Option<f32>) -> QualityFactors {
     // a plane a caller built by hand may carry NaN or ±inf (a decode, a transfer, a copy): it is
     // read as 0 where it is one, so no factor can come out not a number
     let clean;
@@ -120,7 +110,7 @@ fn factors_with(l: &[f32], w: usize, h: usize, weights: QualityWeights, jpeg: bo
     let sharpness = sharpness_luma(l, w, h);
     let noise = noise_luma(l, w, h);
     let exposure = exposure_luma(l);
-    let compression = jpeg.then(|| native.unwrap_or_else(|| compression_luma(l, w, h)));
+    let compression = jpeg.then(|| compression_luma(l, w, h));
     let score = combine(sharpness, noise, exposure, compression, sane);
     QualityFactors { sharpness, noise, exposure, compression, score }
 }
@@ -258,33 +248,14 @@ fn exposure_luma(l: &[f32]) -> f32 {
     (100.0 * (0.60 * clean + 0.40 * balance)).clamp(0.0, 100.0)
 }
 
-/// Rows [`native_compression`] reads, spread over the photo.
-const NATIVE_ROWS: usize = 256;
-
-/// [`compression_luma`] on up to [`NATIVE_ROWS`] rows of the photo at its own resolution (the 8-pixel JPEG grid is
-/// 8 pixels there): the rows are evenly spread, the steps across the grid lines are read along them.
-fn native_compression(img: &Rgb32f) -> f32 {
-    let w = img.width.min(img.data.len());
-    let h = img.height.min(img.data.len().checked_div(w.max(1)).unwrap_or(0));
-    if w < 32 || h < 32 {
-        return 100.0;
-    }
-    let rows = h.min(NATIVE_ROWS);
-    let mut l = Vec::with_capacity(rows * w);
-    for r in 0..rows {
-        let y = r * h / rows;
-        l.extend(img.data[y * w..(y + 1) * w].iter().map(|c| {
-            let v = 0.2627 * c[0] + 0.678 * c[1] + 0.0593 * c[2];
-            lcc_color::transfer::linear_to_srgb(if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
-        }));
-    }
-    compression_luma(&l, w, rows)
-}
-
 /// JPEG blockiness 0..100 (100: no blocks): the step across the 8-pixel grid lines (where JPEG's
 /// transform blocks meet) beyond what the photo's other columns carry, against that ordinary
 /// energy (a photo with strong real edges tolerates a larger step). A re-compressed or heavily
 /// compressed JPEG reads lower than a mild one; a photo without blocks reads near 100.
+///
+/// Known gap: the plane is the 512 px copy, where a larger photo's 8-pixel JPEG grid is narrower than 8 pixels, so
+/// the blockiness of a photo over 512 px goes largely unmeasured (the scanner loads thumbnail-level sources, at most
+/// 512 px long and themselves scaled copies, so it measures what they show; a full-resolution read is not done).
 fn compression_luma(l: &[f32], w: usize, h: usize) -> f32 {
     if w < 32 || h < 32 {
         return 100.0;
@@ -356,28 +327,6 @@ mod tests {
     fn exposure_score(img: &Rgb32f) -> f32 {
         let (l, _, _) = luma(img);
         exposure_luma(&l)
-    }
-
-    /// The blockiness of a large photo is read on its own 8-pixel grid: a 1600 x 1200 picture of flat 8 x 8 blocks (every
-    /// step on the grid lines, none between them) used to measure as clean, because its grid was 2.6 px wide on the
-    /// 512 px copy; a smooth one still does, and so does one whose steps are all off the 8-pixel grid.
-    #[test]
-    fn a_large_blocky_photo_reads_as_blocky_at_its_own_resolution() {
-        let block = |bx: usize, by: usize| ((bx.wrapping_mul(2654435761) ^ by.wrapping_mul(40503)) % 97) as f32 / 97.0;
-        // (a little texture inside the blocks, as a photo has: a picture with none is "too flat to carry any" blocks)
-        let grain = |x: usize, y: usize| ((x.wrapping_mul(7919) ^ y.wrapping_mul(104729)) % 13) as f32 / 13.0 * 0.01;
-        let blocky = image(1600, 1200, |x, y| 0.2 + 0.6 * block(x / 8, y / 8) + grain(x, y));
-        let smooth = image(1600, 1200, |x, y| 0.2 + 0.6 * x as f32 / 1600.0 + grain(x, y));
-        // the same steps, shifted off the grid: edges, not blocks
-        let off_grid = image(1600, 1200, |x, y| 0.2 + 0.6 * block((x + 4) / 8, y / 8) + grain(x, y));
-        let on = QualityFactors::measure(&blocky, QualityWeights::default(), true).compression.unwrap();
-        let sm = QualityFactors::measure(&smooth, QualityWeights::default(), true).compression.unwrap();
-        let off = QualityFactors::measure(&off_grid, QualityWeights::default(), true).compression.unwrap();
-        assert!(on < 30.0, "blocks on the JPEG grid: {on}");
-        assert!(sm > 95.0, "a smooth ramp: {sm}");
-        assert!(off > 95.0, "steps off the grid: {off}");
-        // a raw photo (not JPEG) is not measured for it
-        assert_eq!(QualityFactors::measure(&blocky, QualityWeights::default(), false).compression, None);
     }
 
     fn compression_score(img: &Rgb32f) -> f32 {
