@@ -308,6 +308,8 @@ mod tests {
         img.data[0] = [f32::NAN, 2.0, -1.0];
         img.data[1] = [1.0, 1.0, 1.0];
         img.data[2] = [0.0, 0.0, 0.0];
+        // +inf is black on the CPU (not finite: 0), where the kernel clamped it to white
+        img.data[3] = [f32::INFINITY, 0.5, f32::NEG_INFINITY];
         let cpu = lut.apply(&img, Quality::Full);
         let mut g = VideoLut::new(&device).unwrap();
         let target = LutTarget::new(&device, img.width, img.height).unwrap();

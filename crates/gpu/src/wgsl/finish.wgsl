@@ -1372,7 +1372,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     e = vec3<f32>(out_encode(e.x), out_encode(e.y), out_encode(e.z));
     var dither8 = 0.5;
-    if (pu(F_DITHER) != 0u) {
+    // (a deep render's 8-bit companion is `DeepImage::to_rgba8` on the CPU: rounded, not dithered; the dither belongs to
+    // the 8-bit render's own output)
+    if (pu(F_DITHER) != 0u && !deep) {
         let ox = u32(max(floor(pf(F_VIG_VIEW)), 0.0));
         let oy = u32(max(floor(pf(F_VIG_VIEW + 1u)), 0.0));
         dither8 = bayer_dither(ox + x, oy + y);
