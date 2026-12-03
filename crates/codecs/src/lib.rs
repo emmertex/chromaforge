@@ -246,13 +246,14 @@ impl Decoded {
         let m = m.to_f32();
         let enc = lcc_color::transfer::encode_srgb8;
         let mut out = Rgba8::new(self.image.width, self.image.height);
-        let alpha = self.alpha.as_ref();
+        // (an alpha plane of another size than the picture is no alpha, as `to_working` reads it: opaque)
+        let alpha = self.alpha.as_ref().filter(|a| a.width == self.image.width && a.height == self.image.height);
         lcc_raster::par_rows(&mut out.data, self.image.width, |y, row| {
             let src = self.image.row(y);
-            let a = alpha.map(|a| a.row(y));
+            let a = alpha.and_then(|a| a.data.get(y * a.width..(y + 1) * a.width));
             for (x, (o, p)) in row.iter_mut().zip(src).enumerate() {
                 let q = if ident { *p } else { mat_apply(&m, *p) };
-                let al = a.map(|a| (a[x].clamp(0.0, 1.0) * 255.0 + 0.5) as u8).unwrap_or(255);
+                let al = a.and_then(|a| a.get(x)).map(|a| (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).unwrap_or(255);
                 *o = [enc(q[0]), enc(q[1]), enc(q[2]), al];
             }
         });
@@ -690,6 +691,35 @@ mod working_space_tests {
         let d = convert::finish(Format::Tiff, raw, meta, (w as u32, h as u32), &opts).unwrap();
         assert_eq!((d.width, d.height), (16, 12), "it was resized");
         assert!(d.image.data.iter().all(|p| p.iter().all(|c| c.is_finite())), "no NaN or infinity spread by the resize");
+    }
+
+    /// The 8-bit sRGB copy reads an alpha plane only when it is the picture's size (a mismatched one used to be indexed
+    /// past its end: a panic in a thumbnail), and a short data buffer is no panic either; a matching one is used.
+    #[test]
+    fn the_8_bit_copy_ignores_an_alpha_plane_of_another_size() {
+        let mut d = float_image(&[]);
+        let opaque = d.to_srgb8();
+        assert!(opaque.data.iter().all(|p| p[3] == 255));
+        // a matching plane is used (a half-transparent pixel, a transparent one)
+        d.alpha = Some(Plane { width: 3, height: 2, data: vec![0.0, 0.5, 1.0, 1.0, 1.0, 1.0] });
+        let used = d.to_srgb8();
+        assert_eq!((used.data[0][3], used.data[1][3], used.data[2][3]), (0, 128, 255));
+        // smaller, larger, and a different shape with the same count: no panic, and opaque
+        for (w, h, n) in [(2, 2, 4), (4, 3, 12), (2, 3, 6)] {
+            d.alpha = Some(Plane { width: w, height: h, data: vec![0.0; n] });
+            let got = d.to_srgb8();
+            assert!(got.data.iter().all(|p| p[3] == 255), "{w}x{h} with {n} samples");
+        }
+        // the right size with a short buffer: what is there is read (the first row), the rest is opaque, and nothing panics
+        d.alpha = Some(Plane { width: 3, height: 2, data: vec![0.0; 4] });
+        let got = d.to_srgb8();
+        assert_eq!((got.data[0][3], got.data[2][3], got.data[3][3], got.data[5][3]), (0, 0, 255, 255));
+        d.alpha = Some(Plane { width: 3, height: 2, data: Vec::new() });
+        assert!(d.to_srgb8().data.iter().all(|p| p[3] == 255));
+        // a not-a-number alpha reads as transparent here, as it does in to_working (never a panic or a wrapped value)
+        d.alpha = Some(Plane { width: 3, height: 2, data: vec![f32::NAN, 1.0, 1.0, 1.0, 1.0, f32::INFINITY] });
+        let got = d.to_srgb8();
+        assert_eq!((got.data[0][3], got.data[5][3]), (0, 255));
     }
 
     #[test]
