@@ -1035,7 +1035,8 @@ pub fn render(
     }
     // the alpha a mask overlay shows: copied out before the readback below submits
     let overlay_mask = req.overlay.mask(s).map(|m| {
-        let list = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1));
+        let list =
+            s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1));
         match list.map(|m| m.id).position(|id| id == m.id).zip(masks.as_ref()).and_then(|(mi, all)| all.plane(&mut cx, mi, n)) {
             Some(plane) => Ok(plane),
             None => Err(m),
@@ -1047,7 +1048,12 @@ pub fn render(
     // on the CPU, instead of one synchronous readback per mask (which stalls the pipeline N times).
     let all_overlay_alphas: Option<Vec<Plane>> = if matches!(req.overlay, lcc_pipeline::Overlay::AllMasks { .. }) {
         masks.as_ref().map(|all| {
-            let list: Vec<_> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1)).collect();
+            let list: Vec<_> = s
+                .masks
+                .iter()
+                .filter(|m| m.visible && !m.components.is_empty())
+                .take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1))
+                .collect();
             if list.is_empty() {
                 return Vec::new();
             }
@@ -2357,8 +2363,12 @@ fn masks(
 ) -> (Option<Arc<MaskAlpha>>, Vec<[f32; MASK_TERMS]>, Vec<Option<[Lut1; 3]>>) {
     let s = &*plan.settings;
     // as the CPU path keeps them: the first `max_masks` of the WHOLE frame (a zoomed window keeps the export's masks), so over-cap documents render the same
-    let list: Vec<_> =
-        s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1)).collect();
+    let list: Vec<_> = s
+        .masks
+        .iter()
+        .filter(|m| m.visible && !m.components.is_empty())
+        .take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1))
+        .collect();
     if list.is_empty() {
         return (None, Vec::new(), Vec::new());
     }
