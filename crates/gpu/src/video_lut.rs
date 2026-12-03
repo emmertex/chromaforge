@@ -237,8 +237,10 @@ impl VideoLut {
         queue.submit([enc.finish()]);
         let r = scopes.pop();
         if r.is_err() {
-            // the upload may not have happened: upload the table again next time
+            // the upload may not have happened: upload the table again next time (and the frame buffer made under the
+            // scope: kept, an invalid one failed every later frame of its size until a larger one arrived)
             self.lut_key = None;
+            self.src = None;
         }
         r
     }

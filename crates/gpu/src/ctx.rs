@@ -1221,7 +1221,11 @@ impl Gpu {
             .map(|&l| {
                 let part = data.get(at..at + 4 * l).and_then(|b| bytemuck::try_cast_slice::<u8, T>(b).ok()).map(<[T]>::to_vec);
                 at += 4 * l;
-                part.unwrap_or_else(|| vec![<T as bytemuck::Zeroable>::zeroed(); count(l)])
+                part.unwrap_or_else(|| {
+                    // (cannot happen with the sizes above; if it did, zeros must not pass for samples: the render is redone)
+                    fail(FailKind::Fatal, format!("readback part of {l} values does not fit what was mapped"));
+                    vec![<T as bytemuck::Zeroable>::zeroed(); count(l)]
+                })
             })
             .collect();
         drop(data);
