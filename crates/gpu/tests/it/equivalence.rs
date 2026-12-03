@@ -2441,6 +2441,49 @@ fn lut_profiles_match() {
     assert!(diff(&gpu(&s), &gpu(&looked)).1 > 10, "the LUT applies");
 }
 
+/// A brush stroke whose stamping the CPU thins (over 4e9 pixel visits: absurd or hostile, never a real stroke) renders
+/// alike on both (REVIEW2-76): the GPU's kernel runs every dab, so it leaves such a stroke to the CPU, whose thinned
+/// stamping is the reference; a stroke with flow under 100 builds its opacity from overlap, so a GPU that ran every dab
+/// would paint it heavier. The zigzag below is ~25,000 dabs of 200 px: far under the kernel's own dab limit, over the
+/// budget; rendered as a 64 x 48 window of a 640 x 480 frame so the CPU's stamping stays cheap.
+#[test]
+fn a_stroke_over_the_stamping_budget_renders_alike_on_both() {
+    if !gpu() {
+        return;
+    }
+    use lcc_pipeline::PixelWindow;
+    let src = scene(1, 640, 480);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let zigzag = |passes: usize| -> Vec<Point> {
+        (0..passes * 2).map(|i| Point::new(if i % 2 == 0 { 0.05 } else { 0.95 }, 0.2 + 0.6 * (i / 2) as f64 / passes as f64)).collect()
+    };
+    let doc = |passes: usize, flow: f64| DevelopSettings {
+        masks: vec![Mask {
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Brush {
+                    strokes: vec![BrushStroke { points: zigzag(passes), size: 0.3, feather: 0.0, flow, density: 100.0, ..Default::default() }],
+                },
+            }],
+            adjust: lcc_develop::LocalAdjustments { exposure: 1.5, ..Default::default() },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let req = RenderRequest { window: Some(PixelWindow { x: 288, y: 216, w: 64, h: 48 }), ..RenderRequest::fit(640, 480) };
+    // the fixture is what it says: over the stamping budget, and under the kernel's dab limit
+    let plan_settings = doc(1500, 0.01);
+    let plan = lcc_pipeline::plan(&src, &info, &plan_settings, &req);
+    let MaskShape::Brush { strokes } = &plan_settings.masks[0].components[0].shape else { panic!("a brush") };
+    let bd = lcc_pipeline::masks::brush_dabs(&strokes[0], &plan.frame, plan.w, plan.h);
+    assert!(bd.dabs.len() < 65_536, "{} dabs: past what the kernel takes anyway", bd.dabs.len());
+    assert!(lcc_pipeline::masks::thins_when_stamped(&bd), "{} dabs of {} px: over the budget", bd.dabs.len(), bd.r);
+    check("brush over the stamping budget", &src, &info, &plan_settings, &req);
+}
+
 /// A LUT whose input domain is as narrow as a file may have (the floor), and one just above it, renders alike on both:
 /// the pixels below the domain take the table's first entry, the ones above it its last, and the kernel resolves the span
 /// with the pipeline's own constant (REVIEW2-45).

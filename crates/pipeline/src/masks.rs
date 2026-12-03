@@ -1316,6 +1316,14 @@ fn stamp_step(bd: &BrushDabs, budget: f64) -> usize {
     if work <= budget { 1 } else { (work / budget.max(1.0)).ceil().min(usize::MAX as f64) as usize }
 }
 
+/// Whether the CPU stamps this stroke thinned ([`stamp_step`] over [`MAX_STAMP_WORK`]): more pixel visits than the budget
+/// allows. A renderer that runs every dab of a stroke (the GPU's brush kernel) must leave such a stroke to the CPU: for a
+/// stroke whose opacity builds up from overlap (flow or density under 100) every dab it ran would paint darker than the
+/// thinned stamping the CPU, the reference, gives.
+pub fn thins_when_stamped(bd: &BrushDabs) -> bool {
+    stamp_step(bd, MAX_STAMP_WORK) > 1
+}
+
 /// Stamps `bd` into `out`, thinned to `budget` pixel visits ([`stamp_step`]); returns how many dabs it stamped (the
 /// ones that reach the plane, less the ones thinned away), which is the stroke's work in dabs.
 fn stamp_dabs_budgeted(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[[f32; 3]], out: &mut Plane, budget: f64) -> usize {
@@ -2237,6 +2245,13 @@ mod tests {
         assert_eq!(with(fits), fits, "at the default budget");
         assert!(with(fits + 1) < fits + 1, "one dab over the default budget is thinned");
         assert!(with(fits * 3) < fits * 3 / 2, "well over it is thinned hard");
+        // the question a renderer that runs every dab asks: the same boundary, at the default budget
+        assert!(!thins_when_stamped(&wide_dabs(fits - 1, 5000.0)), "below the budget");
+        assert!(!thins_when_stamped(&wide_dabs(fits, 5000.0)), "at the budget");
+        assert!(thins_when_stamped(&wide_dabs(fits + 1, 5000.0)), "one dab over it");
+        // exactly the budget, counted as the stamper counts it: 1,000 dabs of (2 * 999 + 2)^2 = 4e6 visits are 4e9
+        assert!(!thins_when_stamped(&wide_dabs(1000, 999.0)), "4e9 visits: at the budget, not over it");
+        assert!(thins_when_stamped(&wide_dabs(1001, 999.0)), "4.004e9");
     }
 
     /// A stroke whose size is not a number (or overflows once scaled) lays no dab, on both brush models, where it used to

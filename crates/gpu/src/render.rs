@@ -2018,6 +2018,15 @@ const MAX_DABS: usize = 65_536;
 /// Most words of brush data (stroke records, dab centres, tile lists): indices are stored as
 /// `f32`, exact below 2²⁴.
 const MAX_BRUSH_WORDS: usize = 8 << 20;
+/// Whether the brush kernel takes these strokes of one mask: at most [`MAX_DABS`] dabs across them, no pen pressure (the
+/// kernel varies neither radius nor flow per dab), and no stroke the CPU thins when it stamps it
+/// ([`lcc_pipeline::masks::thins_when_stamped`]: the kernel runs every dab, so a stroke whose opacity builds from overlap
+/// would come out heavier than the reference). Otherwise the CPU rasterizes the mask.
+fn brush_kernel_takes(dabs: &[lcc_pipeline::masks::BrushDabs]) -> bool {
+    dabs.iter().map(|d| d.dabs.len()).sum::<usize>() <= MAX_DABS
+        && dabs.iter().all(|d| d.pressure.is_empty() && !lcc_pipeline::masks::thins_when_stamped(d))
+}
+
 /// Words per stroke record in [`brush_aux`].
 const STROKE_WORDS: usize = 20;
 
@@ -2518,14 +2527,13 @@ fn mask_plane(
                         })
                         .collect();
                     // pen pressure varies radius and flow per dab, which the kernel doesn't take: the CPU rasterizes it
-                    let auxes: Option<Vec<Vec<f32>>> =
-                        if dabs.iter().map(|d| d.dabs.len()).sum::<usize>() > MAX_DABS || dabs.iter().any(|d| !d.pressure.is_empty()) {
-                            None
-                        } else if dabs.iter().any(|d| d.auto) {
-                            dabs.iter().map(|d| brush_aux(&[d], false, w, h)).collect()
-                        } else {
-                            brush_aux(&dabs.iter().collect::<Vec<_>>(), true, w, h).map(|a| vec![a])
-                        };
+                    let auxes: Option<Vec<Vec<f32>>> = if !brush_kernel_takes(&dabs) {
+                        None
+                    } else if dabs.iter().any(|d| d.auto) {
+                        dabs.iter().map(|d| brush_aux(&[d], false, w, h)).collect()
+                    } else {
+                        brush_aux(&dabs.iter().collect::<Vec<_>>(), true, w, h).map(|a| vec![a])
+                    };
                     if auxes.is_none() {
                         None
                     } else if dabs.iter().any(|d| d.auto) {
@@ -2644,6 +2652,41 @@ fn mask_plane(
 mod tests {
     use super::*;
     use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+
+    fn dabs_of(n: usize, r: f64) -> lcc_pipeline::masks::BrushDabs {
+        lcc_pipeline::masks::BrushDabs {
+            dabs: vec![lcc_geom::Point::new(10.0, 10.0); n],
+            r,
+            hard: 0.0,
+            lrc: None,
+            flow: 100.0,
+            density: 100.0,
+            erase: false,
+            auto: false,
+            auto_scale: 1.0,
+            pressure: Vec::new(),
+        }
+    }
+
+    /// What the brush kernel takes (REVIEW2-76): a stroke the CPU thins when it stamps it (over 4e9 pixel visits) is left to
+    /// the CPU, so a renderer that runs every dab does not paint a huge stroke heavier than the reference. Boundaries at
+    /// the work budget (1,000 dabs of 2,000 x 2,000 visits are exactly 4e9), the dab count and pen pressure.
+    #[test]
+    fn a_stroke_the_cpu_thins_is_not_run_dab_by_dab_on_the_gpu() {
+        assert!(brush_kernel_takes(&[dabs_of(1000, 999.0)]), "4e9 visits: at the budget the CPU stamps every dab too");
+        assert!(!brush_kernel_takes(&[dabs_of(1001, 999.0)]), "one dab over it: the CPU thins, so the CPU renders it");
+        assert!(brush_kernel_takes(&[dabs_of(999, 999.0)]), "below it");
+        // the budget is the stroke's own: two strokes each at it are two strokes the CPU stamps whole
+        assert!(brush_kernel_takes(&[dabs_of(1000, 999.0), dabs_of(1000, 999.0)]));
+        assert!(!brush_kernel_takes(&[dabs_of(10, 3.0), dabs_of(1001, 999.0)]), "one thinned stroke among others");
+        // the kernel's own limits
+        assert!(brush_kernel_takes(&[dabs_of(MAX_DABS, 3.0)]), "exactly MAX_DABS dabs");
+        assert!(!brush_kernel_takes(&[dabs_of(MAX_DABS - 5, 3.0), dabs_of(6, 3.0)]), "MAX_DABS + 1 across strokes");
+        let mut pressured = dabs_of(3, 3.0);
+        pressured.pressure = vec![0.5; 3];
+        assert!(!brush_kernel_takes(&[pressured]), "pen pressure is the CPU's");
+        assert!(brush_kernel_takes(&[]), "no strokes: nothing the kernel cannot take");
+    }
 
     fn whole_frame_mask(id: u32) -> Mask {
         let shape = MaskShape::Radial { center: lcc_geom::Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false };
