@@ -1085,6 +1085,8 @@ pub(crate) fn prepare(
     full_size: (usize, usize),
 ) -> Prepared {
     let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
+    // (the cap follows the whole output frame, not this window of it: every window of an export keeps the same masks)
+    let cap = masks::max_masks(full_size.0, full_size.1);
     let PlaneSigmas {
         base: base_sigma,
         base_detail,
@@ -1094,7 +1096,7 @@ pub(crate) fn prepare(
         dark: dark_sigma,
         dark_patch,
         chroma: chroma_sigma,
-    } = plane_sigmas(s, px_per_long, frame.ow.max(frame.oh), q, masks::max_masks(full_size.0, full_size.1));
+    } = plane_sigmas(s, px_per_long, frame.ow.max(frame.oh), q, cap);
 
     let Planes { base: sb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
     let chroma_blur = chroma_sigma.map(|sg| match sch {
@@ -1142,8 +1144,6 @@ pub(crate) fn prepare(
     };
     let ev = s.light.exposure as f32;
     let key = masks::alpha_key(&s.masks, ev, img.width, img.height, mattes.map(|m| &**m));
-    // (the cap follows the whole output frame, not this window of it: every window of an export keeps the same masks)
-    let cap = masks::max_masks(full_size.0, full_size.1);
     let visible: Vec<_> = masks::kept_within(&s.masks, cap).collect();
     let masks = match &planes.masks {
         // the same masks on the same image: their planes (the kept ones, as `evaluate_capped` keeps them),

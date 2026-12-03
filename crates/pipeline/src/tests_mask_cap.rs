@@ -24,6 +24,38 @@ fn mask(id: u32) -> Mask {
     }
 }
 
+/// The whole output frame of the plan-level cases: 18000 x 12000 (216 MP, the source's 3:2), whose cap is the minimum.
+const HUGE: (usize, usize) = (18_000, 12_000);
+
+/// The plan of a 24 x 16 window in the middle of a `HUGE` export of a 24 x 16 source (a tiny image given the size of a
+/// huge export, so nothing big is built). The size comes from the REQUEST, as in a zoomed view of an export: nothing is
+/// assigned to the plan afterwards, so every list `plan()` builds is built under the cap `plan()` itself works out.
+fn huge_window_plan<'a>(src: &Rgb32f, s: &'a DevelopSettings) -> crate::Plan<'a> {
+    let req = crate::RenderRequest {
+        exact_size: true,
+        window: Some(crate::PixelWindow { x: 9000, y: 6000, w: 24, h: 16 }),
+        ..crate::RenderRequest::fit(HUGE.0, HUGE.1)
+    };
+    let plan = crate::plan(src, &SourceInfo::default(), s, &req);
+    assert_eq!(plan.full_size, HUGE, "the request, not the test, sizes the whole frame");
+    assert_eq!((plan.w, plan.h), (24, 16), "the window, with nothing around it grown");
+    plan
+}
+
+fn tiny_src() -> Rgb32f {
+    Rgb32f::from_fn(24, 16, |x, _| {
+        let v = 0.1 + 0.4 * x as f32 / 24.0;
+        [v, v * 0.6, v * 0.3]
+    })
+}
+
+/// `n` plain masks, the one at `index` (0-based) changed by `edit`.
+fn plain_with(n: usize, index: usize, edit: impl FnOnce(&mut Mask)) -> DevelopSettings {
+    let mut list: Vec<Mask> = (1..=n as u32).map(mask).collect();
+    edit(&mut list[index]);
+    doc(list)
+}
+
 fn doc(masks: Vec<Mask>) -> DevelopSettings {
     DevelopSettings { masks, ..Default::default() }
 }
@@ -41,7 +73,8 @@ fn orange_desaturated() -> Mixer {
 }
 
 /// The selector itself: hidden masks and masks without components never count towards the cap, the first `cap` of
-/// the rest are kept in order, and a cap of 0 keeps none. `kept` is the same rule at the cap of the whole frame.
+/// the rest are kept in order, and a cap of 0 keeps none. The cap is the plan's ([`crate::Plan::mask_cap`], the
+/// whole output frame's): a frame with room for every mask keeps them all, a huge one only the first.
 #[test]
 fn the_kept_masks_are_the_first_live_ones_up_to_the_cap() {
     let mut hidden = mask(2);
@@ -57,11 +90,85 @@ fn the_kept_masks_are_the_first_live_ones_up_to_the_cap() {
     assert_eq!(masks::dropped_within(&s.masks, 3), 1);
     assert_eq!(masks::dropped_within(&s.masks, 4), 0);
     assert_eq!(masks::dropped_within(&s.masks, 0), 4);
-    // the whole frame decides the cap: a frame with room for every mask keeps them all, a huge one only the first
-    assert_eq!(ids(&masks::kept(&s, (24, 16))), [1, 4, 5, 6]);
-    let many = doc((1..=masks::max_masks(20_000, 20_000) as u32 + 3).map(mask).collect());
-    assert_eq!(masks::kept(&many, (20_000, 20_000)).len(), masks::max_masks(20_000, 20_000));
-    assert_eq!(ids(&masks::kept(&many, (20_000, 20_000))), (1..=masks::max_masks(20_000, 20_000) as u32).collect::<Vec<_>>());
+    // the plan's cap, below / at / above it, with hidden and empty masks among the masks
+    let src = tiny_src();
+    let cap = huge_window_plan(&src, &s).mask_cap();
+    assert_eq!(cap, 16, "the cap of a 216 MP frame is the minimum");
+    let small_cap = crate::plan(&src, &SourceInfo::default(), &s, &crate::RenderRequest::fit(24, 16)).mask_cap();
+    assert!(small_cap >= 6, "a frame with room for every mask keeps them all: {small_cap}");
+    assert_eq!(kept(small_cap), [1, 4, 5, 6]);
+    let list = |live: usize| {
+        let mut l: Vec<Mask> = (1..=live as u32).map(mask).collect();
+        l.insert(1, Mask { visible: false, ..mask(100) });
+        l.insert(2, Mask { id: 101, ..Default::default() });
+        l
+    };
+    for (live, want) in [(cap - 1, cap - 1), (cap, cap), (cap + 1, cap)] {
+        let l = list(live);
+        let got = masks::kept_within(&l, cap).map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(got.len(), want, "{live} live masks under the cap {cap}");
+        assert!(got.iter().copied().eq(1..=want as u32), "the first live ones in order, the hidden and the empty one passed over: {got:?}");
+        assert_eq!(masks::dropped_within(&l, cap), live - want);
+    }
+}
+
+/// `plan()` builds the Whites / Blacks tone ranges under the cap of the whole output frame, from the request alone:
+/// Whites on a mask past it measure nothing, on a mask within it they do (one range per kept mask).
+#[test]
+fn the_plan_measures_tone_ranges_for_the_kept_masks_only() {
+    let src = tiny_src();
+    let cap = 16;
+    let whites = |m: &mut Mask| m.adjust.whites = 80.0;
+    let past = plan_ranges(&src, &plain_with(cap + 1, cap, whites));
+    assert_eq!(past, 0, "Whites on the first mask past the cap");
+    let at = plan_ranges(&src, &plain_with(cap + 1, cap - 1, whites));
+    assert_eq!(at, cap, "Whites on the last kept mask: one range per kept mask");
+    let first = plan_ranges(&src, &plain_with(cap + 1, 0, whites));
+    assert_eq!(first, cap);
+}
+
+fn plan_ranges(src: &Rgb32f, s: &DevelopSettings) -> usize {
+    huge_window_plan(src, s).mask_tone.len()
+}
+
+/// `plan()` measures the Recolor references of the kept masks only.
+#[test]
+fn the_plan_measures_recolor_for_the_kept_masks_only() {
+    let src = tiny_src();
+    let cap = 16;
+    let recolor = |m: &mut Mask| m.adjust.recolor = 100.0;
+    let refs = |index: usize| huge_window_plan(&src, &plain_with(cap + 1, index, recolor)).recolor.iter().map(|r| r.0).collect::<Vec<_>>();
+    assert!(refs(cap).is_empty(), "Recolor on the first mask past the cap");
+    assert_eq!(refs(cap - 1), [cap as u32], "Recolor on the last kept mask");
+}
+
+/// Lens Blur on a mask past the cap neither grows the window the plan reads (`lens_blur::reach`) nor changes the
+/// cache key of the blurred image; on a kept mask it does both.
+#[test]
+fn the_plan_grows_and_keys_for_lens_blur_on_the_kept_masks_only() {
+    let src = tiny_src();
+    let cap = 16;
+    let blur = |m: &mut Mask| m.adjust.lens_blur = 20.0;
+    let plan_of = |s: &DevelopSettings| {
+        let p = huge_window_plan_grown(&src, s);
+        (p.w, p.h, p.lin_key)
+    };
+    let (w0, h0, key0) = plan_of(&plain_with(cap + 1, cap, |_| {}));
+    let (w1, h1, key1) = plan_of(&plain_with(cap + 1, cap, blur));
+    assert_eq!((w1, h1, key1), (w0, h0, key0), "past the cap: the plan is the one of a document without the blur");
+    let (w2, h2, key2) = plan_of(&plain_with(cap + 1, cap - 1, blur));
+    assert!(w2 > w0 && h2 > h0, "within the cap the window grows by the blur's reach: {w2} x {h2} vs {w0} x {h0}");
+    assert_ne!(key2, key0, "and the key of the blurred image follows the mask");
+}
+
+/// [`huge_window_plan`] without the check that the window is not grown (Lens Blur grows it).
+fn huge_window_plan_grown<'a>(src: &Rgb32f, s: &'a DevelopSettings) -> crate::Plan<'a> {
+    let req = crate::RenderRequest {
+        exact_size: true,
+        window: Some(crate::PixelWindow { x: 9000, y: 6000, w: 24, h: 16 }),
+        ..crate::RenderRequest::fit(HUGE.0, HUGE.1)
+    };
+    crate::plan(src, &SourceInfo::default(), s, &req)
 }
 
 /// Local Point Color and local Color Mixers: one entry per kept mask, so the lists line up with the evaluated planes
@@ -163,8 +270,8 @@ fn recolor_references_are_measured_for_the_kept_masks_only() {
 #[test]
 fn a_document_over_the_cap_keeps_the_adjustments_of_its_kept_masks() {
     let (w, h) = (24usize, 16usize);
-    let full = (20_000usize, 20_000usize);
-    let cap = masks::max_masks(full.0, full.1);
+    let full = HUGE;
+    let cap = 16;
     let n = cap + 4;
     let src = Rgb32f::from_fn(w, h, |_, y| {
         let v = 0.1 + 0.4 * y as f32 / h as f32;
@@ -174,16 +281,24 @@ fn a_document_over_the_cap_keeps_the_adjustments_of_its_kept_masks() {
     let build = |mixer: Mixer| {
         let mut list: Vec<Mask> = (1..=n as u32).map(mask).collect();
         list[0].mixer = mixer;
+        // Whites and Recolor on the masks past the cap: the plan's lists, fed to the render below, hold nothing of them
+        for m in &mut list[cap..] {
+            m.adjust.whites = 80.0;
+            m.adjust.recolor = 100.0;
+        }
         doc(list)
     };
-    let req = crate::RenderRequest::fit(w, h);
     let shot = |s: &DevelopSettings| {
-        let mut plan = crate::plan(&src, &info, s, &req);
-        plan.full_size = full;
+        // the plan of a window of a huge export, from the request alone (no field assigned afterwards)
+        let plan = huge_window_plan(&src, s);
         assert_eq!(plan.mask_cap(), cap);
         let frame = plan.frame.clone();
-        let prep = prepare(Arc::new(src.clone()), s, &frame, plan.px_per_long, Quality::Full, &mut Planes::default(), None, full);
+        let mut prep = prepare(Arc::new(src.clone()), s, &frame, plan.px_per_long, Quality::Full, &mut Planes::default(), None, full);
         assert_eq!(prep.masks.len(), cap);
+        // (what `render_impl` copies from the plan)
+        assert!(plan.mask_tone.is_empty() && plan.recolor.is_empty(), "nothing past the cap is measured");
+        prep.mask_tone = plan.mask_tone.clone();
+        prep.recolor = plan.recolor.clone();
         let none = crate::plugin_filters::Stack::empty();
         let mut warnings = Vec::new();
         let post = crate::finish::Post { stack: &none, frame: Default::default(), warnings: std::cell::RefCell::new(&mut warnings) };

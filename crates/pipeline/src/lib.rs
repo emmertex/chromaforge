@@ -762,6 +762,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let s = &*settings;
     let mut frame = frame_for(src, info, s, req.apply_crop);
     let (full_w, full_h) = req.size(&frame);
+    // how many masks this render applies, asked once of the WHOLE output frame (what `Plan::mask_cap` answers later)
+    let mask_cap = masks::max_masks(full_w, full_h);
     let shrink = frame.crop.rect_px(frame.ow, frame.oh).width() / full_w.max(1) as f64;
     frame.downscale = req.downscale.filter_for(req.quality, shrink);
     let whole_frame = frame.clone();
@@ -793,7 +795,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             // and the Tone Equalizer, whose mask is smoothed
             let work = grow_window(work, tone_eq::reach(s, px_per_long), full_w, full_h);
             // and Lens Blur, which gathers from up to its largest radius away
-            let work = grow_window(work, lens_blur::reach(s, px_per_long, masks::max_masks(full_w, full_h)), full_w, full_h);
+            let work = grow_window(work, lens_blur::reach(s, px_per_long, mask_cap), full_w, full_h);
             // and film dust, which fills a mark from the pixels around it, ring after ring
             let work = grow_window(work, film_dust::reach(s, info), full_w, full_h);
             // The joint colour NR (process V8) reads a chain of neighbours across its scales: keep
@@ -893,7 +895,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail].map(f64::to_bits), detail_scale.to_bits()));
     // Lens Blur's distance grid (the depth model's, else from the Subject selection)
     let lens_depth = lens_blur::resolve(aux(), info, s);
-    let lens_key = lens_blur::key(s, lens_depth.as_deref(), masks::max_masks(full_w, full_h));
+    let lens_key = lens_blur::key(s, lens_depth.as_deref(), mask_cap);
     let lin_key = match (skin::key(s), retouch::key(s), tone_eq::key(s), &lens_key) {
         (None, None, None, None) => nr_key,
         (k, r, t, l) => hash_of((nr_key, k, r, t, l)),
@@ -918,7 +920,6 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     } else {
         info.mattes.clone()
     };
-    let mask_cap = masks::max_masks(full_w, full_h);
     let mask_tone = mask_tone::ranges(aux(), info, s, &whole_frame, mattes.as_deref(), mask_cap);
     let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
     Plan {
