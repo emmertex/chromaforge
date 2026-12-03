@@ -729,6 +729,13 @@ impl BlackLevel {
         let base = self.values.get(idx).or_else(|| self.values.first()).copied().unwrap_or(0.0);
         base + self.delta_h.get(x).copied().unwrap_or(0.0) + self.delta_v.get(y).copied().unwrap_or(0.0)
     }
+    /// Whether `values` fit the declared repeat pattern of `cpp`-sample pixels: none (reads as 0), one (a level for
+    /// every site, which [`BlackLevel::at`] falls back to), or `repeat_rows × repeat_cols × cpp`. Any other count
+    /// would be read with some sites at the first value and the rest at a neighbour's, silently.
+    pub fn fits(&self, cpp: usize) -> bool {
+        let full = self.repeat_rows.checked_mul(self.repeat_cols).and_then(|n| n.checked_mul(cpp));
+        self.values.len() <= 1 || full == Some(self.values.len())
+    }
     /// Mean of the repeat-pattern values (for display / heuristics).
     pub fn mean(&self) -> f32 {
         if self.values.is_empty() { 0.0 } else { self.values.iter().sum::<f32>() / self.values.len() as f32 }
@@ -916,6 +923,16 @@ impl RawImage {
             && (!c.valid() || c.pattern.iter().any(|&p| p > 2))
         {
             return Err(RawError::Unsupported(format!("CFA pattern {}", c.name())));
+        }
+        // the black level's values must fit its repeat pattern (a decoder that sets `cpp` after the black must set both)
+        if !self.black.fits(self.cpp) {
+            return Err(RawError::Corrupt(format!(
+                "black level of {} values for a {} x {} repeat of {} samples per pixel",
+                self.black.values.len(),
+                self.black.repeat_rows,
+                self.black.repeat_cols,
+                self.cpp
+            )));
         }
         let a = self.active_area;
         // checked: a crop origin from a maker note can be `u64::MAX`, and `x + width` would wrap
@@ -1418,6 +1435,51 @@ mod tests {
         assert_eq!(b.at(3, 2, 0, 1), 2.0);
         assert_eq!(b.mean(), 2.5);
         assert_eq!(BlackLevel::uniform(7.0).at(9, 9, 0, 3), 7.0);
+    }
+
+    /// The count of black-level values against the repeat pattern and `cpp`, at each side of the match: none, one
+    /// and the full `rows × cols × cpp` fit; one fewer or one more does not, and `RawImage::check` says so.
+    #[test]
+    fn black_level_values_must_fit_the_repeat_pattern() {
+        let levels =
+            |rows: usize, cols: usize, n: usize| BlackLevel { repeat_rows: rows, repeat_cols: cols, values: vec![64.0; n], ..Default::default() };
+        for (cpp, n, fits) in
+            [(1, 0, true), (1, 1, true), (1, 4, true), (1, 3, false), (1, 5, false), (3, 12, true), (3, 4, false), (3, 11, false), (3, 13, false)]
+        {
+            assert_eq!(levels(2, 2, n).fits(cpp), fits, "2 x 2 repeat, cpp {cpp}, {n} values");
+        }
+        // a single value is a level for every site, even under a larger pattern or more samples
+        assert!(levels(2, 2, 1).fits(3) && levels(1, 1, 3).fits(3) && !levels(1, 1, 2).fits(3));
+        // a repeat that overflows the product has no fitting count
+        assert!(!levels(usize::MAX, 2, 4).fits(1));
+        let raw = |cpp: usize, black: BlackLevel| RawImage {
+            format: RawFormat::Dng,
+            width: 4,
+            height: 4,
+            cpp,
+            data: RawData::U16(vec![100; 16 * cpp]),
+            cfa: if cpp == 1 { Cfa::bayer("RGGB") } else { None },
+            bits: 12,
+            black,
+            white: vec![1023.0],
+            active_area: Rect::new(0, 0, 4, 4),
+            crop: Rect::default(),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+            pixel_aspect: 1.0,
+        };
+        assert!(raw(1, levels(2, 2, 4)).validate().is_ok());
+        assert!(raw(3, levels(1, 1, 3)).validate().is_ok());
+        // the four values of a 2 x 2 repeat of one-sample pixels, left on three-sample pixels: refused, not read wrongly
+        assert!(matches!(raw(3, levels(2, 2, 4)).validate(), Err(RawError::Corrupt(_))));
+        assert!(matches!(raw(1, levels(2, 2, 3)).validate(), Err(RawError::Corrupt(_))));
+        // and the header probe's check says the same
+        assert!(raw(3, levels(2, 2, 4)).validate_for(Mode::Header).is_err());
     }
 
     /// Per-site black (R/G/G/B = 100/200/300/400): a sample at the white level must normalise to exactly

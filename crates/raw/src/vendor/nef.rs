@@ -1521,6 +1521,29 @@ pub(crate) mod tests {
         assert_eq!(with(None, [555, 250, 2499, 250]), Some([555.0 / 250.0, 1.0, 2499.0 / 250.0]));
     }
 
+    /// An E5700-style CYGM file whose maker note carries `0x003d`: its three-colour output has no use for the four
+    /// mosaic sites' levels, so the black stays one value, which fits `RawImage::check` (it used to be four values
+    /// for three-sample pixels, read back as the first value at some sites and its neighbours' at others).
+    #[test]
+    fn a_cygm_files_black_level_fits_its_three_sample_pixels() {
+        let (w, h) = (16usize, 8usize);
+        let words: Vec<u8> = (0..w * h).flat_map(|i| (500 + (i % 7) as u16 * 30 + (i / w) as u16 * 20).to_be_bytes()).collect();
+        let mut raw = cfa_ifd(1, 12, vec![words], w as u32, h as u32, h as u32);
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(coolpix::CYGM_PATTERN.to_vec()));
+        let mut mn = IfdBuilder::new();
+        mn.set(BLACK_LEVEL, Value::Short(vec![400, 404, 408, 412]));
+        let img = crate::decode(&nef_raw_in(ByteOrder::Big, "E5700", raw, Some(mn))).unwrap();
+        assert_eq!((img.cpp, img.cfa.is_none()), (3, true));
+        assert!(img.black.fits(img.cpp), "{:?}", img.black);
+        assert_eq!(img.black.values.len(), 1);
+        img.validate().unwrap();
+        // and the DNG written from it reads back with the same black at every site
+        let back = crate::decode(&crate::write_dng(&img, &Default::default()).unwrap()).unwrap();
+        for s in 0..3 {
+            assert_eq!(back.black.at(3, 5, s, 3), img.black.at(3, 5, s, 3));
+        }
+    }
+
     /// The NRW block's black level is taken below a quarter of the sample range and not at it (1024 of 12 bits).
     #[test]
     fn nrw_black_window_is_a_quarter_of_the_range() {
