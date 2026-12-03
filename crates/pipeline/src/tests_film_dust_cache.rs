@@ -54,3 +54,32 @@ fn film_dust_fills_the_speck_and_the_speck_comes_back_when_it_is_turned_off() {
         assert_eq!(got, expected, "film dust {name}: the cached render shows {got}, the uncached one {expected}");
     }
 }
+
+/// A window of a film dust render is the same pixels of the whole one: the grain borrowed for a filled pixel is chosen by
+/// its position in the frame, not in the window (an origin that is not a multiple of 8 chose another grain).
+#[test]
+fn a_window_of_a_film_dust_render_matches_the_whole_render() {
+    use crate::PixelWindow;
+    // a noisy photo (the borrowed grain is what separates one choice from another), the speck in it as before
+    let noise = |x: usize, y: usize| ((x.wrapping_mul(2654435761) ^ y.wrapping_mul(40503)) % 255) as f32 / 255.0;
+    let src = Arc::new(Rgb32f::from_fn(W, H, |x, y| {
+        let v = 0.4 + 0.08 * (noise(x, y) - 0.5);
+        if on_speck(x, y) { [0.02; 3] } else { [v; 3] }
+    }));
+    let ir = Plane::from_fn(W, H, |x, y| if on_speck(x, y) { 0.05 } else { 1.0 });
+    let info = SourceInfo { infrared: Some(Arc::new(ir)), ..SourceInfo::default() };
+    let s = settings(1.0, 1.0);
+    let whole = render(&src, &info, &s, &req()).image;
+    let win = PixelWindow { x: 37, y: 19, w: 110, h: 80 };
+    let part = render(&src, &info, &s, &RenderRequest { window: Some(win), ..req() }).image;
+    let mut worst = 0u8;
+    for y in 30..90usize {
+        for x in 55..110usize {
+            let (a, b) = (whole.data[y * W + x], part.data[(y - win.y) * part.width + (x - win.x)]);
+            for k in 0..3 {
+                worst = worst.max(a[k].abs_diff(b[k]));
+            }
+        }
+    }
+    assert!(worst <= 1, "around the filled speck the window differs from the whole render by up to {worst}");
+}

@@ -897,7 +897,9 @@ pub fn stage(img: &mut Rgb32f, src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_d
         return false;
     }
     let Some(mask) = mask_for(info, src, s, frame, img.width, img.height) else { return false };
-    inpaint(img, &mask)
+    // (the borrowed grain picks its source by position: in a window, by the position in the whole frame)
+    let origin = frame.view.map_or((0, 0), |v| (v.x.max(0.0) as usize, v.y.max(0.0) as usize));
+    inpaint_at(img, &mask, origin)
 }
 
 /// A pixel whose sampled mark value reaches this is filled in (a speck a pixel wide keeps a
@@ -913,6 +915,12 @@ const MAX_RINGS: usize = 96;
 /// single pass leaves. Texture isn't invented: a filled speck is smooth, as a scanner's own
 /// infrared cleaning leaves it. False when nothing was marked.
 pub fn inpaint(img: &mut Rgb32f, mask: &Plane) -> bool {
+    inpaint_at(img, mask, (0, 0))
+}
+
+/// [`inpaint`] of an image that is the part of a larger frame starting at `origin` (a zoomed window): the grain it
+/// borrows is chosen by position in the frame, so the window's pixels are the whole frame's.
+pub fn inpaint_at(img: &mut Rgb32f, mask: &Plane, origin: (usize, usize)) -> bool {
     let (w, h) = (img.width, img.height);
     if mask.width != w || mask.height != h || img.data.len() < w * h || mask.data.len() < w * h || w == 0 || h == 0 {
         return false;
@@ -1004,7 +1012,7 @@ pub fn inpaint(img: &mut Rgb32f, mask: &Plane) -> bool {
     for &i in &filled_all {
         let (x, y) = ((i % w) as i64, (i / w) as i64);
         // (a different start per pixel row and column, so the borrowed grain doesn't repeat as a pattern)
-        let start = ((x * 7 + y * 13) as usize) % offsets.len();
+        let start = (((x + origin.0 as i64) * 7 + (y + origin.1 as i64) * 13) as usize) % offsets.len();
         for k in 0..offsets.len() {
             let (ox, oy) = offsets[(start + k) % offsets.len()];
             let (sx, sy) = (x + ox, y + oy);
