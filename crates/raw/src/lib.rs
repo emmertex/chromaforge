@@ -893,7 +893,8 @@ impl RawImage {
         let stage1: Option<Vec<f32>> = if self.opcodes.list1.is_empty() {
             None
         } else {
-            let mut v: Vec<f32> = (0..self.data.len()).map(|i| self.data.get(i)).collect();
+            let mut v = try_reserved_f32(self.data.len())?;
+            v.extend((0..self.data.len()).map(|i| self.data.get(i)));
             opcodes::apply_list(&self.opcodes.list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), 65535.0);
             Some(v)
         };
@@ -904,7 +905,11 @@ impl RawImage {
         // white level per sample; the range is taken against each site's own black (not the mean), so a
         // clipped site reads exactly 1.0 even when black differs per colour site
         let whites: Vec<f32> = (0..cpp).map(|s| self.white_at(s)).collect();
-        let mut out = vec![0f32; a.width * a.height * cpp];
+        // reserved fallibly: a header naming a picture the machine cannot hold (an image near MAX_SAMPLES that decoded
+        // from a small file) is an error, not an abort in the allocator
+        let samples = a.width.checked_mul(a.height).and_then(|n| n.checked_mul(cpp)).ok_or(RawError::Limit("image too large"))?;
+        let mut out = try_reserved_f32(samples)?;
+        out.resize(samples, 0.0);
         let row_len = a.width * cpp;
         use rayon::prelude::*;
         out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| {
@@ -1020,9 +1025,27 @@ impl RawImage {
     }
 }
 
+/// An empty `Vec<f32>` with room for `len` samples, or `Limit` when the machine cannot give that much (and not an
+/// abort in the allocator, which `vec![0.0; len]` is).
+fn try_reserved_f32(len: usize) -> Result<Vec<f32>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| RawError::Limit("not enough memory to develop this raw"))?;
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sample count no allocator can satisfy is a `Limit`, not an abort: `normalized` reserves its output (and the
+    /// float copy for OpcodeList1) fallibly.
+    #[test]
+    fn a_normalized_buffer_too_big_to_reserve_is_an_error() {
+        assert!(matches!(try_reserved_f32(usize::MAX / 2), Err(RawError::Limit(_))));
+        assert!(matches!(try_reserved_f32(isize::MAX as usize), Err(RawError::Limit(_))));
+        assert!(try_reserved_f32(16).unwrap().capacity() >= 16);
+        assert!(try_reserved_f32(0).unwrap().is_empty());
+    }
 
     /// Three-sample data (a LinearRaw DNG, a merged NEFX) is developed straight from the samples, without the
     /// normalised copy; the numbers are the ones `normalized` and the pass-through demosaic always gave.
