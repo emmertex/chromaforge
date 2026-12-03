@@ -768,6 +768,12 @@ fn sidecars_pull_respects_local_edits_runs_in_the_background_and_push_sends_immi
 </rdf:RDF></x:xmpmeta>"#;
     let xmp_bg = r#"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>
 <rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/'><xmp:Rating>2</xmp:Rating></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    // the app's own saved settings with one key that cannot be read (a newer build, or damage)
+    let xmp_bad = lcc_meta::write_xmp(
+        &lcc_meta::Metadata { rating: Some(3), ..Default::default() },
+        Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#),
+    );
+    let xmp_bad = xmp_bad.as_str();
     let mut fake = Fake::default();
     let mut paths = Vec::new();
     for (name, asset_id, seed, xmp) in [
@@ -775,6 +781,7 @@ fn sidecars_pull_respects_local_edits_runs_in_the_background_and_push_sends_immi
         ("edit.png", "asset-edit", 32, Some(xmp_edit)),
         ("bg.png", "asset-bg", 34, Some(xmp_bg)),
         ("push.png", "asset-push", 33, None),
+        ("bad.png", "asset-bad", 36, Some(xmp_bad)),
     ] {
         let bytes = png(seed);
         let f = dir.join(name);
@@ -790,10 +797,11 @@ fn sidecars_pull_respects_local_edits_runs_in_the_background_and_push_sends_immi
     s.execute("library.import", &json!({"paths": paths})).unwrap();
     let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
     let (id, id_edit, id_bg, id_push) = (id_of(&s, "shot.png"), id_of(&s, "edit.png"), id_of(&s, "bg.png"), id_of(&s, "push.png"));
+    let id_bad = id_of(&s, "bad.png");
     s.execute("immich.connect", &json!({"url": url, "apiKey": KEY})).unwrap();
     s.execute("immich.link", &json!({})).unwrap();
     pump_until(&mut s, |_, v| v["links"].as_object().is_some_and(|m| m.values().all(|l| l["active"] == false)));
-    for linked in [id, id_edit, id_bg, id_push] {
+    for linked in [id, id_edit, id_bg, id_push, id_bad] {
         assert_eq!(lcc_immich::link::link_state(&s.catalog, linked), "linked");
     }
 
@@ -812,6 +820,17 @@ fn sidecars_pull_respects_local_edits_runs_in_the_background_and_push_sends_immi
     let local = dir.join("shot.xmp");
     let written = std::fs::read_to_string(&local).or_else(|_| std::fs::read_to_string(dir.join("shot.png.xmp"))).unwrap();
     assert!(written.contains("lc:settings"), "{written}");
+
+    // a sidecar whose saved settings are partly unreadable: the readable key lands, and the item carries the typed warning
+    // (as library.import's) beside the key names; a sidecar that read whole has none
+    assert!(r["items"][0].get("warnings").is_none(), "{r}");
+    let r = s.execute("immich.pullSidecars", &json!({"ids": [id_bad.0]})).unwrap();
+    assert_eq!(r["applied"], 1, "{r}");
+    let item = &r["items"][0];
+    assert_eq!(item["warnings"][0]["code"], "settingsUnreadable", "{item}");
+    assert_eq!(item["warnings"][0]["fields"], json!(["lc:settings.light"]), "{item}");
+    assert_eq!(item["settingsDropped"], json!(["lc:settings.light"]), "{item}");
+    assert_eq!(s.catalog.photo(id_bad).unwrap().develop.effects.clarity, 40.0);
 
     // an edit made here, later than the asset's own change, is left alone unless overwritten
     let mut edited = (**s.catalog.photo(id_edit).unwrap()).clone();

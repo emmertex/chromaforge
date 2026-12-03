@@ -378,6 +378,21 @@ fn clamp_finite_holds_to_the_range_and_substitutes_the_fallback() {
     assert_eq!(clamp_finite(5.0, 2.0, 2.0, 9.0), 2.0);
 }
 
+/// A negative zero comes out as 0 whether it was held, kept or substituted (so equal values hash and write alike), and a
+/// range ending at 0 keeps its end positive.
+#[test]
+fn clamp_finite_never_returns_a_negative_zero() {
+    use crate::clamp_finite;
+    let positive_zero = |v: f64| v == 0.0 && v.is_sign_positive();
+    assert!(positive_zero(clamp_finite(-0.0, 0.0, 1.0, 9.0)), "-0 inside the range");
+    assert!(positive_zero(clamp_finite(-0.0, -1.0, 1.0, 9.0)), "-0 in a range that spans 0");
+    assert!(positive_zero(clamp_finite(-3.0, 0.0, 1.0, 9.0)), "held to a lower end of 0");
+    assert!(positive_zero(clamp_finite(3.0, -1.0, 0.0, 9.0)), "held to an upper end of 0");
+    assert!(positive_zero(clamp_finite(f64::NAN, 0.0, 1.0, -0.0)), "a fallback of -0");
+    // (the sites that normalised by hand before, through the one rule)
+    assert!(positive_zero(crate::controls::find("light.exposure").unwrap().clamp(-0.0)));
+}
+
 /// A Point Color sample's sliders are held to the ranges of the INDEXED control specs the sliders use (the one source: a
 /// slider widened there is widened here): at either end kept, just past it held, not a number the slider's default; and
 /// every spec of the family names a field of the sample (one that did not would be a control nothing clamps).
@@ -428,6 +443,24 @@ fn a_point_colors_hue_window_edges() {
 fn shaped(shape: MaskShape) -> MaskShape {
     let mut s = after(masked(|m| m.components.push(MaskComponent { anchor: None, name: None, op: crate::MaskOp::Add, invert: false, shape })));
     s.masks.remove(0).components.remove(0).shape
+}
+
+/// The limits of a mask shape's numbers are these numbers (the tests below take them symbolically, so a changed value would
+/// pass them): a gradient point within sixteen photo-lengths, a radius within 64 (a circle this wide covers any frame from any
+/// point within the point limit), a colour sample within 4 (HDR lightness reaches about 4), and the "no pin" place a colour
+/// range keeps for an area that is not a number.
+#[test]
+fn the_mask_shape_limits_are_pinned() {
+    use crate::{MASK_POINT_LIMIT, MASK_RADIUS_LIMIT, MASK_SAMPLE_LIMIT, UNKNOWN_COLOR_AREA};
+    assert_eq!((MASK_POINT_LIMIT, MASK_RADIUS_LIMIT, MASK_SAMPLE_LIMIT), (16.0, 64.0, 4.0));
+    // from a point at the limit in both axes, the far corner of a frame (about a long edge wide) is within the radius
+    const { assert!(MASK_RADIUS_LIMIT > (MASK_POINT_LIMIT + 1.0) * std::f64::consts::SQRT_2) };
+    let MaskShape::ColorRange { areas, .. } =
+        shaped(MaskShape::ColorRange { samples: vec![[0.5, 0.0, 0.0]], refine: 50.0, areas: vec![[f64::NAN, 0.0, 0.5, f64::INFINITY]] })
+    else {
+        panic!()
+    };
+    assert_eq!(areas, [[UNKNOWN_COLOR_AREA[0], 0.0, 0.5, UNKNOWN_COLOR_AREA[0]]], "a coordinate that is not a number is the no-pin place");
 }
 
 /// A mask shape's numbers arrive in range: at the limit kept, past it held, a hostile value on the limit, and a value that is
@@ -563,6 +596,40 @@ fn a_document_with_one_unreadable_key_keeps_the_others() {
     for v in [serde_json::json!(5), serde_json::json!("x"), serde_json::Value::Null] {
         assert!(DevelopSettings::from_untrusted_json_keeping_readable(&v).is_err(), "{v}");
     }
+}
+
+/// A document with an unreadable key, applied to a photo's own settings: every key it could read takes the document's value
+/// (a group it leaves out is a reset, since serialization omits a group at its default) and only the unreadable key keeps the
+/// photo's own. The photo has a non-default Glow and Light; the document, written after Glow was reset, has an unreadable
+/// Light. Read whole it would reset Glow; here Glow resets (not the photo's old value) and Light stays the photo's.
+#[test]
+fn an_unreadable_key_is_the_only_one_that_keeps_the_photos_own_value() {
+    let mut photo = DevelopSettings::default();
+    photo.glow.amount = 40.0;
+    photo.light.exposure = 1.5;
+    photo.effects.clarity = 10.0;
+    let mut written = DevelopSettings::default();
+    written.effects.clarity = 30.0;
+    let mut doc = written.to_json();
+    assert!(doc.get("glow").is_none(), "the document leaves a default group out");
+    doc["light"] = serde_json::json!("bright");
+    let read = DevelopSettings::from_untrusted_json_keeping_readable(&doc).unwrap();
+    let dropped: Vec<String> = read.dropped.iter().map(|(k, _)| k.clone()).collect();
+    assert_eq!(dropped, ["light"]);
+    let merged = photo.merged_readable(&read.kept, &dropped).unwrap();
+    assert_eq!(merged.glow, DevelopSettings::default().glow, "a group the document leaves out is reset");
+    assert_eq!(merged.effects.clarity, 30.0, "a key it read takes its value");
+    assert_eq!(merged.light.exposure, 1.5, "the unreadable key keeps the photo's own");
+    // the all-readable case: nothing dropped, the document replaces everything
+    let whole = DevelopSettings::from_untrusted_json_keeping_readable(&written.to_json()).unwrap();
+    assert_eq!(photo.merged_readable(&whole.kept, &[]).unwrap(), written);
+    // an unreadable key the photo has at its default is the default; nothing readable at all: only the dropped keys
+    let mut fresh = DevelopSettings::default();
+    fresh.glow.amount = 25.0;
+    let merged = fresh.merged_readable(&serde_json::json!({}), &["light".to_string(), "glow".to_string()]).unwrap();
+    assert_eq!((merged.glow.amount, merged.light), (25.0, DevelopSettings::default().light));
+    let merged = fresh.merged_readable(&serde_json::json!({}), &[]).unwrap();
+    assert_eq!(merged, DevelopSettings::default(), "no key read and none dropped: everything is the document's (default)");
 }
 
 /// A curve point is held to the unit square, and a coordinate that is not a number is 0 (not the nearest bound: +infinity is 0,

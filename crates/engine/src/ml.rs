@@ -466,7 +466,7 @@ fn gpu_probe_for(target_card: Option<String>) -> Result<String, String> {
         return Err(why);
     }
     if !lcc_gpu::enabled() {
-        return Err("disabled by the GPU rendering preference (app.gpu)".into());
+        return Err(lcc_gpu::SWITCHED_OFF_BY_PREFERENCE.into());
     }
     if let Some(ref pref) = target_card
         && pref.eq_ignore_ascii_case("cpu")

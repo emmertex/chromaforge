@@ -681,6 +681,14 @@ fn record_fallback(reason: String) {
     *LAST_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
 }
 
+/// Why nothing runs on the GPU once [`begin_shutdown`] was called: the one text of it (the render path's
+/// [`Unavailable::Closing`], every module's device and job, the media jobs of the engine say it).
+pub const CLOSING: &str = "the app is closing";
+
+/// Why GPU work is off when the GPU rendering preference (`app.gpu`) is: the one text of it
+/// ([`Unavailable::SwitchedOffByPreference`], the denoise/faces/CLIP devices, the AI jobs of the engine say it).
+pub const SWITCHED_OFF_BY_PREFERENCE: &str = "disabled by the GPU rendering preference (app.gpu)";
+
 /// Why renders do not use the GPU, by kind (what the app tells the user depends on it: a value to match on, not a text to
 /// be read back; [`Unavailable`]'s `Display` is the text of [`unavailable_reason`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -710,8 +718,8 @@ impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Unavailable::SwitchedOffByEnvironment(why) | Unavailable::NoAdapter(why) | Unavailable::CouldNotStart(why) => f.write_str(why),
-            Unavailable::SwitchedOffByPreference => f.write_str("disabled by the GPU rendering preference (app.gpu)"),
-            Unavailable::Closing => f.write_str("the app is closing"),
+            Unavailable::SwitchedOffByPreference => f.write_str(SWITCHED_OFF_BY_PREFERENCE),
+            Unavailable::Closing => f.write_str(CLOSING),
             Unavailable::Stopped(why) => write!(f, "stopped after a GPU failure: {why}"),
             Unavailable::Paused(why) => write!(f, "paused after a GPU failure, restarting the graphics card: {why}"),
             Unavailable::NoBrowserPath => f.write_str("the browser build has no GPU path yet"),
@@ -936,7 +944,7 @@ pub(crate) fn switched_off() -> Option<String> {
     if let Some(why) = env_off_reason() {
         return Some(why);
     }
-    (!ENABLED.load(Ordering::Relaxed)).then(|| "disabled by the GPU rendering preference (app.gpu)".into())
+    (!ENABLED.load(Ordering::Relaxed)).then(|| SWITCHED_OFF_BY_PREFERENCE.into())
 }
 
 /// Why the environment switches the GPU off for the whole process (`{ENV_PREFIX}_GPU=0` or
@@ -948,7 +956,7 @@ pub fn env_off_reason() -> Option<String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if backend::env_off() {
-        return Some(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND")));
+        return Some(backend::off_reason());
     }
     Some(format!("disabled by {}=0", lcc_brand::env_var("GPU")))
 }
@@ -987,9 +995,7 @@ pub(crate) fn device() -> Option<Arc<ctx::Gpu>> {
 #[cfg(not(target_arch = "wasm32"))]
 fn new_device() -> Result<ctx::Gpu, backend::CreateFailure> {
     use backend::CreateFailure;
-    let Some(backends) = backend::compute_backends() else {
-        return Err(CreateFailure::Other(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))));
-    };
+    let backends = backend::compute_backends_or_off().map_err(CreateFailure::Other)?;
     // the window's device, when the host offered it, the editing card is the screen's and this
     // isn't a replacement after a loss (that is always one of our own)
     let window = WINDOW_DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().filter(|_| slot::lost_reason().is_none());
@@ -1936,12 +1942,44 @@ mod tests {
         use super::Unavailable::*;
         assert_eq!(SwitchedOffByEnvironment("disabled by X_GPU=0".into()).to_string(), "disabled by X_GPU=0");
         assert_eq!(SwitchedOffByPreference.to_string(), "disabled by the GPU rendering preference (app.gpu)");
+        assert_eq!(crate::SWITCHED_OFF_BY_PREFERENCE, "disabled by the GPU rendering preference (app.gpu)");
         assert_eq!(Closing.to_string(), "the app is closing");
+        assert_eq!(crate::CLOSING, "the app is closing");
         assert_eq!(Stopped("device lost".into()).to_string(), "stopped after a GPU failure: device lost");
         assert_eq!(Paused("device lost".into()).to_string(), "paused after a GPU failure, restarting the graphics card: device lost");
         assert_eq!(NoAdapter("no GPU adapter among Backends(VULKAN) (x)".into()).to_string(), "no GPU adapter among Backends(VULKAN) (x)");
         assert_eq!(CouldNotStart("software adapter (llvmpipe) skipped".into()).to_string(), "software adapter (llvmpipe) skipped");
         assert_eq!(NoBrowserPath.to_string(), "the browser build has no GPU path yet");
+    }
+
+    /// With the backend switched off by the environment, the render path, the modules' devices and the process-wide
+    /// reason all say the one text of it ([`backend::off_reason`], [`env_off_reason`]): the process reads the switch once,
+    /// so this runs in a process of its own with the variable set (REVIEW3-20).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_backend_switched_off_reads_the_same_everywhere() {
+        let var = lcc_brand::env_var("GPU_BACKEND");
+        if crate::ctx::run_test_in_child_with_env("tests::the_backend_off_child", &[(var.as_str(), "off")]).is_none() {
+            lcc_testkit::skip!(Gpu, "no GPU device to run the child on");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "run in its own process by a_backend_switched_off_reads_the_same_everywhere"]
+    fn the_backend_off_child() {
+        use super::{Unavailable, backend, env_off_reason, new_device, unavailable};
+        let off = backend::off_reason();
+        assert!(off.contains(&lcc_brand::env_var("GPU_BACKEND")) && off.ends_with("=off"), "{off}");
+        assert_eq!(env_off_reason(), Some(off.clone()), "the process-wide reason");
+        assert_eq!(unavailable(), Some(Unavailable::SwitchedOffByEnvironment(off.clone())), "the render path's kind");
+        assert_eq!(backend::compute_backends_or_off(), Err(off.clone()), "what every module's creation says");
+        assert_eq!(new_device().err().map(|e| e.to_string()), Some(off.clone()), "the render device's creation");
+        #[cfg(feature = "denoise")]
+        assert_eq!(crate::nn::adapter(), Err(off.clone()), "denoise");
+        assert_eq!(crate::clip::adapter(), Err(off.clone()), "clip");
+        assert_eq!(crate::faces::adapter(), Err(off.clone()), "faces");
+        println!("CHILD: survived");
     }
 
     /// The kind comes from the producer, not from the words: a failure that is only text is "could not start" even when

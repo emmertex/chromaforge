@@ -2507,6 +2507,25 @@ fn lut_profiles_with_a_domain_at_the_floor_match() {
         s.profile.amount = 100.0;
         check(&format!("{id} {lo} +{width:e}"), &src, &raw, &s, &RenderRequest::fit(480, 480));
     }
+    // A domain NARROWER than the floor (only a table built in code has one) is resolved at the floor on both sides. The
+    // pixels that tell the floor from another number are the ones inside the domain, so the source is flat black and flat
+    // white and the domain is placed around that value: black (0.0) in `[-floor/2, 0]` sits halfway up a table resolved at
+    // the floor, at the top of one resolved at its own width and a tenth of the way up one resolved at 10x the floor.
+    let flat = |v: f32| Arc::new(Rgb32f::from_fn(64, 48, |_, _| [v; 3]));
+    for (id, v, lo, width) in [
+        ("lut:gpu-test-narrow-black", 0.0f32, -floor / 2.0, floor / 2.0),
+        ("lut:gpu-test-narrow-black-quarter", 0.0, -floor / 4.0, floor / 4.0),
+        ("lut:gpu-test-narrow-white", 1.0, 1.0 - floor / 4.0, floor / 2.0),
+    ] {
+        let mut lut = look_lut(5, 1.0);
+        lut.domain_min = [lo; 3];
+        lut.domain_max = [lo + width; 3];
+        lcc_pipeline::lut::register(id, lut);
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.profile.amount = 100.0;
+        check(&format!("{id} {lo:e} +{width:e}"), &flat(v), &raw, &s, &RenderRequest::fit(64, 48));
+    }
 }
 
 /// A document over the mask cap renders alike on both: the first `cap` masks (of the WHOLE frame) are applied and the

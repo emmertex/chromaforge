@@ -106,7 +106,7 @@ pub(crate) fn dev_on(card: Card) -> Result<&'static Dev, String> {
     // creating the device is GPU work too: not once the process is ending (issue #620)
     let _work = match slot.get() {
         Some(_) => None,
-        None => Some(crate::exit::enter().ok_or(CLOSING)?),
+        None => Some(crate::exit::enter().ok_or(crate::CLOSING)?),
     };
     slot.get_or_init(|| create_device(card)).as_ref().map_err(|e| e.clone())
 }
@@ -152,11 +152,8 @@ fn instance(backends: wgpu::Backends) -> wgpu::Instance {
     crate::new_instance(desc)
 }
 
-/// Why nothing runs on the GPU once [`crate::begin_shutdown`] was called.
-pub(crate) const CLOSING: &str = "the app is closing";
-
 fn create_device(card: Card) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     // on a thread of its own, under the crash sentinel, with a time limit (#3068, `init.rs`)
     crate::init::create(backends, move || make_device(backends, card))
 }
@@ -956,7 +953,7 @@ pub fn runner_on(card: Card, net: &Net, tile: usize) -> Result<NetRunner, String
 }
 
 fn runner_with(dev: impl FnOnce() -> Result<&'static Dev, String>, net: &Net, tile: usize) -> Result<NetRunner, String> {
-    let _work = crate::exit::enter().ok_or(CLOSING)?;
+    let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
     let d = dev()?;
     let max_binding = d.limits.max_storage_buffer_binding_size.min(d.limits.max_buffer_size).min(MAX_BUFFER);
     let (layout, layers) = plan(net, tile, max_binding)?;
@@ -1131,7 +1128,7 @@ impl TileRunner for NetRunner {
         }
         background_turn(card);
         // one tile is one piece of GPU work: a photo's worth would outlast any wait at exit
-        let Some(_work) = crate::exit::enter() else { return Err(Error::Runtime(CLOSING.into())) };
+        let Some(_work) = crate::exit::enter() else { return Err(Error::Runtime(crate::CLOSING.into())) };
         let w = self.take()?;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute(&w, input)));
         match r {
@@ -1257,18 +1254,32 @@ mod tests {
     }
 
     /// The wait of a tile: a timeout or another poll error fails the tile and leaves the card in service, a poll that
-    /// panics fails it and retires the card (REVIEW2-190).
+    /// panics fails it and retires the card (REVIEW2-190). The retirement is real (REVIEW3-23, -37), so it runs in a
+    /// process of its own.
     #[test]
     fn a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost() {
+        if crate::ctx::run_test_in_child("nn::tests::a_tile_whose_wait_failed_child").is_none() {
+            lcc_testkit::skip!(Gpu, "no GPU for the denoise network");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost"]
+    fn a_tile_whose_wait_failed_child() {
         let n = net(6, 4, 1, 9);
-        let Some(g) = gpu(&n, 6) else { return };
+        let Some(g) = gpu(&n, 6) else {
+            println!("CHILD: no GPU");
+            return;
+        };
         let x = picture(4 * 36, 9);
         let card = g.card();
         crate::ctx::check_the_wait_of_a_module(
             "denoise",
-            || broken_reason_on(card).is_none(),
+            || broken_reason_on(card),
+            || broken_reason_on(card.other()),
             || g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}")),
         );
+        println!("CHILD: survived");
     }
 
     /// A tile whose dispatch the device's workgroup limit refuses fails that tile, not the card (REVIEW2-189).
@@ -1278,11 +1289,9 @@ mod tests {
         let Some(g) = gpu(&n, 6) else { return };
         let x = picture(4 * 36, 9);
         let card = g.card();
-        let why = crate::ctx::check_the_limit_of_a_module(
-            "denoise",
-            || broken_reason_on(card).is_none(),
-            || g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}")),
-        );
+        let why = crate::ctx::check_the_limit_of_a_module("denoise", Some(&|| broken_reason_on(card).is_none()), || {
+            g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}"))
+        });
         assert!(why.contains("denoise tile") && why.contains("over the device's limit of 0"), "{why}");
     }
 

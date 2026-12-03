@@ -1695,21 +1695,28 @@ pub(crate) fn srgb_encoded(d: &lcc_codecs::Decoded) -> lcc_raster::Rgb32f {
     let enc = lcc_color::transfer::linear_to_srgb;
     // (a float file's NaN and infinity are made finite, a NaN alpha is transparent and a mismatched alpha is none, all as
     // `to_working` reads them: one NaN pixel would otherwise reach the model's input, and its tile with it)
-    let (picture, alpha) = d.finite_picture();
-    let mut image = picture.into_owned();
-    if let Some(a) = alpha {
-        // white is (1, 1, 1) in every space here, so it is flattened before the conversion as after it
-        lcc_codecs::flatten_onto_white(&mut image, a);
-    }
-    image.map(|p| {
+    let float = d.float;
+    let clean = move |p: [f32; 3]| if float { p.map(lcc_codecs::finite_sample) } else { p };
+    let to_srgb = |p: [f32; 3]| {
         let q = [
             m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2],
             m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
             m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
         ];
         // (the matrix can overflow on finite samples near f32::MAX: cleaned as `to_working` cleans it, then clipped)
-        lcc_codecs::after_matrix(q).map(|v| enc(v.clamp(0.0, 1.0)))
-    })
+        let q = if float { lcc_codecs::after_matrix(q) } else { q };
+        q.map(|v| enc(v.clamp(0.0, 1.0)))
+    };
+    match d.finite_alpha() {
+        // no alpha: the one pass makes the result, no copy of the picture is made first
+        None => d.image.map(|p| to_srgb(clean(p))),
+        Some(a) => {
+            // white is (1, 1, 1) in every space here, so it is flattened before the conversion as after it
+            let mut image = d.image.map(clean);
+            lcc_codecs::flatten_onto_white(&mut image, a);
+            image.map(to_srgb)
+        }
+    }
 }
 
 /// [`make_product`] for a finished picture: decode it whole, run the model over it, write what it gives.
@@ -3354,6 +3361,36 @@ mod finite_input_tests {
                 for (i, (w, b)) in working.iter().zip(&bytes.data).enumerate() {
                     for k in 0..3 {
                         assert!(w[k].abs_diff(b[k]) <= 1, "{named:?}: pixel {i} channel {k}: working {} vs 8-bit {}", w[k], b[k]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A picture that is not a float source is read as it is (no clean, no overflow check): the model's input agrees with the 8-bit
+    /// copy, with and without alpha and in a space that needs the matrix, and a float source with the same samples (all finite)
+    /// gives the same input.
+    #[test]
+    fn a_picture_that_is_not_float_is_read_as_it_is() {
+        let pixels = [[0.1, 0.5, 0.9], [0.0, 1.0, 0.25], [0.3, 0.3, 0.3], [0.8, 0.2, 0.6], [0.5; 3], [0.9, 0.9, 0.1]];
+        for named in [None, Some(lcc_codecs::NamedSpace::ProPhoto)] {
+            for with_alpha in [false, true] {
+                let mut d = float_picture(&pixels);
+                if let Some(n) = named {
+                    d.space = lcc_codecs::SourceSpace::named(n, lcc_codecs::SpaceOrigin::Container);
+                }
+                if with_alpha {
+                    d.alpha = Some(lcc_raster::Plane { width: 3, height: 2, data: vec![1.0, 0.5, 0.0, 0.25, 0.75, 1.0] });
+                }
+                let as_float = srgb_encoded(&d);
+                d.float = false;
+                let model = srgb_encoded(&d);
+                assert_eq!(model.data, as_float.data, "{named:?} alpha {with_alpha}: finite samples read the same either way");
+                // (the 8-bit copy keeps its alpha as a byte where the model's input flattens it onto white: compared without)
+                let bytes = d.to_srgb8();
+                for (i, (b, m)) in bytes.data.iter().zip(&model.data).enumerate().filter(|_| !with_alpha) {
+                    for k in 0..3 {
+                        assert!((f32::from(b[k]) - (m[k] * 255.0).round()).abs() <= 1.0, "{named:?} alpha {with_alpha} pixel {i} channel {k}");
                     }
                 }
             }

@@ -27,15 +27,21 @@ pub(crate) enum ChunkPx {
 }
 
 /// Most samples one unique byte of image data may stand for, whatever the coding, at 8 bits a sample: Deflate of constant
-/// data is the extreme, 1032 a byte (258-byte matches, 4 matches a byte of code), so 2048 is twice that (see
-/// `check_image`). Samples of fewer bits pack more of them in a byte: see [`max_samples_per_byte`].
+/// data is the extreme, 1032 a byte (258-byte matches, 4 matches a byte of code), so 2048 is about twice that (twice is 2064; a
+/// round power of two a hair under it: see `check_image`). Samples of fewer bits pack more of them in a byte: see [`max_samples_per_byte`].
 const MAX_SAMPLES_PER_BYTE: u64 = 2048;
-/// Most samples one referenced byte of lossless JPEG may stand for. A coded sample takes a bit at least, so 8 samples per
-/// entropy byte; with the frame's own headers (over 32 bytes with a Huffman table) that is at most 16 per byte of file,
-/// and a 4:2:0 YCbCr tile, whose 3 samples a pixel are 1.5 coded, 16 again against the tag-counted samples. The constant
-/// is 32, twice the 16, for every compression-7 image: `check_image` cannot tell the sampling from the TIFF tags, and a
-/// bound meant to refuse a hostile header need not be tight (no real tile comes within a factor of two of it).
-const MAX_LOSSLESS_SAMPLES_PER_BYTE: u64 = 32;
+/// What a byte of lossless JPEG in the file may stand for, over what a byte of its entropy data may
+/// ([`ljpeg::ENTROPY_SAMPLES_PER_BYTE`], the per-frame bound of `ljpeg::check_entropy_holds`): 2 because the frame's own
+/// headers (over 32 bytes with a Huffman table) cover the 64 bytes' worth of its slack ([`ljpeg::ENTROPY_FREE_SAMPLES`]),
+/// so a frame holds at most that rate per byte of file, and 2 again because a 4:2:0 YCbCr tile's 3 samples a pixel are
+/// 1.5 coded, so the tag-counted samples `check_image` sees are twice the coded ones and it cannot tell the sampling
+/// from the TIFF tags. Stated once, here.
+const LOSSLESS_FILE_HEADROOM: u64 = 2 * 2;
+/// Most samples one referenced byte of lossless JPEG may stand for: 32 today (8 x 4), derived from ljpeg's own rate, so
+/// widening ljpeg's allowance widens this one with it and `check_image` never refuses a file the frame reader accepts
+/// (`lossless_bound_never_refuses_what_ljpeg_accepts` holds the two together). A bound meant to refuse a hostile header
+/// need not be tight.
+const MAX_LOSSLESS_SAMPLES_PER_BYTE: u64 = ljpeg::ENTROPY_SAMPLES_PER_BYTE * LOSSLESS_FILE_HEADROOM;
 
 /// [`MAX_SAMPLES_PER_BYTE`] for samples of `bits` bits: the constant is for 8-bit samples (one byte each once inflated),
 /// and a sample of fewer bits is `8 / bits` times as many to the byte (a blank 1-bit Deflate strip reaches 8256 a byte),
@@ -51,7 +57,10 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     let (w, h) = (info.width as usize, info.height as usize);
     let cpp = info.samples_per_pixel as usize;
     let total = w.checked_mul(h).and_then(|v| v.checked_mul(cpp)).ok_or(RawError::Limit("image too large"))?;
-    if total > MAX_SAMPLES || total == 0 {
+    if total == 0 {
+        return Err(RawError::Corrupt("image with no samples (a zero width, height or samples per pixel)".into()));
+    }
+    if total > MAX_SAMPLES {
         return Err(RawError::Limit("image too large"));
     }
     let bits = info.bits() as u32;
@@ -81,7 +90,7 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     if nominal > (total as u64).saturating_mul(4).max(TILE_SAMPLES_FLOOR) {
         return Err(RawError::Limit("image data chunks far larger than the image"));
     }
-    // Plausibility bound before allocating: no supported coding stores more than 2048 samples per byte (8-bit samples;
+    // Plausibility bound before allocating: no supported coding stores more than MAX_SAMPLES_PER_BYTE (2048) samples per byte (8-bit samples;
     // see `max_samples_per_byte`; Deflate of constant data is the extreme), so tiny files cannot trigger huge allocations. The
     // bytes are counted once however many chunks point at them: a grid of tiles sharing one small
     // payload holds that payload's samples, not the grid's.
@@ -99,9 +108,8 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     crate::check_samples_fit_bytes(total as u64, available, max_samples_per_byte(bits), 0, || {
         RawError::Corrupt(format!("{available} bytes of image data cannot hold {total} samples of {bits} bits"))
     })?;
-    // Lossless JPEG codes every sample in a bit at least: ljpeg's per-frame check allows 8 samples per entropy byte plus
-    // 64 bytes of slack, which a frame's own headers (over 32 bytes with its Huffman table) cover twice over, so 16
-    // samples per byte of file; the bound is 32 (twice that) for every such image, 4:2:0 YCbCr included (issue #2554). The
+    // Lossless JPEG codes every sample in a bit at least: the bound is MAX_LOSSLESS_SAMPLES_PER_BYTE (derived from ljpeg's
+    // per-frame allowance, see there) for every such image, 4:2:0 YCbCr included (issue #2554). The
     // bytes are counted once per chunk that points at them here: tiles may legitimately share one payload (identical
     // tiles written once), and each copy is decoded in full, so every reference brings its payload's samples. The
     // unique-byte bound above still caps what a small payload shared by a large grid can make the output reserve.
@@ -341,7 +349,15 @@ fn uncompressed_chunk_too_sparse(present: u64, need: u64) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, packing: Packing, cpp: usize, bits: u32, float: bool) -> Result<ChunkPx> {
-    let src = chunk_bytes(data, c).ok_or_else(|| RawError::Corrupt("chunk offset past end of file".into()))?;
+    let src = chunk_bytes(data, c).ok_or_else(|| {
+        RawError::Corrupt(format!(
+            "image data chunk {} (at byte {}, {} long) lies past the end of the {}-byte file",
+            c.index,
+            c.offset,
+            c.len,
+            data.len()
+        ))
+    })?;
     let (cw, ch, vw, vh) = chunk_dims(info, c);
     let n = cw.checked_mul(ch).and_then(|v| v.checked_mul(cpp)).ok_or(RawError::Limit("chunk too large"))?;
     if n > MAX_SAMPLES {
@@ -764,6 +780,23 @@ mod lossy_tests {
     }
 
     /// A missing strip or a strip that fails to decode is an error, not a black band in a "successful" image.
+    /// A zero-sample `ImageInfo` (not reachable from a parsed TIFF) is "no samples", not "too large"; the cap itself is
+    /// exact: `MAX_SAMPLES` passes the size check (and is then refused for missing data), one more is "too large".
+    #[test]
+    fn zero_samples_are_not_too_large() {
+        let data = [0u8; 8];
+        for (w, h, cpp) in [(0u32, 4u32, 1u16), (4, 0, 1), (4, 4, 0)] {
+            let mut info = strip_info(comp::NONE, vec![0], vec![8]);
+            (info.width, info.height, info.samples_per_pixel) = (w, h, cpp);
+            assert!(matches!(check_image(&data, &info), Err(RawError::Corrupt(ref m)) if m.contains("no samples")), "{w}x{h}x{cpp}");
+        }
+        let mut info = strip_info(comp::NONE, vec![0], vec![8]);
+        (info.width, info.height, info.samples_per_pixel) = (MAX_SAMPLES as u32 / 2, 2, 1);
+        assert!(!matches!(check_image(&data, &info), Err(RawError::Limit(_))), "exactly the cap is not 'too large'");
+        info.height = 3;
+        assert_eq!(check_image(&data, &info), Err(RawError::Limit("image too large")), "one row over the cap");
+    }
+
     #[test]
     fn missing_or_failed_chunks_are_errors() {
         let file = vec![9u8; 8 + 8];
@@ -777,7 +810,10 @@ mod lossy_tests {
         assert!(read_image_in(crate::Mode::Header, &file, &missing, ByteOrder::Little, Packing::Msb).is_err());
         // the second strip starts past the end of the file
         let past_end = strip_info(comp::NONE, vec![0, 100], vec![8, 8]);
-        assert!(read_image(&file, &past_end, ByteOrder::Little, Packing::Msb).is_err());
+        let err = read_image(&file, &past_end, ByteOrder::Little, Packing::Msb).unwrap_err();
+        // ...and the error says which strip, where it starts and how long the file is
+        let want = "image data chunk 1 (at byte 100, 8 long) lies past the end of the 16-byte file";
+        assert_eq!(err, RawError::Corrupt(want.into()));
     }
 
     /// A small image whose uncompressed tile claims to be enormous (2048 x 2048 nominal, a few bytes of data) is
@@ -1234,6 +1270,39 @@ mod per_byte_bound_tests {
         let per_byte = samples / zlib.len() as u64;
         assert!((2049..16_384).contains(&per_byte), "premise: {per_byte} samples a byte");
         assert_eq!(check_image(&zlib, &info), Ok(samples as usize));
+    }
+
+    /// The whole-file bound never refuses what the frame reader accepts: whatever `ljpeg::check_entropy_holds` lets a
+    /// frame of `e` entropy bytes claim, a file of those bytes plus the 33 a real frame's headers take at least (SOI,
+    /// SOF, a Huffman table over 32 bytes by itself, SOS) holds in `check_image`, even as 4:2:0 YCbCr, whose tag-counted
+    /// samples are twice the coded ones. Both sides are read from ljpeg's own constants and function, so changing
+    /// ljpeg's allowance (or this file's headroom) alone fails here; the old literals stay pinned by
+    /// `lossless_jpeg_may_be_32_samples_a_byte`.
+    #[test]
+    fn lossless_bound_never_refuses_what_ljpeg_accepts() {
+        const HEADERS: usize = 33;
+        // the premise: the largest claim ljpeg takes for `e` entropy bytes, found through the function itself
+        let widest = |e: usize| {
+            let entropy = vec![0u8; e];
+            let claim = (ljpeg::ENTROPY_SAMPLES_PER_BYTE * e as u64 + ljpeg::ENTROPY_FREE_SAMPLES) as usize;
+            assert!(ljpeg::check_entropy_holds(claim, &entropy).is_ok(), "{e}: ljpeg takes its own bound");
+            assert!(ljpeg::check_entropy_holds(claim + 1, &entropy).is_err(), "{e}: and not one more");
+            claim
+        };
+        for e in (0..=4096usize).chain([65_536, 1 << 20]) {
+            let (file, coded) = ((e + HEADERS) as u64, widest(e) as u64);
+            for (what, tag_samples) in [("coded samples", coded), ("4:2:0, twice as many tag-counted", coded * 2)] {
+                assert!(
+                    !crate::implausible_for_bytes(tag_samples, file, MAX_LOSSLESS_SAMPLES_PER_BYTE, 0),
+                    "{e} entropy bytes, {what}: {tag_samples} samples refused in a file of {file} bytes"
+                );
+            }
+        }
+        // through `check_image` itself, at a few sizes
+        for e in [0usize, 1, 31, 100, 5000] {
+            let total = widest(e) * 2;
+            assert!(accepted(total as u32, 14, 7, e + HEADERS), "{e} entropy bytes through check_image");
+        }
     }
 
     /// 32 samples a referenced byte of lossless JPEG (compression 7): 1000 bytes hold 32,000, not one more, and the

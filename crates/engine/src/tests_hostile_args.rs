@@ -51,3 +51,49 @@ fn hostile_develop_and_mask_arguments_error_and_change_nothing() {
         assert!((-5.0..=5.0).contains(&ev), "{v} stored as {ev}");
     }
 }
+
+/// The numbers of a mask shape given to a command (`mask.add`, `mask.addComponent`, `mask.update`: MCP, the control channel,
+/// plug-ins) are held to the ranges the renderer uses them in, as a settings document is: `lo: 1e300` became infinity in
+/// the per-pixel arithmetic and the mask's alpha NaN. Values at the ends are kept, values past them held, one inside kept.
+#[test]
+fn mask_shape_numbers_from_a_command_are_held_to_the_renderers_ranges() {
+    use lcc_develop::{MASK_POINT_LIMIT, MASK_RADIUS_LIMIT, MaskShape};
+    let mut s = Session::with_demo();
+    let shape_of = |s: &Session, mask: usize, comp: usize| {
+        let d = s.develop_of(s.active().unwrap()).unwrap();
+        d.masks[mask].components[comp].shape.clone()
+    };
+    // a luminance range: bounds and falloffs 0..1
+    s.execute("mask.add", &json!({"kind": "luminanceRange", "lo": 1e300, "hi": -1e300, "loFeather": 1e300, "hiFeather": -5.0})).unwrap();
+    assert_eq!(shape_of(&s, 0, 0), MaskShape::LuminanceRange { lo: 1.0, hi: 0.0, lo_feather: 1.0, hi_feather: 0.0 });
+    s.execute("mask.add", &json!({"kind": "luminanceRange", "lo": 0.25, "hi": 1.0, "loFeather": 0.0, "hiFeather": 1.0})).unwrap();
+    assert_eq!(
+        shape_of(&s, 1, 0),
+        MaskShape::LuminanceRange { lo: 0.25, hi: 1.0, lo_feather: 0.0, hi_feather: 1.0 },
+        "in range, and at the ends: kept"
+    );
+    // a value that is not a number (null: JSON has no NaN) is the command's own default, not a number in the mask
+    s.execute("mask.add", &json!({"kind": "luminanceRange", "lo": null})).unwrap();
+    assert_eq!(shape_of(&s, 2, 0), MaskShape::LuminanceRange { lo: 0.6, hi: 1.0, lo_feather: 0.1, hi_feather: 0.1 });
+    // a radial: the centre within MASK_POINT_LIMIT, radii 0..=MASK_RADIUS_LIMIT, Feather 0..100, the angle within a turn
+    s.execute("mask.add", &json!({"kind": "radial", "center": [1e300, -1e300], "rx": 1e300, "ry": -3.0, "feather": 500.0, "angle": 1e300})).unwrap();
+    let MaskShape::Radial { center, rx, ry, angle, feather, .. } = shape_of(&s, 3, 0) else { panic!("a radial") };
+    assert_eq!((center.x, center.y), (MASK_POINT_LIMIT, -MASK_POINT_LIMIT));
+    assert_eq!((rx, ry, feather), (MASK_RADIUS_LIMIT, 0.0, 100.0));
+    assert!(angle.is_finite() && angle.abs() < 360.0, "{angle}");
+    // just inside and just past the limits
+    s.execute("mask.add", &json!({"kind": "radial", "center": [16.0, 16.0000001], "rx": 64.0, "ry": 64.0000001})).unwrap();
+    let MaskShape::Radial { center, rx, ry, .. } = shape_of(&s, 4, 0) else { panic!("a radial") };
+    assert_eq!((center.x, center.y, rx, ry), (16.0, 16.0, 64.0, 64.0));
+    // a gradient's points
+    s.execute("mask.add", &json!({"kind": "linear", "start": [1e300, 0.5], "end": [-1e300, 1e300]})).unwrap();
+    let MaskShape::Linear { start, end } = shape_of(&s, 5, 0) else { panic!("a linear") };
+    assert_eq!((start.x, start.y, end.x, end.y), (MASK_POINT_LIMIT, 0.5, -MASK_POINT_LIMIT, MASK_POINT_LIMIT));
+    // a component added to a mask, and a shape set on one, go through the same hold
+    s.execute("mask.addComponent", &json!({"id": 1, "op": "add", "kind": "radial", "rx": 1e300, "ry": 0.1})).unwrap();
+    let MaskShape::Radial { rx, ry, .. } = shape_of(&s, 0, 1) else { panic!("a radial") };
+    assert_eq!((rx, ry), (MASK_RADIUS_LIMIT, 0.1));
+    let wide = json!({"kind": "luminanceRange", "lo": 1e300, "hi": 0.5, "lo_feather": 0.1, "hi_feather": 1e300});
+    s.execute("mask.update", &json!({"id": 2, "component": 0, "shape": wide})).unwrap();
+    assert_eq!(shape_of(&s, 1, 0), MaskShape::LuminanceRange { lo: 1.0, hi: 0.5, lo_feather: 0.1, hi_feather: 1.0 });
+}

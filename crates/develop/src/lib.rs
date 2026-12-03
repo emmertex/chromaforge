@@ -36,10 +36,11 @@ use serde_json::Value;
 pub const DEFAULT_LOOK: &str = "lc.color";
 
 /// `v` held to `lo..=hi`, or `or` when it is not a number (NaN or infinite): the one "finite, then clamp, else the
-/// fallback" rule every range check of settings that arrive as JSON uses, each passing the fallback that is its own
-/// (0, the struct's default). `lo` and `hi` are the caller's constants (`lo <= hi`).
-pub(crate) fn clamp_finite(v: f64, lo: f64, hi: f64, or: f64) -> f64 {
-    if v.is_finite() { v.clamp(lo, hi) } else { or }
+/// fallback" rule every range check of settings and every numeric input of the render uses, each passing the fallback that
+/// is its own (0, the struct's default). `lo` and `hi` are the caller's constants (`lo <= hi`). A negative zero comes out
+/// as 0 (`+ 0.0`), so equal values never hash or write differently.
+pub fn clamp_finite(v: f64, lo: f64, hi: f64, or: f64) -> f64 {
+    (if v.is_finite() { v.clamp(lo, hi) } else { or }) + 0.0
 }
 
 /// A curve point held to the unit square (a coordinate that is not a number is 0): the one rule for the photo's own curve
@@ -131,6 +132,27 @@ impl DevelopSettings {
                 Ok(ReadableSettings { settings, kept, dropped })
             }
         }
+    }
+
+    /// These (a photo's own) settings after a document of which only some top-level keys could be read
+    /// ([`Self::from_untrusted_json_keeping_readable`]) is applied to them: every key the document could read takes the
+    /// document's value, and the default when the document leaves it out (serialization leaves a group out while it is at
+    /// its default, so a missing key is a reset, as in a document that read whole), and only the `dropped` keys, which
+    /// the document could not say anything about, keep these settings' own. Read as a whole it would be the document; the
+    /// unreadable keys are the only thing a reader cannot know, so they are the only thing it leaves as it found them.
+    pub fn merged_readable(&self, kept: &Value, dropped: &[String]) -> Result<DevelopSettings, serde_json::Error> {
+        let mut doc = kept.as_object().cloned().unwrap_or_default();
+        if let Some(own) = self.to_json().as_object() {
+            for key in dropped {
+                // (a key at its default is not in `own`: it is then the default, which is what these settings have)
+                if let Some(v) = own.get(key) {
+                    doc.insert(key.clone(), v.clone());
+                } else {
+                    doc.remove(key);
+                }
+            }
+        }
+        DevelopSettings::default().merged(&Value::Object(doc))
     }
 
     /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that
@@ -232,7 +254,7 @@ impl DevelopSettings {
             *p = lcc_geom::Point::new(unit(p.x, 0.0), unit(p.y, -1.0));
         }
         let g = &mut self.crop.geometry;
-        g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
+        g.angle = clamp_finite(g.angle, -45.0, 45.0, 0.0);
         if g.angle == 0.0 {
             g.rect = g.rect.intersect(&lcc_geom::Rect::UNIT);
         }

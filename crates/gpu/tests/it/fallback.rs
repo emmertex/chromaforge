@@ -110,7 +110,8 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     let why = failed("validation error");
     assert!(why.contains("device error"), "{why}");
     assert!(!lcc_gpu::available());
-    assert!(lcc_gpu::unavailable_reason().is_some_and(|r| r.contains("device error")), "{:?}", lcc_gpu::unavailable_reason());
+    // (the kind is the typed `Unavailable`; the reason inside it is the producer's own text)
+    assert!(matches!(lcc_gpu::unavailable(), Some(lcc_gpu::Unavailable::Stopped(r)) if r.contains("device error")), "{:?}", lcc_gpu::unavailable());
     assert_eq!(lcc_gpu::render(&src, &info, &s, &req, None).map(|_| ()), None, "no GPU render on this thread after a fatal fault");
     let elsewhere = std::thread::spawn(|| (lcc_gpu::available(), lcc_gpu::unavailable_reason())).join();
     assert_eq!(elsewhere.ok(), Some((true, None)), "a simulated failure switches the GPU off for its own thread only");

@@ -287,6 +287,13 @@ fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mas
     let before = d.masks.clone();
     let mut active = s.active_mask;
     f(&mut d.masks, &mut active)?;
+    // what this edit made or changed is held to the ranges the renderer uses (a `lo: 1e300` from MCP, the control channel or
+    // a plug-in would otherwise reach per-pixel arithmetic as infinity); masks it left alone are as they were
+    for m in d.masks.iter_mut().filter(|m| before.iter().find(|b| b.id == m.id) != Some(&**m)) {
+        for c in &mut m.components {
+            c.shape.keep_in_range();
+        }
+    }
     // automatic names follow what the masks select (until the photographer names one)
     s.refresh_mask_names(id, &before, &mut d.masks);
     s.set_develop(id, d, label)?;

@@ -138,7 +138,7 @@ pub struct ControlSpec {
 
 impl ControlSpec {
     pub fn clamp(&self, v: f64) -> f64 {
-        if v.is_finite() { v.clamp(self.min, self.max) } else { self.default }
+        crate::clamp_finite(v, self.min, self.max, self.default)
     }
     pub fn format(&self, v: f64) -> String {
         let s = format!("{:.*}", self.decimals as usize, v);

@@ -2073,6 +2073,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // later image with the same original must still get its own record, as when the import was one commit
     let mut created: HashSet<PhotoId> = HashSet::new();
     let mut warnings = data.warnings.clone();
+    // the typed form of the warnings about a cached packet's saved develop settings that could not be read whole
+    let mut settings_warnings: Vec<crate::import::ImportWarning> = Vec::new();
     // Records this import has just added, or promoted from Local untouched since browsing, hold
     // no edits of the library's own, even when adding or browsing read develop settings from the
     // file's XMP: the catalog's settings apply to them.
@@ -2304,9 +2306,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 crate::sidecar::sidecar_from_xmp(&d, crate::crs::Target::for_photo(&p))
             }) {
                 Ok(mut sc) => {
-                    sc.warn_settings(&format!("Lightroom catalog image {}", src.source_id));
-                    if let Some(why) = sc.settings_problem(&format!("image {} XMP", src.source_id)) {
-                        warnings.push(why);
+                    // (the cached packet's own saved settings that could not be read: the typed warning in the report's
+                    // `settingsWarnings` and the plain line among its `warnings`)
+                    if let Some(mut w) = sc.settings_warning(|| format!("Lightroom catalog image {}", src.source_id)) {
+                        w.path = format!("image {}", src.source_id);
+                        w.photo = Some(p.id.0);
+                        settings_warnings.push(w);
+                        warnings.extend(sc.settings_problem(&format!("image {} XMP", src.source_id)));
                     }
                     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
                         strip_xmp_sentinels(partial);
@@ -2869,7 +2875,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         ));
     }
     Ok(AppliedImport {
-        report: json!({"source":data.source,"sidecarsDisagree":disagree,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":albums.len(),"smartAlbums":smart_albums,"smartAsStatic":static_smart,"smartKept":smart_kept,"savedPrints":saved_prints,"stacks":stacks,"historySteps":history_imported,"snapshots":snapshots_imported,"preservedExistingEdits":preserved,"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
+        report: json!({"source":data.source,"sidecarsDisagree":disagree,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":albums.len(),"smartAlbums":smart_albums,"smartAsStatic":static_smart,"smartKept":smart_kept,"savedPrints":saved_prints,"stacks":stacks,"historySteps":history_imported,"snapshots":snapshots_imported,"preservedExistingEdits":preserved,"missing":missing,"failed":files.failed,"warnings":warnings,"settingsWarnings":settings_warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
         index: index.clone(),
     })
 }
@@ -4423,6 +4429,29 @@ pub(crate) mod tests {
             let (w, h) = (r.width() * ow, r.height() * oh);
             assert!((w - export.0).abs() <= 3.0 && (h - export.1).abs() <= 3.0, "{o:?}: {w:.1} × {h:.1}, Lightroom exported {export:?}");
         }
+    }
+
+    /// A cached packet that carries the app's own saved settings with one key that cannot be read is reported once, in the
+    /// typed shape (`settingsWarnings`, naming the image and the key) and as one plain line among the warnings, where it used
+    /// to be logged twice with a typed entry nothing read; the readable key lands.
+    #[test]
+    fn a_packets_unreadable_saved_settings_are_reported_once_and_typed() {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].xmp = lcc_meta::write_xmp(&lcc_meta::Metadata::default(), Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#));
+        let image = format!("image {}", data.photos[0].source_id);
+        let mut s = crate::Session::new();
+        let r = apply(&mut s, data, false).unwrap();
+        let typed = r["settingsWarnings"].as_array().expect("the typed warnings");
+        assert_eq!(typed.len(), 1, "{r}");
+        assert_eq!((typed[0]["code"].as_str(), typed[0]["path"].as_str()), (Some("settingsUnreadable"), Some(image.as_str())), "{r}");
+        assert_eq!(typed[0]["fields"], json!(["lc:settings.light"]), "{r}");
+        let lines: Vec<_> =
+            r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("saved develop settings")).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let p = s.catalog.photos().next().unwrap();
+        assert_eq!((typed[0]["photo"].as_u64(), p.develop.effects.clarity), (Some(p.id.0), 40.0));
     }
 
     #[test]

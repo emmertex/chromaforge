@@ -1030,6 +1030,43 @@ fn a_cube_domain_must_have_width() {
     assert!(Lut3d::parse_cube(&body("-1e30 0 0", "1e30 1 1")).is_ok(), "a very wide but finite domain");
 }
 
+/// A `.cube` header is read exactly: a keyword that changes what the table means is refused by name (the range keywords, a
+/// repeated size or domain line), a byte-order mark before the first line is skipped, and what changes no colour (a title,
+/// a keyword this reader does not know, a near miss of a range keyword) is ignored as before.
+#[test]
+fn a_cube_header_is_read_exactly() {
+    use crate::lut::{Lut3d, RANGE_KEYWORDS};
+    let data = "0 0 0\n".repeat(8);
+    let cube = |header: &str| format!("{header}\n{data}");
+    assert!(Lut3d::parse_cube(&cube("LUT_3D_SIZE 2")).is_ok());
+    // a byte-order mark (an editor's UTF-8 save) is not a bad first line
+    assert_eq!(Lut3d::parse_cube(&cube("\u{feff}LUT_3D_SIZE 2")).map(|l| l.size), Ok(2));
+    assert_eq!(Lut3d::parse_cube(&cube("\u{feff}# made by a grader\nLUT_3D_SIZE 2")).map(|l| l.size), Ok(2));
+    // the range keywords change the mapping: refused, naming the keyword, wherever they stand
+    assert_eq!(RANGE_KEYWORDS, ["LUT_3D_INPUT_RANGE", "LUT_IN_VIDEO_RANGE", "LUT_OUT_VIDEO_RANGE"]);
+    for kw in RANGE_KEYWORDS {
+        for line in [format!("{kw} 0.0 1.0"), kw.to_string(), format!("  {kw}\t16 235")] {
+            let e = Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{line}"))).unwrap_err();
+            assert!(e.contains(kw), "{line:?}: {e}");
+            let before = Lut3d::parse_cube(&cube(&format!("{line}\nLUT_3D_SIZE 2"))).unwrap_err();
+            assert!(before.contains(kw), "{line:?} first: {before}");
+        }
+        // only the keyword itself: a longer name is another keyword, which changes nothing here
+        assert!(Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{kw}_X 1"))).is_ok(), "{kw}_X");
+    }
+    // a size or a domain given twice is refused, even twice the same (the file contradicts itself or was joined)
+    let twice = |a: &str, b: &str| Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{a}\n{b}"))).unwrap_err();
+    assert!(twice("LUT_3D_SIZE 2", "LUT_3D_SIZE 2").contains("LUT_3D_SIZE"));
+    assert!(twice("DOMAIN_MIN 0 0 0", "DOMAIN_MIN 0 0 0").contains("DOMAIN_MIN"));
+    assert!(twice("DOMAIN_MAX 1 1 1", "DOMAIN_MAX 2 2 2").contains("DOMAIN_MAX"));
+    // once each, and the domain pair in either order, are fine
+    let ok = Lut3d::parse_cube(&cube("LUT_3D_SIZE 2\nDOMAIN_MAX 2 2 2\nDOMAIN_MIN 0 0 0")).unwrap();
+    assert_eq!((ok.domain_min, ok.domain_max), ([0.0; 3], [2.0; 3]));
+    // a title (twice: the last is the name), and a keyword that changes no colour, are ignored
+    let named = Lut3d::parse_cube(&cube("TITLE \"a\"\nTITLE \"b\"\nLUT_3D_SIZE 2\nSOMETHING_ELSE 1 2 3")).unwrap();
+    assert_eq!(named.title.as_deref(), Some("b"));
+}
+
 /// The automatic B&W mix of a photo with an infinite or NaN pixel is numbers (it was NaN in every band), and those pixels
 /// are left out exactly: counted, not read as black (a NaN clamped to 0 was a black pixel pulling the mean down).
 #[test]

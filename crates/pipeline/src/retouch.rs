@@ -119,8 +119,8 @@ fn coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize) -> Option<(usize,
     let corners = [Point::new(b[0], b[1]), Point::new(b[2], b[1]), Point::new(b[0], b[3]), Point::new(b[2], b[3])].map(|c| to_out.apply(c));
     let (bx0, bx1) = corners.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| (lo.min(c.x), hi.max(c.x)));
     let (by0, by1) = corners.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| (lo.min(c.y), hi.max(c.y)));
-    let cx = |v: f64| if v.is_finite() { v.clamp(0.0, w as f64) as usize } else { 0 };
-    let cy = |v: f64| if v.is_finite() { v.clamp(0.0, h as f64) as usize } else { 0 };
+    let cx = |v: f64| lcc_develop::clamp_finite(v, 0.0, w as f64, 0.0) as usize;
+    let cy = |v: f64| lcc_develop::clamp_finite(v, 0.0, h as f64, 0.0) as usize;
     let (x0, x1, y0, y1) = (cx(bx0.floor() - 1.0), cx(bx1.ceil() + 1.0), cy(by0.floor() - 1.0), cy(by1.ceil() + 1.0));
     if x1 <= x0 || y1 <= y0 {
         return None;

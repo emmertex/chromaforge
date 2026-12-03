@@ -639,10 +639,7 @@ fn finish_pull(s: &mut Session, d: SidecarsDone) -> Value {
             continue;
         }
         let parsed = match crate::sidecar::parse_sidecar(&xml, crate::crs::Target::for_photo(p)) {
-            Ok(mut sc) => {
-                sc.warn_settings(&format!("immich {}", item.file_name));
-                sc
-            }
+            Ok(sc) => sc,
             Err(e) => {
                 failed.push(json!({"id": item.photo.0, "file": item.file_name, "error": format!("not XMP: {e}")}));
                 continue;
@@ -659,10 +656,13 @@ fn finish_pull(s: &mut Session, d: SidecarsDone) -> Value {
             "gps": parsed.gps.is_some(),
             "captured": parsed.captured,
         });
-        // (the saved develop settings that could not be read, by name: "develop" says only whether any were taken)
-        if !parsed.settings_dropped.is_empty() {
+        // (the saved develop settings that could not be read: "develop" says only whether any were taken. `warnings` is the
+        // typed warning every reader of a sidecar makes, as library.import's; `settingsDropped` its names and
+        // `settingsError` what the parser said, kept for scripts that read them)
+        if let Some(w) = parsed.settings_warning(|| format!("immich {}", item.file_name)) {
             detail["settingsDropped"] = json!(parsed.settings_dropped);
             detail["settingsError"] = json!(parsed.settings_error);
+            detail["warnings"] = json!([w]);
         }
         match s.sidecar_op(item.photo, parsed) {
             Ok(Op::Batch { ops }) => {
@@ -802,7 +802,8 @@ asset.delete; creates and removes one tiny asset per photo). `externalOnly` writ
 download each linked asset's XMP sidecar (v3.2.0+; the one Immich stored, with the app's `lc:settings` when it was \
 sent), apply it to the catalog as one undo step and write it beside the original; a photo edited here after the \
 asset changed is left alone unless `overwrite` (needs `assetFile.read`) → {pulled, applied, written, skipped, \
-noSidecar, failed, items, dryRun} or {started}",
+noSidecar, failed, items, dryRun} or {started}; an item whose sidecar's saved develop settings could not be read whole also has \
+`warnings` ([{code: settingsUnreadable, fields}]), `settingsDropped` and `settingsError`",
             always,
             pull
         ),
