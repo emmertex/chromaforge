@@ -12,7 +12,7 @@ use exr::meta::attribute::{Chromaticities, SampleType};
 use exr::prelude::traits::*;
 use lcc_raster::{Plane, Rgb32f};
 
-use crate::convert::{check_budget, check_size};
+use crate::convert::check_budget;
 use crate::{DecodeOptions, Decoded, Error, Format, NamedSpace, Result, SourceSpace, SpaceOrigin, Trc};
 
 const F: Format = Format::Exr;
