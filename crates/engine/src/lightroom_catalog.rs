@@ -4431,6 +4431,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// A cached packet that carries the app's own saved settings with one key that cannot be read is reported once, in the
+    /// typed shape (`settingsWarnings`, naming the image and the key) and as one plain line among the warnings, where it used
+    /// to be logged twice with a typed entry nothing read; the readable key lands.
+    #[test]
+    fn a_packets_unreadable_saved_settings_are_reported_once_and_typed() {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].xmp = lcc_meta::write_xmp(&lcc_meta::Metadata::default(), Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#));
+        let image = format!("image {}", data.photos[0].source_id);
+        let mut s = crate::Session::new();
+        let r = apply(&mut s, data, false).unwrap();
+        let typed = r["settingsWarnings"].as_array().expect("the typed warnings");
+        assert_eq!(typed.len(), 1, "{r}");
+        assert_eq!((typed[0]["code"].as_str(), typed[0]["path"].as_str()), (Some("settingsUnreadable"), Some(image.as_str())), "{r}");
+        assert_eq!(typed[0]["fields"], json!(["lc:settings.light"]), "{r}");
+        let lines: Vec<_> =
+            r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("saved develop settings")).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let p = s.catalog.photos().next().unwrap();
+        assert_eq!((typed[0]["photo"].as_u64(), p.develop.effects.clarity), (Some(p.id.0), 40.0));
+    }
+
     #[test]
     fn imported_crops_use_the_catalog_orientation() {
         let mut data = sample();
