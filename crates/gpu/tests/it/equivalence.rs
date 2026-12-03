@@ -51,6 +51,27 @@ fn gpu() -> bool {
     ok
 }
 
+/// Lens Blur without a depth model works from the subject and says so: the warning is the render's on the GPU as on
+/// the CPU (the GPU's list was always empty, so an export on a GPU machine never carried it).
+#[test]
+fn a_gpu_render_carries_the_warnings_of_the_cpu_render() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 240, 160);
+    let mut s = DevelopSettings::default();
+    s.lens_blur.enabled = true;
+    s.lens_blur.amount = 100.0;
+    let (info, req) = (SourceInfo::default(), RenderRequest::fit(240, 160));
+    let cpu = render(&src, &info, &s, &req);
+    let g = lcc_gpu::render(&src, &info, &s, &req, None).unwrap_or_else(|| panic!("gpu render ({:?})", lcc_gpu::last_fallback()));
+    assert!(cpu.warnings.iter().any(|w| w == lcc_pipeline::lens_blur::NO_MODEL_WARNING), "{:?}", cpu.warnings);
+    assert_eq!(g.warnings, cpu.warnings);
+    // and without Lens Blur there is nothing to say
+    let plain = lcc_gpu::render(&src, &info, &DevelopSettings::default(), &req, None).unwrap();
+    assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
+}
+
 #[test]
 fn camera_tone_and_relative_wb() {
     if !gpu() {
@@ -348,8 +369,11 @@ fn diff(a: &Rgba8, b: &Rgba8) -> (f64, u8, f64) {
 }
 
 fn check(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> (f64, u8) {
-    let cpu = render(src, info, s, req).image;
+    let cpu_render = render(src, info, s, req);
+    let cpu = cpu_render.image;
     let gpu = lcc_gpu::render(src, info, s, req, None).unwrap_or_else(|| panic!("gpu render ({:?})", lcc_gpu::last_fallback()));
+    // (what a render says besides its picture is the CPU's too: the GPU's list was always empty)
+    assert_eq!(gpu.warnings, cpu_render.warnings, "{name}: the render's warnings");
     let (mean, max, over) = diff(&cpu, &gpu.image);
     eprintln!("{name:<28} {}x{}  mean {mean:.4}  max {max}  >1: {:.4}%", cpu.width, cpu.height, over * 100.0);
     assert!(mean < mean_lsb() && max <= max_lsb(), "{name}: mean {mean:.4} LSB, max {max} LSB");

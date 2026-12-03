@@ -1015,7 +1015,7 @@ pub fn render(
             image: Rgba8 { width: 0, height: 0, data: Vec::new() },
             histogram,
             deep: None,
-            warnings: Vec::new(),
+            warnings: lcc_pipeline::plan_warnings(plan),
             coverage,
             alpha: None,
         });
@@ -1174,7 +1174,7 @@ pub fn render(
         if let Some(k) = plan.keep {
             image = image.crop(k.x, k.y, k.w, k.h);
         }
-        return Some(Rendered { image, histogram, deep: None, warnings: Vec::new(), coverage, alpha: None });
+        return Some(Rendered { image, histogram, deep: None, warnings: lcc_pipeline::plan_warnings(plan), coverage, alpha: None });
     }
     if deep {
         if samples.len() != 3 * n {
@@ -1188,7 +1188,7 @@ pub fn render(
             Some(k) => (deep.crop(k.x, k.y, k.w, k.h), image.crop(k.x, k.y, k.w, k.h)),
             None => (deep, image),
         };
-        return Some(Rendered { image, histogram, deep: Some(deep), warnings: Vec::new(), coverage, alpha: None });
+        return Some(Rendered { image, histogram, deep: Some(deep), warnings: lcc_pipeline::plan_warnings(plan), coverage, alpha: None });
     }
     lcc_pipeline::visualize::apply(&mut image, req.overlay, plan, overlay_mask.as_ref(), all_overlay_alphas.as_deref());
     // a Sharpening view is drawn on the CPU from the sharpening band: two planes read back, only
@@ -1202,7 +1202,7 @@ pub fn render(
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
     }
-    Some(Rendered { image, histogram, deep: None, warnings: Vec::new(), coverage, alpha: None })
+    Some(Rendered { image, histogram, deep: None, warnings: lcc_pipeline::plan_warnings(plan), coverage, alpha: None })
 }
 
 /// Words of the `hist_k` kernel's output: five 256-bin channels, the total, the vectorscope grid and

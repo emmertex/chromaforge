@@ -903,6 +903,16 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     }
 }
 
+/// What a render of `plan` says without failing: today the warning that Lens Blur is working from the subject because
+/// no depth model is installed. Both renderers start their `Rendered::warnings` from it (the GPU's was always empty).
+pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if plan.lens_blur.as_ref().is_some_and(|d| d.source == lens_blur::DepthSource::Subject) {
+        warnings.push(lens_blur::NO_MODEL_WARNING.to_string());
+    }
+    warnings
+}
+
 /// How far (px) the joint colour NR of `s` reads around a pixel at `detail_scale`
 /// ([`local::nrc_params`], [`nrc_joint::reach`]: the GPU's band halo): a window is grown by it and
 /// cut back. 0 when it is off.
@@ -1145,10 +1155,8 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     let plan = plan(src_img, info, s, req);
     let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, nr_key, .. } = plan;
     let s = &*plan.settings;
-    let mut warnings = Vec::new();
-    if plan.lens_blur.as_ref().is_some_and(|d| d.source == lens_blur::DepthSource::Subject) {
-        warnings.push(lens_blur::NO_MODEL_WARNING.to_string());
-    }
+    // (what the plan alone says about the render: the GPU renderer reports the same ones, `plan_warnings`)
+    let mut warnings = plan_warnings(&plan);
 
     let shared = match (&src, cache) {
         (Src::Shared(a), Some(c)) => Some((*a, c)),
