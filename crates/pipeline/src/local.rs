@@ -1035,15 +1035,13 @@ pub fn texture_fade(px_per_long: f64) -> f32 {
     (want / TEXTURE_SIGMA_MIN).powi(2).min(1.0)
 }
 
-pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, src_long: f64, _quality: Quality) -> PlaneSigmas {
+pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, src_long: f64, _quality: Quality, mask_cap: usize) -> PlaneSigmas {
     let ppl = px_per_long as f32;
-    // A hidden mask, or one with no components, does not change the picture. Its sliders must
-    // not pick the tone base Clarity reads (#1214).
-    let live = |m: &&lcc_develop::Mask| m.visible && !m.components.is_empty();
-    let local_any = |f: fn(&lcc_develop::LocalAdjustments) -> f64| s.masks.iter().filter(live).any(|m| f(&m.adjust) != 0.0);
-    let tone_active = s.light.highlights != 0.0
-        || s.light.shadows != 0.0
-        || s.masks.iter().filter(live).any(|m| m.adjust.highlights != 0.0 || m.adjust.shadows != 0.0);
+    // A hidden mask, one with no components, or one past the render's mask cap does not change the picture. Its
+    // sliders must not pick the tone base Clarity reads (#1214).
+    let live = || masks::kept_within(&s.masks, mask_cap);
+    let local_any = |f: fn(&lcc_develop::LocalAdjustments) -> f64| live().any(|m| f(&m.adjust) != 0.0);
+    let tone_active = s.light.highlights != 0.0 || s.light.shadows != 0.0 || live().any(|m| m.adjust.highlights != 0.0 || m.adjust.shadows != 0.0);
     // Edge-aware base at ~1.5% of the long edge (EV² epsilon: edges of > ~0.6 EV are preserved)
     // From V2 it is taken of the median at 0.15%: lines and texture finer than that are detail,
     // not tone (#632).
@@ -1060,10 +1058,10 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, src_long: f64, _quali
         || (!v4 && sharpening)
         || local_any(|a| a.texture)
         || local_any(|a| a.noise)
-        || s.masks.iter().filter(live).any(|m| m.adjust.defringe > 0.0))
+        || live().any(|m| m.adjust.defringe > 0.0))
     .then(|| (TEXTURE_SIGMA * ppl).max(TEXTURE_SIGMA_MIN));
     let dark = (s.effects.dehaze != 0.0 || local_any(|a| a.dehaze)).then(|| (0.02 * ppl).max(1.0));
-    let chroma = (local_any(|a| a.moire) || s.masks.iter().filter(live).any(|m| m.adjust.noise > 0.0)).then(|| (CHROMA_SIGMA * ppl).max(1.0));
+    let chroma = (local_any(|a| a.moire) || live().any(|m| m.adjust.noise > 0.0)).then(|| (CHROMA_SIGMA * ppl).max(1.0));
     let base_detail = if base.is_some() { tone_base_detail(s, px_per_long) } else { 0 };
     let dark_patch = if dark.is_some() { dehaze_patch_radius(s, px_per_long) } else { 0 };
     // sharpening (Amount, or a mask's Sharpness) has its own pixel-scale band, off when it would fade away
@@ -1096,7 +1094,7 @@ pub(crate) fn prepare(
         dark: dark_sigma,
         dark_patch,
         chroma: chroma_sigma,
-    } = plane_sigmas(s, px_per_long, frame.ow.max(frame.oh), q);
+    } = plane_sigmas(s, px_per_long, frame.ow.max(frame.oh), q, masks::max_masks(full_size.0, full_size.1));
 
     let Planes { base: sb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
     let chroma_blur = chroma_sigma.map(|sg| match sch {
@@ -1146,11 +1144,11 @@ pub(crate) fn prepare(
     let key = masks::alpha_key(&s.masks, ev, img.width, img.height, mattes.map(|m| &**m));
     // (the cap follows the whole output frame, not this window of it: every window of an export keeps the same masks)
     let cap = masks::max_masks(full_size.0, full_size.1);
-    let visible: Vec<_> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).collect();
+    let visible: Vec<_> = masks::kept_within(&s.masks, cap).collect();
     let masks = match &planes.masks {
-        // the same masks on the same image: their planes (the first `cap` of them, as `evaluate_capped` keeps them),
+        // the same masks on the same image: their planes (the kept ones, as `evaluate_capped` keeps them),
         // with the adjustments as they are now
-        Some(c) if c.fits(key, mattes) && c.alphas.len() == visible.len().min(cap) => visible
+        Some(c) if c.fits(key, mattes) && c.alphas.len() == visible.len() => visible
             .iter()
             .zip(&c.alphas)
             .map(|(m, a)| masks::Evaluated { id: m.id, alpha: a.clone(), adjust: m.adjust, curve: crate::finish::local_curve_luts(&m.curve) })
@@ -1176,6 +1174,7 @@ pub(crate) fn prepare(
         mask_tone: Vec::new(),
         recolor: Vec::new(),
         px_per_long,
+        mask_cap: cap,
     }
 }
 
@@ -1345,10 +1344,10 @@ mod tests {
             adjust: lcc_develop::LocalAdjustments { highlights: 40.0, ..Default::default() },
             ..Default::default()
         });
-        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full).base.is_none());
+        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full, usize::MAX).base.is_none());
         s.masks[0].visible = true;
         s.masks[0].components.clear();
-        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full).base.is_none());
+        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full, usize::MAX).base.is_none());
         s.masks[0].components.push(MaskComponent {
             anchor: None,
             name: None,
@@ -1356,7 +1355,7 @@ mod tests {
             invert: false,
             shape: MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) },
         });
-        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full).base.is_some());
+        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full, usize::MAX).base.is_some());
     }
 
     #[test]

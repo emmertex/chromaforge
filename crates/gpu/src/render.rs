@@ -911,7 +911,7 @@ pub fn render(
     }
 
     // 5. per-pixel stage
-    let mut fp = FinishParams::new(s, &plan.frame, info, w, h, plan.px_per_long, prep.air, req.space);
+    let mut fp = FinishParams::new(s, &plan.frame, info, w, h, plan.px_per_long, prep.air, req.space, plan.mask_cap());
     // soft proofing as the CPU's `finish` sets it up (an output-device table never gets here: see `render`)
     fp.proof = req.proof.map(|pr| pr.params(req.space));
     // (a deep render's 8-bit companion is rounded, not dithered: `DeepImage::to_rgba8`; the kernel dithers whenever told to)
@@ -1402,7 +1402,7 @@ fn pre_nr(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
 fn post_nr(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, host: &mut Host) -> Buf {
     let (w, h) = (plan.w, plan.h);
     let s = &*plan.settings;
-    let lens = lcc_pipeline::lens_blur::renders(s, plan.lens_blur.as_deref());
+    let lens = lcc_pipeline::lens_blur::renders(s, plan.lens_blur.as_deref(), plan.mask_cap());
     if !lcc_pipeline::skin_needs_cpu(s) && !lens {
         return img;
     }
@@ -1961,7 +1961,7 @@ struct Prep {
 fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, planes: &mut Planes) -> Prep {
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
-    let sig = local::plane_sigmas(&plan.settings, plan.px_per_long, plan.frame.ow.max(plan.frame.oh), req.quality);
+    let sig = local::plane_sigmas(&plan.settings, plan.px_per_long, plan.frame.ow.max(plan.frame.oh), req.quality, plan.mask_cap());
     let log_l = match &planes.log_l {
         Some(b) => b.clone(),
         None => {

@@ -7,7 +7,7 @@
 //! (DNG semantic masks, e.g. iPhone ProRAW's) when it has a matching one, else a heuristic.
 
 use lcc_color::spline::Lut1;
-use lcc_develop::{BrushStroke, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
+use lcc_develop::{BrushStroke, DevelopSettings, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
 use lcc_geom::{Orientation, Point};
 use lcc_raster::{Image, Plane, Rgb32f};
 
@@ -189,7 +189,7 @@ pub fn alpha_key(masks: &[Mask], ev: f32, w: usize, h: usize, mattes: Option<&Ma
     let mut parts = String::new();
     let mut exposure = false;
     let mut automatic = false;
-    for m in masks.iter().filter(|m| m.visible && !m.components.is_empty()) {
+    for m in masks.iter().filter(|m| live(m)) {
         let _ = write!(parts, "{}|{}|{}|{}|{}|{}", m.id, m.invert, m.refine.to_bits(), m.feather.to_bits(), m.adjust.amount.to_bits(), m.on_photo);
         for c in &m.components {
             // (the whole component: a field added to it later counts too)
@@ -236,14 +236,38 @@ fn max_masks_within(budget: usize, w: usize, h: usize) -> usize {
     (budget / w.saturating_mul(h).saturating_mul(4).max(1)).max(MIN_MASKS)
 }
 
-/// How many of the visible masks with components (`masks`) a render whose whole output frame is `full_w` × `full_h`
-/// leaves out, because of [`max_masks`]. [`crate::plan_warnings`] reports it.
-pub fn dropped(masks: &[Mask], full_w: usize, full_h: usize) -> usize {
-    let visible = masks.iter().filter(|m| m.visible && !m.components.is_empty()).count();
-    visible.saturating_sub(max_masks(full_w, full_h))
+/// Whether mask `m` takes part in a render at all: shown, with at least one component. The one place that says so.
+pub fn live(m: &Mask) -> bool {
+    m.visible && !m.components.is_empty()
 }
 
-/// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]), up to
+/// The masks a render applies, in order: the [`live`] ones, the first `cap` of them (see [`max_masks`]). Every list
+/// that runs parallel to the evaluated alpha planes (tone ranges, local Point Color and Color Mixers, Lens Blur and
+/// base-plane flags, overlays) is built over exactly this, so a mask past the cap contributes nothing anywhere and
+/// the lists stay aligned with the planes.
+pub fn kept_within(masks: &[Mask], cap: usize) -> impl Iterator<Item = &Mask> + Clone {
+    masks.iter().filter(|m| live(m)).take(cap)
+}
+
+/// [`kept_within`] for a render whose WHOLE output frame is `full_size` (the cap of [`max_masks`]: a zoomed window
+/// of an export keeps exactly the masks the export keeps; a preview of the same edit at a smaller output size has a
+/// larger cap and so keeps more).
+pub fn kept(s: &DevelopSettings, full_size: (usize, usize)) -> Vec<&Mask> {
+    kept_within(&s.masks, max_masks(full_size.0, full_size.1)).collect()
+}
+
+/// How many of the [`live`] masks (`masks`) a render that keeps `cap` of them leaves out. [`crate::plan_warnings`]
+/// reports it.
+pub fn dropped_within(masks: &[Mask], cap: usize) -> usize {
+    masks.iter().filter(|m| live(m)).count().saturating_sub(cap)
+}
+
+/// [`dropped_within`] for a render whose whole output frame is `full_w` × `full_h`.
+pub fn dropped(masks: &[Mask], full_w: usize, full_h: usize) -> usize {
+    dropped_within(masks, max_masks(full_w, full_h))
+}
+
+/// The [`kept`] masks, evaluated in order (`mattes`: the source's, see [`Mattes`]), up to
 /// [`max_masks`] of the `w` × `h` plane (see [`evaluate_capped`] for a window of a larger frame).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
@@ -264,10 +288,8 @@ pub fn evaluate_capped(
     ev: f32,
     mattes: Option<&Mattes>,
 ) -> (Vec<Evaluated>, usize) {
-    let visible = masks.iter().filter(|m| m.visible && !m.components.is_empty());
-    let dropped = visible.clone().count().saturating_sub(cap);
-    let kept = visible
-        .take(cap)
+    let dropped = dropped_within(masks, cap);
+    let kept = kept_within(masks, cap)
         .map(|m| Evaluated {
             id: m.id,
             alpha: std::sync::Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes)),

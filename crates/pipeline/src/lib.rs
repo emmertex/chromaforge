@@ -465,6 +465,8 @@ pub(crate) struct Prepared {
     pub recolor: Vec<(u32, recolor::Reference)>,
     /// Output pixels per unit of the source long edge.
     pub px_per_long: f64,
+    /// How many masks the render applies ([`Plan::mask_cap`]); the per-mask lists the per-pixel stage builds follow it.
+    pub mask_cap: usize,
 }
 
 /// Output size for a source of `src_w × src_h` under `s`, fitting `max_w × max_h`.
@@ -702,6 +704,14 @@ pub struct Plan<'a> {
     pub lens_blur: Option<Arc<lens_blur::Depth>>,
 }
 
+impl Plan<'_> {
+    /// How many masks this render applies ([`masks::max_masks`] of the WHOLE output frame, so every window of one
+    /// export keeps the same masks): the cap every per-mask list of the render is built under ([`masks::kept_within`]).
+    pub fn mask_cap(&self) -> usize {
+        masks::max_masks(self.full_size.0, self.full_size.1)
+    }
+}
+
 /// What a render of `plan` can already say it will not do, before drawing a pixel: plain-language warnings for
 /// [`Rendered::warnings`]. Both renderers report these, so a CPU and a GPU render of one edit say the same.
 pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
@@ -715,7 +725,7 @@ pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
         let cap = masks::max_masks(full_w, full_h);
         let was = if dropped == 1 { "was" } else { "were" };
         warnings.push(format!(
-            "{dropped} of the {} masks {was} not applied: at this size only the first {cap} fit in memory. Export smaller, or delete masks you no longer use.",
+            "{dropped} of the {} masks {was} not applied, none of their adjustments is drawn: at this size only the first {cap} fit in memory (a smaller size keeps more, so a small preview can show masks the export leaves out). Export smaller, or delete masks you no longer use.",
             cap + dropped
         ));
     }
@@ -784,7 +794,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             // and the Tone Equalizer, whose mask is smoothed
             let work = grow_window(work, tone_eq::reach(s, px_per_long), full_w, full_h);
             // and Lens Blur, which gathers from up to its largest radius away
-            let work = grow_window(work, lens_blur::reach(s, px_per_long), full_w, full_h);
+            let work = grow_window(work, lens_blur::reach(s, px_per_long, masks::max_masks(full_w, full_h)), full_w, full_h);
             // and film dust, which fills a mark from the pixels around it, ring after ring
             let work = if s.film_dust.on() && info.infrared.is_some() { grow_window(work, film_dust::reach(), full_w, full_h) } else { work };
             // The joint colour NR (process V8) reads a chain of neighbours across its scales: keep
@@ -884,7 +894,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail].map(f64::to_bits), detail_scale.to_bits()));
     // Lens Blur's distance grid (the depth model's, else from the Subject selection)
     let lens_depth = lens_blur::resolve(aux(), info, s);
-    let lens_key = lens_blur::key(s, lens_depth.as_deref());
+    let lens_key = lens_blur::key(s, lens_depth.as_deref(), masks::max_masks(full_w, full_h));
     let lin_key = match (skin::key(s), retouch::key(s), tone_eq::key(s), &lens_key) {
         (None, None, None, None) => nr_key,
         (k, r, t, l) => hash_of((nr_key, k, r, t, l)),
@@ -909,8 +919,9 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     } else {
         info.mattes.clone()
     };
-    let mask_tone = mask_tone::ranges(aux(), info, s, &whole_frame, mattes.as_deref());
-    let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref());
+    let mask_cap = masks::max_masks(full_w, full_h);
+    let mask_tone = mask_tone::ranges(aux(), info, s, &whole_frame, mattes.as_deref(), mask_cap);
+    let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
     Plan {
         settings,
         frame,
@@ -1523,7 +1534,7 @@ fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> 
     Some(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()))
 }
 
-/// The alpha planes an `Overlay::AllMasks` shows: one per visible mask that has components,
+/// The alpha planes an `Overlay::AllMasks` shows: one per kept mask ([`masks::kept_within`]),
 /// reusing the render's own evaluation where available (a fresh evaluation otherwise).
 fn overlay_alphas_all(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Vec<Plane>> {
     if !matches!(o, Overlay::AllMasks { .. }) {
@@ -1531,7 +1542,8 @@ fn overlay_alphas_all(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Ve
     }
     let ev = plan.settings.light.exposure as f32;
     let mut out = Vec::new();
-    for m in plan.settings.masks.iter().filter(|m| m.visible && !m.components.is_empty()) {
+    // (the masks the render applies: one past the cap is "not applied" ([`plan_warnings`]), so it shows nothing here either)
+    for m in masks::kept_within(&plan.settings.masks, plan.mask_cap()) {
         if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
             out.push((*e.alpha).clone());
         } else {
@@ -1662,6 +1674,8 @@ mod tests_glow;
 mod tests_hdr;
 #[cfg(test)]
 mod tests_local_curve;
+#[cfg(test)]
+mod tests_mask_cap;
 #[cfg(test)]
 mod tests_mask_geometry;
 #[cfg(test)]

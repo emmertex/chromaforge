@@ -436,7 +436,7 @@ fn a_deep_window_grows_for_skin_the_tone_equalizer_and_lens_blur_as_an_8_bit_one
     let cases: [(&str, DevelopSettings, f64); 3] = [
         ("tone equalizer", tone.clone(), crate::tone_eq::reach(&tone, ppl)),
         ("smooth skin", skin.clone(), crate::skin::reach(&skin, ppl)),
-        ("lens blur", blur.clone(), crate::lens_blur::reach(&blur, ppl)),
+        ("lens blur", blur.clone(), crate::lens_blur::reach(&blur, ppl, usize::MAX)),
     ];
     let src = scene();
     let at = |s: &DevelopSettings, depth: OutputDepth| {
@@ -653,7 +653,7 @@ fn a_bright_subject_s_whites_reach_its_own_highlights() {
     let mut s = DevelopSettings::default();
     s.masks.push(mask(100.0));
     let frame = crate::geometry::Frame::new(w, h, &s, true);
-    let r = crate::mask_tone::ranges(&src, &SourceInfo::default(), &s, &frame, None);
+    let r = crate::mask_tone::ranges(&src, &SourceInfo::default(), &s, &frame, None, usize::MAX);
     assert_eq!(r.len(), 1);
     let [w_lo, w_hi, ..] = r[0];
     assert!(w_hi < crate::finish::DEFAULT_MASK_TONE[1] - 0.8, "full at the patch's brightest, not near clipping: {w_hi}");
