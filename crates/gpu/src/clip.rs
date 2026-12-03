@@ -117,7 +117,7 @@ fn dev_on(card: Card) -> Result<Arc<Dev>, String> {
     let slot = DEVS.get(card.index()).ok_or(crate::ai::NO_SECOND_CARD)?;
     let _work = match slot.get() {
         Some(_) => None,
-        None => Some(crate::exit::enter().ok_or("the app is closing")?),
+        None => Some(crate::exit::enter().ok_or(crate::CLOSING)?),
     };
     slot.get_or_init(|| create_device(card).map(Arc::new)).as_ref().map(Arc::clone).map_err(|e| e.clone())
 }
@@ -134,7 +134,7 @@ fn dev_named(key: AdapterKey) -> Result<Arc<Dev>, String> {
         }
         return Ok(d);
     }
-    let _work = crate::exit::enter().ok_or("the app is closing")?;
+    let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
     let created = create_named_device(key.clone()).map(Arc::new);
     let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
     let res = guard.entry(key).or_insert(created).clone();
@@ -146,12 +146,12 @@ fn dev_named(key: AdapterKey) -> Result<Arc<Dev>, String> {
 }
 
 fn create_device(card: Card) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     crate::init::create(backends, move || make_device(backends, card))
 }
 
 fn create_named_device(key: AdapterKey) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     crate::init::create(backends, move || make_named_device(backends, &key))
 }
 
@@ -507,7 +507,7 @@ pub fn tower_for(card_key: Option<&str>, spec: TowerSpec, blocks: &[BlockRef<'_>
     if (hi as u64) * 4 > max_binding_bytes(&dev) {
         return Err(format!("{}: a CLIP weight is larger than a storage buffer may be", dev.info.name));
     }
-    let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+    let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
     let scope = dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let uploaded = upload_blocks(&dev, blocks);
     if let Some(e) = pollster::block_on(scope.pop()) {
@@ -554,7 +554,7 @@ pub fn vision_tower_for(card_key: Option<&str>, spec: &VisionTowerSpec<'_>) -> R
     if max_weight_bytes > max_binding_bytes(&dev) {
         return Err(format!("{}: a CLIP vision weight is larger than a storage buffer may be", dev.info.name));
     }
-    let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+    let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
     let mut pos_with_cls = spec.position_embedding.to_vec();
     if let Some(first_row) = pos_with_cls.get_mut(..h) {
         for (slot, &cls) in first_row.iter_mut().zip(spec.class_embedding) {
@@ -624,7 +624,7 @@ pub fn text_tower_for(card_key: Option<&str>, spec: &TextTowerSpec<'_>) -> Resul
     if max_weight_bytes > max_binding_bytes(&dev) {
         return Err(format!("{}: a CLIP text weight is larger than a storage buffer may be", dev.info.name));
     }
-    let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+    let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
     let zeros_proj_b = vec![0.0f32; embed_dim];
     let scope = dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let token_emb = upload_f32(&dev, "clip tok emb", spec.token_embedding);
@@ -837,7 +837,7 @@ impl ClipTower {
         if big > max_binding_bytes(d) {
             return Err("a CLIP batch too large for one buffer".into());
         }
-        let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+        let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
         let scopes = [d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), d.device.push_error_scope(wgpu::ErrorFilter::Validation)];
         let width_bytes = (rows * s.hidden) as u64 * 4;
         let state = crate::upload::buffer_init(
@@ -917,7 +917,7 @@ impl ClipVisionTower {
         if big.max(in_bytes) > max_binding_bytes(d) {
             return Err("a CLIP vision batch too large for one buffer".into());
         }
-        let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+        let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
         let scopes = [d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), d.device.push_error_scope(wgpu::ErrorFilter::Validation)];
 
         let width_bytes = (rows * self.hidden) as u64 * 4;
@@ -1031,7 +1031,7 @@ impl ClipTextTower {
         if big > max_binding_bytes(d) {
             return Err("a CLIP text batch too large for one buffer".into());
         }
-        let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+        let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
         let scopes = [d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), d.device.push_error_scope(wgpu::ErrorFilter::Validation)];
 
         let width_bytes = (rows * self.hidden) as u64 * 4;

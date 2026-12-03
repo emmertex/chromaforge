@@ -106,7 +106,7 @@ pub(crate) fn dev_on(card: Card) -> Result<&'static Dev, String> {
     // creating the device is GPU work too: not once the process is ending (issue #620)
     let _work = match slot.get() {
         Some(_) => None,
-        None => Some(crate::exit::enter().ok_or(CLOSING)?),
+        None => Some(crate::exit::enter().ok_or(crate::CLOSING)?),
     };
     slot.get_or_init(|| create_device(card)).as_ref().map_err(|e| e.clone())
 }
@@ -152,11 +152,8 @@ fn instance(backends: wgpu::Backends) -> wgpu::Instance {
     crate::new_instance(desc)
 }
 
-/// Why nothing runs on the GPU once [`crate::begin_shutdown`] was called.
-pub(crate) const CLOSING: &str = "the app is closing";
-
 fn create_device(card: Card) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     // on a thread of its own, under the crash sentinel, with a time limit (#3068, `init.rs`)
     crate::init::create(backends, move || make_device(backends, card))
 }
@@ -956,7 +953,7 @@ pub fn runner_on(card: Card, net: &Net, tile: usize) -> Result<NetRunner, String
 }
 
 fn runner_with(dev: impl FnOnce() -> Result<&'static Dev, String>, net: &Net, tile: usize) -> Result<NetRunner, String> {
-    let _work = crate::exit::enter().ok_or(CLOSING)?;
+    let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
     let d = dev()?;
     let max_binding = d.limits.max_storage_buffer_binding_size.min(d.limits.max_buffer_size).min(MAX_BUFFER);
     let (layout, layers) = plan(net, tile, max_binding)?;
@@ -1131,7 +1128,7 @@ impl TileRunner for NetRunner {
         }
         background_turn(card);
         // one tile is one piece of GPU work: a photo's worth would outlast any wait at exit
-        let Some(_work) = crate::exit::enter() else { return Err(Error::Runtime(CLOSING.into())) };
+        let Some(_work) = crate::exit::enter() else { return Err(Error::Runtime(crate::CLOSING.into())) };
         let w = self.take()?;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute(&w, input)));
         match r {

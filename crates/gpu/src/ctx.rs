@@ -541,6 +541,12 @@ pub(crate) fn check_the_wait_of_a_module(
 /// Returns its stdout, or `None` without a GPU.
 #[cfg(test)]
 pub(crate) fn run_test_in_child(test: &str) -> Option<String> {
+    run_test_in_child_with_env(test, &[])
+}
+
+/// [`run_test_in_child`] with environment variables set for the child (a switch that is read once per process).
+#[cfg(test)]
+pub(crate) fn run_test_in_child_with_env(test: &str, env: &[(&str, &str)]) -> Option<String> {
     let exe = std::env::current_exe().unwrap();
     // output goes to files: a pipe nobody reads while we wait could fill and stall the child
     let tag = test.replace("::", "-");
@@ -548,6 +554,7 @@ pub(crate) fn run_test_in_child(test: &str) -> Option<String> {
     let (out_path, err_path) = (log("out"), log("err"));
     let mut proc = std::process::Command::new(exe)
         .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+        .envs(env.iter().copied())
         .stdout(std::fs::File::create(&out_path).unwrap())
         .stderr(std::fs::File::create(&err_path).unwrap())
         .spawn()

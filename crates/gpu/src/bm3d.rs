@@ -16,7 +16,7 @@ use lcc_denoise::builtin::Builtin;
 use lcc_denoise::nlm::hadamard;
 use lcc_denoise::run::{Error, TileRunner};
 
-use crate::nn::{CLOSING, Card, Dev, TIMEOUT, dev, dev_on, entry, mark_broken, pipeline, storage};
+use crate::nn::{Card, Dev, TIMEOUT, dev, dev_on, entry, mark_broken, pipeline, storage};
 
 /// Tiles that can be on the GPU at once (each has buffers of its own).
 const WORKSPACES: usize = 2;
@@ -137,7 +137,7 @@ impl Bm3dGpu {
     }
 
     fn new_with(dev: impl FnOnce() -> Result<&'static Dev, String>, params: &Params, t: usize) -> Result<Bm3dGpu, String> {
-        let _work = crate::exit::enter().ok_or(CLOSING)?;
+        let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
         let Some(plan) = bm3d::plan(params, t, 0.0) else { return unsupported("the tile is smaller than a block") };
         let p = plan.params;
         if p.block != BLOCK || p.group > GROUP || p.step == 0 {
@@ -304,7 +304,7 @@ impl Bm3dGpu {
         }
         let y = hadamard(planes);
         // one tile is one piece of GPU work: a photo's worth would outlast any wait at exit
-        let Some(_work) = crate::exit::enter() else { return Err(Error::Runtime(CLOSING.into())) };
+        let Some(_work) = crate::exit::enter() else { return Err(Error::Runtime(crate::CLOSING.into())) };
         let w = self.take()?;
         crate::nn::background_turn(card);
         let flat: Vec<f32> = y.concat();

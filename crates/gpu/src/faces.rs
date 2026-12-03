@@ -378,7 +378,7 @@ fn dev() -> Result<&'static Dev, String> {
         if let Some(cached) = &*slot {
             Some(cached.clone())
         } else {
-            let _work = crate::exit::enter().ok_or("the app is closing")?;
+            let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
             let res = create_auto_device().map(|d| &*Box::leak(Box::new(d)));
             *slot = Some(res.clone());
             Some(res)
@@ -430,7 +430,7 @@ fn dev_named(key: AdapterKey) -> Result<&'static Dev, String> {
         }
         return Ok(d);
     }
-    let _work = crate::exit::enter().ok_or("the app is closing")?;
+    let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
     let key_clone = key.clone();
     let res = create_named_device(key_clone).map(|d| &*Box::leak(Box::new(d)));
     map.lock().unwrap_or_else(PoisonError::into_inner).insert(key, res.clone());
@@ -450,24 +450,24 @@ fn dev_on(card: Card) -> Result<&'static Dev, String> {
     if let Some(cached) = &*dev {
         return cached.clone();
     }
-    let _work = crate::exit::enter().ok_or("the app is closing")?;
+    let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
     let res = create_device(card).map(|d| &*Box::leak(Box::new(d)));
     *dev = Some(res.clone());
     res
 }
 
 fn create_device(card: Card) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     crate::init::create(backends, move || make_device_on(backends, card))
 }
 
 fn create_auto_device() -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     crate::init::create(backends, move || make_auto_device(backends))
 }
 
 fn create_named_device(key: AdapterKey) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     crate::init::create(backends, move || make_named_device(backends, key))
 }
 
@@ -1326,7 +1326,7 @@ impl FaceGpu {
         {
             return Err("convolution values exceed FP16 range".into());
         }
-        let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+        let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
         let _turn = Turn::take(self.dev.card);
         let d = self.dev;
         let scopes = self.scopes();
@@ -1512,7 +1512,7 @@ impl FaceGpu {
             }
         }
         let out_elems_one: usize = prog.outputs.iter().map(|(_, v, _)| prog.lens.get(*v).copied().unwrap_or(0)).sum();
-        let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+        let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
         let _turn = Turn::take(self.dev.card);
 
         let chunk_max = self.max_batch_chunk(prog, inputs.len());
