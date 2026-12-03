@@ -247,6 +247,10 @@ pub struct SidecarData {
     /// The pixel-filter plug-in stack (`lcpx:filters`), checked, uids reassigned; `None` when the sidecar has none
     /// (then `lc:settings`, if any, decides).
     pub plugin_filters: Option<Vec<lcc_develop::PluginFilter>>,
+    /// Why the packet's own `lc:settings` block was not used, when it was present but could not be read (not JSON, or a
+    /// field of the wrong type): the reader then falls back to the other develop fields the packet carries, if any, and
+    /// says so here. The callers that know the file log it (`SidecarData::log_settings_problem`).
+    pub settings_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -337,10 +341,19 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
         out.label = Some(ColorLabel::parse(l.trim()));
         out.label_text = Some(l.trim().to_string());
     }
-    let full = d.lc_settings.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|mut v| {
+    // (a block that can't be read is not silent: the one wrong-typed field costs the whole block, and `settings_error`
+    // says why, so the caller can name the file)
+    let full = d.lc_settings.as_deref().and_then(|j| {
+        let mut v = match serde_json::from_str::<Value>(j) {
+            Ok(v) => v,
+            Err(e) => {
+                out.settings_error = Some(e.to_string());
+                return None;
+            }
+        };
         // (a flat-field map comes with them: taken out, the settings reference it)
         out.vignetting_maps.extend(lcc_develop::absorb_portable(&mut v));
-        DevelopSettings::from_untrusted_json(&v).ok()
+        DevelopSettings::from_untrusted_json(&v).map_err(|e| out.settings_error = Some(e.to_string())).ok()
     });
     out.develop = match full {
         Some(s) => Some(DevelopPatch::Full(Box::new(s))),
@@ -562,6 +575,20 @@ fn same_xmp_values(a: &Photo, b: &Photo) -> bool {
 }
 
 impl SidecarData {
+    /// Logs, for the file `file`, that its `lc:settings` block was not used and why ([`SidecarData::settings_error`]).
+    pub(crate) fn log_settings_problem(&self, file: &str) {
+        if let Some(m) = self.settings_problem(file) {
+            log::warn!("{m}");
+        }
+    }
+
+    /// The warning [`Self::log_settings_problem`] logs: the file and why its settings block was not used.
+    fn settings_problem(&self, file: &str) -> Option<String> {
+        self.settings_error
+            .as_ref()
+            .map(|e| format!("{file}: the saved develop settings can't be read ({e}); only the fields the file carries besides them are used"))
+    }
+
     /// The ops that store the flat-field map these settings carried in `cat` (none when it has it already): ahead of
     /// the ops that apply them. The map links to no photo; the catalog finds its reference by the raw's SHA-1.
     pub fn vignetting_calibration_ops(&self, cat: &lcc_catalog::Catalog, now: &str) -> Vec<Op> {
@@ -1729,6 +1756,7 @@ impl Session {
         let Some((packet, from)) = read_packet(orig, p.kind, naming) else { return Ok(None) };
         let sc = parse_sidecar(&packet, crate::crs::Target::for_photo(p)).map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let sc = sc.with_file_orientation(orig);
+        sc.log_settings_problem(&from.display().to_string());
         let mut warnings = sc.warnings.clone();
         for warning in &mut warnings {
             warning.path = orig.to_string();
@@ -2107,6 +2135,38 @@ mod tests {
         let packet = super::sidecar_packet(&p, &lcc_catalog::Catalog::new());
         assert!(packet.contains("<lc:settings>"), "{packet}");
         assert!(matches!(super::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().develop, Some(DevelopPatch::Full(_))));
+    }
+
+    /// A saved settings block with one wrong-typed field is not used (the fallback is unchanged: the other develop fields
+    /// of the packet, if any, stand in), but it is no longer silent: the reader says why, so the caller can name the file.
+    /// A good block, and a packet without one, say nothing.
+    #[test]
+    fn a_settings_block_that_cant_be_read_says_why() {
+        let p = photo();
+        let good = super::sidecar_packet(&p, &lcc_catalog::Catalog::new());
+        let sc = super::parse_sidecar(&good, crate::crs::Target::Rendered).unwrap();
+        assert!(sc.settings_error.is_none() && matches!(sc.develop, Some(DevelopPatch::Full(_))));
+        // the block, with the exposure written as text
+        let (a, b) = (good.find("<lc:settings>").unwrap() + "<lc:settings>".len(), good.find("</lc:settings>").unwrap());
+        let json = &good[a..b];
+        let mut v: serde_json::Value = serde_json::from_str(&json.replace("&quot;", "\"").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")).unwrap();
+        v["light"]["exposure"] = serde_json::json!("a lot");
+        let wrong = good.replacen(json, &v.to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"), 1);
+        let sc = super::parse_sidecar(&wrong, crate::crs::Target::Rendered).unwrap();
+        assert!(!matches!(sc.develop, Some(DevelopPatch::Full(_))), "the block is not used");
+        let why = sc.settings_error.clone().expect("it says why");
+        assert!(why.contains("exposure") || why.contains("invalid type"), "{why}");
+        // the warning names the file and says why
+        let line = sc.settings_problem("/shots/a.xmp").expect("a warning");
+        assert!(line.contains("/shots/a.xmp") && line.contains(&why), "{line}");
+        assert_eq!(super::parse_sidecar(&good, crate::crs::Target::Rendered).unwrap().settings_problem("/shots/a.xmp"), None);
+        // a block that is not JSON at all says so too
+        let garbled = good.replacen(json, "{not json", 1);
+        assert!(super::parse_sidecar(&garbled, crate::crs::Target::Rendered).unwrap().settings_error.is_some());
+        // and a packet that carries no block has nothing to say
+        let none = good.replacen(&good[good.find("<lc:settings>").unwrap()..good.find("</lc:settings>").unwrap() + "</lc:settings>".len()], "", 1);
+        assert!(!none.contains("lc:settings"));
+        assert!(super::parse_sidecar(&none, crate::crs::Target::Rendered).unwrap().settings_error.is_none());
     }
 
     /// Issue #2674: a WebP keeps its EXIF and XMP chunks after the image data, a TIFF's first IFD can follow its strips

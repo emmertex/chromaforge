@@ -2215,7 +2215,10 @@ impl ImportJob {
         };
         let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
         let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
-            Ok(sc) => Some(sc),
+            Ok(sc) => {
+                sc.log_settings_problem(&format!("import {path}"));
+                Some(sc)
+            }
             Err(e) => {
                 log::warn!("import {path}: XMP: {e}");
                 None
