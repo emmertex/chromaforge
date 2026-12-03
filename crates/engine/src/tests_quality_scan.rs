@@ -389,3 +389,34 @@ fn scan_ratings_are_filterable() {
     want.sort_unstable();
     assert_eq!(shown, want, "the filter's answer is the scan's rating, through the same op");
 }
+
+/// Face-aware sharpness through the whole command (issue #1857): the face boxes stored in the
+/// catalog reach the measurement — the stored sharpness is the pipeline's face-box measure on the
+/// photo's own source — and `faceAware: false` measures the whole frame instead.
+#[test]
+fn scan_reads_the_catalogs_face_boxes_for_sharpness() {
+    use lcc_pipeline::quality::{QualityFactors, QualityWeights};
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    // a face box on the photo (a fifth of the frame, off-centre), as Face Detection would store it
+    let face = lcc_geom::Rect { x0: 0.35, y0: 0.30, x1: 0.55, y1: 0.55 };
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions.push(lcc_meta::Region { rect: face, kind: lcc_meta::RegionKind::Face, name: None, description: None });
+    s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+
+    // face-aware (the default): the stored sharpness is the face-box measure on the photo's source
+    let r = s.execute("photo.qualityScan", &json!({"ids": [id.0], "wait": true, "rescan": true})).unwrap();
+    assert_eq!(r["failed"].as_u64().unwrap_or(1), 0, "{r}");
+    let aware_stored = s.catalog.photo(id).unwrap().analysis.and_then(|a| a.quality).unwrap().sharpness;
+    let src = s.source_now(id, crate::media::SourceLevel::Thumb).unwrap();
+    let jpeg = crate::quality_scan::jpeg_encoded(s.catalog.photo(id).unwrap());
+    let aware_expected = QualityFactors::measure_with_faces(&src, QualityWeights::default(), jpeg, &[face]).sharpness;
+    assert!((aware_stored - aware_expected).abs() < 1e-3, "stored {aware_stored} vs the face-box measure {aware_expected}");
+
+    // faceAware off: the whole frame is measured, exactly as the pipeline's whole-frame measure
+    let r = s.execute("photo.qualityScan", &json!({"ids": [id.0], "wait": true, "rescan": true, "faceAware": false})).unwrap();
+    assert_eq!(r["failed"].as_u64().unwrap_or(1), 0, "{r}");
+    let whole_stored = s.catalog.photo(id).unwrap().analysis.and_then(|a| a.quality).unwrap().sharpness;
+    let whole_expected = QualityFactors::measure(&src, QualityWeights::default(), jpeg).sharpness;
+    assert!((whole_stored - whole_expected).abs() < 1e-3, "stored {whole_stored} vs the whole-frame measure {whole_expected}");
+}

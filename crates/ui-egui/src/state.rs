@@ -2463,6 +2463,9 @@ pub enum Dialog {
         rescan: bool,
         /// The factors measured, as `photo.qualityScan`'s `weights`: blur, noise, exposure, compression.
         weights: [f32; 4],
+        /// Measure sharpness inside detected faces so background bokeh doesn't lower the score
+        /// (`photo.qualityScan`'s `faceAware`, on by default; photos without faces use the whole frame).
+        face_aware: bool,
         /// Write the star ratings the scores ask for (photos the user never rated themselves).
         auto_rate: bool,
         /// “Overwrite existing”: write the ratings and flags even onto photos the user set.

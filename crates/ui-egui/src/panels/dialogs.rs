@@ -763,6 +763,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     apply_flags,
                     rescan,
                     weights,
+                    face_aware,
                     auto_rate,
                     overwrite_metadata,
                     star_breaks,
@@ -868,6 +869,17 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         ui,
                         egui::RichText::new(crate::i18n::tr(
                             "The score is the factors' weighted mean; 0 leaves one out of it (it is still measured).",
+                        ))
+                        .color(t.text_dim),
+                    );
+                    // face-aware sharpness (issue #1857): read the blur measure inside detected
+                    // faces so a deliberately soft background (Portrait Mode / bokeh) is not penalized
+                    let r = crate::dialog_frame::checkbox(ui, face_aware, crate::i18n::tr("Face-aware sharpness (ignore background bokeh)"));
+                    crate::widgets::register(ui.ctx(), "check:qualityFaceAware", r.rect);
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr(
+                            "Sharpness is measured inside detected faces; photos without faces use the whole frame.",
                         ))
                         .color(t.text_dim),
                     );
@@ -2376,6 +2388,9 @@ pub struct QualityScanSettings {
     pub rescan: bool,
     /// Blur, noise, exposure, compression.
     pub weights: [f32; 4],
+    /// Measure sharpness inside detected faces so background bokeh doesn't lower the score
+    /// (on by default; photos without faces use the whole frame).
+    pub face_aware: bool,
     /// Write the star ratings the scores ask for.
     pub auto_rate: bool,
     /// "Overwrite existing": write ratings and flags even onto photos the user set.
@@ -2393,6 +2408,7 @@ impl Default for QualityScanSettings {
             apply_flags: false,
             rescan: false,
             weights: [1.0; 4],
+            face_aware: true,
             auto_rate: false,
             overwrite_metadata: false,
             star_breaks: [20.0, 40.0, 55.0, 70.0, 85.0],
@@ -2458,6 +2474,8 @@ impl QualityScanSettings {
             apply_flags: flag(&r, "applyFlags"),
             rescan: flag(&r, "rescan"),
             weights,
+            // (on by default: a choice file from before the toggle existed keeps it on)
+            face_aware: r.get("faceAware").and_then(serde_json::Value::as_bool).unwrap_or(d.face_aware),
             auto_rate: flag(&r, "autoRate"),
             overwrite_metadata: flag(&r, "overwriteMetadata"),
             star_breaks,
@@ -2473,6 +2491,7 @@ impl QualityScanSettings {
             "applyFlags": self.apply_flags,
             "rescan": self.rescan,
             "weights": self.weights,
+            "faceAware": self.face_aware,
             "autoRate": self.auto_rate,
             "overwriteMetadata": self.overwrite_metadata,
             "starBreaks": self.star_breaks,
@@ -2915,7 +2934,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             app.caches.faces_next_pump = 0.0;
             Ok(result)
         }
-        Dialog::QualityScanner { scope, accepted, rejected, apply_flags, rescan, weights, auto_rate, overwrite_metadata, star_breaks } => {
+        Dialog::QualityScanner { scope, accepted, rejected, apply_flags, rescan, weights, face_aware, auto_rate, overwrite_metadata, star_breaks } => {
             let settings = QualityScanSettings {
                 scope: scope.clone(),
                 accepted: *accepted,
@@ -2923,6 +2942,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                 apply_flags: *apply_flags,
                 rescan: *rescan,
                 weights: *weights,
+                face_aware: *face_aware,
                 auto_rate: *auto_rate,
                 overwrite_metadata: *overwrite_metadata,
                 star_breaks: *star_breaks,
@@ -2951,6 +2971,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                     "exposure": weights[2],
                     "compression": weights[3],
                 },
+                "faceAware": *face_aware,
                 "autoRate": *auto_rate,
                 "overwriteMetadata": *overwrite_metadata,
                 "starBreaks": star_breaks,
@@ -5412,11 +5433,14 @@ mod quality_scanner_dialog_tests {
             "check:qualityRescan",
             "check:qualityApplyFlags",
             "field:qualityWeight:0",
+            "check:qualityFaceAware",
             "check:qualityAutoRate",
             "check:qualityOverwrite",
         ] {
             assert!(h.app.widgets.iter().any(|(w, _)| w == id), "{id} is not drawn");
         }
+        // face-aware sharpness is on by default (issue #1857)
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: true, .. })), "face-aware sharpness starts on");
         assert!(!h.app.widgets.iter().any(|(w, _)| w == "field:qualityStarBreak:0"), "the star breaks show once their switch is on");
         // the ratings switch: the five thresholds appear under it
         let r = h.request("ui.clickWidget", json!({"id": "check:qualityAutoRate"}), T);
@@ -5468,6 +5492,48 @@ mod quality_scanner_dialog_tests {
         }
     }
 
+    /// The face-aware sharpness toggle (issue #1857) starts on, can be switched off, and what is
+    /// confirmed is kept for the next opening (and handed to `photo.qualityScan` as `faceAware`).
+    #[test]
+    fn the_face_aware_toggle_is_kept_and_reopens() {
+        let app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
+        let mut h = Headless::new(app, [1400.0, 1800.0], 1.0);
+        h.step();
+        h.app.run("dialog.qualityScan", json!({})).unwrap();
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: true, .. })), "starts on");
+        assert!(h.app.widgets.iter().any(|(w, _)| w == "check:qualityFaceAware"), "the toggle is drawn");
+        // switch it off and confirm: the choice is kept
+        let r = h.request("ui.clickWidget", json!({"id": "check:qualityFaceAware"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: false, .. })), "the click switched it off");
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let kept = h.app.ui.quality_scan_settings.clone().expect("the settings are kept");
+        assert!(!kept.face_aware, "the off choice is kept");
+        assert_eq!(kept.choices()["faceAware"], json!(false), "it is remembered as faceAware");
+        // the next opening starts from what was confirmed
+        h.app.run("dialog.qualityScan", json!({})).unwrap();
+        h.step();
+        h.step();
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: false, .. })), "reopens off");
+        // stop the scan the confirm started, so nothing is left running when the test ends
+        let _ = h.app.run("photo.qualityScan", json!({"cancel": true}));
+        for _ in 0..400 {
+            h.step();
+            if h.app.session.quality_scan.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for _ in 0..10 {
+            h.step();
+        }
+    }
+
     /// What the dialog remembered comes back with the next opening — across restarts, through the
     /// choices `dialog.remember` kept — and a value that isn't one (out of range, crossing
     /// breakpoints) falls back to the default.
@@ -5484,6 +5550,7 @@ mod quality_scanner_dialog_tests {
                     apply_flags,
                     rescan,
                     weights,
+                    face_aware,
                     auto_rate,
                     overwrite_metadata,
                     star_breaks,
@@ -5494,6 +5561,7 @@ mod quality_scanner_dialog_tests {
                     apply_flags: *apply_flags,
                     rescan: *rescan,
                     weights: *weights,
+                    face_aware: *face_aware,
                     auto_rate: *auto_rate,
                     overwrite_metadata: *overwrite_metadata,
                     star_breaks: *star_breaks,
@@ -5511,6 +5579,7 @@ mod quality_scanner_dialog_tests {
             "applyFlags": true,
             "rescan": true,
             "weights": [1.0, 0.5, 2.0, 0.0],
+            "faceAware": false,
             "autoRate": true,
             "overwriteMetadata": true,
             "starBreaks": [10.0, 30.0, 50.0, 75.0, 95.0],
@@ -5524,6 +5593,7 @@ mod quality_scanner_dialog_tests {
         assert_eq!(s.weights, [1.0, 0.5, 2.0, 0.0]);
         assert_eq!(s.star_breaks, [10.0, 30.0, 50.0, 75.0, 95.0]);
         assert!(s.auto_rate && s.overwrite_metadata);
+        assert!(!s.face_aware, "the remembered face-aware choice (off) comes back");
         // nothing remembered: the defaults
         h.app.ui.dialog = None;
         h.app.run("dialog.remember", json!({"dialog": "qualityScan", "choices": {}})).unwrap();
