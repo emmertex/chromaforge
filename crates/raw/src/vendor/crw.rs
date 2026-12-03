@@ -330,9 +330,20 @@ impl<'a> Bits<'a> {
     }
 }
 
-/// Bits of zero padding a stream may consume past its last byte before it counts as cut short. A whole stream
-/// never takes any (every bit it reads is in the file); a byte of slack keeps a stream whose last byte carries
-/// one padding bit too few from failing.
+/// Bits of zero padding a stream may consume past its last byte before it counts as cut short.
+///
+/// The rule: a whole stream consumes none (every bit a symbol takes is in the file; the 1-bits that fill its last
+/// byte are file bytes too), and a stream missing its last `k` bytes consumes between `8 * (k - 1) + 1` and `8 * k`
+/// padding bits (the missing bytes' data bits, which the reader makes up as zeros). Eight bits of slack therefore
+/// tolerates a stream that lost exactly its final byte and refuses one that lost two (9 to 16 bits) or more; no
+/// known valid file needs the slack (it is a tolerance, not a measured requirement), and nothing here widens it.
+///
+/// Why it differs from the lossless-JPEG reader's: `ljpeg` refuses at 0 (`overrun > bits`: any padding bit consumed,
+/// the same count as [`Bits::padding_consumed`] with a slack of 0) in its single-component and subsampled readers,
+/// and at `64 * 8` per row in its general reader, whose `overrun` counts bits *fed* into a 64-bit buffer, not bits
+/// *consumed*, so it can run up to a buffer ahead of the picture and needs that much. This reader counts consumed
+/// bits (it nets the buffer), so its slack is not a buffer allowance; it keeps the one byte the cut-short fix chose
+/// rather than tightening a rule that cannot be checked against real CRW files here.
 const MAX_PADDING_BITS: u64 = 8;
 
 /// The blocks of 64 samples the stream holds for a `w` x `h` picture: bands of eight rows hold `8 * w / 64` blocks
@@ -602,10 +613,13 @@ mod tests {
         bytes: Vec<u8>,
         acc: u64,
         n: u32,
+        /// Bits put so far (the data bits, not the stuffing bytes or the fill).
+        total: u64,
     }
 
     impl Writer {
         fn put(&mut self, v: u32, len: u32) {
+            self.total += u64::from(len);
             for k in (0..len).rev() {
                 self.acc = (self.acc << 1) | u64::from((v >> k) & 1);
                 self.n += 1;
@@ -636,6 +650,13 @@ mod tests {
     /// Encode blocks of 64 differences with table set `set`: DC, then the non-zero AC values (runs of zeros
     /// before each up to 15), then end of block.
     fn encode(set: usize, blocks: &[[i32; 64]]) -> Vec<u8> {
+        let mut w = encode_body(set, blocks);
+        w.put(0xff, 8 - w.n % 8);
+        w.bytes
+    }
+
+    /// [`encode`] without the fill: the writer holds the whole bytes and `n` bits of the last one, `total` the data bits.
+    fn encode_body(set: usize, blocks: &[[i32; 64]]) -> Writer {
         let (dc, ac) = (codes(&DC[set].0, DC[set].1), codes(&AC[set].0, AC[set].1));
         let mut w = Writer::default();
         for b in blocks {
@@ -661,8 +682,27 @@ mod tests {
                 w.sym(&ac, 0);
             }
         }
-        w.put(0xff, 8 - w.n % 8);
-        w.bytes
+        w
+    }
+
+    /// A stream of exactly `bits` data bits (a multiple of 8 gets no fill byte, any other the last byte filled with
+    /// 1-bits as an encoder does), and the stream cut to its first `keep` data bytes (`FF 00` is one byte).
+    fn stream_of(set: usize, blocks: &[[i32; 64]]) -> (Vec<u8>, u64) {
+        let mut w = encode_body(set, blocks);
+        let bits = w.total;
+        if w.n > 0 {
+            w.put(0xff, 8 - w.n);
+        }
+        (w.bytes, bits)
+    }
+
+    fn first_bytes(stream: &[u8], keep: usize) -> &[u8] {
+        let (mut at, mut seen) = (0, 0);
+        while seen < keep && at < stream.len() {
+            at += if stream[at] == 0xff { 2 } else { 1 };
+            seen += 1;
+        }
+        &stream[..at.min(stream.len())]
     }
 
     /// The samples the blocks describe: DC chained over blocks, two running sums restarting at 512 per row.
@@ -810,6 +850,53 @@ mod tests {
                 stream.len()
             );
         }
+    }
+
+    /// The padding rule at its boundary, by bits. The last block ends in a difference of +512 (`1000000000`, nine
+    /// zero data bits at the very end of the stream), so a stream cut inside those bits decodes exactly as the whole
+    /// one: the reader's made-up zeros are the bits that were there, and what is left to tell is how many it took.
+    /// Cutting `k` bytes off a stream of `bits` data bits leaves it `bits - 8 * kept` padding bits short (never below
+    /// 0): up to 8 is accepted, 9 is refused, at each of the eight alignments of the data's end in its last byte.
+    /// A slack of 0 fails the 1 to 8 bit cases, 16/64/120 the 9 bit case, and `>=` the 8 bit one.
+    #[test]
+    fn the_padding_a_stream_may_consume_is_exactly_a_byte() {
+        let (w, h) = (64usize, 32usize);
+        let mut found: [Option<(Vec<u8>, u64)>; 8] = [const { None }; 8];
+        for (t, u) in (0..40).flat_map(|t| (0..40).map(move |u| (t, u))) {
+            let mut b = blocks(w * h / 64);
+            let tail = b.last_mut().unwrap();
+            *tail = [0; 64];
+            (tail[0], tail[3], tail[1], tail[63]) = (t - 3, u, -300, 512);
+            let (stream, bits) = stream_of(1, &b);
+            found[(bits % 8) as usize].get_or_insert((stream, bits));
+        }
+        let mut cuts_at = [0usize; 10];
+        for (alignment, f) in found.iter().enumerate() {
+            let (stream, bits) = f.as_ref().unwrap_or_else(|| panic!("no stream whose data ends {alignment} bits into a byte"));
+            let (whole, bits) = ((*bits as usize).div_ceil(8), *bits);
+            let mut want = vec![0u16; w * h];
+            decode_stream(stream, w, h, 1, &mut want).expect("the whole stream decodes");
+            for cut in 0..=2usize {
+                let kept = whole - cut;
+                let padding = bits.saturating_sub(8 * kept as u64);
+                if padding > 9 {
+                    continue;
+                }
+                cuts_at[padding as usize] += 1;
+                let mut out = vec![0u16; w * h];
+                let r = decode_stream(first_bytes(stream, kept), w, h, 1, &mut out);
+                let case = format!("data ends {alignment} bits into its byte, {cut} bytes cut: {padding} padding bits");
+                if padding <= 8 {
+                    r.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                    assert_eq!(out, want, "{case}");
+                } else {
+                    let m = format!("ends {padding} bits before the picture does");
+                    assert!(matches!(&r, Err(RawError::Corrupt(e)) if e.contains(&m)), "{case}: {r:?}");
+                }
+            }
+        }
+        // every distance from 0 to 9 padding bits was exercised, 8 (accepted) and 9 (refused) at least once
+        assert!(cuts_at.iter().all(|&n| n > 0), "{cuts_at:?}");
     }
 
     #[test]
