@@ -3,7 +3,7 @@
 
 use lcc_geom::Point;
 
-use crate::{DevelopSettings, LocalAdjustments, Mask};
+use crate::{DevelopSettings, HslCurves, LocalAdjustments, Mask};
 
 fn extreme_mask() -> Mask {
     let mut m = Mask {
@@ -48,4 +48,19 @@ fn the_local_adjustment_limits_are_exact() {
     }
     // a default set of adjustments is untouched
     assert_eq!(LocalAdjustments::default().clamped(), LocalAdjustments::default());
+}
+
+#[test]
+fn the_hsl_curves_eye_switches_the_curves_off() {
+    let mut s = DevelopSettings::default();
+    s.hsl_curves.sat = vec![Point::new(0.5, 1.0)];
+    assert_eq!(s.effective().hsl_curves, s.hsl_curves, "on: the curves apply");
+    s.set_section_enabled("hsl", false);
+    assert_eq!(s.effective().hsl_curves, HslCurves::default(), "off: they do not");
+    assert!(!s.hsl_curves.is_neutral(), "the stored curves are kept for when it is switched back on");
+    // with no curves there is nothing to switch off: borrowed, not cloned
+    let plain = DevelopSettings::default();
+    let mut off = plain.clone();
+    off.set_section_enabled("hsl", false);
+    assert!(matches!(off.effective(), std::borrow::Cow::Borrowed(_)));
 }

@@ -224,6 +224,7 @@ impl DevelopSettings {
             || off("levels")
             || off("toneEq")
             || off("detail")
+            || (off("hsl") && !self.hsl_curves.is_neutral())
             || (off("lensBlur") && self.lens_blur.enabled)
             || (off(PLUGIN_FILTERS_SECTION) && !self.plugin_filters.is_empty()))
         {
@@ -263,6 +264,10 @@ impl DevelopSettings {
         }
         if off("detail") {
             d.reset_section(Section::Detail);
+        }
+        // (the HSL Curves have an eye of their own in the editor; they are not controls, so no section resets them)
+        if off("hsl") {
+            d.hsl_curves = HslCurves::default();
         }
         if off(PLUGIN_FILTERS_SECTION) {
             d.plugin_filters.clear();
