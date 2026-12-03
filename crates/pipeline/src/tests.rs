@@ -1013,15 +1013,38 @@ fn a_cube_domain_must_have_width() {
     assert!(Lut3d::parse_cube(&body("1 0 0", "0 1 1")).is_err(), "backwards");
 }
 
-/// The automatic B&W mix of a photo with an infinite or NaN pixel is numbers (it was NaN in every band).
+/// The automatic B&W mix of a photo with an infinite or NaN pixel is numbers (it was NaN in every band), and those pixels
+/// are left out exactly: counted, not read as black (a NaN clamped to 0 was a black pixel pulling the mean down).
 #[test]
 fn the_auto_bw_mix_ignores_pixels_that_are_not_numbers() {
-    let mut src = scene();
-    let clean = crate::auto::auto_bw_mix(&src, &SourceInfo::default(), &DevelopSettings::default());
-    src.data[100] = [f32::INFINITY, 0.2, 0.2];
-    src.data[200] = [f32::NAN, f32::NAN, f32::NAN];
-    let dirty = crate::auto::auto_bw_mix(&src, &SourceInfo::default(), &DevelopSettings::default());
-    assert!(dirty.iter().all(|v| v.is_finite()), "{dirty:?}");
-    // two pixels of 38,400 do not change what the picture's colours separate into
-    assert!(clean.iter().zip(&dirty).all(|(a, b)| (a - b).abs() <= 3.0), "{clean:?} vs {dirty:?}");
+    use crate::auto::auto_bw_mix_counted as mix;
+    let (info, s) = (SourceInfo::default(), DevelopSettings::default());
+    let src = scene();
+    let (clean, none) = mix(&src, &info, &s);
+    assert_eq!(none, 0, "a clean picture leaves nothing out");
+    // each kind alone, then the three together, at pixels of their own
+    let with = |bad: &[(usize, [f32; 3])]| {
+        let mut img = src.clone();
+        for (i, p) in bad {
+            img.data[*i] = *p;
+        }
+        mix(&img, &info, &s)
+    };
+    for (what, p) in [
+        ("+inf", [f32::INFINITY, 0.2, 0.2]),
+        ("-inf", [0.2, f32::NEG_INFINITY, 0.2]),
+        ("NaN", [0.2, 0.2, f32::NAN]),
+        ("all NaN", [f32::NAN; 3]),
+    ] {
+        let (got, skipped) = with(&[(100, p)]);
+        assert_eq!(skipped, 1, "{what}: one pixel left out");
+        assert!(got.iter().all(|v| v.is_finite()), "{what}: {got:?}");
+    }
+    let (dirty, skipped) = with(&[(100, [f32::INFINITY, 0.2, 0.2]), (200, [f32::NAN; 3]), (300, [0.2, f32::NEG_INFINITY, 0.2])]);
+    assert_eq!(skipped, 3);
+    // the same pixels as NaN or as +inf are left out alike: the result does not depend on which they were
+    let (other, other_skipped) = with(&[(100, [f32::NAN; 3]), (200, [f32::INFINITY; 3]), (300, [f32::NAN, 0.2, 0.2])]);
+    assert_eq!((other, other_skipped), (dirty, 3));
+    // and what is left is what the picture's colours separate into: two or three pixels of 38,400 do not move a slider by more than rounding
+    assert!(clean.iter().zip(&dirty).all(|(a, b)| (a - b).abs() <= 1.0), "{clean:?} vs {dirty:?}");
 }
