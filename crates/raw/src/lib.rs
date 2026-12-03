@@ -483,6 +483,12 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 /// data, compressed SRW decodes its strip; NEF reads only the first 128 rows (`vendor::nef::MASK_ROWS`), which both the probe and the full decode judge the masked
 /// columns from, so a compressed NEF probes in a few milliseconds instead of decoding its whole
 /// Huffman stream (issue #708).
+///
+/// One exception to "equal to [`RawImage::info`]": a Nikon High Efficiency NEF (HE / HE★). Its wavelet codestream only
+/// decodes whole, so the probe reads the headers and no samples, and reports the stored width; the full decode
+/// trims any optically masked trailing columns. For an HE file that has such columns the probe's `active_area`,
+/// `crop`, lens-correction opcodes and `developed_size()` are the stored frame's and the decode's are narrower; a file
+/// without masked columns (the usual case) agrees (`vendor::nef::stored_active_width`).
 pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
     decode_with(bytes, Mode::Header).map(RawImage::into_info)
 }
