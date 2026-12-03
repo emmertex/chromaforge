@@ -2,7 +2,10 @@
 //! half or float samples kept linear ([`crate::Decoded::image`] is linear light in the file's
 //! chromaticities, matched to a known space where it is one, the OpenEXR specification's default
 //! otherwise). Deep data is not used, and of a mipmap the largest level: the first valid layer's
-//! largest resolution level is all our export writes. Read with the pure-Rust `exr` crate
+//! largest resolution level is all our export writes. Of the channels only R, G, B and A are read (a luminance, chroma,
+//! depth or AOV channel is not, and a file without colour channels is refused), of the layers only the first valid one, and
+//! of the attributes the chromaticities only: the data and display windows, the pixel aspect ratio, comments and custom
+//! attributes are dropped, and a file carries no EXIF, XMP or ICC profile here (orientation 1). Read with the pure-Rust `exr` crate
 //! (BSD-3-Clause, no unsafe code), as the encoder is.
 
 use std::io::Cursor;
