@@ -77,7 +77,7 @@ fn unpremultiply(buf: &mut Buf, ch: usize) {
 
 /// Clip non-finite device samples before colour conversion, preserving finite extended range.
 #[inline]
-fn normalize_float(value: f32) -> f32 {
+pub(crate) fn normalize_float(value: f32) -> f32 {
     if value == f32::INFINITY {
         1.0
     } else if value.is_finite() {
