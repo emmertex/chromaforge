@@ -1146,6 +1146,13 @@ pub fn render_plane(src: &Rgb32f, plane: &Plane, info: &SourceInfo, s: &DevelopS
     })
 }
 
+// Times this thread's renders ran the film dust stage on a resample (a hit on the cached dusted copy does not), for
+// the tests that say a frame reused it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DUST_STAGE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What film dust removal does to a render: nothing without the pass or while off, else its settings.
 fn film_dust_key(info: &SourceInfo, s: &DevelopSettings) -> u64 {
     match info.infrared.as_ref().filter(|_| s.film_dust.on()) {
@@ -1211,6 +1218,8 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
             Some((_, d)) => d,
             None => {
                 let mut img = (*raw).clone();
+                #[cfg(test)]
+                DUST_STAGE_RUNS.with(|c| c.set(c.get() + 1));
                 film_dust::stage(&mut img, src_img, info, s, frame);
                 lap("film dust", &mut t);
                 Arc::new(img)

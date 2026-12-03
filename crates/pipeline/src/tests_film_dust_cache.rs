@@ -83,3 +83,86 @@ fn a_window_of_a_film_dust_render_matches_the_whole_render() {
     }
     assert!(worst <= 1, "around the filled speck the window differs from the whole render by up to {worst}");
 }
+
+/// [`scene`] with a dark halo around the speck that the infrared pass does not mark: a larger `expand` grows the marks
+/// over it and fills it in, so the settings change the picture (in the plain scene the fill and the background agree).
+fn haloed_scene() -> (Arc<Rgb32f>, SourceInfo) {
+    let near = |x: usize, y: usize, r2: i64| (x as i64 - SPECK.0).pow(2) + (y as i64 - SPECK.1).pow(2) <= r2;
+    let src = Rgb32f::from_fn(W, H, |x, y| {
+        if on_speck(x, y) {
+            [0.02; 3]
+        } else if near(x, y, 36) {
+            [0.2; 3]
+        } else {
+            [0.4; 3]
+        }
+    });
+    let ir = Plane::from_fn(W, H, |x, y| if on_speck(x, y) { 0.05 } else { 1.0 });
+    (Arc::new(src), SourceInfo { infrared: Some(Arc::new(ir)), ..SourceInfo::default() })
+}
+
+fn dust_runs() -> usize {
+    crate::DUST_STAGE_RUNS.with(std::cell::Cell::get)
+}
+
+fn with_sensitivity(mut s: DevelopSettings, sensitivity: f64) -> DevelopSettings {
+    s.film_dust.sensitivity = sensitivity;
+    s
+}
+
+/// A second frame with film dust still on re-uses the dusted copy the first one cached (the dust stage runs once), and a
+/// frame after the sensitivity or the expand changed does not (it runs again, and shows what the uncached render of those
+/// settings shows).
+#[test]
+fn consecutive_frames_with_film_dust_on_reuse_the_dusted_copy_until_its_settings_change() {
+    let (src, info) = haloed_scene();
+    let cache = StageCache::default();
+    let base = settings(1.0, 1.0);
+    let start = dust_runs();
+    let first = render_cached(&src, &info, &base, &req(), &cache);
+    assert_eq!(dust_runs() - start, 1, "the first frame dusts");
+    let second = render_cached(&src, &info, &base, &req(), &cache);
+    assert_eq!(dust_runs() - start, 1, "the second frame re-uses the dusted copy");
+    assert_eq!(first.image.data, second.image.data);
+    // a setting that changes what the dust stage does is a new copy, each time, and the picture is the uncached one
+    for (n, s) in [(1, with_sensitivity(settings(1.0, 1.0), 85.0)), (2, settings(1.0, 14.0))] {
+        let before = dust_runs();
+        let got = render_cached(&src, &info, &s, &req(), &cache);
+        assert_eq!(dust_runs() - before, 1, "change {n}: the dust stage runs again for the changed settings");
+        // and the frame after that, unchanged, re-uses it again
+        render_cached(&src, &info, &s, &req(), &cache);
+        assert_eq!(dust_runs() - before, 1, "change {n}: unchanged again, no new run");
+        // (the uncached render runs the stage too, so it is made last)
+        assert_eq!(got.image.data, render(&src, &info, &s, &req()).image.data, "the cached render is the uncached one");
+    }
+    // the expand that was changed to is a different picture from the one before it (the test would pass with a stale hit otherwise)
+    let (a, b) = (render(&src, &info, &settings(1.0, 1.0), &req()), render(&src, &info, &settings(1.0, 14.0), &req()));
+    assert_ne!(a.image.data, b.image.data, "expand changes the picture");
+}
+
+/// The same with a Source plug-in filter on: its cached result is keyed apart from the dusted copy, and follows the film
+/// dust settings (`plugin_filters::Stack::resolve` encodes them a second time; the two keys must agree).
+#[test]
+fn a_source_plugin_stack_follows_the_film_dust_settings_through_the_cache() {
+    use crate::tests_plugin_filters::{info as host, with};
+    use lcc_develop::FilterStage;
+    let (src, plain) = haloed_scene();
+    let info = SourceInfo { infrared: plain.infrared, ..host() };
+    let stacked = |remove: f64, sensitivity: f64, expand: f64| {
+        let mut s = with(&[FilterStage::Source], "t.invert");
+        s.film_dust.remove = remove;
+        s.film_dust.sensitivity = sensitivity;
+        s.film_dust.expand = expand;
+        s
+    };
+    let cache = StageCache::default();
+    let (on, off) = (stacked(1.0, 50.0, 1.0), stacked(0.0, 50.0, 1.0));
+    let (dark, filled) = (speck(&render(&src, &info, &off, &req())), speck(&render(&src, &info, &on, &req())));
+    assert_ne!(dark, filled, "the dust shows through the filter");
+    let (small, large) = (render(&src, &info, &stacked(1.0, 50.0, 1.0), &req()), render(&src, &info, &stacked(1.0, 50.0, 14.0), &req()));
+    assert_ne!(small.image.data, large.image.data, "expand changes the picture under the filter, so a stale hit would show");
+    for (name, s) in [("on", &on), ("off", &off), ("on again", &on), ("off again", &off), ("on, other sensitivity", &stacked(1.0, 90.0, 1.0)), ("on, other expand", &stacked(1.0, 50.0, 14.0))] {
+        let (got, want) = (render_cached(&src, &info, s, &req(), &cache), render(&src, &info, s, &req()));
+        assert_eq!(got.image.data, want.image.data, "film dust {name} under a Source filter: the cached render is the uncached one");
+    }
+}
