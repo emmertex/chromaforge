@@ -775,7 +775,7 @@ fn dispatch_and_readback(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    let waited = d.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(TIMEOUT) });
+    let waited = crate::ctx::poll_device(&d.device, wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(TIMEOUT) });
     let [oom, validation] = scopes;
     let (validation, oom) = (pollster::block_on(validation.pop()), pollster::block_on(oom.pop()));
     if let Some(e) = oom {
@@ -785,10 +785,7 @@ fn dispatch_and_readback(
         mark_dev_broken(d, &format!("device error: {e}"));
         return Err(format!("the GPU reported an error: {e}"));
     }
-    if let Err(e) = waited {
-        mark_dev_broken(d, &format!("the GPU did not finish a CLIP batch: {e}"));
-        return Err(format!("the GPU did not finish: {e}"));
-    }
+    crate::ctx::wait_outcome(waited, "a CLIP batch", |why| mark_dev_broken(d, why))?;
     match rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(format!("reading the result back failed: {e}")),

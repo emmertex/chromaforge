@@ -443,6 +443,38 @@ pub(crate) fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wg
     }
 }
 
+/// What a failed wait of a module's own device (the denoisers', the face models', CLIP's) means for the job and the
+/// device. Only a lost device ([`PollFailure::Lost`]) is retired, through `retire` (with the reason); a timeout is a busy
+/// GPU and any other poll error leaves the device usable: either fails this job (the `Err`, for the CPU to redo) only.
+/// Every such wait used to retire the device on any error, so a slow job on a healthy card turned the card off.
+pub(crate) fn wait_outcome(waited: Result<wgpu::PollStatus, PollFailure>, what: &str, retire: impl FnOnce(&str)) -> Result<(), String> {
+    match waited {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if matches!(e, PollFailure::Lost(_)) {
+                retire(&format!("the GPU did not finish {what}: {e}"));
+            }
+            Err(format!("the GPU did not finish: {e}"))
+        }
+    }
+}
+
+/// The first axis of `groups` over `max` workgroups, as the failure text of a dispatch the device would reject.
+pub(crate) fn groups_over_limit(max: u32, name: &str, groups: [u32; 3]) -> Option<String> {
+    let over = groups.iter().find(|&&g| g > max)?;
+    Some(format!("{name}: {over} workgroups along one axis is over the device's limit of {max}"))
+}
+
+/// `Ok` when every dispatch of `groups` is within `limits`' workgroups per dimension; else the text that fails the job
+/// (this job only, not the device: the device would have rejected the dispatch as a validation error, which reads as a
+/// failed device).
+pub(crate) fn check_groups(limits: &wgpu::Limits, name: &str, groups: &[[u32; 3]]) -> Result<(), String> {
+    match groups.iter().find_map(|g| groups_over_limit(limits.max_compute_workgroups_per_dimension, name, *g)) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
 thread_local! {
     static RETIRED: Retired = const { Retired(std::cell::RefCell::new(Vec::new())) };
 }
@@ -1120,8 +1152,8 @@ impl Gpu {
         }
         // A dispatch over the device's limit is a validation error, which a render takes for a failed device (and
         // retires it): an image of a million pixels on one side is a Limit for this render, as an oversized buffer is.
-        if check && let Some(&over) = groups.iter().find(|&&g| g > self.max_groups) {
-            fail(FailKind::Limit, format!("{name}: {over} workgroups along one axis is over the device's limit of {}", self.max_groups));
+        if check && let Some(why) = groups_over_limit(self.max_groups, name, groups) {
+            fail(FailKind::Limit, why);
             return;
         }
         let Some(k) = self.kernels.get(name) else {
@@ -1882,6 +1914,42 @@ mod tests {
         assert!(crate::device_failure_of(&a, false).is_some_and(|w| !w.is_empty()), "a render on it is not accepted");
         assert!(!b.has_device_error() && crate::device_failure_of(&b, false).is_none(), "the other card's render is kept");
         assert!(crate::device_failure_of(&b, true).is_some(), "the injected fault stands for the error");
+    }
+
+    /// What a failed wait does to a module's own device (the denoisers', the face models', CLIP's): a timeout is a busy GPU
+    /// and fails the job only; a lost device is retired (and replaced); another poll error leaves the device be.
+    #[test]
+    fn a_failed_wait_retires_the_device_only_when_it_is_lost() {
+        use super::{PollFailure, wait_outcome};
+        let run = |waited: Result<wgpu::PollStatus, PollFailure>| {
+            let mut retired = Vec::new();
+            let r = wait_outcome(waited, "a tile", |why| retired.push(why.to_string()));
+            (r, retired)
+        };
+        assert_eq!(run(Ok(wgpu::PollStatus::QueueEmpty)), (Ok(()), vec![]));
+        let (r, retired) = run(Err(PollFailure::Timeout));
+        assert!(r.is_err_and(|e| e.contains("did not finish")), "the job still fails");
+        assert!(retired.is_empty(), "a slow job on a healthy card does not retire it: {retired:?}");
+        let (r, retired) = run(Err(PollFailure::Other("wrong submission index".into())));
+        assert!(r.is_err() && retired.is_empty(), "{retired:?}");
+        let (r, retired) = run(Err(PollFailure::Lost("the device is lost".into())));
+        assert!(r.is_err_and(|e| e.contains("lost")));
+        assert_eq!(retired.len(), 1, "a lost device is retired once");
+        assert!(retired[0].contains("a tile") && retired[0].contains("lost"), "{retired:?}");
+    }
+
+    /// The modules that dispatch on their own device check the workgroup counts as `Gpu::run` does: exactly the limit is
+    /// a dispatch, one more along any axis is not (the device would reject it, and that reads as a failed device).
+    #[test]
+    fn dispatches_of_a_modules_own_device_are_checked_against_the_limit() {
+        let limits = wgpu::Limits { max_compute_workgroups_per_dimension: 65535, ..wgpu::Limits::default() };
+        assert_eq!(super::check_groups(&limits, "k", &[[65535, 65535, 65535], [1, 1, 1]]), Ok(()), "at the limit");
+        assert_eq!(super::check_groups(&limits, "k", &[]), Ok(()), "nothing to dispatch");
+        for over in [[65536, 1, 1], [1, 65536, 1], [1, 1, 65536], [1, 1, u32::MAX]] {
+            let e = super::check_groups(&limits, "k", &[[1, 1, 1], over]).expect_err("over the limit");
+            assert!(e.starts_with("k: ") && e.contains("65535"), "{over:?}: {e}");
+        }
+        assert_eq!(super::groups_over_limit(u32::MAX, "k", [u32::MAX; 3]), None, "no count is over a limit of u32::MAX");
     }
 
     /// A timeout is its own kind of failure, not a message to be compared: the readback decides between a busy GPU (this

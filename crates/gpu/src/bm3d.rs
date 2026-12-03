@@ -352,6 +352,9 @@ impl Bm3dGpu {
         };
         let groups = (self.nr * self.nr) as u32;
         let cells = (self.t * self.t) as u32;
+        // (a dispatch past the device's limit is this tile's failure, not a validation error that retires the device)
+        let counts = [groups, groups.saturating_mul(4), cells].map(|c| [c.div_ceil(WORKGROUP), 1, 1]);
+        crate::ctx::check_groups(&d.limits, "bm3d tile", &counts).map_err(Error::Runtime)?;
         let scopes = [
             d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
             d.device.push_error_scope(wgpu::ErrorFilter::Validation),
@@ -384,7 +387,7 @@ impl Bm3dGpu {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let waited = d.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
+        let waited = crate::ctx::poll_device(&d.device, wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
         let [oom, validation, internal] = scopes;
         let errors = [pollster::block_on(internal.pop()), pollster::block_on(validation.pop()), pollster::block_on(oom.pop())];
         let [internal, validation, oom] = errors;
@@ -396,10 +399,7 @@ impl Bm3dGpu {
             mark_broken(d.card, &format!("device error: {e}"));
             return Err(Error::Runtime(format!("the GPU reported an error: {e}")));
         }
-        if let Err(e) = waited {
-            mark_broken(d.card, &format!("the GPU did not finish a tile: {e}"));
-            return Err(Error::Runtime(format!("the GPU did not finish: {e}")));
-        }
+        crate::ctx::wait_outcome(waited, "a tile", |why| mark_broken(d.card, why)).map_err(Error::Runtime)?;
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(Error::Runtime(format!("reading the result back failed: {e}"))),
