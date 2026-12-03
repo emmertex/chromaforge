@@ -846,9 +846,11 @@ fn small_raw(bytes: &[u8], tiff: &Tiff, info: &ImageInfo, strip: lcc_tiff::image
     let count = crate::checked_nonzero_samples(&[w, 3, h])?;
     // (at most `count`, so it cannot overflow)
     let stride = w * 3;
-    let src = lcc_tiff::image::chunk_bytes(bytes, &strip)
-        .filter(|src| u64::try_from(src.len()).ok() == Some(strip.len))
-        .ok_or_else(|| RawError::Corrupt("NEF: incomplete image strip".into()))?;
+    // the whole strip, or the file is damaged: the message says how much of it is there
+    let present = lcc_tiff::image::chunk_bytes(bytes, &strip);
+    let src = present.filter(|src| u64::try_from(src.len()).ok() == Some(strip.len)).ok_or_else(|| {
+        RawError::Corrupt(format!("NEF: {} of the {} bytes of the small raw image strip are in the file", present.map_or(0, <[u8]>::len), strip.len))
+    })?;
     let data = match mode {
         Mode::Full => {
             let mut data = vec![0u16; count];
@@ -1577,7 +1579,8 @@ pub(crate) mod tests {
     fn with_strip_last(mut bytes: Vec<u8>) -> Vec<u8> {
         let tiff = Tiff::parse(&bytes).unwrap();
         let c = raw_ifd(&tiff).unwrap().image().unwrap().chunks(bytes.len() as u64)[0];
-        let at = bytes.windows(4).position(|b| b == (c.offset as u32).to_be_bytes()).unwrap();
+        // (the inline value of the one-strip offset entry)
+        let at = raw_ifd(&tiff).unwrap().get(t::STRIP_OFFSETS).unwrap().offset as usize;
         let copy = bytes[c.offset as usize..(c.offset + c.len) as usize].to_vec();
         let new = bytes.len();
         bytes[at..at + 4].copy_from_slice(&(new as u32).to_be_bytes());
@@ -2329,6 +2332,25 @@ pub(crate) mod tests {
 
     fn small(strip: Vec<u8>, bits: u16, w: u32, h: u32) -> Result<RawImage> {
         crate::decode(&nef(34713, bits, vec![strip], w, h, h))
+    }
+
+    /// A small raw strip cut off by the end of the file is Corrupt in both modes, and the error says how much of it is
+    /// in the file (it used to say only "incomplete").
+    #[test]
+    fn a_cut_off_small_raw_strip_says_how_much_is_there() {
+        let (w, h) = (8usize, 3usize);
+        let groups: Vec<[u16; 4]> = (0..h * w / 2).map(|i| [100 + i as u16, 200 + i as u16, 2048, 2048]).collect();
+        let strip = small_strip(&groups, w);
+        let whole = strip.len();
+        let file = with_strip_last(nef(34713, 12, vec![strip], w as u32, h as u32, h as u32));
+        for mode in [Mode::Header, Mode::Full] {
+            assert!(decode(&file, mode).is_ok(), "{mode:?}");
+            for cut in [1usize, 10, whole] {
+                let Err(RawError::Corrupt(why)) = decode(&file[..file.len() - cut], mode) else { panic!("{mode:?}, {cut} short") };
+                // the claimed and the present counts, not a bare "incomplete"
+                assert!(why.contains(&whole.to_string()) && why.contains(&(whole - cut.min(whole)).to_string()), "{why}");
+            }
+        }
     }
 
     #[test]
