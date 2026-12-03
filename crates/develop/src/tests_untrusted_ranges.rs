@@ -378,6 +378,21 @@ fn clamp_finite_holds_to_the_range_and_substitutes_the_fallback() {
     assert_eq!(clamp_finite(5.0, 2.0, 2.0, 9.0), 2.0);
 }
 
+/// A negative zero comes out as 0 whether it was held, kept or substituted (so equal values hash and write alike), and a
+/// range ending at 0 keeps its end positive.
+#[test]
+fn clamp_finite_never_returns_a_negative_zero() {
+    use crate::clamp_finite;
+    let positive_zero = |v: f64| v == 0.0 && v.is_sign_positive();
+    assert!(positive_zero(clamp_finite(-0.0, 0.0, 1.0, 9.0)), "-0 inside the range");
+    assert!(positive_zero(clamp_finite(-0.0, -1.0, 1.0, 9.0)), "-0 in a range that spans 0");
+    assert!(positive_zero(clamp_finite(-3.0, 0.0, 1.0, 9.0)), "held to a lower end of 0");
+    assert!(positive_zero(clamp_finite(3.0, -1.0, 0.0, 9.0)), "held to an upper end of 0");
+    assert!(positive_zero(clamp_finite(f64::NAN, 0.0, 1.0, -0.0)), "a fallback of -0");
+    // (the sites that normalised by hand before, through the one rule)
+    assert!(positive_zero(crate::controls::find("light.exposure").unwrap().clamp(-0.0)));
+}
+
 /// A Point Color sample's sliders are held to the ranges of the INDEXED control specs the sliders use (the one source: a
 /// slider widened there is widened here): at either end kept, just past it held, not a number the slider's default; and
 /// every spec of the family names a field of the sample (one that did not would be a control nothing clamps).

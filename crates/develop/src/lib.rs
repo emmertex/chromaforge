@@ -36,10 +36,11 @@ use serde_json::Value;
 pub const DEFAULT_LOOK: &str = "lc.color";
 
 /// `v` held to `lo..=hi`, or `or` when it is not a number (NaN or infinite): the one "finite, then clamp, else the
-/// fallback" rule every range check of settings that arrive as JSON uses, each passing the fallback that is its own
-/// (0, the struct's default). `lo` and `hi` are the caller's constants (`lo <= hi`).
-pub(crate) fn clamp_finite(v: f64, lo: f64, hi: f64, or: f64) -> f64 {
-    if v.is_finite() { v.clamp(lo, hi) } else { or }
+/// fallback" rule every range check of settings and every numeric input of the render uses, each passing the fallback that
+/// is its own (0, the struct's default). `lo` and `hi` are the caller's constants (`lo <= hi`). A negative zero comes out
+/// as 0 (`+ 0.0`), so equal values never hash or write differently.
+pub fn clamp_finite(v: f64, lo: f64, hi: f64, or: f64) -> f64 {
+    (if v.is_finite() { v.clamp(lo, hi) } else { or }) + 0.0
 }
 
 /// A curve point held to the unit square (a coordinate that is not a number is 0): the one rule for the photo's own curve
@@ -232,7 +233,7 @@ impl DevelopSettings {
             *p = lcc_geom::Point::new(unit(p.x, 0.0), unit(p.y, -1.0));
         }
         let g = &mut self.crop.geometry;
-        g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
+        g.angle = clamp_finite(g.angle, -45.0, 45.0, 0.0);
         if g.angle == 0.0 {
             g.rect = g.rect.intersect(&lcc_geom::Rect::UNIT);
         }

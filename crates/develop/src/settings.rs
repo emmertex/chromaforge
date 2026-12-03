@@ -1281,8 +1281,8 @@ impl ChannelLevels {
     /// gives way, see [`Self::separate`]). Black above white is valid: it inverts the channel.
     /// Whatever settings arrive, this is what renders.
     pub fn sanitized(&self) -> ChannelLevels {
-        // (`+ 0.0` turns a negative zero into 0, so equal values never write differently)
-        let fin = |v: f64, d: f64, lo: f64, hi: f64| (if v.is_finite() { v.clamp(lo, hi) } else { d }) + 0.0;
+        // (`clamp_finite` turns a negative zero into 0, so equal values never write differently)
+        let fin = |v: f64, d: f64, lo: f64, hi: f64| clamp_finite(v, lo, hi, d);
         let black = fin(self.black, 0.0, 0.0, 255.0);
         let mut white = fin(self.white, 255.0, 0.0, 255.0);
         if (white - black).abs() < LEVELS_MIN_GAP {
@@ -2231,7 +2231,7 @@ impl BrushStroke {
     /// How much [`BrushStroke::auto_range`] widens Auto Mask's limits: `2^(range / 100)`, ½ (tight) … 1 … 2
     /// (wide); a hostile value is clamped, NaN is 1.
     pub fn auto_range_scale(&self) -> f32 {
-        let v = if self.auto_range.is_finite() { self.auto_range.clamp(-AUTO_RANGE_MAX, AUTO_RANGE_MAX) } else { 0.0 };
+        let v = clamp_finite(self.auto_range, -AUTO_RANGE_MAX, AUTO_RANGE_MAX, 0.0);
         2f64.powf(v / AUTO_RANGE_MAX) as f32
     }
 }
@@ -3216,8 +3216,8 @@ impl DevelopSettings {
         s.effects.clarity = add(s.effects.clarity, h.sdr_clarity);
         // SDR blend: scaled by the headroom (stops, relative to the default limit) so a larger HDR range
         // takes a stronger compression; damaged values contribute nothing
-        let blend = if h.sdr_blend.is_finite() { h.sdr_blend.clamp(-100.0, 100.0) } else { 0.0 };
-        let ev = if h.max_ev.is_finite() { h.max_ev.clamp(0.0, Hdr::MAX_EV_LIMIT) } else { Hdr::DEFAULT_MAX_EV };
+        let blend = clamp_finite(h.sdr_blend, -100.0, 100.0, 0.0);
+        let ev = clamp_finite(h.max_ev, 0.0, Hdr::MAX_EV_LIMIT, Hdr::DEFAULT_MAX_EV);
         let k = blend * (ev / Hdr::DEFAULT_MAX_EV).min(1.5);
         s.light.highlights = add(s.light.highlights, -0.6 * k);
         s.light.whites = add(s.light.whites, -0.3 * k);

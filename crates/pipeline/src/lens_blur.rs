@@ -314,7 +314,7 @@ pub fn blur_masks(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, px_per_l
             let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
             if outside { (top - v).max(0.0) } else { v }
         });
-        let boost = if a.lens_blur_boost.is_finite() { (a.lens_blur_boost.clamp(0.0, 100.0) / 100.0) as f32 } else { 0.0 };
+        let boost = (lcc_develop::clamp_finite(a.lens_blur_boost, 0.0, 100.0, 0.0) / 100.0) as f32;
         gather(img, &c, rmax, s.lens_blur.bokeh, boost);
     }
 }
