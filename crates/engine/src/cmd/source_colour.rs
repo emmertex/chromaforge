@@ -26,6 +26,21 @@ fn pump(_: &mut Session, _: &Value) -> Result<Value> {
     Ok(serde_json::json!({"active": false}))
 }
 
+impl Session {
+    /// Is the source-colour reader going through its photos? (Headless runs wait for this; never in the browser, which
+    /// has no reader.)
+    pub fn source_colour_busy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::source_colour_scan::busy(self)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(

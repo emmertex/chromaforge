@@ -442,6 +442,8 @@ impl Headless {
             || self.app.import.is_some()
             || self.app.export.is_some()
             || self.app.session.denoise_busy()
+            // (the reader of photos imported without a source colour: its row is gone once it has read them)
+            || self.app.session.source_colour_busy()
             || self.app.session.segmenter.busy()
             || self.app.session.segmenter.analyzing()
             || self.app.session.genfill.running()
