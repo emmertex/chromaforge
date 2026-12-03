@@ -88,7 +88,8 @@ the plug-in sees them. A dialog opens with the values it last ran with (see belo
 These need the host feature **`settings`**: a plug-in that uses any of them says
 `"requires": ["settings"]` (see [Compatibility](#compatibility-requires-and-version)).
 
-- **Settings** (`settings: [{key, label, type, …}]`, at most 32, the same field types as dialogs)
+- **Settings** (`settings: [{key, label, type, …}]`, at most 32, the same field types as dialogs,
+  plus `folder`, `host` and `secret`: [below](#folder-host-and-secret-settings))
   are the plug-in's own options, kept for the whole app (not per library). The plug-in's page in
   the Plug-in Manager has a Settings tab with the fields, *Save* and *Revert*; a save that fails
   keeps the values typed and says why. The plug-in reads them with `settings.get` (every key; the default
@@ -112,7 +113,8 @@ These need the host feature **`settings`**: a plug-in that uses any of them says
     runs.
 
   A prepare step **can only read**, whatever the plug-in is granted: there, `metadata.setStandard`,
-  `ns.set`, `settings.set`, `fs.writeText`, `fs.writeBytes`, `fs.remove`, `program.start` and any
+  `ns.set`, `settings.set`, `fs.writeText`, `fs.writeBytes`, `fs.remove`, `fs.mkdir`, `fs.rename`,
+  `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd`, `fs.copy`, `secrets.set`, `secrets.delete`, `program.start` and any
   `http.request` other than `GET` or `HEAD` fail with "a prepare step can only read". The command
   itself may write as usual.
 
@@ -130,6 +132,67 @@ These need the host feature **`settings`**: a plug-in that uses any of them says
   otherwise `args` are checked against the fields as prepared (as declared after a `run` answer).
   The UI asks the prepare step once to decide what to show, and `plugin.run` asks it again, so a
   prepare step should be cheap and give the same answer for the same selection.
+
+### Folder, host and secret settings
+
+Three more setting types let the user give a plug-in what its manifest can't name in advance: the
+folder it archives to, the server it talks to, the password or API key it signs in with. They are
+for `settings` only (never a command's or destination's dialog, nor a metadata field), have no
+default, can't be `prepare`d, and only the user sets them, on the plug-in's Settings tab, each with
+buttons of its own (Save and Revert leave them alone):
+
+| Type | Needs | The user | The plug-in gets |
+|---|---|---|---|
+| `{"type": "folder", "write"?: true}` | `"folderSettings"` in `requires` | picks a folder in the folder picker (*Choose…*, *Clear*); the row and the picker's title say whether choosing gives read or read and write access | `settings.get` → the folder's path (`""` while none is chosen); the folder is **granted** as an `fs` root (written to with `write`) while it is chosen |
+| `{"type": "host"}` | `"folderSettings"` in `requires` | types a host name and presses *Allow* (*Clear* takes it back) | `settings.get` → the host (`""` while none is set); the host is **granted** as a `network` host while it is set |
+| `{"type": "secret"}` | `"secrets"` in `requires` and `"secrets": true` in the permissions | types the secret and presses *Save* (*Remove* deletes it); the tab shows only whether one is kept | nothing in `settings.get`; `secrets.get {name: <key>}` gives the value ([Secrets](#secrets)) |
+
+What is chosen in a folder or host setting is the user's grant: the Permissions tab lists it after
+the manifest's requests, marked "chosen in Settings", with *Revoke* (which clears the setting), and
+`plugin.list` → `requests` gives it as `{group, value, write?, setting: <key>, state}`.
+`plugin.revoke {id, group: "fs" | "network", value}` clears it too. A chosen folder is checked like a
+manifest's root: absolute, no `..`, and never one holding the app's settings or plug-ins (refused
+with the reason). A host is a plain DNS name (letters, digits, `-` and `.`, folded to lower case):
+no wildcard, port or scheme. The folder is kept with the `write` its field had when it was picked:
+if a later version asks to write where an earlier one only read, it is granted for reading until
+the user picks it again. Neither the plug-in (`settings.set`) nor a command (`plugin.setSettings`,
+whoever calls it) can choose one: both may only clear a folder or host (`null`), and refuse a
+secret setting outright. The control channel's clicks on these buttons change nothing and say so,
+and a folder reaches the plug-in only as the answer of the folder picker the setting opened (a
+`path` sent with the window's internal `plugins.chooseFolder` from anywhere else is refused). A
+value kept for a setting of another kind (a `text` setting a later version turns into a `host`) is
+never taken for a choice: the user chooses again.
+
+### Secrets
+
+With `"secrets"` in `requires` and `"secrets": true` in the permissions (permission group
+`secrets`, asked for and allowed like any other), a plug-in keeps API keys, passwords and tokens in
+the app's secret store: the system keychain where there is one, else the encrypted credentials
+file (Settings ▸ Connections), under the service `plugin:<id>`. Secrets never go in the plug-in's
+settings file, its log, `settings.get` or `plugin.settings`.
+
+| Call | Returns |
+|---|---|
+| `secrets.get {name}` | the value, or `null` when none is kept |
+| `secrets.set {name, value}` | `null`; keeps `value` (1 byte to 16 KiB of text) under `name`, replacing one kept before |
+| `secrets.delete {name}` | whether one was kept |
+
+`name` is 1-64 characters of `A-Z a-z 0-9 . _ -`: a `secret` setting's key (what the user typed
+there) or a name of the plug-in's own (a refreshed token, say). A plug-in reaches only its own
+secrets. `secrets.set` and `secrets.delete` are writes, refused in a prepare step; all three work in
+jobs and hooks. A store that is locked or not set up fails the call with what to do ("the system
+keychain is locked; unlock it and try again", "unlock the encrypted key file with its passphrase
+(Settings → Connections)"). Every value a plug-in reads or keeps (and every value the user types for
+it) is hidden in its log as `[secret]` for the rest of the session, in the lines it logs and in the
+error a call ends with. The app lists the names a plug-in keeps secrets under (in the store, out
+of the plug-in's reach), so removing a plug-in with its data deletes every secret it kept: those
+of its `secret` settings and those under names of its own. `keepData` keeps them. When the store is
+locked at the removal, they are deleted the next time the store is used for that plug-in id, before
+a plug-in installed again with the id can read them.
+
+The SDK wraps them: `host::secret(name)` → `Option<String>`, `host::secret_set(name, value)`,
+`host::secret_delete(name)`; and `host::chosen_folder(key)` / `host::chosen_host(key)` read a
+folder or host setting (`None` while none is chosen).
 
 ## Permissions
 
@@ -180,8 +243,13 @@ reason. A plug-in with such a root would be able to rewrite its own grant or ano
 | `virtualCopy: true` | `photo.virtualCopy {photo, name?}`: makes a virtual copy of a photo, stacked with it (see [Pixels and crop](#pixels-and-crop)). Requires `virtualCopy`. |
 | `crop: true` | `develop.setCrop {photo, rect, angle?}`: sets a photo's crop, one History step, editable afterwards like any crop (see [Pixels and crop](#pixels-and-crop)). Requires `crop`. |
 | `network: ["api.example.com", "*.example.org"]` | `http.request` to those hosts only. Redirects are not followed: the plug-in has to request the new URL itself, and that request is checked again. A binary body goes as `bodyBase64` (with `contentType`) instead of `body`. |
-| `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed. A program run's folder is lent to its `program.end` call for reading. |
+| `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed; the file a `beforeImport` hook is asked about is lent for reading only. A program run's folder is lent to its `program.end` call for reading. With the `fsFiles` host feature, the same roots also allow `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy` ([Files](#files-fsfiles)). |
 | `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?}]` | `program.start` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission. |
+| `secrets: true` | `secrets.get {name}`, `secrets.set {name, value}`, `secrets.delete {name}`: the plug-in's own secrets in the app's secret store (see [Secrets](#secrets)). Requires `secrets`. |
+
+Besides what the manifest asks for, a plug-in gets the folders and hosts the user chose in its
+`folder` and `host` settings ([Folder, host and secret settings](#folder-host-and-secret-settings)),
+for as long as they are chosen.
 
 Every plug-in can always use its own **metadata namespace** (`ns.get {photo}`,
 `ns.set {photo, key, value}`, `ns.photos`). The namespace is stored next to the module, never in
@@ -428,7 +496,8 @@ names), and the `libraryRemove` permission (host feature `libraryRemove`) for `l
   - `{"skip": true}`: the file is left out of the import; `library.import` reports the count in
     `skippedByPlugin`.
 
-  The file itself is lent to the call for reading, as an export hook's files are. A trap, a
+  The file itself is lent to the call for reading only: unlike an export hook's files, the hook
+  can't rewrite it (`fs.writeText`, `fs.writeBegin`, `fs.copy` onto it fail). A trap, a
   time-out or any error imports the file as it is: an import is never failed by its hook.
   `program.start` works in this hook **when the import was started by the user** (a menu item, a
   drop, the command line); on an unattended import (a watched folder, Auto Import, the camera
@@ -498,10 +567,57 @@ thread, and from a job `photo.pixels` is, like the catalog reads. Each call load
 source at the smallest level that covers `longEdge` (the 512 px thumbnail level up to 520, the
 preview level above), as the library grid and the loupe do.
 
+## Files: `fsFiles`
+
+The basic `fs` calls read and write whole files of at most 8 MiB. With `"fsFiles"` in `requires`
+(host feature `fsFiles`), a plug-in can work with real files of any size: an archive copy of an
+import, a converted raw, a folder tree. Every call is checked like the basic ones: paths absolute,
+no `..`, symbolic links resolved so a link can't lead out of a root, reads below any granted root
+(or a lent file or folder), writes below a writable root. Numbers must be whole numbers 0 or more;
+anything else (negative, fractional, text) fails the call.
+
+| Call | Needs | Returns |
+|---|---|---|
+| `fs.stat {path}` | readable | `{size, mtime, dir}` (`mtime` in seconds since 1970 UTC, null when unknown; `size` 0 for a folder), or `null` when nothing is there |
+| `fs.read {path, offset?, length?}` | readable | `{data, size, eof}`: at most `length` bytes (default and most 8 MiB) from byte `offset` (default 0) as base64, the whole file's `size`, and whether this chunk reaches its end. Past the end: no data. |
+| `fs.freeSpace {path}` | readable | bytes free for the user on the drive holding `path`, or `null` when the system can't tell |
+| `fs.mkdir {path}` | writable root | `null`; makes the missing folders above it too. A file at `path` is an error. |
+| `fs.rename {from, to, overwrite?}` | writable root, both | `null`; moves a file or folder. A file at `to` is replaced only with `overwrite: true`, a folder never; a granted folder itself can't be renamed, and a folder can't move into itself. Lent files can't be renamed. |
+| `fs.writeBegin {path, overwrite?}` | writable (or a file lent read/write) | `{handle}`: starts writing `path` in pieces. The bytes go to a temp file beside it. Without `overwrite`, a file already at `path` is an error. |
+| `fs.writeChunk {handle, base64}` | an open write | `{written}`: appends at most 8 MiB, the total so far. A failed chunk ends the write. |
+| `fs.writeEnd {handle}` | an open write | `{size}`: the temp file is synced and renamed over `path` (checked again for `overwrite`), so `path` is never half-written. |
+| `fs.copy {from, to, expectHash?, overwrite?}` | `from` readable, `to` writable (or lent read/write) | `{size}`: a verified copy made by the host, below |
+
+**Chunked writes** live only as long as the call that opened them: at most 16 open at once, and
+any write not ended when the call returns (a job's `{continue}` slice included) is dropped, its
+temp file removed and `path` untouched. A write that ends normally is as safe as `fs.writeText`:
+synced to disk, then put in place in one rename.
+
+**`fs.copy`** copies a file of any size without passing its bytes through the plug-in. The copy
+goes through the app's I/O scheduler with its own imports (a drive that stops responding fails the
+copy instead of hanging it), is synced, then read back and checked: against `expectHash` when
+given (a photo's `content_hash` from `photo.inspect`, 32 hex digits, so the copy is checked against
+the photo as it was imported), else against the source byte for byte. Without `overwrite` (the default) a file already
+at `to` fails the call and is never touched; with it, the copy is made beside `to` and renamed over
+it only once verified. A failed copy leaves nothing at `to`. A symbolic link swapped in after the
+paths were checked is never followed: the source is opened as the very file at `from`, and the
+copy (or the temp file renamed over `to`) must land in `to`'s own folder before anything is written
+or renamed. In a [job](#jobs-long-commands-with-progress) the time a copy takes does not count
+against the call's wall-clock budget ([Limits](#limits)), so one call can copy a large raw or a
+video; the copy shows its bytes on the job's row as it goes (`done` of the file's size, in bytes;
+set the row's own progress again afterwards) and stops within a moment of a cancel, its partial
+copy removed; the call then fails with "cancelled". Outside a job nothing can cancel it, so the
+copy counts against the budget and stops when it runs out (the call fails, saying to make the
+command a job). `fs.copy` is not available in the web build.
+
+The SDK wraps each call: `host::stat`, `host::read`, `host::free_space`, `host::mkdir`,
+`host::rename`, `host::write_begin` / `write_chunk` / `write_end` (and `host::write_large`, which
+chunks a buffer for you), `host::copy`, and `host::list` for the basic `fs.list`.
+
 ## Limits
 
 Each call runs in a fresh instance. It has an instruction budget, a wall-clock budget (time spent
-in host requests counts), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
+in host requests counts, except inside a job's `fs.copy`), a memory cap of 256 MiB by default, a recursion cap, a 16 MiB cap on
 each message, and at most 10 000 host calls. A module that breaks any of these, traps, or returns
 bad JSON fails with an error and is logged; the app keeps running. A module can have no imports
 other than the three below (no WASI).
@@ -515,7 +631,7 @@ hook that's never called, a host call that fails as an unknown method).
 
 - **The host's list** is `lcc_plugins::HOST_FEATURES`, and `plugin.list` returns it as
   `host: {abi, features}`. Everything the host had when `requires` arrived is the baseline and
-  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)). Every manifest field, permission group or host call added
+  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)). Every manifest field, permission group or host call added
   from then on gets a name there in the change that adds it, and its documentation here says
   which name to require.
 - **Names** are `[A-Za-z0-9._-]{1,64}`, at most 64, none repeated; anything else is a manifest
@@ -612,7 +728,7 @@ section is always true, and only then.
 
 ## Writing one in Rust
 
-The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Nine examples, each a complete plug-in:
+The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Ten examples, each a complete plug-in:
 
 | Example | Shows |
 |---|---|
@@ -624,6 +740,7 @@ The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Nine examples, each a complete
 | `sdk/examples/import-tools` | **the import hooks** (`requires: ["beforeImport", "afterImport", "libraryRemove", "settings"]`): *beforeImport* replaces a file with a twin of another extension (the host checks the twin) or skips it, by the rule its settings set; *afterImport* tags each imported photo with its import date in the plug-in's namespace; *Remove from Library…* moves the selection to Recently Deleted with `library.remove` |
 | `sdk/examples/keyword-picker` | **settings, remembered values and a prepare step** (`requires: ["settings"]`): *Apply Keyword…* adds (or, with a switch that is never remembered, removes) one keyword on the selected photos, picked from the keywords in use. Its prepare step offers the keywords used on at least *n* photos (a setting), most used first or A to Z (another), runs at once when only one qualifies and explains when none does |
 | `sdk/examples/job-tools` | **a job** (`requires: ["jobs"]`): *Check Photos* works through the selected photos ten per call on a worker, reads each from the catalog, counts it done or failed (`job::item_done`, `job::item_failed`), shows the photo it is on (`job::detail`) and its progress, goes on with `job::continue_with(next)`, and stops cleanly when the row's ✕ is clicked (`job::cancelled`) |
+| `sdk/examples/archive-tools` | **large files, folder and host settings, secrets** (`requires: ["settings", "fsFiles", "folderSettings", "secrets"]`): its manifest names no folder or server; the user picks a photos folder, an archive folder, a server and an API token on its Settings tab. *Copy to Archive* checks the free space (`host::free_space`), makes year folders (`host::mkdir`), skips what is archived at the same size (`host::stat`), copies each original with `host::copy` checked against the photo's `content_hash`, keeps the previous index (`host::rename`) and writes the new one in pieces (`host::write_begin` / `write_chunk` / `write_end`); *Verify Archive* reads the index back in 64 KiB ranges (`host::read`) and checks each file; *Server Status* reads the token (`host::secret`) and keeps a session of its own (`host::secret_set`), which its log shows as `[secret]`; *Forget Session* deletes it (`host::secret_delete`) |
 | `sdk/examples/custom-fields` | **custom metadata fields** Client / Job / Usage (editable in the Metadata panel) and Delivered (read-only), a *Set Job Fields…* command for the selection, an export hook that marks exported photos delivered, and a metadata provider that suggests the client as a keyword |
 
 ```sh
@@ -743,11 +860,14 @@ The manifest fields:
 | `host::set_crop(photo, rect, angle)` | `develop.setCrop {photo, rect, angle?}` → `{rect, angle}` | `crop` |
 | `host::virtual_copy(photo, name)` → the copy's id | `photo.virtualCopy {photo, name?}` → `{photo}` | `virtualCopy` |
 | `host::ns_get(photo)`, `host::ns_set(photo, key, value)` | `ns.get`, `ns.set`, `ns.photos` | nothing (own namespace; also holds `metadataFields` values) |
-| `host::read_text`, `host::write_text`, `host::read_bytes`, `host::write_bytes`, `host::remove`, `host::exists` | `fs.*` | an `fs` root (or a lent file) |
+| `host::read_text`, `host::write_text`, `host::read_bytes`, `host::write_bytes`, `host::remove`, `host::exists`, `host::list` | `fs.*` | an `fs` root (or a lent file) |
+| `host::stat`, `host::read`, `host::free_space`, `host::mkdir`, `host::rename`, `host::write_begin`, `host::write_chunk`, `host::write_end`, `host::write_large`, `host::copy` | `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, `fs.writeBegin`/`Chunk`/`End`, `fs.copy` ([Files](#files-fsfiles)) | `"fsFiles"` in `requires`; an `fs` root (or a lent file) |
 | `host::http(method, url, headers, body)`, `host::http_bytes(…)` | `http.request` → `{status, contentType, location, body}` | the URL's host in `network` |
 | `host::program_list()` | `program.list` | nothing |
 | `host::program_start(program, args, files, bundle_id)` | `program.start` → `{run, tmpDir}` | the program in `programs` (granted by the user) |
 | `host::settings()`, `host::setting(key)`, `host::set_setting(key, value)` | `settings.get`, `settings.set {key, value}` | nothing (own settings) |
+| `host::chosen_folder(key)`, `host::chosen_host(key)` | `settings.get` (a `folder` or `host` setting) | `"folderSettings"` in `requires`; the user chooses |
+| `host::secret(name)`, `host::secret_set(name, value)`, `host::secret_delete(name)` | `secrets.get`, `secrets.set`, `secrets.delete` ([Secrets](#secrets)) | `"secrets"` in `requires`; `secrets` |
 | `host::log(line)` | `host.log` | nothing; Plug-in Manager ▸ Log (shown as `plugin: …`, a line break becomes a space; the app's own notes there are `host: …`). The app doesn't log a command's returned `message`: log what you report |
 | `job::progress`, `job::progress_in`, `job::detail`, `job::item_done`, `job::item_failed`, `job::cancelled` | `job.*` ([Jobs](#jobs-long-commands-with-progress)) | a command with `job: true` |
 | `lcc_plugin_sdk::base64::{encode, decode}` | | |
@@ -756,7 +876,8 @@ The manifest fields:
 
 - Every call runs in a **fresh instance**: keep state in the namespace, not in statics.
 - **Budgets per call**: instructions (fuel), wall-clock time (network time counts), 256 MiB of
-  memory, call depth, 16 MiB per message, 10 000 host calls, 8 MiB per file or HTTP body. Long
+  memory, call depth, 16 MiB per message, 10 000 host calls, 8 MiB per file or HTTP body (larger files: `fs.read` in ranges, chunked
+  writes and `fs.copy`, [Files](#files-fsfiles)). Long
   work is a [job](#jobs-long-commands-with-progress) that goes on with `{continue: state}`.
 - Everything a plug-in returns is **checked**: dialog values are coerced to their fields before
   the plug-in sees them, `metadataFields` values that no longer fit the field show as empty, and a
@@ -959,7 +1080,7 @@ its key is free, such as a folder name:
 | `url` | the `.wasm` to download, `https://` only |
 | `sha256` | the file's SHA-256 in hex; a download that doesn't match isn't installed |
 | `requires` | the host features that version needs, as its manifest names them (there is no separate minimum app version); an update needing one this app lacks is shown with what's missing, and can't be installed |
-| `permissions` | the permission groups that version asks for (`catalog`, `metadataWrite`, `libraryAdd`, `pixels`, `crop`, `virtualCopy`, `network`, `fs`, `programs`), shown before the download, marked as declared by the feed |
+| `permissions` | the permission groups that version asks for (`catalog`, `metadataWrite`, `libraryAdd`, `libraryRemove`, `pixels`, `crop`, `virtualCopy`, `secrets`, `network`, `fs`, `programs`), shown before the download, marked as declared by the feed |
 | `changelog` | optional `https://` link, shown next to the note |
 | `notes` | optional short note on what's new: plain text, at most 280 characters (cut on a word boundary with "…"); markup and links show as the text they are |
 
@@ -1090,6 +1211,11 @@ the app's log.
 `plugin.metadataFields {id?}`, `plugin.setField {plugin, field, value, id?}`,
 `plugin.setUpdateCheck {id, on}`, `plugin.checkUpdates {id?, due?}`, `plugin.update {id, acceptUndeclared?}`.
 
+`plugin.settings` gives a `secret` setting only as `{stored}` (and `storeError` when the secret
+store can't answer), never its value; `plugin.setSettings` can clear a `folder` or `host` setting
+(`null`) but not choose one, and refuses a `secret` setting; `plugin.revoke` of a chosen folder or
+host clears that setting ([Folder, host and secret settings](#folder-host-and-secret-settings)).
+
 The update commands ([Updates](#updates)): `plugin.setUpdateCheck` turns a plug-in's check on or
 off. `plugin.checkUpdates` checks plug-in `id` now (an error when it can't have checks), or without
 `id` every plug-in whose check is on; with `due: true` only those whose last check is a day old
@@ -1137,8 +1263,8 @@ groups the installed version doesn't have, and `missing`, the host features this
 `filter`) and, when the module named one, `id`, and `skipped` counts the modules past the most the
 folder loads.
 
-`plugin.uninstall {id}` removes a plug-in, its module, data and settings; with `keepData: true`
-its data and settings stay (and its version to go back to), for a later install of the same id,
+`plugin.uninstall {id}` removes a plug-in, its module, data and settings (and every secret it
+kept, [Secrets](#secrets)); with `keepData: true` its data, settings and secrets stay (and its version to go back to), for a later install of the same id,
 and a call still running can't write its settings back. Its grant goes either way. A pixel filter module the filter loader refuses
 gives the loader's error, not the plug-in host's. `plugin.enable` refuses a pixel filter: filters can't be turned off,
 only removed.
@@ -1155,7 +1281,8 @@ right:
   and *Check Now* (a plug-in that can have update checks, [Updates](#updates)) with when the last check ran and the update
   found: its version, note, changelog link and the permission groups its feed says it adds, and
   **Update**, which asks first when the file wants groups the feed didn't declare; and tabs: Settings (when it declares settings), Permissions (each
-  one it may ask for: allowed, denied on a date, not asked yet or refused, with Allow / Revoke), About (description, what it adds, its commands
+  one it may ask for: allowed, denied on a date, not asked yet or refused, with Allow / Revoke; then
+  the folders and hosts chosen in its settings, marked "chosen in Settings", with Revoke), About (description, what it adds, its commands
   to run, where it comes from: Homepage, Source Code with *Report a Problem*, Changelog, Licence; the module's size) and Log.
 - **A pixel filter:** Remove, its stage, whether it measures the photo (the cropped photo or the
   whole one), its base tone, parameters, the module's size and hash, and where it comes from (as a plug-in's About). Filters have no Enabled
@@ -1214,7 +1341,8 @@ is set. That folder holds `marketplace.json` ([Marketplace](#marketplace)), `<id
 {…}}}}`; a file written before namespaces were kept per library is claimed whole by the first
 library opened from a folder, so no value is lost), and `settings/<id>.json` (its settings and
 remembered dialog values: `{"format": 1, "settings": {…}, "dialogs": {"command/<id>" |
-"destination/<id>": {…}}}`; a damaged file reads as empty, says so in the plug-in's log, and is
+"destination/<id>": {…}}}`; a chosen folder is kept as `{path, write}`, a secret never: it is in
+the app's secret store under `plugin:<id>`; a damaged file reads as empty, says so in the plug-in's log, and is
 kept as `<id>.json.bad` when the next save replaces it; an update drops the keys the new version no
 longer declares, and removing the plug-in deletes the file unless its data is kept), and
 `previous/<id>.wasm` and `previous/<id>.json` (the version an update replaced, its settings and its signer,
@@ -1414,11 +1542,16 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
 - Quit Anyway stops a job between calls but doesn't wait for the call then running: the app
   exits, and what that call wrote to its namespace is lost.
 - A plug-in call that has started can't be interrupted (✕ takes effect between plug-ins, and
-  between a job's calls), and one
+  between a job's calls; only a job's `fs.copy` stops at once), and one
   export's hooks run at a time: hooks for an export that ends while the previous ones still run
   are skipped with a message.
-- Network and filesystem permissions are fixed in the manifest: a WebDAV destination for "any
-  server the user types" isn't possible; the author names the hosts.
+- A chunked write (`fs.writeBegin`) can't span a job's `{continue}` slices: it ends with the call
+  that opened it. `fs.copy` copies one file per call, checked only after it is written.
+- Beyond the manifest's own roots and hosts, a plug-in reaches only one folder or host per
+  `folder` / `host` setting, the one the user chose: a host setting takes a plain host name (no
+  wildcard, port or scheme), so a server on another port can't be chosen.
+- Removing a plug-in deletes only the secrets kept under its `secret` settings' keys; one it kept
+  under a name of its own stays in the secret store (service `plugin:<id>`) until removed there.
 - An author's update feed is checked only while the Plug-in Manager is open, and its updates
   are installed by the user; only the [marketplace](#marketplace) updates automatically. The
   marketplace's index isn't signed, shows no icons or screenshots, and lists GitHub releases only.

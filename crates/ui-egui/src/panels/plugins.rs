@@ -130,6 +130,9 @@ struct Page {
     revision: Value,
     /// The fields the user changed and hasn't saved: kept when the page is read again.
     edited: std::collections::BTreeSet<String>,
+    /// What the user is typing into a host or secret setting, by key: applied by its own button
+    /// (choosing a host grants it; a secret goes to the secret store), never by Save.
+    typed: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default)]
@@ -155,6 +158,10 @@ struct State {
     checked_open: bool,
     /// An update that asks for permission groups its feed didn't declare: the question on screen.
     update_ask: Option<UpdateAsk>,
+    /// The folder picker opened for a `folder` setting, answering later: (plug-in id, key, the
+    /// random token given to the picker with the command). Only the answer carrying the token is
+    /// taken ([`choose_folder`]): a `path` from anywhere else (an agent) is refused.
+    choosing: Option<(String, String, String)>,
 }
 
 /// An update `plugin.update` didn't install because its file asks for permission groups its feed
@@ -286,6 +293,11 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
             r
         }
         "plugins.page" => page_command(app, &mut s, p),
+        "plugins.chooseFolder" => {
+            let r = choose_folder(app, &mut s, p);
+            reread_page(app, &mut s);
+            r
+        }
         "plugins.showFolder" => show_folder(app),
         "plugins.openLink" => open_link(app, p),
         _ => return None,
@@ -392,6 +404,72 @@ fn agent_click() -> String {
     tr("Only you can allow a permission: a click from an agent or a script changes nothing.").to_string()
 }
 
+/// The note for a folder, host or secret set by the control channel.
+fn agent_choice() -> String {
+    tr("Only you can choose a folder or host, or type a secret: a click from an agent or a script changes nothing.").to_string()
+}
+
+/// A token no one outside this process can guess, for a folder picker's answer ([`choose_folder`]).
+fn pick_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // each `RandomState` is seeded from the system's randomness
+    let part = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
+}
+
+/// `plugins.chooseFolder {id, key, label?, write?, path?, pick?}`: the folder the user picked for
+/// a `folder` setting. Without `path` the folder picker asks; a picker answering later runs this
+/// again with `path` and the random `pick` token it was given, and only that answer is taken. A
+/// `path` without the token (an agent, a script, a command) is refused: only the user chooses a
+/// folder, which is granted to the plug-in.
+fn choose_folder(app: &mut LccApp, s: &mut State, p: &Value) -> Result<Value, String> {
+    use crate::pick::{PickRequest, Picked};
+    let (id, k) = (p.field("id").as_str().unwrap_or(""), p.field("key").as_str().unwrap_or(""));
+    let path = match p.get("path").and_then(Value::as_str) {
+        Some(path) => {
+            let token = p.get("pick").and_then(Value::as_str);
+            match s.choosing.take() {
+                Some((i, kk, t)) if i == id && kk == k && Some(t.as_str()) == token => path.to_string(),
+                other => {
+                    s.choosing = other;
+                    return Err(agent_choice());
+                }
+            }
+        }
+        None => {
+            // a picker already up answers for the setting it was opened for
+            if app.pending_picks.iter().any(|q| q.command == "plugins.chooseFolder") {
+                return Ok(Value::Null);
+            }
+            let label = p.field("label").as_str().unwrap_or(k);
+            let title = format!("{label}: {}", folder_access(p.field("write").as_bool() == Some(true)));
+            let token = pick_token();
+            let asked = json!({"id": id, "key": k, "pick": token});
+            let picked = crate::pick::ask(app, "plugins.chooseFolder", &asked, "path", PickRequest::folder(title), |sv| {
+                sv.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])
+            });
+            match picked {
+                Picked::Now(v) => match v.into_iter().next() {
+                    Some(path) => path,
+                    None => return Ok(Value::Null),
+                },
+                Picked::Later => {
+                    s.choosing = Some((id.to_string(), k.to_string(), token));
+                    return Ok(Value::Null);
+                }
+                Picked::Unavailable => return Err("no folder dialog on this platform".into()),
+            }
+        }
+    };
+    s.choosing = None;
+    let r = lcc_engine::cmd::plugin_secrets::set_chosen_by_user(&mut app.session, &json!({"id": id, "key": k, "value": path}));
+    r.map_err(|e| e.to_string())
+}
+
 /// Inspects `path` and opens the install dialog, which lists what the plug-in may ask for:
 /// `{pending: path}`. A module that is exactly what is installed (the same version and code) opens
 /// no dialog: its page shows instead, `{installed: id, message}`.
@@ -477,6 +555,7 @@ fn settings_page(app: &mut LccApp, id: &str) -> Result<Option<Page>, String> {
         error: v.field("error").as_str().map(str::to_string),
         revision,
         edited: Default::default(),
+        typed: Default::default(),
     }))
 }
 
@@ -509,6 +588,7 @@ fn build_page(app: &mut LccApp, e: &Entry) -> Option<Page> {
             error: Some(err),
             revision: revision(e),
             edited: Default::default(),
+            typed: Default::default(),
         })
     })
 }
@@ -1176,6 +1256,38 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             }
             // only the user's own clicks allow a permission or keep programs; one in a frame the
             // control channel's input reached (an agent, a script) does what a command does
+            "plugins.chooseFolder" if app.synthetic_frame => s.message = agent_choice(),
+            "plugins.chooseFolder" => {
+                if let Err(e) = choose_folder(app, &mut s, &p) {
+                    s.message = e;
+                }
+                reread_page(app, &mut s);
+            }
+            // taking a choice back grants nothing: open to anyone
+            "plugins.clearChoice" => {
+                let p = json!({"id": p.field("id"), "key": p.field("key")});
+                if let Err(e) = lcc_engine::cmd::plugin_secrets::set_chosen_by_user(&mut app.session, &p) {
+                    s.message = e.to_string();
+                }
+                reread_page(app, &mut s);
+            }
+            "plugins.chooseHost" | "plugins.setSecret" if app.synthetic_frame => s.message = agent_choice(),
+            "plugins.chooseHost" | "plugins.setSecret" => {
+                let r = if id == "plugins.chooseHost" {
+                    lcc_engine::cmd::plugin_secrets::set_chosen_by_user(&mut app.session, &p)
+                } else {
+                    lcc_engine::cmd::plugin_secrets::set_secret_by_user(&mut app.session, &p)
+                };
+                match r {
+                    Ok(_) => {
+                        if let Some(pg) = s.page.as_mut() {
+                            pg.typed.remove(p.field("key").as_str().unwrap_or(""));
+                        }
+                        reread_page(app, &mut s);
+                    }
+                    Err(e) => s.message = e.to_string(),
+                }
+            }
             "plugins.userAllow" if app.synthetic_frame => s.message = agent_click(),
             "plugins.userAllow" => {
                 if let Err(e) = lcc_engine::cmd::plugins::allow_by_user(&mut app.session, &p) {
@@ -1547,7 +1659,7 @@ enum Row {
 
 fn permission_rows(req: &Value) -> Vec<Row> {
     let mut v = Vec::new();
-    for k in ["catalog", "metadataWrite", "libraryAdd", "pixels", "crop", "virtualCopy"] {
+    for k in ["catalog", "metadataWrite", "libraryAdd", "pixels", "crop", "virtualCopy", "secrets"] {
         if req[k].as_bool() == Some(true) {
             v.push(Row::Flag(k));
         }
@@ -1576,6 +1688,7 @@ impl Row {
             Row::Flag("pixels") => tr("Look at downsized copies of photos").to_string(),
             Row::Flag("crop") => tr("Change the crop of photos").to_string(),
             Row::Flag("virtualCopy") => tr("Make virtual copies of photos").to_string(),
+            Row::Flag("secrets") => tr("Keep and use its own secrets (passwords, keys, tokens)").to_string(),
             Row::Flag(_) => tr("Write photo metadata").to_string(),
             Row::Host(h) => format!("{} {}", tr("Connect to"), h.as_str().unwrap_or("")),
             Row::Root(r) => {
@@ -1897,6 +2010,10 @@ fn settings_tab(ui: &mut egui::Ui, page: Option<&mut Page>, actions: &mut Vec<(&
     }
     let scope = format!("settings:{}", pg.id);
     for f in &pg.fields {
+        if matches!(f["type"].as_str(), Some("folder" | "host" | "secret")) {
+            chosen_field_ui(ui, &scope, &pg.id, f, &pg.values, &mut pg.typed, actions);
+            continue;
+        }
         if field_ui(ui, &scope, f, &mut pg.values)
             && let Some(k) = f["key"].as_str()
         {
@@ -1917,16 +2034,118 @@ fn settings_tab(ui: &mut egui::Ui, page: Option<&mut Page>, actions: &mut Vec<(&
     });
 }
 
+/// A `folder`, `host` or `secret` setting: what is chosen (a secret: only whether one is kept)
+/// and the buttons that change it at once, not with Save. Choosing a folder or host grants it to
+/// the plug-in; only the user's own clicks do ([`agent_choice`]).
+fn chosen_field_ui(
+    ui: &mut egui::Ui,
+    scope: &str,
+    id: &str,
+    f: &Value,
+    values: &Value,
+    typed: &mut std::collections::BTreeMap<String, String>,
+    actions: &mut Vec<(&'static str, Value)>,
+) {
+    use crate::button::Button;
+    let Some(k) = f["key"].as_str() else { return };
+    let label = f["label"].as_str().unwrap_or(k);
+    let current = values.field(k).as_str().unwrap_or("").to_string();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        match f["type"].as_str() {
+            Some("folder") => {
+                if current.is_empty() {
+                    ui.weak(tr("No folder chosen"));
+                } else {
+                    ui.monospace(&current);
+                }
+                let write = f["write"].as_bool() == Some(true);
+                if Button::new("Choose…").small().widget(format!("pluginChooseFolder:{scope}:{k}")).show(ui).clicked() {
+                    actions.push(("plugins.chooseFolder", json!({"id": id, "key": k, "label": label, "write": write})));
+                }
+                // what choosing grants, where it is granted
+                ui.weak(folder_access(write));
+                if !current.is_empty() && Button::new("Clear").small().widget(format!("pluginClearChoice:{scope}:{k}")).show(ui).clicked() {
+                    actions.push(("plugins.clearChoice", json!({"id": id, "key": k})));
+                }
+            }
+            Some("host") => {
+                let t = typed.entry(k.to_string()).or_insert_with(|| current.clone());
+                let widget = format!("pluginHost:{scope}:{k}");
+                let r = crate::text_field::TextField::singleline(&widget, t).width(ui.available_width().min(200.0)).show(ui);
+                crate::access::label(&r.response, label);
+                let t = t.trim().to_string();
+                if t != current && !t.is_empty() && Button::new("Allow").small().widget(format!("pluginChooseHost:{scope}:{k}")).show(ui).clicked() {
+                    actions.push(("plugins.chooseHost", json!({"id": id, "key": k, "value": t})));
+                }
+                if !current.is_empty() && Button::new("Clear").small().widget(format!("pluginClearChoice:{scope}:{k}")).show(ui).clicked() {
+                    typed.remove(k);
+                    actions.push(("plugins.clearChoice", json!({"id": id, "key": k})));
+                }
+            }
+            _ => {
+                match f["stored"].as_bool() {
+                    Some(true) => ui.weak(tr("A secret is stored")),
+                    Some(false) => ui.weak(tr("No secret stored")),
+                    None => ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("{} {}", tr("The secret store can't say:"), f["storeError"].as_str().unwrap_or("")),
+                    ),
+                };
+                // typed text stays in this field only until it is kept; it is never shown back
+                let t = typed.entry(k.to_string()).or_default();
+                let widget = format!("pluginSecret:{scope}:{k}");
+                let r = crate::text_field::TextField::singleline(&widget, t).password(true).width(ui.available_width().min(200.0)).show(ui);
+                crate::access::label(&r.response, label);
+                if !t.is_empty() && Button::new("Save").small().widget(format!("pluginSetSecret:{scope}:{k}")).show(ui).clicked() {
+                    actions.push(("plugins.setSecret", json!({"id": id, "key": k, "value": t.clone()})));
+                }
+                if f["stored"].as_bool() == Some(true)
+                    && Button::new("Remove").small().widget(format!("pluginRemoveSecret:{scope}:{k}")).show(ui).clicked()
+                {
+                    actions.push(("plugins.setSecret", json!({"id": id, "key": k, "value": ""})));
+                }
+            }
+        }
+    });
+}
+
+/// Reads the selected plug-in's Settings page again (a choice or a secret changed), keeping what
+/// the user typed elsewhere on it.
+fn reread_page(app: &mut LccApp, s: &mut State) {
+    let Some(old) = s.page.take() else { return };
+    match settings_page(app, &old.id) {
+        Ok(Some(mut page)) => {
+            for k in &old.edited {
+                if let (Some(v), Some(values)) = (old.values.get(k), page.values.as_object_mut()) {
+                    values.insert(k.clone(), v.clone());
+                }
+            }
+            page.edited = old.edited;
+            page.typed = old.typed;
+            s.page = Some(page);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            s.message = e;
+            s.page = Some(old);
+        }
+    }
+}
+
 /// Each permission the plug-in asks for, with where it stands (allowed, denied on a date, not
-/// asked yet, or a folder that can't be granted and why), and **Allow** or **Revoke**.
+/// asked yet, or a folder that can't be granted and why), and **Allow** or **Revoke**; then the
+/// folders and hosts chosen in its settings, with **Revoke** (which clears the choice).
 fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &mut Vec<(&'static str, Value)>) {
     use crate::button::Button;
     let rows = permission_rows(e.info.field("requested"));
-    if rows.is_empty() {
+    let states = e.info.field("requests").as_array().cloned().unwrap_or_default();
+    let chosen: Vec<&Value> = states.iter().filter(|r| r.get("setting").is_some()).collect();
+    if rows.is_empty() && chosen.is_empty() {
         ui.label(tr("It asks for no permissions: it can only keep its own data."));
         return;
     }
-    let states = e.info.field("requests").as_array().cloned().unwrap_or_default();
+    let states: Vec<Value> = states.iter().filter(|r| r.get("setting").is_none()).cloned().collect();
     for (i, row) in rows.iter().enumerate() {
         let req = row.request();
         let state = states.iter().find(|r| {
@@ -1959,6 +2178,25 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
                 }
             } else if what != "refused" && Button::new("Allow").small().widget(format!("pluginAllow:{}:{i}", e.id)).show(ui).clicked() {
                 actions.push(("plugins.userAllow", call));
+            }
+        });
+    }
+    for (i, r) in chosen.into_iter().enumerate() {
+        let value = r.field("value").as_str().unwrap_or("");
+        let what = match r.field("group").as_str() {
+            Some("network") => tr("Connect to"),
+            _ if r.field("write").as_bool() == Some(true) => tr("Read and write files in"),
+            _ => tr("Read files in"),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{what} {value}"));
+            if r.field("state").as_str() == Some("refused") {
+                ui.weak(format!("{} {}", tr("can't be granted:"), r.field("reason").as_str().unwrap_or("")));
+            } else {
+                ui.weak(tr("chosen in Settings"));
+            }
+            if Button::new("Revoke").small().widget(format!("pluginRevokeChosen:{}:{i}", e.id)).show(ui).clicked() {
+                actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));
             }
         });
     }
@@ -2125,7 +2363,7 @@ fn update_row(ui: &mut egui::Ui, e: &Entry, offer: &Value, actions: &mut Vec<(&'
         if let Some(notes) = offer["notes"].as_str() {
             ui.label(notes);
         }
-        let adds: Vec<&str> = offer["adds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(group_label).collect();
+        let adds: Vec<String> = offer["adds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(group_label).collect();
         if !adds.is_empty() {
             ui.weak(format!("{} {}", tr("Its update feed says it also asks to:"), adds.join(" · ")));
         }
@@ -2144,8 +2382,8 @@ fn update_row(ui: &mut egui::Ui, e: &Entry, offer: &Value, actions: &mut Vec<(&'
 }
 
 /// A permission group as the update row names it.
-pub(super) fn group_label(group: &str) -> &'static str {
-    match group {
+pub(super) fn group_label(group: &str) -> String {
+    let label = match group {
         "catalog" => tr("Read the catalog"),
         "metadataWrite" => tr("Write photo metadata"),
         "libraryAdd" => tr("Add files made from photos to the catalog"),
@@ -2154,8 +2392,18 @@ pub(super) fn group_label(group: &str) -> &'static str {
         "virtualCopy" => tr("Make virtual copies of photos"),
         "network" => tr("Connect to the network"),
         "fs" => tr("Read or write files"),
-        _ => tr("Start programs"),
-    }
+        "programs" => tr("Start programs"),
+        "secrets" => tr("Keep and use its own secrets (passwords, keys, tokens)"),
+        "libraryRemove" => tr("Remove photos from the catalog"),
+        // a group this version doesn't know: its name as the feed gives it
+        _ => return group.to_string(),
+    };
+    label.to_string()
+}
+
+/// What choosing a folder in a `folder` setting grants: reading it, or with `write` writing too.
+fn folder_access(write: bool) -> &'static str {
+    if write { tr("Gives read and write access to the folder you choose") } else { tr("Gives read access to the folder you choose") }
 }
 
 /// One request an update asks for (`plugin.update` → requests: `{group, value?}`), as the
@@ -2166,7 +2414,7 @@ fn request_label(r: &Value) -> String {
         ("network", Some(h)) => format!("{} {h}", tr("Connect to")),
         ("fs", Some(path)) => format!("{} {path}", tr("Read or write files in")),
         ("programs", Some(p)) => format!("{} {p}", tr("Start the program")),
-        _ => group_label(group).to_string(),
+        _ => group_label(group),
     }
 }
 
@@ -2568,6 +2816,41 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Folder, host and secret settings draw what is chosen (a secret: only whether one is kept),
+    /// never the secret, and leave Save alone; odd values from the host draw without trouble.
+    #[test]
+    fn chosen_settings_draw_without_their_secret() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let fields = vec![
+            json!({"key": "archive", "label": "Archive", "type": "folder", "write": true, "value": "/photos/archive"}),
+            json!({"key": "server", "label": "Server", "type": "host", "value": "api.example.com"}),
+            json!({"key": "token", "label": "Token", "type": "secret", "stored": true}),
+            json!({"key": "key", "label": "Key", "type": "secret", "stored": null, "storeError": "locked"}),
+            json!({"key": "odd", "type": "folder", "value": 7}),
+            json!({"label": "no key", "type": "host"}),
+        ];
+        let values = json!({"archive": "/photos/archive", "server": "api.example.com", "odd": 7});
+        let mut page = Page {
+            id: "p".into(),
+            fields,
+            values,
+            error: None,
+            revision: Value::Null,
+            edited: Default::default(),
+            typed: [("token".to_string(), "typed-secret".to_string())].into_iter().collect(),
+        };
+        let mut actions = Vec::new();
+        // fonts are bound from the second frame
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| settings_tab(ui, Some(&mut page), &mut actions));
+            out.textures_delta.clear();
+        }
+        assert!(page.edited.is_empty(), "nothing for Save");
+        assert!(actions.is_empty(), "nothing clicked: {actions:?}");
+        assert_eq!(page.typed.get("server").map(String::as_str), Some("api.example.com"), "a host field starts with the host chosen");
+    }
 
     /// Each of the plug-ins' windows keeps the keys from the photos while it is up: the manager, an
     /// install to approve, a plug-in's own dialog, a permission question (on screen or waiting).

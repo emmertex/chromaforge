@@ -45,9 +45,10 @@ const ID: &str = "test.perms";
 fn manifest(roots: &[(&Path, bool)]) -> String {
     let fs: Vec<Value> = roots.iter().map(|(p, w)| json!({"path": p.display().to_string(), "write": w})).collect();
     json!({
-        "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["programs", "jobs"],
+        "id": ID, "name": "Perms", "version": "1.0.0", "requires": ["programs", "jobs", "fsFiles", "secrets"],
         "permissions": {
             "catalog": true, "metadataWrite": true, "libraryAdd": true, "libraryRemove": true, "pixels": true, "crop": true, "virtualCopy": true,
+            "secrets": true,
             "network": ["127.0.0.1", "api.example.com"], "fs": fs,
             "programs": [{"id": "conv", "name": "Converter", "macBundleIds": ["org.example.conv"], "windowsExe": "conv.exe", "linuxExe": "conv"}]
         },
@@ -113,6 +114,14 @@ impl lcc_plugins::HostApi for Host {
     fn start_program(&mut self, _: lcc_plugins::StartRequest) -> Result<(), String> {
         self.seen.push("program".into());
         Ok(())
+    }
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, _: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        self.seen.push("copy".into());
+        std::fs::copy(&req.from, &req.to).map_err(|e| e.to_string())
+    }
+    fn secret(&mut self, _: &lcc_plugins::SecretRequest) -> Result<Value, String> {
+        self.seen.push("secret".into());
+        Ok(Value::Null)
     }
 }
 
@@ -318,6 +327,7 @@ fn every_gated_call_fails_ungranted_and_works_once_allowed() {
     let file = |name: &str| root.join(name).display().to_string();
     std::fs::write(root.join("in.txt"), "x").unwrap();
     std::fs::write(root.join("gone.txt"), "x").unwrap();
+    std::fs::write(root.join("moved.txt"), "x").unwrap();
     let fs = Request::value(Group::Fs, root.display().to_string());
     let calls: Vec<(Value, Request, &str)> = vec![
         (json!({"method": "catalog.query", "params": {}}), Request::group(Group::Catalog), "catalog.query"),
@@ -337,6 +347,18 @@ fn every_gated_call_fails_ungranted_and_works_once_allowed() {
         (json!({"method": "fs.writeText", "params": {"path": file("out.txt"), "text": "y"}}), fs.clone(), ""),
         (json!({"method": "fs.writeBytes", "params": {"path": file("out.bin"), "base64": "eQ=="}}), fs.clone(), ""),
         (json!({"method": "fs.remove", "params": {"path": file("gone.txt")}}), fs.clone(), ""),
+        // `fsFiles`
+        (json!({"method": "fs.stat", "params": {"path": file("in.txt")}}), fs.clone(), ""),
+        (json!({"method": "fs.read", "params": {"path": file("in.txt"), "offset": 0, "length": 1}}), fs.clone(), ""),
+        (json!({"method": "fs.freeSpace", "params": {"path": root.display().to_string()}}), fs.clone(), ""),
+        (json!({"method": "fs.mkdir", "params": {"path": file("sub")}}), fs.clone(), ""),
+        (json!({"method": "fs.rename", "params": {"from": file("moved.txt"), "to": file("renamed.txt")}}), fs.clone(), ""),
+        (json!({"method": "fs.writeBegin", "params": {"path": file("chunked.bin")}}), fs.clone(), ""),
+        (json!({"method": "fs.copy", "params": {"from": file("in.txt"), "to": file("copied.txt")}}), fs.clone(), "copy"),
+        // `secrets`
+        (json!({"method": "secrets.get", "params": {"name": "token"}}), Request::group(Group::Secrets), "secret"),
+        (json!({"method": "secrets.set", "params": {"name": "token", "value": "v"}}), Request::group(Group::Secrets), "secret"),
+        (json!({"method": "secrets.delete", "params": {"name": "token"}}), Request::group(Group::Secrets), "secret"),
         (json!({"method": "program.start", "params": {"program": "conv"}}), Request::value(Group::Programs, "conv"), "program"),
         (json!({"method": "http.request", "params": {"url": "http://127.0.0.1:9/"}}), Request::value(Group::Network, "127.0.0.1"), ""),
     ];
@@ -365,5 +387,7 @@ fn every_gated_call_fails_ungranted_and_works_once_allowed() {
         }
     }
     assert!(root.join("out.txt").exists() && root.join("out.bin").exists() && !root.join("gone.txt").exists(), "the allowed writes happened");
+    assert!(root.join("sub").is_dir() && root.join("renamed.txt").exists() && !root.join("moved.txt").exists() && root.join("copied.txt").exists());
+    assert!(!root.join("chunked.bin").exists(), "a chunked write not ended when the call returns is dropped");
     let _ = (std::fs::remove_dir_all(&root), std::fs::remove_dir_all(&runs));
 }

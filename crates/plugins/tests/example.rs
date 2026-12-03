@@ -758,3 +758,137 @@ impl HostApi for RemoveLog {
         Ok(json!({"removed": p["ids"].as_array().map_or(0, Vec::len), "skipped": 0}))
     }
 }
+
+/// The archive-tools example: with nothing chosen it says what to pick; once the user picks its
+/// folders it copies originals by year with `fs.copy` (checked against each photo's hash), skips
+/// what is archived already, keeps the previous index (`fs.rename`), writes the new one in pieces
+/// and verifies the archive by reading it back in ranges; its server status reads the user's token
+/// from the secret store, keeps a session of its own there, and never shows either in its log.
+#[test]
+fn archive_tools_example_end_to_end() {
+    let Some(wasm) = build_sdk_example("archive-tools") else { return };
+    let dir = temp("archive-tools");
+    let photos = temp("archive-tools-photos");
+    let archive = temp("archive-tools-archive");
+    let mut m = Manager::open(&dir).unwrap();
+    let id = "org.example.archive-tools";
+    let grant = Permissions { catalog: true, secrets: true, ..Default::default() };
+    m.install_bytes_by_user(&wasm, Some(grant), false).unwrap();
+    std::fs::write(photos.join("a.CR2"), vec![1u8; 1000]).unwrap();
+    std::fs::write(photos.join("b.NEF"), vec![2u8; 3000]).unwrap();
+    let mut host = ArchiveHost::default();
+    let file = |name: &str| json!({"type": "file", "path": photos.join(name).display().to_string()});
+    host.photos.insert(
+        "1".into(),
+        json!({"id": 1, "source": file("a.CR2"), "file_size": 1000, "captured": "2026-03-01T10:00:00", "content_hash": "ab".repeat(16)}),
+    );
+    host.photos.insert("2".into(), json!({"id": 2, "source": file("b.NEF"), "file_size": 3000}));
+    // a photo whose file no longer matches its hash
+    host.photos
+        .insert("3".into(), json!({"id": 3, "source": file("b.NEF"), "file_size": 3000, "captured": "2025-01-01", "content_hash": "0".repeat(32)}));
+    let message = |r: &Value| r["message"].as_str().unwrap_or_default().to_string();
+    let run = |m: &mut Manager, cmd: &str, sel: &[&str], host: &mut ArchiveHost| {
+        m.run_command(id, cmd, &json!({}), &sel.iter().map(|s| s.to_string()).collect::<Vec<_>>(), host).unwrap()
+    };
+
+    // nothing chosen: it says what to pick, and the manifest grants no folder
+    assert!(message(&run(&mut m, "archive", &["1"], &mut host)).contains("Choose an archive folder"));
+    assert!(m.get(id).unwrap().effective().fs.is_empty());
+
+    // the user picks both folders: the originals are copied by year, checked against the hash
+    m.set_chosen_by_user(id, "photos", Some(&photos.display().to_string())).unwrap();
+    m.set_chosen_by_user(id, "archive", Some(&archive.display().to_string())).unwrap();
+    let r = run(&mut m, "archive", &["1", "2", "3"], &mut host);
+    assert_eq!((r["copied"].as_u64(), r["skipped"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0), Some(1)), "{r}");
+    assert_eq!(std::fs::read(archive.join("2026").join("a.CR2")).unwrap(), vec![1u8; 1000]);
+    assert_eq!(std::fs::read(archive.join("Undated").join("b.NEF")).unwrap().len(), 3000);
+    assert!(!archive.join("2025").join("b.NEF").exists(), "a copy that fails its hash leaves nothing");
+    assert_eq!(host.copies.len(), 3);
+    assert_eq!(host.copies[0].expect_hash.as_deref(), Some("ab".repeat(16).as_str()));
+    assert!(host.copies.iter().all(|c| !c.overwrite));
+    assert_eq!(std::fs::read_to_string(archive.join("index.txt")).unwrap(), "2026/a.CR2\t1000\nUndated/b.NEF\t3000\n");
+
+    // again: skipped, nothing copied
+    let r = run(&mut m, "archive", &["1", "2"], &mut host);
+    assert_eq!((r["copied"].as_u64(), r["skipped"].as_u64()), (Some(0), Some(2)), "{r}");
+    assert_eq!(host.copies.len(), 3);
+    // a new photo: the previous index is kept beside the new one
+    std::fs::write(photos.join("c.ARW"), vec![3u8; 10]).unwrap();
+    host.photos.insert("4".into(), json!({"id": 4, "source": file("c.ARW"), "file_size": 10, "captured": "2026-04-01"}));
+    let r = run(&mut m, "archive", &["4"], &mut host);
+    assert_eq!(r["copied"], 1, "{r}");
+    assert_eq!(std::fs::read_to_string(archive.join("index.prev.txt")).unwrap().lines().count(), 2);
+    assert_eq!(std::fs::read_to_string(archive.join("index.txt")).unwrap().lines().count(), 3);
+
+    // verify reads the index back and checks each file
+    let r = run(&mut m, "verify", &[], &mut host);
+    assert!(message(&r).contains("3 of 3"), "{r}");
+    std::fs::write(archive.join("Undated").join("b.NEF"), b"short").unwrap();
+    let r = run(&mut m, "verify", &[], &mut host);
+    assert_eq!(r["bad"], json!(["Undated/b.NEF"]), "{r}");
+
+    // revoking the archive folder clears the choice: the next run asks again
+    m.revoke(id, &lcc_plugins::Request::value(lcc_plugins::Group::Fs, archive.display().to_string())).unwrap();
+    assert!(message(&run(&mut m, "archive", &["1"], &mut host)).contains("Choose an archive folder"));
+
+    // server status: the chosen host, the user's token from the store, a session kept there
+    assert!(message(&run(&mut m, "status", &[], &mut host)).contains("Allow a server"));
+    m.set_chosen_by_user(id, "server", Some("Archive.Example.com")).unwrap();
+    assert!(message(&run(&mut m, "status", &[], &mut host)).contains("no API token"));
+    host.secrets.insert("token".into(), "tok-123456789".into());
+    let r = run(&mut m, "status", &[], &mut host);
+    assert!(message(&r).contains("archive.example.com") && !message(&r).contains("tok-"), "{r}");
+    let session = host.secrets.get("session").cloned().unwrap();
+    assert!(session.starts_with("session-archive.example.com"), "{session}");
+    let log = m.get(id).unwrap().log.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+    assert!(log.contains("[secret]") && !log.contains(&session) && !log.contains("tok-123456789"), "{log}");
+    assert!(host.services.iter().all(|s| s == "plugin:org.example.archive-tools"));
+    assert!(message(&run(&mut m, "forget", &[], &mut host)).contains("forgotten"));
+    assert!(!host.secrets.contains_key("session") && host.secrets.contains_key("token"));
+    assert!(message(&run(&mut m, "forget", &[], &mut host)).contains("No session"));
+
+    // without the secrets grant, status fails with what it needs
+    m.set_grant(id, Permissions { catalog: true, ..Default::default() }).unwrap();
+    let e = m.run_command(id, "status", &json!({}), &[], &mut host).unwrap_err();
+    assert!(e.to_string().contains("secrets"), "{e}");
+    for d in [&dir, &photos, &archive] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A catalog of `photos` (`photo.inspect`), an `fs.copy` that copies and checks the hash
+/// (`"0"` × 32 never matches), and a secret store.
+#[derive(Default)]
+struct ArchiveHost {
+    photos: std::collections::HashMap<String, Value>,
+    copies: Vec<lcc_plugins::CopyRequest>,
+    secrets: std::collections::HashMap<String, String>,
+    services: Vec<String>,
+}
+
+impl HostApi for ArchiveHost {
+    fn catalog(&mut self, method: &str, p: &Value) -> Result<Value, String> {
+        assert_eq!(method, "photo.inspect");
+        self.photos.get(p["id"].as_str().unwrap_or_default()).cloned().ok_or_else(|| "no such photo".into())
+    }
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        self.copies.push(req.clone());
+        if req.expect_hash.as_deref() == Some("0".repeat(32).as_str()) {
+            return Err("the copy does not match the photo's hash".into());
+        }
+        let n = std::fs::copy(&req.from, &req.to).map_err(|e| e.to_string())?;
+        tick(n);
+        Ok(n)
+    }
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<Value, String> {
+        self.services.push(req.service());
+        Ok(match &req.op {
+            lcc_plugins::SecretOp::Get => self.secrets.get(&req.name).map_or(Value::Null, |v| json!(v)),
+            lcc_plugins::SecretOp::Set(v) => {
+                self.secrets.insert(req.name.clone(), v.clone());
+                Value::Null
+            }
+            lcc_plugins::SecretOp::Delete => json!(self.secrets.remove(&req.name).is_some()),
+        })
+    }
+}

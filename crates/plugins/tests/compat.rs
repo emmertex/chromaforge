@@ -481,3 +481,47 @@ fn the_import_hook_and_library_remove_features_are_known() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_fs_files_feature_is_known() {
+    let dir = folder("fs-files");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.files", "1.0.0", &["fsFiles"], false), None, false).unwrap();
+    assert!(m.get("t.files").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("fs-files-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.files", "1.0.0", &["fsFiles"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["fsFiles".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_folder_settings_and_secrets_features_are_known() {
+    let dir = folder("settings-kinds");
+    let mut m = Manager::open(&dir).unwrap();
+    for feature in ["folderSettings", "secrets"] {
+        m.install_bytes(&plugin(&format!("t.{feature}"), "1.0.0", &[feature], false), None, false).unwrap();
+        assert!(m.get(&format!("t.{feature}")).is_some());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("settings-kinds-missing");
+    let mut m = Manager::open_with_features(&dir, &["fsFiles"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.kinds", "1.0.0", &["folderSettings", "secrets"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["folderSettings".into(), "secrets".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A grant written by an older version (no `secrets`) reads as before; the new group round-trips.
+#[test]
+fn the_secrets_group_round_trips() {
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": [], "fs": []})).unwrap();
+    assert!(!old.secrets);
+    let new = Permissions { secrets: true, ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["secrets"], true);
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("secrets"), Some(lcc_plugins::Group::Secrets));
+}

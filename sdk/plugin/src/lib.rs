@@ -227,6 +227,33 @@ pub struct Pixels {
     pub rgb: Vec<u8>,
 }
 
+/// One entry of a folder, from [`host::list`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub dir: bool,
+}
+
+/// What is at a path, from [`host::stat`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stat {
+    /// Bytes (0 for a folder).
+    pub size: u64,
+    /// Last modified, in seconds since 1970-01-01 UTC, when the system can tell.
+    pub mtime: Option<i64>,
+    pub dir: bool,
+}
+
+/// Part of a file, from [`host::read`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    pub data: Vec<u8>,
+    /// The whole file's size.
+    pub size: u64,
+    /// This chunk reaches the end of the file.
+    pub eof: bool,
+}
+
 /// Standard base64 (with padding), as `fs.readBytes` / `fs.writeBytes` / `bodyBase64` use.
 pub mod base64 {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -364,6 +391,36 @@ pub mod host {
         call("settings.set", json!({"key": key, "value": value}))
     }
 
+    /// The folder the user chose in `folder` setting `key` (needs `"folderSettings"` in `requires`),
+    /// `None` while none is chosen. The folder is granted to this plug-in while it is chosen.
+    pub fn chosen_folder(key: &str) -> Option<String> {
+        setting(key).as_str().filter(|s| !s.is_empty()).map(str::to_string)
+    }
+
+    /// The host the user chose in `host` setting `key` (`"folderSettings"`), `None` while none is
+    /// set. The host is granted to this plug-in while it is chosen.
+    pub fn chosen_host(key: &str) -> Option<String> {
+        chosen_folder(key)
+    }
+
+    /// This plug-in's secret `name` (a `secret` setting's key, or a name it keeps one under with
+    /// [`secret_set`]), `None` when none is kept. Needs `"secrets"` in `requires` and
+    /// `"secrets": true` in the permissions; the host hides the value in this plug-in's log.
+    pub fn secret(name: &str) -> Result<Option<String>, String> {
+        call("secrets.get", json!({"name": name})).map(|v| v.as_str().map(str::to_string))
+    }
+
+    /// Keeps secret `name` (a refreshed token, say) in the app's secret store, replacing one kept
+    /// before. At most 16 KiB.
+    pub fn secret_set(name: &str, value: &str) -> Result<(), String> {
+        call("secrets.set", json!({"name": name, "value": value})).map(|_| ())
+    }
+
+    /// Deletes secret `name`; `true` when one was kept.
+    pub fn secret_delete(name: &str) -> Result<bool, String> {
+        call("secrets.delete", json!({"name": name})).map(|v| v.as_bool().unwrap_or(false))
+    }
+
     pub fn read_text(path: &str) -> Result<String, String> {
         call("fs.readText", json!({"path": path})).map(|v| v.as_str().unwrap_or_default().to_string())
     }
@@ -390,6 +447,97 @@ pub mod host {
     /// Does `path` exist (needs a readable root)?
     pub fn exists(path: &str) -> Result<bool, String> {
         call("fs.exists", json!({"path": path})).map(|v| v.as_bool().unwrap_or(false))
+    }
+
+    /// The entries of folder `path`, sorted by name (`fs.list`; needs a readable root).
+    pub fn list(path: &str) -> Result<Vec<crate::Entry>, String> {
+        let v = call("fs.list", json!({"path": path}))?;
+        Ok(v.as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|e| crate::Entry { name: e["name"].as_str().unwrap_or_default().to_string(), dir: e["dir"].as_bool().unwrap_or(false) })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// What is at `path`, `None` when nothing is (`fs.stat`; needs `"fsFiles"` in `requires` and
+    /// a readable root, or a lent file).
+    pub fn stat(path: &str) -> Result<Option<crate::Stat>, String> {
+        let v = call("fs.stat", json!({"path": path}))?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(crate::Stat { size: v["size"].as_u64().unwrap_or(0), mtime: v["mtime"].as_i64(), dir: v["dir"].as_bool().unwrap_or(false) }))
+    }
+
+    /// At most `length` bytes (8 MiB a call) of file `path` from byte `offset` (`fs.read`; needs
+    /// `"fsFiles"`). Read a large file in a loop until [`crate::Chunk::eof`].
+    pub fn read(path: &str, offset: u64, length: u64) -> Result<crate::Chunk, String> {
+        let v = call("fs.read", json!({"path": path, "offset": offset, "length": length}))?;
+        Ok(crate::Chunk {
+            data: crate::base64::decode(v["data"].as_str().unwrap_or_default())?,
+            size: v["size"].as_u64().unwrap_or(0),
+            eof: v["eof"].as_bool().unwrap_or(true),
+        })
+    }
+
+    /// Bytes free on the drive that holds `path`, `None` when the host can't tell
+    /// (`fs.freeSpace`; needs `"fsFiles"` and a readable root).
+    pub fn free_space(path: &str) -> Result<Option<u64>, String> {
+        call("fs.freeSpace", json!({"path": path})).map(|v| v.as_u64())
+    }
+
+    /// Makes folder `path` and any missing folders above it (`fs.mkdir`; needs `"fsFiles"` and a
+    /// writable root).
+    pub fn mkdir(path: &str) -> Result<(), String> {
+        call("fs.mkdir", json!({"path": path})).map(|_| ())
+    }
+
+    /// Renames (moves) `from` to `to`, both below writable roots; a file at `to` is replaced only
+    /// with `overwrite`, a folder never (`fs.rename`; needs `"fsFiles"`).
+    pub fn rename(from: &str, to: &str, overwrite: bool) -> Result<(), String> {
+        call("fs.rename", json!({"from": from, "to": to, "overwrite": overwrite})).map(|_| ())
+    }
+
+    /// Starts writing file `path` in pieces: the bytes go to a temp file that [`write_end`] puts in
+    /// place at once (`fs.writeBegin`; needs `"fsFiles"`). → its handle, valid until the call ends.
+    pub fn write_begin(path: &str, overwrite: bool) -> Result<u64, String> {
+        let v = call("fs.writeBegin", json!({"path": path, "overwrite": overwrite}))?;
+        v["handle"].as_u64().ok_or_else(|| "fs.writeBegin: no handle".to_string())
+    }
+
+    /// Appends at most 8 MiB to write `handle` (`fs.writeChunk`). → the bytes written so far.
+    pub fn write_chunk(handle: u64, bytes: &[u8]) -> Result<u64, String> {
+        let v = call("fs.writeChunk", json!({"handle": handle, "base64": crate::base64::encode(bytes)}))?;
+        Ok(v["written"].as_u64().unwrap_or(0))
+    }
+
+    /// Ends write `handle`: synced, then renamed over its path (`fs.writeEnd`). → the file's size.
+    pub fn write_end(handle: u64) -> Result<u64, String> {
+        let v = call("fs.writeEnd", json!({"handle": handle}))?;
+        Ok(v["size"].as_u64().unwrap_or(0))
+    }
+
+    /// Writes `bytes` (any size the plug-in's memory holds) to `path` with
+    /// [`write_begin`] / [`write_chunk`] / [`write_end`], 4 MiB at a time.
+    pub fn write_large(path: &str, bytes: &[u8], overwrite: bool) -> Result<u64, String> {
+        let h = write_begin(path, overwrite)?;
+        for chunk in bytes.chunks(4 << 20) {
+            write_chunk(h, chunk)?;
+        }
+        write_end(h)
+    }
+
+    /// Copies file `from` to `to` on the host's side: no size cap, synced and verified (against
+    /// `expect_hash`, a photo's 32-hex-digit content hash, when given, else the source), never
+    /// leaving a partial copy; a file at `to` is replaced only with `overwrite` (`fs.copy`; needs
+    /// `"fsFiles"`, `from` readable, `to` below a writable root). In a job its time doesn't count
+    /// against the call's budget, it shows its bytes on the row and stops on cancel; outside a job
+    /// it counts, and a copy still running when the budget runs out fails. → the bytes copied.
+    pub fn copy(from: &str, to: &str, expect_hash: Option<&str>, overwrite: bool) -> Result<u64, String> {
+        let v = call("fs.copy", json!({"from": from, "to": to, "expectHash": expect_hash, "overwrite": overwrite}))?;
+        Ok(v["size"].as_u64().unwrap_or(0))
     }
 
     /// An HTTP request with a binary body (e.g. a WebDAV `PUT` of an exported file).

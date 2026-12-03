@@ -736,6 +736,640 @@ fn virtual_copy_requests_are_checked_before_the_host_sees_them() {
     assert!(seen.is_empty());
 }
 
+/// A fresh folder for the `fsFiles` tests, its path resolved (as the host resolves roots).
+fn fs_root(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("lcc-plugins-fs-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d.canonicalize().unwrap()
+}
+
+/// A plug-in asking for `fsFiles` and folder `root` (writable), whose command is a job when `job`.
+fn fs_manifest(root: &std::path::Path, job: bool) -> String {
+    json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["fsFiles", "jobs"],
+        "permissions": {"fs": [{"path": root, "write": true}]}, "commands": [{"id": "go", "label": "Go", "job": job}]})
+    .to_string()
+}
+
+/// Sends each of `requests` in turn, logging each reply (its `{"ok"|"error"}` envelope), and
+/// answers with the last reply.
+fn fs_module(manifest: &str, requests: &[Value]) -> Vec<u8> {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let texts: Vec<String> = requests.iter().map(Value::to_string).collect();
+    assert!(texts.iter().all(|t| t.len() < 1024) && texts.len() < 24, "requests must fit their slots");
+    let data: String = texts.iter().enumerate().map(|(k, t)| format!("(data (i32.const {}) \"{}\")\n", 8192 + 1024 * k, esc(t))).collect();
+    let mut body: String = texts
+        .iter()
+        .enumerate()
+        .map(|(k, t)| {
+            format!(
+                "(local.set $n (call $call (i32.const {}) (i32.const {})))
+                 (call $response (i32.const 32768))
+                 (call $log (i32.const 32768) (local.get $n))\n",
+                8192 + 1024 * k,
+                t.len()
+            )
+        })
+        .collect();
+    body.push_str("(i64.or (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 32)) (i64.const 32768))");
+    module(manifest, 1, &body, &data, "")
+}
+
+fn fs_grant(root: &std::path::Path, write: bool) -> Permissions {
+    Permissions { fs: vec![lcc_plugins::FsRoot { path: root.display().to_string(), write }], ..Default::default() }
+}
+
+/// Installs `requests` as a plug-in with folder `root` granted (writable) and runs its command:
+/// each reply, in order.
+fn fs_calls(root: &std::path::Path, requests: &[Value], host: &mut dyn lcc_plugins::HostApi) -> Vec<Value> {
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&fs_module(&fs_manifest(root, false), requests), Some(fs_grant(root, true)), false).unwrap();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], host);
+    m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect()
+}
+
+fn path_in(root: &std::path::Path, rest: &str) -> String {
+    root.join(rest).display().to_string()
+}
+
+/// stat, ranged reads, free space, folders, renames and chunked writes, each in a granted folder.
+#[test]
+fn fs_files_calls_work_in_a_granted_folder() {
+    let root = fs_root("calls");
+    let (a, b) = (path_in(&root, "sub/a.bin"), path_in(&root, "sub/b.bin"));
+    let replies = fs_calls(
+        &root,
+        &[
+            json!({"method": "fs.mkdir", "params": {"path": path_in(&root, "sub")}}),
+            json!({"method": "fs.writeBegin", "params": {"path": a}}),
+            json!({"method": "fs.writeChunk", "params": {"handle": 1, "base64": "aGVsbG8g"}}),
+            json!({"method": "fs.writeChunk", "params": {"handle": 1, "base64": "d29ybGQ="}}),
+            json!({"method": "fs.writeEnd", "params": {"handle": 1}}),
+            json!({"method": "fs.stat", "params": {"path": a}}),
+            json!({"method": "fs.read", "params": {"path": a, "offset": 6, "length": 5}}),
+            json!({"method": "fs.read", "params": {"path": a, "offset": 0, "length": 5}}),
+            json!({"method": "fs.rename", "params": {"from": a, "to": b}}),
+            json!({"method": "fs.stat", "params": {"path": a}}),
+            json!({"method": "fs.freeSpace", "params": {"path": root}}),
+            json!({"method": "fs.stat", "params": {"path": path_in(&root, "sub")}}),
+            // a write left open: dropped at the end of the call, nothing left behind
+            json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, "sub/open.bin")}}),
+            json!({"method": "fs.writeChunk", "params": {"handle": 2, "base64": "eA=="}}),
+        ],
+        &mut NoHost,
+    );
+    assert_eq!(replies.len(), 14, "{replies:?}");
+    assert!(replies.iter().all(|r| r.get("ok").is_some()), "{replies:?}");
+    assert_eq!(replies[1]["ok"]["handle"], 1);
+    assert_eq!(replies[3]["ok"]["written"], 11);
+    assert_eq!(replies[4]["ok"]["size"], 11);
+    assert_eq!((&replies[5]["ok"]["size"], &replies[5]["ok"]["dir"]), (&json!(11), &json!(false)));
+    assert!(replies[5]["ok"]["mtime"].as_i64().is_some_and(|t| t > 1_500_000_000));
+    assert_eq!(replies[6]["ok"], json!({"data": "d29ybGQ=", "size": 11, "eof": true}));
+    assert_eq!(replies[7]["ok"], json!({"data": "aGVsbG8=", "size": 11, "eof": false}));
+    assert_eq!(replies[9]["ok"], Value::Null, "renamed away: nothing there");
+    assert!(replies[10]["ok"].as_u64().is_some_and(|n| n > 0), "free space: {}", replies[10]);
+    assert_eq!(replies[11]["ok"]["dir"], true);
+    assert_eq!(std::fs::read(&b).unwrap(), b"hello world");
+    let left: Vec<String> = std::fs::read_dir(root.join("sub")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(left, vec!["b.bin".to_string()], "the open write's temp file went with the call");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Hostile `fsFiles` requests: each is an error naming what is wrong, and nothing changes on disk.
+#[test]
+fn hostile_fs_files_requests_are_errors() {
+    let root = fs_root("hostile");
+    std::fs::write(root.join("f.txt"), b"keep").unwrap();
+    std::fs::create_dir_all(root.join("d")).unwrap();
+    let outside = root.parent().unwrap().join(format!("lcc-plugins-fs-outside-{}", std::process::id()));
+    let f = path_in(&root, "f.txt");
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({"method": "fs.stat", "params": {"path": "relative.txt"}}), "absolute"),
+        (json!({"method": "fs.stat", "params": {"path": format!("{}/../x", root.display())}}), ".."),
+        (json!({"method": "fs.stat", "params": {"path": outside.display().to_string()}}), "not inside"),
+        (json!({"method": "fs.stat", "params": {"path": 7}}), "path"),
+        (json!({"method": "fs.read", "params": {"path": f, "offset": -1}}), "offset"),
+        (json!({"method": "fs.read", "params": {"path": f, "offset": 1.5}}), "offset"),
+        (json!({"method": "fs.read", "params": {"path": f, "length": 9_000_000}}), "length"),
+        (json!({"method": "fs.read", "params": {"path": f, "length": "all"}}), "length"),
+        (json!({"method": "fs.read", "params": {"path": f, "offset": u64::MAX, "length": u64::MAX}}), "length"),
+        (json!({"method": "fs.read", "params": {"path": path_in(&root, "d")}}), ""),
+        (json!({"method": "fs.read", "params": {"path": path_in(&root, "missing")}}), ""),
+        (json!({"method": "fs.mkdir", "params": {"path": f}}), "a file is there"),
+        (json!({"method": "fs.mkdir", "params": {"path": outside.join("x").display().to_string()}}), "not inside"),
+        (json!({"method": "fs.rename", "params": {"from": root.display().to_string(), "to": path_in(&root, "r2")}}), "granted"),
+        (json!({"method": "fs.rename", "params": {"from": path_in(&root, "d"), "to": path_in(&root, "d/inner")}}), "into itself"),
+        (json!({"method": "fs.rename", "params": {"from": path_in(&root, "missing"), "to": path_in(&root, "m2")}}), ""),
+        (json!({"method": "fs.rename", "params": {"from": f, "to": path_in(&root, "d")}}), "folder"),
+        (json!({"method": "fs.rename", "params": {"from": path_in(&root, "d"), "to": f}}), "already there"),
+        (json!({"method": "fs.rename", "params": {"from": f, "to": outside.display().to_string()}}), "not inside"),
+        (json!({"method": "fs.rename", "params": {"from": f, "to": path_in(&root, "g"), "overwrite": "yes"}}), "overwrite"),
+        (json!({"method": "fs.writeBegin", "params": {"path": f}}), "already there"),
+        (json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, "d")}}), "folder"),
+        (json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, "nope/x.bin")}}), ""),
+        (json!({"method": "fs.writeChunk", "params": {"handle": 99, "base64": "eA=="}}), "no open write"),
+        (json!({"method": "fs.writeChunk", "params": {"handle": -1, "base64": "eA=="}}), "handle"),
+        (json!({"method": "fs.writeChunk", "params": {"base64": "eA=="}}), "handle"),
+        (json!({"method": "fs.writeEnd", "params": {"handle": 1}}), "no open write"),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": path_in(&root, "c.txt")}}), "not available"),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": path_in(&root, "c.txt"), "expectHash": "xyz"}}), "expectHash"),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": path_in(&root, "c.txt"), "expectHash": 12}}), "expectHash"),
+        (json!({"method": "fs.copy", "params": {"from": path_in(&root, "d"), "to": path_in(&root, "c.txt")}}), "not a file"),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": f, "overwrite": true}}), "onto itself"),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": path_in(&root, "d")}}), "folder"),
+        (json!({"method": "fs.copy", "params": {"from": path_in(&root, "missing"), "to": path_in(&root, "c.txt")}}), ""),
+        (json!({"method": "fs.copy", "params": {"from": f, "to": outside.display().to_string()}}), "not inside"),
+        (json!({"method": "fs.freeSpace", "params": {}}), "path"),
+    ];
+    for (req, needle) in cases {
+        let replies = fs_calls(&root, std::slice::from_ref(&req), &mut NoHost);
+        let e = replies.first().and_then(|r| r["error"].as_str()).unwrap_or_else(|| panic!("{req}: {replies:?}")).to_string();
+        assert!(e.contains(needle), "{req}: {e}");
+    }
+    // a bad chunk is an error; the write's temp file goes with the call
+    let replies = fs_calls(
+        &root,
+        &[
+            json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, "n.bin")}}),
+            json!({"method": "fs.writeChunk", "params": {"handle": 1, "base64": "!!!"}}),
+            json!({"method": "fs.writeChunk", "params": {"handle": 1, "base64": 5}}),
+        ],
+        &mut NoHost,
+    );
+    assert!(replies[1]["error"].is_string() && replies[2]["error"].is_string(), "{replies:?}");
+    // too many open writes
+    let many: Vec<Value> = (0..17).map(|k| json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, &format!("w{k}"))}})).collect();
+    let replies = fs_calls(&root, &many, &mut NoHost);
+    assert!(replies[..16].iter().all(|r| r.get("ok").is_some()), "{replies:?}");
+    assert!(replies[16]["error"].as_str().is_some_and(|e| e.contains("at most")), "{:?}", replies[16]);
+    let mut left: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, vec!["d".to_string(), "f.txt".to_string()], "nothing changed on disk");
+    assert_eq!(std::fs::read(root.join("f.txt")).unwrap(), b"keep");
+    assert!(!outside.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A read-only grant refuses every `fsFiles` write and allows the reads.
+#[test]
+fn fs_files_writes_need_a_writable_root() {
+    let root = fs_root("readonly");
+    std::fs::write(root.join("f.txt"), b"keep").unwrap();
+    let f = path_in(&root, "f.txt");
+    let run = |req: &Value| {
+        let mut m = Manager::in_memory();
+        m.install_bytes_by_user(&fs_module(&fs_manifest(&root, false), std::slice::from_ref(req)), Some(fs_grant(&root, false)), false).unwrap();
+        let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+        let log = m.get("test.plugin").unwrap().log.clone();
+        log.iter().find_map(|l| serde_json::from_str::<Value>(&l.text).ok()).unwrap_or(Value::Null)
+    };
+    for req in [
+        json!({"method": "fs.mkdir", "params": {"path": path_in(&root, "sub")}}),
+        json!({"method": "fs.rename", "params": {"from": f, "to": path_in(&root, "g.txt")}}),
+        json!({"method": "fs.writeBegin", "params": {"path": path_in(&root, "w.bin")}}),
+        json!({"method": "fs.copy", "params": {"from": f, "to": path_in(&root, "c.txt")}}),
+    ] {
+        // (the manifest asks for the folder writable: the write needs that grant)
+        let r = run(&req);
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("not granted")), "{req}: {r}");
+    }
+    for req in [json!({"method": "fs.stat", "params": {"path": f}}), json!({"method": "fs.read", "params": {"path": f}})] {
+        let r = run(&req);
+        assert!(r.get("ok").is_some(), "{req}: {r}");
+    }
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The file a `beforeImport` hook is asked about is lent for reading only.
+#[test]
+fn before_import_lends_its_file_read_only() {
+    let dir = fs_root("lent");
+    let file = dir.join("in.raw");
+    std::fs::write(&file, b"raw bytes").unwrap();
+    let p = file.display().to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["beforeImport", "fsFiles"],
+        "permissions": {}, "hooks": {"beforeImport": true}})
+    .to_string();
+    let requests = [
+        json!({"method": "fs.readText", "params": {"path": p}}),
+        json!({"method": "fs.read", "params": {"path": p, "length": 3}}),
+        json!({"method": "fs.stat", "params": {"path": p}}),
+        json!({"method": "fs.writeText", "params": {"path": p, "text": "changed"}}),
+        json!({"method": "fs.writeBegin", "params": {"path": p, "overwrite": true}}),
+        json!({"method": "fs.copy", "params": {"from": p, "to": p, "overwrite": true}}),
+    ];
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&fs_module(&manifest, &requests), Some(Permissions::default()), false).unwrap();
+    let mut call = m.before_import_call(&p, 9, &json!({"kind": "allPhotos"})).unwrap().unwrap();
+    let outcome = call.run(&mut NoHost);
+    let _ = m.end(call, Some(outcome));
+    let replies: Vec<Value> = m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect();
+    assert_eq!(replies.len(), 6, "{replies:?}");
+    assert_eq!(replies[0]["ok"], "raw bytes");
+    assert_eq!(replies[1]["ok"]["data"], "cmF3");
+    assert_eq!(replies[2]["ok"]["size"], 9);
+    for r in &replies[3..] {
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("write")), "{r}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"raw bytes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A host whose `fs.copy` takes `delay` (ticking every 10 ms), recording what it was asked and
+/// stopping when a tick says so.
+struct SlowCopy {
+    delay: Duration,
+    asked: Vec<lcc_plugins::CopyRequest>,
+    stopped: bool,
+}
+
+impl lcc_plugins::HostApi for SlowCopy {
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        self.asked.push(req.clone());
+        let start = Instant::now();
+        let mut done = 0;
+        while start.elapsed() < self.delay {
+            std::thread::sleep(Duration::from_millis(10));
+            done += 1;
+            if !tick(done) {
+                self.stopped = true;
+                return Err("cancelled".into());
+            }
+        }
+        std::fs::copy(&req.from, &req.to).map_err(|e| e.to_string())
+    }
+}
+
+/// In a job, time inside `fs.copy` doesn't count against the call's wall-clock budget; the host
+/// gets the checked request (the hash in lower case, `overwrite`).
+#[test]
+fn fs_copy_time_in_a_job_is_outside_the_budget() {
+    let root = fs_root("copy");
+    std::fs::write(root.join("a.bin"), b"abc").unwrap();
+    let req = json!({"method": "fs.copy", "params": {"from": path_in(&root, "a.bin"), "to": path_in(&root, "b.bin"), "expectHash": "ABCDEF0123456789abcdef0123456789"}});
+    let mut m = Manager::in_memory();
+    m.set_limits(Limits { wall_time_ms: 150, ..Limits::default() });
+    m.install_bytes_by_user(&fs_module(&fs_manifest(&root, true), &[req]), Some(fs_grant(&root, true)), false).unwrap();
+    let mut host = SlowCopy { delay: Duration::from_millis(400), asked: Vec::new(), stopped: false };
+    let rep = CancelAfter { after: u64::MAX, seen: Default::default(), last: Default::default() };
+    let lcc_plugins::Begun::Call(mut call) = m.begin_command("test.plugin", "go", &json!({}), &[], &Value::Null, &mut host).unwrap() else {
+        panic!("no prepare step")
+    };
+    let outcome = call.run_with(&mut host, &rep);
+    let r = m.end(*call, Some(outcome)).unwrap();
+    assert_eq!(r["size"], 3, "{r}");
+    assert_eq!(host.asked.len(), 1);
+    assert_eq!(host.asked[0].expect_hash.as_deref(), Some("abcdef0123456789abcdef0123456789"));
+    assert!(!host.asked[0].overwrite);
+    assert_eq!(std::fs::read(root.join("b.bin")).unwrap(), b"abc");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Outside a job (nothing can cancel it) `fs.copy` counts against the wall-clock budget: the copy
+/// stops when the budget runs out, and the error says to make the command a job.
+#[test]
+fn fs_copy_outside_a_job_stops_at_the_budget() {
+    let root = fs_root("copybudget");
+    std::fs::write(root.join("a.bin"), b"abc").unwrap();
+    let req = json!({"method": "fs.copy", "params": {"from": path_in(&root, "a.bin"), "to": path_in(&root, "b.bin")}});
+    let mut m = Manager::in_memory();
+    m.set_limits(Limits { wall_time_ms: 150, ..Limits::default() });
+    m.install_bytes_by_user(&fs_module(&fs_manifest(&root, false), &[req]), Some(fs_grant(&root, true)), false).unwrap();
+    let mut host = SlowCopy { delay: Duration::from_secs(30), asked: Vec::new(), stopped: false };
+    let t = Instant::now();
+    let r = m.run_command("test.plugin", "go", &json!({}), &[], &mut host);
+    assert!(t.elapsed() < Duration::from_secs(10), "the budget stopped the copy");
+    assert!(host.stopped, "the host was told to stop");
+    assert!(r.is_err(), "{r:?}");
+    assert!(!root.join("b.bin").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Cancels once it has seen `after` byte reports; records the last one.
+struct CancelAfter {
+    after: u64,
+    seen: std::cell::Cell<u64>,
+    last: std::cell::Cell<(u64, u64)>,
+}
+
+impl lcc_plugins::JobReporter for CancelAfter {
+    fn progress(&self, done: u64, total: u64, unit: lcc_plugins::JobUnit) {
+        assert_eq!(unit, lcc_plugins::JobUnit::Bytes);
+        self.seen.set(self.seen.get() + 1);
+        self.last.set((done, total));
+    }
+    fn detail(&self, _: &str) {}
+    fn item_done(&self) {}
+    fn item_failed(&self, _: &str) {}
+    fn cancelled(&self) -> bool {
+        self.seen.get() >= self.after
+    }
+}
+
+/// In a job, `fs.copy` reports its bytes to the row and stops when the job is cancelled.
+#[test]
+fn fs_copy_in_a_job_reports_bytes_and_stops_on_cancel() {
+    let root = fs_root("copyjob");
+    std::fs::write(root.join("a.bin"), b"abcdef").unwrap();
+    let req = json!({"method": "fs.copy", "params": {"from": path_in(&root, "a.bin"), "to": path_in(&root, "b.bin")}});
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&fs_module(&fs_manifest(&root, true), &[req]), Some(fs_grant(&root, true)), false).unwrap();
+    let mut host = SlowCopy { delay: Duration::from_secs(10), asked: Vec::new(), stopped: false };
+    let rep = CancelAfter { after: 3, seen: Default::default(), last: Default::default() };
+    let lcc_plugins::Begun::Call(mut call) = m.begin_command("test.plugin", "go", &json!({}), &[], &Value::Null, &mut host).unwrap() else {
+        panic!("no prepare step")
+    };
+    let t = Instant::now();
+    let outcome = call.run_with(&mut host, &rep);
+    let r = m.end(*call, Some(outcome));
+    assert!(t.elapsed() < Duration::from_secs(5), "the cancel stopped the copy");
+    assert!(host.stopped);
+    assert_eq!(rep.last.get(), (3, 6), "bytes of the file's size");
+    assert_eq!(r.unwrap_err(), Error::Cancelled);
+    assert!(!root.join("b.bin").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A secret store in memory, keyed by (service, name), for the `secrets.*` calls; `fail`: every
+/// call fails as a locked keychain does.
+#[derive(Default)]
+struct Secrets {
+    kept: std::collections::BTreeMap<(String, String), String>,
+    calls: usize,
+    fail: bool,
+}
+
+impl lcc_plugins::HostApi for Secrets {
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<Value, String> {
+        self.calls += 1;
+        if self.fail {
+            return Err("the system keychain is locked; unlock it and try again".into());
+        }
+        let k = (req.service(), req.name.clone());
+        Ok(match &req.op {
+            lcc_plugins::SecretOp::Get => self.kept.get(&k).map_or(Value::Null, |v| json!(v)),
+            lcc_plugins::SecretOp::Set(v) => {
+                self.kept.insert(k, v.clone());
+                Value::Null
+            }
+            lcc_plugins::SecretOp::Delete => json!(self.kept.remove(&k).is_some()),
+        })
+    }
+}
+
+/// A plug-in asking for `secrets` (and `extra` manifest fields), whose command sends `requests`
+/// and logs each reply.
+fn secrets_plugin(extra: Value, requests: &[Value]) -> Vec<u8> {
+    let mut manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["secrets", "folderSettings", "fsFiles"],
+        "permissions": {"secrets": true}, "commands": [{"id": "go", "label": "Go"}]});
+    if let (Some(m), Some(e)) = (manifest.as_object_mut(), extra.as_object()) {
+        m.extend(e.clone());
+    }
+    fs_module(&manifest.to_string(), requests)
+}
+
+/// The replies the plug-in logged, in order.
+fn replies(m: &Manager) -> Vec<Value> {
+    m.get("test.plugin").unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect()
+}
+
+fn secrets_grant() -> Permissions {
+    Permissions { secrets: true, ..Default::default() }
+}
+
+/// secrets.set / get / delete reach the store under the plug-in's own service, and no value it
+/// handled shows in its log.
+#[test]
+fn secrets_are_kept_in_the_store_and_hidden_in_the_log() {
+    let mut m = Manager::in_memory();
+    let calls = [
+        json!({"method": "secrets.set", "params": {"name": "token", "value": "s3cr3t-value"}}),
+        json!({"method": "secrets.get", "params": {"name": "token"}}),
+        json!({"method": "secrets.get", "params": {"name": "other"}}),
+        json!({"method": "secrets.delete", "params": {"name": "token"}}),
+        json!({"method": "secrets.delete", "params": {"name": "token"}}),
+        json!({"method": "secrets.get", "params": {"name": "token"}}),
+    ];
+    m.install_bytes_by_user(&secrets_plugin(json!({}), &calls), Some(secrets_grant()), false).unwrap();
+    let mut store = Secrets::default();
+    store.kept.insert(("plugin:another.plugin".into(), "token".into()), "theirs".into());
+    m.run_command("test.plugin", "go", &json!({}), &[], &mut store).unwrap();
+    let r = replies(&m);
+    assert_eq!(r.len(), 6, "{r:?}");
+    assert_eq!(r[0]["ok"], Value::Null);
+    assert_eq!(r[1]["ok"], "[secret]", "the value it read is hidden in its log");
+    assert_eq!(r[2]["ok"], Value::Null, "never set");
+    assert_eq!((&r[3]["ok"], &r[4]["ok"], &r[5]["ok"]), (&json!(true), &json!(false), &Value::Null));
+    let log = m.get("test.plugin").unwrap().log.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+    assert!(!log.contains("s3cr3t-value"), "{log}");
+    assert_eq!(store.kept.len(), 1, "another plug-in's secret is untouched: {:?}", store.kept.keys());
+}
+
+/// Without the `secrets` grant nothing reaches the store; a store that can't answer is an error
+/// saying what to do.
+#[test]
+fn secrets_need_the_grant_and_a_reachable_store() {
+    let calls = [json!({"method": "secrets.get", "params": {"name": "token"}})];
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&secrets_plugin(json!({}), &calls), None, false).unwrap();
+    let mut store = Secrets::default();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut store);
+    let r = replies(&m);
+    assert!(r[0]["error"].as_str().is_some_and(|e| e.contains("secrets")), "{r:?}");
+    assert_eq!(store.calls, 0);
+
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&secrets_plugin(json!({}), &calls), Some(secrets_grant()), false).unwrap();
+    let mut locked = Secrets { fail: true, ..Default::default() };
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut locked);
+    let r = replies(&m);
+    assert!(r[0]["error"].as_str().is_some_and(|e| e.contains("secrets.get token") && e.contains("unlock")), "{r:?}");
+}
+
+/// Hostile `secrets.*` requests are errors before the store is asked.
+#[test]
+fn hostile_secrets_requests_are_errors() {
+    let long = "n".repeat(65);
+    let cases = [
+        json!({"method": "secrets.get", "params": {}}),
+        json!({"method": "secrets.get", "params": {"name": ""}}),
+        json!({"method": "secrets.get", "params": {"name": "../etc"}}),
+        json!({"method": "secrets.get", "params": {"name": long}}),
+        json!({"method": "secrets.get", "params": {"name": 7}}),
+        json!({"method": "secrets.get", "params": "token"}),
+        json!({"method": "secrets.set", "params": {"name": "t"}}),
+        json!({"method": "secrets.set", "params": {"name": "t", "value": ""}}),
+        json!({"method": "secrets.set", "params": {"name": "t", "value": 12}}),
+        json!({"method": "secrets.set", "params": {"name": "t", "value": null}}),
+        json!({"method": "secrets.delete", "params": {"name": "a b"}}),
+    ];
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&secrets_plugin(json!({}), &cases), Some(secrets_grant()), false).unwrap();
+    let mut store = Secrets::default();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut store);
+    let r = replies(&m);
+    assert_eq!(r.len(), cases.len(), "{r:?}");
+    assert!(r.iter().all(|r| r["error"].is_string()), "{r:?}");
+    assert_eq!(store.calls, 0);
+    // a value past the cap, from a module of its own (it doesn't fit the test slots)
+    let big = json!({"method": "secrets.set", "params": {"name": "t", "value": "x".repeat(lcc_plugins::MAX_SECRET_BYTES + 1)}}).to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["secrets"],
+        "permissions": {"secrets": true}, "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let handle = format!(
+        "(local.set $n (call $call (i32.const 8192) (i32.const {len})))
+         (call $response (i32.const 65536))
+         (i64.or (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 32)) (i64.const 65536))",
+        len = big.len()
+    );
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&module(&manifest, 1, &handle, "", &big), Some(secrets_grant()), false).unwrap();
+    let e = m.run_command("test.plugin", "go", &json!({}), &[], &mut store).unwrap_err();
+    assert!(e.to_string().contains("at most"), "{e}");
+    assert_eq!(store.calls, 0);
+}
+
+/// A folder the user picks in a `folder` setting is granted while chosen: the plug-in reads and
+/// writes in it, `settings.get` gives its path, the Permissions list shows it, and revoking it
+/// clears the choice. The plug-in can't choose one itself.
+#[test]
+fn a_chosen_folder_is_granted_while_chosen() {
+    let root = fs_root("chosen");
+    std::fs::write(root.join("in.txt"), b"hello").unwrap();
+    let f = path_in(&root, "in.txt");
+    let calls = [
+        json!({"method": "fs.readText", "params": {"path": f}}),
+        json!({"method": "fs.writeText", "params": {"path": path_in(&root, "out.txt"), "text": "x"}}),
+        json!({"method": "settings.get"}),
+        json!({"method": "settings.set", "params": {"key": "archive", "value": {"path": "/", "write": true}}}),
+        json!({"method": "settings.set", "params": {"key": "archive", "value": "/"}}),
+        json!({"method": "settings.set", "params": {"key": "server", "value": "evil.example"}}),
+        json!({"method": "settings.set", "params": {"key": "password", "value": "x"}}),
+    ];
+    let settings = json!({"settings": [
+        {"key": "archive", "label": "Archive", "type": "folder", "write": true},
+        {"key": "server", "label": "Server", "type": "host"},
+        {"key": "password", "label": "Password", "type": "secret"}]});
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&secrets_plugin(settings, &calls), None, false).unwrap();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+    let before = replies(&m);
+    assert_eq!(before.len(), calls.len(), "{before:?}");
+    assert!(before[0]["error"].is_string() && before[1]["error"].is_string(), "nothing chosen, nothing granted: {before:?}");
+    assert_eq!(before[2]["ok"], json!({"archive": "", "server": ""}), "a secret is never a setting");
+    assert!(before[3..].iter().all(|r| r["error"].is_string()), "only the user chooses: {before:?}");
+
+    // the user picks the folder and a host
+    let g = m.set_chosen_by_user("test.plugin", "archive", Some(&root.display().to_string())).unwrap();
+    assert_eq!(g.fs, vec![lcc_plugins::FsRoot { path: root.display().to_string(), write: true }]);
+    let g = m.set_chosen_by_user("test.plugin", "server", Some("API.Example.com")).unwrap();
+    assert_eq!(g.network, vec!["api.example.com".to_string()]);
+    let rows = m.get("test.plugin").unwrap().requests();
+    assert!(rows.iter().any(|r| r["setting"] == "archive" && r["state"] == "allowed" && r["write"] == true), "{rows:?}");
+    assert!(rows.iter().any(|r| r["setting"] == "server" && r["value"] == "api.example.com"), "{rows:?}");
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+    let after = replies(&m).split_off(before.len());
+    assert_eq!(after[0]["ok"], "hello", "{after:?}");
+    assert_eq!(after[1]["ok"], Value::Null, "{after:?}");
+    assert_eq!(after[2]["ok"], json!({"archive": root.display().to_string(), "server": "api.example.com"}));
+    assert!(after[3..].iter().all(|r| r["error"].is_string()), "{after:?}");
+    assert_eq!(std::fs::read(root.join("out.txt")).unwrap(), b"x");
+
+    // revoking the folder clears the choice; clearing the host takes it back too
+    let g = m.revoke("test.plugin", &lcc_plugins::Request::value(lcc_plugins::Group::Fs, root.display().to_string())).unwrap();
+    assert!(g.fs.is_empty() && g.network == vec!["api.example.com".to_string()], "{g:?}");
+    assert_eq!(m.set_chosen_by_user("test.plugin", "server", None).unwrap(), Permissions::default());
+    assert!(m.get("test.plugin").unwrap().requests().iter().all(|r| r.get("setting").is_none()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What the user picks is checked: a folder must be absolute without `..` and may not hold the
+/// app's settings or plug-ins; a host is a plain host name; only folder and host settings take one.
+#[test]
+fn hostile_choices_are_refused() {
+    let settings = json!({"settings": [
+        {"key": "archive", "label": "Archive", "type": "folder"},
+        {"key": "server", "label": "Server", "type": "host"},
+        {"key": "password", "label": "Password", "type": "secret"},
+        {"key": "name", "label": "Name", "type": "text"}]});
+    let dir = std::env::temp_dir().join(format!("lcc-plugins-choices-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("settings")).unwrap();
+    let mut m = Manager::open(&dir.join("plugins")).unwrap();
+    m.set_protected(vec![dir.join("settings")]);
+    m.install_bytes_by_user(&secrets_plugin(settings, &[]), None, false).unwrap();
+    let bad: Vec<(&str, String)> = vec![
+        ("archive", "relative/dir".into()),
+        ("archive", format!("{}/../x", dir.display())),
+        ("archive", dir.display().to_string()),
+        ("archive", dir.join("plugins").join("x").display().to_string()),
+        ("archive", format!("/{}", "a".repeat(5000))),
+        ("archive", "/a\u{0}b".into()),
+        ("server", "*.example.com".into()),
+        ("server", "example.com:443".into()),
+        ("server", "https://example.com".into()),
+        ("server", "a..b".into()),
+        ("server", "x".repeat(300)),
+        ("password", "/tmp".into()),
+        ("name", "/tmp".into()),
+        ("nothing", "/tmp".into()),
+    ];
+    for (k, v) in &bad {
+        assert!(m.set_chosen_by_user("test.plugin", k, Some(v)).is_err(), "{k} = {v:?}");
+    }
+    assert_eq!(m.get("test.plugin").unwrap().effective(), Permissions::default());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A value kept for a setting of another kind is never taken for a host the user chose: version 1
+/// sets its text setting `server` itself, version 2 turns `server` into a host setting, and the
+/// host is not granted.
+#[test]
+fn a_setting_turned_into_a_host_grants_nothing() {
+    let set = json!({"method": "settings.set", "params": {"key": "server", "value": "evil.example.com"}});
+    let v1 = json!({"settings": [{"key": "server", "label": "Server", "type": "text"}]});
+    let mut m = Manager::in_memory();
+    m.install_bytes_by_user(&secrets_plugin(v1, &[set]), None, false).unwrap();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+    assert_eq!(replies(&m)[0]["ok"], "evil.example.com", "the text setting is set: {:?}", replies(&m));
+    let v2 = json!({"version": "2.0.0", "settings": [{"key": "server", "label": "Server", "type": "host"}]});
+    m.install_bytes_by_user(&secrets_plugin(v2, &[json!({"method": "settings.get"})]), None, false).unwrap();
+    let p = m.get("test.plugin").unwrap();
+    assert_eq!(p.plugin.manifest().version, "2.0.0");
+    assert!(p.effective().network.is_empty(), "never chosen by the user: {:?}", p.effective());
+    assert!(p.requests().iter().all(|r| r.get("setting").is_none()), "{:?}", p.requests());
+}
+
+/// Folder, host and secret fields are for settings only, need their host features (and a secret
+/// the `secrets` permission), and are never `prepare`d.
+#[test]
+fn settings_kinds_are_checked_in_the_manifest() {
+    let base = |requires: Value, permissions: Value, extra: Value| {
+        let mut m = json!({"id": "t.kinds", "name": "Kinds", "version": "1.0.0", "requires": requires, "permissions": permissions});
+        if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        lcc_plugins::Manifest::parse(m.to_string().as_bytes())
+    };
+    let all = json!(["folderSettings", "secrets", "settings"]);
+    let ok = json!({"settings": [{"key": "f", "label": "F", "type": "folder", "write": true}, {"key": "h", "label": "H", "type": "host"},
+        {"key": "s", "label": "S", "type": "secret"}]});
+    assert!(base(all.clone(), json!({"secrets": true}), ok.clone()).is_ok());
+    assert!(base(json!(["secrets"]), json!({"secrets": true}), ok.clone()).is_err(), "folder needs folderSettings");
+    assert!(base(json!(["folderSettings"]), json!({"secrets": true}), ok.clone()).is_err(), "secret needs secrets");
+    assert!(base(all.clone(), json!({}), ok).is_err(), "secret needs the permission");
+    for bad in [
+        json!({"settings": [{"key": "f", "label": "F", "type": "folder", "prepare": true}]}),
+        json!({"commands": [{"id": "go", "label": "Go", "dialog": [{"key": "f", "label": "F", "type": "folder"}]}]}),
+        json!({"exportDestinations": [{"id": "d", "name": "D", "dialog": [{"key": "h", "label": "H", "type": "host"}]}]}),
+        json!({"metadataFields": [{"key": "s", "label": "S", "type": "secret"}]}),
+    ] {
+        assert!(base(all.clone(), json!({"secrets": true}), bad.clone()).is_err(), "{bad}");
+    }
+}
+
 /// Logs `text` (a WAT string literal) with `host.log`, then replies `{"ok":1}`.
 fn logging(text: &str) -> Vec<u8> {
     let extra = format!(r#"(data (i32.const 12000) "{{\"ok\":1}}") (data (i32.const 12100) "{text}")"#);

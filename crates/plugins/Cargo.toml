@@ -25,6 +25,8 @@ wasmi = { version = "2.0.0", default-features = false, features = ["std", "valid
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-net = { workspace = true }
+# `fs.freeSpace`: the free space on a drive.
+lcc-sysmem = { workspace = true }
 
 [dev-dependencies]
 # WebAssembly text -> binary for the hostile-module fixtures (Apache-2.0 WITH LLVM-exception).

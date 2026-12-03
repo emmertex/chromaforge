@@ -1,6 +1,6 @@
 # Roadmap
 
-*Last updated 2026-11-30 (version 0.8.2). Revision history: [Log](#log).*
+*Last updated 2026-12-01 (version 0.8.2). Revision history: [Log](#log).*
 
 Milestones toward full Adobe Lightroom Classic parity, with the Classic shell and output modules (Map, Book, Slideshow,
 Print, Web, publish) and Immich integration as Chromaforge's own focus on top of the upstream engine. Estimates are for
@@ -236,6 +236,9 @@ history/snapshots remain source data, and smart collections import current membe
 database is read-only; the app owns subsequent edits. See `docs/lightroom-catalog-import.md`.
 
 ## Log
+- 2026-12-01: plug-ins work with files of any size (`fsFiles`, a verified host-side copy) and take folders, hosts and
+  secrets the user chooses in their settings (`folderSettings`, `secrets`; #1772, gap 19 narrows; LRC-SHELL-PLUGINS stays
+  🟡, the numbers are unchanged).
 - 2026-11-30: FITS, the format of astrophotography cameras and software, decodes (#1604; beyond the Lightroom target: no
   row moves, the numbers are unchanged).
 - 2026-11-25: adaptive presets (plan 7.8; LR-PRE-ADAPTIVE, LR-MASK-ADAPTIVE): 90.6% of 630 rows, P2 81.2%.

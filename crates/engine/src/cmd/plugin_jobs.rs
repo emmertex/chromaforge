@@ -154,6 +154,13 @@ impl HostApi for JobHost {
     fn start_program(&mut self, _: StartRequest) -> Result<(), String> {
         Err("program.start is not available in a job".into())
     }
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        self.0.copy_file(req, tick)
+    }
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<Value, String> {
+        self.reachable()?;
+        self.0.ask_within(Relayed::Secret(req.clone()), &Value::Null, ANSWER_WAIT)
+    }
 }
 
 /// The result of a job run with `wait`, with what became of its held writes (`held`, if it held

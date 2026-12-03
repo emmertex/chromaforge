@@ -474,16 +474,90 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
 /// call first tells the job which volume it is on, and the flush counts as
 /// [`crate::memory::flushing`].
 pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lcc_preview::Hash128>) -> io::Result<()> {
+    copy_verified_watched(src, dst, expect, None)
+}
+
+/// Someone watching a copy ([`copy_verified_watched`]) from another thread: the bytes read so far,
+/// and a flag that stops it.
+#[derive(Clone, Default)]
+pub(crate) struct CopyWatch {
+    pub(crate) bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The source of a watched copy: counts what it reads into [`CopyWatch::bytes`], and fails
+/// ("cancelled") once [`CopyWatch::cancel`] is set.
+struct Watched<'a, R> {
+    inner: R,
+    watch: &'a CopyWatch,
+}
+
+impl<R: Read> Read for Watched<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if self.watch.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        self.watch.bytes.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// [`copy_verified`], reporting to `watch` when given (and stopped by it: the partial copy is
+/// removed, as on any failure).
+pub(crate) fn copy_verified_watched(src: &Path, dst: &Path, expect: Option<lcc_preview::Hash128>, watch: Option<&CopyWatch>) -> io::Result<()> {
+    copy_verified_from(Source::Path(src), dst, &|_| Ok(()), expect, watch).map(|_| ())
+}
+
+/// [`copy_verified_watched`] from a source already open (a plug-in's `fs.copy` opens it checked,
+/// so a link swapped in for its path afterwards is never followed): the copy is verified against
+/// that open file, never the path. `check_dst` runs on the new file `dst` before anything is
+/// written to it (a folder swapped for a link: refused, the file it made removed). → the bytes
+/// copied.
+pub(crate) fn copy_verified_open(
+    src: &File,
+    dst: &Path,
+    check_dst: &dyn Fn(&Path) -> io::Result<()>,
+    expect: Option<lcc_preview::Hash128>,
+    watch: Option<&CopyWatch>,
+) -> io::Result<u64> {
+    copy_verified_from(Source::File(src), dst, check_dst, expect, watch)
+}
+
+/// Where [`copy_verified_from`] reads.
+enum Source<'a> {
+    Path(&'a Path),
+    File(&'a File),
+}
+
+fn copy_verified_from(
+    src: Source<'_>,
+    dst: &Path,
+    check_dst: &dyn Fn(&Path) -> io::Result<()>,
+    expect: Option<lcc_preview::Hash128>,
+    watch: Option<&CopyWatch>,
+) -> io::Result<u64> {
     on(Side::Dest);
     let mut out = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let r = (|| {
+        check_dst(dst)?;
         on(Side::Source);
-        let mut inp = File::open(src)?;
+        let unwatched = CopyWatch::default();
+        let file = match src {
+            Source::Path(p) => File::open(p)?,
+            Source::File(f) => {
+                let mut f = f.try_clone()?;
+                io::Seek::rewind(&mut f)?;
+                f
+            }
+        };
+        let mut inp = Watched { inner: file, watch: watch.unwrap_or(&unwatched) };
         if injected(Fault::FailWrite) {
             out.write_all(b"partial")?;
             return Err(io::Error::other("write failed (injected)"));
         }
-        copy_in_chunks(&mut inp, &mut out)?;
+        let n = copy_in_chunks(&mut inp, &mut out)?;
         #[cfg(test)]
         if injected(Fault::Slow) {
             COPY_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(std::thread::current().id());
@@ -502,17 +576,29 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lcc_preview::
             lcc_catalog::safe_file::sync_file(&out, false)
         })?;
         on(Side::Source);
-        if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
+        let modified = match src {
+            Source::Path(p) => fs::metadata(p).and_then(|m| m.modified()),
+            Source::File(f) => f.metadata().and_then(|m| m.modified()),
+        };
+        if let Ok(m) = modified {
             on(Side::Dest);
             let _ = out.set_modified(m);
         }
-        match expect {
-            Some(h) if hash_file(dst)? != h => {
+        let same = match (expect, src) {
+            (Some(h), _) => hash_file(dst)? == h,
+            (None, Source::Path(p)) => same_bytes(p, dst)?,
+            (None, Source::File(f)) => {
+                let mut f = f.try_clone()?;
+                io::Seek::rewind(&mut f)?;
+                same_content(f, dst)?
+            }
+        };
+        match (same, expect) {
+            (true, _) => Ok(n),
+            (false, Some(_)) => {
                 Err(io::Error::other("the copy differs from the original as it was read for the import (a bad copy, or the file changed meanwhile)"))
             }
-            Some(_) => Ok(()),
-            None if !same_bytes(src, dst)? => Err(io::Error::other("the copy differs from the original")),
-            None => Ok(()),
+            (false, None) => Err(io::Error::other("the copy differs from the original")),
         }
     })();
     drop(out);
@@ -577,7 +663,12 @@ pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     on(Side::Source);
-    let fa = File::open(a)?;
+    same_content(File::open(a)?, b)
+}
+
+/// Does the rest of open file `fa` (on a copy's source) hold the same bytes as file `b` (on its
+/// destination)?
+fn same_content(fa: File, b: &Path) -> io::Result<bool> {
     on(Side::Dest);
     let fb = File::open(b)?;
     let (mut fa, mut fb) = (crate::bounded_read::counting(fa), crate::bounded_read::counting_as(ByteKind::ReadBack, fb));

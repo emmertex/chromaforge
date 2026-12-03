@@ -63,6 +63,9 @@ pub struct Installed {
     /// uninstalled), shared with a call running off the lock, so a job's next `{continue}` call
     /// gets a revoke, a disable or a removal made while it runs.
     live: Arc<Mutex<Permissions>>,
+    /// Secret values its calls read or kept (`secrets.get` / `secrets.set`) or the user typed in
+    /// its Settings this session, kept in memory only: its log hides them ([`crate::redact`]).
+    seen_secrets: Arc<Mutex<Vec<String>>>,
     /// Its module file (`None` without a folder): `<id>.wasm`, or the file it was copied in as.
     path: Option<PathBuf>,
     /// The author key pinned for it.
@@ -158,9 +161,22 @@ impl Installed {
         self.path.as_deref()
     }
 
-    /// The capabilities calls actually get.
+    /// What the user chose in its `folder` and `host` settings ([`SettingsStore::chosen`]).
+    pub fn chosen(&self) -> Permissions {
+        self.settings().chosen(&self.plugin.manifest().settings)
+    }
+
+    /// Its manifest's request, with the folders and hosts the user chose in its settings.
+    pub fn requested(&self) -> Permissions {
+        self.plugin.manifest().permissions.with_chosen(&self.chosen())
+    }
+
+    /// The capabilities calls actually get: the grant within the manifest's request, plus what
+    /// the user chose in its settings, less the folders no one may grant.
     pub fn effective(&self) -> Permissions {
-        self.grant.intersect(&self.plugin.manifest().permissions).without_refused(|p| self.refused.iter().any(|(r, _)| r == p))
+        let chosen = self.chosen();
+        let requested = self.plugin.manifest().permissions.with_chosen(&chosen);
+        self.grant.with_chosen(&chosen).intersect(&requested).without_refused(|p| self.refused.iter().any(|(r, _)| r == p))
     }
 
     /// Where `r` stands: allowed, denied (on a date), refused (a folder that can't be granted)
@@ -202,7 +218,35 @@ impl Installed {
                 }
                 v
             })
+            .chain(self.chosen_requests())
             .collect()
+    }
+
+    /// The folders and hosts chosen in its settings, as `plugin.list` → `requests` lists them:
+    /// `{group, value, write?, setting: the setting's key, state: allowed | refused, reason?}`.
+    fn chosen_requests(&self) -> Vec<Value> {
+        let s = self.settings();
+        let mut out = Vec::new();
+        for f in &self.plugin.manifest().settings {
+            let Some(v) = s.stored(&f.key).and_then(|v| f.coerce(&v).ok()) else { continue };
+            let mut row = match f.kind {
+                crate::FieldKind::Folder { .. } => {
+                    json!({"group": crate::Group::Fs, "value": v["path"], "write": v["write"].as_bool() == Some(true)})
+                }
+                crate::FieldKind::Host => json!({"group": crate::Group::Network, "value": v["host"]}),
+                _ => continue,
+            };
+            row["setting"] = json!(f.key);
+            match self.refused.iter().find(|(p, _)| f.kind != crate::FieldKind::Host && Some(p.as_str()) == row["value"].as_str()) {
+                Some((_, why)) => {
+                    row["state"] = json!("refused");
+                    row["reason"] = json!(why);
+                }
+                None => row["state"] = json!("allowed"),
+            }
+            out.push(row);
+        }
+        out
     }
 
     /// Hands [`Installed::effective`] (nothing while disabled) to calls running now: their next
@@ -460,8 +504,12 @@ pub struct PendingCall {
     settings: Arc<Mutex<SettingsStore>>,
     /// [`Installed::data_gone`] of the install this call began on.
     data_gone: Arc<AtomicBool>,
+    /// [`Installed::seen_secrets`]: what its log hides.
+    seen_secrets: Arc<Mutex<Vec<String>>>,
     request: Value,
     lent: Vec<PathBuf>,
+    /// Files lent for reading only (the file a `beforeImport` hook is asked about).
+    lent_read: Vec<PathBuf>,
     /// Folders lent for reading (a program run's folder in `program.end`).
     lent_dirs: Vec<PathBuf>,
     /// Where `program.start` makes run folders (`None`: [`crate::programs::runs_root`]).
@@ -580,13 +628,17 @@ impl PendingCall {
         let manifest = plugin.manifest();
         // never more than this module's own manifest asks for: after an update the cell holds the
         // new version's grant, while a job still runs the old code
-        let perms = self.perms.lock().unwrap_or_else(PoisonError::into_inner).intersect(&manifest.permissions);
+        // the folders and hosts chosen in its settings as they are now (a choice cleared while a
+        // job runs is gone for its next call)
+        let chosen = self.settings.lock().unwrap_or_else(PoisonError::into_inner).chosen(&manifest.settings);
+        let perms = self.perms.lock().unwrap_or_else(PoisonError::into_inner).intersect(&manifest.permissions.with_chosen(&chosen));
         let mut ctx = CallContext {
             plugin: &self.id,
             plugin_name: &manifest.name,
             requested: &manifest.permissions,
             perms: &perms,
             lent: &self.lent,
+            lent_read: &self.lent_read,
             lent_dirs: &self.lent_dirs,
             runs_root: self.runs_root.as_deref(),
             host,
@@ -600,12 +652,36 @@ impl PendingCall {
             denied: &self.denied,
             asking: self.asking,
             needs: &mut self.needs,
+            writes: Vec::new(),
+            next_write: 1,
+            paused: std::time::Duration::ZERO,
+            deadline: None,
+            seen_secrets: &self.seen_secrets,
         };
         let mut outcome = plugin.invoke(&self.request, &mut ctx);
         // what the host did on the plug-in's behalf that the user should see in its log
         let notes = std::mem::take(&mut ctx.notes);
+        drop(ctx);
         outcome.logs.extend(notes.into_iter().map(LogLine::host));
+        // no secret it handled reaches its log, or the error shown for the call
+        let seen = self.seen_secrets.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if !seen.is_empty() {
+            for line in &mut outcome.logs {
+                line.text = crate::redact(&line.text, &seen);
+            }
+            if let Err(Error::Failed(e)) = &mut outcome.value {
+                *e = crate::redact(e, &seen);
+            }
+        }
         outcome
+    }
+}
+
+/// Why setting `f` (a folder, host or secret field) can't be set by a command or the plug-in.
+pub(crate) fn user_only(f: &Field) -> &'static str {
+    match f.kind {
+        crate::FieldKind::Secret => "a secret: the user types it on the plug-in's Settings page, and the plug-in keeps one with secrets.set",
+        _ => "chosen by the user on the plug-in's Settings page (File ▸ Plug-ins ▸ Plug-in Manager…): what is chosen there is granted to the plug-in",
     }
 }
 
@@ -814,24 +890,25 @@ impl Manager {
             let (settings, damaged) = m.open_settings(&id);
             log.extend(damaged.into_iter().map(LogLine::host));
             let live = Arc::new(Mutex::new(Permissions::default()));
-            let refused = m.refused_roots(&p.manifest().permissions);
-            let installed = Installed {
+            let mut installed = Installed {
                 plugin: Arc::new(p),
                 enabled,
                 grant,
                 denied,
-                refused,
+                refused: Vec::new(),
                 log,
                 store: None,
                 settings,
                 busy: None,
                 live,
+                seen_secrets: Arc::default(),
                 path: Some(f),
                 pin,
                 check_updates,
                 last_check,
                 data_gone: Arc::new(AtomicBool::new(false)),
             };
+            installed.refused = m.refused_roots(&installed.requested());
             installed.share_effective();
             if let Some((version, ..)) = read_previous(dir, &id) {
                 m.previous.insert(id.clone(), version);
@@ -1179,6 +1256,7 @@ impl Manager {
         log.extend(kept_error.into_iter().map(LogLine::host));
         // a call still running keeps the cell, and gets the new version's grant on its next call
         let live = old.as_ref().map_or_else(|| Arc::new(Mutex::new(Permissions::default())), |i| i.live.clone());
+        let seen_secrets = old.as_ref().map(|i| i.seen_secrets.clone()).unwrap_or_default();
         let settings = match old.map(|i| i.settings) {
             Some(s) => s,
             None => {
@@ -1196,24 +1274,25 @@ impl Manager {
         if let Err(e) = pruned {
             log.push_back(LogLine::host(format!("settings: {e}")));
         }
-        let refused = self.refused_roots(&plugin.manifest().permissions);
-        let installed = Installed {
+        let mut installed = Installed {
             plugin: Arc::new(plugin),
             enabled: true,
             grant,
             denied,
-            refused,
+            refused: Vec::new(),
             log,
             store: None,
             settings,
             busy: None,
             live,
+            seen_secrets,
             path,
             pin,
             check_updates,
             last_check,
             data_gone: Arc::new(AtomicBool::new(false)),
         };
+        installed.refused = self.refused_roots(&installed.requested());
         installed.share_effective();
         self.plugins.insert(id.clone(), installed);
         self.save()?;
@@ -1661,6 +1740,17 @@ impl Manager {
     /// commands. What is revoked counts as never asked: the plug-in may ask again.
     pub fn revoke(&mut self, id: &str, r: &Request) -> Result<Permissions> {
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        // a folder or host chosen in its settings goes with the choice
+        if matches!(r.group, crate::Group::Fs | crate::Group::Network) {
+            let mut s = p.settings();
+            let keys = s.chosen_keys(&p.plugin.manifest().settings, r.group, r.value.as_deref());
+            for k in &keys {
+                s.set(k, None)?;
+            }
+            if !keys.is_empty() {
+                s.save()?;
+            }
+        }
         p.grant = p.grant.without(r);
         p.share_effective();
         p.push_log(format!("revoked {r}"));
@@ -1675,13 +1765,78 @@ impl Manager {
     pub fn set_protected(&mut self, folders: Vec<PathBuf>) {
         self.protected = folders;
         let refused: Vec<(String, Vec<(String, String)>)> =
-            self.plugins.iter().map(|(id, p)| (id.clone(), self.refused_roots(&p.plugin.manifest().permissions))).collect();
+            self.plugins.iter().map(|(id, p)| (id.clone(), self.refused_roots(&p.requested()))).collect();
         for (id, r) in refused {
             if let Some(p) = self.plugins.get_mut(&id) {
                 p.refused = r;
                 p.share_effective();
             }
         }
+    }
+
+    /// The user picks `value` for plug-in `id`'s `folder` or `host` setting `key` (`None` or `""`:
+    /// none, taking back what the old choice granted). A folder must be an absolute path without
+    /// `..` that may be granted ([`refused_root`]); it is kept with the `write` its field asks for.
+    /// Never reachable from a command: a chosen folder or host is granted to the plug-in.
+    /// Returns what calls get now.
+    pub fn set_chosen_by_user(&mut self, id: &str, key: &str, value: Option<&str>) -> Result<Permissions> {
+        let mut protected = self.protected.clone();
+        protected.extend(self.dir.clone());
+        let dir = self.dir.clone();
+        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let f = p.plugin.manifest().setting(key).ok_or_else(|| Error::Params(format!("plug-in {id} has no setting {key:?}")))?;
+        let value = value.map(str::trim).filter(|v| !v.is_empty());
+        let (stored, line) = match (&f.kind, value) {
+            (crate::FieldKind::Folder { .. } | crate::FieldKind::Host, None) => (None, format!("setting {key}: choice cleared")),
+            (crate::FieldKind::Folder { write }, Some(v)) => {
+                let path = crate::manifest::folder_setting(v)
+                    .ok_or_else(|| Error::Params(format!("{v}: a folder must be an absolute path without `..`")))?;
+                if let Some(why) = refused_root(&path, &protected, dir.as_deref()) {
+                    return Err(Error::Params(format!("{path} can't be granted: {why}")));
+                }
+                let what = if *write { "read and write" } else { "read" };
+                (Some(json!({"path": path, "write": *write})), format!("setting {key}: folder {path} chosen ({what})"))
+            }
+            (crate::FieldKind::Host, Some(v)) => {
+                let host = crate::manifest::host_setting(v)
+                    .ok_or_else(|| Error::Params(format!("{v:?} is not a host name (letters, digits, `-` and `.`; no port or wildcard)")))?;
+                (Some(json!({"host": host})), format!("setting {key}: host {host} chosen"))
+            }
+            _ => return Err(Error::Params(format!("setting {key:?} is not a folder or host setting"))),
+        };
+        {
+            let mut s = p.settings();
+            s.set(key, stored)?;
+            s.save()?;
+        }
+        let refused = self.refused_roots(&p.requested());
+        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        p.refused = refused;
+        p.share_effective();
+        p.push_log(line);
+        Ok(p.effective())
+    }
+
+    /// Notes a secret value of plug-in `id` that the user typed in its Settings, so its log hides
+    /// it ([`crate::redact`]).
+    pub fn note_secret(&self, id: &str, value: &str) {
+        if let Some(p) = self.plugins.get(id) {
+            crate::context::remember_secret(&p.seen_secrets, value);
+        }
+    }
+
+    /// Adds `line` to plug-in `id`'s log (what the app did for it: a secret set by the user).
+    pub fn log_line(&mut self, id: &str, line: String) {
+        if let Some(p) = self.plugins.get_mut(id) {
+            p.push_log(line);
+        }
+    }
+
+    /// The keys of plug-in `id`'s `secret` settings.
+    pub fn secret_keys(&self, id: &str) -> Vec<String> {
+        self.plugins.get(id).map_or_else(Vec::new, |p| {
+            p.plugin.manifest().settings.iter().filter(|f| f.kind == crate::FieldKind::Secret).map(|f| f.key.clone()).collect()
+        })
     }
 
     /// The folders `requested` asks for that can't be granted, with why.
@@ -1742,12 +1897,19 @@ impl Manager {
 
     /// [`Manager::begin`] with folders lent to the call for reading.
     pub fn begin_with_dirs(&mut self, id: &str, request: Value, lent: Vec<PathBuf>, lent_dirs: Vec<PathBuf>) -> Result<PendingCall> {
-        self.begin_as(id, request, lent, lent_dirs, None)
+        self.begin_as(id, request, (lent, Vec::new(), lent_dirs), None)
     }
 
-    /// [`Manager::begin_with_dirs`]; `job`: the call is a job with this label (named in the error
+    /// [`Manager::begin`] with files lent to the call for reading only (never rewritten).
+    pub fn begin_reading(&mut self, id: &str, request: Value, read: Vec<PathBuf>) -> Result<PendingCall> {
+        self.begin_as(id, request, (Vec::new(), read, Vec::new()), None)
+    }
+
+    /// [`Manager::begin_with_dirs`]; `lent` is (files lent read/write, files lent for reading,
+    /// folders lent for reading); `job`: the call is a job with this label (named in the error
     /// other calls of the plug-in get while it runs).
-    fn begin_as(&mut self, id: &str, request: Value, lent: Vec<PathBuf>, lent_dirs: Vec<PathBuf>, job: Option<&str>) -> Result<PendingCall> {
+    fn begin_as(&mut self, id: &str, request: Value, lent: (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>), job: Option<&str>) -> Result<PendingCall> {
+        let (lent, lent_read, lent_dirs) = lent;
         let library = self.library.clone();
         let dir = self.dir.clone();
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
@@ -1774,6 +1936,7 @@ impl Manager {
         let store = p.store.take().unwrap_or_default();
         let settings = p.settings.clone();
         let data_gone = p.data_gone.clone();
+        let seen_secrets = p.seen_secrets.clone();
         p.busy = Some(match job {
             Some(label) => format!("its job \"{label}\" is running; wait for it to end, or stop it in the activity stack"),
             None => "an earlier call of it is still running (an export's hooks, or a program's end)".into(),
@@ -1787,8 +1950,10 @@ impl Manager {
             store,
             settings,
             data_gone,
+            seen_secrets,
             request,
             lent,
+            lent_read,
             lent_dirs,
             runs_root: self.runs_root.clone(),
             read_only,
@@ -1883,7 +2048,8 @@ impl Manager {
     pub fn before_import_call(&mut self, path: &str, size: u64, source: &Value) -> Option<Result<PendingCall>> {
         let id = self.with_hook(|m| m.hooks.before_import).into_iter().next()?;
         let req = json!({"hook": "beforeImport", "path": path, "size": size, "source": source});
-        Some(self.begin(&id, req, vec![PathBuf::from(path)]))
+        // lent for reading only: the hook may read the file, never rewrite it
+        Some(self.begin_reading(&id, req, vec![PathBuf::from(path)]))
     }
 
     /// The after-import calls for one committed batch: each enabled plug-in with the
@@ -2097,7 +2263,7 @@ impl Manager {
         if !source.is_null() {
             req["source"] = source.clone();
         }
-        self.begin_as(id, req, Vec::new(), Vec::new(), job.as_deref()).map(|c| Begun::Call(Box::new(c)))
+        self.begin_as(id, req, (Vec::new(), Vec::new(), Vec::new()), job.as_deref()).map(|c| Begun::Call(Box::new(c)))
     }
 
     /// Plug-in `id`'s settings fields and values: the manifest's fields, prepared by the
@@ -2140,6 +2306,10 @@ impl Manager {
         let mut checked = Vec::with_capacity(values.len());
         for (k, v) in values {
             let f = fields.iter().find(|f| f.key == *k).ok_or_else(|| Error::Params(format!("plug-in {id} has no setting {k:?}")))?;
+            // choosing grants: the user does it on the plug-in's Settings page (clearing is fine)
+            if f.settings_only() && (!v.is_null() || f.kind == crate::FieldKind::Secret) {
+                return Err(Error::Params(format!("{k:?} is {}", user_only(f))));
+            }
             // a choice whose options weren't given (the prepare step failed) shows "" while unset:
             // saving the page then keeps it unset rather than refusing every other value
             let unset = v.is_null() || (f.options_at_run_time() && v.as_str() == Some(""));
@@ -2160,7 +2330,15 @@ impl Manager {
             }
         }
         s.save()?;
-        Ok(s.values(&fields))
+        let values = s.values(&fields);
+        drop(s);
+        // a folder or host cleared takes back what it granted
+        let requested = p.requested();
+        let refused = self.refused_roots(&requested);
+        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        p.refused = refused;
+        p.share_effective();
+        Ok(values)
     }
 
     /// Runs every enabled export hook on the exported files `[{path, photo?}]`. Each hook may read
