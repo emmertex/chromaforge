@@ -382,8 +382,6 @@ fn read_quad_tiles(bytes: &[u8], info: &ImageInfo) -> Result<Vec<u16>> {
     let total = check_image(bytes, info)?;
     let chunks = info.chunks(bytes.len() as u64);
     let mut out = vec![0u16; total];
-    let mut ok = 0usize;
-    let mut first_err = None;
     // decoded a group at a time: all tiles at once would hold every frame (up to four times the image, the tile grid
     // check_image allows) beside the output (issue #2554)
     for group in decode_groups(&chunks, 1, total) {
@@ -408,14 +406,9 @@ fn read_quad_tiles(bytes: &[u8], info: &ImageInfo) -> Result<Vec<u16>> {
             })
             .collect();
         for r in decoded {
-            let (c, f) = match r {
-                Ok(v) => v,
-                Err(e) => {
-                    first_err.get_or_insert(e);
-                    continue;
-                }
-            };
-            ok += 1;
+            // a tile that fails fails the image, as in `read_ycbcr_tiles`: skipping it left that region of the
+            // picture black with no sign of it (a file cut short, or one tile corrupt, opened as a damaged picture)
+            let (c, f) = r?;
             let (x0, y0) = (c.x as usize, c.y as usize);
             for fy in 0..f.height {
                 for k in 0..4 {
@@ -432,9 +425,6 @@ fn read_quad_tiles(bytes: &[u8], info: &ImageInfo) -> Result<Vec<u16>> {
                 }
             }
         }
-    }
-    if ok == 0 {
-        return Err(first_err.unwrap_or_else(|| RawError::Corrupt("no decodable tiles".into())));
     }
     Ok(out)
 }
@@ -1736,8 +1726,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn quad_tiles_place_cfa_cells() {
+    /// A 14×12 mosaic stored as four 8×8 quad tiles: the file, its image info and the mosaic it decodes to.
+    fn quad_file() -> (Vec<u8>, ImageInfo, Vec<u16>) {
         // 14×12 mosaic in 8×8 tiles (the right and bottom tiles overhang), each tile a 4×4 frame of 2×2 cells,
         // stored column by column in the file as Sony does while TileOffsets stay in raster order
         let (w, h, tw) = (14usize, 12usize, 8usize);
@@ -1776,8 +1766,32 @@ mod tests {
             offsets,
             byte_counts: counts,
         };
+        (file, info, mosaic)
+    }
+
+    #[test]
+    fn quad_tiles_place_cfa_cells() {
+        let (file, info, mosaic) = quad_file();
         assert!(is_quad_tiled(&file, &info));
         assert_eq!(read_quad_tiles(&file, &info).unwrap(), mosaic);
+    }
+
+    /// One bad tile fails the image (as `read_ycbcr_tiles` does): it used to be skipped, so a file with a corrupt or
+    /// cut-off tile opened as a picture with that region black. Every tile in turn, corrupt and cut short.
+    #[test]
+    fn a_quad_tile_that_fails_fails_the_image() {
+        let (file, info, _) = quad_file();
+        for t in 0..info.offsets.len() {
+            let (at, len) = (info.offsets[t] as usize, info.byte_counts[t] as usize);
+            // the tile's bytes replaced by garbage
+            let mut corrupt = file.clone();
+            corrupt[at..at + len].fill(0xa5);
+            assert!(read_quad_tiles(&corrupt, &info).is_err(), "tile {t} corrupt");
+            // the tile's offset moved past the end of the file
+            let mut moved = info.clone();
+            moved.offsets[t] = file.len() as u64 + 100;
+            assert!(read_quad_tiles(&file, &moved).is_err(), "tile {t} outside the file");
+        }
     }
 
     /// craft-libs #2232: 256 tiles of 2×2 all pointing at one frame of 64×64×4 samples are refused by the decoder's
