@@ -2216,7 +2216,10 @@ impl ImportJob {
         let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
         let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
             Ok(mut sc) => {
-                sc.warn_settings(&format!("import {path}"));
+                // (the context string is made only for a sidecar that has something to say)
+                if sc.settings_error.is_some() {
+                    sc.warn_settings(&format!("import {path}"));
+                }
                 Some(sc)
             }
             Err(e) => {
