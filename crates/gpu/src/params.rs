@@ -10,7 +10,8 @@ use crate::ctx::{FailKind, fail};
 
 // The parameter block holds `("PC", 8 * POINT_WORDS)` and `LOCAL_POINT_WORDS` is built from 8: raising the settings'
 // limit without growing the block would make the card silently drop samples 9 and up (the CPU keeps them).
-const _: () = assert!(lcc_develop::MAX_POINT_COLORS == 8, "the GPU's Point Color block holds 8 samples: grow `PC` and `LOCAL_POINT_WORDS` with the limit");
+const _: () =
+    assert!(lcc_develop::MAX_POINT_COLORS == 8, "the GPU's Point Color block holds 8 samples: grow `PC` and `LOCAL_POINT_WORDS` with the limit");
 
 /// Entries per tone-curve table (`lcc_pipeline::finish` builds them at this size).
 pub const CURVE_N: u32 = CURVE_LUT_N as u32;

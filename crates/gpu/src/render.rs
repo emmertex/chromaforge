@@ -19,7 +19,8 @@ use crate::params::{Present, finish_block};
 
 // Smooth Skin's member mask is two 32-bit words and the kernel stops at 64 faces (`o >= 64u`): a larger settings limit would
 // make the card drop faces 65 and up (the CPU keeps them) without a word.
-const _: () = assert!(lcc_develop::MAX_SKIN_FACES == 64, "the GPU's skin kernel holds 64 faces: widen the member mask and `skin.wgsl` with the limit");
+const _: () =
+    assert!(lcc_develop::MAX_SKIN_FACES == 64, "the GPU's skin kernel holds 64 faces: widen the member mask and `skin.wgsl` with the limit");
 
 /// Device-resident stages of one view, kept next to the CPU [`lcc_pipeline::StageCache`]
 /// (as its extension). Holds the last two output sizes, like the CPU cache.
