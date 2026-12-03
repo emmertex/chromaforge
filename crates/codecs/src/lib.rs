@@ -421,20 +421,35 @@ mod has_pixels_tests {
 /// The working space has no alpha: transparency is flattened onto white, in linear light like the rest
 /// of the pipeline (issue #1212).
 pub fn to_working(d: &Decoded) -> Rgb32f {
+    // a float file (EXR, float TIFF) may hold NaN and infinity: they are made finite first, since one +inf sample turns
+    // the running sums of every blur after it to NaN (inf - inf), which blacks out the rest of its row and column
+    let clean = |p: [f32; 3]| if d.float { p.map(finite_sample) } else { p };
     let mut img = if d.space.is_working() {
-        d.image.clone()
+        d.image.map(clean)
     } else {
         let m = d.space.to_working().to_f32();
-        d.image.map(|p| mat_apply(&m, p))
+        d.image.map(|p| mat_apply(&m, clean(p)))
     };
     // white is (1, 1, 1) in the working space too: the conversion is white-preserving
     if let Some(a) = d.alpha.as_ref().filter(|a| a.width == img.width && a.height == img.height) {
         for (p, &av) in img.data.iter_mut().zip(&a.data) {
-            let av = av.clamp(0.0, 1.0);
+            let av = if av.is_nan() { 0.0 } else { av.clamp(0.0, 1.0) };
             *p = p.map(|c| c * av + (1.0 - av));
         }
     }
     img
+}
+
+/// A float sample the working space can hold: NaN and negative infinity are 0 (as the 8-bit path reads them), positive
+/// infinity is the largest finite half float, 65504 (as bright as an EXR can say).
+fn finite_sample(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else if v == f32::INFINITY {
+        65504.0
+    } else {
+        0.0
+    }
 }
 
 /// Undo [`to_working`]'s flatten onto white for an output that keeps transparency (issue #2976):
@@ -539,5 +554,42 @@ mod checked_samples_tests {
         assert_eq!(super::checked_samples(4, 3, 3).ok(), Some(36));
         assert!(super::checked_samples(usize::MAX, 2, 1).is_err());
         assert!(super::checked_samples(usize::MAX / 2, 1, 3).is_err());
+    }
+}
+
+#[cfg(test)]
+mod working_space_tests {
+    use super::*;
+
+    /// A decoded 3 x 2 float EXR (so every other field is what the decoder sets), with `samples` as its first pixels.
+    fn float_image(samples: &[[f32; 3]]) -> Decoded {
+        let data: Vec<f32> = (0..3 * 2 * 3).map(|i| 0.25 + (i % 5) as f32 / 10.0).collect();
+        let exr = exr_encode::encode_exr(3, 2, 3, &data, &exr_encode::ExrOptions { half: false, primaries: lcc_color::REC2020 }).unwrap();
+        let mut d = decode(&exr, DecodeOptions::default()).unwrap();
+        assert!(d.float, "an EXR is a float source");
+        d.image.data[..samples.len()].copy_from_slice(samples);
+        d
+    }
+
+    /// NaN and infinity in a float file reach the pipeline as numbers: one +inf sample used to poison the running sums
+    /// of every blur after it (inf - inf is NaN), blacking out the rest of its row and column.
+    #[test]
+    fn a_float_files_non_finite_samples_become_finite_in_the_working_space() {
+        let d = float_image(&[[f32::INFINITY, 0.5, 0.5], [f32::NAN, f32::NEG_INFINITY, 0.5], [0.5, 0.5, 0.5]]);
+        let w = d.to_working();
+        assert!(w.data.iter().all(|p| p.iter().all(|c| c.is_finite())), "{:?}", &w.data[..3]);
+        assert!(w.data[0][0] > 1000.0, "+inf is as bright as a half float can say: {:?}", w.data[0]);
+        assert!(w.data[1][0] == 0.0 && w.data[1][1] == 0.0, "NaN and -inf are black: {:?}", w.data[1]);
+        // finite samples are untouched, however bright
+        let bright = float_image(&[[1.0e4, 0.5, 0.5]]).to_working();
+        assert!(bright.data[0][0].is_finite() && bright.data[0][0] > 100.0);
+    }
+
+    #[test]
+    fn a_not_a_number_alpha_is_transparent_not_poison() {
+        let mut d = float_image(&[]);
+        d.alpha = Some(Plane { width: 3, height: 2, data: vec![f32::NAN, 1.0, 0.0, f32::INFINITY, 0.5, 1.0] });
+        let w = d.to_working();
+        assert!(w.data.iter().all(|p| p.iter().all(|c| c.is_finite())));
     }
 }
