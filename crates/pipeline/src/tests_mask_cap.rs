@@ -353,3 +353,56 @@ fn a_document_over_the_cap_keeps_the_adjustments_of_its_kept_masks() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains(&format!("4 of the {n}")), "{}", warnings[0]);
 }
+
+/// The Recolor measurement is keyed on what the cap changes (which masks are measured), not on the cap: one edit asked for
+/// at output sizes whose caps all keep every mask measures once; where the cap decides which Recolor masks are measured,
+/// each outcome is its own entry, shared by every cap giving it.
+#[test]
+fn the_recolor_measurement_is_shared_by_caps_that_keep_the_same_masks() {
+    use crate::recolor::measure::{MEASURED, references};
+    let src = Rgb32f::from_fn(16, 16, |x, y| [0.2 + 0.01 * x as f32, 0.3, 0.1 + 0.01 * y as f32]);
+    // (a distinct exposure per document: the measurement cache is shared by every test of the process)
+    let with_exposure = |mut s: DevelopSettings, ev: f64| {
+        s.light.exposure = ev;
+        s
+    };
+    let measure = |s: &DevelopSettings, cap: usize| {
+        let frame = crate::geometry::Frame::new(16, 16, s, true);
+        references(&src, &SourceInfo::default(), s, &frame, None, cap)
+    };
+    let measured = |f: &dyn Fn()| {
+        let before = MEASURED.with(|n| n.get());
+        f();
+        MEASURED.with(|n| n.get()) - before
+    };
+    let ids = |r: Vec<(u32, crate::recolor::Reference)>| r.into_iter().map(|r| r.0).collect::<Vec<_>>();
+    // one Recolor mask among 5, which every cap from 5 up keeps (700: a preview, 44: 24 MP): one measurement
+    let few = with_exposure(plain_with(5, 0, |m| m.adjust.recolor = 100.0), 0.0123);
+    assert_eq!(measured(&|| drop((measure(&few, 700), measure(&few, 44), measure(&few, 5)))), 1);
+    assert_eq!(ids(measure(&few, 5)), [1]);
+    // a cap that keeps none of the Recolor masks measures nothing and makes no entry
+    let late = with_exposure(plain_with(6, 4, |m| m.adjust.recolor = 100.0), 0.0456);
+    assert_eq!(measured(&|| assert!(measure(&late, 4).is_empty())), 0);
+    // Recolor on the 2nd and 5th of 6 masks: caps 2-4 measure the 2nd only, caps 5 and up both
+    let mut both = with_exposure(plain_with(6, 1, |m| m.adjust.recolor = 100.0), 0.0789);
+    both.masks[4].adjust.recolor = 100.0;
+    assert_eq!(measured(&|| assert_eq!(ids(measure(&both, 3)), [2])), 1);
+    assert_eq!(measured(&|| assert_eq!(ids(measure(&both, 2)), [2])), 0, "cap 2 keeps the same one mask measured as cap 3");
+    assert_eq!(measured(&|| assert_eq!(ids(measure(&both, 6)), [2, 5])), 1, "a cap keeping both masks is another entry");
+    assert_eq!(measured(&|| assert_eq!(ids(measure(&both, 5)), [2, 5])), 0, "cap 5 keeps both as cap 6 does");
+}
+
+/// The same through `plan()`: one edit planned at two output sizes (a preview and an export) measures once.
+#[test]
+fn the_plan_measures_recolor_once_for_every_output_size() {
+    use crate::recolor::measure::MEASURED;
+    let src = Rgb32f::from_fn(16, 16, |x, y| [0.2 + 0.01 * x as f32, 0.3, 0.1 + 0.01 * y as f32]);
+    let mut s = plain_with(5, 0, |m| m.adjust.recolor = 100.0);
+    s.light.exposure = 0.0321;
+    let before = MEASURED.with(|n| n.get());
+    let sizes = [(16, 16), (8, 8), (4, 4)];
+    let recolors: Vec<usize> =
+        sizes.iter().map(|&(w, h)| crate::plan(&src, &SourceInfo::default(), &s, &crate::RenderRequest::fit(w, h)).recolor.len()).collect();
+    assert_eq!(recolors, [1, 1, 1], "every size gets the numbers");
+    assert_eq!(MEASURED.with(|n| n.get()) - before, 1, "one measurement for the three output sizes");
+}
