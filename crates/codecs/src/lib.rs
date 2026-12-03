@@ -161,7 +161,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecodeOptions {
     /// Fit the result within this box (never upscales). JPEG uses DCT-domain scaling (1/2, 1/4,
-    /// 1/8) before a final linear-light resample; other formats decode fully then resample.
+    /// 1/8) before a final linear-light resample; other formats decode fully then resample. EXR is the exception: it has no
+    /// fit step, so an EXR always decodes at its own size (a caller that needs it smaller fits the result, and
+    /// [`decode_thumbnail_with`]'s EXR thumbnail is the full-size picture made 8-bit).
     pub max_size: Option<(u32, u32)>,
     /// Refuse images with more pixels than this (default [`DEFAULT_MAX_PIXELS`], 512 × 2^20 pixels).
     pub max_pixels: u64,
@@ -205,7 +207,9 @@ pub struct Decoded {
     pub format: Format,
     /// Linear light, in the primaries described by [`Decoded::space`].
     pub image: Rgb32f,
-    /// Straight (unassociated) alpha 0..1, when the source has transparency.
+    /// Straight (unassociated) alpha 0..1, when the source has transparency. Invariant: the picture's own size (every decoder
+    /// here makes it so); a plane of another size is read as no alpha at all ([`Decoded::finite_picture`]: opaque), while
+    /// `has_alpha` stays true, so a `Decoded` built elsewhere with a mismatch is not an error but is not transparent either.
     pub alpha: Option<Plane>,
     /// A film scanner's infrared pass (a VueScan or SilverFast "RGBI" TIFF: four 16-bit samples
     /// a pixel, the fourth lit by the scanner's infrared lamp), 0..1 at `image`'s size: bright
@@ -520,7 +524,7 @@ pub fn unflatten(img: &Rgb32f, alpha: &Plane) -> Option<Rgb32f> {
     if (alpha.width, alpha.height) != (img.width, img.height) || alpha.data.len() != img.data.len() {
         return None;
     }
-    const VISIBLE: f32 = 1.0 / 1024.0;
+    const VISIBLE: f32 = convert::VISIBLE_ALPHA;
     let mut out = img.clone();
     for (p, &av) in out.data.iter_mut().zip(&alpha.data) {
         if av.is_finite() && av >= VISIBLE {
@@ -580,7 +584,8 @@ impl ThumbnailOptions {
 }
 
 /// Fast thumbnail: an embedded JPEG preview (EXIF IFD1 thumbnail or MPF preview) at least `max_edge`
-/// on its long side if one exists, else a scaled decode. The result fits within `max_edge × max_edge`.
+/// on its long side if one exists, else a scaled decode. The result fits within `max_edge × max_edge`, except for an EXR,
+/// which has no scaled decode ([`DecodeOptions::max_size`]): its thumbnail is the whole picture, made 8-bit.
 pub fn decode_thumbnail(bytes: &[u8], max_edge: u32) -> Result<Thumbnail> {
     decode_thumbnail_with(bytes, &ThumbnailOptions::new(max_edge))
 }
