@@ -29,12 +29,21 @@ fn err(s: &str) -> RawError {
     RawError::Corrupt(format!("lossless JPEG: {s}"))
 }
 
+/// Samples a lossless-JPEG frame may claim per byte of its entropy data: a coded sample takes at least a bit. The one
+/// per-byte rate of [`check_entropy_holds`]; `tiffraw::check_image`'s whole-file bound is derived from it
+/// (`tiffraw::MAX_LOSSLESS_SAMPLES_PER_BYTE`), so the two cannot drift apart.
+pub(crate) const ENTROPY_SAMPLES_PER_BYTE: u64 = 8;
+/// Samples a frame may claim beyond [`ENTROPY_SAMPLES_PER_BYTE`] x its entropy bytes: 64 bytes' worth, for tiny frames.
+pub(crate) const ENTROPY_FREE_SAMPLES: u64 = 512;
+
 /// The one bound of the three readers on the samples a frame claims against the entropy data it comes with (EOI
 /// included): a coded sample takes at least a bit, with 64 bytes (512 samples) of slack for tiny frames, so more than
-/// `8 * entropy + 512` claimed samples cannot be in `entropy`. The same [`crate::implausible_for_bytes`] form every
-/// other codec states its bound in (saturating: no length can wrap it).
-fn check_entropy_holds(total: usize, entropy: &[u8]) -> Result<(), RawError> {
-    crate::check_samples_fit_bytes(total as u64, entropy.len() as u64, 8, 512, || err("entropy data too short for frame"))
+/// `ENTROPY_SAMPLES_PER_BYTE * entropy + ENTROPY_FREE_SAMPLES` claimed samples cannot be in `entropy`. The same
+/// [`crate::implausible_for_bytes`] form every other codec states its bound in (saturating: no length can wrap it).
+pub(crate) fn check_entropy_holds(total: usize, entropy: &[u8]) -> Result<(), RawError> {
+    crate::check_samples_fit_bytes(total as u64, entropy.len() as u64, ENTROPY_SAMPLES_PER_BYTE, ENTROPY_FREE_SAMPLES, || {
+        err("entropy data too short for frame")
+    })
 }
 
 /// Huffman decoding table (T.81 Annex C "BITS"/"HUFFVAL").
