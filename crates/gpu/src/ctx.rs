@@ -439,8 +439,21 @@ pub(crate) fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wg
     }));
     match polled {
         Ok(r) => r.map_err(PollFailure::from),
-        Err(_) => Err(PollFailure::Lost("the device is lost (Device::poll failed)".into())),
+        Err(payload) => Err(poll_panic(payload.as_ref())),
     }
+}
+
+/// What a panic out of `Device::poll` means. wgpu 30 panics once the device is lost ("Parent device is lost"): that is
+/// [`PollFailure::Lost`], with the payload's own text. Any other panic (a bug, an unrelated assertion) keeps its text as
+/// [`PollFailure::Other`]: the poll failed, but nothing says the device is gone, and a healthy device is not retired for it.
+fn poll_panic(payload: &(dyn std::any::Any + Send)) -> PollFailure {
+    let text = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "Device::poll panicked (no message)".into());
+    let lower = text.to_lowercase();
+    if lower.contains("device is lost") || lower.contains("device lost") { PollFailure::Lost(text) } else { PollFailure::Other(text) }
 }
 
 /// What a failed wait of a module's own device (the denoisers', the face models', CLIP's) means for the job and the
@@ -1950,6 +1963,26 @@ mod tests {
             assert!(e.starts_with("k: ") && e.contains("65535"), "{over:?}: {e}");
         }
         assert_eq!(super::groups_over_limit(u32::MAX, "k", [u32::MAX; 3]), None, "no count is over a limit of u32::MAX");
+    }
+
+    /// A panic out of `Device::poll` is a lost device only when its text says so (wgpu 30: "Parent device is lost"); any other
+    /// panic keeps its text and does not retire the device.
+    #[test]
+    fn a_poll_panic_is_a_lost_device_only_when_it_names_one() {
+        use super::{PollFailure, poll_panic};
+        let lost = "Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost";
+        assert_eq!(poll_panic(&lost), PollFailure::Lost(lost.into()), "a &str payload");
+        assert_eq!(poll_panic(&lost.to_string()), PollFailure::Lost(lost.into()), "a String payload");
+        assert!(matches!(poll_panic(&"Device Lost: removed"), PollFailure::Lost(_)), "case does not matter");
+        let other = "index out of bounds: the len is 3 but the index is 7";
+        assert_eq!(poll_panic(&other), PollFailure::Other(other.into()), "an unrelated panic keeps its text");
+        assert!(matches!(poll_panic(&42u32), PollFailure::Other(_)), "a payload that is no text");
+        // end to end: the classification decides whether a module's own device is retired
+        let mut retired = 0;
+        let _ = super::wait_outcome(Err(poll_panic(&other)), "a tile", |_| retired += 1);
+        assert_eq!(retired, 0);
+        let _ = super::wait_outcome(Err(poll_panic(&lost)), "a tile", |_| retired += 1);
+        assert_eq!(retired, 1);
     }
 
     /// A timeout is its own kind of failure, not a message to be compared: the readback decides between a busy GPU (this
