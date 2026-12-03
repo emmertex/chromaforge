@@ -848,6 +848,11 @@ mod tests {
         assert!(!blockiness_measured(&photo(10, e + 1)));
         assert!(!blockiness_measured(&photo(6000, 4000)));
         assert!(!blockiness_measured(&photo(0, 0)), "the size is not known");
+        // either side of the size unknown is not known (a width of 0 with a height, a height of 0 with a width)
+        assert!(!blockiness_measured(&photo(0, 100)) && !blockiness_measured(&photo(100, 0)));
+        // and a small file that is not a JPEG has no JPEG blocks to see, at a size that would be measured
+        let png = Photo { format: "PNG".into(), ..photo(300, 200) };
+        assert!(!jpeg_encoded(&png) && !blockiness_measured(&png));
         // a raw's preview-only JPEG: large, so not measured either (and a raw is not JPEG at all)
         let mut raw = photo(6000, 4000);
         raw.format = "CR3".into();
