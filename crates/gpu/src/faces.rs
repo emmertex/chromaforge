@@ -1900,6 +1900,18 @@ mod tests {
         out
     }
 
+    /// The data of a small convolution the module tests run on the card: 3 channels to 8, a 3 x 3 kernel on a 9 x 9 input.
+    fn small_conv_data() -> (Vec<f32>, Vec<f32>) {
+        let weights = (0..8 * 3 * 9).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.03).collect();
+        let input = (0..3 * 9 * 9).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07).collect();
+        (weights, input)
+    }
+
+    /// The job of [`small_conv_data`] (a convolution that keeps the 9 x 9 size: stride 1, padding 1), numbered `layer`.
+    fn small_conv<'a>(layer: usize, weights: &'a [f32], input: &'a [f32]) -> ConvJob<'a> {
+        ConvJob { layer, cin: 3, h: 9, w: 9, cout: 8, groups: 1, kh: 3, kw: 3, sh: 1, sw: 1, pt: 1, pl: 1, oh: 9, ow: 9, weights, bias: None, input }
+    }
+
     #[test]
     fn the_gpu_convolution_gives_what_the_definition_gives() {
         let Some(gpu) = gpu() else { return };
@@ -1965,28 +1977,8 @@ mod tests {
             println!("CHILD: no GPU");
             return;
         };
-        let (cin, cout, h, w) = (3usize, 8usize, 9usize, 9usize);
-        let weights: Vec<f32> = (0..cout * cin * 9).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.03).collect();
-        let input: Vec<f32> = (0..cin * h * w).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07).collect();
-        let job = ConvJob {
-            layer: 90,
-            cin,
-            h,
-            w,
-            cout,
-            groups: 1,
-            kh: 3,
-            kw: 3,
-            sh: 1,
-            sw: 1,
-            pt: 1,
-            pl: 1,
-            oh: h,
-            ow: w,
-            weights: &weights,
-            bias: None,
-            input: &input,
-        };
+        let (weights, input) = small_conv_data();
+        let job = small_conv(90, &weights, &input);
         let other = gpu.dev.card.other();
         crate::ctx::check_the_wait_of_a_module(
             "faces",
@@ -2006,28 +1998,8 @@ mod tests {
     #[test]
     fn a_layer_over_the_workgroup_limit_is_declined_not_run_and_the_device_stays() {
         let Some(gpu) = gpu() else { return };
-        let (cin, cout, h, w) = (3usize, 8usize, 9usize, 9usize);
-        let weights: Vec<f32> = (0..cout * cin * 9).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.03).collect();
-        let input: Vec<f32> = (0..cin * h * w).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07).collect();
-        let job = ConvJob {
-            layer: 91,
-            cin,
-            h,
-            w,
-            cout,
-            groups: 1,
-            kh: 3,
-            kw: 3,
-            sh: 1,
-            sw: 1,
-            pt: 1,
-            pl: 1,
-            oh: h,
-            ow: w,
-            weights: &weights,
-            bias: None,
-            input: &input,
-        };
+        let (weights, input) = small_conv_data();
+        let job = small_conv(91, &weights, &input);
         let why = crate::ctx::check_the_limit_of_a_module("faces", Some(&|| dev_broken_reason(gpu.dev).is_none()), || match gpu.run(&job) {
             Ok(Some(_)) => Ok(()),
             Ok(None) => Err("declined".into()),

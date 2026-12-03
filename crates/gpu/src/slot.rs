@@ -185,7 +185,10 @@ pub(crate) fn swap(made: Result<Gpu, CreateFailure>) {
         }
         Err(why) => {
             log::warn!("gpu: the chosen graphics card can't render ({why}); the one in use stays");
-            event(EventKind::Lost, format!("The graphics card chosen for editing can't be used ({}); the one in use stays.", short(&why.to_string())));
+            event(
+                EventKind::Lost,
+                format!("The graphics card chosen for editing can't be used ({}); the one in use stays.", short(&why.to_string())),
+            );
         }
     }
 }
