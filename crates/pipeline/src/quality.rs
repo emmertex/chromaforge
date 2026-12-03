@@ -267,9 +267,10 @@ fn exposure_luma(l: &[f32]) -> f32 {
 /// energy (a photo with strong real edges tolerates a larger step). A re-compressed or heavily
 /// compressed JPEG reads lower than a mild one; a photo without blocks reads near 100.
 ///
-/// Known gap: the plane is the 512 px copy, where a larger photo's 8-pixel JPEG grid is narrower than 8 pixels, so
-/// the blockiness of a photo over 512 px goes largely unmeasured (the scanner loads thumbnail-level sources, at most
-/// 512 px long and themselves scaled copies, so it measures what they show; a full-resolution read is not done).
+/// Not measured past [`MEASURE_EDGE`]: the plane is the 512 px copy, where a larger photo's 8-pixel JPEG grid is narrower
+/// than a pixel, so a source longer than that gets no compression factor at all ([`QualityFactors::measure`]; the scanner,
+/// which reads thumbnails, asks per photo with [`blockiness_visible`]) rather than the clean 100 this measure would give it.
+/// A full-resolution read is not done (docs/gaps.md, gap 39).
 fn compression_luma(l: &[f32], w: usize, h: usize) -> f32 {
     if w < 32 || h < 32 {
         return 100.0;
