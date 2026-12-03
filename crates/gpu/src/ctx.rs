@@ -386,6 +386,55 @@ thread_local! {
     static SIMULATED_LOST_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Why a [`Gpu::poll`] (or [`poll_device`]) failed. Typed, not text: what a failed wait means decides what happens to
+/// the render and the device (a timeout is a busy GPU, this render only; a lost device is replaced), and the decision
+/// used to compare the error's message with `PollError::Timeout.to_string()`, so a rewording in wgpu would have turned
+/// every slow readback into a lost device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PollFailure {
+    /// The wait ran out of time: the GPU is busy, not broken.
+    Timeout,
+    /// The device is lost (or its poll panicked, as wgpu's do once a Vulkan or DX12 device is lost).
+    Lost(String),
+    /// Any other error of the poll.
+    Other(String),
+}
+
+impl std::fmt::Display for PollFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PollFailure::Timeout => f.write_str(&wgpu::PollError::Timeout.to_string()),
+            PollFailure::Lost(why) | PollFailure::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<wgpu::PollError> for PollFailure {
+    fn from(e: wgpu::PollError) -> Self {
+        match e {
+            wgpu::PollError::Timeout => PollFailure::Timeout,
+            other => PollFailure::Other(other.to_string()),
+        }
+    }
+}
+
+/// `device.poll(t)` that never panics (#1858): wgpu 30 panics in `poll` once a device is lost, which is a
+/// [`PollFailure::Lost`] here. For a device that is not a [`Gpu`] (the window's, [`read_texture`]); a [`Gpu`] goes through
+/// [`Gpu::poll`], which also remembers the loss.
+pub(crate) fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollStatus, PollFailure> {
+    let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        if SIMULATED_LOST_POLL.with(std::cell::Cell::get) {
+            panic!("Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost (simulated)");
+        }
+        device.poll(t)
+    }));
+    match polled {
+        Ok(r) => r.map_err(PollFailure::from),
+        Err(_) => Err(PollFailure::Lost("the device is lost (Device::poll failed)".into())),
+    }
+}
+
 thread_local! {
     static RETIRED: Retired = const { Retired(std::cell::RefCell::new(Vec::new())) };
 }
@@ -848,30 +897,21 @@ impl Gpu {
         }
     }
 
-    /// Process finished GPU work: `device.poll`, with its error as text. Never panics (#1858): once a
+    /// Process finished GPU work: `device.poll`, with its failure typed ([`PollFailure`]). Never panics (#1858): once a
     /// device is lost, wgpu 30 panics in `poll` rather than returning an error (a device error is
     /// not a `PollError`), and the buffer pool polls from destructors ([`Gpu::trim`]), where a
     /// second panic while a failed render unwinds aborts the process. A lost device is not polled
     /// again; a poll that panics counts as one and stops the GPU.
-    pub(crate) fn poll(&self, t: wgpu::PollType) -> Result<wgpu::PollStatus, String> {
+    pub(crate) fn poll(&self, t: wgpu::PollType) -> Result<wgpu::PollStatus, PollFailure> {
         if self.lost.load(Ordering::Relaxed) {
-            return Err("the device is lost".into());
+            return Err(PollFailure::Lost("the device is lost".into()));
         }
-        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #[cfg(test)]
-            if SIMULATED_LOST_POLL.with(std::cell::Cell::get) {
-                panic!("Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost (simulated)");
-            }
-            self.device.poll(t)
-        }));
-        match polled {
-            Ok(r) => r.map_err(|e| e.to_string()),
-            Err(_) => {
-                self.lost.store(true, Ordering::Relaxed);
-                crate::mark_broken(self.generation, "device lost: Device::poll failed");
-                Err("the device is lost (Device::poll failed)".into())
-            }
+        let polled = poll_device(&self.device, t);
+        if let Err(PollFailure::Lost(_)) = &polled {
+            self.lost.store(true, Ordering::Relaxed);
+            crate::mark_broken(self.generation, "device lost: Device::poll failed");
         }
+        polled
     }
 
     /// Upload 32-bit values.
@@ -1138,11 +1178,11 @@ impl Gpu {
         match self.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(READBACK_TIMEOUT) }) {
             Ok(_) => {}
             // the GPU is busy, not broken: this render goes to the CPU, the GPU stays in use
-            Err(e) if e == wgpu::PollError::Timeout.to_string() => {
+            Err(PollFailure::Timeout) => {
                 fail(FailKind::Busy, format!("the GPU did not finish within {} s (busy)", READBACK_TIMEOUT.as_secs()));
                 return zeros();
             }
-            Err(e) => return failed(e),
+            Err(e) => return failed(e.to_string()),
         }
         // another thread's poll may be the one that runs the callback: allow it a moment
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
@@ -1229,7 +1269,7 @@ pub(crate) fn read_texture(
         },
         wgpu::Extent3d { width: w32, height: h32, depth_or_array_layers: 1 },
     );
-    queue.submit([enc.finish()]);
+    let submitted = queue.submit([enc.finish()]);
     if let Some(e) = pollster::block_on(scope.pop()) {
         return Err(format!("texture copy failed: {e}"));
     }
@@ -1240,7 +1280,9 @@ pub(crate) fn read_texture(
     });
     // (the render path's wait: queued work ahead of the copy can take that long too)
     let wait = READBACK_TIMEOUT;
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(wait) }).map_err(|e| format!("{e}"))?;
+    // (for this copy's own submission, not the whole queue: exports sharing the device queue work ahead of it that this
+    // wait would sit through; and never a panic on a lost device, as `Gpu::poll`)
+    poll_device(device, wgpu::PollType::Wait { submission_index: Some(submitted), timeout: Some(wait) }).map_err(|e| e.to_string())?;
     match rx.recv_timeout(wait) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(format!("{e}")),
@@ -1700,7 +1742,7 @@ mod tests {
             .collect();
         assert!(crate::unavailable_reason().is_some_and(|r| r.contains("device lost")), "{:?}", crate::unavailable_reason());
         let e = g.poll(wgpu::PollType::Poll).unwrap_err();
-        assert!(e.contains("lost"), "{e}");
+        assert!(matches!(e, super::PollFailure::Lost(_)) && e.to_string().contains("lost"), "{e}");
         drop(held);
         println!("CHILD: survived");
     }
@@ -1750,6 +1792,41 @@ mod tests {
         }))
         .ok()?;
         Some((device, queue, info))
+    }
+
+    /// A timeout is its own kind of failure, not a message to be compared: the readback decides between a busy GPU (this
+    /// render goes to the CPU) and a lost device (replaced) on it. Whatever wgpu words its errors, the kind survives.
+    #[test]
+    fn poll_failures_are_typed_not_matched_by_their_text() {
+        use super::PollFailure;
+        assert_eq!(PollFailure::from(wgpu::PollError::Timeout), PollFailure::Timeout);
+        assert!(matches!(PollFailure::from(wgpu::PollError::WrongSubmissionIndex(1, 2)), PollFailure::Other(_)));
+        // the text a person reads is unchanged
+        assert_eq!(PollFailure::Timeout.to_string(), wgpu::PollError::Timeout.to_string());
+        assert_eq!(PollFailure::Lost("the device is lost".into()).to_string(), "the device is lost");
+    }
+
+    /// The window's device is polled like the renderer's: a poll that panics (wgpu's do once a Vulkan or DX12 device is
+    /// lost) is an error out of `read_texture`, not a panic through the screenshot that asked for it.
+    #[test]
+    fn read_texture_on_a_lost_device_is_an_error_not_a_panic() {
+        let Some(g) = crate::device() else { return };
+        let texture = g.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test frame"),
+            size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        assert!(super::read_texture(&g.device, &g.queue, &texture, 8, 8).is_ok(), "a healthy device reads it");
+        super::SIMULATED_LOST_POLL.with(|c| c.set(true));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::read_texture(&g.device, &g.queue, &texture, 8, 8)));
+        super::SIMULATED_LOST_POLL.with(|c| c.set(false));
+        let r = r.expect("read_texture did not panic");
+        assert!(r.as_ref().is_err_and(|e| e.contains("lost")), "{r:?}");
     }
 
     #[test]
