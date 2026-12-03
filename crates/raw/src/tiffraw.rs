@@ -355,7 +355,10 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
             // what the decoder reads: whole rows in the file's own packing (16-bit words for 12-bit samples stored so)
             let need = packed_row_bytes(cw as u64 * cpp as u64, bits, packing, float).saturating_mul(ch as u64);
             if uncompressed_chunk_too_sparse(src.len() as u64, need) {
-                return Err(RawError::Corrupt(format!("an uncompressed chunk of {n} samples has only {} bytes", src.len())));
+                return Err(RawError::Corrupt(format!(
+                    "an uncompressed chunk of {n} samples needs {need} bytes and only {} are in the file",
+                    src.len()
+                )));
             }
             unpack_chunk(src, order, packing, cw, ch, cpp, bits, float, 1)
         }
@@ -852,6 +855,9 @@ mod lossy_tests {
             let e = read_image(&data, &info, ByteOrder::Little, packing);
             assert!(matches!(&e, Err(RawError::Corrupt(m)) if m.contains("an uncompressed chunk")), "{packing:?}: {:?}", e.map(|_| ()));
         }
+        // the message gives the bytes the rule compared (what the samples need, what is there), not the sample count alone
+        let e = read_image(&data, &info, ByteOrder::Little, Packing::Msb).unwrap_err().to_string();
+        assert!(e.contains("needs 268697600 bytes") && e.contains("only 8388608 are in the file"), "{e}");
     }
 
     /// The quarter test counts the bytes the decoder reads: 12-bit samples stored in 16-bit words take two bytes each,
