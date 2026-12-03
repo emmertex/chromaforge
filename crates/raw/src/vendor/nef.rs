@@ -932,11 +932,13 @@ pub(crate) mod tests {
         assert_eq!(packed_layout(0, 4, 12, 0), None);
         let bytes = nef(t::compression::NIKON, 14, vec![vec![0; 50]], 12, 4, 4);
         assert!(matches!(crate::decode(&bytes), Err(RawError::Unsupported(_))));
-        // a truncated strip decodes what is there, without panicking
-        let bytes = nef(t::compression::NIKON, 14, vec![vec![0; 128]], 12, 4, 4);
-        let mut short = bytes.clone();
-        short.truncate(short.len() - 40);
-        let _ = crate::decode(&short);
+        // a strip cut off by the end of the file decodes what is there (any cut but the whole strip), without panicking;
+        // a strip with nothing left of it is corrupt (the file's IFD must stay whole, so the strip goes last first)
+        let bytes = with_strip_last(nef(t::compression::NIKON, 14, vec![vec![0; 128]], 12, 4, 4));
+        for cut in [1usize, 11, 40, 100, 127] {
+            assert!(crate::decode(&bytes[..bytes.len() - cut]).is_ok(), "{cut} bytes short");
+        }
+        assert!(matches!(crate::decode(&bytes[..bytes.len() - 128]), Err(RawError::Corrupt(_))), "the whole strip gone");
     }
 
     fn nef(compression: u16, bits: u16, strips: Vec<Vec<u8>>, w: u32, h: u32, rps: u32) -> Vec<u8> {
@@ -2599,7 +2601,15 @@ pub(crate) mod tests {
             {
                 for len in [0, 1, 15, 16, 17, 63, 64, 65, 200] {
                     let bits = if matches!(layout, PackedLayout::Lsb { stride: 80 }) { 14 } else { 12 };
-                    assert_eq!(unpack_packed(&vec![0xFF; len], w, h, bits, layout).len(), w * h);
+                    let stride = match layout {
+                        PackedLayout::Lsb { stride } | PackedLayout::Chunked16 { stride } => stride,
+                        PackedLayout::Be16 => 2 * w,
+                    };
+                    let out = unpack_packed(&vec![0xFF; len], w, h, bits, layout);
+                    // rows that start at or past the end of the input stay zero
+                    for (y, row) in out.chunks(w).enumerate().filter(|(y, _)| y * stride >= len) {
+                        assert!(row.iter().all(|v| *v == 0), "{layout:?} len {len} row {y}");
+                    }
                 }
             }
             // a strip that claims more bytes than the file has
@@ -2665,7 +2675,7 @@ pub(crate) mod tests {
             let (w, h) = (128usize, 96usize);
             let mut file = coolpix_file("E5700", [5, 3, 1, 4], w, h, &vec![100u16; w * h]);
             file.truncate(file.len() / 2);
-            let _ = crate::decode(&file);
+            assert!(crate::decode(&file).is_err(), "half the file");
             file.truncate(200);
             assert!(crate::decode(&file).is_err());
         }
