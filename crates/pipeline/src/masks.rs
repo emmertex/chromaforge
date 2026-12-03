@@ -1492,7 +1492,7 @@ mod tests {
         }
         assert_eq!(MAX_ALPHA_BYTES, alpha_budget(usize::BITS));
         // not 0 (a lost shift), and at most a quarter of the address space
-        assert!(MAX_ALPHA_BYTES >= 256 << 20 && MAX_ALPHA_BYTES <= usize::MAX / 4);
+        const { assert!(MAX_ALPHA_BYTES >= 256 << 20 && MAX_ALPHA_BYTES <= usize::MAX / 4) };
     }
 
     fn radial(id: u32, visible: bool, with_component: bool) -> Mask {
@@ -1539,8 +1539,7 @@ mod tests {
         let info = crate::SourceInfo::default();
         let req = crate::RenderRequest::fit(24, 16);
         let warnings = |count: u32, full: (usize, usize)| {
-            let mut s = lcc_develop::DevelopSettings::default();
-            s.masks = (1..=count).map(|i| radial(i, true, true)).collect();
+            let s = lcc_develop::DevelopSettings { masks: (1..=count).map(|i| radial(i, true, true)).collect(), ..Default::default() };
             let mut plan = crate::plan(&src, &info, &s, &req);
             plan.full_size = full;
             crate::plan_warnings(&plan)
@@ -2210,7 +2209,7 @@ mod tests {
         // the budget a stroke gets by default: `stamp_dabs_with` is `stamp_dabs_budgeted(MAX_STAMP_WORK)`
         let per_dab = (2.0 * 5000.0 + 2.0f64).powi(2);
         let fits = (MAX_STAMP_WORK / per_dab).floor() as usize;
-        assert!(fits >= 10 && fits < 1000, "the fixture's own boundary: {fits} dabs");
+        assert!((10..1000).contains(&fits), "the fixture's own boundary: {fits} dabs");
         let with = |count: usize| stamp_dabs_with(&wide_dabs(count, 5000.0), w, h, &l, &[], &mut Plane::new(w, h));
         assert_eq!(with(fits - 1), fits - 1, "below the default budget");
         assert_eq!(with(fits), fits, "at the default budget");

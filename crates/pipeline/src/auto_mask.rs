@@ -749,24 +749,24 @@ mod tests {
             asked.set(asked.get() + 1);
             answer.get().map(|v| Plane { width: 4, height: 3, data: vec![v; 12] })
         };
-        let first = for_source_with(&src, &info, &s, &depth);
+        let first = for_source_with(&src, &info, &s, depth);
         assert!(first.depth.is_none(), "the model gave nothing");
-        let again = for_source_with(&src, &info, &s, &depth);
+        let again = for_source_with(&src, &info, &s, depth);
         assert!(again.depth.is_none());
         assert_eq!(asked.get(), 2, "the failed depth is asked for again, not cached as a verdict");
         answer.set(Some(0.25));
-        let now = for_source_with(&src, &info, &s, &depth);
+        let now = for_source_with(&src, &info, &s, depth);
         assert_eq!(now.depth.as_ref().map(|d| d.data[0]), Some(0.25), "the grid is used once the model works");
         assert_eq!(asked.get(), 3);
         // and it stays: no more questions, and the rest of the analysis is what it was
-        let kept = for_source_with(&src, &info, &s, &depth);
+        let kept = for_source_with(&src, &info, &s, depth);
         assert_eq!(asked.get(), 3);
         assert_eq!(kept.depth, now.depth);
         assert_eq!(kept.subject, first.subject);
         // a photo with no Depth Range mask never asks
         let plain = DevelopSettings::default();
         let other = Rgb32f::from_fn(32, 24, |x, y| [y as f32 / 24.0, x as f32 / 32.0, 0.5171]);
-        assert!(for_source_with(&other, &info, &plain, &depth).depth.is_none());
+        assert!(for_source_with(&other, &info, &plain, depth).depth.is_none());
         assert_eq!(asked.get(), 3);
     }
 

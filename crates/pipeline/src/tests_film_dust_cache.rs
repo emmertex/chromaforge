@@ -217,5 +217,5 @@ fn a_mark_cut_by_the_windows_edge_is_filled_as_in_the_whole_render() {
 #[test]
 fn the_fills_reach_is_what_it_reads() {
     let r = crate::film_dust::reach();
-    assert!(r >= 96.0 + 4.0 + 4.0 + 16.0 && r < 200.0, "{r}");
+    assert!((96.0 + 4.0 + 4.0 + 16.0..200.0).contains(&r), "{r}");
 }
