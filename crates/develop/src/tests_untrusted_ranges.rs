@@ -557,3 +557,22 @@ fn a_document_with_one_unreadable_key_keeps_the_others() {
         assert!(DevelopSettings::from_untrusted_json_keeping_readable(&v).is_err(), "{v}");
     }
 }
+
+/// A curve point is held to the unit square, and a coordinate that is not a number is 0 (not the nearest bound: +infinity is 0,
+/// like NaN): the one rule for the photo's curve and the masks'. At each end, just past it, and for every non-number.
+#[test]
+fn a_curve_point_is_held_to_the_unit_square_and_a_non_number_is_zero() {
+    use crate::unit_point;
+    let held = |x: f64, y: f64| {
+        let p = unit_point(Point::new(x, y));
+        (p.x, p.y)
+    };
+    assert_eq!(held(0.0, 1.0), (0.0, 1.0), "the ends are kept");
+    assert_eq!(held(0.5, 0.25), (0.5, 0.25));
+    assert_eq!(held(-1e-9, 1.0 + 1e-9), (0.0, 1.0), "just past the ends");
+    assert_eq!(held(1e300, -1e300), (1.0, 0.0), "far past the ends");
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(held(bad, 0.5), (0.0, 0.5), "{bad} is 0, whichever way it points");
+        assert_eq!(held(0.5, bad), (0.5, 0.0), "{bad}");
+    }
+}
