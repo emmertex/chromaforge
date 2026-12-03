@@ -1011,6 +1011,13 @@ fn a_cube_domain_must_have_width() {
     assert!(Lut3d::parse_cube(&body("0.5 0.5 0.5", "0.5 0.5 0.5")).is_err(), "no width");
     assert!(Lut3d::parse_cube(&body("0 0 0", "1 0 1")).is_err(), "no width in one channel");
     assert!(Lut3d::parse_cube(&body("1 0 0", "0 1 1")).is_err(), "backwards");
+    // the floor `apply` clamps the span to (1e-6): at it is a domain, just under it is not (it would read as 1e-6 wide)
+    assert!(Lut3d::parse_cube(&body("0 0 0", "0.0000009 1 1")).is_err(), "narrower than the floor");
+    assert!(Lut3d::parse_cube(&body("0 0 0", "1 1 0.00000099")).is_err(), "narrower than the floor in the last channel");
+    assert!(Lut3d::parse_cube(&body("0 0 0", "1 1 0.0000011")).is_ok(), "just over the floor");
+    // a span too wide for a float is no domain
+    assert!(Lut3d::parse_cube(&body("-3e38 0 0", "3e38 1 1")).is_err(), "span overflows");
+    assert!(Lut3d::parse_cube(&body("-1e30 0 0", "1e30 1 1")).is_ok(), "a very wide but finite domain");
 }
 
 /// The automatic B&W mix of a photo with an infinite or NaN pixel is numbers (it was NaN in every band), and those pixels

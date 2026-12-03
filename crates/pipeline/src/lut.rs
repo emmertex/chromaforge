@@ -54,9 +54,10 @@ impl Lut3d {
         if size == 0 {
             return Err("not a 3D .cube LUT (no LUT_3D_SIZE)".into());
         }
-        // an input domain with no width (or backwards) would turn the LUT into a step function (`span.max(1e-6)`)
-        if min.iter().zip(&max).any(|(lo, hi)| hi <= lo) {
-            return Err(format!("DOMAIN_MAX {max:?} must be above DOMAIN_MIN {min:?} in every channel"));
+        // an input domain with no width (or backwards, or narrower than `apply` can resolve: it clamps the span to
+        // `MIN_DOMAIN_SPAN`) would turn the LUT into a step function; a span too wide for a float is no domain either
+        if min.iter().zip(&max).any(|(lo, hi)| !((hi - lo) >= MIN_DOMAIN_SPAN && (hi - lo).is_finite())) {
+            return Err(format!("DOMAIN_MAX {max:?} must be above DOMAIN_MIN {min:?} in every channel, by at least {MIN_DOMAIN_SPAN} and not beyond a float"));
         }
         if data.len() != size * size * size {
             return Err(format!("expected {} entries, found {}", size * size * size, data.len()));
@@ -91,7 +92,7 @@ impl Lut3d {
         let mut idx = [0usize; 3];
         let mut frac = [0.0f32; 3];
         for k in 0..3 {
-            let span = (self.domain_max[k] - self.domain_min[k]).max(1e-6);
+            let span = (self.domain_max[k] - self.domain_min[k]).max(MIN_DOMAIN_SPAN);
             let x = (((c[k] - self.domain_min[k]) / span).clamp(0.0, 1.0)) * s;
             let i = (x.floor() as usize).min(n - 2);
             idx[k] = i;
@@ -107,6 +108,10 @@ impl Lut3d {
         lerp(lerp(c00, c10, frac[1]), lerp(c01, c11, frac[1]), frac[2])
     }
 }
+
+/// The narrowest input domain a LUT has (per channel): `apply` clamps the span to it, so a narrower one is refused when
+/// the file is read.
+const MIN_DOMAIN_SPAN: f32 = 1e-6;
 
 fn registry() -> &'static RwLock<HashMap<String, Arc<Lut3d>>> {
     static R: OnceLock<RwLock<HashMap<String, Arc<Lut3d>>>> = OnceLock::new();
