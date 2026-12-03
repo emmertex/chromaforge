@@ -2003,7 +2003,10 @@ mod tests {
     /// lost) is an error out of `read_texture`, not a panic through the screenshot that asked for it.
     #[test]
     fn read_texture_on_a_lost_device_is_an_error_not_a_panic() {
-        let Some(g) = crate::device() else { return };
+        let Some(g) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
         let texture = g.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("test frame"),
             size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
@@ -2026,14 +2029,22 @@ mod tests {
     /// recorded for the device to reject: that validation error read as a failed device, and retired the GPU for the session.
     #[test]
     fn a_dispatch_over_the_device_limit_fails_the_render_not_the_device() {
-        let Some(g) = crate::device() else { return };
+        let Some(g) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
         let (a, out) = (g.upload(&[0u32; 64]), g.upload(&[0u32; 64]));
         let max = g.device.limits().max_compute_workgroups_per_dimension;
+        // (an adapter that reports u32::MAX has no count over its limit: nothing to refuse, and `max + 1` would overflow)
+        let Some(over) = max.checked_add(1) else {
+            lcc_testkit::skip!(Gpu, "the adapter's workgroup limit is u32::MAX: no dispatch is over it");
+            return;
+        };
         let _ = super::take_failure();
         let mut enc = g.encoder();
         g.run(&mut enc, "box_h", &[0; 5], &[Some(&a), Some(&out)], [max, 1, 1]);
         assert!(super::take_failure().is_none(), "exactly the limit is a dispatch");
-        for groups in [[max + 1, 1, 1], [1, max + 1, 1], [1, 1, max + 1], [u32::MAX, 1, 1]] {
+        for groups in [[over, 1, 1], [1, over, 1], [1, 1, over], [u32::MAX, 1, 1]] {
             g.run(&mut enc, "box_h", &[0; 5], &[Some(&a), Some(&out)], groups);
             let f = super::take_failure().unwrap_or_else(|| panic!("{groups:?} was recorded"));
             assert_eq!(f.kind, super::FailKind::Limit, "{groups:?}: {}", f.reason);
