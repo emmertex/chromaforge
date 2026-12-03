@@ -892,3 +892,159 @@ impl HostApi for ArchiveHost {
         })
     }
 }
+
+/// The convert-tools example: its beforeImport hook converts a listed raw into the import's scratch
+/// folder (the app's converter, or a declared program run to its end and its result copied out)
+/// and imports the DNG as a temporary replacement, keeping the original in an import that adds
+/// files where they are and on any failure; its afterImport hook queues the converted photos for
+/// its job handler, which records each one's original in slices of ten; its command imports the
+/// chosen inbox folder with `library.import`.
+#[test]
+fn convert_tools_example_end_to_end() {
+    use lcc_plugins::BeforeImportAsk;
+    let Some(wasm) = build_sdk_example("convert-tools") else { return };
+    let dir = temp("convert-tools");
+    let photos = temp("convert-tools-photos");
+    let scratch = temp("convert-tools-scratch");
+    let inbox = temp("convert-tools-inbox");
+    let mut m = Manager::open(&dir).unwrap();
+    let id = "org.example.convert-tools";
+    m.install_bytes_by_user(&wasm, None, false).unwrap();
+    let programs = m.get(id).unwrap().plugin.manifest().permissions.programs.clone();
+    assert!(programs.iter().all(|p| p.hooks), "its program may run from hooks");
+    m.set_grant_by_user(id, Permissions { library_import: true, programs, ..Default::default() }).unwrap();
+    for name in ["IMG_1.CR2", "IMG_2.NEF", "IMG_3.JPG", "bad.CR2"] {
+        std::fs::write(photos.join(name), b"raw").unwrap();
+    }
+    let source = json!({"kind": "allPhotos"});
+    let mut host = ConvertHost::default();
+    let ask = |m: &mut Manager, name: &str, mode: &str, host: &mut ConvertHost| -> Value {
+        let path = photos.join(name).display().to_string();
+        let a =
+            BeforeImportAsk { path: &path, original: &path, size: 3, source: &source, tmp_dir: Some(&scratch), mode, attended: true, previous: None };
+        let mut call = m.before_import_call_for(id, &a).unwrap();
+        let outcome = call.run(host);
+        m.end(call, Some(outcome)).unwrap()
+    };
+
+    // nothing listed: every file as it is
+    assert_eq!(ask(&mut m, "IMG_1.CR2", "copy", &mut host), json!({}));
+    m.set_settings(id, &json!({"extensions": "cr2, .NEF"}), &mut host).unwrap();
+    // the built-in converter, into the scratch folder, as a temporary replacement
+    let r = ask(&mut m, "IMG_1.CR2", "copy", &mut host);
+    assert_eq!(r["temporary"], true, "{r}");
+    let dng = PathBuf::from(r["replace"].as_str().unwrap());
+    assert!(dng.starts_with(&scratch) && dng.extension().is_some_and(|e| e == "dng"), "{r}");
+    assert_eq!(std::fs::read(&dng).unwrap(), b"DNG");
+    assert_eq!(host.dngs.len(), 1);
+    // the same name again gets a name of its own
+    let again = ask(&mut m, "IMG_1.CR2", "move", &mut host);
+    assert!(again["replace"].as_str().is_some_and(|p| p != r["replace"].as_str().unwrap()), "{again}");
+    // not listed, an import that adds, a conversion that fails: the original imports
+    assert_eq!(ask(&mut m, "IMG_3.JPG", "copy", &mut host), json!({}));
+    assert_eq!(ask(&mut m, "IMG_2.NEF", "add", &mut host), json!({}));
+    assert_eq!(ask(&mut m, "bad.CR2", "copy", &mut host), json!({}));
+    assert!(m.get(id).unwrap().log.iter().any(|l| l.text.contains("bad.CR2") && l.text.contains("original imports")));
+    assert_eq!(host.dngs.len(), 3, "the add-mode file was never converted");
+
+    // the program: run to its end, its out.dng copied out of the run's folder before it goes
+    m.set_settings(id, &json!({"extensions": "nef", "converter": "program"}), &mut host).unwrap();
+    let r = ask(&mut m, "IMG_2.NEF", "copy", &mut host);
+    let out = PathBuf::from(r["replace"].as_str().unwrap());
+    assert_eq!(std::fs::read(&out).unwrap(), b"from the program", "{r}");
+    let (args, run_dir) = host.runs.last().cloned().unwrap();
+    assert_eq!(args.last().cloned(), Some(photos.join("IMG_2.NEF").display().to_string()));
+    assert!(!run_dir.exists(), "the run's folder went with the call");
+
+    // afterImport: only the converted photos are queued, as one item for the job handler
+    let mut batch: Vec<Value> =
+        (10..22).map(|n| json!({"id": n.to_string(), "import": {"from": "/s/x.dng", "replacedFrom": format!("/cards/{n}.CR2")}})).collect();
+    batch.push(
+        json!({"id": "7", "import": {"from": dng.display().to_string(), "replacedFrom": "/cards/IMG_1.CR2", "sidecars": [], "companion": null}}),
+    );
+    batch.push(json!({"id": "8", "import": {"from": "/cards/IMG_3.JPG", "sidecars": [], "companion": null}}));
+    batch.push(json!({"id": "9"}));
+    let (_, call) = m.after_import_calls(&batch, &source).into_iter().next().unwrap();
+    let mut call = call.unwrap();
+    let outcome = call.run(&mut host);
+    let r = m.end(call, Some(outcome)).unwrap();
+    assert!(r["message"].as_str().unwrap().contains("13 converted"), "{r}");
+    let (label, mut request) = host.spawned.pop().unwrap();
+    assert_eq!(label, "Record 13 converted photo(s)");
+    assert_eq!(request["hook"], "job");
+
+    // the handler: ten per call, then on with the rest
+    let row = JobRow::default();
+    let mut calls = 0;
+    let last = loop {
+        calls += 1;
+        let mut call = m.begin_spawned(id, &label, request.clone()).unwrap();
+        let outcome = call.run_with(&mut host, &row);
+        let reply = m.end(call, Some(outcome)).unwrap();
+        match reply.get("continue") {
+            Some(state) => request["state"] = state.clone(),
+            None => break reply,
+        }
+    };
+    assert_eq!(calls, 2);
+    assert_eq!(last, json!({"message": "Recorded 13 converted photo(s)"}));
+    assert_eq!(row.items.get(), 13);
+    let data: Value = serde_json::from_slice(&std::fs::read(dir.join("data").join(format!("{id}.json"))).unwrap()).unwrap();
+    assert_eq!(data["libraries"][""]["7"]["convertedFrom"], "/cards/IMG_1.CR2");
+    assert!(data["libraries"][""].get("8").is_none(), "an unconverted photo isn't recorded");
+
+    // Import Inbox: nothing chosen says so; once chosen, the folder is imported
+    let run = |m: &mut Manager, args: Value, host: &mut ConvertHost| m.run_command(id, "inbox", &args, &[], host).unwrap();
+    assert!(run(&mut m, json!({"mode": "copy"}), &mut host)["message"].as_str().unwrap().contains("Choose an inbox"));
+    assert!(host.imports.is_empty());
+    m.set_chosen_by_user(id, "inbox", Some(&inbox.display().to_string())).unwrap();
+    let r = run(&mut m, json!({"mode": "add"}), &mut host);
+    assert!(r["message"].as_str().unwrap().contains("Imported 2 photo(s)"), "{r}");
+    assert_eq!(host.imports.len(), 1);
+    assert_eq!(host.imports[0]["mode"], "add");
+    assert_eq!(host.imports[0]["paths"].as_array().map(Vec::len), Some(1));
+    for d in [&dir, &photos, &scratch, &inbox] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// The app's side for convert-tools: a DNG converter that fails on `bad.*`, a converter program
+/// that writes `out.dng` in its run folder, a copy, queued work and `library.import`, each recorded.
+#[derive(Default)]
+struct ConvertHost {
+    dngs: Vec<lcc_plugins::DngRequest>,
+    runs: Vec<(Vec<String>, PathBuf)>,
+    spawned: Vec<(String, Value)>,
+    imports: Vec<Value>,
+}
+
+impl HostApi for ConvertHost {
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
+        self.dngs.push(req.clone());
+        if req.from.file_stem().is_some_and(|s| s == "bad") {
+            return Err("not a raw file the app reads".into());
+        }
+        std::fs::write(&req.out, b"DNG").map_err(|e| e.to_string())?;
+        Ok(3)
+    }
+    fn find_program(&mut self, decl: &lcc_plugins::ProgramDecl) -> Vec<lcc_plugins::Found> {
+        let bundle_id = decl.mac_bundle_ids.first().filter(|_| cfg!(target_os = "macos")).cloned();
+        vec![lcc_plugins::Found { bundle_id, path: "/opt/dngconv".into(), version: None }]
+    }
+    fn run_program(&mut self, run: lcc_plugins::StartRequest, _: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+        std::fs::write(run.dir.path().join("out.dng"), b"from the program").map_err(|e| e.to_string())?;
+        self.runs.push((run.args.clone(), run.dir.path().to_path_buf()));
+        Ok(lcc_plugins::Ran { code: Some(0), dir: run.dir })
+    }
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, _: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        std::fs::copy(&req.from, &req.to).map_err(|e| e.to_string())
+    }
+    fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> Result<Value, String> {
+        self.spawned.push((req.label, req.request));
+        Ok(json!({"job": 1, "queued": 0}))
+    }
+    fn library_import(&mut self, p: &Value) -> Result<Value, String> {
+        self.imports.push(p.clone());
+        Ok(json!({"imported": ["40"], "restored": ["41"], "duplicates": [], "failed": []}))
+    }
+}

@@ -32,6 +32,11 @@ pub struct Permissions {
     /// The files on disk are never touched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub library_remove: bool,
+    /// Import files into the library (`library.import`): files or folders the plug-in may read,
+    /// added, copied or moved as the user's own imports are. The plug-in's own import hooks are
+    /// not asked about them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub library_import: bool,
     /// Read a downsized copy of a photo's pixels (`photo.pixels`): the whole uncropped frame, as
     /// the crop tool shows it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -110,6 +115,7 @@ impl Permissions {
             metadata_write: self.metadata_write && other.metadata_write,
             library_add: self.library_add && other.library_add,
             library_remove: self.library_remove && other.library_remove,
+            library_import: self.library_import && other.library_import,
             pixels: self.pixels && other.pixels,
             crop: self.crop && other.crop,
             virtual_copy: self.virtual_copy && other.virtual_copy,
@@ -132,6 +138,7 @@ impl Permissions {
             && !self.metadata_write
             && !self.library_add
             && !self.library_remove
+            && !self.library_import
             && !self.pixels
             && !self.crop
             && !self.virtual_copy
@@ -180,7 +187,22 @@ impl Permissions {
     /// [`Permissions::check_path`], also allowing reads below `lent_dirs` (folders lent to one
     /// call for reading, like a program run's folder in `program.end`).
     pub fn check_path_in(&self, path: &str, write: bool, extra: &[PathBuf], lent_dirs: &[PathBuf]) -> std::result::Result<PathBuf, String> {
-        let p = Path::new(path);
+        self.check_path_lent(path, write, extra, lent_dirs, &[])
+    }
+
+    /// [`Permissions::check_path_in`], also allowing reads and writes below `write_dirs` (folders
+    /// lent to one call read/write, like a `beforeImport` hook's `tmpDir`): anything inside one,
+    /// never the folder itself (it can't be removed or renamed); reading lists it.
+    pub fn check_path_lent(
+        &self,
+        path: &str,
+        write: bool,
+        extra: &[PathBuf],
+        lent_dirs: &[PathBuf],
+        write_dirs: &[PathBuf],
+    ) -> std::result::Result<PathBuf, String> {
+        // a verbatim Windows path the host lent, with names joined by `/`
+        let p = &crate::paths::from_plugin(path);
         if !p.is_absolute() || has_parent_refs(p) {
             return Err(format!("{path}: must be an absolute path without `..`"));
         }
@@ -194,6 +216,12 @@ impl Permissions {
             return Ok(real);
         }
         if !write && lent_dirs.iter().any(|d| real.starts_with(resolve(d))) {
+            return Ok(real);
+        }
+        if write_dirs.iter().any(|d| {
+            let d = resolve(d);
+            real.starts_with(&d) && (!write || real != d)
+        }) {
             return Ok(real);
         }
         for root in &self.fs {
@@ -222,6 +250,7 @@ pub enum Group {
     MetadataWrite,
     LibraryAdd,
     LibraryRemove,
+    LibraryImport,
     Pixels,
     Crop,
     VirtualCopy,
@@ -233,11 +262,12 @@ pub enum Group {
 
 impl Group {
     /// Every group, in the order the Plug-in Manager lists them.
-    pub const ALL: [Group; 11] = [
+    pub const ALL: [Group; 12] = [
         Group::Catalog,
         Group::MetadataWrite,
         Group::LibraryAdd,
         Group::LibraryRemove,
+        Group::LibraryImport,
         Group::Pixels,
         Group::Crop,
         Group::VirtualCopy,
@@ -254,6 +284,7 @@ impl Group {
             Group::MetadataWrite => "metadataWrite",
             Group::LibraryAdd => "libraryAdd",
             Group::LibraryRemove => "libraryRemove",
+            Group::LibraryImport => "libraryImport",
             Group::Pixels => "pixels",
             Group::Crop => "crop",
             Group::VirtualCopy => "virtualCopy",
@@ -318,6 +349,7 @@ impl Permissions {
             (self.metadata_write, Group::MetadataWrite),
             (self.library_add, Group::LibraryAdd),
             (self.library_remove, Group::LibraryRemove),
+            (self.library_import, Group::LibraryImport),
             (self.pixels, Group::Pixels),
             (self.crop, Group::Crop),
             (self.virtual_copy, Group::VirtualCopy),
@@ -338,6 +370,7 @@ impl Permissions {
             Group::MetadataWrite => self.metadata_write,
             Group::LibraryAdd => self.library_add,
             Group::LibraryRemove => self.library_remove,
+            Group::LibraryImport => self.library_import,
             Group::Pixels => self.pixels,
             Group::Crop => self.crop,
             Group::VirtualCopy => self.virtual_copy,
@@ -358,6 +391,7 @@ impl Permissions {
             Group::MetadataWrite => out.metadata_write = requested.metadata_write,
             Group::LibraryAdd => out.library_add = requested.library_add,
             Group::LibraryRemove => out.library_remove = requested.library_remove,
+            Group::LibraryImport => out.library_import = requested.library_import,
             Group::Pixels => out.pixels = requested.pixels,
             Group::Crop => out.crop = requested.crop,
             Group::VirtualCopy => out.virtual_copy = requested.virtual_copy,
@@ -378,6 +412,7 @@ impl Permissions {
             Group::MetadataWrite => out.metadata_write = false,
             Group::LibraryAdd => out.library_add = false,
             Group::LibraryRemove => out.library_remove = false,
+            Group::LibraryImport => out.library_import = false,
             Group::Pixels => out.pixels = false,
             Group::Crop => out.crop = false,
             Group::VirtualCopy => out.virtual_copy = false,
@@ -397,6 +432,7 @@ impl Permissions {
             (self.metadata_write && !granted.metadata_write, Group::MetadataWrite),
             (self.library_add && !granted.library_add, Group::LibraryAdd),
             (self.library_remove && !granted.library_remove, Group::LibraryRemove),
+            (self.library_import && !granted.library_import, Group::LibraryImport),
             (self.pixels && !granted.pixels, Group::Pixels),
             (self.crop && !granted.crop, Group::Crop),
             (self.virtual_copy && !granted.virtual_copy, Group::VirtualCopy),
@@ -482,6 +518,28 @@ mod tests {
         assert!(!p.allows_host("evilcdn.org"));
     }
 
+    /// A folder lent read/write: anything below it may be read and written, the folder itself
+    /// only read; nothing outside it, and no `..` out of it.
+    #[test]
+    fn a_folder_lent_read_write_reaches_below_it_only() {
+        let base = std::env::temp_dir().join(format!("lcc-plugins-lent-rw-{}", std::process::id()));
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p = Permissions::default();
+        let dirs = [tmp.clone()];
+        let at = |rest: &str| tmp.join(rest).display().to_string();
+        assert!(p.check_path_lent(&at("a.dng"), true, &[], &[], &dirs).is_ok());
+        assert!(p.check_path_lent(&at("sub/a.dng"), true, &[], &[], &dirs).is_ok());
+        assert!(p.check_path_lent(&tmp.display().to_string(), false, &[], &[], &dirs).is_ok());
+        assert!(p.check_path_lent(&tmp.display().to_string(), true, &[], &[], &dirs).is_err());
+        assert!(p.check_path_lent(&base.join("out.dng").display().to_string(), true, &[], &[], &dirs).is_err());
+        assert!(p.check_path_lent(&format!("{}/../out.dng", tmp.display()), true, &[], &[], &dirs).is_err());
+        assert!(p.check_path_lent("tmp/a.dng", true, &[], &[], &dirs).is_err());
+        // a folder lent for reading only is never written
+        assert!(p.check_path_lent(&at("a.dng"), true, &[], &dirs, &[]).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn intersection_never_widens() {
         let req =
@@ -491,6 +549,7 @@ mod tests {
             metadata_write: true,
             library_add: true,
             library_remove: true,
+            library_import: true,
             pixels: true,
             crop: true,
             virtual_copy: true,
@@ -500,7 +559,7 @@ mod tests {
             programs: vec![],
         };
         let e = grant.intersect(&req);
-        assert!(e.catalog && !e.metadata_write && !e.library_add && !e.pixels && !e.crop && !e.virtual_copy && !e.secrets);
+        assert!(e.catalog && !e.metadata_write && !e.library_add && !e.library_import && !e.pixels && !e.crop && !e.virtual_copy && !e.secrets);
         assert_eq!(e.network, vec!["a.com".to_string()]);
         assert_eq!(e.fs, vec![FsRoot { path: "/x".into(), write: false }]);
     }

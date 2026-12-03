@@ -1641,11 +1641,12 @@ fn program_identity(d: &Value) -> String {
 }
 
 /// Does entry `d` name only what the granted entry `g` names (`lcc_plugins::ProgramDecl::within`):
-/// its bundle ids among `g`'s, each executable `g`'s or none?
+/// its bundle ids among `g`'s, each executable `g`'s or none, and `hooks` only where `g` has it?
 fn program_within(d: &Value, g: &Value) -> bool {
     let ids = |v: &Value| v["macBundleIds"].as_array().cloned().unwrap_or_default();
     let exe = |k: &str| d[k].is_null() || d[k] == g[k];
-    d["id"] == g["id"] && ids(d).iter().all(|b| ids(g).contains(b)) && exe("windowsExe") && exe("linuxExe")
+    let hooks = |v: &Value| v["hooks"].as_bool() == Some(true);
+    d["id"] == g["id"] && ids(d).iter().all(|b| ids(g).contains(b)) && exe("windowsExe") && exe("linuxExe") && (!hooks(d) || hooks(g))
 }
 
 /// One requested permission.
@@ -1659,7 +1660,8 @@ enum Row {
 
 fn permission_rows(req: &Value) -> Vec<Row> {
     let mut v = Vec::new();
-    for k in ["catalog", "metadataWrite", "libraryAdd", "pixels", "crop", "virtualCopy", "secrets"] {
+    // (the order `Permissions::requests` gives them in)
+    for k in ["catalog", "metadataWrite", "libraryAdd", "libraryRemove", "libraryImport", "pixels", "crop", "virtualCopy", "secrets"] {
         if req[k].as_bool() == Some(true) {
             v.push(Row::Flag(k));
         }
@@ -1678,18 +1680,19 @@ impl Row {
                 let id = d["id"].as_str().unwrap_or("");
                 let name = d["name"].as_str().unwrap_or(id);
                 let at = installs.get(&(plugin.to_string(), id.to_string())).cloned().unwrap_or_default();
-                match program_identity(d) {
+                let row = match program_identity(d) {
                     ident if ident.is_empty() => format!("{} {name} ({at})", tr("Start the program")),
                     ident => format!("{} {name} [{ident}] ({at})", tr("Start the program")),
+                };
+                // a standing grant: it runs with nobody there to choose it each time
+                if d["hooks"].as_bool() == Some(true) {
+                    format!("{row} {}", tr("(also during imports and background jobs, without asking)"))
+                } else {
+                    row
                 }
             }
-            Row::Flag("catalog") => tr("Read the catalog").to_string(),
-            Row::Flag("libraryAdd") => tr("Add files made from photos to the catalog").to_string(),
-            Row::Flag("pixels") => tr("Look at downsized copies of photos").to_string(),
-            Row::Flag("crop") => tr("Change the crop of photos").to_string(),
-            Row::Flag("virtualCopy") => tr("Make virtual copies of photos").to_string(),
-            Row::Flag("secrets") => tr("Keep and use its own secrets (passwords, keys, tokens)").to_string(),
-            Row::Flag(_) => tr("Write photo metadata").to_string(),
+            // each group's own text, as the feed and the Allow dialog name it
+            Row::Flag(k) => group_label(k),
             Row::Host(h) => format!("{} {}", tr("Connect to"), h.as_str().unwrap_or("")),
             Row::Root(r) => {
                 let what = if r["write"].as_bool() == Some(true) { tr("Read and write files in") } else { tr("Read files in") };
@@ -2395,6 +2398,7 @@ pub(super) fn group_label(group: &str) -> String {
         "programs" => tr("Start programs"),
         "secrets" => tr("Keep and use its own secrets (passwords, keys, tokens)"),
         "libraryRemove" => tr("Remove photos from the catalog"),
+        "libraryImport" => tr("Import photos into the catalog"),
         // a group this version doesn't know: its name as the feed gives it
         _ => return group.to_string(),
     };
@@ -2946,6 +2950,29 @@ mod tests {
         assert_eq!(listed, requests);
     }
 
+    /// Every permission group that is a yes/no gets a row of its own, with its own text, in the
+    /// order `plugin.list` gives the requests in.
+    #[test]
+    fn every_flag_group_has_a_row_with_its_own_label() {
+        let flags: Vec<&str> =
+            lcc_plugins::Group::ALL.into_iter().map(lcc_plugins::Group::name).filter(|g| !matches!(*g, "network" | "fs" | "programs")).collect();
+        let req = Value::Object(flags.iter().map(|g| (g.to_string(), json!(true))).collect());
+        let rows = permission_rows(&req);
+        let requests: Vec<Value> = rows.iter().map(Row::request).collect();
+        let manifest: lcc_plugins::Permissions = serde_json::from_value(req).unwrap();
+        let listed: Vec<Value> = manifest.requests().iter().map(|r| serde_json::to_value(r).unwrap()).collect();
+        assert_eq!(requests, listed, "one row per group, in order");
+        let labels: Vec<String> = rows.iter().map(|r| r.label(&Installs::new(), "p")).collect();
+        let distinct: std::collections::BTreeSet<&String> = labels.iter().collect();
+        assert_eq!(distinct.len(), labels.len(), "each its own text: {labels:?}");
+        for (g, l) in flags.iter().zip(&labels) {
+            assert_ne!(l, g, "a text, not the group's name");
+        }
+        let import = permission_rows(&json!({"libraryImport": true}));
+        assert_eq!(import.iter().map(Row::request).collect::<Vec<_>>(), vec![json!({"group": "libraryImport"})]);
+        assert_eq!(import[0].label(&Installs::new(), "p"), tr("Import photos into the catalog"));
+    }
+
     #[test]
     fn program_rows_say_where_the_program_is() {
         let conv = json!({"id": "conv", "name": "Converter", "macBundleIds": ["org.example.conv"]});
@@ -2975,5 +3002,13 @@ mod tests {
         assert!(!other_exe[0].granted(&had), "another executable: no longer allowed");
         let added_exe = rows(json!({"id": "conv", "name": "Converter", "macBundleIds": ["a.one"], "linuxExe": "conv", "windowsExe": "conv.exe"}));
         assert!(!added_exe[0].granted(&had), "an added executable: no longer allowed");
+        // `hooks` added: a standing grant the user hasn't given, spelled out on the row
+        let hooks = rows(json!({"id": "conv", "name": "Converter", "macBundleIds": ["a.one"], "linuxExe": "conv", "hooks": true}));
+        assert!(!hooks[0].granted(&had), "hooks added: no longer allowed");
+        let label = hooks[0].label(&Installs::new(), "p");
+        assert!(label.contains(tr("(also during imports and background jobs, without asking)")), "{label}");
+        let with_hooks =
+            json!({"programs": [{"id": "conv", "name": "Converter", "macBundleIds": ["a.one", "a.two"], "linuxExe": "conv", "hooks": true}]});
+        assert!(hooks[0].granted(&with_hooks) && narrowed[0].granted(&with_hooks), "within a grant that has it, or without it");
     }
 }

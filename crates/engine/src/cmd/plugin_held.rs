@@ -178,6 +178,36 @@ impl<H: HostApi> HostApi for Holding<H> {
     fn start_program(&mut self, run: lcc_plugins::StartRequest) -> Result<(), String> {
         self.inner.start_program(run)
     }
+
+    // the rest is no catalog write: as the job's own host does it
+
+    fn library_import(&mut self, params: &Value) -> Result<Value, String> {
+        self.inner.library_import(params)
+    }
+
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        self.inner.copy_file(req, tick)
+    }
+
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<Value, String> {
+        self.inner.secret(req)
+    }
+
+    fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> Result<Value, String> {
+        self.inner.spawn_job(req)
+    }
+
+    fn run_program(&mut self, run: lcc_plugins::StartRequest, stop: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+        self.inner.run_program(run, stop)
+    }
+
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
+        self.inner.write_dng(req)
+    }
+
+    fn waiting(&mut self) {
+        self.inner.waiting();
+    }
 }
 
 /// Held writes on their way to the session's thread ([`super::plugins::Relayed::ApplyHeld`]).

@@ -7,6 +7,7 @@
 //! | `metadata.setStandard`| `metadataWrite`             | [`HostApi::set_metadata`]               |
 //! | `library.add`         | `libraryAdd`                | [`HostApi::library_add`]                |
 //! | `library.remove`      | `libraryRemove`             | [`HostApi::library_remove`]             |
+//! | `library.import`      | `libraryImport`; each path readable (writable to move) | [`HostApi::library_import`] |
 //! | `photo.pixels`        | `pixels`                    | [`HostApi::photo_pixels`]               |
 //! | `develop.setCrop`     | `crop`                      | [`HostApi::set_crop`]                   |
 //! | `photo.virtualCopy`   | `virtualCopy`               | [`HostApi::virtual_copy`]               |
@@ -24,11 +25,15 @@
 //! | `http.request`        | the URL's host in `network` | `lcc-net` (native only)                 |
 //! | `program.list`        | none (declared programs only) | [`HostApi::find_program`]             |
 //! | `program.start`       | the program in `programs`   | [`HostApi::start_program`] (native only; not in a job) |
+//! | `program.run`         | the program in `programs` (in a job: one with `hooks: true`) | [`HostApi::run_program`] (native only) |
+//! | `convert.toDng`       | `path` as `fs.readText`, `out` as `fs.writeText` | [`HostApi::write_dng`] (native only) |
+//! | `job.spawn`           | `hooks.job` in the manifest | [`HostApi::spawn_job`]                  |
 //! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled` | a job only | [`JobReporter`] |
 //!
-//! In a job, `library.remove`, `develop.setCrop` and `photo.virtualCopy` are refused (its host holds
-//! `metadata.setStandard` and `library.add` until the job ends), and once the job is cancelled
-//! every call but `job.cancelled` fails with "cancelled".
+//! In a job, `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` are
+//! refused (its host holds `metadata.setStandard` and `library.add` until the job ends), and once
+//! the job is cancelled every call but `job.cancelled` fails with "cancelled". `job.spawn` works in
+//! any call but a prepare step, a job's included.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
@@ -52,6 +57,8 @@ pub const PIXELS_DEFAULT_EDGE: u32 = 1024;
 /// as base64 stays well inside the 16 MiB message cap.
 pub const PIXELS_MIN_EDGE: u32 = 64;
 pub const PIXELS_MAX_EDGE: u32 = 1536;
+/// Most paths one `library.import` call takes.
+pub const MAX_IMPORT_PATHS: usize = 1000;
 /// Longest name `photo.virtualCopy` takes for a copy, in characters.
 pub const MAX_COPY_NAME: usize = 256;
 /// Most chunked writes (`fs.writeBegin`) one call may have open at once.
@@ -64,6 +71,37 @@ pub const MAX_SECRET_BYTES: usize = 16 * 1024;
 pub const MAX_SEEN_SECRETS: usize = 64;
 /// Shortest secret value its log hides: a shorter one would hide ordinary words.
 pub const MIN_REDACTED_BYTES: usize = 4;
+/// Most work items one plug-in may have queued with `job.spawn` at once (the one running
+/// included).
+pub const MAX_SPAWNED: usize = 256;
+/// Longest label `job.spawn` takes, in characters.
+pub const MAX_JOB_LABEL: usize = 128;
+/// How often `program.run` looks at its program and at the call's cancel and budget.
+pub const RUN_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// What `job.spawn` asks the host to queue ([`HostApi::spawn_job`]), checked: the plug-in has a
+/// job handler (`hooks.job`), `label` is 1-[`MAX_JOB_LABEL`] characters, and the request the
+/// handler gets fits a message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnRequest {
+    /// The plug-in.
+    pub plugin: String,
+    /// Its display name (the manifest's `name`), for the activity row.
+    pub plugin_name: String,
+    /// What the row calls the work.
+    pub label: String,
+    /// What the job handler is called with: `{"hook": "job", "label", "state"}`.
+    pub request: Value,
+}
+
+/// What `convert.toDng` asks the host to write ([`HostApi::write_dng`]): `from` is a regular file the
+/// plug-in may read, `out` a new `.dng` file where it may write (nothing is there yet, its folder
+/// is), both resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DngRequest {
+    pub from: PathBuf,
+    pub out: PathBuf,
+}
 
 /// What a `secrets.*` call asks of the app's secret store ([`HostApi::secret`]).
 #[derive(Clone, PartialEq, Eq)]
@@ -163,6 +201,15 @@ pub trait HostApi {
         let _ = params;
         Err("library.remove: not available".into())
     }
+    /// Imports files or folders into the library: `{paths: [resolved absolute paths the plug-in
+    /// may read (to move: write)], mode: "add" | "copy" | "move", album?: album id}` (checked) →
+    /// `{imported: [photo ids], restored: [photo ids], duplicates, failed: [{path, error}],
+    /// skipped}`. As the user's own import, one undo step, without any plug-in's import hooks;
+    /// the user's selection is left as it was.
+    fn library_import(&mut self, params: &Value) -> Result<Value, String> {
+        let _ = params;
+        Err("library.import: not available".into())
+    }
     /// A downsized copy of photo `photo`'s pixels: the whole frame as the crop tool shows it
     /// (orientation, lens and perspective applied, no crop, no straighten), long edge at most
     /// `long_edge` (already clamped to [`PIXELS_MIN_EDGE`]..=[`PIXELS_MAX_EDGE`]), 8-bit sRGB.
@@ -227,6 +274,40 @@ pub trait HostApi {
         let _ = req;
         Err("secrets: no secret store is available here".into())
     }
+
+    /// Queues work for the plug-in's job handler ([`SpawnRequest`], checked): it runs after the
+    /// plug-in's earlier queued work, on a worker, as a job with an activity row and cancel. →
+    /// `{job: the row's id, queued: how many items were ahead of it}`. At most [`MAX_SPAWNED`]
+    /// items per plug-in; past that, an error.
+    fn spawn_job(&mut self, req: SpawnRequest) -> Result<Value, String> {
+        let _ = req;
+        Err("job.spawn: not available here".into())
+    }
+
+    /// Runs a program to its end for `program.run` ([`crate::StartRequest`]: the program's
+    /// arguments and folder are ready) and gives the folder back with its exit code
+    /// ([`crate::programs::Ran`]). `stop()` is asked every [`RUN_TICK`] or so, on this thread; when
+    /// it returns `true` the host stops waiting (an error; the program goes on, and its folder
+    /// stays until it exits). Where the call runs decides which programs may run: from a command
+    /// any granted one, from a hook or a job only one whose entry says `hooks: true`
+    /// (`run.program.hooks`). An error means the program didn't run to its end here.
+    fn run_program(&mut self, run: crate::StartRequest, stop: &mut dyn FnMut() -> bool) -> Result<crate::programs::Ran, String> {
+        let _ = (run, stop);
+        Err("program.run is not available here".into())
+    }
+
+    /// Writes raw file `req.from` as a lossless DNG at `req.out` for `convert.toDng` (checked: the
+    /// DNG decodes to the same raw data; written beside `out` and renamed into place, never over
+    /// a file). → its size in bytes.
+    fn write_dng(&mut self, req: &DngRequest) -> Result<u64, String> {
+        let _ = req;
+        Err("convert.toDng: not available here".into())
+    }
+
+    /// Called while the host waits for the plug-in to be free (a hook waiting for a spawned job's
+    /// slice to end): a host on the session's thread answers the requests that calls on workers
+    /// relayed to it meanwhile.
+    fn waiting(&mut self) {}
 }
 
 /// A host with no catalog.
@@ -288,6 +369,9 @@ pub(crate) struct CallContext<'a> {
     pub lent_read: &'a [PathBuf],
     /// Folders lent for this call only, for reading (a program run's folder in `program.end`).
     pub lent_dirs: &'a [PathBuf],
+    /// Folders lent for this call only, for reading and writing below them (a `beforeImport`
+    /// hook's `tmpDir`).
+    pub lent_dirs_rw: &'a [PathBuf],
     /// Where `program.start` makes run folders (`None`: [`crate::programs::runs_root`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub runs_root: Option<&'a std::path::Path>,
@@ -324,6 +408,13 @@ pub(crate) struct CallContext<'a> {
     pub deadline: Option<std::time::Instant>,
     /// Secret values the plug-in handled ([`remember_secret`]): its log hides them.
     pub seen_secrets: &'a Mutex<Vec<String>>,
+    /// The plug-in has a job handler (`hooks.job`): `job.spawn` queues work for it.
+    pub job_handler: bool,
+    /// Largest message the plug-in may be sent (a spawned job's request must fit).
+    pub max_message: usize,
+    /// The folders of the runs `program.run` waited for in this call, lent to the rest of it for
+    /// reading; dropping the context deletes them.
+    pub run_dirs: Vec<crate::programs::RunDir>,
 }
 
 /// Whether host call `method` with `p` changes something: refused in a read-only call.
@@ -332,6 +423,7 @@ fn writes(method: &str, p: &Value) -> bool {
         "metadata.setStandard"
         | "library.add"
         | "library.remove"
+        | "library.import"
         | "develop.setCrop"
         | "photo.virtualCopy"
         | "ns.set"
@@ -347,7 +439,10 @@ fn writes(method: &str, p: &Value) -> bool {
         | "fs.copy"
         | "secrets.set"
         | "secrets.delete"
-        | "program.start" => true,
+        | "program.start"
+        | "program.run"
+        | "convert.toDng"
+        | "job.spawn" => true,
         // a request that may change something on the server
         "http.request" => {
             let m = p.get("method").and_then(Value::as_str).unwrap_or("GET");
@@ -443,20 +538,23 @@ impl CallContext<'_> {
         format!("needs `{r}`, not granted to this plug-in; allow it in the Plug-in Manager (File ▸ Plug-ins ▸ Plug-in Manager…)")
     }
 
-    /// `path` resolved for reading (or writing) under a granted folder, or a file (`lent`: and a
-    /// folder) lent for this call. Outside them, a folder the manifest asks for that holds it is
-    /// what the call needs ([`CallContext::refuse`]).
+    /// `path` resolved for reading (or writing) under a granted folder, a folder lent read/write
+    /// for this call (anything below it), or a file (`lent`: and a folder) lent for this call.
+    /// Outside them, a folder the manifest asks for that holds it is what the call needs
+    /// ([`CallContext::refuse`]).
     fn path(&mut self, path: &str, write: bool, lent: bool) -> Result<PathBuf, String> {
         let readable: Vec<PathBuf>;
+        let readable_dirs: Vec<PathBuf>;
         let (files, dirs): (&[PathBuf], &[PathBuf]) = match (lent, write) {
             (false, _) => (&[], &[]),
             (true, true) => (self.lent, &[]),
             (true, false) => {
                 readable = self.lent.iter().chain(self.lent_read).cloned().collect();
-                (&readable, self.lent_dirs)
+                readable_dirs = self.lent_dirs.iter().cloned().chain(self.run_dirs.iter().map(|d| d.path().to_path_buf())).collect();
+                (&readable, &readable_dirs)
             }
         };
-        let e = match self.perms.check_path_in(path, write, files, dirs) {
+        let e = match self.perms.check_path_lent(path, write, files, dirs, self.lent_dirs_rw) {
             Ok(p) => return Ok(p),
             Err(e) => e,
         };
@@ -476,14 +574,14 @@ impl CallContext<'_> {
         if self.read_only && writes(method, p) {
             return Err(format!("{method}: a prepare step can only read"));
         }
-        if method.starts_with("job.") {
+        if method.starts_with("job.") && method != "job.spawn" {
             return self.job_call(method, p);
         }
         if let Some(job) = self.job {
             if job.cancelled() {
                 return Err("cancelled".into());
             }
-            if matches!(method, "library.remove" | "develop.setCrop" | "photo.virtualCopy") {
+            if matches!(method, "library.remove" | "library.import" | "develop.setCrop" | "photo.virtualCopy") {
                 return Err(format!("{method}: writes to the catalog aren't available in a job yet"));
             }
             if method == "program.start" {
@@ -522,6 +620,7 @@ impl CallContext<'_> {
                 }
                 self.host.library_remove(p)
             }
+            "library.import" => self.library_import(p),
             "photo.pixels" => {
                 if !self.perms.pixels {
                     return Err(self.refuse(Request::group(Group::Pixels)));
@@ -587,8 +686,8 @@ impl CallContext<'_> {
             }
             "fs.readText" => {
                 let path = self.path(str_arg(p, "path")?, false, true)?;
-                let bytes = crate::safe_io::read_checked(&path, MAX_IO_BYTES as u64).map_err(|e| format!("{}: {e}", path.display()))?;
-                String::from_utf8(bytes).map(Value::from).map_err(|_| format!("{}: not UTF-8 text", path.display()))
+                let bytes = crate::safe_io::read_checked(&path, MAX_IO_BYTES as u64).map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))?;
+                String::from_utf8(bytes).map(Value::from).map_err(|_| format!("{}: not UTF-8 text", crate::paths::shown(&path)))
             }
             "fs.writeText" => {
                 let path = self.path(str_arg(p, "path")?, true, true)?;
@@ -596,13 +695,15 @@ impl CallContext<'_> {
                 if text.len() > MAX_IO_BYTES {
                     return Err(format!("larger than {MAX_IO_BYTES} bytes"));
                 }
-                crate::safe_io::write_checked(&path, text.as_bytes()).map(|_| Value::Null).map_err(|e| format!("{}: {e}", path.display()))
+                crate::safe_io::write_checked(&path, text.as_bytes())
+                    .map(|_| Value::Null)
+                    .map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))
             }
             "fs.readBytes" => {
                 let path = self.path(str_arg(p, "path")?, false, true)?;
                 crate::safe_io::read_checked(&path, MAX_IO_BYTES as u64)
                     .map(|b| Value::from(crate::b64::encode(&b)))
-                    .map_err(|e| format!("{}: {e}", path.display()))
+                    .map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))
             }
             "fs.writeBytes" => {
                 let path = self.path(str_arg(p, "path")?, true, true)?;
@@ -611,14 +712,14 @@ impl CallContext<'_> {
                     return Err(format!("larger than {MAX_IO_BYTES} bytes"));
                 }
                 let bytes = crate::b64::decode(text)?;
-                crate::safe_io::write_checked(&path, &bytes).map(|_| Value::Null).map_err(|e| format!("{}: {e}", path.display()))
+                crate::safe_io::write_checked(&path, &bytes).map(|_| Value::Null).map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))
             }
             "fs.remove" => {
                 let path = self.path(str_arg(p, "path")?, true, false)?;
                 if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-                    return Err(format!("{}: not a file", path.display()));
+                    return Err(format!("{}: not a file", crate::paths::shown(&path)));
                 }
-                std::fs::remove_file(&path).map(|_| Value::Null).map_err(|e| format!("{}: {e}", path.display()))
+                std::fs::remove_file(&path).map(|_| Value::Null).map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))
             }
             "fs.exists" => {
                 let path = self.path(str_arg(p, "path")?, false, true)?;
@@ -626,7 +727,7 @@ impl CallContext<'_> {
             }
             "fs.list" => {
                 let path = self.path(str_arg(p, "path")?, false, true)?;
-                let rd = std::fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let rd = std::fs::read_dir(&path).map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))?;
                 let mut names: Vec<Value> = rd
                     .filter_map(|e| e.ok())
                     .take(MAX_LIST)
@@ -649,16 +750,132 @@ impl CallContext<'_> {
                 }
                 r
             }
+            "program.run" => {
+                let r = self.program_run(p);
+                if let Err(e) = &r {
+                    self.note(format!("program.run failed: {e}"));
+                }
+                r
+            }
+            "convert.toDng" => self.convert_dng(p),
+            "job.spawn" => self.job_spawn(p),
             _ => Err(format!("unknown host method {method:?}")),
         }
+    }
+
+    /// `library.import {paths, mode?, album?}`: every path checked (readable; writable to move) and
+    /// resolved before the host imports anything.
+    fn library_import(&mut self, p: &Value) -> Result<Value, String> {
+        const M: &str = "library.import";
+        if !self.perms.library_import {
+            return Err(self.refuse(Request::group(Group::LibraryImport)));
+        }
+        let mode = match p.get("mode") {
+            None | Some(Value::Null) => "add",
+            Some(Value::String(m)) if matches!(m.as_str(), "add" | "copy" | "move") => m.as_str(),
+            Some(_) => return Err(format!("{M}: `mode` must be \"add\", \"copy\" or \"move\"")),
+        };
+        let album = match p.get("album") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(a)) if !a.is_empty() && a.len() <= 20 && a.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(a.parse::<u64>().map_err(|_| format!("{M}: `album` is not an album id"))?)
+            }
+            Some(v) if v.as_u64().is_some() => v.as_u64(),
+            Some(_) => return Err(format!("{M}: `album` must be an album id")),
+        };
+        let paths =
+            p.get("paths").and_then(Value::as_array).ok_or_else(|| format!("{M}: params must be {{paths: [absolute paths], mode?, album?}}"))?;
+        if paths.is_empty() {
+            return Err(format!("{M}: `paths` is empty"));
+        }
+        if paths.len() > MAX_IMPORT_PATHS {
+            return Err(format!("{M}: at most {MAX_IMPORT_PATHS} paths per call (a folder counts as one)"));
+        }
+        let mut resolved = Vec::with_capacity(paths.len());
+        for v in paths {
+            let path = v.as_str().ok_or_else(|| format!("{M}: `paths` must be text"))?;
+            // a move removes the source: only from where the plug-in may write
+            let real = self.path(path, mode == "move", true)?;
+            if !real.exists() {
+                return Err(format!("{M}: {} can't be found", crate::paths::shown(&real)));
+            }
+            // plain: the library records it, and shows it
+            resolved.push(Value::from(crate::paths::shown(&real)));
+        }
+        let mut params = json!({"paths": resolved, "mode": mode});
+        if let Some(a) = album {
+            params["album"] = json!(a);
+        }
+        self.host.library_import(&params)
+    }
+
+    /// `job.spawn {label, state?}` → `{job, queued}`: work queued for the plug-in's job handler.
+    fn job_spawn(&mut self, p: &Value) -> Result<Value, String> {
+        const M: &str = "job.spawn";
+        if !self.job_handler {
+            return Err(format!("{M}: this plug-in has no job handler (`\"hooks\": {{\"job\": true}}` in its manifest)"));
+        }
+        let label = match p.get("label") {
+            Some(Value::String(l)) if !l.trim().is_empty() && l.chars().count() <= MAX_JOB_LABEL && !l.chars().any(char::is_control) => {
+                l.trim().to_string()
+            }
+            _ => return Err(format!("{M}: `label` must be 1-{MAX_JOB_LABEL} characters of text (what the activity row shows)")),
+        };
+        let state = p.get("state").cloned().unwrap_or(Value::Null);
+        let request = json!({"hook": "job", "label": label, "state": state});
+        let size = serde_json::to_vec(&request).map_or(usize::MAX, |b| b.len());
+        if size > self.max_message {
+            return Err(format!(
+                "{M}: with its state the job's request would be {size} bytes, more than the {} a message may have",
+                self.max_message
+            ));
+        }
+        let req = SpawnRequest { plugin: self.plugin.to_string(), plugin_name: self.plugin_name.to_string(), label, request };
+        self.host.spawn_job(req).map_err(|e| format!("{M}: {e}"))
+    }
+
+    /// `convert.toDng {path, out}` → `{path: out, size}`: the app's DNG converter. In a job its
+    /// time doesn't count against the call's wall-clock budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn convert_dng(&mut self, p: &Value) -> Result<Value, String> {
+        const M: &str = "convert.toDng";
+        let from = self.path(str_arg(p, "path").map_err(|e| format!("{M}: {e}"))?, false, true)?;
+        let out = self.path(str_arg(p, "out").map_err(|e| format!("{M}: {e}"))?, true, true)?;
+        match std::fs::symlink_metadata(&from) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Err(format!("{M}: {}: not a file", crate::paths::shown(&from))),
+            Err(e) => return Err(format!("{M}: {e} ({})", crate::paths::shown(&from))),
+        }
+        if !out.extension().is_some_and(|x| x.eq_ignore_ascii_case("dng")) {
+            return Err(format!("{M}: {}: `out` must name a .dng file", crate::paths::shown(&out)));
+        }
+        if std::fs::symlink_metadata(&out).is_ok() {
+            return Err(format!("{M}: {}: a file is there already (a DNG is never written over one)", crate::paths::shown(&out)));
+        }
+        if !out.parent().is_some_and(std::path::Path::is_dir) {
+            return Err(format!("{M}: {}: its folder doesn't exist (make it with fs.mkdir)", crate::paths::shown(&out)));
+        }
+        let req = DngRequest { from, out };
+        let started = std::time::Instant::now();
+        let r = self.host.write_dng(&req);
+        if self.job.is_some() {
+            self.paused = self.paused.saturating_add(started.elapsed());
+        }
+        let size = r.map_err(|e| format!("{M}: {e}"))?;
+        Ok(json!({"path": crate::paths::shown(&req.out), "size": size}))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn convert_dng(&mut self, _: &Value) -> Result<Value, String> {
+        Err("convert.toDng is not available in the web build".into())
     }
 
     /// The `fsFiles` calls but `fs.copy`: stat, ranged reads, free space, folders, renames and
     /// chunked writes.
     fn fs_files(&mut self, method: &str, p: &Value) -> Result<Value, String> {
         let at = |path: &std::path::Path| {
-            let shown = path.display().to_string();
-            move |e: std::io::Error| format!("{shown}: {e}")
+            let shown = crate::paths::shown(path);
+            move |e: std::io::Error| format!("{e} ({shown})")
         };
         match method {
             "fs.stat" => {
@@ -687,7 +904,7 @@ impl CallContext<'_> {
             "fs.mkdir" => {
                 let path = self.path(str_arg(p, "path")?, true, false)?;
                 if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_dir()) {
-                    return Err(format!("{}: a file is there", path.display()));
+                    return Err(format!("{}: a file is there", crate::paths::shown(&path)));
                 }
                 std::fs::create_dir_all(&path).map_err(at(&path))?;
                 if let Some(parent) = path.parent() {
@@ -701,13 +918,13 @@ impl CallContext<'_> {
                 let overwrite = bool_arg(p, method, "overwrite")?;
                 std::fs::symlink_metadata(&from).map_err(at(&from))?;
                 if self.perms.is_root(&from) {
-                    return Err(format!("{}: a folder this plug-in was granted can't be renamed", from.display()));
+                    return Err(format!("{}: a folder this plug-in was granted can't be renamed", crate::paths::shown(&from)));
                 }
                 if from == to {
                     return Ok(Value::Null);
                 }
                 if to.starts_with(&from) {
-                    return Err(format!("{}: can't move a folder into itself", from.display()));
+                    return Err(format!("{}: can't move a folder into itself", crate::paths::shown(&from)));
                 }
                 crate::safe_io::exists_check(&to, overwrite).map_err(at(&to))?;
                 std::fs::rename(&from, &to).map_err(at(&from))?;
@@ -810,13 +1027,13 @@ impl CallContext<'_> {
         };
         let size = match std::fs::symlink_metadata(&from) {
             Ok(m) if m.is_file() => m.len(),
-            Ok(_) => return Err(format!("{}: not a file", from.display())),
-            Err(e) => return Err(format!("{}: {e}", from.display())),
+            Ok(_) => return Err(format!("{}: not a file", crate::paths::shown(&from))),
+            Err(e) => return Err(format!("{e} ({})", crate::paths::shown(&from))),
         };
         if from == to {
-            return Err(format!("{}: can't copy a file onto itself", from.display()));
+            return Err(format!("{}: can't copy a file onto itself", crate::paths::shown(&from)));
         }
-        crate::safe_io::exists_check(&to, overwrite).map_err(|e| format!("{}: {e}", to.display()))?;
+        crate::safe_io::exists_check(&to, overwrite).map_err(|e| format!("{e} ({})", crate::paths::shown(&to)))?;
         let req = CopyRequest { from, to, expect_hash, overwrite };
         let (job, deadline) = (self.job, self.deadline);
         let mut out_of_time = false;
@@ -837,11 +1054,11 @@ impl CallContext<'_> {
         }
         if out_of_time && r.is_err() {
             return Err(format!(
-                "fs.copy {}: the call's time budget ran out (a command declared as a job (\"job\": true) may copy for as long as it takes)",
-                req.from.display()
+                "fs.copy: the call's time budget ran out (a command declared as a job (\"job\": true) may copy for as long as it takes; copying {})",
+                crate::paths::shown(&req.from)
             ));
         }
-        let n = r.map_err(|e| format!("fs.copy {}: {e}", req.from.display()))?;
+        let n = r.map_err(|e| format!("fs.copy failed: {e} (copying {})", crate::paths::shown(&req.from)))?;
         Ok(json!({"size": n}))
     }
 
@@ -912,6 +1129,17 @@ impl CallContext<'_> {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn program_start(&mut self, p: &Value) -> Result<Value, String> {
+        let req = self.prepare_run(p)?;
+        let tmp = req.dir.path().to_path_buf();
+        let run_id = req.run().to_string();
+        self.host.start_program(req)?;
+        Ok(json!({"run": run_id, "tmpDir": tmp}))
+    }
+
+    /// What `program.start` and `program.run` share: the request checked, the program found and
+    /// reserved, its folder made with the plug-in's files in it, `{tmpDir}` replaced.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_run(&mut self, p: &Value) -> Result<crate::StartRequest, String> {
         use crate::programs::{Found, Reservation, RunDir, StartRequest, expand_args, runs_root};
         let id = str_arg(p, "program")?;
         if self.requested.program(id).is_none() {
@@ -944,17 +1172,56 @@ impl CallContext<'_> {
         // on an error from here on, dropping `dir` deletes the folder
         dir.write_files(&files)?;
         let args = expand_args(p.get("args").unwrap_or(&Value::Null), dir.path())?;
-        let tmp = dir.path().to_path_buf();
-        let run_id = reservation.run().to_string();
-        let req =
-            StartRequest { plugin: self.plugin.to_string(), plugin_name: self.plugin_name.to_string(), program: decl, found, args, dir, reservation };
-        self.host.start_program(req)?;
-        Ok(json!({"run": run_id, "tmpDir": tmp}))
+        Ok(StartRequest { plugin: self.plugin.to_string(), plugin_name: self.plugin_name.to_string(), program: decl, found, args, dir, reservation })
     }
 
     #[cfg(target_arch = "wasm32")]
     fn program_start(&mut self, _: &Value) -> Result<Value, String> {
         Err("program.start is not available in the web build".into())
+    }
+
+    /// `program.run {program, args?, files?, bundleId?}` → `{code, tmpDir}`: as `program.start`,
+    /// then waits for the program to exit; its folder is lent for reading until the call ends.
+    /// In a job only a program whose entry says `hooks: true` runs, its time doesn't count
+    /// against the call's budget and a cancel stops the wait; elsewhere the wait stops when the
+    /// budget runs out.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn program_run(&mut self, p: &Value) -> Result<Value, String> {
+        let id = str_arg(p, "program")?;
+        if self.job.is_some() && self.perms.program(id).is_some_and(|d| !d.hooks) {
+            return Err(format!(
+                "{id}: program.run in a job needs `\"hooks\": true` on the program's entry in the manifest (the user grants that once)"
+            ));
+        }
+        let req = self.prepare_run(p)?;
+        let (job, deadline) = (self.job, self.deadline);
+        let mut out_of_time = false;
+        let mut stop = || match job {
+            Some(j) => j.cancelled(),
+            None => {
+                out_of_time = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                out_of_time
+            }
+        };
+        let started = std::time::Instant::now();
+        let r = self.host.run_program(req, &mut stop);
+        if job.is_some() {
+            self.paused = self.paused.saturating_add(started.elapsed());
+        }
+        if out_of_time && r.is_err() {
+            return Err(format!(
+                "{id}: the call's time budget ran out while waiting for it (it goes on); a job may wait for as long as it takes, for a program with `hooks: true`"
+            ));
+        }
+        let ran = r?;
+        let tmp = ran.dir.path().to_path_buf();
+        self.run_dirs.push(ran.dir);
+        Ok(json!({"code": ran.code, "tmpDir": tmp}))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn program_run(&mut self, _: &Value) -> Result<Value, String> {
+        Err("program.run is not available in the web build".into())
     }
 
     #[cfg(not(target_arch = "wasm32"))]

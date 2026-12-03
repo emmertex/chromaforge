@@ -152,9 +152,14 @@ impl Request {
         self.0.get(key).unwrap_or(&Value::Null)
     }
     /// A job's state from its last reply (`hook == "command"` of a job, see [`job::continue_with`]):
-    /// null on its first call.
+    /// null on its first call. For queued work (`hook == "job"`, `jobSpawn`): the state
+    /// [`job::spawn`] queued it with, then the one its last reply continued with.
     pub fn state(&self) -> &Value {
         self.get("state")
+    }
+    /// What queued work is called, as [`job::spawn`] named it (`hook == "job"`, `jobSpawn`).
+    pub fn label(&self) -> &str {
+        self.0.get("label").and_then(Value::as_str).unwrap_or("")
     }
     /// The run a `program.start` returned (`hook == "program.end"`).
     pub fn run(&self) -> &str {
@@ -175,7 +180,10 @@ impl Request {
     pub fn code(&self) -> Option<i64> {
         self.0.get("code").and_then(Value::as_i64)
     }
-    /// The run's folder, lent for reading (`hook == "program.end"`).
+    /// The run's folder, lent for reading (`hook == "program.end"`); with the `importFiles` host
+    /// feature, the plug-in's scratch folder for the import, lent for reading and writing below it
+    /// and removed when the import ends (`hook == "beforeImport"`; empty when the host couldn't
+    /// make one).
     pub fn tmp_dir(&self) -> &str {
         self.0.get("tmpDir").and_then(Value::as_str).unwrap_or("")
     }
@@ -211,11 +219,79 @@ impl Request {
     pub fn size(&self) -> u64 {
         self.0.get("size").and_then(Value::as_u64).unwrap_or(0)
     }
+    /// The file the import found, when an earlier plug-in replaced it with [`Request::path`]
+    /// (`hook == "beforeImport"`, `importFiles`).
+    pub fn original(&self) -> Option<&str> {
+        self.0.get("original").and_then(Value::as_str)
+    }
+    /// How the import takes its files: `"add"` (where they are), `"copy"` or `"move"` into the
+    /// library's folder (`hook == "beforeImport"`, `importFiles`). A temporary replacement only
+    /// works when it isn't `"add"`.
+    pub fn import_mode(&self) -> &str {
+        self.0.get("mode").and_then(Value::as_str).unwrap_or("add")
+    }
+    /// Whether someone started this import and is there for it (`hook == "beforeImport"`,
+    /// `importFiles`): `false` for Auto Import, a watched folder, tethering and imports other
+    /// plug-ins or agents start, so a plug-in can leave those alone when its setting says so.
+    /// `true` from a host that doesn't say.
+    pub fn attended(&self) -> bool {
+        self.0.get("attended").and_then(Value::as_bool).unwrap_or(true)
+    }
+    /// What the plug-in asked before this one answered: `{plugin, replace?, temporary?, failed?}`
+    /// (`hook == "beforeImport"`, `importFiles`; `None` for the first one asked).
+    pub fn previous(&self) -> Option<&Value> {
+        self.0.get("previous")
+    }
     /// The photos an import added, as `photo.inspect` JSON (`hook == "afterImport"`), like the
     /// metadata hook's `photos`.
     pub fn imported(&self) -> Vec<&Value> {
         self.0.get("photos").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default()
     }
+}
+
+/// Where an imported photo came from ([`imported_from`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportOrigin {
+    /// The file the import read (a plug-in's replacement, when there was one).
+    pub from: String,
+    /// The file the import found, when a plug-in's `beforeImport` hook replaced it.
+    pub replaced_from: Option<String>,
+    /// A plug-in's replacement that failed to import: `from` (the file the import found) was
+    /// imported in its place. Named only: a temporary one is gone by then.
+    pub replacement_failed: Option<String>,
+    /// The XMP sidecars the import took along: beside the file it found (the original, when a
+    /// plug-in replaced it).
+    pub sidecars: Vec<String>,
+    /// The companion JPEG the import took along with a raw (beside the file it found).
+    pub companion: Option<String>,
+}
+
+/// Where photo `photo` (one of [`Request::imported`]) came from (`importFiles`): its `import`
+/// field, `None` when it has none (a photo brought back from Recently Deleted). The files it names
+/// are lent to the call for reading, as is the photo's own file; a moved or temporary source may
+/// be gone.
+pub fn imported_from(photo: &Value) -> Option<ImportOrigin> {
+    let i = photo.get("import")?;
+    let text = |k: &str| i.get(k).and_then(Value::as_str).map(str::to_string);
+    Some(ImportOrigin {
+        from: text("from")?,
+        replaced_from: text("replacedFrom"),
+        replacement_failed: text("replacementFailed"),
+        sidecars: i
+            .get("sidecars")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        companion: text("companion"),
+    })
+}
+
+/// A `beforeImport` reply importing `path` instead of the file asked about. `temporary`
+/// (`importFiles`): the host deletes `path` once the import has copied it into the library; only
+/// for a copying import ([`Request::import_mode`]) and a file in [`Request::tmp_dir`] or a folder
+/// the plug-in may write.
+pub fn replace_with(path: &str, temporary: bool) -> Value {
+    if temporary { json!({"replace": path, "temporary": true}) } else { json!({ "replace": path }) }
 }
 
 /// A photo's pixels from [`host::photo_pixels`]: `width × height`, 8-bit sRGB, interleaved RGB
@@ -563,6 +639,25 @@ pub mod host {
         call("program.start", json!({"program": program, "args": args, "files": files, "bundleId": bundle_id}))
     }
 
+    /// Runs a granted program to its end (`programs` permission, `"programRun"` in `requires`):
+    /// as [`program_start`], then waits for it. → `{code, tmpDir}`: its exit code (null when the
+    /// app can't tell, as on macOS) and its folder, which the plug-in may read until this call
+    /// ends (copy what it needs out with [`copy`]). From a hook or a job only a program whose
+    /// manifest entry says `"hooks": true` runs; in a job the wait doesn't count against the
+    /// call's budget and a cancel stops it, elsewhere it stops when the budget runs out.
+    pub fn program_run(program: &str, args: &[&str], files: Value, bundle_id: Option<&str>) -> Result<Value, String> {
+        call("program.run", json!({"program": program, "args": args, "files": files, "bundleId": bundle_id}))
+    }
+
+    /// Writes the raw file at `path` (one the plug-in may read) as a lossless DNG at `out` (a new
+    /// `.dng` where it may write, in a folder that exists), with the app's own converter
+    /// (`"convert"` in `requires`): checked to hold the same raw data, never written over a file.
+    /// → the DNG's size in bytes. In a job its time doesn't count against the call's budget.
+    pub fn convert_to_dng(path: &str, out: &str) -> Result<u64, String> {
+        let v = call("convert.toDng", json!({"path": path, "out": out}))?;
+        Ok(v["size"].as_u64().unwrap_or(0))
+    }
+
     /// Adds the file at `path`, made from photo `from`, to the library (`libraryAdd` permission).
     /// `path` must be in the folder of `from`'s original or below it. With `stack`, it is stacked
     /// on `from`; with `album`, it goes in that album, which must be a regular album holding
@@ -577,6 +672,16 @@ pub mod host {
     /// Recently Deleted as they would any delete.
     pub fn library_remove(ids: &[&str]) -> Result<Value, String> {
         call("library.remove", json!({ "ids": ids }))
+    }
+
+    /// Imports files or folders (folders with what is below them) into the library
+    /// (`libraryImport` permission, `"libraryImport"` in `requires`), as the user's own import
+    /// does: `mode` `"add"` (where they are), `"copy"` or `"move"` into the library's folder; with
+    /// `album`, the photos go in that regular album. Each path must be one the plug-in may read
+    /// (to move: write). No plug-in's import hooks are asked about them. → `{imported, restored,
+    /// duplicates: [{path, existing}], failed: [{path, error}]}` (photo ids as strings)
+    pub fn library_import(paths: &[&str], mode: &str, album: Option<&str>) -> Result<Value, String> {
+        call("library.import", json!({"paths": paths, "mode": mode, "album": album}))
     }
 
     /// A downsized copy of photo `photo` (`pixels` permission): the whole frame as the crop tool
@@ -700,6 +805,17 @@ pub mod job {
     /// [`Request::state`](crate::Request::state). The next request must still fit in a message.
     pub fn continue_with(state: Value) -> Value {
         json!({"continue": state})
+    }
+
+    /// Queues work for the plug-in's job handler (`"hooks": {"job": true}`, `"jobSpawn"` in
+    /// `requires`) from any call but a prepare step, a hook's included: it is called later with
+    /// `{"hook": "job", "label", "state"}` on a worker, as a job (these calls work in it), after
+    /// the plug-in's earlier queued work; `label` (1-128 characters) names its activity row. Its
+    /// replies may [`continue_with`]: between two calls the plug-in's hooks get in, so keep each
+    /// call short. → the row's id.
+    pub fn spawn(label: &str, state: Value) -> Result<u64, String> {
+        let v = host::call("job.spawn", json!({"label": label, "state": state}))?;
+        Ok(v["job"].as_u64().unwrap_or(0))
     }
 }
 

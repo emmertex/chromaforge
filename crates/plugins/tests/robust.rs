@@ -521,3 +521,88 @@ fn hostile_secrets_and_settings_requests_never_panic() {
         assert!(p.fs.is_empty() && p.network.is_empty(), "a plug-in chose for itself: {p:?}");
     });
 }
+
+/// Accepts every queued job, program run, conversion and import (none does anything); an import
+/// must name only paths below its folder.
+struct Accepts(std::path::PathBuf);
+
+impl lcc_plugins::HostApi for Accepts {
+    fn library_import(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        for p in params["paths"].as_array().unwrap() {
+            let p = std::path::Path::new(p.as_str().unwrap());
+            // (plain paths, as the library records them: never a Windows verbatim one)
+            assert!(!p.as_os_str().to_string_lossy().starts_with(r"\\?\"), "{params}");
+            assert!(p.starts_with(lcc_plugins::paths::plain(&self.0)), "an import outside the granted folder: {params}");
+        }
+        assert!(matches!(params["mode"].as_str(), Some("add" | "copy" | "move")), "{params}");
+        assert!(params.get("album").is_none_or(|a| a.is_u64()), "{params}");
+        Ok(json!({"imported": []}))
+    }
+    fn find_program(&mut self, decl: &lcc_plugins::ProgramDecl) -> Vec<lcc_plugins::Found> {
+        vec![lcc_plugins::Found { bundle_id: decl.mac_bundle_ids.first().cloned(), path: "/opt/conv".into(), version: None }]
+    }
+    fn spawn_job(&mut self, _: lcc_plugins::SpawnRequest) -> Result<serde_json::Value, String> {
+        Ok(json!({"job": 1, "queued": 0}))
+    }
+    fn run_program(&mut self, run: lcc_plugins::StartRequest, _: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+        Ok(lcc_plugins::Ran { code: Some(0), dir: run.dir })
+    }
+    fn write_dng(&mut self, _: &lcc_plugins::DngRequest) -> Result<u64, String> {
+        Ok(0)
+    }
+}
+
+/// Hostile `job.spawn`, `program.run`, `convert.toDng` and `library.import` requests (mutated
+/// labels, states, args, files, paths, modes, albums) are errors or reach the host checked, never a
+/// panic, and nothing is written outside the granted folder or imported from outside it.
+#[test]
+fn hostile_spawn_run_and_convert_requests_never_panic() {
+    let root = std::env::temp_dir().join(format!("lcc-plugins-robust-spawn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("a.cr2"), b"raw").unwrap();
+    let r = root.display().to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["jobSpawn", "programs", "programRun", "convert", "libraryImport"],
+        "permissions": {"libraryImport": true, "fs": [{"path": r, "write": true}], "programs": [{"id": "conv", "name": "Converter", "macBundleIds": ["org.example.conv"],
+        "windowsExe": "conv.exe", "linuxExe": "conv", "hooks": true}]},
+        "hooks": {"job": true}, "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let a = root.join("a.cr2").display().to_string();
+    let seeds: Vec<String> = [
+        json!({"method": "job.spawn", "params": {"label": "Archive", "state": {"ids": ["1"], "n": 3}}}),
+        json!({"method": "program.run", "params": {"program": "conv", "args": ["{tmpDir}/x"], "files": {"x": "y"}}}),
+        json!({"method": "convert.toDng", "params": {"path": a, "out": root.join("a.dng").display().to_string()}}),
+        json!({"method": "library.import", "params": {"paths": [a], "mode": "copy", "album": "1"}}),
+        json!({"method": "library.import", "params": {"paths": [r], "mode": "move", "album": 7}}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect();
+    let seeds: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    let grant: Permissions =
+        serde_json::from_value(json!({"libraryImport": true, "fs": [{"path": r, "write": true}], "programs": [{"id": "conv", "name": "Converter",
+        "macBundleIds": ["org.example.conv"], "windowsExe": "conv.exe", "linuxExe": "conv", "hooks": true}]}))
+        .unwrap();
+    lcc_fuzzkit::run_json("plugins.spawn", &seeds, 300, |req| {
+        if req.len() > 4000 {
+            return;
+        }
+        let mut m = Manager::in_memory();
+        m.set_limits(limits());
+        if m.install_bytes_by_user(&forwarding(&manifest, req), Some(grant.clone()), false).is_err() {
+            return;
+        }
+        let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut Accepts(root.clone()));
+    });
+    let parent = root.parent().unwrap();
+    let name = root.file_name().unwrap().to_string_lossy().into_owned();
+    let stray: Vec<String> = std::fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&name) && *n != name)
+        .collect();
+    assert!(stray.is_empty(), "{stray:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}

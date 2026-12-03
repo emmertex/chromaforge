@@ -74,6 +74,9 @@ pub struct Installed {
     check_updates: bool,
     /// Its last update check, kept until it is a day old or its version changes.
     last_check: Option<LastCheck>,
+    /// Its place in the install order ([`Manager::next_order`]; 0: installed before the order was
+    /// kept): hooks that chain (`beforeImport`) ask plug-ins in this order, ties by id.
+    order: u64,
 }
 
 /// A plug-in's last update check ([`Manager::record_check`]), as `plugins.json` keeps it.
@@ -116,6 +119,7 @@ impl Installed {
             signer: self.pin.stored(),
             check_updates: self.check_updates,
             last_check: self.last_check.clone(),
+            order: self.order,
         }
     }
 
@@ -345,6 +349,13 @@ struct Entry {
     check_updates: bool,
     #[serde(default, rename = "lastCheck", skip_serializing_if = "Option::is_none")]
     last_check: Option<LastCheck>,
+    /// Its place in the install order ([`Installed::order`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    order: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Entry {
@@ -493,6 +504,41 @@ pub enum RequestState {
     Never,
 }
 
+/// What a call is lent beyond its plug-in's own roots, for that call only.
+#[derive(Default)]
+struct Lent {
+    /// Files it may read and rewrite (an export hook's written files).
+    files: Vec<PathBuf>,
+    /// Files it may read (the file a `beforeImport` hook is asked about).
+    read: Vec<PathBuf>,
+    /// Folders it may read below (a program run's folder in `program.end`).
+    dirs: Vec<PathBuf>,
+    /// Folders it may read and write below (a `beforeImport` hook's `tmpDir`).
+    write_dirs: Vec<PathBuf>,
+}
+
+/// One file a `beforeImport` hook is asked about ([`Manager::before_import_call_for`]).
+pub struct BeforeImportAsk<'a> {
+    /// The file the import would read now: the one it found, or an earlier plug-in's replacement.
+    pub path: &'a str,
+    /// The file the import found.
+    pub original: &'a str,
+    /// `path`'s size in bytes.
+    pub size: u64,
+    /// The Library source the import was started from.
+    pub source: &'a Value,
+    /// The plug-in's scratch folder for this import, lent read/write (`None`: none).
+    pub tmp_dir: Option<&'a Path>,
+    /// How the import takes files: `add` (where they are), `copy` or `move`.
+    pub mode: &'a str,
+    /// Whether someone started this import and is there for it (`false`: Auto Import, a watched
+    /// folder, tethering, a plug-in's `library.import`), so a plug-in can honour a setting such as
+    /// "convert unattended imports too".
+    pub attended: bool,
+    /// What the plug-in asked before this one answered (`{plugin, replace?, temporary?}`).
+    pub previous: Option<Value>,
+}
+
 /// A plug-in call prepared by [`Manager::begin`]: it owns what the call needs, so it can run
 /// without the manager (on another thread), and goes back with [`Manager::end`].
 pub struct PendingCall {
@@ -512,6 +558,8 @@ pub struct PendingCall {
     lent_read: Vec<PathBuf>,
     /// Folders lent for reading (a program run's folder in `program.end`).
     lent_dirs: Vec<PathBuf>,
+    /// Folders lent for reading and writing below them (a `beforeImport` hook's `tmpDir`).
+    lent_dirs_rw: Vec<PathBuf>,
     /// Where `program.start` makes run folders (`None`: [`crate::programs::runs_root`]).
     runs_root: Option<PathBuf>,
     /// A prepare step: its host calls may read, never write.
@@ -519,6 +567,9 @@ pub struct PendingCall {
     /// A job ([`crate::CommandDecl::job`]), by its command's label: its `job.*` calls reach a
     /// [`JobReporter`], and a reply `{continue: state}` calls it again.
     job: Option<String>,
+    /// One slice of a job queued with `job.spawn` ([`Manager::begin_spawned`]): [`PendingCall::run_with`]
+    /// makes one call and hands back its reply, `continue` and all; the host begins the next.
+    slice: bool,
     /// What the plug-in may be asked about: its manifest's request without the folders no one
     /// may grant.
     askable: Permissions,
@@ -560,6 +611,25 @@ impl PendingCall {
         self.job.as_deref()
     }
 
+    /// Whether the call may write `path`: below one of its writable roots (granted and asked for,
+    /// chosen folders included) or a folder lent to it read/write. A file lent to it isn't enough.
+    pub fn may_write(&self, path: &str) -> bool {
+        let manifest = self.plugin.manifest();
+        let chosen = self.settings.lock().unwrap_or_else(PoisonError::into_inner).chosen(&manifest.settings);
+        let perms = self.perms.lock().unwrap_or_else(PoisonError::into_inner).intersect(&manifest.permissions.with_chosen(&chosen));
+        perms.check_path_lent(path, true, &[], &[], &self.lent_dirs_rw).is_ok()
+    }
+
+    /// Whether the call may read `path`: below one of its roots (chosen folders included), a file
+    /// lent to it (for reading or writing) or below a folder lent to it.
+    pub fn may_read(&self, path: &str) -> bool {
+        let manifest = self.plugin.manifest();
+        let chosen = self.settings.lock().unwrap_or_else(PoisonError::into_inner).chosen(&manifest.settings);
+        let perms = self.perms.lock().unwrap_or_else(PoisonError::into_inner).intersect(&manifest.permissions.with_chosen(&chosen));
+        let files: Vec<PathBuf> = self.lent.iter().chain(&self.lent_read).cloned().collect();
+        perms.check_path_lent(path, false, &files, &self.lent_dirs, &self.lent_dirs_rw).is_ok()
+    }
+
     /// The plug-in's display name (its manifest's `name`).
     pub fn plugin_name(&self) -> &str {
         &self.plugin.manifest().name
@@ -584,6 +654,13 @@ impl PendingCall {
     pub fn run_with(&mut self, host: &mut dyn HostApi, job: &dyn JobReporter) -> crate::Outcome {
         if self.job.is_none() {
             return self.call_once(host, None);
+        }
+        if self.slice {
+            let mut outcome = self.call_once(host, Some(job));
+            if outcome.value.is_err() && job.cancelled() {
+                outcome.value = Err(Error::Cancelled);
+            }
+            return outcome;
         }
         let mut logs: Vec<LogLine> = Vec::new();
         loop {
@@ -640,6 +717,7 @@ impl PendingCall {
             lent: &self.lent,
             lent_read: &self.lent_read,
             lent_dirs: &self.lent_dirs,
+            lent_dirs_rw: &self.lent_dirs_rw,
             runs_root: self.runs_root.as_deref(),
             host,
             store: &mut self.store,
@@ -657,6 +735,9 @@ impl PendingCall {
             paused: std::time::Duration::ZERO,
             deadline: None,
             seen_secrets: &self.seen_secrets,
+            job_handler: manifest.hooks.job,
+            max_message: plugin.limits().max_message_bytes,
+            run_dirs: Vec::new(),
         };
         let mut outcome = plugin.invoke(&self.request, &mut ctx);
         // what the host did on the plug-in's behalf that the user should see in its log
@@ -883,6 +964,8 @@ impl Manager {
             let (enabled, grant, denied) =
                 state.plugins.get(&id).map_or((false, Permissions::default(), Vec::new()), |e| (e.enabled, e.grant.clone(), e.denied.clone()));
             let (check_updates, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.check_updates, e.last_check.clone()));
+            // (0: installed before the order was kept, so before every plug-in that has one)
+            let order = state.plugins.get(&id).map_or(0, |e| e.order);
             let mut log = VecDeque::new();
             if let Err(e) = p.manifest().semver() {
                 log.push_back(LogLine::host(format!("loaded without a valid version ({e}); installing a new version will need one")));
@@ -906,6 +989,7 @@ impl Manager {
                 pin,
                 check_updates,
                 last_check,
+                order,
                 data_gone: Arc::new(AtomicBool::new(false)),
             };
             installed.refused = m.refused_roots(&installed.requested());
@@ -1005,6 +1089,12 @@ impl Manager {
     /// [`crate::programs::runs_root`]).
     pub fn set_runs_root(&mut self, root: Option<PathBuf>) {
         self.runs_root = root;
+    }
+
+    /// Where run folders go: [`Manager::set_runs_root`]'s, else [`crate::programs::runs_root`]. An
+    /// import's scratch folders for its `beforeImport` hooks go there too.
+    pub fn runs_root(&self) -> PathBuf {
+        self.runs_root.clone().unwrap_or_else(crate::programs::runs_root)
     }
 
     pub fn set_limits(&mut self, limits: Limits) {
@@ -1167,6 +1257,14 @@ impl Manager {
             adds_nothing(g, &plugin.manifest().permissions, &previous)?;
         }
         let denied = self.plugins.get(&id).map(|i| i.denied.clone()).or_else(|| self.kept.get(&id).map(|e| e.denied.clone())).unwrap_or_default();
+        // an update keeps its place in the install order; a fresh install goes last
+        let order = self
+            .plugins
+            .get(&id)
+            .map(|i| i.order)
+            .or_else(|| self.kept.get(&id).map(|e| e.order))
+            .filter(|o| *o > 0)
+            .unwrap_or_else(|| self.next_order());
         // the update check stays as the user set it; its last result only for the same version
         let (check_updates, last_check) = self
             .plugins
@@ -1290,6 +1388,7 @@ impl Manager {
             pin,
             check_updates,
             last_check,
+            order,
             data_gone: Arc::new(AtomicBool::new(false)),
         };
         installed.refused = self.refused_roots(&installed.requested());
@@ -1897,19 +1996,18 @@ impl Manager {
 
     /// [`Manager::begin`] with folders lent to the call for reading.
     pub fn begin_with_dirs(&mut self, id: &str, request: Value, lent: Vec<PathBuf>, lent_dirs: Vec<PathBuf>) -> Result<PendingCall> {
-        self.begin_as(id, request, (lent, Vec::new(), lent_dirs), None)
+        self.begin_as(id, request, Lent { files: lent, dirs: lent_dirs, ..Lent::default() }, None)
     }
 
     /// [`Manager::begin`] with files lent to the call for reading only (never rewritten).
     pub fn begin_reading(&mut self, id: &str, request: Value, read: Vec<PathBuf>) -> Result<PendingCall> {
-        self.begin_as(id, request, (Vec::new(), read, Vec::new()), None)
+        self.begin_as(id, request, Lent { read, ..Lent::default() }, None)
     }
 
-    /// [`Manager::begin_with_dirs`]; `lent` is (files lent read/write, files lent for reading,
-    /// folders lent for reading); `job`: the call is a job with this label (named in the error
-    /// other calls of the plug-in get while it runs).
-    fn begin_as(&mut self, id: &str, request: Value, lent: (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>), job: Option<&str>) -> Result<PendingCall> {
-        let (lent, lent_read, lent_dirs) = lent;
+    /// [`Manager::begin_with_dirs`]; `lent`: what is lent to the call; `job`: the call is a job
+    /// with this label (named in the error other calls of the plug-in get while it runs).
+    fn begin_as(&mut self, id: &str, request: Value, lent: Lent, job: Option<&str>) -> Result<PendingCall> {
+        let Lent { files: lent, read: lent_read, dirs: lent_dirs, write_dirs: lent_dirs_rw } = lent;
         let library = self.library.clone();
         let dir = self.dir.clone();
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
@@ -1955,9 +2053,11 @@ impl Manager {
             lent,
             lent_read,
             lent_dirs,
+            lent_dirs_rw,
             runs_root: self.runs_root.clone(),
             read_only,
             job: job.map(str::to_string),
+            slice: false,
             askable,
             denied,
             asking: false,
@@ -1978,8 +2078,36 @@ impl Manager {
         code: Option<i32>,
         dir: &Path,
     ) -> Result<PendingCall> {
-        let req = json!({"hook": "program.end", "run": run, "program": program, "status": status.as_str(), "code": code, "tmpDir": dir});
+        let req = json!({"hook": "program.end", "run": run, "program": program, "status": status.as_str(), "code": code, "tmpDir": crate::paths::shown(dir)});
         self.begin_with_dirs(id, req, Vec::new(), vec![dir.to_path_buf()])
+    }
+
+    /// One slice of work plug-in `id` queued with `job.spawn`: `request` is the handler's request
+    /// (`{"hook": "job", "label", "state"}`; for the next slice, with the `state` its last reply
+    /// gave in `{continue: state}`). It runs as a job named `label` ([`PendingCall::run_with`]),
+    /// one call only: the host ends it with [`Manager::end`] and begins the next, so the plug-in's
+    /// hooks get in between. Refused when the plug-in has no job handler (`hooks.job`) or the
+    /// request is larger than a message may be.
+    pub fn begin_spawned(&mut self, id: &str, label: &str, request: Value) -> Result<PendingCall> {
+        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if !p.plugin.manifest().hooks.job {
+            return Err(Error::Params(format!("plug-in {id} has no job handler (`hooks.job`)")));
+        }
+        let max = p.plugin.limits().max_message_bytes;
+        let size = serde_json::to_vec(&request).map_or(usize::MAX, |b| b.len());
+        if size > max {
+            return Err(Error::Limit(format!(
+                "message size: with its state the job's next call would be {size} bytes, more than the {max} a message may have"
+            )));
+        }
+        let mut call = self.begin_as(id, request, Lent::default(), Some(label))?;
+        call.slice = true;
+        Ok(call)
+    }
+
+    /// Whether plug-in `id` is running a call now (a hook, a command, a job's slice).
+    pub fn is_busy(&self, id: &str) -> bool {
+        self.plugins.get(id).is_some_and(|p| p.busy.is_some())
     }
 
     /// Hands a call from [`Manager::begin`] back with how it went (`None`: it never ran, e.g.
@@ -2042,14 +2170,49 @@ impl Manager {
         !self.with_hook(f).is_empty()
     }
 
+    /// The enabled plug-ins with the `beforeImport` hook, in the order they are asked (install order).
+    pub fn before_import_plugins(&self) -> Vec<String> {
+        self.with_hook(|m| m.hooks.before_import)
+    }
+
     /// The before-import call for one file: the first enabled plug-in with the `beforeImport`
-    /// hook (in install order) is asked `{"hook": "beforeImport", "path", "size", "source"}`,
-    /// with the file lent for reading. `None` when there is no such plug-in; nothing runs.
+    /// hook ([`Manager::before_import_plugins`]) is asked `{"hook": "beforeImport", "path",
+    /// "size", "source", "mode": "add", "attended": true}`, with the file lent for reading. `None` when there is no
+    /// such plug-in; nothing runs. An import asks each of them in turn with
+    /// [`Manager::before_import_call_for`].
     pub fn before_import_call(&mut self, path: &str, size: u64, source: &Value) -> Option<Result<PendingCall>> {
-        let id = self.with_hook(|m| m.hooks.before_import).into_iter().next()?;
-        let req = json!({"hook": "beforeImport", "path": path, "size": size, "source": source});
+        let id = self.before_import_plugins().into_iter().next()?;
+        Some(self.before_import_call_for(
+            &id,
+            &BeforeImportAsk { path, original: path, size, source, tmp_dir: None, mode: "add", attended: true, previous: None },
+        ))
+    }
+
+    /// The before-import call of plug-in `id` for one file ([`BeforeImportAsk`]): `{"hook":
+    /// "beforeImport", "path", "size", "source", "mode", "attended", "tmpDir"?, "original"?,
+    /// "previous"?}`
+    /// (`original` when an earlier plug-in replaced the file, `previous` once one was asked). The
+    /// file and the original are lent for reading only; `tmpDir` is lent for reading and writing
+    /// below it. Nothing runs.
+    pub fn before_import_call_for(&mut self, id: &str, ask: &BeforeImportAsk) -> Result<PendingCall> {
+        let mut req =
+            json!({"hook": "beforeImport", "path": ask.path, "size": ask.size, "source": ask.source, "mode": ask.mode, "attended": ask.attended});
+        let mut read = vec![PathBuf::from(ask.path)];
+        if ask.original != ask.path {
+            req["original"] = json!(ask.original);
+            read.push(PathBuf::from(ask.original));
+        }
+        let mut write_dirs = Vec::new();
+        if let Some(d) = ask.tmp_dir {
+            // plain: plug-ins join names to it with `/`
+            req["tmpDir"] = json!(crate::paths::shown(d));
+            write_dirs.push(d.to_path_buf());
+        }
+        if let Some(p) = &ask.previous {
+            req["previous"] = p.clone();
+        }
         // lent for reading only: the hook may read the file, never rewrite it
-        Some(self.begin_reading(&id, req, vec![PathBuf::from(path)]))
+        self.begin_as(id, req, Lent { read, write_dirs, ..Lent::default() }, None)
     }
 
     /// The after-import calls for one committed batch: each enabled plug-in with the
@@ -2057,14 +2220,32 @@ impl Manager {
     /// "source"}`. One `(plugin id, its call or why it can't be made)` per plug-in; nothing runs.
     #[allow(clippy::type_complexity)]
     pub fn after_import_calls(&mut self, imported: &[Value], source: &Value) -> Vec<(String, Result<PendingCall>)> {
-        self.with_hook(|m| m.hooks.after_import)
+        self.after_import_calls_lending(imported, source, &[])
+    }
+
+    /// [`Manager::after_import_calls`] with `read` (the imported files, where they came from, their
+    /// sidecars and companions) lent to each call for reading.
+    #[allow(clippy::type_complexity)]
+    pub fn after_import_calls_lending(&mut self, imported: &[Value], source: &Value, read: &[PathBuf]) -> Vec<(String, Result<PendingCall>)> {
+        self.after_import_plugins()
             .into_iter()
             .map(|id| {
-                let req = json!({"hook": "afterImport", "photos": imported, "source": source});
-                let call = self.begin(&id, req, Vec::new());
+                let call = self.after_import_call_for(&id, imported, source, read);
                 (id, call)
             })
             .collect()
+    }
+
+    /// The enabled plug-ins with the `afterImport` hook, in the order they are told.
+    pub fn after_import_plugins(&self) -> Vec<String> {
+        self.with_hook(|m| m.hooks.after_import)
+    }
+
+    /// The after-import call of plug-in `id` for one committed batch (see
+    /// [`Manager::after_import_calls_lending`]); nothing runs.
+    pub fn after_import_call_for(&mut self, id: &str, imported: &[Value], source: &Value, read: &[PathBuf]) -> Result<PendingCall> {
+        let req = json!({"hook": "afterImport", "photos": imported, "source": source});
+        self.begin_as(id, req, Lent { read: read.to_vec(), ..Lent::default() }, None)
     }
 
     /// The destination's request; `args` given (not null) are remembered for its dialog.
@@ -2263,7 +2444,7 @@ impl Manager {
         if !source.is_null() {
             req["source"] = source.clone();
         }
-        self.begin_as(id, req, (Vec::new(), Vec::new(), Vec::new()), job.as_deref()).map(|c| Begun::Call(Box::new(c)))
+        self.begin_as(id, req, Lent::default(), job.as_deref()).map(|c| Begun::Call(Box::new(c)))
     }
 
     /// Plug-in `id`'s settings fields and values: the manifest's fields, prepared by the
@@ -2491,8 +2672,19 @@ impl Manager {
         Ok(true)
     }
 
+    /// The enabled plug-ins whose manifest `f` picks, in install order ([`Installed::order`]; ties,
+    /// plug-ins installed before the order was kept, by id).
     fn with_hook(&self, f: impl Fn(&crate::Manifest) -> bool) -> Vec<String> {
-        self.plugins.values().filter(|p| p.enabled && f(p.plugin.manifest())).map(|p| p.plugin.id().to_string()).collect()
+        let mut picked: Vec<&Installed> = self.plugins.values().filter(|p| p.enabled && f(p.plugin.manifest())).collect();
+        // (stable: the map gives them by id)
+        picked.sort_by_key(|p| p.order);
+        picked.into_iter().map(|p| p.plugin.id().to_string()).collect()
+    }
+
+    /// The place the next fresh install takes in the install order: after every plug-in, loaded or
+    /// kept.
+    fn next_order(&self) -> u64 {
+        self.plugins.values().map(|p| p.order).chain(self.kept.values().map(|e| e.order)).max().unwrap_or(0).saturating_add(1)
     }
 
     /// Enabled plug-ins that provide a publish service: `(plugin id, service)`.

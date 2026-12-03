@@ -64,6 +64,8 @@ pub(crate) enum Fault {
     NoLink,
     /// Writing the copy fails half-way (implies `NoLink`).
     FailWrite,
+    /// [`Fault::FailWrite`] for a file whose name holds `unwritable` only (one file of an import).
+    FailWriteMarked,
     /// The copy comes out different from the original, caught by the verification (implies `NoLink`).
     Corrupt,
     /// Removing the source fails (as on a read-only card).
@@ -166,6 +168,11 @@ fn wait_open(g: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
     }
 }
 
+/// [`Fault::FailWriteMarked`] holds for a copy from `src`.
+fn marked_to_fail(src: &Source<'_>) -> bool {
+    injected(Fault::FailWriteMarked) && matches!(src, Source::Path(p) if p.file_name().is_some_and(|n| n.to_string_lossy().contains("unwritable")))
+}
+
 fn injected(f: Fault) -> bool {
     #[cfg(test)]
     {
@@ -196,24 +203,35 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
 /// The XMP sidecars beside `src`, both naming conventions (`IMG_1.xmp`, `IMG_1.CR3.xmp`; the
 /// `.xmp` extension in any case): (path, named after the stem).
 pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
-    let (Some(dir), Some(name)) = (src.parent(), src.file_name().map(|n| n.to_string_lossy().to_string())) else { return Vec::new() };
-    let stem = src.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let Some(dir) = src.parent() else { return Vec::new() };
     let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    let mut out: Vec<(PathBuf, bool)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
+    sidecars_among(src, xmp_files(rd))
+}
+
+/// The XMP files of a folder listing (files only).
+pub(crate) fn xmp_files(rd: fs::ReadDir) -> Vec<PathBuf> {
+    rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) && p.is_file()).collect()
+}
+
+/// [`sidecars_of`] among `xmp` (the XMP files of `src`'s folder, [`xmp_files`]).
+pub(crate) fn sidecars_among(src: &Path, xmp: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, bool)> {
+    let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else { return Vec::new() };
+    let stem = src.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut out: Vec<(PathBuf, bool)> = xmp
+        .into_iter()
+        .filter_map(|path| {
+            let n = path.file_name()?.to_string_lossy().to_string();
             let (base, ext) = n.rsplit_once('.')?;
-            if !ext.eq_ignore_ascii_case("xmp") || !e.path().is_file() {
+            if !ext.eq_ignore_ascii_case("xmp") {
                 return None;
             }
             // `IMG_1.cr3.xmp` names `IMG_1.CR3` too: some apps lower-case the photo's extension
             let full = base == name
                 || base.rsplit_once('.').is_some_and(|(s, x)| s == stem && name.rsplit_once('.').is_some_and(|(_, y)| x.eq_ignore_ascii_case(y)));
             if full {
-                Some((e.path(), false))
+                Some((path, false))
             } else if base == stem {
-                Some((e.path(), true))
+                Some((path, true))
             } else {
                 None
             }
@@ -444,7 +462,7 @@ fn create_dir_durable(dir: &Path) -> io::Result<()> {
 /// `dst` = `src` without touching `src`: a hard link, else a verified copy. Never overwrites
 /// (`AlreadyExists` when `dst` is taken).
 fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt);
+    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt) || marked_to_fail(&Source::Path(src));
     if !force_copy && !is_symlink(src) {
         on(Side::Dest);
         match fs::hard_link(src, dst) {
@@ -514,7 +532,8 @@ pub(crate) fn copy_verified_watched(src: &Path, dst: &Path, expect: Option<lcc_p
 /// so a link swapped in for its path afterwards is never followed): the copy is verified against
 /// that open file, never the path. `check_dst` runs on the new file `dst` before anything is
 /// written to it (a folder swapped for a link: refused, the file it made removed). → the bytes
-/// copied.
+/// copied. (Not in the web build, which has no `fs.copy`.)
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn copy_verified_open(
     src: &File,
     dst: &Path,
@@ -528,6 +547,8 @@ pub(crate) fn copy_verified_open(
 /// Where [`copy_verified_from`] reads.
 enum Source<'a> {
     Path(&'a Path),
+    /// An open file ([`copy_verified_open`]; not in the web build).
+    #[cfg(not(target_arch = "wasm32"))]
     File(&'a File),
 }
 
@@ -546,6 +567,7 @@ fn copy_verified_from(
         let unwatched = CopyWatch::default();
         let file = match src {
             Source::Path(p) => File::open(p)?,
+            #[cfg(not(target_arch = "wasm32"))]
             Source::File(f) => {
                 let mut f = f.try_clone()?;
                 io::Seek::rewind(&mut f)?;
@@ -553,7 +575,7 @@ fn copy_verified_from(
             }
         };
         let mut inp = Watched { inner: file, watch: watch.unwrap_or(&unwatched) };
-        if injected(Fault::FailWrite) {
+        if injected(Fault::FailWrite) || marked_to_fail(&src) {
             out.write_all(b"partial")?;
             return Err(io::Error::other("write failed (injected)"));
         }
@@ -578,6 +600,7 @@ fn copy_verified_from(
         on(Side::Source);
         let modified = match src {
             Source::Path(p) => fs::metadata(p).and_then(|m| m.modified()),
+            #[cfg(not(target_arch = "wasm32"))]
             Source::File(f) => f.metadata().and_then(|m| m.modified()),
         };
         if let Ok(m) = modified {
@@ -587,6 +610,7 @@ fn copy_verified_from(
         let same = match (expect, src) {
             (Some(h), _) => hash_file(dst)? == h,
             (None, Source::Path(p)) => same_bytes(p, dst)?,
+            #[cfg(not(target_arch = "wasm32"))]
             (None, Source::File(f)) => {
                 let mut f = f.try_clone()?;
                 io::Seek::rewind(&mut f)?;
