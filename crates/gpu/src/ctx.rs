@@ -1942,7 +1942,7 @@ mod tests {
             Some(super::FailKind::Caller),
             "a readback past the buffer fails the render, not the device"
         );
-        assert!(crate::available(), "and the device stays in use: {:?}", crate::unavailable_reason());
+        assert!(crate::available(), "and the device stays in use: {:?}", crate::unavailable());
         // sizes that overflow fail the render the same way, without a huge allocation of zeros
         let huge: Vec<Vec<u32>> = g.finish_and_read_parts(g.encoder(), &b, &[usize::MAX, 2]);
         assert!(huge.iter().all(Vec::is_empty), "nothing sized by the overflowing lengths");
@@ -1950,7 +1950,7 @@ mod tests {
         let huge: Vec<Vec<u32>> = g.finish_and_read_parts(g.encoder(), &b, &[usize::MAX / 4 + 1]);
         assert!(huge.iter().all(Vec::is_empty));
         assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Caller), "a byte size past usize fails it too");
-        assert!(crate::available(), "{:?}", crate::unavailable_reason());
+        assert!(crate::available(), "{:?}", crate::unavailable());
 
         let mut enc = g.encoder();
         let kernel = super::MODULES.iter().flat_map(|m| m.entries.iter().copied()).next().unwrap_or("?");
@@ -2069,7 +2069,11 @@ mod tests {
                 e.finish()
             })
             .collect();
-        assert!(crate::unavailable_reason().is_some_and(|r| r.contains("device lost")), "{:?}", crate::unavailable_reason());
+        assert!(
+            matches!(crate::unavailable(), Some(crate::Unavailable::Stopped(r) | crate::Unavailable::Paused(r)) if r.contains("device lost")),
+            "{:?}",
+            crate::unavailable()
+        );
         let e = g.poll(wgpu::PollType::Poll).unwrap_err();
         assert!(matches!(e, super::PollFailure::Lost(_)) && e.to_string().contains("lost"), "{e}");
         drop(held);
@@ -2333,7 +2337,7 @@ mod tests {
             let f = super::take_failure().unwrap_or_else(|| panic!("{groups:?} was recorded"));
             assert_eq!(f.kind, super::FailKind::Limit, "{groups:?}: {}", f.reason);
         }
-        assert!(crate::available(), "the device is still in use: {:?}", crate::unavailable_reason());
+        assert!(crate::available(), "the device is still in use: {:?}", crate::unavailable());
         // (dropped unsubmitted: the test asks only what is recorded)
         drop(enc);
     }
