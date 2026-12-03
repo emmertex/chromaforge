@@ -1347,13 +1347,13 @@ impl Gpu {
         };
         let Some(k) = self.kernels.get(name) else {
             // a kernel name typo: fail this render over to the CPU instead of crashing
-            fail(FailKind::Fatal, format!("unknown kernel {name}"));
+            fail(FailKind::Caller, format!("unknown kernel {name}"));
             return;
         };
         if bufs.len() != k.nbuf {
             // a caller/kernel mismatch would bind the wrong buffers: fail this render over to the
             // CPU instead of crashing
-            fail(FailKind::Fatal, format!("{name}: binding count {} != {}", bufs.len(), k.nbuf));
+            fail(FailKind::Caller, format!("{name}: binding count {} != {}", bufs.len(), k.nbuf));
             return;
         }
         let params = crate::upload::buffer_init(
@@ -1366,7 +1366,7 @@ impl Gpu {
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }];
         for (i, b) in bufs.iter().enumerate() {
             let Some(buf) = b.map(|b| b.raw()).or_else(|| self.dummy.get(i)) else {
-                fail(FailKind::Fatal, format!("{name}: no placeholder for binding {i}"));
+                fail(FailKind::Caller, format!("{name}: no placeholder for binding {i}"));
                 return;
             };
             entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: buf.as_entire_binding() });
@@ -1613,8 +1613,9 @@ pub(crate) enum FailKind {
     Blank,
     /// The GPU took too long (busy with other work): this render only.
     Busy,
-    /// A request the host itself got wrong (a readback longer than its buffer, sizes that overflow): this render goes to
-    /// the CPU, and the device, which did nothing wrong, is kept.
+    /// A request the host itself got wrong (a readback longer than its buffer, sizes that overflow, a copy past a buffer, a
+    /// kernel that does not exist, a binding count or a table of the wrong length): this render goes to the CPU, and the
+    /// device, which did nothing wrong, is kept (and no recovery of [`crate::MAX_RECOVERIES`] is spent on a bug of ours).
     Caller,
     /// Device error or loss, readback failure, incomplete image: the device is replaced
     /// ([`crate::device`] recovers after a pause), the render redone on the CPU.
@@ -1912,7 +1913,10 @@ mod tests {
         let mut enc = g.encoder();
         let kernel = super::MODULES.iter().flat_map(|m| m.entries.iter().copied()).next().unwrap_or("?");
         g.run(&mut enc, kernel, &[], &[], [1, 1, 1]);
-        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Fatal), "a binding count mismatch fails the render");
+        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Caller), "a binding count mismatch fails the render, not the device");
+        g.run(&mut g.encoder(), "no such kernel", &[], &[], [1, 1, 1]);
+        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Caller), "an unknown kernel too");
+        // (a failure that is the device's own stays the device's)
 
         super::fail(super::FailKind::Fatal, "simulated failure before an upload".into());
         let up = g.upload(&[7u32; 1024]);

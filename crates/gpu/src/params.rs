@@ -282,7 +282,7 @@ pub struct Present {
 /// mask terms | local-curve slots | local-curve LUTs) for `fp` with `masks` (their local adjustments' terms) and
 /// `curves` (their local Curves, [`lcc_pipeline::finish::local_curve_luts`], in the same order).
 ///
-/// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
+/// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Caller`]: the host got it wrong, the device is fine) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
 pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Option<[Lut1; 3]>], present: &Present) -> (Vec<u32>, Vec<f32>) {
     let mut aux: Vec<f32> = fp.tone.lut().to_vec();
@@ -296,7 +296,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
                 // a wrong-length curve would shift every later aux offset and make the kernel read
                 // the wrong data. `fail()` records the failure on this thread so the render falls
                 // back to the CPU; the empty block returned here is never bound to a pipeline.
-                fail(FailKind::Fatal, format!("curve table has {} entries, expected {}", l.v.len(), CURVE_N));
+                fail(FailKind::Caller, format!("curve table has {} entries, expected {}", l.v.len(), CURVE_N));
                 return (Vec::new(), aux);
             }
             aux.extend_from_slice(&l.v);
@@ -330,7 +330,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
     let rgb_contrast_off = aux.len();
     if let Some(rc) = &fp.rgb_contrast {
         if rc.lut().len() != lcc_pipeline::tone::RGB_CONTRAST_N {
-            fail(FailKind::Fatal, format!("rgb_contrast table has {} entries, expected {}", rc.lut().len(), lcc_pipeline::tone::RGB_CONTRAST_N));
+            fail(FailKind::Caller, format!("rgb_contrast table has {} entries, expected {}", rc.lut().len(), lcc_pipeline::tone::RGB_CONTRAST_N));
             return (Vec::new(), aux);
         }
         aux.extend_from_slice(rc.lut());

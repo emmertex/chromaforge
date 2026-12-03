@@ -349,7 +349,7 @@ impl<'a> Cx<'a> {
     /// buffer fails the render over to the CPU instead of raising a validation error.
     pub fn copy_range(&mut self, src: &Buf, from: usize, dst: &Buf, to: usize, len: usize) {
         if from.checked_add(len).is_none_or(|e| e > src.len) || to.checked_add(len).is_none_or(|e| e > dst.len) {
-            fail(FailKind::Fatal, format!("copy of {len} values at {from} → {to} past a buffer of {} / {}", src.len, dst.len));
+            fail(FailKind::Caller, format!("copy of {len} values at {from} → {to} past a buffer of {} / {}", src.len, dst.len));
             return;
         }
         if len == 0 {
@@ -2703,6 +2703,50 @@ mod tests {
 
     /// The masks a render applies are `kept_within` the plan's cap, hidden and empty ones passed over (no device: the plan
     /// of a tiny image given the whole-frame size of a huge export, so its cap is the floor of 16).
+    /// What the host got wrong fails the render but not the device (REVIEW2 low 8): a copy past a buffer, and a curve table
+    /// of the wrong length (it would shift every later offset of the parameter block), are the caller's mistakes.
+    #[test]
+    fn a_hosts_own_mistakes_fail_the_render_not_the_device() {
+        use crate::ctx::{FailKind, take_failure};
+        let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);
+        let info = lcc_pipeline::SourceInfo::default();
+        let s = DevelopSettings::default();
+        let plan = lcc_pipeline::plan(&src, &info, &s, &lcc_pipeline::RenderRequest::fit(8, 8));
+        let mut fp = finish_params(&plan, &info, 0.0, lcc_pipeline::OutputSpace::Srgb, false);
+        let table = |n: usize| lcc_color::spline::Lut1 { v: vec![0.5; n] };
+        let (good, bad) = (crate::params::CURVE_N as usize, crate::params::CURVE_N as usize + 1);
+        let present = crate::params::Present { clarity: false, texture: false, sharpen: false, dark: false, chroma: false };
+        let _ = take_failure();
+        fp.curves = Some([table(good), table(good), table(good)]);
+        let (block, _) = crate::params::finish_block(&fp, &[], &[], &present);
+        assert!(!block.is_empty() && take_failure().is_none(), "tables of the right length are no failure");
+        fp.curves = Some([table(good), table(bad), table(good)]);
+        let (block, _) = crate::params::finish_block(&fp, &[], &[], &present);
+        assert!(block.is_empty(), "no block is handed out");
+        assert_eq!(take_failure().map(|f| f.kind), Some(FailKind::Caller), "a table one entry too long");
+        fp.curves = Some([table(good - 1), table(good), table(good)]);
+        let _ = crate::params::finish_block(&fp, &[], &[], &present);
+        assert_eq!(take_failure().map(|f| f.kind), Some(FailKind::Caller), "and one entry too short");
+
+        let Some(gpu) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device (the copy)");
+            return;
+        };
+        let _scope = crate::ctx::RenderScope::new(&gpu);
+        let _ = take_failure();
+        let (a, b) = (gpu.upload(&[0u32; 8]), gpu.upload(&[0u32; 8]));
+        let mut cx = Cx::new(&gpu);
+        cx.copy_range(&a, 4, &b, 0, 4);
+        cx.copy_range(&a, 0, &b, 4, 4);
+        assert!(take_failure().is_none(), "a copy to the end of either buffer is no failure");
+        cx.copy_range(&a, 4, &b, 0, 5);
+        assert_eq!(take_failure().map(|f| f.kind), Some(FailKind::Caller), "one word past the source");
+        cx.copy_range(&a, 0, &b, 4, 5);
+        assert_eq!(take_failure().map(|f| f.kind), Some(FailKind::Caller), "one word past the destination");
+        cx.copy_range(&a, usize::MAX, &b, 0, 2);
+        assert_eq!(take_failure().map(|f| f.kind), Some(FailKind::Caller), "an offset that overflows");
+    }
+
     #[test]
     fn a_deep_renders_8_bit_companion_is_rounded_not_dithered() {
         let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);
