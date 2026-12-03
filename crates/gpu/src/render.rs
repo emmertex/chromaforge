@@ -74,6 +74,9 @@ struct Planes {
 #[derive(Clone)]
 struct MaskBufs {
     key: u64,
+    /// How many masks the planes hold (the render's kept masks, [`lcc_pipeline::masks::kept_within`]): planes built
+    /// under another cap are not these, whatever the document's key says.
+    kept: usize,
     chroma: Option<u32>,
     mattes: Option<Arc<lcc_pipeline::masks::Mattes>>,
     alpha: Arc<MaskAlpha>,
@@ -108,8 +111,9 @@ impl MaskAlpha {
 }
 
 impl MaskBufs {
-    fn fits(&self, key: u64, chroma: Option<u32>, mattes: Option<&Arc<lcc_pipeline::masks::Mattes>>) -> bool {
+    fn fits(&self, key: u64, kept: usize, chroma: Option<u32>, mattes: Option<&Arc<lcc_pipeline::masks::Mattes>>) -> bool {
         self.key == key
+            && self.kept == kept
             && self.chroma == chroma
             && match (&self.mattes, mattes) {
                 (None, None) => true,
@@ -904,7 +908,10 @@ pub fn render(
     lap("planes", &mut t, &mut cx);
 
     // 4. masks (kept with the planes)
-    let (masks, terms, curves) = masks(&mut cx, src, &lin, &prep, plan, &mut host, &mut planes);
+    // (the one list of masks this render applies: its planes, terms, curves, Point Color / mixer / tone lists
+    // (`FinishParams::new` over the same cap) and overlays all follow it)
+    let kept = kept_masks(plan);
+    let (masks, terms, curves) = masks(&mut cx, src, &lin, &prep, plan, &kept, &mut host, &mut planes);
     lap("masks", &mut t, &mut cx);
     if let Some(c) = stages {
         c.put(Entry { src: src.clone(), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, draft_col, planes });
@@ -1035,9 +1042,7 @@ pub fn render(
     }
     // the alpha a mask overlay shows: copied out before the readback below submits
     let overlay_mask = req.overlay.mask(s).map(|m| {
-        let list =
-            s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1));
-        match list.map(|m| m.id).position(|id| id == m.id).zip(masks.as_ref()).and_then(|(mi, all)| all.plane(&mut cx, mi, n)) {
+        match kept.iter().map(|m| m.id).position(|id| id == m.id).zip(masks.as_ref()).and_then(|(mi, all)| all.plane(&mut cx, mi, n)) {
             Some(plane) => Ok(plane),
             None => Err(m),
         }
@@ -1048,12 +1053,7 @@ pub fn render(
     // on the CPU, instead of one synchronous readback per mask (which stalls the pipeline N times).
     let all_overlay_alphas: Option<Vec<Plane>> = if matches!(req.overlay, lcc_pipeline::Overlay::AllMasks { .. }) {
         masks.as_ref().map(|all| {
-            let list: Vec<_> = s
-                .masks
-                .iter()
-                .filter(|m| m.visible && !m.components.is_empty())
-                .take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1))
-                .collect();
+            let list = &kept;
             if list.is_empty() {
                 return Vec::new();
             }
@@ -2348,6 +2348,13 @@ fn refine_support(sigma: f32) -> usize {
     one.saturating_mul(2).saturating_add(1)
 }
 
+/// The masks this render applies, in order: [`lcc_pipeline::masks::kept_within`] at the plan's cap
+/// ([`Plan::mask_cap`], from the WHOLE output frame, so a zoomed window keeps the export's masks and an over-cap
+/// document renders as the CPU renders it). The one list every per-mask table of a GPU render is built over.
+fn kept_masks<'a>(plan: &'a Plan<'_>) -> Vec<&'a lcc_develop::Mask> {
+    lcc_pipeline::masks::kept_within(&plan.settings.masks, plan.mask_cap()).collect()
+}
+
 /// Evaluate the masks (`lcc_pipeline::masks::evaluate`): their alpha planes (concatenated,
 /// followed by the blurred chromaticity when local Moiré / Noise need it; kept with the view's
 /// planes, [`MaskBufs`]), their adjustment terms and their local Curves. Shapes without a kernel (Sky, Subject, …) run on the CPU.
@@ -2358,17 +2365,11 @@ fn masks(
     lin: &Buf,
     prep: &Prep,
     plan: &Plan<'_>,
+    list: &[&lcc_develop::Mask],
     host: &mut Host,
     planes: &mut Planes,
 ) -> (Option<Arc<MaskAlpha>>, Vec<[f32; MASK_TERMS]>, Vec<Option<[Lut1; 3]>>) {
     let s = &*plan.settings;
-    // as the CPU path keeps them: the first `max_masks` of the WHOLE frame (a zoomed window keeps the export's masks), so over-cap documents render the same
-    let list: Vec<_> = s
-        .masks
-        .iter()
-        .filter(|m| m.visible && !m.components.is_empty())
-        .take(lcc_pipeline::masks::max_masks(plan.full_size.0, plan.full_size.1))
-        .collect();
     if list.is_empty() {
         return (None, Vec::new(), Vec::new());
     }
@@ -2383,11 +2384,11 @@ fn masks(
     let curves = list.iter().map(|m| local_curve_luts(&m.curve)).collect();
     let key = lcc_pipeline::masks::alpha_key(&s.masks, s.light.exposure as f32, plan.w, plan.h, plan.mattes.as_deref());
     let chroma = planes.chroma.as_ref().filter(|_| prep.chroma.is_some()).map(|(k, _)| *k);
-    if let Some(m) = planes.masks.as_ref().filter(|m| m.fits(key, chroma, plan.mattes.as_ref())) {
+    if let Some(m) = planes.masks.as_ref().filter(|m| m.fits(key, list.len(), chroma, plan.mattes.as_ref())) {
         return (Some(m.alpha.clone()), terms, curves);
     }
-    let alpha = Arc::new(mask_alpha(cx, src, lin, prep, plan, host, &list));
-    planes.masks = Some(MaskBufs { key, chroma, mattes: plan.mattes.clone(), alpha: alpha.clone() });
+    let alpha = Arc::new(mask_alpha(cx, src, lin, prep, plan, host, list));
+    planes.masks = Some(MaskBufs { key, kept: list.len(), chroma, mattes: plan.mattes.clone(), alpha: alpha.clone() });
     (Some(alpha), terms, curves)
 }
 
@@ -2642,7 +2643,46 @@ fn mask_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lcc_develop::DevelopSettings;
+    use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+
+    fn whole_frame_mask(id: u32) -> Mask {
+        let shape = MaskShape::Radial { center: lcc_geom::Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false };
+        Mask { id, components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() }
+    }
+
+    /// The masks a render applies are `kept_within` the plan's cap, hidden and empty ones passed over (no device: the plan
+    /// of a tiny image given the whole-frame size of a huge export, so its cap is the floor of 16).
+    #[test]
+    fn the_masks_of_a_render_are_the_first_live_ones_up_to_the_plans_cap() {
+        let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);
+        let mut list: Vec<Mask> = (1..=20).map(whole_frame_mask).collect();
+        list[1].visible = false;
+        list[2].components.clear();
+        let s = DevelopSettings { masks: list, ..Default::default() };
+        let mut plan = lcc_pipeline::plan(&src, &lcc_pipeline::SourceInfo::default(), &s, &lcc_pipeline::RenderRequest::fit(8, 8));
+        let ids = |plan: &Plan<'_>| kept_masks(plan).iter().map(|m| m.id).collect::<Vec<_>>();
+        // the tiny frame itself has room for every mask
+        assert_eq!(ids(&plan).len(), 18, "20 masks, one hidden, one empty");
+        plan.full_size = (20_000, 20_000);
+        assert_eq!(plan.mask_cap(), 16);
+        let kept = ids(&plan);
+        assert_eq!(kept.len(), 16, "the cap of the whole frame, not of the 8 x 8 plane");
+        assert_eq!(&kept[..3], &[1, 4, 5], "in order, the hidden and the empty one passed over");
+        assert_eq!(kept.last(), Some(&18), "the 16th live mask is the last one kept");
+    }
+
+    /// Alpha planes built for one cap are not reused under another (the key of the document does not carry the cap): the
+    /// number of masks they hold is part of what they fit.
+    #[test]
+    fn planes_built_for_another_number_of_masks_are_not_reused() {
+        let planes =
+            MaskBufs { key: 7, kept: 16, chroma: None, mattes: None, alpha: Arc::new(MaskAlpha::Split { planes: Vec::new(), chroma: None }) };
+        assert!(planes.fits(7, 16, None, None), "the same key, count and chromaticity fit");
+        assert!(!planes.fits(7, 17, None, None), "one more mask: not these planes");
+        assert!(!planes.fits(7, 15, None, None), "one fewer: not these planes");
+        assert!(!planes.fits(8, 16, None, None), "another document");
+        assert!(!planes.fits(7, 16, Some(3), None), "another chromaticity");
+    }
 
     /// A dispatch the device's limit refuses records nothing, so it is not counted towards the next flush (a refused huge
     /// dispatch used to push `pending` past `FLUSH_INVOCATIONS` and cost an extra submission, and its product could

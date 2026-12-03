@@ -2441,6 +2441,37 @@ fn lut_profiles_match() {
     assert!(diff(&gpu(&s), &gpu(&looked)).1 > 10, "the LUT applies");
 }
 
+/// A document over the mask cap renders alike on both: the first `cap` masks (of the WHOLE frame) are applied and the
+/// rest are not (REVIEW2-12 / T3-07). A 64 x 48 window of a 20,000 x 20,000 frame has the cap's floor of 16 masks; the
+/// document has 20 whole-frame masks of +0.1 EV, so a renderer that counted the cap on the window's own size (the GPU
+/// once did) would apply four more and come out visibly lighter than the CPU.
+#[test]
+fn a_document_over_the_mask_cap_renders_alike_on_both() {
+    if !gpu() {
+        return;
+    }
+    use lcc_pipeline::PixelWindow;
+    let src = scene(1, 640, 480);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let whole = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false };
+    let mask = |id: u32| Mask {
+        id,
+        components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape: whole.clone() }],
+        adjust: lcc_develop::LocalAdjustments { exposure: 0.1, ..Default::default() },
+        ..Default::default()
+    };
+    let cap = lcc_pipeline::masks::max_masks(20_000, 20_000);
+    assert_eq!(cap, 16, "the floor: the test's 20 masks are over it");
+    let doc = |n: u32| DevelopSettings { masks: (1..=n).map(mask).collect(), ..Default::default() };
+    let req = RenderRequest { window: Some(PixelWindow { x: 9_968, y: 9_976, w: 64, h: 48 }), ..RenderRequest::fit(20_000, 20_000) };
+    check("20 masks over the cap", &src, &info, &doc(20), &req);
+    // the cap bites: the 16 kept masks alone make the same picture, and fewer would not
+    let on_gpu = |s: &DevelopSettings| lcc_gpu::render(&src, &info, s, &req, None).expect("gpu render").image;
+    let (over, kept, fewer) = (on_gpu(&doc(20)), on_gpu(&doc(16)), on_gpu(&doc(12)));
+    assert!(diff(&over, &kept).1 <= max_lsb(), "the masks past the cap add nothing on the GPU");
+    assert!(diff(&kept, &fewer).1 > 10, "the masks within the cap do add up (the test would otherwise prove nothing)");
+}
+
 /// Refine Edges (the cross guided filter, blended by √refine) and Feather (a Gaussian of the
 /// combined alpha) on a mask render on the GPU, before the mask's invert and amount.
 #[test]
