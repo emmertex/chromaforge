@@ -358,7 +358,9 @@ pub(crate) fn trailing_masked_columns(d: &[u16], w: usize, bits: u32) -> usize {
         return w;
     }
     let col_mean = |x: usize| (0..rows).map(|y| d.get(y * w + x).copied().unwrap_or(0) as f64).sum::<f64>() / rows as f64;
-    let interior = (w / 4..w * 3 / 4).step_by(w / 64).map(col_mean).sum::<f64>() / 32.0;
+    // (the step makes 32 columns only when `w` is a multiple of 64; otherwise 33 or more)
+    let interior_cols: Vec<f64> = (w / 4..w * 3 / 4).step_by(w / 64).map(col_mean).collect();
+    let interior = interior_cols.iter().sum::<f64>() / interior_cols.len().max(1) as f64;
     let white = ((1u32 << bits.clamp(1, 16)) - 1) as f64;
     let dark = (white * 0.01).min(interior * 0.1);
     let mut aw = w;
@@ -1639,6 +1641,62 @@ pub(crate) mod tests {
             }
         }
         assert!(decode(&file(1), Mode::Header).is_ok() && decode(&file(1), Mode::Full).is_ok());
+    }
+
+    /// The masked-column test at its edges: the threshold is the smaller of 1% of the nominal white and a tenth of
+    /// the interior's mean, a column is trimmed below it and not at it, and at most 64 columns go. The interior mean
+    /// is a mean (it used to be a sum over 32 columns divided by 32 whatever their number: 3% high at 4930 wide).
+    #[test]
+    fn masked_column_threshold_and_cap_are_pinned_at_their_edges() {
+        let rows = 4usize;
+        let frame = |w: usize, interior: u16, tail: u16, tail_cols: usize| -> Vec<u16> {
+            (0..w * rows).map(|i| if i % w >= w - tail_cols { tail } else { interior }).collect()
+        };
+        // 14-bit: 1% of 16383 is 163.83, so a tenth of an interior of 600 (60) is the threshold
+        // (4930: the interior's step lands on 33 columns, not 32)
+        for w in [256usize, 4930] {
+            assert_eq!(trailing_masked_columns(&frame(w, 600, 59, 8), w, 14), w - 8, "w {w}: 59 < 60 is masked");
+            assert_eq!(trailing_masked_columns(&frame(w, 600, 60, 8), w, 14), w, "w {w}: 60 is not below 60");
+            assert_eq!(trailing_masked_columns(&frame(w, 600, 61, 8), w, 14), w, "w {w}: 61 is image");
+        }
+        // an interior of 10000 would put a tenth at 1000; the 1% of a 12-bit white (40.95) is lower and is the threshold
+        assert_eq!(trailing_masked_columns(&frame(256, 3000, 40, 8), 256, 12), 248);
+        assert_eq!(trailing_masked_columns(&frame(256, 3000, 41, 8), 256, 12), 256);
+        // at most 64 columns, from the right: 64 dark ones go, 65 leave one behind (and the width stays even)
+        assert_eq!(trailing_masked_columns(&frame(256, 600, 0, 64), 256, 14), 192);
+        assert_eq!(trailing_masked_columns(&frame(256, 600, 0, 65), 256, 14), 192);
+        assert_eq!(trailing_masked_columns(&frame(256, 600, 0, 63), 256, 14), 192, "63 dark columns: 193 rounded down to even");
+        assert_eq!(trailing_masked_columns(&frame(256, 600, 0, 62), 256, 14), 194);
+        // below 128 wide nothing is trimmed, at 128 it is
+        assert_eq!(trailing_masked_columns(&frame(127, 600, 0, 8), 127, 14), 127);
+        assert_eq!(trailing_masked_columns(&frame(128, 600, 0, 8), 128, 14), 120);
+    }
+
+    /// A measured body's crop is used when it fits the trimmed active width, at equality included: the D7000's area
+    /// ends at column 4936, so 56 masked columns (active width 4936) keep it and 58 (4934) lose it.
+    #[test]
+    fn a_measured_crop_that_just_fits_the_trimmed_width_is_used() {
+        let (w, h) = (4992usize, 3280usize);
+        let decode_with_masked = |masked: usize| {
+            let px: Vec<u8> = (0..w * h).flat_map(|i| (if i % w >= w - masked { 0u16 } else { 600 }).to_be_bytes()).collect();
+            crate::decode(&nef_model_in(ByteOrder::Big, "NIKON D7000", 1, 14, vec![px], w as u32, h as u32, h as u32, None)).unwrap()
+        };
+        let fits = decode_with_masked(56);
+        assert_eq!((fits.active_area.width, fits.crop), (4936, Rect::new(8, 8, 4928, 3264)));
+        let loses = decode_with_masked(58);
+        assert_eq!((loses.active_area.width, loses.crop), (4934, Rect::new(0, 0, 4934, h)));
+    }
+
+    /// The packed-12-bit rule for an uncompressed strip: a row of 12 to under 13 bits a sample is a byte stream, 13 and
+    /// over is no layout we know (`Unsupported`), and a row of two bytes a sample is 16-bit words.
+    #[test]
+    fn uncompressed_12_bit_packing_is_chosen_by_row_size() {
+        let (w, h) = (16usize, 4usize);
+        let file = |bytes_per_row: usize| nef(1, 12, vec![vec![0; bytes_per_row * h]], w as u32, h as u32, h as u32);
+        for (bytes_per_row, ok) in [(23, false), (24, true), (25, true), (26, false), (31, false), (32, true)] {
+            assert_eq!(crate::decode(&file(bytes_per_row)).is_ok(), ok, "{bytes_per_row} bytes for a 16-sample row (13 bits is 26)");
+        }
+        assert!(matches!(crate::decode(&file(26)), Err(RawError::Unsupported(_))));
     }
 
     /// The NRW block's black level is taken below a quarter of the sample range and not at it (1024 of 12 bits).
