@@ -28,7 +28,7 @@ pub mod tags;
 pub mod writer;
 
 pub use reader::{
-    DEFAULT_MAX_ENTRIES, DirectoryEntries, EntrySpan, ParseOptions, decode as decode_value, directory_entries, entry_span, parse_ifd_at,
+    DEFAULT_MAX_ENTRIES, DEFAULT_MAX_ENTRIES_TOTAL, DEFAULT_MAX_IFDS, DirectoryEntries, EntrySpan, ParseOptions, decode as decode_value, directory_entries, entry_span, parse_ifd_at,
 };
 pub use writer::{IfdBuilder, ImageData, TiffWriter};
 
