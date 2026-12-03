@@ -26,12 +26,24 @@ pub(crate) enum ChunkPx {
     F32(Vec<f32>),
 }
 
-/// Most samples one unique byte of image data may stand for, whatever the coding: Deflate of constant data is the
-/// extreme, about 2000 a byte (see `check_image`).
+/// Most samples one unique byte of image data may stand for, whatever the coding, at 8 bits a sample: Deflate of constant
+/// data is the extreme, 1032 a byte (258-byte matches, 4 matches a byte of code), so 2048 is twice that (see
+/// `check_image`). Samples of fewer bits pack more of them in a byte: see [`max_samples_per_byte`].
 const MAX_SAMPLES_PER_BYTE: u64 = 2048;
-/// Most samples one referenced byte of lossless JPEG may stand for: 8 samples per entropy byte plus 64 bytes of
-/// slack, which a frame's own headers cover twice over, so 16, and twice that for 4:2:0 YCbCr (see `check_image`).
+/// Most samples one referenced byte of lossless JPEG may stand for. A coded sample takes a bit at least, so 8 samples per
+/// entropy byte; with the frame's own headers (over 32 bytes with a Huffman table) that is at most 16 per byte of file,
+/// and a 4:2:0 YCbCr tile, whose 3 samples a pixel are 1.5 coded, 16 again against the tag-counted samples. The constant
+/// is 32, twice the 16, for every compression-7 image: `check_image` cannot tell the sampling from the TIFF tags, and a
+/// bound meant to refuse a hostile header need not be tight (no real tile comes within a factor of two of it).
 const MAX_LOSSLESS_SAMPLES_PER_BYTE: u64 = 32;
+
+/// [`MAX_SAMPLES_PER_BYTE`] for samples of `bits` bits: the constant is for 8-bit samples (one byte each once inflated),
+/// and a sample of fewer bits is `8 / bits` times as many to the byte (a blank 1-bit Deflate strip reaches 8256 a byte),
+/// so the allowance grows by that whole number; 16-bit and float samples keep the constant (they are fewer to the byte,
+/// which only makes the bound looser for them).
+fn max_samples_per_byte(bits: u32) -> u64 {
+    MAX_SAMPLES_PER_BYTE.saturating_mul(u64::from((8 / bits.max(1)).max(1)))
+}
 
 /// The checks [`read_image`] makes before decoding anything (sample format, size limits, data
 /// present); returns the number of samples.
@@ -69,8 +81,8 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     if nominal > (total as u64).saturating_mul(4).max(TILE_SAMPLES_FLOOR) {
         return Err(RawError::Limit("image data chunks far larger than the image"));
     }
-    // Plausibility bound before allocating: no supported coding stores more than ~2000 samples per byte
-    // (Deflate of constant data is the extreme), so tiny files cannot trigger huge allocations. The
+    // Plausibility bound before allocating: no supported coding stores more than 2048 samples per byte (8-bit samples;
+    // see `max_samples_per_byte`; Deflate of constant data is the extreme), so tiny files cannot trigger huge allocations. The
     // bytes are counted once however many chunks point at them: a grid of tiles sharing one small
     // payload holds that payload's samples, not the grid's.
     let mut spans: Vec<(u64, u64)> =
@@ -84,12 +96,12 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
             end = b;
         }
     }
-    crate::check_samples_fit_bytes(total as u64, available, MAX_SAMPLES_PER_BYTE, 0, || {
-        RawError::Corrupt(format!("{available} bytes of image data cannot hold {total} samples"))
+    crate::check_samples_fit_bytes(total as u64, available, max_samples_per_byte(bits), 0, || {
+        RawError::Corrupt(format!("{available} bytes of image data cannot hold {total} samples of {bits} bits"))
     })?;
     // Lossless JPEG codes every sample in a bit at least: ljpeg's per-frame check allows 8 samples per entropy byte plus
     // 64 bytes of slack, which a frame's own headers (over 32 bytes with its Huffman table) cover twice over, so 16
-    // coded samples per byte, and twice that for 4:2:0 YCbCr (half the samples it fills are coded) (issue #2554). The
+    // samples per byte of file; the bound is 32 (twice that) for every such image, 4:2:0 YCbCr included (issue #2554). The
     // bytes are counted once per chunk that points at them here: tiles may legitimately share one payload (identical
     // tiles written once), and each copy is decoded in full, so every reference brings its payload's samples. The
     // unique-byte bound above still caps what a small payload shared by a large grid can make the output reserve.
@@ -1124,5 +1136,113 @@ mod budget_tests {
         // a tile larger than the budget is still a group of its own
         let big = aliased(8192, 8192, 8192, 64);
         assert_eq!(decode_groups(&big.chunks(64), 1, 1 << 20), vec![0..1]);
+    }
+}
+
+/// The per-byte plausibility numbers, pinned as literals (not through the constants, which a mutation would move with
+/// them): what `check_image` allows a strip of `len` bytes to claim, and that real data fits under it.
+#[cfg(test)]
+mod per_byte_bound_tests {
+    use super::*;
+    use lcc_tiff::image::Layout;
+
+    /// A one-row `total`-sample image of `bits`-bit samples in `compression`, holding `len` bytes of data (the checks
+    /// count bytes: what is in them does not matter to them).
+    fn strip(total: u32, bits: u16, compression: u16, len: usize) -> (Vec<u8>, ImageInfo) {
+        let info = ImageInfo {
+            width: total,
+            height: 1,
+            bits_per_sample: vec![bits],
+            samples_per_pixel: 1,
+            compression,
+            photometric: 32803,
+            planar: 1,
+            predictor: 1,
+            sample_format: 1,
+            new_subfile_type: 0,
+            layout: Layout::Strips { rows_per_strip: 1 },
+            offsets: vec![0],
+            byte_counts: vec![len as u64],
+        };
+        (vec![0u8; len], info)
+    }
+
+    fn refused(total: u32, bits: u16, compression: u16, len: usize, what: &str) -> bool {
+        let (data, info) = strip(total, bits, compression, len);
+        matches!(check_image(&data, &info), Err(RawError::Corrupt(m)) if m.contains(what))
+    }
+
+    fn accepted(total: u32, bits: u16, compression: u16, len: usize) -> bool {
+        let (data, info) = strip(total, bits, compression, len);
+        check_image(&data, &info).is_ok_and(|n| n == total as usize)
+    }
+
+    /// 2048 samples a byte of 8-bit data, whatever the coding (here Deflate): 1000 bytes hold 2,048,000, not one more.
+    #[test]
+    fn eight_bit_samples_may_be_2048_a_byte() {
+        for compression in [comp::ADOBE_DEFLATE, comp::DEFLATE, comp::NONE] {
+            assert!(accepted(2_048_000, 8, compression, 1000), "{compression}: at the bound");
+            assert!(accepted(2_047_999, 8, compression, 1000), "{compression}: under it");
+            assert!(refused(2_048_001, 8, compression, 1000, "bytes of image data cannot hold"), "{compression}: one over");
+            assert!(refused(2_048_001 + 2048, 8, compression, 1000, "bytes of image data cannot hold"), "{compression}: a byte's worth over");
+        }
+        // 16-bit samples keep the constant (and a different byte count moves the bound in whole 2048s)
+        assert!(accepted(2_048_000, 16, comp::ADOBE_DEFLATE, 1000) && refused(2_048_001, 16, comp::ADOBE_DEFLATE, 1000, "cannot hold"));
+        assert!(accepted(2048 * 7, 8, comp::ADOBE_DEFLATE, 7) && refused(2048 * 7 + 1, 8, comp::ADOBE_DEFLATE, 7, "cannot hold"));
+    }
+
+    /// Samples of fewer bits are 8 / bits times as many to the byte: 1000 bytes hold 8 x 2048 1-bit samples, 4 x 2048 of
+    /// 2 bits, 2 x 2048 of 3 or 4, and a whole 2048 for 5 to 8 bits.
+    #[test]
+    fn samples_of_fewer_bits_come_more_to_the_byte() {
+        for (bits, per_byte) in [(1u16, 16_384u32), (2, 8192), (3, 4096), (4, 4096), (5, 2048), (7, 2048), (8, 2048), (12, 2048)] {
+            let at = per_byte * 1000;
+            assert!(accepted(at, bits, comp::ADOBE_DEFLATE, 1000), "{bits} bits: {per_byte} a byte");
+            assert!(refused(at + 1, bits, comp::ADOBE_DEFLATE, 1000, "bytes of image data cannot hold"), "{bits} bits: one over");
+        }
+    }
+
+    /// The bound refuses a hostile header, not a genuine strip: a blank 8-bit Deflate strip is about 1030 samples a byte
+    /// (over 1024, so a bound of 1024 refuses it) and a blank 1-bit one about 8200 (over 2048, which refused it before
+    /// the bound followed the bits).
+    #[test]
+    fn genuine_flat_deflate_strips_are_accepted() {
+        let flat = |bits: u16, packed_bytes: usize, width: u32| {
+            let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; packed_bytes], 6);
+            let samples = packed_bytes as u64 * 8 / u64::from(bits);
+            let (_, mut info) = strip(width, bits, comp::ADOBE_DEFLATE, zlib.len());
+            info.height = (samples / u64::from(width)) as u32;
+            info.layout = Layout::Strips { rows_per_strip: info.height };
+            (zlib, info, samples)
+        };
+        // 4 MiB of zeros: 4,194,304 samples of 8 bits in a few thousand bytes
+        let (zlib, info, samples) = flat(8, 4 << 20, 2048);
+        let per_byte = samples / zlib.len() as u64;
+        assert!((1025..2048).contains(&per_byte), "premise: {per_byte} samples a byte");
+        assert_eq!(check_image(&zlib, &info), Ok(samples as usize));
+        assert!(
+            matches!(read_image(&zlib, &info, ByteOrder::Little, Packing::Msb), Ok(RawData::U16(v)) if v.len() == samples as usize && v.iter().all(|&s| s == 0))
+        );
+        // 1 bit a sample: 8 times as many
+        let (zlib, info, samples) = flat(1, 4 << 20, 8192);
+        let per_byte = samples / zlib.len() as u64;
+        assert!((2049..16_384).contains(&per_byte), "premise: {per_byte} samples a byte");
+        assert_eq!(check_image(&zlib, &info), Ok(samples as usize));
+    }
+
+    /// 32 samples a referenced byte of lossless JPEG (compression 7): 1000 bytes hold 32,000, not one more, and the
+    /// unique-byte bound (2048) is not what decides it.
+    #[test]
+    fn lossless_jpeg_may_be_32_samples_a_byte() {
+        assert!(accepted(32_000, 14, 7, 1000), "at the bound");
+        assert!(accepted(31_999, 14, 7, 1000), "under it");
+        assert!(refused(32_001, 14, 7, 1000, "bytes of lossless JPEG data cannot hold"), "one over");
+        assert!(accepted(32 * 3, 14, 7, 3) && refused(32 * 3 + 1, 14, 7, 3, "lossless JPEG"));
+        // a genuine flat tile (one bit a sample, headers on top: 7 a byte) is far inside it
+        let tile = ljpeg::encode(&vec![300u16; 256 * 256], 256, 256, 1, 14, 1, 0);
+        let (_, mut info) = strip(256 * 256, 14, 7, tile.len());
+        (info.width, info.height, info.layout) = (256, 256, Layout::Tiles { tile_width: 256, tile_height: 256 });
+        assert_eq!(check_image(&tile, &info), Ok(256 * 256));
+        assert!((6..=8).contains(&((256 * 256) / tile.len())), "premise: a flat tile is {} a byte", (256 * 256) / tile.len());
     }
 }

@@ -1710,10 +1710,14 @@ mod tests {
         assert!(!too_short(decode(&sample, &config)), "65,536 samples");
         (config.width, config.tile_width) = (258, 258);
         assert!(too_short(decode(&sample, &config)), "66,048 samples");
-        // each coded byte buys 4096 more: 17 bytes of data allow 65,536 + 69,632 samples
-        let allowed = 17 * MAX_SAMPLES_PER_CODED_BYTE + FREE_SAMPLES;
-        assert!(plausible(allowed, &[0u8; 108 + 17], &config).is_ok());
-        assert!(plausible(allowed + 1, &[0u8; 108 + 17], &config).is_err());
+        // each coded byte buys 4096 more: 17 bytes of data allow 65,536 + 69,632 samples, 100 bytes 65,536 + 409,600
+        // (literals: the slope and the intercept are the contract, not whatever the constants are)
+        assert_eq!(config.header_size, 108);
+        for (coded, allowed) in [(0usize, 65_536usize), (1, 69_632), (17, 135_168), (100, 475_136)] {
+            let sample = vec![0u8; 108 + coded];
+            assert!(plausible(allowed, &sample, &config).is_ok(), "{coded} coded bytes allow {allowed}");
+            assert!(plausible(allowed + 1, &sample, &config).is_err(), "{coded} coded bytes, one over {allowed}");
+        }
     }
 
     /// A sample shorter than the header its descriptor declares has no coded data to count and no header to read: the

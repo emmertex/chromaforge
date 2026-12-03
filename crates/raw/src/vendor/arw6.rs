@@ -632,11 +632,11 @@ mod tests {
     /// The boundary of the rule: 256 samples a byte plus 2^20 are allowed, one more is not.
     #[test]
     fn the_plausibility_allowance_is_exact() {
-        let allowed = 100 * MAX_SAMPLES_PER_TILE_BYTE + FREE_TILE_SAMPLES;
-        assert!(check_plausible(allowed, 100).is_ok());
-        assert!(check_plausible(allowed + 1, 100).is_err());
-        assert!(check_plausible(FREE_TILE_SAMPLES, 0).is_ok());
-        assert!(check_plausible(FREE_TILE_SAMPLES + 1, 0).is_err());
+        // literals: 256 samples a byte on top of 1,048,576 for any tile
+        for (data, allowed) in [(0usize, 1_048_576usize), (1, 1_048_832), (100, 1_074_176), (4096, 2_097_152)] {
+            assert!(check_plausible(allowed, data).is_ok(), "{data} bytes allow {allowed}");
+            assert!(check_plausible(allowed + 1, data).is_err(), "{data} bytes, one over {allowed}");
+        }
         assert!(check_plausible(usize::MAX, 1).is_err());
     }
 

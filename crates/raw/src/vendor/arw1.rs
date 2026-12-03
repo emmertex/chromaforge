@@ -205,10 +205,13 @@ mod tests {
         let zero_difference = encode(&vec![0u16; w * h], w, h);
         assert_eq!(zero_difference.len(), (coded * 3).div_ceil(8));
         assert_eq!(decode(&zero_difference, w, h).unwrap(), vec![0u16; w * h], "3 bits a sample: the smallest valid strip decodes");
-        // one byte under what the bound allows (bytes * 3 >= samples) is refused, the bound itself is not
-        let at_bound = coded.div_ceil(MAX_SAMPLES_PER_BYTE as usize);
-        assert!(!too_short(decode(&vec![0u8; at_bound], w, h)), "{at_bound} bytes");
-        assert!(too_short(decode(&vec![0u8; at_bound - 1], w, h)), "{} bytes", at_bound - 1);
+        // one byte under what the bound allows (3 coded samples a byte: 256 of them need 86 bytes) is refused, the bound
+        // itself is not (a literal: the bound is the contract, not the constant)
+        assert_eq!(coded, 256);
+        assert!(!too_short(decode(&[0u8; 86], w, h)), "86 bytes");
+        assert!(too_short(decode(&[0u8; 85], w, h)), "85 bytes");
+        // and in whole bytes at another size: 12 coded rows of 4 samples (48) need 16 bytes
+        assert!(!too_short(decode(&[0u8; 16], 4, 4)) && too_short(decode(&[0u8; 15], 4, 4)));
         // a header naming 2^30 samples over a few dozen bytes is refused before the two 2 GiB buffers
         assert!(too_short(decode(&[0u8; 64], 32768, 32760)));
         assert!(too_short(decode(&[], 1, 1)));
