@@ -1257,18 +1257,32 @@ mod tests {
     }
 
     /// The wait of a tile: a timeout or another poll error fails the tile and leaves the card in service, a poll that
-    /// panics fails it and retires the card (REVIEW2-190).
+    /// panics fails it and retires the card (REVIEW2-190). The retirement is real (REVIEW3-23, -37), so it runs in a
+    /// process of its own.
     #[test]
     fn a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost() {
+        if crate::ctx::run_test_in_child("nn::tests::a_tile_whose_wait_failed_child").is_none() {
+            lcc_testkit::skip!(Gpu, "no GPU for the denoise network");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost"]
+    fn a_tile_whose_wait_failed_child() {
         let n = net(6, 4, 1, 9);
-        let Some(g) = gpu(&n, 6) else { return };
+        let Some(g) = gpu(&n, 6) else {
+            println!("CHILD: no GPU");
+            return;
+        };
         let x = picture(4 * 36, 9);
         let card = g.card();
         crate::ctx::check_the_wait_of_a_module(
             "denoise",
-            || broken_reason_on(card).is_none(),
+            || broken_reason_on(card),
+            || broken_reason_on(card.other()),
             || g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}")),
         );
+        println!("CHILD: survived");
     }
 
     /// A tile whose dispatch the device's workgroup limit refuses fails that tile, not the card (REVIEW2-189).
@@ -1278,11 +1292,9 @@ mod tests {
         let Some(g) = gpu(&n, 6) else { return };
         let x = picture(4 * 36, 9);
         let card = g.card();
-        let why = crate::ctx::check_the_limit_of_a_module(
-            "denoise",
-            || broken_reason_on(card).is_none(),
-            || g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}")),
-        );
+        let why = crate::ctx::check_the_limit_of_a_module("denoise", Some(&|| broken_reason_on(card).is_none()), || {
+            g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}"))
+        });
         assert!(why.contains("denoise tile") && why.contains("over the device's limit of 0"), "{why}");
     }
 

@@ -345,7 +345,7 @@ mod tests {
         let img = lcc_scenes::demo_library()[0].render(64, 48);
         let mut g = VideoLut::new(&device).unwrap();
         let target = LutTarget::new(&device, img.width, img.height).unwrap();
-        let why = crate::ctx::check_the_limit_of_a_module("video_lut", || true, || g.grade(&device, &queue, &img, 1, &lut, &target));
+        let why = crate::ctx::check_the_limit_of_a_module("video_lut", None, || g.grade(&device, &queue, &img, 1, &lut, &target));
         assert!(why.contains("video_lut") && why.contains("over the device's limit of 0"), "{why}");
     }
 }

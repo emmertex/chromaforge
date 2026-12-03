@@ -541,17 +541,31 @@ mod tests {
     }
 
     /// The wait of a tile: a timeout or another poll error fails the tile and leaves the card in service, a poll that
-    /// panics fails it and retires the card (REVIEW2-190).
+    /// panics fails it and retires the card (REVIEW2-190). The retirement is real (REVIEW3-23, -37), so it runs in a
+    /// process of its own.
     #[test]
     fn a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost() {
-        let Some(g) = gpu(&Params::default(), 32) else { return };
+        if crate::ctx::run_test_in_child("bm3d::tests::a_tile_whose_wait_failed_child").is_none() {
+            lcc_testkit::skip!(Gpu, "no GPU for BM3D");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost"]
+    fn a_tile_whose_wait_failed_child() {
+        let Some(g) = gpu(&Params::default(), 32) else {
+            println!("CHILD: no GPU");
+            return;
+        };
         let planes = scene(32, 1);
         let card = g.card();
         crate::ctx::check_the_wait_of_a_module(
             "bm3d",
-            || crate::nn::broken_reason_on(card).is_none(),
+            || crate::nn::broken_reason_on(card),
+            || crate::nn::broken_reason_on(card.other()),
             || g.filter(&planes, 32, 0.003).map(|_| ()).map_err(|e| format!("{e:?}")),
         );
+        println!("CHILD: survived");
     }
 
     /// A tile whose dispatch the device's workgroup limit refuses fails that tile, not the card (REVIEW2-189): the counts
@@ -561,11 +575,9 @@ mod tests {
         let Some(g) = gpu(&Params::default(), 32) else { return };
         let planes = scene(32, 1);
         let card = g.card();
-        let why = crate::ctx::check_the_limit_of_a_module(
-            "bm3d",
-            || crate::nn::broken_reason_on(card).is_none(),
-            || g.filter(&planes, 32, 0.003).map(|_| ()).map_err(|e| format!("{e:?}")),
-        );
+        let why = crate::ctx::check_the_limit_of_a_module("bm3d", Some(&|| crate::nn::broken_reason_on(card).is_none()), || {
+            g.filter(&planes, 32, 0.003).map(|_| ()).map_err(|e| format!("{e:?}"))
+        });
         assert!(why.contains("bm3d tile") && why.contains("over the device's limit of 0"), "{why}");
     }
 

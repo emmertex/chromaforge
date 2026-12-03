@@ -1949,10 +1949,22 @@ mod tests {
     }
 
     /// The wait of a face-model job: a timeout or another poll error fails the job and leaves the device in service, a
-    /// poll that panics fails it and retires the device (REVIEW2-190).
+    /// poll that panics fails it and retires the device (REVIEW2-190). The retirement is real (REVIEW3-23, -37), so it
+    /// runs in a process of its own.
     #[test]
     fn a_job_whose_wait_failed_retires_the_device_only_when_it_is_lost() {
-        let Some(gpu) = gpu() else { return };
+        if crate::ctx::run_test_in_child("faces::tests::a_job_whose_wait_failed_child").is_none() {
+            lcc_testkit::skip!(Gpu, "no GPU for the face kernels");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_job_whose_wait_failed_retires_the_device_only_when_it_is_lost"]
+    fn a_job_whose_wait_failed_child() {
+        let Some(gpu) = gpu() else {
+            println!("CHILD: no GPU");
+            return;
+        };
         let (cin, cout, h, w) = (3usize, 8usize, 9usize, 9usize);
         let weights: Vec<f32> = (0..cout * cin * 9).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.03).collect();
         let input: Vec<f32> = (0..cin * h * w).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07).collect();
@@ -1975,15 +1987,18 @@ mod tests {
             bias: None,
             input: &input,
         };
+        let other = gpu.dev.card.other();
         crate::ctx::check_the_wait_of_a_module(
             "faces",
-            || dev_broken_reason(gpu.dev).is_none(),
+            || dev_broken_reason(gpu.dev),
+            || broken_reason_on(other),
             || match gpu.run(&job) {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => Err("not run".into()),
                 Err(e) => Err(e),
             },
         );
+        println!("CHILD: survived");
     }
 
     /// A layer whose counts the device's workgroup limit refuses is not run on the card, which stays in service
@@ -2013,15 +2028,11 @@ mod tests {
             bias: None,
             input: &input,
         };
-        let why = crate::ctx::check_the_limit_of_a_module(
-            "faces",
-            || dev_broken_reason(gpu.dev).is_none(),
-            || match gpu.run(&job) {
-                Ok(Some(_)) => Ok(()),
-                Ok(None) => Err("declined".into()),
-                Err(e) => Err(e),
-            },
-        );
+        let why = crate::ctx::check_the_limit_of_a_module("faces", Some(&|| dev_broken_reason(gpu.dev).is_none()), || match gpu.run(&job) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err("declined".into()),
+            Err(e) => Err(e),
+        });
         assert_eq!(why, "declined", "the layer is left to the processor, not failed");
     }
 

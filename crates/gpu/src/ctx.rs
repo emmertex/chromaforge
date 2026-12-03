@@ -398,10 +398,6 @@ pub(crate) const LOST_POLL_PANIC: &str = "Error in Device::poll: Validation Erro
 #[cfg(test)]
 thread_local! {
     static SIMULATED_POLL: std::cell::Cell<Option<SimulatedPoll>> = const { std::cell::Cell::new(None) };
-    /// Where a module's retirement of its own device goes in a test while [`record_retirements`] is armed on this
-    /// thread: recorded instead of marking the (process-wide) card broken, so tests of the retirement do not retire
-    /// the card for the tests running beside them.
-    static RETIREMENTS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Polls on this thread end as `how` says until the guard is dropped: the device is polled for real first (the work
@@ -416,31 +412,6 @@ pub(crate) fn simulate_poll(how: SimulatedPoll) -> impl Drop {
     }
     SIMULATED_POLL.with(|c| c.set(Some(how)));
     Reset
-}
-
-/// Until the returned guard is dropped, a module's retirement of its device through [`wait_outcome`] is recorded
-/// (with the reason) rather than carried out; [`RetirementLog::take`] gives what was recorded.
-#[cfg(test)]
-pub(crate) fn record_retirements() -> RetirementLog {
-    RETIREMENTS.with(|r| *r.borrow_mut() = Some(Vec::new()));
-    RetirementLog
-}
-
-#[cfg(test)]
-pub(crate) struct RetirementLog;
-
-#[cfg(test)]
-impl RetirementLog {
-    pub(crate) fn take(&self) -> Vec<String> {
-        RETIREMENTS.with(|r| r.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default())
-    }
-}
-
-#[cfg(test)]
-impl Drop for RetirementLog {
-    fn drop(&mut self) {
-        RETIREMENTS.with(|r| *r.borrow_mut() = None);
-    }
 }
 
 /// Why a [`Gpu::poll`] (or [`poll_device`]) failed. Typed, not text: what a failed wait means decides what happens to
@@ -520,30 +491,81 @@ fn poll_panic(payload: &(dyn std::any::Any + Send)) -> PollFailure {
 }
 
 /// The check every module that waits on its own device runs on its wait path (denoise, BM3D, faces, CLIP), with the
-/// module's own job: `job` is a small real job of the module (it must work on a healthy device), `in_service` says
-/// whether the module's device is still in use. A timeout and any other poll error fail that job and leave the device in
-/// service; a poll that panics fails it and retires the device (once, recorded: the retirement is not carried out, so a
-/// test does not switch the card off for the tests beside it); and the module works again afterwards.
+/// module's own job: `job` is a small real job of the module (it must work on a healthy device), `broken` says why the
+/// module's device was given up on (the module's own flag, the one its closure to [`wait_outcome`] sets), `other_card` the
+/// same for the module's device on the other card. A timeout and any other poll error fail that job and leave the device
+/// in service; a poll that panics fails it and retires the device FOR REAL (the module's closure runs, so the flag flips,
+/// with the poll's text in its reason, and the other card's device is not touched).
+///
+/// The retirement is process-wide, so call this only in a test process of its own ([`run_test_in_child`]): the module's
+/// test is the parent, and the child runs this.
 #[cfg(test)]
-pub(crate) fn check_the_wait_of_a_module(module: &str, in_service: impl Fn() -> bool, job: impl Fn() -> Result<(), String>) {
-    assert!(in_service(), "{module}: in service to begin with");
+pub(crate) fn check_the_wait_of_a_module(
+    module: &str,
+    broken: impl Fn() -> Option<String>,
+    other_card: impl Fn() -> Option<String>,
+    job: impl Fn() -> Result<(), String>,
+) {
+    assert_eq!(broken(), None, "{module}: in service to begin with");
+    assert_eq!(other_card(), None, "{module}: the other card's device is in service to begin with");
     assert_eq!(job(), Ok(()), "{module}: the job works on a healthy device");
-    let log = record_retirements();
-    for (how, retires) in [
-        (SimulatedPoll::Timeout, false),
-        (SimulatedPoll::Other, false),
-        (SimulatedPoll::Panic("an assertion that names no loss"), true),
-        (SimulatedPoll::Panic(LOST_POLL_PANIC), true),
-    ] {
+    for how in [SimulatedPoll::Timeout, SimulatedPoll::Other] {
         let sim = simulate_poll(how);
         let r = job();
         drop(sim);
         assert!(r.is_err(), "{module}, {how:?}: the job whose wait failed fails");
-        let retired = log.take();
-        assert_eq!(retired.len(), usize::from(retires), "{module}, {how:?}: retired {retired:?}");
-        assert!(in_service(), "{module}, {how:?}: the device is still in service (the retirement is only recorded)");
+        assert_eq!(broken(), None, "{module}, {how:?}: a failed wait that is not a loss leaves the device in service");
     }
     assert_eq!(job(), Ok(()), "{module}: the job works again once the waits do");
+    let sim = simulate_poll(SimulatedPoll::Panic("an assertion that names no loss"));
+    let r = job();
+    drop(sim);
+    assert!(r.is_err(), "{module}: the job whose poll panicked fails");
+    let why = broken().unwrap_or_else(|| panic!("{module}: a poll that panics retires the module's device"));
+    assert!(why.contains("an assertion that names no loss"), "{module}: the reason keeps the poll's text: {why}");
+    assert_eq!(other_card(), None, "{module}: the other card's device is not retired with it");
+}
+
+/// Run `test` (the full path of an `#[ignore]`d test in this crate, `ctx::tests::name`) in a test process of its own, for
+/// a test that changes what the whole process sees (a device lost, a card retired: no test running beside it may see
+/// that). The child prints `CHILD: survived` when it ends well and `CHILD: no GPU` when it has nothing to run on.
+/// Returns its stdout, or `None` without a GPU.
+#[cfg(test)]
+pub(crate) fn run_test_in_child(test: &str) -> Option<String> {
+    let exe = std::env::current_exe().unwrap();
+    // output goes to files: a pipe nobody reads while we wait could fill and stall the child
+    let tag = test.replace("::", "-");
+    let log = |stream: &str| std::env::temp_dir().join(format!("lc-gpu-{tag}-{}.{stream}", std::process::id()));
+    let (out_path, err_path) = (log("out"), log("err"));
+    let mut proc = std::process::Command::new(exe)
+        .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+        .stdout(std::fs::File::create(&out_path).unwrap())
+        .stderr(std::fs::File::create(&err_path).unwrap())
+        .spawn()
+        .unwrap();
+    // a driver that stalls must fail the test, not hang CI
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = proc.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = proc.kill();
+            let _ = proc.wait();
+            panic!("{test}: still running after 120 s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = (std::fs::remove_file(&out_path), std::fs::remove_file(&err_path));
+    if stdout.contains("CHILD: no GPU") {
+        return None;
+    }
+    // an abort (SIGABRT, "panic in a destructor during cleanup") has no exit code
+    assert!(status.success(), "{test}: {status:?}\n{stdout}\n{stderr}");
+    assert!(stdout.contains("CHILD: survived"), "{test}: {stdout}");
+    Some(stdout)
 }
 
 /// What a failed wait of a module's own device (the denoisers', the face models', CLIP's) means for the job and the
@@ -556,10 +578,6 @@ pub(crate) fn wait_outcome(waited: Result<wgpu::PollStatus, PollFailure>, what: 
         Err(e) => {
             if matches!(e, PollFailure::Lost(_)) {
                 let why = format!("the GPU did not finish {what}: {e}");
-                #[cfg(test)]
-                if RETIREMENTS.with(|r| r.borrow_mut().as_mut().map(|log| log.push(why.clone())).is_some()) {
-                    return Err(format!("the GPU did not finish: {e}"));
-                }
                 retire(&why);
             }
             Err(format!("the GPU did not finish: {e}"))
@@ -649,9 +667,15 @@ pub(crate) fn simulate_max_groups(max: u32) -> impl Drop {
 /// The check every module that dispatches on its own device runs on its dispatch path, with the module's own job: a job
 /// whose dispatch the device's limit refuses (a limit of 0 workgroups: every dispatch is over it) fails with the limit's
 /// text (returned, for the module to say more about), leaves the module's device in service, and the module works again
-/// once the limit is back.
+/// once the limit is back. `in_service` is the module's own flag; a module that keeps none (the video grader runs on the
+/// window's device and has nothing to retire) passes `None`, and the job working again is what it proves.
 #[cfg(test)]
-pub(crate) fn check_the_limit_of_a_module(module: &str, in_service: impl Fn() -> bool, mut job: impl FnMut() -> Result<(), String>) -> String {
+pub(crate) fn check_the_limit_of_a_module(
+    module: &str,
+    in_service: Option<&dyn Fn() -> bool>,
+    mut job: impl FnMut() -> Result<(), String>,
+) -> String {
+    let in_service = || in_service.is_none_or(|f| f());
     assert!(in_service(), "{module}: in service to begin with");
     assert_eq!(job(), Ok(()), "{module}: the job works within the limit");
     let limit = simulate_max_groups(0);
@@ -1930,39 +1954,7 @@ mod tests {
     /// Run `child` (an ignored test in this module) in its own process: it loses the device, which
     /// no other test running beside it may see. Returns its stdout, or `None` without a GPU.
     fn run_child(child: &str) -> Option<String> {
-        let exe = std::env::current_exe().unwrap();
-        // output goes to files: a pipe nobody reads while we wait could fill and stall the child
-        let log = |stream: &str| std::env::temp_dir().join(format!("lc-gpu-{child}-{}.{stream}", std::process::id()));
-        let (out_path, err_path) = (log("out"), log("err"));
-        let mut proc = std::process::Command::new(exe)
-            .args(["--exact", &format!("ctx::tests::{child}"), "--ignored", "--nocapture", "--test-threads=1"])
-            .stdout(std::fs::File::create(&out_path).unwrap())
-            .stderr(std::fs::File::create(&err_path).unwrap())
-            .spawn()
-            .unwrap();
-        // a driver that stalls must fail the test, not hang CI
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let status = loop {
-            if let Some(status) = proc.try_wait().unwrap() {
-                break status;
-            }
-            if std::time::Instant::now() > deadline {
-                let _ = proc.kill();
-                let _ = proc.wait();
-                panic!("{child}: still running after 120 s");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
-        let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
-        let _ = (std::fs::remove_file(&out_path), std::fs::remove_file(&err_path));
-        if stdout.contains("CHILD: no GPU") {
-            return None;
-        }
-        // an abort (SIGABRT, "panic in a destructor during cleanup") has no exit code
-        assert!(status.success(), "{child}: {status:?}\n{stdout}\n{stderr}");
-        assert!(stdout.contains("CHILD: survived"), "{child}: {stdout}");
-        Some(stdout)
+        super::run_test_in_child(&format!("ctx::tests::{child}"))
     }
 
     /// Issue #1858: once a Vulkan or DX12 device is lost, wgpu 30 panics in `Device::poll` instead of
@@ -2229,12 +2221,11 @@ mod tests {
     /// no lost flag of its own to ask), a typed timeout or other poll error does not.
     #[test]
     fn a_panicking_poll_on_a_module_device_retires_it_whatever_the_text() {
-        use super::{SimulatedPoll, poll_device, record_retirements, simulate_poll, wait_outcome};
+        use super::{SimulatedPoll, poll_device, simulate_poll, wait_outcome};
         let Some(g) = crate::device() else {
             lcc_testkit::skip!(Gpu, "no GPU device");
             return;
         };
-        let log = record_retirements();
         for (how, retires) in [
             (SimulatedPoll::Panic("index out of bounds: the len is 3 but the index is 7"), true),
             (SimulatedPoll::Panic(super::LOST_POLL_PANIC), true),
@@ -2244,12 +2235,15 @@ mod tests {
             let sim = simulate_poll(how);
             let waited = poll_device(&g.device, wgpu::PollType::Poll);
             drop(sim);
-            let r = wait_outcome(waited, "a tile", |_| {});
+            let mut retired = 0;
+            let r = wait_outcome(waited, "a tile", |_| retired += 1);
             assert!(r.is_err(), "{how:?}: the job fails");
-            assert_eq!(log.take().len(), usize::from(retires), "{how:?}");
+            assert_eq!(retired, usize::from(retires), "{how:?}");
         }
         // and a poll that is not simulated is no failure
-        assert!(wait_outcome(poll_device(&g.device, wgpu::PollType::Poll), "a tile", |_| {}).is_ok());
+        let mut retired = 0;
+        assert!(wait_outcome(poll_device(&g.device, wgpu::PollType::Poll), "a tile", |_| retired += 1).is_ok());
+        assert_eq!(retired, 0);
     }
 
     /// A device keeps the FIRST error it raised (the ones after it are usually its consequences).

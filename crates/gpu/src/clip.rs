@@ -1266,11 +1266,20 @@ mod tests {
     }
 
     /// The wait of a CLIP batch: a timeout or another poll error fails the batch and leaves the device in service, a poll
-    /// that panics fails it and retires the device (REVIEW2-190).
+    /// that panics fails it and retires the device (REVIEW2-190). The retirement is real (REVIEW3-23, -37), so it runs in a
+    /// process of its own.
     #[test]
     fn a_batch_whose_wait_failed_retires_the_device_only_when_it_is_lost() {
-        if let Err(e) = adapter() {
-            lcc_testkit::skip!(Gpu, "no GPU for the CLIP kernels: {e}");
+        if crate::ctx::run_test_in_child("clip::tests::a_batch_whose_wait_failed_child").is_none() {
+            lcc_testkit::skip!(Gpu, "no GPU for the CLIP kernels");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_batch_whose_wait_failed_retires_the_device_only_when_it_is_lost"]
+    fn a_batch_whose_wait_failed_child() {
+        if adapter().is_err() {
+            println!("CHILD: no GPU");
             return;
         }
         let spec = TowerSpec { hidden: 24, intermediate: 40, heads: 3, causal: false, eps: 1e-5 };
@@ -1278,7 +1287,9 @@ mod tests {
         let blocks = as_block_refs(&owned);
         let t = tower(spec, &blocks).unwrap();
         let x = values(2 * 5 * spec.hidden, 0.5);
-        crate::ctx::check_the_wait_of_a_module("clip", || dev_broken_reason(&t.dev).is_none(), || t.run(&x, 2, 5).map(|_| ()));
+        let other = t.dev.card.other();
+        crate::ctx::check_the_wait_of_a_module("clip", || dev_broken_reason(&t.dev), || broken_reason_on(other), || t.run(&x, 2, 5).map(|_| ()));
+        println!("CHILD: survived");
     }
 
     /// A batch whose dispatch the device's workgroup limit refuses fails that batch, not the device (REVIEW2-189): the
@@ -1295,7 +1306,7 @@ mod tests {
         let blocks = as_block_refs(&owned);
         let t = tower(spec, &blocks).unwrap();
         let x = values(2 * 5 * spec.hidden, 0.5);
-        let why = crate::ctx::check_the_limit_of_a_module("clip", || dev_broken_reason(&t.dev).is_none(), || t.run(&x, 2, 5).map(|_| ()));
+        let why = crate::ctx::check_the_limit_of_a_module("clip", Some(&|| dev_broken_reason(&t.dev).is_none()), || t.run(&x, 2, 5).map(|_| ()));
         assert!(why.contains("over the device's limit of 0"), "{why}");
     }
 
