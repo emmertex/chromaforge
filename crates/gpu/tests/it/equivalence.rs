@@ -2441,6 +2441,31 @@ fn lut_profiles_match() {
     assert!(diff(&gpu(&s), &gpu(&looked)).1 > 10, "the LUT applies");
 }
 
+/// A LUT whose input domain is as narrow as a file may have (the floor), and one just above it, renders alike on both:
+/// the pixels below the domain take the table's first entry, the ones above it its last, and the kernel resolves the span
+/// with the pipeline's own constant (REVIEW2-45).
+#[test]
+fn lut_profiles_with_a_domain_at_the_floor_match() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 640, 480);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let floor = lcc_pipeline::lut::MIN_DOMAIN_SPAN;
+    for (id, lo, width) in
+        [("lut:gpu-test-floor", 0.0, floor), ("lut:gpu-test-above-floor", 0.0, floor * 2.0), ("lut:gpu-test-mid-narrow", 0.5, floor * 3.0)]
+    {
+        let mut lut = look_lut(5, 1.0);
+        lut.domain_min = [lo; 3];
+        lut.domain_max = [lo + width; 3];
+        lcc_pipeline::lut::register(id, lut);
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.profile.amount = 100.0;
+        check(&format!("{id} {lo} +{width:e}"), &src, &raw, &s, &RenderRequest::fit(480, 480));
+    }
+}
+
 /// A document over the mask cap renders alike on both: the first `cap` masks (of the WHOLE frame) are applied and the
 /// rest are not (REVIEW2-12 / T3-07). A 64 x 48 window of a 20,000 x 20,000 frame has the cap's floor of 16 masks; the
 /// document has 20 whole-frame masks of +0.1 EV, so a renderer that counted the cap on the window's own size (the GPU

@@ -1396,7 +1396,7 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
     var fr = vec3<f32>(0.0);
     for (var k = 0u; k < 3u; k++) {
         let lo = pf(F_LUT_MIN + k);
-        let span = max(pf(F_LUT_MAX + k) - lo, 1e-6);
+        let span = max(pf(F_LUT_MAX + k) - lo, LUT_MIN_SPAN);
         let x = clamp((c[k] - lo) / span, 0.0, 1.0) * s;
         let i = min(u32(floor(x)), n - 2u);
         idx[k] = i;

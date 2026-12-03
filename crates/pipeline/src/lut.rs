@@ -112,8 +112,8 @@ impl Lut3d {
 }
 
 /// The narrowest input domain a LUT has (per channel): `apply` clamps the span to it, so a narrower one is refused when
-/// the file is read.
-const MIN_DOMAIN_SPAN: f32 = 1e-6;
+/// the file is read. The GPU kernel's `lut_apply` clamps to the same number (`LUT_MIN_SPAN`, injected from here).
+pub const MIN_DOMAIN_SPAN: f32 = 1e-6;
 
 fn registry() -> &'static RwLock<HashMap<String, Arc<Lut3d>>> {
     static R: OnceLock<RwLock<HashMap<String, Arc<Lut3d>>>> = OnceLock::new();
@@ -151,6 +151,35 @@ pub fn is_lut_profile(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A domain narrower than the floor (only a table built in code has one: a file's is refused) is resolved at the
+    /// floor, not at its own width and not at some other number: half the floor's width above the minimum is halfway up
+    /// the table. (`apply` used a literal of its own; the kernel's `LUT_MIN_SPAN` is this constant.)
+    #[test]
+    fn a_domain_narrower_than_the_floor_is_resolved_at_the_floor() {
+        // a 2-point ramp, black to white, over a domain of half the floor's width
+        let ramp = |lo: f32, width: f32| Lut3d {
+            size: 2,
+            data: (0..8).map(|i| [(i & 1) as f32; 3]).collect(),
+            domain_min: [lo; 3],
+            domain_max: [lo + width; 3],
+            title: None,
+        };
+        let narrow = ramp(0.0, MIN_DOMAIN_SPAN / 2.0);
+        let mid = narrow.apply([MIN_DOMAIN_SPAN / 2.0; 3]);
+        assert!((mid[0] - 0.5).abs() < 1e-3, "half the floor in is halfway up a table resolved at the floor: {mid:?}");
+        assert!((narrow.apply([MIN_DOMAIN_SPAN / 4.0; 3])[0] - 0.25).abs() < 1e-3);
+        assert_eq!(narrow.apply([MIN_DOMAIN_SPAN * 2.0; 3]), [1.0; 3], "past the floor: the top");
+        // a domain at exactly the floor (the narrowest a file may have) and one just above it are not clamped further
+        let at = ramp(0.0, MIN_DOMAIN_SPAN);
+        assert!((at.apply([MIN_DOMAIN_SPAN / 2.0; 3])[0] - 0.5).abs() < 1e-3, "at the floor");
+        let above = ramp(0.0, MIN_DOMAIN_SPAN * 2.0);
+        assert!((above.apply([MIN_DOMAIN_SPAN / 2.0; 3])[0] - 0.25).abs() < 1e-3, "just above it: its own width");
+        // and the file's own bound is the same number
+        let file = |hi: f32| format!("LUT_3D_SIZE 2\nDOMAIN_MAX {hi} {hi} {hi}\n{}", "0 0 0\n".repeat(8));
+        assert!(Lut3d::parse_cube(&file(MIN_DOMAIN_SPAN)).is_ok(), "a domain of exactly the floor is read");
+        assert!(Lut3d::parse_cube(&file(MIN_DOMAIN_SPAN * 0.9)).is_err(), "one narrower than it is refused");
+    }
 
     fn cube(f: impl Fn([f32; 3]) -> [f32; 3], n: usize) -> String {
         let mut s = format!("TITLE \"test\"\nLUT_3D_SIZE {n}\n");

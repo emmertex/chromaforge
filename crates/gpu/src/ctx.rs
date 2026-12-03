@@ -800,6 +800,8 @@ fn constants() -> String {
     s += &format!("const POINT_WORDS: u32 = {}u;\n", lcc_pipeline::colorops::POINT_WORDS);
     // the HSL curves' table length and Smooth Skin's face limit: one source with the CPU's (`HslK`, the settings' limit)
     s += &format!("const HSL_N: u32 = {}u;\nconst SKIN_FACES: u32 = {}u;\n", lcc_pipeline::colorops::HSL_LUT_N, lcc_develop::MAX_SKIN_FACES);
+    // the narrowest input domain a LUT has, as `Lut3d::apply` clamps it (the kernel's `lut_apply` does the same)
+    s += &format!("const LUT_MIN_SPAN: f32 = {:?};\n", lcc_pipeline::lut::MIN_DOMAIN_SPAN);
     s += &format!("const LOCAL_POINT_WORDS: u32 = {}u;\n", crate::params::LOCAL_POINT_WORDS);
     s += &format!("const LOCAL_POINT_SAMPLES: u32 = {}u;\n", crate::params::LOCAL_POINT_SAMPLES);
     s += &format!("const EYE_WORDS: u32 = {}u;\n", lcc_pipeline::redeye::EYE_WORDS);
@@ -1788,6 +1790,20 @@ mod tests {
             let name = m.entries.first().copied().unwrap_or("?");
             assert_eq!(crate::validate_wgsl(name, &super::module_source(m, &consts)), Ok(()));
         }
+    }
+
+    /// The narrowest LUT domain the kernel resolves is the CPU's constant, injected with the others (a literal of its own
+    /// in `finish.wgsl` agreed with it by luck).
+    #[test]
+    fn the_luts_domain_floor_in_the_kernel_is_the_pipelines_constant() {
+        let consts = super::constants();
+        let floor = lcc_pipeline::lut::MIN_DOMAIN_SPAN;
+        assert!(consts.contains(&format!("const LUT_MIN_SPAN: f32 = {floor:?};")), "{consts}");
+        let source = include_str!("wgsl/finish.wgsl");
+        let from = source.find("fn lut_apply").expect("lut_apply");
+        let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        assert!(body.contains("LUT_MIN_SPAN"), "lut_apply clamps the span to the injected constant");
+        assert!(!body.contains("1e-6") && !body.contains("1e-5"), "and to no literal of its own: {body}");
     }
 
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
