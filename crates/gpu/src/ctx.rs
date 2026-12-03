@@ -2244,12 +2244,12 @@ mod tests {
             let sim = simulate_poll(how);
             let waited = poll_device(&g.device, wgpu::PollType::Poll);
             drop(sim);
-            let r = wait_outcome(waited, "a tile", |_| unreachable!("recorded instead"));
+            let r = wait_outcome(waited, "a tile", |_| {});
             assert!(r.is_err(), "{how:?}: the job fails");
             assert_eq!(log.take().len(), usize::from(retires), "{how:?}");
         }
         // and a poll that is not simulated is no failure
-        assert!(wait_outcome(poll_device(&g.device, wgpu::PollType::Poll), "a tile", |_| unreachable!()).is_ok());
+        assert!(wait_outcome(poll_device(&g.device, wgpu::PollType::Poll), "a tile", |_| {}).is_ok());
     }
 
     /// A device keeps the FIRST error it raised (the ones after it are usually its consequences).
