@@ -94,11 +94,20 @@ use lcc_color::Xy;
 use lcc_tiff::{Tiff, TiffError};
 use serde::{Deserialize, Serialize};
 
-/// Upper bound on decoded samples (guards allocations driven by header values). On a 32-bit target (the web build)
-/// 2^30 samples of `u16` already pass `isize::MAX` bytes, where Rust panics with "capacity overflow" instead of
-/// returning an allocation error, and a float copy fails above 2^29: 2^27 (134 M, over a 100 MP sensor) keeps every
-/// buffer built from it, even the 16-byte-a-pixel RGBA ones, under 2 GiB.
-pub const MAX_SAMPLES: usize = if usize::BITS >= 64 { 1 << 30 } else { 1 << 27 };
+/// The cap [`MAX_SAMPLES`] has on a target whose pointers are `pointer_bits` wide (a function of the width so that both
+/// arms are testable on any host). On a 32-bit target (the web build) 2^30 samples of `u16` already pass `isize::MAX`
+/// bytes (2^31 - 1), where Rust panics with "capacity overflow" instead of returning an allocation error, and a float
+/// copy fails above 2^29: 2^27 (134 M, over a 100 MP sensor) keeps every buffer a decode builds from a pixel count,
+/// the largest of them three `f32` a pixel (12 bytes: 1.5 GiB), a legal allocation. Four samples a pixel (a `cpp` of 4)
+/// can still ask for 2 GiB of `f32` there, which is refused as an error, never reserved.
+pub const fn max_samples_for(pointer_bits: u32) -> usize {
+    if pointer_bits >= 64 { 1 << 30 } else { 1 << 27 }
+}
+
+/// Upper bound on decoded pixels (guards allocations driven by header values): the cap on a width × height, whatever the
+/// samples per pixel, which every decoder multiplies in afterwards with a checked product (so a sample buffer may be up
+/// to four times this; its allocation is fallible). See [`max_samples_for`].
+pub const MAX_SAMPLES: usize = max_samples_for(usize::BITS);
 
 /// `dims` multiplied together (width × height × samples …), or a `Limit` error when the product overflows `usize`
 /// (a 32-bit `usize` on wasm32 wraps on ordinary 16-bit header dimensions) or passes [`MAX_SAMPLES`].
@@ -1068,13 +1077,31 @@ mod test_support {
 mod tests {
     use super::*;
 
-    /// Every buffer a decode builds from the sample cap (u16, f32 and three-channel f32 copies) stays a legal Rust
-    /// allocation on the platform's pointer width.
+    /// Every buffer a decode builds from the pixel cap (u16, f32 and three-channel f32 copies) stays a legal Rust
+    /// allocation on the platform's pointer width, whichever: both arms of the cap are checked here on any host.
     #[test]
     fn the_sample_cap_keeps_its_buffers_legal_allocations() {
-        let max = isize::MAX as usize;
-        assert!(MAX_SAMPLES.checked_mul(12).is_some_and(|b| b <= max), "3 x f32 per sample");
-        const { assert!(MAX_SAMPLES >= 100_000_000, "a 100 MP sensor still decodes") };
+        for (bits, max_alloc) in [(32u32, i32::MAX as u64), (64, i64::MAX as u64)] {
+            let cap = max_samples_for(bits) as u64;
+            assert!(cap * 12 <= max_alloc, "{bits}-bit: 3 x f32 per pixel is {} bytes", cap * 12);
+            assert!(cap * 4 <= max_alloc && cap * 2 <= max_alloc);
+            assert!(cap >= 100_000_000, "{bits}-bit: a 100 MP sensor still decodes");
+        }
+        // the claim's edge: a 16-byte pixel at the 32-bit cap is exactly 2 GiB, one byte more than a 32-bit allocation
+        // may be, so the cap does not promise RGBA f32 buffers (nothing a decode builds is that big a pixel)
+        assert_eq!(max_samples_for(32) as u64 * 16, 1 << 31);
+        assert!(max_samples_for(32) as u64 * 16 > i32::MAX as u64);
+        // the cap the build has is the arm for its own pointer width
+        assert_eq!(MAX_SAMPLES, max_samples_for(usize::BITS));
+    }
+
+    /// The two arms of the cap: 2^30 where pointers are 64 bits wide (and wider), 2^27 on 32 and 16.
+    #[test]
+    fn the_sample_cap_has_both_arms() {
+        assert_eq!(max_samples_for(64), 1 << 30);
+        assert_eq!(max_samples_for(128), 1 << 30);
+        assert_eq!(max_samples_for(32), 1 << 27);
+        assert_eq!(max_samples_for(16), 1 << 27);
     }
 
     /// A sample count no allocator can satisfy is a `Limit`, not an abort: the buffer helper fails on an impossible size...
@@ -1898,17 +1925,15 @@ mod checked_arithmetic_tests {
         assert_eq!(checked_pixel_count(u64::from(u32::MAX), 2), None);
         // inputs wider than a 32-bit usize reach the gate untruncated (2^40 × 2^40 overflows u64).
         assert_eq!(checked_pixel_count(1 << 40, 1 << 40), None);
-        // checked pixel count over cap rejected
-        {
-            // MAX_SAMPLES = 2^30; one over is rejected.
-            assert_eq!(checked_pixel_count((1 << 30) + 1, 1), None);
-            assert_eq!(checked_pixel_count(1, (1 << 30) + 1), None);
-        }
-        // checked pixel count at cap accepted
-        {
-            assert_eq!(checked_pixel_count(1 << 30, 1), Some(1 << 30));
-            assert_eq!(checked_pixel_count(1 << 15, 1 << 15), Some(1 << 30));
-        }
+        // over the cap (whichever pointer width this is built for) rejected, and at it accepted
+        let cap = MAX_SAMPLES as u64;
+        assert_eq!(checked_pixel_count(cap + 1, 1), None);
+        assert_eq!(checked_pixel_count(1, cap + 1), None);
+        assert_eq!(checked_pixel_count(cap, 1), Some(cap));
+        assert_eq!(checked_pixel_count(1, cap), Some(cap));
+        assert_eq!(checked_pixel_count(1 << 13, cap >> 13), Some(cap));
+        assert_eq!(checked_pixel_count(1 << 13, (cap >> 13) + 1), None);
+        assert_eq!(checked_pixel_count(0, 1), None, "an empty picture is none");
         // checked pixel count small accepted
         {
             assert_eq!(checked_pixel_count(100, 100), Some(10_000));
