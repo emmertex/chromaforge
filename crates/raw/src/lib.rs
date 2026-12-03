@@ -97,16 +97,21 @@ use serde::{Deserialize, Serialize};
 /// The cap [`MAX_SAMPLES`] has on a target whose pointers are `pointer_bits` wide (a function of the width so that both
 /// arms are testable on any host). On a 32-bit target (the web build) 2^30 samples of `u16` already pass `isize::MAX`
 /// bytes (2^31 - 1), where Rust panics with "capacity overflow" instead of returning an allocation error, and a float
-/// copy fails above 2^29: 2^27 (134 M, over a 100 MP sensor) keeps every buffer a decode builds from a pixel count,
-/// the largest of them three `f32` a pixel (12 bytes: 1.5 GiB), a legal allocation. Four samples a pixel (a `cpp` of 4)
-/// can still ask for 2 GiB of `f32` there, which is refused as an error, never reserved.
+/// copy fails above 2^29: 2^27 (134 M, over a 100 MP sensor) keeps every buffer holding that many samples a legal
+/// allocation (512 MiB as `f32`), and so the largest buffer a decode builds from a one-sample-per-pixel mosaic's pixel
+/// count: three `f32` a pixel (12 bytes: 1.5 GiB). A buffer of four `f32` a pixel at the cap would be 2 GiB, which no
+/// decode builds from a count that has not first multiplied the samples in.
 pub const fn max_samples_for(pointer_bits: u32) -> usize {
     if pointer_bits >= 64 { 1 << 30 } else { 1 << 27 }
 }
 
-/// Upper bound on decoded pixels (guards allocations driven by header values): the cap on a width × height, whatever the
-/// samples per pixel, which every decoder multiplies in afterwards with a checked product (so a sample buffer may be up
-/// to four times this; its allocation is fallible). See [`max_samples_for`].
+/// Upper bound on the samples of a decoded picture (guards allocations driven by header values), counted in samples:
+/// a decoder of a one-sample-per-pixel mosaic compares its width × height (which is its sample count), and every
+/// decoder whose pixels carry more samples compares the whole product, width × height × samples per pixel
+/// ([`checked_samples`] with the planes among its dimensions, the generic TIFF path's `check_image` and
+/// `decode_chunk`, FITS planes, NEFX and Coolpix RGB at three). So a 4-sample image is refused at a quarter of the
+/// pixels a mosaic may have, and a sample buffer is never more than this many elements; its allocation is still
+/// fallible. See [`max_samples_for`].
 pub const MAX_SAMPLES: usize = max_samples_for(usize::BITS);
 
 /// `dims` multiplied together (width × height × samples …), or a `Limit` error when the product overflows `usize`
@@ -1102,6 +1107,23 @@ mod tests {
         assert_eq!(max_samples_for(128), 1 << 30);
         assert_eq!(max_samples_for(32), 1 << 27);
         assert_eq!(max_samples_for(16), 1 << 27);
+    }
+
+    /// The cap counts samples, not pixels: `checked_samples` refuses a product over it however it splits into width,
+    /// height and samples per pixel, and accepts exactly the cap. A 4-sample picture whose pixel count is within the
+    /// cap but whose sample count is not (the case the doc once got wrong) is refused.
+    #[test]
+    fn the_sample_cap_counts_samples_not_pixels() {
+        let cap = MAX_SAMPLES;
+        let pixels = cap / 2;
+        assert!(checked_samples(&[pixels, 1]).is_ok(), "a mosaic of half the cap in pixels");
+        assert!(checked_samples(&[pixels, 1, 2]).is_ok_and(|n| n == cap), "2 samples a pixel: exactly the cap is accepted");
+        assert!(matches!(checked_samples(&[pixels, 1, 4]), Err(RawError::Limit(_))), "4 samples a pixel over half the cap");
+        assert!(matches!(checked_samples(&[pixels + 1, 1, 2]), Err(RawError::Limit(_))), "one pixel over at 2 samples");
+        assert!(checked_samples(&[cap / 4, 1, 4]).is_ok_and(|n| n == cap), "a quarter of the pixels at 4 samples: exactly the cap");
+        assert!(matches!(checked_samples(&[cap / 4 + 1, 1, 4]), Err(RawError::Limit(_))), "one pixel over at 4 samples");
+        assert!(checked_samples(&[cap, 1]).is_ok_and(|n| n == cap) && matches!(checked_samples(&[cap + 1, 1]), Err(RawError::Limit(_))));
+        assert!(matches!(checked_samples(&[usize::MAX, 2]), Err(RawError::Limit(_))), "a product that wraps is no picture");
     }
 
     /// A sample count no allocator can satisfy is a `Limit`, not an abort: the buffer helper fails on an impossible size...
