@@ -26,8 +26,8 @@
 //! | float TIFF / JPEG XL decode (`convert::normalize_float`, through `finish`) | 1.0 (white) | 0 | 0 |
 //! | EXR decode | passed through; made finite by [`to_working`] | same | same |
 //! | [`to_working`] / [`finite_sample`] (float sources) | 65504 (largest half float) | 0 | 0 |
-//! | [`Decoded::to_srgb8`] (float sources; the same [`Decoded::finite_picture`] and [`after_matrix`] as `to_working`) | 65504, so 255 once encoded | 0 | 0 |
-//! | the denoise model's input (`lcc_engine`'s `srgb_encoded`, through [`Decoded::finite_picture`]) | 65504, so 1.0 once clipped | 0 | 0 |
+//! | [`Decoded::to_srgb8`] (float sources; the same clean and [`after_matrix`] as `to_working`) | 65504, so 255 once encoded | 0 | 0 |
+//! | the denoise model's input (`lcc_engine`'s `srgb_encoded`, through [`Decoded::finite_alpha`] and [`finite_sample`]) | 65504, so 1.0 once clipped | 0 | 0 |
 //! | raw decode (`lcc_raw` `normalized`) | 0 | 0 | 0 |
 //! | video LUT grade (gpu `video_lut`, cpu `GradeLut::apply`) | not stated here | not stated here | not stated here |
 //!
@@ -37,7 +37,7 @@
 //! (EXR decode does not resize at all), so one +infinity cannot spread across the resize kernel. [`to_working`] also
 //! cleans after the colour matrix ([`after_matrix`]): finite samples near `f32::MAX` can overflow in the multiply. A NaN alpha
 //! sample is transparent and an alpha plane of another size than the picture is no alpha ([`alpha_weight`],
-//! [`Decoded::finite_picture`]), whichever of the three reads it.
+//! [`Decoded::finite_alpha`]), whichever of the three reads it.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -210,7 +210,7 @@ pub struct Decoded {
     /// Linear light, in the primaries described by [`Decoded::space`].
     pub image: Rgb32f,
     /// Straight (unassociated) alpha 0..1, when the source has transparency. Invariant: the picture's own size (every decoder
-    /// here makes it so); a plane of another size is read as no alpha at all ([`Decoded::finite_picture`]: opaque), while
+    /// here makes it so); a plane of another size is read as no alpha at all ([`Decoded::finite_alpha`]: opaque), while
     /// `has_alpha` stays true, so a `Decoded` built elsewhere with a mismatch is not an error but is not transparent either.
     pub alpha: Option<Plane>,
     /// A film scanner's infrared pass (a VueScan or SilverFast "RGBI" TIFF: four 16-bit samples
@@ -249,16 +249,14 @@ impl Decoded {
         to_working(self)
     }
 
-    /// The picture's samples and alpha as every reader of them takes them (the one rule, so [`to_working`],
-    /// [`Decoded::to_srgb8`] and the denoise model's input cannot drift apart): a float source's NaN and infinity made
-    /// finite ([`finite_sample`], see the table in the crate docs), and the alpha plane only when it is the picture's own
-    /// size (a plane of another size is no alpha: opaque). Read each alpha sample through [`alpha_weight`], and clean what a
-    /// colour matrix produces with [`after_matrix`]. The samples are borrowed unless a float source needed cleaning.
-    pub fn finite_picture(&self) -> (std::borrow::Cow<'_, Rgb32f>, Option<&Plane>) {
-        let image =
-            if self.float { std::borrow::Cow::Owned(self.image.map(|p| p.map(finite_sample))) } else { std::borrow::Cow::Borrowed(&self.image) };
-        let alpha = self.alpha.as_ref().filter(|a| a.width == self.image.width && a.height == self.image.height);
-        (image, alpha)
+    /// The alpha plane as every reader of the picture takes it (the one rule, so [`to_working`], [`Decoded::to_srgb8`] and
+    /// the denoise model's input cannot drift apart): only when it is the picture's own size (a plane of another size is
+    /// no alpha: opaque). Read each alpha sample through [`alpha_weight`]. The colour samples are cleaned by each reader
+    /// in its own single pass over the picture, never in a copy made for the purpose: a float source's NaN and infinity
+    /// through [`finite_sample`] (see the table in the crate docs), and what a colour matrix produces through
+    /// [`after_matrix`] (a float source only: the samples of any other source are bounded and cannot overflow it).
+    pub fn finite_alpha(&self) -> Option<&Plane> {
+        self.alpha.as_ref().filter(|a| a.width == self.image.width && a.height == self.image.height)
     }
 
     /// Display-encoded 8-bit sRGB (gamut clipped), with alpha.
@@ -266,20 +264,31 @@ impl Decoded {
         let m = self.space.to_space(&lcc_color::SRGB);
         let ident = m == lcc_color::Mat3::IDENTITY;
         let m = m.to_f32();
-        let enc = lcc_color::transfer::encode_srgb8;
         let mut out = Rgba8::new(self.image.width, self.image.height);
-        let (image, alpha) = self.finite_picture();
-        lcc_raster::par_rows(&mut out.data, self.image.width, |y, row| {
-            let src = image.row(y);
-            let a = alpha.and_then(|a| a.data.get(y * a.width..(y + 1) * a.width));
-            for (x, (o, p)) in row.iter_mut().zip(src).enumerate() {
-                let q = if ident { *p } else { after_matrix(mat_apply(&m, *p)) };
-                let al = a.and_then(|a| a.get(x)).map(|a| (alpha_weight(*a) * 255.0 + 0.5) as u8).unwrap_or(255);
-                *o = [enc(q[0]), enc(q[1]), enc(q[2]), al];
-            }
-        });
+        let alpha = self.finite_alpha();
+        // (the cases are chosen once, here, so no pixel tests them)
+        match (self.float, ident) {
+            (false, true) => encode_rows(&mut out, self, alpha, |p| p),
+            (false, false) => encode_rows(&mut out, self, alpha, |p| mat_apply(&m, p)),
+            (true, true) => encode_rows(&mut out, self, alpha, |p| p.map(finite_sample)),
+            (true, false) => encode_rows(&mut out, self, alpha, |p| after_matrix(mat_apply(&m, p.map(finite_sample)))),
+        }
         out
     }
+}
+
+/// `d`'s samples, each through `to_srgb` (linear, already in sRGB's space), encoded to 8 bits with `alpha`'s bytes.
+fn encode_rows(out: &mut Rgba8, d: &Decoded, alpha: Option<&Plane>, to_srgb: impl Fn([f32; 3]) -> [f32; 3] + Sync) {
+    let enc = lcc_color::transfer::encode_srgb8;
+    lcc_raster::par_rows(&mut out.data, d.image.width, |y, row| {
+        let src = d.image.row(y);
+        let a = alpha.and_then(|a| a.data.get(y * a.width..(y + 1) * a.width));
+        for (x, (o, p)) in row.iter_mut().zip(src).enumerate() {
+            let q = to_srgb(*p);
+            let al = a.and_then(|a| a.get(x)).map(|a| (alpha_weight(*a) * 255.0 + 0.5) as u8).unwrap_or(255);
+            *o = [enc(q[0]), enc(q[1]), enc(q[2]), al];
+        }
+    });
 }
 
 /// How much of a pixel an alpha sample keeps: 0..1, and a NaN sample is transparent (0).
@@ -294,7 +303,7 @@ pub fn after_matrix(p: [f32; 3]) -> [f32; 3] {
     p.map(finite_sample)
 }
 
-/// Flattens `img` onto white by `alpha` (the picture's own, [`Decoded::finite_picture`]), in place and through
+/// Flattens `img` onto white by `alpha` (the picture's own, [`Decoded::finite_alpha`]), in place and through
 /// [`alpha_weight`]: `c·a + (1 − a)`. White is (1, 1, 1) in every space, so it can be done before the colour matrix as
 /// after it.
 pub fn flatten_onto_white(img: &mut Rgb32f, alpha: &Plane) {
@@ -485,17 +494,22 @@ mod has_pixels_tests {
 /// of the pipeline (issue #1212).
 pub fn to_working(d: &Decoded) -> Rgb32f {
     // a float file (EXR, float TIFF) may hold NaN and infinity: they are made finite first, since one +inf sample turns
-    // the running sums of every blur after it to NaN (inf - inf), which blacks out the rest of its row and column
-    let (image, alpha) = d.finite_picture();
+    // the running sums of every blur after it to NaN (inf - inf), which blacks out the rest of its row and column. The
+    // clean is part of the one pass over the picture (the identity on a finite sample), not a copy made beforehand, and
+    // the cases are chosen once, here
     let mut img = if d.space.is_working() {
-        image.into_owned()
+        if d.float { d.image.map(|p| p.map(finite_sample)) } else { d.image.clone() }
     } else {
         let m = d.space.to_working().to_f32();
-        // (cleaned after the matrix as well: finite samples near f32::MAX overflow in the multiply)
-        image.map(|p| after_matrix(mat_apply(&m, p)))
+        if d.float {
+            // (cleaned after the matrix as well: finite samples near f32::MAX overflow in the multiply)
+            d.image.map(|p| after_matrix(mat_apply(&m, p.map(finite_sample))))
+        } else {
+            d.image.map(|p| mat_apply(&m, p))
+        }
     };
     // white is (1, 1, 1) in the working space too: the conversion is white-preserving
-    if let Some(a) = alpha {
+    if let Some(a) = d.finite_alpha() {
         flatten_onto_white(&mut img, a);
     }
     img
@@ -645,6 +659,65 @@ mod working_space_tests {
         // finite samples are untouched, however bright
         let bright = float_image(&[[1.0e4, 0.5, 0.5]]).to_working();
         assert!(bright.data[0][0].is_finite() && bright.data[0][0] > 100.0);
+    }
+
+    /// The clean is the identity on a finite sample, whichever of the four paths (float or not, matrix or not) reads it: a
+    /// float source whose samples are all finite reads exactly as the same samples declared not float, in the working space
+    /// and 8-bit sRGB, in the working space, sRGB and a space with negative coefficients, with and without alpha.
+    #[test]
+    fn a_finite_float_source_reads_as_the_same_samples_declared_not_float() {
+        let pixels = [[0.1, 0.5, 0.9], [50.0, 0.0, 1.0], [-0.2, 0.3, 0.4], [0.25; 3], [1.0e4, 0.5, 0.5], [0.7, 0.6, 0.5]];
+        for named in [None, Some(NamedSpace::Srgb), Some(NamedSpace::ProPhoto)] {
+            for with_alpha in [false, true] {
+                let mut f = float_image(&pixels);
+                if let Some(n) = named {
+                    f.space = SourceSpace::named(n, space::SpaceOrigin::Container);
+                }
+                if with_alpha {
+                    f.alpha = Some(Plane { width: 3, height: 2, data: vec![1.0, 0.5, 0.0, 0.25, 0.75, 1.0] });
+                }
+                let mut n = f.clone();
+                n.float = false;
+                assert_eq!(f.to_working().data, n.to_working().data, "{named:?} alpha {with_alpha}: working");
+                assert_eq!(f.to_srgb8().data, n.to_srgb8().data, "{named:?} alpha {with_alpha}: 8-bit");
+            }
+        }
+    }
+
+    /// The 8-bit copy of a float source cleans each sample before the matrix and after it (the table in the crate docs): +infinity
+    /// encodes to 255, NaN and -infinity to 0, in sRGB (no matrix) and in a space that needs one (negative coefficients), and a
+    /// finite sample at `f32::MAX` is a number there too, never a black from infinity - infinity.
+    #[test]
+    fn the_8_bit_copy_of_a_float_source_cleans_its_samples() {
+        for named in [None, Some(NamedSpace::Srgb), Some(NamedSpace::ProPhoto)] {
+            let mut d = float_image(&[[f32::INFINITY; 3], [f32::NAN; 3], [f32::NEG_INFINITY; 3], [f32::MAX; 3]]);
+            if let Some(n) = named {
+                d.space = SourceSpace::named(n, space::SpaceOrigin::Container);
+            }
+            let out = d.to_srgb8();
+            if named.is_none() {
+                // (the working space is Rec.2020: the matrix to sRGB runs, and an infinite grey is white again)
+                assert_eq!(out.data[0][..3], [255, 255, 255], "+inf");
+            }
+            assert_eq!(out.data[1][..3], [0, 0, 0], "{named:?}: NaN");
+            assert_eq!(out.data[2][..3], [0, 0, 0], "{named:?}: -inf");
+            assert_eq!(out.data[3][..3], [255, 255, 255], "{named:?}: f32::MAX is white");
+            if named == Some(NamedSpace::ProPhoto) {
+                assert_eq!(out.data[0][3], 255, "opaque");
+            }
+        }
+    }
+
+    /// The alpha helper is the picture's own plane, borrowed, and only when it is the picture's size.
+    #[test]
+    fn the_alpha_helper_borrows_the_plane_and_refuses_another_size() {
+        let mut d = float_image(&[[0.5; 3]; 6]);
+        assert!(d.finite_alpha().is_none(), "no alpha");
+        d.alpha = Some(Plane { width: 3, height: 2, data: vec![0.5; 6] });
+        let got = d.finite_alpha().unwrap();
+        assert!(std::ptr::eq(got, d.alpha.as_ref().unwrap()), "the picture's own plane, not a copy");
+        d.alpha = Some(Plane { width: 2, height: 3, data: vec![0.5; 6] });
+        assert!(d.finite_alpha().is_none(), "another shape is no alpha");
     }
 
     /// A source whose primaries are not the working space's, so `to_working` runs the colour matrix.
