@@ -41,6 +41,12 @@ const CODES: [(u8, u8); 18] = [
 
 const PEEK: u32 = 15;
 
+/// Most coded samples a strip byte can hold. The shortest sample is 3 bits: the zero difference is a 3-bit code with no
+/// extra bits, and the 2-bit codes (differences of length 1 and 2) are followed by 1 and 2 more, so a byte holds at most
+/// 8 / 3 of them; 3 is the whole number above that, which no valid strip exceeds. (A hostile-input bound with no slack to
+/// spare for real files: there is none to need.)
+const MAX_SAMPLES_PER_BYTE: u64 = 3;
+
 /// 2^15-entry lookup by the next 15 bits: `(code length, difference length)`.
 fn lookup() -> Vec<(u8, u8)> {
     let mut table = Vec::with_capacity(1 << PEEK);
@@ -84,7 +90,13 @@ impl Bits<'_> {
 /// Decode a `w` × `h` image from an ARW1 strip (coded as `h + 8` rows).
 pub(crate) fn decode(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
     let n = w.checked_mul(h).filter(|n| *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
-    let coded_h = h + 8;
+    let coded_h = h.checked_add(8).ok_or(RawError::Limit("image too large"))?;
+    // before anything is sized from the header: every coded sample takes bits, so a strip too short for them is no
+    // picture (a few dozen bytes naming 2^30 samples took two 2 GiB buffers and a decode loop to find that out)
+    let coded = w.checked_mul(coded_h).ok_or(RawError::Limit("image too large"))?;
+    crate::check_samples_fit_bytes(coded as u64, src.len() as u64, MAX_SAMPLES_PER_BYTE, 0, || {
+        RawError::Corrupt("ARW1: strip is too short for the image size".into())
+    })?;
     let table = lookup();
     let mut cols = vec![0u16; n];
     let mut bits = Bits { src, pos: 0, acc: 0, n: 0 };
@@ -180,6 +192,28 @@ mod tests {
         let (w, h) = (7, 6);
         let samples: Vec<u16> = (0..w * h).map(|i| ((i * 977 + 13) % 4096) as u16).collect();
         assert_eq!(decode(&encode(&samples, w, h), w, h).unwrap(), samples);
+    }
+
+    /// The shortest sample is 3 bits (see [`MAX_SAMPLES_PER_BYTE`]): a strip of all zero differences, three bits each, is the
+    /// smallest valid one, and a size short of it is refused before anything is sized from the header.
+    #[test]
+    fn a_strip_too_short_for_its_samples_is_refused_before_it_is_sized() {
+        let too_short = |r: Result<Vec<u16>>| matches!(&r, Err(RawError::Corrupt(m)) if m.contains("too short for the image size"));
+        // the cheapest possible picture: every difference zero, a 3-bit code each
+        let (w, h) = (16usize, 8usize);
+        let coded = w * (h + 8);
+        let zero_difference = encode(&vec![0u16; w * h], w, h);
+        assert_eq!(zero_difference.len(), (coded * 3).div_ceil(8));
+        assert_eq!(decode(&zero_difference, w, h).unwrap(), vec![0u16; w * h], "3 bits a sample: the smallest valid strip decodes");
+        // one byte under what the bound allows (bytes * 3 >= samples) is refused, the bound itself is not
+        let at_bound = coded.div_ceil(MAX_SAMPLES_PER_BYTE as usize);
+        assert!(!too_short(decode(&vec![0u8; at_bound], w, h)), "{at_bound} bytes");
+        assert!(too_short(decode(&vec![0u8; at_bound - 1], w, h)), "{} bytes", at_bound - 1);
+        // a header naming 2^30 samples over a few dozen bytes is refused before the two 2 GiB buffers
+        assert!(too_short(decode(&[0u8; 64], 32768, 32760)));
+        assert!(too_short(decode(&[], 1, 1)));
+        // the empty picture has no samples to hold
+        assert!(decode(&[], 0, 5).is_ok());
     }
 
     #[test]
