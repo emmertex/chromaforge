@@ -482,11 +482,6 @@ fn predict(out: &[u16], w: usize, x: usize, y: usize) -> i32 {
     }
 }
 
-/// Decodes the Olympus compressed 12-bit stream: a 7-byte header, then one MSB-first bit stream for the whole
-/// image. Each sample codes a residual against a prediction from the same-colour neighbours two columns left, two
-/// rows up and diagonally (median-edge detector, with a mean in flat areas). The residual is `sign`, two raw low
-/// bits, and a magnitude whose bit count adapts per colour column (even/odd) from the previous magnitude, a running
-/// average and a counter of small values; all three reset at each row.
 /// The entropy stream of a compressed strip (after its 7-byte header), refused when it cannot hold one code per sample of
 /// an `n`-sample picture. Every sample codes at least `MIN_SAMPLE_BITS` (3 head bits, the terminating one of the run, and
 /// the two-bit minimum of `magnitude_bits`): a stream that cannot is refused before anything is sized from the header, so
@@ -500,6 +495,11 @@ fn compressed_stream(src: &[u8], n: usize) -> Result<&[u8]> {
     Ok(stream)
 }
 
+/// Decodes the Olympus compressed 12-bit stream: a 7-byte header, then one MSB-first bit stream for the whole
+/// image. Each sample codes a residual against a prediction from the same-colour neighbours two columns left, two
+/// rows up and diagonally (median-edge detector, with a mean in flat areas). The residual is `sign`, two raw low
+/// bits, and a magnitude whose bit count adapts per colour column (even/odd) from the previous magnitude, a running
+/// average and a counter of small values; all three reset at each row.
 pub(crate) fn decode_compressed(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
     let n = w.checked_mul(h).ok_or(RawError::Limit("image too large"))?;
     let stream = compressed_stream(src, n)?;
