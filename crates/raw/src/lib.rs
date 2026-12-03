@@ -94,8 +94,11 @@ use lcc_color::Xy;
 use lcc_tiff::{Tiff, TiffError};
 use serde::{Deserialize, Serialize};
 
-/// Upper bound on decoded samples (guards allocations driven by header values).
-pub const MAX_SAMPLES: usize = 1 << 30;
+/// Upper bound on decoded samples (guards allocations driven by header values). On a 32-bit target (the web build)
+/// 2^30 samples of `u16` already pass `isize::MAX` bytes, where Rust panics with "capacity overflow" instead of
+/// returning an allocation error, and a float copy fails above 2^29: 2^27 (134 M, over a 100 MP sensor) keeps every
+/// buffer built from it, even the 16-byte-a-pixel RGBA ones, under 2 GiB.
+pub const MAX_SAMPLES: usize = if usize::BITS >= 64 { 1 << 30 } else { 1 << 27 };
 
 /// `dims` multiplied together (width × height × samples …), or a `Limit` error when the product overflows `usize`
 /// (a 32-bit `usize` on wasm32 wraps on ordinary 16-bit header dimensions) or passes [`MAX_SAMPLES`].
@@ -1036,6 +1039,15 @@ fn try_reserved_f32(len: usize) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every buffer a decode builds from the sample cap (u16, f32 and three-channel f32 copies) stays a legal Rust
+    /// allocation on the platform's pointer width.
+    #[test]
+    fn the_sample_cap_keeps_its_buffers_legal_allocations() {
+        let max = isize::MAX as usize;
+        assert!(MAX_SAMPLES.checked_mul(12).is_some_and(|b| b <= max), "3 x f32 per sample");
+        assert!(MAX_SAMPLES >= 100_000_000, "a 100 MP sensor still decodes");
+    }
 
     /// A sample count no allocator can satisfy is a `Limit`, not an abort: `normalized` reserves its output (and the
     /// float copy for OpcodeList1) fallibly.
