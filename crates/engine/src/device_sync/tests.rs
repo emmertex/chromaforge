@@ -1088,3 +1088,40 @@ fn a_device_that_takes_thumbnails_asks_for_them_and_holds_them() {
     let src = b.media.source_ref(&pb, crate::media::SourceLevel::Preview).load_source().unwrap();
     assert!(src.from_proxy);
 }
+
+/// The device with the originals builds ahead what other devices take: a thumbnail for a device
+/// that takes thumbnails, a smart preview for one that takes previews, so serving finds them ready;
+/// planning again queues nothing. One asked for before it is built goes first and is answered
+/// "later".
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_keeper_builds_what_other_devices_take_before_they_ask() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-prebuild");
+    let (mut a, _ap, _b, bp, ia, key, _ib) = shared_at(&dir, "thumbnails");
+    let pa = a.catalog.photo(lcc_catalog::PhotoId(ia)).unwrap().clone();
+    let thumb = crate::smart::sharded_file_path(a.media.thumb_dir.as_ref().unwrap(), &pa);
+    let smart = crate::smart::sharded_file_path(a.media.smart_dir.as_ref().unwrap(), &pa);
+    let mut l = a.device_sync.lib.take().unwrap();
+    assert_eq!(super::build::plan(&mut a, &mut l), (1, false), "the one photo B takes");
+    let b = l.builder.clone().unwrap();
+    assert!(b.wait_idle(Duration::from_secs(60)));
+    assert!(crate::smart::is_current(&thumb, false), "its thumbnail is built");
+    assert!(!smart.exists(), "no smart preview: nobody takes previews");
+    assert_eq!(super::build::plan(&mut a, &mut l), (0, false), "built: planning again queues nothing");
+    let found = super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Thumb)]);
+    assert_eq!(found, vec![Ok(thumb.clone())]);
+    // B moves up to previews: asked before the plan gets to it, it is built first
+    l.replica.collections.values_mut().for_each(|e| {
+        e.c.takes.insert(
+            bp.device_id.clone(),
+            lcc_sync::clock::Lww::new(lcc_sync::Take::Previews, lcc_sync::clock::Stamp { t: u64::MAX / 2, c: 0, d: 0 }),
+        );
+    });
+    let found = super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Preview)]);
+    assert_eq!(found, vec![Err(true)], "being made: ask again");
+    assert!(b.wait_idle(Duration::from_secs(60)));
+    let found = super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Preview)]);
+    assert_eq!(found, vec![Ok(smart.clone())]);
+    assert!(crate::smart::is_current(&smart, false));
+    a.device_sync.lib = Some(l);
+}

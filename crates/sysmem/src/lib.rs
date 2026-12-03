@@ -56,6 +56,26 @@ pub fn lowest_thread_priority() -> bool {
     }
 }
 
+/// Nice 10 on Linux/Android, lowest on Windows: for sync work built ahead of a request.
+pub fn background_thread_priority() -> bool {
+    #[cfg(windows)]
+    {
+        windows::lowest()
+    }
+    #[cfg(target_os = "android")]
+    {
+        bionic::lower()
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        glibc::lower()
+    }
+    #[cfg(not(any(windows, target_os = "android", all(target_os = "linux", target_env = "gnu"))))]
+    {
+        false
+    }
+}
+
 pub fn free_disk_space(path: &std::path::Path) -> Option<u64> {
     let mut at = Some(path);
     while let Some(p) = at {
@@ -104,8 +124,22 @@ mod bionic {
     const M_PURGE_ALL: c_int = -104;
     const M_PURGE: c_int = -101;
 
+    /// The nice value of work made ahead of time (0 is normal, 19 the lowest).
+    const BACKGROUND_NICE: c_int = 10;
+    /// `PRIO_PROCESS` (sys/resource.h): on Linux a `who` of a thread id sets that one thread's nice value.
+    const PRIO_PROCESS: c_int = 0;
+
     unsafe extern "C" {
+        fn gettid() -> c_int;
+        fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
         fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+
+    /// Nice the calling thread to [`BACKGROUND_NICE`]. Whether it took.
+    pub fn lower() -> bool {
+        // SAFETY: `gettid` takes nothing and returns the caller's id; `setpriority` takes only integers
+        // and changes this thread's scheduling weight, no memory. A refusal returns -1, nothing else.
+        unsafe { setpriority(PRIO_PROCESS, gettid().cast_unsigned(), BACKGROUND_NICE) == 0 }
     }
 
     pub fn release() -> usize {
@@ -127,8 +161,24 @@ mod bionic {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[allow(unsafe_code)]
 mod glibc {
+    use std::ffi::c_int;
+
+    /// The nice value of work made ahead of time (0 is normal, 19 the lowest).
+    const BACKGROUND_NICE: c_int = 10;
+    /// `PRIO_PROCESS` (sys/resource.h): on Linux a `who` of a thread id sets that one thread's nice value.
+    const PRIO_PROCESS: c_int = 0;
+
     unsafe extern "C" {
+        fn gettid() -> c_int;
+        fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
         fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+
+    /// Nice the calling thread to [`BACKGROUND_NICE`]. Whether it took.
+    pub fn lower() -> bool {
+        // SAFETY: `gettid` takes nothing and returns the caller's id; `setpriority` takes only integers
+        // and changes this thread's scheduling weight, no memory. A refusal returns -1, nothing else.
+        unsafe { setpriority(PRIO_PROCESS, gettid().cast_unsigned(), BACKGROUND_NICE) == 0 }
     }
 
     pub fn release() -> usize {
@@ -300,6 +350,12 @@ mod tests {
             assert_eq!(sum, 499_500);
             assert_eq!(changed, cfg!(windows));
             assert_eq!(again, cfg!(windows));
+        }
+        // a thread set to background work keeps working (raising the nice value is always allowed)
+        {
+            let (changed, sum) = std::thread::spawn(|| (super::background_thread_priority(), (0..1000u64).sum::<u64>())).join().unwrap();
+            assert_eq!(sum, 499_500);
+            assert_eq!(changed, cfg!(any(windows, target_os = "android", all(target_os = "linux", target_env = "gnu"))));
         }
     }
 

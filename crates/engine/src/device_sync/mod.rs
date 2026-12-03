@@ -20,6 +20,8 @@
 //!
 //! Design and what is not built yet: `docs/sync.md`.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod build;
 pub(crate) mod catalog;
 pub(crate) mod progress;
 pub(crate) mod record;
@@ -224,6 +226,25 @@ pub(crate) struct Lib {
     /// The catalogue's revision and its photo count and unkeyed count at that revision: what the
     /// status shows without walking the catalogue on every call.
     catalogue_counts: Mutex<Option<(u64, usize, usize)>>,
+    /// Builds the thumbnails and smart previews other devices take ([`build`]); started on first use.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub builder: Option<Arc<build::Builder>>,
+    /// The [`Lib::generation`] and catalogue revision the builder's last plan was made at, and when.
+    pub planned: Option<((u64, u64), Instant)>,
+    /// The builder's count of smart previews written when the catalogue last listed them.
+    pub smart_listed: u64,
+    /// The proxies (thumbnail, smart preview) each photo was planned for, so planning again skips it.
+    pub planned_ids: HashMap<PhotoId, (bool, bool)>,
+}
+
+impl Drop for Lib {
+    fn drop(&mut self) {
+        // (another catalogue opens, or sync stops: its queue goes, the workers end)
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(b) = &self.builder {
+            b.close();
+        }
+    }
 }
 
 impl Lib {
@@ -257,6 +278,11 @@ impl Lib {
             pills: Mutex::new((0, HashMap::new(), HashMap::new())),
             progress: Mutex::new(progress::Progress::default()),
             catalogue_counts: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            builder: None,
+            planned: None,
+            smart_listed: 0,
+            planned_ids: HashMap::new(),
         }
     }
 }
@@ -1036,6 +1062,12 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
     for job in jobs {
         handled += 1;
         answer_job(s, &hub, job);
+    }
+    // the proxies other devices take, built ahead of their asking
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(mut lib) = s.device_sync.lib.take() {
+        build::tick(s, &mut lib);
+        s.device_sync.lib = Some(lib);
     }
     let me = svc.device_id();
     let every = s.device_sync.exchange_every.unwrap_or(EXCHANGE_EVERY);

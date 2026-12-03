@@ -738,14 +738,17 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
 }
 
 /// Where the files `peer` asks for are. `Err(true)`: being made, ask again; `Err(false)`: not
-/// here, or `peer` may not have it.
+/// here, or `peer` may not have it. A thumbnail or smart preview that isn't built yet, of a photo
+/// whose original is here, goes to the front of the builder's queue ([`super::build::urgent`]); the
+/// builder makes the rest ahead of their asking.
 pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(String, Depth)]) -> Vec<Result<PathBuf, bool>> {
     let smart_dir = s.media.smart_dir.clone();
     let thumb_dir = s.media.thumb_dir.clone();
-    let mut build: Vec<u64> = Vec::new();
-    let found: Vec<Result<PathBuf, bool>> = wants
-        .iter()
-        .map(|(key, depth)| {
+    // (photo, depth, where its answer goes) of the proxies to make now
+    let mut build: Vec<(lcc_catalog::PhotoId, Depth, usize)> = Vec::new();
+    let mut found: Vec<Result<PathBuf, bool>> = Vec::with_capacity(wants.len());
+    for (i, (key, depth)) in wants.iter().enumerate() {
+        let r = (|| {
             let key = local_key(lib, key);
             if !lib.replica.may_fetch(peer, key, *depth) {
                 return Err(false);
@@ -753,34 +756,35 @@ pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(Strin
             let have = lib.replica.photos.get(key).map_or(Depth::None, |e| e.have);
             let p = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)).ok_or(false)?;
             let Source::File { path } = &p.source else { return Err(false) };
-            match depth {
-                Depth::Full if have >= Depth::Full => Ok(PathBuf::from(path)),
-                Depth::Preview => {
-                    let dir = smart_dir.as_ref().ok_or(false)?;
-                    let sp = crate::smart::sharded_file_path(dir, p);
-                    if sp.is_file() {
-                        Ok(sp)
-                    } else if have >= Depth::Full {
-                        // made from the original now; the other device asks again
-                        build.push(p.id.0);
-                        Err(true)
-                    } else {
-                        Err(false)
-                    }
-                }
-                Depth::Thumb => {
-                    let dir = thumb_dir.as_ref().ok_or(false)?;
-                    let tp = crate::smart::sharded_file_path(dir, p);
-                    if tp.is_file() { Ok(tp) } else { Err(false) }
-                }
-                _ => Err(false),
+            let dir = match depth {
+                Depth::Full if have >= Depth::Full => return Ok(PathBuf::from(path)),
+                Depth::Preview => smart_dir.as_ref(),
+                Depth::Thumb => thumb_dir.as_ref(),
+                _ => return Err(false),
+            };
+            let proxy = crate::smart::sharded_file_path(dir.ok_or(false)?, p);
+            if proxy.is_file() {
+                Ok(proxy)
+            } else if have >= Depth::Full {
+                // made from the original now; the other device asks again
+                build.push((p.id, *depth, i));
+                Err(true)
+            } else {
+                Err(false)
             }
-        })
-        .collect();
-    if !build.is_empty() {
+        })();
+        found.push(r);
+    }
+    for (id, depth, i) in build {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Err(e) = s.execute("library.smartPreviews", &json!({"ids": build, "background": true})) {
-            log::info!("sync: previews for another device wait: {e}");
+        let made = super::build::urgent(s, lib, id, depth).is_ok();
+        #[cfg(target_arch = "wasm32")]
+        let made = {
+            let _ = (id, depth);
+            false
+        };
+        if !made && let Some(r) = found.get_mut(i) {
+            *r = Err(false);
         }
     }
     found
