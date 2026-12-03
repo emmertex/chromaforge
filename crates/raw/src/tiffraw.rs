@@ -297,6 +297,18 @@ pub(crate) fn decode_groups(chunks: &[Chunk], ccpp: usize, total: usize) -> Vec<
     groups
 }
 
+/// A chunk (a strip of uncompressed or packed data) that needs more than this many bytes must hold at least a
+/// quarter of them ([`MIN_PRESENT_DIVISOR`]) to be decoded with its missing rows left black. Below it any truncation
+/// is salvaged (a card pulled mid-write is still a picture); above it a few kilobytes naming gigabytes of samples is
+/// not one: 256 MiB covers a 100 MP, 16-bit sensor.
+pub(crate) const SALVAGE_FREE_BYTES: u64 = 256 << 20;
+pub(crate) const MIN_PRESENT_DIVISOR: u64 = 4;
+
+/// Whether `present` bytes are too few of the `need`ed ones to salvage (see [`SALVAGE_FREE_BYTES`]).
+pub(crate) fn truncated_beyond_salvage(present: u64, need: u64) -> bool {
+    need > SALVAGE_FREE_BYTES && present.saturating_mul(MIN_PRESENT_DIVISOR) < need
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, packing: Packing, cpp: usize, bits: u32, float: bool) -> Result<ChunkPx> {
     let src = chunk_bytes(data, c).ok_or_else(|| RawError::Corrupt("chunk offset past end of file".into()))?;
@@ -308,9 +320,10 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
     match info.compression {
         comp::NONE => {
             // uncompressed: missing rows are filled with zeros, but a chunk holding a small fraction of what its
-            // samples need is no picture: refused before the nominal chunk is allocated (issue #1512)
+            // samples need is no picture: refused before the nominal chunk is allocated (issue #1512). A big one
+            // must hold a quarter: a sixty-fourth let a 32 MB file claim 2^30 samples and open as a black 2 GiB image.
             let need = (n as u64).saturating_mul(u64::from(bits)) / 8;
-            if (src.len() as u64).saturating_mul(64) < need {
+            if (src.len() as u64).saturating_mul(64) < need || truncated_beyond_salvage(src.len() as u64, need) {
                 return Err(RawError::Corrupt(format!("an uncompressed chunk of {n} samples has only {} bytes", src.len())));
             }
             unpack_chunk(src, order, packing, cw, ch, cpp, bits, float, 1)
