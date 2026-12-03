@@ -17,10 +17,15 @@ pub struct Lut3d {
 }
 
 impl Lut3d {
-    /// Parse a `.cube` file.
+    /// Parse a `.cube` file (a leading UTF-8 byte-order mark is skipped, as the other readers do). A header keyword that
+    /// changes what the table means is not skipped: a repeated `LUT_3D_SIZE`, `DOMAIN_MIN` or `DOMAIN_MAX`, and the
+    /// range keywords ([`RANGE_KEYWORDS`]), make it an error naming the keyword; `TITLE` and the other keywords
+    /// change nothing about the colours and are ignored.
     pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
+        let text = text.trim_start_matches('\u{feff}');
         let (mut size, mut title) = (0usize, None);
         let (mut min, mut max) = ([0.0f32; 3], [1.0f32; 3]);
+        let (mut has_domain_min, mut has_domain_max) = (false, false);
         let mut data = Vec::new();
         let three = |rest: &str| -> Option<[f32; 3]> {
             // a token that is not a number rejects the line (it must not be skipped over)
@@ -32,9 +37,17 @@ impl Lut3d {
             if l.is_empty() || l.starts_with('#') {
                 continue;
             }
+            if let Some(kw) = RANGE_KEYWORDS.iter().find(|k| l.split_whitespace().next() == Some(**k)) {
+                return Err(format!(
+                    "{kw} is not supported: it changes how the table's input or output range is read, and this reader applies a .cube to the full 0..1 range (a table with DOMAIN_MIN / DOMAIN_MAX is read as written)"
+                ));
+            }
             if let Some(r) = l.strip_prefix("TITLE") {
                 title = Some(r.trim().trim_matches('"').to_string());
             } else if let Some(r) = l.strip_prefix("LUT_3D_SIZE") {
+                if size != 0 {
+                    return Err("LUT_3D_SIZE is given twice".into());
+                }
                 size = r.trim().parse().map_err(|_| format!("bad LUT_3D_SIZE `{}`", r.trim()))?;
                 if !(2..=256).contains(&size) {
                     return Err(format!("LUT_3D_SIZE {size} out of range"));
@@ -42,11 +55,17 @@ impl Lut3d {
             } else if l.starts_with("LUT_1D_SIZE") {
                 return Err("1D LUTs are not supported (only 3D .cube files)".into());
             } else if let Some(r) = l.strip_prefix("DOMAIN_MIN") {
+                if std::mem::replace(&mut has_domain_min, true) {
+                    return Err("DOMAIN_MIN is given twice".into());
+                }
                 min = three(r).ok_or("bad DOMAIN_MIN")?;
             } else if let Some(r) = l.strip_prefix("DOMAIN_MAX") {
+                if std::mem::replace(&mut has_domain_max, true) {
+                    return Err("DOMAIN_MAX is given twice".into());
+                }
                 max = three(r).ok_or("bad DOMAIN_MAX")?;
             } else if l.starts_with(|c: char| c.is_ascii_alphabetic()) {
-                // other keywords (LUT_IN_VIDEO_RANGE…) are ignored
+                // the other keywords change nothing about the colours (the range ones were refused above)
             } else {
                 data.push(three(l).ok_or_else(|| format!("bad line `{l}`"))?);
             }
@@ -110,6 +129,11 @@ impl Lut3d {
         lerp(lerp(c00, c10, frac[1]), lerp(c01, c11, frac[1]), frac[2])
     }
 }
+
+/// The header keywords that change how a table's input or output range is read (Resolve's and Adobe's `LUT_3D_INPUT_RANGE`,
+/// the video-range flags): a file carrying one would be applied as full range here, so it is refused rather than loaded with
+/// wrong colours.
+pub const RANGE_KEYWORDS: [&str; 3] = ["LUT_3D_INPUT_RANGE", "LUT_IN_VIDEO_RANGE", "LUT_OUT_VIDEO_RANGE"];
 
 /// The narrowest input domain a LUT has (per channel): `apply` clamps the span to it, so a narrower one is refused when
 /// the file is read. The GPU kernel's `lut_apply` clamps to the same number (`LUT_MIN_SPAN`, injected from here).
