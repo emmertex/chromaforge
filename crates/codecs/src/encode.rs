@@ -71,17 +71,32 @@ pub struct EncodeMeta<'a> {
     pub ppi: Option<u16>,
 }
 
-/// JPEG chroma subsampling.
+/// JPEG chroma subsampling: the two the parallel encoder writes ([`crate::jpeg_par`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChromaSubsampling {
     /// No subsampling (best quality).
     #[default]
     S444,
-    S422,
     S420,
 }
 
 const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+const EXIF_HEADER: &[u8] = b"Exif\0\0";
+
+/// The most EXIF a JPEG holds: one APP1 segment ([`crate::jpeg_par::MAX_SEGMENT_PAYLOAD`], after `Exif\0\0`).
+pub const JPEG_MAX_EXIF: usize = crate::jpeg_par::MAX_SEGMENT_PAYLOAD - EXIF_HEADER.len();
+/// The most XMP a JPEG holds: one APP1 segment, after the XMP namespace. A longer packet would need Extended XMP,
+/// which is not written.
+pub const JPEG_MAX_XMP: usize = crate::jpeg_par::MAX_SEGMENT_PAYLOAD - XMP_NS.len();
+
+/// Refuse `len` bytes of `what` past the `max` one JPEG APP1 segment holds, saying by how much: the one message for
+/// both the EXIF and the XMP cap (callers that know which field is long, such as an export, trim before this).
+fn check_app1(what: &str, len: usize, max: usize) -> Result<()> {
+    match len.checked_sub(max).filter(|over| *over > 0) {
+        Some(over) => Err(Error::Encode(format!("{what} is {len} bytes, {over} more than the {max} that fit in one JPEG segment"))),
+        None => Ok(()),
+    }
+}
 
 /// The APP segments [`encode_jpeg`] writes for `meta` (marker byte, payload): JFIF density, EXIF,
 /// XMP and the ICC profile in chunks, in that order.
@@ -93,10 +108,8 @@ pub(crate) fn jpeg_app_segments(meta: &EncodeMeta) -> Result<Vec<(u8, Vec<u8>)>>
     });
     segs.push((0xE0, [&b"JFIF\0\x01\x02"[..], &ppi, &[0, 0]].concat()));
     if let Some(exif) = meta.exif {
-        if exif.len() > 65_527 {
-            return Err(Error::Encode("EXIF larger than one APP1 segment (64 KiB)".into()));
-        }
-        segs.push((0xE1, [&b"Exif\0\0"[..], exif].concat()));
+        check_app1("the EXIF block", exif.len(), JPEG_MAX_EXIF)?;
+        segs.push((0xE1, [EXIF_HEADER, exif].concat()));
     }
     if let Some(xmp) = meta.xmp {
         segs.push((0xE1, xmp_segment(xmp)?));
@@ -114,13 +127,10 @@ pub(crate) fn jpeg_app_segments(meta: &EncodeMeta) -> Result<Vec<(u8, Vec<u8>)>>
     Ok(segs)
 }
 
-/// An APP1 XMP payload (namespace + packet), refusing packets larger than one segment.
+/// An APP1 XMP payload (namespace + packet), refusing packets larger than one segment (Extended XMP is not written).
 pub(crate) fn xmp_segment(xmp: &str) -> Result<Vec<u8>> {
-    let seg = [XMP_NS, xmp.as_bytes()].concat();
-    if seg.len() > 65_533 {
-        return Err(Error::Encode("XMP larger than one APP1 segment (extended XMP not supported)".into()));
-    }
-    Ok(seg)
+    check_app1("the XMP packet", xmp.len(), JPEG_MAX_XMP)?;
+    Ok([XMP_NS, xmp.as_bytes()].concat())
 }
 
 /// Encode baseline JPEG (8-bit; alpha is dropped). `quality` 1..=100.
@@ -133,60 +143,26 @@ pub fn encode_jpeg(img: &EncodeImage, quality: u8, subsampling: ChromaSubsamplin
         return Err(Error::Encode("JPEG dimensions are limited to 65535".into()));
     }
     let n = img.width as usize * img.height as usize;
-    let (data, ct): (std::borrow::Cow<[u8]>, jpeg_encoder::ColorType) = match img.channels {
-        1 => (data[..n].into(), jpeg_encoder::ColorType::Luma),
-        2 => (data.as_chunks::<2>().0.iter().take(n).map(|c| c[0]).collect::<Vec<_>>().into(), jpeg_encoder::ColorType::Luma),
-        3 => (data[..n * 3].into(), jpeg_encoder::ColorType::Rgb),
-        _ => (data[..n * 4].into(), jpeg_encoder::ColorType::Rgba),
+    // (a gray + alpha image is encoded as gray: alpha is dropped)
+    let (data, ch): (std::borrow::Cow<[u8]>, usize) = match img.channels {
+        1 => (data[..n].into(), 1),
+        2 => (data.as_chunks::<2>().0.iter().take(n).map(|c| c[0]).collect::<Vec<_>>().into(), 1),
+        3 => (data[..n * 3].into(), 3),
+        _ => (data[..n * 4].into(), 4),
     };
-    if subsampling != ChromaSubsampling::S422 {
-        // Parallel encoder (restart-interval bands on all cores).
-        let segs = jpeg_app_segments(meta)?;
-        let ch = if img.channels == 2 { 1 } else { img.channels as usize };
-        // `data` is already gray for 2-channel input (see above)
-        return crate::jpeg_par::encode(&data, img.width as usize, img.height as usize, ch, quality, subsampling, &segs);
-    }
-    let mut out = Vec::new();
-    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
-    enc.set_sampling_factor(match subsampling {
-        ChromaSubsampling::S444 => jpeg_encoder::SamplingFactor::R_4_4_4,
-        ChromaSubsampling::S422 => jpeg_encoder::SamplingFactor::R_4_2_2,
-        ChromaSubsampling::S420 => jpeg_encoder::SamplingFactor::R_4_2_0,
-    });
-    // Standard tables: jpeg-encoder's optimized-table mode writes non-interleaved scans, which some
-    // decoders (incl. zune-jpeg 0.5) mishandle. Interleaved baseline is universally supported.
-    let e = |e: jpeg_encoder::EncodingError| Error::Encode(e.to_string());
-    if let Some(ppi) = meta.ppi.filter(|p| *p > 0) {
-        enc.set_density(jpeg_encoder::PixelDensity::dpi(ppi));
-    }
-    if let Some(exif) = meta.exif {
-        if exif.len() > 65_527 {
-            return Err(Error::Encode("EXIF larger than one APP1 segment (64 KiB)".into()));
-        }
-        enc.add_exif_metadata(exif).map_err(e)?;
-    }
-    if let Some(xmp) = meta.xmp {
-        let mut seg = XMP_NS.to_vec();
-        seg.extend_from_slice(xmp.as_bytes());
-        if seg.len() > 65_533 {
-            return Err(Error::Encode("XMP larger than one APP1 segment (extended XMP not supported)".into()));
-        }
-        enc.add_app_segment(1, seg).map_err(e)?;
-    }
-    if let Some(icc) = meta.icc {
-        enc.add_icc_profile(icc).map_err(e)?;
-    }
-    enc.encode(&data, img.width as u16, img.height as u16, ct).map_err(e)?;
-    Ok(out)
+    // The one JPEG writer: restart-interval bands on all cores, APP segments from `jpeg_app_segments`.
+    let segs = jpeg_app_segments(meta)?;
+    crate::jpeg_par::encode(&data, img.width as usize, img.height as usize, ch, quality, subsampling, &segs)
 }
 
 /// Encode PNG (8- or 16-bit; float input is rejected — quantize first).
 pub fn encode_png(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     let n = img.width as usize * img.height as usize * img.channels as usize;
-    let (bytes, depth): (Vec<u8>, png::BitDepth) = match img.samples {
-        Samples::U8(s) => (s[..n].to_vec(), png::BitDepth::Eight),
-        Samples::U16(s) => (s[..n].iter().flat_map(|v| v.to_be_bytes()).collect(), png::BitDepth::Sixteen),
+    // (8-bit samples are written as they are: no copy of the image)
+    let (bytes, depth): (std::borrow::Cow<[u8]>, png::BitDepth) = match img.samples {
+        Samples::U8(s) => (std::borrow::Cow::Borrowed(&s[..n]), png::BitDepth::Eight),
+        Samples::U16(s) => (s[..n].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>().into(), png::BitDepth::Sixteen),
         Samples::F32(_) => return Err(Error::Encode("PNG needs 8- or 16-bit samples".into())),
     };
     let mut info = png::Info::with_size(img.width, img.height);
@@ -430,20 +406,26 @@ pub fn encode_webp_lossy(img: &EncodeImage, quality: u8, meta: &EncodeMeta) -> R
     let n = img.width as usize * img.height as usize;
     let ch = img.channels as usize;
     let alpha = ch == 2 || ch == 4;
-    let px: Vec<u8> = s
-        .chunks_exact(ch.max(1))
-        .take(n)
-        .flat_map(|c| match *c {
-            [g] => [g, g, g, 255],
-            [g, a] => [g, g, g, a],
-            [r, g, b] => [r, g, b, 255],
-            [r, g, b, a, ..] => [r, g, b, a],
-            _ => [0, 0, 0, 255],
-        })
-        .enumerate()
-        .filter(|(i, _)| alpha || i % 4 != 3)
-        .map(|(_, v)| v)
-        .collect();
+    // RGB and RGBA samples are what libwebp reads, so they are handed over as they are (no copy of the image); grey is
+    // widened to RGB(A)
+    let px: std::borrow::Cow<[u8]> = match (ch, s.get(..n * ch)) {
+        (3 | 4, Some(whole)) => std::borrow::Cow::Borrowed(whole),
+        _ => s
+            .chunks_exact(ch.max(1))
+            .take(n)
+            .flat_map(|c| match *c {
+                [g] => [g, g, g, 255],
+                [g, a] => [g, g, g, a],
+                [r, g, b] => [r, g, b, 255],
+                [r, g, b, a, ..] => [r, g, b, a],
+                _ => [0, 0, 0, 255],
+            })
+            .enumerate()
+            .filter(|(i, _)| alpha || i % 4 != 3)
+            .map(|(_, v)| v)
+            .collect::<Vec<u8>>()
+            .into(),
+    };
     if px.len() != n * if alpha { 4 } else { 3 } {
         return Err(Error::Encode("WebP: fewer samples than the image needs".into()));
     }

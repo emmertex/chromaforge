@@ -76,6 +76,50 @@ fn open(bytes: &[u8], opts: &DecodeOptions) -> Result<JxlImage> {
     Ok(img)
 }
 
+/// What a JPEG XL file's headers say about its source colour (see [`source_colour`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceColourFacts {
+    /// Bits per sample of the colour channels.
+    pub bits: u8,
+    /// A grayscale image.
+    pub gray: bool,
+    /// The embedded ICC profile, when the file carries one rather than naming a colour space.
+    pub icc: Option<Vec<u8>>,
+}
+
+/// The bit depth, colour model and embedded ICC profile of a JPEG XL file, from its image header alone: no frame is
+/// loaded and the allocation budget is the smallest one. `None` for a file whose header can't be read.
+pub fn source_colour(bytes: &[u8]) -> Option<SourceColourFacts> {
+    std::panic::catch_unwind(|| source_colour_unguarded(bytes)).ok().flatten()
+}
+
+fn source_colour_unguarded(bytes: &[u8]) -> Option<SourceColourFacts> {
+    let tracker = AllocTracker::with_limit(usize::try_from(MIN_TRACKED_BYTES).unwrap_or(usize::MAX));
+    let mut uninit = JxlImage::builder().alloc_tracker(tracker).build_uninit();
+    let mut rest = bytes;
+    let mut window = INPUT_CHUNK;
+    let img = loop {
+        let consumed = uninit.feed_bytes(rest.get(..window).unwrap_or(rest)).ok()?;
+        rest = rest.get(consumed..).unwrap_or_default();
+        match uninit.try_init().ok()? {
+            InitializeResult::Initialized(img) => break img,
+            InitializeResult::NeedMoreData(more) => uninit = more,
+        }
+        if consumed == 0 {
+            if window >= rest.len() {
+                return None;
+            }
+            window = window.saturating_mul(2);
+        }
+    };
+    let header = img.image_header();
+    Some(SourceColourFacts {
+        bits: u8::try_from(header.metadata.bit_depth.bits_per_sample()).unwrap_or(u8::MAX),
+        gray: header.metadata.grayscale(),
+        icc: img.original_icc().map(<[u8]>::to_vec),
+    })
+}
+
 /// Dimensions from the codestream (orientation already applied by jxl-oxide, so 1, as a decode
 /// reports it) without rendering a frame: the frames are parsed within the decode's allocation
 /// budget, and a file without a complete first keyframe (truncated) is refused, as a decode would.

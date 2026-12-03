@@ -44,11 +44,21 @@ fn downloads_cache_id() -> egui::Id {
     egui::Id::new("ml-models-downloads-cache")
 }
 
+fn orientation_status_cache_id() -> egui::Id {
+    egui::Id::new("ml-orientation-status-cache")
+}
+
+/// Clears the cached `ml.orientation.status` so the next frame reads the latest state from the engine.
+pub fn invalidate_orientation_cache(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<(f64, Value)>(orientation_status_cache_id()));
+}
+
 fn invalidate_ml_caches(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.remove::<(f64, String, Value)>(status_cache_id());
         d.remove::<(f64, Value)>(list_cache_id());
         d.remove::<(f64, Vec<Value>)>(downloads_cache_id());
+        d.remove::<(f64, Value)>(orientation_status_cache_id());
     });
 }
 
@@ -144,6 +154,203 @@ pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         let dl = downloads.iter().find(|d| d["id"] == m["id"]);
         model_row(app, ui, t, m, dl);
     }
+    crate::dialog_frame::group_end(ui);
+}
+
+fn cached_orientation_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
+    let now = ctx.input(|i| i.time);
+    if let Some((at, v)) = ctx.data(|d| d.get_temp::<(f64, Value)>(orientation_status_cache_id())) {
+        let fitting = !v.field("fitting").is_null();
+        let ttl = if fitting { 0.15 } else { REFRESH_SECS };
+        if now - at < ttl {
+            return v;
+        }
+    }
+    let v = app.session.execute("ml.orientation.status", &json!({})).unwrap_or(Value::Null);
+    ctx.data_mut(|d| d.insert_temp(orientation_status_cache_id(), (now, v.clone())));
+    v
+}
+
+/// The AI Models dialog's Orientation classifier group (issue #1832): shows whether a classifier is fitted for the
+/// active CLIP model, lets the user fit or re-fit it asynchronously on the open library, or clear the fitted weights.
+pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    let ctx = ui.ctx().clone();
+    let list = cached_list(app, &ctx);
+    let models: Vec<Value> = list.field("models").as_array().cloned().unwrap_or_default();
+    if list.field("dir").is_null() || models.is_empty() {
+        return;
+    }
+    let status = cached_orientation_status(app, &ctx);
+    let classifier = status.field("classifier");
+    let available = classifier.field("available").as_bool() == Some(true);
+    let model_installed = classifier.field("modelInstalled").as_bool() == Some(true) || list.field("selected").is_string();
+    let origin = classifier.field("origin").as_str().unwrap_or("");
+    let fitting = status.get("fitting").filter(|v| v.is_object());
+    let orient_running = status.get("running").is_some_and(Value::is_object);
+
+    crate::dialog_frame::group_begin_help(ui, Some("Orientation classifier"), Some("autoOrient"));
+    let r = ui.label(tr(
+        "Detects sideways or upside-down photos for Photo ▸ Rotate & Flip ▸ Auto Orient (AI) using the CLIP model above. Fit it once on a library whose photos stand upright; only the fitted numbers are kept.",
+    ));
+    register(ui.ctx(), "section:autoOrient", r.rect);
+    if app.ui.settings_section.as_deref() == Some("autoOrient") {
+        r.scroll_to_me(Some(egui::Align::TOP));
+        app.ui.settings_section = None;
+    }
+
+    let ask_clear_id = egui::Id::new("orient-clear-confirm");
+    let mut asking_clear: bool = ui.data(|d| d.get_temp(ask_clear_id)).unwrap_or(false);
+
+    if let Some(fit) = fitting {
+        asking_clear = false;
+        let phase = fit.field("phase").as_str().unwrap_or("embedding");
+        let checked = fit.field("checked").as_u64().unwrap_or(0);
+        let total = fit.field("total").as_u64().unwrap_or(0);
+        let state_line = if phase == "fitting" {
+            tr("Fitting classifier…").to_string()
+        } else if total > 0 {
+            format!("{} · {}", tr("Fitting…"), tr_format!("Embedding · {done} of {total} photos", done = checked.min(total), total = total))
+        } else {
+            tr("Fitting…").to_string()
+        };
+        super::settings::row(ui, t, "Status", |ui| {
+            let r = ui.label(RichText::new(&state_line).color(t.accent));
+            register(ui.ctx(), "orient:status", r.rect);
+        });
+        let fraction = if phase == "fitting" {
+            None
+        } else if total > 0 {
+            Some((checked.min(total) as f64 / total as f64) as f32)
+        } else {
+            None
+        };
+        crate::progress::Progress::new(fraction).widget("orient:progress").show(ui);
+        crate::dialog_frame::control_row(ui, |ui| {
+            if crate::button::Button::new("Cancel").small().widget("button:orientFitCancel").show(ui).clicked()
+                && let Some(task) = app.session.activity.list().into_iter().find(|task| task.kind == "mlOrient")
+            {
+                let _ = app.run("activity.cancel", json!({"id": task.id}));
+                invalidate_orientation_cache(&ctx);
+                app.caches.ml_next_pump = 0.0;
+            }
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    } else if available {
+        let state_label = if origin == "builtIn" { tr("Built-in") } else { tr("Fitted") };
+        super::settings::row(ui, t, "Status", |ui| {
+            let r = ui.label(RichText::new(state_label).color(t.accent));
+            register(ui.ctx(), "orient:status", r.rect);
+        });
+        if let Some(report) = classifier.get("report").filter(|v| v.is_object()) {
+            let photos = report.field("photos").as_u64().unwrap_or(0);
+            let acc = report.field("photoAccuracy").as_f64().filter(|v| v.is_finite());
+            if photos > 0 {
+                let details = match acc {
+                    Some(a) => tr_format!("{n} photos · {pct}% accuracy", n = photos, pct = format!("{:.0}", a * 100.0)),
+                    None => tr_format!("{n} photos", n = photos),
+                };
+                super::settings::row(ui, t, "Details", |ui| {
+                    ui.label(RichText::new(details).color(t.text));
+                });
+            }
+        }
+        if let Some(date) = classifier.field("fittedAt").as_str().filter(|s| !s.is_empty()) {
+            super::settings::row(ui, t, "Fitted", |ui| {
+                ui.label(RichText::new(date).color(t.text_dim));
+            });
+        }
+        if let Some(path) = classifier.field("path").as_str().filter(|s| !s.is_empty()) {
+            super::settings::row(ui, t, "File", |ui| {
+                ui.add(egui::Label::new(RichText::new(path).size(11.0).color(t.text_dim)).truncate()).on_hover_text(path);
+            });
+        }
+        crate::dialog_frame::control_row(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if crate::button::Button::new("Re-fit from Open Library")
+                .small()
+                .enabled(model_installed && !orient_running)
+                .widget("button:orientFit")
+                .show(ui)
+                .clicked()
+            {
+                asking_clear = false;
+                match app.run("ml.orientation.fit", json!({"wait": false})) {
+                    Ok(_) => {
+                        invalidate_orientation_cache(&ctx);
+                        app.caches.ml_next_pump = 0.0;
+                    }
+                    Err(e) => app.toast_error(&ctx, e),
+                }
+            }
+            if origin == "fitted"
+                && crate::button::Button::new("Clear…").small().enabled(!orient_running).widget("button:orientClear").show(ui).clicked()
+            {
+                asking_clear = true;
+            }
+        });
+        if asking_clear {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr("Delete the fitted orientation classifier? Auto Orient (AI) will need a new fit before it can run."))
+                        .font(t.font(11.5))
+                        .color(t.caution),
+                )
+                .wrap(),
+            );
+            crate::dialog_frame::control_row(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if crate::button::Button::new("Clear").small().danger().widget("button:orientClearConfirm").show(ui).clicked() {
+                    match app.run("ml.orientation.clear", json!({})) {
+                        Ok(_) => invalidate_orientation_cache(&ctx),
+                        Err(e) => app.toast_error(&ctx, e),
+                    }
+                    asking_clear = false;
+                }
+                if crate::button::Button::new("Cancel").small().widget("button:orientClearCancel").show(ui).clicked() {
+                    asking_clear = false;
+                }
+            });
+        }
+    } else {
+        asking_clear = false;
+        super::settings::row(ui, t, "Status", |ui| {
+            let r = ui.label(RichText::new(tr("Not fitted")).color(t.text_dim));
+            register(ui.ctx(), "orient:status", r.rect);
+        });
+        if !model_installed {
+            super::settings::hint(
+                ui,
+                t,
+                "Download the CLIP model in Semantic search above first, then fit the orientation classifier on your open library.",
+            );
+        } else {
+            super::settings::hint(
+                ui,
+                t,
+                "Auto Orient (AI) needs an orientation classifier fitted on a library whose photos stand upright (at least 10 photos; several hundred works best).",
+            );
+        }
+        if let Some(why) = status.field("lastFit").field("error").as_str().filter(|s| !s.is_empty()) {
+            ui.add(egui::Label::new(RichText::new(why).font(t.font(11.5)).color(t.caution)).wrap());
+        }
+        crate::dialog_frame::control_row(ui, |ui| {
+            let btn = crate::button::Button::new("Fit from Open Library")
+                .small()
+                .enabled(model_installed && !orient_running)
+                .widget("button:orientFit")
+                .show(ui);
+            if btn.clicked() {
+                match app.run("ml.orientation.fit", json!({"wait": false})) {
+                    Ok(_) => {
+                        invalidate_orientation_cache(&ctx);
+                        app.caches.ml_next_pump = 0.0;
+                    }
+                    Err(e) => app.toast_error(&ctx, e),
+                }
+            }
+        });
+    }
+    ui.data_mut(|d| d.insert_temp(ask_clear_id, asking_clear));
     crate::dialog_frame::group_end(ui);
 }
 
