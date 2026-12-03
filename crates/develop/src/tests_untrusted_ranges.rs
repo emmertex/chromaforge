@@ -445,6 +445,24 @@ fn shaped(shape: MaskShape) -> MaskShape {
     s.masks.remove(0).components.remove(0).shape
 }
 
+/// The limits of a mask shape's numbers are these numbers (the tests below take them symbolically, so a changed value would
+/// pass them): a gradient point within sixteen photo-lengths, a radius within 64 (a circle this wide covers any frame from any
+/// point within the point limit), a colour sample within 4 (HDR lightness reaches about 4), and the "no pin" place a colour
+/// range keeps for an area that is not a number.
+#[test]
+fn the_mask_shape_limits_are_pinned() {
+    use crate::{MASK_POINT_LIMIT, MASK_RADIUS_LIMIT, MASK_SAMPLE_LIMIT, UNKNOWN_COLOR_AREA};
+    assert_eq!((MASK_POINT_LIMIT, MASK_RADIUS_LIMIT, MASK_SAMPLE_LIMIT), (16.0, 64.0, 4.0));
+    // from a point at the limit in both axes, the far corner of a frame (about a long edge wide) is within the radius
+    const { assert!(MASK_RADIUS_LIMIT > (MASK_POINT_LIMIT + 1.0) * std::f64::consts::SQRT_2) };
+    let MaskShape::ColorRange { areas, .. } =
+        shaped(MaskShape::ColorRange { samples: vec![[0.5, 0.0, 0.0]], refine: 50.0, areas: vec![[f64::NAN, 0.0, 0.5, f64::INFINITY]] })
+    else {
+        panic!()
+    };
+    assert_eq!(areas, [[UNKNOWN_COLOR_AREA[0], 0.0, 0.5, UNKNOWN_COLOR_AREA[0]]], "a coordinate that is not a number is the no-pin place");
+}
+
 /// A mask shape's numbers arrive in range: at the limit kept, past it held, a hostile value on the limit, and a value that is
 /// not a number the neutral one. (The pipeline's own test evaluates the held shapes: their alpha is finite.)
 #[test]

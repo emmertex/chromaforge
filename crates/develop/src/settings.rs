@@ -2423,7 +2423,7 @@ impl MaskShape {
                 }
                 // (-1 is "no pin": the place of a sample picked before pins existed)
                 for v in areas.iter_mut().flatten() {
-                    *v = clamp_finite(*v, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, -1.0);
+                    *v = clamp_finite(*v, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, UNKNOWN_COLOR_AREA[0]);
                 }
             }
             MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
