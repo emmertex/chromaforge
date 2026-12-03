@@ -163,6 +163,9 @@ pub mod slideshow;
 pub mod slideshow_export;
 pub mod smart;
 pub mod smart_masks;
+mod source_colour;
+#[cfg(not(target_arch = "wasm32"))]
+mod source_colour_scan;
 pub mod source_report;
 pub mod sync;
 mod sync_same;
@@ -528,6 +531,9 @@ pub struct Session {
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
+    /// Reading the source colour of photos imported before it was read (`photo.readSourceColour`, `sourceColour.pump`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) colour_scan: source_colour_scan::ColourScan,
     /// Photo ▸ Enhance jobs on worker threads (`enhance.rawDetails`, `enhance.superResolution`, `enhance.pump`).
     pub(crate) enhance: enhance::EnhanceJobs,
     /// Copied develop settings for Paste: the copied photo's whole settings (JSON, portable: a flat-field
@@ -982,6 +988,8 @@ impl Session {
             desktop: desktop::default_desktop(),
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            colour_scan: Default::default(),
             enhance: Default::default(),
             clipboard: None,
             clipboard_dims: None,
@@ -3195,6 +3203,9 @@ mod tests_settings_files;
 mod tests_slide;
 #[cfg(test)]
 mod tests_slideshow_export;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_source_colour_scan;
 #[cfg(test)]
 mod tests_source_report;
 #[cfg(test)]
