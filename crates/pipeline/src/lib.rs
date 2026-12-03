@@ -719,10 +719,9 @@ pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
     if plan.lens_blur.as_ref().is_some_and(|d| d.source == lens_blur::DepthSource::Subject) {
         warnings.push(lens_blur::NO_MODEL_WARNING.to_string());
     }
-    let (full_w, full_h) = plan.full_size;
-    let dropped = masks::dropped(&plan.settings.masks, full_w, full_h);
+    let cap = plan.mask_cap();
+    let dropped = masks::dropped_within(&plan.settings.masks, cap);
     if dropped > 0 {
-        let cap = masks::max_masks(full_w, full_h);
         let was = if dropped == 1 { "was" } else { "were" };
         warnings.push(format!(
             "{dropped} of the {} masks {was} not applied, none of their adjustments is drawn: at this size only the first {cap} fit in memory (a smaller size keeps more, so a small preview can show masks the export leaves out). Export smaller, or delete masks you no longer use.",
