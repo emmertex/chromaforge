@@ -213,8 +213,9 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 
 /// Most bytes of alpha planes a render keeps at once, and the fewest masks it always keeps: every evaluated mask
 /// retains a full-size `f32` plane, so a sidecar listing thousands of masks must not multiply the output size
-/// (upstream #3699).
-const MAX_ALPHA_BYTES: usize = 8 << 30;
+/// (upstream #3699). 4 GiB (44 masks of a 24 MP render, over any real edit; it was 8 GiB, more than the machines it
+/// runs on have), and 512 MiB on a 32-bit target, where `8 << 30` lost its high bits and was 0.
+const MAX_ALPHA_BYTES: usize = if usize::BITS >= 64 { 4 << 30 } else { 512 << 20 };
 const MIN_MASKS: usize = 16;
 
 /// How many masks of a `w` × `h` render are evaluated (the first ones, in order).
@@ -1386,6 +1387,10 @@ mod tests {
     fn the_evaluated_mask_count_is_bounded_by_the_alpha_plane_memory() {
         // a 24 MP render keeps a few dozen planes, a 100 MP one fewer, but never fewer than MIN_MASKS
         assert!(max_masks(6000, 4000) * 6000 * 4000 * 4 <= MAX_ALPHA_BYTES);
+        // the cap is a real figure on every pointer width: not 0 (a lost shift), and a quarter of the address space at most
+        const { assert!(MAX_ALPHA_BYTES >= 256 << 20 && MAX_ALPHA_BYTES <= usize::MAX / 4) };
+        // and it is what bounds a many-mask sidecar: a 24 MP render keeps 44 masks' planes, not 89
+        assert_eq!(max_masks(6000, 4000), if usize::BITS >= 64 { 44 } else { 5 }.max(MIN_MASKS));
         assert_eq!(max_masks(20_000, 20_000), MIN_MASKS);
         assert!(max_masks(1, 1) >= 1000);
         assert!(max_masks(0, 0) >= MIN_MASKS);
