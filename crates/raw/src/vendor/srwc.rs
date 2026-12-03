@@ -252,8 +252,9 @@ pub(crate) fn decode_v2(src: &[u8], w: usize, h: usize) -> Result<(Vec<u16>, u32
                 };
                 let n = len[c >> 2];
                 let diff = signed(bits.bits(n)?, n);
-                let v = pred + diff * (mag * 2 + 1) + mag;
-                d[row * w + col] = v.clamp(0, max) as u16;
+                // in i64: `diff * (mag * 2 + 1)` passes 2^31 for a row of 2^21 columns whose `mag` has drifted up
+                let v = i64::from(pred) + i64::from(diff) * (i64::from(mag) * 2 + 1) + i64::from(mag);
+                d[row * w + col] = v.clamp(0, i64::from(max)) as u16;
             }
         }
         pos = bits.pos;

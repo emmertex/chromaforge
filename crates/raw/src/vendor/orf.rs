@@ -176,7 +176,8 @@ fn field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize) -> Opt
     if total != (rb as u64).checked_mul(h as u64)? {
         return None;
     }
-    let mut rows = Vec::with_capacity(h + 1);
+    // grown strip by strip, each checked against the file: a header's `h` of 2^29 reserves nothing here
+    let mut rows = Vec::new();
     let mut gaps = 0;
     let mut end = None;
     for &(offset, len) in strips {
