@@ -111,6 +111,27 @@ pub const HOST_FEATURES: &[&str] = &[
     // the `convert.toDng` host call: a raw file the plug-in may read written as a lossless DNG
     // where it may write, by the app's own converter
     "convert",
+    // `http.request` for real files and servers: `bodyFile` (a file streamed as the body),
+    // `multipart` forms (text, base64 and file parts), `saveTo` (the answer streamed to a file),
+    // `responseBase64`, the response's `headers`, a per-request `timeout`; a server certificate no
+    // public authority vouches for is trusted per host once the user says so (the `certificate`
+    // permission group); in a job a transfer's time is outside the call's budget, its bytes show on
+    // the row and a cancel stops it
+    "httpFiles",
+    // `sftp` in the permissions (hosts, as `network` names them) and the `sftp.*` host calls:
+    // `sftp.hostKey`, `sftp.upload` / `sftp.download` (files streamed by the host, never
+    // half-written), `sftp.list`, `sftp.stat`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`; the login
+    // is one of the plug-in's secrets (`passwordSecret`, or `keyFile` + `passphraseSecret`) or an
+    // upload server the user saved (`web.saveServer`); a host key is trusted per plug-in once the
+    // user says so (the `hostKey` permission group); one connection is kept for the rest of the call;
+    // a build without SFTP answers every call with an error
+    "sftp",
+    // `print` in the permissions and the `print.*` host calls: `print.printers` (a CUPS server's
+    // printers), `print.info`, `print.send` (a ready-made PDF or JPEG the plug-in may read, with
+    // copies and the printer's own options) and `print.status`, over IPP to printers on the local
+    // network or a `network` host; an `ipps://` printer's certificate is trusted by the app's list
+    // or, once the user says so, for the plug-in (the `certificate` permission group)
+    "print",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.
@@ -647,6 +668,12 @@ impl Manifest {
                     return bad(format!("command {:?}: field {:?}: `prepare` is for settings fields (a command takes `prepare: true`)", c.id, f.key));
                 }
             }
+        }
+        if !self.permissions.sftp.is_empty() && !self.requires.iter().any(|r| r == "sftp") {
+            return bad("permissions: `sftp` needs \"sftp\" in `requires`".into());
+        }
+        if self.permissions.print && !self.requires.iter().any(|r| r == "print") {
+            return bad("permissions: `print` needs \"print\" in `requires`".into());
         }
         if self.hooks.job && !self.requires.iter().any(|r| r == "jobSpawn") {
             return bad("hooks: `job` needs \"jobSpawn\" in `requires`".into());

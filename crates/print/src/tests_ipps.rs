@@ -100,7 +100,7 @@ fn plain_hostport(p: &TestPrinter) -> String {
 #[test]
 fn ipps_untrusted_then_trusted_by_fingerprint_and_on_first_use() {
     let printer = TestPrinter::start(TestPrinterConfig::default()).unwrap();
-    let (port, h) = tls_front(plain_hostport(&printer), 5);
+    let (port, h) = tls_front(plain_hostport(&printer), 10);
     let uri = format!("ipps://localhost:{port}/printers/Test");
     ipp::set_trust_on_first_use(false);
 
@@ -137,8 +137,50 @@ fn ipps_untrusted_then_trusted_by_fingerprint_and_on_first_use() {
     assert!(matches!(ipp::printer_info(&uri), Err(PrintError::UntrustedCertificate { .. })));
     ipp::set_trust_on_first_use(false);
     ipp::set_trusted_certificates(&[]);
+
+    // trusted for one request only (a plug-in's own trust): the app's list stays as it was
+    let pins = vec![leaf_fingerprint()];
+    assert_eq!(ipp::printer_info_pinned(&uri, &pins).unwrap().name, "Test");
+    let d = DriverOptions { media_type: Some("photographic-glossy".into()), ..Default::default() };
+    let t = ipp::JobTicket { user: "plug-in", name: "pinned", format: "image/jpeg", copies: 2, driver: &d };
+    let sent = crate::send::submit_document(&uri, &t, b"\xFF\xD8\xFF jpeg", &pins).unwrap();
+    assert!(sent.job > 0 && sent.warnings.is_empty(), "{sent:?}");
+    assert_eq!(ipp::job_state_pinned(&uri, "plug-in", sent.job, &pins).unwrap().state, ipp::JobState::COMPLETED);
+    let e = crate::send::submit_document(&uri, &t, b"\xFF\xD8\xFF jpeg", &[]).unwrap_err();
+    assert!(matches!(e, PrintError::UntrustedCertificate { .. }), "an untrusted certificate stops it: {e:?}");
+    assert!(ipp::trusted_certificates().is_empty(), "pins are never added to the app's list");
+    let j = printer.jobs().into_iter().find(|j| j.name == "pinned").unwrap();
+    assert_eq!((j.copies, j.format.as_str(), j.media_type.as_deref()), (2, "image/jpeg", Some("photographic-glossy")));
     drop(printer);
     let _ = h.join();
+}
+
+/// A ready-made document (`submit_document`): sent as it is, options the printer doesn't offer left
+/// to its default with a warning, a format it doesn't take refused before sending; a printer that
+/// can't be asked is a clear error. The virtual printer also answers as a CUPS server.
+#[test]
+fn ready_made_documents_are_submitted_as_they_are() {
+    let printer = TestPrinter::start(TestPrinterConfig { formats: vec!["application/pdf".into()], ..TestPrinterConfig::default() }).unwrap();
+    let d = DriverOptions { media_type: Some("canvas".into()), print_quality: Some(5), ..Default::default() };
+    let t = ipp::JobTicket { user: "u", name: "doc", format: "application/pdf", copies: 5000, driver: &d };
+    let sent = crate::send::submit_document(printer.uri(), &t, b"%PDF-1.7 x", &[]).unwrap();
+    assert!(sent.warnings.iter().any(|w| w.contains("canvas")), "{sent:?}");
+    let j = &printer.jobs()[0];
+    assert_eq!((j.copies, j.media_type.clone(), j.print_quality, j.document.as_slice()), (999, None, Some(5), &b"%PDF-1.7 x"[..]));
+    let jpeg = ipp::JobTicket { format: "image/jpeg", ..t };
+    let e = crate::send::submit_document(printer.uri(), &jpeg, b"\xFF\xD8\xFF", &[]).unwrap_err().to_string();
+    assert!(e.contains("doesn't take image/jpeg"), "{e}");
+    assert!(crate::send::submit_document(printer.uri(), &t, b"", &[]).is_err());
+    assert!(crate::send::submit_document("not a uri", &t, b"%PDF", &[]).is_err());
+    assert_eq!(printer.jobs().len(), 1, "nothing else was sent");
+    let host = plain_hostport(&printer);
+    let list = ipp::cups_printers(&host).unwrap();
+    assert_eq!((list.len(), list[0].name.as_str(), list[0].uri.as_str()), (1, "Test", printer.uri()));
+    let closed = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("ipp://127.0.0.1:{}/printers/x", l.local_addr().unwrap().port())
+    };
+    assert!(crate::send::submit_document(&closed, &t, b"%PDF", &[]).is_err());
 }
 
 #[test]

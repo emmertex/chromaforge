@@ -22,12 +22,14 @@
 //! | `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd` | as `fs.writeText` | [`crate::safe_io::ChunkedWrite`] |
 //! | `fs.copy`             | `from` as `fs.readText`, `to` as `fs.writeText` | [`HostApi::copy_file`] |
 //! | `secrets.get`, `secrets.set`, `secrets.delete` | `secrets` | [`HostApi::secret`], the plug-in's own secrets only |
-//! | `http.request`        | the URL's host in `network` | `lcc-net` (native only)                 |
+//! | `http.request`        | the URL's host in `network`; `bodyFile`, `multipart` files readable, `saveTo` writable; a certificate no authority vouches for trusted by the user | `lcc-net` (native only) |
 //! | `program.list`        | none (declared programs only) | [`HostApi::find_program`]             |
 //! | `program.start`       | the program in `programs`   | [`HostApi::start_program`] (native only; not in a job) |
 //! | `program.run`         | the program in `programs` (in a job: one with `hooks: true`) | [`HostApi::run_program`] (native only) |
 //! | `convert.toDng`       | `path` as `fs.readText`, `out` as `fs.writeText` | [`HostApi::write_dng`] (native only) |
 //! | `job.spawn`           | `hooks.job` in the manifest | [`HostApi::spawn_job`]                  |
+//! | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` | the server's host in `sftp`; its host key trusted; `upload`'s file readable, `download`'s writable | [`HostApi::sftp_open`], [`crate::sftp`] |
+//! | `print.printers`, `print.info`, `print.send`, `print.status` | `print`; the printer on the local network or a `network` host; `send`'s file readable; an untrusted `ipps://` certificate trusted by the app or the user | [`HostApi::print_send`], [`crate::print`] |
 //! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled` | a job only | [`JobReporter`] |
 //!
 //! In a job, `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` are
@@ -78,6 +80,15 @@ pub const MAX_SPAWNED: usize = 256;
 pub const MAX_JOB_LABEL: usize = 128;
 /// How often `program.run` looks at its program and at the call's cancel and budget.
 pub const RUN_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+/// Longest `timeout` `http.request` takes: how long the server may go without answering, in
+/// seconds.
+pub const MAX_HTTP_TIMEOUT_SECS: f64 = 3600.0;
+/// Most parts one `http.request` `multipart` form has.
+pub const MAX_FORM_PARTS: usize = 64;
+/// Longest name, file name or content type of a `multipart` part, in characters.
+pub const MAX_FORM_NAME: usize = 256;
+/// Most response headers `http.request` gives back.
+pub const MAX_RESPONSE_HEADERS: usize = 128;
 
 /// What `job.spawn` asks the host to queue ([`HostApi::spawn_job`]), checked: the plug-in has a
 /// job handler (`hooks.job`), `label` is 1-[`MAX_JOB_LABEL`] characters, and the request the
@@ -308,6 +319,61 @@ pub trait HostApi {
     /// slice to end): a host on the session's thread answers the requests that calls on workers
     /// relayed to it meanwhile.
     fn waiting(&mut self) {}
+
+    /// The SHA-256 fingerprint (`SHA256:...`) of the SSH host key of `host`:`port`, for
+    /// `sftp.hostKey`: connects without logging in, sends no credentials. `host` is one the
+    /// plug-in may reach.
+    fn sftp_host_key(&mut self, host: &str, port: u16) -> Result<String, String> {
+        let _ = (host, port);
+        Err("SFTP is not available here".into())
+    }
+
+    /// Logs in to `target` over SFTP ([`crate::sftp::SftpTarget`], checked) when its host key is one
+    /// of `target.pins`; otherwise sends nothing and names the key
+    /// ([`crate::sftp::SftpOpenError::HostKey`]). The connection is held for the rest of the
+    /// plug-in call, on the caller's thread. A build without SFTP answers
+    /// [`crate::sftp::SftpOpenError::Failed`].
+    fn sftp_open(&mut self, target: &crate::sftp::SftpTarget) -> Result<Box<dyn crate::sftp::SftpConn>, crate::sftp::SftpOpenError> {
+        let _ = target;
+        Err(crate::sftp::SftpOpenError::Failed("SFTP is not available here".into()))
+    }
+
+    /// The upload server the user saved as `name` (`web.saveServer`; names compare ignoring case):
+    /// where it is, its folder, its pinned host key and, with `login`, its login, read from the
+    /// app's secret store or key file (without, nothing is read from there). Never shown to the
+    /// plug-in.
+    fn sftp_server(&mut self, name: &str, login: bool) -> Result<crate::sftp::SavedServer, String> {
+        let _ = (name, login);
+        Err("saved upload servers are not available here".into())
+    }
+
+    /// The printers the CUPS server `server` (`host[:port]`, checked: one the plug-in may reach)
+    /// shares, for `print.printers`: `[{name, uri, info}]`.
+    fn print_printers(&mut self, server: &str) -> Result<Value, String> {
+        let _ = server;
+        Err("printing is not available here".into())
+    }
+
+    /// What the printer says about itself (Get-Printer-Attributes), for `print.info`: `{name,
+    /// state, stateCode, formats, media: [{name, width, height, margins}], mediaDefault, options}`.
+    fn print_info(&mut self, printer: &crate::print::PrintTarget) -> Result<Value, crate::print::PrintFailure> {
+        let _ = printer;
+        Err(crate::print::PrintFailure::Failed("printing is not available here".into()))
+    }
+
+    /// Sends `job` (checked: a PDF or JPEG the plug-in may read) to `printer` as it is, for
+    /// `print.send`: `{job: the printer's job number, warnings}`.
+    fn print_send(&mut self, printer: &crate::print::PrintTarget, job: &crate::print::PrintJob) -> Result<Value, crate::print::PrintFailure> {
+        let _ = (printer, job);
+        Err(crate::print::PrintFailure::Failed("printing is not available here".into()))
+    }
+
+    /// The state of job `job` on `printer` (Get-Job-Attributes), for `print.status`: `{job, state,
+    /// stateCode, final, reasons, message}`.
+    fn print_status(&mut self, printer: &crate::print::PrintTarget, job: i32) -> Result<Value, crate::print::PrintFailure> {
+        let _ = (printer, job);
+        Err(crate::print::PrintFailure::Failed("printing is not available here".into()))
+    }
 }
 
 /// A host with no catalog.
@@ -415,6 +481,9 @@ pub(crate) struct CallContext<'a> {
     /// The folders of the runs `program.run` waited for in this call, lent to the rest of it for
     /// reading; dropping the context deletes them.
     pub run_dirs: Vec<crate::programs::RunDir>,
+    /// The SFTP connections this call opened (`sftp.*`), by server and login; dropping the context
+    /// closes them.
+    pub sftp: Vec<(String, Box<dyn crate::sftp::SftpConn>)>,
 }
 
 /// Whether host call `method` with `p` changes something: refused in a read-only call.
@@ -442,18 +511,24 @@ fn writes(method: &str, p: &Value) -> bool {
         | "program.start"
         | "program.run"
         | "convert.toDng"
-        | "job.spawn" => true,
-        // a request that may change something on the server
+        | "job.spawn"
+        | "sftp.mkdir"
+        | "sftp.rename"
+        | "sftp.remove"
+        | "sftp.upload"
+        | "sftp.download"
+        | "print.send" => true,
+        // a request that may change something on the server, or that saves its answer to a file
         "http.request" => {
             let m = p.get("method").and_then(Value::as_str).unwrap_or("GET");
-            !m.eq_ignore_ascii_case("GET") && !m.eq_ignore_ascii_case("HEAD")
+            (!m.eq_ignore_ascii_case("GET") && !m.eq_ignore_ascii_case("HEAD")) || p.get("saveTo").is_some_and(|v| !v.is_null())
         }
         _ => false,
     }
 }
 
 /// Whole number `key` (none: `None`); anything else (negative, fractional, text) is an error.
-fn u64_opt(p: &Value, method: &str, key: &str) -> Result<Option<u64>, String> {
+pub(crate) fn u64_opt(p: &Value, method: &str, key: &str) -> Result<Option<u64>, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("{method}: `{key}` must be a whole number 0 or more")),
@@ -466,7 +541,7 @@ fn u64_arg(p: &Value, method: &str, key: &str, default: u64) -> Result<u64, Stri
 }
 
 /// `true`/`false` `key` (none: `false`).
-fn bool_arg(p: &Value, method: &str, key: &str) -> Result<bool, String> {
+pub(crate) fn bool_arg(p: &Value, method: &str, key: &str) -> Result<bool, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
@@ -506,14 +581,37 @@ fn crop_rect(p: &Value) -> Result<[f64; 4], String> {
     }
 }
 
-fn str_arg<'v>(p: &'v Value, key: &str) -> Result<&'v str, String> {
+/// A response's headers as `http.request` gives them: names in lower case, a repeated header's
+/// values joined by `, ` (`set-cookie` by line breaks), at most [`MAX_RESPONSE_HEADERS`] names.
+#[cfg(not(target_arch = "wasm32"))]
+fn response_headers(headers: &[(String, String)]) -> Value {
+    let mut out = serde_json::Map::new();
+    for (k, v) in headers {
+        let k = k.to_ascii_lowercase();
+        let full = out.len() >= MAX_RESPONSE_HEADERS;
+        match out.get_mut(&k) {
+            Some(Value::String(have)) => {
+                have.push_str(if k == "set-cookie" { "\n" } else { ", " });
+                have.push_str(v);
+            }
+            Some(_) => {}
+            None if full => {}
+            None => {
+                out.insert(k, Value::from(v.as_str()));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+pub(crate) fn str_arg<'v>(p: &'v Value, key: &str) -> Result<&'v str, String> {
     p.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing string `{key}`"))
 }
 
 impl CallContext<'_> {
     /// Adds a line for the plug-in's log, up to [`MAX_NOTES`] per call (a plug-in that fails in a
     /// loop can't flood it).
-    fn note(&mut self, line: String) {
+    pub(crate) fn note(&mut self, line: String) {
         match self.notes.len() {
             n if n < MAX_NOTES => self.notes.push(line),
             n if n == MAX_NOTES => self.notes.push("more of the same in this call are left out".into()),
@@ -525,7 +623,7 @@ impl CallContext<'_> {
     /// asked, with the user there to ask: noted in `needs`, for the host to ask once the call
     /// ends. Never asked, with nobody to ask (a headless run, a job, an agent's request): the
     /// error says where to allow it.
-    fn refuse(&mut self, r: Request) -> String {
+    pub(crate) fn refuse(&mut self, r: Request) -> String {
         if self.denied.contains(&r) {
             return denied(&r);
         }
@@ -542,7 +640,7 @@ impl CallContext<'_> {
     /// for this call (anything below it), or a file (`lent`: and a folder) lent for this call.
     /// Outside them, a folder the manifest asks for that holds it is what the call needs
     /// ([`CallContext::refuse`]).
-    fn path(&mut self, path: &str, write: bool, lent: bool) -> Result<PathBuf, String> {
+    pub(crate) fn path(&mut self, path: &str, write: bool, lent: bool) -> Result<PathBuf, String> {
         let readable: Vec<PathBuf>;
         let readable_dirs: Vec<PathBuf>;
         let (files, dirs): (&[PathBuf], &[PathBuf]) = match (lent, write) {
@@ -759,6 +857,10 @@ impl CallContext<'_> {
             }
             "convert.toDng" => self.convert_dng(p),
             "job.spawn" => self.job_spawn(p),
+            "sftp.hostKey" | "sftp.stat" | "sftp.list" | "sftp.mkdir" | "sftp.rename" | "sftp.remove" | "sftp.upload" | "sftp.download" => {
+                self.sftp_call(method, p)
+            }
+            "print.printers" | "print.info" | "print.send" | "print.status" => self.print_call(method, p),
             _ => Err(format!("unknown host method {method:?}")),
         }
     }
@@ -1224,9 +1326,20 @@ impl CallContext<'_> {
         Err("program.run is not available in the web build".into())
     }
 
+    /// `http.request {url, method?, headers?, body? | bodyBase64? | bodyFile? | multipart?,
+    /// contentType?, saveTo?, overwrite?, responseBase64?, timeout?}` → `{status, contentType,
+    /// location, headers, body | bodyBase64, saved?, size?}`. The URL's host must be granted; a
+    /// file sent or saved is checked as the `fs` calls check it. A server certificate no public
+    /// authority vouches for is reached only once the user trusted it ([`Group::Certificate`]). In
+    /// a job the transfer's time doesn't count against the call's wall-clock budget, it shows its
+    /// bytes on the row and a cancel stops it; elsewhere it stops when the budget runs out.
     #[cfg(not(target_arch = "wasm32"))]
     fn http(&mut self, p: &Value) -> Result<Value, String> {
-        use lcc_net::{Client, ClientConfig, Method, Url};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use lcc_net::{Client, ClientConfig, Fingerprint, Method, Trust, Url};
+        const M: &str = "http.request";
         let url = str_arg(p, "url")?;
         let parsed = Url::parse(url).map_err(|e| e.to_string())?;
         if !self.perms.allows_host(&parsed.host) {
@@ -1246,10 +1359,93 @@ impl CallContext<'_> {
             "DELETE" => Method::Delete,
             m => return Err(format!("unsupported HTTP method {m}")),
         };
+        let response_b64 = bool_arg(p, M, "responseBase64")?;
+        let overwrite = bool_arg(p, M, "overwrite")?;
+        let timeout = match p.get("timeout") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_f64()
+                    .filter(|t| t.is_finite() && *t > 0.0 && *t <= MAX_HTTP_TIMEOUT_SECS)
+                    .map(std::time::Duration::from_secs_f64)
+                    .ok_or_else(|| format!("{M}: `timeout` must be a number of seconds above 0, at most {MAX_HTTP_TIMEOUT_SECS}"))?,
+            ),
+        };
+        // where the answer goes, checked (and nothing written) before anything is sent
+        let save_to = match p.get("saveTo") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) => {
+                let path = self.path(path, true, true)?;
+                crate::safe_io::exists_check(&path, overwrite).map_err(|e| format!("{M}: {}: {e}", path.display()))?;
+                if !path.parent().is_some_and(std::path::Path::is_dir) {
+                    return Err(format!("{M}: {}: its folder doesn't exist (make it with fs.mkdir)", path.display()));
+                }
+                Some(path)
+            }
+            Some(_) => return Err(format!("{M}: `saveTo` must be a path")),
+        };
+        let bodies = ["body", "bodyBase64", "bodyFile", "multipart"].iter().filter(|k| p.get(**k).is_some_and(|v| !v.is_null())).count();
+        if bodies > 1 {
+            return Err(format!("{M}: give one of `body`, `bodyBase64`, `bodyFile` and `multipart`"));
+        }
+        let content_type = match p.get("contentType") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(c)) => Some(c.as_str()),
+            Some(_) => return Err(format!("{M}: `contentType` must be text")),
+        };
+        // the request body: everything read (and every file opened) before connecting
+        enum Body {
+            None,
+            Bytes(Vec<u8>, String),
+            File(std::fs::File, u64, String),
+            Form(lcc_net::Multipart),
+        }
+        let body = if let Some(text) = p.get("body").and_then(Value::as_str) {
+            if text.len() > MAX_IO_BYTES {
+                return Err(format!("request body larger than {MAX_IO_BYTES} bytes"));
+            }
+            Body::Bytes(text.as_bytes().to_vec(), content_type.unwrap_or("application/json").to_string())
+        } else if let Some(b64) = p.get("bodyBase64").and_then(Value::as_str) {
+            if b64.len() > MAX_IO_BYTES / 3 * 4 + 4 {
+                return Err(format!("request body larger than {MAX_IO_BYTES} bytes"));
+            }
+            Body::Bytes(crate::b64::decode(b64)?, content_type.unwrap_or("application/octet-stream").to_string())
+        } else if let Some(v) = p.get("bodyFile").filter(|v| !v.is_null()) {
+            let path = v.as_str().ok_or_else(|| format!("{M}: `bodyFile` must be a path"))?;
+            let path = self.path(path, false, true)?;
+            let (f, len) = crate::safe_io::open_checked(&path).map_err(|e| format!("{M}: {}: {e}", path.display()))?;
+            Body::File(f, len, content_type.unwrap_or("application/octet-stream").to_string())
+        } else if let Some(v) = p.get("multipart").filter(|v| !v.is_null()) {
+            Body::Form(self.multipart(v)?)
+        } else {
+            match p.get("body") {
+                None | Some(Value::Null) => Body::None,
+                Some(_) => return Err(format!("{M}: `body` must be text (binary bodies go as `bodyBase64` or `bodyFile`)")),
+            }
+        };
+        // the user's trust in a server certificate no public authority vouches for; any other
+        // the hook notes (and refuses), so the user can be asked about it
+        let host = parsed.host.to_ascii_lowercase();
+        let mut trust = Trust::new();
+        for fp in self.perms.certificates_for(&host) {
+            if let Some(f) = Fingerprint::parse(&fp) {
+                trust = trust.with_pinned(f);
+            }
+        }
+        let met: Arc<std::sync::Mutex<Option<(String, String)>>> = Arc::default();
+        let seen = met.clone();
+        trust = trust.with_tofu(Arc::new(move |info: &lcc_net::CertInfo| {
+            *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((info.fingerprint.to_string(), info.reason.clone()));
+            false
+        }));
         // No automatic redirects: a redirect to another host must be a new, checked request.
-        let config = ClientConfig { max_redirects: 0, max_body: MAX_IO_BYTES as u64, ..ClientConfig::default() };
+        let mut config = ClientConfig { max_redirects: 0, max_body: MAX_IO_BYTES as u64, trust, ..ClientConfig::default() };
+        if let Some(t) = timeout {
+            config.connect_timeout = config.connect_timeout.min(t);
+            config.stall_timeout = t;
+        }
         let client = Client::new(config).map_err(|e| e.to_string())?;
-        let mut req = client.request(method, url);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut req = client.request(method, url).cancel(cancel.clone());
         if let Some(h) = p.get("headers").and_then(Value::as_object) {
             for (k, v) in h.iter().take(64) {
                 if let Some(v) = v.as_str() {
@@ -1257,25 +1453,172 @@ impl CallContext<'_> {
                 }
             }
         }
-        if let Some(body) = p.get("body").and_then(Value::as_str) {
-            if body.len() > MAX_IO_BYTES {
-                return Err(format!("request body larger than {MAX_IO_BYTES} bytes"));
+        req = match body {
+            Body::None => req,
+            Body::Bytes(data, ct) => req.body(&ct, data),
+            Body::File(f, len, ct) => req.body_reader(&ct, Box::new(f), len),
+            Body::Form(form) => req.multipart(form),
+        };
+        // stops the transfer once the job is cancelled or (outside a job) the budget runs out;
+        // in a job, its bytes go to the row
+        let (job, deadline) = (self.job, self.deadline);
+        let out_of_time = AtomicBool::new(false);
+        let stop = || {
+            let stop = match job {
+                Some(j) => j.cancelled(),
+                None => {
+                    let late = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                    out_of_time.store(late, Ordering::Relaxed);
+                    late
+                }
+            };
+            if stop {
+                cancel.store(true, Ordering::Relaxed);
             }
-            let ct = p.get("contentType").and_then(Value::as_str).unwrap_or("application/json");
-            req = req.body(ct, body.as_bytes().to_vec());
-        } else if let Some(b64) = p.get("bodyBase64").and_then(Value::as_str) {
-            if b64.len() > MAX_IO_BYTES / 3 * 4 + 4 {
-                return Err(format!("request body larger than {MAX_IO_BYTES} bytes"));
+            stop
+        };
+        let mut shown = std::time::Instant::now();
+        let mut report = |done: u64, total: u64| {
+            if let Some(j) = job.filter(|_| shown.elapsed() >= COPY_TICK) {
+                j.progress(done, total, JobUnit::Bytes);
+                shown = std::time::Instant::now();
             }
-            let ct = p.get("contentType").and_then(Value::as_str).unwrap_or("application/octet-stream");
-            req = req.body(ct, crate::b64::decode(b64)?);
+        };
+        let started = std::time::Instant::now();
+        let mut sent = |done: u64, total: Option<u64>| {
+            report(done, total.unwrap_or(0));
+            stop();
+        };
+        let r = req.progress(&mut sent).send().and_then(|resp| {
+            let status = resp.status;
+            let total = resp.header("content-length").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+            let mut out = json!({
+                "status": status,
+                "contentType": resp.header("content-type"),
+                "location": resp.header("location"),
+                "headers": response_headers(&resp.headers),
+            });
+            let mut resp = resp;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut got = 0u64;
+            // a file for a success, else the answer inline (the server's error, for the plug-in)
+            let mut file = match &save_to {
+                Some(path) if (200..300).contains(&status) => Some(
+                    crate::safe_io::ChunkedWrite::begin(path, overwrite).map_err(|e| lcc_net::NetError::Io(format!("{}: {e}", path.display())))?,
+                ),
+                _ => None,
+            };
+            let mut inline = Vec::new();
+            loop {
+                if stop() {
+                    return Err(lcc_net::NetError::Cancelled);
+                }
+                let n = std::io::Read::read(&mut resp, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let chunk = buf.get(..n).unwrap_or_default();
+                got = got.saturating_add(n as u64);
+                match &mut file {
+                    Some(w) => {
+                        w.write(chunk).map_err(|e| lcc_net::NetError::Io(e.to_string()))?;
+                    }
+                    None if inline.len().saturating_add(n) > MAX_IO_BYTES => return Err(lcc_net::NetError::TooLarge(MAX_IO_BYTES as u64)),
+                    None => inline.extend_from_slice(chunk),
+                }
+                report(got, total);
+            }
+            if save_to.is_some() {
+                // nothing saved unless the answer was a success
+                out["saved"] = Value::Null;
+            }
+            match file {
+                Some(w) => {
+                    let size = w.finish().map_err(|e| lcc_net::NetError::Io(e.to_string()))?;
+                    out["saved"] = json!(save_to);
+                    out["size"] = json!(size);
+                }
+                None if response_b64 => out["bodyBase64"] = json!(crate::b64::encode(&inline)),
+                None => out["body"] = json!(String::from_utf8_lossy(&inline)),
+            }
+            Ok(out)
+        });
+        if job.is_some() {
+            self.paused = self.paused.saturating_add(started.elapsed());
         }
-        let resp = req.send().map_err(|e| e.to_string())?;
-        let status = resp.status;
-        let location = resp.header("location").map(str::to_string);
-        let ctype = resp.header("content-type").map(str::to_string);
-        let body = resp.bytes().map_err(|e| e.to_string())?;
-        Ok(json!({"status": status, "contentType": ctype, "location": location, "body": String::from_utf8_lossy(&body)}))
+        match r {
+            Ok(v) => Ok(v),
+            Err(lcc_net::NetError::Cancelled) if out_of_time.load(Ordering::Relaxed) => Err(format!(
+                "{M} {host}: the call's time budget ran out (a command declared as a job (\"job\": true) may transfer for as long as it takes)"
+            )),
+            Err(lcc_net::NetError::Cancelled) => Err("cancelled".into()),
+            Err(lcc_net::NetError::UntrustedCertificate { .. }) => {
+                let (fp, why) = met.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default();
+                Err(self.untrusted(&host, &fp, &why))
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The error for a server certificate of `host` (fingerprint `fp`) the user never trusted:
+    /// with the user there to ask, noted for the prompt ([`CallContext::refuse`]); else it names
+    /// the fingerprint and how the user gets asked.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn untrusted(&mut self, host: &str, fp: &str, why: &str) -> String {
+        let shown = format!("the certificate of {host} (SHA-256 {fp}) is not one a public authority vouches for ({why})");
+        match crate::permissions::cert_key(host, fp) {
+            Some(key) if self.asking || self.denied.contains(&Request::value(Group::Certificate, key.clone())) => {
+                format!("{shown}: {}", self.refuse(Request::value(Group::Certificate, key)))
+            }
+            _ => format!("{shown}, and the user hasn't trusted it; they are asked when a command they start from the plug-in's menu meets it"),
+        }
+    }
+
+    /// `multipart: [{name, text} | {name, file, filename?, contentType?} | {name, base64,
+    /// filename?, contentType?}]`: the form, its files opened (checked as `fs.readBytes` checks
+    /// them) and its inline parts at most [`MAX_IO_BYTES`] together.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn multipart(&mut self, v: &Value) -> Result<lcc_net::Multipart, String> {
+        const E: &str = "http.request: `multipart` must be a list of {name, text} | {name, file, filename?, contentType?} | {name, base64, filename?, contentType?}";
+        let parts = v.as_array().ok_or(E)?;
+        if parts.len() > MAX_FORM_PARTS {
+            return Err(format!("http.request: at most {MAX_FORM_PARTS} `multipart` parts"));
+        }
+        let mut form = lcc_net::Multipart::new();
+        let mut inline = 0usize;
+        for part in parts {
+            let text = |k: &str| match part.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) if s.chars().count() <= MAX_FORM_NAME => Ok(Some(s.as_str())),
+                Some(_) => Err(format!("http.request: a part's `{k}` must be text of at most {MAX_FORM_NAME} characters")),
+            };
+            let name = text("name")?.filter(|n| !n.is_empty()).ok_or(E)?;
+            let ct = text("contentType")?.unwrap_or("application/octet-stream");
+            if let Some(value) = part.get("text") {
+                let value = value.as_str().ok_or(E)?;
+                inline = inline.saturating_add(value.len());
+                form = form.text(name, value);
+            } else if let Some(b64) = part.get("base64") {
+                let b64 = b64.as_str().ok_or(E)?;
+                if b64.len() > MAX_IO_BYTES / 3 * 4 + 4 {
+                    return Err(format!("http.request: a part larger than {MAX_IO_BYTES} bytes (send a file as `file`)"));
+                }
+                let data = crate::b64::decode(b64)?;
+                inline = inline.saturating_add(data.len());
+                form = form.bytes(name, text("filename")?.unwrap_or("file"), ct, data);
+            } else if let Some(path) = part.get("file") {
+                let path = self.path(path.as_str().ok_or(E)?, false, true)?;
+                let (f, len) = crate::safe_io::open_checked(&path).map_err(|e| format!("http.request: {}: {e}", path.display()))?;
+                let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                form = form.reader(name, text("filename")?.unwrap_or(&shown), ct, Box::new(f), len);
+            } else {
+                return Err(E.into());
+            }
+            if inline > MAX_IO_BYTES {
+                return Err(format!("http.request: the form's text and base64 parts are larger than {MAX_IO_BYTES} bytes (send files as `file`)"));
+            }
+        }
+        Ok(form)
     }
 
     #[cfg(target_arch = "wasm32")]

@@ -88,9 +88,13 @@ pub mod plugin_jobs;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_library;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_print;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_programs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_secrets;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_sftp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugins;
 /// The web build has no plug-ins: plug-in fields read from XMP have nowhere to go.

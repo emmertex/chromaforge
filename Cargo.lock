@@ -5467,6 +5467,8 @@ dependencies = [
  "lcc-testkit",
  "log",
  "plugin-stamp",
+ "rustls",
+ "rustls-rustcrypto",
  "semver",
  "serde",
  "serde_json",

@@ -171,6 +171,39 @@ impl HostApi for HookHost {
     fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
         self.0.write_dng(req)
     }
+
+    fn sftp_host_key(&mut self, host: &str, port: u16) -> Result<String, String> {
+        self.0.sftp_host_key(host, port)
+    }
+
+    fn sftp_open(
+        &mut self,
+        target: &lcc_plugins::sftp::SftpTarget,
+    ) -> Result<Box<dyn lcc_plugins::sftp::SftpConn>, lcc_plugins::sftp::SftpOpenError> {
+        self.0.sftp_open(target)
+    }
+
+    fn sftp_server(&mut self, name: &str, login: bool) -> Result<lcc_plugins::sftp::SavedServer, String> {
+        self.reachable()?;
+        super::plugins::sftp_server_via(name, login, |m, p| self.0.ask_within(m, p, ANSWER_WAIT))
+    }
+
+    fn print_printers(&mut self, server: &str) -> Result<Value, String> {
+        self.0.print_printers(server)
+    }
+    fn print_info(&mut self, printer: &lcc_plugins::print::PrintTarget) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.0.print_info(printer)
+    }
+    fn print_send(
+        &mut self,
+        printer: &lcc_plugins::print::PrintTarget,
+        job: &lcc_plugins::print::PrintJob,
+    ) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.0.print_send(printer, job)
+    }
+    fn print_status(&mut self, printer: &lcc_plugins::print::PrintTarget, job: i32) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.0.print_status(printer, job)
+    }
 }
 
 /// Runs `run` to its end on this thread for `program.run` ([`HostApi::run_program`]): started

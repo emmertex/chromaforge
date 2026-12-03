@@ -1356,7 +1356,10 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
             r.field("group") == want.field("group")
                 && (r.field("value") == want.field("value") || want.get("value").is_none() && r.field("value").is_null())
         });
-        let label = row.map_or_else(|| ask.request.describe(), |r| r.label(&Installs::new(), &ask.plugin));
+        let label = match row {
+            Some(r) => r.label(&Installs::new(), &ask.plugin),
+            None => request_label(&want),
+        };
         s.asking = Some(Asking { ask, label });
     }
     let Some(asking) = s.asking.clone() else { return };
@@ -1373,6 +1376,23 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
                 ui.label(tr_format!("{plugin} asks to: {permission}", plugin = asking.ask.plugin_name, permission = asking.label));
+                // a server certificate or SSH host key: what trusting it means
+                if asking.ask.request.group.name() == "certificate" {
+                    ui.weak(tr(
+                        "No public authority vouches for this server's certificate. Allow it only if you know the server and its fingerprint is the one the server shows.",
+                    ));
+                }
+                if asking.ask.request.group.name() == "hostKey" {
+                    ui.weak(tr(
+                        "This server's SSH host key isn't one you trusted for this plug-in, or it changed. Allow it only if you know the server and its fingerprint is the one its administrator gives you.",
+                    ));
+                }
+                // a saved upload server: the plug-in gets the user's own login there
+                if asking.ask.request.group.name() == "savedServer" {
+                    ui.weak(tr(
+                        "The plug-in logs in with the password or key you saved for this upload server, and can read, change and delete the files that account reaches (only inside the server's saved folder, when it has one).",
+                    ));
+                }
                 ui.weak(tr("Allow runs the command again. You can change this later on the plug-in's Permissions tab."));
             });
             layout.footer(ui, |ui| {
@@ -1653,6 +1673,8 @@ fn program_within(d: &Value, g: &Value) -> bool {
 enum Row {
     Flag(&'static str),
     Host(Value),
+    /// A host it may reach over SFTP.
+    Sftp(Value),
     Root(Value),
     /// A program it may start: `{id, name, …}`.
     Program(Value),
@@ -1661,7 +1683,7 @@ enum Row {
 fn permission_rows(req: &Value) -> Vec<Row> {
     let mut v = Vec::new();
     // (the order `Permissions::requests` gives them in)
-    for k in ["catalog", "metadataWrite", "libraryAdd", "libraryRemove", "libraryImport", "pixels", "crop", "virtualCopy", "secrets"] {
+    for k in ["catalog", "metadataWrite", "libraryAdd", "libraryRemove", "libraryImport", "pixels", "crop", "virtualCopy", "secrets", "print"] {
         if req[k].as_bool() == Some(true) {
             v.push(Row::Flag(k));
         }
@@ -1669,6 +1691,7 @@ fn permission_rows(req: &Value) -> Vec<Row> {
     v.extend(req["network"].as_array().into_iter().flatten().cloned().map(Row::Host));
     v.extend(req["fs"].as_array().into_iter().flatten().cloned().map(Row::Root));
     v.extend(req["programs"].as_array().into_iter().flatten().cloned().map(Row::Program));
+    v.extend(req["sftp"].as_array().into_iter().flatten().cloned().map(Row::Sftp));
     v
 }
 
@@ -1694,6 +1717,7 @@ impl Row {
             // each group's own text, as the feed and the Allow dialog name it
             Row::Flag(k) => group_label(k),
             Row::Host(h) => format!("{} {}", tr("Connect to"), h.as_str().unwrap_or("")),
+            Row::Sftp(h) => format!("{} {}", tr("Connect over SFTP to"), h.as_str().unwrap_or("")),
             Row::Root(r) => {
                 let what = if r["write"].as_bool() == Some(true) { tr("Read and write files in") } else { tr("Read files in") };
                 format!("{what} {}", r["path"].as_str().unwrap_or(""))
@@ -1704,6 +1728,7 @@ impl Row {
         match self {
             Row::Flag(k) => g[*k].as_bool() == Some(true),
             Row::Host(h) => g["network"].as_array().is_some_and(|a| a.contains(h)),
+            Row::Sftp(h) => g["sftp"].as_array().is_some_and(|a| a.contains(h)),
             Row::Root(r) => g["fs"].as_array().is_some_and(|a| a.iter().any(|x| x["path"] == r["path"])),
             // an update that widened a granted entry is no longer allowed (and shows as new)
             Row::Program(d) => g["programs"].as_array().is_some_and(|a| a.iter().any(|x| program_within(d, x))),
@@ -1714,6 +1739,7 @@ impl Row {
         match self {
             Row::Flag(k) => json!({"group": k}),
             Row::Host(h) => json!({"group": "network", "value": h}),
+            Row::Sftp(h) => json!({"group": "sftp", "value": h}),
             Row::Root(r) => json!({"group": "fs", "value": r["path"]}),
             Row::Program(d) => json!({"group": "programs", "value": d["id"]}),
         }
@@ -2144,7 +2170,9 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
     let rows = permission_rows(e.info.field("requested"));
     let states = e.info.field("requests").as_array().cloned().unwrap_or_default();
     let chosen: Vec<&Value> = states.iter().filter(|r| r.get("setting").is_some()).collect();
-    if rows.is_empty() && chosen.is_empty() {
+    let certificates: Vec<&Value> =
+        states.iter().filter(|r| matches!(r.field("group").as_str(), Some("certificate" | "hostKey" | "savedServer"))).collect();
+    if rows.is_empty() && chosen.is_empty() && certificates.is_empty() {
         ui.label(tr("It asks for no permissions: it can only keep its own data."));
         return;
     }
@@ -2199,6 +2227,22 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
                 ui.weak(tr("chosen in Settings"));
             }
             if Button::new("Revoke").small().widget(format!("pluginRevokeChosen:{}:{i}", e.id)).show(ui).clicked() {
+                actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));
+            }
+        });
+    }
+    // the server certificates and SSH host keys the user trusted for it, and the saved upload
+    // servers lent to it: Revoke takes the trust back
+    for (i, r) in certificates.into_iter().enumerate() {
+        let value = r.field("value").as_str().unwrap_or("");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(match r.field("group").as_str() {
+                Some("hostKey") => host_key_label(value),
+                Some("savedServer") => saved_server_label(value),
+                _ => certificate_label(value),
+            });
+            ui.weak(tr("allowed"));
+            if Button::new("Revoke").small().widget(format!("pluginRevokeCertificate:{}:{i}", e.id)).show(ui).clicked() {
                 actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));
             }
         });
@@ -2399,6 +2443,11 @@ pub(super) fn group_label(group: &str) -> String {
         "secrets" => tr("Keep and use its own secrets (passwords, keys, tokens)"),
         "libraryRemove" => tr("Remove photos from the catalog"),
         "libraryImport" => tr("Import photos into the catalog"),
+        "certificate" => tr("Trust a server's certificate"),
+        "sftp" => tr("Transfer files over SFTP"),
+        "hostKey" => tr("Trust a server's SSH host key"),
+        "print" => tr("Send files to printers on your network"),
+        "savedServer" => tr("Use an upload server you saved, with its saved login"),
         // a group this version doesn't know: its name as the feed gives it
         _ => return group.to_string(),
     };
@@ -2418,8 +2467,36 @@ fn request_label(r: &Value) -> String {
         ("network", Some(h)) => format!("{} {h}", tr("Connect to")),
         ("fs", Some(path)) => format!("{} {path}", tr("Read or write files in")),
         ("programs", Some(p)) => format!("{} {p}", tr("Start the program")),
+        ("certificate", Some(v)) => certificate_label(v),
+        ("sftp", Some(h)) => format!("{} {h}", tr("Connect over SFTP to")),
+        ("hostKey", Some(v)) => host_key_label(v),
+        ("savedServer", Some(v)) => saved_server_label(v),
         _ => group_label(group),
     }
+}
+
+/// A server certificate the user may trust (`"<host> <fingerprint>"`), as the prompt and the
+/// Permissions tab word it.
+fn certificate_label(value: &str) -> String {
+    let (host, fingerprint) = lcc_engine::cmd::plugins::cert_value(value).unwrap_or_else(|| (value.to_string(), String::new()));
+    tr_format!("Trust the certificate of {host} (SHA-256 {fingerprint})", host = host, fingerprint = fingerprint)
+}
+
+/// An SSH host key the user may trust (`"<host>:<port> SHA256:..."`), as the prompt and the
+/// Permissions tab word it.
+fn host_key_label(value: &str) -> String {
+    let (host, fingerprint) = match lcc_engine::cmd::plugins::host_key_value(value) {
+        Some((host, 22, fp)) => (host, fp),
+        Some((host, port, fp)) => (format!("{host}:{port}"), fp),
+        None => (value.to_string(), String::new()),
+    };
+    tr_format!("Trust the SSH host key of {host} ({fingerprint})", host = host, fingerprint = fingerprint)
+}
+
+/// A saved upload server lent to a plug-in (its name), as the prompt and the Permissions tab word
+/// it.
+fn saved_server_label(name: &str) -> String {
+    tr_format!("Log in to the saved upload server {name} with its saved password or key", name = name)
 }
 
 /// The question an update asks when its file wants permission groups its feed didn't declare:
@@ -2931,9 +3008,9 @@ mod tests {
 
     #[test]
     fn rows_name_the_request_each_one_is() {
-        let req = json!({"catalog": true, "metadataWrite": false, "network": ["a.com", "b.com"], "fs": [{"path": "/x", "write": true}]});
+        let req = json!({"catalog": true, "metadataWrite": false, "network": ["a.com", "b.com"], "fs": [{"path": "/x", "write": true}], "sftp": ["files.org"]});
         let rows = permission_rows(&req);
-        assert_eq!(rows.len(), 4, "catalog, two hosts, one root");
+        assert_eq!(rows.len(), 5, "catalog, two hosts, one root, one SFTP host");
         let requests: Vec<Value> = rows.iter().map(Row::request).collect();
         assert_eq!(
             requests,
@@ -2941,9 +3018,15 @@ mod tests {
                 json!({"group": "catalog"}),
                 json!({"group": "network", "value": "a.com"}),
                 json!({"group": "network", "value": "b.com"}),
-                json!({"group": "fs", "value": "/x"})
+                json!({"group": "fs", "value": "/x"}),
+                json!({"group": "sftp", "value": "files.org"})
             ]
         );
+        assert!(rows[4].label(&Installs::new(), "p").ends_with("files.org"));
+        assert!(rows[4].granted(&json!({"sftp": ["files.org"]})) && !rows[4].granted(&json!({"network": ["files.org"]})));
+        let key = format!("nas.local:2222 SHA256:{}", "k".repeat(43));
+        assert!(request_label(&json!({"group": "hostKey", "value": key})).contains("nas.local:2222"));
+        assert!(request_label(&json!({"group": "savedServer", "value": "my nas"})).contains("my nas"));
         // the order plugin.list gives its requests in
         let manifest: lcc_plugins::Permissions = serde_json::from_value(req).unwrap();
         let listed: Vec<Value> = manifest.requests().iter().map(|r| serde_json::to_value(r).unwrap()).collect();
@@ -2954,8 +3037,11 @@ mod tests {
     /// order `plugin.list` gives the requests in.
     #[test]
     fn every_flag_group_has_a_row_with_its_own_label() {
-        let flags: Vec<&str> =
-            lcc_plugins::Group::ALL.into_iter().map(lcc_plugins::Group::name).filter(|g| !matches!(*g, "network" | "fs" | "programs")).collect();
+        let flags: Vec<&str> = lcc_plugins::Group::ALL
+            .into_iter()
+            .map(lcc_plugins::Group::name)
+            .filter(|g| !matches!(*g, "network" | "fs" | "programs" | "sftp" | "hostKey" | "savedServer"))
+            .collect();
         let req = Value::Object(flags.iter().map(|g| (g.to_string(), json!(true))).collect());
         let rows = permission_rows(&req);
         let requests: Vec<Value> = rows.iter().map(Row::request).collect();

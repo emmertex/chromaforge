@@ -223,6 +223,41 @@ impl Installed {
                 v
             })
             .chain(self.chosen_requests())
+            .chain(self.trusted_certificates())
+            .chain(self.trusted_host_keys())
+            .chain(self.lent_saved_servers())
+            .collect()
+    }
+
+    /// The saved upload servers the user lent it ([`crate::Group::SavedServer`]), as `plugin.list`
+    /// → `requests` lists them: `{group: "savedServer", value: "<name>", state: "allowed"}`.
+    fn lent_saved_servers(&self) -> Vec<Value> {
+        self.effective().saved_servers.iter().map(|n| json!({"group": crate::Group::SavedServer, "value": n, "state": "allowed"})).collect()
+    }
+
+    /// The SSH host keys the user trusted for it ([`crate::Group::HostKey`]), as `plugin.list` →
+    /// `requests` lists them: `{group: "hostKey", value: "<host>:<port> SHA256:...", host, port,
+    /// fingerprint, state: "allowed"}`.
+    fn trusted_host_keys(&self) -> Vec<Value> {
+        self.effective()
+            .host_keys
+            .iter()
+            .filter_map(|k| crate::permissions::host_key_value(k).map(|(host, port, fp)| (k, host, port, fp)))
+            .map(|(k, host, port, fp)| {
+                json!({"group": crate::Group::HostKey, "value": k, "host": host, "port": port, "fingerprint": fp, "state": "allowed"})
+            })
+            .collect()
+    }
+
+    /// The server certificates the user trusted for it ([`crate::Group::Certificate`]), as
+    /// `plugin.list` → `requests` lists them: `{group: "certificate", value: "<host> <fingerprint>",
+    /// host, fingerprint, state: "allowed"}`.
+    fn trusted_certificates(&self) -> Vec<Value> {
+        self.effective()
+            .certificates
+            .iter()
+            .filter_map(|c| crate::permissions::cert_value(c).map(|(host, fp)| (c, host, fp)))
+            .map(|(c, host, fp)| json!({"group": crate::Group::Certificate, "value": c, "host": host, "fingerprint": fp, "state": "allowed"}))
             .collect()
     }
 
@@ -738,6 +773,7 @@ impl PendingCall {
             job_handler: manifest.hooks.job,
             max_message: plugin.limits().max_message_bytes,
             run_dirs: Vec::new(),
+            sftp: Vec::new(),
         };
         let mut outcome = plugin.invoke(&self.request, &mut ctx);
         // what the host did on the plug-in's behalf that the user should see in its log
@@ -1804,7 +1840,7 @@ impl Manager {
     pub fn allow_by_user(&mut self, id: &str, r: &Request) -> Result<Permissions> {
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
         let requested = &p.plugin.manifest().permissions;
-        if !requested.holds(r) || (r.value.is_none() && r.group.has_values()) {
+        if !requested.asks_for(r) {
             return Err(Error::Params(format!("{id} doesn't ask for `{r}`")));
         }
         if let RequestState::Refused(why) = p.state(r) {
@@ -1824,7 +1860,7 @@ impl Manager {
     /// a command.
     pub fn deny_by_user(&mut self, id: &str, r: &Request, on: &str) -> Result<()> {
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
-        if !p.plugin.manifest().permissions.holds(r) || (r.value.is_none() && r.group.has_values()) {
+        if !p.plugin.manifest().permissions.asks_for(r) {
             return Err(Error::Params(format!("{id} doesn't ask for `{r}`")));
         }
         p.grant = p.grant.without(r);

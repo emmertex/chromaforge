@@ -236,6 +236,10 @@ history/snapshots remain source data, and smart collections import current membe
 database is read-only; the app owns subsequent edits. See `docs/lightroom-catalog-import.md`.
 
 ## Log
+- 2026-12-02: plug-ins transfer files over HTTP (streamed uploads and forms, downloads saved whole, binary answers,
+  headers, timeouts) and reach servers whose certificates the user trusts, use SFTP with host keys the user trusts, and
+  print ready-made PDFs and JPEGs on network printers (`httpFiles`, `sftp`, `print`; #1774, gap 19 narrows;
+  LRC-SHELL-PLUGINS stays 🟡, the numbers are unchanged).
 - 2026-12-02: plug-in import hooks handle real files (every plug-in asked in turn, a scratch folder, temporary
   replacements, where each photo came from; Auto Import and the camera roll too), and plug-ins queue background work,
   run programs to their end from hooks and jobs, convert raws to DNG and import files (`importFiles`, `jobSpawn`,

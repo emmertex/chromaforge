@@ -303,6 +303,53 @@ pub struct Pixels {
     pub rgb: Vec<u8>,
 }
 
+/// What `http.request` answered, from [`host::http_request`] and the helpers beside it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    /// Where a redirect points (redirects are never followed: request it again).
+    pub location: Option<String>,
+    /// The response's headers (`"httpFiles"`): names in lower case, a repeated one's values
+    /// joined by `, ` (`set-cookie` by line breaks).
+    pub headers: serde_json::Map<String, Value>,
+    /// The answer (empty when it was saved to a file).
+    pub body: Vec<u8>,
+    /// Where `saveTo` put the answer (a 2xx one only).
+    pub saved: Option<String>,
+    /// The saved file's size in bytes.
+    pub size: Option<u64>,
+}
+
+impl HttpResponse {
+    /// A 2xx status.
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The answer as text (bytes that aren't UTF-8 replaced).
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// A text field of a [`host::http_form`] form.
+pub fn form_text(name: &str, text: &str) -> Value {
+    json!({"name": name, "text": text})
+}
+
+/// A file part of a [`host::http_form`] form, streamed from `path` by the host (a readable root
+/// or a lent file), sent under its own file name.
+pub fn form_file(name: &str, path: &str, content_type: &str) -> Value {
+    json!({"name": name, "file": path, "contentType": content_type})
+}
+
+/// A file part of a [`host::http_form`] form from memory (the form's text and memory parts: at
+/// most 8 MiB together).
+pub fn form_bytes(name: &str, filename: &str, content_type: &str, bytes: &[u8]) -> Value {
+    json!({"name": name, "filename": filename, "contentType": content_type, "base64": crate::base64::encode(bytes)})
+}
+
 /// One entry of a folder, from [`host::list`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -742,6 +789,316 @@ pub mod host {
     /// `{status, contentType, location, body}`.
     pub fn http(method: &str, url: &str, headers: Value, body: Option<&str>) -> Result<Value, String> {
         call("http.request", json!({"method": method, "url": url, "headers": headers, "body": body}))
+    }
+
+    /// `http.request` with any of its parameters (`{url, method?, headers?, body? | bodyBase64? |
+    /// bodyFile? | multipart?, contentType?, saveTo?, overwrite?, responseBase64?, timeout?}`; all
+    /// but the basic ones need `"httpFiles"` in `requires`), its answer typed. A body sent as base64
+    /// comes back as bytes.
+    pub fn http_request(params: Value) -> Result<crate::HttpResponse, String> {
+        let v = call("http.request", params)?;
+        let body = match v["bodyBase64"].as_str() {
+            Some(b) => crate::base64::decode(b)?,
+            None => v["body"].as_str().unwrap_or_default().as_bytes().to_vec(),
+        };
+        Ok(crate::HttpResponse {
+            status: v["status"].as_u64().and_then(|s| u16::try_from(s).ok()).unwrap_or(0),
+            content_type: v["contentType"].as_str().map(str::to_string),
+            location: v["location"].as_str().map(str::to_string),
+            headers: v["headers"].as_object().cloned().unwrap_or_default(),
+            body,
+            saved: v["saved"].as_str().map(str::to_string),
+            size: v["size"].as_u64(),
+        })
+    }
+
+    /// Sends file `path` (any size, streamed by the host; a readable root or a lent file) as the
+    /// body of a `method` request (`bodyFile`; needs `"httpFiles"`).
+    pub fn http_send_file(method: &str, url: &str, headers: Value, content_type: &str, path: &str) -> Result<crate::HttpResponse, String> {
+        http_request(json!({"method": method, "url": url, "headers": headers, "contentType": content_type, "bodyFile": path}))
+    }
+
+    /// Downloads `url` into file `save_to` (any size, streamed by the host to a temp file and put in
+    /// place once whole; below a writable root), replacing a file there only with `overwrite`
+    /// (`saveTo`; needs `"httpFiles"`). Only a 2xx answer is saved: check
+    /// [`crate::HttpResponse::saved`]; another comes back in `body`.
+    pub fn http_download(url: &str, headers: Value, save_to: &str, overwrite: bool) -> Result<crate::HttpResponse, String> {
+        http_request(json!({"url": url, "headers": headers, "saveTo": save_to, "overwrite": overwrite}))
+    }
+
+    /// A `GET` whose answer comes back byte for byte, not as text (`responseBase64`; needs
+    /// `"httpFiles"`).
+    pub fn http_get_bytes(url: &str, headers: Value) -> Result<crate::HttpResponse, String> {
+        http_request(json!({"url": url, "headers": headers, "responseBase64": true}))
+    }
+
+    /// Posts a `multipart/form-data` form (`multipart`; needs `"httpFiles"`): parts made with
+    /// [`crate::form_text`], [`crate::form_file`] and [`crate::form_bytes`].
+    pub fn http_form(url: &str, headers: Value, parts: Vec<Value>) -> Result<crate::HttpResponse, String> {
+        http_request(json!({"method": "POST", "url": url, "headers": headers, "multipart": parts}))
+    }
+}
+
+/// Files on an SFTP server (`sftp.*`; needs `"sftp"` in `requires` and the server's host in the
+/// `sftp` permission). The host logs in only when the server's host key is trusted: the one pinned
+/// for a saved upload server, or one the user trusted for this plug-in when a command they started
+/// met it; any other fails naming the key's fingerprint. One connection per server and login is
+/// kept for the rest of the call. Transfers are streamed by the host (any size); in a job their
+/// bytes show on its row and a cancel stops them.
+pub mod sftp {
+    use serde_json::{Value, json};
+
+    /// Which server to reach and how to log in.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Server(pub Value);
+
+    impl Server {
+        /// An upload server the user saved in the app (Web module, or `web.saveServer`): its
+        /// login, folder and pinned host key are the app's; the plug-in never sees the password.
+        pub fn saved(name: &str) -> Server {
+            Server(json!(name))
+        }
+        /// `user` at `host`, logging in with the password kept as the plug-in's secret `secret`
+        /// (`secrets.set`, or a `secret` setting; needs `secrets`).
+        pub fn with_password(host: &str, user: &str, secret: &str) -> Server {
+            Server(json!({"host": host, "user": user, "passwordSecret": secret}))
+        }
+        /// `user` at `host`, logging in with the private key in file `key_file` (a readable root
+        /// or lent file), its passphrase the plug-in's secret `passphrase_secret` if it has one.
+        pub fn with_key(host: &str, user: &str, key_file: &str, passphrase_secret: Option<&str>) -> Server {
+            Server(json!({"host": host, "user": user, "keyFile": key_file, "passphraseSecret": passphrase_secret}))
+        }
+        /// Only where it is, for [`host_key`] (no login).
+        pub fn at(host: &str) -> Server {
+            Server(json!({"host": host}))
+        }
+        /// Another port than 22 (not for a saved server: it has its own).
+        pub fn port(mut self, port: u16) -> Server {
+            if let Value::Object(o) = &mut self.0 {
+                o.insert("port".into(), json!(port));
+            }
+            self
+        }
+        /// The folder relative remote paths start from (not for a saved server: it has its own).
+        pub fn path(mut self, folder: &str) -> Server {
+            if let Value::Object(o) = &mut self.0 {
+                o.insert("path".into(), json!(folder));
+            }
+            self
+        }
+    }
+
+    /// What [`host_key`] found.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct HostKey {
+        pub host: String,
+        pub port: u16,
+        /// `SHA256:…`, as OpenSSH prints it.
+        pub fingerprint: String,
+        /// Whether it is pinned for the server or trusted for this plug-in.
+        pub trusted: bool,
+    }
+
+    /// A remote file or folder, from [`stat`] and [`list`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Entry {
+        /// Its name (empty from [`stat`]).
+        pub name: String,
+        pub dir: bool,
+        /// Bytes (0 for a folder).
+        pub size: u64,
+        /// Last modified, in seconds since 1970-01-01 UTC, when the server says.
+        pub mtime: Option<i64>,
+    }
+
+    fn entry(v: &Value) -> Entry {
+        Entry {
+            name: v["name"].as_str().unwrap_or_default().to_string(),
+            dir: v["dir"].as_bool().unwrap_or(false),
+            size: v["size"].as_u64().unwrap_or(0),
+            mtime: v["mtime"].as_i64(),
+        }
+    }
+
+    fn call(method: &str, server: &Server, mut params: Value) -> Result<Value, String> {
+        params["server"] = server.0.clone();
+        crate::host::call(method, params)
+    }
+
+    /// The server's host key, without logging in (`sftp.hostKey`).
+    pub fn host_key(server: &Server) -> Result<HostKey, String> {
+        let v = call("sftp.hostKey", server, json!({}))?;
+        Ok(HostKey {
+            host: v["host"].as_str().unwrap_or_default().to_string(),
+            port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(22),
+            fingerprint: v["fingerprint"].as_str().unwrap_or_default().to_string(),
+            trusted: v["trusted"].as_bool().unwrap_or(false),
+        })
+    }
+
+    /// What is at remote `path`, `None` when nothing is (`sftp.stat`).
+    pub fn stat(server: &Server, path: &str) -> Result<Option<Entry>, String> {
+        let v = call("sftp.stat", server, json!({"path": path}))?;
+        Ok(if v.is_null() { None } else { Some(entry(&v)) })
+    }
+
+    /// The entries of remote folder `path`, sorted by name (`sftp.list`).
+    pub fn list(server: &Server, path: &str) -> Result<Vec<Entry>, String> {
+        let v = call("sftp.list", server, json!({"path": path}))?;
+        Ok(v.as_array().map(|a| a.iter().map(entry).collect()).unwrap_or_default())
+    }
+
+    /// Makes remote folder `path`; with `parents`, each missing folder above it too, and one
+    /// already there is fine (`sftp.mkdir`).
+    pub fn mkdir(server: &Server, path: &str, parents: bool) -> Result<(), String> {
+        call("sftp.mkdir", server, json!({"path": path, "parents": parents})).map(|_| ())
+    }
+
+    /// Renames remote `from` to `to`; a file at `to` is replaced only with `overwrite` (never lost
+    /// on the way), a folder never (`sftp.rename`).
+    pub fn rename(server: &Server, from: &str, to: &str, overwrite: bool) -> Result<(), String> {
+        call("sftp.rename", server, json!({"from": from, "to": to, "overwrite": overwrite})).map(|_| ())
+    }
+
+    /// Deletes remote file `path`, or an empty folder (`sftp.remove`).
+    pub fn remove(server: &Server, path: &str) -> Result<(), String> {
+        call("sftp.remove", server, json!({"path": path})).map(|_| ())
+    }
+
+    /// Sends local file `from` (a readable root or lent file) to remote `to`, through a temporary
+    /// name so `to` is never half a file; something already at `to` is replaced only with
+    /// `overwrite` (`sftp.upload`). → the bytes sent.
+    pub fn upload(server: &Server, from: &str, to: &str, overwrite: bool) -> Result<u64, String> {
+        call("sftp.upload", server, json!({"from": from, "to": to, "overwrite": overwrite})).map(|v| v["size"].as_u64().unwrap_or(0))
+    }
+
+    /// Fetches remote file `from` into local `to` (below a writable root; its folder must exist),
+    /// put in place once whole; a file already at `to` is replaced only with `overwrite`
+    /// (`sftp.download`). → the bytes received.
+    pub fn download(server: &Server, from: &str, to: &str, overwrite: bool) -> Result<u64, String> {
+        call("sftp.download", server, json!({"from": from, "to": to, "overwrite": overwrite})).map(|v| v["size"].as_u64().unwrap_or(0))
+    }
+}
+
+/// Printing ready-made PDF and JPEG files on IPP printers (`print.*`; needs `"print"` in
+/// `requires` and the `print` permission). A printer is reached when it is on the local network
+/// (`localhost`, a `.local` name, a private address, ...) or on one of the plug-in's `network`
+/// hosts. An `ipps://` printer's certificate must be trusted: by the app (the Print module), or
+/// for this plug-in when the user says so as a command they started meets it; any other fails
+/// naming its fingerprint, and nothing is sent.
+pub mod print {
+    use serde_json::{Value, json};
+
+    /// A printer a CUPS server shares, from [`printers`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Printer {
+        pub name: String,
+        /// Its `ipp://` address, for [`info`], [`send`] and [`status`].
+        pub uri: String,
+        /// Its description (location, model), when the server gives one.
+        pub info: String,
+    }
+
+    /// The format of a file [`send`] prints.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Format {
+        Pdf,
+        Jpeg,
+    }
+
+    /// The printer's own options a job asks for (keywords as [`info`] lists them under
+    /// `options`); `None` leaves each to the printer. One it doesn't offer is left to its
+    /// default, with a warning.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Options {
+        /// `stationery`, `photographic-glossy`, ...
+        pub media_type: Option<String>,
+        /// The tray: `auto`, `main`, `photo`, ...
+        pub media_source: Option<String>,
+        /// 3 draft, 4 normal, 5 high.
+        pub print_quality: Option<i32>,
+        /// `one-sided`, `two-sided-long-edge`, `two-sided-short-edge`.
+        pub sides: Option<String>,
+    }
+
+    /// What [`send`] did.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Sent {
+        /// The printer's job number, for [`status`] (0 when it gave none).
+        pub job: i64,
+        /// Options the printer doesn't offer, or that it couldn't be asked about.
+        pub warnings: Vec<String>,
+    }
+
+    /// A job's state, from [`status`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct JobStatus {
+        /// `pending`, `held`, `processing`, `stopped`, `canceled`, `aborted`, `completed`.
+        pub state: String,
+        /// Canceled, aborted or completed: it won't change any more.
+        pub finished: bool,
+        pub reasons: Vec<String>,
+        pub message: String,
+    }
+
+    fn strings(v: &Value) -> Vec<String> {
+        v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+    }
+
+    /// The printers the CUPS server `server` (`host[:port]`; `None`: `localhost:631`) shares
+    /// (`print.printers`).
+    pub fn printers(server: Option<&str>) -> Result<Vec<Printer>, String> {
+        let v = crate::host::call("print.printers", json!({"server": server}))?;
+        Ok(v.as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|p| Printer {
+                        name: p["name"].as_str().unwrap_or_default().to_string(),
+                        uri: p["uri"].as_str().unwrap_or_default().to_string(),
+                        info: p["info"].as_str().unwrap_or_default().to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// What the printer at `printer` says about itself (`print.info`): `{name, state: idle |
+    /// processing | stopped, stateCode, formats, media: [{name, width, height, margins}] (points),
+    /// mediaDefault, options: {mediaTypes, mediaTypeDefault, mediaSources, mediaSourceDefault,
+    /// qualities, qualityDefault, sides, sidesDefault}}`.
+    pub fn info(printer: &str) -> Result<Value, String> {
+        crate::host::call("print.info", json!({"printer": printer}))
+    }
+
+    /// Prints `file` (a PDF or JPEG it may read, at most 256 MiB) on `printer` as it is, `copies`
+    /// times (1-999), its queue showing it as `name` (`None`: the file's name) (`print.send`).
+    pub fn send(printer: &str, file: &str, format: Format, copies: u32, name: Option<&str>, options: &Options) -> Result<Sent, String> {
+        let format = match format {
+            Format::Pdf => "pdf",
+            Format::Jpeg => "jpeg",
+        };
+        let options = json!({
+            "mediaType": options.media_type,
+            "mediaSource": options.media_source,
+            "printQuality": options.print_quality,
+            "sides": options.sides,
+        });
+        let v = crate::host::call(
+            "print.send",
+            json!({"printer": printer, "file": file, "format": format, "copies": copies, "name": name, "options": options}),
+        )?;
+        Ok(Sent { job: v["job"].as_i64().unwrap_or(0), warnings: strings(&v["warnings"]) })
+    }
+
+    /// The state of job `job` (what [`send`] gave) on `printer` (`print.status`).
+    pub fn status(printer: &str, job: i64) -> Result<JobStatus, String> {
+        let v = crate::host::call("print.status", json!({"printer": printer, "job": job}))?;
+        Ok(JobStatus {
+            state: v["state"].as_str().unwrap_or_default().to_string(),
+            finished: v["final"].as_bool().unwrap_or(false),
+            reasons: strings(&v["reasons"]),
+            message: v["message"].as_str().unwrap_or_default().to_string(),
+        })
     }
 }
 

@@ -13,6 +13,9 @@ serde_json = { workspace = true }
 default = []
 # SFTP upload (pure Rust: russh with the ring backend). Native only.
 sftp = ["dep:russh", "dep:russh-sftp", "dep:tokio"]
+# `sftp_testserver` (with `sftp`), for other crates' tests only: enabled from dev-dependencies, so
+# release binaries never carry it.
+test-support = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"], optional = true }

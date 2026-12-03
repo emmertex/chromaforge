@@ -569,6 +569,89 @@ fn the_job_spawn_program_run_and_convert_features_are_known() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `httpFiles` is known; a version without it refuses a plug-in that requires it. A grant written
+/// before trusted certificates existed reads as before, and one with them round-trips (the field is
+/// left out when empty, so older versions read new grants too).
+#[test]
+fn the_http_files_feature_is_known_and_certificate_grants_round_trip() {
+    let dir = folder("http-files");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.http", "1.0.0", &["httpFiles"], false), None, false).unwrap();
+    assert!(m.get("t.http").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder("http-files-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.http", "1.0.0", &["httpFiles"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["httpFiles".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": ["nas.local"], "fs": []})).unwrap();
+    assert!(old.certificates.is_empty());
+    assert!(serde_json::to_value(&old).unwrap().get("certificates").is_none());
+    let fp = "AB:".repeat(31) + "AB";
+    let new = Permissions { network: vec!["nas.local".into()], certificates: vec![format!("nas.local {fp}")], ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["certificates"][0], format!("nas.local {fp}"));
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("certificate"), Some(lcc_plugins::Group::Certificate));
+}
+
+/// `sftp` is known; a version without it refuses a plug-in that requires it. A grant written before
+/// SFTP existed reads as before, and one with SFTP hosts and trusted host keys round-trips (both
+/// left out when empty, so older versions read new grants too).
+#[test]
+fn the_sftp_feature_is_known_and_host_key_grants_round_trip() {
+    let dir = folder("sftp");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.sftp", "1.0.0", &["sftp"], false), None, false).unwrap();
+    assert!(m.get("t.sftp").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder("sftp-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.sftp", "1.0.0", &["sftp"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["sftp".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": ["nas.local"], "fs": []})).unwrap();
+    assert!(old.sftp.is_empty() && old.host_keys.is_empty());
+    let v = serde_json::to_value(&old).unwrap();
+    assert!(v.get("sftp").is_none() && v.get("hostKeys").is_none());
+    let fp = format!("SHA256:{}", "Ab+/".repeat(10) + "xyz");
+    let new = Permissions { sftp: vec!["nas.local".into()], host_keys: vec![format!("nas.local:22 {fp}")], ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["sftp"][0], "nas.local");
+    assert_eq!(v["hostKeys"][0], format!("nas.local:22 {fp}"));
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("sftp"), Some(lcc_plugins::Group::Sftp));
+    assert_eq!(lcc_plugins::Group::parse("hostKey"), Some(lcc_plugins::Group::HostKey));
+}
+
+/// `print` is known; a version without it refuses a plug-in that requires it. A grant written
+/// before printing existed reads as before, and one with `print` round-trips (left out when false,
+/// so older versions read new grants too).
+#[test]
+fn the_print_feature_is_known_and_print_grants_round_trip() {
+    let dir = folder("print");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.print", "1.0.0", &["print"], false), None, false).unwrap();
+    assert!(m.get("t.print").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder("print-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.print", "1.0.0", &["print"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["print".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": [], "fs": []})).unwrap();
+    assert!(!old.print);
+    assert!(serde_json::to_value(&old).unwrap().get("print").is_none());
+    let new = Permissions { print: true, certificates: vec![format!("192.168.1.20 {}", "AB:".repeat(31) + "AB")], ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["print"], true);
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("print"), Some(lcc_plugins::Group::Print));
+}
+
 /// A program grant written by an older version (no `hooks`) reads as before and doesn't cover an
 /// entry that asks for `hooks`; one with it round-trips.
 #[test]
