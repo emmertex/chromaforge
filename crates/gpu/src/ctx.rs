@@ -1839,17 +1839,14 @@ mod tests {
     }
 
     /// The narrowest LUT domain the kernel resolves is the CPU's constant, injected with the others (a literal of its own
-    /// in `finish.wgsl` agreed with it by luck).
+    /// in `finish.wgsl` agreed with it by luck). That the kernel USES it is not read off its source: a domain narrower than
+    /// the floor is rendered on both and compared (`lut_profiles_with_a_domain_at_the_floor_match`, in
+    /// `tests/it/equivalence.rs`, whose flat black/white cases fail for any other floor in the kernel).
     #[test]
-    fn the_luts_domain_floor_in_the_kernel_is_the_pipelines_constant() {
+    fn the_luts_domain_floor_is_injected_from_the_pipelines_constant() {
         let consts = super::constants();
         let floor = lcc_pipeline::lut::MIN_DOMAIN_SPAN;
         assert!(consts.contains(&format!("const LUT_MIN_SPAN: f32 = {floor:?};")), "{consts}");
-        let source = include_str!("wgsl/finish.wgsl");
-        let from = source.find("fn lut_apply").expect("lut_apply");
-        let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
-        assert!(body.contains("LUT_MIN_SPAN"), "lut_apply clamps the span to the injected constant");
-        assert!(!body.contains("1e-6") && !body.contains("1e-5"), "and to no literal of its own: {body}");
     }
 
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
