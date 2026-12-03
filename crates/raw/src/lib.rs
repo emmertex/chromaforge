@@ -110,8 +110,11 @@ pub const fn max_samples_for(pointer_bits: u32) -> usize {
 /// decoder whose pixels carry more samples compares the whole product, width × height × samples per pixel
 /// ([`checked_samples`] with the planes among its dimensions, the generic TIFF path's `check_image` and
 /// `decode_chunk`, FITS planes, NEFX and Coolpix RGB at three). So a 4-sample image is refused at a quarter of the
-/// pixels a mosaic may have, and a sample buffer is never more than this many elements; its allocation is still
-/// fallible. See [`max_samples_for`].
+/// pixels a mosaic may have, and a sample buffer is never more than this many elements. The cap is what bounds the
+/// decoders, not a recoverable failure: they build their `u16` sample buffers with plain `vec![0u16; n]` (an over-allocation
+/// aborts), and only the develop path (`RawImage::normalized`, the demosaiced picture) allocates fallibly, through
+/// `lcc_raster::try_vec` / `Rgb32f::try_new`. So do not raise the cap on the assumption that an allocation failure is
+/// survivable. See [`max_samples_for`].
 pub const MAX_SAMPLES: usize = max_samples_for(usize::BITS);
 
 /// `dims` multiplied together (width × height × samples …), or a `Limit` error when the product overflows `usize`
