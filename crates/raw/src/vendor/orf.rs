@@ -167,6 +167,14 @@ pub(crate) fn cfa_from_data(d: &[u16], w: usize, a: Rect) -> Cfa {
 /// it, at row `(height + 1) / 2`), and a last row, right after the final strip, inside the file. Returns
 /// `height + 1` offsets.
 fn field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize) -> Option<Vec<usize>> {
+    let mut rows = Vec::new();
+    collect_field_rows(strips, w, h, file_len, &mut rows)?;
+    Some(rows)
+}
+
+/// [`field_rows`] into a caller's `rows` (left holding what was collected when it fails), which grows strip by strip,
+/// each strip checked against the file: a header's `h` of 2^29 reserves nothing here (a test looks at `rows`).
+fn collect_field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize, rows: &mut Vec<usize>) -> Option<()> {
     let rb = w.checked_mul(3)? / 2;
     if rb == 0 || !w.is_multiple_of(2) || h.is_multiple_of(2) || h < 3 || strips.len() < 2 {
         return None;
@@ -176,8 +184,6 @@ fn field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize) -> Opt
     if total != (rb as u64).checked_mul(h as u64)? {
         return None;
     }
-    // grown strip by strip, each checked against the file: a header's `h` of 2^29 reserves nothing here
-    let mut rows = Vec::new();
     let mut gaps = 0;
     let mut end = None;
     for &(offset, len) in strips {
@@ -202,7 +208,7 @@ fn field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize) -> Opt
         return None;
     }
     rows.push(tail);
-    Some(rows)
+    Some(())
 }
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
@@ -894,6 +900,25 @@ mod tests {
         // the table without the gap: sizes no longer add up
         let e = crate::decode(&two_field(false)).map(|_| ());
         assert!(matches!(e, Err(RawError::Unsupported(_))), "{e:?}");
+    }
+
+    /// A header whose height is 2^29 + 1 with a table of strips that sum to its rows but run past a 1000-byte file reserves
+    /// no row offsets in proportion to the claim (it used to reserve `h + 1` of them, 4 GiB, before looking at a strip): the
+    /// collection grows with the strips it has checked, so on failure `rows` holds only those.
+    #[test]
+    fn a_huge_claimed_height_reserves_no_row_offsets() {
+        let (w, h) = (4usize, (1usize << 29) + 1);
+        let rb = w * 3 / 2;
+        // two strips of whole rows summing to `h` rows: the first inside the file, the second far outside it
+        let strips = [(0u64, 600u64), (600, (rb * h) as u64 - 600)];
+        let mut rows = Vec::new();
+        assert_eq!(collect_field_rows(&strips, w, h, 1000, &mut rows), None);
+        assert_eq!(rows.len(), 600 / rb, "only the strip inside the file was collected");
+        assert!(rows.capacity() < 1 << 12, "{} row offsets reserved for a claim of {h} rows", rows.capacity());
+        // a claim the table does not back is refused before any row is collected
+        let mut rows = Vec::new();
+        assert_eq!(collect_field_rows(&strips[..1], w, h, 1000, &mut rows), None);
+        assert_eq!(rows.capacity(), 0);
     }
 
     #[test]
