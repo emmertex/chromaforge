@@ -418,6 +418,14 @@ impl From<wgpu::PollError> for PollFailure {
     }
 }
 
+/// Keep the first error text a device raised (the ones after it are usually its consequences).
+fn record_device_error(into: &std::sync::Mutex<Option<String>>, text: &str) {
+    let mut e = into.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if e.is_none() {
+        *e = Some(text.to_string());
+    }
+}
+
 /// `device.poll(t)` that never panics (#1858): wgpu 30 panics in `poll` once a device is lost, which is a
 /// [`PollFailure::Lost`] here. For a device that is not a [`Gpu`] (the window's, [`read_texture`]); a [`Gpu`] goes through
 /// [`Gpu::poll`], which also remembers the loss.
@@ -523,6 +531,10 @@ pub struct Gpu {
     /// This device is lost: wgpu's `poll` panics from then on, so [`Gpu::poll`] stops calling it.
     /// Other failures leave the device usable for releasing its buffers.
     lost: Arc<AtomicBool>,
+    /// The first error this device raised outside a render's error scopes (on another thread, or after the render's
+    /// scopes were popped), as the uncaptured-error handler saw it: such a render's picture can't be trusted
+    /// ([`Gpu::has_device_error`]). This device's own record, so a second card's error never discards this card's render.
+    device_error: Arc<std::sync::Mutex<Option<String>>>,
     /// The device is the window's (eframe's): renders can hand it textures to draw directly.
     pub window: bool,
 }
@@ -729,12 +741,15 @@ impl Gpu {
         }
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let lost = Arc::new(AtomicBool::new(false));
+        let device_error = Arc::new(std::sync::Mutex::new(None));
         // Errors outside a render's error scopes (see `ErrorScopes`): log, and replace the device,
         // unless it is the window's own surface failing on the window's device (adapted from upstream #4032).
+        let recorded = device_error.clone();
         device.on_uncaptured_error(std::sync::Arc::new(move |e| {
             let text = e.to_string();
             if stops_renderer(window, &text) {
                 log::error!("gpu: {text}");
+                record_device_error(&recorded, &text);
                 crate::mark_broken(generation, &format!("device error: {text}"));
             } else {
                 log::warn!("gpu: the window's surface: {text}");
@@ -744,11 +759,13 @@ impl Gpu {
         // error — so without this callback a lost device went unnoticed. (A device dropped after
         // it was replaced reports `Destroyed`: not a failure.)
         let flag = lost.clone();
+        let lost_recorded = device_error.clone();
         device.set_device_lost_callback(move |reason, msg| {
             flag.store(true, Ordering::Relaxed);
             if reason == wgpu::DeviceLostReason::Destroyed {
                 return;
             }
+            record_device_error(&lost_recorded, &format!("device lost ({reason:?}): {msg}"));
             log::error!("gpu: device lost ({reason:?}): {msg}");
             crate::mark_broken(generation, &format!("device lost ({reason:?}): {msg}"));
         });
@@ -796,6 +813,7 @@ impl Gpu {
             generation,
             vram,
             lost,
+            device_error,
             window,
         })
     }
@@ -906,6 +924,18 @@ impl Gpu {
         self.lost.load(Ordering::Relaxed)
     }
 
+    /// Whether this device raised an error outside a render's error scopes, or was lost (the callbacks record both): a
+    /// render that ran on it meanwhile is not to be trusted. Per device (a second card's error says nothing of this one),
+    /// and, unlike [`crate::unavailable_reason`], not the editing slot's state.
+    pub fn has_device_error(&self) -> bool {
+        self.device_error().is_some()
+    }
+
+    /// The first error this device raised or lost it by, as its own handlers recorded it.
+    pub fn device_error(&self) -> Option<String> {
+        self.device_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
     /// Process finished GPU work: `device.poll`, with its failure typed ([`PollFailure`]). Never panics (#1858): once a
     /// device is lost, wgpu 30 panics in `poll` rather than returning an error (a device error is
     /// not a `PollError`), and the buffer pool polls from destructors ([`Gpu::trim`]), where a
@@ -916,8 +946,9 @@ impl Gpu {
             return Err(PollFailure::Lost("the device is lost".into()));
         }
         let polled = poll_device(&self.device, t);
-        if let Err(PollFailure::Lost(_)) = &polled {
+        if let Err(PollFailure::Lost(why)) = &polled {
             self.lost.store(true, Ordering::Relaxed);
+            record_device_error(&self.device_error, why);
             crate::mark_broken(self.generation, "device lost: Device::poll failed");
         }
         polled
@@ -1817,6 +1848,40 @@ mod tests {
         }))
         .ok()?;
         Some((device, queue, info))
+    }
+
+    /// An error a device raises outside a render's error scopes (on another thread) is that device's own record: a render
+    /// that ran on it is redone on the CPU, one that ran on another card is kept. `Gpu::is_lost` alone missed it (only the
+    /// device-lost callback and a panicking poll set that), so the render of a device that had raised an error was accepted.
+    #[test]
+    fn an_uncaptured_error_is_recorded_on_the_device_that_raised_it_only() {
+        let (Some((da, qa, ia)), Some((db, qb, ib))) = (test_device(), test_device()) else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        let a = super::Gpu::adopt_capped(da, qa, ia, None, None).expect("kernels build");
+        let b = super::Gpu::adopt_capped(db, qb, ib, None, None).expect("kernels build");
+        assert!(!a.has_device_error() && !a.is_lost() && crate::device_failure_of(&a, false).is_none());
+        // a buffer with no usage: a validation error the device reports to its uncaptured-error handler (no scope is open)
+        let _bad = a.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bad"),
+            size: 16,
+            usage: wgpu::BufferUsages::empty(),
+            mapped_at_creation: false,
+        });
+        for _ in 0..200 {
+            if a.has_device_error() {
+                break;
+            }
+            let _ = a.poll(wgpu::PollType::Poll);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(a.has_device_error(), "the uncaptured error is recorded on its device");
+        assert!(!a.is_lost(), "an error is not a loss: the test would have passed on `is_lost` alone otherwise");
+        assert!(a.device_error().is_some_and(|e| e.contains("sage")), "{:?}", a.device_error());
+        assert!(crate::device_failure_of(&a, false).is_some_and(|w| !w.is_empty()), "a render on it is not accepted");
+        assert!(!b.has_device_error() && crate::device_failure_of(&b, false).is_none(), "the other card's render is kept");
+        assert!(crate::device_failure_of(&b, true).is_some(), "the injected fault stands for the error");
     }
 
     /// A timeout is its own kind of failure, not a message to be compared: the readback decides between a busy GPU (this

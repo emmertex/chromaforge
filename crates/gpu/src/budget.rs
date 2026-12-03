@@ -155,7 +155,7 @@ impl Budget {
 
     /// (bytes in flight, renders in flight, current budget).
     #[cfg(test)]
-    fn snapshot(&self) -> (u64, u32, u64) {
+    pub(crate) fn snapshot(&self) -> (u64, u32, u64) {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         (st.interactive.used.saturating_add(st.batch.used), st.interactive.running.saturating_add(st.batch.running), st.limit)
     }

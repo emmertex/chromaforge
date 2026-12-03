@@ -469,7 +469,7 @@ pub(crate) fn note_success() {
     let _ = SUCCESSES.try_with(|c| c.set(c.get().wrapping_add(1)));
 }
 
-fn successes() -> u64 {
+pub(crate) fn successes() -> u64 {
     SUCCESSES.try_with(std::cell::Cell::get).unwrap_or(0)
 }
 
