@@ -229,7 +229,16 @@ fn measure_pass(
     froms: &[Option<[f32; 3]>],
     edge: usize,
 ) -> (Vec<(u32, Option<Reference>)>, Vec<u32>) {
-    let req = RenderRequest { depth: OutputDepth::F32Linear, space: OutputSpace::Srgb, quality: Quality::Full, ..RenderRequest::fit(edge, edge) };
+    // the proxy is of the frame the colours below are read against: a render showing the whole photo (the crop tool's
+    // view, `frame` uncropped) is measured uncropped, or its alphas would be paired with colours of the cropped part
+    let cropped = frame.crop != lcc_geom::CropGeometry::default();
+    let req = RenderRequest {
+        depth: OutputDepth::F32Linear,
+        space: OutputSpace::Srgb,
+        quality: Quality::Full,
+        apply_crop: cropped,
+        ..RenderRequest::fit(edge, edge)
+    };
     // a render without Recolor (the measurement runs inside the plan of a render with it on)
     let mut s0 = s.clone();
     for m in &mut s0.masks {
