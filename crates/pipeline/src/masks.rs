@@ -850,7 +850,7 @@ fn lrc_brush_dabs(s: &BrushStroke, frame: &Frame, w: usize, h: usize, max: usize
         let pq = s.pressure_at(i);
         let had = walk.prev.is_some();
         ts.clear();
-        if walk_dabs(&mut dabs, &mut emitted, &mut walk, q_out, DAB_SPACING * r, &mut ts) {
+        if walk_dabs_within(&mut dabs, &mut emitted, &mut walk, q_out, DAB_SPACING * r, &mut ts, max) {
             if with_pressure {
                 let from = if had { prev_p } else { pq };
                 pressure.extend(ts.iter().map(|t| from + (pq - from) * *t as f32));
@@ -893,6 +893,23 @@ pub struct DabWalk {
 /// is skipped; returns whether `q` was taken. A stroke holding [`MAX_STROKE_DABS`] (counting
 /// `emitted`) takes no more dabs.
 pub fn walk_dabs(dabs: &mut Vec<Point>, emitted: &mut usize, walk: &mut DabWalk, q: Point, spacing: f64, ts: &mut Vec<f64>) -> bool {
+    walk_dabs_within(dabs, emitted, walk, q, spacing, ts, MAX_STROKE_DABS)
+}
+
+/// [`walk_dabs`] against a caller's own budget rather than [`MAX_STROKE_DABS`] (as [`push_dabs_within`] is of
+/// [`push_dabs_counted`]): a caller that will not look at more than `max` dabs builds no more than `max`, not the
+/// million a long segment may otherwise lay (and as many pressure positions) before the stroke is cut (#1520).
+#[allow(clippy::too_many_arguments)]
+pub fn walk_dabs_within(
+    dabs: &mut Vec<Point>,
+    emitted: &mut usize,
+    walk: &mut DabWalk,
+    q: Point,
+    spacing: f64,
+    ts: &mut Vec<f64>,
+    max: usize,
+) -> bool {
+    let max = max.min(MAX_STROKE_DABS);
     if !(q.x.is_finite() && q.y.is_finite()) {
         return false;
     }
@@ -900,7 +917,7 @@ pub fn walk_dabs(dabs: &mut Vec<Point>, emitted: &mut usize, walk: &mut DabWalk,
     let before = dabs.len();
     match walk.prev {
         None => {
-            if *emitted < MAX_STROKE_DABS {
+            if *emitted < max {
                 dabs.push(q);
                 ts.push(1.0);
             }
@@ -912,7 +929,7 @@ pub fn walk_dabs(dabs: &mut Vec<Point>, emitted: &mut usize, walk: &mut DabWalk,
                 return false;
             }
             // a hostile, huge segment lays at most 1 M dabs (and the stroke's budget)
-            let room = MAX_STROKE_DABS.saturating_sub(*emitted).min(1_000_000);
+            let room = max.saturating_sub(*emitted).min(1_000_000);
             let mut t = walk.left;
             // (a hair of slack: dabs saved exactly `spacing` apart land on the samples)
             let end = seg + 1e-3 * spacing;
@@ -1985,6 +2002,24 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(10));
         let worst = full.data.iter().zip(&thin.data).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(worst < 0.1, "thinning a dense hard stroke by 50x moved its coverage by up to {worst}");
+    }
+
+    /// A Lightroom-model stroke asked for `max` dabs builds no more than `max` (it laid up to a million per segment, and
+    /// as many pressure positions, and cut the stroke afterwards): the GPU eligibility check and the spot window ask for
+    /// 4,097 and 200,001. A long single segment shows it; the legacy model has always stopped at `max`.
+    #[test]
+    fn a_stroke_asked_for_max_dabs_builds_no_more_for_either_brush_model() {
+        use lcc_develop::{BRUSH_MODEL_LRC, BrushStroke};
+        let (w, h) = (4000usize, 3000usize);
+        let frame = Frame::new(w, h, &lcc_develop::DevelopSettings::default(), true);
+        for model in [0u8, BRUSH_MODEL_LRC] {
+            // one segment across the photo at a size whose dabs are 0.5 px apart: 4,000+ dabs per 2 px, far over 200
+            let stroke = BrushStroke { points: vec![Point::new(0.05, 0.5), Point::new(0.95, 0.5)], size: 0.0001, model, ..Default::default() };
+            let (unlimited, capped) = (brush_dabs(&stroke, &frame, w, h), brush_dabs_within(&stroke, &frame, w, h, 200));
+            assert!(unlimited.dabs.len() > 200, "model {model}: the segment holds {} dabs", unlimited.dabs.len());
+            assert_eq!(capped.dabs.len(), 200, "model {model}: cut at the budget");
+            assert!(capped.dabs.capacity() < 5_000, "model {model}: built {} dabs of room for a budget of 200", capped.dabs.capacity());
+        }
     }
 
     #[test]
