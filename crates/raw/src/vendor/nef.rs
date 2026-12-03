@@ -12,7 +12,7 @@
 //! Other strips labelled 34713 without a `0x0096` linearization table are packed uncompressed data in several
 //! measured layouts ([`PackedLayout`]).
 
-use super::{coolpix, nefc, nefhe, white_from_data};
+use super::{active_rows, coolpix, nefc, nefhe, white_from_data};
 use crate::tiffraw::{Packing, check_image, read_image};
 use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
@@ -111,7 +111,8 @@ fn window_from_crop_hi_speed(v: &[u64]) -> Option<([usize; 2], [usize; 2], [usiz
 
 /// A body that records no CropArea, measured on its own files: the image area inside the sensor data (where the
 /// camera's full-size JPEG sits when the two are aligned) and, when the data's own top would be wrong, the level
-/// where its channels clip.
+/// where its channels clip. Without that level, the white is measured inside the image area only, so what lies
+/// beyond it can't pass for saturation.
 struct MeasuredBody {
     model: &'static str,
     /// Sensor data size and sample depth of the measured files.
@@ -144,6 +145,17 @@ struct MeasuredBody {
 ///   columns sit above the dark-column trim's threshold, so without this area they show as a coloured bar on the right
 ///   edge (the top in portrait; issue #976). The camera's 4928 × 3264 JPEG sits at (8, 8): in the D5100's 3 CC0
 ///   samples, and in the D7000's one clean one, with the D5100 and Coolpix A as siblings (see below).
+/// * **NIKON D5000** (issue #1627; 2 CC0 compressed 12-bit NEFs from raw.pixls.us): the D90's sensor, with the
+///   same 4352 × 2868 data and the same flat ~255 filler from column 4310, which shows as a band on the right.
+///   Green tops out at the D90's 3840, so it takes the D90's level of 3830.
+/// * **NIKON D600 and D610** (issue #1627; 4 CC0 NEFs of each from raw.pixls.us, 12- and 14-bit, lossless and
+///   lossy): the data is 6080 × 4028. Columns 6034–6041 are filler at a flat 150 (12-bit) or 601 (14-bit),
+///   6042–6047 hold noise up to the top of the range, and only the last 32 are dark, so the masked-column test keeps
+///   the first 14 and they develop as a bright band on the right. The noise columns also read as a saturation
+///   plateau: the white measured from the whole data came out at 3174–3182 (12-bit) and 12707–12729 (14-bit) on the
+///   D600's files while their pictures reach 3450–3731 and 14902–16308, so their brightest samples were cut off as
+///   clipped. Measured inside the image area it is the data's top, or the real plateau where the picture clips (4080
+///   and 16320 on the D610's).
 /// * **The other bodies** below keep masked or dark lines inside the whole data (a survey of every Nikon raw on raw.pixls.us):
 ///   each crop is its camera JPEG's frame as `cargo xtask raw-frame` measures it on raw.pixls.us CC0 samples (the
 ///   D200, D3200 and Nikon 1 V1 also on other publicly posted sample files), with at least 3 clean
@@ -192,7 +204,7 @@ const MEASURED_BODIES: &[MeasuredBody] = &[
     MeasuredBody { model: "NIKON D3100", size: (4672, 3084), bits: 12, crop: (24, 6, 4608, 3072), white: None },
     // D5000: 4 of 5 clean files at (11, 10), the 5th at (11, 12); the D90's sensor, whose own files also align at
     // x = 11; masked: right 42 (the same filler as the D90's)
-    MeasuredBody { model: "NIKON D5000", size: (4352, 2868), bits: 12, crop: (11, 10, 4288, 2848), white: None },
+    MeasuredBody { model: "NIKON D5000", size: (4352, 2868), bits: 12, crop: (11, 10, 4288, 2848), white: Some(3830.0) },
     // D40: 2 of 2 clean files at (16, 9); masked: right 1. The D50 / D70 / D70s share its data size but not its frame
     MeasuredBody { model: "NIKON D40", size: (3040, 2014), bits: 12, crop: (16, 9, 3008, 2000), white: None },
     // D50, D70, D70s (one readout): one clean D50 and one clean D70 file at (15, 7); the D70s's 2 files align
@@ -401,19 +413,22 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     };
     let body = measured_body(&model, w, h, bits);
     let active_w = if cygm { w } else { stored_active_w };
-    // the white level is measured from the whole image (or known for a measured body); the probe (no samples in its
-    // result) takes the nominal one
-    let white = match (body.and_then(|b| b.white), mode) {
+    let measured = match body {
+        Some(&MeasuredBody { crop: (x, y, cw, ch), .. }) if x + cw <= active_w && y + ch <= h => Some(Rect::new(x, y, cw, ch)),
+        _ => None,
+    };
+    let crop = measured.unwrap_or_else(|| default_crop(mn.as_ref(), active_w, h));
+    // the white level is measured from the whole image (only its measured area, for a body with one: the columns
+    // past it can read as a saturation plateau), or known for a measured body; the probe (no samples in its result)
+    // takes the nominal one
+    let white = match (body.and_then(|b| b.white), mode, measured) {
         // a High Efficiency NEF's codestream is 14-bit (see `nefhe`)
         _ if he_black.is_some() => 16383.0,
         _ if cygm_white.is_some() => cygm_white.unwrap_or_default(),
-        (Some(white), _) => white,
-        (None, Mode::Full) => white_from_data(samples, bits),
-        (None, Mode::Header) => ((1u32 << bits.clamp(1, 16)) - 1) as f32,
-    };
-    let crop = match body {
-        Some(&MeasuredBody { crop: (x, y, cw, ch), .. }) if x + cw <= active_w && y + ch <= h => Rect::new(x, y, cw, ch),
-        _ => default_crop(mn.as_ref(), active_w, h),
+        (Some(white), _, _) => white,
+        (None, Mode::Full, Some(area)) => white_from_data(&active_rows(samples, w, area), bits),
+        (None, Mode::Full, None) => white_from_data(samples, bits),
+        (None, Mode::Header, _) => ((1u32 << bits.clamp(1, 16)) - 1) as f32,
     };
     let pixel_aspect = pixel_aspect_of(raw, bytes, crop);
     let mut metadata = lcc_meta::from_tiff(&tiff);
@@ -1193,6 +1208,47 @@ mod tests {
         assert!(d90.crop.x + d90.crop.width <= 4310, "the filler columns are outside the image");
         assert_eq!(d90.white, vec![3830.0]);
         assert_eq!((d90.metadata.width, d90.metadata.height), (Some(4288), Some(2848)));
+    }
+
+    /// Issue #1627: the D600's and D610's data runs 14 columns of filler and noise past the image before the dark
+    /// ones; they develop as a bright band on the right unless the measured area leaves them out, and the noise must
+    /// not read as the white level (a flat run below the picture's own top is a plateau to the whole-data estimate,
+    /// which then clips the picture above it). The D5000 has the D90's filler and its green clip.
+    #[test]
+    fn measured_d600_d610_and_d5000_drop_the_columns_past_the_image() {
+        let file = |model: &str, (w, h): (usize, usize), bits: u16, row: &dyn Fn(usize, &mut [u16])| {
+            let mut px = vec![0u16; w * h];
+            px.chunks_mut(w).enumerate().for_each(|(y, r)| row(y, r));
+            let strip: Vec<u8> = px.iter().flat_map(|v| v.to_be_bytes()).collect();
+            crate::decode(&nef_model_in(ByteOrder::Big, model, 1, bits, vec![strip], w as u32, h as u32, h as u32, None)).unwrap()
+        };
+        for (model, bits, fill, top) in [("NIKON D610", 12u16, 150u16, 4095u16), ("NIKON D600", 14, 601, 16383)] {
+            // the noise columns' plateau, 20% below the range; the picture runs up to just under it, with no spike
+            let plateau = top / 5 * 4;
+            let d = file(model, (6080, 4028), bits, &|y, row| {
+                let (lo, hi) = (u32::from(fill) * 2, u32::from(plateau) - 100);
+                for (x, v) in row[..6034].iter_mut().enumerate() {
+                    *v = (lo + ((x + y * 7) % 1000) as u32 * (hi - lo) / 1000) as u16;
+                }
+                row[6034..6042].fill(fill);
+                row[6042..6048].fill(plateau);
+            });
+            assert_eq!(d.crop, Rect::new(8, 6, 6016, 4016), "{model} {bits}");
+            assert_eq!((d.metadata.width, d.metadata.height), (Some(6016), Some(4016)));
+            assert_eq!(d.white, vec![f32::from(top)], "{model} {bits}: the white is measured inside the image, which isn't clipped");
+            let developed = d.develop(crate::Method::Bilinear).unwrap();
+            assert_eq!((developed.width, developed.height), (6016, 4016));
+        }
+        let d5000 = file("NIKON D5000", (4352, 2868), 12, &|_, row| {
+            row.fill(40);
+            row[4310..].fill(255);
+        });
+        assert_eq!(d5000.crop, Rect::new(11, 10, 4288, 2848));
+        assert_eq!(d5000.white, vec![3830.0]);
+        // the D5100 of the same data size has neither the area nor the level
+        let d5100 = file("NIKON D5100", (4352, 2868), 12, &|_, row| row.fill(40));
+        assert_eq!(d5100.crop, Rect::new(0, 0, 4352, 2868));
+        assert_ne!(d5100.white, vec![3830.0]);
     }
 
     /// The D800E writes the D800's sensor readout at both sample depths, so its 12-bit files must hit the
