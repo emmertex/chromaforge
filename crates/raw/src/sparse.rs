@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 
-use lcc_meta::cr3::{Cr3TrackKind, XMP_UUID, is_cr3, parse_cr3};
+use lcc_meta::cr3::{Cr3TrackKind, MAX_BOXES, XMP_UUID, is_cr3, parse_cr3};
 use lcc_tiff::{ByteOrder, FieldType, Tiff, tags as t};
 
 use crate::RawFormat;
@@ -29,12 +29,22 @@ use crate::RawFormat;
 const HEAD: u64 = 64 * 1024;
 /// An image whose chunks hold fewer bytes than this is read (thumbnails, small previews).
 const BULK: u64 = 256 * 1024;
-/// The same bounds as `lcc_tiff`'s reader.
-const MAX_IFDS: usize = 1024;
-const MAX_ENTRIES: u64 = 8192;
-const MAX_BOXES: usize = 4096;
-/// Child IFDs listed by one `SubIFDs` entry.
+/// The walk's bounds on TIFF structure are `lcc_tiff`'s reader's own defaults, taken from it: a walk that stopped later
+/// than the reader (or a plan that said Ready where the reader fails) would let the two drift apart.
+const MAX_IFDS: usize = lcc_tiff::DEFAULT_MAX_IFDS;
+const MAX_ENTRIES: u64 = lcc_tiff::DEFAULT_MAX_ENTRIES as u64;
+// (Top-level boxes a CR3 walk reads: `lcc_meta::cr3::MAX_BOXES`, the budget `parse_cr3` has for boxes in all, nested ones
+// included, so this loop over top-level boxes alone can never reach its end before `parse_cr3` has: a file with more
+// is described as the whole.)
+/// Child IFDs listed by one `SubIFDs` entry: more is refused (the reader would follow them all).
 const MAX_CHILDREN: u64 = 4096;
+/// Entries read in all, and `SubIFDs` values looked at in all, however many directories the walk reaches: the per-IFD
+/// caps above multiply (1024 directories x 8192 entries x 4096 values is 3.4e10 steps) and queued-offset dedup does
+/// not bound reads of zero or repeated values. The entry total is `lcc_tiff`'s reader's. The `SubIFDs` values total
+/// has no counterpart there (the reader visits each value as an IFD, which its IFD count bounds); it is the same
+/// figure, a cost bound for this walk alone.
+const MAX_TOTAL_ENTRIES: u64 = lcc_tiff::DEFAULT_MAX_ENTRIES_TOTAL as u64;
+const MAX_TOTAL_CHILD_VALUES: u64 = MAX_TOTAL_ENTRIES;
 /// Pending child-IFD offsets the walker may queue at once: no more than it can ever visit
 /// (the same [`MAX_IFDS`] the seen set is held to, deduplicated as they are popped), so an alley
 /// of hostile `SubIFDs` entries can't grow the queue into the tens of millions of pointers.
@@ -334,10 +344,18 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
     // per entry would scan the ranges of every entry before it — quadratic in the metadata
     // this walker collects.
     let mut spans: Vec<(u64, u64)> = Vec::new();
+    let (mut entries_read, mut child_values) = (0u64, 0u64);
     while let Some(off) = stack.pop() {
-        if off == 0 || off >= len || seen.len() >= MAX_IFDS || !seen.insert(off) {
+        if off == 0 || off >= len || seen.contains(&off) {
             continue;
         }
+        // the reader stops at its "IFD count" cap, in its own visiting order (children before the chain's next
+        // directory) and not this walk's: past the cap this walk cannot know which directories it read, so the plan
+        // is the whole file rather than a Ready that names a different set
+        if seen.len() >= MAX_IFDS {
+            return Err("too many IFDs to walk");
+        }
+        seen.insert(off);
         if !w.want(at(off), at(off.saturating_add(head))) {
             continue;
         }
@@ -347,6 +365,10 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
         let n_read = n.min(len.saturating_sub(table) / entry).min(MAX_ENTRIES);
         if n_read == 0 {
             continue;
+        }
+        entries_read += n_read;
+        if entries_read > MAX_TOTAL_ENTRIES {
+            return Err("too many IFD entries to walk");
         }
         let table_end = table.saturating_add(n_read * entry);
         // the reader reads the next-IFD pointer only when every entry fits
@@ -381,8 +403,16 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
             if !locates || !w.want(at(start), at(value_end)) || !child {
                 continue;
             }
-            // the reader follows every `SubIFDs` value and the first value of the other pointers
-            let take = if tag == t::SUB_IFDS { count.min(MAX_CHILDREN) } else { count.min(1) };
+            // the reader follows every `SubIFDs` value and the first value of the other pointers: a list this walk
+            // would cut short is a list it did not see, so it is refused, never truncated
+            if tag == t::SUB_IFDS && count > MAX_CHILDREN {
+                return Err("too many SubIFDs values in one entry to walk");
+            }
+            let take = if tag == t::SUB_IFDS { count } else { count.min(1) };
+            child_values += take;
+            if child_values > MAX_TOTAL_CHILD_VALUES {
+                return Err("too many SubIFDs values to walk");
+            }
             for k in 0..take {
                 if let Some(v) = unsigned(data, order, typ, start + k * typ.size() as u64) {
                     if v == 0 || v >= len || !queued.insert(v) {
@@ -437,7 +467,12 @@ fn cr3_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     // top-level boxes, walked as `parse_cr3` walks them (it stops at the first malformed header)
     let mut at = 0u64;
     let mut boxes = 0;
-    while at.saturating_add(8) <= len && boxes < MAX_BOXES {
+    while at.saturating_add(8) <= len {
+        // the loop ran out of boxes, not of file: another box follows the ones read, and the plan never guesses (a
+        // loop that ended on a header it could not read, or one not loaded yet, has not reached the cap)
+        if boxes >= MAX_BOXES {
+            return HeaderPlan::Whole("too many CR3 boxes");
+        }
         boxes += 1;
         // size, type, a 64-bit size and a uuid
         if !w.want(at, at.saturating_add(32)) {
@@ -484,8 +519,9 @@ fn cr3_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
         let o = offset as u64;
         if w.want(o, o.saturating_add(u64::from(coding.header_size)))
             && let Some(sample) = bytes.get(offset..offset.saturating_add(size))
-            && let Ok(ranges) = crate::vendor::crx::header_ranges(sample, &coding)
         {
+            // coding headers that cannot be read name no ranges: the plan does not go on as if there were none
+            let Ok(ranges) = crate::vendor::crx::header_ranges(sample, &coding) else { return HeaderPlan::Whole("CRX coding headers") };
             for r in ranges {
                 w.want(o.saturating_add(r.start as u64), o.saturating_add(r.end as u64));
             }
@@ -677,6 +713,232 @@ mod tests {
         loaded.insert(0, len as u64);
         let mut w = Want::new(&tiff, &loaded);
         assert_eq!(walk_tiff(&mut w, 0, &tiff, &[]), Err("too many child IFDs queued to visit"));
+    }
+
+    /// A TIFF whose first IFD holds `entries` `SubIFDs` entries of 4096 values apiece, every value 0 (never queued).
+    fn zero_subifds_tiff(entries: u32) -> Vec<u8> {
+        let values_at = 8 + 2 + entries * 12 + 4;
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        tiff.extend_from_slice(&(entries as u16).to_le_bytes());
+        for _ in 0..entries {
+            for part in [t::SUB_IFDS.to_le_bytes().as_slice(), &4u16.to_le_bytes(), &(MAX_CHILDREN as u32).to_le_bytes(), &values_at.to_le_bytes()] {
+                tiff.extend_from_slice(part);
+            }
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend(vec![0u8; 4 * MAX_CHILDREN as usize]);
+        tiff
+    }
+
+    fn walk(tiff: &[u8]) -> Result<Ranges, &'static str> {
+        let mut loaded = Ranges::new();
+        loaded.insert(0, tiff.len() as u64);
+        let mut w = Want::new(tiff, &loaded);
+        walk_tiff(&mut w, 0, tiff, &[])
+    }
+
+    /// Zero (or repeated) `SubIFDs` values are never queued, so the pending cap does not see them: 8192 entries of 4096
+    /// of them are 33 million reads, and a thousand directories of those 3.4e10. The total is bounded: 16 entries (65,536
+    /// values) are walked, a 17th is refused.
+    #[test]
+    fn subifds_values_that_are_never_queued_are_still_bounded_in_all() {
+        assert!(walk(&zero_subifds_tiff(16)).is_ok());
+        assert_eq!(walk(&zero_subifds_tiff(17)), Err("too many SubIFDs values to walk"));
+        assert_eq!(walk(&zero_subifds_tiff(8192)), Err("too many SubIFDs values to walk"));
+    }
+
+    /// A chain of IFDs of 8192 entries each: 8 (65,536 entries) are walked, a 9th is refused.
+    #[test]
+    fn entries_in_all_directories_are_bounded() {
+        let chain = |ifds: u32| {
+            let n = 8192u32;
+            let ifd_len = 2 + n * 12 + 4;
+            let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+            for k in 0..ifds {
+                tiff.extend_from_slice(&(n as u16).to_le_bytes());
+                for _ in 0..n {
+                    for part in [t::MAKE.to_le_bytes().as_slice(), &2u16.to_le_bytes(), &1u32.to_le_bytes(), &0u32.to_le_bytes()] {
+                        tiff.extend_from_slice(part);
+                    }
+                }
+                let next = if k + 1 < ifds { 8 + (k + 1) * ifd_len } else { 0 };
+                tiff.extend_from_slice(&next.to_le_bytes());
+            }
+            tiff
+        };
+        assert!(walk(&chain(8)).is_ok());
+        assert_eq!(walk(&chain(9)), Err("too many IFD entries to walk"));
+    }
+
+    /// The walk's TIFF bounds are the reader's own defaults, not copies of them.
+    #[test]
+    fn the_walks_bounds_are_the_readers_defaults() {
+        let d = lcc_tiff::ParseOptions::default();
+        assert_eq!(MAX_IFDS, d.max_ifds);
+        assert_eq!(MAX_ENTRIES, d.max_entries as u64);
+        assert_eq!(MAX_TOTAL_ENTRIES, d.max_entries_total as u64);
+        // the SubIFDs values total has no reader counterpart: it is the entry total, and a single entry may hold up to
+        // the per-entry cap of them
+        assert_eq!(MAX_TOTAL_CHILD_VALUES, MAX_TOTAL_ENTRIES);
+        const { assert!(MAX_CHILDREN <= MAX_TOTAL_CHILD_VALUES) };
+    }
+
+    /// A chain of `ifds` one-entry directories.
+    fn short_chain(ifds: u32) -> Vec<u8> {
+        let ifd_len = 2 + 12 + 4;
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        for k in 0..ifds {
+            tiff.extend_from_slice(&1u16.to_le_bytes());
+            for part in [t::MAKE.to_le_bytes().as_slice(), &2u16.to_le_bytes(), &1u32.to_le_bytes(), &0u32.to_le_bytes()] {
+                tiff.extend_from_slice(part);
+            }
+            let next = if k + 1 < ifds { 8 + (k + 1) * ifd_len } else { 0 };
+            tiff.extend_from_slice(&next.to_le_bytes());
+        }
+        tiff
+    }
+
+    /// The reader stops at 1024 directories ("IFD count"), in its own visiting order (a directory's children before the
+    /// chain's next one); this walk visits in another, so past the cap it cannot say which directories the reader read.
+    /// It used to skip the rest and let the plan say Ready: 1024 are walked, a 1025th is an error and so a whole-file plan.
+    #[test]
+    fn directories_in_all_are_bounded_like_the_reader() {
+        assert!(walk(&short_chain(MAX_IFDS as u32)).is_ok());
+        assert_eq!(walk(&short_chain(MAX_IFDS as u32 + 1)), Err("too many IFDs to walk"));
+        // and the reader does fail on the same file
+        let over = short_chain(MAX_IFDS as u32 + 1);
+        assert_eq!(lcc_tiff::Tiff::parse(&over).map(|t| t.ifds.len()), Ok(MAX_IFDS), "the reader stops at its cap and keeps the first 1024");
+        let (plan, _, _) = run(&over, over.len(), 0);
+        assert_eq!(plan, HeaderPlan::Whole("too many IFDs to walk"));
+    }
+
+    /// One `SubIFDs` entry holding `count` zero values.
+    fn one_subifds_entry(count: u32) -> Vec<u8> {
+        let values_at = 8 + 2 + 12 + 4;
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        for part in [t::SUB_IFDS.to_le_bytes().as_slice(), &4u16.to_le_bytes(), &count.to_le_bytes(), &(values_at as u32).to_le_bytes()] {
+            tiff.extend_from_slice(part);
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend(vec![0u8; 4 * count as usize]);
+        tiff
+    }
+
+    /// A `SubIFDs` list longer than the per-entry cap is refused, not cut short: the walk used to look at the first
+    /// 4096 values and say nothing of the rest, and its total budget never saw them.
+    #[test]
+    fn a_subifds_list_is_refused_past_the_per_entry_cap_not_truncated() {
+        assert!(walk(&one_subifds_entry(MAX_CHILDREN as u32)).is_ok());
+        assert_eq!(walk(&one_subifds_entry(MAX_CHILDREN as u32 + 1)), Err("too many SubIFDs values in one entry to walk"));
+    }
+
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn full_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        bx(kind, &[&[0u8; 4][..], body].concat())
+    }
+
+    /// A CR3 with `free` boxes after its `ftyp` (top-level boxes: `free + 1`).
+    fn cr3_with_boxes(free: usize) -> Vec<u8> {
+        let mut file = bx(b"ftyp", b"crx \0\0\0\x01crx isom");
+        for _ in 0..free {
+            file.extend(bx(b"free", &[]));
+        }
+        file
+    }
+
+    /// The top-level box loop stops at 4096 boxes; a file with more is the whole file, not a Ready plan that never
+    /// looked at what follows (`parse_cr3` budgets 4096 boxes in all, so it has stopped there too).
+    #[test]
+    fn a_cr3_with_more_top_level_boxes_than_the_walk_reads_is_whole() {
+        let at = cr3_with_boxes(MAX_BOXES - 1);
+        assert_eq!(run(&at, at.len(), 0).0, HeaderPlan::Ready, "exactly {MAX_BOXES} boxes");
+        let over = cr3_with_boxes(MAX_BOXES);
+        assert_eq!(run(&over, over.len(), 0).0, HeaderPlan::Whole("too many CR3 boxes"), "{} boxes", MAX_BOXES + 1);
+    }
+
+    /// The walk's box cap is the parser's: `parse_cr3` reads the first 4096 top-level boxes and no more (here the XMP
+    /// `uuid` box as the 4096th is found, as the 4097th it is not), and the plan calls the whole file a file with a
+    /// 4097th box. The plan's loop relies on the first to say the second.
+    #[test]
+    fn the_cr3_box_cap_is_the_parsers() {
+        assert_eq!(MAX_BOXES, 4096);
+        let xmp = |free: usize| {
+            let mut file = cr3_with_boxes(free);
+            file.extend(bx(b"uuid", &[XMP_UUID.as_slice(), b"<x/>"].concat()));
+            file
+        };
+        let at = xmp(4094);
+        assert_eq!(parse_cr3(&at).unwrap().xmp, Some(b"<x/>".as_slice()), "the 4096th box is read");
+        let past = xmp(4095);
+        assert_eq!(parse_cr3(&past).unwrap().xmp, None, "the 4097th is not");
+        assert_eq!(run(&at, at.len(), 0).0, HeaderPlan::Ready);
+        assert_eq!(run(&past, past.len(), 0).0, HeaderPlan::Whole("too many CR3 boxes"));
+    }
+
+    /// The cap is hit only when the loop consumed 4096 whole boxes and another follows: a 4096th box whose header cannot
+    /// be read (or is not loaded yet) ended the loop for another reason and the plan says that, not "too many boxes".
+    #[test]
+    fn a_cr3_whose_4096th_box_is_malformed_or_not_loaded_is_not_too_many_boxes() {
+        let mut file = cr3_with_boxes(MAX_BOXES - 2);
+        let at = file.len();
+        // a size smaller than its own header, then more bytes (so another box could follow, were it readable)
+        file.extend_from_slice(&[0, 0, 0, 4, b'f', b'r', b'e', b'e']);
+        file.extend(vec![0u8; 64]);
+        let plan = run(&file, file.len(), 0).0;
+        assert_ne!(plan, HeaderPlan::Whole("too many CR3 boxes"), "{plan:?}");
+        // the same boxes with nothing loaded past the 4095th: the plan asks for the 4096th's header
+        let mut loaded = Ranges::new();
+        loaded.insert(0, at as u64);
+        let mut buf = vec![0u8; file.len()];
+        buf[..at].copy_from_slice(&file[..at]);
+        let plan = header_plan(&buf, &loaded);
+        assert!(matches!(&plan, HeaderPlan::Need(r) if r.overlaps(at as u64, at as u64 + 8)), "{plan:?}");
+        // and a whole 4096th box with a 4097th after it is the cap
+        let mut whole = cr3_with_boxes(MAX_BOXES - 1);
+        whole.extend(bx(b"free", &[]));
+        assert_eq!(run(&whole, whole.len(), 0).0, HeaderPlan::Whole("too many CR3 boxes"));
+    }
+
+    /// A CR3 whose raw track names a coding descriptor whose headers cannot be read (a sample shorter than the header it
+    /// declares) is the whole file: the plan used to carry on with no coding-header ranges and say Ready.
+    #[test]
+    fn a_cr3_whose_coding_headers_cannot_be_read_is_whole() {
+        // the CMP1 descriptor of a 6888 x 4546 14-bit RGGB lossless sample with a 216-byte header, in a 16-byte sample
+        let mut cmp1 = vec![0u8; 52];
+        cmp1[0..2].copy_from_slice(&0xff00u16.to_be_bytes());
+        cmp1[2..4].copy_from_slice(&48u16.to_be_bytes());
+        cmp1[4..6].copy_from_slice(&0x100u16.to_be_bytes());
+        for (at, value) in [(8, 6888u32), (12, 4546), (16, 3444), (20, 4546), (28, 216)] {
+            cmp1[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        cmp1[24] = 14;
+        cmp1[25] = 0x40;
+        let mut entry = vec![0u8; 82];
+        entry[24..26].copy_from_slice(&6888u16.to_be_bytes());
+        entry[26..28].copy_from_slice(&4546u16.to_be_bytes());
+        entry.extend(bx(b"CMP1", &cmp1));
+        let mut stsd = 1u32.to_be_bytes().to_vec();
+        stsd.extend(bx(b"CRAW", &entry));
+        let stsz = [0u32, 1, 16].into_iter().flat_map(u32::to_be_bytes).collect::<Vec<_>>();
+        let mut co64 = 1u32.to_be_bytes().to_vec();
+        co64.extend(4096u64.to_be_bytes());
+        let stbl = [full_box(b"stsd", &stsd), full_box(b"stsz", &stsz), full_box(b"co64", &co64)].concat();
+        let mut file = bx(b"ftyp", b"crx \0\0\0\x01crx isom");
+        file.extend(bx(b"moov", &bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &stbl))))));
+        file.resize(4096 + 512, 0);
+        let cr3 = parse_cr3(&file).expect("a CR3");
+        let track = crate::vendor::cr3::main_track(&cr3.tracks).expect("the raw track");
+        let coding = track.compression(&file).expect("its coding descriptor");
+        assert_eq!(track.data, Some((4096, 16)));
+        assert!(crate::vendor::crx::header_ranges(&file[4096..4112], &coding).is_err(), "the premise: its headers cannot be read");
+        assert_eq!(run(&file, file.len(), 0).0, HeaderPlan::Whole("CRX coding headers"));
     }
 
     /// A TIFF with many out-of-line values across 512 directories is planned in one sort and

@@ -51,6 +51,62 @@ fn gpu() -> bool {
     ok
 }
 
+/// Lens Blur without a depth model works from the subject and says so: the warning is the render's on the GPU as on
+/// the CPU (the GPU's list was always empty, so an export on a GPU machine never carried it).
+#[test]
+fn a_gpu_render_carries_the_warnings_of_the_cpu_render() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 240, 160);
+    let mut s = DevelopSettings::default();
+    s.lens_blur.enabled = true;
+    s.lens_blur.amount = 100.0;
+    let (info, req) = (SourceInfo::default(), RenderRequest::fit(240, 160));
+    let cpu = render(&src, &info, &s, &req);
+    let g = lcc_gpu::render(&src, &info, &s, &req, None).unwrap_or_else(|| panic!("gpu render ({:?})", lcc_gpu::last_fallback()));
+    assert!(cpu.warnings.iter().any(|w| w == lcc_pipeline::lens_blur::NO_MODEL_WARNING), "{:?}", cpu.warnings);
+    assert_eq!(g.warnings, cpu.warnings);
+    // and without Lens Blur there is nothing to say
+    let plain = lcc_gpu::render(&src, &info, &DevelopSettings::default(), &req, None).unwrap();
+    assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
+}
+
+/// HSL curves read their last table cell flat on the CPU (`HslK::at`: `min(x * 127, 126)`) and used to interpolate it
+/// towards the pinned end on the GPU: up to 5-10 levels in the hue sliver just below the red end when a curve point sits
+/// near 1.0. A sweep of every hue at full width shows it.
+#[test]
+fn hsl_curves_agree_across_the_whole_hue_circle() {
+    if !gpu() {
+        return;
+    }
+    let hue_sweep = Arc::new(Rgb32f::from_fn(1440, 16, |x, _| {
+        let h = x as f32 / 1440.0 * 6.0;
+        let (i, f) = (h.floor() as i32, h - h.floor());
+        let (v, s) = (0.6f32, 0.8f32);
+        let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+        let c = match i % 6 {
+            0 => [v, t, p],
+            1 => [q, v, p],
+            2 => [p, v, t],
+            3 => [p, q, v],
+            4 => [t, p, v],
+            _ => [v, p, q],
+        };
+        c.map(|u| u * u)
+    }));
+    for (name, curve) in [("sat", 0), ("hue", 1), ("lum", 2)] {
+        let mut s = DevelopSettings::default();
+        let points = vec![Point::new(0.97, 1.0)];
+        match curve {
+            0 => s.hsl_curves.sat = points,
+            1 => s.hsl_curves.hue = points,
+            _ => s.hsl_curves.lum = points,
+        }
+        check(&format!("hsl {name} curve at 0.97"), &hue_sweep, &SourceInfo::default(), &s, &RenderRequest::fit(1440, 16));
+    }
+}
+
 #[test]
 fn camera_tone_and_relative_wb() {
     if !gpu() {
@@ -348,8 +404,11 @@ fn diff(a: &Rgba8, b: &Rgba8) -> (f64, u8, f64) {
 }
 
 fn check(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> (f64, u8) {
-    let cpu = render(src, info, s, req).image;
+    let cpu_render = render(src, info, s, req);
+    let cpu = cpu_render.image;
     let gpu = lcc_gpu::render(src, info, s, req, None).unwrap_or_else(|| panic!("gpu render ({:?})", lcc_gpu::last_fallback()));
+    // (what a render says besides its picture is the CPU's too: the GPU's list was always empty)
+    assert_eq!(gpu.warnings, cpu_render.warnings, "{name}: the render's warnings");
     let (mean, max, over) = diff(&cpu, &gpu.image);
     eprintln!("{name:<28} {}x{}  mean {mean:.4}  max {max}  >1: {:.4}%", cpu.width, cpu.height, over * 100.0);
     assert!(mean < mean_lsb() && max <= max_lsb(), "{name}: mean {mean:.4} LSB, max {max} LSB");
@@ -2053,6 +2112,38 @@ fn hdr_renders_match() {
     check_hdr("hdr request, SDR edit", &src, &raw, &DevelopSettings { light: s.light, ..Default::default() }, 320, 240);
 }
 
+/// The 8-bit image that comes with a deep render (`Rendered::image`, and the histogram made of it) is the float samples
+/// rounded to 8 bits on the CPU (`DeepImage::to_rgba8`); the GPU dithered it (a Bayer offset on a quarter of a smooth
+/// gradient's pixels), using up half of `hdr_renders_match`'s mean allowance.
+#[test]
+fn the_8_bit_image_of_an_hdr_render_is_rounded_not_dithered_on_both() {
+    if !gpu() {
+        return;
+    }
+    let ramp = Arc::new(Rgb32f::from_fn(1024, 16, |x, _| [0.02 + 0.5 * x as f32 / 1024.0; 3]));
+    let mut s = DevelopSettings::default();
+    s.hdr.enabled = true;
+    let mut compared = 0;
+    for depth in [lcc_pipeline::OutputDepth::F32Hdr, lcc_pipeline::OutputDepth::U16] {
+        let req = RenderRequest { depth, ..RenderRequest::fit(1024, 16) };
+        let cpu = render(&ramp, &SourceInfo::default(), &s, &req).image;
+        let gpu = lcc_gpu::try_render(&ramp, &SourceInfo::default(), &s, &req, None);
+        if depth == lcc_pipeline::OutputDepth::U16 {
+            // (16-bit renders are the CPU's: the GPU declines them, which is no failure of this test)
+            assert!(matches!(gpu, Err(lcc_gpu::Fallback::NotTried)), "16-bit renders are not the GPU's: {:?}", gpu.map(|_| ()));
+            continue;
+        }
+        // the HDR render must come from the GPU while the device is available: a declined render would otherwise pass
+        // this test with nothing compared
+        let gpu = gpu.unwrap_or_else(|f| panic!("{depth:?}: the GPU renders HDR requests: {f:?}"));
+        compared += 1;
+        let differing = cpu.data.iter().zip(&gpu.image.data).map(|(p, q)| (0..3).filter(|&c| p[c] != q[c]).count()).sum::<usize>();
+        let share = differing as f64 / (cpu.data.len() * 3) as f64;
+        assert!(share < 0.01, "{depth:?}: {:.1}% of the 8-bit samples differ (the dither moves about a quarter of them)", share * 100.0);
+    }
+    assert!(compared >= 1, "no HDR render was compared");
+}
+
 /// HDR render time, CPU vs GPU (`cargo test -p lcc-gpu --test equivalence hdr_render_time -- --ignored --nocapture`).
 #[test]
 #[ignore = "timing, run by hand"]
@@ -2348,6 +2439,105 @@ fn lut_profiles_match() {
     let looked = DevelopSettings { profile: lcc_develop::Profile { id: "lut:gpu-test-17".into(), amount: 100.0, ..s.profile.clone() }, ..s.clone() };
     let gpu = |s: &DevelopSettings| lcc_gpu::render(&src, &raw, s, &RenderRequest::fit(320, 320), None).expect("gpu render").image;
     assert!(diff(&gpu(&s), &gpu(&looked)).1 > 10, "the LUT applies");
+}
+
+/// A brush stroke whose stamping the CPU thins (over 4e9 pixel visits: absurd or hostile, never a real stroke) renders
+/// alike on both (REVIEW2-76): the GPU's kernel runs every dab, so it leaves such a stroke to the CPU, whose thinned
+/// stamping is the reference; a stroke with flow under 100 builds its opacity from overlap, so a GPU that ran every dab
+/// would paint it heavier. The zigzag below is ~25,000 dabs of 200 px: far under the kernel's own dab limit, over the
+/// budget; rendered as a 64 x 48 window of a 640 x 480 frame so the CPU's stamping stays cheap.
+#[test]
+fn a_stroke_over_the_stamping_budget_renders_alike_on_both() {
+    if !gpu() {
+        return;
+    }
+    use lcc_pipeline::PixelWindow;
+    let src = scene(1, 640, 480);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let zigzag = |passes: usize| -> Vec<Point> {
+        (0..passes * 2).map(|i| Point::new(if i % 2 == 0 { 0.05 } else { 0.95 }, 0.2 + 0.6 * (i / 2) as f64 / passes as f64)).collect()
+    };
+    let doc = |passes: usize, flow: f64| DevelopSettings {
+        masks: vec![Mask {
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Brush {
+                    strokes: vec![BrushStroke { points: zigzag(passes), size: 0.3, feather: 0.0, flow, density: 100.0, ..Default::default() }],
+                },
+            }],
+            adjust: lcc_develop::LocalAdjustments { exposure: 1.5, ..Default::default() },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let req = RenderRequest { window: Some(PixelWindow { x: 288, y: 216, w: 64, h: 48 }), ..RenderRequest::fit(640, 480) };
+    // the fixture is what it says: over the stamping budget, and under the kernel's dab limit
+    let plan_settings = doc(1500, 0.01);
+    let plan = lcc_pipeline::plan(&src, &info, &plan_settings, &req);
+    let MaskShape::Brush { strokes } = &plan_settings.masks[0].components[0].shape else { panic!("a brush") };
+    let bd = lcc_pipeline::masks::brush_dabs(&strokes[0], &plan.frame, plan.w, plan.h);
+    assert!(bd.dabs.len() < 65_536, "{} dabs: past what the kernel takes anyway", bd.dabs.len());
+    assert!(lcc_pipeline::masks::thins_when_stamped(&bd), "{} dabs of {} px: over the budget", bd.dabs.len(), bd.r);
+    check("brush over the stamping budget", &src, &info, &plan_settings, &req);
+}
+
+/// A LUT whose input domain is as narrow as a file may have (the floor), and one just above it, renders alike on both:
+/// the pixels below the domain take the table's first entry, the ones above it its last, and the kernel resolves the span
+/// with the pipeline's own constant (REVIEW2-45).
+#[test]
+fn lut_profiles_with_a_domain_at_the_floor_match() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 640, 480);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let floor = lcc_pipeline::lut::MIN_DOMAIN_SPAN;
+    for (id, lo, width) in
+        [("lut:gpu-test-floor", 0.0, floor), ("lut:gpu-test-above-floor", 0.0, floor * 2.0), ("lut:gpu-test-mid-narrow", 0.5, floor * 3.0)]
+    {
+        let mut lut = look_lut(5, 1.0);
+        lut.domain_min = [lo; 3];
+        lut.domain_max = [lo + width; 3];
+        lcc_pipeline::lut::register(id, lut);
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.profile.amount = 100.0;
+        check(&format!("{id} {lo} +{width:e}"), &src, &raw, &s, &RenderRequest::fit(480, 480));
+    }
+}
+
+/// A document over the mask cap renders alike on both: the first `cap` masks (of the WHOLE frame) are applied and the
+/// rest are not (REVIEW2-12 / T3-07). A 64 x 48 window of a 20,000 x 20,000 frame has the cap's floor of 16 masks; the
+/// document has 20 whole-frame masks of +0.1 EV, so a renderer that counted the cap on the window's own size (the GPU
+/// once did) would apply four more and come out visibly lighter than the CPU.
+#[test]
+fn a_document_over_the_mask_cap_renders_alike_on_both() {
+    if !gpu() {
+        return;
+    }
+    use lcc_pipeline::PixelWindow;
+    let src = scene(1, 640, 480);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let whole = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false };
+    let mask = |id: u32| Mask {
+        id,
+        components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape: whole.clone() }],
+        adjust: lcc_develop::LocalAdjustments { exposure: 0.1, ..Default::default() },
+        ..Default::default()
+    };
+    let cap = lcc_pipeline::masks::max_masks(20_000, 20_000);
+    assert_eq!(cap, 16, "the floor: the test's 20 masks are over it");
+    let doc = |n: u32| DevelopSettings { masks: (1..=n).map(mask).collect(), ..Default::default() };
+    let req = RenderRequest { window: Some(PixelWindow { x: 9_968, y: 9_976, w: 64, h: 48 }), ..RenderRequest::fit(20_000, 20_000) };
+    check("20 masks over the cap", &src, &info, &doc(20), &req);
+    // the cap bites: the 16 kept masks alone make the same picture, and fewer would not
+    let on_gpu = |s: &DevelopSettings| lcc_gpu::render(&src, &info, s, &req, None).expect("gpu render").image;
+    let (over, kept, fewer) = (on_gpu(&doc(20)), on_gpu(&doc(16)), on_gpu(&doc(12)));
+    assert!(diff(&over, &kept).1 <= max_lsb(), "the masks past the cap add nothing on the GPU");
+    assert!(diff(&kept, &fewer).1 > 10, "the masks within the cap do add up (the test would otherwise prove nothing)");
 }
 
 /// Refine Edges (the cross guided filter, blended by √refine) and Feather (a Gaussian of the

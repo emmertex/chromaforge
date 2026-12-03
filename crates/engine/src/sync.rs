@@ -181,6 +181,10 @@ pub struct SyncReport {
     pub read: usize,
     /// (path or photo, why) for what couldn't be done.
     pub failed: Vec<(String, String)>,
+    /// (path, what) for a sidecar that was read but not whole: the parts of its saved develop settings that could not be
+    /// read (the rest of it was applied).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<(String, String)>,
 }
 
 fn invalid(msg: impl Into<String>) -> EngineError {
@@ -687,6 +691,8 @@ fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarNaming, listing:
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
     let Ok(sc) = crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(p)) else { return false };
+    // (no word about an unreadable settings block here: this only asks whether the file changed, on every check of the
+    // folder; the read that applies it, `read_sidecar`, says it)
     let sc = sc.with_file_orientation(path).resolve_label(labels);
     let mut q = p.clone();
     crate::sidecar::merge_into(&mut q, &sc, "");
@@ -903,7 +909,13 @@ fn read_sidecar(path: &str, naming: SidecarNaming, target: crate::crs::Target) -
         return Err(format!("{}: too large for an XMP sidecar", file.display()));
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    crate::sidecar::parse_sidecar(&text, target).map(|sc| sc.with_file_orientation(path)).map_err(|e| format!("{}: {e}", file.display()))
+    crate::sidecar::parse_sidecar(&text, target)
+        .map(|sc| {
+            let mut sc = sc.with_file_orientation(path);
+            sc.warn_settings(&format!("sync {}", file.display()));
+            sc
+        })
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 impl SyncCommit {
@@ -973,10 +985,13 @@ impl SyncCommit {
                 let mut ops = Vec::new();
                 let mut fields = Vec::new();
                 for (id, path, sc) in read {
-                    if let Ok(sc) = &sc
-                        && !sc.plugin_fields.is_empty()
-                    {
-                        fields.push((id, sc.plugin_fields.clone()));
+                    if let Ok(sc) = &sc {
+                        if !sc.plugin_fields.is_empty() {
+                            fields.push((id, sc.plugin_fields.clone()));
+                        }
+                        if let Some(why) = sc.settings_problem(&path) {
+                            report.warnings.push((path.clone(), why));
+                        }
                     }
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
                         Ok(op) => ops.push(op),

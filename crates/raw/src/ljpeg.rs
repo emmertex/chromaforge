@@ -29,6 +29,14 @@ fn err(s: &str) -> RawError {
     RawError::Corrupt(format!("lossless JPEG: {s}"))
 }
 
+/// The one bound of the three readers on the samples a frame claims against the entropy data it comes with (EOI
+/// included): a coded sample takes at least a bit, with 64 bytes (512 samples) of slack for tiny frames, so more than
+/// `8 * entropy + 512` claimed samples cannot be in `entropy`. The same [`crate::implausible_for_bytes`] form every
+/// other codec states its bound in (saturating: no length can wrap it).
+fn check_entropy_holds(total: usize, entropy: &[u8]) -> Result<(), RawError> {
+    crate::check_samples_fit_bytes(total as u64, entropy.len() as u64, 8, 512, || err("entropy data too short for frame"))
+}
+
 /// Huffman decoding table (T.81 Annex C "BITS"/"HUFFVAL").
 #[derive(Clone, Debug)]
 pub struct Huffman {
@@ -294,6 +302,9 @@ fn parse_header(d: &[u8]) -> Result<Header, RawError> {
                 if seg.len() < 6 {
                     return Err(err("short SOF3"));
                 }
+                // a later SOF3 replaces the frame header; its components must not pile onto the first one's
+                h.comps.clear();
+                h.sampling.clear();
                 h.precision = seg[0];
                 h.height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
                 h.width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
@@ -487,9 +498,7 @@ fn hasselblad_frame(d: &[u8], h: &Header, max_samples: usize) -> Result<Frame, R
         return Err(RawError::Limit("lossless JPEG frame larger than expected"));
     }
     let entropy = &d[h.scan_start..];
-    if (entropy.len() as u64 + 64) * 8 < total as u64 {
-        return Err(err("entropy data too short for frame"));
-    }
+    check_entropy_holds(total, entropy)?;
     let table =
         h.table_for.first().and_then(|&t| h.tables.get(t)).and_then(Option::as_ref).ok_or_else(|| err("scan uses an undefined Huffman table"))?;
     let mut out = vec![0u16; total];
@@ -582,9 +591,7 @@ pub(crate) fn decode_subsampled(d: &[u8], max_samples: usize, prediction: Predic
         return Err(RawError::Limit("lossless JPEG frame larger than expected"));
     }
     let entropy = &d[h.scan_start..];
-    if (entropy.len() as u64 + 64) * 8 < total as u64 {
-        return Err(err("entropy data too short for frame"));
-    }
+    check_entropy_holds(total, entropy)?;
     let tables: Vec<&Huffman> = h
         .table_for
         .iter()
@@ -659,9 +666,7 @@ pub fn decode(d: &[u8], max_samples: usize) -> Result<Frame, RawError> {
     }
     // The entropy data must hold at least ~1 bit per sample; reject absurd headers early.
     let entropy = &d[h.scan_start..];
-    if (entropy.len() as u64 + 64) * 8 < total as u64 {
-        return Err(err("entropy data too short for frame"));
-    }
+    check_entropy_holds(total, entropy)?;
     let tables: Vec<&Huffman> = h
         .table_for
         .iter()
@@ -754,6 +759,10 @@ impl Scan<'_> {
                         }
                     };
                     let ssss = tables[c].decode(br)?;
+                    // (T.81 lossless categories are 0..=16: `diff_value` would read 16 bits for a table symbol of 17..=255)
+                    if ssss > 16 {
+                        return Err(err("invalid difference category"));
+                    }
                     let diff = diff_value(br, ssss);
                     cur[i] = ((p + diff) & mask) as u16;
                 }
@@ -1096,6 +1105,66 @@ pub(crate) mod tests {
         bw.out
     }
 
+    /// A Huffman table symbol over 16 is no lossless difference category: it is an error on the interleaved path as
+    /// on the subsampled one (it read 16 bits and returned a wrong sample).
+    #[test]
+    fn a_difference_category_over_16_is_an_error() {
+        let mut enc = fixture_subsampled(4, 4, 0x11, &[-31768; 48]);
+        assert!(decode(&enc, 48).is_ok(), "the unpatched frame decodes");
+        // DHT: marker (2), length (2), class/id (1), 16 counts, then the symbols; a difference of -31768 is category 15,
+        // the 16th symbol
+        let dht = enc.windows(2).position(|w| w == [0xff, 0xc4]).unwrap();
+        let at = dht + 2 + 2 + 1 + 16 + 15;
+        assert_eq!(enc[at], 15);
+        enc[at] = 0x20;
+        let e = decode(&enc, 48).unwrap_err();
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("difference category")), "{e:?}");
+    }
+
+    /// Offset of the `index`th symbol of the first DHT of a [`fixture_subsampled`] stream (marker 2, length 2, class/id 1,
+    /// counts 16).
+    fn fixture_symbol_at(enc: &[u8], index: usize) -> usize {
+        enc.windows(2).position(|w| w == [0xff, 0xc4]).unwrap() + 2 + 2 + 1 + 16 + index
+    }
+
+    /// The edge of the valid categories: 16 (a difference of 32768, no extra bits) decodes on the interleaved and the
+    /// subsampled path; the table symbol 17 is the first one refused on both. The table's symbol 16 is the 17th.
+    #[test]
+    fn category_16_is_a_difference_and_17_is_the_first_error() {
+        // interleaved (Scan::decode): 48 differences of 32768 are category 16; the first sample is 32768 + 32768 mod 2^16
+        let ok = fixture_subsampled(4, 4, 0x11, &[32768; 48]);
+        let frame = decode(&ok, 48).unwrap();
+        assert_eq!((frame.data[0], frame.data[3]), (0, 32768), "category 16 adds 32768 and reads no extra bits");
+        let mut over = ok.clone();
+        let at = fixture_symbol_at(&over, 16);
+        assert_eq!(over[at], 16);
+        over[at] = 17;
+        let e = decode(&over, 48).unwrap_err();
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("difference category")), "17: {e:?}");
+        // subsampled (decode_subsampled): the same two streams in 4:2:0 (a 2 x 2 grid of MCUs of six differences)
+        let ok = fixture_subsampled(4, 4, 0x22, &[32768; 24]);
+        assert!(decode_subsampled(&ok, 24, Prediction::Geometric).is_ok(), "category 16 decodes");
+        let mut over = ok.clone();
+        let at = fixture_symbol_at(&over, 16);
+        over[at] = 17;
+        let Err(e) = decode_subsampled(&over, 24, Prediction::Geometric) else { panic!("17 decoded") };
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("difference category")), "17: {e:?}");
+    }
+
+    /// A second SOF3 replaces the first frame header: its components are not added to the first one's (the frame
+    /// came back with more than the four components the module allows).
+    #[test]
+    fn a_second_frame_header_replaces_the_first() {
+        let enc = fixture_subsampled(4, 4, 0x11, &[1; 48]);
+        let sof = enc.windows(2).position(|w| w == [0xff, 0xc3]).unwrap();
+        let dht = enc.windows(2).position(|w| w == [0xff, 0xc4]).unwrap();
+        let mut twice = enc[..dht].to_vec();
+        twice.extend_from_slice(&enc[sof..dht]);
+        twice.extend_from_slice(&enc[dht..]);
+        assert_eq!(frame_info(&twice).ok(), frame_info(&enc).ok());
+        assert!(frame_info(&twice).is_ok());
+    }
+
     #[test]
     fn horizontal_only_subsampling_preserves_rows_and_chroma() {
         // Independent 4×2, 16-bit 4:2:2 stream: two luma samples, Cb, Cr per MCU.
@@ -1229,6 +1298,57 @@ pub(crate) mod tests {
         let data = vec![1234u16; 16 * 4];
         let enc = encode(&data, 16, 4, 1, 14, 1, 0);
         assert_eq!(decode(&enc, usize::MAX).unwrap().data, data);
+    }
+
+    /// `enc` with its frame header claiming `width` x `height` and its entropy data replaced by `entropy_len` bytes
+    /// (the last two the EOI, so the reader sees exactly `entropy_len`): the same stream shape at any claimed size.
+    fn claiming(enc: &[u8], width: usize, height: usize, entropy_len: usize) -> Vec<u8> {
+        let scan = parse_header(enc).unwrap().scan_start;
+        let mut out = enc[..scan].to_vec();
+        // SOF3 is the first segment after SOI: precision at 6, then height and width, each a big-endian u16
+        out[7..9].copy_from_slice(&(height as u16).to_be_bytes());
+        out[9..11].copy_from_slice(&(width as u16).to_be_bytes());
+        out.extend(std::iter::repeat_n(0u8, entropy_len - 2));
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    }
+
+    fn too_short(r: &Result<impl Sized, RawError>) -> bool {
+        matches!(r, Err(RawError::Corrupt(m)) if m.contains("entropy data too short for frame"))
+    }
+
+    /// The claimed-samples-against-bytes bound of the three readers is `total > 8 * entropy + 512` (entropy counted with
+    /// its EOI), exactly: a frame at the bound is read (it may fail later, never with this refusal), one sample (or the
+    /// least step the reader's geometry allows) over is refused, in the Hasselblad, the 4:2:2 subsampled and the general
+    /// reader alike, and a claim of the whole u16 x u16 is refused for any short stream.
+    #[test]
+    fn the_entropy_a_frame_may_claim_is_eight_samples_a_byte_and_512() {
+        let general = encode(&noise(4, 12, 1), 2, 2, 1, 12, 1, 0);
+        let hassel = hasselblad_stream(4, 2, &HAND_COUNTS, &HAND_VALUES, &HAND_WORDS);
+        let sub = fixture_subsampled(2, 2, 0x21, &[1; 8]);
+        for len in [2usize, 3, 20, 63] {
+            let bound = 8 * len + 512;
+            // general reader, one component: any width x height, so the bound itself and one over
+            for (total, refused) in [(bound - 1, false), (bound, false), (bound + 1, true)] {
+                let r = decode(&claiming(&general, total, 1, len), usize::MAX);
+                assert_eq!(too_short(&r), refused, "general, {len} bytes, {total} samples: {r:?}");
+            }
+            // Hasselblad: an even width, so an even total: the bound, and two over
+            for (total, refused) in [(bound - 2, false), (bound, false), (bound + 2, true)] {
+                let r = decode_hasselblad(&claiming(&hassel, total, 1, len), usize::MAX);
+                assert_eq!(too_short(&r), refused, "hasselblad, {len} bytes, {total} samples: {r:?}");
+            }
+            // 4:2:2 at width 2: the claim is 4 samples a row, 255 rows at most: the bound is reachable up to 63 bytes
+            let rows = bound / 4;
+            assert_eq!(rows * 4, bound);
+            for (h, refused) in [(rows - 1, false), (rows, false), (rows + 1, true)] {
+                let r = decode_subsampled(&claiming(&sub, 2, h, len), usize::MAX, Prediction::Geometric).map(|_| ());
+                assert_eq!(too_short(&r), refused, "4:2:2, {len} bytes, {} samples: {r:?}", h * 4);
+            }
+        }
+        // the whole u16 x u16 against a stream of a hundred bytes
+        let r = decode(&claiming(&general, 65535, 65535, 100), usize::MAX);
+        assert!(too_short(&r), "{r:?}");
     }
 
     #[test]

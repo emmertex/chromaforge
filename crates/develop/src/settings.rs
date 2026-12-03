@@ -6,6 +6,8 @@
 use lcc_geom::{CropGeometry, Homography, Orientation, Point};
 use serde::{Deserialize, Serialize};
 
+use crate::clamp_finite;
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 // Most items each list of the settings holds (issue #2121). Every one costs per-pixel work or a
@@ -1051,6 +1053,35 @@ impl Default for PointColor {
 }
 
 impl PointColor {
+    /// Every number held to the range the colour tools use it in (what [`DevelopSettings`]'s range check keeps for settings
+    /// that arrive as JSON): a number that is not finite is the default's. The sample's lightness is 0..1, its chroma
+    /// 0..1 (OkLCh reaches about 0.37), its hue wraps; the shifts and the variance are -100..100, the uniformities and
+    /// ranges 0..100.
+    #[must_use]
+    pub fn clamped(mut self) -> PointColor {
+        let d = PointColor::default();
+        self.lum = clamp_finite(self.lum, 0.0, 1.0, d.lum);
+        self.chroma = clamp_finite(self.chroma, 0.0, 1.0, d.chroma);
+        // (a hue in range is kept as it is, 360 and negatives included: only a stray value is wrapped)
+        self.hue = if !self.hue.is_finite() {
+            d.hue
+        } else if (-360.0..=720.0).contains(&self.hue) {
+            self.hue
+        } else {
+            self.hue.rem_euclid(360.0)
+        };
+        // (the shifts, variance, uniformities and ranges are the Point Color sliders: held to the very specs the sliders
+        // use, `controls::INDEXED`, a value that is not a number to the slider's default)
+        for spec in crate::controls::INDEXED {
+            if let Some(field) = spec.id.strip_prefix("pointColor.")
+                && let Some(v) = crate::controls::point_color_field(&mut self, field)
+            {
+                *v = spec.clamp(*v);
+            }
+        }
+        self
+    }
+
     /// True when the sample changes nothing.
     pub fn is_neutral(&self) -> bool {
         self.hue_shift == 0.0
@@ -2006,6 +2037,55 @@ local_wire!(
 );
 
 impl LocalAdjustments {
+    /// Every slider held to its range (not finite: 0): what `mask.adjust` keeps and what settings arriving as JSON
+    /// (a sidecar, a preset, `develop.merge`) get, so a stored `exposure` of 1e30 cannot reach `exp2` as infinity and
+    /// turn the pixels it touches to NaN.
+    pub fn clamped(mut self) -> LocalAdjustments {
+        let a = &mut self;
+        let c = |v: &mut f64, lo: f64, hi: f64| *v = clamp_finite(*v, lo, hi, 0.0);
+        c(&mut a.exposure, -4.0, 4.0);
+        for v in [
+            &mut a.temp,
+            &mut a.tint,
+            &mut a.contrast,
+            &mut a.highlights,
+            &mut a.shadows,
+            &mut a.whites,
+            &mut a.blacks,
+            &mut a.texture,
+            &mut a.clarity,
+            &mut a.dehaze,
+            &mut a.saturation,
+            &mut a.sharpness,
+            &mut a.noise,
+            &mut a.moire,
+            &mut a.defringe,
+        ] {
+            c(v, -100.0, 100.0);
+        }
+        c(&mut a.lens_blur, 0.0, 100.0);
+        c(&mut a.lens_blur_boost, 0.0, 100.0);
+        c(&mut a.hue, -LOCAL_HUE_MAX, LOCAL_HUE_MAX);
+        c(&mut a.color_hue, 0.0, 360.0);
+        c(&mut a.color_sat, 0.0, 100.0);
+        for v in [&mut a.grade_shadows_hue, &mut a.grade_midtones_hue, &mut a.grade_highlights_hue, &mut a.grade_global_hue] {
+            c(v, 0.0, 360.0);
+        }
+        for v in [&mut a.grade_shadows_sat, &mut a.grade_midtones_sat, &mut a.grade_highlights_sat, &mut a.grade_global_sat] {
+            c(v, 0.0, 100.0);
+        }
+        for v in [&mut a.grade_shadows_lum, &mut a.grade_midtones_lum, &mut a.grade_highlights_lum, &mut a.grade_global_lum] {
+            c(v, -100.0, 100.0);
+        }
+        c(&mut a.recolor, 0.0, 100.0);
+        c(&mut a.recolor_range, -100.0, 100.0);
+        for v in [&mut a.recolor_r, &mut a.recolor_g, &mut a.recolor_b, &mut a.recolor_from_r, &mut a.recolor_from_g, &mut a.recolor_from_b] {
+            c(v, 0.0, 1.0);
+        }
+        c(&mut a.amount, 0.0, 200.0);
+        self
+    }
+
     /// The mask's colour-grading wheels (shadows, midtones, highlights, global) as [`Wheel`]s.
     pub fn grading_wheels(&self) -> [Wheel; 4] {
         let w = |hue: f64, sat: f64, lum: f64| Wheel { hue, sat, lum };
@@ -2123,6 +2203,20 @@ fn is_legacy_brush(m: &u8) -> bool {
 }
 
 impl BrushStroke {
+    /// Feather, flow and density held to 0..100 (not finite: the default's), and a finite size to 0..2 (a radius of two
+    /// long edges covers any frame, so nothing a stroke could mean is lost). A size that is not a number is left as
+    /// it is: the renderer skips such a stroke rather than paint it at a made-up size.
+    pub fn keep_in_range(&mut self) {
+        let d = BrushStroke::default();
+        let c = |v: f64, or: f64| clamp_finite(v, 0.0, 100.0, or);
+        self.feather = c(self.feather, d.feather);
+        self.flow = c(self.flow, d.flow);
+        self.density = c(self.density, d.density);
+        if self.size.is_finite() {
+            self.size = self.size.clamp(0.0, 2.0);
+        }
+    }
+
     /// Whether the stroke follows Lightroom Classic's brush model (any model past the legacy one).
     pub fn is_lrc(&self) -> bool {
         self.model != BRUSH_MODEL_LEGACY
@@ -2283,6 +2377,77 @@ pub enum MaskShape {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seg: Option<crate::SegMask>,
     },
+}
+
+/// How far from the photo a mask's gradient points may lie (normalized coordinates: 0..1 is the photo): a gradient
+/// anchored sixteen photo-lengths away still means what it says on any frame, and a larger number only makes the
+/// per-pixel arithmetic overflow ([`MaskShape::keep_in_range`]).
+pub const MASK_POINT_LIMIT: f64 = 16.0;
+/// The largest radius of a radial gradient (a fraction of the long edge): from any point within [`MASK_POINT_LIMIT`] a
+/// circle this wide covers every frame.
+pub const MASK_RADIUS_LIMIT: f64 = 64.0;
+/// The largest value of a colour-range sample's OkLab components (either sign): HDR lightness reaches about 4.
+pub const MASK_SAMPLE_LIMIT: f64 = 4.0;
+
+impl MaskShape {
+    /// The shape's numbers held to the ranges the renderer uses them in, so a hand-written value (`lo: 1e300`) cannot
+    /// reach per-pixel arithmetic as infinity and turn the mask's alpha to NaN: gradient points within
+    /// [`MASK_POINT_LIMIT`] of the photo, radii `0..=`[`MASK_RADIUS_LIMIT`], the rotation within a turn (the same
+    /// orientation), Feather 0..100, a luminance or depth bound 0..1 with a falloff 0..1, a colour range's Refine
+    /// 0..100 and its samples within [`MASK_SAMPLE_LIMIT`]; a brush stroke's own values ([`BrushStroke::keep_in_range`]).
+    /// A number that is not finite is the neutral one (a bound 0, or 1 for an upper bound; the falloff 0.1 of the
+    /// Smoothness slider's default).
+    pub fn keep_in_range(&mut self) {
+        let point = |p: &mut Point| {
+            p.x = clamp_finite(p.x, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, 0.0);
+            p.y = clamp_finite(p.y, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, 0.0);
+        };
+        match self {
+            MaskShape::Brush { strokes } => strokes.iter_mut().for_each(BrushStroke::keep_in_range),
+            MaskShape::Linear { start, end } => {
+                point(start);
+                point(end);
+            }
+            MaskShape::Radial { center, rx, ry, angle, feather, .. } => {
+                point(center);
+                for r in [rx, ry] {
+                    *r = clamp_finite(*r, 0.0, MASK_RADIUS_LIMIT, 0.0);
+                }
+                *angle = if angle.is_finite() { *angle % 360.0 } else { 0.0 };
+                *feather = clamp_finite(*feather, 0.0, 100.0, 0.0);
+            }
+            MaskShape::ColorRange { samples, refine, areas } => {
+                *refine = clamp_finite(*refine, 0.0, 100.0, 0.0);
+                for v in samples.iter_mut().flatten() {
+                    *v = clamp_finite(*v, -MASK_SAMPLE_LIMIT, MASK_SAMPLE_LIMIT, 0.0);
+                }
+                // (-1 is "no pin": the place of a sample picked before pins existed)
+                for v in areas.iter_mut().flatten() {
+                    *v = clamp_finite(*v, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, -1.0);
+                }
+            }
+            MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
+                *lo = clamp_finite(*lo, 0.0, 1.0, 0.0);
+                *hi = clamp_finite(*hi, 0.0, 1.0, 1.0);
+                for f in [lo_feather, hi_feather] {
+                    *f = clamp_finite(*f, 0.0, 1.0, 0.1);
+                }
+            }
+            MaskShape::DepthRange { lo, hi, feather } => {
+                *lo = clamp_finite(*lo, 0.0, 1.0, 0.0);
+                *hi = clamp_finite(*hi, 0.0, 1.0, 1.0);
+                *feather = clamp_finite(*feather, 0.0, 1.0, 0.1);
+            }
+            MaskShape::Subject
+            | MaskShape::Sky
+            | MaskShape::Background
+            | MaskShape::Object { .. }
+            | MaskShape::Prompt { .. }
+            | MaskShape::People { .. }
+            | MaskShape::Landscape { .. }
+            | MaskShape::Concept { .. } => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
