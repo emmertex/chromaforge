@@ -232,7 +232,9 @@ fn image_size(config: &Cr3Compression) -> Result<usize> {
 fn plausible(count: usize, sample: &[u8], config: &Cr3Compression) -> Result<()> {
     let coded = sample.len().saturating_sub(config.header_size as usize);
     crate::check_samples_fit_bytes(count as u64, coded as u64, MAX_SAMPLES_PER_CODED_BYTE as u64, FREE_SAMPLES as u64, || {
-        corrupt("the coded data is too short for the image size")
+        corrupt(&format!(
+            "the coded data is too short for the image size (over {MAX_SAMPLES_PER_CODED_BYTE} samples a coded byte, beyond {FREE_SAMPLES}, is taken for a damaged file; a perfectly uniform frame is refused too)"
+        ))
     })
 }
 
@@ -1696,6 +1698,9 @@ mod tests {
         (config.width, config.height, config.tile_width, config.tile_height) = (14142, 14142, 14142, 14142);
         assert!(too_short(decode(&sample, &config)));
         assert!(too_short(validate(&sample, &config)));
+        // and the message says what rule refused it, so a flat frame is not read as a truncation
+        let e = decode(&sample, &config).unwrap_err().to_string();
+        assert!(e.contains("over 4096 samples a coded byte, beyond 65536") && e.contains("uniform frame"), "{e}");
         // the same with three wavelet levels (their empty bands cost about 3 GB)
         config.levels = 3;
         assert!(too_short(decode(&sample, &config)));
