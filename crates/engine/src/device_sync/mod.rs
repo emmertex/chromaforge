@@ -1151,6 +1151,10 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
                 if have >= lib.replica.depth_wanted(&key) {
                     lib.wanting.remove(&key);
                 }
+                // a grid cell that failed while the preview (or the original) was not there asks again
+                if let Some(id) = lib.keys.get(&key) {
+                    s.media.note_arrived(*id);
+                }
                 touched(lib);
             }
         }

@@ -1364,6 +1364,13 @@ fn retry_found_original(app: &mut LccApp, id: PhotoId) {
     if !kept && app.renderer.thumb_failure(id).is_none() {
         return;
     }
+    // a file of it came from another device since (peer sync): the failure was from before it
+    if !kept {
+        app.renderer.retry_arrived(id, app.session.media.arrival(id));
+        if app.renderer.thumb_failure(id).is_none() {
+            return;
+        }
+    }
     let Some(lcc_catalog::Source::File { path }) = app.session.catalog.photo(id).map(|p| &p.source) else { return };
     let availability = &app.session.media.availability;
     match availability.exists(path) {

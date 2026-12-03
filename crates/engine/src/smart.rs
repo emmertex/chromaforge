@@ -52,6 +52,20 @@ pub fn existing_file_path(dir: &Path, sharded: PathBuf) -> PathBuf {
     if legacy.exists() { legacy } else { sharded }
 }
 
+/// A proxy path as [`sharded_file_path`] gives it, or the flat one of an older release beside it when only that
+/// exists. For the render worker, which may touch the file system (the UI thread only has cached answers).
+pub fn resolve(path: &Path) -> PathBuf {
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    let flat = path.file_name().zip(path.parent()).and_then(|(name, shard)| {
+        let dir = shard.parent()?;
+        let is_shard = shard.file_name().and_then(|s| s.to_str()).zip(name.to_str()).is_some_and(|(s, n)| s.len() == 2 && n.starts_with(s));
+        is_shard.then(|| dir.join(name))
+    });
+    flat.filter(|f| f.exists()).unwrap_or_else(|| path.to_path_buf())
+}
+
 /// The most header [`is_valid`] reads (the JSON line before the JPEG).
 const HEADER_MAX: u64 = 4096;
 
