@@ -370,6 +370,23 @@ fn a_spot_with_its_source_outside_the_window_matches_the_whole_render() {
     }
 }
 
+// Given a Remove spot with no source (rebuilt from its surroundings), the window shows the whole render's fill:
+// a window used to give it a picked source, turning the fill into a heal that the whole render and an export never show
+#[test]
+fn a_remove_spot_without_a_source_is_filled_in_the_window_as_in_the_whole_render() {
+    use lcc_develop::SpotMode;
+    let s = with_spot(SpotMode::Remove, (0.40, 0.5), None);
+    let win = PixelWindow { x: 250, y: 200, w: 260, h: 200 };
+    let (f, w) = (full(&s), window(&s, win));
+    let (max, mean) = compare_inset(&f, &w, win, 0);
+    // (the fill reads the same surroundings in both, so it agrees as closely as a clone's does)
+    assert!(max <= 8 && mean <= 0.5, "remove without a source: max {max}, mean {mean:.3}");
+    // and the fill differs from the heal a picked source would make, so the test can tell them apart
+    let healed = window(&with_spot(SpotMode::Heal, (0.40, 0.5), None), win);
+    let (hmax, _) = compare_inset(&f, &healed, win, 0);
+    assert!(hmax > max, "a heal (max {hmax}) must be further from the fill than the window's render (max {max})");
+}
+
 // Given a spot just outside the window whose feathered edge reaches in, the window shows it
 #[test]
 fn a_spot_overlapping_the_window_edge_matches_the_whole_render() {

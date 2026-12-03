@@ -717,9 +717,15 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     visualize::adjust_settings(req.overlay, &mut settings);
     // a window must not choose a spot's source from the pixels it happens to hold: fix them
     // from a fixed-size render of the whole frame first
-    if req.window.is_some() && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
-        let picked: Vec<Option<lcc_geom::Point>> =
-            settings.spots.iter().map(|sp| sp.source_offset.or_else(|| spots::pick_source(aux(), info, &settings, sp, None))).collect();
+    // (a Remove spot without a source is rebuilt from its surroundings, not copied from a source: giving it one here
+    // turned it into a Heal in the window while the whole render, and the export, kept the fill)
+    let wants_source = |sp: &lcc_develop::Spot| sp.source_offset.is_none() && !spots::synthesises(sp);
+    if req.window.is_some() && settings.spots.iter().any(wants_source) {
+        let picked: Vec<Option<lcc_geom::Point>> = settings
+            .spots
+            .iter()
+            .map(|sp| sp.source_offset.or_else(|| wants_source(sp).then(|| spots::pick_source(aux(), info, &settings, sp, None)).flatten()))
+            .collect();
         for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {
             sp.source_offset = o;
         }
