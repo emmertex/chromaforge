@@ -519,6 +519,33 @@ fn poll_panic(payload: &(dyn std::any::Any + Send)) -> PollFailure {
     PollFailure::Lost(text)
 }
 
+/// The check every module that waits on its own device runs on its wait path (denoise, BM3D, faces, CLIP), with the
+/// module's own job: `job` is a small real job of the module (it must work on a healthy device), `in_service` says
+/// whether the module's device is still in use. A timeout and any other poll error fail that job and leave the device in
+/// service; a poll that panics fails it and retires the device (once, recorded: the retirement is not carried out, so a
+/// test does not switch the card off for the tests beside it); and the module works again afterwards.
+#[cfg(test)]
+pub(crate) fn check_the_wait_of_a_module(module: &str, in_service: impl Fn() -> bool, job: impl Fn() -> Result<(), String>) {
+    assert!(in_service(), "{module}: in service to begin with");
+    assert_eq!(job(), Ok(()), "{module}: the job works on a healthy device");
+    let log = record_retirements();
+    for (how, retires) in [
+        (SimulatedPoll::Timeout, false),
+        (SimulatedPoll::Other, false),
+        (SimulatedPoll::Panic("an assertion that names no loss"), true),
+        (SimulatedPoll::Panic(LOST_POLL_PANIC), true),
+    ] {
+        let sim = simulate_poll(how);
+        let r = job();
+        drop(sim);
+        assert!(r.is_err(), "{module}, {how:?}: the job whose wait failed fails");
+        let retired = log.take();
+        assert_eq!(retired.len(), usize::from(retires), "{module}, {how:?}: retired {retired:?}");
+        assert!(in_service(), "{module}, {how:?}: the device is still in service (the retirement is only recorded)");
+    }
+    assert_eq!(job(), Ok(()), "{module}: the job works again once the waits do");
+}
+
 /// What a failed wait of a module's own device (the denoisers', the face models', CLIP's) means for the job and the
 /// device. Only a lost device ([`PollFailure::Lost`]) is retired, through `retire` (with the reason); a timeout is a busy
 /// GPU and any other poll error leaves the device usable: either fails this job (the `Err`, for the CPU to redo) only.

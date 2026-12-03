@@ -1258,6 +1258,22 @@ mod tests {
         }
     }
 
+    /// The wait of a CLIP batch: a timeout or another poll error fails the batch and leaves the device in service, a poll
+    /// that panics fails it and retires the device (REVIEW2-190).
+    #[test]
+    fn a_batch_whose_wait_failed_retires_the_device_only_when_it_is_lost() {
+        if let Err(e) = adapter() {
+            lcc_testkit::skip!(Gpu, "no GPU for the CLIP kernels: {e}");
+            return;
+        }
+        let spec = TowerSpec { hidden: 24, intermediate: 40, heads: 3, causal: false, eps: 1e-5 };
+        let owned = make_owned_blocks(1, spec.hidden, spec.intermediate);
+        let blocks = as_block_refs(&owned);
+        let t = tower(spec, &blocks).unwrap();
+        let x = values(2 * 5 * spec.hidden, 0.5);
+        crate::ctx::check_the_wait_of_a_module("clip", || dev_broken_reason(&t.dev).is_none(), || t.run(&x, 2, 5).map(|_| ()));
+    }
+
     #[test]
     fn clip_vision_tower_on_gpu_matches_reference() {
         if let Err(e) = adapter() {

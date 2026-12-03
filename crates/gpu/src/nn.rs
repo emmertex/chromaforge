@@ -1251,6 +1251,21 @@ mod tests {
         assert_eq!(g.run(&x).unwrap(), reference::run(&n, 6, &x).unwrap());
     }
 
+    /// The wait of a tile: a timeout or another poll error fails the tile and leaves the card in service, a poll that
+    /// panics fails it and retires the card (REVIEW2-190).
+    #[test]
+    fn a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost() {
+        let n = net(6, 4, 1, 9);
+        let Some(g) = gpu(&n, 6) else { return };
+        let x = picture(4 * 36, 9);
+        let card = g.card();
+        crate::ctx::check_the_wait_of_a_module(
+            "denoise",
+            || broken_reason_on(card).is_none(),
+            || g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}")),
+        );
+    }
+
     #[test]
     fn the_gpu_gives_what_the_reference_gives() {
         // (tile, channels, depth): a tile that is not a multiple of the block size, odd channel counts, a deeper net

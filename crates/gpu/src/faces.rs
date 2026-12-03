@@ -1940,6 +1940,44 @@ mod tests {
         assert!(gpu.resident_bytes() > 0, "the weights stay on the device");
     }
 
+    /// The wait of a face-model job: a timeout or another poll error fails the job and leaves the device in service, a
+    /// poll that panics fails it and retires the device (REVIEW2-190).
+    #[test]
+    fn a_job_whose_wait_failed_retires_the_device_only_when_it_is_lost() {
+        let Some(gpu) = gpu() else { return };
+        let (cin, cout, h, w) = (3usize, 8usize, 9usize, 9usize);
+        let weights: Vec<f32> = (0..cout * cin * 9).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.03).collect();
+        let input: Vec<f32> = (0..cin * h * w).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07).collect();
+        let job = ConvJob {
+            layer: 90,
+            cin,
+            h,
+            w,
+            cout,
+            groups: 1,
+            kh: 3,
+            kw: 3,
+            sh: 1,
+            sw: 1,
+            pt: 1,
+            pl: 1,
+            oh: h,
+            ow: w,
+            weights: &weights,
+            bias: None,
+            input: &input,
+        };
+        crate::ctx::check_the_wait_of_a_module(
+            "faces",
+            || dev_broken_reason(gpu.dev).is_none(),
+            || match gpu.run(&job) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err("not run".into()),
+                Err(e) => Err(e),
+            },
+        );
+    }
+
     #[test]
     fn every_operator_on_the_gpu_gives_what_the_cpu_gives() {
         let Some(gpu) = gpu() else { return };
