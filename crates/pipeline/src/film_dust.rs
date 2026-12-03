@@ -893,7 +893,7 @@ pub fn mask_for(
 /// pixels of `img` (the source `src` as `frame` samples it, `img.width`×`img.height`) are filled in
 /// from their surroundings ([`inpaint`]). True when the image changed.
 pub fn stage(img: &mut Rgb32f, src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_develop::DevelopSettings, frame: &crate::geometry::Frame) -> bool {
-    if !s.film_dust.on() || info.infrared.is_none() {
+    if !active(info, s) {
         return false;
     }
     let Some(mask) = mask_for(info, src, s, frame, img.width, img.height) else { return false };
@@ -906,7 +906,7 @@ pub fn stage(img: &mut Rgb32f, src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_d
 /// footprint when the mask is resampled smaller).
 const MASKED: f32 = 0.3;
 /// Most rings of filling from the edge inwards: a mark wider than twice this (in render pixels) keeps its middle.
-const MAX_RINGS: usize = 96;
+pub(crate) const MAX_RINGS: usize = 96;
 /// Passes of smoothing over the filled pixels, each reading their 4 neighbours.
 const SMOOTH_PASSES: usize = 4;
 /// Sigma of the slight blur the borrowed grain is the image less.
@@ -914,13 +914,25 @@ const GRAIN_BLUR_SIGMA: f32 = 1.2;
 /// Where a filled pixel looks for a clean pixel to borrow its grain from, in pixels.
 const GRAIN_OFFSETS: [(i64, i64); 8] = [(11, 5), (-9, 8), (7, -12), (-12, -6), (15, -2), (-3, 14), (4, 16), (-15, 3)];
 
-/// How far (render pixels) the fill of a pixel reads around it: the rings run inward from a mark's edge ([`MAX_RINGS`] of
-/// them), then the smoothing passes, the blur the grain is cut from (three sigma) and the farthest pixel the grain is borrowed
-/// from. A windowed render holds this much more around itself, so a mark cut by the window's edge is filled from the
-/// pixels the whole render fills it from.
-pub fn reach() -> f64 {
-    let grain = GRAIN_OFFSETS.iter().map(|(x, y)| x.unsigned_abs().max(y.unsigned_abs())).max().unwrap_or(0) as f64;
-    MAX_RINGS as f64 + SMOOTH_PASSES as f64 + f64::from((3.0 * GRAIN_BLUR_SIGMA).ceil()) + grain
+/// How far (render pixels) the fill of one pixel reads around it: the rings run inward from a mark's edge ([`MAX_RINGS`] of
+/// them), then the smoothing passes, the blur the grain is cut from (three sigma) and the farthest pixel the grain is
+/// borrowed from. The sum of the very constants [`inpaint_at`] runs with, so a change to one of them changes [`reach`] too.
+pub(crate) fn fill_read_distance() -> usize {
+    let grain = GRAIN_OFFSETS.iter().map(|(x, y)| x.unsigned_abs().max(y.unsigned_abs())).max().unwrap_or(0) as usize;
+    MAX_RINGS + SMOOTH_PASSES + (3.0 * GRAIN_BLUR_SIGMA).ceil() as usize + grain
+}
+
+/// Whether film dust does anything for a render of `s` of a photo described by `info`: it is on and the photo has an
+/// infrared pass. The one predicate the stage, its cache key, the window growth and the CPU-only test all ask.
+pub fn active(info: &crate::SourceInfo, s: &lcc_develop::DevelopSettings) -> bool {
+    s.film_dust.on() && info.infrared.is_some()
+}
+
+/// How far (render pixels) film dust reads around a pixel in a render of `s`: [`fill_read_distance`] while it is
+/// [`active`], 0 otherwise (as the other stages' `reach`). A windowed render holds this much more around itself, so a mark
+/// cut by the window's edge is filled from the pixels the whole render fills it from.
+pub fn reach(s: &lcc_develop::DevelopSettings, info: &crate::SourceInfo) -> f64 {
+    if active(info, s) { fill_read_distance() as f64 } else { 0.0 }
 }
 
 /// Fills every pixel of `img` where `mask` ≥ [`MASKED`] from the pixels around it: ring by ring
@@ -1055,7 +1067,7 @@ pub fn inpaint_at(img: &mut Rgb32f, mask: &Plane, origin: (usize, usize)) -> boo
 /// Whether a render of `s` must take the CPU pipeline for film dust: the develop step is on for a
 /// photo with an infrared pass, or `overlay` shows the pass or its marks (the GPU renderer does neither).
 pub fn needs_cpu(info: &crate::SourceInfo, s: &lcc_develop::DevelopSettings, overlay: crate::Overlay) -> bool {
-    info.infrared.is_some() && (s.film_dust.on() || matches!(overlay, crate::Overlay::FilmDust | crate::Overlay::Infrared))
+    active(info, s) || (info.infrared.is_some() && matches!(overlay, crate::Overlay::FilmDust | crate::Overlay::Infrared))
 }
 
 /// The infrared pass as the render `frame` of `w`×`h` sees it, for the Infrared view.

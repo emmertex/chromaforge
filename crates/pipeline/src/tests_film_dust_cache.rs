@@ -212,10 +212,108 @@ fn a_mark_cut_by_the_windows_edge_is_filled_as_in_the_whole_render() {
     assert_eq!(grown(&SourceInfo::default(), &s), win.w, "no infrared pass");
 }
 
-/// The fill's reach follows the numbers it is made of (the rings, the smoothing, the grain's blur and its farthest source),
-/// so a change to one of them cannot leave the window growth behind.
+/// The fill of a window of the frame equals the whole frame's where the window was cut `reach` pixels wider than the part
+/// kept: the contract `film_dust::reach` is for (`grow_window` makes that cut in the pipeline), tested on the fill itself so
+/// a band of dust as wide as the rings are long can be had (the infrared pass of a real scan does not mark a band that
+/// wide, but a zoomed-in render of a mark a tenth as wide is one). Marks are `band` pixels wide and span the whole height;
+/// the source is a gradient with strong grain, and the fill borrows that grain by position. `keep` is the part the window
+/// shows, from its left edge `from` to `from + 240`.
+fn window_fill_matches_the_whole(reach: usize, half: i64, from: usize) -> bool {
+    let (w, h) = (640usize, 24usize);
+    let cx = 320i64;
+    let marked = |x: usize| (x as i64 - cx).abs() <= half;
+    let noise = |x: usize, y: usize| ((x.wrapping_mul(2654435761) ^ y.wrapping_mul(40503)) % 255) as f32 / 255.0;
+    let src = Rgb32f::from_fn(w, h, |x, y| {
+        let v = 0.15 + 0.5 * x as f32 / w as f32 + 0.3 * (noise(x, y) - 0.5);
+        if marked(x) { [0.02; 3] } else { [v; 3] }
+    });
+    let mask = Plane::from_fn(w, h, |x, _| if marked(x) { 1.0 } else { 0.0 });
+    let mut whole = src.clone();
+    assert!(crate::film_dust::inpaint_at(&mut whole, &mask, (0, 0)));
+    // the part kept, cut `reach` wider on both sides
+    let (x0, x1) = (from.saturating_sub(reach), (from + 240 + reach).min(w));
+    let mut part = Rgb32f::from_fn(x1 - x0, h, |x, y| src.data[y * w + x0 + x]);
+    let part_mask = Plane::from_fn(x1 - x0, h, |x, y| mask.data[y * w + x0 + x]);
+    assert!(crate::film_dust::inpaint_at(&mut part, &part_mask, (x0, 0)));
+    (from..(from + 240).min(w)).all(|x| {
+        (0..h).all(|y| {
+            let (a, b) = (whole.data[y * w + x], part.data[y * (x1 - x0) + x - x0]);
+            (0..3).all(|k| (a[k] - b[k]).abs() <= 1e-5)
+        })
+    })
+}
+
+/// A band of dust 193 pixels wide (the fill's rings run their whole length across it), cut by the window's edge a pixel
+/// short of its middle, on a grainy gradient: the window's first pixel is filled from known pixels as far as the rings go on its
+/// outer side, so the window holds exactly what `film_dust::reach` says, and no less: a shorter reach (30, 60, one short of
+/// the rings' length) gives other pixels.
 #[test]
-fn the_fills_reach_is_what_it_reads() {
-    let r = crate::film_dust::reach();
-    assert!((96.0 + 4.0 + 4.0 + 16.0..200.0).contains(&r), "{r}");
+fn a_window_cut_through_a_wide_band_is_filled_as_the_whole_frame_only_with_the_full_reach() {
+    let reach = crate::film_dust::fill_read_distance();
+    let rings = crate::film_dust::MAX_RINGS;
+    // the band is 96 px each side of the middle: its first known pixel on the left is 96 px from the window's first pixel,
+    // which is the farthest the rings go
+    let (half, from) = (96, 319);
+    assert!(window_fill_matches_the_whole(reach, half, from), "the window cut by the reach is the whole frame's pixels");
+    for shorter in [30, 60, rings - 1] {
+        assert!(!window_fill_matches_the_whole(shorter, half, from), "a window cut {shorter} px wider than its part is not enough");
+    }
+    // (and the same for the other windows through the band's left half: none of them needs more than the reach)
+    for from in [225, 260, 300, 318, 320] {
+        assert!(window_fill_matches_the_whole(reach, half, from), "window from {from}");
+    }
+}
+
+/// What the stage reads and what the window holds are one rule: the reach is the fill's own read distance while film dust
+/// is active (on, with an infrared pass) and nothing otherwise, and the stage, the window growth and the cache key all ask
+/// `film_dust::active`. (The distance itself is pinned by the two window tests above, which fail when it is made shorter.)
+#[test]
+fn the_reach_is_the_fills_read_distance_when_active_and_nothing_otherwise() {
+    let (_, info) = scene();
+    let (on, off) = (settings(1.0, 1.0), settings(0.0, 1.0));
+    assert!(crate::film_dust::active(&info, &on));
+    assert_eq!(crate::film_dust::reach(&on, &info), crate::film_dust::fill_read_distance() as f64);
+    assert!(!crate::film_dust::active(&info, &off));
+    assert_eq!(crate::film_dust::reach(&off, &info), 0.0, "film dust off");
+    let no_pass = SourceInfo::default();
+    assert!(!crate::film_dust::active(&no_pass, &on));
+    assert_eq!(crate::film_dust::reach(&on, &no_pass), 0.0, "no infrared pass");
+    // the CPU-only test follows the same predicate, and also asks for the overlays that show the pass
+    assert!(crate::film_dust::needs_cpu(&info, &on, crate::Overlay::None));
+    assert!(!crate::film_dust::needs_cpu(&info, &off, crate::Overlay::None));
+    assert!(crate::film_dust::needs_cpu(&info, &off, crate::Overlay::Infrared));
+    assert!(!crate::film_dust::needs_cpu(&no_pass, &on, crate::Overlay::Infrared));
+}
+
+/// Film Dust Expand at its maximum grows each mark (in pass pixels: 40 per 2400 px of the long edge) before it is filled; a
+/// window cut through the grown mark is still the whole render's pixels.
+#[test]
+fn a_mark_grown_by_the_largest_expand_cut_by_the_windows_edge_is_filled_as_in_the_whole_render() {
+    use crate::PixelWindow;
+    let (cx, cy, r2) = (150i64, 120i64, 12 * 12);
+    let patch = |x: usize, y: usize| (x as i64 - cx).pow(2) + (y as i64 - cy).pow(2) <= r2;
+    let noise = |x: usize, y: usize| ((x.wrapping_mul(2654435761) ^ y.wrapping_mul(40503)) % 255) as f32 / 255.0;
+    let src = Arc::new(Rgb32f::from_fn(W, H, |x, y| {
+        let v = 0.15 + 0.5 * x as f32 / W as f32 + 0.3 * (noise(x, y) - 0.5);
+        if patch(x, y) { [0.02; 3] } else { [v; 3] }
+    }));
+    let ir = Plane::from_fn(W, H, |x, y| if patch(x, y) { 0.05 } else { 1.0 });
+    let info = SourceInfo { infrared: Some(Arc::new(ir)), ..SourceInfo::default() };
+    let s = settings(1.0, 40.0);
+    let whole = render(&src, &info, &s, &req()).image;
+    // the mark is bigger than the speck's radius 12 (it was grown), and the window's edge goes through its middle
+    let plain = render(&src, &info, &settings(1.0, 1.0), &req()).image;
+    assert_ne!(whole.data, plain.data, "the largest expand fills more than the smallest");
+    let win = PixelWindow { x: 150, y: 60, w: 130, h: 120 };
+    let part = render(&src, &info, &s, &RenderRequest { window: Some(win), ..req() }).image;
+    let mut worst = 0u8;
+    for y in 0..win.h {
+        for x in 0..win.w {
+            let (a, b) = (whole.data[(y + win.y) * W + x + win.x], part.data[y * part.width + x]);
+            for k in 0..3 {
+                worst = worst.max(a[k].abs_diff(b[k]));
+            }
+        }
+    }
+    assert!(worst <= 1, "the window differs from the whole render by up to {worst}");
 }

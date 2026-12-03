@@ -796,7 +796,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             // and Lens Blur, which gathers from up to its largest radius away
             let work = grow_window(work, lens_blur::reach(s, px_per_long, masks::max_masks(full_w, full_h)), full_w, full_h);
             // and film dust, which fills a mark from the pixels around it, ring after ring
-            let work = if s.film_dust.on() && info.infrared.is_some() { grow_window(work, film_dust::reach(), full_w, full_h) } else { work };
+            let work = grow_window(work, film_dust::reach(s, info), full_w, full_h);
             // The joint colour NR (process V8) reads a chain of neighbours across its scales: keep
             // those reads outside the requested window too, at every depth (cut back below)
             let work = grow_window(work, joint_nr_reach(s, detail_scale), full_w, full_h);
@@ -1168,7 +1168,7 @@ thread_local! {
 
 /// What film dust removal does to a render: nothing without the pass or while off, else its settings.
 fn film_dust_key(info: &SourceInfo, s: &DevelopSettings) -> u64 {
-    match info.infrared.as_ref().filter(|_| s.film_dust.on()) {
+    match info.infrared.as_ref().filter(|_| film_dust::active(info, s)) {
         Some(ir) => hash_of((Arc::as_ptr(ir) as usize, ir.width, ir.height, s.film_dust.sensitivity.to_bits(), s.film_dust.expand.to_bits())),
         None => 0,
     }
@@ -1225,7 +1225,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     // film dust: the infrared pass's marks filled in before anything reads the pixels. The cache keeps the plain
     // resample (`raw`) under `geo` and the dusted copy under its own key.
     let raw = sampled;
-    let (sampled, dusted) = if s.film_dust.on() && info.infrared.is_some() {
+    let (sampled, dusted) = if film_dust::active(info, s) {
         let key = film_dust_key(info, s);
         let hit = cached.as_ref().and_then(|e| e.dusted.clone()).filter(|(k, _)| *k == key);
         let d = match hit {
