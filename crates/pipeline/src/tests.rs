@@ -995,6 +995,16 @@ fn the_range_pickers_refuse_hostile_places_without_panicking() {
         assert_eq!(crate::color_range_sample(&src, &info, &s, &req, Point::new(x, y)), None, "({x}, {y})");
     }
     assert!(crate::color_range_sample(&src, &info, &s, &req, Point::new(0.5, 0.5)).is_some(), "the middle of the photo is a place");
+    // a finite point can still map to infinity or NaN once scaled and turned (inf - inf): through a rotated and a
+    // straightened frame too, it is no pixel, where `NaN as i64` is 0, the top-left one
+    let mut turned = DevelopSettings::default();
+    turned.geometry.rotate = 10.0;
+    turned.geometry.vertical = 30.0;
+    for edit in [&turned, &s] {
+        for (x, y) in [(1e308, 1e308), (1e308, -1e308), (-1e308, 1e308), (1.7e308, 1.7e308), (f64::MAX, f64::MAX)] {
+            assert_eq!(crate::color_range_sample(&src, &info, edit, &req, Point::new(x, y)), None, "({x}, {y})");
+        }
+    }
     for area in [[1e30; 4], [-1e30; 4], [1e300, 1e300, 1e300, 1e300], [f64::NAN, 0.0, 0.5, 0.5], [0.0, f64::INFINITY, 0.5, 0.5]] {
         assert_eq!(crate::range_area_pixels(&src, &info, &s, &req, area), None, "{area:?}");
     }

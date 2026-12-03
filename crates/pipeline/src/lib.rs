@@ -1430,6 +1430,10 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     }
     lin_cpu(&mut img, info, &plan);
     let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
+    // (a finite point can still map to NaN or infinity: `NaN as i64` is 0, the photo's top-left pixel, not nothing)
+    if !(o.x.is_finite() && o.y.is_finite()) {
+        return None;
+    }
     let (cx, cy) = (o.x.floor() as i64, o.y.floor() as i64);
     if cx < 0 || cy < 0 || cx >= plan.w as i64 || cy >= plan.h as i64 {
         return None;
@@ -1439,7 +1443,7 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     let mut n = 0.0;
     for y in (cy - 1).max(0)..=(cy + 1).min(plan.h as i64 - 1) {
         for x in (cx - 1).max(0)..=(cx + 1).min(plan.w as i64 - 1) {
-            let c = img.data[y as usize * plan.w + x as usize].map(|v| v * gain);
+            let Some(c) = img.data.get(y as usize * plan.w + x as usize).map(|c| c.map(|v| v * gain)) else { continue };
             let lab = lcc_color::perceptual::oklab_from_2020(masks::tonemap_for_select(c));
             for k in 0..3 {
                 acc[k] += lab[k] as f64;
@@ -1447,7 +1451,8 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
             n += 1.0;
         }
     }
-    Some(acc.map(|v| v / n))
+    // (every pixel read: none missing from a short buffer; otherwise there is nothing to average)
+    (n > 0.0).then(|| acc.map(|v| v / n))
 }
 
 /// What the Colour Range and Luminance Range pickers see in `area` (normalized `[x0, y0, x1, y1]`
