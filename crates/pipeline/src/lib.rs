@@ -702,6 +702,26 @@ pub struct Plan<'a> {
     pub lens_blur: Option<Arc<lens_blur::Depth>>,
 }
 
+/// What a render of `plan` can already say it will not do, before drawing a pixel: plain-language warnings for
+/// [`Rendered::warnings`]. Both renderers report these, so a CPU and a GPU render of one edit say the same.
+pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if plan.lens_blur.as_ref().is_some_and(|d| d.source == lens_blur::DepthSource::Subject) {
+        warnings.push(lens_blur::NO_MODEL_WARNING.to_string());
+    }
+    let (full_w, full_h) = plan.full_size;
+    let dropped = masks::dropped(&plan.settings.masks, full_w, full_h);
+    if dropped > 0 {
+        let cap = masks::max_masks(full_w, full_h);
+        let was = if dropped == 1 { "was" } else { "were" };
+        warnings.push(format!(
+            "{dropped} of the {} masks {was} not applied: at this size only the first {cap} fit in memory. Export smaller, or delete masks you no longer use.",
+            cap + dropped
+        ));
+    }
+    warnings
+}
+
 /// Long edge of the small render a windowed render estimates the whole frame's airlight from.
 const AIRLIGHT_PROXY_EDGE: usize = 384;
 
@@ -1160,10 +1180,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     let plan = plan(src_img, info, s, req);
     let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, nr_key, .. } = plan;
     let s = &*plan.settings;
-    let mut warnings = Vec::new();
-    if plan.lens_blur.as_ref().is_some_and(|d| d.source == lens_blur::DepthSource::Subject) {
-        warnings.push(lens_blur::NO_MODEL_WARNING.to_string());
-    }
+    let mut warnings = plan_warnings(&plan);
 
     let shared = match (&src, cache) {
         (Src::Shared(a), Some(c)) => Some((*a, c)),
@@ -1284,7 +1301,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         Some(p) if req.quality == Quality::Draft && p.pre_nr == plan.pre_nr_key => p.for_other_nr(),
         _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
     };
-    let mut prep = local::prepare(lin.clone(), s, frame, px_per_long, req.quality, &mut planes, plan.mattes.as_ref());
+    let mut prep = local::prepare(lin.clone(), s, frame, px_per_long, req.quality, &mut planes, plan.mattes.as_ref(), plan.full_size);
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }

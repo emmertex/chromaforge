@@ -211,32 +211,71 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Most bytes of alpha planes a render keeps at once, and the fewest masks it always keeps: every evaluated mask
-/// retains a full-size `f32` plane, so a sidecar listing thousands of masks must not multiply the output size
-/// (upstream #3699). 4 GiB (44 masks of a 24 MP render, over any real edit; it was 8 GiB, more than the machines it
-/// runs on have), and 512 MiB on a 32-bit target, where `8 << 30` lost its high bits and was 0.
-const MAX_ALPHA_BYTES: usize = if usize::BITS >= 64 { 4 << 30 } else { 512 << 20 };
+/// Bytes of alpha planes a render keeps at once for a pointer `bits` wide, and the fewest masks it always keeps: every
+/// evaluated mask retains a full-size `f32` plane, so a sidecar listing thousands of masks must not multiply the
+/// output size (upstream #3699). 4 GiB on a 64-bit target (44 masks of a 24 MP render, over any real edit; it was
+/// 8 GiB, more than the machines it runs on have), and 512 MiB on a 32-bit one, where `8 << 30` lost its high bits
+/// and was 0. A function of the width (not of the host) so both arms are tested on any machine.
+const fn alpha_budget(bits: u32) -> usize {
+    // (u64 so the 64-bit arm is no overflow where `usize` is 32 bits wide; that arm is never taken there)
+    let bytes: u64 = if bits >= 64 { 4 << 30 } else { 512 << 20 };
+    bytes as usize
+}
+const MAX_ALPHA_BYTES: usize = alpha_budget(usize::BITS);
 const MIN_MASKS: usize = 16;
 
-/// How many masks of a `w` × `h` render are evaluated (the first ones, in order).
+/// How many masks of a `w` × `h` render are evaluated (the first ones, in order): as many as fit the alpha
+/// budget, but never fewer than `MIN_MASKS`, which on a frame so large that even that many planes exceed the
+/// budget is the one case the budget is overrun. Callers pass the size of the WHOLE output frame, not of a
+/// window of it, so a zoomed window of an export keeps exactly the masks the export keeps.
 pub fn max_masks(w: usize, h: usize) -> usize {
-    (MAX_ALPHA_BYTES / w.saturating_mul(h).saturating_mul(4).max(1)).max(MIN_MASKS)
+    max_masks_within(MAX_ALPHA_BYTES, w, h)
 }
 
-/// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
+fn max_masks_within(budget: usize, w: usize, h: usize) -> usize {
+    (budget / w.saturating_mul(h).saturating_mul(4).max(1)).max(MIN_MASKS)
+}
+
+/// How many of the visible masks with components (`masks`) a render whose whole output frame is `full_w` × `full_h`
+/// leaves out, because of [`max_masks`]. [`crate::plan_warnings`] reports it.
+pub fn dropped(masks: &[Mask], full_w: usize, full_h: usize) -> usize {
+    let visible = masks.iter().filter(|m| m.visible && !m.components.is_empty()).count();
+    visible.saturating_sub(max_masks(full_w, full_h))
+}
+
+/// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]), up to
+/// [`max_masks`] of the `w` × `h` plane (see [`evaluate_capped`] for a window of a larger frame).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
-    masks
-        .iter()
-        .filter(|m| m.visible && !m.components.is_empty())
-        .take(max_masks(w, h))
+    evaluate_capped(masks, frame, w, h, max_masks(w, h), img, log_l, ev, mattes).0
+}
+
+/// [`evaluate`] with the number of masks kept given (`cap`: from [`max_masks`] of the whole output frame), and how
+/// many visible masks were left out because of it.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_capped(
+    masks: &[Mask],
+    frame: &Frame,
+    w: usize,
+    h: usize,
+    cap: usize,
+    img: &Rgb32f,
+    log_l: &Plane,
+    ev: f32,
+    mattes: Option<&Mattes>,
+) -> (Vec<Evaluated>, usize) {
+    let visible = masks.iter().filter(|m| m.visible && !m.components.is_empty());
+    let dropped = visible.clone().count().saturating_sub(cap);
+    let kept = visible
+        .take(cap)
         .map(|m| Evaluated {
             id: m.id,
             alpha: std::sync::Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes)),
             adjust: m.adjust,
             curve: crate::finish::local_curve_luts(&m.curve),
         })
-        .collect()
+        .collect();
+    (kept, dropped)
 }
 
 /// The alpha plane of mask `m` (whether visible or not): its components combined, inverted and
@@ -1400,17 +1439,126 @@ mod tests_brush_lrc;
 mod tests {
     use super::*;
 
+    /// The cap keeps the alpha planes within the budget, except at `MIN_MASKS` (which a huge frame overruns by
+    /// design): at, below and above the exact count the budget holds.
     #[test]
     fn the_evaluated_mask_count_is_bounded_by_the_alpha_plane_memory() {
-        // a 24 MP render keeps a few dozen planes, a 100 MP one fewer, but never fewer than MIN_MASKS
-        assert!(max_masks(6000, 4000) * 6000 * 4000 * 4 <= MAX_ALPHA_BYTES);
-        // the cap is a real figure on every pointer width: not 0 (a lost shift), and a quarter of the address space at most
-        const { assert!(MAX_ALPHA_BYTES >= 256 << 20 && MAX_ALPHA_BYTES <= usize::MAX / 4) };
-        // and it is what bounds a many-mask sidecar: a 24 MP render keeps 44 masks' planes, not 89
-        assert_eq!(max_masks(6000, 4000), if usize::BITS >= 64 { 44 } else { 5 }.max(MIN_MASKS));
-        assert_eq!(max_masks(20_000, 20_000), MIN_MASKS);
+        // never more planes than the budget holds, unless that is the guaranteed minimum
+        for (w, h) in [(6000, 4000), (1, 1), (3000, 2000), (8000, 8000), (20_000, 20_000)] {
+            let n = max_masks(w, h);
+            assert!(n >= MIN_MASKS, "{w}x{h}");
+            assert!(n == MIN_MASKS || n * w * h * 4 <= MAX_ALPHA_BYTES, "{w}x{h}: {n} planes");
+        }
+        // the boundary: a budget of exactly 20 planes of 10 x 10 keeps 20, one byte short keeps 19, one plane more 21
+        assert_eq!(max_masks_within(20 * 400, 10, 10), 20);
+        assert_eq!(max_masks_within(20 * 400 - 1, 10, 10), 19);
+        assert_eq!(max_masks_within(21 * 400, 10, 10), 21);
+        // and the floor: a budget holding fewer than MIN_MASKS (or none) still keeps MIN_MASKS, and does not stop at it
+        assert_eq!(max_masks_within(0, 10, 10), MIN_MASKS);
+        assert_eq!(max_masks_within(MIN_MASKS * 400 - 1, 10, 10), MIN_MASKS);
+        assert_eq!(max_masks_within((MIN_MASKS + 1) * 400, 10, 10), MIN_MASKS + 1);
+        // the real budget at 32 planes' worth of pixels
+        let px = MAX_ALPHA_BYTES / 4 / 32;
+        assert_eq!(max_masks(px, 1), 32);
+        assert_eq!(max_masks(px - 1, 1), 32);
+        assert_eq!(max_masks(px + 1, 1), 31);
+        // an empty or overflowing frame is no division by zero and no wrap
         assert!(max_masks(1, 1) >= 1000);
         assert!(max_masks(0, 0) >= MIN_MASKS);
+        assert_eq!(max_masks(usize::MAX, usize::MAX), MIN_MASKS);
+    }
+
+    /// The budget is a real figure on each pointer width (T10): both arms are checked on any host.
+    #[test]
+    fn the_alpha_budget_is_a_real_figure_on_every_pointer_width() {
+        assert_eq!(alpha_budget(32), 512 << 20, "a 32-bit pointer");
+        if usize::BITS >= 64 {
+            assert_eq!(alpha_budget(64), 4 << 30, "a 64-bit pointer");
+            assert!(alpha_budget(64) > alpha_budget(32));
+        }
+        assert_eq!(MAX_ALPHA_BYTES, alpha_budget(usize::BITS));
+        // not 0 (a lost shift), and at most a quarter of the address space
+        assert!(MAX_ALPHA_BYTES >= 256 << 20 && MAX_ALPHA_BYTES <= usize::MAX / 4);
+    }
+
+    fn radial(id: u32, visible: bool, with_component: bool) -> Mask {
+        let components = if with_component {
+            vec![lcc_develop::MaskComponent {
+                anchor: None,
+                name: None,
+                op: lcc_develop::MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 20.0, invert: false },
+            }]
+        } else {
+            Vec::new()
+        };
+        Mask { id, visible, components, ..Default::default() }
+    }
+
+    /// How many masks are left out is counted over the masks that would be drawn (visible, with a component), against
+    /// the cap of the WHOLE frame: at the cap none, one over it one.
+    #[test]
+    fn masks_over_the_cap_are_counted_as_dropped() {
+        // a frame whose cap is the minimum
+        let (w, h) = (20_000, 20_000);
+        assert_eq!(max_masks(w, h), MIN_MASKS);
+        let many = |n: u32| (0..n).map(|i| radial(i + 1, true, true)).collect::<Vec<_>>();
+        assert_eq!(dropped(&many(MIN_MASKS as u32 - 1), w, h), 0, "below the cap");
+        assert_eq!(dropped(&many(MIN_MASKS as u32), w, h), 0, "at the cap");
+        assert_eq!(dropped(&many(MIN_MASKS as u32 + 1), w, h), 1, "one over");
+        assert_eq!(dropped(&many(MIN_MASKS as u32 + 5), w, h), 5);
+        // hidden masks and masks with no component are not drawn, so they are not "dropped" either
+        let mut list = many(MIN_MASKS as u32);
+        list.push(radial(100, false, true));
+        list.push(radial(101, true, false));
+        assert_eq!(dropped(&list, w, h), 0);
+        // a small frame has room for them all
+        assert_eq!(dropped(&many(200), 600, 400), 0);
+    }
+
+    /// Masks over the cap are said so, in the plan's warnings (both renderers report them): at the cap and below
+    /// there is none, one over names how many of how many, and the cap follows the whole frame, not a window of it.
+    #[test]
+    fn masks_over_the_cap_are_reported_in_the_plan_warnings() {
+        let src = Rgb32f::filled(24, 16, [0.3, 0.3, 0.3]);
+        let info = crate::SourceInfo::default();
+        let req = crate::RenderRequest::fit(24, 16);
+        let warnings = |count: u32, full: (usize, usize)| {
+            let mut s = lcc_develop::DevelopSettings::default();
+            s.masks = (1..=count).map(|i| radial(i, true, true)).collect();
+            let mut plan = crate::plan(&src, &info, &s, &req);
+            plan.full_size = full;
+            crate::plan_warnings(&plan)
+        };
+        let cap = max_masks(20_000, 20_000) as u32;
+        assert!(warnings(cap - 1, (20_000, 20_000)).is_empty(), "below the cap");
+        assert!(warnings(cap, (20_000, 20_000)).is_empty(), "at the cap");
+        let over = warnings(cap + 1, (20_000, 20_000));
+        assert_eq!(over.len(), 1, "{over:?}");
+        // it says how many of how many (1 of the 17), and why
+        assert!(over[0].contains(&format!("1 of the {}", cap + 1)) && over[0].contains(&cap.to_string()), "{}", over[0]);
+        assert!(warnings(cap + 5, (20_000, 20_000))[0].contains(&format!("5 of the {}", cap + 5)));
+        // the same masks on a frame with room for them all: no warning (and the window's own size is not what counts)
+        assert!(warnings(cap + 5, (24, 16)).is_empty());
+    }
+
+    /// `evaluate_capped` keeps the first `cap` masks in order and says how many it left out; `evaluate` is the same
+    /// with the cap of its own plane.
+    #[test]
+    fn evaluate_keeps_the_first_masks_and_reports_the_rest() {
+        let (w, h) = (24, 16);
+        let frame = Frame::new(w, h, &lcc_develop::DevelopSettings::default(), true);
+        let img = Rgb32f::filled(w, h, [0.3, 0.3, 0.3]);
+        let log_l = Plane::new(w, h);
+        let list: Vec<Mask> = (1..=5).map(|i| radial(i, true, true)).collect();
+        for cap in [0, 1, 4, 5, 6] {
+            let (kept, dropped) = evaluate_capped(&list, &frame, w, h, cap, &img, &log_l, 0.0, None);
+            assert_eq!(kept.len(), cap.min(5), "cap {cap}");
+            assert_eq!(dropped, 5usize.saturating_sub(cap), "cap {cap}");
+            assert!(kept.iter().map(|e| e.id).eq(1..=cap.min(5) as u32), "the first ones, in order");
+        }
+        assert_eq!(evaluate(&list, &frame, w, h, &img, &log_l, 0.0, None).len(), 5);
     }
 
     // Given masks, the key of their planes changes with what the planes depend on and only that:
