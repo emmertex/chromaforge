@@ -49,6 +49,18 @@ fn unit_point(p: lcc_geom::Point) -> lcc_geom::Point {
     lcc_geom::Point::new(unit(p.x), unit(p.y))
 }
 
+/// What [`DevelopSettings::from_untrusted_json_keeping_readable`] read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadableSettings {
+    /// Every readable key over the defaults (a dropped key is at its default here: for a photo that has no settings yet).
+    pub settings: DevelopSettings,
+    /// The JSON of the keys that read (the whole document when none was dropped): merge it over a photo's own
+    /// settings ([`DevelopSettings::merged`]) to change only what could be read.
+    pub kept: Value,
+    /// The top-level keys that could not be read, each with what serde said (in the document's key order).
+    pub dropped: Vec<(String, String)>,
+}
+
 impl DevelopSettings {
     /// Whether the camera profile's own look (its tone curve and look table) applies: with the default look ("As
     /// profile", [`DEFAULT_LOOK`]). Any other look sits on the camera profile's calibration only, so two looks are
@@ -84,6 +96,39 @@ impl DevelopSettings {
         let mut s = DevelopSettings::from_json(v)?;
         s.keep_in_range(&DevelopSettings::default());
         Ok(s)
+    }
+
+    /// [`Self::from_untrusted_json`] that does not lose the whole document to one key it cannot read (a field of the
+    /// wrong type, an enum value a newer build wrote): when the document as a whole does not read, each top-level key is
+    /// tried on its own over the defaults, the keys that read are kept and the ones that do not are dropped, named with
+    /// what serde said about each. A document that is not an object does not read at all (an error, as before), and a
+    /// key no settings field is named is not an error (serde ignores it, as it always did).
+    pub fn from_untrusted_json_keeping_readable(v: &Value) -> Result<ReadableSettings, serde_json::Error> {
+        match DevelopSettings::from_untrusted_json(v) {
+            Ok(settings) => Ok(ReadableSettings { settings, kept: v.clone(), dropped: Vec::new() }),
+            Err(whole) => {
+                let Some(object) = v.as_object() else { return Err(whole) };
+                let base = DevelopSettings::default().to_json();
+                let mut kept = serde_json::Map::new();
+                let mut dropped = Vec::new();
+                for (key, value) in object {
+                    let mut trial = base.clone();
+                    if let Some(o) = trial.as_object_mut() {
+                        o.insert(key.clone(), value.clone());
+                    }
+                    match DevelopSettings::from_json(&trial) {
+                        Ok(_) => {
+                            kept.insert(key.clone(), value.clone());
+                        }
+                        Err(e) => dropped.push((key.clone(), e.to_string())),
+                    }
+                }
+                let kept = Value::Object(kept);
+                // (each key read on its own; read together they could still not, in which case the whole error stands)
+                let settings = DevelopSettings::default().merged(&kept).map_err(|_| whole)?;
+                Ok(ReadableSettings { settings, kept, dropped })
+            }
+        }
     }
 
     /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that

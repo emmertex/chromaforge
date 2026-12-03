@@ -2304,6 +2304,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 crate::sidecar::sidecar_from_xmp(&d, crate::crs::Target::for_photo(&p))
             }) {
                 Ok(mut sc) => {
+                    sc.warn_settings(&format!("Lightroom catalog image {}", src.source_id));
+                    if let Some(why) = sc.settings_problem(&format!("image {} XMP", src.source_id)) {
+                        warnings.push(why);
+                    }
                     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
                         strip_xmp_sentinels(partial);
                         // its crop, spots and masks are on the stored image, as in the develop text

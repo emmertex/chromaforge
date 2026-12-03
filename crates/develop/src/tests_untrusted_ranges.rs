@@ -507,3 +507,53 @@ fn a_mask_shapes_numbers_are_kept_in_range() {
     assert_eq!((samples[0], samples[1]), ([S, -S, S], [0.0, 0.0, 0.0]));
     assert_eq!(areas[0], [-1.0, P, -P, 0.5]);
 }
+
+/// One key it cannot read costs that key, not the document: the others are kept, the dropped one is named with serde's
+/// reason, and the settings are the readable keys over the defaults. A document that reads whole is untouched (nothing
+/// dropped, the very document back), one that is not an object is still refused, and a key no field is named is no error.
+#[test]
+fn a_document_with_one_unreadable_key_keeps_the_others() {
+    let mut s = DevelopSettings::default();
+    s.effects.clarity = 30.0;
+    s.detail.sharpen_amount = 55.0;
+    let good = s.to_json();
+    // whole and readable: nothing dropped, the document kept as it is
+    let whole = DevelopSettings::from_untrusted_json_keeping_readable(&good).unwrap();
+    assert!(whole.dropped.is_empty());
+    assert_eq!(whole.kept, good);
+    assert_eq!(whole.settings, DevelopSettings::from_untrusted_json(&good).unwrap());
+    // one wrong-typed field in `light`
+    let mut bad = good.clone();
+    bad["light"]["exposure"] = serde_json::json!("bright");
+    assert!(DevelopSettings::from_untrusted_json(&bad).is_err(), "the document does not read whole");
+    let read = DevelopSettings::from_untrusted_json_keeping_readable(&bad).unwrap();
+    assert_eq!(read.dropped.len(), 1, "{:?}", read.dropped);
+    assert_eq!(read.dropped[0].0, "light");
+    assert!(!read.dropped[0].1.is_empty(), "serde's reason is kept");
+    assert_eq!((read.settings.effects.clarity, read.settings.detail.sharpen_amount), (30.0, 55.0), "the other sections are read");
+    assert_eq!(read.settings.light, DevelopSettings::default().light, "the dropped one is at its default");
+    assert!(read.kept.get("light").is_none() && read.kept.get("effects").is_some(), "{}", read.kept);
+    // the keys that read are kept in the range check too
+    let mut wild = bad.clone();
+    wild["masks"] = serde_json::json!([{"adjust": {"exposure": 1e30}}]);
+    let read = DevelopSettings::from_untrusted_json_keeping_readable(&wild).unwrap();
+    assert_eq!(read.settings.masks[0].adjust.exposure, 4.0);
+    // two bad keys, in the document's order
+    let mut two = bad.clone();
+    two["crop"] = serde_json::json!("whole");
+    let names: Vec<_> = DevelopSettings::from_untrusted_json_keeping_readable(&two).unwrap().dropped.into_iter().map(|d| d.0).collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"light".to_string()) && names.contains(&"crop".to_string()), "{names:?}");
+    // a key no field is named is no error, and does not count as dropped
+    let mut extra = good.clone();
+    extra["somethingNew"] = serde_json::json!({"a": 1});
+    assert!(DevelopSettings::from_untrusted_json_keeping_readable(&extra).unwrap().dropped.is_empty());
+    // nothing readable: the defaults, an empty `kept`, every key dropped
+    let none = serde_json::json!({"light": "x", "effects": 5});
+    let read = DevelopSettings::from_untrusted_json_keeping_readable(&none).unwrap();
+    assert_eq!((read.settings, read.kept, read.dropped.len()), (DevelopSettings::default(), serde_json::json!({}), 2));
+    // not an object: refused whole, as before
+    for v in [serde_json::json!(5), serde_json::json!("x"), serde_json::Value::Null] {
+        assert!(DevelopSettings::from_untrusted_json_keeping_readable(&v).is_err(), "{v}");
+    }
+}

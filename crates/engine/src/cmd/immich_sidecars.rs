@@ -639,13 +639,16 @@ fn finish_pull(s: &mut Session, d: SidecarsDone) -> Value {
             continue;
         }
         let parsed = match crate::sidecar::parse_sidecar(&xml, crate::crs::Target::for_photo(p)) {
-            Ok(sc) => sc,
+            Ok(mut sc) => {
+                sc.warn_settings(&format!("immich {}", item.file_name));
+                sc
+            }
             Err(e) => {
                 failed.push(json!({"id": item.photo.0, "file": item.file_name, "error": format!("not XMP: {e}")}));
                 continue;
             }
         };
-        let detail = json!({
+        let mut detail = json!({
             "id": item.photo.0,
             "file": item.file_name,
             "assetId": item.asset,
@@ -656,6 +659,11 @@ fn finish_pull(s: &mut Session, d: SidecarsDone) -> Value {
             "gps": parsed.gps.is_some(),
             "captured": parsed.captured,
         });
+        // (the saved develop settings that could not be read, by name: "develop" says only whether any were taken)
+        if !parsed.settings_dropped.is_empty() {
+            detail["settingsDropped"] = json!(parsed.settings_dropped);
+            detail["settingsError"] = json!(parsed.settings_error);
+        }
         match s.sidecar_op(item.photo, parsed) {
             Ok(Op::Batch { ops }) => {
                 planned.extend(ops);
