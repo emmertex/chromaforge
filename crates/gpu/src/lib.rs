@@ -608,7 +608,10 @@ pub fn last_loss() -> Option<String> {
     }
 }
 
-/// Lost devices replaced so far in this session.
+/// Lost devices replaced in the current run of losses: after five of them,
+/// or that many failed attempts, the GPU stays off until the app is started again. A replacement that then worked for ten
+/// minutes is forgiven when the next device fails, and the count starts again there, so five hiccups a day apart over a
+/// week are not "five restarts"; until that next loss this still shows the previous run's count.
 pub fn recoveries() -> u32 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -697,7 +700,7 @@ pub fn unavailable_reason() -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Some(r) = slot::lost_reason() {
-            return Some(if slot::recoveries() >= slot::MAX_RECOVERIES {
+            return Some(if slot::stopped_for_good() {
                 format!("stopped after a GPU failure: {r}")
             } else {
                 format!("paused after a GPU failure, restarting the graphics card: {r}")

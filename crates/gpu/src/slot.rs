@@ -249,8 +249,21 @@ fn forgiven(recoveries: u32, recovered_at: Option<Instant>, now: Instant) -> u32
     }
 }
 
+/// Whether the recoveries of this run of losses and the attempts that failed since reached [`MAX_RECOVERIES`]: no
+/// further attempt is made ([`due`]), and the GPU stays off until the app is started again.
+fn exhausted(l: &Lost, recoveries: u32) -> bool {
+    recoveries.saturating_add(l.attempts) >= MAX_RECOVERIES
+}
+
 fn due(l: &Lost, recoveries: u32) -> bool {
-    recoveries.saturating_add(l.attempts) < MAX_RECOVERIES && l.at.elapsed() >= backoff(l.attempts)
+    !exhausted(l, recoveries) && l.at.elapsed() >= backoff(l.attempts)
+}
+
+/// The device is lost and will not be replaced again (the same count [`due`] stops at), as opposed to lost and waiting
+/// out its pause.
+pub(crate) fn stopped_for_good() -> bool {
+    let s = slot();
+    s.lost.as_ref().is_some_and(|l| exhausted(l, s.recoveries))
 }
 
 fn given_up_text() -> String {
@@ -305,7 +318,9 @@ pub(crate) fn last_loss() -> Option<String> {
     LAST_LOSS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
-/// Devices created after a loss so far in this session.
+/// Devices created after a loss in the current run of losses: a replacement that then worked for [`STABLE_FOR`] is
+/// forgiven when the next device fails, and the count starts again there (until that next loss this still shows the
+/// old run's count).
 pub(crate) fn recoveries() -> u32 {
     slot().recoveries
 }
@@ -450,6 +465,27 @@ mod tests {
         begin_loss(&mut s, "y", t0 + Duration::from_secs(10));
         fresh_start(&mut s);
         assert_eq!((s.recoveries, s.recovered_at, s.lost.is_none()), (0, None, true));
+    }
+
+    /// "Stopped" and "paused" are told by the count `due` stops at: the recoveries of this run plus the attempts that
+    /// failed, not the recoveries alone (a card whose fifth replacement attempt failed was shown as paused for ever).
+    #[test]
+    fn the_cap_counts_recoveries_and_failed_attempts_together() {
+        let lost = |attempts: u32, ago: Duration| Lost {
+            reason: "x".into(),
+            at: Instant::now().checked_sub(ago).expect("an instant that far back"),
+            attempts,
+        };
+        let long_ago = Duration::from_secs(3600);
+        for (recoveries, attempts, stops) in
+            [(0, 0, false), (4, 0, false), (3, 1, false), (3, 2, true), (4, 1, true), (5, 0, true), (0, 5, true), (u32::MAX, u32::MAX, true)]
+        {
+            let l = lost(attempts, long_ago);
+            assert_eq!(exhausted(&l, recoveries), stops, "{recoveries} recoveries + {attempts} failed attempts");
+            // an hour after the failure the pause is over, so only the cap decides whether another attempt is due
+            assert_eq!(due(&l, recoveries), !stops, "{recoveries} + {attempts}");
+        }
+        assert!(!due(&lost(0, Duration::ZERO), 0), "the pause is not over");
     }
 
     #[test]
