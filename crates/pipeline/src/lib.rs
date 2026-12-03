@@ -372,7 +372,8 @@ pub fn check_brush_budget(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
         return Ok(());
     }
     let p = plan(src, info, s, req);
-    for m in s.masks.iter().filter(|m| brush(m)) {
+    // (the masks the render applies: one past the cap is never drawn, so its strokes cannot fail the render)
+    for m in masks::kept_within(&s.masks, p.mask_cap()).filter(|m| brush(m)) {
         for c in &m.components {
             if let lcc_develop::MaskShape::Brush { strokes } = &c.shape
                 && masks::brush_over_budget(strokes, &p.frame.for_mask(m.on_photo), p.w, p.h)

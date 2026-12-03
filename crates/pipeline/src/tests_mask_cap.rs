@@ -180,6 +180,22 @@ fn the_plan_measures_the_airlight_for_dehaze_on_the_kept_masks_only() {
     );
 }
 
+/// A brush mask over the dab budget fails a render only when the render draws it: one past the cap is never drawn.
+#[test]
+fn the_brush_budget_is_checked_for_the_kept_masks_only() {
+    use lcc_develop::BrushStroke;
+    let src = tiny_src();
+    let zigzag: Vec<Point> = (0..600).map(|i| Point::new(if i % 2 == 0 { 0.0 } else { 1.0 }, 0.5)).collect();
+    let stroke = BrushStroke { points: zigzag, size: 0.0005, feather: 0.0, flow: 100.0, density: 100.0, ..Default::default() };
+    let brush = |m: &mut Mask| m.components[0].shape = MaskShape::Brush { strokes: vec![stroke.clone()] };
+    let req = crate::RenderRequest { exact_size: true, ..crate::RenderRequest::fit(HUGE.0, HUGE.1) };
+    let check = |s: &DevelopSettings| crate::check_brush_budget(&src, &SourceInfo::default(), s, &req);
+    let cap = 16;
+    assert!(check(&plain_with(cap + 1, 0, brush)).is_err(), "the brush mask is kept: its strokes are over the budget");
+    assert!(check(&plain_with(cap + 1, cap - 1, brush)).is_err(), "the last kept mask");
+    assert_eq!(check(&plain_with(cap + 1, cap, brush)), Ok(()), "the first mask past the cap is never drawn");
+}
+
 /// [`huge_window_plan`] without the check that the window is not grown (Lens Blur grows it).
 fn huge_window_plan_grown<'a>(src: &Rgb32f, s: &'a DevelopSettings) -> crate::Plan<'a> {
     let req = crate::RenderRequest {
