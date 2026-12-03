@@ -271,6 +271,8 @@ fn over(held: u128, limit: usize, bytes: usize) -> bool {
     bytes > 0 && held > 0 && held.saturating_add(bytes as u128) > limit as u128
 }
 
+/// How long [`WorkGate::acquire_until`] waits between looks at its `stop`.
+const STOP_STEP: std::time::Duration = std::time::Duration::from_millis(50);
 /// How long [`WorkGate::acquire_for_job`] waits between looks at the stranded memory while
 /// abandoned jobs are outstanding (their own clocks run, so it must look again).
 const JOB_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(100);
@@ -320,6 +322,52 @@ impl WorkGate {
         }
         g.0 = g.0.saturating_add(bytes as u128);
         Permit { gate: self, bytes, job: None }
+    }
+
+    /// [`WorkGate::acquire`], giving up (`None`) once `limit` has passed without room: for a thread
+    /// that must not wait long (the session's).
+    pub fn acquire_within(&self, bytes: usize, limit: std::time::Duration) -> Option<Permit<'_>> {
+        let mut g = self.lock();
+        let start = web_time::Instant::now();
+        let waited = over(g.0, g.1, bytes);
+        while over(g.0, g.1, bytes) {
+            let left = limit.checked_sub(start.elapsed()).filter(|d| !d.is_zero())?;
+            g = match self.core.cv.wait_timeout(g, left) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        if waited {
+            self.count_wait(start.elapsed());
+        }
+        g.0 = g.0.saturating_add(bytes as u128);
+        Some(Permit { gate: self, bytes, job: None })
+    }
+
+    /// [`WorkGate::acquire`] that gives up (`None`) once `stop()` says so while it waits (looked at least every
+    /// [`STOP_STEP`]); a request that fits at once is granted without asking `stop()`.
+    pub fn acquire_until(&self, bytes: usize, stop: &dyn Fn() -> bool) -> Option<Permit<'_>> {
+        let mut g = self.lock();
+        let start = over(g.0, g.1, bytes).then(web_time::Instant::now);
+        let mut granted = true;
+        while over(g.0, g.1, bytes) {
+            if stop() {
+                granted = false;
+                break;
+            }
+            g = match self.core.cv.wait_timeout(g, STOP_STEP) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        if let Some(t) = start {
+            self.count_wait(t.elapsed());
+        }
+        if !granted {
+            return None;
+        }
+        g.0 = g.0.saturating_add(bytes as u128);
+        Some(Permit { gate: self, bytes, job: None })
     }
 
     /// One acquire that waited `d`: in the gate's counters and this thread's [`gate_wait_nanos`].
@@ -832,6 +880,22 @@ mod tests {
         assert_eq!(count(), before + 2);
     }
 
+    /// A bounded acquire gives up when the gate stays full, and gets in once there is room.
+    #[test]
+    fn a_bounded_acquire_gives_up_on_a_full_gate() {
+        use std::time::Duration;
+        let gate = WorkGate::new(10);
+        let held = gate.acquire(10);
+        let t = web_time::Instant::now();
+        assert!(gate.acquire_within(5, Duration::from_millis(50)).is_none(), "the gate stays full");
+        assert!(t.elapsed() < Duration::from_secs(5), "and it didn't wait on");
+        drop(held);
+        let p = gate.acquire_within(5, Duration::from_millis(50)).expect("room now");
+        assert_eq!(gate.usage().0, 5);
+        drop(p);
+        assert!(gate.acquire_within(0, Duration::ZERO).is_some(), "nothing to hold never waits");
+    }
+
     /// A background load waits while the photo on screen loads (#1355), at most the cap; the interactive load itself,
     /// and background work it starts on its own thread, never wait.
     #[test]
@@ -895,5 +959,43 @@ mod budget_tests {
         assert!(max_budget_of(Some(64 * gb)) > auto_budget(Some(64 * gb)));
         assert!(max_budget_of(Some(usize::MAX)) < usize::MAX, "no overflow");
         assert!(max_budget_of(None) >= 64 * gb);
+    }
+}
+
+#[cfg(test)]
+mod acquire_until_tests {
+    use super::WorkGate;
+
+    /// A request waits only when it doesn't fit beside what is held: exactly the room left is granted at once
+    /// without asking `stop`, one byte more waits and gives up when `stop` says so (and holds nothing then), and
+    /// the permits are counted until dropped.
+    #[test]
+    fn acquire_until_waits_only_past_the_room_left_and_gives_up_on_stop() {
+        let gate = WorkGate::new(100);
+        let never = || -> bool { panic!("asked to stop though the request fits") };
+        let first = gate.acquire_until(60, &never).expect("fits an empty gate");
+        let exact = gate.acquire_until(40, &never).expect("exactly the room left fits");
+        assert_eq!(gate.usage().0, 100);
+        assert!(gate.acquire_until(1, &|| true).is_none(), "one byte over waits, and gives up when asked");
+        assert_eq!(gate.usage().0, 100, "a request that gave up holds nothing");
+        // it asks again while it waits: gives up at the third look, not the first
+        let looks = std::cell::Cell::new(0);
+        assert!(
+            gate.acquire_until(1, &|| {
+                looks.set(looks.get() + 1);
+                looks.get() >= 3
+            })
+            .is_none()
+        );
+        assert_eq!(looks.get(), 3);
+        drop(exact);
+        let one_over = gate.acquire_until(41, &|| true);
+        assert!(one_over.is_none(), "60 held: 41 does not fit");
+        assert!(gate.acquire_until(40, &never).is_some(), "40 does, once the room is back");
+        drop(first);
+        assert_eq!(gate.usage().0, 0);
+        // nothing held: any request goes ahead, however large; no bytes never wait
+        assert!(gate.acquire_until(usize::MAX, &never).is_some());
+        assert!(gate.acquire_until(0, &never).is_some());
     }
 }

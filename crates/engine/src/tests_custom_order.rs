@@ -140,9 +140,10 @@ fn duplicated_and_new_albums_start_from_the_shown_order_and_then_own_theirs() {
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.catalog.album(AlbumId(b)).is_none(), "one undo step each");
-    // not for folders, smart albums or unknown ids
-    let f = s.execute("album.create", &json!({"name": "F", "folder": true})).unwrap()["id"].as_u64().unwrap();
-    for id in [f, 999_999] {
+    // not for the Quick Collection or unknown ids
+    let quick = s.catalog.alloc_album_id();
+    s.commit("Quick", Op::AddAlbum { album: lcc_catalog::Album { quick: true, ..lcc_catalog::Album::new(quick, "Quick Collection") } }).unwrap();
+    for id in [quick.0, 999_999] {
         assert!(s.execute("album.duplicate", &json!({"id": id})).is_err());
     }
     assert!(s.execute("album.duplicate", &json!({})).is_err());
@@ -382,4 +383,125 @@ fn a_folder_order_follows_a_renamed_folder_and_undo_brings_it_back() {
     assert_eq!(order_of(&s, &trip), vec![ids[2], ids[0], ids[1]], "undo moves the order back with the folder");
     assert!(s.catalog.folder_record(&holiday).is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn id_of(r: Value) -> u64 {
+    r["id"].as_u64().unwrap()
+}
+
+#[test]
+fn a_duplicated_smart_collection_keeps_the_rules_and_is_its_own() {
+    let mut s = Session::with_demo();
+    let set = id_of(s.execute("album.create", &json!({"name": "Sets", "folder": true})).unwrap());
+    let rules = json!({"ruleSet": {"match": "any", "rules": [{"field": "rating", "op": "gte", "value": 4}, {"group": {"match": "all", "rules": [{"field": "city", "op": "is", "value": "rome"}]}}]}});
+    let a = id_of(s.execute("album.createSmart", &json!({"name": "Good", "parent": set, "rules": rules})).unwrap());
+    let b = id_of(s.execute("album.duplicate", &json!({"id": a})).unwrap());
+    let (ca, cb) = (s.catalog.album(AlbumId(a)).unwrap().clone(), s.catalog.album(AlbumId(b)).unwrap().clone());
+    assert_ne!(a, b);
+    assert_eq!(cb.name, "Good copy");
+    assert_eq!(cb.parent, ca.parent, "the copy sits beside the original");
+    assert_eq!(cb.smart, ca.smart, "same rules");
+    assert!(cb.photos.is_empty());
+    s.execute("album.setRules", &json!({"id": b, "replace": true, "rules": {"ruleSet": {"rules": []}}})).unwrap();
+    assert_ne!(s.catalog.album(AlbumId(b)).unwrap().smart, s.catalog.album(AlbumId(a)).unwrap().smart, "editing the copy leaves the original");
+    assert_eq!(s.catalog.album(AlbumId(a)).unwrap().smart, ca.smart);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.album(AlbumId(b)).is_none(), "one undo removes the copy");
+}
+
+#[test]
+fn a_duplicated_set_copies_what_is_inside_it_as_one_undo_step() {
+    let mut s = Session::with_demo();
+    let (a, ids) = album(&mut s);
+    let rev: Vec<u64> = ids.iter().rev().copied().collect();
+    s.execute("album.setPhotoOrder", &json!({"album": a, "ids": rev})).unwrap();
+    let set = id_of(s.execute("album.create", &json!({"name": "Trip", "folder": true})).unwrap());
+    let sub = id_of(s.execute("album.create", &json!({"name": "Day 1", "folder": true, "parent": set})).unwrap());
+    s.execute("album.move", &json!({"id": a, "parent": sub})).unwrap();
+    let smart = id_of(s.execute("album.createSmart", &json!({"name": "Fives", "parent": set, "rules": {"rating": 5}})).unwrap());
+    let creation = s.catalog.alloc_album_id();
+    let print = lcc_catalog::Album {
+        parent: Some(AlbumId(set)),
+        creation: Some(lcc_catalog::Creation { kind: "print".into(), document: "{}".into() }),
+        ..lcc_catalog::Album::new(creation, "Print")
+    };
+    s.commit("Creation", Op::AddAlbum { album: print }).unwrap();
+    let before = s.catalog.albums().count();
+
+    let r = s.execute("album.duplicate", &json!({"id": set})).unwrap();
+    let copy = AlbumId(id_of(r.clone()));
+    assert_eq!(r["skipped"], 1, "the saved print is not copied, and the result says so");
+    assert_eq!(s.catalog.albums().count(), before + 4, "the set, its sub-set, its collection and its smart collection");
+    let c = s.catalog.album(copy).unwrap();
+    assert_eq!((c.name.as_str(), c.folder, c.parent), ("Trip copy", true, None));
+    let kids = s.catalog.album_children(Some(copy));
+    assert_eq!(kids.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["Day 1", "Fives"], "same nesting; the creation is left out");
+    let (day, five) = (kids[0].id, kids[1].id);
+    let inner = s.catalog.album_children(Some(day));
+    assert_eq!(inner.len(), 1);
+    let inner_id = inner[0].id;
+    assert_eq!(inner[0].photos, s.catalog.album(AlbumId(a)).unwrap().photos);
+    assert_eq!(s.catalog.album_photo_order(inner_id).iter().map(|p| p.0).collect::<Vec<_>>(), rev, "Custom Order carries over");
+    assert_eq!(s.catalog.album(five).unwrap().smart, s.catalog.album(AlbumId(smart)).unwrap().smart);
+
+    // the copy and the original are independent, each way
+    s.execute("album.rename", &json!({"id": inner_id.0, "name": "Changed"})).unwrap();
+    assert_eq!(s.catalog.album(AlbumId(a)).unwrap().name, "Story");
+    s.execute("album.rename", &json!({"id": a, "name": "Renamed"})).unwrap();
+    s.execute("album.setPhotoOrder", &json!({"album": a, "ids": ids})).unwrap();
+    assert_eq!(s.catalog.album(inner_id).unwrap().name, "Changed");
+    assert_eq!(s.catalog.album_photo_order(inner_id).iter().map(|p| p.0).collect::<Vec<_>>(), rev, "the copy keeps its own order");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.albums().count(), before, "one undo removes the whole copy");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.albums().count(), before + 4, "redo brings it back");
+}
+
+#[test]
+fn a_set_nested_too_deep_is_refused_and_leaves_nothing_behind() {
+    let mut s = Session::with_demo();
+    let mut parent = None;
+    let mut top = 0;
+    for i in 0..40 {
+        let mut p = json!({"name": format!("L{i}"), "folder": true});
+        if let Some(pa) = parent {
+            p["parent"] = json!(pa);
+        }
+        let id = id_of(s.execute("album.create", &p).unwrap());
+        top = if i == 0 { id } else { top };
+        parent = Some(id);
+    }
+    let before = s.catalog.albums().count();
+    let err = s.execute("album.duplicate", &json!({"id": top})).unwrap_err().to_string();
+    assert!(err.contains("nested more than"), "refused for its depth: {err}");
+    assert_eq!(s.catalog.albums().count(), before, "no half-copied set");
+
+    // a set with too many collections is refused whole as well
+    let wide = id_of(s.execute("album.create", &json!({"name": "Wide", "folder": true})).unwrap());
+    for i in 0..60 {
+        s.execute("album.create", &json!({"name": format!("C{i}"), "parent": wide})).unwrap();
+    }
+    let before = s.catalog.albums().count();
+    let err = s.execute("album.duplicate", &json!({"id": wide})).unwrap_err().to_string();
+    assert!(err.contains("collections can't be duplicated at once"), "refused for its size: {err}");
+    assert_eq!(s.catalog.albums().count(), before, "no half-copied set");
+    let set = id_of(s.execute("album.create", &json!({"name": "Only prints", "folder": true})).unwrap());
+    let c = s.catalog.alloc_album_id();
+    let set_only_creations = Op::AddAlbum {
+        album: lcc_catalog::Album {
+            parent: Some(AlbumId(set)),
+            creation: Some(lcc_catalog::Creation { kind: "book".into(), document: "{}".into() }),
+            ..lcc_catalog::Album::new(c, "Book")
+        },
+    };
+    s.commit("Creation", set_only_creations).unwrap();
+    assert!(s.execute("album.duplicate", &json!({"id": c.0})).is_err(), "a saved creation itself is not duplicated");
+    let r = s.execute("album.duplicate", &json!({"id": set})).unwrap();
+    assert_eq!(r["skipped"], 1);
+    assert!(s.catalog.album_children(Some(AlbumId(id_of(r)))).is_empty(), "a set of only creations copies as an empty set");
 }

@@ -585,7 +585,9 @@ fn installing_what_is_installed_asks_nothing() {
     let r = ui_cmd(&mut h, "plugins.install", json!({"path": installed}));
     assert_eq!(r["installed"], "test.mgr.same", "{r}");
     assert!(!has_widget(&mut h, "button:pluginInstall"), "no approval");
-    assert!(painted(&h, "Same 1.0.0 is already installed"), "{:?}", h.painted_text());
+    let notes = exec(&mut h, "plugin.log", json!({"id": "test.mgr.same"}));
+    let noted = notes.as_array().unwrap().iter().any(|l| l["source"] == "host" && l["text"] == "Same 1.0.0 is already installed");
+    assert!(noted, "the plug-in's log says so: {notes}");
     assert!(painted(&h, "test.mgr.same"), "its page shows");
     // a drop too
     ask(&mut h, "ui.dropFiles", json!({"paths": [installed]}));

@@ -67,6 +67,12 @@ used under the GNU LGPL 2.1 (crates/libraw/LICENSE-LibRaw-LGPL-2.1.txt; LibRaw a
 binary is offered under GPL-3.0-or-later. The source of the LibRaw version built is at that address; the
 crate's C shim (crates/libraw/shim/shim.cpp) is our own work and calls LibRaw's public API only.
 
+Builds with the `dnglab` feature (the desktop app and the CLI, see crates/dnglab) contain rawler
+(https://github.com/dnglab/dnglab, the crates.io `rawler` crate), the decoder library of the dnglab project,
+Copyright Daniel Vogelbacher, Pedro Côrte-Real and the dnglab contributors, unmodified, used under the GNU LGPL 2.1
+(crates/dnglab/LICENSE-rawler-LGPL-2.1.txt); such a binary is offered under GPL-3.0-or-later. The wrapper in
+crates/dnglab is our own work and calls rawler's public API only.
+
 crates/pipeline/src/tone_eq.rs (the Tone Equalizer) is translated from darktable's src/iop/toneequal.c
 (https://github.com/darktable-org/darktable), Copyright 2018-2026 Aurélien Pierre and the darktable developers,
 used under the GNU GPL 3.0 or later (LICENSE-GPL-3.0.txt): the nine-band Gaussian radial-basis correction curve

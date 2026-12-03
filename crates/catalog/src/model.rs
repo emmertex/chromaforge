@@ -293,6 +293,12 @@ pub struct Meta {
     /// Catalog format 12.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<lcc_meta::FocusPoint>,
+    /// What the source file says about its colour (bits per channel, colour model, ICC profile name), read from
+    /// its header at import and by the background pass for photos from before; `None` = not read yet, a value
+    /// with empty parts = read and nothing found. Read-only: never written to XMP. Left out of the catalog JSON
+    /// when unread, so older catalogs read unchanged. Catalog format 25.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_colour: Option<lcc_meta::SourceColour>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -303,6 +309,25 @@ pub struct Version {
     pub settings: Arc<DevelopSettings>,
     #[serde(default)]
     pub auto: bool,
+}
+
+/// The History label prefix of a step that applied a preset.
+pub const PRESET_STEP_PREFIX: &str = "Preset: ";
+
+/// Whether a history step labelled `label` applied a named preset.
+pub fn is_preset_step(label: &str) -> bool {
+    label.strip_prefix(PRESET_STEP_PREFIX).is_some_and(|n| !n.trim().is_empty())
+}
+
+/// Where a photo's settings stand against the presets applied to it ([`Photo::develop_preset`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevelopPreset {
+    /// No preset applied.
+    Default,
+    /// A named preset is the latest change.
+    Specified,
+    /// Adjusted after a preset.
+    Custom,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -883,12 +908,16 @@ impl Photo {
     pub fn extension(&self) -> &str {
         self.file_name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map_or("", |(_, ext)| ext)
     }
+    /// Width and height in pixels of the whole frame, turned by the photo's orientation and not cut by its crop.
+    pub fn uncropped_size(&self) -> (f64, f64) {
+        let (w, h) = (self.width as f64, self.height as f64);
+        if self.develop.orientation.swaps_axes() { (h, w) } else { (w, h) }
+    }
     /// Width and height in pixels as the photo is shown: turned by its orientation and cut by its
     /// crop. Straightening and Constrain Crop shrink the crop without changing its shape, so the
     /// aspect is exact and the edges can read a little larger than an export.
     pub fn shown_size(&self) -> (f64, f64) {
-        let (w, h) = (self.width as f64, self.height as f64);
-        let (w, h) = if self.develop.orientation.swaps_axes() { (h, w) } else { (w, h) };
+        let (w, h) = self.uncropped_size();
         let r = self.develop.crop.geometry.rect;
         // a crop read from a file or an agent is hostile: no NaN, nothing outside the frame
         let part = |len: f64| if len.is_finite() { len.clamp(0.0, 1.0) } else { 1.0 };
@@ -941,7 +970,14 @@ impl Photo {
     /// Edited by the user: settings differ from what import gave the photo, As Shot's stored numbers and Remove Hot
     /// Pixels aside.
     pub fn is_edited(&self) -> bool {
-        let mut defaults = self.import_defaults();
+        self.differs_from(self.import_defaults())
+    }
+    /// Has adjustments: settings differ from the camera defaults, so a default preset import applied counts, which
+    /// [`Photo::is_edited`] does not.
+    pub fn has_adjustments(&self) -> bool {
+        self.differs_from(self.camera_defaults())
+    }
+    fn differs_from(&self, mut defaults: DevelopSettings) -> bool {
         self.as_shot_normalised(&mut defaults);
         // Remove Hot Pixels is on for raws imported since the box exists and off for older ones
         // (upstream #4390); a photo doesn't record which it had, so neither is an edit.
@@ -953,6 +989,15 @@ impl Photo {
             defaults.optics.lens_profile = true;
         }
         *self.develop != defaults && !self.develop.is_unedited()
+    }
+    /// Which preset the photo's develop settings come from, read from its history (`Preset: <name>` steps, as the
+    /// preset commands and import write them).
+    pub fn develop_preset(&self) -> DevelopPreset {
+        match self.history.iter().rposition(|s| is_preset_step(&s.label)) {
+            None => DevelopPreset::Default,
+            Some(i) if i + 1 == self.history.len() => DevelopPreset::Specified,
+            Some(_) => DevelopPreset::Custom,
+        }
     }
     /// The name a virtual copy is shown with (its Copy Name), and `None` for a photo that isn't one, whatever Copy
     /// Name it carries.

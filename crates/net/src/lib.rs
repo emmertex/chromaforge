@@ -8,7 +8,8 @@
 //!   proxy (`CONNECT` for https), and per-connection [`Trust`]: extra CA certificates, pinned
 //!   fingerprints, and trust-on-first-use with a confirmation hook for self-signed home servers.
 //! - [`Request`]: GET/HEAD/POST/PUT/PATCH/DELETE, headers ([`Request::secret_header`] /
-//!   [`Request::bearer`] for credentials), JSON or raw bodies, streaming [`Multipart`] uploads
+//!   [`Request::bearer`] for credentials), JSON or raw bodies, bodies streamed from a reader
+//!   ([`Request::body_reader`]: a file of any size), streaming [`Multipart`] uploads
 //!   with progress, cancellation through an `AtomicBool`.
 //! - [`Response`]: status, headers, the body as a [`std::io::Read`] stream (gzip decoded), or
 //!   capped [`Response::bytes`] / [`Response::text`] / [`Response::json`].

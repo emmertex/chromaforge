@@ -627,7 +627,7 @@ mod tests {
     }
 
     fn tiff_with(model: &str) -> Vec<u8> {
-        crate::write_exif(&crate::Metadata { model: Some(model.into()), ..Default::default() })
+        crate::write_exif(&crate::Metadata { model: Some(model.into()), ..Default::default() }).unwrap()
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn a_heic_location_is_seen() {
         let gps = crate::Gps { latitude: 38.7, longitude: -9.1, altitude: None };
-        let tiff = crate::write_exif(&crate::Metadata { gps: Some(gps), ..Default::default() });
+        let tiff = crate::write_exif(&crate::Metadata { gps: Some(gps), ..Default::default() }).unwrap();
         let f = Heif::new().item(2, b"Exif", exif_item(b"Exif\0\0", &tiff), Store::File, 1).cdsc(2, &[1]).build();
         let back = crate::extract(&f).gps.expect("the location");
         assert!((back.latitude - 38.7).abs() < 1e-6 && (back.longitude + 9.1).abs() < 1e-6, "{back:?}");
@@ -1083,7 +1083,7 @@ mod tests {
     }
 
     fn tiff_at(latitude: f64) -> Vec<u8> {
-        crate::write_exif(&crate::Metadata { gps: Some(crate::Gps { latitude, longitude: 2.0, altitude: None }), ..Default::default() })
+        crate::write_exif(&crate::Metadata { gps: Some(crate::Gps { latitude, longitude: 2.0, altitude: None }), ..Default::default() }).unwrap()
     }
 
     /// Export's "remove location" check sees GPS anywhere in a HEIF's metadata, not only in the

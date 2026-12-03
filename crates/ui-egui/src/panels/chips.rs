@@ -60,6 +60,15 @@ pub(crate) fn display_label(chip: &FilterChip, filter: &lcc_catalog::Filter, cat
             _ => chip.label.clone(),
         };
     }
+    // "Captured on 11-30 before 2026": the date and year are kept, the words translated
+    if chip.clear.get("captureMonthDay").is_some()
+        && let Some(day) = &filter.capture_month_day
+    {
+        return match filter.capture_before_year {
+            Some(year) => format!("{} {day} {} {year}", tr("Captured on"), tr("before")),
+            None => format!("{} {day}", tr("Captured on")),
+        };
+    }
     if chip.clear.get("quality").is_some() {
         // the whole label is a catalog entry ("Quality: to review")
         return tr(&chip.label).to_string();

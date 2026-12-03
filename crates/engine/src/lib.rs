@@ -60,6 +60,7 @@ pub mod enhance;
 mod errors;
 pub mod expand;
 pub mod export;
+mod export_jpeg_meta;
 pub mod export_video;
 pub mod eye_cull;
 pub mod eye_prep;
@@ -127,6 +128,8 @@ pub mod people_store;
 pub mod phash;
 pub mod phash_store;
 pub mod placement;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod plugin_background;
 pub mod prep;
 pub mod preset_import;
 pub mod preset_luminar;
@@ -162,6 +165,9 @@ pub mod slideshow;
 pub mod slideshow_export;
 pub mod smart;
 pub mod smart_masks;
+mod source_colour;
+#[cfg(not(target_arch = "wasm32"))]
+mod source_colour_scan;
 pub mod source_report;
 pub mod sync;
 mod sync_same;
@@ -527,6 +533,9 @@ pub struct Session {
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
+    /// Reading the source colour of photos imported before it was read (`photo.readSourceColour`, `sourceColour.pump`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) colour_scan: source_colour_scan::ColourScan,
     /// Photo ▸ Enhance jobs on worker threads (`enhance.rawDetails`, `enhance.superResolution`, `enhance.pump`).
     pub(crate) enhance: enhance::EnhanceJobs,
     /// Copied develop settings for Paste: the copied photo's whole settings (JSON, portable: a flat-field
@@ -767,6 +776,9 @@ pub struct Session {
     pub edge_fill: expand::EdgeFillState,
     /// The last (or running) Build Previews.
     pub preview_build: Option<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// The listing of the smart previews folder that is running on a worker thread, and the background smart preview
+    /// build whose end starts the next one ([`cmd::previews`]): what the Has Smart Preview rule matches.
+    pub smart_scan: cmd::previews::SmartScan,
     /// Builds asked for while one was already running, waiting for their turn
     /// ([`cmd::previews::drain_queue`] starts the next one when the running build ends).
     pub preview_queue: std::collections::VecDeque<cmd::previews::QueuedPreview>,
@@ -978,6 +990,8 @@ impl Session {
             desktop: desktop::default_desktop(),
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            colour_scan: Default::default(),
             enhance: Default::default(),
             clipboard: None,
             clipboard_dims: None,
@@ -1078,6 +1092,7 @@ impl Session {
             edge_fill: Default::default(),
             upright_jobs: Default::default(),
             preview_build: None,
+            smart_scan: Default::default(),
             preview_queue: Default::default(),
             prep: Default::default(),
             loupe_edge: 0,
@@ -2459,6 +2474,15 @@ impl Session {
                     _ => a.cmp(b),
                 });
             }
+            if self.source == LibrarySource::Memories {
+                // the most recent year first, whatever the sort chosen (the grid groups by year; its
+                // headers are the grid's own too, so the sort itself is left as it was for other views)
+                let (cat, sort) = (&self.catalog, lcc_catalog::Sort { ascending: true, ..self.sort });
+                visible.sort_by(|a, b| match (cat.photo(*a), cat.photo(*b)) {
+                    (Some(x), Some(y)) => y.captured.cmp(&x.captured).then_with(|| sort.order(x, y)),
+                    _ => a.cmp(b),
+                });
+            }
             if self.source == LibrarySource::Missing {
                 // only the photos the query kept (library photos, not Local browse records) are checked
                 let (cat, avail) = (&self.catalog, &self.media.availability);
@@ -2562,9 +2586,7 @@ impl Session {
     pub(crate) fn view_filter(&self, source: LibrarySource, base: &Filter) -> Filter {
         let mut f = source.to_filter(base, &self.catalog);
         if source == LibrarySource::Memories {
-            f.capture_month_day = Some(self.memories_day.clone());
-            let year = (self.clock)().get(..4).and_then(|year| year.parse::<i32>().ok()).unwrap_or(i32::MIN);
-            f.capture_before_year = Some(year);
+            self.apply_memories(&mut f);
         }
         if source == LibrarySource::Folder {
             // no folder chosen: nothing (an empty path matches nothing)
@@ -2662,7 +2684,8 @@ impl Session {
 
     /// What tells one source's total from another's (the catalog's revision and the source's rules aside).
     fn total_key(&self) -> String {
-        format!("{:?}|{:?}|{:?}|{}", self.source, self.browse, self.library_folder, self.folder_subfolders)
+        // the day tells one Memories view from another (the year it cuts off at moves with the clock)
+        format!("{:?}|{:?}|{:?}|{}|{}", self.source, self.browse, self.library_folder, self.folder_subfolders, self.memories_day)
     }
 
     /// Photos in the current source (folder, album, …) before the filter bar and search narrow
@@ -2711,7 +2734,7 @@ impl Session {
         lcc_catalog::rules::set_now(Some(now.clone()));
         let f = self.view_filter(self.source, &Filter::default());
         let tally = lcc_catalog::tally::FilterTally::of(&self.catalog, &f);
-        let minute = filter_depends_on_clock(&f, &self.catalog).then(|| clock_minute(&now).to_owned());
+        let minute = (self.source == LibrarySource::Memories || filter_depends_on_clock(&f, &self.catalog)).then(|| clock_minute(&now).to_owned());
         self.total_counted += 1;
         let n = tally.len();
         self.total = Some(SourceTotal { key, tally, minute });
@@ -2746,6 +2769,13 @@ impl Session {
     /// The selected month/day (`MM-DD`) of the Memories source.
     pub fn memories_day(&self) -> &str {
         &self.memories_day
+    }
+
+    /// What a filter asks to be the Memories view: its day, and captures from earlier years than this one.
+    pub(crate) fn apply_memories(&self, f: &mut Filter) {
+        f.capture_month_day = Some(self.memories_day.clone());
+        let year = (self.clock)().get(..4).and_then(|year| year.parse::<i32>().ok()).unwrap_or(i32::MIN);
+        f.capture_before_year = Some(year);
     }
 
     pub(crate) fn source_key(&self) -> String {
@@ -3006,6 +3036,8 @@ mod tests_export_batch;
 #[cfg(test)]
 mod tests_export_binning;
 #[cfg(test)]
+mod tests_export_group;
+#[cfg(test)]
 mod tests_export_new_files;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -3125,6 +3157,9 @@ mod tests_people_scope;
 mod tests_persist;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
+mod tests_plugin_background;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests_plugin_develop;
 #[cfg(test)]
 mod tests_plugin_filters;
@@ -3173,6 +3208,9 @@ mod tests_settings_files;
 mod tests_slide;
 #[cfg(test)]
 mod tests_slideshow_export;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_source_colour_scan;
 #[cfg(test)]
 mod tests_source_report;
 #[cfg(test)]

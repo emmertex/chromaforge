@@ -217,7 +217,7 @@ pub fn aspect(p: &Photo) -> Option<String> {
 fn presets(p: &Photo) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for step in &p.history {
-        if let Some(name) = step.label.strip_prefix("Preset: ").map(str::trim).filter(|n| !n.is_empty())
+        if let Some(name) = step.label.strip_prefix(crate::model::PRESET_STEP_PREFIX).map(str::trim).filter(|n| !n.is_empty())
             && !out.iter().any(|o| o.eq_ignore_ascii_case(name))
         {
             out.push(name.to_string());

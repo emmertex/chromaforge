@@ -650,3 +650,42 @@ fn picked_cameras(h: &Headless) -> Vec<String> {
     let f = &h.app.session.filter;
     f.cameras.iter().cloned().chain(f.camera.clone()).collect()
 }
+
+/// Issue #1832: triggering Auto Orient (AI) before fitting shows an actionable toast pointing to
+/// Settings ▸ AI Models ▸ Orientation classifier, and the Settings section exposes status and the
+/// background Fit button.
+#[test]
+fn auto_orient_without_classifier_offers_ai_models_and_settings_shows_orientation_section() {
+    let d = lcc_testkit::TempDir::new("lcc-ui-orient");
+    let _ = std::fs::remove_dir_all(&d);
+    let models_dir = d.join("ml-models");
+    let src = d.join("synthetic-src");
+    lcc_engine::ml::write_synthetic_clip_dir(&src, "test-clip").unwrap();
+
+    let mut s = lcc_engine::Session::with_demo();
+    s.ml_models_dir = Some(models_dir);
+    s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+
+    let app = LccApp::new(s, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
+    h.settle(SETTLE);
+
+    let err = h.app.run_typed("photo.autoOrient", json!({})).unwrap_err();
+    assert_eq!(err.kind, lcc_engine::ErrorKind::ModelMissing(lcc_engine::AiModel::OrientationClassifier), "{err}");
+    let action = h.app.ui.toast_action.as_ref().expect("actionable toast shown when orientation classifier is missing");
+    assert_eq!(action.command, "app.settings");
+    assert_eq!(action.params, json!({"section": "autoOrient"}));
+
+    // Following the toast action opens Settings ▸ AI Models scrolled to the Orientation classifier section
+    let cmd = action.command.clone();
+    let params = action.params.clone();
+    h.app.run(&cmd, params).unwrap();
+    h.step();
+    h.step();
+    assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Settings { tab }) if tab == "ai"));
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "section:autoOrient"), "Orientation classifier section registered in Settings ▸ AI Models");
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "orient:status"), "Orientation classifier status row shown in Settings ▸ AI Models");
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "button:orientFit"), "Fit from Open Library button shown in Settings ▸ AI Models");
+
+    let _ = std::fs::remove_dir_all(&d);
+}

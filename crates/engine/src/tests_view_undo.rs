@@ -426,3 +426,34 @@ fn undo_and_redo_save_no_version_of_the_photo_they_leave() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(versions(&s), before, "nor does Redo");
 }
+
+#[test]
+fn navigation_set_aside_from_the_top_comes_back_in_order() {
+    let mut s = Session::with_demo();
+    assert!(s.set_aside_navigation().is_empty(), "an empty history has nothing to set aside");
+    let vis = s.visible_cloned();
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    s.execute("library.select", &json!({"ids": [vis[1].0]})).unwrap();
+    s.execute("library.select", &json!({"ids": [vis[0].0]})).unwrap();
+    let before: Vec<String> = s.undo.iter().map(|e| e.label.clone()).collect();
+    let held = s.set_aside_navigation();
+    assert_eq!(held.len(), 2, "the moves above the rating");
+    assert!(held.iter().all(|e| e.is_navigation()));
+    assert!(s.undo.last().is_some_and(|e| !e.is_navigation()), "the edit is the newest step meanwhile");
+    s.restore_navigation(held);
+    let after: Vec<String> = s.undo.iter().map(|e| e.label.clone()).collect();
+    assert_eq!(after, before, "the same steps in the same order");
+}
+
+#[test]
+fn a_history_of_only_moves_is_all_set_aside_and_restored() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [vis[1].0]})).unwrap();
+    let n = s.undo.len();
+    let held = s.set_aside_navigation();
+    assert_eq!(held.len(), n);
+    assert!(s.undo.is_empty());
+    s.restore_navigation(held);
+    assert_eq!(s.undo.len(), n);
+}

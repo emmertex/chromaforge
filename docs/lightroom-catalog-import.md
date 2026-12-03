@@ -208,18 +208,18 @@ keeps its default colour, and a photo already on an imported `.dcp` keeps it. Li
 the app's latest rendering process, and photos already in the library keep theirs
 ([process-versions.md](process-versions.md)). When a recovery archive is saved, it retains source settings/history/snapshots
 and original smart-collection rules. Smart collections become smart albums when every rule has an exact equivalent: rating, pick
-flag, color label (the five colours Lightroom stores as 1–5, and none), has-edits, cropped, has-GPS, flash fired / not fired, treatment, aspect ratio, copyright status
+flag, color label (the five colours Lightroom stores as 1–5, and none), label text (the standard names Red to Purple, empty, not empty), has-edits, has adjustments (settings that differ from the camera default), develop preset (default, specified or custom, read from the history), lens profile corrections, remove chromatic aberration, has point color, HDR edit mode, has AI and has generative AI (denoise and generative fill, the AI edits recorded on the photo), AI edit (denoise or none), masking (by mask type), manual remove (content-aware remove, matched as Remove or Content-Aware Fill; Lightroom's Has AI also counts Enhance results and AI masks, which the photo does not record, so these fields match fewer photos), cropped, has snapshots (versions a person saved), has smart preview, has-GPS, flash fired / not fired, treatment, aspect ratio, copyright status
 (copyrighted), ISO, focal length, aperture and shutter speed comparisons (Lightroom stores shutter speed as log2 of 1/seconds,
 so the comparisons flip), cropped long edge, short edge and megapixels; text rules on
 keywords, filename, camera, camera serial number, lens, title, caption, alt text, creator, copyright, sublocation
-(Lightroom's `location`), city, state, country, folder (contains words only: Lightroom's value is the folder name and ours
-is the whole path), any searchable text and file
+(Lightroom's `location`), publish service name and published collection name (matched against the photo's publish links by name), city, state, country, folder (contains words only: Lightroom's value is the folder name and ours
+is the whole path), extended description, any searchable text, searchable IPTC and EXIF text (over a fixed list of fields: camera, lens and serial number for EXIF, so an exposure value is not found) and file
 format (contains all / any / none, begins/ends with, is, empty); capture date and edit date
-(`captureTime` / `touchTime`: is, after, before, in range, in / not in the last N hours, days,
+(`captureTime` / `touchTime` / `lastExportTimestamp`, which becomes Last Exported: is, after, before, in range, in / not in the last N hours, days,
 weeks, months or years; is today, yesterday, in this week (Monday to Sunday), month or year); collection-name rules (contains all / any, begins/ends with, is), which
 become "in album" rules for the collections imported with it whose names match (resolved at import:
 a collection made later isn't picked up by name); and nested match-all / any /
-none groups. Any other rule (has adjustments, which means differing from the camera default and not has edits; flash with no recorded state; custom label colours; uncropped and cropped width and height; exported; likes and comments; AI, mask and other develop states; metadata status, …) keeps the collection as a
+none groups. Any other rule (flash with no recorded state; custom label colours and label text that isn't a standard name; likes and comments; AI edits of Raw Details, Super Resolution, Lens Blur and the other values the app records nowhere on the photo, needs-AI-update and AI-edit-requiring-update, other manual remove kinds, depth map, proof copy and other develop states; job identifier, metadata status, plug-in metadata, DNG fast-load data, …) keeps the collection as a
 regular album with its current membership, and the report names the rule. On reimport an album keeps
 its kind: an existing smart album keeps its current (possibly edited) rules, and a regular album
 made by an earlier import stays regular and gains new members, with a warning (delete it and

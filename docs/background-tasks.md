@@ -3,7 +3,11 @@
 Everything that takes a while runs off the UI thread and shows up in **one** place, the activity stack (issue #345).
 Each task has a row with its name, a progress bar (a sweep while the amount of work isn't known), the count and what
 it's working on, and ✕ if it can stop. A task shows once it is half a second old. Quitting asks first while a task
-that can stop is running. Agents see the same list through `activity.list` / `activity.cancel`, and `ui.inspect`
+that can stop is running. Quit Anyway asks those tasks to stop and waits for them (`lcc_engine::activity::QUIT_DRAIN`,
+5 s) before the library closes: after half a second the prompt's buttons give way to a spinner naming what is
+still stopping, the prompt takes every click and key (Esc included), and control, CLI and MCP requests are refused with
+"the app is shutting down". `PLUGIN_QUIT_WINDOW` (2 s) is the budget a plug-in's shutdown will get; it is kept shorter than the app's timer.
+Agents see the same list through `activity.list` / `activity.cancel`, and `ui.inspect`
 reports it as `activity`.
 
 Where the tasks show depends on the layout:
@@ -119,6 +123,7 @@ let photo = batch.child("denoise", "AI Denoise"); // the photo in progress, unde
 | Export, contact sheet | `crates/ui-egui/src/export_task.rs` | adopt the job's flag; update the row each frame; an export is a batch that reports itself, its failures counted when it ends |
 | Build Previews | `crates/engine/src/cmd/previews.rs` | move the guard into the worker thread; a build asked for while another runs waits in `Session::preview_queue` and the next one starts (a fresh row) when the running build ends — `library.cancelPreviews` stops the running one and drops the waiting ones |
 | Preparing photos in the background | `crates/engine/src/prep.rs`, `crates/engine/src/cmd/previews.rs` | a background build in one row ("Preparing photos in the background") whose ✕ sets the build's flag; it waits while the photo on screen is being made and says "Paused while exporting" in its detail while the user's own work runs (`Activity::user_work`); a build asked for replaces it |
+| Export with Several Presets and contact sheet as engine commands | `crates/engine/src/run_presets.rs` (`run_command`), `crates/engine/src/contact_sheet.rs` (`run_with_row`) | a command that runs the whole job on the calling thread (CLI, MCP, the control channel's UI thread, where ✕ can't be clicked until it ends) still holds a row with the job's own cancel flag so `activity.cancel` works, and is refused while another `export` row is running (`export::ensure_none_running`); a window that wants the background run uses `app.runPresets` / `app.contactSheet` |
 | Slideshow export | `crates/engine/src/cmd/slideshow.rs`, `crates/engine/src/slideshow_export.rs` | an engine command that owns its worker and row; progress from the worker through a `TaskHandle`; results read back by command |
 | Folder metadata save / read | `crates/engine/src/cmd/folder_metadata.rs` | a job that needs the session, so a per-frame pump (`folder.metadataPump`) does a few photos at a time and the row's flag stops it |
 | Model downloads | `crates/engine/src/face_download.rs` | report progress through a `TaskHandle` in shared state |
@@ -131,6 +136,7 @@ let photo = batch.child("denoise", "AI Denoise"); // the photo in progress, unde
 | Reload from Disk | `crates/ui-egui/src/reload.rs`, `crates/engine/src/cmd/reload.rs` | a command split into plan / probe / apply so the app reads the files on a worker thread (`tasks::spawn_tracked`: progress and `Cancel::Flag`); the result is committed through `Session::execute_fn` (undo step, save, XMP auto-write), and dropped for a photo a later-started reload has already updated; `wait: true` runs it in place |
 | Automatic preview-only RAW recheck | `crates/ui-egui/src/recheck.rs`, `crates/engine/src/cmd/recheck.rs` | the app-version recheck uses `tasks::spawn_tracked`, reports completed files out of the known total, and checks a shared `Cancel::Flag` between files; completed successful probes may be applied while failed or unstarted files remain unchanged and stale; cancellation is cooperative: a file already being read may finish, and the once-per-library guard keeps a cancelled recheck from restarting every frame |
 | Reading focus points | `crates/engine/src/focus_scan.rs` | a worker paced by the UI's per-frame pump (`focus.pump {pace}`); `Cancel::Flag`; commits in batches without undo steps |
+| Reading source colours | `crates/engine/src/source_colour_scan.rs` | the same shape as focus points: a worker paced by the UI's pump (`sourceColour.pump {pace}`); `Cancel::Flag`; commits in batches without undo steps; the state is the photo's own `meta.source_colour` (none = unread), so there is no side file |
 | AI jobs (models) | `crates/ml/src/queue.rs`, `crates/engine/src/ml.rs` | a queue in a crate below the engine that holds its row through a small trait (`lcc_ml::Rows`); the worker makes the batch row when work arrives and drops it when idle; the row's ✕ is the batch's `Cancel::Flag` (`docs/ml-backend.md`) |
 | Camera sensor maps, Remove Dust on a selection | `crates/engine/src/cmd/sensor.rs` | one job in session state; results applied on the UI thread by a pump (`dust.pump`) |
 

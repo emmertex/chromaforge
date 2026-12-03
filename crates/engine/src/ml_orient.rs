@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use lcc_catalog::{Op, PhotoId};
 use lcc_develop::DevelopSettings;
 use lcc_geom::Orientation;
@@ -22,10 +23,10 @@ use lcc_ml::orient::{self, Example, FitOptions, Head, Verdict};
 use lcc_ml::{Ctx, Encoder, Job, JobError, Outcome, Priority, RgbImage};
 use serde_json::{Value, json};
 
-use crate::Session;
 use crate::activity::{Cancel, TaskGuard};
 use crate::cmd::bad;
 use crate::ml::Output;
+use crate::{AiModel, EngineError, Session};
 
 /// The activity row's kind and labels.
 pub(crate) const ROW_KIND: &str = "mlOrient";
@@ -33,6 +34,10 @@ const ROW_LABEL: &str = "Detecting orientation";
 const FIT_ROW_LABEL: &str = "Fitting the orientation classifier";
 /// The jobs' key prefix on the AI queue.
 pub(crate) const KEY: &str = "orient:";
+/// The job key for the gradient-descent fit step that runs once all photo views are embedded.
+pub(crate) const FIT_TRAIN_KEY: &str = "orient-fit:train";
+/// Minimum number of upright photos required to fit and validate a classifier (`orient::fit` needs 8 train + 2 held-out).
+const MIN_FIT_PHOTOS: usize = 10;
 /// The long edge each photo is rendered at: CLIP's 224 px crop with room to downscale from.
 const VIEW_EDGE: usize = 448;
 /// How long `wait: true` waits by default, and at most (`photo.autoOrient`; the fit has its own).
@@ -46,6 +51,11 @@ struct ViewsOutput {
     id: PhotoId,
     shown: Orientation,
     embeddings: Vec<Vec<f32>>,
+}
+
+/// What the background gradient-descent fit job gives back once the head has been written to disk.
+struct FitTrainOutput {
+    summary: Value,
 }
 
 struct Found {
@@ -67,13 +77,19 @@ struct Run {
     cancel: Arc<AtomicBool>,
 }
 
-/// An `ml.orientation.fit` run.
+/// An `ml.orientation.fit` run (phase 1 embeds photo views; phase 2 runs `orient::fit` on the AI queue).
 struct Fit {
     waiting: HashSet<PhotoId>,
     total: usize,
     examples: Vec<Example>,
     failed: usize,
+    embedder: String,
+    embed_dim: usize,
+    steps: usize,
+    out: PathBuf,
+    training: bool,
     row: TaskGuard,
+    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -82,8 +98,12 @@ pub(crate) struct State {
     fit: Option<Fit>,
     /// The last finished run's answer (`ml.orientation.status`).
     last: Option<Value>,
+    /// The last finished fit's answer (`ml.orientation.status`).
+    last_fit: Option<Value>,
     /// Photos turned by finished runs since the frontend last asked (`ml.pump` reports and clears it).
     pub(crate) turned_unseen: usize,
+    /// Finished background fit event not yet reported by `ml.pump`.
+    pub(crate) fit_done_unseen: Option<Value>,
 }
 
 impl State {
@@ -115,25 +135,42 @@ fn verdict_json(f: &Found, applied: bool) -> Value {
 }
 
 impl Session {
-    /// The orientation classifier for `enc`, and where it comes from: one fitted with `ml.orientation.fit` for this
-    /// exact model, else the one built in for it.
-    fn orientation_head(&self, enc: &dyn Encoder) -> Result<(Head, &'static str), String> {
+    /// Loads the active CLIP encoder, flagging a missing download as [`AiModel::Clip`] when a models folder exists.
+    fn ensure_orient_encoder(&mut self, cmd: &'static str, fresh: bool) -> crate::Result<Arc<dyn Encoder>> {
+        match self.ensure_ml_encoder(fresh) {
+            Ok(enc) => Ok(enc),
+            Err(why) => {
+                if self.ml_models_dir.is_some() && self.selected_ml_model().is_none() {
+                    Err(EngineError::ModelMissing { model: AiModel::Clip, msg: bad(cmd, why).to_string() })
+                } else {
+                    Err(bad(cmd, why))
+                }
+            }
+        }
+    }
+
+    /// The orientation classifier for `enc`, where it comes from (`fitted` or `builtIn`), and the fitted file's path
+    /// when loaded from disk.
+    fn orientation_head(&self, enc: &dyn Encoder) -> Result<(Head, &'static str, Option<PathBuf>), String> {
         let m = enc.manifest();
         let tag = m.tag();
         if let Some(dir) = &self.ml_models_dir {
             let path = fitted_head_path(dir, &m.id);
             if path.is_file() {
                 match read_capped(&path).and_then(|b| Head::from_json(&b)) {
-                    Ok(h) if h.embedder == tag => return Ok((h, "fitted")),
+                    Ok(h) if h.embedder == tag => return Ok((h, "fitted", Some(path))),
                     Ok(h) => log::warn!("ml: {} was fitted for {}, not {tag}; it is not used", path.display(), h.embedder),
                     Err(e) => log::warn!("ml: {} is not used: {e}", path.display()),
                 }
             }
         }
         if let Some(h) = orient::builtin(&tag) {
-            return Ok((h, "builtIn"));
+            return Ok((h, "builtIn", None));
         }
-        Err(format!("there is no orientation classifier for {} yet: fit one on a library of upright photos with `ml.orientation.fit`", m.name))
+        Err(format!(
+            "there is no orientation classifier for {} yet: fit one on a library of upright photos in Settings ▸ AI Models (or with `ml.orientation.fit`)",
+            m.name
+        ))
     }
 
     /// Queues photo `id`'s four views on the AI queue. `false` when it can't be (not in the catalogue, queue full).
@@ -192,8 +229,14 @@ impl Session {
                     log::warn!("ml: photo {} left out of the orientation fit: {why}", id.0);
                 }
             }
-            let done = fit.total - fit.waiting.len();
+            let done = fit.total.saturating_sub(fit.waiting.len());
             fit.row.progress(done as u64, fit.total as u64);
+            if let Some(name) = self.catalog.photo(id).map(|p| p.file_name.clone()) {
+                fit.row.detail(&name);
+            }
+            if fit.waiting.is_empty() {
+                self.start_orient_fit_training();
+            }
             return;
         }
         let Some(run) = self.ml.orient.run.as_mut() else { return };
@@ -204,7 +247,7 @@ impl Session {
             Ok((out, verdict)) => run.found.push(Found { id: out.id, shown: out.shown, verdict }),
             Err(why) => run.failed.push((id, why)),
         }
-        let done = run.total - run.waiting.len();
+        let done = run.total.saturating_sub(run.waiting.len());
         run.row.progress(done as u64, run.total as u64);
         if let Some(name) = self.catalog.photo(id).map(|p| p.file_name.clone()) {
             run.row.detail(&name);
@@ -214,19 +257,110 @@ impl Session {
         }
     }
 
-    /// Called on every drain: a run whose ✕ was clicked stops here (its waiting jobs cancelled, nothing turned).
-    pub(crate) fn orient_check_cancel(&mut self) {
-        let cancelled = self.ml.orient.run.as_ref().is_some_and(|r| r.cancel.load(Ordering::Relaxed));
-        if !cancelled {
+    /// Starts phase 2 of `ml.orientation.fit`: runs softmax regression and writes the head on the AI queue so the UI
+    /// thread never blocks.
+    fn start_orient_fit_training(&mut self) {
+        if self.ml.orient.fit.as_ref().is_some_and(|f| f.cancel.load(Ordering::Relaxed)) {
+            self.orient_check_cancel();
             return;
         }
-        if let Some(run) = self.ml.orient.run.take() {
+        let lib_dir = self.library.as_ref().map(|l| l.dir.display().to_string()).unwrap_or_default();
+        let Some(fit) = self.ml.orient.fit.as_mut() else { return };
+        if fit.training {
+            return;
+        }
+        fit.training = true;
+        fit.row.detail("Fitting");
+        let examples = std::mem::take(&mut fit.examples);
+        let embedder = fit.embedder.clone();
+        let embed_dim = fit.embed_dim;
+        let source = format!("{} photos in {lib_dir}", examples.len());
+        let steps = fit.steps;
+        let out = fit.out.clone();
+        let failed = fit.failed;
+        let not_reached = fit.waiting.len();
+        let cancel = Arc::clone(&fit.cancel);
+        let work = Job::new(FIT_TRAIN_KEY, move |ctx: &Ctx| -> Result<Output, JobError> {
+            ctx.check()?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(JobError::Cancelled);
+            }
+            let opts = FitOptions { steps, ..FitOptions::default() };
+            let head = orient::fit(&examples, &embedder, embed_dim, &source, &opts).map_err(JobError::Failed)?;
+            ctx.check()?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(JobError::Cancelled);
+            }
+            let bytes = head.to_json().map_err(JobError::Failed)?;
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| JobError::Failed(format!("{}: {e}", parent.display())))?;
+            }
+            crate::denoise::write_atomic(&out, &bytes).map_err(|e| JobError::Failed(format!("{}: {e}", out.display())))?;
+            let summary = json!({
+                "done": true,
+                "ok": true,
+                "path": out.display().to_string(),
+                "embedder": head.embedder,
+                "photos": examples.len(),
+                "failed": failed,
+                "notReached": not_reached,
+                "minConfidence": head.min_confidence,
+                "report": head.report,
+            });
+            Ok(Box::new(FitTrainOutput { summary }))
+        })
+        .name("Fitting")
+        .priority(Priority::Interactive);
+        if let Err(e) = self.ml_submit(work) {
+            self.ml.orient.fit = None;
+            let v = json!({"done": true, "ok": false, "error": format!("could not start orientation classifier fit: {e}")});
+            self.ml.orient.last_fit = Some(v.clone());
+            self.ml.orient.fit_done_unseen = Some(v);
+        }
+    }
+
+    /// Completes phase 2 of `ml.orientation.fit` once [`FIT_TRAIN_KEY`] finishes on the AI queue.
+    pub(crate) fn orient_fit_train_finished(&mut self, outcome: Outcome<Output>) {
+        if self.ml.orient.fit.take().is_none() {
+            return;
+        }
+        let summary = match outcome {
+            Outcome::Done(any) => match any.downcast::<FitTrainOutput>() {
+                Ok(out) => out.summary,
+                Err(_) => json!({"done": true, "ok": false, "error": "an answer of the wrong kind"}),
+            },
+            Outcome::Cancelled => json!({"done": true, "cancelled": true}),
+            Outcome::Failed(why) => json!({"done": true, "ok": false, "error": why}),
+        };
+        self.ml.orient.last_fit = Some(summary.clone());
+        self.ml.orient.fit_done_unseen = Some(summary);
+    }
+
+    /// Called on every drain: a run or fit whose ✕ was clicked stops here (its waiting jobs cancelled, nothing saved).
+    pub(crate) fn orient_check_cancel(&mut self) {
+        if self.ml.orient.run.as_ref().is_some_and(|r| r.cancel.load(Ordering::Relaxed))
+            && let Some(run) = self.ml.orient.run.take()
+        {
             if let Some(q) = self.ml.queue.as_ref() {
                 for id in &run.waiting {
                     q.cancel(&format!("{KEY}{}", id.0));
                 }
             }
-            self.ml.orient.last = Some(json!({"cancelled": true, "checked": run.total - run.waiting.len(), "total": run.total, "turned": []}));
+            let checked = run.total.saturating_sub(run.waiting.len());
+            self.ml.orient.last = Some(json!({"cancelled": true, "checked": checked, "total": run.total, "turned": []}));
+        }
+        if self.ml.orient.fit.as_ref().is_some_and(|f| f.cancel.load(Ordering::Relaxed))
+            && let Some(fit) = self.ml.orient.fit.take()
+        {
+            if let Some(q) = self.ml.queue.as_ref() {
+                for id in &fit.waiting {
+                    q.cancel(&format!("{KEY}{}", id.0));
+                }
+                q.cancel(FIT_TRAIN_KEY);
+            }
+            let v = json!({"done": true, "cancelled": true, "checked": fit.total.saturating_sub(fit.waiting.len()), "total": fit.total});
+            self.ml.orient.last_fit = Some(v.clone());
+            self.ml.orient.fit_done_unseen = Some(v);
         }
     }
 
@@ -305,8 +439,10 @@ impl Session {
         if self.ml.orient.busy() {
             return Err(bad(C, "orientation detection is already running; wait for it, or stop it in the activity stack"));
         }
-        let enc = self.ensure_ml_encoder(true).map_err(|e| bad(C, e))?;
-        let (head, _) = self.orientation_head(&*enc).map_err(|e| bad(C, e))?;
+        let enc = self.ensure_orient_encoder(C, true)?;
+        let (head, _, _) = self
+            .orientation_head(&*enc)
+            .map_err(|e| EngineError::ModelMissing { model: AiModel::OrientationClassifier, msg: bad(C, e).to_string() })?;
         let min_confidence = min_confidence.unwrap_or(head.min_confidence);
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -343,7 +479,8 @@ impl Session {
                 v
             }
             (Some(run), _) => {
-                json!({"done": false, "queued": run.total, "checked": run.total - run.waiting.len(), "skipped": skipped, "minConfidence": min_confidence})
+                let checked = run.total.saturating_sub(run.waiting.len());
+                json!({"done": false, "queued": run.total, "checked": checked, "skipped": skipped, "minConfidence": min_confidence})
             }
             (None, None) => json!({"done": false, "queued": 0, "skipped": skipped}),
         })
@@ -362,8 +499,9 @@ impl Session {
         self.drain_ml_results();
     }
 
-    /// `ml.orientation.fit {ids?, out?, steps?: 600, budgetMs?}`: fits the classifier on the library's photos (or
-    /// `ids`) as they are shown, taken to be upright, and saves it where `photo.autoOrient` finds it (or at `out`).
+    /// `ml.orientation.fit {ids?, out?, steps?: 600, wait?: true, budgetMs?}`: fits the classifier on the library's
+    /// photos (or `ids`) as they are shown, taken to be upright, and saves it where `photo.autoOrient` finds it (or at
+    /// `out`). With `wait: false`, runs asynchronously in the background and finishes via `ml.pump`.
     pub(crate) fn ml_orientation_fit(&mut self, p: &Value) -> crate::Result<Value> {
         const C: &str = "ml.orientation.fit";
         let ids: Vec<PhotoId> = match p.get("ids") {
@@ -371,71 +509,192 @@ impl Session {
             Some(_) => self.targets(p).map_err(|e| bad(C, e.to_string()))?,
         };
         let steps = p.get("steps").and_then(Value::as_u64).unwrap_or(600).clamp(10, 20_000) as usize;
+        let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(true);
         let budget = p.get("budgetMs").and_then(Value::as_u64).unwrap_or(FIT_WAIT_MS).clamp(1, FIT_WAIT_MAX_MS);
         if self.ml.orient.busy() {
-            return Err(bad(C, "orientation detection is already running"));
+            return Err(bad(C, "orientation detection is already running; wait for it, or stop it in the activity stack"));
         }
-        let enc = self.ensure_ml_encoder(true).map_err(|e| bad(C, e))?;
+        let enc = self.ensure_orient_encoder(C, true)?;
         let m = enc.manifest().clone();
         let out = match p.get("out").and_then(Value::as_str) {
             Some(path) => PathBuf::from(path),
             None => fitted_head_path(self.ml_models_dir.as_deref().ok_or_else(|| bad(C, "no AI models folder is configured"))?, &m.id),
         };
-        let row = self.activity.start(ROW_KIND, FIT_ROW_LABEL, Cancel::No);
+        if ids.len() < MIN_FIT_PHOTOS {
+            return Err(bad(
+                C,
+                format!(
+                    "the open library has {} photo(s); at least {MIN_FIT_PHOTOS} upright photos are needed to fit an orientation classifier",
+                    ids.len()
+                ),
+            ));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let row = self.activity.start(ROW_KIND, FIT_ROW_LABEL, Cancel::Flag(Arc::clone(&cancel)));
+        let priority = if wait { Priority::Interactive } else { Priority::Background };
         let mut waiting = HashSet::new();
         for id in ids {
-            if !waiting.contains(&id) && self.queue_orient_views(&enc, id, Priority::Interactive) {
+            if !waiting.contains(&id) && self.queue_orient_views(&enc, id, priority) {
                 waiting.insert(id);
             }
         }
+        if waiting.len() < MIN_FIT_PHOTOS {
+            if let Some(q) = self.ml.queue.as_ref() {
+                for id in &waiting {
+                    q.cancel(&format!("{KEY}{}", id.0));
+                }
+            }
+            return Err(bad(
+                C,
+                format!(
+                    "only {} photo(s) could be queued; at least {MIN_FIT_PHOTOS} upright photos are needed to fit an orientation classifier",
+                    waiting.len()
+                ),
+            ));
+        }
         let total = waiting.len();
         row.progress(0, total as u64);
-        self.ml.orient.fit = Some(Fit { waiting, total, examples: Vec::new(), failed: 0, row });
-        self.wait_orient(Duration::from_millis(budget), |s| s.ml.orient.fit.as_ref().is_none_or(|f| f.waiting.is_empty()));
-        let fit = self.ml.orient.fit.take().ok_or_else(|| bad(C, "the fit was lost"))?;
-        if let Some(q) = self.ml.queue.as_ref() {
-            for id in &fit.waiting {
-                q.cancel(&format!("{KEY}{}", id.0));
+        self.ml.orient.last_fit = None;
+        self.ml.orient.fit_done_unseen = None;
+        self.ml.orient.fit = Some(Fit {
+            waiting,
+            total,
+            examples: Vec::new(),
+            failed: 0,
+            embedder: m.tag(),
+            embed_dim: m.embed_dim as usize,
+            steps,
+            out,
+            training: false,
+            row,
+            cancel,
+        });
+        if !wait {
+            return Ok(json!({
+                "done": false,
+                "queued": total,
+                "checked": 0,
+                "total": total,
+                "phase": "embedding",
+            }));
+        }
+        self.wait_orient(Duration::from_millis(budget), |s| s.ml.orient.fit.is_none());
+        if let Some(fit) = self.ml.orient.fit.take() {
+            if let Some(q) = self.ml.queue.as_ref() {
+                for id in &fit.waiting {
+                    q.cancel(&format!("{KEY}{}", id.0));
+                }
+                q.cancel(FIT_TRAIN_KEY);
             }
+            if fit.training {
+                return Err(bad(C, "orientation classifier fit timed out while fitting"));
+            }
+            fit.row.detail("Fitting");
+            let lib_dir = self.library.as_ref().map(|l| l.dir.display().to_string()).unwrap_or_default();
+            let source = format!("{} photos in {lib_dir}", fit.examples.len());
+            let opts = FitOptions { steps: fit.steps, ..FitOptions::default() };
+            let head = orient::fit(&fit.examples, &fit.embedder, fit.embed_dim, &source, &opts).map_err(|e| bad(C, e))?;
+            let bytes = head.to_json().map_err(|e| bad(C, e))?;
+            if let Some(parent) = fit.out.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| bad(C, format!("{}: {e}", parent.display())))?;
+            }
+            crate::denoise::write_atomic(&fit.out, &bytes).map_err(|e| bad(C, e))?;
+            let summary = json!({
+                "done": true,
+                "ok": true,
+                "path": fit.out.display().to_string(),
+                "embedder": head.embedder,
+                "photos": fit.examples.len(),
+                "failed": fit.failed,
+                "notReached": fit.waiting.len(),
+                "minConfidence": head.min_confidence,
+                "report": head.report,
+            });
+            self.ml.orient.last_fit = Some(summary.clone());
+            self.ml.orient.fit_done_unseen = None;
+            return Ok(summary);
         }
-        fit.row.detail("Fitting");
-        let source = format!("{} photos in {}", fit.examples.len(), self.library.as_ref().map(|l| l.dir.display().to_string()).unwrap_or_default());
-        let opts = FitOptions { steps, ..FitOptions::default() };
-        let head = orient::fit(&fit.examples, &m.tag(), m.embed_dim as usize, &source, &opts).map_err(|e| bad(C, e))?;
-        let bytes = head.to_json().map_err(|e| bad(C, e))?;
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| bad(C, format!("{}: {e}", parent.display())))?;
+        self.ml.orient.fit_done_unseen = None;
+        match self.ml.orient.last_fit.clone() {
+            Some(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Ok(v),
+            Some(v) if v.get("cancelled").and_then(Value::as_bool) == Some(true) => {
+                Err(EngineError::Cancelled("orientation classifier fit cancelled".into()))
+            }
+            Some(v) => Err(bad(C, v.get("error").and_then(Value::as_str).unwrap_or("orientation classifier fit failed"))),
+            None => Err(bad(C, "the orientation classifier fit did not produce a result")),
         }
-        crate::denoise::write_atomic(&out, &bytes).map_err(|e| bad(C, e))?;
+    }
+
+    /// `ml.orientation.clear {}`: removes the fitted orientation classifier file for the active CLIP model.
+    pub(crate) fn ml_orientation_clear(&mut self, _p: &Value) -> crate::Result<Value> {
+        const C: &str = "ml.orientation.clear";
+        if self.ml.orient.busy() {
+            return Err(bad(C, "orientation detection is already running; wait for it, or stop it in the activity stack"));
+        }
+        let dir = self.ml_models_dir.clone().ok_or_else(|| bad(C, "no AI models folder is configured"))?;
+        let model_id = match self.ensure_ml_encoder(false) {
+            Ok(enc) => enc.manifest().id.clone(),
+            Err(_) => self.selected_ml_model().ok_or_else(|| bad(C, "no AI embedding model is installed"))?,
+        };
+        let path = fitted_head_path(&dir, &model_id);
+        let removed = if path.is_file() {
+            std::fs::remove_file(&path).map_err(|e| bad(C, format!("{}: {e}", path.display())))?;
+            true
+        } else {
+            false
+        };
+        self.ml.orient.last_fit = None;
         Ok(json!({
-            "path": out.display().to_string(),
-            "embedder": head.embedder,
-            "photos": fit.examples.len(),
-            "failed": fit.failed,
-            "notReached": fit.waiting.len(),
-            "minConfidence": head.min_confidence,
-            "report": head.report,
+            "removed": removed,
+            "path": path.display().to_string(),
         }))
     }
 
     /// `ml.orientation.status {}`.
     pub(crate) fn ml_orientation_status(&mut self, _p: &Value) -> crate::Result<Value> {
+        let model_installed = self.selected_ml_model().is_some();
         let head = match self.ensure_ml_encoder(false) {
             Ok(enc) => match self.orientation_head(&*enc) {
-                Ok((h, origin)) => json!({
-                    "available": true,
-                    "origin": origin,
-                    "embedder": h.embedder,
-                    "minConfidence": h.min_confidence,
-                    "source": h.source,
-                    "report": h.report,
-                }),
-                Err(why) => json!({"available": false, "reason": why}),
+                Ok((h, origin, path)) => {
+                    let fitted_at = path
+                        .as_deref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .and_then(|m| m.modified().ok())
+                        .map(|t| DateTime::<Utc>::from(t).format("%Y-%m-%d").to_string());
+                    json!({
+                        "available": true,
+                        "modelInstalled": true,
+                        "origin": origin,
+                        "embedder": h.embedder,
+                        "minConfidence": h.min_confidence,
+                        "source": h.source,
+                        "report": h.report,
+                        "path": path.map(|p| p.display().to_string()),
+                        "fittedAt": fitted_at,
+                    })
+                }
+                Err(why) => json!({"available": false, "modelInstalled": true, "reason": why}),
             },
-            Err(why) => json!({"available": false, "reason": why}),
+            Err(why) => json!({"available": false, "modelInstalled": model_installed, "reason": why}),
         };
-        let running = self.ml.orient.run.as_ref().map(|r| json!({"checked": r.total - r.waiting.len(), "total": r.total}));
-        Ok(json!({"classifier": head, "running": running, "last": self.ml.orient.last}))
+        let running = self.ml.orient.run.as_ref().map(|r| json!({"checked": r.total.saturating_sub(r.waiting.len()), "total": r.total}));
+        let fitting = self.ml.orient.fit.as_ref().map(|f| {
+            json!({
+                "phase": if f.training { "fitting" } else { "embedding" },
+                "checked": f.total.saturating_sub(f.waiting.len()),
+                "total": f.total,
+                "failed": f.failed,
+            })
+        });
+        let library_photos = self.catalog.photos().filter(|ph| ph.in_library()).count();
+        Ok(json!({
+            "classifier": head,
+            "running": running,
+            "fitting": fitting,
+            "last": self.ml.orient.last,
+            "lastFit": self.ml.orient.last_fit,
+            "libraryPhotos": library_photos,
+        }))
     }
 }
 
@@ -659,5 +918,99 @@ mod tests {
         let r = s.execute("photo.autoOrient", &json!({"ids": [id.0], "wait": true})).unwrap();
         assert_eq!(r["turnedCount"], 1, "{r}");
         assert_eq!(orientation(&s, "p03.png"), Orientation::Normal);
+    }
+
+    #[test]
+    fn missing_classifier_and_clip_report_model_missing_error_kind() {
+        let (mut s, _, _) = session_with("missing-kind", &[("a.png", 0)]);
+        let err = s.execute("photo.autoOrient", &json!({"ids": [id_of(&s, "a.png").0], "wait": true})).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ModelMissing(AiModel::OrientationClassifier), "{err}");
+
+        // without any installed CLIP model, auto orient reports ModelMissing(Clip)
+        let d = temp_dir("missing-clip");
+        let mut s2 = Session::new().with_fs();
+        s2.ml_models_dir = Some(d.join("ml-models"));
+        s2.open_library(d.join("lib"), false).unwrap();
+        let p = d.join("photos").join("a.png");
+        write_sky_png(&p, 0, 40);
+        s2.execute("library.import", &json!({"paths": [p.to_string_lossy()]})).unwrap();
+        let err = s2.execute("photo.autoOrient", &json!({"ids": [id_of(&s2, "a.png").0], "wait": true})).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ModelMissing(AiModel::Clip), "{err}");
+    }
+
+    #[test]
+    fn fit_rejects_too_few_photos_immediately() {
+        let (mut s, _, _) = session_with("too-few", &[("a.png", 0), ("b.png", 0)]);
+        let err = s.execute("ml.orientation.fit", &json!({"wait": false})).unwrap_err();
+        assert!(err.to_string().contains("at least 10"), "{err}");
+        assert!(!s.ml.orient.busy(), "failed validation must not leave a fit running");
+    }
+
+    #[test]
+    fn background_fit_completes_through_ml_pump_and_clear_removes_it() {
+        let names: Vec<String> = (0..20).map(|i| format!("bg{i:02}.png")).collect();
+        let photos: Vec<(&str, u8)> = names.iter().map(|n| (n.as_str(), 0)).collect();
+        let (mut s, models, tag) = session_with("bg-fit", &photos);
+
+        let started = s.execute("ml.orientation.fit", &json!({"steps": 100, "wait": false})).unwrap();
+        assert_eq!(started["done"], false, "{started}");
+        assert_eq!(started["queued"], 20, "{started}");
+        assert!(s.activity.list().iter().any(|t| t.kind == ROW_KIND && t.label == FIT_ROW_LABEL));
+
+        let st = s.execute("ml.orientation.status", &json!({})).unwrap();
+        assert!(st["fitting"].is_object(), "{st}");
+        assert_eq!(st["libraryPhotos"], 20, "{st}");
+
+        let mut fit_done = None;
+        for _ in 0..1500 {
+            let pump = s.execute("ml.pump", &json!({})).unwrap();
+            if !pump["orientFitDone"].is_null() {
+                fit_done = Some(pump["orientFitDone"].clone());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let fit_done = fit_done.expect("background fit finishes through ml.pump");
+        assert_eq!(fit_done["ok"], true, "{fit_done}");
+        assert_eq!(fit_done["photos"], 20, "{fit_done}");
+        assert_eq!(fit_done["embedder"], tag.as_str(), "{fit_done}");
+        assert!(s.activity.list().iter().all(|t| t.kind != ROW_KIND), "activity row goes when fit finishes");
+
+        let st = s.execute("ml.orientation.status", &json!({})).unwrap();
+        assert_eq!(st["classifier"]["available"], true, "{st}");
+        assert_eq!(st["classifier"]["origin"], "fitted", "{st}");
+        assert!(st["classifier"]["path"].is_string(), "{st}");
+        assert!(st["classifier"]["fittedAt"].is_string(), "{st}");
+        assert!(st["fitting"].is_null(), "{st}");
+
+        let id = id_of(&s, "bg05.png");
+        s.execute("photo.rotateLeft", &json!({"ids": [id.0]})).unwrap();
+        let r = s.execute("photo.autoOrient", &json!({"ids": [id.0], "wait": true})).unwrap();
+        assert_eq!(r["turnedCount"], 1, "{r}");
+        assert_eq!(orientation(&s, "bg05.png"), Orientation::Normal);
+
+        // clear removes the fitted head and status returns to not fitted
+        let cleared = s.execute("ml.orientation.clear", &json!({})).unwrap();
+        assert_eq!(cleared["removed"], true, "{cleared}");
+        assert!(!fitted_head_path(&models, "test-clip").exists());
+        let st = s.execute("ml.orientation.status", &json!({})).unwrap();
+        assert_eq!(st["classifier"]["available"], false, "{st}");
+        assert_eq!(st["classifier"]["modelInstalled"], true, "{st}");
+    }
+
+    #[test]
+    fn cancelling_background_fit_stops_without_writing_classifier() {
+        let names: Vec<String> = (0..20).map(|i| format!("cn{i:02}.png")).collect();
+        let photos: Vec<(&str, u8)> = names.iter().map(|n| (n.as_str(), 0)).collect();
+        let (mut s, models, _) = session_with("bg-cancel", &photos);
+
+        let started = s.execute("ml.orientation.fit", &json!({"steps": 200, "wait": false})).unwrap();
+        assert_eq!(started["done"], false, "{started}");
+        let task_id = s.activity.list().iter().find(|t| t.kind == ROW_KIND).expect("fit activity row").id;
+        s.execute("activity.cancel", &json!({"id": task_id})).unwrap();
+        let pump = s.execute("ml.pump", &json!({})).unwrap();
+        assert_eq!(pump["orientFitDone"]["cancelled"], true, "{pump}");
+        assert!(!s.ml.orient.busy());
+        assert!(!fitted_head_path(&models, "test-clip").exists());
     }
 }

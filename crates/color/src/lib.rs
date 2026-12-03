@@ -7,12 +7,14 @@
 //! - Perceptual spaces: OkLab / OkLCh, HSL/HSV in [`perceptual`].
 //! - CIE L*a*b* (D50) for colour readouts in [`lab`].
 //! - Tone-curve splines in [`spline`].
+//! - The `TITLE` text every `.cube` LUT writer shares ([`cube::title_text`]).
 //!
 //! The pipeline's working space is **linear Rec.2020, D65** ([`WORKING`]).
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod cct;
+pub mod cube;
 pub mod lab;
 pub mod perceptual;
 pub mod spline;

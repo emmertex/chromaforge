@@ -140,8 +140,17 @@ impl Client {
 
 enum Body {
     Empty,
-    Bytes { data: Vec<u8>, content_type: String },
+    Bytes {
+        data: Vec<u8>,
+        content_type: String,
+    },
     Multipart(Multipart),
+    /// Streamed from a reader that yields exactly `len` bytes (a file): sent once, never resent.
+    Reader {
+        reader: Box<dyn Read + Send>,
+        len: u64,
+        content_type: String,
+    },
 }
 
 /// Progress callback: `(bytes sent, total)` while uploading.
@@ -211,6 +220,18 @@ impl<'a> Request<'a> {
         self
     }
 
+    /// A raw body streamed from `reader`, which must yield exactly `len` bytes (fewer or more
+    /// fails the request: the `Content-Length` is promised). Read while sending, never loaded
+    /// whole; like a [`Multipart`] body it can't be resent to a redirect target.
+    pub fn body_reader(mut self, content_type: &str, reader: Box<dyn Read + Send>, len: u64) -> Self {
+        if let Err(e) = check_header("Content-Type", content_type) {
+            self.error = self.error.or(Some(e));
+            return self;
+        }
+        self.body = Body::Reader { reader, len, content_type: content_type.to_string() };
+        self
+    }
+
     /// A streaming `multipart/form-data` body.
     pub fn multipart(mut self, form: Multipart) -> Self {
         self.body = Body::Multipart(form);
@@ -276,12 +297,15 @@ impl<'a> Request<'a> {
                 Body::Empty => (method != Method::Get && method != Method::Head && method != Method::Delete).then_some(0),
                 Body::Bytes { data, .. } => Some(data.len() as u64),
                 Body::Multipart(m) => Some(m.len()),
+                Body::Reader { len, .. } => Some(*len),
             };
             if let Some(n) = total {
                 head.push_str(&format!("Content-Length: {n}\r\n"));
             }
             match &body {
-                Body::Bytes { content_type, .. } if !has("content-type") => head.push_str(&format!("Content-Type: {content_type}\r\n")),
+                Body::Bytes { content_type, .. } | Body::Reader { content_type, .. } if !has("content-type") => {
+                    head.push_str(&format!("Content-Type: {content_type}\r\n"))
+                }
                 Body::Multipart(m) => head.push_str(&format!("Content-Type: {}\r\n", m.content_type())),
                 _ => {}
             }
@@ -308,6 +332,16 @@ impl<'a> Request<'a> {
                         }
                     };
                     m.write_to(&mut w, &mut report)?;
+                    None
+                }
+                Body::Reader { reader, len, .. } => {
+                    let mut report = |sent: u64| {
+                        if let Some(p) = progress.as_mut() {
+                            p(sent, total);
+                        }
+                    };
+                    let mut buf = vec![0u8; 64 * 1024];
+                    crate::multipart::copy_exact(reader, len, &mut w, &mut buf, 0, &mut report)?;
                     None
                 }
             };
