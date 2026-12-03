@@ -358,11 +358,9 @@ pub(crate) mod tests {
         for n in 0..good.len() {
             let cut = good.get(..n).unwrap_or(&good);
             survives(cut);
-            if n < good.len() {
-                // a prefix that loses the image data is an error, in both modes
-                if let Ok(img) = crate::decode(cut) {
-                    assert_eq!(img.data, RawData::U16(samples(w, h)), "a cut file that still decodes holds the whole image");
-                }
+            // a prefix that loses the image data is an error, in both modes
+            if let Ok(img) = crate::decode(cut) {
+                assert_eq!(img.data, RawData::U16(samples(w, h)), "a cut file that still decodes holds the whole image");
             }
         }
         // every byte flipped, then every byte zeroed, in the directories and the maker note (the strip is data)

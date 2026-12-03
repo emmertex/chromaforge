@@ -1209,11 +1209,7 @@ pub(crate) mod tests {
     fn measured_d4_image_area_and_white_level() {
         let (w, h) = (4992usize, 3292usize);
         let decode_as = |model: &str, bits: u16| {
-            let mut nef = nef(1, bits, vec![vec![0x10; w * h * 2]], w as u32, h as u32, h as u32);
-            let at = nef.windows(10).position(|b| b == b"NIKON TEST").unwrap();
-            let name = format!("{model:<10}");
-            nef[at..at + 10].copy_from_slice(name.as_bytes());
-            crate::decode(&nef).unwrap()
+            crate::decode(&nef_model_in(ByteOrder::Big, model, 1, bits, vec![vec![0x10; w * h * 2]], w as u32, h as u32, h as u32, None)).unwrap()
         };
         let d4 = decode_as("NIKON D4", 14);
         assert_eq!(d4.crop, Rect::new(8, 6, 4928, 3280));
@@ -1268,12 +1264,7 @@ pub(crate) mod tests {
     #[test]
     fn measured_d7100_image_area() {
         let decode_as = |model: &str, (w, h): (usize, usize)| {
-            let mut nef = nef(1, 14, vec![vec![0x10; w * h * 2]], w as u32, h as u32, h as u32);
-            // the fixture's model is "NIKON TEST" plus its NUL: 11 bytes to overwrite
-            let at = nef.windows(11).position(|b| b == b"NIKON TEST\0").unwrap();
-            let name = format!("{model:\0<11}");
-            nef[at..at + 11].copy_from_slice(name.as_bytes());
-            crate::decode(&nef).unwrap()
+            crate::decode(&nef_model_in(ByteOrder::Big, model, 1, 14, vec![vec![0x10; w * h * 2]], w as u32, h as u32, h as u32, None)).unwrap()
         };
         for (size, crop) in [((6036, 4020), Rect::new(18, 10, 6000, 4000)), ((4812, 3212), Rect::new(6, 6, 4800, 3200))] {
             let d7100 = decode_as("NIKON D7100", size);
@@ -1293,10 +1284,8 @@ pub(crate) mod tests {
         for row in px.chunks_mut(w) {
             row[4310..].fill(254);
         }
-        let mut nef = nef(1, 12, vec![px.iter().flat_map(|v| v.to_le_bytes()).collect()], w as u32, h as u32, h as u32);
-        let at = nef.windows(10).position(|b| b == b"NIKON TEST").unwrap();
-        nef[at..at + 10].copy_from_slice(b"NIKON D90 ");
-        let d90 = crate::decode(&nef).unwrap();
+        let strip = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let d90 = crate::decode(&nef_model_in(ByteOrder::Little, "NIKON D90", 1, 12, vec![strip], w as u32, h as u32, h as u32, None)).unwrap();
         assert_eq!(d90.crop, Rect::new(10, 10, 4288, 2848));
         assert!(d90.crop.x + d90.crop.width <= 4310, "the filler columns are outside the image");
         assert_eq!(d90.white, vec![3830.0]);
