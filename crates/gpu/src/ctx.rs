@@ -573,14 +573,94 @@ pub(crate) fn groups_over_limit(max: u32, name: &str, groups: [u32; 3]) -> Optio
     Some(format!("{name}: {over} workgroups along one axis is over the device's limit of {max}"))
 }
 
-/// `Ok` when every dispatch of `groups` is within `limits`' workgroups per dimension; else the text that fails the job
-/// (this job only, not the device: the device would have rejected the dispatch as a validation error, which reads as a
-/// failed device).
+/// `Ok` when every one of `groups` is within `limits`' workgroups per dimension; else the text that fails the job (this
+/// job only, not the device: the device would have rejected the dispatch as a validation error, which reads as a failed
+/// device). For a caller that wants to refuse a job's size before it allocates anything (CLIP's batches); what is
+/// dispatched is checked by [`Groups`], which no pass can be given without.
 pub(crate) fn check_groups(limits: &wgpu::Limits, name: &str, groups: &[[u32; 3]]) -> Result<(), String> {
     match groups.iter().find_map(|g| groups_over_limit(limits.max_compute_workgroups_per_dimension, name, *g)) {
         Some(why) => Err(why),
         None => Ok(()),
     }
+}
+
+/// `n` as a workgroup count: past `u32::MAX` it is `u32::MAX`, over every device's limit, so a size too large is refused
+/// and never wrapped (`as u32` would turn 2^32 groups into none).
+pub(crate) fn sat_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Workgroup counts within a device's limit per dimension: the only thing a module's compute pass is given to
+/// [`dispatch`](Groups::dispatch), so the counts that were checked ARE the counts that are dispatched (a dispatch the
+/// limit refuses is a validation error, which reads as a failed device and retires it; here it is this job's failure).
+/// Every dispatch outside [`Gpu::run`]'s own (which goes through this too) takes one: BM3D, the denoise networks, the video
+/// LUT, CLIP and the face models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Groups([u32; 3]);
+
+impl Groups {
+    /// `groups`, if no axis is over `max` (the device's `max_compute_workgroups_per_dimension`); else the job's failure
+    /// text, naming the pass `name`.
+    pub(crate) fn new(max: u32, name: &str, groups: [u32; 3]) -> Result<Groups, String> {
+        match groups_over_limit(limit_in_force(max), name, groups) {
+            Some(why) => Err(why),
+            None => Ok(Groups(groups)),
+        }
+    }
+
+    /// [`Groups::new`] for counts as sizes: past `u32::MAX` is over any limit, not a wrapped small number.
+    pub(crate) fn of(max: u32, name: &str, counts: [usize; 3]) -> Result<Groups, String> {
+        Groups::new(max, name, counts.map(sat_u32))
+    }
+
+    /// Record the dispatch in `pass`.
+    pub(crate) fn dispatch(self, pass: &mut wgpu::ComputePass<'_>) {
+        pass.dispatch_workgroups(self.0[0], self.0[1], self.0[2]);
+    }
+}
+
+/// The workgroup limit a [`Groups`] is held to: the device's `max`, and in a test also what [`simulate_max_groups`] says
+/// (the early size checks, [`check_groups`], are held to the device's own).
+fn limit_in_force(max: u32) -> u32 {
+    #[cfg(test)]
+    let max = SIMULATED_MAX_GROUPS.with(std::cell::Cell::get).map_or(max, |s| s.min(max));
+    max
+}
+
+#[cfg(test)]
+thread_local! {
+    static SIMULATED_MAX_GROUPS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Until the guard is dropped, every [`Groups`] made on this thread is held to at most `max` workgroups per dimension (a
+/// real device's limit is fixed, 65,535 or more, and no test image reaches it).
+#[cfg(test)]
+pub(crate) fn simulate_max_groups(max: u32) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SIMULATED_MAX_GROUPS.with(|c| c.set(None));
+        }
+    }
+    SIMULATED_MAX_GROUPS.with(|c| c.set(Some(max)));
+    Reset
+}
+
+/// The check every module that dispatches on its own device runs on its dispatch path, with the module's own job: a job
+/// whose dispatch the device's limit refuses (a limit of 0 workgroups: every dispatch is over it) fails with the limit's
+/// text (returned, for the module to say more about), leaves the module's device in service, and the module works again
+/// once the limit is back.
+#[cfg(test)]
+pub(crate) fn check_the_limit_of_a_module(module: &str, in_service: impl Fn() -> bool, mut job: impl FnMut() -> Result<(), String>) -> String {
+    assert!(in_service(), "{module}: in service to begin with");
+    assert_eq!(job(), Ok(()), "{module}: the job works within the limit");
+    let limit = simulate_max_groups(0);
+    let r = job();
+    drop(limit);
+    let why = r.expect_err(&format!("{module}: a dispatch over the limit is refused"));
+    assert!(in_service(), "{module}: refusing the job did not retire the device");
+    assert_eq!(job(), Ok(()), "{module}: the job works again");
+    why
 }
 
 thread_local! {
@@ -1256,10 +1336,13 @@ impl Gpu {
         }
         // A dispatch over the device's limit is a validation error, which a render takes for a failed device (and
         // retires it): an image of a million pixels on one side is a Limit for this render, as an oversized buffer is.
-        if let Some(why) = groups_over_limit(self.max_groups, name, groups) {
-            fail(FailKind::Limit, why);
-            return;
-        }
+        let groups = match Groups::new(self.max_groups, name, groups) {
+            Ok(g) => g,
+            Err(why) => {
+                fail(FailKind::Limit, why);
+                return;
+            }
+        };
         let Some(k) = self.kernels.get(name) else {
             // a kernel name typo: fail this render over to the CPU instead of crashing
             fail(FailKind::Fatal, format!("unknown kernel {name}"));
@@ -1290,7 +1373,7 @@ impl Gpu {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(name), timestamp_writes: None });
         pass.set_pipeline(&k.pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+        groups.dispatch(&mut pass);
     }
 
     /// Submit `enc`, then read back the first `len` 32-bit values of `src`.
@@ -1653,14 +1736,15 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 
 /// Workgroups covering a `w × h` grid with `wg`-sized groups.
 pub fn groups2(w: usize, h: usize, wg: [usize; 2]) -> [u32; 3] {
-    [w.div_ceil(wg[0]).max(1) as u32, h.div_ceil(wg[1]).max(1) as u32, 1]
+    // (saturating, not `as u32`: a grid of 2^32 groups is over every limit, not none)
+    [sat_u32(w.div_ceil(wg[0]).max(1)), sat_u32(h.div_ceil(wg[1]).max(1)), 1]
 }
 
 /// Workgroups for a 1-D kernel of `n` threads (256 per group) on a 2-D grid (see `lin_index`).
 pub fn groups1(n: usize) -> [u32; 3] {
     let g = n.div_ceil(256).max(1);
     let x = g.min(32768);
-    [x as u32, g.div_ceil(x) as u32, 1]
+    [sat_u32(x), sat_u32(g.div_ceil(x)), 1]
 }
 
 /// Whether an uncaptured error on the renderer's device stops the GPU renderer. The renderer's own
@@ -2065,18 +2149,41 @@ mod tests {
         assert!(retired[0].contains("a tile") && retired[0].contains("lost"), "{retired:?}");
     }
 
-    /// The modules that dispatch on their own device check the workgroup counts as `Gpu::run` does: exactly the limit is
-    /// a dispatch, one more along any axis is not (the device would reject it, and that reads as a failed device).
+    /// The workgroup counts a pass is given are checked against the limit: exactly the limit is a dispatch, one more along
+    /// any axis is not (the device would reject it, and that reads as a failed device). Counts as sizes saturate: 2^32
+    /// groups is over the limit, not none.
     #[test]
-    fn dispatches_of_a_modules_own_device_are_checked_against_the_limit() {
+    fn workgroup_counts_are_held_to_the_limit_at_below_and_above() {
+        use super::{Groups, sat_u32};
         let limits = wgpu::Limits { max_compute_workgroups_per_dimension: 65535, ..wgpu::Limits::default() };
-        assert_eq!(super::check_groups(&limits, "k", &[[65535, 65535, 65535], [1, 1, 1]]), Ok(()), "at the limit");
-        assert_eq!(super::check_groups(&limits, "k", &[]), Ok(()), "nothing to dispatch");
+        let max = limits.max_compute_workgroups_per_dimension;
+        assert_eq!(Groups::new(max, "k", [65535, 65535, 65535]), Ok(Groups([65535, 65535, 65535])), "at the limit");
+        assert!(Groups::new(max, "k", [65534, 1, 1]).is_ok(), "below it");
         for over in [[65536, 1, 1], [1, 65536, 1], [1, 1, 65536], [1, 1, u32::MAX]] {
-            let e = super::check_groups(&limits, "k", &[[1, 1, 1], over]).expect_err("over the limit");
+            let e = Groups::new(max, "k", over).expect_err("over the limit");
             assert!(e.starts_with("k: ") && e.contains("65535"), "{over:?}: {e}");
         }
-        assert_eq!(super::groups_over_limit(u32::MAX, "k", [u32::MAX; 3]), None, "no count is over a limit of u32::MAX");
+        assert!(Groups::new(u32::MAX, "k", [u32::MAX; 3]).is_ok(), "no count is over a limit of u32::MAX");
+        // as sizes
+        assert_eq!(Groups::of(max, "k", [65535, 1, 1]), Ok(Groups([65535, 1, 1])));
+        assert!(Groups::of(max, "k", [65536, 1, 1]).is_err());
+        assert!(Groups::of(max, "k", [1usize << 32, 1, 1]).is_err(), "2^32 groups wrapped to none would pass");
+        assert!(Groups::of(max, "k", [(1usize << 32) + 1, 1, 1]).is_err(), "and 2^32 + 1 to one");
+        assert_eq!(sat_u32(u32::MAX as usize), u32::MAX);
+        assert_eq!(sat_u32(u32::MAX as usize + 1), u32::MAX, "saturates, does not wrap");
+        assert_eq!(sat_u32(usize::MAX), u32::MAX);
+        assert_eq!(sat_u32(7), 7);
+        // the early size check (CLIP's batches) is the same rule
+        assert_eq!(super::check_groups(&limits, "k", &[[65535, 65535, 65535], [1, 1, 1]]), Ok(()), "at the limit");
+        assert_eq!(super::check_groups(&limits, "k", &[]), Ok(()), "nothing to dispatch");
+        let e = super::check_groups(&limits, "k", &[[1, 1, 1], [1, 65536, 1]]).expect_err("over the limit");
+        assert!(e.starts_with("k: ") && e.contains("65535"), "{e}");
+        // the grids the renderer builds saturate too
+        assert_eq!(super::groups2(usize::MAX, 16, [1, 16]), [u32::MAX, 1, 1], "a grid of 2^64 columns is over every limit");
+        assert_eq!(super::groups2((1 << 32) + 16, 16, [1, 16]), [u32::MAX, 1, 1], "and one of 2^32 + 16 is not 16");
+        assert_eq!(super::groups2(33, 17, [16, 16]), [3, 2, 1], "an ordinary grid is rounded up");
+        assert_eq!(super::groups1(1), [1, 1, 1]);
+        assert_eq!(super::groups1(256 * 32768 + 1), [32768, 2, 1], "a long 1-D kernel wraps onto rows");
     }
 
     /// A panic out of `Device::poll` is a lost device whatever its text says (nothing decides by wgpu's wording: a

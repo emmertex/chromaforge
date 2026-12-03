@@ -193,11 +193,7 @@ impl VideoLut {
             return Err(format!("video frame of {}×{} for a {w}×{h} target", img.width, img.height));
         }
         // (a frame whose dispatch is past the device's limit fails this frame, not the device)
-        crate::ctx::check_groups(
-            &device.limits(),
-            "video_lut",
-            &[[u32::try_from(w.div_ceil(16)).unwrap_or(u32::MAX), u32::try_from(h.div_ceil(16)).unwrap_or(u32::MAX), 1]],
-        )?;
+        let groups = crate::ctx::Groups::of(device.limits().max_compute_workgroups_per_dimension, "video_lut", [w.div_ceil(16), h.div_ceil(16), 1])?;
         let scopes = Scopes::push(device);
         if self.lut_key != Some(lut_key) {
             let table: Vec<[f32; 4]> = lut.table().iter().map(|c| [c[0], c[1], c[2], 1.0]).collect();
@@ -237,7 +233,7 @@ impl VideoLut {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("video_lut"), timestamp_writes: None });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(u32::try_from(w.div_ceil(16)).unwrap_or(u32::MAX), u32::try_from(h.div_ceil(16)).unwrap_or(u32::MAX), 1);
+            groups.dispatch(&mut pass);
         }
         queue.submit([enc.finish()]);
         let r = scopes.pop();
@@ -335,5 +331,21 @@ mod tests {
         // a frame of the wrong size is an error, not a panic
         assert!(g.grade(&device, &queue, &lcc_scenes::demo_library()[0].render(10, 10), 2, &lut2, &target).is_err());
         assert!(LutTarget::new(&device, 0, 10).is_err());
+    }
+
+    /// A frame whose dispatch the device's workgroup limit refuses fails that frame, with the limit's text, and the grader
+    /// grades the next one (REVIEW2-189): the counts checked are the counts dispatched.
+    #[test]
+    fn a_frame_over_the_workgroup_limit_fails_the_frame_not_the_grader() {
+        let Some((device, queue)) = device() else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter with view formats");
+            return;
+        };
+        let lut = GradeLut::bake(&lcc_develop::DevelopSettings::default()).unwrap();
+        let img = lcc_scenes::demo_library()[0].render(64, 48);
+        let mut g = VideoLut::new(&device).unwrap();
+        let target = LutTarget::new(&device, img.width, img.height).unwrap();
+        let why = crate::ctx::check_the_limit_of_a_module("video_lut", || true, || g.grade(&device, &queue, &img, 1, &lut, &target));
+        assert!(why.contains("video_lut") && why.contains("over the device's limit of 0"), "{why}");
     }
 }

@@ -350,11 +350,12 @@ impl Bm3dGpu {
             sigma,
             pad2: 0.0,
         };
-        let groups = (self.nr * self.nr) as u32;
-        let cells = (self.t * self.t) as u32;
-        // (a dispatch past the device's limit is this tile's failure, not a validation error that retires the device)
-        let counts = [groups, groups.saturating_mul(4), cells].map(|c| [c.div_ceil(WORKGROUP), 1, 1]);
-        crate::ctx::check_groups(&d.limits, "bm3d tile", &counts).map_err(Error::Runtime)?;
+        // The three kernels' workgroups, checked once and dispatched as checked (a dispatch past the device's limit is this
+        // tile's failure, not a validation error that retires the device).
+        let groups = self.nr.saturating_mul(self.nr);
+        let max = d.limits.max_compute_workgroups_per_dimension;
+        let along = |count: usize| crate::ctx::Groups::of(max, "bm3d tile", [count.div_ceil(WORKGROUP as usize), 1, 1]).map_err(Error::Runtime);
+        let (matching, collab, agg) = (along(groups)?, along(groups.saturating_mul(4))?, along(self.t.saturating_mul(self.t))?);
         let scopes = [
             d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
             d.device.push_error_scope(wgpu::ErrorFilter::Validation),
@@ -369,11 +370,11 @@ impl Bm3dGpu {
             let steps = if p.wiener { 2 } else { 1 };
             for step in 0..steps {
                 for (i, (pipe, count)) in
-                    [(&self.pipes.matching, groups), (&self.pipes.collab, groups * 4), (&self.pipes.agg, cells)].into_iter().enumerate()
+                    [(&self.pipes.matching, matching), (&self.pipes.collab, collab), (&self.pipes.agg, agg)].into_iter().enumerate()
                 {
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, w.bound.get(step * 3 + i), &[]);
-                    pass.dispatch_workgroups(count.div_ceil(WORKGROUP), 1, 1);
+                    count.dispatch(&mut pass);
                 }
             }
         }
@@ -551,6 +552,21 @@ mod tests {
             || crate::nn::broken_reason_on(card).is_none(),
             || g.filter(&planes, 32, 0.003).map(|_| ()).map_err(|e| format!("{e:?}")),
         );
+    }
+
+    /// A tile whose dispatch the device's workgroup limit refuses fails that tile, not the card (REVIEW2-189): the counts
+    /// that are checked are the counts that are dispatched, and a limit of 0 refuses all three kernels.
+    #[test]
+    fn a_tile_over_the_workgroup_limit_fails_the_tile_not_the_card() {
+        let Some(g) = gpu(&Params::default(), 32) else { return };
+        let planes = scene(32, 1);
+        let card = g.card();
+        let why = crate::ctx::check_the_limit_of_a_module(
+            "bm3d",
+            || crate::nn::broken_reason_on(card).is_none(),
+            || g.filter(&planes, 32, 0.003).map(|_| ()).map_err(|e| format!("{e:?}")),
+        );
+        assert!(why.contains("bm3d tile") && why.contains("over the device's limit of 0"), "{why}");
     }
 
     /// `forget` must change `made` under the `free` lock: a waiting `take` holds it from reading `made` until it sleeps, so

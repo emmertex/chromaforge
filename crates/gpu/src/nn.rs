@@ -1063,7 +1063,12 @@ impl NetRunner {
             calls.push((pipe, groups, bg));
         }
         // (a dispatch past the device's limit is this tile's failure, not a validation error that retires the device)
-        crate::ctx::check_groups(&d.limits, "denoise tile", &calls.iter().map(|(_, g, _)| **g).collect::<Vec<_>>()).map_err(Error::Runtime)?;
+        let max = d.limits.max_compute_workgroups_per_dimension;
+        let calls = calls
+            .into_iter()
+            .map(|(pipe, groups, bg)| Ok((pipe, crate::ctx::Groups::new(max, "denoise tile", *groups)?, bg)))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(Error::Runtime)?;
         let scopes = [
             d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
             d.device.push_error_scope(wgpu::ErrorFilter::Validation),
@@ -1076,7 +1081,7 @@ impl NetRunner {
             for (pipe, groups, bg) in calls {
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                groups.dispatch(&mut pass);
             }
         }
         let bytes = (self.shared.layout.out_floats * 4) as u64;
@@ -1264,6 +1269,21 @@ mod tests {
             || broken_reason_on(card).is_none(),
             || g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}")),
         );
+    }
+
+    /// A tile whose dispatch the device's workgroup limit refuses fails that tile, not the card (REVIEW2-189).
+    #[test]
+    fn a_tile_over_the_workgroup_limit_fails_the_tile_not_the_card() {
+        let n = net(6, 4, 1, 9);
+        let Some(g) = gpu(&n, 6) else { return };
+        let x = picture(4 * 36, 9);
+        let card = g.card();
+        let why = crate::ctx::check_the_limit_of_a_module(
+            "denoise",
+            || broken_reason_on(card).is_none(),
+            || g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}")),
+        );
+        assert!(why.contains("denoise tile") && why.contains("over the device's limit of 0"), "{why}");
     }
 
     #[test]
