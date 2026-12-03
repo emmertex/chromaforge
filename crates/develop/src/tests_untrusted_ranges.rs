@@ -19,7 +19,9 @@ fn extreme_mask() -> Mask {
 #[test]
 fn a_mask_arriving_as_json_is_kept_in_range() {
     let s = DevelopSettings { masks: vec![extreme_mask()], ..Default::default() };
-    for (how, got) in [("from_untrusted_json", DevelopSettings::from_untrusted_json(&s.to_json())), ("merged", DevelopSettings::default().merged(&s.to_json()))] {
+    for (how, got) in
+        [("from_untrusted_json", DevelopSettings::from_untrusted_json(&s.to_json())), ("merged", DevelopSettings::default().merged(&s.to_json()))]
+    {
         let m = &got.unwrap().masks[0];
         let a = &m.adjust;
         assert_eq!((a.exposure, a.contrast, a.hue, a.amount, a.recolor_r), (4.0, -100.0, 180.0, 0.0, 1.0), "{how}");

@@ -10,7 +10,7 @@
 //! did not.
 //!
 //! The luminance is made once per photo and the factors are finished from it by
-//! [`factors_from_luma`], so the factors are computed once from a plane every caller shares rather
+//! [`factors_with`], so the factors are computed once from a plane every caller shares rather
 //! than twice from the pixels.
 
 use lcc_raster::Rgb32f;
@@ -94,17 +94,18 @@ impl QualityFactors {
 /// The factors of a luminance copy already made (box-filtered to fit 512 px by [`luma`]: `l` is
 /// `w` × `h`, row-major, 0..=1 once encoded; every sample not finite is read as 0). `weights`,
 /// `jpeg` and the weights' refusal of nothing-to-score behave as in [`QualityFactors::measure`].
-/// [`QualityFactors::measure`] finishes through here, so a plane measured on its own and a photo
+/// [`QualityFactors::measure`] finishes through `factors_with`, so a plane measured on its own and a photo
 /// measured from its pixels cannot diverge in the factors (issue #1362).
 ///
 /// `l` shorter than `w` × `h` measures only what is there.
 #[must_use]
+#[cfg(test)]
 fn factors_from_luma(l: &[f32], w: usize, h: usize, weights: QualityWeights, jpeg: bool) -> QualityFactors {
     factors_with(l, w, h, weights, jpeg, None)
 }
 
-/// [`factors_from_luma`], with the blockiness already measured at the photo's own resolution (`native`, see
-/// [`native_compression`]) instead of on the plane.
+/// The factors of a luminance copy (as described above), with the blockiness already measured at the photo's own
+/// resolution (`native`, see [`native_compression`]) instead of on the plane.
 fn factors_with(l: &[f32], w: usize, h: usize, weights: QualityWeights, jpeg: bool, native: Option<f32>) -> QualityFactors {
     // a plane a caller built by hand may carry NaN or ±inf (a decode, a transfer, a copy): it is
     // read as 0 where it is one, so no factor can come out not a number

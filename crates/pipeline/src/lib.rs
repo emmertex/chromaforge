@@ -1619,9 +1619,9 @@ mod tests_dehaze;
 #[cfg(test)]
 mod tests_draft_nr;
 #[cfg(test)]
-mod tests_geometry;
-#[cfg(test)]
 mod tests_film_dust_cache;
+#[cfg(test)]
+mod tests_geometry;
 #[cfg(test)]
 mod tests_glow;
 #[cfg(test)]
