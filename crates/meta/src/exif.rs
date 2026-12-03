@@ -808,9 +808,22 @@ fn reciprocal(v: Option<f64>) -> Option<lcc_tiff::Value> {
 /// Serialise the interchange subset of `meta` as a TIFF-structured Exif block (little-endian, no
 /// `Exif\0\0` prefix): IFD0 (make, model, software, artist, copyright, description, orientation,
 /// date), the Exif IFD (capture settings, lens) and, when present, the GPS IFD.
-pub fn write_exif(meta: &Metadata) -> Vec<u8> {
+///
+/// A block that can't be serialised (a text field past what a classic TIFF holds) is an error the caller reports,
+/// never an empty block embedded in its place (FX-189).
+pub fn write_exif(meta: &Metadata) -> Result<Vec<u8>, TiffError> {
+    serialise(exif_ifd0(meta))
+}
+
+/// The TIFF stream of an Exif block whose IFD0 is `ifd0` (its Exif and GPS IFDs are its children).
+fn serialise(ifd0: lcc_tiff::IfdBuilder) -> Result<Vec<u8>, TiffError> {
+    lcc_tiff::TiffWriter::new(lcc_tiff::ByteOrder::Little, false).write(&[ifd0])
+}
+
+/// IFD0 of [`write_exif`]'s block, with the Exif IFD and (when `meta` has a position) the GPS IFD as children.
+fn exif_ifd0(meta: &Metadata) -> lcc_tiff::IfdBuilder {
     use lcc_tiff::writer::{rational, srational};
-    use lcc_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
+    use lcc_tiff::{IfdBuilder, Value};
     let ascii = |s: &Option<String>| s.as_ref().filter(|v| !v.is_empty()).map(|v| Value::Ascii(v.clone()));
     let mut ifd0 = IfdBuilder::new();
     for (tag, v) in [
@@ -847,10 +860,7 @@ pub fn write_exif(meta: &Metadata) -> Vec<u8> {
         }
     }
     if let Some(d) = meta.capture_time {
-        let offset = d.offset_minutes.map(|o| {
-            let sign = if o < 0 { '-' } else { '+' };
-            format!("{sign}{:02}:{:02}", o.abs() / 60, o.abs() % 60)
-        });
+        let offset = d.offset_minutes.map(offset_text);
         let subsec = (d.millis != 0).then(|| format!("{:03}", d.millis));
         for (tag, v) in [(t::OFFSET_TIME, &offset), (t::OFFSET_TIME_ORIGINAL, &offset), (t::SUBSEC_TIME, &subsec), (t::SUBSEC_TIME_ORIGINAL, &subsec)]
         {
@@ -860,7 +870,10 @@ pub fn write_exif(meta: &Metadata) -> Vec<u8> {
         }
     }
     ifd0.set_child(t::EXIF_IFD, ex);
-    if let Some(g) = meta.gps {
+    // A position the reader would refuse (a coordinate that is not a number or is off the globe) is not written at all,
+    // rather than as a block of saturated garbage; a non-finite altitude is left out of an otherwise good block.
+    if let Some(g) = meta.gps.filter(|g| g.latitude.is_finite() && g.longitude.is_finite() && g.latitude.abs() <= 90.0 && g.longitude.abs() <= 180.0)
+    {
         let dms = |v: f64| {
             let v = v.abs();
             let d = v.floor();
@@ -874,13 +887,21 @@ pub fn write_exif(meta: &Metadata) -> Vec<u8> {
         gps.set(t::GPS_LATITUDE, dms(g.latitude));
         gps.set(t::GPS_LONGITUDE_REF, Value::Ascii(if g.longitude < 0.0 { "W" } else { "E" }.into()));
         gps.set(t::GPS_LONGITUDE, dms(g.longitude));
-        if let Some(a) = g.altitude {
+        if let Some(a) = g.altitude.filter(|a| a.is_finite()) {
             gps.set(t::GPS_ALTITUDE_REF, Value::Byte(vec![u8::from(a < 0.0)]));
             gps.set(t::GPS_ALTITUDE, Value::Rational(vec![rational(a.abs())]));
         }
         ifd0.set_child(t::GPS_IFD, gps);
     }
-    TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap_or_default()
+    ifd0
+}
+
+/// The Exif `OffsetTime` text (`+HH:MM`) of a UTC offset in minutes. The magnitude is taken as unsigned, so `i16::MIN`
+/// has one (an out-of-range `-546:08` that the reader refuses) instead of overflowing.
+fn offset_text(o: i16) -> String {
+    let sign = if o < 0 { '-' } else { '+' };
+    let m = o.unsigned_abs();
+    format!("{sign}{:02}:{:02}", m / 60, m % 60)
 }
 
 #[cfg(test)]
@@ -888,11 +909,86 @@ pub fn write_exif(meta: &Metadata) -> Vec<u8> {
 mod write_tests {
     use super::*;
 
+    /// A block the writer can't serialise is an error the caller sees, never an empty block in its place (FX-189). An IFD
+    /// chain nested past the writer's depth limit stands in for a field too large for a classic TIFF.
+    #[test]
+    fn a_block_that_cannot_be_serialised_is_an_error_not_an_empty_block() {
+        let leaf = || {
+            let mut b = lcc_tiff::IfdBuilder::new();
+            b.set(t::MAKE, lcc_tiff::Value::Ascii("x".into()));
+            b
+        };
+        let mut deep = leaf();
+        for _ in 0..20 {
+            let mut parent = leaf();
+            parent.set_child(t::EXIF_IFD, deep);
+            deep = parent;
+        }
+        assert!(serialise(deep).is_err(), "an unwritable block came back as Ok");
+        // an ordinary block serialises and reads back
+        let m = Metadata { copyright: Some("C".into()), ..Default::default() };
+        let ok = write_exif(&m).unwrap();
+        assert_eq!(read_exif(&ok).copyright.as_deref(), Some("C"));
+    }
+
+    /// `i16::MIN` has no positive counterpart: its offset text must not overflow (it panicked in debug builds, wrapped in
+    /// release). The text of every other value is pinned too, and a capture time carrying one writes without a panic.
+    #[test]
+    fn offset_text_survives_the_extreme_offsets() {
+        for (o, want) in
+            [(0i16, "+00:00"), (1, "+00:01"), (-1, "-00:01"), (90, "+01:30"), (-210, "-03:30"), (i16::MAX, "+546:07"), (i16::MIN, "-546:08")]
+        {
+            assert_eq!(offset_text(o), want, "{o}");
+        }
+        for o in [i16::MIN, -1, 0, 1, i16::MAX] {
+            let mut d = DateTime::parse_iso("2026-09-20T05:40:00").unwrap();
+            d.offset_minutes = Some(o);
+            let m = Metadata { capture_time: Some(d), ..Default::default() };
+            assert!(write_exif(&m).is_ok(), "{o}");
+        }
+    }
+
+    /// A position the reader refuses (not a number, or off the globe) is not written: no GPS block at all, never a block of
+    /// saturated garbage. The edges of the globe are kept; one step past them is dropped; a non-finite altitude loses
+    /// only the altitude.
+    #[test]
+    fn gps_that_is_not_a_position_is_not_written() {
+        let gps = |latitude: f64, longitude: f64, altitude: Option<f64>| Metadata {
+            gps: Some(Gps { latitude, longitude, altitude }),
+            ..Default::default()
+        };
+        let back = |m: &Metadata| read_exif(&write_exif(m).unwrap()).gps;
+        for (lat, lon) in [(90.0, 180.0), (-90.0, -180.0), (0.0, 0.0), (-0.0, 0.0)] {
+            let g = back(&gps(lat, lon, None)).unwrap_or_else(|| panic!("{lat}, {lon} is a position"));
+            assert!((g.latitude - lat).abs() < 1e-6 && (g.longitude - lon).abs() < 1e-6, "{lat}, {lon} -> {g:?}");
+        }
+        for (lat, lon) in [
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+            (f64::INFINITY, 0.0),
+            (0.0, f64::NEG_INFINITY),
+            (90.000_001, 0.0),
+            (-90.000_001, 0.0),
+            (0.0, 180.000_001),
+            (0.0, -180.000_001),
+            (1e300, 1e300),
+            (f64::MAX, f64::MIN),
+        ] {
+            assert_eq!(back(&gps(lat, lon, Some(10.0))), None, "{lat}, {lon}");
+        }
+        for alt in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let g = back(&gps(10.0, 20.0, Some(alt))).unwrap();
+            assert_eq!(g.altitude, None, "{alt}");
+        }
+        assert_eq!(back(&gps(10.0, 20.0, Some(-12.5))).unwrap().altitude, Some(-12.5));
+        assert!(back(&gps(10.0, 20.0, Some(f64::MAX))).is_some());
+    }
+
     #[test]
     fn capture_time_offset_and_subsec_round_trip() {
         for iso in ["2026-09-20T05:40:00.250+02:00", "2026-09-20T05:40:00.005-03:30", "2026-09-20T05:40:00"] {
             let m = Metadata { capture_time: DateTime::parse_iso(iso), ..Default::default() };
-            assert_eq!(read_exif(&write_exif(&m)).capture_time, m.capture_time, "{iso}");
+            assert_eq!(read_exif(&write_exif(&m).unwrap()).capture_time, m.capture_time, "{iso}");
         }
     }
 
@@ -912,7 +1008,7 @@ mod write_tests {
             gps: Some(Gps { latitude: 43.7904, longitude: -110.6818, altitude: Some(2000.0) }),
             ..Default::default()
         };
-        let back = read_exif(&write_exif(&m));
+        let back = read_exif(&write_exif(&m).unwrap());
         assert_eq!(back.make, m.make);
         assert_eq!(back.model, m.model);
         assert_eq!(back.copyright, m.copyright);
@@ -929,7 +1025,7 @@ mod write_tests {
     #[test]
     fn iso_above_65534_round_trips() {
         for iso in [65_534, 65_535, 102_400, 409_600] {
-            let back = read_exif(&write_exif(&Metadata { iso: Some(iso), ..Default::default() }));
+            let back = read_exif(&write_exif(&Metadata { iso: Some(iso), ..Default::default() }).unwrap());
             assert_eq!(back.iso, Some(iso));
         }
     }
@@ -937,7 +1033,7 @@ mod write_tests {
     #[test]
     fn fast_shutter_speeds_round_trip_exactly() {
         for den in [8000.0, 12_800.0, 16_000.0, 32_000.0] {
-            let back = read_exif(&write_exif(&Metadata { exposure_time: Some(1.0 / den), ..Default::default() }));
+            let back = read_exif(&write_exif(&Metadata { exposure_time: Some(1.0 / den), ..Default::default() }).unwrap());
             let got = back.exposure_time.unwrap();
             assert!((1.0 / got - den).abs() < 0.5, "1/{den} s came back as 1/{}", 1.0 / got);
         }
@@ -947,7 +1043,7 @@ mod write_tests {
     fn written_shutter_speeds_show_as_the_same_text() {
         // #1619: the exact time is what export writes, and it reads back as the text shown
         for (t, want) in [(1.0 / 3.0, "1/3"), (1.0 / 250.0, "1/250"), (1.0 / 12_800.0, "1/12800"), (0.3, "0.3"), (1.0 / 2.8, "0.3571")] {
-            let back = read_exif(&write_exif(&Metadata { exposure_time: Some(t), ..Default::default() }));
+            let back = read_exif(&write_exif(&Metadata { exposure_time: Some(t), ..Default::default() }).unwrap());
             let got = back.exposure_time.unwrap();
             assert_eq!(crate::format_exposure_time(got).as_deref(), Some(want), "{t} came back as {got}");
         }

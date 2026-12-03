@@ -55,7 +55,7 @@ pub struct Limits {
     /// Deepest call nesting.
     pub max_recursion_depth: usize,
     /// Wall-clock budget for one call, in milliseconds (native builds; the fuel bounds the web).
-    /// Time spent in host requests (network) counts.
+    /// Time spent in host requests (network) counts, except inside `fs.copy`.
     pub wall_time_ms: u64,
     /// Largest request or reply passed either way.
     pub max_message_bytes: usize,
@@ -139,16 +139,68 @@ impl Inspection {
     }
 }
 
+/// Who wrote a log line: the host (its own notes on a plug-in) or the plug-in (`host.log`). The host sets it; a
+/// plug-in can't choose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogSource {
+    Host,
+    Plugin,
+}
+
+impl LogSource {
+    /// The name in `plugin.log` and the prefix of a copied line.
+    pub fn name(self) -> &'static str {
+        match self {
+            LogSource::Host => "host",
+            LogSource::Plugin => "plugin",
+        }
+    }
+}
+
+/// One line of a plug-in's log, on one line of text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogLine {
+    pub source: LogSource,
+    pub text: String,
+}
+
+impl LogLine {
+    pub fn host(text: impl Into<String>) -> Self {
+        Self { source: LogSource::Host, text: text.into() }
+    }
+
+    /// A line the plug-in wrote: each line break (also Unicode's separators) becomes a space, so it stays one line.
+    pub fn plugin(text: impl AsRef<str>) -> Self {
+        let text = text.as_ref().replace(['\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], " ");
+        Self { source: LogSource::Plugin, text }
+    }
+
+    /// Whether the plug-in wrote it.
+    pub fn by_plugin(&self) -> bool {
+        self.source == LogSource::Plugin
+    }
+
+    /// `host: text` or `plugin: text`, as the Log tab shows and copies it.
+    pub fn prefixed(&self) -> String {
+        format!("{}: {}", self.source.name(), self.text)
+    }
+
+    /// The line in `plugin.log`.
+    pub fn json(&self) -> Value {
+        serde_json::json!({"source": self.source.name(), "text": self.text})
+    }
+}
+
 /// What one call returned, and what it logged (also when it failed).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
     pub value: Result<Value>,
-    pub logs: Vec<String>,
+    pub logs: Vec<LogLine>,
 }
 
 struct Deadline {
     #[cfg(not(target_arch = "wasm32"))]
-    at: std::time::Instant,
+    at: std::cell::Cell<std::time::Instant>,
 }
 
 impl Deadline {
@@ -157,12 +209,29 @@ impl Deadline {
         let _ = limits;
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            at: std::time::Instant::now() + std::time::Duration::from_millis(limits.wall_time_ms),
+            at: std::cell::Cell::new(std::time::Instant::now() + std::time::Duration::from_millis(limits.wall_time_ms)),
         }
+    }
+    /// Moves the deadline `by` later: time the call spent in host work that doesn't count (a
+    /// long `fs.copy` in a job).
+    fn extend(&self, by: std::time::Duration) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(at) = self.at.get().checked_add(by) {
+            self.at.set(at);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = by;
+    }
+    /// When the budget runs out now (`None` in the web build, which has no clock).
+    fn at(&self) -> Option<std::time::Instant> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(self.at.get());
+        #[cfg(target_arch = "wasm32")]
+        None
     }
     fn check(&self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
-        if std::time::Instant::now() >= self.at {
+        if std::time::Instant::now() >= self.at.get() {
             return Err(Error::Limit("time budget".into()));
         }
         Ok(())
@@ -395,16 +464,19 @@ impl Plugin {
                         return Err(Error::Limit("message size".into()));
                     }
                     let request = live.read(ptr, len, "host.call")?;
+                    ctx.deadline = deadline.at();
                     let reply = match serde_json::from_slice::<Value>(&request) {
                         Ok(req) => match req.get("method").and_then(Value::as_str) {
                             Some(method) => match ctx.dispatch(method, req.get("params").unwrap_or(&Value::Null)) {
                                 Ok(v) => json!({"ok": v}),
-                                Err(e) => json!({"error": e}),
+                                // (paths in it as the plug-in was lent them: plain, never verbatim ones)
+                                Err(e) => json!({"error": crate::paths::plain_in_text(&e)}),
                             },
                             None => json!({"error": "request needs a `method`"}),
                         },
                         Err(e) => json!({"error": format!("request is not JSON: {e}")}),
                     };
+                    deadline.extend(std::mem::take(&mut ctx.paused));
                     let mut bytes = serde_json::to_vec(&reply).map_err(|e| Error::Failed(e.to_string()))?;
                     if bytes.len() > self.limits.max_message_bytes {
                         bytes = serde_json::to_vec(&json!({"error": "reply too large"})).map_err(|e| Error::Failed(e.to_string()))?;
@@ -434,7 +506,7 @@ impl Plugin {
     pub(crate) fn invoke(&self, request: &Value, ctx: &mut CallContext<'_>) -> Outcome {
         let mut logs = Vec::new();
         let value = self.invoke_inner(request, ctx, &mut logs);
-        Outcome { value, logs }
+        Outcome { value, logs: logs.iter().map(LogLine::plugin).collect() }
     }
 
     fn invoke_inner(&self, request: &Value, ctx: &mut CallContext<'_>, logs: &mut Vec<String>) -> Result<Value> {

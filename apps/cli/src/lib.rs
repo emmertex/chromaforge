@@ -1134,16 +1134,9 @@ fn render(args: &[String]) -> Result<(), String> {
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
     let e = export_photo(&mut s, lcc_engine::catalog::PhotoId(id), &o, 1)?;
-    // never over the input (or its sidecar), however it is spelled: `render IMG.jpg -o IMG.jpg`
-    let sidecars: Vec<(String, &Vec<u8>)> =
-        e.sidecars.iter().map(|(ext, bytes)| (Path::new(&output).with_extension(ext).to_string_lossy().to_string(), bytes)).collect();
-    let guard = s.original_guard();
-    for p in std::iter::once(&output).chain(sidecars.iter().map(|(p, _)| p)) {
-        guard.check(Path::new(p)).map_err(|err| format!("render: {err}"))?;
-    }
-    e.save(&output)?;
-    for (sc, bytes) in &sidecars {
-        lcc_engine::export::write_file(sc, bytes)?;
+    // never over the input (or its sidecar), however it is spelled (`render IMG.jpg -o IMG.jpg`), and the sidecars named as
+    // every export names them: the engine's one writer of an export to a path
+    for sc in e.save(&output, &s.original_guard()).map_err(|err| format!("render: {err}"))? {
         eprintln!("{CLI}: wrote {sc}");
     }
     let limit =

@@ -1320,7 +1320,7 @@ mod tests {
         let last = *h.app.session.visible_cloned().last().expect("the view has photos");
         let r = h.request("ui.key", json!({"key": "down"}), std::time::Duration::from_secs(20));
         assert_eq!(r["ok"], true, "{r}");
-        assert_eq!(h.app.session.active(), Some(last), "↓ after Cmd+D starts from the last photo (F-66C0)");
+        assert_eq!(h.app.session.active(), Some(last), "↓ after Cmd+D starts from the last photo");
         assert_eq!(h.app.session.selection.ids, vec![last]);
     }
 
@@ -1334,7 +1334,7 @@ mod tests {
         select_none_chord(&mut h);
         let r = h.request("ui.key", json!({"key": "up"}), std::time::Duration::from_secs(20));
         assert_eq!(r["ok"], true, "{r}");
-        assert_eq!(h.app.session.active(), Some(first), "↑ after Cmd+D starts from the first photo (F-66C0)");
+        assert_eq!(h.app.session.active(), Some(first), "↑ after Cmd+D starts from the first photo");
         assert_eq!(h.app.session.selection.ids, vec![first]);
     }
 

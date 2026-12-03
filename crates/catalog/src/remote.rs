@@ -54,6 +54,10 @@ pub struct RemoteIdentity {
     pub sync_state: SyncState,
 }
 
+/// The `service` of a publish link (`lcc_publish::SERVICE`, which a test there keeps equal): its `account_id` is
+/// `<publish service id>/<album id>`.
+pub const PUBLISH_SERVICE: &str = "publish";
+
 /// The forward key: a photo's link on one account.
 pub type RemoteKey = (PhotoId, String, String);
 

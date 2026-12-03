@@ -870,6 +870,8 @@ impl Session {
         self.previous_export.clear();
         self.source = LibrarySource::All;
         self.library_folder = None;
+        // today for this library (the view file may name the day it was left on)
+        self.memories_day = crate::cmd::library::today_month_day(self);
         // what names albums and photos by number means others in another library: no filter
         // (as after a restart; the view file keeps none), no target album, no photo come from
         self.filter = Default::default();
@@ -970,6 +972,7 @@ impl Session {
         if let Some(d) = &self.smart_previews_dir {
             self.media.smart_dir = Some(d.clone());
         }
+        self.start_smart_scan();
         // presets
         if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
             self.preset_folders = f.folders;
@@ -1112,6 +1115,11 @@ impl Session {
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
         stages.mark("smart previews");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::cmd::publish::refresh_service_names(self);
+            stages.mark("publish services");
+        }
         // an import still being finished when the app closed picks up where it stopped
         self.load_finishing();
         stages.mark("unfinished import");
@@ -1406,7 +1414,8 @@ impl Session {
     fn view_json(&self) -> Vec<u8> {
         let view = ViewFile {
             source: self.source,
-            memories_day: self.memories_day.clone(),
+            // the day only while it is shown, as the folder is
+            memories_day: if self.source == LibrarySource::Memories { self.memories_day.clone() } else { String::new() },
             browse: self.browse.clone(),
             // only while it is shown: a leftover would be a stale choice nobody made
             library_folder: self.library_folder.clone().filter(|_| self.source == LibrarySource::LibraryFolder),

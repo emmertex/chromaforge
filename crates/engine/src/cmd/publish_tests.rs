@@ -401,6 +401,11 @@ fn a_published_collection_lists_sections_has_no_comments_and_bad_params_are_erro
 fn sample_publish_plugin() -> Vec<u8> {
     let manifest = r#"{"id":"test.flickrish","name":"Sample Photo Site","version":"1.0.0","requires":["publishServices"],"publish":{"id":"site","name":"Sample Site","comments":true}}"#;
     let reply = r#"{"ok":{"remoteId":"remote-1","comments":[{"author":"Ann","text":"Lovely light","date":"2026-11-25T10:00:00Z"}]}}"#;
+    logging_plugin(manifest, reply)
+}
+
+/// A plug-in that logs each request and answers every one with `reply`.
+fn logging_plugin(manifest: &str, reply: &str) -> Vec<u8> {
     let esc = |s: &str| s.replace('"', "\\\"");
     let src = format!(
         r#"(module
@@ -453,7 +458,7 @@ fn plugin_publish_service_gets_account_collection_and_metadata_and_answers_comme
     assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 1, "{r}");
 
     let log = s.execute("plugin.log", &json!({"id": "test.flickrish"})).unwrap();
-    let upload = log.as_array().unwrap().iter().filter_map(Value::as_str).find(|l| l.contains("publish.upload")).unwrap().to_string();
+    let upload = log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).find(|l| l.contains("publish.upload")).unwrap().to_string();
     for want in ["\"user\":\"ann\"", "\"name\":\"My Site\"", "\"name\":\"Harbours\"", "Harbour at dusk", "\"caption\":\"Boats\"", "\"sea\""] {
         assert!(upload.contains(want), "{want} missing from {upload}");
     }
@@ -462,18 +467,361 @@ fn plugin_publish_service_gets_account_collection_and_metadata_and_answers_comme
     assert_eq!(c["comments"][0]["author"], "Ann", "{c}");
     assert_eq!(c["comments"][0]["text"], "Lovely light");
     let log = s.execute("plugin.log", &json!({"id": "test.flickrish"})).unwrap();
-    assert!(log.as_array().unwrap().iter().filter_map(Value::as_str).any(|l| l.contains("publish.comments") && l.contains("remote-1")), "{log}");
+    assert!(
+        log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).any(|l| l.contains("publish.comments") && l.contains("remote-1")),
+        "{log}"
+    );
 
     // taking the photo out removes it through the plug-in, with the same remote id
     s.execute("album.removePhotos", &json!({"id": coll, "ids": [ids[0]]})).unwrap();
     let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
     assert_eq!(r["runs"][0]["removed"].as_array().map(Vec::len), Some(1), "{r}");
     let log = s.execute("plugin.log", &json!({"id": "test.flickrish"})).unwrap();
-    assert!(log.as_array().unwrap().iter().filter_map(Value::as_str).any(|l| l.contains("publish.delete") && l.contains("remote-1")), "{log}");
+    assert!(
+        log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).any(|l| l.contains("publish.delete") && l.contains("remote-1")),
+        "{log}"
+    );
+}
+
+/// #1775: a plug-in service with `batch: true` hears `publish.begin` with the run's counts, its
+/// context goes with each upload and with `publish.end` (results and `cancelled`), and the URL
+/// it answers comes back with the run.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plugin_batch_service_hears_the_run_and_its_context_travels() {
+    let _turn = crate::cmd::plugins::tests::turn();
+    let manifest = r#"{"id":"test.batchy","name":"Batch Site","version":"1.0.0","requires":["publishBatch"],"publish":{"id":"site","name":"Batch Site","batch":true}}"#;
+    // one answer serves all: begin takes `context`, upload `remoteId`, end `url`
+    s_install(&logging_plugin(manifest, r#"{"ok":{"remoteId":"remote-1","context":{"run":"r-77"},"url":"https://site.test/web"}}"#));
+    let (root, mut s) = library("plugin-batch");
+    let ids = import(&mut s, &root, 1);
+    s.execute("publish.createService", &json!({"kind": "plugin:test.batchy", "name": "Batch", "export": {"format": "jpeg", "longEdge": 20}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Batch", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["url"], "https://site.test/web", "{r}");
+    assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 1, "{r}");
+
+    let log = s.execute("plugin.log", &json!({"id": "test.batchy"})).unwrap();
+    let lines: Vec<&str> = log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).collect();
+    let at = |hook: &str| lines.iter().position(|l| l.contains(&format!("\"hook\":\"{hook}\""))).unwrap_or_else(|| panic!("no {hook} in {lines:?}"));
+    let (begin, upload, end) = (at("publish.begin"), at("publish.upload"), at("publish.end"));
+    assert!(begin < upload && upload < end, "{lines:?}");
+    assert!(lines[begin].contains("\"counts\":{") && lines[begin].contains("\"new\":1") && !lines[begin].contains("r-77"), "{}", lines[begin]);
+    assert!(lines[upload].contains("\"context\":{\"run\":\"r-77\"}"), "{}", lines[upload]);
+    assert!(
+        lines[end].contains("r-77") && lines[end].contains("\"cancelled\":false") && lines[end].contains("\"remoteId\":\"remote-1\""),
+        "{}",
+        lines[end]
+    );
+}
+
+/// A plug-in publish service whose `publish.upload` copies the render it is lent into `dest`
+/// with `fs.copy` (the `"path"` of its request, copied as it stands into the call), the way the
+/// publish-folder example does. `dest` is in its `gallery` folder setting.
+#[cfg(not(target_arch = "wasm32"))]
+fn copying_plugin(dest: &Path) -> Vec<u8> {
+    let manifest = r#"{"id":"test.copier","name":"Copier","version":"1.0.0","requires":["settings","fsFiles","folderSettings","publishBatch"],"settings":[{"key":"gallery","label":"Gallery","type":"folder","write":true}],"publish":{"id":"site","name":"Copier","batch":true}}"#;
+    let reply = r#"{"ok":{"remoteId":"sent.jpg"}}"#;
+    let pattern = r#""path":""#;
+    let prefix = r#"{"method":"fs.copy","params":{"from":""#;
+    let dest = serde_json::to_string(&dest.to_string_lossy()).unwrap();
+    let suffix = format!(r#","to":{dest},"overwrite":true}}}}"#);
+    let suffix = format!("\"{suffix}");
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let src = format!(
+        r#"(module
+  (import "host" "call" (func $call (param i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 16) "{m}") (data (i32.const 4096) "{pat}") (data (i32.const 12288) "{suf}")
+  (data (i32.const 16384) "{r}") (data (i32.const 20480) "{pre}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
+  (func $at (param $i i32) (result i32) (local $k i32)
+    (loop $l
+      (if (i32.ge_u (local.get $k) (i32.const {pl})) (then (return (i32.const 1))))
+      (if (i32.ne (i32.load8_u (i32.add (local.get $i) (local.get $k))) (i32.load8_u (i32.add (i32.const 4096) (local.get $k))))
+        (then (return (i32.const 0))))
+      (local.set $k (i32.add (local.get $k) (i32.const 1)))
+      (br $l))
+    (i32.const 0))
+  (func (export "lcc_handle") (param $p i32) (param $n i32) (result i64) (local $i i32) (local $end i32) (local $o i32) (local $c i32) (local $k i32)
+    (local.set $end (i32.sub (i32.add (local.get $p) (local.get $n)) (i32.const {pl})))
+    (local.set $i (local.get $p))
+    (block $done
+      (loop $scan
+        (br_if $done (i32.gt_s (local.get $i) (local.get $end)))
+        (if (call $at (local.get $i)) (then
+          (local.set $i (i32.add (local.get $i) (i32.const {pl})))
+          (local.set $end (i32.add (local.get $p) (local.get $n)))
+          (local.set $o (i32.const {after}))
+          (block $str (loop $copy
+            (br_if $str (i32.ge_u (local.get $i) (local.get $end)))
+            (local.set $c (i32.load8_u (local.get $i)))
+            (br_if $str (i32.eq (local.get $c) (i32.const 34)))
+            (i32.store8 (local.get $o) (local.get $c))
+            (local.set $o (i32.add (local.get $o) (i32.const 1)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (if (i32.eq (local.get $c) (i32.const 92)) (then
+              (i32.store8 (local.get $o) (i32.load8_u (local.get $i)))
+              (local.set $o (i32.add (local.get $o) (i32.const 1)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))))
+            (br $copy)))
+          (local.set $k (i32.const 0))
+          (block $s (loop $sl
+            (br_if $s (i32.ge_u (local.get $k) (i32.const {sl})))
+            (i32.store8 (i32.add (local.get $o) (local.get $k)) (i32.load8_u (i32.add (i32.const 12288) (local.get $k))))
+            (local.set $k (i32.add (local.get $k) (i32.const 1)))
+            (br $sl)))
+          (drop (call $call (i32.const 20480) (i32.sub (i32.add (local.get $o) (i32.const {sl})) (i32.const 20480))))
+          (br $done)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))
+    (i64.or (i64.shl (i64.const {rl}) (i64.const 32)) (i64.const 16384))))"#,
+        m = esc(manifest),
+        pat = esc(pattern),
+        suf = esc(&suffix),
+        r = esc(reply),
+        pre = esc(prefix),
+        ml = manifest.len(),
+        pl = pattern.len(),
+        sl = suffix.len(),
+        rl = reply.len(),
+        after = 20480 + prefix.len(),
+    );
+    wat::parse_str(&src).unwrap()
+}
+
+/// #1775 review: the app's publish calls run against a host that copies (`fs.copy`), so a plug-in
+/// can copy the render it is lent into its gallery, as the publish-folder example does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plugin_publish_upload_can_copy_the_render_it_is_lent() {
+    let _turn = crate::cmd::plugins::tests::turn();
+    let (root, mut s) = library("plugin-copy");
+    let gallery = root.join("gallery");
+    std::fs::create_dir_all(&gallery).unwrap();
+    let dest = gallery.join("sent.jpg");
+    s_install(&copying_plugin(&dest));
+    {
+        let mut g = crate::cmd::plugins::manager();
+        let m = g.get_or_insert_with(lcc_plugins::Manager::in_memory);
+        m.set_chosen_by_user("test.copier", "gallery", Some(&gallery.to_string_lossy())).unwrap();
+    }
+    let ids = import(&mut s, &root, 1);
+    s.execute("publish.createService", &json!({"kind": "plugin:test.copier", "name": "Copier", "export": {"format": "jpeg", "longEdge": 20}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Copier", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["published"].as_array().map(Vec::len), Some(1), "{r}");
+    let copied = std::fs::read(&dest).unwrap_or_default();
+    assert!(copied.starts_with(&[0xFF, 0xD8]), "the lent JPEG render was copied into the gallery ({} bytes); {r}", copied.len());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn s_install(bytes: &[u8]) {
     let mut g = crate::cmd::plugins::manager();
     g.get_or_insert_with(lcc_plugins::Manager::in_memory).install_bytes(bytes, None, false).unwrap();
+}
+
+/// A service that records what a run told it; `begin` and `finish` fail when asked to.
+struct RunRecorder {
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    fail_begin: bool,
+    fail_finish: bool,
+}
+
+impl lcc_publish::PublishService for RunRecorder {
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    fn publish(&mut self, up: &lcc_publish::Upload<'_>) -> Result<lcc_publish::Published, lcc_publish::PublishError> {
+        self.log.lock().unwrap().push(format!("publish {}", up.photo.0));
+        Ok(lcc_publish::Published::new(format!("r{}", up.photo.0)))
+    }
+    fn remove(&mut self, remote_id: &str) -> Result<(), lcc_publish::PublishError> {
+        self.log.lock().unwrap().push(format!("remove {remote_id}"));
+        Ok(())
+    }
+    fn begin(&mut self, run: &lcc_publish::RunInfo) -> Result<(), lcc_publish::PublishError> {
+        self.log.lock().unwrap().push(format!("begin {} {} {}", run.new, run.update, run.remove));
+        if self.fail_begin { Err(lcc_publish::PublishError::Service("the server is offline".into())) } else { Ok(()) }
+    }
+    fn finish(&mut self, summary: &lcc_publish::RunSummary) -> Result<Option<String>, lcc_publish::PublishError> {
+        let sent = summary.results.iter().filter(|r| r.remote_id.is_some()).count();
+        let removed = summary.results.iter().filter(|r| r.removed).count();
+        self.log.lock().unwrap().push(format!("finish sent={sent} removed={removed} cancelled={}", summary.cancelled));
+        if self.fail_finish {
+            Err(lcc_publish::PublishError::Service("index not written".into()))
+        } else {
+            Ok(Some("https://gallery.test/web".into()))
+        }
+    }
+}
+
+/// A Hard Drive collection of `n` photos, its plan's service swapped for a [`RunRecorder`].
+fn recorded_plan(
+    tag: &str,
+    n: u8,
+    fail_begin: bool,
+    fail_finish: bool,
+) -> (lcc_testkit::TempDir, Session, super::Plan, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let (root, mut s) = library(tag);
+    let ids = import(&mut s, &root, n);
+    let out = root.join("published");
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "original", "naming": "{name}"}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap();
+    let coll = lcc_catalog::AlbumId(st["collection"].as_u64().unwrap());
+    let mut plan = super::plan(&mut s, coll).unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let l = log.clone();
+    plan.open = Some(Box::new(move || Ok(Box::new(RunRecorder { log: l, fail_begin, fail_finish }) as Box<dyn lcc_publish::PublishService>)));
+    (root, s, plan, log)
+}
+
+/// #1775: a run tells its service once before the first photo (with its counts) and once after
+/// the last (with every photo's result); the URL it answers comes back with the run.
+#[test]
+fn a_run_tells_its_service_when_it_begins_and_ends() {
+    let (_root, mut s, plan, log) = recorded_plan("run-hooks", 2, false, false);
+    assert_eq!(plan.run_info(), lcc_publish::RunInfo { new: 2, update: 0, remove: 0 });
+    let out = plan.execute(&mut |_, _| true);
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log.first().map(String::as_str), Some("begin 2 0 0"), "{log:?}");
+    assert_eq!(log.last().map(String::as_str), Some("finish sent=2 removed=0 cancelled=false"), "{log:?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("publish ")).count(), 2);
+    let r = super::apply(&mut s, out).unwrap();
+    assert_eq!(r["url"], "https://gallery.test/web", "{r}");
+    assert_eq!(r["published"].as_array().unwrap().len(), 2);
+    assert!(r.get("warnings").is_none(), "{r}");
+}
+
+/// A cancelled run still ends: the service hears `finish` with what was done and `cancelled`.
+#[test]
+fn a_cancelled_run_still_finishes() {
+    let (_root, mut s, plan, log) = recorded_plan("run-cancel", 3, false, false);
+    // stop once the first photo is sent
+    let out = plan.execute(&mut |done, _| done < 1);
+    assert!(out.cancelled);
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log.iter().filter(|l| l.starts_with("publish ")).count(), 1, "{log:?}");
+    assert_eq!(log.last().map(String::as_str), Some("finish sent=1 removed=0 cancelled=true"), "{log:?}");
+    let r = super::apply(&mut s, out).unwrap();
+    assert_eq!(r["cancelled"], true);
+    assert_eq!(r["published"].as_array().unwrap().len(), 1, "{r}");
+}
+
+/// A service that can't begin fails every photo of the run, and isn't asked to finish one that
+/// never began; one that can't finish keeps what it published, with a warning.
+#[test]
+fn begin_failures_fail_every_photo_and_finish_failures_warn() {
+    let (_root, mut s, plan, log) = recorded_plan("run-begin-fails", 2, true, false);
+    let out = plan.execute(&mut |_, _| true);
+    assert_eq!(log.lock().unwrap().clone(), ["begin 2 0 0"], "nothing sent, no finish");
+    let r = super::apply(&mut s, out).unwrap();
+    assert!(r["published"].as_array().unwrap().is_empty());
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 2, "{r}");
+    assert!(failed.iter().all(|f| f["error"].as_str().unwrap().contains("offline")), "{r}");
+
+    let (_root, mut s, plan, log) = recorded_plan("run-finish-fails", 2, false, true);
+    let out = plan.execute(&mut |_, _| true);
+    assert!(log.lock().unwrap().last().unwrap().starts_with("finish"));
+    let r = super::apply(&mut s, out).unwrap();
+    assert_eq!(r["published"].as_array().unwrap().len(), 2, "{r}");
+    assert!(r.get("url").is_none());
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("index not written")), "{r}");
+    assert_eq!(s.execute("publish.status", &json!({"collection": r["collection"]})).unwrap()["pending"], 0, "the photos stay published");
+}
+
+/// The photos a smart collection holds, sorted.
+fn held(s: &Session, smart: u64) -> Vec<u64> {
+    let mut v: Vec<u64> = s.catalog.photos().filter(|p| s.catalog.album_contains(lcc_catalog::AlbumId(smart), p)).map(|p| p.id.0).collect();
+    v.sort();
+    v
+}
+
+fn smart(s: &mut Session, name: &str, field: &str, op: &str, value: &str) -> u64 {
+    let rules = json!({"ruleSet": {"match": "all", "rules": [{"field": field, "op": op, "value": value}]}});
+    s.execute("album.createSmart", &json!({"name": name, "rules": rules})).unwrap()["id"].as_u64().unwrap()
+}
+
+/// The Published Via and Publish Collection criteria follow the publish links, two services apart; a
+/// renamed service matches under its new name, and a photo taken out of its collection or a service that is
+/// deleted stops matching.
+#[test]
+fn smart_collections_match_publish_services_and_collections() {
+    let (root, mut s) = library("smart");
+    let ids = import(&mut s, &root, 3);
+    let export = json!({"format": "jpeg", "longEdge": 20, "naming": "{name}"});
+    for (name, dir) in [("Disk A", "a"), ("Disk B", "b")] {
+        let dir = root.join(dir);
+        s.execute("publish.createService", &json!({"name": name, "dir": dir.to_string_lossy(), "export": export})).unwrap();
+    }
+    let collection = |s: &mut Session, service: &str, name: &str, photos: &[u64]| {
+        s.execute("library.select", &json!({"ids": photos})).unwrap();
+        let c = s.execute("publish.createCollection", &json!({"service": service, "name": name, "addSelected": true})).unwrap();
+        c["collection"].as_u64().unwrap()
+    };
+    let web = collection(&mut s, "Disk A", "Web", &[ids[0], ids[1]]);
+    collection(&mut s, "Disk B", "Print", &[ids[1]]);
+
+    let via_a = smart(&mut s, "via A", "publishedVia", "is", "Disk A");
+    let via_b = smart(&mut s, "via B", "publishedVia", "contains", "disk b");
+    let in_web = smart(&mut s, "in Web", "publishCollection", "is", "Web");
+    let in_print = smart(&mut s, "in Print", "publishCollection", "contains", "print");
+    let not_a = smart(&mut s, "not via A", "publishedVia", "isNot", "Disk A");
+    let nowhere = smart(&mut s, "unknown", "publishedVia", "is", "Nowhere");
+    // nothing is published yet: the links appear with the first run
+    assert_eq!(held(&s, via_a), Vec::<u64>::new());
+    for service in ["Disk A", "Disk B"] {
+        s.execute("publish.run", &json!({"service": service})).unwrap();
+    }
+    assert_eq!(held(&s, via_a), vec![ids[0], ids[1]]);
+    assert_eq!(held(&s, via_b), vec![ids[1]]);
+    assert_eq!(held(&s, in_web), vec![ids[0], ids[1]]);
+    assert_eq!(held(&s, in_print), vec![ids[1]]);
+    assert_eq!(held(&s, not_a), vec![ids[2]], "a photo in two services isn't 'not via' one of them");
+    assert_eq!(held(&s, nowhere), Vec::<u64>::new(), "an unknown name matches nothing");
+
+    // a rename follows: the new name matches, the old one no longer does
+    s.execute("publish.updateService", &json!({"service": "Disk A", "name": "Archive"})).unwrap();
+    assert_eq!(held(&s, via_a), Vec::<u64>::new());
+    let via_archive = smart(&mut s, "via Archive", "publishedVia", "is", "Archive");
+    assert_eq!(held(&s, via_archive), vec![ids[0], ids[1]]);
+
+    // the link decides, not the collection: taken out, a photo matches until the run removes its link
+    s.execute("album.removePhotos", &json!({"id": web, "ids": [ids[1]]})).unwrap();
+    assert_eq!(held(&s, in_web), vec![ids[0], ids[1]]);
+    s.execute("publish.run", &json!({"collection": web})).unwrap();
+    assert_eq!(held(&s, in_web), vec![ids[0]]);
+    assert_eq!(held(&s, via_archive), vec![ids[0]]);
+    assert_eq!(held(&s, via_b), vec![ids[1]], "the other service's link is kept");
+
+    // a renamed collection matches under its new name
+    s.execute("album.rename", &json!({"id": web, "name": "Gallery"})).unwrap();
+    assert_eq!(held(&s, in_web), Vec::<u64>::new());
+    let in_gallery = smart(&mut s, "in Gallery", "publishCollection", "is", "Gallery");
+    assert_eq!(held(&s, in_gallery), vec![ids[0]]);
+
+    // a deleted service takes its links, and names, with it
+    s.execute("publish.deleteService", &json!({"service": "Disk B"})).unwrap();
+    assert_eq!(held(&s, via_b), Vec::<u64>::new());
+    assert_eq!(held(&s, in_print), Vec::<u64>::new());
+
+    // names survive a reopen (they are read from publish.json, not remembered)
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    assert_eq!(held(&s, via_archive), vec![ids[0]]);
 }

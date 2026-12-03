@@ -13,6 +13,7 @@ use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lcc_engine::import::{ImportCandidate, ImportWarning, ScanInput, ScanOutput, ScanProgress, scan_with_subfolders};
+use lcc_engine::rename::TemplateKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -531,6 +532,10 @@ struct ImportRun {
     now: String,
     album: Option<u64>,
     album_name: Option<String>,
+    /// The plug-ins' `beforeImport` hook, kept until the last batch is committed: it holds the
+    /// import's scratch folder, which the `afterImport` hooks may still read from (the worker drops
+    /// its job, and its own hold, once it has prepared the last batch).
+    _before_import: Option<std::sync::Arc<lcc_engine::cmd::plugins::BeforeImportHook>>,
 }
 
 impl std::fmt::Debug for ImportRun {
@@ -557,8 +562,9 @@ impl ImportRun {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (total, done) = (job.total.clone(), job.done.clone());
         let (opts, now) = (job.opts.clone(), job.now().to_string());
+        let before_import = job.before_import.clone();
         let runner = Self::spawn(job, queue, cancel.clone(), ctx)?;
-        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name })
+        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name, _before_import: before_import })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1242,12 +1248,14 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
             .and_then(|req| Ok((lcc_engine::import::ImportJob::new(&mut app.session, req.opts)?, req.album, req.album_name)))
             .map_err(|e| e.to_string())
             .and_then(|(mut job, album, name)| {
-                // the beforeImport hook is asked on the worker that prepares the files (the
-                // session's thread answers its catalog requests in the poll): an Auto Import, a
-                // camera roll or a browse is unattended, so its hook may not start programs
-                if job.opts.plugin_hooks && !task.auto && !task.camera_roll && !task.browse {
+                // the beforeImport hooks are asked on the worker that prepares the files (the
+                // session's thread answers their catalog requests in the poll), never about a
+                // browsed folder; an Auto Import or a camera roll is unattended, so its hooks may
+                // not start programs
+                if job.opts.plugin_hooks && !task.browse {
                     let source = lcc_engine::cmd::plugins::import_source(&app.session);
-                    job.before_import = lcc_engine::cmd::plugins::before_import_hook(&app.session, source, true);
+                    let attended = !task.auto && !task.camera_roll;
+                    job.before_import = lcc_engine::cmd::plugins::before_import_hook(&app.session, source, attended);
                 }
                 ImportRun::start(job, std::mem::take(&mut task.queue), album, name, ctx)
             });
@@ -1827,14 +1835,14 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
                 tag_toggle(ui, "importFolders")
             });
             if tags_open {
-                tag_help(ui, "importFolders", &mut d.folder_template, folders_id);
+                tag_help(ui, "importFolders", &mut d.folder_template, folders_id, TemplateKind::Rename);
             }
             let t = Tokens::get(ui.ctx());
             match lcc_engine::rename::folder_template_error(&d.folder_template) {
                 Some(e) => {
                     ui.label(egui::RichText::new(e).color(t.caution));
                 }
-                None => unknown_tags_warning(ui, &d.folder_template),
+                None => unknown_tags_warning(ui, &d.folder_template, TemplateKind::Rename),
             }
             ui.label(
                 egui::RichText::new(crate::i18n::tr(
@@ -1864,9 +1872,9 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             tag_toggle(ui, "importRename")
         });
         if tags_open {
-            tag_help(ui, "importRename", &mut d.rename, rename_id);
+            tag_help(ui, "importRename", &mut d.rename, rename_id, TemplateKind::Rename);
         }
-        unknown_tags_warning(ui, &d.rename);
+        unknown_tags_warning(ui, &d.rename, TemplateKind::Rename);
         if let Some(example) = example_destination(app, d) {
             let t = Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
@@ -2285,9 +2293,9 @@ pub(crate) fn tag_toggle(ui: &mut egui::Ui, key: &str) -> bool {
     open
 }
 
-/// "Unknown tag {x} stays as typed" under a template field, when it has one.
-pub(crate) fn unknown_tags_warning(ui: &mut egui::Ui, template: &str) {
-    let unknown = lcc_engine::rename::unknown_tokens(template);
+/// "Unknown tag {x} stays as typed" under a template field, when it has one (`kind`: where the template is used).
+pub(crate) fn unknown_tags_warning(ui: &mut egui::Ui, template: &str, kind: TemplateKind) {
+    let unknown = kind.unknown_tokens(template);
     if !unknown.is_empty() {
         let s = if unknown.len() == 1 { "" } else { "s" };
         let text = crate::i18n::tr_format!(
@@ -2318,11 +2326,11 @@ pub(crate) fn insert_at_cursor(ctx: &egui::Context, edit_id: egui::Id, text: &mu
     ctx.memory_mut(|m| m.request_focus(edit_id));
 }
 
-/// The template tag help: every tag (from the engine's one list, `rename::TOKENS`) with its
-/// meaning and an example, the `{date:…}` directives and how templates behave. Clicking a tag
+/// The template tag help: every tag (from the engine's one list for `kind`, `TemplateKind::tokens`) with its
+/// meaning and an example, the `{date:…}` directives and how templates behave there. Clicking a tag
 /// (`button:<key>Tag-<i>`) inserts it at the cursor of the field `edit_id`.
-pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id: egui::Id) {
-    use lcc_engine::rename::{DATE_DIRECTIVES, TEMPLATE_NOTES, TOKENS, token_example};
+pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id: egui::Id, kind: TemplateKind) {
+    use lcc_engine::rename::DATE_DIRECTIVES;
     let t = Tokens::get(ui.ctx());
     egui::Frame::new().fill(t.inset).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
         ui.label(
@@ -2332,7 +2340,7 @@ pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id:
         );
         egui::ScrollArea::vertical().id_salt((key, "tags")).max_height(170.0).show(ui, |ui| {
             egui::Grid::new((key, "tag-grid")).num_columns(3).spacing([10.0, 2.0]).show(ui, |ui| {
-                for (i, tok) in TOKENS.iter().enumerate() {
+                for (i, tok) in kind.tokens().iter().enumerate() {
                     let r = ui.add(egui::Button::new(egui::RichText::new(tok.tag).monospace().color(t.text)).small()).on_hover_text(
                         if tok.aliases.is_empty() {
                             crate::i18n::tr("Insert at the cursor").to_string()
@@ -2345,13 +2353,13 @@ pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id:
                         insert_at_cursor(ui.ctx(), edit_id, text, tok.tag);
                     }
                     ui.label(egui::RichText::new(crate::i18n::tr(tok.meaning)).color(t.text_label));
-                    ui.label(egui::RichText::new(token_example(tok.tag)).monospace().color(t.text_dim));
+                    ui.label(egui::RichText::new(kind.example(tok.tag)).monospace().color(t.text_dim));
                     ui.end_row();
                 }
             });
             let directives: Vec<String> = DATE_DIRECTIVES.iter().map(|(d, m)| format!("{d} {}", crate::i18n::tr(m))).collect();
             ui.label(egui::RichText::new(crate::i18n::tr_format!("{{date:…}} directives: {}", directives.join(" · "))).color(t.text_dim).small());
-            for n in TEMPLATE_NOTES {
+            for n in kind.notes() {
                 ui.label(egui::RichText::new(format!("• {}", crate::i18n::tr(n))).color(t.text_dim).small());
             }
         });

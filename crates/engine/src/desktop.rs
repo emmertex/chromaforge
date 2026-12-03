@@ -540,8 +540,14 @@ mod tests {
 
     #[test]
     fn a_lookup_for_the_ui_never_waits() {
-        let decl =
-            lcc_plugins::ProgramDecl { id: "nowhere".into(), name: "Nowhere".into(), mac_bundle_ids: vec![], windows_exe: None, linux_exe: None };
+        let decl = lcc_plugins::ProgramDecl {
+            id: "nowhere".into(),
+            name: "Nowhere".into(),
+            mac_bundle_ids: vec![],
+            windows_exe: None,
+            linux_exe: None,
+            hooks: false,
+        };
         assert_eq!(find_soon(&decl), None, "the first answer comes from the background");
         let start = std::time::Instant::now();
         while find_soon(&decl).is_none() {

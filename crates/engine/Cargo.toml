@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 lcc-libraw = { workspace = true, optional = true }
+lcc-dnglab = { workspace = true, optional = true }
 # Paths stored in a Lightroom catalog: local files or the catalog's share (the fork also follows other shares).
 craft-docpath = { workspace = true }
 lcc-filters = { workspace = true }
@@ -135,6 +136,9 @@ test-support = []
 # LibRaw as a raw decoder a camera can be set to (`raw_decoder`): links the LibRaw C++ library when its build finds
 # one (`LIBRAW_DIR` / `LIBRAW_SYSTEM=1`, crates/libraw/build.rs), otherwise a stub. Desktop app and CLI only.
 libraw = ["dep:lcc-libraw"]
+# dnglab's decoder (`rawler`, pure Rust, LGPL-2.1) as a raw decoder a camera can be set to (`raw_decoder`). Desktop app
+# and CLI; not the web build, where a panic inside a decoder aborts the page instead of being caught.
+dnglab = ["dep:lcc-dnglab"]
 
 [dev-dependencies]
 # tests/net_fetch_parity.rs runs both HTTP stacks on the same inputs
@@ -146,6 +150,8 @@ lcc-fuzzkit = { workspace = true }
 lcc-fidelity = { workspace = true }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lcc-testkit = { workspace = true }
+# the in-memory SFTP server the plug-in sftp tests log in to (only with the `sftp` feature)
+lcc-webgallery = { workspace = true, features = ["test-support"] }
 # the catalog-upgrade test marks a store as an older build left it
 redb = { workspace = true }
 # HDR JPEG XL tests read the file's colour encoding

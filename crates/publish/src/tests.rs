@@ -261,3 +261,31 @@ fn hard_drive_adopts_a_file_an_interrupted_run_left() {
     assert_eq!(other.remote_id, "a-2.jpg");
     assert_eq!(std::fs::read(d.join("Web/a.jpg")).unwrap(), b"one");
 }
+
+#[test]
+fn the_catalogs_publish_service_name_is_ours() {
+    assert_eq!(lcc_catalog::remote::PUBLISH_SERVICE, crate::SERVICE);
+}
+
+/// A name no other photo's file has: the first free number, and an error rather than another photo's name when every
+/// number below the bound is taken (FX-235).
+#[test]
+fn hard_drive_free_name_steps_over_taken_numbers_and_fails_when_none_is_left() {
+    let d = tmp("hd-free-name");
+    let (s, coll) = svc(&d);
+    let hd = HardDrive::open(&s, &coll).unwrap();
+    let up = Upload { photo: PhotoId(9), file_name: "a.jpg", bytes: b"new", sidecars: &[], previous: None };
+    let web = d.join("Web");
+    std::fs::create_dir_all(&web).unwrap();
+    let taken = |n: &str| std::fs::write(web.join(n), b"other photo").unwrap();
+    assert_eq!(hd.free_name_below("a.jpg", &up, 6).unwrap(), "a.jpg");
+    taken("a.jpg");
+    assert_eq!(hd.free_name_below("a.jpg", &up, 6).unwrap(), "a-2.jpg");
+    taken("a-2.jpg");
+    taken("a-3.jpg");
+    taken("a-4.jpg");
+    assert_eq!(hd.free_name_below("a.jpg", &up, 6).unwrap(), "a-5.jpg", "below the bound: a number is left");
+    taken("a-5.jpg");
+    assert!(hd.free_name_below("a.jpg", &up, 6).unwrap_err().to_string().contains("no free file name"), "at the bound");
+    assert!(hd.free_name_below("a.jpg", &up, 2).is_err(), "no number to try");
+}

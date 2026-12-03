@@ -113,10 +113,7 @@ fn paired_entry(s: &Service, device_id: &str) -> Option<PairedDevice> {
 /// other as paired, and a third party's attempt is refused while they aren't looking.
 #[test]
 fn two_devices_find_each_other_and_pair() {
-    // macOS LAN pairing check: discovery times out on the macOS CI runner; checked in person on
-    // real Macs instead (see "Checked in person, not on CI" in docs/ci.md)
-    if cfg!(target_os = "macos") && std::env::var_os("CI").is_some() {
-        lcc_testkit::skip!(System, "LAN discovery on the macOS CI runner (macOS LAN pairing check, tested in person)");
+    if !lcc_testkit::lan_tests(true) {
         return;
     }
     let dir = temp_dir("svc");
@@ -150,6 +147,9 @@ fn two_devices_find_each_other_and_pair() {
 
 #[test]
 fn a_refused_code_pairs_nobody() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let dir = temp_dir("no");
     let a = start(&dir, "Desk", 1);
     let b = start(&dir, "Tablet", 1);
@@ -167,6 +167,9 @@ fn a_refused_code_pairs_nobody() {
 /// the stored name is the one the device gave over the authenticated channel, not the advert's.
 #[test]
 fn a_pairing_stores_the_authenticated_name_on_both_sides() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let dir = temp_dir("names");
     let a = start(&dir, "Desk", 2);
     let b = start(&dir, "Tablet", 2);
@@ -195,6 +198,9 @@ fn a_pairing_stores_the_authenticated_name_on_both_sides() {
 /// a known device answers with another key, the pairing fails before any code is shown.
 #[test]
 fn pairing_checks_who_answered() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let dir = temp_dir("who");
     let a = start(&dir, "Desk", 3);
     let b = start(&dir, "Tablet", 3);
@@ -234,6 +240,9 @@ fn pairing_checks_who_answered() {
 /// side is still looking at the code: not when it answers, and not after the two-minute wait.
 #[test]
 fn a_declined_or_cancelled_pairing_is_seen_at_once() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let dir = temp_dir("abort");
     let a = start(&dir, "Desk", 4);
     let b = start(&dir, "Tablet", 4);
@@ -284,6 +293,9 @@ fn a_declined_or_cancelled_pairing_is_seen_at_once() {
 /// turn, isn't replaced by a request.
 #[test]
 fn the_persons_choice_replaces_an_unanswered_request() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let dir = temp_dir("slot");
     let a = start(&dir, "Desk", 5);
     let b = start(&dir, "Tablet", 5);
@@ -319,6 +331,9 @@ fn the_persons_choice_replaces_an_unanswered_request() {
 /// found devices again, so either side can pair anew.
 #[test]
 fn an_unpair_on_one_side_is_noticed_and_can_be_repaired() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let (a, b, dir) = paired("unpair", 6);
     let (a_id, b_id) = (a.device_id(), b.device_id());
     assert!(b.connect(&a_id).is_ok());
@@ -361,6 +376,9 @@ fn an_unpair_on_one_side_is_noticed_and_can_be_repaired() {
 /// on the other side shows up without anyone starting a sync.
 #[test]
 fn an_unpair_on_the_other_side_shows_up_by_itself() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let (a, b, dir) = paired("selfcheck", 7);
     let (a_id, b_id) = (a.device_id(), b.device_id());
     assert!(a.unpair(&b_id).unwrap());
@@ -374,6 +392,9 @@ fn an_unpair_on_the_other_side_shows_up_by_itself() {
 /// both directions, and is saved; a name in an advert changes nothing by itself.
 #[test]
 fn a_paired_devices_new_name_is_stored_once_authenticated() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let (a, b, dir) = paired("rename", 8);
     let (a_id, b_id) = (a.device_id(), b.device_id());
     assert_eq!(a.rename("Studio").unwrap(), "Studio");
@@ -411,6 +432,9 @@ fn a_paired_devices_new_name_is_stored_once_authenticated() {
 /// that says what to do.
 #[test]
 fn a_device_on_another_protocol_version_is_refused_up_front() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let (a, b, dir) = paired("version", 9);
     let b_id = b.device_id();
     let mut old = my_beacon(&b.inner).unwrap();
@@ -429,6 +453,9 @@ fn a_device_on_another_protocol_version_is_refused_up_front() {
 
 #[test]
 fn a_shared_device_name_is_reported() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let dir = temp_dir("collide");
     let a = start(&dir, "Desk", 10);
     let b = start(&dir, "Tablet", 10);
@@ -445,6 +472,9 @@ fn a_shared_device_name_is_reported() {
 /// A damaged store doesn't keep the service from starting: it is set aside and reported.
 #[test]
 fn a_damaged_store_is_set_aside_at_start() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let dir = temp_dir("lost");
     let path = dir.join("peers.json");
     std::fs::write(&path, b"{\"identity\": 7").unwrap();
@@ -464,6 +494,9 @@ fn a_damaged_store_is_set_aside_at_start() {
 /// service, takes the pairing slot for longer than it stays, or is answered as if it were paired.
 #[test]
 fn hostile_openings_are_refused() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let dir = temp_dir("openings");
     let s = start(&dir, "Desk", 12);
     let connect = || {
@@ -541,6 +574,9 @@ fn hostile_openings_are_refused() {
 /// like from the device being guessed at) gets pairing requests refused for a while.
 #[test]
 fn many_unfinished_handshakes_get_pairing_requests_refused() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     use std::io::Write as _;
     let dir = temp_dir("abandoned");
     let a = start(&dir, "Desk", 13);
@@ -718,6 +754,9 @@ fn the_group_is_joined_again_on_a_schedule_and_soon_after_a_failure() {
 /// also when the membership was lost in between (the interface went away and came back).
 #[test]
 fn joining_the_group_again_keeps_it_audible() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let port = test_port(14);
     let audible = multicast_loops_back(port);
     let rx = mdns_socket(port).unwrap();
@@ -844,4 +883,25 @@ fn idle_strangers_cant_hold_every_connection_slot() {
     inner.stop.store(true, Ordering::Relaxed);
     t.join().unwrap();
     let _ = std::fs::remove_file(&inner.store_path);
+}
+
+/// A test that starts the service opens sockets on every interface, which macOS asks about for each
+/// rebuilt test binary: it must open with `lcc_testkit::lan_tests`, so one setting skips all of them.
+#[test]
+fn every_test_that_starts_the_service_checks_the_lan_opt_out() {
+    // a test and the helpers it calls: a helper that starts the service is itself listed, so a test that only
+    // calls it needs the check too
+    const STARTS: [&str; 4] = ["start(", "paired(", "multicast_loops_back(", "mdns_socket("];
+    let source = include_str!("tests.rs");
+    // each test: from its attribute to the closing brace at the start of a line, whatever sits between (doc
+    // comments, more attributes, `pub`/`async`)
+    let unchecked: Vec<&str> = source
+        .split(concat!("#[", "test]"))
+        .skip(1)
+        .map(|t| t.split("\n}\n").next().unwrap_or(t))
+        .filter(|t| !t.contains("fn every_test_that_starts_the_service_checks_the_lan_opt_out"))
+        .filter(|t| STARTS.iter().any(|s| t.contains(s)) && !t.contains("lan_tests("))
+        .filter_map(|t| t.split("fn ").nth(1)?.split('(').next())
+        .collect();
+    assert!(unchecked.is_empty(), "these tests start the service without `if !lcc_testkit::lan_tests(..) {{ return; }}`: {unchecked:?}");
 }

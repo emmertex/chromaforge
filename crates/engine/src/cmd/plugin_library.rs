@@ -1,7 +1,8 @@
 //! What plug-ins learn of the Library and add to it: the `source` a command was started from
 //! (the Library source the session shows), `library.add`, which adds a file a tool made from
-//! a photo to the library, stacked on that photo or in an album that holds it, and
-//! `library.remove`, which moves photos to Recently Deleted (files untouched).
+//! a photo to the library, stacked on that photo or in an album that holds it,
+//! `library.remove`, which moves photos to Recently Deleted (files untouched), and
+//! `library.import`, which imports files or folders as the user's own import does.
 
 use std::path::Path;
 
@@ -70,7 +71,7 @@ pub(super) fn checked_source(v: &Value) -> std::result::Result<Value, String> {
 }
 
 /// One photo id: a number, or the decimal string the SDK hands out.
-fn id_of(v: Option<&Value>, key: &str) -> std::result::Result<u64, String> {
+pub(super) fn id_of(v: Option<&Value>, key: &str) -> std::result::Result<u64, String> {
     let v = v.ok_or_else(|| format!("missing `{key}`"))?;
     v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).ok_or_else(|| format!("`{key}`: {v} is not an id"))
 }
@@ -101,7 +102,8 @@ pub(super) fn add(s: &mut Session, p: &Value) -> std::result::Result<Value, Stri
     if !Path::new(path).is_absolute() {
         return Err(format!("{path}: not an absolute path"));
     }
-    let target = std::fs::canonicalize(path).map_err(|e| format!("{path} can't be found ({e})"))?;
+    // (a Windows verbatim path the host lent, names joined with `/`, read as meant)
+    let target = std::fs::canonicalize(lcc_plugins::paths::from_plugin(path)).map_err(|e| format!("{path} can't be found ({e})"))?;
     if !target.is_file() {
         return Err(format!("{path}: not a file"));
     }
@@ -110,7 +112,7 @@ pub(super) fn add(s: &mut Session, p: &Value) -> std::result::Result<Value, Stri
         .and_then(|d| std::fs::canonicalize(d).ok())
         .ok_or_else(|| format!("the folder of photo {}'s original ({original}) can't be found", from.0))?;
     if !target.starts_with(&folder) {
-        return Err(format!("{path} is not in the folder of photo {}'s original ({}) or below it", from.0, folder.display()));
+        return Err(format!("{path} is not in the folder of photo {}'s original ({}) or below it", from.0, lcc_plugins::paths::shown(&folder)));
     }
     if std::fs::canonicalize(original).is_ok_and(|o| o == target) {
         return Err(format!("{path} is photo {}'s own original", from.0));
@@ -182,9 +184,56 @@ pub(super) fn remove(s: &mut Session, p: &Value) -> std::result::Result<Value, S
     r
 }
 
+/// `library.import {paths, mode, album?}` (see `lcc_plugins::HostApi::library_import`; the paths
+/// were checked against the plug-in's roots and resolved): the `library.import` command, with no
+/// plug-in's import hooks (`pluginHooks: false`: the caller is busy in this very call, and a hook
+/// must not be asked about a plug-in's own import), one undo step. The user's selection is left as
+/// it was. → `{imported, restored, duplicates: [{path, existing}], failed: [{path, error}]}`
+/// (photo ids as strings).
+pub(super) fn import(s: &mut Session, p: &Value) -> std::result::Result<Value, String> {
+    let paths = p.get("paths").and_then(Value::as_array).filter(|a| !a.is_empty()).ok_or("`paths` must be a non-empty array of paths")?;
+    if paths.iter().any(|v| v.as_str().is_none_or(|t| !Path::new(t).is_absolute())) {
+        return Err("`paths` must be absolute paths".into());
+    }
+    let mode = match p.get("mode").and_then(Value::as_str).unwrap_or("add") {
+        m @ ("add" | "copy" | "move") => m,
+        m => return Err(format!("unknown mode {m:?} (add, copy or move)")),
+    };
+    let mut params = json!({"paths": paths, "mode": mode, "pluginHooks": false});
+    match p.get("album") {
+        None | Some(Value::Null) => {}
+        a => {
+            let album = AlbumId(id_of(a, "album")?);
+            if s.catalog.album(album).is_none_or(|al| al.folder || al.is_smart()) {
+                return Err(format!("album {} is not a regular album of this library", album.0));
+            }
+            params["album"] = json!(album.0);
+        }
+    }
+    let selection = s.selection.clone();
+    let r = s.execute("library.import", &params).map_err(|e| e.to_string());
+    s.selection = selection;
+    let report = r?;
+    let ids =
+        |k: &str| -> Vec<Value> { report[k].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|i| json!(i.to_string())).collect() };
+    let duplicates: Vec<Value> = report["duplicates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| json!({"path": d["path"], "existing": d["existing"].as_u64().map(|i| i.to_string())}))
+        .collect();
+    let failed: Vec<Value> = report["failed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| json!({"path": f.get(0).cloned().unwrap_or(Value::Null), "error": f.get(1).cloned().unwrap_or(Value::Null)}))
+        .collect();
+    Ok(json!({"imported": ids("imported"), "restored": ids("restored"), "duplicates": duplicates, "failed": failed}))
+}
+
 /// How many undo steps were added since [`Session::undo_mark`] was `mark` (as many as the undo
 /// history still holds).
-fn steps_since(s: &Session, mark: u64) -> usize {
+pub(super) fn steps_since(s: &Session, mark: u64) -> usize {
     usize::try_from(s.undo_mark().wrapping_sub(mark)).unwrap_or(usize::MAX).min(s.undo.len())
 }
 

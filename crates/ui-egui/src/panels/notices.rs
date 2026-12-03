@@ -95,8 +95,12 @@ pub fn may_close(app: &mut LccApp) -> bool {
     if app.quit_confirmed {
         return true;
     }
+    // a second quit request while the tasks stop doesn't restart the wait
+    if app.quit_drain.is_some() {
+        return false;
+    }
     // before the library is touched: a Cancel here keeps working with it
-    let running = app.session.activity.running_cancellable();
+    let running = if app.quit_tasks_answered { Vec::new() } else { app.session.activity.running_cancellable() };
     if !running.is_empty() {
         let names = running.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
         app.quit_prompt = Some(QuitPrompt::Tasks(if running.len() == 1 {
@@ -156,8 +160,47 @@ fn backup_hint() -> Option<String> {
     Some(crate::i18n::tr_format!("Disable backups in {path}", path = path.join(" ▸ ")))
 }
 
-/// A modal card: `text`, then `hint` (dimmer) when given, then the buttons.
-fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&str>, buttons: &[(&str, &str, Choice)]) -> Option<usize> {
+/// One frame of the wait after Quit Anyway: the prompt stays up (it takes every click and key), swaps its buttons for
+/// a spinner once the wait is noticeable, and quits when the tasks have stopped or the app's timer ends.
+fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::QuitDrain) {
+    let left = app.session.activity.stopping();
+    let elapsed = std::time::Duration::try_from_secs_f64((ctx.input(|i| i.time) - drain.started).max(0.0)).unwrap_or(std::time::Duration::ZERO);
+    let timed_out = elapsed >= drain.timeout;
+    if left.is_empty() || timed_out {
+        drain.finish();
+        // a task that started during the wait is asked to stop too: the app ends right after, and it would be cut off
+        app.session.activity.cancel_all();
+        for t in &left {
+            log::warn!("quit: {} was still running after {:?}", t.label, drain.timeout);
+        }
+        app.quit_drain = None;
+        // the drain ends here: the unsaved-changes question still comes first, and a later quit request goes through
+        // as usual (the timer never restarts the wait)
+        app.quit_prompt = None;
+        // Quit Anyway answered the question about tasks: one that started during the wait doesn't raise it again
+        app.quit_tasks_answered = true;
+        let closes = may_close(app);
+        app.quit_tasks_answered = false;
+        if closes {
+            app.ui.quit = true;
+        }
+        return;
+    }
+    // frames keep coming while it waits, so the window still answers the OS
+    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    // the card stays up from the first frame (so the dim layer doesn't flicker); the spinner joins it once the wait is noticeable
+    let busy = elapsed >= lcc_engine::activity::QUIT_SPINNER_AFTER;
+    let names = left.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
+    let text = crate::i18n::tr_format!("Waiting for {names} to stop…", names = names);
+    window(ctx, "quit-draining", "Quit while tasks are running?", &text, None, &[], busy);
+}
+
+fn plain_window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&str>, buttons: &[(&str, &str, Choice)]) -> Option<usize> {
+    window(ctx, id, title, text, hint, buttons, false)
+}
+
+/// A modal card: `text`, then `hint` (dimmer) when given, then the buttons; `busy` puts a spinner where they would be.
+fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&str>, buttons: &[(&str, &str, Choice)], busy: bool) -> Option<usize> {
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new((id, "dim"))).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
@@ -193,6 +236,9 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
                 // (wrapping on a narrow window)
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    if busy {
+                        crate::progress::spinner(ui, 16.0);
+                    }
                     for (i, (bid, label, _)) in buttons.iter().enumerate() {
                         if crate::button::Button::new(label).widget(format!("button:{bid}")).show(ui).clicked() {
                             chosen = Some(i);
@@ -206,15 +252,26 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
 }
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
+    if let Some(drain) = app.quit_drain.clone() {
+        drain_step(app, ctx, &drain);
+        return;
+    }
     if let Some(QuitPrompt::Tasks(text)) = app.quit_prompt.clone() {
         let buttons = [("quitAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
-        let Some((_, _, choice)) = window(ctx, "quit-tasks", "Quit while tasks are running?", &text, None, &buttons).and_then(|i| buttons.get(i))
+        let Some((_, _, choice)) =
+            plain_window(ctx, "quit-tasks", "Quit while tasks are running?", &text, None, &buttons).and_then(|i| buttons.get(i))
         else {
             return;
         };
         app.quit_prompt = None;
         if matches!(choice, Choice::QuitAnyway) {
             app.session.activity.cancel_all();
+            // the tasks get a short time to stop before the library closes under them
+            if !app.session.activity.stopping().is_empty() {
+                app.quit_drain = Some(crate::QuitDrain::start(ctx.input(|i| i.time), ctx, &app.session.activity));
+                ctx.request_repaint();
+                return;
+            }
             // unsaved changes still get their own question
             if may_close(app) {
                 app.ui.quit = true;
@@ -229,7 +286,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             ("quitCancel", "Cancel", Choice::Cancel),
         ];
         let Some((_, _, choice)) =
-            window(ctx, "quit-backup", "Back up the catalog?", &text, backup_hint().as_deref(), &buttons).and_then(|i| buttons.get(i))
+            plain_window(ctx, "quit-backup", "Back up the catalog?", &text, backup_hint().as_deref(), &buttons).and_then(|i| buttons.get(i))
         else {
             return;
         };
@@ -250,7 +307,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             ("quitAnyway", "Quit Anyway", Choice::QuitAnyway),
             ("quitCancel", "Cancel", Choice::Cancel),
         ];
-        let Some((_, _, choice)) = window(ctx, "quit-unsaved", "Quit with unsaved changes?", &text, None, &buttons).and_then(|i| buttons.get(i))
+        let Some((_, _, choice)) =
+            plain_window(ctx, "quit-unsaved", "Quit with unsaved changes?", &text, None, &buttons).and_then(|i| buttons.get(i))
         else {
             return;
         };
@@ -274,7 +332,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         let buttons = [("noticeOk", "OK", Choice::Ok)];
         // an upgrade is news, not a problem: don't title it like one
         let title = if text.starts_with(lcc_engine::library::UPGRADE_NOTICE_START) { "Catalog upgraded" } else { "Settings file problem" };
-        if window(ctx, "settings-notice", title, &text, None, &buttons).is_some() {
+        if plain_window(ctx, "settings-notice", title, &text, None, &buttons).is_some() {
             app.notices.remove(0);
         }
     }

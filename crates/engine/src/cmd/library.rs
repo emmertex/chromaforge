@@ -174,6 +174,8 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         import_duplicates: bool_or(p, "importDuplicates", false),
         companions: p.get("companions").and_then(Value::as_bool),
         plugin_hooks: bool_or(p, "pluginHooks", true),
+        // the command is how agents, scripts and background flows import: never attended
+        attended: false,
     };
     let album_name = str_param(p, "albumName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     Ok(ImportRequest { paths, opts, album, album_name })
@@ -198,7 +200,18 @@ fn not_browsed(s: &Session, ids: Vec<PhotoId>, c: &str) -> Result<Vec<PhotoId>> 
 /// is no `album` and something was imported) gets the photos. Returns the report as JSON (with
 /// `album`).
 #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, mut album: Option<u64>, album_name: Option<&str>) -> Result<Value> {
+pub fn import_batch_done(
+    s: &mut Session,
+    mut report: crate::import::ImportReport,
+    mut album: Option<u64>,
+    album_name: Option<&str>,
+) -> Result<Value> {
+    // what the plug-ins' afterImport hooks get, and what goes once they have run
+    let (hooks, origins, temporaries) = (report.plugin_hooks, std::mem::take(&mut report.origins), std::mem::take(&mut report.temporaries));
+    let _scratch = report.scratch.take();
+    // temporary replacements the import is done with: deleted at the end (after the afterImport
+    // hooks), whichever way this returns
+    let _temporaries = crate::import::Temporaries(temporaries);
     let mut report = serde_json::to_value(report).unwrap_or_default();
     // photos an import restored from Recently Deleted take part like new ones (album, selection)
     let mut imported: Vec<u64> =
@@ -240,11 +253,13 @@ pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, m
     // connected Immich servers are asked whether they have these photos already (`remote.pump`)
     crate::cmd::convert::queue_link_check(s, &ids);
     crate::cmd::previews::build_after_import(s, &ids);
-    // the plug-ins' afterImport hooks: a failing plug-in never fails the import (its line is in
-    // the result as `pluginResults`)
-    let results = crate::cmd::plugins::after_import(s, &imported);
-    if !results.is_empty() {
-        report["pluginResults"] = Value::Array(results);
+    // the plug-ins' afterImport hooks (not for a plug-in's own import, `pluginHooks: false`): a
+    // failing plug-in never fails the import (its line is in the result as `pluginResults`)
+    if hooks {
+        let results = crate::cmd::plugins::after_import(s, &imported, &origins);
+        if !results.is_empty() {
+            report["pluginResults"] = Value::Array(results);
+        }
     }
     Ok(report)
 }
@@ -586,7 +601,7 @@ fn step(s: &mut Session, d: isize) -> Result<Value> {
 }
 
 /// ↑ / ↓ (`library.up` / `library.down`): a step with no photo active takes the view's last photo for a downward step
-/// and its first for an upward one (F-66C0), whatever the row distance.
+/// and its first for an upward one, whatever the row distance.
 fn step_vertical(s: &mut Session, d: isize) -> Result<Value> {
     step_from(s, d, false, d > 0)
 }
@@ -744,6 +759,124 @@ fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
     Ok(json!({"changed": n}))
 }
 
+/// A list parameter of `photo.setMeta`: an array of strings, or a comma-separated string (the metadata
+/// panel's single text field).
+fn meta_strs(p: &Value, k: &str) -> Option<Vec<String>> {
+    p.get(k).and_then(|v| match v {
+        Value::Array(a) => Some(a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()),
+        // a comma-separated string (the metadata panel's single text field)
+        Value::String(t) => Some(t.split(',').map(|s| s.trim().to_string()).collect()),
+        _ => None,
+    })
+}
+
+/// What `photo.setMeta` reads once for every photo: the GPS change and the copyright status.
+pub(crate) type MetaEditArgs = (Option<Option<(f64, f64)>>, Option<CopyrightStatus>);
+
+/// Reads the GPS and copyright status of a `photo.setMeta` call, failing before any photo is edited.
+pub(crate) fn meta_edit_args(p: &Value) -> Result<MetaEditArgs> {
+    // GPS: "lat, lon" (decimal or 51°30'26"N 0°7'39"W), [lat, lon], or null / "" to clear
+    let gps: Option<Option<(f64, f64)>> = match p.get("gps") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(t)) if t.trim().is_empty() => Some(None),
+        Some(Value::String(t)) => {
+            Some(Some(parse_gps(t).ok_or_else(|| bad("photo.setMeta", format!("can't read `{t}` as coordinates (e.g. 51.5072, -0.1276)")))?))
+        }
+        Some(Value::Array(a)) if a.len() == 2 => match (a[0].as_f64(), a[1].as_f64()) {
+            (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 => Some(Some((la, lo))),
+            _ => return Err(bad("photo.setMeta", "gps is [latitude, longitude] in degrees")),
+        },
+        Some(_) => return Err(bad("photo.setMeta", "gps is \"lat, lon\", [lat, lon] or null")),
+    };
+    let status = match str_param(p, "copyrightStatus") {
+        Some(t) => Some(
+            CopyrightStatus::parse(t).ok_or_else(|| bad("photo.setMeta", format!("copyrightStatus `{t}`: unknown, copyrighted or publicDomain")))?,
+        ),
+        None => None,
+    };
+    Ok((gps, status))
+}
+
+/// Applies the fields of a `photo.setMeta` call `p` to `m` (what [`meta_edit_args`] read from it passed in).
+pub(crate) fn edit_meta(m: &mut lcc_catalog::Meta, p: &Value, (gps, status): MetaEditArgs) {
+    let strs = |k: &str| meta_strs(p, k);
+    if let Some(g) = gps {
+        m.gps = g;
+    }
+    if let Some(st) = status {
+        m.copyright_status = st;
+    }
+    for (k, field) in [
+        ("title", &mut m.title),
+        ("headline", &mut m.headline),
+        ("caption", &mut m.caption),
+        ("descriptionWriter", &mut m.description_writer),
+        ("category", &mut m.category),
+        ("copyright", &mut m.copyright),
+        ("usageTerms", &mut m.usage_terms),
+        ("copyrightUrl", &mut m.copyright_url),
+        ("creator", &mut m.creator),
+        ("location", &mut m.location),
+        ("city", &mut m.city),
+        ("state", &mut m.state),
+        ("country", &mut m.country),
+        ("countryCode", &mut m.country_code),
+        ("altText", &mut m.alt_text),
+        ("extendedDescription", &mut m.extended_description),
+    ] {
+        if let Some(v) = str_param(p, k) {
+            *field = v.to_string();
+        }
+    }
+    for k in lcc_meta::CreatorContact::KEYS {
+        if let (Some(v), Some(field)) = (str_param(p, k), m.contact.get_mut(k)) {
+            *field = v.to_string();
+        }
+    }
+    // keywords are stored cleaned (`a | b ` is `a|b`), each once whatever its case
+    use lcc_catalog::keywords::clean;
+    // (a set of the lower-cased keywords keeps this linear however many are supplied; upstream #3709)
+    let mut seen: std::collections::HashSet<String> = m.keywords.iter().map(|x| x.to_lowercase()).collect();
+    let add = |m: &mut lcc_catalog::Meta, seen: &mut std::collections::HashSet<String>, k: &str| {
+        let k = clean(k);
+        if !k.is_empty() && seen.insert(k.to_lowercase()) {
+            m.keywords.push(k);
+        }
+    };
+    if let Some(k) = strs("keywords") {
+        m.keywords.clear();
+        seen.clear();
+        for k in k {
+            add(m, &mut seen, &k);
+        }
+    }
+    for k in strs("addKeywords").unwrap_or_default() {
+        add(m, &mut seen, &k);
+    }
+    let removed: std::collections::HashSet<String> = strs("removeKeywords").unwrap_or_default().iter().map(|k| clean(k).to_lowercase()).collect();
+    if !removed.is_empty() {
+        m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
+    }
+    // supplemental categories and subject codes: a list, each once (the UI edits
+    // them as one comma-separated text field, so trimming empty entries matters)
+    let distinct = |v: Vec<String>| {
+        let mut out: Vec<String> = Vec::new();
+        for s in v {
+            if !s.is_empty() && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    };
+    if let Some(v) = strs("supplementalCategories") {
+        m.supplemental_categories = distinct(v);
+    }
+    if let Some(v) = strs("subjectCode") {
+        m.subject_code = distinct(v);
+    }
+}
+
 /// The active photo's metadata as `photo.copyMetadata` gives it (and `photo.setMeta` takes it).
 fn active_meta(s: &Session, c: &str) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
@@ -831,6 +964,21 @@ pub(crate) fn today_month_day(s: &Session) -> String {
     s.clock.as_ref()().get(5..10).filter(|day| valid_memories_day(day)).unwrap_or("01-01").to_string()
 }
 
+/// The Memories fields of a filter set by a command (`library.filter`, a smart collection's
+/// rules): a day that can't match, or a year without a day, is an error, not an empty view.
+pub(crate) fn check_memories_fields(f: &Filter) -> Result<()> {
+    if f.capture_month_day.as_deref().is_some_and(|day| !valid_memories_day(day)) {
+        return Err(bad("library.filter", "captureMonthDay must be a valid MM-DD date"));
+    }
+    if f.capture_before_year.is_some_and(|year| !(1..=9999).contains(&year)) {
+        return Err(bad("library.filter", "captureBeforeYear must be a year from 1 to 9999"));
+    }
+    if f.capture_before_year.is_some() && f.capture_month_day.is_none() {
+        return Err(bad("library.filter", "captureBeforeYear needs captureMonthDay"));
+    }
+    Ok(())
+}
+
 /// `library.source`: show the source `p` names (the part of it that is not Go Back's bookkeeping).
 fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = str_param(p, "kind").unwrap_or("all");
@@ -847,7 +995,6 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(value) => return Err(bad("library.source", format!("`day` must be a valid MM-DD calendar date, not {value}"))),
             };
             s.memories_day = day;
-            s.sort = Sort { key: SortKey::CaptureDate, ascending: false, group: GroupBy::Year, ..s.sort };
             LibrarySource::Memories
         }
         "missing" => LibrarySource::Missing,
@@ -856,7 +1003,7 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
         "previousExport" => LibrarySource::PreviousExport,
         "album" => {
             let a = album_param(p, "id", "library.source")?;
-            if s.catalog.album(a).is_none_or(|a| a.folder) {
+            if s.catalog.album(a).is_none() {
                 return Err(bad("library.source", "no such collection"));
             }
             // one album at a time: `to_filter` makes the album shown replace the filter's, and the
@@ -1068,15 +1215,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
                 lcc_develop::presets::deep_merge(&mut v, p);
                 let f: Filter = serde_json::from_value(v).map_err(|e| bad("library.filter", e.to_string()))?;
-                if f.capture_month_day.as_deref().is_some_and(|day| !valid_memories_day(day)) {
-                    return Err(bad("library.filter", "captureMonthDay must be a valid MM-DD date"));
-                }
-                if f.capture_before_year.is_some_and(|year| !(1..=9999).contains(&year)) {
-                    return Err(bad("library.filter", "captureBeforeYear must be a year from 1 to 9999"));
-                }
-                if f.capture_before_year.is_some() && f.capture_month_day.is_none() {
-                    return Err(bad("library.filter", "captureBeforeYear needs captureMonthDay"));
-                }
                 let mut f = f;
                 f.semantic = f.semantic.map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
                 // a blank folder is no folder: no hidden "filters active" state
@@ -1084,6 +1222,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if f.library_folder.is_some() && s.source == LibrarySource::LibraryFolder {
                     return Err(bad("library.filter", "a folder is already shown (library.source): show another source first"));
                 }
+                check_memories_fields(&f)?;
                 // checked like a smart album's rules when this call sets them: an unknown field or a value
                 // that can't match is an error, not an empty grid. Rules that stopped checking since
                 // (their album was deleted) don't block other filter changes.
@@ -1559,7 +1698,7 @@ pub fn specs() -> Vec<CommandSpec> {
             select_by
         ),
         cmd!("library.selectNone", "Deselect All", ["Edit"], Some("Cmd+Shift+A"), "{}", always, |s, _| {
-            // nothing selected and no active photo: the arrows then start again from the view's ends (F-66C0)
+            // nothing selected and no active photo: the arrows then start again from the view's ends
             s.end_interaction()?;
             s.selection = Selection::default();
             s.all_selected = None;
@@ -2096,115 +2235,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?, title?, headline?, caption?, descriptionWriter?, category?, supplementalCategories?: [..] | \"a, b\", subjectCode?: [..] | \"c, d\", altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, creatorJobTitle?, creatorAddress?, creatorCity?, creatorState?, creatorPostalCode?, creatorCountry?, creatorPhone?, creatorEmail?, creatorWebsite?, location?, city?, state?, country?, countryCode?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
             has_selection,
             |s, p| {
-                let strs = |k: &str| {
-                    p.get(k).and_then(|v| match v {
-                        Value::Array(a) => Some(a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()),
-                        // a comma-separated string (the metadata panel's single text field)
-                        Value::String(t) => Some(t.split(',').map(|s| s.trim().to_string()).collect()),
-                        _ => None,
-                    })
-                };
                 let targets = s.targets(p)?;
-                // GPS: "lat, lon" (decimal or 51°30'26"N 0°7'39"W), [lat, lon], or null / "" to clear
-                let gps: Option<Option<(f64, f64)>> = match p.get("gps") {
-                    None => None,
-                    Some(Value::Null) => Some(None),
-                    Some(Value::String(t)) if t.trim().is_empty() => Some(None),
-                    Some(Value::String(t)) => Some(Some(
-                        parse_gps(t).ok_or_else(|| bad("photo.setMeta", format!("can't read `{t}` as coordinates (e.g. 51.5072, -0.1276)")))?,
-                    )),
-                    Some(Value::Array(a)) if a.len() == 2 => match (a[0].as_f64(), a[1].as_f64()) {
-                        (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 => Some(Some((la, lo))),
-                        _ => return Err(bad("photo.setMeta", "gps is [latitude, longitude] in degrees")),
-                    },
-                    Some(_) => return Err(bad("photo.setMeta", "gps is \"lat, lon\", [lat, lon] or null")),
-                };
-                let status = match str_param(p, "copyrightStatus") {
-                    Some(t) => Some(
-                        CopyrightStatus::parse(t)
-                            .ok_or_else(|| bad("photo.setMeta", format!("copyrightStatus `{t}`: unknown, copyrighted or publicDomain")))?,
-                    ),
-                    None => None,
-                };
+                let args = meta_edit_args(p)?;
+                let strs = |k: &str| meta_strs(p, k);
                 let mut ops = Vec::new();
                 for id in targets {
                     let Some(ph) = s.catalog.photo(id) else { continue };
                     let mut m = ph.meta.clone();
-                    if let Some(g) = gps {
-                        m.gps = g;
-                    }
-                    if let Some(st) = status {
-                        m.copyright_status = st;
-                    }
-                    for (k, field) in [
-                        ("title", &mut m.title),
-                        ("headline", &mut m.headline),
-                        ("caption", &mut m.caption),
-                        ("descriptionWriter", &mut m.description_writer),
-                        ("category", &mut m.category),
-                        ("copyright", &mut m.copyright),
-                        ("usageTerms", &mut m.usage_terms),
-                        ("copyrightUrl", &mut m.copyright_url),
-                        ("creator", &mut m.creator),
-                        ("location", &mut m.location),
-                        ("city", &mut m.city),
-                        ("state", &mut m.state),
-                        ("country", &mut m.country),
-                        ("countryCode", &mut m.country_code),
-                        ("altText", &mut m.alt_text),
-                        ("extendedDescription", &mut m.extended_description),
-                    ] {
-                        if let Some(v) = str_param(p, k) {
-                            *field = v.to_string();
-                        }
-                    }
-                    for k in lcc_meta::CreatorContact::KEYS {
-                        if let (Some(v), Some(field)) = (str_param(p, k), m.contact.get_mut(k)) {
-                            *field = v.to_string();
-                        }
-                    }
-                    // keywords are stored cleaned (`a | b ` is `a|b`), each once whatever its case
-                    use lcc_catalog::keywords::clean;
-                    // (a set of the lower-cased keywords keeps this linear however many are supplied; upstream #3709)
-                    let mut seen: std::collections::HashSet<String> = m.keywords.iter().map(|x| x.to_lowercase()).collect();
-                    let add = |m: &mut lcc_catalog::Meta, seen: &mut std::collections::HashSet<String>, k: &str| {
-                        let k = clean(k);
-                        if !k.is_empty() && seen.insert(k.to_lowercase()) {
-                            m.keywords.push(k);
-                        }
-                    };
-                    if let Some(k) = strs("keywords") {
-                        m.keywords.clear();
-                        seen.clear();
-                        for k in k {
-                            add(&mut m, &mut seen, &k);
-                        }
-                    }
-                    for k in strs("addKeywords").unwrap_or_default() {
-                        add(&mut m, &mut seen, &k);
-                    }
-                    let removed: std::collections::HashSet<String> =
-                        strs("removeKeywords").unwrap_or_default().iter().map(|k| clean(k).to_lowercase()).collect();
-                    if !removed.is_empty() {
-                        m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
-                    }
-                    // supplemental categories and subject codes: a list, each once (the UI edits
-                    // them as one comma-separated text field, so trimming empty entries matters)
-                    let distinct = |v: Vec<String>| {
-                        let mut out: Vec<String> = Vec::new();
-                        for s in v {
-                            if !s.is_empty() && !out.contains(&s) {
-                                out.push(s);
-                            }
-                        }
-                        out
-                    };
-                    if let Some(v) = strs("supplementalCategories") {
-                        m.supplemental_categories = distinct(v);
-                    }
-                    if let Some(v) = strs("subjectCode") {
-                        m.subject_code = distinct(v);
-                    }
+                    edit_meta(&mut m, p, args);
                     ops.push(Op::SetMeta { id, meta: Box::new(m) });
                 }
                 let n = ops.len();
@@ -2267,34 +2305,33 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Collection",
             [],
             None,
-            "{id, name?}: a new regular album beside it with the same photos and Custom Order (a second order of the same photos) → {id}",
+            "{id, name?}: a copy beside the original: a regular collection (same photos and Custom Order), a smart collection (same rules) or a collection set (everything inside it, same order and nesting, as one undo step; saved creations are not copied) → {id, skipped} (skipped: creations left out of a set copy)",
             always,
             |s, p| {
                 const C: &str = "album.duplicate";
                 let id = p.get("id").and_then(Value::as_u64).map(AlbumId).ok_or_else(|| bad(C, "missing `id`"))?;
                 let a = s.catalog.album(id).cloned().ok_or_else(|| bad(C, format!("no collection {}", id.0)))?;
-                if a.folder || a.smart.is_some() || a.quick {
-                    return Err(bad(C, "only a regular collection can be duplicated"));
+                if a.quick {
+                    return Err(bad(C, "the Quick Collection can't be duplicated"));
+                }
+                if a.creation.is_some() {
+                    return Err(bad(C, "a saved creation can't be duplicated"));
                 }
                 let name =
                     str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| format!("{} copy", a.name));
-                let new = s.catalog.alloc_album_id();
-                let photo_order = s.catalog.album_photo_order(id);
-                let album = Album {
-                    id: new,
-                    name,
-                    parent: a.parent,
-                    folder: false,
-                    photos: a.photos.clone(),
-                    cover: a.cover,
-                    smart: None,
-                    quick: false,
-                    order: None,
-                    creation: None,
-                    photo_order,
+                let mut ops = Vec::new();
+                let mut skipped = 0usize;
+                let first = s.catalog.alloc_album_id();
+                let root = copy_album(&s.catalog, first, &a, a.parent, Some(name), 0, &mut ops, &mut skipped)?;
+                let label = if a.folder {
+                    "Duplicate Collection Set"
+                } else if a.smart.is_some() {
+                    "Duplicate Smart Collection"
+                } else {
+                    "Duplicate Collection"
                 };
-                s.commit("Duplicate Collection", Op::AddAlbum { album })?;
-                Ok(json!({"id": new.0}))
+                s.commit(label, if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } })?;
+                Ok(json!({"id": root.0, "skipped": skipped}))
             }
         ),
         cmd!(
@@ -3113,6 +3150,7 @@ fn merge_rules(
     owner: Option<AlbumId>,
 ) -> Result<lcc_catalog::Filter> {
     let f = merge_filter(base, patch, c)?;
+    check_memories_fields(&f)?;
     // only rules this change sets are checked: one that stopped checking since (its album was
     // deleted) doesn't block editing the album's other settings
     let sets_rules = patch.get("ruleSet").is_some_and(|r| !r.is_null());
@@ -3172,6 +3210,10 @@ fn view_rules(s: &Session) -> lcc_catalog::Filter {
             f.deleted = false;
             if s.source == LibrarySource::LibraryFolder {
                 f.library_folder = s.library_folder.clone();
+            }
+            // the view as it is: On This Day is its calendar day too (as `Session::view_filter` asks it)
+            if s.source == LibrarySource::Memories {
+                s.apply_memories(&mut f);
             }
             f
         }
@@ -3619,4 +3661,62 @@ pub(crate) fn tried_stamp(path: &str, size: u64) -> u64 {
         Some(t) => size ^ t.rotate_left(29).wrapping_mul(0x9e37_79b9_7f4a_7c15),
         None => size,
     }
+}
+
+/// How deep a collection set may nest and how many collections one copy may hold: a copy past either
+/// is refused whole, so nothing half-copied is left behind.
+const COPY_MAX_DEPTH: usize = 32;
+#[cfg(not(test))]
+const COPY_MAX_ALBUMS: usize = 20_000;
+/// Small under test, so the cap can be reached.
+#[cfg(test)]
+const COPY_MAX_ALBUMS: usize = 50;
+
+/// Pushes the `AddAlbum` ops that copy `src` under `parent` (a set's contents after it, parents first),
+/// numbering new ids up from `first`; returns the copy's id. Saved creations inside a set are left out
+/// and counted in `skipped`.
+fn copy_album(
+    c: &lcc_catalog::Catalog,
+    first: AlbumId,
+    src: &Album,
+    parent: Option<AlbumId>,
+    name: Option<String>,
+    depth: usize,
+    ops: &mut Vec<Op>,
+    skipped: &mut usize,
+) -> Result<AlbumId> {
+    if depth >= COPY_MAX_DEPTH {
+        return Err(bad("album.duplicate", format!("sets nested more than {COPY_MAX_DEPTH} deep can't be duplicated")));
+    }
+    if ops.len() >= COPY_MAX_ALBUMS {
+        return Err(bad("album.duplicate", format!("more than {COPY_MAX_ALBUMS} collections can't be duplicated at once")));
+    }
+    // the ops are not applied yet, so each new id is one past the last handed out
+    let new = AlbumId(first.0.checked_add(ops.len() as u64).ok_or_else(|| bad("album.duplicate", "collection id out of range"))?);
+    let photo_order = if src.folder || src.smart.is_some() { Vec::new() } else { c.album_photo_order(src.id) };
+    ops.push(Op::AddAlbum {
+        album: Album {
+            id: new,
+            name: name.unwrap_or_else(|| src.name.clone()),
+            parent,
+            folder: src.folder,
+            photos: src.photos.clone(),
+            cover: src.cover,
+            smart: src.smart.clone(),
+            quick: false,
+            order: if depth == 0 { None } else { src.order },
+            creation: None,
+            photo_order,
+        },
+    });
+    if src.folder {
+        for kid in c.album_children(Some(src.id)) {
+            if kid.creation.is_some() {
+                *skipped += 1;
+            } else {
+                copy_album(c, first, kid, Some(new), None, depth + 1, ops, skipped)?;
+            }
+        }
+    }
+    Ok(new)
 }
