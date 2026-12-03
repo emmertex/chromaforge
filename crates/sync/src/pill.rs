@@ -27,6 +27,8 @@ impl Location {
 pub enum Depth {
     #[default]
     None,
+    /// A thumbnail (small preview, 512 px) travels; the owner keeps the original.
+    Thumb,
     Preview,
     Full,
 }
@@ -34,20 +36,22 @@ pub enum Depth {
 impl Depth {
     /// Every depth above `None`, shallowest first: the levels a device can hold (or lack) of a photo.
     /// A new depth goes here and in [`Depth::level`], and counts built on them follow.
-    pub const LEVELS: [Depth; 2] = [Depth::Preview, Depth::Full];
+    pub const LEVELS: [Depth; 3] = [Depth::Thumb, Depth::Preview, Depth::Full];
 
     /// Where this depth is in [`Depth::LEVELS`] (`None` is not a level).
     pub fn level(self) -> Option<usize> {
         match self {
             Depth::None => None,
-            Depth::Preview => Some(0),
-            Depth::Full => Some(1),
+            Depth::Thumb => Some(0),
+            Depth::Preview => Some(1),
+            Depth::Full => Some(2),
         }
     }
 
     pub fn letter(self) -> char {
         match self {
             Depth::None => 'N',
+            Depth::Thumb => 'T',
             Depth::Preview => 'P',
             Depth::Full => 'F',
         }
@@ -136,6 +140,18 @@ mod tests {
             assert!(*d > Depth::None);
         }
         assert!(Depth::LEVELS.windows(2).all(|w| w[0] < w[1]), "shallowest first");
+        assert_eq!(Depth::LEVELS, [Depth::Thumb, Depth::Preview, Depth::Full], "a thumbnail sits between nothing and a preview");
+        assert_eq!(Depth::LEVELS.map(Depth::letter), ['T', 'P', 'F']);
+    }
+
+    /// Replica files and wire messages name depths in camelCase: the names written before the
+    /// thumbnail level read as they did, and the new one is `thumb`.
+    #[test]
+    fn depths_keep_their_names_and_the_new_one_is_thumb() {
+        for (d, name) in [(Depth::None, "none"), (Depth::Thumb, "thumb"), (Depth::Preview, "preview"), (Depth::Full, "full")] {
+            assert_eq!(serde_json::to_value(d).unwrap(), serde_json::json!(name));
+            assert_eq!(serde_json::from_value::<Depth>(serde_json::json!(name)).unwrap(), d);
+        }
     }
 
     fn coll(owner: &str, grant: Grant) -> Collection {
@@ -150,6 +166,8 @@ mod tests {
         assert_eq!(of_collection(&coll("me", Grant::Sync), "me"), (Location::Equal, Depth::Full));
         let mut c = coll("other", Grant::Sync);
         assert_eq!(of_collection(&c, "me"), (Location::Remote, Depth::None));
+        c.takes.insert("me".into(), Lww::new(Take::Thumbnails, Stamp::ZERO));
+        assert_eq!(of_collection(&c, "me"), (Location::Remote, Depth::Thumb));
         c.takes.insert("me".into(), Lww::new(Take::Previews, Stamp::ZERO));
         assert_eq!(of_collection(&c, "me"), (Location::Remote, Depth::Preview));
         c.takes.insert("me".into(), Lww::new(Take::FullQuality, Stamp::ZERO));

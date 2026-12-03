@@ -52,16 +52,19 @@ impl Grant {
 pub enum Take {
     #[default]
     None,
+    /// Small previews (thumbnails); edits made on them go back.
+    Thumbnails,
     Previews,
     FullQuality,
     FullSync,
 }
 
 impl Take {
-    pub const ALL: [Take; 4] = [Take::None, Take::Previews, Take::FullQuality, Take::FullSync];
+    pub const ALL: [Take; 5] = [Take::None, Take::Thumbnails, Take::Previews, Take::FullQuality, Take::FullSync];
     pub fn id(self) -> &'static str {
         match self {
             Take::None => "none",
+            Take::Thumbnails => "thumbnails",
             Take::Previews => "previews",
             Take::FullQuality => "fullQuality",
             Take::FullSync => "fullSync",
@@ -76,6 +79,7 @@ impl Take {
     pub fn depth(self) -> Depth {
         match self {
             Take::None => Depth::None,
+            Take::Thumbnails => Depth::Thumb,
             Take::Previews => Depth::Preview,
             Take::FullQuality | Take::FullSync => Depth::Full,
         }
@@ -299,6 +303,24 @@ mod tests {
         c.grant = Lww::new(Grant::None, Stamp { t: 4, c: 0, d: 0 });
         assert!(!c.shares_with("tablet") && c.shares_with("owner"));
         assert!(!c.may_fetch("stranger", Depth::Preview));
+    }
+
+    /// Thumbnails sit between nothing and previews: a preview grant allows them, and a device that
+    /// takes them may be sent thumbnails but not previews.
+    #[test]
+    fn thumbnails_are_taken_below_previews() {
+        assert_eq!(Take::ALL.map(Take::depth), [Depth::None, Depth::Thumb, Depth::Preview, Depth::Full, Depth::Full]);
+        assert!(Take::ALL.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(Take::parse("thumbnails"), Some(Take::Thumbnails));
+        assert_eq!(serde_json::to_value(Take::Thumbnails).unwrap(), serde_json::json!("thumbnails"));
+        let mut c = coll(Grant::Preview);
+        c.takes.insert("tablet".into(), Lww::new(Take::Thumbnails, Stamp { t: 2, c: 0, d: 0 }));
+        assert_eq!(c.take_of("tablet"), Take::Thumbnails);
+        assert_eq!(c.depth_for("tablet"), Depth::Thumb);
+        assert!(c.may_fetch("tablet", Depth::Thumb) && !c.may_fetch("tablet", Depth::Preview));
+        // a device that takes previews may also be sent the smaller file
+        c.takes.insert("phone".into(), Lww::new(Take::Previews, Stamp { t: 2, c: 0, d: 0 }));
+        assert!(c.may_fetch("phone", Depth::Thumb) && c.may_fetch("phone", Depth::Preview));
     }
 
     #[test]

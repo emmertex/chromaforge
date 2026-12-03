@@ -71,7 +71,7 @@ fn no_leak(c: &Collection) -> Result<(), TestCaseError> {
         prop_assert!(c.take_of(d) <= most, "{d} takes {:?} of a {:?} grant", c.take_of(d), c.grant.v);
         prop_assert!(c.depth_for(d) <= most.depth());
         prop_assert!(c.take_of(d) <= c.takes.get(d).map_or(Take::None, |t| t.v), "{d} got more than it chose");
-        for depth in [Depth::Preview, Depth::Full] {
+        for depth in Depth::LEVELS {
             prop_assert!(!c.may_fetch(d, depth) || depth <= most.depth());
         }
         if c.grant.v == Grant::None {

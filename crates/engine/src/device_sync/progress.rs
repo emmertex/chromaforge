@@ -165,11 +165,13 @@ mod tests {
         };
         add("c1", "other", Take::FullQuality, &["k1", "k2"]);
         add("c2", "other", Take::Previews, &["k2", "k3"]);
+        add("c3", "other", Take::Thumbnails, &["k3", "k6"]);
         add("mine", "me", Take::None, &["k4"]);
         add("none", "other", Take::None, &["k5"]);
         let have = |d| PhotoEntry { have: d, ..Default::default() };
         r.photos.insert("k1".into(), have(Depth::Preview));
         r.photos.insert("k4".into(), have(Depth::Full));
+        r.photos.insert("k6".into(), have(Depth::Thumb));
         // (k2, k3, k5: known, not here yet)
         for k in ["k2", "k3", "k5"] {
             r.photos.insert(k.into(), have(Depth::None));
@@ -177,7 +179,8 @@ mod tests {
         Lib::new(PathBuf::from("unused"), r)
     }
 
-    fn at(n: &Counts, photos: usize, wants: [usize; 2], has: [usize; 2]) {
+    /// `wants` and `has` per level: thumbnail, preview, original.
+    fn at(n: &Counts, photos: usize, wants: [usize; 3], has: [usize; 3]) {
         assert_eq!((n.photos, n.wants, n.has), (photos, wants, has));
     }
 
@@ -185,19 +188,25 @@ mod tests {
     fn counts_are_per_depth_level_and_leave_out_what_isnt_taken() {
         let lib = lib();
         let p = current(&lib);
-        at(&p.colls["c1"], 2, [2, 2], [1, 0]);
-        at(&p.colls["c2"], 2, [2, 0], [0, 0]);
+        at(&p.colls["c1"], 2, [2, 2, 2], [1, 1, 0]);
+        at(&p.colls["c2"], 2, [2, 2, 0], [0, 0, 0]);
+        at(&p.colls["c3"], 2, [2, 0, 0], [1, 0, 0]);
         // (this device's own collection holds what it lacks of nothing; one it takes nothing of wants nothing)
-        at(&p.colls["mine"], 1, [0, 0], [0, 0]);
-        at(&p.colls["none"], 1, [0, 0], [0, 0]);
-        // k1, k2 want the original (c1), k3 a preview
-        at(&p.total, 3, [3, 2], [1, 0]);
+        at(&p.colls["mine"], 1, [0, 0, 0], [0, 0, 0]);
+        at(&p.colls["none"], 1, [0, 0, 0], [0, 0, 0]);
+        // k1, k2 want the original (c1), k3 a preview (c2 over c3), k6 a thumbnail
+        at(&p.total, 4, [4, 3, 2], [2, 1, 0]);
         assert_eq!(
             p.colls["c1"].json(),
-            json!([{"depth": "preview", "have": 1, "want": 2}, {"depth": "full", "have": 0, "want": 2}]),
-            "a level nothing is wanted at is left out; the others in depth order"
+            json!([
+                {"depth": "thumb", "have": 1, "want": 2},
+                {"depth": "preview", "have": 1, "want": 2},
+                {"depth": "full", "have": 0, "want": 2}
+            ]),
+            "every level up to the one taken, in depth order"
         );
-        assert_eq!(p.colls["c2"].json(), json!([{"depth": "preview", "have": 0, "want": 2}]));
+        assert_eq!(p.colls["c2"].json(), json!([{"depth": "thumb", "have": 0, "want": 2}, {"depth": "preview", "have": 0, "want": 2}]));
+        assert_eq!(p.colls["c3"].json(), json!([{"depth": "thumb", "have": 1, "want": 2}]), "a level nothing is wanted at is left out");
         assert_eq!(p.colls["mine"].json(), json!([]));
     }
 
@@ -207,7 +216,7 @@ mod tests {
         assert_eq!(current(&lib).recounts, 1);
         assert_eq!(current(&lib).recounts, 1, "read again with the replica unchanged: not counted again");
         // k1 gets its original, k2 a preview (the replica is told first, as `Job::Got` does)
-        for (key, old, new) in [("k1", Depth::Preview, Depth::Full), ("k2", Depth::None, Depth::Preview)] {
+        for (key, old, new) in [("k1", Depth::Preview, Depth::Full), ("k2", Depth::None, Depth::Preview), ("k3", Depth::None, Depth::Thumb)] {
             lib.replica.set_have(key, new);
             got(&mut lib, key, old, new);
         }
@@ -216,8 +225,9 @@ mod tests {
             assert_eq!(p.recounts, 1, "files arriving don't recount the library");
             (p.total, p.colls.clone())
         };
-        at(&incremental.1["c1"], 2, [2, 2], [2, 1]);
-        at(&incremental.1["c2"], 2, [2, 0], [1, 0]);
+        at(&incremental.1["c1"], 2, [2, 2, 2], [2, 2, 1]);
+        at(&incremental.1["c2"], 2, [2, 2, 0], [2, 1, 0]);
+        at(&incremental.1["c3"], 2, [2, 0, 0], [2, 0, 0]);
         // exactly what counting the changed replica afresh says
         let (total, colls) = count(&lib.replica);
         assert_eq!((incremental.0, incremental.1), (total, colls));
@@ -235,7 +245,7 @@ mod tests {
         got(&mut lib, "k2", Depth::None, Depth::Preview);
         let p = current(&lib);
         assert_eq!(p.recounts, 1);
-        at(&p.colls["c1"], 2, [2, 2], [2, 0]);
+        at(&p.colls["c1"], 2, [2, 2, 2], [2, 2, 0]);
     }
 
     /// A library of 47,000 photos: counting once costs tens of ms, a status read after that doesn't
@@ -261,7 +271,7 @@ mod tests {
         }
         let cached = t.elapsed() / 1000;
         eprintln!("47,000 photos: counted in {counted:?}, a cached read takes {cached:?}");
-        at(&first, 47_000, [47_000, 47_000], [15_667, 0]);
+        at(&first, 47_000, [47_000; 3], [15_667, 15_667, 0]);
         assert_eq!(current(&lib).recounts, 1);
     }
 }

@@ -155,6 +155,7 @@ fn progress_text(progress: &Value) -> String {
         .iter()
         .map(|l| {
             let name = match s(l, "depth") {
+                "thumb" => tr("Thumbnails").to_string(),
                 "preview" => tr("Previews").to_string(),
                 "full" => tr("Originals").to_string(),
                 other => other.to_string(),
@@ -717,8 +718,9 @@ const GRANTS: [(Grant, &str, &str); 4] = [
     (Grant::Sync, "Allow Sync", "Every device keeps the originals and can add photos."),
 ];
 
-const TAKES: [(Take, &str, &str); 4] = [
+const TAKES: [(Take, &str, &str); 5] = [
     (Take::None, "None", "Nothing of it is kept on this device."),
+    (Take::Thumbnails, "Thumbnails", "Small previews to browse and develop here; edits go back."),
     (Take::Previews, "Previews", "Previews to develop here; edits go back."),
     (Take::FullQuality, "Full Quality", "The originals come here; edits go back."),
     (Take::FullSync, "Full Sync", "The originals, and photos added here go to the other devices."),
@@ -902,7 +904,8 @@ fn picker(ui: &mut egui::Ui, r: &Row) -> Option<(Value, &'static str)> {
                 small(ui, why);
             }
         } else {
-            for (k, label, why) in TAKES.iter().filter(|(k, _, _)| *k <= r.most) {
+            // (Immich has previews and originals, no thumbnails: `Replica::set_take` refuses them)
+            for (k, label, why) in TAKES.iter().filter(|(k, _, _)| *k <= r.most && !(r.immich && *k == Take::Thumbnails)) {
                 let why = match (r.immich, k) {
                     (true, Take::Previews) => "Previews from Immich to develop here; edits go to your other devices.",
                     (true, Take::FullQuality) => "The originals come from Immich; edits go to your other devices.",
@@ -1006,7 +1009,9 @@ mod tests {
         assert_eq!(progress_line(&p, true), "Previews 1,234 / 2,950 · Originals 0 / 12 · Syncing…");
         let done = json!([{"depth": "preview", "have": 5, "want": 5}]);
         assert_eq!(progress_line(&done, true), "Previews 5 / 5", "nothing missing: nothing is syncing");
+        let thumbs = json!([{"depth": "thumb", "have": 900, "want": 5000}, {"depth": "preview", "have": 10, "want": 20}]);
+        assert_eq!(progress_text(&thumbs), "Thumbnails 900 / 5,000 · Previews 10 / 20");
         // a depth added later still shows, by its own name until it gets one
-        assert_eq!(progress_text(&json!([{"depth": "thumbnail", "have": 1, "want": 2}])), "thumbnail 1 / 2");
+        assert_eq!(progress_text(&json!([{"depth": "tiny", "have": 1, "want": 2}])), "tiny 1 / 2");
     }
 }

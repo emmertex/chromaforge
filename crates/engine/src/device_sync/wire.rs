@@ -366,7 +366,7 @@ fn receive(ch: &mut Channel, w: &Want, size: u64, offset: u64, cancel: &AtomicBo
     drop(f);
     let good = match w.depth {
         Depth::Full => matches_key(&part, &w.key).map_err(io)?,
-        Depth::Preview => crate::smart::is_valid(&part),
+        Depth::Thumb | Depth::Preview => crate::smart::is_valid(&part),
         Depth::None => false,
     };
     if !good {
