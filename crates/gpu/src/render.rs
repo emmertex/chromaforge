@@ -17,6 +17,10 @@ use lcc_raster::{Histogram, Plane, Rgb32f, Rgba8};
 use crate::ctx::{Buf, FailKind, Gpu, fail, groups1, groups2};
 use crate::params::{Present, finish_block};
 
+// Smooth Skin's member mask is two 32-bit words and the kernel stops at 64 faces (`o >= 64u`): a larger settings limit would
+// make the card drop faces 65 and up (the CPU keeps them) without a word.
+const _: () = assert!(lcc_develop::MAX_SKIN_FACES == 64, "the GPU's skin kernel holds 64 faces: widen the member mask and `skin.wgsl` with the limit");
+
 /// Device-resident stages of one view, kept next to the CPU [`lcc_pipeline::StageCache`]
 /// (as its extension). Holds the last two output sizes, like the CPU cache.
 #[derive(Default)]
@@ -1465,13 +1469,13 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
                 *word |= 1 << (m % 32);
             }
         }
-        let faces = work.faces.len().min(64);
+        let faces = work.faces.len().min(lcc_develop::MAX_SKIN_FACES);
         let mut p = vec![w as u32, rx0 as u32, ry0 as u32, rw as u32, rh as u32, ox as u32, oy as u32, cw as u32, ch as u32];
         p.extend([mf, mw, mh, lf, lw, lh].map(|v| v as u32));
         p.extend([b.all as u32, faces as u32, mask[0], mask[1]]);
         p.extend(consts.map(f32::to_bits));
         p.extend([skin::MIN_COVER, skin::SHINE[0], skin::SHINE[1], kr, kg, kb, eps].map(f32::to_bits));
-        p.extend(work.faces.iter().take(64).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
+        p.extend(work.faces.iter().take(lcc_develop::MAX_SKIN_FACES).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
         cx.run("skin_combine", &p, &[Some(img), Some(&cov), Some(&lab), Some(&fine), Some(&mid), Some(&low)], groups);
     }
     if let Some(t) = t {
