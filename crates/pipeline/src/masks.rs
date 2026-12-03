@@ -1260,9 +1260,9 @@ fn chroma_plane(img: &Rgb32f) -> Vec<[f32; 3]> {
 }
 
 /// [`stamp_dabs`] with the image's chromaticity given ([`chroma_plane`]; empty for a stroke
-/// without Auto Mask).
-fn stamp_dabs_with(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[[f32; 3]], out: &mut Plane) {
-    stamp_dabs_budgeted(bd, w, h, log_l, chroma, out, MAX_STAMP_WORK);
+/// without Auto Mask). Returns how many dabs were stamped (see [`stamp_dabs_budgeted`]).
+fn stamp_dabs_with(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[[f32; 3]], out: &mut Plane) -> usize {
+    stamp_dabs_budgeted(bd, w, h, log_l, chroma, out, MAX_STAMP_WORK)
 }
 
 /// Most pixel visits one stroke's stamping may cost before its dabs are thinned (see [`stamp_step`]): a few seconds on
@@ -1284,11 +1284,14 @@ fn stamp_step(bd: &BrushDabs, budget: f64) -> usize {
     if work <= budget { 1 } else { (work / budget.max(1.0)).ceil().min(usize::MAX as f64) as usize }
 }
 
-fn stamp_dabs_budgeted(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[[f32; 3]], out: &mut Plane, budget: f64) {
+/// Stamps `bd` into `out`, thinned to `budget` pixel visits ([`stamp_step`]); returns how many dabs it stamped (the
+/// ones that reach the plane, less the ones thinned away), which is the stroke's work in dabs.
+fn stamp_dabs_budgeted(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[[f32; 3]], out: &mut Plane, budget: f64) -> usize {
     use rayon::prelude::*;
     if w == 0 || h == 0 || out.data.len() < w * h {
-        return;
+        return 0;
     }
+    let mut stamped = 0usize;
     let step = stamp_step(bd, budget);
     let last = bd.dabs.len().saturating_sub(1);
     let (dens, auto) = (bd.density, bd.auto);
@@ -1313,6 +1316,7 @@ fn stamp_dabs_budgeted(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma
             continue;
         }
         let k = k32;
+        stamped += 1;
         let b0 = ((d.y - r).floor().max(0.0) as usize) / BRUSH_BAND;
         let b1 = (((d.y + r).ceil().max(0.0) as usize).min(h).saturating_sub(1) / BRUSH_BAND).min(bands - 1);
         for list in lists.iter_mut().take(b1 + 1).skip(b0) {
@@ -1365,6 +1369,7 @@ fn stamp_dabs_budgeted(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma
             }
         }
     });
+    stamped
 }
 
 /// Whether the strokes of one brush mask hold more dabs than the mask's shared budget ([`MAX_STROKE_DABS`]), so that
@@ -2150,6 +2155,58 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(10));
         let worst = full.data.iter().zip(&thin.data).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(worst < 0.1, "thinning a dense hard stroke by 50x moved its coverage by up to {worst}");
+    }
+
+    /// `n` dabs of radius `r` on a small plane, each a disc that covers it whole: the stamping is cheap, the stroke's
+    /// counted work (a full disc per dab) is large.
+    fn wide_dabs(n: usize, r: f64) -> BrushDabs {
+        BrushDabs {
+            dabs: (0..n).map(|i| Point::new(10.0 + (i % 20) as f64, 10.0 + (i % 7) as f64)).collect(),
+            r,
+            hard: 0.0,
+            lrc: None,
+            flow: 1.0,
+            density: 1.0,
+            erase: false,
+            auto: false,
+            auto_scale: 1.0,
+            pressure: Vec::new(),
+        }
+    }
+
+    /// Thinning is the work cut: a stroke over its budget stamps fewer dabs than it holds (and about 1 / step of them,
+    /// the first and last kept), one inside it stamps every dab, and the boundary is the budget itself. `stamp_dabs_with`
+    /// is `MAX_STAMP_WORK` of it. The count is of dabs stamped, not time.
+    #[test]
+    fn thinning_cuts_the_stamping_work_only_over_the_budget() {
+        let (w, h) = (40usize, 30usize);
+        let l = Plane::new(w, h);
+        let bd = wide_dabs(41, 5000.0);
+        let all = (0..bd.dabs.len()).map(|k| (2.0 * bd.dab(k).0 + 2.0).powi(2)).sum::<f64>();
+        let run = |bd: &BrushDabs, budget: f64| stamp_dabs_budgeted(bd, w, h, &l, &[], &mut Plane::new(w, h), budget);
+        let n = bd.dabs.len();
+        // inside the budget, and exactly at it: every dab
+        assert_eq!(run(&bd, f64::MAX), n);
+        assert_eq!(run(&bd, all), n, "at the budget");
+        // just over it, and far over: thinned, by about the step, never to nothing
+        let just_over = run(&bd, all * 0.999);
+        assert!(just_over < n && just_over >= n / 2, "{just_over} of {n} dabs just over the budget");
+        let far_over = run(&bd, all / 10.0);
+        assert!(far_over < n / 5 && far_over >= 2, "{far_over} of {n} dabs at a tenth of the budget");
+        // 44 dabs thinned to every 10th: the first, every 10th and the last (43, which is not one of them) are kept
+        let odd = wide_dabs(44, 5000.0);
+        let odd_all = (0..44).map(|k| (2.0 * odd.dab(k).0 + 2.0).powi(2)).sum::<f64>();
+        assert_eq!(stamp_step(&odd, odd_all / 9.5), 10);
+        assert_eq!(run(&odd, odd_all / 9.5), 5 + 1, "dabs 0, 10, 20, 30, 40 and the last, 43");
+        // the budget a stroke gets by default: `stamp_dabs_with` is `stamp_dabs_budgeted(MAX_STAMP_WORK)`
+        let per_dab = (2.0 * 5000.0 + 2.0f64).powi(2);
+        let fits = (MAX_STAMP_WORK / per_dab).floor() as usize;
+        assert!(fits >= 10 && fits < 1000, "the fixture's own boundary: {fits} dabs");
+        let with = |count: usize| stamp_dabs_with(&wide_dabs(count, 5000.0), w, h, &l, &[], &mut Plane::new(w, h));
+        assert_eq!(with(fits - 1), fits - 1, "below the default budget");
+        assert_eq!(with(fits), fits, "at the default budget");
+        assert!(with(fits + 1) < fits + 1, "one dab over the default budget is thinned");
+        assert!(with(fits * 3) < fits * 3 / 2, "well over it is thinned hard");
     }
 
     /// A Lightroom-model stroke asked for `max` dabs builds no more than `max` (it laid up to a million per segment, and
