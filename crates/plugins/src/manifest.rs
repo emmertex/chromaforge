@@ -138,6 +138,17 @@ pub const HOST_FEATURES: &[&str] = &[
     // error?}], cancelled}` → `{url?}`); the `context` the begin reply gave goes with every
     // `publish.upload`, `publish.delete` and `publish.end` of the run
     "publishBatch",
+    // `watch` in `hooks` and the `watch.start` / `watch.stop` / `watch.list` host calls: a folder
+    // below one of the plug-in's readable roots watched by the app (change notifications, polling
+    // where there are none), new or changed files that kept their size across two looks handed to
+    // `{"hook": "watch", "watch", files: [{path, size}]}`, lent for reading; started from a command,
+    // kept in `plugins.json` and resumed at start while the plug-in is enabled and the folder
+    // granted, listed with Stop in the Plug-in Manager
+    "watch",
+    // `timer` in `hooks` and the `timer.start` / `timer.stop` host calls: `{"hook": "timer",
+    // "timer"}` every `everySeconds` (at least `lcc_plugins::background::MIN_TIMER_SECONDS`);
+    // started from a command, kept and resumed as watches are, listed with Stop
+    "timers",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.
@@ -330,6 +341,14 @@ pub struct Hooks {
     /// job (host feature `jobSpawn`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub job: bool,
+    /// Told about new files in the folders it watches (`{"hook": "watch", "watch", "files"}`;
+    /// host feature `watch`; [`crate::background`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch: bool,
+    /// Called by the timers it starts (`{"hook": "timer", "timer"}`; host feature `timers`;
+    /// [`crate::background`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timer: bool,
 }
 
 /// A publish service.
@@ -687,6 +706,12 @@ impl Manifest {
         }
         if self.hooks.job && !self.requires.iter().any(|r| r == "jobSpawn") {
             return bad("hooks: `job` needs \"jobSpawn\" in `requires`".into());
+        }
+        if self.hooks.watch && !self.requires.iter().any(|r| r == "watch") {
+            return bad("hooks: `watch` needs \"watch\" in `requires`".into());
+        }
+        if self.hooks.timer && !self.requires.iter().any(|r| r == "timers") {
+            return bad("hooks: `timer` needs \"timers\" in `requires`".into());
         }
         if let Some(p) = self.permissions.programs.iter().find(|p| p.hooks)
             && !self.requires.iter().any(|r| r == "programRun")

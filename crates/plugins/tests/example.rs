@@ -619,6 +619,91 @@ fn job_tools_example_works_through_the_photos_and_stops_when_asked() {
     assert_eq!(row.items.get(), 12);
 }
 
+/// The watch-tools example: its commands start a watch on the inbox the user chose and a report
+/// timer (kept in `plugins.json`, planned while enabled and granted); its watch hook reads each lent
+/// file's first bytes and notes it for the report; its timer hook folds the notes into the report;
+/// its Stop command ends both.
+#[test]
+fn watch_tools_example_watches_reports_and_stops() {
+    let Some(wasm) = build_sdk_example("watch-tools") else { return };
+    let dir = temp("watch-tools");
+    let inbox = temp("watch-tools-inbox");
+    let reports = temp("watch-tools-reports");
+    let id = "org.example.watch-tools";
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes_by_user(&wasm, Some(Permissions::default()), false).unwrap();
+    let mut host = FakeCatalog { calls: Vec::new() };
+    let message = |r: &Value| r["message"].as_str().unwrap_or_default().to_string();
+    let run = |m: &mut Manager, cmd: &str, host: &mut FakeCatalog| m.run_command(id, cmd, &json!({}), &[], host).unwrap();
+
+    // nothing chosen: each start says what to pick, and nothing runs
+    assert!(message(&run(&mut m, "watch", &mut host)).contains("inbox folder"));
+    assert!(message(&run(&mut m, "report", &mut host)).contains("report folder"));
+    assert!(m.background_plan().is_empty());
+    assert_eq!(message(&run(&mut m, "status", &mut host)), "Nothing runs in the background");
+
+    m.set_chosen_by_user(id, "inbox", Some(&inbox.display().to_string())).unwrap();
+    m.set_chosen_by_user(id, "report", Some(&reports.display().to_string())).unwrap();
+    m.set_settings(id, &json!({"patterns": "*.cr2, *.JPG", "minutes": 2}), &mut host).unwrap();
+    let r = run(&mut m, "watch", &mut host);
+    assert!(message(&r).contains("*.cr2, *.JPG"), "{r}");
+    let r = run(&mut m, "report", &mut host);
+    assert_eq!(r["everySeconds"], 120, "{r}");
+    let plan = m.background_plan();
+    assert_eq!((plan.len(), plan[0].watches.len(), plan[0].timers.len()), (1, 1, 1));
+    assert_eq!(plan[0].watches[0].patterns, ["*.cr2", "*.JPG"]);
+    assert!(!plan[0].watches[0].recursive);
+    assert_eq!(message(&run(&mut m, "status", &mut host)), "1 folder(s) watched, 1 timer(s) running");
+
+    // kept for the next start
+    drop(m);
+    let mut m = Manager::open(&dir).unwrap();
+    assert_eq!(m.background_plan(), plan, "resumed from plugins.json");
+
+    // a timer turn with nothing new writes nothing
+    let mut call = m.timer_call(id, "report").unwrap();
+    let outcome = call.run(&mut host);
+    assert_eq!(m.end(call, Some(outcome)).unwrap()["reported"], 0);
+    assert!(!reports.join("inbox-report.txt").exists());
+
+    // the app hands over two settled files: each is read and noted
+    std::fs::write(inbox.join("a.CR2"), b"II*\0\x10\0\0\0CR\x02\0rest of the raw").unwrap();
+    std::fs::write(inbox.join("b.JPG"), [0xFF, 0xD8, 0xFF, 0xE1, 0, 0]).unwrap();
+    let files = vec![(inbox.join("a.CR2"), 26), (inbox.join("b.JPG"), 6)];
+    let mut call = m.watch_call(id, "inbox", &files).unwrap();
+    let outcome = call.run(&mut host);
+    assert_eq!(m.end(call, Some(outcome)).unwrap()["noted"], 2);
+    let pending = std::fs::read_to_string(reports.join("inbox-pending.tsv")).unwrap();
+    assert!(pending.starts_with("raw\t26\t") && pending.contains("jpeg\t6\t"), "{pending}");
+
+    // the timer folds them into the report, twice numbered, and clears the notes
+    for n in 1..=2 {
+        if n == 2 {
+            let mut call = m.watch_call(id, "inbox", &files[1..]).unwrap();
+            let outcome = call.run(&mut host);
+            m.end(call, Some(outcome)).unwrap();
+        }
+        let mut call = m.timer_call(id, "report").unwrap();
+        let outcome = call.run(&mut host);
+        assert!(m.end(call, Some(outcome)).unwrap()["reported"].as_u64().is_some_and(|k| k > 0));
+        assert!(!reports.join("inbox-pending.tsv").exists());
+    }
+    let report = std::fs::read_to_string(reports.join("inbox-report.txt")).unwrap();
+    assert!(report.contains("Report 1: 2 files") && report.contains("raw 1, jpeg 1"), "{report}");
+    assert!(report.contains("Report 2: 1 files"), "{report}");
+    let log = m.get(id).unwrap().log.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+    assert!(log.contains("No new files since the last report") && log.contains("2 new file(s)"), "{log}");
+
+    // Stop ends both for good
+    assert_eq!(message(&run(&mut m, "stop", &mut host)), "Stopped watching the inbox and the report");
+    assert!(m.background_plan().is_empty());
+    assert_eq!(message(&run(&mut m, "stop", &mut host)), "Nothing was running");
+    assert!(host.calls.is_empty(), "no catalog calls");
+    for d in [&dir, &inbox, &reports] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// Builds the SDK's stamp tool (`sdk/stamp`) on its own, from its own lockfile, as an author's CI does.
 /// Built once per test binary: tests in this file run in parallel, and two cargo builds into one
 /// directory would replace the binary while the other test is running it.

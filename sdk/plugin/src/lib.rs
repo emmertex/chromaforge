@@ -117,7 +117,7 @@ pub struct Request(pub Value);
 impl Request {
     /// `command`, `command.prepare`, `settings.prepare`, `export`, `export.destination`, `metadata`,
     /// `publish.upload`, `publish.delete`, `publish.comments`, `publish.begin`, `publish.end`,
-    /// `program.end`, `beforeImport`, `afterImport`, `job`.
+    /// `program.end`, `beforeImport`, `afterImport`, `job`, `watch`, `timer`.
     pub fn hook(&self) -> &str {
         self.0.get("hook").and_then(Value::as_str).unwrap_or("")
     }
@@ -278,6 +278,31 @@ impl Request {
             })
             .unwrap_or_default()
     }
+    /// The watch the files came in (`hook == "watch"`): the id [`background::watch`] started it
+    /// with. [`Request::path`] is its folder.
+    pub fn watch_id(&self) -> &str {
+        self.0.get("watch").and_then(Value::as_str).unwrap_or("")
+    }
+    /// The files that came in the watched folder (`hook == "watch"`): new or changed, each the same
+    /// size at two looks a moment apart; lent for reading for this call.
+    pub fn watched_files(&self) -> Vec<WatchedFile> {
+        self.0
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|f| {
+                        let path = f.get("path").and_then(Value::as_str)?.to_string();
+                        Some(WatchedFile { path, size: f.get("size").and_then(Value::as_u64).unwrap_or(0) })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// The timer that came round (`hook == "timer"`): the id [`background::timer`] started it with.
+    pub fn timer_id(&self) -> &str {
+        self.0.get("timer").and_then(Value::as_str).unwrap_or("")
+    }
     /// The user stopped the run before every photo was sent (`hook == "publish.end"`).
     pub fn cancelled(&self) -> bool {
         self.0.get("cancelled").and_then(Value::as_bool).unwrap_or(false)
@@ -287,6 +312,14 @@ impl Request {
     pub fn truncated(&self) -> bool {
         self.0.get("truncated").and_then(Value::as_bool).unwrap_or(false)
     }
+}
+
+/// One file that came in a watched folder, from [`Request::watched_files`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WatchedFile {
+    pub path: String,
+    /// In bytes.
+    pub size: u64,
 }
 
 /// What a publish run is about to do, from [`Request::run_counts`].
@@ -1254,6 +1287,65 @@ pub mod job {
     }
 }
 
+/// Background work (`"watch"` / `"timers"` in `requires`, `"hooks": {"watch": true}` /
+/// `{"timer": true}`): folders the app watches for the plug-in and timers that call it. Started
+/// from one of its commands only (the user chose it); kept and resumed when the app starts while
+/// the plug-in is enabled (and, for a watch, may still read the folder); listed in the Plug-in
+/// Manager, where the user can stop each.
+///
+/// ```ignore
+/// fn handle(req: &Request) -> Result<Value, String> {
+///     match req.hook() {
+///         "command" => {
+///             let folder = host::chosen_folder("inbox").ok_or("choose the inbox folder in Settings")?;
+///             background::watch("inbox", &folder, false, &["*.cr3", "*.nef"])?;
+///             Ok(json!({"message": "Watching the inbox"}))
+///         }
+///         "watch" => {
+///             for f in req.watched_files() {
+///                 job::spawn("Archive new files", json!({"path": f.path}))?;
+///             }
+///             Ok(json!({}))
+///         }
+///         _ => Ok(json!({})),
+///     }
+/// }
+/// ```
+pub mod background {
+    use super::*;
+
+    /// Watches `folder` (below one of the plug-in's readable folders) as `id` (1-64 characters of
+    /// `A-Z a-z 0-9 . _ -`; an id in use is replaced): files that come in it (in its subfolders
+    /// too with `recursive`) whose names match one of `patterns` (`*`, `?`; none: every file) are
+    /// handed to `{"hook": "watch"}` ([`Request::watched_files`]) once their size settles. Files
+    /// already there are not. From a command only; at most 16 per plug-in.
+    pub fn watch(id: &str, folder: &str, recursive: bool, patterns: &[&str]) -> Result<Value, String> {
+        host::call("watch.start", json!({"id": id, "path": folder, "recursive": recursive, "patterns": patterns}))
+    }
+
+    /// Stops watch `id`: whether it was there.
+    pub fn stop_watch(id: &str) -> Result<bool, String> {
+        Ok(host::call("watch.stop", json!({"id": id}))?["stopped"].as_bool().unwrap_or(false))
+    }
+
+    /// Calls `{"hook": "timer", "timer": id}` every `every_seconds` (at least 5; raised to it) until
+    /// stopped. From a command only; at most 16 per plug-in. → the interval it runs at.
+    pub fn timer(id: &str, every_seconds: f64) -> Result<u64, String> {
+        let v = host::call("timer.start", json!({"id": id, "everySeconds": every_seconds}))?;
+        Ok(v["everySeconds"].as_u64().unwrap_or(0))
+    }
+
+    /// Stops timer `id`: whether it was there.
+    pub fn stop_timer(id: &str) -> Result<bool, String> {
+        Ok(host::call("timer.stop", json!({"id": id}))?["stopped"].as_bool().unwrap_or(false))
+    }
+
+    /// What it runs: `{watches: [{id, path, recursive, patterns}], timers: [{id, everySeconds}]}`.
+    pub fn list() -> Result<Value, String> {
+        host::call("watch.list", json!({}))
+    }
+}
+
 /// The plug-in crate's own `Cargo.toml` package fields, as [`package!`] reads them at compile
 /// time (an unset field is empty).
 #[derive(Clone, Copy, Debug, Default)]
@@ -1418,5 +1510,21 @@ mod tests_publish_run {
         assert_eq!(publish_begun(json!(1)), json!({"context": 1}));
         assert_eq!(publish_ended(None), json!({}));
         assert_eq!(publish_ended(Some("file:///g")), json!({"url": "file:///g"}));
+    }
+}
+
+#[cfg(test)]
+mod tests_background {
+    use super::*;
+
+    #[test]
+    fn background_requests_read() {
+        let w = Request(json!({"hook": "watch", "watch": "inbox", "path": "/in",
+            "files": [{"path": "/in/a.cr3", "size": 7}, {"path": "/in/b.nef"}, {"size": 3}, 4]}));
+        assert_eq!((w.watch_id(), w.path()), ("inbox", "/in"));
+        assert_eq!(w.watched_files(), vec![WatchedFile { path: "/in/a.cr3".into(), size: 7 }, WatchedFile { path: "/in/b.nef".into(), size: 0 }]);
+        let t = Request(json!({"hook": "timer", "timer": "tick", "everySeconds": 30}));
+        assert_eq!(t.timer_id(), "tick");
+        assert!(Request(json!({})).watched_files().is_empty() && Request(json!({})).timer_id().is_empty());
     }
 }

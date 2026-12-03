@@ -15,6 +15,8 @@ plug-ins are not supported.
 | Metadata and keyword suggestions | `hooks.metadata: true` | `{"hook":"metadata","photos":[photo.inspect JSON]}` → `{"suggestions":[{photo, fields?, keywords?}]}` |
 | Import preparation (each file, before it is read) | `hooks.beforeImport: true` | `{"hook":"beforeImport","path","size","source"}`, with `importFiles` also `"mode"`, `"attended"`, `"tmpDir"`, `"original"?`, `"previous"?`; the reply may replace the file or skip it (see [Import hooks](#import-hooks)) |
 | Queued work (a job handler) | `hooks.job: true` (host feature `jobSpawn`) | `{"hook":"job","label","state"}` for each item queued with `job.spawn`, run as a job; a reply `{"continue": state}` calls it again (see [Queued work](#queued-work-jobspawn)) |
+| Watched folders (new files in a folder) | `hooks.watch: true` (host feature `watch`) | `{"hook":"watch","watch","path","files":[{path, size}]}` when files come in a folder a command started watching with `watch.start`; the files are lent for reading (see [Background work](#background-work-watch-and-timers)) |
+| Timers | `hooks.timer: true` (host feature `timers`) | `{"hook":"timer","timer","everySeconds"}` every interval of a timer a command started with `timer.start` (see [Background work](#background-work-watch-and-timers)) |
 | Imported batches | `hooks.afterImport: true` | `{"hook":"afterImport","photos":[photo.inspect JSON],"source"}`, each photo with `import {from, replacedFrom?, replacementFailed?, sidecars, companion}` (`importFiles`; see [Import hooks](#import-hooks)) |
 | A publish service (kind `plugin:<id>` in `publish.addService`) | `publish: {id, name}` | `{"hook":"publish.upload","service","item":{path, photo, title, caption, keywords, remoteId?}}` → `{remoteId, url?}`; `{"hook":"publish.delete","service","remoteId"}`; with `batch: true` (host feature `publishBatch`) also `{"hook":"publish.begin","service","counts"}` → `{context?}` before a run and `{"hook":"publish.end","service","results","cancelled"}` → `{url?}` after it (see [Whole runs](#whole-runs-publishbatch)) |
 | Export destinations ("Then send to" in the Export dialog) | `exportDestinations: [{id, name, dialog}]` | `{"hook":"export.destination","destination","args","files":[{path, photo}]}` after the files are written and the export hooks ran; the files are lent to the call; a `message` in the reply is shown |
@@ -547,6 +549,74 @@ as a job, off the thread that asked:
 - Queued work reads the catalog as jobs do: answered by the window between frames, refused in a
   session with no window (headless CLI or MCP).
 
+## Background work: `watch` and `timers`
+
+A plug-in can keep working after its command ends: the app watches folders for it and calls it on
+a timer. Both are started by one of its **commands** (the user chose to run it), never by a hook or
+queued work; both are kept in `plugins.json` with the plug-in's entry and **resume when the app
+starts**, as long as the plug-in is enabled (and, for a watch, may still read the folder); and both
+are listed on the plug-in's page in the Plug-in Manager under **In the background**, each with
+**Stop** (`plugin.stopBackground {id, kind, name}`), which ends it for good. Disabling the plug-in,
+or revoking the folder, pauses its watches ("paused while the plug-in is off", "paused: it may no
+longer read this folder") until it is enabled or granted again.
+
+```json
+"requires": ["watch", "timers"],
+"hooks": {"watch": true, "timer": true}
+```
+
+| Call | Params | Answer | Notes |
+|---|---|---|---|
+| `watch.start` | `{id, path, recursive?: false, patterns?: []}` | `{id, path, recursive, patterns}` | a command's call only; `hooks.watch`; `path` a folder below one of the plug-in's readable roots (its manifest's or a chosen `folder` setting; lent files and folders don't count), answered resolved; `id` 1–64 characters of `A-Z a-z 0-9 . _ -` (one already in use is replaced); `patterns` at most 32 file-name patterns of 1–128 characters (`*`, `?`, letters in either case; no `/` or `\`), none: every file; at most 16 watches per plug-in |
+| `watch.stop` | `{id}` | `{stopped}` | any call but a prepare step |
+| `watch.list` | `{}` | `{watches: [{id, path, recursive, patterns}], timers: [{id, everySeconds}]}` | any call |
+| `timer.start` | `{id, everySeconds}` | `{id, everySeconds}` | a command's call only; `hooks.timer`; `everySeconds` a number above 0 and at most 604800 (a week), rounded up to whole seconds and raised to at least 5; at most 16 timers per plug-in |
+| `timer.stop` | `{id}` | `{stopped}` | any call but a prepare step |
+
+From a hook or queued work `watch.start` and `timer.start` fail ("background work starts from a
+command the user runs"), as does a plug-in without the matching hook.
+
+**How a folder is watched.** The app's own service (not the window) looks at each watched folder
+as Auto Import and tethered capture look at theirs: change notifications from the system say when
+(a moment after a change), and the folder is also looked at every minute (every 10 seconds where
+the system gives no notifications, such as many network shares). A file is handed over once two
+looks two seconds apart find it with the same size and modification time, so a file still being
+copied in waits; empty files, hidden names (a leading `.`, as many programs name their partial
+files) and links are left out, and with `recursive` its subfolders are looked in too (32 levels
+deep). Files already there when the watch starts, or when it resumes at the next start, are not
+handed over; a file written again later is. Names that aren't UTF-8 are left out. A look lists at
+most 50,000 files: in a folder holding more, a look that stops short reports nothing (the plug-in's
+log says so once), so new files there may not be handed over. Each look runs on a thread of its
+own, so a folder on a share that stopped answering holds up nothing else.
+
+- **`{"hook": "watch", "watch", "path", "files": [{path, size}]}`** (SDK `req.watch_id()`,
+  `req.path()`, `req.watched_files()`): the watch's id and folder, and up to 1,000 files (more come
+  in the next call), each lent to the call for reading. When the call is made the folder must
+  still be one the plug-in may read, where it leads now (else the call is not made), and only
+  regular files whose real place is still inside it are handed over, by that real place: a file
+  swapped for a link meanwhile is left out. One call per watch runs at a time: files
+  that settle meanwhile wait for the next (up to 10,000 per watch; past that, new files are left
+  out and the plug-in's log says how many). A failed call is logged in the plug-in's log; its files
+  aren't offered again. Long work goes to the job handler with `job.spawn`.
+- **`{"hook": "timer", "timer", "everySeconds"}`** (SDK `req.timer_id()`): one call per interval;
+  a turn that comes while the last call still runs is skipped. The first call comes one interval
+  after the timer starts (or the app starts).
+- Each call shows a row in the activity stack while it runs ("Handling new files (Plug-in)",
+  "Running a timer (Plug-in)", kind `pluginBackground`), and waits while the plug-in is busy (a
+  slice of its queued work, another hook) for up to ten minutes. Its catalog requests are answered
+  by the window, which a call wakes when it is idle, as a `program.end` hook's are; a session with no window (headless
+  CLI or MCP) runs no background work.
+- A folder that can't be read (a disk unplugged) is noted once in the plug-in's log and looked at
+  again every 10 seconds, and its watch is kept meanwhile; when it is back, the log says so and
+  watching goes on, files new since then handed over. A watched folder swapped for a link to
+  another is not looked in.
+
+SDK: `background::watch(id, folder, recursive, patterns)`, `background::stop_watch(id)`,
+`background::timer(id, every_seconds)` → the interval it runs at, `background::stop_timer(id)`,
+`background::list()`. `sdk/examples/watch-tools` uses both: a command starts watching the inbox
+chosen in its settings and a report timer, the `watch` hook reads each new file's first bytes and
+notes it, the timer folds the notes into a report.
+
 ## Import hooks
 
 Two hooks let a plug-in join an import, and host calls put photos into the library or take them
@@ -1022,7 +1092,7 @@ hook that's never called, a host call that fails as an unknown method).
 
 - **The host's list** is `lcc_plugins::HOST_FEATURES`, and `plugin.list` returns it as
   `host: {abi, features}`. Everything the host had when `requires` arrived is the baseline and
-  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `attended`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)), `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)), `httpFiles` (`bodyFile`, `multipart`, `saveTo`, `responseBase64`, response `headers`, `timeout` and trusted server certificates on `http.request`, [Network](#network-httpfiles)), `sftp` (the `sftp` permission, trusted host keys and the `sftp.*` host calls, [SFTP](#sftp-sftp)) and `print` (the `print` permission, trusted printer certificates and the `print.*` host calls, [Printing](#printing-print)), and `publishBatch` (`batch` on `publish`, the `publish.begin` and `publish.end` hooks and the run's `context`, [Whole runs](#whole-runs-publishbatch)). Every manifest field, permission group or host call added
+  has no name. Names so far: `programs` ([Programs](#programs)), `settings` ([below](#settings-remembered-values-and-prepare-steps)), `libraryAdd` ([Adding files to the library](#adding-files-to-the-library)), `jobs` ([Jobs](#jobs-long-commands-with-progress)), `pixels`, `crop` and `virtualCopy` ([Pixels and crop](#pixels-and-crop)), `pictures` (`icon` and `header`) and `about` (`homepage`, `repository`, `changelog`, `license`; both in [What a plug-in can add](#what-a-plug-in-can-add)), `updates` (`updateUrl`, [Updates](#updates)), `quickActions` (`quickAction` on a command, [Quick actions](#quick-actions)), `publishServices` (`comments` on `publish`, the `publish.comments` hook, and the `account` and `collection` every publish request carries, [Publish services](#publish-services)), `libraryRemove` (the `library.remove` host call, [Import hooks](#import-hooks)), `beforeImport` (the hook; on an attended import its `program.start` works) and `afterImport` (the hook after each imported batch; both [Import hooks](#import-hooks)), `importFiles` (`tmpDir`, `mode`, `attended`, `original` and `previous` in `beforeImport`, temporary replacements, every plug-in asked in turn, and `import` on each `afterImport` photo) and `libraryImport` (the `library.import` host call; both [Import hooks](#import-hooks)), `fsFiles` (`fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy`, [Files](#files-fsfiles)), `folderSettings` (`folder` and `host` settings, granted while chosen) and `secrets` (`secret` settings, the `secrets` permission and the `secrets.*` calls; both in [Folder, host and secret settings](#folder-host-and-secret-settings)), `jobSpawn` (`hooks.job` and the `job.spawn` host call, [Queued work](#queued-work-jobspawn)), `programRun` (`hooks` on a program entry and the `program.run` host call, [Programs](#programs)), `convert` (the `convert.toDng` host call, [Converting to DNG](#converting-to-dng-converttodng)), `httpFiles` (`bodyFile`, `multipart`, `saveTo`, `responseBase64`, response `headers`, `timeout` and trusted server certificates on `http.request`, [Network](#network-httpfiles)), `sftp` (the `sftp` permission, trusted host keys and the `sftp.*` host calls, [SFTP](#sftp-sftp)) and `print` (the `print` permission, trusted printer certificates and the `print.*` host calls, [Printing](#printing-print)), `publishBatch` (`batch` on `publish`, the `publish.begin` and `publish.end` hooks and the run's `context`, [Whole runs](#whole-runs-publishbatch)), and `watch` (`hooks.watch`, the `watch` hook and the `watch.start` / `watch.stop` / `watch.list` host calls) and `timers` (`hooks.timer`, the `timer` hook and the `timer.start` / `timer.stop` host calls; both [Background work](#background-work-watch-and-timers)). Every manifest field, permission group or host call added
   from then on gets a name there in the change that adds it, and its documentation here says
   which name to require.
 - **Names** are `[A-Za-z0-9._-]{1,64}`, at most 64, none repeated; anything else is a manifest
@@ -1134,6 +1204,7 @@ The guest SDK is `sdk/plugin` (`lcc-plugin-sdk`). Twelve examples, each a comple
 | `sdk/examples/archive-tools` | **large files, folder and host settings, secrets** (`requires: ["settings", "fsFiles", "folderSettings", "secrets"]`): its manifest names no folder or server; the user picks a photos folder, an archive folder, a server and an API token on its Settings tab. *Copy to Archive* checks the free space (`host::free_space`), makes year folders (`host::mkdir`), skips what is archived at the same size (`host::stat`), copies each original with `host::copy` checked against the photo's `content_hash`, keeps the previous index (`host::rename`) and writes the new one in pieces (`host::write_begin` / `write_chunk` / `write_end`); *Verify Archive* reads the index back in 64 KiB ranges (`host::read`) and checks each file; *Server Status* reads the token (`host::secret`) and keeps a session of its own (`host::secret_set`), which its log shows as `[secret]`; *Forget Session* deletes it (`host::secret_delete`) |
 | `sdk/examples/convert-tools` | **converting on import, queued work, `library.import`** (`requires: ["settings", "programs", "beforeImport", "afterImport", "importFiles", "fsFiles", "folderSettings", "convert", "programRun", "jobSpawn", "libraryImport"]`): its *beforeImport* converts each raw whose extension its settings list into the import's scratch folder (`req.tmp_dir()`), with the app's converter (`host::convert_to_dng`) or with a program declared with `"hooks": true` run to its end (`host::program_run`, its result copied out of the run's folder with `host::copy`), and replies `replace_with(dng, true)`; an import that adds files where they are (`req.import_mode()`) and any failure keep the original. Its *afterImport* finds the converted photos (`imported_from(photo)` with `replaced_from`) and queues them for its job handler (`job::spawn`), which records each one's original in a read-only field, ten per call (`job::continue_with`); *Import Inbox…* imports the folder chosen in its settings with `host::library_import` |
 | `sdk/examples/transfer-tools` | **files over HTTP, SFTP and printing** (`requires: ["settings", "jobs", "fsFiles", "folderSettings", "secrets", "httpFiles", "sftp", "print"]`): its manifest names no web server; the user allows one in a `host` setting and picks a photos folder and a downloads folder. *Send to Server* sends the selected originals as a form (`host::http_form` with `form_file`, `form_text` and `form_bytes` parts) or as the body of a `PUT` (`host::http_send_file`), streamed by the host, and logs each answer's `Location` header; *Fetch from Server…* downloads a file into the downloads folder (`host::http_download`; an error answer is reported, nothing saved); *Server Status* asks with a 5-second `timeout` and reads the answer as bytes (`host::http_request`). *Check SFTP Server* shows the host key (`sftp::host_key`) and logs in (`sftp::stat`), so the user is asked to trust the key from a command they started; *Back Up over SFTP*, a job, makes the remote folder (`sftp::mkdir` with parents), skips files there at the same size and uploads the rest (`sftp::upload`), ten per call, then lists the folder (`sftp::list`); *Restore from SFTP…* downloads one back (`sftp::download`). The SFTP login is a saved upload server (`Server::saved`) or a host on the local network with the password in a `secret` setting (`Server::with_password`). *List Printers* lists a CUPS server's printers (`print::printers`); *Print Selected JPEGs* checks what the printer takes (`print::info`), sends each JPEG original with copies and quality (`print::send`) and reports each job's state (`print::status`) |
+| `sdk/examples/watch-tools` | **background work** (`requires: ["settings", "fsFiles", "folderSettings", "watch", "timers"]`): the user picks an inbox and a report folder on its Settings tab, with file patterns, *Look in subfolders* and a report interval. *Watch Inbox* starts watching the inbox (`background::watch`); its **`watch`** hook reads each new file's first bytes (`host::read`, the files are lent) to tell a raw from a JPEG or HEIF and notes it in `inbox-pending.tsv`. *Start Inbox Report* starts a timer (`background::timer`) whose **`timer`** hook folds the notes into `inbox-report.txt` ("Report 3: 4 files, 96.1 MB (raw 3, jpeg 1)") and clears them. *Background Status* lists what runs (`background::list`); *Stop Watching* stops both (`background::stop_watch`, `stop_timer`) |
 | `sdk/examples/custom-fields` | **custom metadata fields** Client / Job / Usage (editable in the Metadata panel) and Delivered (read-only), a *Set Job Fields…* command for the selection, an export hook that marks exported photos delivered, and a metadata provider that suggests the client as a keyword |
 
 ```sh
@@ -1242,6 +1313,8 @@ The manifest fields:
 | `publish.end` | `req.run_results()` → `[RunResult {photo, remote_id, removed, error}]`, `req.cancelled()`, `req.truncated()` (the results were cut at 10,000), `req.context()` (only with `batch: true`) | `{}` or `publish_ended(Some(url))` → `{url}`; a failure is a warning, the photos stay published |
 | `program.end` | `req.run()`, `req.program()`, `req.status()` (`exited`, `cancelled`, `failed`), `req.code()` (the exit code, when known), `req.tmp_dir()` (readable during the call) | anything; failures go to the log |
 | `job` | `req.label()`, `req.state()` (`jobSpawn`, [Queued work](#queued-work-jobspawn)) | as a job's: anything (`message` is shown), or `job::continue_with(state)` |
+| `watch` | `req.watch_id()`, `req.path()` (the watched folder), `req.watched_files()` → `[WatchedFile {path, size}]` (lent for reading; `watch`, [Background work](#background-work-watch-and-timers)) | anything; failures go to the log |
+| `timer` | `req.timer_id()`, `everySeconds` (`timers`) | anything; failures go to the log |
 
 ### 4. Call the host
 
@@ -1273,6 +1346,8 @@ The manifest fields:
 | `host::log(line)` | `host.log` | nothing; Plug-in Manager ▸ Log (shown as `plugin: …`, a line break becomes a space; the app's own notes there are `host: …`). The app doesn't log a command's returned `message`: log what you report |
 | `job::progress`, `job::progress_in`, `job::detail`, `job::item_done`, `job::item_failed`, `job::cancelled` | `job.*` ([Jobs](#jobs-long-commands-with-progress)) | a command with `job: true`, or queued work |
 | `job::spawn(label, state)` → the row's id | `job.spawn {label, state?}` → `{job, queued}` ([Queued work](#queued-work-jobspawn)) | `"jobSpawn"` in `requires`; `hooks.job` |
+| `background::watch(id, folder, recursive, patterns)`, `background::stop_watch(id)`, `background::list()` | `watch.start`, `watch.stop`, `watch.list` ([Background work](#background-work-watch-and-timers)) | `"watch"` in `requires`; `hooks.watch`; the folder readable; starting from a command only |
+| `background::timer(id, every_seconds)`, `background::stop_timer(id)` | `timer.start`, `timer.stop` | `"timers"` in `requires`; `hooks.timer`; starting from a command only |
 | `lcc_plugin_sdk::base64::{encode, decode}` | | |
 
 ### 5. Rules the host enforces
@@ -1644,7 +1719,7 @@ the app's log.
 ## Engine commands
 
 `plugin.list`, `plugin.inspectFile {path, verify?}`, `plugin.install {path, grant?, allowDowngrade?, acceptSigner?, acceptUnsigned?}`,
-`plugin.uninstall {id | file, keepData?}`, `plugin.rollback {id, acceptSigner?, acceptUnsigned?}`, `plugin.enable {id, enabled}`, `plugin.grant {id, grant}` (revokes only), `plugin.revoke {id, group, value?}`,
+`plugin.uninstall {id | file, keepData?}`, `plugin.rollback {id, acceptSigner?, acceptUnsigned?}`, `plugin.enable {id, enabled}`, `plugin.grant {id, grant}` (revokes only), `plugin.revoke {id, group, value?}`, `plugin.stopBackground {id, kind: watch|timer, name}` (stops a watch or timer, [Background work](#background-work-watch-and-timers)),
 `plugin.log {id}` (`[{source, text}]`: `host` for the app's own notes on the plug-in, `plugin` for what it wrote with `host.log`; at most 500 lines, oldest dropped first), `plugin.commands`, `plugin.prepare {plugin, command, ids?, source?}`,
 `plugin.run {plugin, command, args?, ids?, source?, wait?}` (a job: `{job}` at once, or its result with `wait`), `plugin.settings {id}`, `plugin.setSettings {id, values}`,
 `plugin.suggestMetadata {ids?}`, `plugin.postExport {files}`, `plugin.publishServices`,
@@ -1727,7 +1802,9 @@ right:
 - **A plug-in:** Enabled, Remove, *Go Back to Version X* (after an update), *Check for updates*
   and *Check Now* (a plug-in that can have update checks, [Updates](#updates)) with when the last check ran and the update
   found: its version, note, changelog link and the permission groups its feed says it adds, and
-  **Update**, which asks first when the file wants groups the feed didn't declare; and tabs: Settings (when it declares settings), Permissions (each
+  **Update**, which asks first when the file wants groups the feed didn't declare; *In the
+  background* (when it watches folders or runs timers, [Background work](#background-work-watch-and-timers)):
+  each folder or interval, running or why it is paused, with **Stop**; and tabs: Settings (when it declares settings), Permissions (each
   one it may ask for: allowed, denied on a date, not asked yet or refused, with Allow / Revoke; then
   the folders and hosts chosen in its settings, marked "chosen in Settings", with Revoke; then the server
   certificates and SSH host keys the user trusted for it, each with its host and fingerprint and Revoke), About (description, what it adds, its commands
@@ -1993,6 +2070,10 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
   between a job's calls; only a job's `fs.copy` and `program.run` wait stop at once), and one
   export's hooks run at a time: hooks for an export that ends while the previous ones still run
   are skipped with a message.
+- Background work runs only in the app with its window: a headless session (CLI, MCP) keeps a
+  plug-in's watches and timers but runs none. Files that come into a watched folder while the app
+  is closed (or the plug-in is disabled) are not handed over when it starts again; the plug-in
+  can list the folder itself (`fs.list`). A watch hook that fails doesn't get its files again.
 - Queued work (`job.spawn`) lives only in the running app: what is still queued when the app quits
   is lost, and nothing calls the handler again on the next start. A hook that waits for a slice
   holds up what called it (an import waits for its `beforeImport`) and gives up after ten minutes,

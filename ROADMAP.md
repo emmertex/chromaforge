@@ -236,6 +236,10 @@ history/snapshots remain source data, and smart collections import current membe
 database is read-only; the app owns subsequent edits. See `docs/lightroom-catalog-import.md`.
 
 ## Log
+- 2026-12-02: plug-ins work in the background: a command starts watching a folder (new files that have
+  settled are handed to the plug-in) or a timer; both resume when the app starts and are listed with Stop in the
+  Plug-in Manager (`watch`, `timers`; #1776, gap 19 narrows; LRC-SHELL-PLUGINS stays 🟡, the numbers are
+  unchanged).
 - 2026-12-02: plug-in publish services are told when a publish run begins and ends: they set up and tidy up
   once, pass a context to the run's calls, and may answer the collection's address; a service that can't start
   fails the run before anything is sent (`publishBatch`; #1775, gap 19 narrows; LRC-SHELL-PLUGINS and

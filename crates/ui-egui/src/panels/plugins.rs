@@ -787,7 +787,12 @@ pub fn export_hooks_running() -> bool {
 /// date and, when they finish, report how they went.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     poll_updates(app, ctx);
-    // a plug-in's program.end hook, or a job, asks for the catalog from its own thread
+    // a plug-in's program.end hook, a job or a background hook asks for the catalog from its own
+    // thread; it wakes the window to have it answered (a background hook fires while it is idle)
+    if !lcc_engine::cmd::plugin_programs::has_waker() {
+        let ctx = ctx.clone();
+        lcc_engine::cmd::plugin_programs::set_waker(std::sync::Arc::new(move || ctx.request_repaint()));
+    }
     lcc_engine::cmd::plugin_programs::answer_requests(&mut app.session);
     if lcc_engine::cmd::plugin_programs::hooks_running() || lcc_engine::cmd::plugin_jobs::running() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -2012,6 +2017,7 @@ fn plugin_page(ui: &mut egui::Ui, e: &Entry, tab: &mut Tab, page: Option<&mut Pa
         }
     });
     updates_ui(ui, e, actions);
+    background_ui(ui, e, actions);
     ui.add_space(6.0);
     let tabs: Vec<Tab> = Tab::ALL.into_iter().filter(|t| *t != Tab::Settings || page.is_some()).collect();
     if !tabs.contains(tab) {
@@ -2027,6 +2033,41 @@ fn plugin_page(ui: &mut egui::Ui, e: &Entry, tab: &mut Tab, page: Option<&mut Pa
         Tab::Permissions => permissions_tab(ui, e, installs, actions),
         Tab::About => about_tab(ui, e, actions),
         Tab::Log => log_tab(ui, id),
+    }
+}
+
+/// What the plug-in runs in the background (folders it watches, timers it started from one of its
+/// commands), each with Stop (`plugin.stopBackground`): they keep running, and resume when the app
+/// starts, until stopped here or by the plug-in.
+fn background_ui(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, Value)>) {
+    use crate::button::Button;
+    let items = e.info.field("background").as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.strong(tr("In the background"));
+    for (i, b) in items.iter().enumerate() {
+        let kind = b.field("kind").as_str().unwrap_or("");
+        let what = match kind {
+            "timer" => tr_format!("Runs every {seconds} s", seconds = b.field("everySeconds").as_u64().unwrap_or(0)),
+            _ if b.field("recursive").as_bool() == Some(true) => {
+                tr_format!("Watches {folder} and its subfolders", folder = b.field("path").as_str().unwrap_or(""))
+            }
+            _ => tr_format!("Watches {folder}", folder = b.field("path").as_str().unwrap_or("")),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(what);
+            ui.weak(match b.field("state").as_str() {
+                Some("active") => tr("running"),
+                Some("disabled") => tr("paused while the plug-in is off"),
+                Some("notGranted") => tr("paused: it may no longer read this folder"),
+                _ => tr("paused: this version of the plug-in doesn't handle it"),
+            });
+            if Button::new("Stop").small().widget(format!("pluginStopBackground:{}:{i}", e.id)).show(ui).clicked() {
+                actions.push(("plugin.stopBackground", json!({"id": e.id, "kind": kind, "name": b.field("id")})));
+            }
+        });
     }
 }
 

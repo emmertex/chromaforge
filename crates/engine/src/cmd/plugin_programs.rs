@@ -49,12 +49,14 @@ pub(super) fn relay_sender() -> Sender<HostRequest> {
 /// Answers the catalog requests of `program.end` hooks and plug-in jobs from `s` (the app, once per frame).
 pub fn answer_requests(s: &mut Session) {
     ANSWERED.store(true, Ordering::Relaxed);
+    // plug-ins' background hooks reach this session (its library, its activity stack)
+    crate::plugin_background::attach(s);
     answer_pending(s);
 }
 
 /// Tests: back to a process nobody answers for, as before the first [`answer_requests`].
 #[cfg(test)]
-pub(super) fn forget_answered() {
+pub(crate) fn forget_answered() {
     ANSWERED.store(false, Ordering::Relaxed);
 }
 
@@ -74,6 +76,29 @@ pub(super) fn answer_pending(s: &mut Session) {
             Some(r) => r.answer(s),
             None => break,
         }
+    }
+}
+
+/// Wakes whatever answers relayed requests ([`set_waker`]).
+static WAKER: Mutex<Option<crate::availability::Waker>> = Mutex::new(None);
+
+/// What to call when a plug-in call on a worker relays a request, or a background hook starts:
+/// the app asks for a frame, so [`answer_requests`] runs even while its window is idle (a
+/// background hook fires with nobody at the window). Set once; later calls replace it.
+pub fn set_waker(wake: crate::availability::Waker) {
+    *WAKER.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
+}
+
+/// Whether [`set_waker`] has been called.
+pub fn has_waker() -> bool {
+    WAKER.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+}
+
+/// Calls the waker ([`set_waker`]), if any.
+pub(super) fn wake() {
+    let w = WAKER.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(w) = w {
+        w();
     }
 }
 
@@ -322,4 +347,86 @@ fn call_end(
     let outcome = pending.run(&mut host);
     // the manager logs a failed hook in the plug-in's log
     let _ = manager_for(library).get_or_insert_with(Manager::in_memory).end(pending, Some(outcome));
+}
+
+/// Where background hooks of plug-ins go ([`crate::plugin_background`]): the session's library
+/// (plug-in data is per library), a host relaying catalog requests to its thread like a
+/// `program.end` hook's, and its activity stack for the row a running hook shows.
+#[derive(Clone)]
+pub(crate) struct BackgroundTo {
+    library: String,
+    host: RelayHost,
+    activity: crate::activity::Activity,
+}
+
+impl BackgroundTo {
+    /// For session `s` and the library it has open now.
+    pub(crate) fn of(s: &Session) -> BackgroundTo {
+        BackgroundTo { library: s.plugin_library.clone(), host: RelayHost::new(relay_sender(), s), activity: s.activity.clone() }
+    }
+
+    /// The library generation it was made for ([`Session::library_generation`]).
+    pub(crate) fn library_generation(&self) -> u64 {
+        self.host.library_generation()
+    }
+
+    /// The plug-in library its hooks' data is kept in.
+    pub(crate) fn library(&self) -> &str {
+        &self.library
+    }
+
+    /// Calls plug-in `plugin`'s hook for `event` here (a worker of the background service), with a
+    /// row in the activity stack while it runs; waits while the plug-in is busy (a slice of its
+    /// queued work, another hook), up to [`BUSY_WAIT`]. Failures go to its log (the manager logs a
+    /// failed hook), and come back for the service's own log.
+    pub(crate) fn deliver(&self, plugin: &str, plugin_name: &str, event: &crate::plugin_background::Event) -> Result<(), String> {
+        use crate::plugin_background::Event;
+        let label = match event {
+            // the plug-in's name isn't translated, the text around it is
+            Event::Watch { .. } => "Handling new files ({plugin})",
+            Event::Timer { .. } => "Running a timer ({plugin})",
+        };
+        let guard = self.activity.start("pluginBackground", label, Cancel::No);
+        guard.name("plugin", plugin_name);
+        HOOKS.fetch_add(1, Ordering::Relaxed);
+        // the window draws its row, and looks for the hook's requests from now on
+        wake();
+        let r = self.deliver_now(plugin, event);
+        HOOKS.fetch_sub(1, Ordering::Relaxed);
+        drop(guard);
+        r
+    }
+
+    fn deliver_now(&self, plugin: &str, event: &crate::plugin_background::Event) -> Result<(), String> {
+        use crate::plugin_background::Event;
+        let mut host = HookHost(self.host.clone());
+        let started = std::time::Instant::now();
+        let mut pending = loop {
+            let until = std::time::Instant::now() + super::plugin_jobs::HOOK_WAIT;
+            let r = super::plugin_jobs::begin_hook(&self.library, plugin, &mut host, until, |m| match event {
+                Event::Watch { id, files, .. } => m.watch_call(plugin, id, files),
+                Event::Timer { id } => m.timer_call(plugin, id),
+            });
+            match r {
+                Ok(p) => break p,
+                Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < BUSY_WAIT => std::thread::sleep(Duration::from_millis(200)),
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let outcome = pending.run(&mut host);
+        manager_for(&self.library).get_or_insert_with(Manager::in_memory).end(pending, Some(outcome)).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// Adds `line` to plug-in `id`'s log (the background service's notes: a folder it can't look in).
+pub(crate) fn background_log(id: &str, line: &str) {
+    super::plugins::plugin_log(id, line);
+}
+
+/// What should run in the background now ([`lcc_plugins::Manager::background_plan`]): taken under
+/// the plug-in manager's lock, the folders checked after it is released (resolving a path on a
+/// share that stopped answering can take long; the UI's plug-in commands wait on that lock).
+pub(crate) fn background_plan() -> Vec<lcc_plugins::background::Planned> {
+    let candidates = super::plugins::manager().as_ref().map(Manager::background_candidates).unwrap_or_default();
+    candidates.into_iter().filter_map(lcc_plugins::background::Candidate::checked).collect()
 }

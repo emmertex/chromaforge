@@ -1893,3 +1893,259 @@ fn both_sources_share_one_capped_log() {
     );
     assert!(!m.note("nobody.here", "x"), "a plug-in that isn't installed takes no note");
 }
+
+/// A plug-in `test.plugin` with both background hooks, folder `root` (read only) granted, whose
+/// every call sends `requests` in turn (the replies in its log).
+fn background_plugin(root: &std::path::Path, requests: &[Value]) -> (Vec<u8>, Permissions) {
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["watch", "timers"],
+        "permissions": {"fs": [{"path": root.display().to_string()}]}, "hooks": {"watch": true, "timer": true},
+        "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    (fs_module(&manifest, requests), fs_grant(root, false))
+}
+
+fn background_root(tag: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("lcc-plugins-bg-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("in").join("deeper")).unwrap();
+    std::fs::write(root.join("file.txt"), b"x").unwrap();
+    root.canonicalize().unwrap()
+}
+
+/// `watch.start` / `timer.start` from a command are checked and kept with the plug-in; `watch.list`
+/// gives them back, `*.stop` ends them; from a hook nothing starts.
+#[test]
+fn background_work_starts_from_commands_only() {
+    let root = background_root("calls");
+    let outside = std::env::temp_dir().canonicalize().unwrap();
+    let inn = root.join("in").display().to_string();
+    let requests = [
+        json!({"method": "watch.start", "params": {"id": "in", "path": inn, "recursive": true, "patterns": ["*.CR3", "IMG_*"]}}),
+        json!({"method": "timer.start", "params": {"id": "tick", "everySeconds": 1}}),
+        json!({"method": "timer.start", "params": {"id": "slow", "everySeconds": 90.2}}),
+        json!({"method": "watch.list"}),
+        // refused
+        json!({"method": "watch.start", "params": {"id": "out", "path": outside.display().to_string()}}),
+        json!({"method": "watch.start", "params": {"id": "file", "path": root.join("file.txt").display().to_string()}}),
+        json!({"method": "watch.start", "params": {"id": "missing", "path": root.join("nope").display().to_string()}}),
+        json!({"method": "watch.start", "params": {"id": "bad id!", "path": inn}}),
+        json!({"method": "watch.start", "params": {"id": "pat", "path": inn, "patterns": ["a/b"]}}),
+        json!({"method": "watch.start", "params": {"id": "pat", "path": inn, "patterns": "*.cr3"}}),
+        json!({"method": "watch.start", "params": {"id": "rec", "path": inn, "recursive": "yes"}}),
+        json!({"method": "timer.start", "params": {"id": "neg", "everySeconds": -5}}),
+        json!({"method": "timer.start", "params": {"id": "zero", "everySeconds": 0}}),
+        json!({"method": "timer.start", "params": {"id": "huge", "everySeconds": 1e300}}),
+        json!({"method": "timer.start", "params": {"id": "text", "everySeconds": "10"}}),
+        json!({"method": "timer.stop", "params": {"id": "slow"}}),
+        json!({"method": "timer.stop", "params": {"id": "slow"}}),
+    ];
+    let mut m = Manager::in_memory();
+    let (bytes, grant) = background_plugin(&root, &requests);
+    m.install_bytes_by_user(&bytes, Some(grant), false).unwrap();
+    let _ = m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost);
+    let r = replies(&m);
+    assert_eq!(r.len(), requests.len(), "{r:?}");
+    assert_eq!(r[0]["ok"], json!({"id": "in", "path": inn, "recursive": true, "patterns": ["*.CR3", "IMG_*"]}));
+    assert_eq!(r[1]["ok"], json!({"id": "tick", "everySeconds": lcc_plugins::background::MIN_TIMER_SECONDS}), "raised to the floor");
+    assert_eq!(r[2]["ok"], json!({"id": "slow", "everySeconds": 91}), "whole seconds");
+    assert_eq!(r[3]["ok"]["watches"][0]["id"], "in");
+    assert_eq!(r[3]["ok"]["timers"].as_array().map(Vec::len), Some(2));
+    for (k, reply) in r.iter().enumerate().take(15).skip(4) {
+        assert!(reply["error"].is_string(), "{}: {reply}", requests[k]);
+    }
+    assert!(r[4]["error"].as_str().unwrap().contains("may read"), "{}", r[4]);
+    assert!(r[5]["error"].as_str().unwrap().contains("not a folder"), "{}", r[5]);
+    assert_eq!(r[15]["ok"], json!({"stopped": true}));
+    assert_eq!(r[16]["ok"], json!({"stopped": false}));
+    let b = m.get("test.plugin").unwrap().background();
+    assert_eq!(b.watches.len(), 1);
+    assert_eq!(b.timers.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["tick"]);
+    let info = m.get("test.plugin").unwrap().info();
+    assert_eq!(info["background"].as_array().map(Vec::len), Some(2), "{info}");
+    assert!(info["background"].as_array().unwrap().iter().all(|b| b["state"] == "active"), "{info}");
+
+    // a hook (a timer's own call) can list and stop, never start
+    let mut call = m.timer_call("test.plugin", "tick").unwrap();
+    let outcome = call.run(&mut NoHost);
+    let _ = m.end(call, Some(outcome));
+    let r = replies(&m).split_off(requests.len());
+    assert!(r[0]["error"].as_str().is_some_and(|e| e.contains("starts from a command")), "{}", r[0]);
+    assert!(r[1]["error"].as_str().is_some_and(|e| e.contains("starts from a command")), "{}", r[1]);
+    assert_eq!(m.get("test.plugin").unwrap().background().watches.len(), 1, "nothing new started");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What runs follows the plug-in: disabled or its folder revoked, a watch is kept but doesn't
+/// run; stopped by the user, it is gone; `plugins.json` keeps it for the next start.
+#[test]
+fn background_work_is_kept_and_planned() {
+    let root = background_root("plan");
+    let dir = std::env::temp_dir().join(format!("lcc-plugins-bg-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let requests = [
+        json!({"method": "watch.start", "params": {"id": "in", "path": root.join("in").display().to_string()}}),
+        json!({"method": "timer.start", "params": {"id": "tick", "everySeconds": 60}}),
+    ];
+    let mut m = Manager::open(&dir).unwrap();
+    let (bytes, grant) = background_plugin(&root, &requests);
+    m.install_bytes_by_user(&bytes, Some(grant.clone()), false).unwrap();
+    assert!(m.background_plan().is_empty());
+    m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost).unwrap();
+    let plan = m.background_plan();
+    assert_eq!(plan.len(), 1);
+    assert_eq!((plan[0].watches.len(), plan[0].timers.len(), plan[0].plugin_name.as_str()), (1, 1, "Test"));
+
+    // the next start resumes it
+    drop(m);
+    let mut m = Manager::open(&dir).unwrap();
+    assert_eq!(m.background_plan(), plan, "resumed from plugins.json");
+
+    // disabled: kept, not run
+    m.set_enabled("test.plugin", false).unwrap();
+    assert!(m.background_plan().is_empty());
+    assert_eq!(m.get("test.plugin").unwrap().info()["background"][0]["state"], "disabled");
+    m.set_enabled("test.plugin", true).unwrap();
+    // the folder no longer granted: the timer runs, the watch waits
+    m.set_grant_by_user("test.plugin", Permissions::default()).unwrap();
+    let plan = m.background_plan();
+    assert_eq!((plan[0].watches.len(), plan[0].timers.len()), (0, 1));
+    assert_eq!(m.get("test.plugin").unwrap().info()["background"][0]["state"], "notGranted");
+    m.set_grant_by_user("test.plugin", grant).unwrap();
+
+    // the user's Stop: gone for good
+    let g = lcc_plugins::background::generation();
+    assert!(m.stop_background("test.plugin", false, "in").unwrap());
+    assert!(lcc_plugins::background::generation() > g, "the app plans again");
+    assert!(!m.stop_background("test.plugin", false, "in").unwrap());
+    assert!(m.stop_background("test.plugin", false, "nope").is_ok_and(|s| !s));
+    assert!(m.stop_background("nobody", true, "tick").is_err());
+    drop(m);
+    let m = Manager::open(&dir).unwrap();
+    let plan = m.background_plan();
+    assert_eq!((plan[0].watches.len(), plan[0].timers.len()), (0, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The `watch` hook lends its files for reading (even outside the plug-in's roots), at most
+/// `MAX_WATCH_FILES` per call; a watch or timer that isn't the plug-in's gets no call.
+#[test]
+fn background_hooks_lend_their_files() {
+    let root = background_root("hooks");
+    let requests = [
+        json!({"method": "watch.start", "params": {"id": "in", "path": root.join("in").display().to_string()}}),
+        json!({"method": "timer.start", "params": {"id": "tick", "everySeconds": 30}}),
+    ];
+    let mut m = Manager::in_memory();
+    let (bytes, grant) = background_plugin(&root, &requests);
+    m.install_bytes_by_user(&bytes, Some(grant), false).unwrap();
+    assert!(m.watch_call("test.plugin", "in", &[]).is_err(), "not started yet");
+    m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost).unwrap();
+    // `in` lies in the granted root; `elsewhere` lies outside every root
+    let elsewhere = std::env::temp_dir().canonicalize().unwrap().join(format!("lent-elsewhere-{}.cr3", std::process::id()));
+    std::fs::write(&elsewhere, b"x").unwrap();
+    let in_file = |k: usize| root.join("in").join(format!("{k}.cr3"));
+    for k in [0, 3] {
+        std::fs::write(in_file(k), b"raw").unwrap();
+    }
+    let files: Vec<(std::path::PathBuf, u64)> =
+        (0..lcc_plugins::background::MAX_WATCH_FILES + 5).map(|k| (in_file(k), k as u64)).chain([(elsewhere.clone(), 9)]).collect();
+    let call = m.watch_call("test.plugin", "in", &files).unwrap();
+    assert!(!call.may_write(&in_file(3).display().to_string()), "lent for reading");
+    let _ = m.end(call, None);
+    // a file outside the watched folder (or not there) is never lent: nothing left, refused
+    assert!(m.watch_call("test.plugin", "in", &[(elsewhere.clone(), 9)]).is_err(), "outside the watched folder");
+    assert!(m.watch_call("test.plugin", "in", &[(in_file(7), 9)]).is_err(), "not there");
+    let call = m.watch_call("test.plugin", "in", &[(elsewhere.clone(), 9), (in_file(0), 3)]).unwrap();
+    assert!(!call.may_read(&elsewhere.display().to_string()), "not lent");
+    assert!(call.may_read(&in_file(0).display().to_string()), "lent");
+    let _ = m.end(call, None);
+    // a watched folder that is away for now (a card taken out) keeps its watch planned
+    let away = root.join("in").with_file_name("in-away");
+    std::fs::rename(root.join("in"), &away).unwrap();
+    assert_eq!(m.background_plan()[0].watches.len(), 1, "away for now: still planned");
+    assert!(m.watch_call("test.plugin", "in", &[(in_file(0), 3)]).is_err(), "nothing there to lend");
+    std::fs::rename(&away, root.join("in")).unwrap();
+    // revoked between the look and the call: refused, nothing lent
+    let fs = lcc_plugins::Request::value(lcc_plugins::Group::Fs, root.display().to_string());
+    m.revoke("test.plugin", &fs).unwrap();
+    assert!(m.watch_call("test.plugin", "in", &[(in_file(0), 3)]).is_err(), "no longer granted");
+    let _ = std::fs::remove_file(&elsewhere);
+    let call = m.timer_call("test.plugin", "tick").unwrap();
+    let _ = m.end(call, None);
+    assert!(m.timer_call("test.plugin", "nope").is_err());
+    assert!(m.watch_call("test.plugin", "tick", &[]).is_err(), "a timer isn't a watch");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A watched file swapped for a link (to a file outside every granted folder) between the look
+/// and the hook is not lent, nor is one whose name isn't UTF-8 (and nothing panics on it).
+#[cfg(unix)]
+#[test]
+fn background_hooks_never_lend_links_or_odd_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = background_root("links");
+    let requests = [json!({"method": "watch.start", "params": {"id": "in", "path": root.join("in").display().to_string()}})];
+    let mut m = Manager::in_memory();
+    let (bytes, grant) = background_plugin(&root, &requests);
+    m.install_bytes_by_user(&bytes, Some(grant), false).unwrap();
+    m.run_command("test.plugin", "go", &json!({}), &[], &mut NoHost).unwrap();
+    let secret = std::env::temp_dir().canonicalize().unwrap().join(format!("lcc-bg-secret-{}", std::process::id()));
+    std::fs::write(&secret, b"secret").unwrap();
+    let swapped = root.join("in").join("a.cr3");
+    std::os::unix::fs::symlink(&secret, &swapped).unwrap();
+    let odd = root.join("in").join(std::ffi::OsStr::from_bytes(b"b\xff.cr3"));
+    // (a file system that takes only UTF-8 names refuses it)
+    let _ = std::fs::write(&odd, b"raw");
+    let real = root.join("in").join("c.cr3");
+    std::fs::write(&real, b"raw").unwrap();
+    assert!(m.watch_call("test.plugin", "in", &[(swapped.clone(), 6), (odd.clone(), 3)]).is_err(), "nothing to lend");
+    let call = m.watch_call("test.plugin", "in", &[(swapped.clone(), 6), (odd.clone(), 3), (real.clone(), 3)]).unwrap();
+    assert!(!call.may_read(&swapped.display().to_string()), "a link is not lent");
+    assert!(!call.may_read(&secret.display().to_string()));
+    assert!(call.may_read(&real.display().to_string()));
+    let _ = m.end(call, None);
+    let _ = std::fs::remove_file(&secret);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The `watch` and `timer` requests as the plug-in gets them, its background work read from
+/// `plugins.json` (hand-edited entries that don't hold up dropped).
+#[test]
+fn background_requests_carry_their_names() {
+    let root = background_root("requests");
+    let inn = root.join("in").display().to_string();
+    let manifest = json!({"id": "test.plugin", "name": "Test", "version": "1.0.0", "requires": ["watch", "timers"],
+        "permissions": {"fs": [{"path": root.display().to_string()}]}, "hooks": {"watch": true, "timer": true}})
+    .to_string();
+    let handle = "(memory.copy (i32.sub (local.get $ptr) (i32.const 6)) (i32.const 4096) (i32.const 6))
+        (i32.store8 (i32.add (local.get $ptr) (local.get $len)) (i32.const 125))
+        (i64.or (i64.shl (i64.extend_i32_u (i32.add (local.get $len) (i32.const 7))) (i64.const 32))
+          (i64.extend_i32_u (i32.sub (local.get $ptr) (i32.const 6))))";
+    let echo = module(&manifest, 1, handle, r#"(data (i32.const 4096) "{\"ok\":")"#, "");
+    let dir = std::env::temp_dir().join(format!("lcc-plugins-bg-req-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("test.plugin.wasm"), &echo).unwrap();
+    let background = json!({
+        "watches": [{"id": "in", "path": inn}, {"id": "in", "path": "/again"}, {"id": "x", "path": "relative"}, {"id": "bad id", "path": inn}],
+        "timers": [{"id": "tick", "everySeconds": 30}, {"id": "fast", "everySeconds": 0}, {"id": "neg", "everySeconds": -1}],
+    });
+    let state = json!({"plugins": {"test.plugin": {"enabled": true, "grant": fs_grant(&root, false), "background": background}}});
+    std::fs::write(dir.join("plugins.json"), state.to_string()).unwrap();
+    let mut m = Manager::open(&dir).unwrap();
+    let b = m.get("test.plugin").unwrap().background();
+    assert_eq!((b.watches.len(), b.timers.len()), (1, 1), "{b:?} {:?} {:?}", m.failed, m.get("test.plugin").map(|p| p.enabled));
+    let file = root.join("in").join("a.cr3");
+    std::fs::write(&file, b"raw").unwrap();
+    let file = file.canonicalize().unwrap().display().to_string();
+    let mut call = m.watch_call("test.plugin", "in", &[(root.join("in").join("a.cr3"), 7)]).unwrap();
+    let outcome = call.run(&mut NoHost);
+    let got = m.end(call, Some(outcome)).unwrap();
+    assert_eq!(got, json!({"hook": "watch", "watch": "in", "path": inn, "files": [{"path": file, "size": 7}]}));
+    let mut call = m.timer_call("test.plugin", "tick").unwrap();
+    let outcome = call.run(&mut NoHost);
+    assert_eq!(m.end(call, Some(outcome)).unwrap(), json!({"hook": "timer", "timer": "tick", "everySeconds": 30}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root);
+}

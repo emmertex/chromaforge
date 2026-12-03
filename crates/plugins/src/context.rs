@@ -30,6 +30,9 @@
 //! | `job.spawn`           | `hooks.job` in the manifest | [`HostApi::spawn_job`]                  |
 //! | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` | the server's host in `sftp`; its host key trusted; `upload`'s file readable, `download`'s writable | [`HostApi::sftp_open`], [`crate::sftp`] |
 //! | `print.printers`, `print.info`, `print.send`, `print.status` | `print`; the printer on the local network or a `network` host; `send`'s file readable; an untrusted `ipps://` certificate trusted by the app or the user | [`HostApi::print_send`], [`crate::print`] |
+//! | `watch.start`         | `hooks.watch`; a command's call; `path` a folder below a readable root | [`crate::background`], kept with the plug-in |
+//! | `timer.start`         | `hooks.timer`; a command's call | [`crate::background`], kept with the plug-in |
+//! | `watch.stop`, `watch.list`, `timer.stop` | none (its own background work) | [`crate::background`] |
 //! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled` | a job only | [`JobReporter`] |
 //!
 //! In a job, `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` are refused (its host holds
@@ -483,7 +486,19 @@ pub(crate) struct CallContext<'a> {
     /// The SFTP connections this call opened (`sftp.*`), by server and login; dropping the context
     /// closes them.
     pub sftp: Vec<(String, Box<dyn crate::sftp::SftpConn>)>,
+    /// The plug-in's background work (`watch.*`, `timer.*`; shared with its manager entry).
+    pub background: &'a Mutex<crate::background::Background>,
+    /// Set once a call here changed `background` (the manager saves it when the call ends).
+    pub background_changed: bool,
+    /// The call runs a command the user chose (`{"hook": "command"}`): background work may start.
+    pub user_command: bool,
+    /// The manifest's hooks (`watch.start` needs `watch`, `timer.start` needs `timer`).
+    pub hooks: &'a crate::Hooks,
 }
+
+/// Why `watch.start` / `timer.start` refuse outside a command the user runs.
+const START_FROM_COMMAND: &str =
+    "background work starts from a command the user runs (not from a hook or queued work); the user stops it in the Plug-in Manager";
 
 /// Whether host call `method` with `p` changes something: refused in a read-only call.
 fn writes(method: &str, p: &Value) -> bool {
@@ -516,7 +531,11 @@ fn writes(method: &str, p: &Value) -> bool {
         | "sftp.remove"
         | "sftp.upload"
         | "sftp.download"
-        | "print.send" => true,
+        | "print.send"
+        | "watch.start"
+        | "watch.stop"
+        | "timer.start"
+        | "timer.stop" => true,
         // a request that may change something on the server, or that saves its answer to a file
         "http.request" => {
             let m = p.get("method").and_then(Value::as_str).unwrap_or("GET");
@@ -860,6 +879,7 @@ impl CallContext<'_> {
                 self.sftp_call(method, p)
             }
             "print.printers" | "print.info" | "print.send" | "print.status" => self.print_call(method, p),
+            "watch.start" | "watch.stop" | "watch.list" | "timer.start" | "timer.stop" => self.background_call(method, p),
             _ => Err(format!("unknown host method {method:?}")),
         }
     }
@@ -908,6 +928,76 @@ impl CallContext<'_> {
             params["album"] = json!(a);
         }
         self.host.library_import(&params)
+    }
+
+    /// `watch.start`, `watch.stop`, `watch.list`, `timer.start`, `timer.stop`: the plug-in's
+    /// background work ([`crate::background`]), kept with its manager entry; the app runs it.
+    fn background_call(&mut self, method: &str, p: &Value) -> Result<Value, String> {
+        use crate::background::{MAX_TIMER_SECONDS, MIN_TIMER_SECONDS, TimerSpec, WatchSpec, check_patterns};
+        let id = || match p.get("id") {
+            Some(Value::String(s)) if crate::manifest::valid_id(s) => Ok(s.clone()),
+            _ => Err(format!("{method}: `id` must be 1-64 characters of A-Z a-z 0-9 . _ - (the plug-in's name for it)")),
+        };
+        let lock =
+            |b: &Mutex<crate::background::Background>| -> Result<Value, String> { Ok(b.lock().unwrap_or_else(PoisonError::into_inner).list()) };
+        match method {
+            "watch.list" => lock(self.background),
+            "watch.stop" | "timer.stop" => {
+                let id = id()?;
+                let stopped = self.background.lock().unwrap_or_else(PoisonError::into_inner).stop(method == "timer.stop", &id);
+                self.background_changed |= stopped;
+                Ok(json!({"stopped": stopped}))
+            }
+            "watch.start" => {
+                if !self.hooks.watch {
+                    return Err(format!("{method}: this plug-in has no watch hook (`\"hooks\": {{\"watch\": true}}` in its manifest)"));
+                }
+                if !self.user_command {
+                    return Err(format!("{method}: {START_FROM_COMMAND}"));
+                }
+                let id = id()?;
+                let path = self.path(str_arg(p, "path").map_err(|e| format!("{method}: {e}"))?, false, false)?;
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.is_dir() => {}
+                    Ok(_) => return Err(format!("{method}: {}: not a folder", path.display())),
+                    Err(e) => return Err(format!("{method}: {}: {e}", path.display())),
+                }
+                let recursive = bool_arg(p, method, "recursive")?;
+                let patterns = match p.get("patterns") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_string).ok_or_else(|| format!("{method}: `patterns` must be a list of text")))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => return Err(format!("{method}: `patterns` must be a list of file-name patterns (\"*.cr3\")")),
+                };
+                check_patterns(&patterns).map_err(|e| format!("{method}: {e}"))?;
+                let spec = WatchSpec { id, path: path.to_string_lossy().into_owned(), recursive, patterns };
+                self.background.lock().unwrap_or_else(PoisonError::into_inner).start_watch(spec.clone()).map_err(|e| format!("{method}: {e}"))?;
+                self.background_changed = true;
+                Ok(json!({"id": spec.id, "path": spec.path, "recursive": spec.recursive, "patterns": spec.patterns}))
+            }
+            "timer.start" => {
+                if !self.hooks.timer {
+                    return Err(format!("{method}: this plug-in has no timer hook (`\"hooks\": {{\"timer\": true}}` in its manifest)"));
+                }
+                if !self.user_command {
+                    return Err(format!("{method}: {START_FROM_COMMAND}"));
+                }
+                let id = id()?;
+                let every = match p.get("everySeconds").and_then(Value::as_f64) {
+                    Some(v) if v.is_finite() && v > 0.0 && v <= MAX_TIMER_SECONDS as f64 => v,
+                    _ => return Err(format!("{method}: `everySeconds` must be a number of seconds, more than 0 and at most {MAX_TIMER_SECONDS}")),
+                };
+                // whole seconds, never below the floor
+                let every_seconds = (every.ceil() as u64).clamp(MIN_TIMER_SECONDS, MAX_TIMER_SECONDS);
+                let spec = TimerSpec { id, every_seconds };
+                self.background.lock().unwrap_or_else(PoisonError::into_inner).start_timer(spec.clone()).map_err(|e| format!("{method}: {e}"))?;
+                self.background_changed = true;
+                Ok(json!({"id": spec.id, "everySeconds": spec.every_seconds}))
+            }
+            _ => Err(format!("unknown host method {method:?}")),
+        }
     }
 
     /// `job.spawn {label, state?}` → `{job, queued}`: work queued for the plug-in's job handler.
