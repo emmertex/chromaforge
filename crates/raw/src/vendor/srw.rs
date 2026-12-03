@@ -127,7 +127,13 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     // sized), so a header naming 2^30 samples with a hundred bytes of data would allocate for all of them first: the
     // cheapest coding spends over a bit per 16 samples, this allows 1024 per byte (see MAX_COMPRESSED_SAMPLES_PER_BYTE).
     if matches!(coding, Coding::RowBlocks(_) | Coding::Huffman | Coding::Blocks16) {
-        crate::check_samples_fit_bytes(n as u64, strip, MAX_COMPRESSED_SAMPLES_PER_BYTE, FREE_COMPRESSED_SAMPLES, || {
+        // the row-block codings decode into rows padded to whole 16-sample blocks (`decode_v0`, `decode_v2`), so what
+        // they allocate is the padded picture: a 1 to 15 sample wide one of many rows costs up to 16 times its `n`
+        let allocated = match coding {
+            Coding::RowBlocks(_) | Coding::Blocks16 => w.checked_next_multiple_of(16).and_then(|padded| padded.checked_mul(h)).unwrap_or(usize::MAX),
+            _ => n,
+        };
+        crate::check_samples_fit_bytes(allocated as u64, strip, MAX_COMPRESSED_SAMPLES_PER_BYTE, FREE_COMPRESSED_SAMPLES, || {
             RawError::Corrupt("SRW strip is too short for the image size".into())
         })?;
     }
@@ -662,6 +668,23 @@ mod tests {
         };
         assert!(!at(76), "exactly enough");
         assert!(at(75), "one byte short");
+    }
+
+    /// The bound counts what the row-block codings allocate, rows padded to 16 samples: 4 samples wide, 100 bytes allow
+    /// 1,048,576 + 102,400 = 1,150,976 samples, which is 71,936 rows of 16 (not 287,744 rows of 4). Compression 32773 pads;
+    /// 32772 (Huffman, no padding) is held to its stored count.
+    #[test]
+    fn a_narrow_compressed_strip_is_bounded_by_its_padded_rows() {
+        let refused = |compression: u16, h: u32| {
+            let f = srw(Spec { w: 4, h, compression, strip: vec![0u8; 100], pattern: Some([0, 1, 1, 2]), note: None, picture: None });
+            matches!(super::decode(&f, Mode::Header), Err(RawError::Corrupt(m)) if m.contains("too short for the image size"))
+        };
+        assert!(!refused(32773, 71_936), "16 x 71,936 = 1,150,976: at the bound");
+        assert!(refused(32773, 71_937), "one row over");
+        assert!(refused(32773, 287_744), "4 x 287,744 is 1,150,976 stored samples, 4.6 M padded");
+        // no padding in 32772: its stored count is what it allocates
+        assert!(!refused(32772, 287_744), "stored count at the bound");
+        assert!(refused(32772, 287_745), "one row over");
     }
 
     #[test]
