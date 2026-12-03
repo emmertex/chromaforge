@@ -51,7 +51,8 @@ pub(crate) struct TileEntry {
 const MAX_TILES: usize = 16;
 /// Most samples an ARW6 image may have (the biggest Sony sensors are about 100 MP): the shared `MAX_SAMPLES` of 2^30
 /// would let a 1 MB file ask for about 10 GB (retained lines, i32 band planes, three reconstructed planes and the
-/// output) because an all-zero residual line costs a few bits per thousand samples.
+/// output) because an all-zero residual line costs a few bits per thousand samples. The cap in force is the lower of
+/// this and `MAX_SAMPLES` (2^27 on a 32-bit target).
 const MAX_ARW6_SAMPLES: usize = 200_000_000;
 /// Most samples a tile may claim per byte of its data, and the samples it may claim whatever its size. A hostile-input
 /// bound, not a measured one: a real stream spends over a bit a sample (8 samples a byte at most), so this is 30 times
@@ -533,7 +534,7 @@ pub(crate) fn decode(strip: &[u8], width: usize, height: usize, mode: crate::Mod
     let tiles = parse_tile_table(strip, width, height)?;
     let bytes = |i: usize| tile_bytes(strip, &tiles, i).ok_or_else(|| corrupt("tile outside strip"));
     // before anything is sized from the tile table: the claimed sizes must be plausible for the data present
-    if width.saturating_mul(height) > MAX_ARW6_SAMPLES {
+    if width.saturating_mul(height) > crate::MAX_SAMPLES.min(MAX_ARW6_SAMPLES) {
         return Err(RawError::Limit("ARW6 image too large"));
     }
     for (i, t) in tiles.iter().enumerate() {
@@ -607,6 +608,24 @@ mod tests {
         for mode in [crate::Mode::Header, crate::Mode::Full] {
             let e = decode(&strip, 16384, 8192, mode).unwrap_err();
             assert!(matches!(&e, RawError::Corrupt(m) if m.contains("too short for its size")), "{mode:?}: {e:?}");
+        }
+    }
+
+    /// The image cap, at the cap and either side of it, with data enough for the plausibility rule so that only the cap
+    /// decides: the cap in force (the lower of `MAX_ARW6_SAMPLES` and `MAX_SAMPLES`) is allowed, 32 more
+    /// samples is a `Limit`. (A tile of that size is refused later, in `Header` mode, as the garbage it is.)
+    #[test]
+    fn the_arw6_sample_cap_is_exact() {
+        let cap = crate::MAX_SAMPLES.min(MAX_ARW6_SAMPLES);
+        assert_eq!(cap % 32, 0, "a 16-sample-wide tile of an even height");
+        // bytes the plausibility rule needs for `cap` samples, plus one: it must not be what refuses these
+        let data = (cap - FREE_TILE_SAMPLES) / MAX_SAMPLES_PER_TILE_BYTE + 1;
+        for (samples, over) in [(cap - 32, false), (cap, false), (cap + 32, true)] {
+            let (w, h) = (16usize, samples / 16);
+            let strip = table_only_strip(w as u32, h as u32, data);
+            let e = decode(&strip, w, h, crate::Mode::Header).unwrap_err();
+            assert_eq!(matches!(&e, RawError::Limit("ARW6 image too large")), over, "{samples} samples: {e:?}");
+            assert!(!matches!(&e, RawError::Corrupt(m) if m.contains("too short for its size")), "{samples} samples: {e:?}");
         }
     }
 
