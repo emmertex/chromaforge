@@ -166,3 +166,49 @@ fn a_source_plugin_stack_follows_the_film_dust_settings_through_the_cache() {
         assert_eq!(got.image.data, want.image.data, "film dust {name} under a Source filter: the cached render is the uncached one");
     }
 }
+
+/// A window of a film dust render is the whole render's pixels also where a wide mark is cut by the window's edge: the
+/// window is grown by the fill's reach (`film_dust::reach`), so the fill sees the pixels it sees in the whole frame (a mark
+/// 48 px wide centred on the window's left edge was filled from the right-hand side alone).
+#[test]
+fn a_mark_cut_by_the_windows_edge_is_filled_as_in_the_whole_render() {
+    use crate::PixelWindow;
+    let (cx, cy, r2) = (150i64, 120i64, 24 * 24);
+    let patch = |x: usize, y: usize| (x as i64 - cx).pow(2) + (y as i64 - cy).pow(2) <= r2;
+    // a left-to-right gradient with grain: what the fill borrows from the left differs from what it borrows from the right
+    let noise = |x: usize, y: usize| ((x.wrapping_mul(2654435761) ^ y.wrapping_mul(40503)) % 255) as f32 / 255.0;
+    let src = Arc::new(Rgb32f::from_fn(W, H, |x, y| {
+        let v = 0.15 + 0.5 * x as f32 / W as f32 + 0.04 * (noise(x, y) - 0.5);
+        if patch(x, y) { [0.02; 3] } else { [v; 3] }
+    }));
+    let ir = Plane::from_fn(W, H, |x, y| if patch(x, y) { 0.05 } else { 1.0 });
+    let info = SourceInfo { infrared: Some(Arc::new(ir)), ..SourceInfo::default() };
+    let s = settings(1.0, 1.0);
+    let whole = render(&src, &info, &s, &req()).image;
+    let win = PixelWindow { x: 150, y: 60, w: 130, h: 120 };
+    let part = render(&src, &info, &s, &RenderRequest { window: Some(win), ..req() }).image;
+    assert_eq!((part.width, part.height), (win.w, win.h));
+    let mut worst = 0u8;
+    for y in 0..win.h {
+        for x in 0..win.w {
+            let (a, b) = (whole.data[(y + win.y) * W + x + win.x], part.data[y * part.width + x]);
+            for k in 0..3 {
+                worst = worst.max(a[k].abs_diff(b[k]));
+            }
+        }
+    }
+    assert!(worst <= 1, "a mark cut by the window's left edge differs from the whole render by up to {worst}");
+    // and the window is grown only when there is dust to fill (no infrared pass, or film dust off: the window is its size)
+    let grown = |i: &SourceInfo, s: &DevelopSettings| crate::plan(&src, i, s, &RenderRequest { window: Some(win), ..req() }).w;
+    assert!(grown(&info, &s) > win.w, "the window is grown for the fill");
+    assert_eq!(grown(&info, &settings(0.0, 1.0)), win.w, "film dust off");
+    assert_eq!(grown(&SourceInfo::default(), &s), win.w, "no infrared pass");
+}
+
+/// The fill's reach follows the numbers it is made of (the rings, the smoothing, the grain's blur and its farthest source),
+/// so a change to one of them cannot leave the window growth behind.
+#[test]
+fn the_fills_reach_is_what_it_reads() {
+    let r = crate::film_dust::reach();
+    assert!(r >= 96.0 + 4.0 + 4.0 + 16.0 && r < 200.0, "{r}");
+}

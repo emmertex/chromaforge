@@ -907,6 +907,21 @@ pub fn stage(img: &mut Rgb32f, src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_d
 const MASKED: f32 = 0.3;
 /// Most rings of filling from the edge inwards: a mark wider than twice this (in render pixels) keeps its middle.
 const MAX_RINGS: usize = 96;
+/// Passes of smoothing over the filled pixels, each reading their 4 neighbours.
+const SMOOTH_PASSES: usize = 4;
+/// Sigma of the slight blur the borrowed grain is the image less.
+const GRAIN_BLUR_SIGMA: f32 = 1.2;
+/// Where a filled pixel looks for a clean pixel to borrow its grain from, in pixels.
+const GRAIN_OFFSETS: [(i64, i64); 8] = [(11, 5), (-9, 8), (7, -12), (-12, -6), (15, -2), (-3, 14), (4, 16), (-15, 3)];
+
+/// How far (render pixels) the fill of a pixel reads around it: the rings run inward from a mark's edge ([`MAX_RINGS`] of
+/// them), then the smoothing passes, the blur the grain is cut from (three sigma) and the farthest pixel the grain is borrowed
+/// from. A windowed render holds this much more around itself, so a mark cut by the window's edge is filled from the
+/// pixels the whole render fills it from.
+pub fn reach() -> f64 {
+    let grain = GRAIN_OFFSETS.iter().map(|(x, y)| x.unsigned_abs().max(y.unsigned_abs())).max().unwrap_or(0) as f64;
+    MAX_RINGS as f64 + SMOOTH_PASSES as f64 + f64::from((3.0 * GRAIN_BLUR_SIGMA).ceil()) + grain
+}
 
 /// Fills every pixel of `img` where `mask` ≥ [`MASKED`] from the pixels around it: ring by ring
 /// from the mark's edge inwards, each pixel the weighted mean of its already-known neighbours
@@ -982,7 +997,7 @@ pub fn inpaint_at(img: &mut Rgb32f, mask: &Plane, origin: (usize, usize)) -> boo
     // smoothing over the filled pixels: each the mean of its 4-neighbours (known ones as they
     // are), a few Jacobi passes, so the rings' seams go
     let mut next: Vec<(usize, [f32; 3])> = Vec::with_capacity(filled_all.len());
-    for _ in 0..4 {
+    for _ in 0..SMOOTH_PASSES {
         next.clear();
         for &i in &filled_all {
             let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
@@ -1005,8 +1020,8 @@ pub fn inpaint_at(img: &mut Rgb32f, mask: &Plane, origin: (usize, usize)) -> boo
     // the film's grain, which a smooth fill lacks: each filled pixel takes the fine detail (the
     // image less its slight blur) of a clean pixel a short way off, so a filled speck is as grainy
     // as the film around it
-    let fine = lcc_raster::blur::gaussian(img, 1.2);
-    let offsets: [(i64, i64); 8] = [(11, 5), (-9, 8), (7, -12), (-12, -6), (15, -2), (-3, 14), (4, 16), (-15, 3)];
+    let fine = lcc_raster::blur::gaussian(img, GRAIN_BLUR_SIGMA);
+    let offsets = GRAIN_OFFSETS;
     let marked = |i: usize| mask.data.get(i).is_some_and(|m| *m >= MASKED);
     let mut grain: Vec<(usize, [f32; 3])> = Vec::with_capacity(filled_all.len());
     for &i in &filled_all {

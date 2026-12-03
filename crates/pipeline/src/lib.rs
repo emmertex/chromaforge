@@ -785,6 +785,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             let work = grow_window(work, tone_eq::reach(s, px_per_long), full_w, full_h);
             // and Lens Blur, which gathers from up to its largest radius away
             let work = grow_window(work, lens_blur::reach(s, px_per_long), full_w, full_h);
+            // and film dust, which fills a mark from the pixels around it, ring after ring
+            let work = if s.film_dust.on() && info.infrared.is_some() { grow_window(work, film_dust::reach(), full_w, full_h) } else { work };
             // The joint colour NR (process V8) reads a chain of neighbours across its scales: keep
             // those reads outside the requested window too, at every depth (cut back below)
             let work = grow_window(work, joint_nr_reach(s, detail_scale), full_w, full_h);
