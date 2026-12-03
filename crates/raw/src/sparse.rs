@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 
-use lcc_meta::cr3::{Cr3TrackKind, XMP_UUID, is_cr3, parse_cr3};
+use lcc_meta::cr3::{Cr3TrackKind, MAX_BOXES, XMP_UUID, is_cr3, parse_cr3};
 use lcc_tiff::{ByteOrder, FieldType, Tiff, tags as t};
 
 use crate::RawFormat;
@@ -33,9 +33,9 @@ const BULK: u64 = 256 * 1024;
 /// than the reader (or a plan that said Ready where the reader fails) would let the two drift apart.
 const MAX_IFDS: usize = lcc_tiff::DEFAULT_MAX_IFDS;
 const MAX_ENTRIES: u64 = lcc_tiff::DEFAULT_MAX_ENTRIES as u64;
-/// Top-level boxes a CR3 walk reads. `lcc_meta::cr3` allows 4096 boxes in all, nested ones included, so this loop
-/// (top-level boxes only) can never reach its end before `parse_cr3` has: a file with more is described as the whole.
-const MAX_BOXES: usize = 4096;
+// (Top-level boxes a CR3 walk reads: `lcc_meta::cr3::MAX_BOXES`, the budget `parse_cr3` has for boxes in all, nested ones
+// included, so this loop over top-level boxes alone can never reach its end before `parse_cr3` has: a file with more
+// is described as the whole.)
 /// Child IFDs listed by one `SubIFDs` entry: more is refused (the reader would follow them all).
 const MAX_CHILDREN: u64 = 4096;
 /// Entries read in all, and `SubIFDs` values looked at in all, however many directories the walk reaches: the per-IFD
@@ -467,7 +467,12 @@ fn cr3_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     // top-level boxes, walked as `parse_cr3` walks them (it stops at the first malformed header)
     let mut at = 0u64;
     let mut boxes = 0;
-    while at.saturating_add(8) <= len && boxes < MAX_BOXES {
+    while at.saturating_add(8) <= len {
+        // the loop ran out of boxes, not of file: another box follows the ones read, and the plan never guesses (a
+        // loop that ended on a header it could not read, or one not loaded yet, has not reached the cap)
+        if boxes >= MAX_BOXES {
+            return HeaderPlan::Whole("too many CR3 boxes");
+        }
         boxes += 1;
         // size, type, a 64-bit size and a uuid
         if !w.want(at, at.saturating_add(32)) {
@@ -494,10 +499,6 @@ fn cr3_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
             w.want(at, end);
         }
         at = end;
-    }
-    // the loop ran out of boxes, not of file: whatever follows is unread, and the plan never guesses
-    if boxes >= MAX_BOXES && at.saturating_add(8) <= len {
-        return HeaderPlan::Whole("too many CR3 boxes");
     }
     if let Some(plan) = w.into_plan() {
         return plan;
@@ -860,6 +861,49 @@ mod tests {
         assert_eq!(run(&at, at.len(), 0).0, HeaderPlan::Ready, "exactly {MAX_BOXES} boxes");
         let over = cr3_with_boxes(MAX_BOXES);
         assert_eq!(run(&over, over.len(), 0).0, HeaderPlan::Whole("too many CR3 boxes"), "{} boxes", MAX_BOXES + 1);
+    }
+
+    /// The walk's box cap is the parser's: `parse_cr3` reads the first 4096 top-level boxes and no more (here the XMP
+    /// `uuid` box as the 4096th is found, as the 4097th it is not), and the plan calls the whole file a file with a
+    /// 4097th box. The plan's loop relies on the first to say the second.
+    #[test]
+    fn the_cr3_box_cap_is_the_parsers() {
+        assert_eq!(MAX_BOXES, 4096);
+        let xmp = |free: usize| {
+            let mut file = cr3_with_boxes(free);
+            file.extend(bx(b"uuid", &[XMP_UUID.as_slice(), b"<x/>"].concat()));
+            file
+        };
+        let at = xmp(4094);
+        assert_eq!(parse_cr3(&at).unwrap().xmp, Some(b"<x/>".as_slice()), "the 4096th box is read");
+        let past = xmp(4095);
+        assert_eq!(parse_cr3(&past).unwrap().xmp, None, "the 4097th is not");
+        assert_eq!(run(&at, at.len(), 0).0, HeaderPlan::Ready);
+        assert_eq!(run(&past, past.len(), 0).0, HeaderPlan::Whole("too many CR3 boxes"));
+    }
+
+    /// The cap is hit only when the loop consumed 4096 whole boxes and another follows: a 4096th box whose header cannot
+    /// be read (or is not loaded yet) ended the loop for another reason and the plan says that, not "too many boxes".
+    #[test]
+    fn a_cr3_whose_4096th_box_is_malformed_or_not_loaded_is_not_too_many_boxes() {
+        let mut file = cr3_with_boxes(MAX_BOXES - 2);
+        let at = file.len();
+        // a size smaller than its own header, then more bytes (so another box could follow, were it readable)
+        file.extend_from_slice(&[0, 0, 0, 4, b'f', b'r', b'e', b'e']);
+        file.extend(vec![0u8; 64]);
+        let plan = run(&file, file.len(), 0).0;
+        assert_ne!(plan, HeaderPlan::Whole("too many CR3 boxes"), "{plan:?}");
+        // the same boxes with nothing loaded past the 4095th: the plan asks for the 4096th's header
+        let mut loaded = Ranges::new();
+        loaded.insert(0, at as u64);
+        let mut buf = vec![0u8; file.len()];
+        buf[..at].copy_from_slice(&file[..at]);
+        let plan = header_plan(&buf, &loaded);
+        assert!(matches!(&plan, HeaderPlan::Need(r) if r.overlaps(at as u64, at as u64 + 8)), "{plan:?}");
+        // and a whole 4096th box with a 4097th after it is the cap
+        let mut whole = cr3_with_boxes(MAX_BOXES - 1);
+        whole.extend(bx(b"free", &[]));
+        assert_eq!(run(&whole, whole.len(), 0).0, HeaderPlan::Whole("too many CR3 boxes"));
     }
 
     /// A CR3 whose raw track names a coding descriptor whose headers cannot be read (a sample shorter than the header it
