@@ -98,7 +98,7 @@ pub(super) fn maker_black(mn: Option<&makernote::MakerNote>) -> Option<[f64; 4]>
 pub(super) fn maker_wb(mn: Option<&makernote::MakerNote>) -> Option<[f32; 3]> {
     let values = mn?.ifd.f64s(WB_RB_LEVELS)?;
     let [r, b, ..] = values.as_slice() else { return None };
-    (plausible_gain(*r) && plausible_gain(*b)).then(|| [*r as f32, 1.0, *b as f32])
+    (plausible_gain(*r) && plausible_gain(*b)).then_some([*r as f32, 1.0, *b as f32])
 }
 
 /// The colour-ordered levels of [`maker_black`] as the four values of a 2 x 2 repeat over the mosaic `cfa`: each
