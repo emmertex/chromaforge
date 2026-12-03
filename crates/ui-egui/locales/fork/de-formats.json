@@ -239,6 +239,7 @@
   "Version {version} is installed": "Version {version} ist installiert",
   "Video in {dir}": "Video in {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Vignettierungs-Kalibrierung bei {n} Fotos nicht angewendet: keine Referenz für Kamera, Objektiv und Blende",
+  "Waiting for {names} to stop…": "Warte, bis {names} beendet ist…",
   "Waiting to export {total} photo{}": "Warte auf Export von {total} Foto{}",
   "Where should the Capture One catalog “{catalog}” go?": "Wohin soll der Capture-One-Katalog „{catalog}“?",
   "Your own curve files go in {folder}": "Eigene Kurvendateien kommen in {folder}",

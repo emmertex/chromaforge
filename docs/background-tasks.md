@@ -3,7 +3,11 @@
 Everything that takes a while runs off the UI thread and shows up in **one** place, the activity stack (issue #345).
 Each task has a row with its name, a progress bar (a sweep while the amount of work isn't known), the count and what
 it's working on, and ✕ if it can stop. A task shows once it is half a second old. Quitting asks first while a task
-that can stop is running. Agents see the same list through `activity.list` / `activity.cancel`, and `ui.inspect`
+that can stop is running. Quit Anyway asks those tasks to stop and waits for them (`lcc_engine::activity::QUIT_DRAIN`,
+5 s) before the library closes: after half a second the prompt's buttons give way to a spinner naming what is
+still stopping, the prompt takes every click and key (Esc included), and control, CLI and MCP requests are refused with
+"the app is shutting down". `PLUGIN_QUIT_WINDOW` (2 s) is the budget a plug-in's shutdown will get; it is kept shorter than the app's timer.
+Agents see the same list through `activity.list` / `activity.cancel`, and `ui.inspect`
 reports it as `activity`.
 
 Where the tasks show depends on the layout:
