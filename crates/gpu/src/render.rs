@@ -918,13 +918,9 @@ pub fn render(
     }
 
     // 5. per-pixel stage
-    let mut fp = FinishParams::new(s, &plan.frame, info, w, h, plan.px_per_long, prep.air, req.space, plan.mask_cap());
+    let mut fp = finish_params(plan, info, prep.air, req.space, deep);
     // soft proofing as the CPU's `finish` sets it up (an output-device table never gets here: see `render`)
     fp.proof = req.proof.map(|pr| pr.params(req.space));
-    // (a deep render's 8-bit companion is rounded, not dithered: `DeepImage::to_rgba8`; the kernel dithers whenever told to)
-    if deep {
-        fp.dither = false;
-    }
     // (a deep render is in the output space, as on the CPU: `finish::finish_deep`)
     if let Some(d) = req.display.as_ref().filter(|_| !deep) {
         fp.for_display(d, req.proof);
@@ -2357,6 +2353,18 @@ fn refine_support(sigma: f32) -> usize {
     one.saturating_mul(2).saturating_add(1)
 }
 
+/// The finish kernel's parameters for `plan`: the CPU's ([`FinishParams::new`], over the plan's own mask cap) and the one rule
+/// the GPU adds to them: a deep (HDR) render's 8-bit companion is rounded, not dithered (`DeepImage::to_rgba8`; the kernel
+/// dithers whenever told to, and the CPU's deep path never reads the flag). Every GPU render builds its parameters here, so
+/// the rule is not a line each caller must remember.
+fn finish_params(plan: &Plan<'_>, info: &SourceInfo, air: f32, space: lcc_pipeline::OutputSpace, deep: bool) -> FinishParams {
+    let mut fp = FinishParams::new(&plan.settings, &plan.frame, info, plan.w, plan.h, plan.px_per_long, air, space, plan.mask_cap());
+    if deep {
+        fp.dither = false;
+    }
+    fp
+}
+
 /// The masks this render applies, in order: [`lcc_pipeline::masks::kept_within`] at the plan's cap
 /// ([`Plan::mask_cap`], from the WHOLE output frame, so a zoomed window keeps the export's masks and an over-cap
 /// document renders as the CPU renders it). The one list every per-mask table of a GPU render is built over.
@@ -2695,6 +2703,17 @@ mod tests {
 
     /// The masks a render applies are `kept_within` the plan's cap, hidden and empty ones passed over (no device: the plan
     /// of a tiny image given the whole-frame size of a huge export, so its cap is the floor of 16).
+    #[test]
+    fn a_deep_renders_8_bit_companion_is_rounded_not_dithered() {
+        let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);
+        let info = lcc_pipeline::SourceInfo::default();
+        let s = DevelopSettings::default();
+        let plan = lcc_pipeline::plan(&src, &info, &s, &lcc_pipeline::RenderRequest::fit(8, 8));
+        let space = lcc_pipeline::OutputSpace::Srgb;
+        assert!(finish_params(&plan, &info, 0.0, space, false).dither, "an ordinary render of a current process is dithered");
+        assert!(!finish_params(&plan, &info, 0.0, space, true).dither, "a deep one is not");
+    }
+
     #[test]
     fn the_masks_of_a_render_are_the_first_live_ones_up_to_the_plans_cap() {
         let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);
