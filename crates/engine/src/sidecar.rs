@@ -250,7 +250,7 @@ pub struct SidecarData {
     /// Why the packet's own `lc:settings` block was not (fully) used, when it was present but could not be read whole
     /// (not JSON, or a key of the wrong type): what serde said, with the name of each key that was dropped. A block that
     /// is JSON reads key by key ([`DevelopPatch::Readable`]); one that is not reads as nothing, and the reader then falls
-    /// back to the other develop fields the packet carries, if any. [`SidecarData::warn_settings`] reports it.
+    /// back to the other develop fields the packet carries, if any. [`SidecarData::settings_warning`] reports it.
     pub settings_error: Option<String>,
     /// The parts of the `lc:settings` block that were dropped, by name (the closed form of `settings_error`):
     /// `lc:settings` when the whole block was refused, else `lc:settings.<key>` for each key of it that could not be read.
@@ -469,11 +469,6 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
     out
 }
 
-/// Whether `w` is the warning [`SidecarData::warn_settings`] makes.
-fn is_settings_warning(w: &crate::import::ImportWarning) -> bool {
-    w.code == crate::import::ImportWarningCode::UnmappedXmp && !w.fields.is_empty() && w.fields.iter().all(|f| f.starts_with(SETTINGS_BLOCK))
-}
-
 /// Apply sidecar data to a photo record (the sidecar wins, except that a capture time embedded in
 /// the file is kept). Returns true if develop changed.
 /// Whether the photo's camera has a calibrated look for Lightroom profile `name`: the packet's own camera
@@ -623,35 +618,35 @@ fn same_xmp_values(a: &Photo, b: &Photo) -> bool {
 }
 
 impl SidecarData {
-    /// Says, for the file `file`, that its `lc:settings` block was not (fully) used and why ([`SidecarData::settings_error`]):
-    /// a line in the log, and one warning on the sidecar ([`SidecarData::warnings`]: what every reader that reports to the
-    /// user passes on) naming what was dropped. The one place every reader of a sidecar says it; calling it again for the same
-    /// data adds nothing. Nothing when the block read whole (or there was none).
-    pub fn warn_settings(&mut self, file: &str) {
-        let Some(m) = self.settings_problem(file) else { return };
-        if self.warnings.iter().any(is_settings_warning) {
-            return;
+    /// The typed warning for this sidecar's `lc:settings` block, when it was not (fully) used ([`SidecarData::settings_error`]):
+    /// code [`crate::import::ImportWarningCode::SettingsUnreadable`] naming what was dropped, with no path or photo (the
+    /// reader that holds them fills them in). The one producer of it: every reader of a sidecar calls it and puts what it
+    /// returns in its own report, in this shape. It also says it in the log, once per call, with `file`, which is made only
+    /// when there is something to say. `None` (and `file` unused) when the block read whole or there was none.
+    pub fn settings_warning(&self, file: impl FnOnce() -> String) -> Option<crate::import::ImportWarning> {
+        self.settings_error.as_ref()?;
+        if let Some(m) = self.settings_problem(&file()) {
+            log::warn!("{m}");
         }
-        log::warn!("{m}");
-        self.warnings.push(crate::import::ImportWarning {
+        Some(crate::import::ImportWarning {
             path: String::new(),
-            code: crate::import::ImportWarningCode::UnmappedXmp,
+            code: crate::import::ImportWarningCode::SettingsUnreadable,
             profile: None,
             mode: None,
             fields: self.settings_dropped.clone(),
             photo: None,
-        });
+        })
     }
 
-    /// The warning [`Self::warn_settings`] logs: the file, why its settings block was not (fully) used, and what is used
+    /// The plain line for [`Self::settings_warning`]: the file, why its settings block was not (fully) used, and what is used
     /// instead (said from what the reader actually took, not assumed).
     pub fn settings_problem(&self, file: &str) -> Option<String> {
         let why = self.settings_error.as_ref()?;
+        // (`Full` is only produced when nothing was dropped, so there is no error to say it for)
         let instead = match &self.develop {
             Some(DevelopPatch::Readable { .. }) => "the keys that could be read are used and the others are left as they are",
             Some(DevelopPatch::Partial(_)) => "only the other adjustment fields the file carries are used",
-            Some(DevelopPatch::Full(_)) => "the rest of the file is used",
-            None => "the photo's develop settings are left as they are",
+            Some(DevelopPatch::Full(_)) | None => "the photo's develop settings are left as they are",
         };
         Some(format!("{file}: the saved develop settings can't be read ({why}); {instead}"))
     }
@@ -665,7 +660,7 @@ impl SidecarData {
         let mut bare = self.clone();
         bare.settings_error = None;
         bare.settings_dropped.clear();
-        bare.warnings.retain(|w| !is_settings_warning(w));
+        bare.warnings.retain(|w| w.code != crate::import::ImportWarningCode::SettingsUnreadable);
         bare == SidecarData::default()
     }
 
@@ -1836,7 +1831,7 @@ impl Session {
         let Some((packet, from)) = read_packet(orig, p.kind, naming) else { return Ok(None) };
         let sc = parse_sidecar(&packet, crate::crs::Target::for_photo(p)).map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let mut sc = sc.with_file_orientation(orig);
-        sc.warn_settings(&from.display().to_string());
+        sc.warnings.extend(sc.settings_warning(|| from.display().to_string()));
         let mut warnings = sc.warnings.clone();
         for warning in &mut warnings {
             warning.path = orig.to_string();
@@ -2282,25 +2277,24 @@ mod tests {
         p.develop = std::sync::Arc::new(d);
         assert!(super::merge_into(&mut p, &sc, "now"));
         assert_eq!((p.develop.light.exposure, p.develop.effects.clarity), (1.25, 40.0));
-        // reported once: a log line and one warning naming the dropped key, whatever the number of calls
-        sc.warn_settings("/shots/a.xmp");
-        sc.warn_settings("/shots/a.xmp");
-        let settings_warnings: Vec<_> = sc.warnings.iter().filter(|w| w.fields.iter().any(|f| f.starts_with("lc:settings"))).collect();
-        assert_eq!(settings_warnings.len(), 1, "{:?}", sc.warnings);
-        assert_eq!(settings_warnings[0].fields, ["lc:settings.light"]);
-        assert_eq!(settings_warnings[0].code, crate::import::ImportWarningCode::UnmappedXmp);
+        // the one typed warning names the dropped key, under its own code (not another editor's unmapped fields), and the
+        // file's name is made only when there is something to say
+        let w = sc.settings_warning(|| "/shots/a.xmp".to_string()).expect("a warning");
+        assert_eq!(w.fields, ["lc:settings.light"]);
+        assert_eq!(w.code, crate::import::ImportWarningCode::SettingsUnreadable);
+        assert_eq!((w.path.as_str(), w.photo), ("", None), "the reader that holds them fills them in");
         let line = sc.settings_problem("/shots/a.xmp").unwrap();
         assert!(line.contains("/shots/a.xmp") && line.contains("keys that could be read are used"), "{line}");
         // a block that reads whole: no error, no warning, nothing dropped
-        let mut whole = super::parse_sidecar(&good, crate::crs::Target::Rendered).unwrap();
-        whole.warn_settings("/shots/a.xmp");
+        let whole = super::parse_sidecar(&good, crate::crs::Target::Rendered).unwrap();
+        assert_eq!(whole.settings_warning(|| unreachable!("a context made for nothing")), None);
         assert!(whole.settings_error.is_none() && whole.settings_dropped.is_empty() && whole.warnings.is_empty(), "{:?}", whole.warnings);
         // JSON that is not settings at all (a number) is refused whole, and the line says the photo's settings stay
         let number = packet_with_settings(&good, |v| *v = serde_json::json!(7));
-        let mut refused = super::parse_sidecar(&number, crate::crs::Target::Rendered).unwrap();
+        let refused = super::parse_sidecar(&number, crate::crs::Target::Rendered).unwrap();
         assert_eq!(refused.settings_dropped, ["lc:settings"]);
         assert!(refused.develop.is_none());
-        refused.warn_settings("/shots/b.xmp");
+        assert_eq!(refused.settings_warning(|| "/shots/b.xmp".to_string()).unwrap().fields, ["lc:settings"]);
         assert!(refused.settings_problem("/shots/b.xmp").unwrap().contains("left as they are"));
         // text that is not JSON: the same, whole
         let garbled = good.replacen(&good[good.find("<lc:settings>").unwrap() + 13..good.find("</lc:settings>").unwrap()], "{not json", 1);
@@ -2375,6 +2369,76 @@ mod tests {
         assert!(!sc.settings_dropped.is_empty());
     }
 
+    /// `is_blank` leaves out what a sidecar says about itself, and decides on every other field by equality with the default: a
+    /// field added to [`SidecarData`] later must be placed here, as one a photo could take (nothing to do: it makes the sidecar
+    /// not blank) or as a diagnostic (reset in `is_blank` and listed in `diagnostics` below), before this compiles.
+    #[test]
+    fn every_field_of_a_sidecar_is_either_taken_or_a_diagnostic() {
+        let SidecarData {
+            rating: _,
+            flag: _,
+            label: _,
+            label_text: _,
+            title: _,
+            caption: _,
+            copyright: _,
+            copyright_marked: _,
+            usage_terms: _,
+            copyright_url: _,
+            creator: _,
+            contact: _,
+            location: _,
+            city: _,
+            state: _,
+            country: _,
+            country_code: _,
+            alt_text: _,
+            extended_description: _,
+            headline: _,
+            description_writer: _,
+            category: _,
+            supplemental_categories: _,
+            subject_code: _,
+            gps: _,
+            keywords: _,
+            regions: _,
+            regions_drawn_on: _,
+            orientation: _,
+            regions_turn: _,
+            turned_to: _,
+            captured: _,
+            develop: _,
+            vignetting_maps: _,
+            video_trim: _,
+            video_poster: _,
+            warnings: _,
+            plugin_fields: _,
+            plugin_filters: _,
+            // the diagnostics
+            settings_error: _,
+            settings_dropped: _,
+        } = SidecarData::default();
+        let diagnostics: [fn(&mut SidecarData); 3] = [
+            |sc| sc.settings_error = Some("light: invalid type".into()),
+            |sc| sc.settings_dropped = vec!["lc:settings.light".into()],
+            |sc| {
+                sc.warnings.extend(Some(crate::import::ImportWarning {
+                    path: String::new(),
+                    code: crate::import::ImportWarningCode::SettingsUnreadable,
+                    profile: None,
+                    mode: None,
+                    fields: vec!["lc:settings.light".into()],
+                    photo: None,
+                }))
+            },
+        ];
+        for (i, set) in diagnostics.iter().enumerate() {
+            let mut sc = SidecarData::default();
+            set(&mut sc);
+            assert!(sc.is_blank(), "diagnostic {i} alone leaves the sidecar blank");
+        }
+    }
+
     /// A sidecar that holds nothing but an unreadable settings block says nothing a photo could take: it is blank, as one
     /// without the block would be, whatever it says about itself (the error text, the dropped names, their warning), while
     /// any one real field makes it not blank.
@@ -2384,7 +2448,7 @@ mod tests {
         assert!(sc.is_blank());
         sc.settings_error = Some("light: invalid type".into());
         sc.settings_dropped = vec!["lc:settings".into()];
-        sc.warn_settings("/shots/a.xmp");
+        sc.warnings.extend(sc.settings_warning(|| "/shots/a.xmp".to_string()));
         assert!(!sc.warnings.is_empty(), "the diagnostics are there");
         assert!(sc.is_blank(), "and do not make the sidecar something to carry");
         assert_ne!(sc, SidecarData::default(), "(the plain equality that used to decide it said otherwise)");

@@ -1222,7 +1222,12 @@ fn a_sync_read_of_partly_unreadable_settings_says_which_key_was_dropped() {
     let r = sync_in_halves(&mut s, &dir.path("trip"), choice);
     assert_eq!(r.read, 1, "{r:?}");
     assert_eq!(r.warnings.len(), 1, "{r:?}");
-    assert!(r.warnings[0].0.ends_with("a.png") && r.warnings[0].1.contains("light"), "{:?}", r.warnings);
+    let w = &r.warnings[0];
+    assert!(w.path.ends_with("a.png"), "{w:?}");
+    assert_eq!(
+        (w.code, w.fields.as_slice(), w.photo),
+        (crate::import::ImportWarningCode::SettingsUnreadable, &["lc:settings.light".to_string()][..], Some(id.0))
+    );
     let p = s.catalog.photo(id).unwrap();
     assert_eq!(p.rating, 4, "the rest of the sidecar is read");
     assert_eq!((p.develop.effects.clarity, p.develop.light.exposure), (40.0, 1.25), "the readable key lands, the unreadable one stays as it was");
@@ -1252,9 +1257,44 @@ fn an_import_reports_unreadable_saved_settings_even_when_nothing_else_is_in_the_
     assert_eq!(warnings.len(), 2, "{r}");
     for w in &warnings {
         assert_eq!(w["fields"], json!(["lc:settings.light"]), "{w}");
-        assert_eq!(w["code"], "unmappedXmp", "{w}");
+        assert_eq!(w["code"], "settingsUnreadable", "{w}");
     }
     let read = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().develop.effects.clarity;
     assert_eq!((read("a.png"), read("b.png")), (0.0, 40.0), "the readable key of b.png landed; a.png has nothing to take");
     assert_eq!(r["sidecars"], 1, "a.png's sidecar was dropped as empty: {r}");
+}
+
+/// Synchronize Folder imports a NEW file whose sidecar has a saved-settings key it cannot read (REVIEW3-31): the import's
+/// warning reaches the run's report, typed and naming the file, and the command's result carries it as `warnings`; a run with
+/// nothing to say has no `warnings` key.
+#[test]
+fn a_sync_import_of_a_new_file_with_unreadable_saved_settings_reports_it_in_the_result() {
+    let dir = Scratch::new("sync-import-settings");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/c.png"), 3);
+    write_sidecar_with_settings(&dir.path("trip/c.png"), 4, r#"{"light": "bright", "effects": {"clarity": 40}}"#);
+    let choice = crate::sync::SyncChoice { import_new: true, ..Default::default() };
+    let r = sync_in_halves(&mut s, &dir.path("trip"), choice);
+    assert_eq!(r.imported, 1, "{r:?}");
+    assert_eq!(r.warnings.len(), 1, "{r:?}");
+    let w = &r.warnings[0];
+    assert!(w.path.ends_with("c.png"), "{w:?}");
+    assert_eq!((w.code, w.fields.as_slice()), (crate::import::ImportWarningCode::SettingsUnreadable, &["lc:settings.light".to_string()][..]));
+    let c = s.catalog.photos().find(|p| p.file_name == "c.png").unwrap();
+    assert_eq!((w.photo, c.develop.effects.clarity), (Some(c.id.0), 40.0), "the readable key landed on the photo the warning names");
+    // the command's result has them, in the import report's shape
+    write_png(&dir.path("trip/d.png"), 4);
+    write_sidecar_with_settings(&dir.path("trip/d.png"), 2, r#"{"light": "bright"}"#);
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip")})).unwrap();
+    assert_eq!(r["imported"], 1, "{r}");
+    let warnings = r["warnings"].as_array().expect("the result carries the warnings");
+    assert_eq!(warnings.len(), 1, "{r}");
+    assert_eq!(warnings[0]["code"], "settingsUnreadable", "{r}");
+    assert_eq!(warnings[0]["fields"], json!(["lc:settings.light"]), "{r}");
+    assert!(warnings[0]["path"].as_str().unwrap().ends_with("d.png"), "{r}");
+    // nothing to say: no key
+    write_png(&dir.path("trip/e.png"), 5);
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip")})).unwrap();
+    assert_eq!(r["imported"], 1, "{r}");
+    assert!(r.get("warnings").is_none(), "{r}");
 }

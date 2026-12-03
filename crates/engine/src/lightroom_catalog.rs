@@ -2073,6 +2073,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // later image with the same original must still get its own record, as when the import was one commit
     let mut created: HashSet<PhotoId> = HashSet::new();
     let mut warnings = data.warnings.clone();
+    // the typed form of the warnings about a cached packet's saved develop settings that could not be read whole
+    let mut settings_warnings: Vec<crate::import::ImportWarning> = Vec::new();
     // Records this import has just added, or promoted from Local untouched since browsing, hold
     // no edits of the library's own, even when adding or browsing read develop settings from the
     // file's XMP: the catalog's settings apply to them.
@@ -2304,9 +2306,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 crate::sidecar::sidecar_from_xmp(&d, crate::crs::Target::for_photo(&p))
             }) {
                 Ok(mut sc) => {
-                    sc.warn_settings(&format!("Lightroom catalog image {}", src.source_id));
-                    if let Some(why) = sc.settings_problem(&format!("image {} XMP", src.source_id)) {
-                        warnings.push(why);
+                    // (the cached packet's own saved settings that could not be read: the typed warning in the report's
+                    // `settingsWarnings` and the plain line among its `warnings`)
+                    if let Some(mut w) = sc.settings_warning(|| format!("Lightroom catalog image {}", src.source_id)) {
+                        w.path = format!("image {}", src.source_id);
+                        w.photo = Some(p.id.0);
+                        settings_warnings.push(w);
+                        warnings.extend(sc.settings_problem(&format!("image {} XMP", src.source_id)));
                     }
                     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
                         strip_xmp_sentinels(partial);
@@ -2869,7 +2875,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         ));
     }
     Ok(AppliedImport {
-        report: json!({"source":data.source,"sidecarsDisagree":disagree,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":albums.len(),"smartAlbums":smart_albums,"smartAsStatic":static_smart,"smartKept":smart_kept,"savedPrints":saved_prints,"stacks":stacks,"historySteps":history_imported,"snapshots":snapshots_imported,"preservedExistingEdits":preserved,"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
+        report: json!({"source":data.source,"sidecarsDisagree":disagree,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":albums.len(),"smartAlbums":smart_albums,"smartAsStatic":static_smart,"smartKept":smart_kept,"savedPrints":saved_prints,"stacks":stacks,"historySteps":history_imported,"snapshots":snapshots_imported,"preservedExistingEdits":preserved,"missing":missing,"failed":files.failed,"warnings":warnings,"settingsWarnings":settings_warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
         index: index.clone(),
     })
 }
