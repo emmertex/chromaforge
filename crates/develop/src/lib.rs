@@ -82,6 +82,8 @@ impl DevelopSettings {
         s
     }
 
+    /// The settings as JSON. Serialization of these settings cannot fail (no map keys but strings; a number that is not a
+    /// number is written as `null`), so the `Null` of a failure is not reached.
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
@@ -242,7 +244,9 @@ impl DevelopSettings {
 
     /// Stable 64-bit hash of the settings (FNV-1a over canonical JSON), for preview cache keys.
     pub fn hash64(&self) -> u64 {
-        let s = serde_json::to_string(self).unwrap_or_default();
+        // (serialization cannot fail for these settings; if it ever did, the Debug text, which differs with every setting, stands
+        // in, so no two settings share the one hash of an empty string)
+        let s = serde_json::to_string(self).unwrap_or_else(|_| format!("{self:?}"));
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in s.as_bytes() {
             h ^= *b as u64;
