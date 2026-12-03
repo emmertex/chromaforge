@@ -820,6 +820,9 @@ pub fn brush_dabs_within(s: &BrushStroke, frame: &Frame, w: usize, h: usize, max
     }
     let to_out = frame.mask_to_out(w, h);
     let ppl = frame.px_per_long(w);
+    // a size that is not a number (or overflows to infinity once scaled) lays no dab: `max` of NaN is the 0.5 px floor,
+    // and a stroke of no size is not a one-pixel stroke
+    let max = if (s.size * ppl).is_finite() { max } else { 0 };
     let r = (s.size * ppl).max(0.5);
     let hard = r * (1.0 - (s.feather / 100.0).clamp(0.0, 1.0));
     // Densify the path so dabs overlap (spacing r/4). Coverage builds up by passes, not by how
@@ -870,6 +873,8 @@ fn lrc_brush_dabs(s: &BrushStroke, frame: &Frame, w: usize, h: usize, max: usize
     use lcc_develop::brush_model;
     let to_out = frame.mask_to_out(w, h);
     let ppl = frame.px_per_long(w);
+    // (a size that is not a number lays no dab, as on the legacy path; the radius below is only a placeholder)
+    let max = if (s.size * ppl).is_finite() { max } else { 0 };
     let r0 = (s.size * ppl).max(0.5);
     let r0 = if r0.is_finite() { r0 } else { 0.5 };
     let r = r0 * brush_model::outer_ratio(s.feather);
@@ -1270,17 +1275,21 @@ fn stamp_dabs_with(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[
 /// is not bounded: 100,000 points a pixel apart at size 0.5 are about 10^12 visits and no way to cancel them.
 const MAX_STAMP_WORK: f64 = 4.0e9;
 
+/// Counted work of one dab whose radius is not a number or is beyond what a float can square: far over any budget, and
+/// finite, so that a sum of them (up to 2,000,000 dabs) cannot reach infinity.
+const MAX_DAB_WORK: f64 = 1e30;
+
 /// Every how-many-th dab to stamp so that the stroke's visits stay within `budget`: 1 (all of them) for any stroke
 /// that fits it, as every realistic stroke does. A stroke over it is thinned evenly (the dabs of a dense path overlap
-/// ever more, so its coverage barely changes). The work is counted per dab at its full disc, not clipped to the plane,
-/// so a zoomed window thins exactly as the whole frame does.
+/// ever more, so a flat stroke's coverage barely changes; a stroke with flow or density under 100 builds its opacity
+/// from the overlap, so dropping dabs lightens it). The work is counted per dab at its full disc, not clipped to the
+/// plane, so a zoomed window thins exactly as the whole frame does (a dab that misses the plane is still counted).
 fn stamp_step(bd: &BrushDabs, budget: f64) -> usize {
-    let work: f64 = (0..bd.dabs.len())
-        .map(|k| {
-            let side = 2.0 * bd.dab(k).0.max(0.0) + 2.0;
-            if side.is_finite() { side * side } else { f64::MAX / 4.0 }
-        })
-        .sum();
+    let work = (0..bd.dabs.len()).fold(0.0f64, |sum, k| {
+        let side = 2.0 * bd.dab(k).0.max(0.0) + 2.0;
+        let one = if side.is_finite() { (side * side).min(MAX_DAB_WORK) } else { MAX_DAB_WORK };
+        (sum + one).min(f64::MAX / 2.0)
+    });
     if work <= budget { 1 } else { (work / budget.max(1.0)).ceil().min(usize::MAX as f64) as usize }
 }
 
@@ -2207,6 +2216,98 @@ mod tests {
         assert_eq!(with(fits), fits, "at the default budget");
         assert!(with(fits + 1) < fits + 1, "one dab over the default budget is thinned");
         assert!(with(fits * 3) < fits * 3 / 2, "well over it is thinned hard");
+    }
+
+    /// A stroke whose size is not a number (or overflows once scaled) lays no dab, on both brush models, where it used to
+    /// become a one-pixel stroke (`NaN.max(0.5)` is 0.5); a stroke beside it, and a finite size, are as before.
+    #[test]
+    fn a_stroke_of_no_numeric_size_paints_nothing_on_either_brush_model() {
+        use lcc_develop::{BRUSH_MODEL_LRC, BrushStroke};
+        let (w, h) = (200usize, 100usize);
+        let frame = Frame::new(w, h, &lcc_develop::DevelopSettings::default(), true);
+        let stroke = |size: f64, model: u8| BrushStroke { points: vec![Point::new(0.2, 0.5), Point::new(0.8, 0.5)], size, model, ..Default::default() };
+        for model in [0u8, BRUSH_MODEL_LRC] {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX] {
+                let bd = brush_dabs(&stroke(bad, model), &frame, w, h);
+                assert!(bd.dabs.is_empty(), "model {model}: size {bad} laid {} dabs", bd.dabs.len());
+                let mut out = Plane::new(w, h);
+                stamp_dabs_with(&bd, w, h, &Plane::new(w, h), &[], &mut out);
+                assert!(out.data.iter().all(|v| v.is_finite()), "model {model}: size {bad}");
+            }
+            // a sound size lays dabs, and so does a finite negative one (the 0.5 px floor, as it always was)
+            assert!(!brush_dabs(&stroke(0.03, model), &frame, w, h).dabs.is_empty());
+            assert!(!brush_dabs(&stroke(-1.0, model), &frame, w, h).dabs.is_empty(), "model {model}: a negative size is the floor");
+            // a mask holding the bad stroke and a good one: the good one paints, the bad one does not break it
+            let f = frame.clone();
+            let img = Rgb32f::new(w, h);
+            let l = Plane::new(w, h);
+            let both = MaskShape::Brush { strokes: vec![stroke(f64::NAN, model), BrushStroke { points: vec![Point::new(0.5, 0.5)], size: 0.05, model, ..Default::default() }] };
+            let alpha = shape_alpha(&both, &f, w, h, &img, &l, 0.0, None);
+            assert!(alpha.get(100, 50) > 0.5 && alpha.data.iter().all(|v| v.is_finite()), "model {model}");
+            assert!(alpha.get(20, 50) < 0.01, "model {model}: the NaN stroke's line is not there");
+        }
+    }
+
+    /// The counted work of a dab whose radius is not a number or overflows when squared is finite, and a sum of them
+    /// (2,000,000 dabs of f64::MAX / 4 would have been infinity) stays finite: the step is a real number of dabs.
+    #[test]
+    fn the_stamping_step_is_finite_for_dabs_of_no_numeric_radius() {
+        let dab = |r: f64| BrushDabs {
+            dabs: vec![Point::new(5.0, 5.0); 100],
+            r,
+            hard: 0.0,
+            lrc: None,
+            flow: 1.0,
+            density: 1.0,
+            erase: false,
+            auto: false,
+            auto_scale: 1.0,
+            pressure: Vec::new(),
+        };
+        // (a radius that is NaN reaches no pixel: it costs nothing, is counted as none, and stamps no dab)
+        assert_eq!(stamp_step(&dab(f64::NAN), MAX_STAMP_WORK), 1);
+        let l = Plane::new(16, 16);
+        assert_eq!(stamp_dabs_budgeted(&dab(f64::NAN), 16, 16, &l, &[], &mut Plane::new(16, 16), MAX_STAMP_WORK), 0);
+        for r in [f64::INFINITY, 1e200, f64::MAX, 1e150] {
+            // (far over any budget: thinned to the ends of the stroke; never 0, which `k % step` would divide by)
+            let step = stamp_step(&dab(r), MAX_STAMP_WORK);
+            assert!(step > 1, "r {r}: step {step}");
+        }
+        // many of them: the sum is clamped, not infinite, and the step is still a number of dabs
+        let many = BrushDabs { dabs: vec![Point::new(5.0, 5.0); 50_000], ..dab(f64::INFINITY) };
+        assert!(stamp_step(&many, MAX_STAMP_WORK) > 1);
+        // a radius whose work is just a big finite number is thinned by its ratio to the budget (1e150 squares to 1e300:
+        // clamped to the per-dab ceiling)
+        assert_eq!(stamp_step(&dab(1e150), MAX_STAMP_WORK), ((MAX_DAB_WORK * 100.0) / MAX_STAMP_WORK).ceil() as usize);
+        // an ordinary stroke is untouched: step 1; and the budget's boundary is as before
+        assert_eq!(stamp_step(&dab(3.0), MAX_STAMP_WORK), 1);
+        let one = (2.0f64 * 3.0 + 2.0).powi(2) * 100.0;
+        assert_eq!(stamp_step(&dab(3.0), one), 1, "at the budget");
+        assert_eq!(stamp_step(&dab(3.0), one * 0.999), 2, "just under it");
+    }
+
+    /// `walk_dabs_within` lays at most `max` dabs (counting the first sample's) at max 0, and on either side of 1 and 2: it
+    /// never lays one more than it is asked for, whatever the segment holds.
+    #[test]
+    fn walking_a_segment_lays_no_more_dabs_than_the_budget_at_its_edges() {
+        for max in [0usize, 1, 2, 3, 50] {
+            let (mut dabs, mut emitted, mut walk, mut ts) = (Vec::new(), 0usize, DabWalk::default(), Vec::new());
+            assert!(walk_dabs_within(&mut dabs, &mut emitted, &mut walk, Point::new(0.0, 0.0), 1.0, &mut ts, max), "the first sample is taken");
+            assert_eq!(dabs.len(), max.min(1), "max {max}: the first sample's dab");
+            assert!(walk_dabs_within(&mut dabs, &mut emitted, &mut walk, Point::new(100.0, 0.0), 1.0, &mut ts, max), "a long segment is taken");
+            // a hundred more dabs fit that segment: the budget is what stops it
+            assert_eq!(dabs.len(), max.min(101), "max {max}");
+            assert_eq!(emitted, dabs.len(), "max {max}: the count is the dabs laid");
+            assert_eq!(ts.len(), dabs.len(), "max {max}: a position along the segment for each");
+        }
+        // a stroke already holding its budget takes the next sample but lays nothing; a walk that has the room left lays on
+        let (mut dabs, mut emitted, mut walk, mut ts) = (vec![Point::new(0.0, 0.0)], 1usize, DabWalk::default(), Vec::new());
+        walk.prev = Some(Point::new(0.0, 0.0));
+        walk.left = 1.0;
+        assert!(walk_dabs_within(&mut dabs, &mut emitted, &mut walk, Point::new(10.0, 0.0), 1.0, &mut ts, 1));
+        assert_eq!((dabs.len(), emitted), (1, 1), "budget 1 with one emitted: no more");
+        assert!(walk_dabs_within(&mut dabs, &mut emitted, &mut walk, Point::new(20.0, 0.0), 1.0, &mut ts, 2));
+        assert_eq!((dabs.len(), emitted), (2, 2), "budget 2 with one emitted: exactly one more");
     }
 
     /// A Lightroom-model stroke asked for `max` dabs builds no more than `max` (it laid up to a million per segment, and
