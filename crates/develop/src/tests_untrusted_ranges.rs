@@ -3,7 +3,7 @@
 
 use lcc_geom::Point;
 
-use crate::{DevelopSettings, HslCurves, LocalAdjustments, Mask};
+use crate::{BrushStroke, DevelopSettings, HslCurves, LocalAdjustments, Mask, MaskComponent, MaskShape, PointColor};
 
 fn extreme_mask() -> Mask {
     let mut m = Mask {
@@ -129,5 +129,151 @@ fn every_local_adjustment_field_is_held_to_its_range_when_far_past_it() {
         }
         // (the ends: below and above any value a slider holds, so the higher end is not below the lower one)
         assert!(ends[0] >= ends[1], "{key}: {ends:?}");
+    }
+}
+
+fn after(mut s: DevelopSettings) -> DevelopSettings {
+    s.keep_in_range(&DevelopSettings::default());
+    s
+}
+
+fn masked(f: impl FnOnce(&mut Mask)) -> DevelopSettings {
+    let mut m = Mask::default();
+    f(&mut m);
+    DevelopSettings { masks: vec![m], ..Default::default() }
+}
+
+/// A mask's Refine Edges and Feather are 0..100 (where they are used, `masks::evaluate_one`), and 0 when not a number: at,
+/// just inside and just past each end.
+#[test]
+fn a_masks_refine_and_feather_are_kept_to_0_to_100() {
+    for (given, want) in [(-0.001, 0.0), (0.0, 0.0), (0.001, 0.001), (99.999, 99.999), (100.0, 100.0), (100.001, 100.0), (1e300, 100.0), (-1e300, 0.0)] {
+        let s = after(masked(|m| (m.refine, m.feather) = (given, given)));
+        assert_eq!((s.masks[0].refine, s.masks[0].feather), (want, want), "{given}");
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let s = after(masked(|m| (m.refine, m.feather) = (bad, bad)));
+        assert_eq!((s.masks[0].refine, s.masks[0].feather), (0.0, 0.0), "{bad}");
+    }
+}
+
+fn hostile_point(v: f64) -> PointColor {
+    PointColor {
+        lum: v,
+        chroma: v,
+        hue: v,
+        hue_shift: v,
+        sat_shift: v,
+        lum_shift: v,
+        variance: v,
+        hue_uniformity: v,
+        sat_uniformity: v,
+        lum_uniformity: v,
+        range: v,
+        hue_range: v,
+        sat_range: v,
+        lum_range: v,
+    }
+}
+
+/// Every field of a Point Color sample (a mask's and the photo's own) is in the range the colour tools use it in whatever it
+/// held, and a sample in range is untouched.
+#[test]
+fn point_color_samples_are_kept_in_range_in_a_mask_and_on_the_photo() {
+    let in_range = |p: &PointColor| {
+        let unit = |v: f64| (0.0..=1.0).contains(&v);
+        let hundred = |v: f64| (0.0..=100.0).contains(&v);
+        let signed = |v: f64| (-100.0..=100.0).contains(&v);
+        unit(p.lum)
+            && unit(p.chroma)
+            && p.hue.is_finite()
+            && (-360.0..=720.0).contains(&p.hue)
+            && [p.hue_shift, p.sat_shift, p.lum_shift, p.variance].into_iter().all(signed)
+            && [p.hue_uniformity, p.sat_uniformity, p.lum_uniformity, p.range, p.hue_range, p.sat_range, p.lum_range].into_iter().all(hundred)
+    };
+    for bad in HOSTILE {
+        let s = after(DevelopSettings { point_colors: vec![hostile_point(bad)], ..masked(|m| m.point_colors = vec![hostile_point(bad)]) });
+        assert!(in_range(&s.point_colors[0]), "{bad}: the photo's sample {:?}", s.point_colors[0]);
+        assert!(in_range(&s.masks[0].point_colors[0]), "{bad}: the mask's sample {:?}", s.masks[0].point_colors[0]);
+    }
+    // a sample in range, at its limits, is kept exactly
+    let edge = PointColor {
+        lum: 1.0,
+        chroma: 0.0,
+        hue: 360.0,
+        hue_shift: -100.0,
+        sat_shift: 100.0,
+        lum_shift: -100.0,
+        variance: 100.0,
+        hue_uniformity: 100.0,
+        sat_uniformity: 0.0,
+        lum_uniformity: 100.0,
+        range: 0.0,
+        hue_range: 100.0,
+        sat_range: 0.0,
+        lum_range: 100.0,
+    };
+    assert_eq!(edge.clamped(), edge);
+    assert_eq!(PointColor::default().clamped(), PointColor::default());
+    // just past each end of a range is held to it
+    assert_eq!(PointColor { range: 100.001, ..Default::default() }.clamped().range, 100.0);
+    assert_eq!(PointColor { variance: -100.001, ..Default::default() }.clamped().variance, -100.0);
+    assert_eq!(PointColor { lum: 1.001, ..Default::default() }.clamped().lum, 1.0);
+    // a stray hue wraps (the colour it names is the same), a hue in range stays
+    assert_eq!(PointColor { hue: 1080.0 + 90.0, ..Default::default() }.clamped().hue, 90.0);
+    assert_eq!(PointColor { hue: -45.0, ..Default::default() }.clamped().hue, -45.0);
+}
+
+/// A brush stroke's Feather, Flow and Density are 0..100 (not finite: the defaults), and its size is kept to a number of long
+/// edges that covers any frame (a non-number is left for the renderer to skip), on a mask's brush and on Lens Blur's.
+#[test]
+fn brush_strokes_are_kept_in_range_in_a_mask_and_in_lens_blur() {
+    let stroke = |v: f64| BrushStroke { size: v, feather: v, flow: v, density: v, ..Default::default() };
+    let brush = |v: f64| masked(|m| m.components.push(MaskComponent { anchor: None, name: None, op: crate::MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke(v)] } }));
+    let strokes_of = |s: &DevelopSettings| match &s.masks[0].components[0].shape {
+        MaskShape::Brush { strokes } => strokes[0].clone(),
+        other => panic!("{other:?}"),
+    };
+    let d = BrushStroke::default();
+    for (given, size, percent) in [(-0.5, 0.0, 0.0), (0.0, 0.0, 0.0), (0.5, 0.5, 0.5), (2.0, 2.0, 2.0), (2.001, 2.0, 2.001), (1e300, 2.0, 100.0), (100.0, 2.0, 100.0), (100.001, 2.0, 100.0)] {
+        let st = strokes_of(&after(brush(given)));
+        assert_eq!((st.size, st.feather, st.flow, st.density), (size, percent, percent, percent), "{given}");
+        // Lens Blur's Focus and Blur brushes are held the same way
+        let mut s = DevelopSettings::default();
+        s.lens_blur.focus_strokes = vec![stroke(given)];
+        s.lens_blur.blur_strokes = vec![stroke(given)];
+        let s = after(s);
+        for st in [&s.lens_blur.focus_strokes[0], &s.lens_blur.blur_strokes[0]] {
+            assert_eq!((st.size, st.feather, st.flow, st.density), (size, percent, percent, percent), "lens blur {given}");
+        }
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let st = strokes_of(&after(brush(bad)));
+        assert_eq!((st.feather, st.flow, st.density), (d.feather, d.flow, d.density), "{bad}");
+        assert!(!st.size.is_finite() || st.size == 2.0 || st.size == 0.0, "{bad}: size {}", st.size);
+        if bad.is_nan() {
+            assert!(st.size.is_nan(), "a NaN size is left for the renderer to skip");
+        }
+    }
+}
+
+/// The photo's own curve (and the HSL curves) are as NaN-safe as a mask's: a coordinate that is not a number is 0, not NaN.
+#[test]
+fn the_photos_curves_hold_no_nan_after_the_range_check() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300] {
+        let mut s = DevelopSettings::default();
+        for ch in [&mut s.curve.master, &mut s.curve.red, &mut s.curve.green, &mut s.curve.blue] {
+            ch.extend([Point::new(bad, 0.5), Point::new(0.5, bad)]);
+        }
+        for ch in [&mut s.hsl_curves.hue, &mut s.hsl_curves.sat, &mut s.hsl_curves.lum] {
+            ch.extend([Point::new(bad, 0.5), Point::new(0.5, bad)]);
+        }
+        let s = after(s);
+        for p in [&s.curve.master, &s.curve.red, &s.curve.green, &s.curve.blue].into_iter().flatten() {
+            assert!((0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y), "{bad}: {p:?}");
+        }
+        for p in [&s.hsl_curves.hue, &s.hsl_curves.sat, &s.hsl_curves.lum].into_iter().flatten() {
+            assert!((0.0..=1.0).contains(&p.x) && (-1.0..=1.0).contains(&p.y), "{bad}: {p:?}");
+        }
     }
 }

@@ -1051,6 +1051,37 @@ impl Default for PointColor {
 }
 
 impl PointColor {
+    /// Every number held to the range the colour tools use it in (what [`DevelopSettings`]'s range check keeps for settings
+    /// that arrive as JSON): a number that is not finite is the default's. The sample's lightness is 0..1, its chroma
+    /// 0..1 (OkLCh reaches about 0.37), its hue wraps; the shifts and the variance are -100..100, the uniformities and
+    /// ranges 0..100.
+    #[must_use]
+    pub fn clamped(mut self) -> PointColor {
+        let d = PointColor::default();
+        let c = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        self.lum = c(self.lum, 0.0, 1.0, d.lum);
+        self.chroma = c(self.chroma, 0.0, 1.0, d.chroma);
+        // (a hue in range is kept as it is, 360 and negatives included: only a stray value is wrapped)
+        self.hue = if !self.hue.is_finite() {
+            d.hue
+        } else if (-360.0..=720.0).contains(&self.hue) {
+            self.hue
+        } else {
+            self.hue.rem_euclid(360.0)
+        };
+        for v in [&mut self.hue_shift, &mut self.sat_shift, &mut self.lum_shift, &mut self.variance] {
+            *v = c(*v, -100.0, 100.0, 0.0);
+        }
+        for v in [&mut self.hue_uniformity, &mut self.sat_uniformity, &mut self.lum_uniformity] {
+            *v = c(*v, 0.0, 100.0, 0.0);
+        }
+        self.range = c(self.range, 0.0, 100.0, d.range);
+        self.hue_range = c(self.hue_range, 0.0, 100.0, d.hue_range);
+        self.sat_range = c(self.sat_range, 0.0, 100.0, d.sat_range);
+        self.lum_range = c(self.lum_range, 0.0, 100.0, d.lum_range);
+        self
+    }
+
     /// True when the sample changes nothing.
     pub fn is_neutral(&self) -> bool {
         self.hue_shift == 0.0
@@ -2172,6 +2203,20 @@ fn is_legacy_brush(m: &u8) -> bool {
 }
 
 impl BrushStroke {
+    /// Feather, flow and density held to 0..100 (not finite: the default's), and a finite size to 0..2 (a radius of two
+    /// long edges covers any frame, so nothing a stroke could mean is lost). A size that is not a number is left as
+    /// it is: the renderer skips such a stroke rather than paint it at a made-up size.
+    pub fn keep_in_range(&mut self) {
+        let d = BrushStroke::default();
+        let c = |v: f64, or: f64| if v.is_finite() { v.clamp(0.0, 100.0) } else { or };
+        self.feather = c(self.feather, d.feather);
+        self.flow = c(self.flow, d.flow);
+        self.density = c(self.density, d.density);
+        if self.size.is_finite() {
+            self.size = self.size.clamp(0.0, 2.0);
+        }
+    }
+
     /// Whether the stroke follows Lightroom Classic's brush model (any model past the legacy one).
     pub fn is_lrc(&self) -> bool {
         self.model != BRUSH_MODEL_LEGACY

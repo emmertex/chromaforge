@@ -35,6 +35,13 @@ use serde_json::Value;
 /// tone curve or look table) the photo develops with that look, "As profile".
 pub const DEFAULT_LOOK: &str = "lc.color";
 
+/// A curve point held to the unit square (a coordinate that is not a number is 0): the one rule for the photo's own curve
+/// and the masks'.
+fn unit_point(p: lcc_geom::Point) -> lcc_geom::Point {
+    let unit = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    lcc_geom::Point::new(unit(p.x), unit(p.y))
+}
+
 impl DevelopSettings {
     /// Whether the camera profile's own look (its tone curve and look table) applies: with the default look ("As
     /// profile", [`DEFAULT_LOOK`]). Any other look sits on the camera profile's calibration only, so two looks are
@@ -117,16 +124,33 @@ impl DevelopSettings {
         }
         let c = &mut self.curve;
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
-            *p = lcc_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
+            *p = unit_point(*p);
+        }
+        for p in &mut self.point_colors {
+            *p = p.clamped();
+        }
+        for stroke in self.lens_blur.focus_strokes.iter_mut().chain(&mut self.lens_blur.blur_strokes) {
+            stroke.keep_in_range();
         }
         // the masks' own sliders, curves and mixers go through the same range check: nothing else holds them, and
         // `exposure: 1e30` reaches `exp2` as infinity (0 x inf is NaN: black pixels, NaN in a float export)
         for m in &mut self.masks {
             m.adjust = m.adjust.clamped();
+            // Refine Edges and Feather are 0..100 where they are used (`masks::evaluate_one`)
+            for v in [&mut m.refine, &mut m.feather] {
+                *v = if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 };
+            }
+            for p in &mut m.point_colors {
+                *p = p.clamped();
+            }
+            for comp in &mut m.components {
+                if let MaskShape::Brush { strokes } = &mut comp.shape {
+                    strokes.iter_mut().for_each(BrushStroke::keep_in_range);
+                }
+            }
             let curve = &mut m.curve;
             for p in [&mut curve.master, &mut curve.red, &mut curve.green, &mut curve.blue].into_iter().flatten() {
-                let unit = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-                *p = lcc_geom::Point::new(unit(p.x), unit(p.y));
+                *p = unit_point(*p);
             }
             let mixer = &mut m.mixer;
             for band in [
@@ -152,7 +176,8 @@ impl DevelopSettings {
         }
         let hsl = &mut self.hsl_curves;
         for p in [&mut hsl.hue, &mut hsl.sat, &mut hsl.lum].into_iter().flatten() {
-            *p = lcc_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(-1.0, 1.0));
+            let unit = |v: f64, lo: f64| if v.is_finite() { v.clamp(lo, 1.0) } else { 0.0 };
+            *p = lcc_geom::Point::new(unit(p.x, 0.0), unit(p.y, -1.0));
         }
         let g = &mut self.crop.geometry;
         g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
