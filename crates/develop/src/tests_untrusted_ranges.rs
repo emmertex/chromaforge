@@ -106,40 +106,92 @@ fn every_mask_curve_channel_and_mixer_band_is_kept_in_range_whatever_it_holds() 
     }
 }
 
-/// Every numeric field of a mask's adjustments, found by walking its JSON (a field added later is covered without a
-/// list to forget; the few the JSON leaves out while they are 0 are added by name), comes in finite and within the widest range any slider has (360, the colour hue) when it holds
-/// 1e300 or -1e300; and the two ends of a field's range are the same two numbers however far past it the value was.
+type Field = fn(&mut LocalAdjustments) -> &mut f64;
+
+macro_rules! limits {
+    ($(($f:ident, $lo:expr, $hi:expr)),* $(,)?) => {
+        &[$((stringify!($f), (|a: &mut LocalAdjustments| &mut a.$f) as Field, $lo as f64, $hi as f64)),*]
+    };
+}
+
+/// The range of every numeric field of a mask's adjustments, written out once with the number the sliders of the Mask panel
+/// have (the panel's own test ties these to its specs): the one list the exact-limit test and the coverage check read.
+const LOCAL_LIMITS: &[(&str, Field, f64, f64)] = limits![
+    (exposure, -4, 4),
+    (temp, -100, 100),
+    (tint, -100, 100),
+    (contrast, -100, 100),
+    (highlights, -100, 100),
+    (shadows, -100, 100),
+    (whites, -100, 100),
+    (blacks, -100, 100),
+    (texture, -100, 100),
+    (clarity, -100, 100),
+    (dehaze, -100, 100),
+    (saturation, -100, 100),
+    (sharpness, -100, 100),
+    (noise, -100, 100),
+    (moire, -100, 100),
+    (defringe, -100, 100),
+    (lens_blur, 0, 100),
+    (lens_blur_boost, 0, 100),
+    (hue, -180, 180),
+    (color_hue, 0, 360),
+    (color_sat, 0, 100),
+    (grade_shadows_hue, 0, 360),
+    (grade_midtones_hue, 0, 360),
+    (grade_highlights_hue, 0, 360),
+    (grade_global_hue, 0, 360),
+    (grade_shadows_sat, 0, 100),
+    (grade_midtones_sat, 0, 100),
+    (grade_highlights_sat, 0, 100),
+    (grade_global_sat, 0, 100),
+    (grade_shadows_lum, -100, 100),
+    (grade_midtones_lum, -100, 100),
+    (grade_highlights_lum, -100, 100),
+    (grade_global_lum, -100, 100),
+    (recolor, 0, 100),
+    (recolor_range, -100, 100),
+    (recolor_r, 0, 1),
+    (recolor_g, 0, 1),
+    (recolor_b, 0, 1),
+    (recolor_from_r, 0, 1),
+    (recolor_from_g, 0, 1),
+    (recolor_from_b, 0, 1),
+    (amount, 0, 200),
+];
+
+/// Every numeric field of a mask's adjustments has a row in [`LOCAL_LIMITS`] (found by walking the JSON of adjustments
+/// that hold a number in every field, so a field added later without a row fails here), and holds exactly its range:
+/// the value at either end is kept, one just past it is held to it, a huge one lands on the end, and one that is not a
+/// number is 0.
 #[test]
-fn every_local_adjustment_field_is_held_to_its_range_when_far_past_it() {
-    let base = serde_json::to_value(LocalAdjustments::default()).unwrap();
-    let mut keys: Vec<String> = base.as_object().unwrap().iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect();
-    // (written only while they are not 0)
-    let left_out = [
-        "recolor",
-        "recolor_r",
-        "recolor_g",
-        "recolor_b",
-        "recolor_range",
-        "recolor_from_r",
-        "recolor_from_g",
-        "recolor_from_b",
-        "lens_blur",
-        "lens_blur_boost",
-    ];
-    keys.extend(left_out.iter().filter(|k| base.get(**k).is_none()).map(|k| k.to_string()));
-    assert!(keys.len() >= 40, "the walk finds the numeric fields: {}", keys.len());
-    for key in keys {
-        let mut ends = Vec::new();
-        for huge in [1e300, -1e300] {
-            let mut j = base.clone();
-            j[&key] = serde_json::json!(huge);
-            let a: LocalAdjustments = serde_json::from_value(j).unwrap();
-            let got = serde_json::to_value(a.clamped()).unwrap()[&key].as_f64().unwrap_or(0.0);
-            assert!(got.is_finite() && got.abs() <= 360.0, "{key}: {huge} became {got}");
-            ends.push(got);
+fn every_local_adjustment_field_is_held_to_exactly_its_range() {
+    let mut all = LocalAdjustments::default();
+    for (_, f, ..) in LOCAL_LIMITS {
+        *f(&mut all) = 0.5;
+    }
+    let mut keys: Vec<String> = serde_json::to_value(all).unwrap().as_object().unwrap().iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect();
+    let mut rows: Vec<String> = LOCAL_LIMITS.iter().map(|r| r.0.to_string()).collect();
+    keys.sort();
+    rows.sort();
+    assert_eq!(keys, rows, "the table lists exactly the numeric fields");
+    for (name, field, lo, hi) in LOCAL_LIMITS {
+        let held = |v: f64| {
+            let mut a = LocalAdjustments::default();
+            *field(&mut a) = v;
+            *field(&mut a.clamped())
+        };
+        let just = |v: f64| v.abs().max(1.0) * 1e-9;
+        assert_eq!(held(*hi), *hi, "{name}: the top is kept");
+        assert_eq!(held(*lo), *lo, "{name}: the bottom is kept");
+        assert_eq!(held(*hi + just(*hi)), *hi, "{name}: just above the top");
+        assert_eq!(held(*lo - just(*lo)), *lo, "{name}: just below the bottom");
+        assert_eq!(held(1e300), *hi, "{name}: a huge value");
+        assert_eq!(held(-1e300), *lo, "{name}: a hugely negative value");
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(held(bad), 0.0, "{name}: {bad}");
         }
-        // (the ends: below and above any value a slider holds, so the higher end is not below the lower one)
-        assert!(ends[0] >= ends[1], "{key}: {ends:?}");
     }
 }
 
