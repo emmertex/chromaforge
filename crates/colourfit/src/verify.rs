@@ -183,10 +183,12 @@ fn render_ours(raw: &Path, export_xmp: Option<&str>, space: &str, edge: u32) -> 
     if let Some(xmp) = export_xmp {
         let photo = s.catalog.photo(id).ok_or("the imported photo is missing")?;
         let target = lcc_engine::crs::Target::for_photo(photo);
-        let sc = lcc_engine::sidecar::parse_sidecar(&as_edit(xmp), target).map_err(|e| format!("the export's settings: {e}"))?;
+        let mut sc = lcc_engine::sidecar::parse_sidecar(&as_edit(xmp), target).map_err(|e| format!("the export's settings: {e}"))?;
+        sc.warn_settings("the export's settings");
+        // (settings that could not be read at all are not "applied": the comparison is then against an unedited render)
+        applied = sc.develop.is_some();
         let op = s.sidecar_op(id, sc).map_err(|e| e.to_string())?;
         s.commit("Settings from the export", op).map_err(|e| e.to_string())?;
-        applied = true;
     }
     let p = json!({"format": "tiff", "bitDepth": 16, "colorSpace": space, "longEdge": edge, "metadata": "none"});
     let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;

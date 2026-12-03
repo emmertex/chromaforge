@@ -141,7 +141,7 @@ thread_local! {
 
 /// The settings the references read: everything but each mask's Recolor amount, target colour and
 /// Range (which act after the measurement, and whose drag must not measure again).
-fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>) -> u64 {
+fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, cap: usize) -> u64 {
     let mut m = s.clone();
     for mask in &mut m.masks {
         let a = &mut mask.adjust;
@@ -156,6 +156,7 @@ fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, m
         format!("{frame:?}"),
         [info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
         mattes_id,
+        cap,
     ))
 }
 
@@ -165,17 +166,24 @@ fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, m
 /// CPU or GPU) gets the same numbers. The last few edits' answers are kept: a Recolor amount,
 /// colour or Range drag measures nothing again (their values are keyed out). Measured on the CPU
 /// even for GPU renders (the GPU reads [`crate::Plan::recolor`] like [`crate::Plan::mask_tone`]).
-pub(crate) fn references(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>) -> Vec<(u32, Reference)> {
+pub(crate) fn references(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    frame: &Frame,
+    mattes: Option<&Mattes>,
+    cap: usize,
+) -> Vec<(u32, Reference)> {
     if measuring() {
         return Vec::new();
     }
-    let on: Vec<&Mask> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty() && is_on(&m.adjust) && m.adjust.amount != 0.0).collect();
+    let on: Vec<&Mask> = crate::masks::kept_within(&s.masks, cap).filter(|m| is_on(&m.adjust) && m.adjust.amount != 0.0).collect();
     if on.is_empty() || src.width == 0 || src.height == 0 {
         return Vec::new();
     }
     type Entry = (u64, Vec<(u32, Reference)>);
     static LAST: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    let key = key_of(src, info, s, frame, mattes);
+    let key = key_of(src, info, s, frame, mattes, cap);
     {
         let cache = LAST.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(found) = cache.iter().rev().find(|e| e.0 == key) {
@@ -229,7 +237,16 @@ fn measure_pass(
     froms: &[Option<[f32; 3]>],
     edge: usize,
 ) -> (Vec<(u32, Option<Reference>)>, Vec<u32>) {
-    let req = RenderRequest { depth: OutputDepth::F32Linear, space: OutputSpace::Srgb, quality: Quality::Full, ..RenderRequest::fit(edge, edge) };
+    // the proxy is of the frame the colours below are read against: a render showing the whole photo (the crop tool's
+    // view, `frame` uncropped) is measured uncropped, or its alphas would be paired with colours of the cropped part
+    let cropped = frame.crop != lcc_geom::CropGeometry::default();
+    let req = RenderRequest {
+        depth: OutputDepth::F32Linear,
+        space: OutputSpace::Srgb,
+        quality: Quality::Full,
+        apply_crop: cropped,
+        ..RenderRequest::fit(edge, edge)
+    };
     // a render without Recolor (the measurement runs inside the plan of a render with it on)
     let mut s0 = s.clone();
     for m in &mut s0.masks {

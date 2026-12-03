@@ -350,8 +350,12 @@ impl Bm3dGpu {
             sigma,
             pad2: 0.0,
         };
-        let groups = (self.nr * self.nr) as u32;
-        let cells = (self.t * self.t) as u32;
+        // The three kernels' workgroups, checked once and dispatched as checked (a dispatch past the device's limit is this
+        // tile's failure, not a validation error that retires the device).
+        let groups = self.nr.saturating_mul(self.nr);
+        let max = d.limits.max_compute_workgroups_per_dimension;
+        let along = |count: usize| crate::ctx::Groups::of(max, "bm3d tile", [count.div_ceil(WORKGROUP as usize), 1, 1]).map_err(Error::Runtime);
+        let (matching, collab, agg) = (along(groups)?, along(groups.saturating_mul(4))?, along(self.t.saturating_mul(self.t))?);
         let scopes = [
             d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
             d.device.push_error_scope(wgpu::ErrorFilter::Validation),
@@ -366,11 +370,11 @@ impl Bm3dGpu {
             let steps = if p.wiener { 2 } else { 1 };
             for step in 0..steps {
                 for (i, (pipe, count)) in
-                    [(&self.pipes.matching, groups), (&self.pipes.collab, groups * 4), (&self.pipes.agg, cells)].into_iter().enumerate()
+                    [(&self.pipes.matching, matching), (&self.pipes.collab, collab), (&self.pipes.agg, agg)].into_iter().enumerate()
                 {
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, w.bound.get(step * 3 + i), &[]);
-                    pass.dispatch_workgroups(count.div_ceil(WORKGROUP), 1, 1);
+                    count.dispatch(&mut pass);
                 }
             }
         }
@@ -384,7 +388,7 @@ impl Bm3dGpu {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let waited = d.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
+        let waited = crate::ctx::poll_device(&d.device, wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
         let [oom, validation, internal] = scopes;
         let errors = [pollster::block_on(internal.pop()), pollster::block_on(validation.pop()), pollster::block_on(oom.pop())];
         let [internal, validation, oom] = errors;
@@ -396,10 +400,7 @@ impl Bm3dGpu {
             mark_broken(d.card, &format!("device error: {e}"));
             return Err(Error::Runtime(format!("the GPU reported an error: {e}")));
         }
-        if let Err(e) = waited {
-            mark_broken(d.card, &format!("the GPU did not finish a tile: {e}"));
-            return Err(Error::Runtime(format!("the GPU did not finish: {e}")));
-        }
+        crate::ctx::wait_outcome(waited, "a tile", |why| mark_broken(d.card, why)).map_err(Error::Runtime)?;
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(Error::Runtime(format!("reading the result back failed: {e}"))),
@@ -537,6 +538,35 @@ mod tests {
             assert!(got.iter().flatten().all(|v| v.is_finite()));
             assert!(mean < 1e-3 && worst < 0.1, "tile {t}: the GPU is off by {worst:e} at most and {mean:e} on average");
         }
+    }
+
+    /// The wait of a tile: a timeout or another poll error fails the tile and leaves the card in service, a poll that
+    /// panics fails it and retires the card (REVIEW2-190).
+    #[test]
+    fn a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost() {
+        let Some(g) = gpu(&Params::default(), 32) else { return };
+        let planes = scene(32, 1);
+        let card = g.card();
+        crate::ctx::check_the_wait_of_a_module(
+            "bm3d",
+            || crate::nn::broken_reason_on(card).is_none(),
+            || g.filter(&planes, 32, 0.003).map(|_| ()).map_err(|e| format!("{e:?}")),
+        );
+    }
+
+    /// A tile whose dispatch the device's workgroup limit refuses fails that tile, not the card (REVIEW2-189): the counts
+    /// that are checked are the counts that are dispatched, and a limit of 0 refuses all three kernels.
+    #[test]
+    fn a_tile_over_the_workgroup_limit_fails_the_tile_not_the_card() {
+        let Some(g) = gpu(&Params::default(), 32) else { return };
+        let planes = scene(32, 1);
+        let card = g.card();
+        let why = crate::ctx::check_the_limit_of_a_module(
+            "bm3d",
+            || crate::nn::broken_reason_on(card).is_none(),
+            || g.filter(&planes, 32, 0.003).map(|_| ()).map_err(|e| format!("{e:?}")),
+        );
+        assert!(why.contains("bm3d tile") && why.contains("over the device's limit of 0"), "{why}");
     }
 
     /// `forget` must change `made` under the `free` lock: a waiting `take` holds it from reading `made` until it sleeps, so

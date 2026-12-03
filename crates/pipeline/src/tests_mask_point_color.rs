@@ -127,7 +127,7 @@ fn the_local_mixer_stays_inside_its_mask_and_neutral_changes_nothing() {
     assert_eq!(max_diff(&plain, &local, W * 3 / 5..W), 0, "outside the mask nothing changes");
     // a neutral mixer is no local stage, and isn't written
     let s = masked(left(), Vec::new());
-    assert!(crate::colorops::mask_mixer_ks(&s).is_empty());
+    assert!(crate::colorops::mask_mixer_ks(&s, usize::MAX).is_empty());
     assert!(serde_json::to_value(&s.masks[0]).unwrap().get("mixer").is_none(), "the mask's neutral mixer is left out");
     // a hostile value renders, never NaN
     let mut bad = mixed(left());

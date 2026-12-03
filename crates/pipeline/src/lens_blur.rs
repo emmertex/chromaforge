@@ -91,33 +91,33 @@ pub fn subject_depth(subject: &Plane) -> Plane {
 }
 
 /// The masks that blur what they select, or what they leave out (the Lens Blur block among a
-/// mask's local adjustments): shown, with components, the block on and some blur.
-fn blurring_masks(s: &DevelopSettings) -> impl Iterator<Item = &Mask> {
-    s.masks
-        .iter()
-        .filter(|m| m.visible && !m.components.is_empty() && !m.adjust.lens_blur_off && m.adjust.lens_blur.is_finite() && m.adjust.lens_blur > 0.0)
+/// mask's local adjustments): among the first `cap` shown masks with components ([`masks::kept_within`]: a mask past
+/// the render's mask cap is not applied, so it does not blur either), the block on and some blur.
+fn blurring_masks(s: &DevelopSettings, cap: usize) -> impl Iterator<Item = &Mask> {
+    masks::kept_within(&s.masks, cap).filter(|m| !m.adjust.lens_blur_off && m.adjust.lens_blur.is_finite() && m.adjust.lens_blur > 0.0)
 }
 
-/// Whether a mask of `s` blurs (so [`apply`] has work without the global Lens Blur).
-pub fn masks_blur(s: &DevelopSettings) -> bool {
-    blurring_masks(s).next().is_some()
+/// Whether a mask of `s` blurs (so [`apply`] has work without the global Lens Blur); `cap`: the render's mask cap
+/// ([`masks::max_masks`] of the whole output frame).
+pub fn masks_blur(s: &DevelopSettings, cap: usize) -> bool {
+    blurring_masks(s, cap).next().is_some()
 }
 
 /// Whether [`apply`] changes anything for `s`: the global Lens Blur (with its distance grid
 /// `depth`) or a mask's.
-pub fn renders(s: &DevelopSettings, depth: Option<&Depth>) -> bool {
-    (depth.is_some() && s.lens_blur.active()) || masks_blur(s)
+pub fn renders(s: &DevelopSettings, depth: Option<&Depth>, cap: usize) -> bool {
+    (depth.is_some() && s.lens_blur.active()) || masks_blur(s, cap)
 }
 
 /// What makes the blurred image (for the render caches' keys): the global blur with its distance
 /// grid, and the masks that blur.
-pub fn key(s: &DevelopSettings, depth: Option<&Depth>) -> Option<String> {
+pub fn key(s: &DevelopSettings, depth: Option<&Depth>, cap: usize) -> Option<String> {
     let lb = &s.lens_blur;
     let mut k = match depth {
         Some(d) if lb.active() => format!("{lb:?}{:?}{}x{}", d.source, d.grid.width, d.grid.height),
         _ => String::new(),
     };
-    for m in blurring_masks(s) {
+    for m in blurring_masks(s, cap) {
         // (the bokeh shape is the global one's; a mask's luminance / colour ranges select on the
         // exposed image)
         k.push_str(&format!("|{m:?}{:?}{}", lb.bokeh, s.light.exposure.to_bits()));
@@ -127,10 +127,10 @@ pub fn key(s: &DevelopSettings, depth: Option<&Depth>) -> Option<String> {
 
 /// How far (px) the blur reads around a pixel in a render of `px_per_long` px per long edge: the
 /// global blur's reach or a mask's, whichever is farther.
-pub fn reach(s: &DevelopSettings, px_per_long: f64) -> f64 {
+pub fn reach(s: &DevelopSettings, px_per_long: f64, cap: usize) -> f64 {
     let lb = &s.lens_blur;
     let global = if lb.active() { max_radius(lb, px_per_long).ceil() + 1.0 } else { 0.0 };
-    blurring_masks(s).map(|m| amount_radius(m.adjust.lens_blur, px_per_long).ceil() + 1.0).fold(global, f64::max)
+    blurring_masks(s, cap).map(|m| amount_radius(m.adjust.lens_blur, px_per_long).ceil() + 1.0).fold(global, f64::max)
 }
 
 fn max_radius(lb: &LensBlur, px_per_long: f64) -> f64 {
@@ -241,7 +241,7 @@ pub fn apply(img: &mut Rgb32f, plan: &Plan<'_>) {
     {
         blur_refined(img, &s.lens_blur, depth, &plan.frame, plan.px_per_long, mattes);
     }
-    blur_masks(img, s, &plan.frame, plan.px_per_long, mattes);
+    blur_masks(img, s, &plan.frame, plan.px_per_long, mattes, plan.mask_cap());
 }
 
 /// The global blur without Brush Refinement's auto-mask mattes ([`blur_refined`] with none).
@@ -291,13 +291,13 @@ fn refine(c: &mut Plane, lb: &LensBlur, img: &Rgb32f, frame: &Frame, mattes: Opt
 /// The blur of each mask with a Lens Blur adjustment: the mask's strength (its Amount included)
 /// is how far out of focus a pixel is; blurring the outside, how far the mask stays below its
 /// Amount.
-pub fn blur_masks(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, px_per_long: f64, mattes: Option<&Mattes>) {
+pub fn blur_masks(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, px_per_long: f64, mattes: Option<&Mattes>, cap: usize) {
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 || img.data.len() != w.saturating_mul(h) {
         return;
     }
     let ev = if s.light.exposure.is_finite() { s.light.exposure as f32 } else { 0.0 };
-    for m in blurring_masks(s) {
+    for m in blurring_masks(s, cap) {
         let a = &m.adjust;
         let rmax = amount_radius(a.lens_blur, px_per_long);
         if rmax < 0.5 {
@@ -623,13 +623,15 @@ mod tests {
         let run = |m: Mask| {
             let s = DevelopSettings { masks: vec![m], ..Default::default() };
             let mut img = img0.clone();
-            blur_masks(&mut img, &s, &frame(w, h), 100.0, None);
+            blur_masks(&mut img, &s, &frame(w, h), 100.0, None, usize::MAX);
             (img, s)
         };
         let at = |i: &Rgb32f, x: usize| i.data[16 * w + x][0];
         let (inside, s) = run(radial_mask(100.0));
         assert!(at(&inside, 16) < 5.0 && (at(&inside, 48) - 10.0).abs() < 1e-4, "{} {}", at(&inside, 16), at(&inside, 48));
-        assert!(masks_blur(&s) && renders(&s, None) && key(&s, None).is_some() && reach(&s, 100.0) >= 3.0);
+        assert!(
+            masks_blur(&s, usize::MAX) && renders(&s, None, usize::MAX) && key(&s, None, usize::MAX).is_some() && reach(&s, 100.0, usize::MAX) >= 3.0
+        );
         let mut m = radial_mask(100.0);
         m.adjust.lens_blur_outside = true;
         let (outside, _) = run(m);
@@ -642,7 +644,7 @@ mod tests {
         for m in [off, hidden, radial_mask(0.0), radial_mask(f64::NAN), radial_mask(-40.0)] {
             let (img, s) = run(m);
             assert_eq!(img.data, img0.data);
-            assert!(!masks_blur(&s) && key(&s, None).is_none() && reach(&s, 100.0) == 0.0);
+            assert!(!masks_blur(&s, usize::MAX) && key(&s, None, usize::MAX).is_none() && reach(&s, 100.0, usize::MAX) == 0.0);
         }
         let mut wild = radial_mask(1e300);
         wild.adjust.lens_blur_boost = f64::NAN;

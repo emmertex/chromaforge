@@ -387,7 +387,7 @@ fn dev() -> Result<&'static Dev, String> {
     match cached {
         Some(Ok(d)) if dev_broken_reason(d).is_none() => Ok(d),
         Some(Ok(d)) if d.card == Card::Second => dev_on(Card::Editing),
-        Some(Ok(d)) => Err(format!("stopped after a GPU failure: {}", dev_broken_reason(d).unwrap_or_default())),
+        Some(Ok(d)) => Err(crate::Unavailable::Stopped(dev_broken_reason(d).unwrap_or_default()).to_string()),
         Some(Err(e)) => Err(e),
         None => Err("no face GPU device".into()),
     }
@@ -426,7 +426,7 @@ fn dev_named(key: AdapterKey) -> Result<&'static Dev, String> {
     if let Some(existing) = map.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned() {
         let d = existing?;
         if let Some(why) = dev_broken_reason(d) {
-            return Err(format!("stopped after a GPU failure: {why}"));
+            return Err(crate::Unavailable::Stopped(why).to_string());
         }
         return Ok(d);
     }
@@ -440,7 +440,7 @@ fn dev_named(key: AdapterKey) -> Result<&'static Dev, String> {
 /// `card`'s face device, made on first use; `Err` when it can't be used (GPU switched off, no such card, it failed).
 fn dev_on(card: Card) -> Result<&'static Dev, String> {
     if let Some(why) = broken_reason_on(card) {
-        return Err(format!("stopped after a GPU failure: {why}"));
+        return Err(crate::Unavailable::Stopped(why).to_string());
     }
     if let Some(why) = crate::switched_off() {
         return Err(why);
@@ -898,7 +898,8 @@ struct Dispatch {
     pipeline: &'static wgpu::ComputePipeline,
     params: Vec<u8>,
     buffers: [wgpu::Buffer; 4],
-    groups: [u32; 3],
+    /// Checked against the device's limit when made ([`crate::ctx::Groups`]): a dispatch cannot be recorded without it.
+    groups: crate::ctx::Groups,
 }
 
 /// Workgroups for `count` items of 256 (or `count` workgroups when `per_group`): x, y and the row length the kernel
@@ -1134,7 +1135,14 @@ impl FaceGpu {
         let limit = d.limits.max_compute_workgroups_per_dimension as usize;
         let Some(sum) = flat(total.div_ceil(256), limit) else { return Ok(None) };
         let (wx, wy, wz) = if direct { (sum[0] as usize, sum[1] as usize, 1) } else { (n.div_ceil(64), m.div_ceil(64), groups * splits) };
-        if largest > self.largest_binding() || [wx, wy, wz].into_iter().any(|v| v > limit) {
+        // (counts the device's limit refuses, like a buffer it cannot bind, are not run here: the processor does the layer)
+        let max = d.limits.max_compute_workgroups_per_dimension;
+        let (Ok(main_groups), Ok(sum_groups)) =
+            (crate::ctx::Groups::of(max, "face conv", [wx, wy, wz]), crate::ctx::Groups::new(max, "face conv", [sum[0], sum[1], 1]))
+        else {
+            return Ok(None);
+        };
+        if largest > self.largest_binding() {
             return Ok(None);
         }
         let res = self.resident(job);
@@ -1169,7 +1177,7 @@ impl FaceGpu {
             pipeline: if direct { &pipes.direct } else { &pipes.tiled },
             params: params.clone(),
             buffers: [input.clone(), res.weights.clone(), res.bias.clone(), out.clone()],
-            groups: [wx as u32, wy as u32, wz as u32],
+            groups: main_groups,
         };
         if splits == 1 {
             return Ok(Some(vec![main(output)]));
@@ -1183,7 +1191,7 @@ impl FaceGpu {
                 pipeline: &pipes.reduce,
                 params,
                 buffers: [partials_clone, res.weights.clone(), res.bias.clone(), output.clone()],
-                groups: [sum[0], sum[1], 1],
+                groups: sum_groups,
             },
         ]))
     }
@@ -1229,8 +1237,7 @@ impl FaceGpu {
         for (x, bind) in list.iter().zip(&binds) {
             pass.set_pipeline(x.pipeline);
             pass.set_bind_group(0, bind, &[]);
-            let [gx, gy, gz] = x.groups;
-            pass.dispatch_workgroups(gx, gy, gz);
+            x.groups.dispatch(&mut pass);
         }
         Ok(())
     }
@@ -1251,7 +1258,7 @@ impl FaceGpu {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let waited = d.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(TIMEOUT) });
+        let waited = crate::ctx::poll_device(&d.device, wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(TIMEOUT) });
         let [oom, validation] = scopes;
         let (validation, oom) = (pollster::block_on(validation.pop()), pollster::block_on(oom.pop()));
         if let Some(e) = oom {
@@ -1263,10 +1270,9 @@ impl FaceGpu {
             mark_dev_broken(d, &format!("device error: {e}"));
             return Err(format!("the GPU reported an error: {e}"));
         }
-        if let Err(e) = waited {
+        if let Err(why) = crate::ctx::wait_outcome(waited, "a face model", |why| mark_dev_broken(d, why)) {
             self.pool.lock().unwrap_or_else(PoisonError::into_inner).clear();
-            mark_dev_broken(d, &format!("the GPU did not finish a face model: {e}"));
-            return Err(format!("the GPU did not finish: {e}"));
+            return Err(why);
         }
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(())) => {}
@@ -1359,7 +1365,8 @@ impl FaceGpu {
         out: &wgpu::Buffer,
     ) -> Result<Option<Dispatch>, String> {
         let d = self.dev;
-        let limit = d.limits.max_compute_workgroups_per_dimension as usize;
+        let max = d.limits.max_compute_workgroups_per_dimension;
+        let limit = max as usize;
         let u = u32_of;
         let total_elems = batch.checked_mul(out_len_one).ok_or("a layer too large")?;
         if total_elems == 0 {
@@ -1374,7 +1381,7 @@ impl FaceGpu {
                 pipeline,
                 params: params24(&all),
                 buffers: [args[0].clone(), args[1].clone(), args[2].clone(), out.clone()],
-                groups: [groups[0], groups[1], 1],
+                groups: crate::ctx::Groups::new(max, "face op", [groups[0], groups[1], 1]).ok()?,
             })
         };
         let per_group = |pipeline: &'static wgpu::ComputePipeline, rest: &[u32]| -> Option<Dispatch> {
@@ -1385,7 +1392,7 @@ impl FaceGpu {
                 pipeline,
                 params: params24(&all),
                 buffers: [args[0].clone(), args[1].clone(), args[2].clone(), out.clone()],
-                groups: [groups[0], groups[1], 1],
+                groups: crate::ctx::Groups::new(max, "face op", [groups[0], groups[1], 1]).ok()?,
             })
         };
         let four = |v: &[usize; 4]| -> Result<[u32; 4], String> { Ok([u(v[0])?, u(v[1])?, u(v[2])?, u(v[3])?]) };
@@ -1939,6 +1946,83 @@ mod tests {
             assert!(worst < tol, "case {layer} ({}): off by {worst}", gpu.precision());
         }
         assert!(gpu.resident_bytes() > 0, "the weights stay on the device");
+    }
+
+    /// The wait of a face-model job: a timeout or another poll error fails the job and leaves the device in service, a
+    /// poll that panics fails it and retires the device (REVIEW2-190).
+    #[test]
+    fn a_job_whose_wait_failed_retires_the_device_only_when_it_is_lost() {
+        let Some(gpu) = gpu() else { return };
+        let (cin, cout, h, w) = (3usize, 8usize, 9usize, 9usize);
+        let weights: Vec<f32> = (0..cout * cin * 9).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.03).collect();
+        let input: Vec<f32> = (0..cin * h * w).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07).collect();
+        let job = ConvJob {
+            layer: 90,
+            cin,
+            h,
+            w,
+            cout,
+            groups: 1,
+            kh: 3,
+            kw: 3,
+            sh: 1,
+            sw: 1,
+            pt: 1,
+            pl: 1,
+            oh: h,
+            ow: w,
+            weights: &weights,
+            bias: None,
+            input: &input,
+        };
+        crate::ctx::check_the_wait_of_a_module(
+            "faces",
+            || dev_broken_reason(gpu.dev).is_none(),
+            || match gpu.run(&job) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err("not run".into()),
+                Err(e) => Err(e),
+            },
+        );
+    }
+
+    /// A layer whose counts the device's workgroup limit refuses is not run on the card, which stays in service
+    /// (REVIEW2-189): the job is declined (`None`: the processor does the layer), as a buffer too big to bind is.
+    #[test]
+    fn a_layer_over_the_workgroup_limit_is_declined_not_run_and_the_device_stays() {
+        let Some(gpu) = gpu() else { return };
+        let (cin, cout, h, w) = (3usize, 8usize, 9usize, 9usize);
+        let weights: Vec<f32> = (0..cout * cin * 9).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.03).collect();
+        let input: Vec<f32> = (0..cin * h * w).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07).collect();
+        let job = ConvJob {
+            layer: 91,
+            cin,
+            h,
+            w,
+            cout,
+            groups: 1,
+            kh: 3,
+            kw: 3,
+            sh: 1,
+            sw: 1,
+            pt: 1,
+            pl: 1,
+            oh: h,
+            ow: w,
+            weights: &weights,
+            bias: None,
+            input: &input,
+        };
+        let why = crate::ctx::check_the_limit_of_a_module(
+            "faces",
+            || dev_broken_reason(gpu.dev).is_none(),
+            || match gpu.run(&job) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err("declined".into()),
+                Err(e) => Err(e),
+            },
+        );
+        assert_eq!(why, "declined", "the layer is left to the processor, not failed");
     }
 
     #[test]

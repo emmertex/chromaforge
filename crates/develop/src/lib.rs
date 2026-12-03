@@ -35,6 +35,32 @@ use serde_json::Value;
 /// tone curve or look table) the photo develops with that look, "As profile".
 pub const DEFAULT_LOOK: &str = "lc.color";
 
+/// `v` held to `lo..=hi`, or `or` when it is not a number (NaN or infinite): the one "finite, then clamp, else the
+/// fallback" rule every range check of settings that arrive as JSON uses, each passing the fallback that is its own
+/// (0, the struct's default). `lo` and `hi` are the caller's constants (`lo <= hi`).
+pub(crate) fn clamp_finite(v: f64, lo: f64, hi: f64, or: f64) -> f64 {
+    if v.is_finite() { v.clamp(lo, hi) } else { or }
+}
+
+/// A curve point held to the unit square (a coordinate that is not a number is 0): the one rule for the photo's own curve
+/// and the masks'.
+fn unit_point(p: lcc_geom::Point) -> lcc_geom::Point {
+    let unit = |v: f64| clamp_finite(v, 0.0, 1.0, 0.0);
+    lcc_geom::Point::new(unit(p.x), unit(p.y))
+}
+
+/// What [`DevelopSettings::from_untrusted_json_keeping_readable`] read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadableSettings {
+    /// Every readable key over the defaults (a dropped key is at its default here: for a photo that has no settings yet).
+    pub settings: DevelopSettings,
+    /// The JSON of the keys that read (the whole document when none was dropped): merge it over a photo's own
+    /// settings ([`DevelopSettings::merged`]) to change only what could be read.
+    pub kept: Value,
+    /// The top-level keys that could not be read, each with what serde said (in the document's key order).
+    pub dropped: Vec<(String, String)>,
+}
+
 impl DevelopSettings {
     /// Whether the camera profile's own look (its tone curve and look table) applies: with the default look ("As
     /// profile", [`DEFAULT_LOOK`]). Any other look sits on the camera profile's calibration only, so two looks are
@@ -56,6 +82,8 @@ impl DevelopSettings {
         s
     }
 
+    /// The settings as JSON. Serialization of these settings cannot fail (no map keys but strings; a number that is not a
+    /// number is written as `null`), so the `Null` of a failure is not reached.
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
@@ -70,6 +98,39 @@ impl DevelopSettings {
         let mut s = DevelopSettings::from_json(v)?;
         s.keep_in_range(&DevelopSettings::default());
         Ok(s)
+    }
+
+    /// [`Self::from_untrusted_json`] that does not lose the whole document to one key it cannot read (a field of the
+    /// wrong type, an enum value a newer build wrote): when the document as a whole does not read, each top-level key is
+    /// tried on its own over the defaults, the keys that read are kept and the ones that do not are dropped, named with
+    /// what serde said about each. A document that is not an object does not read at all (an error, as before), and a
+    /// key no settings field is named is not an error (serde ignores it, as it always did).
+    pub fn from_untrusted_json_keeping_readable(v: &Value) -> Result<ReadableSettings, serde_json::Error> {
+        match DevelopSettings::from_untrusted_json(v) {
+            Ok(settings) => Ok(ReadableSettings { settings, kept: v.clone(), dropped: Vec::new() }),
+            Err(whole) => {
+                let Some(object) = v.as_object() else { return Err(whole) };
+                let base = DevelopSettings::default().to_json();
+                let mut kept = serde_json::Map::new();
+                let mut dropped = Vec::new();
+                for (key, value) in object {
+                    let mut trial = base.clone();
+                    if let Some(o) = trial.as_object_mut() {
+                        o.insert(key.clone(), value.clone());
+                    }
+                    match DevelopSettings::from_json(&trial) {
+                        Ok(_) => {
+                            kept.insert(key.clone(), value.clone());
+                        }
+                        Err(e) => dropped.push((key.clone(), e.to_string())),
+                    }
+                }
+                let kept = Value::Object(kept);
+                // (each key read on its own; read together they could still not, in which case the whole error stands)
+                let settings = DevelopSettings::default().merged(&kept).map_err(|_| whole)?;
+                Ok(ReadableSettings { settings, kept, dropped })
+            }
+        }
     }
 
     /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that
@@ -117,7 +178,47 @@ impl DevelopSettings {
         }
         let c = &mut self.curve;
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
-            *p = lcc_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
+            *p = unit_point(*p);
+        }
+        for p in &mut self.point_colors {
+            *p = p.clamped();
+        }
+        for stroke in self.lens_blur.focus_strokes.iter_mut().chain(&mut self.lens_blur.blur_strokes) {
+            stroke.keep_in_range();
+        }
+        // the masks' own sliders, curves and mixers go through the same range check: nothing else holds them, and
+        // `exposure: 1e30` reaches `exp2` as infinity (0 x inf is NaN: black pixels, NaN in a float export)
+        for m in &mut self.masks {
+            m.adjust = m.adjust.clamped();
+            // Refine Edges and Feather are 0..100 where they are used (`masks::evaluate_one`)
+            for v in [&mut m.refine, &mut m.feather] {
+                *v = clamp_finite(*v, 0.0, 100.0, 0.0);
+            }
+            for p in &mut m.point_colors {
+                *p = p.clamped();
+            }
+            for comp in &mut m.components {
+                comp.shape.keep_in_range();
+            }
+            let curve = &mut m.curve;
+            for p in [&mut curve.master, &mut curve.red, &mut curve.green, &mut curve.blue].into_iter().flatten() {
+                *p = unit_point(*p);
+            }
+            let mixer = &mut m.mixer;
+            for band in [
+                &mut mixer.red,
+                &mut mixer.orange,
+                &mut mixer.yellow,
+                &mut mixer.green,
+                &mut mixer.aqua,
+                &mut mixer.blue,
+                &mut mixer.purple,
+                &mut mixer.magenta,
+            ] {
+                for v in [&mut band.hue, &mut band.sat, &mut band.lum] {
+                    *v = clamp_finite(*v, -100.0, 100.0, 0.0);
+                }
+            }
         }
         self.tone_eq = self.tone_eq.sanitized();
         for ch in Levels::CHANNELS {
@@ -127,7 +228,8 @@ impl DevelopSettings {
         }
         let hsl = &mut self.hsl_curves;
         for p in [&mut hsl.hue, &mut hsl.sat, &mut hsl.lum].into_iter().flatten() {
-            *p = lcc_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(-1.0, 1.0));
+            let unit = |v: f64, lo: f64| clamp_finite(v, lo, 1.0, 0.0);
+            *p = lcc_geom::Point::new(unit(p.x, 0.0), unit(p.y, -1.0));
         }
         let g = &mut self.crop.geometry;
         g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
@@ -142,7 +244,9 @@ impl DevelopSettings {
 
     /// Stable 64-bit hash of the settings (FNV-1a over canonical JSON), for preview cache keys.
     pub fn hash64(&self) -> u64 {
-        let s = serde_json::to_string(self).unwrap_or_default();
+        // (serialization cannot fail for these settings; if it ever did, the Debug text, which differs with every setting, stands
+        // in, so no two settings share the one hash of an empty string)
+        let s = serde_json::to_string(self).unwrap_or_else(|_| format!("{self:?}"));
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in s.as_bytes() {
             h ^= *b as u64;
@@ -199,6 +303,7 @@ impl DevelopSettings {
             || off("levels")
             || off("toneEq")
             || off("detail")
+            || (off("hsl") && !self.hsl_curves.is_neutral())
             || (off("lensBlur") && self.lens_blur.enabled)
             || (off(PLUGIN_FILTERS_SECTION) && !self.plugin_filters.is_empty()))
         {
@@ -238,6 +343,10 @@ impl DevelopSettings {
         }
         if off("detail") {
             d.reset_section(Section::Detail);
+        }
+        // (the HSL Curves have an eye of their own in the editor; they are not controls, so no section resets them)
+        if off("hsl") {
+            d.hsl_curves = HslCurves::default();
         }
         if off(PLUGIN_FILTERS_SECTION) {
             d.plugin_filters.clear();
@@ -331,6 +440,8 @@ mod tests_process;
 mod tests_skin;
 #[cfg(test)]
 mod tests_tone_eq;
+#[cfg(test)]
+mod tests_untrusted_ranges;
 
 #[cfg(test)]
 mod tests {

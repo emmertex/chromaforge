@@ -97,7 +97,7 @@ pub(crate) fn dev() -> Result<&'static Dev, String> {
 /// `card`'s denoise device, made on first use; `Err` when it can't be used (GPU switched off, no such card, it failed).
 pub(crate) fn dev_on(card: Card) -> Result<&'static Dev, String> {
     if let Some(why) = broken_reason_on(card) {
-        return Err(format!("stopped after a GPU failure: {why}"));
+        return Err(crate::Unavailable::Stopped(why).to_string());
     }
     if let Some(why) = crate::switched_off() {
         return Err(why);
@@ -1062,6 +1062,13 @@ impl NetRunner {
             let Some(pipe) = pipe else { return Err(Error::Runtime("a kernel is missing".into())) };
             calls.push((pipe, groups, bg));
         }
+        // (a dispatch past the device's limit is this tile's failure, not a validation error that retires the device)
+        let max = d.limits.max_compute_workgroups_per_dimension;
+        let calls = calls
+            .into_iter()
+            .map(|(pipe, groups, bg)| Ok((pipe, crate::ctx::Groups::new(max, "denoise tile", *groups)?, bg)))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(Error::Runtime)?;
         let scopes = [
             d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
             d.device.push_error_scope(wgpu::ErrorFilter::Validation),
@@ -1074,7 +1081,7 @@ impl NetRunner {
             for (pipe, groups, bg) in calls {
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                groups.dispatch(&mut pass);
             }
         }
         let bytes = (self.shared.layout.out_floats * 4) as u64;
@@ -1086,7 +1093,7 @@ impl NetRunner {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let waited = d.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
+        let waited = crate::ctx::poll_device(&d.device, wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
         let [oom, validation, internal] = scopes;
         let errors = [pollster::block_on(internal.pop()), pollster::block_on(validation.pop()), pollster::block_on(oom.pop())];
         let [internal, validation, oom] = errors;
@@ -1098,10 +1105,7 @@ impl NetRunner {
             mark_broken(d.card, &format!("device error: {e}"));
             return Err(Error::Runtime(format!("the GPU reported an error: {e}")));
         }
-        if let Err(e) = waited {
-            mark_broken(d.card, &format!("the GPU did not finish a tile: {e}"));
-            return Err(Error::Runtime(format!("the GPU did not finish: {e}")));
-        }
+        crate::ctx::wait_outcome(waited, "a tile", |why| mark_broken(d.card, why)).map_err(Error::Runtime)?;
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(Error::Runtime(format!("reading the result back failed: {e}"))),
@@ -1250,6 +1254,36 @@ mod tests {
         let Some(g) = gpu(&n, 6) else { return };
         let x: Vec<f32> = (1..=144).map(|i| i as f32).collect();
         assert_eq!(g.run(&x).unwrap(), reference::run(&n, 6, &x).unwrap());
+    }
+
+    /// The wait of a tile: a timeout or another poll error fails the tile and leaves the card in service, a poll that
+    /// panics fails it and retires the card (REVIEW2-190).
+    #[test]
+    fn a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost() {
+        let n = net(6, 4, 1, 9);
+        let Some(g) = gpu(&n, 6) else { return };
+        let x = picture(4 * 36, 9);
+        let card = g.card();
+        crate::ctx::check_the_wait_of_a_module(
+            "denoise",
+            || broken_reason_on(card).is_none(),
+            || g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}")),
+        );
+    }
+
+    /// A tile whose dispatch the device's workgroup limit refuses fails that tile, not the card (REVIEW2-189).
+    #[test]
+    fn a_tile_over_the_workgroup_limit_fails_the_tile_not_the_card() {
+        let n = net(6, 4, 1, 9);
+        let Some(g) = gpu(&n, 6) else { return };
+        let x = picture(4 * 36, 9);
+        let card = g.card();
+        let why = crate::ctx::check_the_limit_of_a_module(
+            "denoise",
+            || broken_reason_on(card).is_none(),
+            || g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}")),
+        );
+        assert!(why.contains("denoise tile") && why.contains("over the device's limit of 0"), "{why}");
     }
 
     #[test]

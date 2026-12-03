@@ -148,14 +148,14 @@ pub fn point_ks(points: &[PointColor]) -> Vec<PointK> {
     points.iter().take(lcc_develop::MAX_POINT_COLORS).filter(|p| !p.is_neutral()).map(PointK::new).collect()
 }
 
-/// The masks' local Point Color samples, one list per mask the per-pixel stage evaluates (visible,
-/// with components: the order of [`crate::masks::evaluate`]); empty when no mask has any, and in a
-/// black-and-white rendition (Point Color does nothing there, as globally).
-pub fn mask_point_ks(s: &DevelopSettings) -> Vec<Vec<PointK>> {
+/// The masks' local Point Color samples, one list per mask the per-pixel stage evaluates (the first `cap` visible
+/// masks with components: [`crate::masks::kept_within`], the order of [`crate::masks::evaluate_capped`]); empty when
+/// no mask has any, and in a black-and-white rendition (Point Color does nothing there, as globally).
+pub fn mask_point_ks(s: &DevelopSettings, cap: usize) -> Vec<Vec<PointK>> {
     if crate::is_bw(s) {
         return Vec::new();
     }
-    let v: Vec<Vec<PointK>> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).map(|m| point_ks(&m.point_colors)).collect();
+    let v: Vec<Vec<PointK>> = crate::masks::kept_within(&s.masks, cap).map(|m| point_ks(&m.point_colors)).collect();
     if v.iter().all(Vec::is_empty) { Vec::new() } else { v }
 }
 
@@ -276,14 +276,14 @@ pub fn mixer_apply(hue: &[f32; 8], sat: &[f32; 8], lum: &[f32; 8], lch: [f32; 3]
     [l, c, h]
 }
 
-/// The masks' local Color Mixers, one per mask the per-pixel stage evaluates (`None`: neutral);
-/// empty when no mask has one, and in a black-and-white rendition (as the global mixer).
-pub fn mask_mixer_ks(s: &DevelopSettings) -> Vec<Option<MixerK>> {
+/// The masks' local Color Mixers, one per mask the per-pixel stage evaluates (`None`: neutral; the first `cap`
+/// visible masks with components, as [`mask_point_ks`]); empty when no mask has one, and in a black-and-white
+/// rendition (as the global mixer).
+pub fn mask_mixer_ks(s: &DevelopSettings, cap: usize) -> Vec<Option<MixerK>> {
     if crate::is_bw(s) {
         return Vec::new();
     }
-    let v: Vec<Option<MixerK>> =
-        s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).map(|m| (!m.mixer.is_neutral()).then(|| MixerK::new(&m.mixer))).collect();
+    let v: Vec<Option<MixerK>> = crate::masks::kept_within(&s.masks, cap).map(|m| (!m.mixer.is_neutral()).then(|| MixerK::new(&m.mixer))).collect();
     if v.iter().all(Option::is_none) { Vec::new() } else { v }
 }
 

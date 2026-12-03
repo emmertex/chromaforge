@@ -127,6 +127,13 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     lcc_gpu::reset_failures();
     ok("after dropped work");
 
+    // the device raised an error outside the render's scopes meanwhile (the uncaptured-error handler on another thread):
+    // the render itself saw nothing wrong, but its picture is not trusted and is redone on the CPU
+    lcc_gpu::inject_fault(Fault::DeviceError);
+    let why = failed("an uncaptured device error");
+    assert!(why.contains("device failure during the render"), "{why}");
+    ok("after an uncaptured device error");
+
     // a black photo is still rendered (on the CPU, to be sure)
     let black = Arc::new(lcc_raster::Rgb32f::from_fn(256, 256, |_, _| [0.0; 3]));
     let s0 = DevelopSettings::default();

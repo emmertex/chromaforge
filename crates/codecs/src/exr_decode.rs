@@ -12,7 +12,7 @@ use exr::meta::attribute::{Chromaticities, SampleType};
 use exr::prelude::traits::*;
 use lcc_raster::{Plane, Rgb32f};
 
-use crate::convert::check_size;
+use crate::convert::check_budget;
 use crate::{DecodeOptions, Decoded, Error, Format, NamedSpace, Result, SourceSpace, SpaceOrigin, Trc};
 
 const F: Format = Format::Exr;
@@ -30,6 +30,9 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     Ok((w, h, sample_bits(&meta)))
 }
 
+/// Bytes a pixel the EXR reader's buffer holds (R, G, B and A as `f32`), counted against [`DecodeOptions::max_bytes`].
+const EXR_READ_BYTES_PER_PIXEL: u64 = 16;
+
 /// Decode a flat RGB(A) EXR: the first valid layer's largest resolution level, its samples
 /// linear. The `exr` crate reads the header again before the pixels, so a hostile size is
 /// refused before the storage is made.
@@ -37,7 +40,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let meta = MetaData::read_from_buffered(&mut Cursor::new(bytes), true).map_err(malformed)?;
     let hdr = meta.headers.first().ok_or_else(|| malformed("the file has no layer"))?;
     let (w, h) = dims(hdr.layer_size.0, hdr.layer_size.1)?;
-    check_size(F, u64::from(w), u64::from(h), opts)?;
+    // (the reader's own buffer: four f32 samples a pixel, allocated whole from the header's size, before the copies below)
+    check_budget(F, u64::from(w), u64::from(h), EXR_READ_BYTES_PER_PIXEL, opts)?;
     let bits = sample_bits(&meta);
     let has_alpha = hdr.channels.list.iter().any(|c| c.name.to_string().eq_ignore_ascii_case("a"));
     let space = space_of(hdr.shared_attributes.chromaticities);
@@ -179,5 +183,22 @@ mod tests {
         let over = DecodeOptions { max_pixels: 4, ..Default::default() };
         assert!(decode(&good, &over).is_err(), "over budget");
         let _ = header(&good);
+    }
+
+    /// The reader's buffer (four f32 a pixel, made whole from the header's size) is counted against `max_bytes` as a TIFF's
+    /// is: a 3 x 3 file is read at exactly 9 x 16 bytes, refused one byte under.
+    #[test]
+    fn the_readers_buffer_is_held_to_max_bytes() {
+        let px: Vec<[f32; 3]> = vec![[0.1, 0.2, 0.3]; 9];
+        let options = crate::ExrOptions { half: false, primaries: lcc_color::REC2020 };
+        let bytes = crate::encode_exr(3, 3, 3, bytemuck::cast_slice(&px), &options).unwrap();
+        let exactly = 9 * EXR_READ_BYTES_PER_PIXEL;
+        assert_eq!(EXR_READ_BYTES_PER_PIXEL, 16, "four f32 samples");
+        assert!(decode(&bytes, &DecodeOptions { max_bytes: exactly, ..Default::default() }).is_ok(), "at the budget");
+        assert!(decode(&bytes, &DecodeOptions { max_bytes: exactly + 1, ..Default::default() }).is_ok(), "above it");
+        assert!(
+            matches!(decode(&bytes, &DecodeOptions { max_bytes: exactly - 1, ..Default::default() }), Err(Error::TooLarge(3, 3))),
+            "one byte under"
+        );
     }
 }
