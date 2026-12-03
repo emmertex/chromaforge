@@ -245,8 +245,13 @@ impl<'a> Cx<'a> {
 
     /// Record kernel `name` (see [`Gpu::run`]).
     pub fn run(&mut self, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
+        self.run_with(name, p, bufs, groups, true);
+    }
+
+    /// [`Cx::run`], the check of `groups` against the device's limit optional (the injected validation fault only).
+    fn run_with(&mut self, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3], check: bool) {
         let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
-        self.gpu.run(enc, name, p, bufs, groups);
+        self.gpu.run_with(enc, name, p, bufs, groups, check);
         // every kernel runs 256 invocations per workgroup
         self.pending += groups.iter().map(|g| *g as u64).product::<u64>() * 256;
         if self.pending >= FLUSH_INVOCATIONS {
@@ -939,7 +944,9 @@ pub fn render(
     let out = cx.zeroed(n + HIST_WORDS + if deep { 3 * n } else { 0 });
     if fault == Some(crate::Fault::Validation) {
         // a dispatch the device rejects (too many workgroups)
-        cx.run("box_h", &[0; 5], &[Some(&aux), Some(&out)], [gpu.device.limits().max_compute_workgroups_per_dimension + 1, 1, 1]);
+        // (`+ 1` in u64: an adapter that reports 2^32 - 1 as its limit overflowed the u32 sum, so the fault never fired)
+        let over = u32::try_from(u64::from(gpu.device.limits().max_compute_workgroups_per_dimension) + 1).unwrap_or(u32::MAX);
+        cx.run_with("box_h", &[0; 5], &[Some(&aux), Some(&out)], [over, 1, 1], false);
     }
     // in bands of rows: each dispatch (and submission) stays short on a slow GPU
     let mut rows = (BAND_PIXELS / w.max(1) / 16 * 16).max(16); // whole workgroups: bands never overlap

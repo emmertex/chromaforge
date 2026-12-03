@@ -513,6 +513,8 @@ pub struct Gpu {
     staging: Staging,
     /// Largest storage buffer the device accepts (bytes).
     pub max_buffer: u64,
+    /// Most workgroups a dispatch may name along one axis (65,535 on Metal, DX12 and Mesa): [`Gpu::run`] refuses more.
+    max_groups: u32,
     /// Which device this is: each one created in the process gets the next number, so buffers and
     /// cached stages of a device that was replaced are told apart.
     pub generation: u64,
@@ -790,6 +792,7 @@ impl Gpu {
             free: Default::default(),
             staging: Staging::default(),
             max_buffer,
+            max_groups: limits.max_compute_workgroups_per_dimension,
             generation,
             vram,
             lost,
@@ -1069,8 +1072,20 @@ impl Gpu {
 
     /// Record kernel `name` with parameters `p` over buffers `bufs` (None = unused binding).
     pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
+        self.run_with(enc, name, p, bufs, groups, true);
+    }
+
+    /// [`Gpu::run`] with the check of `groups` against the device's limit optional: the injected validation fault
+    /// dispatches past it on purpose (`check: false`) to give the device a command it rejects.
+    pub(crate) fn run_with(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3], check: bool) {
         if failed() {
             return; // the render is redone on the CPU: don't spend the GPU on it
+        }
+        // A dispatch over the device's limit is a validation error, which a render takes for a failed device (and
+        // retires it): an image of a million pixels on one side is a Limit for this render, as an oversized buffer is.
+        if check && let Some(&over) = groups.iter().find(|&&g| g > self.max_groups) {
+            fail(FailKind::Limit, format!("{name}: {over} workgroups along one axis is over the device's limit of {}", self.max_groups));
+            return;
         }
         let Some(k) = self.kernels.get(name) else {
             // a kernel name typo: fail this render over to the CPU instead of crashing
@@ -1827,6 +1842,27 @@ mod tests {
         super::SIMULATED_LOST_POLL.with(|c| c.set(false));
         let r = r.expect("read_texture did not panic");
         assert!(r.as_ref().is_err_and(|e| e.contains("lost")), "{r:?}");
+    }
+
+    /// A dispatch over the device's workgroup limit is refused as a Limit for this render (the CPU redoes it), not
+    /// recorded for the device to reject: that validation error read as a failed device, and retired the GPU for the session.
+    #[test]
+    fn a_dispatch_over_the_device_limit_fails_the_render_not_the_device() {
+        let Some(g) = crate::device() else { return };
+        let (a, out) = (g.upload(&[0u32; 64]), g.upload(&[0u32; 64]));
+        let max = g.device.limits().max_compute_workgroups_per_dimension;
+        let _ = super::take_failure();
+        let mut enc = g.encoder();
+        g.run(&mut enc, "box_h", &[0; 5], &[Some(&a), Some(&out)], [max, 1, 1]);
+        assert!(super::take_failure().is_none(), "exactly the limit is a dispatch");
+        for groups in [[max + 1, 1, 1], [1, max + 1, 1], [1, 1, max + 1], [u32::MAX, 1, 1]] {
+            g.run(&mut enc, "box_h", &[0; 5], &[Some(&a), Some(&out)], groups);
+            let f = super::take_failure().unwrap_or_else(|| panic!("{groups:?} was recorded"));
+            assert_eq!(f.kind, super::FailKind::Limit, "{groups:?}: {}", f.reason);
+        }
+        assert!(crate::available(), "the device is still in use: {:?}", crate::unavailable_reason());
+        // (dropped unsubmitted: the test asks only what is recorded)
+        drop(enc);
     }
 
     #[test]
