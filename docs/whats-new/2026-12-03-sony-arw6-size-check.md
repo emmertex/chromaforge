@@ -1,0 +1,3 @@
+### A damaged Sony ARW can no longer claim a gigantic picture from a tiny file
+
+- A compressed Sony ARW (the newer "ARW 6" coding) whose tile table named about a billion samples but held a few kilobytes used to make Chromaforge try to build several gigabytes of planes. The picture size is now capped at 200 million samples and each tile must hold a plausible amount of data for the size it claims; a file that does not is refused.
