@@ -2818,7 +2818,13 @@ mod tests {
             let mut stroke = BrushStroke::default();
             f(&mut stroke);
             let mask = Mask {
-                components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                components: vec![MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
                 ..Default::default()
             };
             let kept = DevelopSettings::default().merged(&DevelopSettings { masks: vec![mask], ..Default::default() }.to_json()).unwrap();

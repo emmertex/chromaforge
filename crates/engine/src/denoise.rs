@@ -3412,7 +3412,12 @@ mod finite_input_tests {
                 let (bytes, model) = (d.to_srgb8(), srgb_encoded(&d));
                 for k in 0..3 {
                     assert!(model.data[0][k].is_finite() && (0.0..=1.0).contains(&model.data[0][k]), "{named:?} {pixel:?}: {:?}", model.data[0]);
-                    assert!((f32::from(bytes.data[0][k]) - model.data[0][k] * 255.0).abs() <= 1.0, "{named:?} {pixel:?}: {:?} vs {:?}", bytes.data[0], model.data[0]);
+                    assert!(
+                        (f32::from(bytes.data[0][k]) - model.data[0][k] * 255.0).abs() <= 1.0,
+                        "{named:?} {pixel:?}: {:?} vs {:?}",
+                        bytes.data[0],
+                        model.data[0]
+                    );
                 }
             }
             assert!(overflows, "{named:?}: some sign pattern overflows in the matrix alone");

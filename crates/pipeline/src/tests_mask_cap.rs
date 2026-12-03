@@ -17,7 +17,11 @@ fn whole_frame() -> MaskShape {
 }
 
 fn mask(id: u32) -> Mask {
-    Mask { id, components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape: whole_frame() }], ..Default::default() }
+    Mask {
+        id,
+        components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape: whole_frame() }],
+        ..Default::default()
+    }
 }
 
 fn doc(masks: Vec<Mask>) -> DevelopSettings {
@@ -184,7 +188,8 @@ fn a_document_over_the_cap_keeps_the_adjustments_of_its_kept_masks() {
         let mut warnings = Vec::new();
         let post = crate::finish::Post { stack: &none, frame: Default::default(), warnings: std::cell::RefCell::new(&mut warnings) };
         let out = crate::finish::finish(&prep, s, &frame, &info, crate::OutputSpace::Srgb, None, None, &post);
-        let overlay = crate::overlay_alphas_all(crate::Overlay::AllMasks { view: Default::default(), color: [255, 0, 0], opacity: 128 }, &plan, &prep);
+        let overlay =
+            crate::overlay_alphas_all(crate::Overlay::AllMasks { view: Default::default(), color: [255, 0, 0], opacity: 128 }, &plan, &prep);
         (out, overlay, crate::plan_warnings(&plan))
     };
     let (neutral, ..) = shot(&build(Mixer::default()));

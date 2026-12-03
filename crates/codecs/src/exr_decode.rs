@@ -196,6 +196,9 @@ mod tests {
         assert_eq!(EXR_READ_BYTES_PER_PIXEL, 16, "four f32 samples");
         assert!(decode(&bytes, &DecodeOptions { max_bytes: exactly, ..Default::default() }).is_ok(), "at the budget");
         assert!(decode(&bytes, &DecodeOptions { max_bytes: exactly + 1, ..Default::default() }).is_ok(), "above it");
-        assert!(matches!(decode(&bytes, &DecodeOptions { max_bytes: exactly - 1, ..Default::default() }), Err(Error::TooLarge(3, 3))), "one byte under");
+        assert!(
+            matches!(decode(&bytes, &DecodeOptions { max_bytes: exactly - 1, ..Default::default() }), Err(Error::TooLarge(3, 3))),
+            "one byte under"
+        );
     }
 }

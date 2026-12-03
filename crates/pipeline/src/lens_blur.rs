@@ -629,7 +629,9 @@ mod tests {
         let at = |i: &Rgb32f, x: usize| i.data[16 * w + x][0];
         let (inside, s) = run(radial_mask(100.0));
         assert!(at(&inside, 16) < 5.0 && (at(&inside, 48) - 10.0).abs() < 1e-4, "{} {}", at(&inside, 16), at(&inside, 48));
-        assert!(masks_blur(&s, usize::MAX) && renders(&s, None, usize::MAX) && key(&s, None, usize::MAX).is_some() && reach(&s, 100.0, usize::MAX) >= 3.0);
+        assert!(
+            masks_blur(&s, usize::MAX) && renders(&s, None, usize::MAX) && key(&s, None, usize::MAX).is_some() && reach(&s, 100.0, usize::MAX) >= 3.0
+        );
         let mut m = radial_mask(100.0);
         m.adjust.lens_blur_outside = true;
         let (outside, _) = run(m);

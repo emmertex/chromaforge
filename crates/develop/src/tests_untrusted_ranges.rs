@@ -171,7 +171,8 @@ fn every_local_adjustment_field_is_held_to_exactly_its_range() {
     for (_, f, ..) in LOCAL_LIMITS {
         *f(&mut all) = 0.5;
     }
-    let mut keys: Vec<String> = serde_json::to_value(all).unwrap().as_object().unwrap().iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect();
+    let mut keys: Vec<String> =
+        serde_json::to_value(all).unwrap().as_object().unwrap().iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect();
     let mut rows: Vec<String> = LOCAL_LIMITS.iter().map(|r| r.0.to_string()).collect();
     keys.sort();
     rows.sort();
@@ -453,7 +454,9 @@ fn a_mask_shapes_numbers_are_kept_in_range() {
     assert_eq!((lo, hi, lo_feather, hi_feather), (0.0, 1.0, 0.1, 0.1));
     // gradients: points within the limit, radii 0..R, the angle within a turn, Feather 0..100
     for (given, want) in [(P, P), (P + 0.001, P), (-P - 0.001, -P), (1e300, P), (-1e300, -P), (0.5, 0.5)] {
-        let MaskShape::Linear { start, end } = shaped(MaskShape::Linear { start: Point::new(given, given), end: Point::new(given, -given) }) else { panic!() };
+        let MaskShape::Linear { start, end } = shaped(MaskShape::Linear { start: Point::new(given, given), end: Point::new(given, -given) }) else {
+            panic!()
+        };
         assert_eq!((start.x, start.y, end.x, end.y), (want, want, want, -want), "linear {given}");
         let MaskShape::Radial { center, .. } =
             shaped(MaskShape::Radial { center: Point::new(given, given), rx: 1.0, ry: 1.0, angle: 0.0, feather: 0.0, invert: false })
@@ -479,7 +482,9 @@ fn a_mask_shapes_numbers_are_kept_in_range() {
         assert_eq!(feather, want, "feather {given}");
     }
     // (a rotation names the same orientation a turn later: kept as it is inside a turn, wrapped outside it)
-    for (given, want) in [(0.0, 0.0), (359.0, 359.0), (-359.0, -359.0), (360.0, 0.0), (450.0, 90.0), (-450.0, -90.0), (f64::NAN, 0.0), (f64::INFINITY, 0.0)] {
+    for (given, want) in
+        [(0.0, 0.0), (359.0, 359.0), (-359.0, -359.0), (360.0, 0.0), (450.0, 90.0), (-450.0, -90.0), (f64::NAN, 0.0), (f64::INFINITY, 0.0)]
+    {
         let MaskShape::Radial { angle, .. } =
             shaped(MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 1.0, ry: 1.0, angle: given, feather: 0.0, invert: false })
         else {
@@ -499,9 +504,11 @@ fn a_mask_shapes_numbers_are_kept_in_range() {
         assert_eq!(samples[0], [sample; 3], "sample {given}");
         assert_eq!(areas[0], [pin; 4], "pin {given}");
     }
-    let MaskShape::ColorRange { samples, areas, .. } =
-        shaped(MaskShape::ColorRange { samples: vec![[S + 0.001, -S - 0.001, S], [f64::NAN, 0.0, 0.0]], refine: 50.0, areas: vec![[f64::NAN, P + 1.0, -P - 1.0, 0.5]] })
-    else {
+    let MaskShape::ColorRange { samples, areas, .. } = shaped(MaskShape::ColorRange {
+        samples: vec![[S + 0.001, -S - 0.001, S], [f64::NAN, 0.0, 0.0]],
+        refine: 50.0,
+        areas: vec![[f64::NAN, P + 1.0, -P - 1.0, 0.5]],
+    }) else {
         panic!()
     };
     assert_eq!((samples[0], samples[1]), ([S, -S, S], [0.0, 0.0, 0.0]));

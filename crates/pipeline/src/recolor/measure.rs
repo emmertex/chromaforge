@@ -166,7 +166,14 @@ fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, m
 /// CPU or GPU) gets the same numbers. The last few edits' answers are kept: a Recolor amount,
 /// colour or Range drag measures nothing again (their values are keyed out). Measured on the CPU
 /// even for GPU renders (the GPU reads [`crate::Plan::recolor`] like [`crate::Plan::mask_tone`]).
-pub(crate) fn references(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, cap: usize) -> Vec<(u32, Reference)> {
+pub(crate) fn references(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    frame: &Frame,
+    mattes: Option<&Mattes>,
+    cap: usize,
+) -> Vec<(u32, Reference)> {
     if measuring() {
         return Vec::new();
     }

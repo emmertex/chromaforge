@@ -57,14 +57,8 @@ fn a_gradient_with_huge_numbers_is_the_gradient_at_its_ends() {
     let linear = |a: f64, b: f64| MaskShape::Linear { start: Point::new(a, a), end: Point::new(b, -b) };
     assert_held("linear 1e300", linear(1e300, 1e300), linear(16.0, 16.0));
     assert_held("linear -1e300", linear(-1e300, 1e300), linear(-16.0, 16.0));
-    let radial = |c: f64, r: f64, angle: f64, feather: f64| MaskShape::Radial {
-        center: Point::new(c, 0.5),
-        rx: r,
-        ry: r,
-        angle,
-        feather,
-        invert: false,
-    };
+    let radial =
+        |c: f64, r: f64, angle: f64, feather: f64| MaskShape::Radial { center: Point::new(c, 0.5), rx: r, ry: r, angle, feather, invert: false };
     assert_held("radial centre", radial(1e300, 0.4, 0.0, 30.0), radial(16.0, 0.4, 0.0, 30.0));
     assert_held("radial radius", radial(0.5, 1e300, 10.0, 30.0), radial(0.5, 64.0, 10.0, 30.0));
     assert_held("radial feather", radial(0.5, 0.4, 0.0, 1e300), radial(0.5, 0.4, 0.0, 100.0));

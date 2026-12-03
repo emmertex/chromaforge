@@ -253,11 +253,8 @@ impl Decoded {
     /// size (a plane of another size is no alpha: opaque). Read each alpha sample through [`alpha_weight`], and clean what a
     /// colour matrix produces with [`after_matrix`]. The samples are borrowed unless a float source needed cleaning.
     pub fn finite_picture(&self) -> (std::borrow::Cow<'_, Rgb32f>, Option<&Plane>) {
-        let image = if self.float {
-            std::borrow::Cow::Owned(self.image.map(|p| p.map(finite_sample)))
-        } else {
-            std::borrow::Cow::Borrowed(&self.image)
-        };
+        let image =
+            if self.float { std::borrow::Cow::Owned(self.image.map(|p| p.map(finite_sample))) } else { std::borrow::Cow::Borrowed(&self.image) };
         let alpha = self.alpha.as_ref().filter(|a| a.width == self.image.width && a.height == self.image.height);
         (image, alpha)
     }
