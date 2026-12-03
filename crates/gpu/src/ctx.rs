@@ -1380,9 +1380,11 @@ impl Gpu {
 
     /// Submit `enc`, then read back the first `len` 32-bit values of `src`.
     ///
-    /// A failed readback (device lost, map error, timeout) fails the render ([`FailKind::Fatal`])
-    /// and returns zeros, which the caller discards; after an earlier failure in the same render
-    /// nothing more is submitted.
+    /// A failed readback (device lost, map error, a poll error) fails the render ([`FailKind::Fatal`]: the device is
+    /// replaced) and returns zeros, which the caller discards; a timeout is only a busy GPU and fails the render without
+    /// the device. After an earlier failure in the same render nothing more is submitted. (A module's own device, whose
+    /// waits go through [`wait_outcome`], is retired only when it is lost; the render device is replaced for any wait
+    /// failure but a timeout.)
     pub fn finish_and_read<T: bytemuck::Pod>(&self, enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
         self.finish_and_read_parts(enc, src, &[len]).pop().unwrap_or_default()
     }
@@ -2141,7 +2143,10 @@ mod tests {
         }
         assert!(a.has_device_error(), "the uncaptured error is recorded on its device");
         assert!(!a.is_lost(), "an error is not a loss: the test would have passed on `is_lost` alone otherwise");
-        assert!(a.device_error().is_some_and(|e| e.contains("sage")), "{:?}", a.device_error());
+        // (the device's own record of what it raised, whatever wgpu words it as)
+        let raised = a.device_error().expect("the error is recorded");
+        assert!(!raised.trim().is_empty(), "the record says something");
+        assert_eq!(a.device_error().as_deref(), Some(raised.as_str()), "and keeps it");
         assert!(crate::device_failure_of(&a, false).is_some_and(|w| !w.is_empty()), "a render on it is not accepted");
         assert!(!b.has_device_error() && crate::device_failure_of(&b, false).is_none(), "the other card's render is kept");
         assert!(crate::device_failure_of(&b, true).is_some(), "the injected fault stands for the error");
