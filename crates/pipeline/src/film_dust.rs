@@ -1033,15 +1033,14 @@ pub fn inpaint_at(img: &mut Rgb32f, mask: &Plane, origin: (usize, usize)) -> boo
     // image less its slight blur) of a clean pixel a short way off, so a filled speck is as grainy
     // as the film around it
     let fine = lcc_raster::blur::gaussian(img, GRAIN_BLUR_SIGMA);
-    let offsets = GRAIN_OFFSETS;
     let marked = |i: usize| mask.data.get(i).is_some_and(|m| *m >= MASKED);
     let mut grain: Vec<(usize, [f32; 3])> = Vec::with_capacity(filled_all.len());
     for &i in &filled_all {
         let (x, y) = ((i % w) as i64, (i / w) as i64);
         // (a different start per pixel row and column, so the borrowed grain doesn't repeat as a pattern)
-        let start = (((x + origin.0 as i64) * 7 + (y + origin.1 as i64) * 13) as usize) % offsets.len();
-        for k in 0..offsets.len() {
-            let (ox, oy) = offsets[(start + k) % offsets.len()];
+        let start = (((x + origin.0 as i64) * 7 + (y + origin.1 as i64) * 13) as usize) % GRAIN_OFFSETS.len();
+        for k in 0..GRAIN_OFFSETS.len() {
+            let (ox, oy) = GRAIN_OFFSETS[(start + k) % GRAIN_OFFSETS.len()];
             let (sx, sy) = (x + ox, y + oy);
             if sx < 0 || sy < 0 || sx >= w as i64 || sy >= h as i64 {
                 continue;
