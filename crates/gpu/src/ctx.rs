@@ -422,7 +422,8 @@ pub(crate) fn simulate_poll(how: SimulatedPoll) -> impl Drop {
 pub(crate) enum PollFailure {
     /// The wait ran out of time: the GPU is busy, not broken.
     Timeout,
-    /// The device is lost: wgpu said so, or its poll panicked (as wgpu's do once a Vulkan or DX12 device is lost).
+    /// The device is lost: wgpu said so, or its poll panicked (as wgpu's do once a Vulkan or DX12 device is lost; any
+    /// panic out of the poll is read this way, see [`poll_panic`]).
     Lost(String),
     /// Any other error of the poll.
     Other(String),
@@ -475,12 +476,20 @@ pub(crate) fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wg
     }
 }
 
-/// What a panic out of `Device::poll` means: a lost device, always. wgpu 30 panics there once the device is lost
-/// ("Parent device is lost") and gives no typed signal of it that is available at that point (the device-lost callback
-/// of a [`Gpu`] and of the modules' devices runs on wgpu's own schedule, not before the panic), so the payload is not
-/// read for a reason: its text is kept as the message and nothing decides by it. A panic that is not a loss would
-/// retire a healthy device, which is replaced; the other way round, a lost device that was taken for a healthy one is
-/// polled and panics again for every job, so a lost device is the safe reading of any panic out of a poll.
+/// What a panic out of `Device::poll` means: a lost device, always, WHATEVER raised it. wgpu 30 panics there once the
+/// device is lost ("Parent device is lost") and gives no typed signal of it that is available at that point (the
+/// device-lost callback of a [`Gpu`] and of the modules' devices runs on wgpu's own schedule, not before the panic), so
+/// the payload is not read for a reason: its text is kept as the message and nothing decides by it.
+///
+/// That includes a panic that is not wgpu's: wgpu runs the application's own callbacks (the `map_async` closures, the
+/// uncaptured-error and device-lost handlers) and a buffer's destructor on the polling thread, so a panic in one of
+/// ours would unwind out of the poll and be read as a loss too, retiring a healthy device (a module's own, or the render
+/// device, which is replaced and counts against `MAX_RECOVERIES`). Nothing in the poll tells the two apart. Ours do
+/// nothing that panics (the closures lock with poison recovery, log, set flags and send on a channel whose result is
+/// ignored, under the rule that production code has no `unwrap`/`expect`/`panic!`/indexing), so this is a reading for a
+/// bug of ours that has none today, not a path a card can take. The other way round, a lost device that was taken for a
+/// healthy one is polled and panics again for every job, so a lost device is the safe reading of any panic out of a
+/// poll; a typed flag could only demote a real loss.
 fn poll_panic(payload: &(dyn std::any::Any + Send)) -> PollFailure {
     let text = payload
         .downcast_ref::<&str>()
@@ -569,8 +578,11 @@ pub(crate) fn run_test_in_child(test: &str) -> Option<String> {
 }
 
 /// What a failed wait of a module's own device (the denoisers', the face models', CLIP's) means for the job and the
-/// device. Only a lost device ([`PollFailure::Lost`]) is retired, through `retire` (with the reason); a timeout is a busy
-/// GPU and any other poll error leaves the device usable: either fails this job (the `Err`, for the CPU to redo) only.
+/// device. Only a [`PollFailure::Lost`] is retired, through `retire` (with the reason): a typed poll error that is a
+/// timeout or anything else is not, and neither fails more than this job (the `Err`, for the CPU to redo) -- but every
+/// panic out of the poll is a `Lost` ([`poll_panic`]), so a panic that is not a lost device (one in a callback of ours
+/// that wgpu runs inside the poll) retires the device too. A timeout is a busy GPU and any other poll error leaves the
+/// device usable.
 /// Every such wait used to retire the device on any error, so a slow job on a healthy card turned the card off.
 pub(crate) fn wait_outcome(waited: Result<wgpu::PollStatus, PollFailure>, what: &str, retire: impl FnOnce(&str)) -> Result<(), String> {
     match waited {
@@ -1407,8 +1419,8 @@ impl Gpu {
     /// A failed readback (device lost, map error, a poll error) fails the render ([`FailKind::Fatal`]: the device is
     /// replaced) and returns zeros, which the caller discards; a timeout is only a busy GPU and fails the render without
     /// the device. After an earlier failure in the same render nothing more is submitted. (A module's own device, whose
-    /// waits go through [`wait_outcome`], is retired only when it is lost; the render device is replaced for any wait
-    /// failure but a timeout.)
+    /// waits go through [`wait_outcome`], is retired only when its poll says it is lost or panics; the render device is
+    /// replaced for any wait failure but a timeout.)
     pub fn finish_and_read<T: bytemuck::Pod>(&self, enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
         self.finish_and_read_parts(enc, src, &[len]).pop().unwrap_or_default()
     }
