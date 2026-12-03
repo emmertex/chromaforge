@@ -509,7 +509,7 @@ mod tests {
     /// together, and never below none.
     #[test]
     fn the_replacements_left_count_down_from_the_cap() {
-        assert_eq!(MAX_RECOVERIES, 5, "the cap the prose says (`gpu_prose_follows_the_constants`)");
+        assert_eq!(MAX_RECOVERIES, 5, "the cap the prose says (`the_gpu_recovery_prose_follows_the_constants`, in the engine)");
         for (recoveries, attempts, left) in
             [(0, 0, 5), (1, 0, 4), (0, 1, 4), (2, 2, 1), (3, 1, 1), (4, 1, 0), (3, 2, 0), (5, 0, 0), (u32::MAX, 1, 0), (0, u32::MAX, 0)]
         {
