@@ -78,7 +78,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let raw = raw_ifd(&tiff, bytes.len()).ok_or_else(|| RawError::Unsupported("Erf raw image not found".into()))?;
     let info = raw.image()?;
     let (w, h) = (info.width as usize, info.height as usize);
-    let n = w.checked_mul(h).filter(|n| *n > 0 && *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
+    let n = crate::checked_nonzero_samples(&[w, h])?;
     let cfa = super::cfa_2x2(raw).ok_or_else(|| RawError::Unsupported("Erf raw without a 2x2 CFAPattern".into()))?;
     let mn = maker_note(bytes, &tiff);
     let black = match mn.as_ref().and_then(|m| m.u64s(MN_BLACK)).as_deref() {

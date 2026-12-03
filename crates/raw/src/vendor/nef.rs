@@ -693,11 +693,9 @@ fn compressed(bytes: &[u8], info: &ImageInfo, mn: Option<&makernote::MakerNote>,
         if info.samples_per_pixel != 1 {
             return Err(RawError::Unsupported("Nikon High Efficiency NEF (requires one sample per pixel)".into()));
         }
-        let end = chunk.offset.checked_add(chunk.len);
-        let src = usize::try_from(chunk.offset)
-            .ok()
-            .zip(end.and_then(|v| usize::try_from(v).ok()))
-            .and_then(|(a, b)| bytes.get(a..b))
+        // the codestream only decodes whole: a strip cut off by the end of the file is an error, not a short picture
+        let src = lcc_tiff::image::chunk_bytes(bytes, chunk)
+            .filter(|src| u64::try_from(src.len()).ok() == Some(chunk.len))
             .ok_or_else(|| RawError::Corrupt("Nikon High Efficiency NEF: strip outside the file".into()))?;
         // The wavelet codestream only decodes whole (its top rows are the last precincts and every level spans the
         // full height), so the header probe reads just the codestream headers and no samples (issue #1304).
@@ -720,8 +718,10 @@ fn compressed(bytes: &[u8], info: &ImageInfo, mn: Option<&makernote::MakerNote>,
     // one strip in every sample; several would be contiguous parts of the same bit stream
     let chunks = info.chunks(bytes.len() as u64);
     let (Some(first), Some(last)) = (chunks.first(), chunks.last()) else { return Err(RawError::Corrupt("NEF: no image data".into())) };
-    let end = last.offset.saturating_add(last.len).min(bytes.len() as u64);
-    let src = usize::try_from(first.offset).ok().zip(usize::try_from(end).ok()).and_then(|(a, b)| bytes.get(a..b));
+    // the strips are contiguous parts of one stream; a stream cut off by the end of the file decodes what is there (the
+    // decoder says if that is too little), one that starts outside the file is corrupt
+    let whole = last.offset.checked_sub(first.offset).and_then(|d| d.checked_add(last.len)).map(|len| lcc_tiff::image::Chunk { len, ..*first });
+    let src = whole.and_then(|whole| lcc_tiff::image::chunk_bytes(bytes, &whole));
     let src = src.ok_or_else(|| RawError::Corrupt("NEF: image data outside the file".into()))?;
     Ok((RawData::U16(nefc::decode_rows(src, info.width as usize, info.height as usize, rows, bits, &table)?), None))
 }
@@ -741,16 +741,11 @@ fn packed(bytes: &[u8], info: &ImageInfo, rows: usize) -> Result<RawData> {
     let Some((layout, c)) = layout else {
         return Err(RawError::Unsupported("Nikon compressed NEF without a linearization table (maker note 0x96)".into()));
     };
-    if (w as u64).saturating_mul(h as u64) > crate::MAX_SAMPLES as u64 {
-        return Err(RawError::Limit("image too large"));
-    }
+    crate::checked_samples(&[w, h])?;
     check_image(bytes, info)?;
     // a truncated file leaves the missing rows black (as the fork's packed reader always has),
     // rather than refusing the whole photo; a strip that starts outside the file is corrupt
-    let start = usize::try_from(c.offset).map_err(|_| RawError::Corrupt("NEF: image data outside the file".into()))?;
-    let len = usize::try_from(c.len).unwrap_or(usize::MAX);
-    let src = bytes.get(start..).ok_or_else(|| RawError::Corrupt("NEF: image data outside the file".into()))?;
-    let src = src.get(..len).unwrap_or(src);
+    let src = lcc_tiff::image::chunk_bytes(bytes, c).ok_or_else(|| RawError::Corrupt("NEF: image data outside the file".into()))?;
     // ...but a big strip may not be mostly missing: `packed_layout` goes by the strip length the file claims, so a few
     // hundred kilobytes naming 2^30 samples would otherwise open as a black 32768 x 32768 picture
     if crate::tiffraw::truncated_beyond_salvage(src.len() as u64, c.len) {
@@ -837,8 +832,9 @@ fn small_raw_row(src: &[u8], w: usize, out: &mut [u16]) {
 fn small_raw(bytes: &[u8], tiff: &Tiff, info: &ImageInfo, strip: lcc_tiff::image::Chunk, mode: Mode) -> Result<RawImage> {
     use rayon::prelude::*;
     let (w, h) = (info.width as usize, info.height as usize);
-    let stride = w.checked_mul(3).ok_or(RawError::Limit("image too large"))?;
-    let count = stride.checked_mul(h).filter(|n| *n > 0 && *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
+    let count = crate::checked_nonzero_samples(&[w, 3, h])?;
+    // (at most `count`, so it cannot overflow)
+    let stride = w * 3;
     let src = lcc_tiff::image::chunk_bytes(bytes, &strip)
         .filter(|src| u64::try_from(src.len()).ok() == Some(strip.len))
         .ok_or_else(|| RawError::Corrupt("NEF: incomplete image strip".into()))?;
@@ -1572,6 +1568,51 @@ pub(crate) mod tests {
         // the same header with a height inside the limits and every strip present is fine in both modes
         let exact = file(3 * rps as u32, 3);
         assert!(decode(&exact, Mode::Header).is_ok() && decode(&exact, Mode::Full).is_ok());
+    }
+
+    /// The file with its (first) strip copied to the end and the strip offset pointed at the copy, so cutting the
+    /// file short cuts the strip and not the IFD behind it. Big-endian fixtures only.
+    fn with_strip_last(mut bytes: Vec<u8>) -> Vec<u8> {
+        let tiff = Tiff::parse(&bytes).unwrap();
+        let c = raw_ifd(&tiff).unwrap().image().unwrap().chunks(bytes.len() as u64)[0];
+        let at = bytes.windows(4).position(|b| b == (c.offset as u32).to_be_bytes()).unwrap();
+        let copy = bytes[c.offset as usize..(c.offset + c.len) as usize].to_vec();
+        let new = bytes.len();
+        bytes[at..at + 4].copy_from_slice(&(new as u32).to_be_bytes());
+        bytes.extend(copy);
+        let tiff = Tiff::parse(&bytes).unwrap();
+        assert_eq!(raw_ifd(&tiff).unwrap().image().unwrap().chunks(bytes.len() as u64)[0].offset, new as u64, "the offset was patched");
+        bytes
+    }
+
+    /// What a strip that runs past the end of the file means, per layout (one rule each, said in the code): the High
+    /// Efficiency codestream only decodes whole, so a cut-off strip is corrupt in the probe and the decode alike; a
+    /// table-less packed strip decodes what is there and leaves the missing samples black.
+    #[test]
+    fn a_strip_cut_off_by_the_end_of_the_file_is_corrupt_for_he_and_salvaged_when_packed() {
+        // High Efficiency: whole or nothing, in both modes
+        let he = with_strip_last(nef_in(ByteOrder::Big, 34713, 14, vec![nefhe::tests::fixture(70, 12)], 70, 12, 12, None));
+        assert!(decode(&he, Mode::Header).is_ok() && decode(&he, Mode::Full).is_ok());
+        let cut = &he[..he.len() - 3];
+        assert!(matches!(decode(cut, Mode::Header), Err(RawError::Corrupt(_))), "probe: {:?}", decode(cut, Mode::Header).map(|r| r.width));
+        assert!(matches!(decode(cut, Mode::Full), Err(RawError::Corrupt(_))), "decode");
+        // packed: 14-bit rows of 12 samples padded to 32 bytes (21 of them data), 4 rows
+        let (w, h, stride) = (12usize, 4usize, 32usize);
+        let samples: Vec<u16> = (0..w * h).map(|i| (i as u16 * 37 + 5) & 0x3fff).collect();
+        let packed = with_strip_last(nef(t::compression::NIKON, 14, vec![pack_lsb(&samples, 14, stride, w)], w as u32, h as u32, h as u32));
+        let decoded = |bytes: &[u8]| match crate::decode(bytes).unwrap().data {
+            RawData::U16(d) => d,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(decoded(&packed), samples);
+        // 16 of the last row's 21 data bytes are left (the 11 bytes of its padding are cut too): its first 9 samples
+        // are intact, the 10th is a fragment, and the rest are black
+        let short = decoded(&packed[..packed.len() - 11 - 5]);
+        assert_eq!(short.len(), w * h);
+        assert_eq!(short[..w * 3 + 9], samples[..w * 3 + 9]);
+        assert!(short[w * 3 + 10..].iter().all(|v| *v == 0));
+        // a strip that starts at the end of the file has nothing to salvage
+        assert!(matches!(crate::decode(&packed[..packed.len() - stride * h]), Err(RawError::Corrupt(_))));
     }
 
     /// The NRW block's black level is taken below a quarter of the sample range and not at it (1024 of 12 bits).

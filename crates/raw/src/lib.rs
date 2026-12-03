@@ -123,6 +123,19 @@ pub(crate) fn checked_samples(dims: &[usize]) -> Result<usize> {
     dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).filter(|&n| n <= MAX_SAMPLES).ok_or(RawError::Limit("image too large"))
 }
 
+/// [`checked_samples`] for an image that has to have samples: a product of zero is [`no_samples`], not a picture.
+pub(crate) fn checked_nonzero_samples(dims: &[usize]) -> Result<usize> {
+    match checked_samples(dims)? {
+        0 => Err(no_samples()),
+        n => Ok(n),
+    }
+}
+
+/// The error for an image with no samples (a zero width, height or samples per pixel), worded once.
+pub(crate) fn no_samples() -> RawError {
+    RawError::Corrupt("image with no samples (a zero width, height or samples per pixel)".into())
+}
+
 /// Checked product of input-derived dimensions, in u64 so it cannot wrap
 /// on either 32-bit (wasm32) or 64-bit targets. The arguments are u64 too, so callers can feed
 /// unchecked products of header values (row bytes, sample counts) without truncating on 32-bit.
@@ -1173,6 +1186,21 @@ mod tests {
         assert!(matches!(checked_samples(&[cap / 4 + 1, 1, 4]), Err(RawError::Limit(_))), "one pixel over at 4 samples");
         assert!(checked_samples(&[cap, 1]).is_ok_and(|n| n == cap) && matches!(checked_samples(&[cap + 1, 1]), Err(RawError::Limit(_))));
         assert!(matches!(checked_samples(&[usize::MAX, 2]), Err(RawError::Limit(_))), "a product that wraps is no picture");
+    }
+
+    /// The sample cap for an image that has to have samples: exactly the cap passes, one over is `Limit`, and a zero
+    /// dimension is the one "no samples" error (what `check_image` says), not "image too large".
+    #[test]
+    fn checked_nonzero_samples_is_the_cap_and_the_one_no_samples_error() {
+        let cap = MAX_SAMPLES;
+        assert_eq!(checked_nonzero_samples(&[cap, 1]), Ok(cap));
+        assert_eq!(checked_nonzero_samples(&[cap / 3, 3]), Ok(cap / 3 * 3));
+        assert_eq!(checked_nonzero_samples(&[cap + 1, 1]), Err(RawError::Limit("image too large")));
+        assert_eq!(checked_nonzero_samples(&[usize::MAX, 2]), Err(RawError::Limit("image too large")));
+        for dims in [[0, 4, 3], [4, 0, 3], [4, 4, 0]] {
+            assert_eq!(checked_nonzero_samples(&dims), Err(no_samples()), "{dims:?}");
+        }
+        assert_eq!(checked_nonzero_samples(&[1]), Ok(1));
     }
 
     /// A sample count no allocator can satisfy is a `Limit`, not an abort: the buffer helper fails on an impossible size...

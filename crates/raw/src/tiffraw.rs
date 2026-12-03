@@ -58,7 +58,7 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     let cpp = info.samples_per_pixel as usize;
     let total = w.checked_mul(h).and_then(|v| v.checked_mul(cpp)).ok_or(RawError::Limit("image too large"))?;
     if total == 0 {
-        return Err(RawError::Corrupt("image with no samples (a zero width, height or samples per pixel)".into()));
+        return Err(crate::no_samples());
     }
     if total > MAX_SAMPLES {
         return Err(RawError::Limit("image too large"));

@@ -24,7 +24,7 @@
 //! The result is an ordinary three-sample [`RawImage`] (no CFA), which skips demosaicing like a LinearRaw DNG.
 
 use super::nef::{default_crop, maker_black, maker_wb};
-use crate::{BlackLevel, ColorData, MAX_SAMPLES, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
+use crate::{BlackLevel, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
 use lcc_tiff::tags::{self as t, photometric};
 use lcc_tiff::{Ifd, Tiff, makernote};
@@ -60,7 +60,7 @@ pub(super) fn decode(bytes: &[u8], tiff: &Tiff, raw: &Ifd, mode: Mode) -> Result
     let ifd0 = tiff.ifds.first().ok_or_else(|| RawError::Corrupt("NEFX: no IFD".into()))?;
     let info = raw.image()?;
     let (w, h) = (info.width as usize, info.height as usize);
-    let total = w.checked_mul(h).and_then(|n| n.checked_mul(3)).filter(|&n| n > 0 && n <= MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
+    let total = crate::checked_nonzero_samples(&[w, h, 3])?;
     let stride = row_stride(w).ok_or_else(|| RawError::Unsupported(format!("NEFX of width {w} (the packing is measured for multiples of 4)")))?;
     let expected = stride.checked_mul(h).ok_or(RawError::Limit("image too large"))?;
     let chunks = info.chunks(bytes.len() as u64);
