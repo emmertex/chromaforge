@@ -88,7 +88,9 @@ enum Coding {
     Blocks16,
 }
 
-/// Most samples a compressed SRW strip may claim per byte, and the samples it may claim whatever its size.
+/// Most samples a compressed SRW strip may claim per byte, and the samples it may claim whatever its size. A
+/// hostile-input bound far above what the coders reach on a real picture (the cheapest coding spends over a bit per 16
+/// samples, about 128 samples a byte, and the test of it pins only the arithmetic at 76 and 75 bytes), not a measured one.
 const MAX_COMPRESSED_SAMPLES_PER_BYTE: u64 = 1024;
 const FREE_COMPRESSED_SAMPLES: u64 = 1 << 20;
 
@@ -123,11 +125,11 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     };
     // The compressed codings have no strip length to check against the samples (the uncompressed ones are exactly
     // sized), so a header naming 2^30 samples with a hundred bytes of data would allocate for all of them first: the
-    // cheapest coding spends over a bit per 16 samples, this allows 1024 per byte.
-    if matches!(coding, Coding::RowBlocks(_) | Coding::Huffman | Coding::Blocks16)
-        && n as u64 > strip.saturating_mul(MAX_COMPRESSED_SAMPLES_PER_BYTE).saturating_add(FREE_COMPRESSED_SAMPLES)
-    {
-        return Err(RawError::Corrupt("SRW strip is too short for the image size".into()));
+    // cheapest coding spends over a bit per 16 samples, this allows 1024 per byte (see MAX_COMPRESSED_SAMPLES_PER_BYTE).
+    if matches!(coding, Coding::RowBlocks(_) | Coding::Huffman | Coding::Blocks16) {
+        crate::check_samples_fit_bytes(n as u64, strip, MAX_COMPRESSED_SAMPLES_PER_BYTE, FREE_COMPRESSED_SAMPLES, || {
+            RawError::Corrupt("SRW strip is too short for the image size".into())
+        })?;
     }
     let mut depth = None;
     // the compressed codings' CFA phase (from the camera JPEG) and bit depth come from the samples, so a header-only

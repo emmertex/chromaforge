@@ -425,7 +425,10 @@ fn magnitude_bits(st: &[i32; 3]) -> u32 {
 }
 
 /// Fewest bits one compressed sample takes: the 3-bit head, at least the terminating one bit of the zero run, and the
-/// 2 magnitude bits `magnitude_bits` never goes below.
+/// 2 magnitude bits `magnitude_bits` never goes below. This is the same "claimed samples against coded bytes" bound as
+/// [`crate::implausible_for_bytes`] (ARW6, CRX, SRW), but exact rather than slack, and with no free allowance: the coder
+/// cannot spend fewer bits, so 8 / 6 samples a byte is a ceiling no file can exceed, not a hostile-input guess. It is
+/// kept here because that ratio is not a whole number of samples a byte.
 const MIN_SAMPLE_BITS: u64 = 6;
 
 /// The prediction for sample (x, y) from already decoded same-colour neighbours.

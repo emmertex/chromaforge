@@ -115,6 +115,21 @@ pub(crate) fn checked_pixel_count(width: u64, height: u64) -> Option<u64> {
     width.checked_mul(height).filter(|&n| n > 0 && n <= MAX_SAMPLES as u64)
 }
 
+/// Whether `samples` cannot come out of `bytes` of coded data: more than `bytes * per_byte + free` of them. The one
+/// form of every "a header may not claim more samples than its data could hold" bound (ARW6, CRX, SRW, and the
+/// generic TIFF path): each codec names its own `per_byte`, a limit far above what its coder reaches on a real
+/// picture, and its own `free` allowance for tiny or flat files, and documents why. Saturating, so a hostile count
+/// cannot wrap the comparison.
+pub(crate) fn implausible_for_bytes(samples: u64, bytes: u64, per_byte: u64, free: u64) -> bool {
+    samples > bytes.saturating_mul(per_byte).saturating_add(free)
+}
+
+/// [`implausible_for_bytes`] as a `Result`: `Err(err())` (a `Corrupt` the codec words itself) when `samples` cannot
+/// come out of `bytes`.
+pub(crate) fn check_samples_fit_bytes(samples: u64, bytes: u64, per_byte: u64, free: u64, err: impl FnOnce() -> RawError) -> Result<()> {
+    if implausible_for_bytes(samples, bytes, per_byte, free) { Err(err()) } else { Ok(()) }
+}
+
 /// Errors from raw decoding.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RawError {
@@ -1790,6 +1805,27 @@ mod tests {
 #[cfg(test)]
 mod checked_arithmetic_tests {
     use super::*;
+
+    /// The shared "claimed samples against coded bytes" bound: `bytes * per_byte + free` samples are allowed, one more
+    /// is not, and a hostile count or byte count cannot wrap the comparison.
+    #[test]
+    fn implausible_for_bytes_is_exact_at_the_allowance() {
+        let (per_byte, free) = (7u64, 100u64);
+        let allowed = 10 * per_byte + free;
+        assert!(!implausible_for_bytes(allowed, 10, per_byte, free), "exactly the allowance");
+        assert!(implausible_for_bytes(allowed + 1, 10, per_byte, free), "one over");
+        assert!(!implausible_for_bytes(allowed - 1, 10, per_byte, free), "one under");
+        assert!(!implausible_for_bytes(free, 0, per_byte, free) && implausible_for_bytes(free + 1, 0, per_byte, free), "no bytes: the free part");
+        assert!(!implausible_for_bytes(0, 0, 0, 0), "nothing from nothing");
+        assert!(implausible_for_bytes(1, 0, 0, 0), "a sample from no bytes and no allowance");
+        // saturation: u64::MAX bytes at any rate allow every count, and u64::MAX samples are refused from few bytes
+        assert!(!implausible_for_bytes(u64::MAX, u64::MAX, 2, 0));
+        assert!(implausible_for_bytes(u64::MAX, 1, per_byte, free));
+        // the wrapper hands back the codec's own error, and only when the helper says so
+        let err = || RawError::Corrupt("mine".into());
+        assert_eq!(check_samples_fit_bytes(allowed, 10, per_byte, free, err), Ok(()));
+        assert_eq!(check_samples_fit_bytes(allowed + 1, 10, per_byte, free, err), Err(RawError::Corrupt("mine".into())));
+    }
 
     #[test]
     fn checked_pixel_count_accepts_up_to_the_cap_and_rejects_wraps() {

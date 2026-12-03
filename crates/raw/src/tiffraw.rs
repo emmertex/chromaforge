@@ -26,6 +26,13 @@ pub(crate) enum ChunkPx {
     F32(Vec<f32>),
 }
 
+/// Most samples one unique byte of image data may stand for, whatever the coding: Deflate of constant data is the
+/// extreme, about 2000 a byte (see `check_image`).
+const MAX_SAMPLES_PER_BYTE: u64 = 2048;
+/// Most samples one referenced byte of lossless JPEG may stand for: 8 samples per entropy byte plus 64 bytes of
+/// slack, which a frame's own headers cover twice over, so 16, and twice that for 4:2:0 YCbCr (see `check_image`).
+const MAX_LOSSLESS_SAMPLES_PER_BYTE: u64 = 32;
+
 /// The checks [`read_image`] makes before decoding anything (sample format, size limits, data
 /// present); returns the number of samples.
 pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
@@ -77,9 +84,9 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
             end = b;
         }
     }
-    if available.saturating_mul(2048) < total as u64 {
-        return Err(RawError::Corrupt(format!("{available} bytes of image data cannot hold {total} samples")));
-    }
+    crate::check_samples_fit_bytes(total as u64, available, MAX_SAMPLES_PER_BYTE, 0, || {
+        RawError::Corrupt(format!("{available} bytes of image data cannot hold {total} samples"))
+    })?;
     // Lossless JPEG codes every sample in a bit at least: ljpeg's per-frame check allows 8 samples per entropy byte plus
     // 64 bytes of slack, which a frame's own headers (over 32 bytes with its Huffman table) cover twice over, so 16
     // coded samples per byte, and twice that for 4:2:0 YCbCr (half the samples it fills are coded) (issue #2554). The
@@ -87,8 +94,10 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     // tiles written once), and each copy is decoded in full, so every reference brings its payload's samples. The
     // unique-byte bound above still caps what a small payload shared by a large grid can make the output reserve.
     let referenced = chunks.iter().fold(0u64, |sum, c| sum.saturating_add(chunk_bytes(data, c).map_or(0, |b| b.len() as u64)));
-    if info.compression == 7 && referenced.saturating_mul(32) < total as u64 {
-        return Err(RawError::Corrupt(format!("{referenced} bytes of lossless JPEG data cannot hold {total} samples")));
+    if info.compression == 7 {
+        crate::check_samples_fit_bytes(total as u64, referenced, MAX_LOSSLESS_SAMPLES_PER_BYTE, 0, || {
+            RawError::Corrupt(format!("{referenced} bytes of lossless JPEG data cannot hold {total} samples"))
+        })?;
     }
     Ok(total)
 }

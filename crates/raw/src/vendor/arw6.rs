@@ -53,18 +53,19 @@ const MAX_TILES: usize = 16;
 /// would let a 1 MB file ask for about 10 GB (retained lines, i32 band planes, three reconstructed planes and the
 /// output) because an all-zero residual line costs a few bits per thousand samples.
 const MAX_ARW6_SAMPLES: usize = 200_000_000;
-/// Most samples a tile may claim per byte of its data, and the samples it may claim whatever its size. A real stream
-/// spends over a bit a sample; this is 30 times looser than the cheapest real picture.
+/// Most samples a tile may claim per byte of its data, and the samples it may claim whatever its size. A hostile-input
+/// bound, not a measured one: a real stream spends over a bit a sample (8 samples a byte at most), so this is 30 times
+/// looser than that. A perfectly flat or clipped picture (every residual line zero) costs far less and can exceed it;
+/// no camera writes one, and refusing it is the price of not sizing a decode from a header alone.
 const MAX_SAMPLES_PER_TILE_BYTE: usize = 256;
 const FREE_TILE_SAMPLES: usize = 1 << 20;
 
 /// Refuses a tile of `samples` whose `data_len` bytes cannot be the picture it claims (see
 /// [`MAX_SAMPLES_PER_TILE_BYTE`]).
 fn check_plausible(samples: usize, data_len: usize) -> Result<()> {
-    if samples > data_len.saturating_mul(MAX_SAMPLES_PER_TILE_BYTE).saturating_add(FREE_TILE_SAMPLES) {
-        return Err(corrupt("tile data is too short for its size"));
-    }
-    Ok(())
+    crate::check_samples_fit_bytes(samples as u64, data_len as u64, MAX_SAMPLES_PER_TILE_BYTE as u64, FREE_TILE_SAMPLES as u64, || {
+        corrupt("tile data is too short for its size")
+    })
 }
 
 /// Parse the tile table at the start of the strip (file structure, *Container*): `u32` count, `u32` 0, then

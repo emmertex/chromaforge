@@ -44,7 +44,9 @@ const MAX_CRX_EDGE: u32 = 65_536;
 /// Most samples one byte of coded data may stand for. A band without data is all zero (as in LibRaw), so without a
 /// bound a 108-byte header naming 14142 x 14142 samples decodes "successfully" to a flat 1.2 GiB picture; the generic
 /// TIFF path has the same rule (`tiffraw::check_image`). The wavelet and lossless coders cost well over a bit per
-/// sample on a real picture, so this is slack, not a limit a file can reach.
+/// sample on a real picture, so a real picture never reaches this hostile-input bound. A perfectly uniform frame can
+/// (a flat lossless row costs about two bits once the run index saturates, so thousands of samples a byte; empty
+/// wavelet bands cost none) and is refused above it: no camera writes one.
 const MAX_SAMPLES_PER_CODED_BYTE: usize = 4096;
 /// Samples a sample may claim whatever its size (a flat test card, a tiny synthetic file).
 const FREE_SAMPLES: usize = 1 << 16;
@@ -229,10 +231,9 @@ fn image_size(config: &Cr3Compression) -> Result<usize> {
 /// one: see [`MAX_SAMPLES_PER_CODED_BYTE`].
 fn plausible(count: usize, sample: &[u8], config: &Cr3Compression) -> Result<()> {
     let coded = sample.len().saturating_sub(config.header_size as usize);
-    if count > coded.saturating_mul(MAX_SAMPLES_PER_CODED_BYTE).saturating_add(FREE_SAMPLES) {
-        return Err(corrupt("the coded data is too short for the image size"));
-    }
-    Ok(())
+    crate::check_samples_fit_bytes(count as u64, coded as u64, MAX_SAMPLES_PER_CODED_BYTE as u64, FREE_SAMPLES as u64, || {
+        corrupt("the coded data is too short for the image size")
+    })
 }
 
 fn supports(config: &Cr3Compression) -> Result<()> {
