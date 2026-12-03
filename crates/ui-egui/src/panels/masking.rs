@@ -2766,6 +2766,35 @@ mod tests {
         }
     }
 
+    /// The Mask panel's slider ranges and what `LocalAdjustments::clamped` keeps are one range: a value the slider can
+    /// reach at either end is kept as it is, and one just past it is held to it (a slider that offered more than is
+    /// kept would be a control that quietly stops short; one that offered less would be a limit nobody reaches).
+    #[test]
+    fn the_mask_sliders_ranges_are_the_ranges_clamped_keeps() {
+        use crate::panels::{lens_blur::MASK_LENS_BLUR, mask_recolor::amount_range_specs};
+        let mut specs: Vec<(ControlSpec, &str)> = LOCAL.iter().map(|s| (*s, s.id)).collect();
+        specs.extend(TINT.iter().map(|s| (*s, s.id)));
+        for zone in GRADE_ZONES {
+            specs.extend(grade_specs(zone.0).into_iter().map(|s| (s, s.id)));
+        }
+        specs.extend(MASK_LENS_BLUR.iter().map(|s| (*s, s.id)));
+        specs.extend(amount_range_specs());
+        assert!(specs.len() >= 17 + 2 + 12 + 2 + 2, "every panel is covered: {}", specs.len());
+        let kept = |field: &str, v: f64| {
+            let mut j = serde_json::to_value(LocalAdjustments::default()).unwrap();
+            j[field] = serde_json::json!(v);
+            let a: LocalAdjustments = serde_json::from_value(j).unwrap();
+            serde_json::to_value(a.clamped()).unwrap()[field].as_f64().unwrap_or(0.0)
+        };
+        for (s, field) in specs {
+            assert_eq!(kept(field, s.min), s.min, "{field}: the slider's minimum is kept");
+            assert_eq!(kept(field, s.max), s.max, "{field}: the slider's maximum is kept");
+            // (a zero minimum is held to itself and not written to the JSON, so it reads back as 0 either way)
+            assert_eq!(kept(field, s.min - 1.0), s.min, "{field}: just below the minimum is held to it");
+            assert_eq!(kept(field, s.max + 1.0), s.max, "{field}: just above the maximum is held to it");
+        }
+    }
+
     #[test]
     fn a_detail_pass_counts_as_the_segmenter_working() {
         assert!(segmenter_working(false, false, true, false));

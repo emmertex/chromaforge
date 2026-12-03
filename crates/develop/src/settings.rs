@@ -1051,6 +1051,37 @@ impl Default for PointColor {
 }
 
 impl PointColor {
+    /// Every number held to the range the colour tools use it in (what [`DevelopSettings`]'s range check keeps for settings
+    /// that arrive as JSON): a number that is not finite is the default's. The sample's lightness is 0..1, its chroma
+    /// 0..1 (OkLCh reaches about 0.37), its hue wraps; the shifts and the variance are -100..100, the uniformities and
+    /// ranges 0..100.
+    #[must_use]
+    pub fn clamped(mut self) -> PointColor {
+        let d = PointColor::default();
+        let c = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        self.lum = c(self.lum, 0.0, 1.0, d.lum);
+        self.chroma = c(self.chroma, 0.0, 1.0, d.chroma);
+        // (a hue in range is kept as it is, 360 and negatives included: only a stray value is wrapped)
+        self.hue = if !self.hue.is_finite() {
+            d.hue
+        } else if (-360.0..=720.0).contains(&self.hue) {
+            self.hue
+        } else {
+            self.hue.rem_euclid(360.0)
+        };
+        for v in [&mut self.hue_shift, &mut self.sat_shift, &mut self.lum_shift, &mut self.variance] {
+            *v = c(*v, -100.0, 100.0, 0.0);
+        }
+        for v in [&mut self.hue_uniformity, &mut self.sat_uniformity, &mut self.lum_uniformity] {
+            *v = c(*v, 0.0, 100.0, 0.0);
+        }
+        self.range = c(self.range, 0.0, 100.0, d.range);
+        self.hue_range = c(self.hue_range, 0.0, 100.0, d.hue_range);
+        self.sat_range = c(self.sat_range, 0.0, 100.0, d.sat_range);
+        self.lum_range = c(self.lum_range, 0.0, 100.0, d.lum_range);
+        self
+    }
+
     /// True when the sample changes nothing.
     pub fn is_neutral(&self) -> bool {
         self.hue_shift == 0.0
@@ -2006,6 +2037,55 @@ local_wire!(
 );
 
 impl LocalAdjustments {
+    /// Every slider held to its range (not finite: 0): what `mask.adjust` keeps and what settings arriving as JSON
+    /// (a sidecar, a preset, `develop.merge`) get, so a stored `exposure` of 1e30 cannot reach `exp2` as infinity and
+    /// turn the pixels it touches to NaN.
+    pub fn clamped(mut self) -> LocalAdjustments {
+        let a = &mut self;
+        let c = |v: &mut f64, lo: f64, hi: f64| *v = if v.is_finite() { v.clamp(lo, hi) } else { 0.0 };
+        c(&mut a.exposure, -4.0, 4.0);
+        for v in [
+            &mut a.temp,
+            &mut a.tint,
+            &mut a.contrast,
+            &mut a.highlights,
+            &mut a.shadows,
+            &mut a.whites,
+            &mut a.blacks,
+            &mut a.texture,
+            &mut a.clarity,
+            &mut a.dehaze,
+            &mut a.saturation,
+            &mut a.sharpness,
+            &mut a.noise,
+            &mut a.moire,
+            &mut a.defringe,
+        ] {
+            c(v, -100.0, 100.0);
+        }
+        c(&mut a.lens_blur, 0.0, 100.0);
+        c(&mut a.lens_blur_boost, 0.0, 100.0);
+        c(&mut a.hue, -LOCAL_HUE_MAX, LOCAL_HUE_MAX);
+        c(&mut a.color_hue, 0.0, 360.0);
+        c(&mut a.color_sat, 0.0, 100.0);
+        for v in [&mut a.grade_shadows_hue, &mut a.grade_midtones_hue, &mut a.grade_highlights_hue, &mut a.grade_global_hue] {
+            c(v, 0.0, 360.0);
+        }
+        for v in [&mut a.grade_shadows_sat, &mut a.grade_midtones_sat, &mut a.grade_highlights_sat, &mut a.grade_global_sat] {
+            c(v, 0.0, 100.0);
+        }
+        for v in [&mut a.grade_shadows_lum, &mut a.grade_midtones_lum, &mut a.grade_highlights_lum, &mut a.grade_global_lum] {
+            c(v, -100.0, 100.0);
+        }
+        c(&mut a.recolor, 0.0, 100.0);
+        c(&mut a.recolor_range, -100.0, 100.0);
+        for v in [&mut a.recolor_r, &mut a.recolor_g, &mut a.recolor_b, &mut a.recolor_from_r, &mut a.recolor_from_g, &mut a.recolor_from_b] {
+            c(v, 0.0, 1.0);
+        }
+        c(&mut a.amount, 0.0, 200.0);
+        self
+    }
+
     /// The mask's colour-grading wheels (shadows, midtones, highlights, global) as [`Wheel`]s.
     pub fn grading_wheels(&self) -> [Wheel; 4] {
         let w = |hue: f64, sat: f64, lum: f64| Wheel { hue, sat, lum };
@@ -2123,6 +2203,20 @@ fn is_legacy_brush(m: &u8) -> bool {
 }
 
 impl BrushStroke {
+    /// Feather, flow and density held to 0..100 (not finite: the default's), and a finite size to 0..2 (a radius of two
+    /// long edges covers any frame, so nothing a stroke could mean is lost). A size that is not a number is left as
+    /// it is: the renderer skips such a stroke rather than paint it at a made-up size.
+    pub fn keep_in_range(&mut self) {
+        let d = BrushStroke::default();
+        let c = |v: f64, or: f64| if v.is_finite() { v.clamp(0.0, 100.0) } else { or };
+        self.feather = c(self.feather, d.feather);
+        self.flow = c(self.flow, d.flow);
+        self.density = c(self.density, d.density);
+        if self.size.is_finite() {
+            self.size = self.size.clamp(0.0, 2.0);
+        }
+    }
+
     /// Whether the stroke follows Lightroom Classic's brush model (any model past the legacy one).
     pub fn is_lrc(&self) -> bool {
         self.model != BRUSH_MODEL_LEGACY

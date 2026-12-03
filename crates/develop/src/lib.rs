@@ -35,6 +35,13 @@ use serde_json::Value;
 /// tone curve or look table) the photo develops with that look, "As profile".
 pub const DEFAULT_LOOK: &str = "lc.color";
 
+/// A curve point held to the unit square (a coordinate that is not a number is 0): the one rule for the photo's own curve
+/// and the masks'.
+fn unit_point(p: lcc_geom::Point) -> lcc_geom::Point {
+    let unit = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    lcc_geom::Point::new(unit(p.x), unit(p.y))
+}
+
 impl DevelopSettings {
     /// Whether the camera profile's own look (its tone curve and look table) applies: with the default look ("As
     /// profile", [`DEFAULT_LOOK`]). Any other look sits on the camera profile's calibration only, so two looks are
@@ -117,7 +124,49 @@ impl DevelopSettings {
         }
         let c = &mut self.curve;
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
-            *p = lcc_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
+            *p = unit_point(*p);
+        }
+        for p in &mut self.point_colors {
+            *p = p.clamped();
+        }
+        for stroke in self.lens_blur.focus_strokes.iter_mut().chain(&mut self.lens_blur.blur_strokes) {
+            stroke.keep_in_range();
+        }
+        // the masks' own sliders, curves and mixers go through the same range check: nothing else holds them, and
+        // `exposure: 1e30` reaches `exp2` as infinity (0 x inf is NaN: black pixels, NaN in a float export)
+        for m in &mut self.masks {
+            m.adjust = m.adjust.clamped();
+            // Refine Edges and Feather are 0..100 where they are used (`masks::evaluate_one`)
+            for v in [&mut m.refine, &mut m.feather] {
+                *v = if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 };
+            }
+            for p in &mut m.point_colors {
+                *p = p.clamped();
+            }
+            for comp in &mut m.components {
+                if let MaskShape::Brush { strokes } = &mut comp.shape {
+                    strokes.iter_mut().for_each(BrushStroke::keep_in_range);
+                }
+            }
+            let curve = &mut m.curve;
+            for p in [&mut curve.master, &mut curve.red, &mut curve.green, &mut curve.blue].into_iter().flatten() {
+                *p = unit_point(*p);
+            }
+            let mixer = &mut m.mixer;
+            for band in [
+                &mut mixer.red,
+                &mut mixer.orange,
+                &mut mixer.yellow,
+                &mut mixer.green,
+                &mut mixer.aqua,
+                &mut mixer.blue,
+                &mut mixer.purple,
+                &mut mixer.magenta,
+            ] {
+                for v in [&mut band.hue, &mut band.sat, &mut band.lum] {
+                    *v = if v.is_finite() { v.clamp(-100.0, 100.0) } else { 0.0 };
+                }
+            }
         }
         self.tone_eq = self.tone_eq.sanitized();
         for ch in Levels::CHANNELS {
@@ -127,7 +176,8 @@ impl DevelopSettings {
         }
         let hsl = &mut self.hsl_curves;
         for p in [&mut hsl.hue, &mut hsl.sat, &mut hsl.lum].into_iter().flatten() {
-            *p = lcc_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(-1.0, 1.0));
+            let unit = |v: f64, lo: f64| if v.is_finite() { v.clamp(lo, 1.0) } else { 0.0 };
+            *p = lcc_geom::Point::new(unit(p.x, 0.0), unit(p.y, -1.0));
         }
         let g = &mut self.crop.geometry;
         g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
@@ -199,6 +249,7 @@ impl DevelopSettings {
             || off("levels")
             || off("toneEq")
             || off("detail")
+            || (off("hsl") && !self.hsl_curves.is_neutral())
             || (off("lensBlur") && self.lens_blur.enabled)
             || (off(PLUGIN_FILTERS_SECTION) && !self.plugin_filters.is_empty()))
         {
@@ -238,6 +289,10 @@ impl DevelopSettings {
         }
         if off("detail") {
             d.reset_section(Section::Detail);
+        }
+        // (the HSL Curves have an eye of their own in the editor; they are not controls, so no section resets them)
+        if off("hsl") {
+            d.hsl_curves = HslCurves::default();
         }
         if off(PLUGIN_FILTERS_SECTION) {
             d.plugin_filters.clear();
@@ -331,6 +386,8 @@ mod tests_process;
 mod tests_skin;
 #[cfg(test)]
 mod tests_tone_eq;
+#[cfg(test)]
+mod tests_untrusted_ranges;
 
 #[cfg(test)]
 mod tests {

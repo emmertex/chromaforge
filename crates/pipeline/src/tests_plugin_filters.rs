@@ -50,7 +50,7 @@ impl FilterHost for Host {
     }
 }
 
-fn info() -> SourceInfo {
+pub(crate) fn info() -> SourceInfo {
     let load = |m: Vec<u8>| Arc::new(lcc_filters::Filter::load(&m, lcc_filters::Limits::default()).unwrap());
     let filters = vec![load(invert_module("t.invert")), load(invert_module_with("t.rendered", r#","baseTone":"neutral""#))];
     SourceInfo { filters: Some(FilterHostRef(Arc::new(Host(filters)))), ..Default::default() }
@@ -67,7 +67,7 @@ fn source() -> Rgb32f {
     img
 }
 
-fn with(stages: &[FilterStage], plugin: &str) -> DevelopSettings {
+pub(crate) fn with(stages: &[FilterStage], plugin: &str) -> DevelopSettings {
     let mut s = DevelopSettings::default();
     for (i, st) in stages.iter().enumerate() {
         s.plugin_filters.push(PluginFilter { uid: i as u32 + 1, plugin: plugin.into(), name: "Invert".into(), stage: *st, ..Default::default() });

@@ -1693,11 +1693,13 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
 pub(crate) fn srgb_encoded(d: &lcc_codecs::Decoded) -> lcc_raster::Rgb32f {
     let m = d.space.to_space(&lcc_color::SRGB).to_f32();
     let enc = lcc_color::transfer::linear_to_srgb;
-    let mut image = d.image.clone();
+    // (a float file's NaN and infinity are made finite as `to_working` makes them, and a NaN alpha is transparent: one
+    // NaN pixel would otherwise reach the model's input, and its tile with it)
+    let mut image = if d.float { d.image.map(|p| p.map(lcc_codecs::finite_sample)) } else { d.image.clone() };
     if let Some(a) = d.alpha.as_ref().filter(|a| a.width == image.width && a.height == image.height) {
         // white is (1, 1, 1) in every space here, so it is flattened before the conversion as after it
         for (p, &av) in image.data.iter_mut().zip(&a.data) {
-            let av = av.clamp(0.0, 1.0);
+            let av = if av.is_nan() { 0.0 } else { av.clamp(0.0, 1.0) };
             *p = p.map(|c| c * av + (1.0 - av));
         }
     }
@@ -1707,7 +1709,8 @@ pub(crate) fn srgb_encoded(d: &lcc_codecs::Decoded) -> lcc_raster::Rgb32f {
             m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
             m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
         ];
-        q.map(|v| enc(v.clamp(0.0, 1.0)))
+        // (the matrix can overflow on finite samples near f32::MAX: a NaN is read as black)
+        q.map(|v| if v.is_nan() { 0.0 } else { enc(v.clamp(0.0, 1.0)) })
     })
 }
 
@@ -3268,5 +3271,36 @@ mod gpu_tests {
         assert_eq!(at_once, 8, "the next photo runs on the CPU, even with the card chosen");
         forget_builtin_card(&dir.join(GPU_SETUP_MARKER));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod finite_input_tests {
+    use super::*;
+
+    /// A decoded 3 x 2 float EXR whose first pixels are `samples`.
+    fn float_picture(samples: &[[f32; 3]]) -> lcc_codecs::Decoded {
+        let data: Vec<f32> = (0..3 * 2 * 3).map(|i| 0.25 + (i % 5) as f32 / 10.0).collect();
+        let exr = lcc_codecs::encode_exr(3, 2, 3, &data, &lcc_codecs::ExrOptions { half: false, primaries: lcc_color::REC2020 }).unwrap();
+        let mut d = lcc_codecs::decode(&exr, lcc_codecs::DecodeOptions::default()).unwrap();
+        assert!(d.float, "an EXR is a float source");
+        d.image.data[..samples.len()].copy_from_slice(samples);
+        d
+    }
+
+    /// The model's input is made of finite numbers whatever a float file holds: NaN and infinity samples and a NaN alpha
+    /// (a NaN alpha used to survive `clamp` and turn its pixel NaN, and one NaN pixel spoils its whole tile).
+    #[test]
+    fn a_float_pictures_nan_and_infinity_do_not_reach_the_models_input() {
+        let mut d = float_picture(&[[f32::NAN, 0.5, 0.5], [f32::INFINITY, f32::NEG_INFINITY, 0.5], [0.5, 0.5, f32::NAN]]);
+        let rgb = srgb_encoded(&d);
+        assert!(rgb.data.iter().all(|p| p.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c))), "{:?}", &rgb.data[..3]);
+        assert_eq!(rgb.data[0][0], 0.0, "NaN is black");
+        assert!(rgb.data[1][0] > 0.999, "+inf is white, clipped: {}", rgb.data[1][0]);
+        // a NaN alpha is transparent, which is white once flattened
+        d.alpha = Some(lcc_raster::Plane { width: 3, height: 2, data: vec![f32::NAN, 1.0, 0.0, f32::INFINITY, 0.5, 1.0] });
+        let rgb = srgb_encoded(&d);
+        assert!(rgb.data.iter().all(|p| p.iter().all(|c| c.is_finite())), "{:?}", &rgb.data[..3]);
+        assert!(rgb.data[0].iter().all(|c| *c > 0.999), "the NaN-alpha pixel is flattened to white: {:?}", rgb.data[0]);
     }
 }

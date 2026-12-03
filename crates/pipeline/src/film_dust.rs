@@ -897,7 +897,9 @@ pub fn stage(img: &mut Rgb32f, src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_d
         return false;
     }
     let Some(mask) = mask_for(info, src, s, frame, img.width, img.height) else { return false };
-    inpaint(img, &mask)
+    // (the borrowed grain picks its source by position: in a window, by the position in the whole frame)
+    let origin = frame.view.map_or((0, 0), |v| (v.x.max(0.0) as usize, v.y.max(0.0) as usize));
+    inpaint_at(img, &mask, origin)
 }
 
 /// A pixel whose sampled mark value reaches this is filled in (a speck a pixel wide keeps a
@@ -905,6 +907,21 @@ pub fn stage(img: &mut Rgb32f, src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_d
 const MASKED: f32 = 0.3;
 /// Most rings of filling from the edge inwards: a mark wider than twice this (in render pixels) keeps its middle.
 const MAX_RINGS: usize = 96;
+/// Passes of smoothing over the filled pixels, each reading their 4 neighbours.
+const SMOOTH_PASSES: usize = 4;
+/// Sigma of the slight blur the borrowed grain is the image less.
+const GRAIN_BLUR_SIGMA: f32 = 1.2;
+/// Where a filled pixel looks for a clean pixel to borrow its grain from, in pixels.
+const GRAIN_OFFSETS: [(i64, i64); 8] = [(11, 5), (-9, 8), (7, -12), (-12, -6), (15, -2), (-3, 14), (4, 16), (-15, 3)];
+
+/// How far (render pixels) the fill of a pixel reads around it: the rings run inward from a mark's edge ([`MAX_RINGS`] of
+/// them), then the smoothing passes, the blur the grain is cut from (three sigma) and the farthest pixel the grain is borrowed
+/// from. A windowed render holds this much more around itself, so a mark cut by the window's edge is filled from the
+/// pixels the whole render fills it from.
+pub fn reach() -> f64 {
+    let grain = GRAIN_OFFSETS.iter().map(|(x, y)| x.unsigned_abs().max(y.unsigned_abs())).max().unwrap_or(0) as f64;
+    MAX_RINGS as f64 + SMOOTH_PASSES as f64 + f64::from((3.0 * GRAIN_BLUR_SIGMA).ceil()) + grain
+}
 
 /// Fills every pixel of `img` where `mask` ≥ [`MASKED`] from the pixels around it: ring by ring
 /// from the mark's edge inwards, each pixel the weighted mean of its already-known neighbours
@@ -913,6 +930,12 @@ const MAX_RINGS: usize = 96;
 /// single pass leaves. Texture isn't invented: a filled speck is smooth, as a scanner's own
 /// infrared cleaning leaves it. False when nothing was marked.
 pub fn inpaint(img: &mut Rgb32f, mask: &Plane) -> bool {
+    inpaint_at(img, mask, (0, 0))
+}
+
+/// [`inpaint`] of an image that is the part of a larger frame starting at `origin` (a zoomed window): the grain it
+/// borrows is chosen by position in the frame, so the window's pixels are the whole frame's.
+pub fn inpaint_at(img: &mut Rgb32f, mask: &Plane, origin: (usize, usize)) -> bool {
     let (w, h) = (img.width, img.height);
     if mask.width != w || mask.height != h || img.data.len() < w * h || mask.data.len() < w * h || w == 0 || h == 0 {
         return false;
@@ -974,7 +997,7 @@ pub fn inpaint(img: &mut Rgb32f, mask: &Plane) -> bool {
     // smoothing over the filled pixels: each the mean of its 4-neighbours (known ones as they
     // are), a few Jacobi passes, so the rings' seams go
     let mut next: Vec<(usize, [f32; 3])> = Vec::with_capacity(filled_all.len());
-    for _ in 0..4 {
+    for _ in 0..SMOOTH_PASSES {
         next.clear();
         for &i in &filled_all {
             let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
@@ -997,14 +1020,14 @@ pub fn inpaint(img: &mut Rgb32f, mask: &Plane) -> bool {
     // the film's grain, which a smooth fill lacks: each filled pixel takes the fine detail (the
     // image less its slight blur) of a clean pixel a short way off, so a filled speck is as grainy
     // as the film around it
-    let fine = lcc_raster::blur::gaussian(img, 1.2);
-    let offsets: [(i64, i64); 8] = [(11, 5), (-9, 8), (7, -12), (-12, -6), (15, -2), (-3, 14), (4, 16), (-15, 3)];
+    let fine = lcc_raster::blur::gaussian(img, GRAIN_BLUR_SIGMA);
+    let offsets = GRAIN_OFFSETS;
     let marked = |i: usize| mask.data.get(i).is_some_and(|m| *m >= MASKED);
     let mut grain: Vec<(usize, [f32; 3])> = Vec::with_capacity(filled_all.len());
     for &i in &filled_all {
         let (x, y) = ((i % w) as i64, (i / w) as i64);
         // (a different start per pixel row and column, so the borrowed grain doesn't repeat as a pattern)
-        let start = ((x * 7 + y * 13) as usize) % offsets.len();
+        let start = (((x + origin.0 as i64) * 7 + (y + origin.1 as i64) * 13) as usize) % offsets.len();
         for k in 0..offsets.len() {
             let (ox, oy) = offsets[(start + k) % offsets.len()];
             let (sx, sy) = (x + ox, y + oy);

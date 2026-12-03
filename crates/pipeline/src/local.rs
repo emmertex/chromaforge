@@ -1084,6 +1084,7 @@ pub(crate) fn prepare(
     q: Quality,
     planes: &mut Planes,
     mattes: Option<&Arc<masks::Mattes>>,
+    full_size: (usize, usize),
 ) -> Prepared {
     let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
     let PlaneSigmas {
@@ -1143,16 +1144,20 @@ pub(crate) fn prepare(
     };
     let ev = s.light.exposure as f32;
     let key = masks::alpha_key(&s.masks, ev, img.width, img.height, mattes.map(|m| &**m));
+    // (the cap follows the whole output frame, not this window of it: every window of an export keeps the same masks)
+    let cap = masks::max_masks(full_size.0, full_size.1);
     let visible: Vec<_> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).collect();
     let masks = match &planes.masks {
-        // the same masks on the same image: their planes, with the adjustments as they are now
-        Some(c) if c.fits(key, mattes) && c.alphas.len() == visible.len() => visible
+        // the same masks on the same image: their planes (the first `cap` of them, as `evaluate_capped` keeps them),
+        // with the adjustments as they are now
+        Some(c) if c.fits(key, mattes) && c.alphas.len() == visible.len().min(cap) => visible
             .iter()
             .zip(&c.alphas)
             .map(|(m, a)| masks::Evaluated { id: m.id, alpha: a.clone(), adjust: m.adjust, curve: crate::finish::local_curve_luts(&m.curve) })
             .collect(),
         _ => {
-            let e = timed("masks", || masks::evaluate(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes.map(|m| &**m)));
+            let (e, _) =
+                timed("masks", || masks::evaluate_capped(&s.masks, frame, img.width, img.height, cap, &img, &log_l, ev, mattes.map(|m| &**m)));
             planes.masks = Some(MaskPlanes { key, mattes: mattes.cloned(), alphas: e.iter().map(|e| e.alpha.clone()).collect() });
             e
         }
@@ -1230,6 +1235,43 @@ pub fn airlight_of(mut v: Vec<f32>) -> f32 {
 mod tests {
     use super::*;
     use lcc_color::cct::xy_to_uv;
+
+    /// A window of an export keeps exactly the masks the whole export keeps: the cap follows the whole output frame,
+    /// not the (smaller) window the planes are drawn at, and the cached planes of a capped run are re-used.
+    #[test]
+    fn a_window_keeps_the_masks_its_whole_frame_keeps() {
+        use lcc_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+        let (w, h) = (24usize, 16usize);
+        let mut s = DevelopSettings::default();
+        let n = masks::max_masks(20_000, 20_000) + 4;
+        s.masks = (1..=n as u32)
+            .map(|id| Mask {
+                id,
+                components: vec![MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Radial { center: lcc_geom::Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 20.0, invert: false },
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let frame = Frame::new(w, h, &s, true);
+        let img = Arc::new(Rgb32f::filled(w, h, [0.3, 0.3, 0.3]));
+        let run = |full: (usize, usize), planes: &mut Planes| prepare(img.clone(), &s, &frame, 1.0, Quality::Full, planes, None, full).masks;
+        // this window is the whole frame: all of them fit
+        assert_eq!(run((w, h), &mut Planes::default()).len(), n);
+        // this window is a corner of an export too big for them all: the masks the export keeps
+        let mut planes = Planes::default();
+        let capped = run((20_000, 20_000), &mut planes);
+        assert_eq!(capped.len(), masks::max_masks(20_000, 20_000));
+        assert!(capped.iter().map(|e| e.id).eq(1..=capped.len() as u32), "the first ones");
+        // the second render finds those planes and uses them (no new evaluation: the very same allocations)
+        let again = run((20_000, 20_000), &mut planes);
+        assert_eq!(again.len(), capped.len());
+        assert!(again.iter().zip(&capped).all(|(a, b)| Arc::ptr_eq(&a.alpha, &b.alpha)), "the cached planes are re-used");
+    }
 
     #[test]
     fn guided_preserves_step_edges_and_flattens_texture() {
