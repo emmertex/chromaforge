@@ -658,7 +658,7 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
     // come in from the server, as this device took them (link-only or the original); one told of
     // by another device first waits for that import rather than coming in as the other device's.
     let ghosts: Vec<String> =
-        lib.replica.ghosts().filter(|k| lib.keys.contains_key(*k) || lib.replica.depth_from_peers(k) >= Depth::Preview).cloned().collect();
+        lib.replica.ghosts().filter(|k| lib.keys.contains_key(*k) || lib.replica.depth_from_peers(k) >= Depth::Thumb).cloned().collect();
     let mut listed = None;
     for key in ghosts {
         adopt(s, lib, &mut listed, &key);
@@ -705,6 +705,7 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
 pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
     lib.missing.retain(|_, at| at.elapsed() < ASK_AGAIN);
     let smart_dir = s.media.smart_dir.clone();
+    let thumb_dir = s.media.thumb_dir.clone();
     let mut out = Vec::new();
     for key in &lib.wanting {
         if out.len() >= WANTS {
@@ -725,6 +726,11 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
                     out.push(Want { key: key.clone(), depth: Depth::Preview, dest: crate::smart::sharded_file_path(dir, p) });
                 }
             }
+            Depth::Thumb => {
+                if let Some(dir) = &thumb_dir {
+                    out.push(Want { key: key.clone(), depth: Depth::Thumb, dest: crate::smart::sharded_file_path(dir, p) });
+                }
+            }
             _ => {}
         }
     }
@@ -735,6 +741,7 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
 /// here, or `peer` may not have it.
 pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(String, Depth)]) -> Vec<Result<PathBuf, bool>> {
     let smart_dir = s.media.smart_dir.clone();
+    let thumb_dir = s.media.thumb_dir.clone();
     let mut build: Vec<u64> = Vec::new();
     let found: Vec<Result<PathBuf, bool>> = wants
         .iter()
@@ -760,6 +767,11 @@ pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(Strin
                     } else {
                         Err(false)
                     }
+                }
+                Depth::Thumb => {
+                    let dir = thumb_dir.as_ref().ok_or(false)?;
+                    let tp = crate::smart::sharded_file_path(dir, p);
+                    if tp.is_file() { Ok(tp) } else { Err(false) }
                 }
                 _ => Err(false),
             }

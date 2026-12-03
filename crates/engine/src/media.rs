@@ -700,9 +700,15 @@ impl SourceRef {
             #[cfg(not(target_arch = "wasm32"))]
             (Err(e), Some((sp, fit))) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) => {
                 let sp = crate::smart::resolve(sp);
-                if !crate::smart::is_valid(&sp) {
-                    return Err(e);
-                }
+                // no smart preview: a thumbnail device sync brought, beside it, stands in the same way
+                let sp = if crate::smart::is_valid(&sp) {
+                    sp
+                } else {
+                    match crate::smart::thumb_beside(&sp).filter(|t| crate::smart::is_valid(t)) {
+                        Some(t) => t,
+                        None => return Err(e),
+                    }
+                };
                 // (on a phone at the size the original was to be decoded at: a grid thumbnail's, not the proxy's own)
                 crate::smart::load_fit(&sp, fit.then_some(max_edge)).map_err(|e2| format!("{e}; smart preview: {e2}"))
             }
@@ -840,6 +846,9 @@ pub struct MediaCache {
     /// [`SourceRef::File`]'s `fallback_fit`), and a cell is served from a thumbnail of the same look stored at a
     /// larger size ([`KeptThumb`]'s `serve_larger`). A computer decodes the proxy whole and renders each size.
     pub phone_thumbs: bool,
+    /// The library's thumbnails folder ([`crate::smart::thumb_dir`]): small smart previews device sync
+    /// brings; a photo with no smart preview renders from its thumbnail the same way.
+    pub thumb_dir: Option<std::path::PathBuf>,
     /// Photos whose file (smart preview or original) arrived from another device (peer sync) while the app ran: the
     /// number of the arrival, from [`Self::arrivals`]. A grid cell that failed before it asks again
     /// ([`Self::arrival`]). Bounded: a cleared one reads as "not seen yet", which costs one more try.
@@ -950,6 +959,7 @@ impl Default for MediaCache {
             file_bytes: None,
             smart_dir: None,
             phone_thumbs: crate::memory::COMPACT,
+            thumb_dir: None,
             arrived: HashMap::new(),
             arrivals: 0,
             availability: Default::default(),
@@ -1312,6 +1322,16 @@ impl MediaCache {
                 legacy
             } else {
                 sharded
+            };
+            // no smart preview, and an original not known to be here: a thumbnail device sync brought
+            // stands in the same way (a smart preview, when there is one, wins). Looked for only
+            // then, so a desktop with its originals never asks after thumbnails.
+            let sp = match &self.thumb_dir {
+                Some(td) if self.availability.exists(path) != Some(true) && self.availability.exists(&sp.to_string_lossy()) == Some(false) => {
+                    let thumb = crate::smart::sharded_file_path(td, p);
+                    if self.availability.exists(&thumb.to_string_lossy()) == Some(true) { thumb } else { sp }
+                }
+                _ => sp,
             };
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
@@ -4407,6 +4427,55 @@ mod tests {
         }));
         s.media.availability.run_in_background(Arc::new(|| {}));
         let r = s.thumb_job(p.id, THUMB_SIZES[0]).unwrap().run();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+    }
+
+    /// A synced photo that holds only a thumbnail (device sync's Thumbnails) renders from it like
+    /// from a smart preview: before the app knows what is on disk (the render worker finds it beside
+    /// where the smart preview would be), and once it knows (the thumbnail is the source); a smart
+    /// preview, when there is one too, wins.
+    #[test]
+    fn a_photo_with_only_a_thumbnail_renders_from_it_and_a_smart_preview_wins() {
+        let dir = std::env::temp_dir().join(format!("lcc-thumb-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = crate::Session::new();
+        let p =
+            Photo::new(PhotoId(1), Source::File { path: dir.join("Synced/a.jpg").to_string_lossy().to_string() }, "a.jpg", "JPEG", 3000, 2000, "");
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+        s.media.smart_dir = Some(crate::smart::dir(&dir));
+        s.media.thumb_dir = Some(crate::smart::thumb_dir(&dir));
+        let thumb = crate::smart::sharded_file_path(&crate::smart::thumb_dir(&dir), &p);
+        std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+        std::fs::write(&thumb, crate::smart::encode_as(&lcc_scenes::demo_library()[0].render(1500, 1000), None, &crate::smart::THUMB).unwrap())
+            .unwrap();
+        // known: the original and the smart preview are missing, the thumbnail is there (synchronous checks)
+        match s.media.source_ref(&p, SourceLevel::Preview) {
+            SourceRef::Smart { path, .. } => assert_eq!(path, thumb),
+            _ => panic!("the thumbnail is the source"),
+        }
+        assert_eq!(s.media.source_ref(&p, SourceLevel::Preview).load_source().unwrap().image.width, 1024);
+        // a smart preview too: it wins
+        let smart = crate::smart::sharded_file_path(&crate::smart::dir(&dir), &p);
+        std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+        std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(160, 100), None).unwrap()).unwrap();
+        s.media.availability = Default::default();
+        match s.media.source_ref(&p, SourceLevel::Preview) {
+            SourceRef::Smart { path, .. } => assert_eq!(path, smart),
+            _ => panic!("the smart preview is the source"),
+        }
+        std::fs::remove_file(&smart).unwrap();
+        // not known yet (the availability cache answers `None`): the worker's fallback finds the thumbnail
+        let mut s2 = crate::Session::new();
+        s2.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+        s2.media.smart_dir = Some(crate::smart::dir(&dir));
+        s2.media.thumb_dir = Some(crate::smart::thumb_dir(&dir));
+        s2.media.availability.set_probe(Arc::new(|_| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            false
+        }));
+        s2.media.availability.run_in_background(Arc::new(|| {}));
+        let r = s2.thumb_job(p.id, THUMB_SIZES[0]).unwrap().run();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
     }

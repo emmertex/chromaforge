@@ -350,15 +350,34 @@ pub fn decode_fit(bytes: &[u8], max_edge: Option<usize>) -> Result<(Rgb32f, Opti
     Ok((img, tone, info))
 }
 
+/// The name of a library's own smart previews folder ([`dir`]).
+const DIR_NAME: &str = "Smart Previews";
+
 /// Where a library keeps its smart previews.
 pub fn dir(library: &Path) -> PathBuf {
-    library.join("Smart Previews")
+    library.join(DIR_NAME)
 }
 
 /// Where a library keeps the thumbnails device sync brings or makes ([`THUMB`]): beside the smart
 /// previews, named and sharded the same way ([`sharded_file_path`]), so a photo can hold both.
 pub fn thumb_dir(library: &Path) -> PathBuf {
     library.join("Thumbnails")
+}
+
+/// The thumbnail that stands in for the smart preview at `smart` when that one is missing: the same
+/// name in the same shard of the `Thumbnails` folder beside the library's own `Smart Previews`
+/// folder ([`dir`], [`thumb_dir`]), whichever layout `smart` is in. `None` for a smart preview in a
+/// folder the user chose (thumbnails stay in the library). For the render worker's fallback, which
+/// knows only the smart preview's path.
+pub fn thumb_beside(smart: &Path) -> Option<PathBuf> {
+    let name = smart.file_name()?;
+    let parent = smart.parent()?;
+    let dir = if parent.file_name()? == DIR_NAME { parent } else { parent.parent()? };
+    if dir.file_name()? != DIR_NAME {
+        return None;
+    }
+    let shard = name.to_str()?.get(..2)?;
+    Some(thumb_dir(dir.parent()?).join(shard).join(name))
 }
 
 /// Whether the proxy at `path` is complete and current: [`is_valid`], not [`is_stale_for`].
@@ -1108,5 +1127,17 @@ mod tests {
         std::fs::write(&path, &stale).unwrap();
         assert!(is_valid(&path) && !is_current(&path, false), "an older encoding");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The thumbnail beside a library's own smart preview, in either layout; none for a chosen folder.
+    #[test]
+    fn a_thumbnail_is_found_beside_the_librarys_smart_preview() {
+        let lib = Path::new("/lib");
+        let name = "ab0123456789abcdef0123456789abcd.lcsp";
+        let want = Some(thumb_dir(lib).join("ab").join(name));
+        assert_eq!(thumb_beside(&dir(lib).join("ab").join(name)), want);
+        assert_eq!(thumb_beside(&dir(lib).join(name)), want, "an older flat smart preview");
+        assert_eq!(thumb_beside(&Path::new("/elsewhere/ab").join(name)), None);
+        assert_eq!(thumb_beside(&want.clone().unwrap()), None, "a thumbnail has no thumbnail");
     }
 }

@@ -398,6 +398,21 @@ impl Session {
         with_moving(p, self.device_sync.hub.as_deref(), lib.ids.get(&id))
     }
 
+    /// How much of photo `id` device sync brought here and holds: [`Depth::Thumb`] for a photo that has
+    /// only a thumbnail (device sync's Thumbnails; it renders and edits from that), `None` when the
+    /// photo isn't in a shared collection. Cheap (a map lookup): for the grid and the editor, to
+    /// tell a thumbnail-only photo apart (and later fetch more of it when it is opened).
+    pub fn sync_holds(&self, id: PhotoId) -> Option<Depth> {
+        let lib = self.device_sync.lib.as_ref()?;
+        let key = lib.ids.get(&id)?;
+        lib.replica.photos.get(key).map(|e| e.have)
+    }
+
+    /// Whether photo `id` holds only a thumbnail from another device ([`Session::sync_holds`]).
+    pub fn sync_thumbnail_only(&self, id: PhotoId) -> bool {
+        self.sync_holds(id) == Some(Depth::Thumb)
+    }
+
     /// The pill of the catalogue's collection `album`: `None` when it isn't shared.
     pub fn sync_collection_pill(&self, album: lcc_catalog::AlbumId) -> Option<Pill> {
         let lib = self.device_sync.lib.as_ref()?;

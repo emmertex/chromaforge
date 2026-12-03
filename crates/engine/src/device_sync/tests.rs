@@ -226,6 +226,10 @@ fn hand_over(from: &mut Session, fp: &lcc_peer::Peer, to: &mut Session, tp: &lcc
         let mut lt = to.device_sync.lib.take().unwrap();
         super::catalog::scan(to, &mut lt);
         super::catalog::apply(to, &mut lt, fp, &batch).unwrap();
+        // (as `Job::Apply` does: what the pills and counts show may have changed)
+        if !batch.items.is_empty() {
+            lt.generation = lt.generation.wrapping_add(1);
+        }
         to.device_sync.lib = Some(lt);
         from.device_sync.lib.as_mut().unwrap().replica.confirmed(&tp.device_id, &out);
         if !out.more {
@@ -1013,4 +1017,74 @@ fn the_state_hands_its_waker_to_the_hub_and_reports_pending_jobs() {
     let (tx, _rx) = channel();
     h.ask(super::Job::Hello { peer: "p".into(), reply: tx });
     assert_eq!(woken.load(Ordering::SeqCst), 1, "a removed waker is not called");
+}
+
+/// `a` owns a collection holding one photo and allows previews; `b` takes it at `take`. Returns
+/// the photo's id at `a`, its key, and the photo's id at `b` once `b` lists it.
+fn shared_at(dir: &std::path::Path, take: &str) -> (Session, lcc_peer::Peer, Session, lcc_peer::Peer, u64, String, lcc_catalog::PhotoId) {
+    let src = dir.join("one.png");
+    write_png(&src, 7);
+    let (mut a, ap) = offline(dir, "a");
+    let (mut b, bp) = offline(dir, "b");
+    let ia = a.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap();
+    let trip = a.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    a.selection = crate::Selection::single(lcc_catalog::PhotoId(ia));
+    a.execute("album.addPhotos", &json!({"id": trip, "ids": [ia]})).unwrap();
+    offline_group(&mut a, &ap, &mut b, &bp);
+    a.execute("sync.allow", &json!({"album": trip, "allow": "preview"})).unwrap();
+    let cid = a.device_sync.lib.as_ref().unwrap().replica.collection_of_album(trip).unwrap().to_string();
+    swap(&mut a, &ap, &mut b, &bp);
+    b.execute("sync.take", &json!({"collection": cid, "take": take})).unwrap();
+    swap(&mut a, &ap, &mut b, &bp);
+    let key = key_of(&a, ia).unwrap();
+    let ib = *b.device_sync.lib.as_ref().unwrap().keys.get(&key).expect("b lists the photo");
+    (a, ap, b, bp, ia, key, ib)
+}
+
+/// A device that takes Thumbnails asks for each photo's thumbnail into its Thumbnails folder; the
+/// device with the original serves the one it has (and nothing deeper than what was taken); once it
+/// arrives the photo holds only a thumbnail, shown as `T` and counted at the thumbnail level.
+#[test]
+fn a_device_that_takes_thumbnails_asks_for_them_and_holds_them() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-thumbs");
+    let (mut a, _ap, mut b, bp, ia, key, ib) = shared_at(&dir, "thumbnails");
+    let a_id = a.device_sync.lib.as_ref().unwrap().replica.device.clone();
+    assert!(!b.sync_thumbnail_only(ib), "nothing is here yet");
+    let wants = {
+        let mut l = b.device_sync.lib.take().unwrap();
+        let w = super::catalog::wants(&b, &mut l, &a_id);
+        b.device_sync.lib = Some(l);
+        w
+    };
+    assert_eq!(wants.len(), 1);
+    let pb = b.catalog.photo(ib).unwrap().clone();
+    assert_eq!(wants[0].depth, lcc_sync::Depth::Thumb);
+    assert_eq!(wants[0].dest, crate::smart::sharded_file_path(&crate::smart::thumb_dir(&b.device_sync.lib.as_ref().unwrap().dir), &pb));
+    // the keeper has it built (as its builder does)
+    let pa = a.catalog.photo(lcc_catalog::PhotoId(ia)).unwrap().clone();
+    let thumb = crate::smart::sharded_file_path(a.media.thumb_dir.as_ref().unwrap(), &pa);
+    std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+    std::fs::write(&thumb, crate::smart::encode_as(&lcc_scenes::demo_library()[0].render(64, 40), None, &crate::smart::THUMB).unwrap()).unwrap();
+    let found = {
+        let mut l = a.device_sync.lib.take().unwrap();
+        let f =
+            super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Thumb), (key.clone(), lcc_sync::Depth::Preview)]);
+        a.device_sync.lib = Some(l);
+        f
+    };
+    assert_eq!(found[0], Ok(thumb.clone()));
+    assert_eq!(found[1], Err(false), "a device that takes thumbnails isn't sent previews");
+    // it arrives at B
+    std::fs::create_dir_all(wants[0].dest.parent().unwrap()).unwrap();
+    std::fs::copy(&thumb, &wants[0].dest).unwrap();
+    let h = std::sync::Arc::new(hub(None));
+    super::answer_job(&mut b, &h, super::Job::Got { key: key.clone(), depth: lcc_sync::Depth::Thumb });
+    assert!(b.sync_thumbnail_only(ib));
+    assert!(b.device_sync.lib.as_ref().unwrap().wanting.is_empty(), "a thumbnail is all it takes");
+    assert_eq!(b.sync_pill(ib).map(|p| p.letters()), Some("RT".into()));
+    let v = status(&mut b);
+    assert_eq!(v["catalogue"]["progress"], json!([{"depth": "thumb", "have": 1, "want": 1}]), "{v}");
+    // and it renders from the thumbnail
+    let src = b.media.source_ref(&pb, crate::media::SourceLevel::Preview).load_source().unwrap();
+    assert!(src.from_proxy);
 }
