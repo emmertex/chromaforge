@@ -264,9 +264,11 @@ const SETTINGS_BLOCK: &str = "lc:settings";
 pub enum DevelopPatch {
     /// Our own complete settings (`lc:settings`).
     Full(Box<DevelopSettings>),
-    /// Our own settings (`lc:settings`) of which only some keys could be read: the JSON of those keys, merged over the
-    /// photo's own settings, so what could not be read stays as the photo has it (a value left out never resets).
-    Readable(Value),
+    /// Our own settings (`lc:settings`) of which only some top-level keys could be read: the JSON of those keys, and the
+    /// names of the keys that could not. Applied to a photo ([`lcc_develop::DevelopSettings::merged_readable`]) every key
+    /// that read takes the sidecar's value (the default when the sidecar leaves it out: serialization omits a group at its
+    /// default), and only the unreadable keys stay as the photo has them.
+    Readable { kept: Value, dropped: Vec<String> },
     /// Mapped `crs:` fields (partial JSON, merged like a preset).
     Partial(Value),
 }
@@ -383,7 +385,7 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
         if any {
             out.vignetting_maps.extend(maps);
         }
-        any.then_some(DevelopPatch::Readable(read.kept))
+        any.then_some(DevelopPatch::Readable { kept: read.kept, dropped: read.dropped.into_iter().map(|(k, _)| k).collect() })
     });
     out.develop = match full {
         Some(patch) => Some(patch),
@@ -573,8 +575,17 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     }
     let mut develop = match &sc.develop {
         Some(DevelopPatch::Full(s)) => (**s).clone(),
-        // (the keys that read, over what the photo has; the settings are our own, so no Lightroom frame fitting)
-        Some(DevelopPatch::Readable(v)) => lcc_develop::apply_partial(&p.develop, v, 1.0),
+        // (every key that read takes the sidecar's value, only the unreadable ones stay the photo's; the settings are our
+        // own, so no Lightroom frame fitting). A merge that is refused leaves the photo as it is and says so
+        Some(DevelopPatch::Readable { kept, dropped }) => match p.develop.merged_readable(kept, dropped) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!(
+                    "the readable part of a sidecar's develop settings could not be merged ({e}); the photo's develop settings are left as they are"
+                );
+                (*p.develop).clone()
+            }
+        },
         Some(DevelopPatch::Partial(v)) => {
             let mut v = v.clone();
             if p.width > 0 && p.height > 0 {
@@ -637,7 +648,7 @@ impl SidecarData {
     pub fn settings_problem(&self, file: &str) -> Option<String> {
         let why = self.settings_error.as_ref()?;
         let instead = match &self.develop {
-            Some(DevelopPatch::Readable(_)) => "the keys that could be read are used and the others are left as they are",
+            Some(DevelopPatch::Readable { .. }) => "the keys that could be read are used and the others are left as they are",
             Some(DevelopPatch::Partial(_)) => "only the other adjustment fields the file carries are used",
             Some(DevelopPatch::Full(_)) => "the rest of the file is used",
             None => "the photo's develop settings are left as they are",
@@ -2261,7 +2272,7 @@ mod tests {
             v["effects"]["clarity"] = serde_json::json!(40.0);
         });
         let mut sc = super::parse_sidecar(&wrong, crate::crs::Target::Rendered).unwrap();
-        assert!(matches!(sc.develop, Some(DevelopPatch::Readable(_))), "{:?}", sc.develop);
+        assert!(matches!(sc.develop, Some(DevelopPatch::Readable { .. })), "{:?}", sc.develop);
         assert_eq!(sc.settings_dropped, ["lc:settings.light"]);
         let why = sc.settings_error.clone().expect("it says why");
         assert!(why.starts_with("light:"), "the key is named: {why}");
@@ -2295,6 +2306,41 @@ mod tests {
         let garbled = good.replacen(&good[good.find("<lc:settings>").unwrap() + 13..good.find("</lc:settings>").unwrap()], "{not json", 1);
         let sc = super::parse_sidecar(&garbled, crate::crs::Target::Rendered).unwrap();
         assert_eq!((sc.settings_dropped, sc.develop), (vec!["lc:settings".to_string()], None));
+    }
+
+    /// A sidecar written after the user reset a group (serialization leaves a group at its default out), with one key that cannot
+    /// be read, resets that group on the photo as the same sidecar read whole would, and leaves only the unreadable key as the
+    /// photo has it: not the photo's old value of the reset group (REVIEW3-06).
+    #[test]
+    fn a_sidecar_with_an_unreadable_key_still_resets_the_groups_it_leaves_out() {
+        let written = photo();
+        assert_eq!(written.develop.glow, lcc_develop::DevelopSettings::default().glow, "the sidecar's photo has Glow at its default");
+        let good = super::sidecar_packet(&written, &lcc_catalog::Catalog::new());
+        let wrong = packet_with_settings(&good, |v| {
+            assert!(v.get("glow").is_none(), "the block leaves a default group out");
+            v["light"] = serde_json::json!("a lot");
+            v["effects"]["clarity"] = serde_json::json!(40.0);
+        });
+        let sc = super::parse_sidecar(&wrong, crate::crs::Target::Rendered).unwrap();
+        // this machine's photo has its own Glow and exposure
+        let mut p = photo();
+        let mut d = (*p.develop).clone();
+        d.glow.amount = 35.0;
+        d.light.exposure = 1.25;
+        d.effects.clarity = 5.0;
+        p.develop = std::sync::Arc::new(d);
+        assert!(super::merge_into(&mut p, &sc, "now"));
+        assert_eq!(p.develop.glow, lcc_develop::DevelopSettings::default().glow, "Glow is reset, as the sidecar says");
+        assert_eq!(p.develop.light.exposure, 1.25, "the unreadable key stays the photo's own");
+        assert_eq!(p.develop.effects.clarity, 40.0, "a key that read lands");
+        // the same sidecar when everything reads: also reset
+        let whole = super::parse_sidecar(&good, crate::crs::Target::Rendered).unwrap();
+        let mut q = photo();
+        let mut d = (*q.develop).clone();
+        d.glow.amount = 35.0;
+        q.develop = std::sync::Arc::new(d);
+        assert!(super::merge_into(&mut q, &whole, "now"));
+        assert_eq!(q.develop.glow, lcc_develop::DevelopSettings::default().glow);
     }
 
     /// The flat-field map a block carries is stored with settings that reference it, and not from a block that is refused whole.
@@ -2347,7 +2393,7 @@ mod tests {
         rated.rating = Some(3);
         assert!(!rated.is_blank());
         let mut patched = sc.clone();
-        patched.develop = Some(DevelopPatch::Readable(serde_json::json!({})));
+        patched.develop = Some(DevelopPatch::Readable { kept: serde_json::json!({}), dropped: Vec::new() });
         assert!(!patched.is_blank());
         let mut other = sc.clone();
         other.warnings.push(crate::import::ImportWarning {

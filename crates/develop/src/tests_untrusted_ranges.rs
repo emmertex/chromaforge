@@ -598,6 +598,40 @@ fn a_document_with_one_unreadable_key_keeps_the_others() {
     }
 }
 
+/// A document with an unreadable key, applied to a photo's own settings: every key it could read takes the document's value
+/// (a group it leaves out is a reset, since serialization omits a group at its default) and only the unreadable key keeps the
+/// photo's own. The photo has a non-default Glow and Light; the document, written after Glow was reset, has an unreadable
+/// Light. Read whole it would reset Glow; here Glow resets (not the photo's old value) and Light stays the photo's.
+#[test]
+fn an_unreadable_key_is_the_only_one_that_keeps_the_photos_own_value() {
+    let mut photo = DevelopSettings::default();
+    photo.glow.amount = 40.0;
+    photo.light.exposure = 1.5;
+    photo.effects.clarity = 10.0;
+    let mut written = DevelopSettings::default();
+    written.effects.clarity = 30.0;
+    let mut doc = written.to_json();
+    assert!(doc.get("glow").is_none(), "the document leaves a default group out");
+    doc["light"] = serde_json::json!("bright");
+    let read = DevelopSettings::from_untrusted_json_keeping_readable(&doc).unwrap();
+    let dropped: Vec<String> = read.dropped.iter().map(|(k, _)| k.clone()).collect();
+    assert_eq!(dropped, ["light"]);
+    let merged = photo.merged_readable(&read.kept, &dropped).unwrap();
+    assert_eq!(merged.glow, DevelopSettings::default().glow, "a group the document leaves out is reset");
+    assert_eq!(merged.effects.clarity, 30.0, "a key it read takes its value");
+    assert_eq!(merged.light.exposure, 1.5, "the unreadable key keeps the photo's own");
+    // the all-readable case: nothing dropped, the document replaces everything
+    let whole = DevelopSettings::from_untrusted_json_keeping_readable(&written.to_json()).unwrap();
+    assert_eq!(photo.merged_readable(&whole.kept, &[]).unwrap(), written);
+    // an unreadable key the photo has at its default is the default; nothing readable at all: only the dropped keys
+    let mut fresh = DevelopSettings::default();
+    fresh.glow.amount = 25.0;
+    let merged = fresh.merged_readable(&serde_json::json!({}), &["light".to_string(), "glow".to_string()]).unwrap();
+    assert_eq!((merged.glow.amount, merged.light), (25.0, DevelopSettings::default().light));
+    let merged = fresh.merged_readable(&serde_json::json!({}), &[]).unwrap();
+    assert_eq!(merged, DevelopSettings::default(), "no key read and none dropped: everything is the document's (default)");
+}
+
 /// A curve point is held to the unit square, and a coordinate that is not a number is 0 (not the nearest bound: +infinity is 0,
 /// like NaN): the one rule for the photo's curve and the masks'. At each end, just past it, and for every non-number.
 #[test]

@@ -134,6 +134,27 @@ impl DevelopSettings {
         }
     }
 
+    /// These (a photo's own) settings after a document of which only some top-level keys could be read
+    /// ([`Self::from_untrusted_json_keeping_readable`]) is applied to them: every key the document could read takes the
+    /// document's value, and the default when the document leaves it out (serialization leaves a group out while it is at
+    /// its default, so a missing key is a reset, as in a document that read whole), and only the `dropped` keys, which
+    /// the document could not say anything about, keep these settings' own. Read as a whole it would be the document; the
+    /// unreadable keys are the only thing a reader cannot know, so they are the only thing it leaves as it found them.
+    pub fn merged_readable(&self, kept: &Value, dropped: &[String]) -> Result<DevelopSettings, serde_json::Error> {
+        let mut doc = kept.as_object().cloned().unwrap_or_default();
+        if let Some(own) = self.to_json().as_object() {
+            for key in dropped {
+                // (a key at its default is not in `own`: it is then the default, which is what these settings have)
+                if let Some(v) = own.get(key) {
+                    doc.insert(key.clone(), v.clone());
+                } else {
+                    doc.remove(key);
+                }
+            }
+        }
+        DevelopSettings::default().merged(&Value::Object(doc))
+    }
+
     /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that
     /// names no [`WbScale`] keeps the meaning it always had (`Legacy`), whatever scale these settings were on: a
     /// partial from before the scale existed, or one that never said, must not become Kelvin by landing on
