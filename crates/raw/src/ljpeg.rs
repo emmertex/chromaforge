@@ -294,6 +294,9 @@ fn parse_header(d: &[u8]) -> Result<Header, RawError> {
                 if seg.len() < 6 {
                     return Err(err("short SOF3"));
                 }
+                // a later SOF3 replaces the frame header; its components must not pile onto the first one's
+                h.comps.clear();
+                h.sampling.clear();
                 h.precision = seg[0];
                 h.height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
                 h.width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
@@ -754,6 +757,10 @@ impl Scan<'_> {
                         }
                     };
                     let ssss = tables[c].decode(br)?;
+                    // (T.81 lossless categories are 0..=16: `diff_value` would read 16 bits for a table symbol of 17..=255)
+                    if ssss > 16 {
+                        return Err(err("invalid difference category"));
+                    }
                     let diff = diff_value(br, ssss);
                     cur[i] = ((p + diff) & mask) as u16;
                 }
@@ -1094,6 +1101,66 @@ pub(crate) mod tests {
         bw.flush();
         bw.out.extend_from_slice(&[0xff, 0xd9]);
         bw.out
+    }
+
+    /// A Huffman table symbol over 16 is no lossless difference category: it is an error on the interleaved path as
+    /// on the subsampled one (it read 16 bits and returned a wrong sample).
+    #[test]
+    fn a_difference_category_over_16_is_an_error() {
+        let mut enc = fixture_subsampled(4, 4, 0x11, &[-31768; 48]);
+        assert!(decode(&enc, 48).is_ok(), "the unpatched frame decodes");
+        // DHT: marker (2), length (2), class/id (1), 16 counts, then the symbols; a difference of -31768 is category 15,
+        // the 16th symbol
+        let dht = enc.windows(2).position(|w| w == [0xff, 0xc4]).unwrap();
+        let at = dht + 2 + 2 + 1 + 16 + 15;
+        assert_eq!(enc[at], 15);
+        enc[at] = 0x20;
+        let e = decode(&enc, 48).unwrap_err();
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("difference category")), "{e:?}");
+    }
+
+    /// Offset of the `index`th symbol of the first DHT of a [`fixture_subsampled`] stream (marker 2, length 2, class/id 1,
+    /// counts 16).
+    fn fixture_symbol_at(enc: &[u8], index: usize) -> usize {
+        enc.windows(2).position(|w| w == [0xff, 0xc4]).unwrap() + 2 + 2 + 1 + 16 + index
+    }
+
+    /// The edge of the valid categories: 16 (a difference of 32768, no extra bits) decodes on the interleaved and the
+    /// subsampled path; the table symbol 17 is the first one refused on both. The table's symbol 16 is the 17th.
+    #[test]
+    fn category_16_is_a_difference_and_17_is_the_first_error() {
+        // interleaved (Scan::decode): 48 differences of 32768 are category 16; the first sample is 32768 + 32768 mod 2^16
+        let ok = fixture_subsampled(4, 4, 0x11, &[32768; 48]);
+        let frame = decode(&ok, 48).unwrap();
+        assert_eq!((frame.data[0], frame.data[3]), (0, 32768), "category 16 adds 32768 and reads no extra bits");
+        let mut over = ok.clone();
+        let at = fixture_symbol_at(&over, 16);
+        assert_eq!(over[at], 16);
+        over[at] = 17;
+        let e = decode(&over, 48).unwrap_err();
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("difference category")), "17: {e:?}");
+        // subsampled (decode_subsampled): the same two streams in 4:2:0 (a 2 x 2 grid of MCUs of six differences)
+        let ok = fixture_subsampled(4, 4, 0x22, &[32768; 24]);
+        assert!(decode_subsampled(&ok, 24, Prediction::Geometric).is_ok(), "category 16 decodes");
+        let mut over = ok.clone();
+        let at = fixture_symbol_at(&over, 16);
+        over[at] = 17;
+        let Err(e) = decode_subsampled(&over, 24, Prediction::Geometric) else { panic!("17 decoded") };
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("difference category")), "17: {e:?}");
+    }
+
+    /// A second SOF3 replaces the first frame header: its components are not added to the first one's (the frame
+    /// came back with more than the four components the module allows).
+    #[test]
+    fn a_second_frame_header_replaces_the_first() {
+        let enc = fixture_subsampled(4, 4, 0x11, &[1; 48]);
+        let sof = enc.windows(2).position(|w| w == [0xff, 0xc3]).unwrap();
+        let dht = enc.windows(2).position(|w| w == [0xff, 0xc4]).unwrap();
+        let mut twice = enc[..dht].to_vec();
+        twice.extend_from_slice(&enc[sof..dht]);
+        twice.extend_from_slice(&enc[dht..]);
+        assert_eq!(frame_info(&twice).ok(), frame_info(&enc).ok());
+        assert!(frame_info(&twice).is_ok());
     }
 
     #[test]

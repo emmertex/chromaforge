@@ -26,6 +26,13 @@ pub(crate) enum ChunkPx {
     F32(Vec<f32>),
 }
 
+/// Most samples one unique byte of image data may stand for, whatever the coding: Deflate of constant data is the
+/// extreme, about 2000 a byte (see `check_image`).
+const MAX_SAMPLES_PER_BYTE: u64 = 2048;
+/// Most samples one referenced byte of lossless JPEG may stand for: 8 samples per entropy byte plus 64 bytes of
+/// slack, which a frame's own headers cover twice over, so 16, and twice that for 4:2:0 YCbCr (see `check_image`).
+const MAX_LOSSLESS_SAMPLES_PER_BYTE: u64 = 32;
+
 /// The checks [`read_image`] makes before decoding anything (sample format, size limits, data
 /// present); returns the number of samples.
 pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
@@ -77,9 +84,9 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
             end = b;
         }
     }
-    if available.saturating_mul(2048) < total as u64 {
-        return Err(RawError::Corrupt(format!("{available} bytes of image data cannot hold {total} samples")));
-    }
+    crate::check_samples_fit_bytes(total as u64, available, MAX_SAMPLES_PER_BYTE, 0, || {
+        RawError::Corrupt(format!("{available} bytes of image data cannot hold {total} samples"))
+    })?;
     // Lossless JPEG codes every sample in a bit at least: ljpeg's per-frame check allows 8 samples per entropy byte plus
     // 64 bytes of slack, which a frame's own headers (over 32 bytes with its Huffman table) cover twice over, so 16
     // coded samples per byte, and twice that for 4:2:0 YCbCr (half the samples it fills are coded) (issue #2554). The
@@ -87,8 +94,10 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     // tiles written once), and each copy is decoded in full, so every reference brings its payload's samples. The
     // unique-byte bound above still caps what a small payload shared by a large grid can make the output reserve.
     let referenced = chunks.iter().fold(0u64, |sum, c| sum.saturating_add(chunk_bytes(data, c).map_or(0, |b| b.len() as u64)));
-    if info.compression == 7 && referenced.saturating_mul(32) < total as u64 {
-        return Err(RawError::Corrupt(format!("{referenced} bytes of lossless JPEG data cannot hold {total} samples")));
+    if info.compression == 7 {
+        crate::check_samples_fit_bytes(total as u64, referenced, MAX_LOSSLESS_SAMPLES_PER_BYTE, 0, || {
+            RawError::Corrupt(format!("{referenced} bytes of lossless JPEG data cannot hold {total} samples"))
+        })?;
     }
     Ok(total)
 }
@@ -297,6 +306,27 @@ pub(crate) fn decode_groups(chunks: &[Chunk], ccpp: usize, total: usize) -> Vec<
     groups
 }
 
+/// A chunk (a strip of uncompressed or packed data) that needs more than this many bytes must hold at least a
+/// quarter of them ([`MIN_PRESENT_DIVISOR`]) to be decoded with its missing rows left black. Up to it the packed-NEF
+/// reader salvages any truncation (a card pulled mid-write is still a picture); above it a few kilobytes naming
+/// gigabytes of samples is not one: 256 MiB covers a 100 MP, 16-bit sensor. An uncompressed chunk of [`decode_chunk`]
+/// has a floor of its own at every size: it must also hold one [`MIN_UNCOMPRESSED_DIVISOR`]th of what it needs.
+pub(crate) const SALVAGE_FREE_BYTES: u64 = 256 << 20;
+pub(crate) const MIN_PRESENT_DIVISOR: u64 = 4;
+/// An uncompressed chunk of any size must hold at least this fraction of the bytes its samples need (issue #1512).
+pub(crate) const MIN_UNCOMPRESSED_DIVISOR: u64 = 64;
+
+/// Whether `present` bytes are too few of the `need`ed ones to salvage (see [`SALVAGE_FREE_BYTES`]).
+pub(crate) fn truncated_beyond_salvage(present: u64, need: u64) -> bool {
+    need > SALVAGE_FREE_BYTES && present.saturating_mul(MIN_PRESENT_DIVISOR) < need
+}
+
+/// Whether an uncompressed chunk holding `present` of the `need`ed bytes is too sparse to decode: under a
+/// [`MIN_UNCOMPRESSED_DIVISOR`]th of them at any size, or (above [`SALVAGE_FREE_BYTES`]) under a quarter.
+fn uncompressed_chunk_too_sparse(present: u64, need: u64) -> bool {
+    present.saturating_mul(MIN_UNCOMPRESSED_DIVISOR) < need || truncated_beyond_salvage(present, need)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, packing: Packing, cpp: usize, bits: u32, float: bool) -> Result<ChunkPx> {
     let src = chunk_bytes(data, c).ok_or_else(|| RawError::Corrupt("chunk offset past end of file".into()))?;
@@ -308,9 +338,11 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
     match info.compression {
         comp::NONE => {
             // uncompressed: missing rows are filled with zeros, but a chunk holding a small fraction of what its
-            // samples need is no picture: refused before the nominal chunk is allocated (issue #1512)
-            let need = (n as u64).saturating_mul(u64::from(bits)) / 8;
-            if (src.len() as u64).saturating_mul(64) < need {
+            // samples need is no picture: refused before the nominal chunk is allocated (issue #1512). A big one
+            // must hold a quarter: a sixty-fourth let a 32 MB file claim 2^30 samples and open as a black 2 GiB image.
+            // what the decoder reads: whole rows in the file's own packing (16-bit words for 12-bit samples stored so)
+            let need = packed_row_bytes(cw as u64 * cpp as u64, bits, packing, float).saturating_mul(ch as u64);
+            if uncompressed_chunk_too_sparse(src.len() as u64, need) {
                 return Err(RawError::Corrupt(format!("an uncompressed chunk of {n} samples has only {} bytes", src.len())));
             }
             unpack_chunk(src, order, packing, cw, ch, cpp, bits, float, 1)
@@ -757,6 +789,67 @@ mod lossy_tests {
         assert!(read_image(&small, &info(16, small.len() as u64), ByteOrder::Little, Packing::Msb).is_ok());
         let data = vec![1u8; 4096];
         assert!(matches!(read_image(&data, &info(2048, data.len() as u64), ByteOrder::Little, Packing::Msb), Err(RawError::Corrupt(_))));
+    }
+
+    /// One uncompressed strip that is the whole `w` × `h` image, `bits` deep, with `present` bytes of data.
+    fn one_strip(w: u32, h: u32, bits: u16, present: usize) -> (Vec<u8>, ImageInfo) {
+        let info = ImageInfo {
+            width: w,
+            height: h,
+            bits_per_sample: vec![bits],
+            samples_per_pixel: 1,
+            compression: comp::NONE,
+            photometric: 32803,
+            planar: 1,
+            predictor: 1,
+            sample_format: 1,
+            new_subfile_type: 0,
+            layout: Layout::Strips { rows_per_strip: h },
+            offsets: vec![0],
+            byte_counts: vec![present as u64],
+        };
+        (vec![0u8; present], info)
+    }
+
+    /// The boundaries of [`uncompressed_chunk_too_sparse`]: a sixty-fourth at any size, a quarter above 256 MiB.
+    #[test]
+    fn the_uncompressed_sparseness_rule_is_exact_at_both_thresholds() {
+        let free = SALVAGE_FREE_BYTES;
+        // small chunks: only the sixty-fourth applies
+        assert!(!uncompressed_chunk_too_sparse(1000 / 64 + 1, 1000), "just over a sixty-fourth");
+        assert!(!uncompressed_chunk_too_sparse(15, 960), "exactly a sixty-fourth");
+        assert!(uncompressed_chunk_too_sparse(14, 960), "one byte short of a sixty-fourth");
+        // at the salvage ceiling a quarter is not needed, one byte over it is
+        assert!(!uncompressed_chunk_too_sparse(free / 64, free), "256 MiB claimed, a sixty-fourth present");
+        assert!(uncompressed_chunk_too_sparse(free / 64, free + 1), "one byte over the ceiling needs a quarter");
+        // exactly a quarter above the ceiling is enough, one byte less is not
+        let need = free + 4;
+        assert!(!uncompressed_chunk_too_sparse(need / 4, need));
+        assert!(uncompressed_chunk_too_sparse(need / 4 - 1, need));
+    }
+
+    /// Through the uncompressed decode (not only the pure rule): a strip claiming over 256 MiB that holds more than a
+    /// sixty-fourth but under a quarter of it is refused before its samples are allocated. 16384 × 8200 16-bit samples
+    /// are 256 MiB + 6.4 MiB; 8 MiB is over a sixty-fourth (4.2 MiB) and under a quarter (64.1 MiB).
+    #[test]
+    fn a_big_uncompressed_strip_that_is_mostly_missing_is_refused() {
+        let (data, info) = one_strip(16384, 8200, 16, 8 << 20);
+        let need = 16384u64 * 8200 * 2;
+        assert!(need > SALVAGE_FREE_BYTES && (data.len() as u64) * MIN_UNCOMPRESSED_DIVISOR >= need, "fixture sits between the two rules");
+        for packing in [Packing::Msb, Packing::Word16] {
+            let e = read_image(&data, &info, ByteOrder::Little, packing);
+            assert!(matches!(&e, Err(RawError::Corrupt(m)) if m.contains("an uncompressed chunk")), "{packing:?}: {:?}", e.map(|_| ()));
+        }
+    }
+
+    /// The quarter test counts the bytes the decoder reads: 12-bit samples stored in 16-bit words take two bytes each,
+    /// not one and a half (V05). 16000 × 10000 of them are 305 MiB, but only 229 MiB by the packed-bit count, which is
+    /// under the 256 MiB where the quarter rule starts; 10 MB present is over a sixty-fourth and under a quarter.
+    #[test]
+    fn the_quarter_rule_counts_sixteen_bit_words_for_twelve_bit_samples() {
+        let (data, info) = one_strip(16000, 10000, 12, 10_000_000);
+        let e = read_image(&data, &info, ByteOrder::Little, Packing::Word16);
+        assert!(matches!(&e, Err(RawError::Corrupt(m)) if m.contains("an uncompressed chunk")), "{:?}", e.map(|_| ()));
     }
 
     /// A 16 × 16 image whose lossless-JPEG tile claims to be 16384 × 16384 (coded only as tall as the image, so the

@@ -265,11 +265,18 @@ struct Bits<'a> {
     buf: u64,
     n: u32,
     end: bool,
+    /// Zero bytes appended past the end of the data to keep the buffer full.
+    padded: u64,
 }
 
 impl<'a> Bits<'a> {
     fn new(src: &'a [u8]) -> Self {
-        Bits { src, pos: 0, buf: 0, n: 0, end: false }
+        Bits { src, pos: 0, buf: 0, n: 0, end: false, padded: 0 }
+    }
+    /// Bits taken past the end of the data (zeros the reader made up): a stream that ends before its picture does.
+    fn padding_consumed(&self) -> u64 {
+        let padding = self.padded * 8;
+        padding - padding.min(u64::from(self.n))
     }
     fn fill(&mut self) {
         while self.n <= 56 {
@@ -290,6 +297,7 @@ impl<'a> Bits<'a> {
                     None => self.end = true,
                 }
             }
+            self.padded += u64::from(self.end);
             self.buf |= u64::from(byte) << (56 - self.n);
             self.n += 8;
         }
@@ -322,8 +330,30 @@ impl<'a> Bits<'a> {
     }
 }
 
+/// Bits of zero padding a stream may consume past its last byte before it counts as cut short. A whole stream
+/// never takes any (every bit it reads is in the file); a byte of slack keeps a stream whose last byte carries
+/// one padding bit too few from failing.
+const MAX_PADDING_BITS: u64 = 8;
+
+/// The blocks of 64 samples the stream holds for a `w` x `h` picture: bands of eight rows hold `8 * w / 64` blocks
+/// each, the last band as many rows as are left. The mosaic is continuous across rows, so a band that is not a whole
+/// number of blocks (a width that is not a multiple of 8) would shift every band after it: a picture of that shape is
+/// no CRW, and any band but the last that falls short is an error. Heights and widths a block does not divide tile
+/// exactly all the same when every band is whole (the 4-row last band of a 3152 x 2068 sensor is 197 blocks); a last
+/// band that is not leaves its under 64 samples after the last block zero, as dcraw does.
+fn stream_blocks(w: usize, h: usize) -> Result<usize> {
+    let band = w.checked_mul(8).ok_or(RawError::Limit("image too large"))?;
+    let (full, rest) = (h / 8, h % 8);
+    let not_last = (full + usize::from(rest > 0)).saturating_sub(1);
+    if not_last > 0 && band % 64 != 0 {
+        return Err(RawError::Corrupt(format!("CRW: a band of 8 rows of {w} samples is not a whole number of blocks of 64")));
+    }
+    Ok(full.saturating_mul(band / 64).saturating_add(rest * w / 64))
+}
+
 /// Decode the 10-bit Huffman-coded mosaic (`w` x `h`) from `src`.
 fn decode_stream(src: &[u8], w: usize, h: usize, set: usize, out: &mut [u16]) -> Result<()> {
+    let total_blocks = stream_blocks(w, h)?;
     let (dc, ac) = (
         DC.get(set).ok_or(RawError::Unsupported(format!("CRW Huffman table set {set}")))?,
         AC.get(set).ok_or(RawError::Corrupt("CRW table".into()))?,
@@ -333,46 +363,47 @@ fn decode_stream(src: &[u8], w: usize, h: usize, set: usize, out: &mut [u16]) ->
     let mut carry = 0i32;
     let mut base = [512i32; 2];
     let mut p = 0usize;
-    for band in (0..h).step_by(8) {
-        let blocks = (8.min(h - band) * w) / 64;
-        for _ in 0..blocks {
-            let mut diff = [0i32; 64];
-            let mut i = 0usize;
-            while i < 64 {
-                let leaf = bits.huff(if i == 0 { &dc } else { &ac })?;
-                if leaf == 0 && i > 0 {
-                    break;
-                }
-                if leaf != 0xff {
-                    i += usize::from(leaf >> 4);
-                    let len = u32::from(leaf & 15);
-                    if len > 0 {
-                        let mut d = bits.bits(len) as i32;
-                        if d & (1 << (len - 1)) == 0 {
-                            d -= (1 << len) - 1;
-                        }
-                        if let Some(s) = diff.get_mut(i) {
-                            *s = d;
-                        }
+    for _ in 0..total_blocks {
+        let mut diff = [0i32; 64];
+        let mut i = 0usize;
+        while i < 64 {
+            let leaf = bits.huff(if i == 0 { &dc } else { &ac })?;
+            if leaf == 0 && i > 0 {
+                break;
+            }
+            if leaf != 0xff {
+                i += usize::from(leaf >> 4);
+                let len = u32::from(leaf & 15);
+                if len > 0 {
+                    let mut d = bits.bits(len) as i32;
+                    if d & (1 << (len - 1)) == 0 {
+                        d -= (1 << len) - 1;
+                    }
+                    if let Some(s) = diff.get_mut(i) {
+                        *s = d;
                     }
                 }
-                i += 1;
             }
-            diff[0] += carry;
-            carry = diff[0];
-            for (k, d) in diff.iter().enumerate() {
-                if p.is_multiple_of(w) {
-                    base = [512, 512];
-                }
-                base[k & 1] += d;
-                let v = base[k & 1];
-                if !(0..1024).contains(&v) {
-                    return Err(RawError::Corrupt("CRW: sample out of range".into()));
-                }
-                *out.get_mut(p).ok_or_else(|| RawError::Corrupt("CRW: too many samples".into()))? = v as u16;
-                p += 1;
-            }
+            i += 1;
         }
+        diff[0] += carry;
+        carry = diff[0];
+        for (k, d) in diff.iter().enumerate() {
+            if p.is_multiple_of(w) {
+                base = [512, 512];
+            }
+            base[k & 1] += d;
+            let v = base[k & 1];
+            if !(0..1024).contains(&v) {
+                return Err(RawError::Corrupt("CRW: sample out of range".into()));
+            }
+            *out.get_mut(p).ok_or_else(|| RawError::Corrupt("CRW: too many samples".into()))? = v as u16;
+            p += 1;
+        }
+    }
+    // a stream that ends before its picture does is padded with zeros that decode as symbols
+    if bits.padding_consumed() > MAX_PADDING_BITS {
+        return Err(RawError::Corrupt(format!("CRW: the coded data ends {} bits before the picture does", bits.padding_consumed())));
     }
     Ok(())
 }
@@ -675,11 +706,16 @@ mod tests {
     /// A CRW of `w` x `h` samples: the raw record (optional low bits, 514 bytes, the stream), make and model in a
     /// sub-heap, SensorInfo with a 4-column masked strip, the decoder table and D60-style RGGB levels.
     fn synth(w: u16, h: u16, set: u32, low: Option<&[u8]>, stream: &[u8]) -> Vec<u8> {
+        synth_sensor(&[34, w, h, 1, 1, 4, 0, w.wrapping_sub(1), h.wrapping_sub(1)], set, low, stream)
+    }
+
+    /// [`synth`] with the `SensorInfo` words as given (a sensor of 0 columns, a picture rectangle that is not in it).
+    fn synth_sensor(sensor: &[u16], set: u32, low: Option<&[u8]>, stream: &[u8]) -> Vec<u8> {
         let mut raw = low.map(<[u8]>::to_vec).unwrap_or_default();
         raw.extend(std::iter::repeat_n(0u8, 514));
         raw.extend_from_slice(stream);
         let camera = heap(&[(0x080a, b"Canon\0Canon EOS D60\0".to_vec())]);
-        let sensor = u16s(&[34, w, h, 1, 1, 4, 0, w - 1, h - 1]);
+        let sensor = u16s(sensor);
         let mut table = set.to_le_bytes().to_vec();
         table.extend_from_slice(&[0; 8]);
         table.extend_from_slice(&(stream.len() as u32).to_le_bytes());
@@ -703,6 +739,77 @@ mod tests {
                 d
             })
             .collect()
+    }
+
+    /// The blocks of a `w` x `h` picture: exact tilings (whatever the height or the width's multiple of 64), the tail
+    /// of a last band, and the widths that would shift every later band.
+    #[test]
+    fn the_blocks_a_geometry_implies() {
+        assert_eq!(stream_blocks(8, 8).unwrap(), 1);
+        // a height that is not a multiple of 8 and a width that is not a multiple of 64 still tile exactly
+        assert_eq!(stream_blocks(16, 12).unwrap(), 3, "bands of 2 and 1 blocks");
+        assert_eq!(stream_blocks(48, 12).unwrap(), 9);
+        assert_eq!(stream_blocks(3152, 2068).unwrap() * 64, 3152 * 2068, "a 10D / D60 frame");
+        // the last band alone may fall short: the under 64 samples after its last block stay zero
+        assert_eq!(stream_blocks(12, 8).unwrap(), 1, "96 samples: one block and 32 left over");
+        assert_eq!(stream_blocks(16, 9).unwrap(), 2, "a last band of 16 samples holds no block");
+        assert_eq!(stream_blocks(16, 8).unwrap(), 2);
+        // an earlier band that is not a whole number of blocks shifts everything after it
+        for (w, h) in [(12, 9), (12, 24), (4, 16), (20, 16)] {
+            let e = stream_blocks(w, h).unwrap_err();
+            assert!(matches!(&e, RawError::Corrupt(m) if m.contains("whole number of blocks")), "{w} x {h}: {e:?}");
+        }
+        // one band less (the last one is the only band) is fine at the same width
+        assert!(stream_blocks(12, 8).is_ok() && stream_blocks(12, 16).is_err());
+        assert!(stream_blocks(usize::MAX, 8).is_err(), "a width whose band overflows is no picture");
+    }
+
+    /// Decoding follows [`stream_blocks`]: exact tilings with a height that is not a multiple of 8 decode (they must
+    /// come out as before), a width that shifts later bands is an error, and the tail of a last band stays zero.
+    #[test]
+    fn heights_and_widths_that_tile_exactly_decode_and_the_others_are_errors() {
+        for (w, h) in [(8usize, 8usize), (16, 12), (48, 12), (16, 20), (64, 40)] {
+            let b = blocks(w * h / 64);
+            let mut out = vec![0u16; w * h];
+            decode_stream(&encode(0, &b), w, h, 0, &mut out).unwrap_or_else(|e| panic!("{w} x {h}: {e:?}"));
+            assert_eq!(out, expected(w, &b), "{w} x {h}");
+        }
+        // 12 x 24: three bands of 96 samples would each lose 32 of them to the floor
+        let mut out = vec![0u16; 12 * 24];
+        let e = decode_stream(&encode(0, &blocks(4)), 12, 24, 0, &mut out).unwrap_err();
+        assert!(matches!(&e, RawError::Corrupt(m) if m.contains("whole number of blocks")), "{e:?}");
+        // 12 x 8 is one band: its block decodes and the 32 samples after it stay zero
+        let b = blocks(1);
+        let mut out = vec![0u16; 12 * 8];
+        decode_stream(&encode(0, &b), 12, 8, 0, &mut out).unwrap();
+        assert_eq!(out[..64], expected(12, &b)[..]);
+        assert!(out[64..].iter().all(|&v| v == 0));
+        // 16 x 9: the ninth row (16 samples) holds no block and stays zero
+        let b = blocks(2);
+        let mut out = vec![0u16; 16 * 9];
+        decode_stream(&encode(0, &b), 16, 9, 0, &mut out).unwrap();
+        assert_eq!(out[..128], expected(16, &b)[..]);
+        assert!(out[128..].iter().all(|&v| v == 0));
+    }
+
+    /// A stream that ends before its picture does is an error, not a picture whose last blocks are made of zero
+    /// padding: the reader pads past the end, and every symbol it makes up is a bit it did not read.
+    #[test]
+    fn a_stream_cut_short_is_an_error() {
+        let (w, h) = (64usize, 32usize);
+        let b = blocks(w * h / 64);
+        let stream = encode(1, &b);
+        let mut out = vec![0u16; w * h];
+        decode_stream(&stream, w, h, 1, &mut out).expect("the whole stream decodes");
+        for keep in [stream.len() / 2, stream.len() / 4, stream.len() - 16, 0] {
+            let mut out = vec![0u16; w * h];
+            let e = decode_stream(&stream[..keep], w, h, 1, &mut out);
+            assert!(
+                matches!(&e, Err(RawError::Corrupt(m)) if m.contains("before the picture does") || m.contains("invalid Huffman code")),
+                "{keep} of {} bytes: {e:?}",
+                stream.len()
+            );
+        }
     }
 
     #[test]
@@ -731,6 +838,36 @@ mod tests {
             let want12: Vec<u16> = want.iter().enumerate().map(|(i, &v)| (v << 2) | u16::from((low[i / 4] >> (2 * (i % 4))) & 3)).collect();
             assert_eq!(img.data, RawData::U16(want12), "set {set} with low bits");
         }
+    }
+
+    /// A sensor of no columns or no rows, a picture rectangle outside it, and a pixel count over the cap are errors (not an
+    /// empty picture, a division or a wrapped size); a probe agrees with the decode, and the cap is exact.
+    #[test]
+    fn degenerate_and_oversized_sensors_are_errors() {
+        let stream = encode(0, &blocks(2));
+        let corrupt = |sensor: &[u16]| {
+            let f = synth_sensor(sensor, 0, None, &stream);
+            let (full, probe) = (crate::decode(&f), crate::probe_info(&f));
+            assert!(matches!(&full, Err(RawError::Corrupt(m)) if m.contains("bad sensor geometry")), "{sensor:?}: {:?}", full.map(|_| ()));
+            assert!(probe.is_err(), "{sensor:?}: the probe");
+        };
+        corrupt(&[34, 0, 8, 1, 1, 4, 0, 0, 7]);
+        corrupt(&[34, 16, 0, 1, 1, 4, 0, 15, 0]);
+        corrupt(&[34, 0, 0, 1, 1, 4, 0, 0, 0]);
+        // a width that is not a multiple of 4, and a rectangle that does not fit
+        corrupt(&[34, 18, 8, 1, 1, 4, 0, 17, 7]);
+        corrupt(&[34, 16, 8, 1, 1, 4, 0, 16, 7]);
+        corrupt(&[34, 16, 8, 1, 1, 4, 0, 15, 8]);
+        // the pixel cap: exactly MAX_SAMPLES is a sensor (a probe, which needs no samples, accepts it), one row of 32768 more
+        // is not (the product is exact in usize: no wrap on a 32-bit target either, where 65532 x 65532 would)
+        let (w, h) = (32768usize, crate::MAX_SAMPLES / 32768);
+        let at_cap = synth_sensor(&[34, w as u16, h as u16, 1, 1, 4, 0, w as u16 - 1, h as u16 - 1], 0, None, &stream);
+        assert!(crate::probe_info(&at_cap).is_ok(), "{w} x {h}");
+        let over = synth_sensor(&[34, w as u16, h as u16 + 1, 1, 1, 4, 0, w as u16 - 1, h as u16], 0, None, &stream);
+        assert!(matches!(crate::probe_info(&over), Err(RawError::Limit(_))), "{w} x {}", h + 1);
+        assert!(matches!(crate::decode(&over), Err(RawError::Limit(_))));
+        let huge = synth_sensor(&[34, 65532, 65532, 1, 1, 4, 0, 65531, 65531], 0, None, &stream);
+        assert!(matches!(crate::decode(&huge), Err(RawError::Limit(_))));
     }
 
     #[test]
@@ -792,7 +929,11 @@ mod tests {
         assert!(crate::decode(&f).is_err());
         let ones = synth(16, 8, 1, None, &[0xff, 0x00].repeat(64));
         assert!(crate::decode(&ones).is_err());
-        let short = synth(16, 8, 1, None, &stream[..stream.len() / 2]);
-        let _ = crate::decode(&short);
+        // (a cut that is shorter than the padding the reader tolerates may still decode: only this one is pinned)
+        let b = blocks(16);
+        let stream = encode(1, &b);
+        assert!(crate::decode(&synth(64, 16, 1, None, &stream)).is_ok());
+        let short = synth(64, 16, 1, None, &stream[..stream.len() / 2]);
+        assert!(crate::decode(&short).is_err());
     }
 }
