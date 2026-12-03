@@ -911,8 +911,8 @@ impl RawImage {
         let stage1: Option<Vec<f32>> = if self.opcodes.list1.is_empty() {
             None
         } else {
-            let mut v = try_reserved_f32(self.data.len())?;
-            v.extend((0..self.data.len()).map(|i| self.data.get(i)));
+            let mut v = normalized_buffer(self.data.len(), self.width, self.height)?;
+            v.iter_mut().enumerate().for_each(|(i, o)| *o = self.data.get(i));
             opcodes::apply_list(&self.opcodes.list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), 65535.0);
             Some(v)
         };
@@ -926,8 +926,7 @@ impl RawImage {
         // reserved fallibly: a header naming a picture the machine cannot hold (an image near MAX_SAMPLES that decoded
         // from a small file) is an error, not an abort in the allocator
         let samples = a.width.checked_mul(a.height).and_then(|n| n.checked_mul(cpp)).ok_or(RawError::Limit("image too large"))?;
-        let mut out = try_reserved_f32(samples)?;
-        out.resize(samples, 0.0);
+        let mut out = normalized_buffer(samples, a.width, a.height)?;
         let row_len = a.width * cpp;
         use rayon::prelude::*;
         out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| {
@@ -1043,12 +1042,26 @@ impl RawImage {
     }
 }
 
-/// An empty `Vec<f32>` with room for `len` samples, or `Limit` when the machine cannot give that much (and not an
-/// abort in the allocator, which `vec![0.0; len]` is).
-fn try_reserved_f32(len: usize) -> Result<Vec<f32>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| RawError::Limit("not enough memory to develop this raw"))?;
-    Ok(v)
+/// A zeroed `Vec<f32>` of `samples` for [`RawImage::normalized`] (the active area `width` × `height`), or `Limit` when
+/// the machine cannot give that much (and not an abort in the allocator, which `vec![0.0; len]` is). The one place
+/// `normalized` allocates, so a test can make it fail (see `fail_normalized_buffers_over`).
+fn normalized_buffer(samples: usize, width: usize, height: usize) -> Result<Vec<f32>> {
+    #[cfg(test)]
+    if test_support::FAIL_OVER.with(|f| f.get()).is_some_and(|max| samples > max) {
+        return Err(RawError::Limit(NORMALIZED_MEMORY));
+    }
+    lcc_raster::try_vec(samples, 0.0, width, height).map_err(|_| RawError::Limit(NORMALIZED_MEMORY))
+}
+
+const NORMALIZED_MEMORY: &str = "not enough memory to develop this raw";
+
+#[cfg(test)]
+mod test_support {
+    use std::cell::Cell;
+    thread_local! {
+        /// While set, [`super::normalized_buffer`] fails for more samples than this on the calling thread.
+        pub(super) static FAIL_OVER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
 }
 
 #[cfg(test)]
@@ -1064,14 +1077,63 @@ mod tests {
         const { assert!(MAX_SAMPLES >= 100_000_000, "a 100 MP sensor still decodes") };
     }
 
-    /// A sample count no allocator can satisfy is a `Limit`, not an abort: `normalized` reserves its output (and the
-    /// float copy for OpcodeList1) fallibly.
+    /// A sample count no allocator can satisfy is a `Limit`, not an abort: the buffer helper fails on an impossible size...
     #[test]
     fn a_normalized_buffer_too_big_to_reserve_is_an_error() {
-        assert!(matches!(try_reserved_f32(usize::MAX / 2), Err(RawError::Limit(_))));
-        assert!(matches!(try_reserved_f32(isize::MAX as usize), Err(RawError::Limit(_))));
-        assert!(try_reserved_f32(16).unwrap().capacity() >= 16);
-        assert!(try_reserved_f32(0).unwrap().is_empty());
+        assert!(matches!(normalized_buffer(usize::MAX / 2, 1, 1), Err(RawError::Limit(_))));
+        assert!(matches!(normalized_buffer(isize::MAX as usize, 1, 1), Err(RawError::Limit(_))));
+        assert!(matches!(normalized_buffer(MAX_SAMPLES * 64, 1, 1), Err(RawError::Limit(_))), "over lcc_raster's cap on one buffer");
+        assert_eq!(normalized_buffer(16, 4, 4).unwrap(), vec![0.0; 16]);
+        assert!(normalized_buffer(0, 0, 0).unwrap().is_empty());
+    }
+
+    /// ...and `normalized` (the output buffer and, with OpcodeList1, the float copy) allocates only through it: a
+    /// failing reservation makes it return the error. (An image too big to reserve cannot be built to test it: its data
+    /// must be as big.) Reverting `normalized` to `vec![0f32; n]` makes the first two assertions fail.
+    #[test]
+    fn normalized_reports_a_buffer_it_cannot_reserve() {
+        let (w, h) = (6usize, 4usize);
+        let mut raw = RawImage {
+            format: RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: RawData::U16(vec![500; w * h]),
+            cfa: Cfa::bayer("RGGB"),
+            bits: 12,
+            black: BlackLevel::uniform(64.0),
+            white: vec![1023.0],
+            active_area: Rect::new(0, 0, w, h),
+            crop: Rect::new(0, 0, w, h),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+        };
+        // an active area smaller than the sensor: the output (12 samples) is smaller than the raw-value copy (24)
+        raw.active_area = Rect::new(1, 1, 4, 3);
+        let limit = |max: Option<usize>| test_support::FAIL_OVER.with(|f| f.set(max));
+        assert!(raw.normalized().is_ok(), "the premise: this image normalises");
+        // the output buffer: one sample over the limit
+        limit(Some(11));
+        let out = raw.normalized();
+        limit(None);
+        assert!(matches!(out, Err(RawError::Limit(_))), "output buffer: {:?}", out.map(|n| n.data.len()));
+        // the float copy for a raw-value opcode list is a buffer of its own: the output fits, the copy does not
+        raw.opcodes.list1.push(Opcode::Unknown { id: 0x7fff, flags: 1, params: Vec::new() });
+        limit(Some(23));
+        let copy = raw.normalized();
+        limit(None);
+        assert!(matches!(copy, Err(RawError::Limit(_))), "opcode copy: {:?}", copy.map(|n| n.data.len()));
+        // with both exactly at the limit it goes through
+        limit(Some(24));
+        let at = raw.normalized();
+        limit(None);
+        assert!(at.is_ok(), "{:?}", at.map(|n| n.data.len()));
     }
 
     /// Three-sample data (a LinearRaw DNG, a merged NEFX) is developed straight from the samples, without the
