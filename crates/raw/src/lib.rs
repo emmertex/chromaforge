@@ -1064,10 +1064,16 @@ fn normalized_buffer(samples: usize, width: usize, height: usize) -> Result<Vec<
     if test_support::FAIL_OVER.with(|f| f.get()).is_some_and(|max| samples > max) {
         return Err(RawError::Limit(NORMALIZED_MEMORY));
     }
+    // `try_vec` fails the same way (an `AllocError` of the picture's size, nothing else) for a size over its cap or one
+    // that overflows as for a machine out of memory: told apart here, so a size is never reported as a shortage
+    if samples.checked_mul(std::mem::size_of::<f32>()).is_none_or(|bytes| bytes > lcc_raster::MAX_IMAGE_BYTES) {
+        return Err(RawError::Limit(NORMALIZED_TOO_LARGE));
+    }
     lcc_raster::try_vec(samples, 0.0, width, height).map_err(|_| RawError::Limit(NORMALIZED_MEMORY))
 }
 
 const NORMALIZED_MEMORY: &str = "not enough memory to develop this raw";
+const NORMALIZED_TOO_LARGE: &str = "this raw is too large to develop";
 
 #[cfg(test)]
 mod test_support {
@@ -1131,7 +1137,16 @@ mod tests {
     fn a_normalized_buffer_too_big_to_reserve_is_an_error() {
         assert!(matches!(normalized_buffer(usize::MAX / 2, 1, 1), Err(RawError::Limit(_))));
         assert!(matches!(normalized_buffer(isize::MAX as usize, 1, 1), Err(RawError::Limit(_))));
-        assert!(matches!(normalized_buffer(MAX_SAMPLES * 64, 1, 1), Err(RawError::Limit(_))), "over lcc_raster's cap on one buffer");
+        // over lcc_raster's cap on one buffer, by one sample (the arithmetic in the cap's own units: no width-dependent
+        // product), is a size, not a shortage; one sample under it is a request the allocator may decide
+        let over = lcc_raster::MAX_IMAGE_BYTES / std::mem::size_of::<f32>() + 1;
+        assert_eq!(normalized_buffer(over, 1, 1), Err(RawError::Limit(NORMALIZED_TOO_LARGE)));
+        assert_eq!(normalized_buffer(usize::MAX, 1, 1), Err(RawError::Limit(NORMALIZED_TOO_LARGE)), "a size that wraps");
+        // a reservation the allocator refuses reads as a shortage (see `normalized_reports_a_buffer_it_cannot_reserve`)
+        test_support::FAIL_OVER.with(|f| f.set(Some(8)));
+        assert_eq!(normalized_buffer(9, 1, 1), Err(RawError::Limit(NORMALIZED_MEMORY)));
+        assert_eq!(normalized_buffer(8, 2, 4).map(|v| v.len()), Ok(8));
+        test_support::FAIL_OVER.with(|f| f.set(None));
         assert_eq!(normalized_buffer(16, 4, 4).unwrap(), vec![0.0; 16]);
         assert!(normalized_buffer(0, 0, 0).unwrap().is_empty());
     }
