@@ -10,6 +10,7 @@
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use egui::RichText;
 use lcc_sync::model::{Grant, Take};
@@ -42,7 +43,8 @@ struct Setup {
 
 #[derive(Default)]
 pub struct PeerSyncUi {
-    status: Value,
+    /// The last `sync.status` (shared: the screen takes a handle each frame instead of a copy).
+    status: Arc<Value>,
     polled: f64,
     seen: f64,
     pub(crate) finding: Option<f64>,
@@ -64,7 +66,7 @@ pub struct PeerSyncUi {
 impl PeerSyncUi {
     #[cfg(test)]
     pub(crate) fn set_status_for_test(&mut self, status: Value) {
-        self.status = status;
+        self.status = Arc::new(status);
         self.polled = f64::INFINITY;
         self.finding = Some(f64::NEG_INFINITY);
         self.started = true;
@@ -76,7 +78,7 @@ fn run(app: &mut LccApp, key: &str, cmd: &str, params: Value) -> Option<Value> {
         Ok(v) => {
             app.peer_sync.errors.remove(key);
             if v.get("catalogue").is_some() || v.get("paired").is_some() {
-                app.peer_sync.status = v.clone();
+                app.peer_sync.status = Arc::new(v.clone());
             }
             Some(v)
         }
@@ -100,7 +102,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         // a job queued by an exchange thread wakes the next frame, which ticks at once instead of waiting for the timer
         app.peer_sync.waker_set = true;
         let ctx = ctx.clone();
-        app.session.device_sync.set_waker(Some(std::sync::Arc::new(move || ctx.request_repaint())));
+        app.session.device_sync.set_waker(Some(Arc::new(move || ctx.request_repaint())));
     }
     let closed = now - app.peer_sync.seen > STOP_AFTER;
     if app.peer_sync.finding.is_some() && closed {
@@ -112,7 +114,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         match app.session.execute("sync.start", &json!({})) {
             Ok(v) => {
                 if running(&v) {
-                    *app.peer_sync.status.field_mut("running") = json!(true);
+                    *Arc::make_mut(&mut app.peer_sync.status).field_mut("running") = json!(true);
                     app.peer_sync.ticked = f64::NEG_INFINITY;
                 }
             }
@@ -122,7 +124,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     if closed && now - app.peer_sync.polled >= POLL_CLOSED {
         app.peer_sync.polled = now;
         if let Ok(v) = app.session.execute("sync.status", &json!({})) {
-            app.peer_sync.status = v;
+            app.peer_sync.status = Arc::new(v);
         }
     }
     let every = if exchanging(&app.peer_sync.status) || now < app.peer_sync.busy_until { TICK_BUSY } else { TICK_EVERY };
@@ -142,6 +144,33 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         let next = if exchanging(&app.peer_sync.status) || now < app.peer_sync.busy_until { TICK_BUSY } else { TICK_EVERY };
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(next));
     }
+}
+
+/// "Previews 1,234 / 2,950 · Originals 0 / 12" from a `progress` list (`[{depth, have, want}]`, one
+/// per depth something is wanted at). Empty when nothing is taken. A depth is named here as it is
+/// added to the engine's levels (an unknown one is shown by its own name).
+fn progress_text(progress: &Value) -> String {
+    let levels = progress.as_array().map(Vec::as_slice).unwrap_or_default();
+    let parts: Vec<String> = levels
+        .iter()
+        .map(|l| {
+            let name = match s(l, "depth") {
+                "preview" => tr("Previews").to_string(),
+                "full" => tr("Originals").to_string(),
+                other => other.to_string(),
+            };
+            let n = |k: &str| super::grid::group_digits(l.field(k).as_u64().unwrap_or(0) as usize);
+            format!("{name} {} / {}", n("have"), n("want"))
+        })
+        .collect();
+    parts.join(" · ")
+}
+
+/// [`progress_text`], and "Syncing…" after it while an exchange runs and something is still missing.
+fn progress_line(progress: &Value, busy: bool) -> String {
+    let text = progress_text(progress);
+    let behind = progress.as_array().is_some_and(|a| a.iter().any(|l| l.field("have").as_u64() < l.field("want").as_u64()));
+    if busy && behind { format!("{text} · {}", tr("Syncing…")) } else { text }
 }
 
 /// `sync.tick` due this frame: timer elapsed, or an exchange thread has a job waiting (the timer only paces periodic
@@ -217,7 +246,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         if now - app.peer_sync.polled >= POLL_EVERY {
             app.peer_sync.polled = now;
             if let Ok(v) = app.session.execute("sync.status", &json!({})) {
-                app.peer_sync.status = v;
+                app.peer_sync.status = Arc::new(v);
             }
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(POLL_EVERY));
@@ -281,7 +310,7 @@ fn camera_roll_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) 
             run(app, "roll", "sync.cameraRoll", json!({"on": true, "folder": folder}));
         }
         if let Ok(v) = app.session.execute("sync.status", &json!({})) {
-            app.peer_sync.status = v;
+            app.peer_sync.status = Arc::new(v);
         }
     }
     let folder = cat["cameraRoll"].as_str().unwrap_or_default();
@@ -611,6 +640,11 @@ fn group_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, g: &Va
     let mode = s(g, "mode").to_string();
     let r = crate::dialog_frame::note(ui, RichText::new(tr_format!("Syncing: {what}.", what = mode_words(&mode))).color(t.text));
     register(ui.ctx(), "text:syncMode", r.rect);
+    let progress = progress_line(st.field("catalogue").field("progress"), exchanging(st));
+    if !progress.is_empty() {
+        let r = crate::dialog_frame::note(ui, RichText::new(progress).size(11.0).color(t.text_dim));
+        register(ui.ctx(), "text:syncProgress", r.rect);
+    }
     let links = st.get("links").cloned().unwrap_or(Value::Null);
     let members = arr(g, "devices");
     for d in members.iter().filter(|d| !flag(d, "me") && !flag(d, "left")) {
@@ -670,6 +704,8 @@ struct Row {
     letters: String,
     pill: Option<Pill>,
     photos: u64,
+    /// What this device holds of what it takes of it ([`progress_text`]; empty: nothing taken).
+    progress: String,
     immich: bool,
     target: Value,
 }
@@ -694,6 +730,7 @@ fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
 
 fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
     let me_name = arr(g, "devices").iter().find(|d| flag(d, "me")).map(|d| s(d, "name").to_string()).unwrap_or_default();
+    let busy = exchanging(&app.peer_sync.status);
     let mut out = Vec::new();
     let mut listed: BTreeSet<u64> = BTreeSet::new();
     let mut unfiled = false;
@@ -722,6 +759,7 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             letters: s(&c, "letters").to_string(),
             pill: parse(c.field("pill")),
             photos: c.field("photos").as_u64().unwrap_or(0),
+            progress: progress_line(c.field("progress"), busy),
             immich: flag(&c, "immich"),
             target: json!({"collection": id}),
         });
@@ -738,6 +776,7 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             letters: "LN".into(),
             pill: None,
             photos: 0,
+            progress: String::new(),
             immich: false,
             target: json!({"unfiled": true}),
         });
@@ -757,6 +796,7 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             letters: "LN".into(),
             pill: None,
             photos: app.session.catalog.album_count(a.id) as u64,
+            progress: String::new(),
             immich: false,
             target: json!({"album": a.id.0}),
         });
@@ -823,6 +863,10 @@ fn collection_row(ui: &mut egui::Ui, t: &Tokens, r: &Row) -> Option<(Row, Value,
             let line = ui.add(egui::Label::new(RichText::new(format!("{} · {photos} · {pill}", r.owner)).size(11.0).color(t.text_dim)).truncate());
             if let Some(p) = &r.pill {
                 line.on_hover_text(super::sync_pill::tooltip(p));
+            }
+            if !r.progress.is_empty() {
+                let l = ui.add(egui::Label::new(RichText::new(&r.progress).size(11.0).color(t.text_dim)).truncate());
+                register(ui.ctx(), format!("text:syncProgress-{}", r.key), l.rect);
             }
         });
         if let Some((v, cmd)) = picker(ui, r) {
@@ -910,7 +954,7 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
                             app.session.execute("sync.allow", &json!({"album": album, "allow": g.id()}))
                         };
                         match res {
-                            Ok(v) => app.peer_sync.status = v,
+                            Ok(v) => app.peer_sync.status = Arc::new(v),
                             Err(e) => {
                                 app.toast_error(ui.ctx(), e.to_string());
                                 app.peer_sync.later.insert(album);
@@ -950,5 +994,19 @@ mod tests {
         assert!(tick_due(10.0 + TICK_EVERY, 10.0, TICK_EVERY, false), "the interval passed");
         assert!(tick_due(10.0, 10.0, TICK_EVERY, true), "a job is waiting: tick now");
         assert!(tick_due(10.0, f64::NEG_INFINITY, TICK_EVERY, false), "first tick after start");
+    }
+
+    #[test]
+    fn progress_reads_as_held_over_wanted_per_depth_with_syncing_only_while_behind() {
+        let p = json!([{"depth": "preview", "have": 1234, "want": 2950}, {"depth": "full", "have": 0, "want": 12}]);
+        assert_eq!(progress_text(&p), "Previews 1,234 / 2,950 · Originals 0 / 12");
+        assert_eq!(progress_text(&json!([])), "");
+        assert_eq!(progress_text(&Value::Null), "");
+        assert_eq!(progress_line(&p, false), "Previews 1,234 / 2,950 · Originals 0 / 12");
+        assert_eq!(progress_line(&p, true), "Previews 1,234 / 2,950 · Originals 0 / 12 · Syncing…");
+        let done = json!([{"depth": "preview", "have": 5, "want": 5}]);
+        assert_eq!(progress_line(&done, true), "Previews 5 / 5", "nothing missing: nothing is syncing");
+        // a depth added later still shows, by its own name until it gets one
+        assert_eq!(progress_text(&json!([{"depth": "thumbnail", "have": 1, "want": 2}])), "thumbnail 1 / 2");
     }
 }

@@ -32,6 +32,19 @@ pub enum Depth {
 }
 
 impl Depth {
+    /// Every depth above `None`, shallowest first: the levels a device can hold (or lack) of a photo.
+    /// A new depth goes here and in [`Depth::level`], and counts built on them follow.
+    pub const LEVELS: [Depth; 2] = [Depth::Preview, Depth::Full];
+
+    /// Where this depth is in [`Depth::LEVELS`] (`None` is not a level).
+    pub fn level(self) -> Option<usize> {
+        match self {
+            Depth::None => None,
+            Depth::Preview => Some(0),
+            Depth::Full => Some(1),
+        }
+    }
+
     pub fn letter(self) -> char {
         match self {
             Depth::None => 'N',
@@ -114,6 +127,16 @@ mod tests {
     use super::*;
     use crate::clock::{Lww, Stamp};
     use crate::model::{CollectionKind, Take};
+
+    #[test]
+    fn the_levels_are_every_depth_above_none_in_order() {
+        assert_eq!(Depth::None.level(), None);
+        for (i, d) in Depth::LEVELS.iter().enumerate() {
+            assert_eq!(d.level(), Some(i));
+            assert!(*d > Depth::None);
+        }
+        assert!(Depth::LEVELS.windows(2).all(|w| w[0] < w[1]), "shallowest first");
+    }
 
     fn coll(owner: &str, grant: Grant) -> Collection {
         Collection::new("c", owner, CollectionKind::Album, "Trip", None, grant, Stamp::ZERO)

@@ -21,6 +21,7 @@
 //! Design and what is not built yet: `docs/sync.md`.
 
 pub(crate) mod catalog;
+pub(crate) mod progress;
 pub(crate) mod record;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod roll;
@@ -218,6 +219,46 @@ pub(crate) struct Lib {
     pub album_sig: HashMap<u64, (usize, u64)>,
     pub unfiled_at: Option<Instant>,
     pills: Mutex<(u64, HashMap<PhotoId, Option<Pill>>, HashMap<u64, Option<Pill>>)>,
+    /// What this device holds against what it wants (see [`progress`]), for the Sync screen.
+    progress: Mutex<progress::Progress>,
+    /// The catalogue's revision and its photo count and unkeyed count at that revision: what the
+    /// status shows without walking the catalogue on every call.
+    catalogue_counts: Mutex<Option<(u64, usize, usize)>>,
+}
+
+impl Lib {
+    fn new(dir: PathBuf, replica: Replica) -> Lib {
+        Lib {
+            dir,
+            replica,
+            revision: None,
+            keys: HashMap::new(),
+            ids: HashMap::new(),
+            alias: HashMap::new(),
+            hints: HashMap::new(),
+            immich_here: BTreeSet::new(),
+            immich_out: Vec::new(),
+            share_out: None,
+            share_sent: HashSet::new(),
+            held_told: HashSet::new(),
+            share_in: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            roll: Default::default(),
+            base: HashMap::new(),
+            wanting: BTreeSet::new(),
+            missing: HashMap::new(),
+            dirty: false,
+            saved_at: Instant::now(),
+            generation: 1,
+            reconciled: None,
+            changed_at: None,
+            album_sig: HashMap::new(),
+            unfiled_at: None,
+            pills: Mutex::new((0, HashMap::new(), HashMap::new())),
+            progress: Mutex::new(progress::Progress::default()),
+            catalogue_counts: Mutex::new(None),
+        }
+    }
 }
 
 /// The session's sync state.
@@ -476,6 +517,8 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
         json!({"id": g.id, "mode": g.mode, "keeper": g.keeper, "devices": devices, "invited": r.invited})
     });
     let mut collections = Vec::new();
+    // (counted once per replica change, not per call)
+    let progress = progress::current(lib);
     if let Some(g) = r.group.as_ref().filter(|g| g.has(me)) {
         for (id, e) in &r.collections {
             let c = &e.c;
@@ -500,21 +543,40 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
                 "most": if c.is_immich() { c.grant.v.most().min(Take::FullQuality) } else { c.grant.v.most() },
                 "private": r.is_private(c),
                 "takes": takes,
-                "photos": r.members_of(id).count(),
+                "photos": progress.colls.get(id).map_or(0, |n| n.photos),
+                "progress": progress.colls.get(id).map_or_else(|| json!([]), progress::Counts::json),
                 "letters": format!("{}{}", location.letter(), depth.letter()),
                 "pill": collection_pill(lib, id, s.device_sync.hub.as_deref()),
             }));
         }
     }
+    let total = progress.total.json();
+    drop(progress);
+    let (photos, unkeyed) = catalogue_counts(s, lib);
     json!({
         "name": name,
         "group": group,
         "collections": collections,
         "undecided": catalog::undecided(s, lib),
-        "unkeyed": catalog::unkeyed(s),
+        "unkeyed": unkeyed,
         "cameraRoll": r.camera_roll,
-        "photos": s.catalog.photos().count(),
+        "photos": photos,
+        // what this device takes of other devices' collections: held / wanted at each depth
+        "progress": total,
     })
+}
+
+/// The catalogue's photo count and how many can't sync yet, recounted only when the catalogue changed.
+fn catalogue_counts(s: &Session, lib: &Lib) -> (usize, usize) {
+    let mut c = lock(&lib.catalogue_counts);
+    match *c {
+        Some((rev, photos, unkeyed)) if rev == s.catalog.revision => (photos, unkeyed),
+        _ => {
+            let (photos, unkeyed) = (s.catalog.photos().count(), catalog::unkeyed(s));
+            *c = Some((s.catalog.revision, photos, unkeyed));
+            (photos, unkeyed)
+        }
+    }
 }
 
 fn base_status(s: &mut Session) -> Result<Value> {
@@ -735,34 +797,7 @@ pub(crate) fn ensure_lib(s: &mut Session) {
     }
     let (Some(dir), Some(device)) = (dir, s.device_sync.device_id()) else { return };
     let replica = load_replica(&dir, &device);
-    let mut lib = Lib {
-        dir,
-        replica,
-        revision: None,
-        keys: HashMap::new(),
-        ids: HashMap::new(),
-        alias: HashMap::new(),
-        hints: HashMap::new(),
-        immich_here: BTreeSet::new(),
-        immich_out: Vec::new(),
-        share_out: None,
-        share_sent: HashSet::new(),
-        held_told: HashSet::new(),
-        share_in: Vec::new(),
-        #[cfg(not(target_arch = "wasm32"))]
-        roll: Default::default(),
-        base: HashMap::new(),
-        wanting: BTreeSet::new(),
-        missing: HashMap::new(),
-        dirty: false,
-        saved_at: Instant::now(),
-        generation: 1,
-        reconciled: None,
-        changed_at: None,
-        album_sig: HashMap::new(),
-        unfiled_at: None,
-        pills: Mutex::new((0, HashMap::new(), HashMap::new())),
-    };
+    let mut lib = Lib::new(dir, replica);
     catalog::index(s, &mut lib);
     s.device_sync.lib = Some(lib);
 }
@@ -1146,7 +1181,8 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
         }
         Job::Got { key, depth } => {
             if let Some(lib) = &mut s.device_sync.lib {
-                let have = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have).max(depth);
+                let old = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
+                let have = old.max(depth);
                 lib.replica.set_have(&key, have);
                 if have >= lib.replica.depth_wanted(&key) {
                     lib.wanting.remove(&key);
@@ -1155,7 +1191,9 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
                 if let Some(id) = lib.keys.get(&key) {
                     s.media.note_arrived(*id);
                 }
-                touched(lib);
+                // (what the replica holds: it may not know the photo)
+                let held = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
+                progress::got(lib, &key, old, held);
             }
         }
         Job::Missing { peer, key } => {

@@ -1,0 +1,267 @@
+//! How far this device is from what it wants: per shared collection and over the library, the photos
+//! it should hold at each [`Depth`] level and how many it does.
+//!
+//! The Sync screen reads the counts on every status call, and the library has tens of thousands of
+//! photos, so they are not rebuilt per call: they are kept in [`Lib`] and valid for one
+//! [`Lib::generation`] (any change to the replica bumps it). A file arriving ([`Job::Got`], one per
+//! file during an exchange) only moves one photo's counts, so it updates them in place instead of
+//! counting again ([`got`]). Counting is generic over [`Depth::LEVELS`]: a new depth adds a level.
+
+use std::collections::HashMap;
+
+use lcc_sync::Replica;
+use lcc_sync::pill::Depth;
+use serde_json::{Value, json};
+
+use super::{Lib, lock, touched};
+
+/// Photos wanted and held at each level of [`Depth::LEVELS`], and the photos counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    /// Photos in the collection (all of them, wanted or not); over the library, the photos wanted at all.
+    pub photos: usize,
+    /// Photos wanted at least at level `i`.
+    pub wants: [usize; Depth::LEVELS.len()],
+    /// Of those, the photos held at least at level `i`.
+    pub has: [usize; Depth::LEVELS.len()],
+}
+
+impl Counts {
+    fn add(&mut self, wanted: Depth, have: Depth) {
+        for (i, d) in Depth::LEVELS.iter().enumerate() {
+            if wanted >= *d {
+                self.wants[i] += 1;
+                if have >= *d {
+                    self.has[i] += 1;
+                }
+            }
+        }
+    }
+
+    /// A photo went from holding `old` to `new` of what is wanted at `wanted`.
+    fn moved(&mut self, wanted: Depth, old: Depth, new: Depth) {
+        for (i, d) in Depth::LEVELS.iter().enumerate() {
+            if wanted >= *d && old < *d && new >= *d {
+                self.has[i] += 1;
+            }
+        }
+    }
+
+    /// `[{depth, have, want}]` for each level something is wanted at (shallowest first).
+    pub fn json(&self) -> Value {
+        let levels: Vec<Value> = Depth::LEVELS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.wants[*i] > 0)
+            .map(|(i, d)| json!({"depth": d, "have": self.has[i], "want": self.wants[i]}))
+            .collect();
+        Value::Array(levels)
+    }
+}
+
+/// The counts for one [`Lib::generation`].
+#[derive(Default)]
+pub(crate) struct Progress {
+    /// The generation these were counted for (0: none yet).
+    generation: u64,
+    /// Over the photos this device takes from other devices' collections.
+    pub total: Counts,
+    /// By collection id.
+    pub colls: HashMap<String, Counts>,
+    /// How many times the library was counted (tests: the cache holds).
+    pub recounts: u64,
+}
+
+/// A collection this device owns holds nothing it lacks, so it is left out of what is wanted (its
+/// row shows its size only), as are the collections it takes nothing of.
+fn count(r: &Replica) -> (Counts, HashMap<String, Counts>) {
+    let me = r.device.as_str();
+    let mut wanted: HashMap<&str, Depth> = HashMap::new();
+    let mut colls = HashMap::with_capacity(r.collections.len());
+    for (id, e) in &r.collections {
+        let c = &e.c;
+        let d = if c.owner == me { Depth::None } else { c.depth_for(me) };
+        let mut n = Counts::default();
+        for key in r.members_of(id) {
+            n.photos += 1;
+            if d > Depth::None {
+                n.add(d, r.photos.get(key).map_or(Depth::None, |p| p.have));
+                let w = wanted.entry(key.as_str()).or_insert(Depth::None);
+                *w = (*w).max(d);
+            }
+        }
+        colls.insert(id.clone(), n);
+    }
+    let mut total = Counts::default();
+    for (key, w) in wanted {
+        total.photos += 1;
+        total.add(w, r.photos.get(key).map_or(Depth::None, |p| p.have));
+    }
+    (total, colls)
+}
+
+/// The counts for the replica as it is now, counted again only if it changed since they were last read.
+pub(crate) fn current(lib: &Lib) -> std::sync::MutexGuard<'_, Progress> {
+    let mut p = lock(&lib.progress);
+    if p.generation != lib.generation {
+        let (total, colls) = count(&lib.replica);
+        p.total = total;
+        p.colls = colls;
+        p.generation = lib.generation;
+        p.recounts += 1;
+    }
+    p
+}
+
+/// File `key` arrived: the photo now holds `new` instead of `old`. Updates the counts in place when
+/// they are current (else the next read counts afresh), and marks the replica changed.
+pub(crate) fn got(lib: &mut Lib, key: &str, old: Depth, new: Depth) {
+    let r = &lib.replica;
+    let me = r.device.as_str();
+    let mut p = lock(&lib.progress);
+    let current = p.generation == lib.generation;
+    if current && new > old {
+        let mut wanted = Depth::None;
+        for (id, e) in &r.collections {
+            if e.c.owner == me || !r.members.get(id).and_then(|m| m.get(key)).is_some_and(|m| m.on.v) {
+                continue;
+            }
+            let d = e.c.depth_for(me);
+            wanted = wanted.max(d);
+            if let Some(n) = p.colls.get_mut(id) {
+                n.moved(d, old, new);
+            }
+        }
+        p.total.moved(wanted, old, new);
+    }
+    drop(p);
+    touched(lib);
+    if current {
+        lock(&lib.progress).generation = lib.generation;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use lcc_sync::clock::{Lww, Stamp};
+    use lcc_sync::model::{Collection, CollectionKind, Grant, Take};
+    use lcc_sync::replica::{CollEntry, MemberEntry, PhotoEntry};
+
+    use super::*;
+
+    fn lib() -> Lib {
+        let mut r = Replica::new("me");
+        let mut add = |id: &str, owner: &str, take: Take, keys: &[&str]| {
+            let mut c = Collection::new(id, owner, CollectionKind::Album, id, None, Grant::Sync, Stamp::ZERO);
+            if owner != "me" {
+                c.takes.insert("me".into(), Lww::new(take, Stamp::ZERO));
+            }
+            r.collections.insert(id.into(), CollEntry { c, seq: 0, via: None });
+            for k in keys {
+                r.members.entry(id.into()).or_default().insert((*k).into(), MemberEntry { on: Lww::new(true, Stamp::ZERO), seq: 0, via: None });
+            }
+        };
+        add("c1", "other", Take::FullQuality, &["k1", "k2"]);
+        add("c2", "other", Take::Previews, &["k2", "k3"]);
+        add("mine", "me", Take::None, &["k4"]);
+        add("none", "other", Take::None, &["k5"]);
+        let have = |d| PhotoEntry { have: d, ..Default::default() };
+        r.photos.insert("k1".into(), have(Depth::Preview));
+        r.photos.insert("k4".into(), have(Depth::Full));
+        // (k2, k3, k5: known, not here yet)
+        for k in ["k2", "k3", "k5"] {
+            r.photos.insert(k.into(), have(Depth::None));
+        }
+        Lib::new(PathBuf::from("unused"), r)
+    }
+
+    fn at(n: &Counts, photos: usize, wants: [usize; 2], has: [usize; 2]) {
+        assert_eq!((n.photos, n.wants, n.has), (photos, wants, has));
+    }
+
+    #[test]
+    fn counts_are_per_depth_level_and_leave_out_what_isnt_taken() {
+        let lib = lib();
+        let p = current(&lib);
+        at(&p.colls["c1"], 2, [2, 2], [1, 0]);
+        at(&p.colls["c2"], 2, [2, 0], [0, 0]);
+        // (this device's own collection holds what it lacks of nothing; one it takes nothing of wants nothing)
+        at(&p.colls["mine"], 1, [0, 0], [0, 0]);
+        at(&p.colls["none"], 1, [0, 0], [0, 0]);
+        // k1, k2 want the original (c1), k3 a preview
+        at(&p.total, 3, [3, 2], [1, 0]);
+        assert_eq!(
+            p.colls["c1"].json(),
+            json!([{"depth": "preview", "have": 1, "want": 2}, {"depth": "full", "have": 0, "want": 2}]),
+            "a level nothing is wanted at is left out; the others in depth order"
+        );
+        assert_eq!(p.colls["c2"].json(), json!([{"depth": "preview", "have": 0, "want": 2}]));
+        assert_eq!(p.colls["mine"].json(), json!([]));
+    }
+
+    #[test]
+    fn a_file_arriving_updates_the_counts_in_place_and_anything_else_recounts() {
+        let mut lib = lib();
+        assert_eq!(current(&lib).recounts, 1);
+        assert_eq!(current(&lib).recounts, 1, "read again with the replica unchanged: not counted again");
+        // k1 gets its original, k2 a preview (the replica is told first, as `Job::Got` does)
+        for (key, old, new) in [("k1", Depth::Preview, Depth::Full), ("k2", Depth::None, Depth::Preview)] {
+            lib.replica.set_have(key, new);
+            got(&mut lib, key, old, new);
+        }
+        let incremental = {
+            let p = current(&lib);
+            assert_eq!(p.recounts, 1, "files arriving don't recount the library");
+            (p.total, p.colls.clone())
+        };
+        at(&incremental.1["c1"], 2, [2, 2], [2, 1]);
+        at(&incremental.1["c2"], 2, [2, 0], [1, 0]);
+        // exactly what counting the changed replica afresh says
+        let (total, colls) = count(&lib.replica);
+        assert_eq!((incremental.0, incremental.1), (total, colls));
+        // another kind of change counts afresh
+        touched(&mut lib);
+        assert_eq!(current(&lib).recounts, 2);
+    }
+
+    #[test]
+    fn a_stale_cache_is_left_to_be_recounted_when_a_file_arrives() {
+        let mut lib = lib();
+        // (nothing read yet since a change: the counts aren't current, so they aren't patched)
+        lib.generation += 1;
+        lib.replica.set_have("k2", Depth::Preview);
+        got(&mut lib, "k2", Depth::None, Depth::Preview);
+        let p = current(&lib);
+        assert_eq!(p.recounts, 1);
+        at(&p.colls["c1"], 2, [2, 2], [2, 0]);
+    }
+
+    /// A library of 47,000 photos: counting once costs tens of ms, a status read after that doesn't
+    /// count again (run with `--nocapture` for the timings).
+    #[test]
+    fn a_status_read_of_a_large_library_does_not_count_it_again() {
+        let mut r = Replica::new("me");
+        let mut c = Collection::new("big", "other", CollectionKind::Album, "Big", None, Grant::Sync, Stamp::ZERO);
+        c.takes.insert("me".into(), Lww::new(Take::FullQuality, Stamp::ZERO));
+        r.collections.insert("big".into(), CollEntry { c, seq: 0, via: None });
+        for i in 0..47_000 {
+            let key = format!("sha1:{i:040}");
+            r.members.entry("big".into()).or_default().insert(key.clone(), MemberEntry { on: Lww::new(true, Stamp::ZERO), seq: 0, via: None });
+            r.photos.insert(key, PhotoEntry { have: if i % 3 == 0 { Depth::Preview } else { Depth::None }, ..Default::default() });
+        }
+        let lib = Lib::new(PathBuf::from("unused"), r);
+        let t = std::time::Instant::now();
+        let first = current(&lib).total;
+        let counted = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert_eq!(current(&lib).total, first);
+        }
+        let cached = t.elapsed() / 1000;
+        eprintln!("47,000 photos: counted in {counted:?}, a cached read takes {cached:?}");
+        at(&first, 47_000, [47_000, 47_000], [15_667, 0]);
+        assert_eq!(current(&lib).recounts, 1);
+    }
+}
