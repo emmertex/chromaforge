@@ -160,55 +160,65 @@ pub(crate) fn cfa_from_data(d: &[u16], w: usize, a: Rect) -> Cfa {
     Cfa::bayer_static(if main < anti { "GRBG" } else { "RGGB" })
 }
 
-/// Byte offsets of the stored rows of the two-field 12-bit layout, or `None` unless every condition holds
-/// exactly: odd height, even width, `strips` (offset, byte count; the whole table, not just the strips that fit the
+/// Byte offsets of the stored rows of the two-field 12-bit layout, or why it is not that layout, unless every condition
+/// holds exactly: odd height, even width, `strips` (offset, byte count; the whole table, not just the strips that fit the
 /// rows-per-strip grid, since the field seam leaves a short strip) that are whole rows summing to
 /// `width × height × 1.5` bytes, exactly one gap between consecutive strips (the second field starts right after
 /// it, at row `(height + 1) / 2`), and a last row, right after the final strip, inside the file. Returns
 /// `height + 1` offsets.
-fn field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize) -> Option<Vec<usize>> {
+fn field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize) -> std::result::Result<Vec<usize>, &'static str> {
     let mut rows = Vec::new();
     collect_field_rows(strips, w, h, file_len, &mut rows)?;
-    Some(rows)
+    Ok(rows)
 }
 
 /// [`field_rows`] into a caller's `rows` (left holding what was collected when it fails), which grows strip by strip,
 /// each strip checked against the file: a header's `h` of 2^29 reserves nothing here (a test looks at `rows`).
-fn collect_field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize, rows: &mut Vec<usize>) -> Option<()> {
-    let rb = w.checked_mul(3)? / 2;
+fn collect_field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize, rows: &mut Vec<usize>) -> std::result::Result<(), &'static str> {
+    const SHAPE: &str = "it needs an even width, an odd height of at least 3 and two or more strips";
+    const TOTAL: &str = "the strips do not add up to the picture's rows";
+    const STRIP: &str = "a strip is empty, is not whole rows or runs past the end of the file";
+    const OVERLAP: &str = "two strips overlap";
+    const SEAM: &str = "a gap between strips is not at the field seam";
+    const GAPS: &str = "it needs exactly one gap between strips and a row for every line";
+    const TAIL: &str = "the last row is outside the file";
+    let rb = w.checked_mul(3).ok_or(SHAPE)? / 2;
     if rb == 0 || !w.is_multiple_of(2) || h.is_multiple_of(2) || h < 3 || strips.len() < 2 {
-        return None;
+        return Err(SHAPE);
     }
     let h0 = h.div_ceil(2);
-    let total = strips.iter().try_fold(0u64, |a, s| a.checked_add(s.1))?;
-    if total != (rb as u64).checked_mul(h as u64)? {
-        return None;
+    let total = strips.iter().try_fold(0u64, |a, s| a.checked_add(s.1)).ok_or(TOTAL)?;
+    if Some(total) != (rb as u64).checked_mul(h as u64) {
+        return Err(TOTAL);
     }
     let mut gaps = 0;
     let mut end = None;
     for &(offset, len) in strips {
-        let next_end = offset.checked_add(len).filter(|e| len > 0 && len % rb as u64 == 0 && *e <= file_len as u64)?;
+        let next_end = offset.checked_add(len).filter(|e| len > 0 && len % rb as u64 == 0 && *e <= file_len as u64).ok_or(STRIP)?;
         match end {
-            Some(e) if offset < e => return None,
+            Some(e) if offset < e => return Err(OVERLAP),
             // the gap must be the field seam
             Some(e) if offset > e => {
                 if rows.len() != h0 {
-                    return None;
+                    return Err(SEAM);
                 }
                 gaps += 1;
             }
             _ => {}
         }
         end = Some(next_end);
-        let (offset, rb) = (usize::try_from(offset).ok()?, rb);
-        rows.extend((0..usize::try_from(len).ok()? / rb).map(|r| offset + r * rb));
+        let (offset, per_strip) = (usize::try_from(offset).map_err(|_| STRIP)?, usize::try_from(len).map_err(|_| STRIP)? / rb);
+        rows.extend((0..per_strip).map(|r| offset + r * rb));
     }
-    let tail = usize::try_from(end?).ok()?;
-    if gaps != 1 || rows.len() != h || tail.checked_add(rb)? > file_len {
-        return None;
+    let tail = usize::try_from(end.ok_or(SHAPE)?).map_err(|_| TAIL)?;
+    if gaps != 1 || rows.len() != h {
+        return Err(GAPS);
+    }
+    if tail.checked_add(rb).is_none_or(|e| e > file_len) {
+        return Err(TAIL);
     }
     rows.push(tail);
-    Some(())
+    Ok(())
 }
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
@@ -221,6 +231,8 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let total = chunks.iter().fold(0u64, |a, c| a.saturating_add(c.len));
     let stated = cfa_from_exif(&tiff);
     let mut two_field = false;
+    // why the two-field 12-bit reading did not fit, for the error of a file that fits no layout
+    let mut two_field_failure: Option<&'static str> = None;
     let (mut data, bits) = if info.compression != 1 {
         return Err(RawError::Unsupported(format!("ORF compression {}", info.compression)));
     } else if total >= (n as u64) * 2 {
@@ -258,7 +270,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         (RawData::U16(d), 12)
     } else if let Some(rows) = (info.bits() == 12 && info.samples_per_pixel == 1 && info.planar != 2 && info.offsets.len() == info.byte_counts.len())
         .then(|| field_rows(&info.offsets.iter().copied().zip(info.byte_counts.iter().copied()).collect::<Vec<_>>(), w, h, bytes.len()))
-        .flatten()
+        .and_then(|rows| rows.map_err(|why| two_field_failure = Some(why)).ok())
     {
         two_field = true;
         let d = if mode == Mode::Full || stated.is_none() {
@@ -287,7 +299,10 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         };
         (RawData::U16(d), 12)
     } else {
-        return Err(RawError::Unsupported("Olympus ORF layout".into()));
+        return Err(RawError::Unsupported(match two_field_failure {
+            Some(why) => format!("Olympus ORF layout (not the two-field 12-bit one: {why})"),
+            None => "Olympus ORF layout".into(),
+        }));
     };
     let RawData::U16(ref mut samples) = data else { return Err(RawError::Unsupported("float ORF".into())) };
     let bits = if bits == 16 && samples.iter().step_by(7).filter(|v| *v & 15 != 0).count() * 700 <= n {
@@ -912,7 +927,7 @@ mod tests {
         assert_eq!(crate::probe_info(&bytes).unwrap(), r.info());
         // the table without the gap: sizes no longer add up
         let e = crate::decode(&two_field(false)).map(|_| ());
-        assert!(matches!(e, Err(RawError::Unsupported(_))), "{e:?}");
+        assert!(matches!(&e, Err(RawError::Unsupported(m)) if m.contains("two-field 12-bit") && m.contains("do not add up")), "{e:?}");
     }
 
     /// A header whose height is 2^29 + 1 with a table of strips that sum to its rows but run past a 1000-byte file reserves
@@ -925,12 +940,12 @@ mod tests {
         // two strips of whole rows summing to `h` rows: the first inside the file, the second far outside it
         let strips = [(0u64, 600u64), (600, (rb * h) as u64 - 600)];
         let mut rows = Vec::new();
-        assert_eq!(collect_field_rows(&strips, w, h, 1000, &mut rows), None);
+        assert!(collect_field_rows(&strips, w, h, 1000, &mut rows).is_err());
         assert_eq!(rows.len(), 600 / rb, "only the strip inside the file was collected");
         assert!(rows.capacity() < 1 << 12, "{} row offsets reserved for a claim of {h} rows", rows.capacity());
         // a claim the table does not back is refused before any row is collected
         let mut rows = Vec::new();
-        assert_eq!(collect_field_rows(&strips[..1], w, h, 1000, &mut rows), None);
+        assert!(collect_field_rows(&strips[..1], w, h, 1000, &mut rows).is_err());
         assert_eq!(rows.capacity(), 0);
     }
 
@@ -941,18 +956,23 @@ mod tests {
         let good = [chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 200, 2)];
         let rows = field_rows(&good, 8, 5, 236).unwrap();
         assert_eq!(rows, [100, 112, 124, 200, 212, 224]);
+        // each way of not being the layout says which, for the error of a file that fits no layout
+        let why = |strips: &[(u64, u64)], w: usize, h: usize, file_len: usize| field_rows(strips, w, h, file_len).unwrap_err();
         // the last row must be inside the file
-        assert!(field_rows(&good, 8, 5, 235).is_none());
+        assert!(why(&good, 8, 5, 235).contains("last row is outside"));
         // the gap is the field seam: not after two rows, not absent, not twice
-        assert!(field_rows(&[chunk(0, 100, 2), chunk(1, 140, 1), chunk(2, 164, 2)], 8, 5, 300).is_none());
-        assert!(field_rows(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 136, 2)], 8, 5, 300).is_none());
-        assert!(field_rows(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 200, 1), chunk(3, 300, 1)], 8, 5, 400).is_none());
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 140, 1), chunk(2, 164, 2)], 8, 5, 300).contains("not at the field seam"));
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 136, 2)], 8, 5, 300).contains("exactly one gap"));
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 200, 1), chunk(3, 300, 1)], 8, 5, 400).contains("not at the field seam"));
         // overlapping strips, sizes that don't add up, even height, odd width, a single strip
-        assert!(field_rows(&[chunk(0, 100, 2), chunk(1, 120, 1), chunk(2, 200, 2)], 8, 5, 300).is_none());
-        assert!(field_rows(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 200, 1)], 8, 5, 300).is_none());
-        assert!(field_rows(&good, 8, 4, 300).is_none());
-        assert!(field_rows(&good, 7, 5, 300).is_none());
-        assert!(field_rows(&good[..1], 8, 5, 300).is_none());
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 120, 1), chunk(2, 200, 2)], 8, 5, 300).contains("overlap"));
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 200, 1)], 8, 5, 300).contains("do not add up"));
+        assert!(why(&good, 8, 4, 300).contains("odd height"));
+        assert!(why(&good, 7, 5, 300).contains("even width"));
+        assert!(why(&good[..1], 8, 5, 300).contains("two or more strips"));
+        // a strip that is not whole rows, one past the end of the file, an empty one
+        assert!(why(&[chunk(0, 100, 2), (124, 18), (200, 18)], 8, 5, 300).contains("whole rows"));
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 290, 2)], 8, 5, 300).contains("past the end of the file"));
     }
 
     #[test]
