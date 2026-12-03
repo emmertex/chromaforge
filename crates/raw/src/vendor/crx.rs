@@ -41,6 +41,13 @@ const MAX_TILES: usize = 1024;
 const MAX_HEADER_BYTES: usize = 1 << 20;
 const MAX_CRX_SAMPLES: usize = 200_000_000;
 const MAX_CRX_EDGE: u32 = 65_536;
+/// Most samples one byte of coded data may stand for. A band without data is all zero (as in LibRaw), so without a
+/// bound a 108-byte header naming 14142 x 14142 samples decodes "successfully" to a flat 1.2 GiB picture; the generic
+/// TIFF path has the same rule (`tiffraw::check_image`). The wavelet and lossless coders cost well over a bit per
+/// sample on a real picture, so this is slack, not a limit a file can reach.
+const MAX_SAMPLES_PER_CODED_BYTE: usize = 4096;
+/// Samples a sample may claim whatever its size (a flat test card, a tiny synthetic file).
+const FREE_SAMPLES: usize = 1 << 16;
 /// Unary QP-map prefix length that announces an 8-bit escaped symbol.
 const QP_ESCAPE_ZEROS: u32 = 23;
 /// Highest uniform (per-subband) quantization value with a measured step.
@@ -107,6 +114,7 @@ pub(crate) fn decode(sample: &[u8], config: &Cr3Compression) -> Result<Vec<u16>>
     let width = usize::try_from(config.width).map_err(|_| RawError::Limit("CRX width"))?;
     let height = usize::try_from(config.height).map_err(|_| RawError::Limit("CRX height"))?;
     let count = image_size(config)?;
+    plausible(count, sample, config)?;
     let tiles = layout(sample, config)?;
     validate_planes(&tiles, config)?;
     let midpoint = 1i32 << (config.bit_depth - 1);
@@ -197,7 +205,8 @@ fn sensor_sample(value: i32, midpoint: i32, maximum: i32, quantized: bool) -> Re
 /// Header-only probing must reject the same unsupported coding variants as full decoding.
 pub(crate) fn validate(sample: &[u8], config: &Cr3Compression) -> Result<()> {
     supports(config)?;
-    image_size(config)?;
+    let count = image_size(config)?;
+    plausible(count, sample, config)?;
     let tiles = layout(sample, config)?;
     validate_planes(&tiles, config)?;
     for tile in &tiles {
@@ -214,6 +223,16 @@ fn image_size(config: &Cr3Compression) -> Result<usize> {
         .checked_mul(config.height as usize)
         .filter(|&n| n > 0 && n <= MAX_SAMPLES.min(MAX_CRX_SAMPLES))
         .ok_or(RawError::Limit("CRX image size"))
+}
+
+/// Refuses a `count`-sample picture whose `sample` (header, then coded data) holds too little coded data to be
+/// one: see [`MAX_SAMPLES_PER_CODED_BYTE`].
+fn plausible(count: usize, sample: &[u8], config: &Cr3Compression) -> Result<()> {
+    let coded = sample.len().saturating_sub(config.header_size as usize);
+    if count > coded.saturating_mul(MAX_SAMPLES_PER_CODED_BYTE).saturating_add(FREE_SAMPLES) {
+        return Err(corrupt("the coded data is too short for the image size"));
+    }
+    Ok(())
 }
 
 fn supports(config: &Cr3Compression) -> Result<()> {
@@ -1649,6 +1668,51 @@ mod tests {
         sample[20 + 12 + 8] |= 0x08;
         assert!(matches!(validate(&sample, &config), Err(RawError::Unsupported(_))));
         assert!(matches!(decode(&sample, &config), Err(RawError::Unsupported(_))));
+    }
+
+    /// A header-only CR3 sample: every size field 0, so every band is "without data" (all zero).
+    fn empty_bands_sample() -> Vec<u8> {
+        let mut out = Vec::new();
+        marker(&mut out, 0xff01, 0, 0);
+        for p in 0..4 {
+            marker(&mut out, 0xff02, 0, (p << 28) | 0x0800_0000);
+            marker(&mut out, 0xff03, 0, 0x0020_0000);
+        }
+        out
+    }
+
+    fn too_short(r: Result<impl std::fmt::Debug>) -> bool {
+        matches!(r, Err(RawError::Corrupt(m)) if m.contains("too short for the image size"))
+    }
+
+    /// A 108-byte sample (all bands empty) naming 14142 x 14142 samples is refused up front: it used to reserve
+    /// about 1.2 GiB of zero planes and return a flat grey picture.
+    #[test]
+    fn a_header_naming_far_more_samples_than_its_data_can_hold_is_refused() {
+        let sample = empty_bands_sample();
+        assert_eq!(sample.len(), 108);
+        let mut config = coding();
+        (config.width, config.height, config.tile_width, config.tile_height) = (14142, 14142, 14142, 14142);
+        assert!(too_short(decode(&sample, &config)));
+        assert!(too_short(validate(&sample, &config)));
+        // the same with three wavelet levels (their empty bands cost about 3 GB)
+        config.levels = 3;
+        assert!(too_short(decode(&sample, &config)));
+    }
+
+    /// The boundary of that rule for a sample with no coded data: 65,536 samples are allowed, 66,048 are not.
+    #[test]
+    fn the_free_sample_allowance_is_exact() {
+        let sample = empty_bands_sample();
+        let mut config = coding();
+        (config.width, config.height, config.tile_width, config.tile_height) = (256, 256, 256, 256);
+        assert!(!too_short(decode(&sample, &config)), "65,536 samples");
+        (config.width, config.tile_width) = (258, 258);
+        assert!(too_short(decode(&sample, &config)), "66,048 samples");
+        // each coded byte buys 4096 more: 17 bytes of data allow 65,536 + 69,632 samples
+        let allowed = 17 * MAX_SAMPLES_PER_CODED_BYTE + FREE_SAMPLES;
+        assert!(plausible(allowed, &[0u8; 108 + 17], &config).is_ok());
+        assert!(plausible(allowed + 1, &[0u8; 108 + 17], &config).is_err());
     }
 
     #[test]
