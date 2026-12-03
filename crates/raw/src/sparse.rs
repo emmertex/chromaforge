@@ -779,7 +779,7 @@ mod tests {
         // the SubIFDs values total has no reader counterpart: it is the entry total, and a single entry may hold up to
         // the per-entry cap of them
         assert_eq!(MAX_TOTAL_CHILD_VALUES, MAX_TOTAL_ENTRIES);
-        assert!(MAX_CHILDREN <= MAX_TOTAL_CHILD_VALUES);
+        const { assert!(MAX_CHILDREN <= MAX_TOTAL_CHILD_VALUES) };
     }
 
     /// A chain of `ifds` one-entry directories.
