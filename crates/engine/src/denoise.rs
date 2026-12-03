@@ -1693,15 +1693,13 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
 pub(crate) fn srgb_encoded(d: &lcc_codecs::Decoded) -> lcc_raster::Rgb32f {
     let m = d.space.to_space(&lcc_color::SRGB).to_f32();
     let enc = lcc_color::transfer::linear_to_srgb;
-    // (a float file's NaN and infinity are made finite as `to_working` makes them, and a NaN alpha is transparent: one
-    // NaN pixel would otherwise reach the model's input, and its tile with it)
-    let mut image = if d.float { d.image.map(|p| p.map(lcc_codecs::finite_sample)) } else { d.image.clone() };
-    if let Some(a) = d.alpha.as_ref().filter(|a| a.width == image.width && a.height == image.height) {
+    // (a float file's NaN and infinity are made finite, a NaN alpha is transparent and a mismatched alpha is none, all as
+    // `to_working` reads them: one NaN pixel would otherwise reach the model's input, and its tile with it)
+    let (picture, alpha) = d.finite_picture();
+    let mut image = picture.into_owned();
+    if let Some(a) = alpha {
         // white is (1, 1, 1) in every space here, so it is flattened before the conversion as after it
-        for (p, &av) in image.data.iter_mut().zip(&a.data) {
-            let av = if av.is_nan() { 0.0 } else { av.clamp(0.0, 1.0) };
-            *p = p.map(|c| c * av + (1.0 - av));
-        }
+        lcc_codecs::flatten_onto_white(&mut image, a);
     }
     image.map(|p| {
         let q = [
@@ -1709,8 +1707,8 @@ pub(crate) fn srgb_encoded(d: &lcc_codecs::Decoded) -> lcc_raster::Rgb32f {
             m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
             m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
         ];
-        // (the matrix can overflow on finite samples near f32::MAX: a NaN is read as black)
-        q.map(|v| if v.is_nan() { 0.0 } else { enc(v.clamp(0.0, 1.0)) })
+        // (the matrix can overflow on finite samples near f32::MAX: cleaned as `to_working` cleans it, then clipped)
+        lcc_codecs::after_matrix(q).map(|v| enc(v.clamp(0.0, 1.0)))
     })
 }
 
@@ -3302,5 +3300,142 @@ mod finite_input_tests {
         let rgb = srgb_encoded(&d);
         assert!(rgb.data.iter().all(|p| p.iter().all(|c| c.is_finite())), "{:?}", &rgb.data[..3]);
         assert!(rgb.data[0].iter().all(|c| *c > 0.999), "the NaN-alpha pixel is flattened to white: {:?}", rgb.data[0]);
+    }
+
+    const PIXELS: [[f32; 3]; 6] = [
+        [f32::INFINITY; 3],
+        [f32::NAN, 0.2, 0.2],
+        [f32::NEG_INFINITY, 0.5, 0.5],
+        [f32::MAX, -f32::MAX, f32::MAX],
+        [f32::MAX, 0.0, 0.0],
+        [0.3, 0.4, 0.5],
+    ];
+
+    /// `to_working`'s linear samples as display-encoded 8-bit sRGB, the common ground the three readers are compared on
+    /// (the working space is what the picture says it is: the matrix to sRGB is the picture's own).
+    fn working_as_srgb8(d: &lcc_codecs::Decoded) -> Vec<[u8; 3]> {
+        let m = lcc_color::REC2020.to_space(&lcc_color::SRGB).to_f32();
+        d.to_working()
+            .data
+            .iter()
+            .map(|p| {
+                let q = lcc_codecs::after_matrix([
+                    m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2],
+                    m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
+                    m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
+                ]);
+                q.map(lcc_color::transfer::encode_srgb8)
+            })
+            .collect()
+    }
+
+    /// The three readers of a float picture (the 8-bit sRGB copy, the denoise model's input, the working space) read the same
+    /// picture the same way: for +infinity, NaN, -infinity, finite samples at `f32::MAX` and a NaN alpha, in the working space
+    /// and in one with negative matrix coefficients. The 8-bit copy and the model's input go to sRGB directly (so they agree
+    /// on every sample, to the rounding of the encoding); the working space is compared on the samples that do not overflow.
+    #[test]
+    fn the_three_readers_of_a_float_picture_agree_on_non_finite_samples_and_alpha() {
+        for named in [None, Some(lcc_codecs::NamedSpace::ProPhoto), Some(lcc_codecs::NamedSpace::DisplayP3)] {
+            let mut d = float_picture(&PIXELS);
+            if let Some(n) = named {
+                d.space = lcc_codecs::SourceSpace::named(n, lcc_codecs::SpaceOrigin::Container);
+            }
+            let (bytes, model) = (d.to_srgb8(), srgb_encoded(&d));
+            for (i, (b, m)) in bytes.data.iter().zip(&model.data).enumerate() {
+                for k in 0..3 {
+                    let want = (m[k] * 255.0).round();
+                    assert!((f32::from(b[k]) - want).abs() <= 1.0, "{named:?}: pixel {i} channel {k}: 8-bit {} vs model {}", b[k], m[k]);
+                }
+                assert_eq!(b[3], 255, "no alpha: opaque");
+            }
+            if named.is_none() {
+                // (in the working space, both ways round: nothing overflows but what is infinite or huge, and that is clipped alike)
+                let working = working_as_srgb8(&d);
+                for (i, (w, b)) in working.iter().zip(&bytes.data).enumerate() {
+                    for k in 0..3 {
+                        assert!(w[k].abs_diff(b[k]) <= 1, "{named:?}: pixel {i} channel {k}: working {} vs 8-bit {}", w[k], b[k]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A NaN alpha is transparent, infinity is clipped to 0..1, and a plane of another size is no alpha, in all three: the
+    /// flattened colours agree with what flattening a grey onto white gives, and the 8-bit copy keeps the alpha as a byte (0
+    /// for NaN).
+    #[test]
+    fn the_three_readers_agree_on_alpha() {
+        let mut d = float_picture(&[[0.3; 3]; 6]);
+        d.alpha = Some(lcc_raster::Plane { width: 3, height: 2, data: vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, 1.0, 0.0] });
+        let kept = [0.0f32, 1.0, 0.0, 0.5, 1.0, 0.0];
+        let (bytes, model, working) = (d.to_srgb8(), srgb_encoded(&d), working_as_srgb8(&d));
+        let alphas: Vec<u8> = bytes.data.iter().map(|p| p[3]).collect();
+        assert_eq!(alphas, [0, 255, 0, 128, 255, 0], "NaN and -inf are 0, +inf is 1");
+        for (i, keep) in kept.into_iter().enumerate() {
+            // a grey flattened onto white (in linear light), encoded
+            let want = lcc_color::transfer::linear_to_srgb(0.3 * keep + (1.0 - keep));
+            for k in 0..3 {
+                assert!((model.data[i][k] - want).abs() < 0.01, "pixel {i}: the model's input {} vs {want}", model.data[i][k]);
+                assert!((f32::from(working[i][k]) / 255.0 - want).abs() < 0.01, "pixel {i}: working space {} vs {want}", working[i][k]);
+            }
+        }
+        // a plane of another size is no alpha at all: opaque and unflattened, in all three (the same number of samples in
+        // another shape too)
+        d.alpha = Some(lcc_raster::Plane { width: 2, height: 3, data: vec![0.0; 6] });
+        let (bytes, model, working) = (d.to_srgb8(), srgb_encoded(&d), working_as_srgb8(&d));
+        let want = lcc_color::transfer::linear_to_srgb(0.3);
+        for i in 0..6 {
+            assert_eq!(bytes.data[i][3], 255, "opaque");
+            for k in 0..3 {
+                assert!((model.data[i][k] - want).abs() < 0.01 && (f32::from(working[i][k]) / 255.0 - want).abs() < 0.01, "pixel {i}");
+                assert!((f32::from(bytes.data[i][k]) / 255.0 - want).abs() < 0.01, "pixel {i}");
+            }
+        }
+    }
+
+    /// Finite samples at plus or minus `f32::MAX` overflow in a matrix with coefficients over 1 (infinity): the 8-bit copy and
+    /// the model's input still agree and are numbers, for every sign pattern, and a pattern that overflows in the matrix alone
+    /// exists (so the test is about the overflow it names). An infinite grey in such a space is white, not the black the
+    /// infinity - infinity of an uncleaned sample would give.
+    #[test]
+    fn a_matrix_overflow_reads_alike_in_the_8_bit_copy_and_the_models_input() {
+        for named in [lcc_codecs::NamedSpace::ProPhoto, lcc_codecs::NamedSpace::DisplayP3] {
+            let space = lcc_codecs::SourceSpace::named(named, lcc_codecs::SpaceOrigin::Container);
+            let m = space.to_space(&lcc_color::SRGB).to_f32();
+            let mut overflows = false;
+            for bits in 0..8u8 {
+                let sign = |k: u8| if bits & (1 << k) == 0 { f32::MAX } else { -f32::MAX };
+                let pixel = [sign(0), sign(1), sign(2)];
+                overflows |= m.iter().any(|row| !(row[0] * pixel[0] + row[1] * pixel[1] + row[2] * pixel[2]).is_finite());
+                let mut d = float_picture(&[pixel]);
+                d.space = space.clone();
+                let (bytes, model) = (d.to_srgb8(), srgb_encoded(&d));
+                for k in 0..3 {
+                    assert!(model.data[0][k].is_finite() && (0.0..=1.0).contains(&model.data[0][k]), "{named:?} {pixel:?}: {:?}", model.data[0]);
+                    assert!((f32::from(bytes.data[0][k]) - model.data[0][k] * 255.0).abs() <= 1.0, "{named:?} {pixel:?}: {:?} vs {:?}", bytes.data[0], model.data[0]);
+                }
+            }
+            assert!(overflows, "{named:?}: some sign pattern overflows in the matrix alone");
+            // an infinite grey is white through the matrix (cleaned to 65504 first), in the 8-bit copy and in the model's input
+            let mut d = float_picture(&[[f32::INFINITY; 3]]);
+            d.space = space;
+            assert_eq!(d.to_srgb8().data[0][..3], [255, 255, 255], "{named:?}");
+            assert!(srgb_encoded(&d).data[0].iter().all(|c| *c > 0.999), "{named:?}");
+        }
+    }
+
+    /// An overflow in the colour matrix is read as the table says: +infinity white (clipped), NaN and -infinity black. Pinned
+    /// on the model's input with a ProPhoto sample at `f32::MAX` in red only: its row of the matrix to sRGB has a coefficient over 1
+    /// (+infinity: white) and a negative one (a large negative number: 0.0), and a grey at `f32::MAX` whose terms of both signs
+    /// give infinity - infinity (NaN: 0.0).
+    #[test]
+    fn the_models_input_pins_what_a_matrix_overflow_becomes() {
+        let mut d = float_picture(&[[f32::MAX, 0.0, 0.0]]);
+        d.space = lcc_codecs::SourceSpace::named(lcc_codecs::NamedSpace::ProPhoto, lcc_codecs::SpaceOrigin::Container);
+        let m = d.space.to_space(&lcc_color::SRGB).to_f32();
+        assert!(m[0][0] > 1.0 && m[1][0] < 0.0, "the fixture overflows to +infinity in red and is a large negative number in green: {m:?}");
+        let rgb = srgb_encoded(&d);
+        assert!(rgb.data[0][0] > 0.9999, "+infinity out of the matrix is white: {}", rgb.data[0][0]);
+        assert_eq!(rgb.data[0][1], 0.0, "a large negative number is black");
     }
 }

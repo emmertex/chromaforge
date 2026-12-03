@@ -26,6 +26,8 @@
 //! | float TIFF / JPEG XL decode (`convert::normalize_float`, through `finish`) | 1.0 (white) | 0 | 0 |
 //! | EXR decode | passed through; made finite by [`to_working`] | same | same |
 //! | [`to_working`] / [`finite_sample`] (float sources) | 65504 (largest half float) | 0 | 0 |
+//! | [`Decoded::to_srgb8`] (float sources; the same [`Decoded::finite_picture`] and [`after_matrix`] as `to_working`) | 65504, so 255 once encoded | 0 | 0 |
+//! | the denoise model's input (`lcc_engine`'s `srgb_encoded`, through [`Decoded::finite_picture`]) | 65504, so 1.0 once clipped | 0 | 0 |
 //! | raw decode (`lcc_raw` `normalized`) | 0 | 0 | 0 |
 //! | video LUT grade (gpu `video_lut`, cpu `GradeLut::apply`) | not stated here | not stated here | not stated here |
 //!
@@ -33,7 +35,9 @@
 //! checked there for the CPU and GPU grades agreeing on a NaN (its value is not pinned anywhere); neither is tested here. A
 //! float file decoded to a size (`DecodeOptions::max_size`) is made finite by `normalize_float` before the resize
 //! (EXR decode does not resize at all), so one +infinity cannot spread across the resize kernel. [`to_working`] also
-//! cleans after the colour matrix: finite samples near `f32::MAX` can overflow in the multiply.
+//! cleans after the colour matrix ([`after_matrix`]): finite samples near `f32::MAX` can overflow in the multiply. A NaN alpha
+//! sample is transparent and an alpha plane of another size than the picture is no alpha ([`alpha_weight`],
+//! [`Decoded::finite_picture`]), whichever of the three reads it.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -239,6 +243,21 @@ impl Decoded {
         to_working(self)
     }
 
+    /// The picture's samples and alpha as every reader of them takes them (the one rule, so [`to_working`],
+    /// [`Decoded::to_srgb8`] and the denoise model's input cannot drift apart): a float source's NaN and infinity made
+    /// finite ([`finite_sample`], see the table in the crate docs), and the alpha plane only when it is the picture's own
+    /// size (a plane of another size is no alpha: opaque). Read each alpha sample through [`alpha_weight`], and clean what a
+    /// colour matrix produces with [`after_matrix`]. The samples are borrowed unless a float source needed cleaning.
+    pub fn finite_picture(&self) -> (std::borrow::Cow<'_, Rgb32f>, Option<&Plane>) {
+        let image = if self.float {
+            std::borrow::Cow::Owned(self.image.map(|p| p.map(finite_sample)))
+        } else {
+            std::borrow::Cow::Borrowed(&self.image)
+        };
+        let alpha = self.alpha.as_ref().filter(|a| a.width == self.image.width && a.height == self.image.height);
+        (image, alpha)
+    }
+
     /// Display-encoded 8-bit sRGB (gamut clipped), with alpha.
     pub fn to_srgb8(&self) -> Rgba8 {
         let m = self.space.to_space(&lcc_color::SRGB);
@@ -246,18 +265,39 @@ impl Decoded {
         let m = m.to_f32();
         let enc = lcc_color::transfer::encode_srgb8;
         let mut out = Rgba8::new(self.image.width, self.image.height);
-        // (an alpha plane of another size than the picture is no alpha, as `to_working` reads it: opaque)
-        let alpha = self.alpha.as_ref().filter(|a| a.width == self.image.width && a.height == self.image.height);
+        let (image, alpha) = self.finite_picture();
         lcc_raster::par_rows(&mut out.data, self.image.width, |y, row| {
-            let src = self.image.row(y);
+            let src = image.row(y);
             let a = alpha.and_then(|a| a.data.get(y * a.width..(y + 1) * a.width));
             for (x, (o, p)) in row.iter_mut().zip(src).enumerate() {
-                let q = if ident { *p } else { mat_apply(&m, *p) };
-                let al = a.and_then(|a| a.get(x)).map(|a| (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).unwrap_or(255);
+                let q = if ident { *p } else { after_matrix(mat_apply(&m, *p)) };
+                let al = a.and_then(|a| a.get(x)).map(|a| (alpha_weight(*a) * 255.0 + 0.5) as u8).unwrap_or(255);
                 *o = [enc(q[0]), enc(q[1]), enc(q[2]), al];
             }
         });
         out
+    }
+}
+
+/// How much of a pixel an alpha sample keeps: 0..1, and a NaN sample is transparent (0).
+pub fn alpha_weight(a: f32) -> f32 {
+    if a.is_nan() { 0.0 } else { a.clamp(0.0, 1.0) }
+}
+
+/// A colour that came out of a colour matrix, made finite: finite samples near `f32::MAX` overflow in the multiply
+/// (a coefficient over 1, or terms of both signs: infinity, or NaN from infinity - infinity), and [`finite_sample`] reads
+/// that as it reads a float file's own (NaN 0, -infinity 0, +infinity 65504).
+pub fn after_matrix(p: [f32; 3]) -> [f32; 3] {
+    p.map(finite_sample)
+}
+
+/// Flattens `img` onto white by `alpha` (the picture's own, [`Decoded::finite_picture`]), in place and through
+/// [`alpha_weight`]: `c·a + (1 − a)`. White is (1, 1, 1) in every space, so it can be done before the colour matrix as
+/// after it.
+pub fn flatten_onto_white(img: &mut Rgb32f, alpha: &Plane) {
+    for (p, &av) in img.data.iter_mut().zip(&alpha.data) {
+        let av = alpha_weight(av);
+        *p = p.map(|c| c * av + (1.0 - av));
     }
 }
 
@@ -443,20 +483,17 @@ mod has_pixels_tests {
 pub fn to_working(d: &Decoded) -> Rgb32f {
     // a float file (EXR, float TIFF) may hold NaN and infinity: they are made finite first, since one +inf sample turns
     // the running sums of every blur after it to NaN (inf - inf), which blacks out the rest of its row and column
-    let clean = |p: [f32; 3]| if d.float { p.map(finite_sample) } else { p };
+    let (image, alpha) = d.finite_picture();
     let mut img = if d.space.is_working() {
-        d.image.map(clean)
+        image.into_owned()
     } else {
         let m = d.space.to_working().to_f32();
         // (cleaned after the matrix as well: finite samples near f32::MAX overflow in the multiply)
-        d.image.map(|p| clean(mat_apply(&m, clean(p))))
+        image.map(|p| after_matrix(mat_apply(&m, p)))
     };
     // white is (1, 1, 1) in the working space too: the conversion is white-preserving
-    if let Some(a) = d.alpha.as_ref().filter(|a| a.width == img.width && a.height == img.height) {
-        for (p, &av) in img.data.iter_mut().zip(&a.data) {
-            let av = if av.is_nan() { 0.0 } else { av.clamp(0.0, 1.0) };
-            *p = p.map(|c| c * av + (1.0 - av));
-        }
+    if let Some(a) = alpha {
+        flatten_onto_white(&mut img, a);
     }
     img
 }
@@ -643,6 +680,48 @@ mod working_space_tests {
         assert_eq!(finite_sample(f32::NAN), 0.0);
         assert_eq!(finite_sample(f32::NEG_INFINITY), 0.0);
         assert_eq!(finite_sample(f32::MAX), f32::MAX, "a finite sample is untouched");
+    }
+
+    /// A float source in a space whose matrix has negative coefficients (ProPhoto, Display P3) is cleaned BEFORE the
+    /// matrix as well as after it: an infinite sample times a zero or a negative coefficient would otherwise add up to NaN
+    /// (infinity - infinity) or to the wrong infinity, where the cleaned sample (65504, or 0) goes through the matrix to a number. Exact
+    /// values: what the matrix makes of the cleaned samples.
+    #[test]
+    fn non_finite_samples_are_cleaned_before_a_matrix_with_negative_coefficients() {
+        let pixels: [[f32; 3]; 6] = [
+            [f32::INFINITY; 3],
+            [f32::INFINITY, 0.2, 0.2],
+            [f32::NEG_INFINITY, 0.2, 0.2],
+            [f32::NAN, 0.2, 0.2],
+            [0.2, f32::INFINITY, f32::NAN],
+            [f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY],
+        ];
+        for named in [NamedSpace::ProPhoto, NamedSpace::DisplayP3] {
+            let mut d = float_image(&pixels);
+            d.space = SourceSpace::named(named, space::SpaceOrigin::Container);
+            let m = d.space.to_working().to_f32();
+            assert!(m.iter().flatten().any(|c| *c < 0.0), "{named:?}: the matrix has a negative coefficient");
+            let w = d.to_working();
+            for (got, p) in w.data.iter().zip(pixels) {
+                let expected = after_matrix(mat_apply(&m, p.map(finite_sample)));
+                assert_eq!(*got, expected, "{named:?}: {p:?}");
+                assert!(got.iter().all(|c| c.is_finite()), "{named:?}: {p:?} -> {got:?}");
+            }
+            // an infinite grey is the cleaned grey (white preserving): each channel 65504, not NaN, not 0
+            for c in w.data[0] {
+                assert!((c - 65504.0).abs() < 1.0, "{named:?}: {:?}", w.data[0]);
+            }
+        }
+    }
+
+    /// What a colour matrix's overflow is made into ([`after_matrix`]): NaN and -infinity are 0, +infinity the half float maximum,
+    /// a finite sample (a large negative one too) is left alone.
+    #[test]
+    fn after_matrix_reads_an_overflow_as_a_float_files_own_samples() {
+        assert_eq!(after_matrix([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]), [0.0, 65504.0, 0.0]);
+        assert_eq!(after_matrix([-13000.0, f32::MAX, 0.5]), [-13000.0, f32::MAX, 0.5]);
+        assert_eq!((alpha_weight(f32::NAN), alpha_weight(-0.5), alpha_weight(0.25), alpha_weight(1.5)), (0.0, 0.0, 0.25, 1.0));
+        assert_eq!((alpha_weight(f32::INFINITY), alpha_weight(f32::NEG_INFINITY)), (1.0, 0.0));
     }
 
     /// Finite samples near f32::MAX overflow in the colour matrix (a coefficient over 1, or terms of both signs, reach
