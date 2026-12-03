@@ -343,7 +343,9 @@ fn raw_ifd(tiff: &Tiff) -> Option<&Ifd> {
 /// Rows the masked-column test reads, from the top of the frame. The header probe ([`Mode::Header`]) decodes
 /// only these (a compressed strip is one sequential Huffman stream, so it can stop here; an uncompressed one reads
 /// just its first strips), and the full decode judges the active width from the same rows, so
-/// [`crate::probe_info`] equals [`RawImage::info`] of the decoded image (issue #708). On every corpus NEF the
+/// [`crate::probe_info`] equals [`RawImage::info`] of the decoded image (issue #708) with two exceptions: a High
+/// Efficiency NEF's probe reads no samples and keeps the stored width ([`stored_active_width`]), and a Huffman NEF
+/// cut off below row `MASK_ROWS` probes as readable and fails the full decode, which reads every row. On every corpus NEF the
 /// answer is the same for 8 to 512 rows as for the whole frame: the masked columns decode to 0 (compressed) or
 /// ~19 (uncompressed) while live columns sit at the black level (~150 at 12 bit, ~600 at 14 bit) or above.
 pub(crate) const MASK_ROWS: usize = 128;
