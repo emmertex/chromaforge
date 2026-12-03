@@ -971,7 +971,7 @@ impl RawImage {
         }
         let n = self.normalized()?;
         // the demosaiced picture is the biggest buffer: refuse it with an error rather than abort on allocation
-        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(|_| RawError::Limit("not enough memory to develop this raw"))?);
+        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(develop_alloc_error)?);
         // (X-Trans interpolates the white-balanced mosaic; Bayer methods ignore the gains)
         let rgb = demosaic::demosaic_with(&n, method, demosaic::Options { balance: self.wb_multipliers });
         drop(n);
@@ -987,7 +987,7 @@ impl RawImage {
             return Ok(self.finish_demosaiced(rgb));
         }
         let n = self.normalized()?;
-        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(|_| RawError::Limit("not enough memory to develop this raw"))?);
+        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(develop_alloc_error)?);
         let accelerated = match &n.cfa {
             Some(cfa) if n.cpp == 1 && cfa.is_bayer() && n.width >= 4 && n.height >= 4 => {
                 let pattern = [cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)];
@@ -1013,7 +1013,7 @@ impl RawImage {
         }
         self.validate()?;
         let (w, a) = (self.width, self.active_area);
-        let mut out = Rgb32f::try_new(a.width, a.height).map_err(|_| RawError::Limit("not enough memory to develop this raw"))?;
+        let mut out = Rgb32f::try_new(a.width, a.height).map_err(develop_alloc_error)?;
         let whites: [f32; 3] = std::array::from_fn(|s| self.white_at(s));
         use rayon::prelude::*;
         if a.width > 0 {
@@ -1058,18 +1058,21 @@ impl RawImage {
 
 /// A zeroed `Vec<f32>` of `samples` for [`RawImage::normalized`] (the active area `width` × `height`), or `Limit` when
 /// the machine cannot give that much (and not an abort in the allocator, which `vec![0.0; len]` is). The one place
-/// `normalized` allocates, so a test can make it fail (see `fail_normalized_buffers_over`).
+/// `normalized` allocates, so a test can make it fail (see `test_support::FAIL_OVER`).
 fn normalized_buffer(samples: usize, width: usize, height: usize) -> Result<Vec<f32>> {
     #[cfg(test)]
     if test_support::FAIL_OVER.with(|f| f.get()).is_some_and(|max| samples > max) {
         return Err(RawError::Limit(NORMALIZED_MEMORY));
     }
-    // `try_vec` fails the same way (an `AllocError` of the picture's size, nothing else) for a size over its cap or one
-    // that overflows as for a machine out of memory: told apart here, so a size is never reported as a shortage
-    if samples.checked_mul(std::mem::size_of::<f32>()).is_none_or(|bytes| bytes > lcc_raster::MAX_IMAGE_BYTES) {
-        return Err(RawError::Limit(NORMALIZED_TOO_LARGE));
-    }
-    lcc_raster::try_vec(samples, 0.0, width, height).map_err(|_| RawError::Limit(NORMALIZED_MEMORY))
+    lcc_raster::try_vec(samples, 0.0, width, height).map_err(develop_alloc_error)
+}
+
+/// The `RawError` for a buffer of a develop that [`lcc_raster`] could not give: a size that overflows or passes its cap
+/// is "too large" (a fact about the picture), only a refusal by the allocator is "not enough memory" (a fact about the
+/// machine). Read from the error's own kind, so it follows `try_vec`'s rule instead of copying it. Every allocation of
+/// the develop path (`normalized`, the demosaiced picture, the three-sample copy) is worded through here.
+fn develop_alloc_error(e: lcc_raster::AllocError) -> RawError {
+    RawError::Limit(if e.is_size() { NORMALIZED_TOO_LARGE } else { NORMALIZED_MEMORY })
 }
 
 const NORMALIZED_MEMORY: &str = "not enough memory to develop this raw";
@@ -1141,6 +1144,17 @@ mod tests {
         // product), is a size, not a shortage; one sample under it is a request the allocator may decide
         let over = lcc_raster::MAX_IMAGE_BYTES / std::mem::size_of::<f32>() + 1;
         assert_eq!(normalized_buffer(over, 1, 1), Err(RawError::Limit(NORMALIZED_TOO_LARGE)));
+        // the mapping, on constructed errors of each kind (an at-cap request needs no 64 GiB allocation to test it)
+        use lcc_raster::{AllocError, AllocErrorKind::*};
+        for (kind, want) in [(Overflow, NORMALIZED_TOO_LARGE), (TooLarge, NORMALIZED_TOO_LARGE), (OutOfMemory, NORMALIZED_MEMORY)] {
+            assert_eq!(develop_alloc_error(AllocError { width: 3, height: 4, kind }), RawError::Limit(want), "{kind:?}");
+        }
+        // the demosaic and three-sample sites ask `Rgb32f::try_new` and map with the same function: a picture whose pixel
+        // count wraps and one past the byte cap are each "too large" there (neither allocates anything)
+        for (w, h) in [(usize::MAX / 2, 4), (1usize << 20, 1 << 20)] {
+            let e = lcc_raster::Rgb32f::try_new(w, h).unwrap_err();
+            assert_eq!(develop_alloc_error(e), RawError::Limit(NORMALIZED_TOO_LARGE), "{w} x {h}");
+        }
         assert_eq!(normalized_buffer(usize::MAX, 1, 1), Err(RawError::Limit(NORMALIZED_TOO_LARGE)), "a size that wraps");
         // a reservation the allocator refuses reads as a shortage (see `normalized_reports_a_buffer_it_cannot_reserve`)
         test_support::FAIL_OVER.with(|f| f.set(Some(8)));

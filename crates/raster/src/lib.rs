@@ -49,12 +49,32 @@ pub fn par_join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce()
     }
 }
 
+/// Why an image buffer could not be had: told apart so a caller words "this is too big" and "this machine is short of
+/// memory" differently without re-deriving [`try_vec`]'s size rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocErrorKind {
+    /// The element count (or the width x height behind it) overflows `usize`.
+    Overflow,
+    /// The buffer would pass [`MAX_IMAGE_BYTES`].
+    TooLarge,
+    /// The size is allowed but the allocator refused it.
+    OutOfMemory,
+}
+
 /// An image buffer that could not be allocated (its size overflows, passes [`MAX_IMAGE_BYTES`], or the
-/// allocator refused it): returned by [`Image::try_new`] instead of aborting the process.
+/// allocator refused it; `kind` says which): returned by [`Image::try_new`] instead of aborting the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocError {
     pub width: usize,
     pub height: usize,
+    pub kind: AllocErrorKind,
+}
+
+impl AllocError {
+    /// Whether the size itself is the problem (it overflows or passes [`MAX_IMAGE_BYTES`]), not the machine's memory.
+    pub const fn is_size(&self) -> bool {
+        matches!(self.kind, AllocErrorKind::Overflow | AllocErrorKind::TooLarge)
+    }
 }
 
 impl std::fmt::Display for AllocError {
@@ -72,13 +92,13 @@ pub const MAX_IMAGE_BYTES: usize = if usize::BITS >= 64 { 1 << 36 } else { isize
 /// A vector of `n` copies of `v`, or an error when it can't be had (overflow, past [`MAX_IMAGE_BYTES`],
 /// allocator failure) instead of an abort. `width`/`height` only label the error.
 pub fn try_vec<T: Copy>(n: usize, v: T, width: usize, height: usize) -> Result<Vec<T>, AllocError> {
-    let err = AllocError { width, height };
-    let bytes = n.checked_mul(std::mem::size_of::<T>().max(1)).ok_or(err)?;
+    let fail = |kind| AllocError { width, height, kind };
+    let bytes = n.checked_mul(std::mem::size_of::<T>().max(1)).ok_or_else(|| fail(AllocErrorKind::Overflow))?;
     if bytes > MAX_IMAGE_BYTES {
-        return Err(err);
+        return Err(fail(AllocErrorKind::TooLarge));
     }
     let mut data = Vec::new();
-    data.try_reserve_exact(n).map_err(|_| err)?;
+    data.try_reserve_exact(n).map_err(|_| fail(AllocErrorKind::OutOfMemory))?;
     data.resize_with(n, || v);
     Ok(data)
 }
@@ -116,7 +136,7 @@ impl<T: Copy + Default> Image<T> {
     }
     /// [`Self::filled`] that returns an error instead of aborting when the buffer can't be allocated.
     pub fn try_filled(width: usize, height: usize, v: T) -> Result<Self, AllocError> {
-        let n = width.checked_mul(height).ok_or(AllocError { width, height })?;
+        let n = width.checked_mul(height).ok_or(AllocError { width, height, kind: AllocErrorKind::Overflow })?;
         Ok(Self { width, height, data: try_vec(n, v, width, height)? })
     }
     /// A `width` × `height` image of `v` (0 × 0 when the pixel count overflows `usize`).
@@ -404,6 +424,23 @@ mod tests {
         for img in [Plane::new(usize::MAX, 3), Plane::filled(3, usize::MAX, 1.0), Plane::from_fn(usize::MAX / 2, 3, |_, _| 1.0)] {
             assert_eq!((img.width, img.height, img.data.len()), (0, 0, 0));
         }
+    }
+
+    /// The error says why: an overflowing count and one past the byte cap are told apart (the allocator-refused kind needs a
+    /// machine out of memory, and is checked through its `is_size` side only).
+    #[test]
+    fn alloc_errors_carry_their_kind() {
+        let kind = |r: Result<Vec<f32>, AllocError>| r.map(|v| v.len()).map_err(|e| (e.kind, e.is_size()));
+        let cap = MAX_IMAGE_BYTES / std::mem::size_of::<f32>();
+        assert_eq!(kind(try_vec(usize::MAX, 0.0, 1, 1)), Err((AllocErrorKind::Overflow, true)), "count times size wraps");
+        assert_eq!(kind(try_vec(usize::MAX / 4 + 1, 0.0, 1, 1)), Err((AllocErrorKind::Overflow, true)), "one past the wrap");
+        assert_eq!(kind(try_vec(cap + 1, 0.0, 1, 1)), Err((AllocErrorKind::TooLarge, true)), "one sample over the cap");
+        assert_eq!(kind(try_vec(7, 1.5, 1, 1)), Ok(7));
+        let e = Rgb32f::try_new(usize::MAX / 2, 4).unwrap_err();
+        assert_eq!((e.kind, e.width, e.height), (AllocErrorKind::Overflow, usize::MAX / 2, 4), "width x height wraps");
+        let e = Rgb32f::try_new(1 << 20, 1 << 20).unwrap_err();
+        assert_eq!(e.kind, AllocErrorKind::TooLarge, "a 2^40-pixel picture is over the byte cap");
+        assert!(!AllocError { width: 1, height: 1, kind: AllocErrorKind::OutOfMemory }.is_size());
     }
 
     #[test]
