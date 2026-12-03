@@ -70,6 +70,7 @@ mod people_recognize;
 mod people_roles;
 pub mod profile_manager;
 pub(crate) mod retouch;
+mod source_colour;
 pub mod vignetting_calibration;
 #[cfg(test)]
 pub(crate) use organize::STACK_WORK;
@@ -412,6 +413,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(update::specs());
         v.extend(focus::specs());
+        v.extend(source_colour::specs());
         v.extend(ml::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());

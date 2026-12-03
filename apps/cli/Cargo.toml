@@ -45,7 +45,7 @@ serde_json = { workspace = true }
 dhat = { workspace = true, optional = true }
 
 [features]
-default = ["denoise", "heif", "libraw"]
+default = ["denoise", "heif", "libraw", "dnglab"]
 denoise = ["lcc-engine/denoise"]
 rawnind-model = ["denoise", "lcc-engine/rawnind-model"]
 realesrgan-model = ["denoise", "lcc-engine/realesrgan-model"]
@@ -59,6 +59,8 @@ dhat-heap = ["dep:dhat"]
 # LibRaw as a per-camera raw decoder (C++; linked only when LIBRAW_DIR or LIBRAW_SYSTEM=1 is set, see
 # crates/libraw/build.rs, otherwise the choice is shown as unavailable).
 libraw = ["lcc-engine/libraw"]
+# dnglab's decoder (rawler, pure Rust) as a per-camera raw decoder.
+dnglab = ["lcc-engine/dnglab"]
 
 # Open HEIC/HEIF photos (the lcc-heif crate, pure Rust). On by default, as in the app;
 # `--no-default-features --features denoise` leaves HEVC out.

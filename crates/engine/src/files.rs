@@ -62,6 +62,7 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         keywords: lcc_catalog::keywords::from_file(&m.keywords, &m.hierarchical_keywords),
         regions: m.regions.clone(),
         focus: m.focus.clone(),
+        source_colour: None,
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }
@@ -257,6 +258,8 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             file_size: bytes.len() as u64,
             content_hash,
             sha1,
+            // a clip has no source colour to read
+            meta: Meta { source_colour: Some(lcc_meta::SourceColour::nothing_found()), ..Default::default() },
             ..Default::default()
         });
     }
@@ -275,6 +278,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
                 let (w, h) = embedded_preview_size(bytes).ok_or(format!("unsupported raw ({why}) without an embedded preview"))?;
+                meta.source_colour = Some(crate::source_colour::of_bytes(bytes));
                 return Ok(ProbeInfo {
                     width: w,
                     height: h,
@@ -310,6 +314,13 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         {
             meta.lens = lens;
         }
+        // (the depth the header probe just read; the raw format is a colour filter array, whatever its container)
+        meta.source_colour = Some(lcc_meta::SourceColour {
+            bits: u8::try_from(raw.bits).unwrap_or(0),
+            model: lcc_meta::ColourModel::Raw,
+            profile: String::new(),
+            version: lcc_meta::READER_VERSION,
+        });
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
         let as_shot_wb = Some(scale.as_shot(lcc_raw::color::as_shot_white_xy_of(&raw)));
         let window = lcc_raw::sensor_window(bytes, [raw.active_area.width, raw.active_area.height]);
@@ -377,6 +388,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         "" => format!("{fmt:?}").to_uppercase(),
         e => e.to_string(),
     };
+    meta.source_colour = Some(crate::source_colour::of_bytes(bytes));
     Ok(ProbeInfo {
         width: w,
         height: h,

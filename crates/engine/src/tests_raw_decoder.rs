@@ -47,6 +47,7 @@ fn frame() -> Frame {
         black: lcc_raw::BlackLevel::uniform(512.0),
         white: 16383.0,
         active_area: lcc_raw::Rect::new(2, 0, 32, 24),
+        crop: None,
         wb_multipliers: Some([2.0, 1.0, 1.5]),
         xyz_to_camera: Some(lcc_raw::Mat3([[0.7, -0.1, -0.05], [-0.4, 1.2, 0.2], [-0.1, 0.2, 0.6]])),
     }
@@ -69,6 +70,8 @@ fn ids_read_as_people_type_them() {
     assert_eq!(Decoder::parse("lcc-raw"), Some(Decoder::Lcc));
     assert_eq!(Decoder::parse("lccraw"), Some(Decoder::Lcc));
     assert_eq!(Decoder::parse(" Auto "), Some(Decoder::Auto));
+    assert_eq!(Decoder::parse("dnglab"), Some(Decoder::Dnglab));
+    assert_eq!(Decoder::parse("Rawler"), Some(Decoder::Dnglab));
     assert_eq!(Decoder::parse("dcraw"), None);
     for d in Decoder::ALL {
         assert_eq!(Decoder::parse(d.id()), Some(d));
@@ -80,7 +83,7 @@ fn auto_and_lcc_read_with_lcc_raw_and_never_ask_libraw() {
     let bytes = dng();
     let fake = Fake::new(Ok(frame()));
     for choice in [Decoder::Auto, Decoder::Lcc] {
-        let (raw, used) = decode_as(&bytes, choice, Some(&fake)).unwrap();
+        let (raw, used) = decode_as(&bytes, choice, Some(&fake), None).unwrap();
         assert_eq!(used, Used::Lcc);
         assert_eq!(raw, lcc_raw::decode(&bytes).unwrap(), "{choice:?} reads exactly what lcc-raw reads");
     }
@@ -91,7 +94,7 @@ fn auto_and_lcc_read_with_lcc_raw_and_never_ask_libraw() {
 fn libraw_reads_when_chosen_and_lcc_raw_takes_over_when_it_fails_or_is_missing() {
     let bytes = dng();
     let fake = Fake::new(Ok(frame()));
-    let (raw, used) = decode_as(&bytes, Decoder::Libraw, Some(&fake)).unwrap();
+    let (raw, used) = decode_as(&bytes, Decoder::Libraw, Some(&fake), None).unwrap();
     assert_eq!((used, fake.calls()), (Used::Libraw, 1));
     assert_eq!((raw.width, raw.height, raw.active_area), (34, 24, lcc_raw::Rect::new(2, 0, 32, 24)));
     assert_eq!(raw.wb_multipliers, Some([2.0, 1.0, 1.5]));
@@ -99,8 +102,8 @@ fn libraw_reads_when_chosen_and_lcc_raw_takes_over_when_it_fails_or_is_missing()
     assert_eq!(raw.metadata, lcc_raw::probe_info(&bytes).unwrap().metadata);
     // a failing LibRaw, and none at all (web, Android), leave the photo to lcc-raw
     let failing = Fake::new(Err("unsupported file format".into()));
-    assert_eq!(decode_as(&bytes, Decoder::Libraw, Some(&failing)).unwrap().1, Used::Lcc);
-    assert_eq!(decode_as(&bytes, Decoder::Libraw, None).unwrap().1, Used::Lcc);
+    assert_eq!(decode_as(&bytes, Decoder::Libraw, Some(&failing), None).unwrap().1, Used::Lcc);
+    assert_eq!(decode_as(&bytes, Decoder::Libraw, None, None).unwrap().1, Used::Lcc);
 }
 
 #[test]
@@ -108,15 +111,67 @@ fn auto_hands_libraw_only_the_variants_lcc_raw_refuses() {
     let bytes = unsupported();
     assert!(matches!(lcc_raw::decode(&bytes), Err(lcc_raw::RawError::Unsupported(_))), "the fixture is an unsupported variant");
     let fake = Fake::new(Ok(frame()));
-    assert_eq!(decode_as(&bytes, Decoder::Auto, Some(&fake)).unwrap().1, Used::Libraw);
+    assert_eq!(decode_as(&bytes, Decoder::Auto, Some(&fake), None).unwrap().1, Used::Libraw);
     // without LibRaw (or when it can't either) the refusal stands, so the embedded preview is shown as before
-    assert!(matches!(decode_as(&bytes, Decoder::Auto, None), Err(lcc_raw::RawError::Unsupported(_))));
+    assert!(matches!(decode_as(&bytes, Decoder::Auto, None, None), Err(lcc_raw::RawError::Unsupported(_))));
     let failing = Fake::new(Err("no".into()));
-    assert!(matches!(decode_as(&bytes, Decoder::Auto, Some(&failing)), Err(lcc_raw::RawError::Unsupported(_))));
+    assert!(matches!(decode_as(&bytes, Decoder::Auto, Some(&failing), None), Err(lcc_raw::RawError::Unsupported(_))));
     // lcc-raw only: never LibRaw
     let before = fake.calls();
-    assert!(decode_as(&bytes, Decoder::Lcc, Some(&fake)).is_err());
+    assert!(decode_as(&bytes, Decoder::Lcc, Some(&fake), None).is_err());
     assert_eq!(fake.calls(), before);
+}
+
+#[test]
+fn dnglab_reads_when_chosen_and_lcc_raw_takes_over_when_it_fails_or_is_missing() {
+    let bytes = dng();
+    let libraw = Fake::new(Ok(frame()));
+    let dnglab = Fake::new(Ok(frame()));
+    let (raw, used) = decode_as(&bytes, Decoder::Dnglab, Some(&libraw), Some(&dnglab)).unwrap();
+    assert_eq!((used, libraw.calls(), dnglab.calls()), (Used::Dnglab, 0, 1), "dnglab, never LibRaw");
+    assert_eq!((raw.width, raw.height), (34, 24));
+    let failing = Fake::new(Err("no".into()));
+    assert_eq!(decode_as(&bytes, Decoder::Dnglab, Some(&libraw), Some(&failing)).unwrap().1, Used::Lcc);
+    assert_eq!(decode_as(&bytes, Decoder::Dnglab, Some(&libraw), None).unwrap().1, Used::Lcc);
+    assert_eq!(libraw.calls(), 0);
+    // Auto and lcc-raw never ask dnglab for a file lcc-raw reads
+    for choice in [Decoder::Auto, Decoder::Lcc] {
+        assert_eq!(decode_as(&bytes, choice, None, Some(&dnglab)).unwrap().1, Used::Lcc);
+    }
+    assert_eq!(dnglab.calls(), 1);
+}
+
+#[test]
+fn auto_tries_libraw_then_dnglab_for_the_variants_lcc_raw_refuses() {
+    let bytes = unsupported();
+    let (libraw, dnglab, failing) = (Fake::new(Ok(frame())), Fake::new(Ok(frame())), Fake::new(Err("no".into())));
+    assert_eq!(decode_as(&bytes, Decoder::Auto, Some(&libraw), Some(&dnglab)).unwrap().1, Used::Libraw);
+    assert_eq!(dnglab.calls(), 0, "LibRaw read it, dnglab was not asked");
+    assert_eq!(decode_as(&bytes, Decoder::Auto, Some(&failing), Some(&dnglab)).unwrap().1, Used::Dnglab);
+    assert_eq!(decode_as(&bytes, Decoder::Auto, None, Some(&dnglab)).unwrap().1, Used::Dnglab, "the web/Android case without LibRaw");
+    assert!(matches!(decode_as(&bytes, Decoder::Auto, Some(&failing), Some(&failing)), Err(lcc_raw::RawError::Unsupported(_))));
+    let before = dnglab.calls();
+    assert!(decode_as(&bytes, Decoder::Lcc, Some(&libraw), Some(&dnglab)).is_err());
+    assert_eq!(dnglab.calls(), before);
+}
+
+/// The real dnglab decoder reads the app's synthetic DNG to the same mosaic as lcc-raw, and refuses hostile bytes with
+/// an error (lcc-raw then reads what it can).
+#[cfg(feature = "dnglab")]
+#[test]
+fn the_built_in_dnglab_reads_a_dng_like_lcc_raw() {
+    let bytes = dng();
+    let ours = lcc_raw::decode(&bytes).unwrap();
+    let backend = Dnglab;
+    let (raw, used) = decode_as(&bytes, Decoder::Dnglab, None, Some(&backend)).unwrap();
+    assert_eq!(used, Used::Dnglab);
+    assert_eq!((raw.width, raw.height, raw.active_area), (ours.width, ours.height, ours.active_area));
+    assert_eq!(raw.data, ours.data, "the same samples");
+    assert_eq!(raw.cfa, ours.cfa);
+    assert_eq!(raw.metadata, ours.metadata);
+    for hostile in [vec![], b"II*\0\x08\0\0\0\xff\xff".to_vec(), unsupported()] {
+        assert!(backend.decode(&hostile).is_err());
+    }
 }
 
 /// A 16-bit unsigned FITS colour filter array (issue #1604), 16 × 8 pixels; with `axes` more than two, a data cube.
@@ -139,16 +194,16 @@ fn fits(axes: usize) -> Vec<u8> {
 fn fits_is_read_by_lcc_raw_whatever_the_choice() {
     let bytes = fits(2);
     let fake = Fake::new(Err("unsupported file format".into()));
-    let (raw, used) = decode_as(&bytes, Decoder::Auto, Some(&fake)).unwrap();
+    let (raw, used) = decode_as(&bytes, Decoder::Auto, Some(&fake), None).unwrap();
     assert_eq!((used, fake.calls()), (Used::Lcc, 0));
     assert_eq!(raw, lcc_raw::decode(&bytes).unwrap());
-    let (raw, used) = decode_as(&bytes, Decoder::Libraw, Some(&fake)).unwrap();
+    let (raw, used) = decode_as(&bytes, Decoder::Libraw, Some(&fake), None).unwrap();
     assert_eq!((used, fake.calls()), (Used::Lcc, 1));
     assert_eq!((raw.format, raw.width, raw.height), (lcc_raw::RawFormat::Fits, 16, 8));
-    let (raw, used) = decode_as(&bytes, Decoder::Libraw, None).unwrap();
+    let (raw, used) = decode_as(&bytes, Decoder::Libraw, None, None).unwrap();
     assert_eq!((used, raw.format), (Used::Lcc, lcc_raw::RawFormat::Fits));
     // a variant lcc-raw refuses is handed to LibRaw, which cannot read FITS either: the refusal names the reason
-    let err = decode_as(&fits(4), Decoder::Auto, Some(&fake)).unwrap_err();
+    let err = decode_as(&fits(4), Decoder::Auto, Some(&fake), None).unwrap_err();
     assert!(matches!(&err, lcc_raw::RawError::Unsupported(m) if m.contains("4 axes")), "{err}");
     assert_eq!(fake.calls(), 2);
 }
@@ -157,6 +212,9 @@ fn fits_is_read_by_lcc_raw_whatever_the_choice() {
 fn a_frame_without_app_headers_takes_libraws_matrix_and_the_whole_image_area() {
     let raw = frame().into_raw_image(&unsupported()).unwrap();
     assert_eq!(raw.crop, lcc_raw::Rect::new(0, 0, 32, 24));
+    // a decoder's own default crop stands in for the app's when the app can't read the headers
+    let with_crop = Frame { crop: Some(lcc_raw::Rect::new(2, 1, 28, 20)), ..frame() };
+    assert_eq!(with_crop.into_raw_image(&unsupported()).unwrap().crop, lcc_raw::Rect::new(2, 1, 28, 20));
     assert_eq!(raw.color.color_matrix[0], frame().xyz_to_camera);
     assert_eq!(raw.color.illuminant[0], 21);
     // and it develops like any other mosaic
