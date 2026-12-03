@@ -278,7 +278,13 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         (RawData::U16(d), 12)
     } else if matches!(info.bits(), 12 | 16) && chunks.len() == 1 && info.samples_per_pixel == 1 && total * 8 < (n as u64) * 12 {
         let src = chunk_bytes(bytes, &chunks[0]).ok_or_else(|| RawError::Corrupt("ORF strip outside file".into()))?;
-        let d = if mode == Mode::Full || stated.is_none() { decode_compressed(src, w, h)? } else { Vec::new() };
+        let d = if mode == Mode::Full || stated.is_none() {
+            decode_compressed(src, w, h)?
+        } else {
+            // (a probe of a file that states its colour filter does not decode, but refuses what Full refuses for its size)
+            compressed_stream(src, n)?;
+            Vec::new()
+        };
         (RawData::U16(d), 12)
     } else {
         return Err(RawError::Unsupported("Olympus ORF layout".into()));
@@ -463,15 +469,22 @@ fn predict(out: &[u16], w: usize, x: usize, y: usize) -> i32 {
 /// rows up and diagonally (median-edge detector, with a mean in flat areas). The residual is `sign`, two raw low
 /// bits, and a magnitude whose bit count adapts per colour column (even/odd) from the previous magnitude, a running
 /// average and a counter of small values; all three reset at each row.
-pub(crate) fn decode_compressed(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
-    let n = w.checked_mul(h).ok_or(RawError::Limit("image too large"))?;
+/// The entropy stream of a compressed strip (after its 7-byte header), refused when it cannot hold one code per sample of
+/// an `n`-sample picture. Every sample codes at least `MIN_SAMPLE_BITS` (3 head bits, the terminating one of the run, and
+/// the two-bit minimum of `magnitude_bits`): a stream that cannot is refused before anything is sized from the header, so
+/// a file of a hundred bytes cannot claim 2^30 samples (`out` and the decode loop). A header probe asks it too, so that it
+/// never reports a size a full decode refuses.
+fn compressed_stream(src: &[u8], n: usize) -> Result<&[u8]> {
     let stream = src.get(7..).ok_or_else(|| RawError::Corrupt("ORF compressed strip too short".into()))?;
-    // Every sample codes at least `MIN_SAMPLE_BITS` (3 head bits, the terminating one of the run, and the two-bit
-    // minimum of `magnitude_bits`): a stream that cannot hold one code per sample is refused before anything is
-    // sized from the header, so a file of a hundred bytes cannot claim 2^30 samples (`out` and the decode loop).
     if (stream.len() as u64).saturating_mul(8) < (n as u64).saturating_mul(MIN_SAMPLE_BITS) {
         return Err(RawError::Corrupt("ORF compressed data is too short for the image".into()));
     }
+    Ok(stream)
+}
+
+pub(crate) fn decode_compressed(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
+    let n = w.checked_mul(h).ok_or(RawError::Limit("image too large"))?;
+    let stream = compressed_stream(src, n)?;
     let mut out = vec![0u16; n];
     let mut bits = Bits::new(stream);
     for y in 0..h {
@@ -1156,6 +1169,25 @@ mod tests {
             let t = std::time::Instant::now();
             assert!(super::decode(&bytes, mode).is_err(), "{mode:?}");
             assert!(t.elapsed() < std::time::Duration::from_secs(5), "{mode:?}: {:?}", t.elapsed());
+        }
+    }
+
+    /// The same refusal when the file states its colour filter (so a probe needs no samples and skips the decode): a probe
+    /// never reports a size that a full decode refuses.
+    #[test]
+    fn a_probe_of_a_file_that_states_its_filter_refuses_what_a_decode_refuses() {
+        let too_short = |r: Result<RawImage>| matches!(r, Err(RawError::Corrupt(m)) if m.contains("too short for the image"));
+        let bytes = orf_with(1 << 30, 1, 12, vec![0u8; 16], Some(RGGB));
+        for mode in [Mode::Header, Mode::Full] {
+            assert!(too_short(super::decode(&bytes, mode)), "{mode:?}");
+        }
+        // and the boundary is the same for both: 16 samples need 12 bytes after the 7-byte header (and 19 bytes is still
+        // short of the 24 an uncompressed 12-bit strip of them would be, which is what makes it this layout)
+        for (strip, refused) in [(7 + 12, false), (7 + 11, true)] {
+            let bytes = orf_with(16, 1, 12, vec![0u8; strip], Some(RGGB));
+            for mode in [Mode::Header, Mode::Full] {
+                assert_eq!(too_short(super::decode(&bytes, mode)), refused, "{strip} bytes, {mode:?}");
+            }
         }
     }
 
