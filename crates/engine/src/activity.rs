@@ -268,6 +268,26 @@ fn capped(text: &str) -> String {
     text.chars().take(MAX_TEXT).collect()
 }
 
+/// A failure's reason as a row and its summary show it: paths plain (never Windows verbatim
+/// ones, [`lcc_plugins::paths::plain_in_text`]) and, when too long, cut in the middle, so both
+/// what failed and why stay (a message's cause comes last: "fs.copy …: access denied").
+fn capped_reason(text: &str) -> String {
+    const HEAD: usize = 60;
+    #[cfg(not(target_arch = "wasm32"))]
+    let text = lcc_plugins::paths::plain_in_text(text);
+    #[cfg(target_arch = "wasm32")]
+    let text = text.to_string();
+    let n = text.chars().count();
+    if n <= MAX_TEXT {
+        return text;
+    }
+    let tail = MAX_TEXT - HEAD - 1;
+    let mut out: String = text.chars().take(HEAD).collect();
+    out.push('…');
+    out.extend(text.chars().skip(n - tail));
+    out
+}
+
 impl Entry {
     fn set_cancellable(&self, yes: bool) {
         let _gate = lock(&self.gate);
@@ -324,7 +344,7 @@ impl Entry {
         self.failed.fetch_add(1, Ordering::Relaxed);
         let mut r = lock(&self.reasons);
         if r.len() < MAX_REASONS {
-            r.push(capped(why));
+            r.push(capped_reason(why));
         }
     }
 
@@ -518,11 +538,26 @@ impl Activity {
         lock(&self.inner.finished).iter().cloned().collect()
     }
 
+    /// Tasks that were asked to stop and still hold their row: what Quit Anyway waits for.
+    pub fn stopping(&self) -> Vec<TaskInfo> {
+        lock(&self.inner.tasks).iter().filter(|e| e.is_cancellable() && e.is_cancelled()).map(|e| e.info()).collect()
+    }
+
     /// Tasks that quitting would cut short: cancellable ones not already stopping.
     pub fn running_cancellable(&self) -> Vec<TaskInfo> {
         lock(&self.inner.tasks).iter().filter(|e| e.is_cancellable() && !e.is_cancelled()).map(|e| e.info()).collect()
     }
 }
+
+/// How long Quit Anyway waits for the tasks it asked to stop, before the process ends anyway.
+pub const QUIT_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a plug-in gets to wind down once quitting tells it to: shorter than [`QUIT_DRAIN`], so a plug-in that
+/// stalls can't hold the app past its own limit.
+pub const PLUGIN_QUIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long the drain may take before the quit prompt swaps its buttons for a spinner.
+pub const QUIT_SPINNER_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A task's place in the list, held by whoever owns the job; dropping it removes the row.
 pub struct TaskGuard {
@@ -780,6 +815,23 @@ mod tests {
     }
 
     #[test]
+    fn the_plug_in_window_is_shorter_than_the_app_timer() {
+        assert!(PLUGIN_QUIT_WINDOW < QUIT_DRAIN, "a stalled plug-in must not hold the app past its own limit");
+        assert!(QUIT_SPINNER_AFTER < PLUGIN_QUIT_WINDOW);
+    }
+
+    #[test]
+    fn stopping_lists_cancelled_tasks_until_they_end() {
+        let a = Activity::default();
+        let g = a.start("export", "Exporting", Cancel::Yes);
+        assert!(a.stopping().is_empty(), "nothing was asked to stop");
+        assert_eq!(a.cancel_all(), 1);
+        assert_eq!(a.stopping().len(), 1);
+        drop(g);
+        assert!(a.stopping().is_empty(), "the row goes when the task ends");
+    }
+
+    #[test]
     fn cancel_sets_the_adopted_flag() {
         let a = Activity::default();
         let flag = Arc::new(AtomicBool::new(false));
@@ -935,6 +987,25 @@ mod tests {
         }
         assert_eq!(a.finished().len(), MAX_FINISHED);
         assert_eq!(a.finished()[0].reasons[0].chars().count(), MAX_TEXT);
+    }
+
+    /// A long reason keeps its start and its end (the cause), and a Windows path in it is plain.
+    #[test]
+    fn long_reasons_keep_the_cause() {
+        let a = Activity::default();
+        let g = a.start_batch("plugin", "P", Cancel::No);
+        let long = format!(r"fs.copy failed: the disk is full (copying {}\a.dng)", r"C:\Users\x".repeat(40));
+        g.item_failed(&long);
+        g.item_failed(r"fs.copy failed: access denied (copying \\?\C:\Users\a.dng)");
+        g.item_failed(&format!("{}: the disk is full", "a".repeat(400)));
+        drop(g);
+        let r = &a.finished()[0].reasons;
+        assert_eq!(r[0].chars().count(), MAX_TEXT, "{}", r[0]);
+        assert!(r[0].starts_with("fs.copy failed: the disk is full") && r[0].ends_with(r"\a.dng)"), "{}", r[0]);
+        assert!(r[2].ends_with(": the disk is full"), "{}", r[2]);
+        if cfg!(windows) {
+            assert_eq!(r[1], r"fs.copy failed: access denied (copying C:\Users\a.dng)");
+        }
     }
 
     #[test]

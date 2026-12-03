@@ -163,6 +163,11 @@ pub struct ImportOptions {
     /// The plug-ins' `beforeImport` hook is asked about each file (the default). Off for a
     /// plug-in's own output (`library.add`), so a hook never re-asks about it.
     pub plugin_hooks: bool,
+    /// The user started this import at the app: its `beforeImport` hooks may start granted
+    /// programs. Off (the default) for every background or agent-driven import (watched folders,
+    /// sync, conversions, MCP and the control channel), whose hooks start only programs with
+    /// `hooks: true`. (The app's own Import builds its hook with [`crate::cmd::plugins::before_import_hook`].)
+    pub attended: bool,
 }
 
 /// How copies are filed in the destination. The date is the capture time, else the time of the
@@ -284,6 +289,48 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+/// What the plug-ins' `beforeImport` hooks are told of an import ([`ImportJob::hook_mode`]).
+#[derive(Clone, Copy, Debug)]
+pub struct HookMode {
+    /// `add`, `copy` or `move`: the mode in effect (a library without its own folder adds).
+    pub name: &'static str,
+    /// The import copies (or moves) the files it reads into the library's folder: a replacement
+    /// may be a temporary file.
+    pub copies: bool,
+}
+
+/// A file a plug-in's `beforeImport` hook replaced: the import reads `file` instead of
+/// `original`. `temporary`: `file` is deleted once a copying import has catalogued its copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replaced {
+    pub file: String,
+    pub original: String,
+    pub temporary: bool,
+}
+
+/// A replacement a plug-in's `beforeImport` hook gave that couldn't be imported: the file the
+/// import found (`original`) was prepared again as it is ([`Prepared::take_failed_replacements`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FellBack {
+    pub original: String,
+    pub replacement: String,
+    /// Why the replacement wasn't imported.
+    pub why: String,
+}
+
+/// Where an imported photo came from, for the plug-ins' `afterImport` hooks: the file the import
+/// read (`from`), the one it found when a plug-in replaced it, the XMP sidecars beside `from` and
+/// the companion JPEG it took along (each where it was).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportOrigin {
+    pub from: String,
+    pub replaced_from: Option<String>,
+    /// A plug-in's replacement for `from` that couldn't be imported (`from` was imported instead).
+    pub replacement_failed: Option<String>,
+    pub sidecars: Vec<String>,
+    pub companion: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ImportReport {
     pub imported: Vec<u64>,
@@ -335,6 +382,21 @@ pub struct ImportReport {
     /// [`ImportOptions::keep_sidecars`]: each new photo's sidecar (or embedded XMP) as it was merged into it.
     #[serde(skip)]
     pub sidecars_read: Vec<(PhotoId, crate::sidecar::SidecarData)>,
+    /// The plug-ins' import hooks take part ([`ImportOptions::plugin_hooks`], not a browse): the
+    /// `afterImport` hooks are told about the photos.
+    #[serde(skip)]
+    pub plugin_hooks: bool,
+    /// Where each new photo came from, by photo id (only when a plug-in has the `afterImport` hook).
+    #[serde(skip)]
+    pub origins: Vec<(u64, ImportOrigin)>,
+    /// Temporary replacements ([`Replaced::temporary`]) of this batch (catalogued, duplicates or
+    /// failed; never one catalogued where it is): deleted once the `afterImport` hooks have run
+    /// ([`crate::cmd::library::import_batch_done`]).
+    #[serde(skip)]
+    pub temporaries: Vec<String>,
+    /// The import's scratch folder for its `beforeImport` hooks, held until the report is done with.
+    #[serde(skip)]
+    pub scratch: Option<std::sync::Arc<crate::cmd::plugins::ImportScratch>>,
 }
 
 /// Why a file failed when the cause is outside the file (the I/O scheduler's typed outcomes,
@@ -389,6 +451,9 @@ pub enum ImportWarningCode {
     /// Copy as DNG: the conversion or the DNG's write failed (the log says how); the raw was
     /// imported as its raw copy.
     DngFailed,
+    /// A plug-in's `beforeImport` hook gave a file to import in place of this one, and that file
+    /// couldn't be imported (the log says why): the file the import found was imported instead.
+    ReplacementFailed,
 }
 
 /// The saved Lightroom Upright mode associated with a foreign geometry transform.
@@ -1570,21 +1635,37 @@ pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> c
     // the very thread it is on. (The UI's import prepares on a worker instead, where the hook
     // stored on the job — `ImportJob::before_import` — is used.) A plug-in's own output
     // (`library.add`, `pluginHooks: false`) and a browsed folder are never asked.
+    let mut scratch = None;
     let prepared = if opts.plugin_hooks && !opts.local {
         let (files, walked) = job.expand_reported(paths);
         let mut skipped = 0usize;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let files = crate::cmd::plugins::before_import_files(s, files, &cancel, &mut skipped);
-        let mut prepared = job.prepare_all(files, &cancel);
+        let hooked = crate::cmd::plugins::before_import_files(s, files, job.hook_mode(), opts.attended, &cancel, &mut skipped);
+        scratch = hooked.scratch;
+        job.note_replaced(&hooked.replaced);
+        let mut prepared = job.prepare_all(hooked.files, &cancel);
         prepared.skipped = walked;
         prepared.plugin_skipped += skipped;
+        prepared.replaced = hooked.replaced;
+        // a replacement that failed to import: the file the import found is imported instead
+        let fell = prepared.take_failed_replacements();
+        if !fell.is_empty() {
+            job.fell_back(&fell);
+            let retry = fell.iter().map(|f| f.original.clone()).collect();
+            let mut more = job.without_hooks(|j| j.prepare_all(retry, &cancel));
+            more.fell_back = fell;
+            prepared.absorb(more);
+        }
         prepared
     } else {
         job.prepare(paths, &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
     };
     // probes a scan left for files not imported now stay for a later import
     s.import_probes.extend(std::mem::take(&mut job.cache));
-    commit_prepared(s, &job.opts, &job.now, prepared)
+    let mut report = commit_prepared(s, &job.opts, &job.now, prepared)?;
+    // (the scratch folder stays until the afterImport hooks have run: they may read from it)
+    report.scratch = scratch;
+    Ok(report)
 }
 
 /// Everything the file-system half of an import needs, detached from the session so it can run
@@ -1616,9 +1697,10 @@ pub struct ImportJob {
     /// Whether JPEGs beside raws are companions of the raw (issue #1692): [`ImportOptions::companions`],
     /// resolved against the library's setting.
     companions: bool,
-    /// The companion JPEGs a planned raw has claimed (their paths), so two raws sharing a stem
-    /// don't both attach the same file.
-    claimed_companions: std::collections::HashSet<String>,
+    /// The companion JPEGs a planned raw has claimed (their paths → the raw's, as found), so two
+    /// raws sharing a stem don't both attach the same file. A raw that falls back
+    /// ([`ImportJob::fell_back`]) gives its claim back.
+    claimed_companions: HashMap<String, String>,
     /// The files of this import that carry a Local (browsed) record and follow or join it: they
     /// are never companions ([`companion_pairs`], [`ImportJob::claim_companion`]).
     following: std::collections::HashSet<String>,
@@ -1645,6 +1727,12 @@ pub struct ImportJob {
     /// ones read so far: the step before they are handled.
     pub read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Files a plug-in's `beforeImport` hook put in the place of others: replacement → the file
+    /// the import found. Sidecars and companion JPEGs are looked for beside the one found.
+    originals: HashMap<String, String>,
+    /// Every file of the import, for the `beforeImport` hook: none may stand in for another
+    /// ([`crate::cmd::plugins::FoundFiles`]). `None`: each batch is all there is to go by.
+    found_files: Option<crate::cmd::plugins::FoundFiles>,
     /// Called with each batch as the `beforeImport` hook would be (tests: a slow hook).
     #[cfg(test)]
     pub(crate) test_filter: Option<std::sync::Arc<dyn Fn(&[String]) + Send + Sync>>,
@@ -1661,6 +1749,16 @@ pub struct Prepared {
     pub skipped: Skipped,
     /// Files a plug-in's `beforeImport` hook told the import to skip.
     pub plugin_skipped: usize,
+    /// The files of the batch a plug-in's `beforeImport` hook replaced.
+    pub replaced: Vec<Replaced>,
+    /// Replacements that failed to import ([`Prepared::take_failed_replacements`]): the file the
+    /// import found is imported instead; a temporary one is deleted all the same.
+    pub fallbacks: Vec<Replaced>,
+    /// The files of the import prepared again as they are because their replacements failed
+    /// (set on the batch that prepares them again): the report warns of each one imported
+    /// ([`ImportWarningCode::ReplacementFailed`]) and its `afterImport` origin names the
+    /// replacement.
+    pub fell_back: Vec<FellBack>,
     items: Vec<PreparedItem>,
 }
 
@@ -1716,9 +1814,57 @@ struct ReadyFile {
     /// A Copy's companion that wasn't copied: (its source, why) — [`ImportReport::kept`]. The
     /// raw is imported all the same.
     companion_failed: Option<(String, String)>,
+    /// The companion JPEG where the import found it (for [`ImportOrigin::companion`]).
+    companion_from: Option<String>,
 }
 
 impl Prepared {
+    /// Takes out the items of replacements a plug-in's `beforeImport` hook gave that failed to
+    /// import (the plug-in's check passed, but reading or copying the file did not; a drive that
+    /// stopped responding is not the file's fault and stays as it is): each moves to
+    /// [`Prepared::fallbacks`], logged, and the files the import found come back, to be prepared
+    /// as they are, with no plug-in asked again ([`ImportJob::without_hooks`], after
+    /// [`ImportJob::fell_back`]). A companion JPEG of this batch paired with a replacement pairs
+    /// with its original again.
+    pub(crate) fn take_failed_replacements(&mut self) -> Vec<FellBack> {
+        if self.replaced.is_empty() {
+            return Vec::new();
+        }
+        let mut fell = Vec::new();
+        let (replaced, fallbacks) = (&mut self.replaced, &mut self.fallbacks);
+        self.items.retain(|it| {
+            let PreparedItem::Failed(path, why) = it else { return true };
+            let Some(at) = replaced.iter().position(|r| r.file == *path) else { return true };
+            let r = replaced.remove(at);
+            log::warn!(
+                "import {}: a plug-in's replacement couldn't be imported ({why}: {}); the file itself is imported instead",
+                r.original,
+                r.file
+            );
+            fell.push(FellBack { original: r.original.clone(), replacement: r.file.clone(), why: why.clone() });
+            fallbacks.push(r);
+            false
+        });
+        for it in &mut self.items {
+            if let PreparedItem::Companion { raw: CompanionOf::Batch(source), .. } = it
+                && let Some(f) = fell.iter().find(|f| f.replacement == *source)
+            {
+                *source = f.original.clone();
+            }
+        }
+        fell
+    }
+
+    /// Adds batch `more` (the same import's files prepared again) to this one.
+    pub(crate) fn absorb(&mut self, more: Prepared) {
+        self.cut_short |= more.cut_short;
+        self.plugin_skipped = self.plugin_skipped.saturating_add(more.plugin_skipped);
+        self.replaced.extend(more.replaced);
+        self.fallbacks.extend(more.fallbacks);
+        self.fell_back.extend(more.fell_back);
+        self.items.extend(more.items);
+    }
+
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
     /// Move (their sources were never touched). Copies stay, like copies of a failed commit.
     pub fn rollback(&self) {
@@ -1759,7 +1905,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, promote, dng_not_made, companion, companion_failed } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, promote, dng_not_made, companion, companion_failed, companion_from } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(crate::sync::base_hash(hash)).map(|(_, id)| *id));
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -1783,6 +1929,7 @@ impl Prepared {
                     dng_not_made,
                     companion,
                     companion_failed,
+                    companion_from,
                 })));
             }
         }
@@ -1850,6 +1997,8 @@ impl ImportJob {
             before_import: None,
             read_total: Default::default(),
             read_done: Default::default(),
+            originals: Default::default(),
+            found_files: None,
             #[cfg(test)]
             test_filter: None,
         })
@@ -1862,6 +2011,7 @@ impl ImportJob {
     /// prepares it ([`ImportJob::prepare_all`]).
     pub fn prepare(&mut self, paths: &[String], cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Prepared {
         let found = self.expand_report(paths);
+        self.note_found_files(&found.files);
         let mut prepared = self.prepare_all(found.files, cancel);
         prepared.skipped = Skipped { unreadable: found.unreadable, unsupported: found.unsupported };
         prepared
@@ -1894,6 +2044,69 @@ impl ImportJob {
                 !crate::import_move::inside(Path::new(path), root)
                     && !self.lib_dir.as_ref().is_some_and(|l| crate::import_move::inside(Path::new(path), l))
             })
+    }
+
+    /// What the plug-ins' `beforeImport` hooks are told of this import: its mode in effect, and
+    /// whether it copies the files it reads.
+    pub fn hook_mode(&self) -> HookMode {
+        let name = match self.mode {
+            ImportMode::Add => "add",
+            ImportMode::Copy => "copy",
+            ImportMode::Move => "move",
+        };
+        HookMode { name, copies: !matches!(self.mode, ImportMode::Add) && self.copy_root.is_some() }
+    }
+
+    /// Notes files a plug-in's `beforeImport` hook replaced ([`ImportJob::found`]).
+    pub(crate) fn note_replaced(&mut self, replaced: &[Replaced]) {
+        self.originals.extend(replaced.iter().map(|r| (r.file.clone(), r.original.clone())));
+    }
+
+    /// The file the import found for `path`: the original a plug-in's replacement stands for, or
+    /// `path` itself. Its XMP sidecars and companion JPEG are beside it, never beside a replacement
+    /// (which may be in a scratch folder).
+    pub(crate) fn found<'a>(&'a self, path: &'a str) -> &'a str {
+        self.originals.get(path).map_or(path, String::as_str)
+    }
+
+    /// [`ImportJob::found`] of each of `paths`.
+    pub(crate) fn found_all(&self, paths: &[String]) -> Vec<String> {
+        paths.iter().map(|p| self.found(p).to_string()).collect()
+    }
+
+    /// Replacements that failed to import ([`Prepared::take_failed_replacements`]) stand for
+    /// nothing any more: their originals are prepared again as they are, so the companion JPEG a
+    /// replacement claimed goes back to be claimed by its original, and a pairing made with the
+    /// replacement is the original's.
+    pub(crate) fn fell_back(&mut self, fell: &[FellBack]) {
+        for f in fell {
+            self.originals.remove(&f.replacement);
+            self.claimed_companions.retain(|_, raw| *raw != f.original && *raw != f.replacement);
+            for raw in self.companion_plan.values_mut() {
+                if let CompanionOf::Batch(source) = raw
+                    && *source == f.replacement
+                {
+                    *source = f.original.clone();
+                }
+            }
+        }
+    }
+
+    /// Notes every file of the import ([`ImportJob::found_files`]) once, with the first list that
+    /// is the whole of it.
+    pub(crate) fn note_found_files(&mut self, files: &[String]) {
+        if self.found_files.is_none() && self.before_import.is_some() {
+            self.found_files = Some(crate::cmd::plugins::FoundFiles::new(files));
+        }
+    }
+
+    /// Runs `f` with no `beforeImport` hook: the files whose replacements failed to import are
+    /// prepared again as they are ([`Prepared::take_failed_replacements`]), nobody asked again.
+    pub(crate) fn without_hooks<T>(&mut self, f: impl FnOnce(&mut ImportJob) -> T) -> T {
+        let hook = self.before_import.take();
+        let out = f(self);
+        self.before_import = hook;
+        out
     }
 
     /// When the import started ([`Session::clock`]), for [`commit_prepared`].
@@ -1973,12 +2186,13 @@ impl ImportJob {
         self.read_total.fetch_add(todo.len(), Relaxed);
         let probed = probe_all_cached(self.probe.as_ref(), &todo, cached, keep_import_probe, &self.read_done, cancel);
         crate::memory::release();
-        let stems = import_stems(library.as_ref(), &todo, &probed);
+        // (each replacement as the file it stands for: its sidecars are beside that one)
+        let stems = import_stems(library.as_ref(), &self.found_all(&todo), &probed);
         // the JPEGs beside raws (companions on, issue #1692): not photos of their own, skipped
         // here. The pairing is the whole import's ([`ImportJob::companion_plan`], computed once by
         // the streamed planner, or over this call's files when this call is the whole import)
         if !self.companion_planned {
-            self.companion_plan = if self.companions { companion_plan(library.as_ref(), &todo) } else { Default::default() };
+            self.companion_plan = if self.companions { companion_plan(library.as_ref(), &todo, &self.originals) } else { Default::default() };
             self.companion_planned = true;
         }
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
@@ -2060,14 +2274,26 @@ impl ImportJob {
         cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         mut emit: impl FnMut(Prepared) -> bool,
     ) {
+        self.note_found_files(&files);
+        // the files whose replacements failed to import, prepared as they are at the end
+        let mut fell = Vec::new();
         for chunk in files.chunks(batch_size()) {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
-            let prepared = self.prepare_files(chunk.to_vec(), cancel);
+            let mut prepared = self.prepare_files(chunk.to_vec(), cancel);
+            let more = prepared.take_failed_replacements();
+            self.fell_back(&more);
+            fell.extend(more);
             if !emit(prepared) {
                 return;
             }
+        }
+        if !fell.is_empty() && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let retry = fell.iter().map(|f| f.original.clone()).collect();
+            let mut prepared = self.without_hooks(|j| j.prepare_files(retry, cancel));
+            prepared.fell_back = fell;
+            emit(prepared);
         }
     }
 
@@ -2077,15 +2303,26 @@ impl ImportJob {
     fn filter_batch(&mut self, mut files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> (Vec<String>, Prepared) {
         let scanned = files.len();
         let mut plugin_skipped = 0usize;
+        let mut replaced = Vec::new();
         #[cfg(test)]
         if let Some(f) = &self.test_filter {
             f(&files);
         }
         if let Some(hook) = &self.before_import {
-            files = hook.filter(files, cancel, &mut plugin_skipped);
+            (files, replaced) = hook.filter(files, self.found_files.as_ref(), self.hook_mode(), cancel, &mut plugin_skipped);
+            // (one standing in for a file of an earlier batch already: this one is imported as it is)
+            replaced.retain(|r| {
+                let Some(earlier) = self.originals.get(&r.file) else { return true };
+                log::warn!("beforeImport {}: {} already stands in for {earlier}; the file itself is imported", r.original, r.file);
+                if let Some(f) = files.iter_mut().find(|f| **f == r.file) {
+                    f.clone_from(&r.original);
+                }
+                false
+            });
             self.done.fetch_add(plugin_skipped, std::sync::atomic::Ordering::Relaxed);
+            self.note_replaced(&replaced);
         }
-        (files, Prepared { scanned, plugin_skipped, ..Default::default() })
+        (files, Prepared { scanned, plugin_skipped, replaced, ..Default::default() })
     }
 
     /// What the library knows of file `f` before it is read: the one classification that
@@ -2207,8 +2444,10 @@ impl ImportJob {
         // a raw's companion JPEG (issue #1692): the file beside it with the same name, not becoming
         // a photo of this import and not taken by another raw of it. A Copy or Move carries it to
         // the raw's copy ([`run_transfer`]); added where it is, the record points at it directly.
-        let companion = if self.companions && (raw || is_raw_pair_name(&path)) { self.claim_companion(&path) } else { None };
-        let packet = match crate::sidecar::find_sidecar_for_import(stems, self.naming, &path, listing).filter(|_| !self.opts.ignore_xmp) {
+        // (beside the file the import found: a plug-in's replacement may be in a scratch folder)
+        let found = self.found(&path).to_string();
+        let companion = if self.companions && (raw || is_raw_pair_name(&found)) { self.claim_companion(&found) } else { None };
+        let packet = match crate::sidecar::find_sidecar_for_import(stems, self.naming, &found, listing).filter(|_| !self.opts.ignore_xmp) {
             Some(f) => std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok(),
             None if self.opts.ignore_xmp => None,
             None => info.xmp.clone(),
@@ -2304,6 +2543,7 @@ impl ImportJob {
                     placed: None,
                     promote: None,
                     dng_not_made: None,
+                    companion_from: companion.clone(),
                     companion,
                     companion_failed: None,
                 })),
@@ -2326,10 +2566,11 @@ impl ImportJob {
                 if self.by_path.contains_key(&p)
                     || self.following.contains(&p)
                     || self.library_paths.contains(&normalize_import_path(&p))
-                    || !self.claimed_companions.insert(p.clone())
+                    || self.claimed_companions.contains_key(&p)
                 {
                     continue;
                 }
+                self.claimed_companions.insert(p.clone(), raw.to_string());
                 return Some(p);
             }
         }
@@ -2511,18 +2752,22 @@ fn folder_jpegs(dir: &Path) -> Option<Vec<(String, String)>> {
 /// split across two batches of a streamed import still comes out as one photo; that the library
 /// has the JPEG, or that it carries a Local (browsed) record, is asked when the pairing is used
 /// ([`ImportJob::by_path`], [`ImportJob::following`]).
-fn companion_plan(cat: Option<&lcc_catalog::Catalog>, files: &[String]) -> HashMap<String, CompanionOf> {
+/// A replacement a plug-in's `beforeImport` hook gave pairs as the file it stands for
+/// (`originals`, [`ImportJob::found`]).
+fn companion_plan(cat: Option<&lcc_catalog::Catalog>, files: &[String], originals: &HashMap<String, String>) -> HashMap<String, CompanionOf> {
     // the raws of this import, then the library's raws beside its JPEG candidates, by folder and
     // name: the first raw of a name keeps its JPEG (two raws of one name in a folder share
     // nothing else). A JPEG can pair with a raw that only arrives later in the list (or that the
     // library already has), so the pairing is worked out over the whole import's files
     let mut raws: HashMap<(String, String), CompanionOf> = HashMap::new();
     let mut jpegs: HashMap<(String, String), ()> = HashMap::new();
+    let found = |p: &String| originals.get(p).cloned().unwrap_or_else(|| p.clone());
     for path in files {
-        if is_raw_pair_name(path) {
-            raws.entry(companion_key(path)).or_insert_with(|| CompanionOf::Batch(path.clone()));
-        } else if is_jpeg_pair_name(path) {
-            jpegs.insert(companion_key(path), ());
+        let at = found(path);
+        if is_raw_pair_name(&at) {
+            raws.entry(companion_key(&at)).or_insert_with(|| CompanionOf::Batch(path.clone()));
+        } else if is_jpeg_pair_name(&at) {
+            jpegs.insert(companion_key(&at), ());
         }
     }
     if let Some(cat) = cat
@@ -2540,8 +2785,9 @@ fn companion_plan(cat: Option<&lcc_catalog::Catalog>, files: &[String]) -> HashM
     }
     let mut out = HashMap::new();
     for path in files {
-        if is_jpeg_pair_name(path)
-            && let Some(raw) = raws.get(&companion_key(path))
+        let at = found(path);
+        if is_jpeg_pair_name(&at)
+            && let Some(raw) = raws.get(&companion_key(&at))
         {
             out.insert(path.clone(), raw.clone());
         }
@@ -2824,6 +3070,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     // copied at its source, and the report says so — the raw is imported all the same.
     let mut companion_stored = None;
     let mut companion_failed = None;
+    let companion_from = companion.clone();
     if let Some(src) = companion {
         let ext = Path::new(&src).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let stem = Path::new(&stored).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -2852,6 +3099,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         dng_not_made,
         companion: companion_stored,
         companion_failed,
+        companion_from,
     }))
 }
 
@@ -2870,6 +3118,19 @@ fn dng_warning(path: &str, id: PhotoId, code: Option<ImportWarningCode>) -> Opti
     Some(ImportWarning { path: path.to_string(), code: code?, profile: None, mode: None, fields: Vec::new(), photo: Some(id.0) })
 }
 
+/// The import warning of a file imported as `id` in place of a plug-in's replacement that
+/// failed (`fell`: those files → their replacements).
+fn fallback_warning(fell: &HashMap<String, String>, path: &str, id: PhotoId) -> Option<ImportWarning> {
+    fell.contains_key(path).then(|| ImportWarning {
+        path: path.to_string(),
+        code: ImportWarningCode::ReplacementFailed,
+        profile: None,
+        mode: None,
+        fields: Vec::new(),
+        photo: Some(id.0),
+    })
+}
+
 /// A trashed photo's file is not where the library had it (never on the web, where paths are
 /// storage keys, not files).
 fn trashed_file_is_gone(cat: &lcc_catalog::Catalog, id: PhotoId) -> bool {
@@ -2878,6 +3139,28 @@ fn trashed_file_is_gone(cat: &lcc_catalog::Catalog, id: PhotoId) -> bool {
             Some(Source::File { path }) => !Path::new(path).exists(),
             _ => false,
         }
+}
+
+/// Deletes temporary replacements a plug-in's `beforeImport` hook gave ([`Replaced::temporary`])
+/// that the import is done with (one already gone is fine).
+pub(crate) fn remove_temporaries(files: &[String]) {
+    for f in files {
+        if let Err(e) = std::fs::remove_file(f)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("import: temporary {f} not deleted: {e}");
+        }
+    }
+}
+
+/// Temporary replacements deleted when this is dropped ([`remove_temporaries`]): an import's end,
+/// however it ends.
+pub(crate) struct Temporaries(pub Vec<String>);
+
+impl Drop for Temporaries {
+    fn drop(&mut self) {
+        remove_temporaries(&self.0);
+    }
 }
 
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
@@ -2892,8 +3175,45 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
 
 fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
     let now = now.to_string();
-    let mut report =
-        ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, skipped_by_plugin: prepared.plugin_skipped, ..Default::default() };
+    let hooks = opts.plugin_hooks && !opts.local;
+    let mut report = ImportReport {
+        scanned: prepared.scanned,
+        skipped: prepared.skipped,
+        skipped_by_plugin: prepared.plugin_skipped,
+        plugin_hooks: hooks,
+        ..Default::default()
+    };
+    // where each photo came from, for the afterImport hooks (none: nobody asks)
+    let origins = hooks && crate::cmd::plugins::wants_import_origins(s);
+    let replaced: HashMap<String, Replaced> = prepared.replaced.into_iter().map(|r| (r.file.clone(), r)).collect();
+    // a replacement stands for the file the import found: a companion JPEG paired with that one
+    let by_original: HashMap<String, String> = replaced.values().map(|r| (r.original.clone(), r.file.clone())).collect();
+    // replacements that failed to import (their originals were imported instead): a temporary
+    // one is deleted all the same
+    let fell_back: Vec<String> = prepared.fallbacks.iter().filter(|r| r.temporary).map(|r| r.file.clone()).collect();
+    // the files of this batch imported in place of a replacement that failed: warned of, and
+    // their `afterImport` origins name it
+    let failed_replacement: HashMap<String, String> = prepared.fell_back.iter().map(|f| (f.original.clone(), f.replacement.clone())).collect();
+    // (one listing per folder for the sidecars: a card's folder holds thousands of files)
+    let mut xmp_in: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut origin_of = |path: &str, companion: Option<String>| {
+        // the sidecars the import took: beside the file it found, not beside a replacement
+        let src = Path::new(replaced.get(path).map_or(path, |r| r.original.as_str()));
+        let xmp = match src.parent() {
+            Some(dir) => xmp_in
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| std::fs::read_dir(dir).map(crate::import_move::xmp_files).unwrap_or_default())
+                .clone(),
+            None => Vec::new(),
+        };
+        ImportOrigin {
+            from: path.to_string(),
+            replaced_from: replaced.get(path).map(|r| r.original.clone()),
+            replacement_failed: failed_replacement.get(path).cloned(),
+            sidecars: crate::import_move::sidecars_among(src, xmp).into_iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect(),
+            companion,
+        }
+    };
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     let mut placed: Vec<crate::import_move::Placed> = Vec::new();
@@ -2927,6 +3247,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     };
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
+    // files catalogued where they are (never deleted as temporary replacements)
+    let mut in_place: std::collections::HashSet<String> = Default::default();
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id) => {
@@ -2995,13 +3317,20 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
             PreparedItem::Ready(r) if r.promote.is_some_and(|id| s.catalog.photo(id).is_some_and(|p| p.local)) => {
                 // a browsed photo copied or moved: its record follows the file into the library,
                 // keeping its culling and edits
-                let ReadyFile { path, stored, info, placed: pl, promote, dng_not_made, companion_failed, .. } = *r;
+                let ReadyFile { path, stored, info, placed: pl, promote, dng_not_made, companion_failed, companion_from, .. } = *r;
                 placed.extend(pl);
                 let Some(id) = promote else { continue };
+                if origins {
+                    report.origins.push((id.0, origin_of(&path, companion_from)));
+                }
+                if stored == path {
+                    in_place.insert(path.clone());
+                }
                 if let Some((src, why)) = companion_failed {
                     report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
                 }
                 report.warnings.extend(dng_warning(&path, id, dng_not_made));
+                report.warnings.extend(fallback_warning(&failed_replacement, &path, id));
                 let file_name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| stored.clone());
                 let format = s.catalog.photo(id).filter(|p| p.format != info.format).map(|_| info.format.clone());
                 ops.push(Op::Relink { id, file_name, source: Source::File { path: stored.clone() }, format });
@@ -3012,13 +3341,21 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 report.imported.push(id.0);
             }
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, dng_not_made, companion, companion_failed, .. } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, dng_not_made, companion, companion_failed, companion_from, .. } = *r;
                 placed.extend(pl);
                 let id = s.catalog.alloc_photo_id();
+                if origins {
+                    report.origins.push((id.0, origin_of(&path, companion_from)));
+                }
+                // (a temporary replacement catalogued where it is is never deleted)
+                if stored == path {
+                    in_place.insert(path.clone());
+                }
                 if let Some((src, why)) = companion_failed {
                     report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
                 }
                 report.warnings.extend(dng_warning(&path, id, dng_not_made));
+                report.warnings.extend(fallback_warning(&failed_replacement, &path, id));
                 if let Some(h) = &info.content_hash {
                     new_hash.insert(h.clone(), id);
                 }
@@ -3153,6 +3490,10 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
             PreparedItem::Companion { path, raw } => pending_companions.push((path, raw)),
         }
     }
+    // temporary replacements: deleted once the import is done with them ([`ImportReport::temporaries`]),
+    // whether their copies were catalogued, turned out duplicates or failed
+    let temporaries: Vec<String> =
+        replaced.values().filter(|r| r.temporary && !in_place.contains(&r.file)).map(|r| r.file.clone()).chain(fell_back).collect();
     // the companions (issue #1692) that were skipped: the raws they belong to are known once the
     // batch's records exist (a JPEG and its raw may arrive in either order). A raw this import
     // adds carries its companion on its own record ([`ReadyFile::companion`]); only a raw the
@@ -3162,7 +3503,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
             CompanionOf::Library(id) => Some(id),
             // the raw of this batch: its own record carries the companion ([`ReadyFile::companion`]);
             // one that sorted out as a duplicate was already the library's — the companion is its
-            CompanionOf::Batch(source) => stored_of.get(&source).copied().or_else(|| {
+            CompanionOf::Batch(source) => stored_of.get(by_original.get(&source).unwrap_or(&source)).copied().or_else(|| {
                 s.catalog.photos().find(|p| !p.deleted && !p.local && matches!(&p.source, Source::File { path } if *path == source)).map(|p| p.id)
             }),
         };
@@ -3188,8 +3529,10 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(crate::import_move::rollback);
+        remove_temporaries(&temporaries);
         return Err(e);
     }
+    report.temporaries = temporaries;
     if !placed.is_empty() {
         finish_moves(s, placed, log0, &mut report);
     }
@@ -3521,12 +3864,16 @@ mod prepared_tests {
             dng_not_made: None,
             companion: None,
             companion_failed: None,
+            companion_from: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
             cut_short: false,
             skipped: Skipped::default(),
             plugin_skipped: 0,
+            replaced: Vec::new(),
+            fallbacks: Vec::new(),
+            fell_back: Vec::new(),
             items: vec![PreparedItem::Ready(Box::new(ready(&existing_path))), PreparedItem::Ready(Box::new(ready(&other_path)))],
         };
         prepared.revalidate_add(&s);
@@ -3554,6 +3901,9 @@ mod prepared_tests {
             cut_short: false,
             skipped: Skipped::default(),
             plugin_skipped: 0,
+            replaced: Vec::new(),
+            fallbacks: Vec::new(),
+            fell_back: Vec::new(),
             items: vec![
                 interrupted("/card/a.nef", Interruption::VolumeNotResponding, None),
                 interrupted("/card/b.nef", Interruption::OutcomeUnknown, Some("/lib/2026")),
@@ -3569,6 +3919,7 @@ mod prepared_tests {
                     dng_not_made: Some(ImportWarningCode::DngMemoryHeld),
                     companion: None,
                     companion_failed: None,
+                    companion_from: None,
                 })),
             ],
         };

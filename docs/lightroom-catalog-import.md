@@ -219,7 +219,7 @@ format (contains all / any / none, begins/ends with, is, empty); capture date an
 weeks, months or years; is today, yesterday, in this week (Monday to Sunday), month or year); collection-name rules (contains all / any, begins/ends with, is), which
 become "in album" rules for the collections imported with it whose names match (resolved at import:
 a collection made later isn't picked up by name); and nested match-all / any /
-none groups. Any other rule (flash with no recorded state; custom label colours and label text that isn't a standard name; uncropped and cropped width and height; likes and comments; AI edits of Raw Details, Super Resolution, Lens Blur and the other values the app records nowhere on the photo, needs-AI-update and AI-edit-requiring-update, other manual remove kinds, depth map, proof copy and other develop states; job identifier, metadata status, plug-in metadata, DNG fast-load data, …) keeps the collection as a
+none groups. Any other rule (flash with no recorded state; custom label colours and label text that isn't a standard name; likes and comments; AI edits of Raw Details, Super Resolution, Lens Blur and the other values the app records nowhere on the photo, needs-AI-update and AI-edit-requiring-update, other manual remove kinds, depth map, proof copy and other develop states; job identifier, metadata status, plug-in metadata, DNG fast-load data, …) keeps the collection as a
 regular album with its current membership, and the report names the rule. On reimport an album keeps
 its kind: an existing smart album keeps its current (possibly edited) rules, and a regular album
 made by an earlier import stays regular and gains new members, with a warning (delete it and

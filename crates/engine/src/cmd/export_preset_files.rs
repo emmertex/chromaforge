@@ -31,11 +31,10 @@ struct PresetFile {
     presets: Vec<ExportPreset>,
 }
 
-/// An export preset read from a file, with the settings it couldn't keep.
+/// An export preset read from a file; the settings it couldn't keep are `preset.unmapped`.
 #[derive(Clone, Debug)]
 pub struct Found {
     pub preset: ExportPreset,
-    pub unmapped: Vec<String>,
     pub file: String,
 }
 
@@ -105,7 +104,8 @@ pub fn lr_naming(tokens: &str) -> (String, Vec<String>) {
         rest = after.get(j + 2..).unwrap_or_default();
         let t = tok.strip_prefix("com.adobe.").unwrap_or(tok);
         let lower = t.to_ascii_lowercase();
-        // sequence numbers: `naming_sequenceNumber_3Digits`, `naming_imageNumber_5Digits`, …
+        // the digit count of a sequence number: `naming_sequenceNumber_3Digits`. Lightroom's Image # and Total # are
+        // `naming_operationSequence_*` and `naming_sequenceTotal_*`: no counterpart, so they are reported as unknown
         let digits = |s: &str| -> Option<usize> {
             let n = s.rsplit('_').next()?.trim_end_matches("digits").trim_end_matches("digit");
             n.parse::<usize>().ok().filter(|n| (1..=9).contains(n))
@@ -149,17 +149,10 @@ pub fn lr_naming(tokens: &str) -> (String, Vec<String>) {
                 "date_hour" => Some("{date:%H}".into()),
                 "date_minute" => Some("{date:%M}".into()),
                 "date_second" => Some("{date:%S}".into()),
-                s if s.starts_with("naming_sequencenumber")
-                    || s.starts_with("naming_imagenumber")
-                    || s.starts_with("naming_totalnumber")
-                    || s.starts_with("sequencenumber")
-                    || s.starts_with("imagenumber") =>
-                {
-                    Some(match digits(s) {
-                        Some(n) => format!("{{seq:{n}}}"),
-                        None => "{seq:1}".into(),
-                    })
-                }
+                s if s.starts_with("naming_sequencenumber") || s.starts_with("sequencenumber") => Some(match digits(s) {
+                    Some(n) => format!("{{seq:{n}}}"),
+                    None => "{seq:1}".into(),
+                }),
                 _ => None,
             }
         };
@@ -417,7 +410,11 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
         Some("skip") => {
             o.insert("conflict".into(), json!("skip"));
         }
-        Some("rename" | "ask") | None => {}
+        // Lightroom's "Rename" is our Add number; "Ask what to do" has no counterpart (we never stop an export to ask)
+        Some("rename") | None => {}
+        Some("ask") => unmapped.push(
+            "existing files `ask` (Lightroom's \"Ask what to do\" has no counterpart here: the preset adds a number to a name that exists, set If file exists in the Export dialog for Overwrite or Skip)".into(),
+        ),
         Some(other) => unmapped.push(format!("existing files `{other}`")),
     }
     // ---- file naming
@@ -806,7 +803,7 @@ fn from_lrtemplate(file: &str, text: &str) -> Option<std::result::Result<Found, 
     if let Err(e) = ExportOptions::validate("export.importPresets", &params) {
         return Some(Err(e.to_string()));
     }
-    Some(Ok(Found { preset: ExportPreset { name, params, unmapped: unmapped.clone() }, unmapped, file: file.to_string() }))
+    Some(Ok(Found { preset: ExportPreset { name, params, unmapped }, file: file.to_string() }))
 }
 
 /// Our own `.lcexport` file: unknown keys (a newer version's) are dropped and reported, a preset
@@ -835,6 +832,8 @@ fn from_native(file: &str, text: &str) -> Option<std::result::Result<Parsed, Str
         let params = ExportOptions::known_keys_only(raw);
         let unmapped: Vec<String> = raw.as_object().into_iter().flatten().map(|(k, _)| k.clone()).filter(|k| params.get(k).is_none()).collect();
         let mut params = params;
+        // the parameters that name one export run (which photos, where, which preset, …) are not preset settings: they are
+        // dropped here without a report line, which is kept for settings that were really not carried over
         if let Some(o) = params.as_object_mut() {
             o.retain(|k, _| !matches!(k.as_str(), "ids" | "id" | "path" | "preset" | "background" | "pluginDestination"));
         }
@@ -842,11 +841,7 @@ fn from_native(file: &str, text: &str) -> Option<std::result::Result<Parsed, Str
             out.skipped.add(file.to_string(), format!("{}: skipped, the exporter would refuse it: {e}", label(Some(name))));
             continue;
         }
-        out.found.push(Found {
-            preset: ExportPreset { name: name.chars().take(256).collect(), params, unmapped: unmapped.clone() },
-            unmapped,
-            file: file.to_string(),
-        });
+        out.found.push(Found { preset: ExportPreset { name: name.chars().take(256).collect(), params, unmapped }, file: file.to_string() });
     }
     if list.len() > MAX_PRESETS + 1 {
         out.skipped.add(file.to_string(), format!("only the first {} presets of this file were read", MAX_PRESETS + 1));
@@ -919,14 +914,14 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Va
     let mut changed = false;
     for f in found.into_iter().take(MAX_PRESETS) {
         if have.contains(&key(&f.preset.name, &f.preset.params)) {
-            rows.push(json!({"name": f.preset.name, "file": f.file, "unmapped": f.unmapped, "skipped": true}));
+            rows.push(json!({"name": f.preset.name, "file": f.file, "unmapped": f.preset.unmapped, "skipped": true}));
             continue;
         }
         let name = names.claim(&f.preset.name);
-        rows.push(json!({"name": name, "file": f.file, "unmapped": f.unmapped, "params": f.preset.params}));
+        rows.push(json!({"name": name, "file": f.file, "unmapped": f.preset.unmapped, "params": f.preset.params}));
         if !dry {
             have.insert(key(&name, &f.preset.params));
-            s.export_presets.push(ExportPreset { name, params: f.preset.params, unmapped: f.unmapped });
+            s.export_presets.push(ExportPreset { name, params: f.preset.params, unmapped: f.preset.unmapped });
             changed = true;
         }
     }

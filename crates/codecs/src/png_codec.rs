@@ -106,6 +106,19 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     finish(F, raw, meta, (w, h), opts)
 }
 
+/// The embedded ICC profile (`iCCP`) of a PNG, read from the chunks before the image data, which is not touched. Its
+/// inflated size is bounded; a malformed file has none.
+pub fn icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    std::panic::catch_unwind(|| {
+        let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+        dec.set_limits(png::Limits { bytes: 16 << 20 });
+        let reader = dec.read_info().ok()?;
+        reader.info().icc_profile.as_ref().map(|c| c.to_vec())
+    })
+    .ok()
+    .flatten()
+}
+
 /// Stored dimensions and EXIF orientation (`eXIf`, wherever it is) from the chunk headers, without
 /// inflating the image data. Refused, as a decode would refuse it: an invalid IHDR, an indexed
 /// image without a palette, no IDAT, or a file that ends before the chunk after the last IDAT

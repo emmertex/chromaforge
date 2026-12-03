@@ -480,6 +480,76 @@ fn an_original_export_stops_within_a_large_file_when_cancelled() {
     assert_eq!(cut, Err(crate::export::CANCELLED.to_string()), "cancelled after the first chunk (asked {asked} times)");
 }
 
+/// A session whose library is the one file `file` of `bytes`, and the folder that holds it.
+fn library_of_one_file(file: &str, bytes: &[u8], tag: &str) -> (Session, lcc_catalog::PhotoId, lcc_testkit::TempDir) {
+    let dir = temp_dir(tag);
+    let src = dir.join(file);
+    std::fs::write(&src, bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    (s, id, dir)
+}
+
+/// A cancel that arrives while an Original or DNG export reads its file ends the photo before the location checks or the
+/// raw decode, which each take seconds on a large file; the export used to run them all and report what they found
+/// instead (FX-219).
+#[test]
+fn a_cancel_during_the_read_stops_an_original_or_dng_export_before_its_next_stage() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let home = lcc_meta::Metadata { gps: Some(lcc_meta::Gps { latitude: 48.8566, longitude: 2.3522, altitude: None }), ..Default::default() };
+    // an Original that holds a position and may not: its checks refuse it unless the cancel comes first
+    let located = jpeg_with_xmp(&home);
+    let original = ExportOptions { format: ExportFormat::Original, remove_location: true, ..Default::default() };
+    // a DNG export of a file that is no raw: its probe refuses it unless the cancel comes first
+    let png = crate::export::encode_image(&lcc_raster::Rgba8::new(8, 8), &ExportOptions { format: ExportFormat::Png, ..Default::default() }).unwrap();
+    let dng = ExportOptions { format: ExportFormat::Dng, ..Default::default() };
+    for (file, bytes, o, refusal) in [("Home.jpg", &located, &original, "can't remove the location"), ("a.png", &png, &dng, "needs a raw photo")] {
+        let (mut s, id, _dir) = library_of_one_file(file, bytes, "export-cancel-read");
+        // every read of the original raises the cancel, as one made while the file is read does
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        s.media.file_bytes = Some(Arc::new(move |path: &str| {
+            flag.store(true, Ordering::Relaxed);
+            std::fs::read(path).map_err(|e| e.to_string())
+        }));
+        // not cancelled (the flag is ignored): the stage after the read runs, and says what it finds
+        let err = crate::export::prepare_batch(&mut s, &[id], o).unwrap().remove(0).run_until(&|| false).err().expect("refused");
+        assert!(err.contains(refusal), "{file}: {err}");
+        cancelled.store(false, Ordering::Relaxed);
+        let err = crate::export::prepare_batch(&mut s, &[id], o)
+            .unwrap()
+            .remove(0)
+            .run_until(&|| cancelled.load(Ordering::Relaxed))
+            .err()
+            .expect("cancelled");
+        assert_eq!(err, crate::export::CANCELLED, "{file}: the cancel made during the read is seen before the next stage");
+    }
+}
+
+/// A DNG export polls the cancel between its stages (read, probe, decode, colour, write), and a cancel at any of those
+/// polls ends the photo as cancelled rather than as a result (FX-219).
+#[test]
+fn a_dng_export_polls_the_cancel_between_its_stages() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (mut s, id, _dir) = library_of_one_file("Shot.dng", &synthetic_dng_with(None, Default::default()), "export-cancel-dng");
+    let o = ExportOptions { format: ExportFormat::Dng, ..Default::default() };
+    let mut run = |after: usize| {
+        let polls = AtomicUsize::new(0);
+        let r = crate::export::prepare_batch(&mut s, &[id], &o).unwrap().remove(0).run_until(&|| polls.fetch_add(1, Ordering::Relaxed) >= after);
+        (r.map(|e| e.bytes.len()), polls.load(Ordering::Relaxed))
+    };
+    let (done, polls) = run(usize::MAX);
+    assert!(done.is_ok(), "{done:?}");
+    // the read polls once per chunk and once more; a small file is one chunk
+    let read = 2;
+    assert!(polls >= read + 4, "{polls} polls: one after the read, and before the decode, the colour and the write");
+    for after in 0..polls {
+        assert_eq!(run(after).0, Err(crate::export::CANCELLED.to_string()), "cancelled at poll {after} of {polls}");
+    }
+}
+
 fn preset_export_preserves_originals(command: &str, selection: serde_json::Value, tag: &str) {
     let (mut s, _, dir, src, original) = library_with_jpeg(tag);
     // something for mask.exportEffects to write (the other commands ignore it)
@@ -2737,4 +2807,59 @@ fn a_caption_too_long_for_a_jpeg_is_left_out_with_a_warning_naming_it() {
     // under Metadata: None there is nothing to leave out
     let o = ExportOptions { metadata: crate::export::MetadataPolicy::None, ..Default::default() };
     assert!(export_photo(&mut s, id, &o, 1).unwrap().warnings.is_empty());
+}
+
+/// FX-231: the Export screen's preview takes no guard over the library's originals (it writes nothing, and the UI
+/// thread made one, about fifteen entries per photo, for every refresh); an export does.
+#[test]
+fn a_preview_takes_no_guard_over_the_library_and_an_export_does() {
+    let (mut s, id, _dir, _src, _) = library_with_jpeg("export-preview-guard");
+    let o = ExportOptions::default();
+    let made = crate::originals::MADE.with(std::cell::Cell::get);
+    let preview = crate::export::prepare_preview(&mut s, id, &o).unwrap();
+    assert_eq!(preview.guarded_originals(), 0, "a preview protects nothing");
+    assert_eq!(crate::originals::MADE.with(std::cell::Cell::get), made, "and builds nothing over the catalog");
+    let export = crate::export::prepare_export(&mut s, id, &o, 1).unwrap();
+    assert_eq!(export.guarded_originals(), 1, "an export protects the library's originals");
+    assert_eq!(crate::originals::MADE.with(std::cell::Cell::get), made + 1);
+}
+
+/// FX-228: a preview made smaller than its file says by how much (the output sharpening and the watermark's smallest
+/// size are in the file's pixels). At the cap and below it, or for an export, it is the file's own size.
+#[test]
+fn a_preview_over_the_cap_knows_its_size_against_the_files() {
+    use crate::export::{PREVIEW_LONG_EDGE, Resize, prepare_export, prepare_preview};
+    let (mut s, id, _dir, _src, _) = library_with_jpeg("export-preview-scale");
+    let long = |px: u32| ExportOptions { resize: Some(Resize { dont_enlarge: false, ..Resize::long_edge(px) }), ..Default::default() };
+    let mut scale = |o: &ExportOptions| prepare_preview(&mut s, id, o).unwrap().preview_scale();
+    let cap = PREVIEW_LONG_EDGE;
+    assert_eq!(scale(&long(cap - 1)), 1.0, "under the cap");
+    assert_eq!(scale(&long(cap)), 1.0, "at the cap the preview is the file's size");
+    assert_eq!(scale(&long(cap + 1)), cap as f32 / (cap + 1) as f32, "one over");
+    assert_eq!(scale(&long(2 * cap)), 0.5);
+    assert_eq!(scale(&ExportOptions::default()), 1.0, "a full-size export of a small photo");
+    // a file copied unchanged is previewed as the photo developed, at its own size
+    let original = ExportOptions { format: crate::export::ExportFormat::Original, ..long(2 * cap) };
+    assert_eq!(scale(&original), 1.0);
+    // an export is the file
+    assert_eq!(prepare_export(&mut s, id, &long(2 * cap), 1).unwrap().preview_scale(), 1.0);
+}
+
+/// FX-231: a run of several presets looks at the library's originals once, not for each preset and, when one photo
+/// can't be prepared, for each photo again.
+#[test]
+fn a_run_of_presets_builds_one_guard_over_the_library() {
+    let dir = lcc_testkit::TempDir::new("lcc-run-presets-guard");
+    let mut s = Session::with_demo();
+    // (a demo photo has no file to copy: the preset that copies originals fails to prepare, and its photos are prepared one by one)
+    for (name, format) in [("Small", "jpeg"), ("Copy", "original"), ("Smaller", "jpeg")] {
+        let d = dir.join(name);
+        s.execute("export.savePreset", &json!({"name": name, "params": {"format": format, "longEdge": 48, "dir": d.to_string_lossy()}})).unwrap();
+    }
+    let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let made = crate::originals::MADE.with(std::cell::Cell::get);
+    let prepared = crate::run_presets::prepare(&mut s, &json!({"presetIds": ["Small", "Copy", "Smaller"], "ids": ids})).unwrap();
+    let now = crate::originals::MADE.with(std::cell::Cell::get);
+    drop(prepared);
+    assert_eq!(now, made + 1, "one guard for three presets and the photos prepared one by one");
 }

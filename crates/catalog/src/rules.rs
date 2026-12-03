@@ -177,6 +177,20 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("format", "File Format", Kind::Text),
     ("duration", "Video Duration", Kind::Number),
     ("fileSize", "File Size (MB)", Kind::Number),
+    ("bitsPerChannel", "Bits Per Channel", Kind::Number),
+    (
+        "sourceColorMode",
+        "Source Color Mode",
+        Kind::Choice(&[
+            ("rgb", "RGB"),
+            ("gray", "Grayscale"),
+            ("cmyk", "CMYK"),
+            ("lab", "Lab"),
+            ("raw", "Raw (colour filter array)"),
+            ("other", "Other"),
+        ]),
+    ),
+    ("sourceColorProfile", "Source Color Profile", Kind::Text),
     ("sameContent", "Same Content as Another Photo", Kind::Bool),
     // Date
     ("captureDate", "Capture Date", Kind::Date),
@@ -232,6 +246,11 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("height", "Height (pixels)", Kind::Number),
     ("aspect", "Aspect Ratio", Kind::Choice(&[("landscape", "Landscape (wide)"), ("portrait", "Portrait (tall)"), ("square", "Square")])),
     ("megapixels", "Megapixels", Kind::Number),
+    ("longEdgeUncropped", "Long Edge (uncropped)", Kind::Number),
+    ("shortEdgeUncropped", "Short Edge (uncropped)", Kind::Number),
+    ("widthUncropped", "Width (uncropped, pixels)", Kind::Number),
+    ("heightUncropped", "Height (uncropped, pixels)", Kind::Number),
+    ("megapixelsUncropped", "Megapixels (uncropped)", Kind::Number),
     // Develop
     ("edited", "Has Edits", Kind::Bool),
     ("hasAdjustments", "Has Adjustments", Kind::Bool),
@@ -275,7 +294,23 @@ pub const TOP_LEVEL_FIELDS: &[&str] = &["rating", "flag", "label", "text"];
 /// once or in [`TOP_LEVEL_FIELDS`].
 pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ("Source", &["album", "virtualCopy", "copyName", "stacked", "immich", "publishedVia", "publishCollection"]),
-    ("File", &["fileName", "extension", "filePath", "folder", "kind", "format", "duration", "fileSize", "sameContent"]),
+    (
+        "File",
+        &[
+            "fileName",
+            "extension",
+            "filePath",
+            "folder",
+            "kind",
+            "format",
+            "duration",
+            "fileSize",
+            "bitsPerChannel",
+            "sourceColorMode",
+            "sourceColorProfile",
+            "sameContent",
+        ],
+    ),
     ("Date", &["captureDate", "importDate", "editDate", "lastExported", "captureMonth", "captureDay"]),
     ("Keywords & People", &["keywords", "keywordCount", "person", "personCount", "faceCount"]),
     (
@@ -296,7 +331,22 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ),
     ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso", "flash", "exposureBias", "cameraSerial"]),
     ("Location", &["location", "sublocation", "city", "state", "country", "countryCode", "hasGps"]),
-    ("Size", &["longEdge", "shortEdge", "width", "height", "aspect", "megapixels"]),
+    (
+        "Size",
+        &[
+            "longEdge",
+            "shortEdge",
+            "width",
+            "height",
+            "aspect",
+            "megapixels",
+            "longEdgeUncropped",
+            "shortEdgeUncropped",
+            "widthUncropped",
+            "heightUncropped",
+            "megapixelsUncropped",
+        ],
+    ),
     (
         "Develop",
         &[
@@ -1289,6 +1339,11 @@ impl Rule {
             "copyName" => text(p.copy_name.as_deref().unwrap_or("")),
             "stacked" => yes(cat.stack_of(p.id).is_some()),
             "sameContent" => yes(cat.has_same_content(p)),
+            // what the file's header says; a photo not read yet (or a file that says nothing) has no depth, and
+            // matches no rule on the mode or the profile (Lightroom's own name for no profile is Untagged)
+            "bitsPerChannel" => num_op(op, p.meta.source_colour.as_ref().filter(|c| c.bits > 0).map(|c| f64::from(c.bits)), value),
+            "sourceColorMode" => p.meta.source_colour.as_ref().is_some_and(|c| (c.model.id() == want) == (op == "is")),
+            "sourceColorProfile" => p.meta.source_colour.as_ref().is_some_and(|c| text(if c.profile.is_empty() { "Untagged" } else { &c.profile })),
             "immich" => {
                 let want = if want == "notlinked" { "notLinked" } else { want.as_str() };
                 crate::query::immich_state_is(cat, p.id, want) == (op == "is")
@@ -1364,8 +1419,19 @@ impl Rule {
                     _ => text_op(op, &folder, &want),
                 }
             }
-            "width" => num_op(op, Some(p.width as f64), value),
-            "height" => num_op(op, Some(p.height as f64), value),
+            // the shown frame: turned by the orientation and cut by the crop, as Lightroom's Width and Height
+            "width" => num_op(op, Some(p.shown_size().0.round()), value),
+            "height" => num_op(op, Some(p.shown_size().1.round()), value),
+            "widthUncropped" => num_op(op, Some(p.uncropped_size().0), value),
+            "heightUncropped" => num_op(op, Some(p.uncropped_size().1), value),
+            "longEdgeUncropped" | "shortEdgeUncropped" => {
+                let (w, h) = p.uncropped_size();
+                num_op(op, Some(if field == "longEdgeUncropped" { w.max(h) } else { w.min(h) }), value)
+            }
+            "megapixelsUncropped" => {
+                let (w, h) = p.uncropped_size();
+                num_op(op, Some(w * h / 1e6), value)
+            }
             "copyright" => text(&m.copyright),
             "copyrightStatus" => {
                 let want = crate::CopyrightStatus::parse(&want);
@@ -2381,6 +2447,67 @@ mod tests {
             !m(&empty, "aspect", "is", json!("landscape")) && !m(&empty, "aspect", "is", json!("square")) && m(&empty, "longEdge", "is", json!(0))
         );
         assert!(m(&empty, "megapixels", "is", json!(0)));
+    }
+
+    /// Bits Per Channel, Source Color Mode and Source Color Profile read what the source file's header said; a photo
+    /// not read yet matches none of them, and a file with no profile is Lightroom's `Untagged`.
+    #[test]
+    fn source_colour_fields_follow_what_the_file_said() {
+        use lcc_meta::{ColourModel, SourceColour};
+        let cat = Catalog::new();
+        let mut p = photo(1);
+        let m = |p: &Photo, field: &str, op: &str, value: serde_json::Value| {
+            rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, &cat)
+        };
+        for (field, op, value) in [
+            ("bitsPerChannel", "is", json!(8)),
+            ("sourceColorMode", "is", json!("rgb")),
+            ("sourceColorMode", "isNot", json!("rgb")),
+            ("sourceColorProfile", "contains", json!("srgb")),
+            ("sourceColorProfile", "is", json!("Untagged")),
+        ] {
+            assert!(!m(&p, field, op, value), "{field} {op}: a photo not read yet matches no colour rule");
+        }
+        p.meta.source_colour = Some(SourceColour { bits: 16, model: ColourModel::Rgb, profile: "Display P3".into(), version: 1 });
+        assert!(m(&p, "bitsPerChannel", "is", json!(16)) && !m(&p, "bitsPerChannel", "is", json!(8)) && m(&p, "bitsPerChannel", "gte", json!(10)));
+        assert!(
+            m(&p, "sourceColorMode", "is", json!("rgb"))
+                && m(&p, "sourceColorMode", "isNot", json!("raw"))
+                && !m(&p, "sourceColorMode", "is", json!("raw"))
+        );
+        assert!(m(&p, "sourceColorProfile", "is", json!("display p3")) && m(&p, "sourceColorProfile", "contains", json!("P3")));
+        assert!(!m(&p, "sourceColorProfile", "is", json!("Untagged")));
+        p.meta.source_colour = Some(SourceColour { bits: 14, model: ColourModel::Raw, profile: String::new(), version: 1 });
+        assert!(m(&p, "sourceColorProfile", "is", json!("Untagged")) && !m(&p, "sourceColorProfile", "isEmpty", json!("")));
+        assert!(m(&p, "sourceColorMode", "is", json!("raw")) && m(&p, "bitsPerChannel", "is", json!(14)));
+        p.meta.source_colour = Some(SourceColour::nothing_found());
+        assert!(!m(&p, "bitsPerChannel", "is", json!(0)), "a file that says nothing has no depth");
+        assert!(m(&p, "sourceColorMode", "is", json!("other")));
+    }
+
+    /// Width and Height are the shown frame, like the edges; the uncropped fields are the whole frame
+    /// (turned by the orientation, never cut by the crop).
+    #[test]
+    fn width_and_height_follow_the_crop_and_the_uncropped_fields_do_not() {
+        let cat = Catalog::new();
+        let mut p = photo(1); // 6000 × 4000
+        let m = |p: &Photo, field: &str, op: &str, value: serde_json::Value| {
+            rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, &cat)
+        };
+        assert!(m(&p, "width", "is", json!(6000)) && m(&p, "height", "is", json!(4000)));
+        assert!(m(&p, "widthUncropped", "is", json!(6000)) && m(&p, "heightUncropped", "is", json!(4000)));
+        let mut s = (*p.develop).clone();
+        s.orientation = lcc_geom::Orientation::Rotate90;
+        // a square crop of the rotated frame: 4000 wide, 4000 of its 6000 tall
+        s.crop.geometry.rect = lcc_geom::Rect::new(0.0, 1.0 / 6.0, 1.0, 5.0 / 6.0);
+        p.develop = std::sync::Arc::new(s);
+        assert!(m(&p, "width", "is", json!(4000)) && m(&p, "height", "is", json!(4000)), "the crop, after the turn");
+        assert!(!m(&p, "height", "is", json!(6000)));
+        assert!(m(&p, "widthUncropped", "is", json!(4000)) && m(&p, "heightUncropped", "is", json!(6000)), "the turn, not the crop");
+        assert!(m(&p, "longEdgeUncropped", "is", json!(6000)) && m(&p, "shortEdgeUncropped", "is", json!(4000)));
+        assert!(m(&p, "longEdge", "is", json!(4000)), "the cropped edge is the crop's");
+        assert!(m(&p, "megapixelsUncropped", "is", json!(24)) && m(&p, "megapixels", "is", json!(16)));
+        assert!(m(&p, "megapixelsUncropped", "gte", json!(20)) && !m(&p, "megapixels", "gte", json!(20)));
     }
 
     /// Any Searchable Text also finds the state / province, the alt text, a person on a face and

@@ -260,6 +260,9 @@ pub struct Headless {
     pub window_focused: bool,
     /// The simulated window is covered or minimized (off by default).
     pub window_occluded: bool,
+    /// The pretend host asks the window to close in the next frame, as the close button or the system does
+    /// (`close_requested`); the app may answer `CancelClose` ([`Self::window_commands`]).
+    pub host_close: bool,
     /// Window-management and pointer commands the app sent (`StartDrag`, `Maximized`,
     /// `CursorPosition`, …), oldest first.
     pub window_commands: Vec<ViewportCommand>,
@@ -333,6 +336,7 @@ impl Headless {
             window_maximized: false,
             window_focused: true,
             window_occluded: false,
+            host_close: false,
             window_commands: vec![],
             last_cursor: egui::CursorIcon::Default,
         }
@@ -373,6 +377,9 @@ impl Headless {
             info.maximized = Some(self.window_maximized);
             info.focused = Some(self.window_focused);
             info.occluded = Some(self.window_occluded);
+            if std::mem::take(&mut self.host_close) {
+                info.events.push(egui::ViewportEvent::Close);
+            }
         }
         raw.max_texture_side = (self.reported_texture_side != Some(self.max_texture_side)).then_some(self.max_texture_side);
         self.reported_texture_side = Some(self.max_texture_side);
@@ -409,6 +416,7 @@ impl Headless {
                     }
                 }
                 ViewportCommand::Close => self.quit = true,
+                ViewportCommand::CancelClose => self.window_commands.push(c),
                 ViewportCommand::Maximized(on) => {
                     self.window_maximized = on;
                     self.window_commands.push(c);
@@ -434,6 +442,8 @@ impl Headless {
             || self.app.import.is_some()
             || self.app.export.is_some()
             || self.app.session.denoise_busy()
+            // (the reader of photos imported without a source colour: its row is gone once it has read them)
+            || self.app.session.source_colour_busy()
             || self.app.session.segmenter.busy()
             || self.app.session.segmenter.analyzing()
             || self.app.session.genfill.running()

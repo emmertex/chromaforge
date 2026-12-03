@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod colour_source;
 mod container;
 pub mod cr3;
 mod datetime;
@@ -34,6 +35,7 @@ pub mod tags;
 mod xmp;
 mod xmp_merge;
 
+pub use colour_source::{ColourModel, READER_VERSION, SourceColour, icc_description};
 pub use container::{Embedded, embedded, jpeg_segments, jpeg_segments_with_all_xmp, png_chunks, webp_chunks};
 pub use datetime::{DatePrecision, DateTime};
 pub use exif::{exif_has_gps_coordinates, from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
