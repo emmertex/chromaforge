@@ -364,8 +364,9 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
                 return None;
             }
         };
-        // (a flat-field map comes with them: taken out, the settings reference it. It is stored only when the block gives
-        // settings that reference it: a block refused whole leaves no map behind)
+        // (a flat-field map comes with them: taken out, the settings reference it. It is stored when the block gives any
+        // settings that read, and not from a block refused whole, which leaves no map behind; a block whose `optics` key is
+        // the one dropped stores a map nothing references: a harmless extra row)
         let maps = lcc_develop::absorb_portable(&mut v);
         let read = match DevelopSettings::from_untrusted_json_keeping_readable(&v) {
             Ok(r) => r,
@@ -2212,9 +2213,9 @@ mod tests {
         assert!(matches!(super::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().develop, Some(DevelopPatch::Full(_))));
     }
 
-    /// A saved settings block with one wrong-typed field is not used (the fallback is unchanged: the other develop fields
-    /// of the packet, if any, stand in), but it is no longer silent: the reader says why, so the caller can name the file.
-    /// A good block, and a packet without one, say nothing.
+    /// A saved settings block with one wrong-typed field is read in part (`Readable`: the sections that read are used, the
+    /// one that did not is named, and the packet's other develop fields do not stand in), and it is not silent: the reader
+    /// says why, so the caller can name the file. A good block, and a packet without one, say nothing.
     #[test]
     fn a_settings_block_that_cant_be_read_says_why() {
         let p = photo();
@@ -2229,7 +2230,9 @@ mod tests {
         v["light"]["exposure"] = serde_json::json!("a lot");
         let wrong = good.replacen(json, &v.to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"), 1);
         let sc = super::parse_sidecar(&wrong, crate::crs::Target::Rendered).unwrap();
-        assert!(!matches!(sc.develop, Some(DevelopPatch::Full(_))), "the block is not used");
+        let Some(DevelopPatch::Readable { kept, dropped }) = &sc.develop else { panic!("read in part, not whole or not at all: {:?}", sc.develop) };
+        assert_eq!(dropped, &["light".to_string()]);
+        assert!(kept.get("light").is_none(), "the unreadable section is not among those kept: {kept}");
         let why = sc.settings_error.clone().expect("it says why");
         assert!(why.contains("exposure") || why.contains("invalid type"), "{why}");
         // the warning names the file and says why
