@@ -650,7 +650,8 @@ mod working_space_tests {
     #[test]
     fn finite_samples_near_the_float_maximum_stay_finite_through_the_matrix() {
         let m = f32::MAX;
-        let patterns = [[m, m, m], [m, -m, m], [-m, m, -m], [m, 0.0, 0.0], [0.0, m, 0.0], [0.0, 0.0, m], [-m, 0.0, 0.0], [0.0, -m, 0.0], [0.0, 0.0, -m]];
+        let patterns =
+            [[m, m, m], [m, -m, m], [-m, m, -m], [m, 0.0, 0.0], [0.0, m, 0.0], [0.0, 0.0, m], [-m, 0.0, 0.0], [0.0, -m, 0.0], [0.0, 0.0, -m]];
         let mut overflowed_without_the_clean = false;
         for named in [NamedSpace::Srgb, NamedSpace::DisplayP3, NamedSpace::AdobeRgb, NamedSpace::ProPhoto] {
             // (the picture holds six pixels)
@@ -686,7 +687,8 @@ mod working_space_tests {
             buf: convert::Buf::F32(data),
             bit_depth: 32,
         };
-        let meta = convert::Meta { already_linear: Some(SourceSpace::named(NamedSpace::Rec2020, space::SpaceOrigin::Container)), ..Default::default() };
+        let meta =
+            convert::Meta { already_linear: Some(SourceSpace::named(NamedSpace::Rec2020, space::SpaceOrigin::Container)), ..Default::default() };
         let opts = DecodeOptions { max_size: Some((16, 12)), ..DecodeOptions::default() };
         let d = convert::finish(Format::Tiff, raw, meta, (w as u32, h as u32), &opts).unwrap();
         assert_eq!((d.width, d.height), (16, 12), "it was resized");

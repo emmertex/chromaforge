@@ -161,7 +161,14 @@ fn a_source_plugin_stack_follows_the_film_dust_settings_through_the_cache() {
     assert_ne!(dark, filled, "the dust shows through the filter");
     let (small, large) = (render(&src, &info, &stacked(1.0, 50.0, 1.0), &req()), render(&src, &info, &stacked(1.0, 50.0, 14.0), &req()));
     assert_ne!(small.image.data, large.image.data, "expand changes the picture under the filter, so a stale hit would show");
-    for (name, s) in [("on", &on), ("off", &off), ("on again", &on), ("off again", &off), ("on, other sensitivity", &stacked(1.0, 90.0, 1.0)), ("on, other expand", &stacked(1.0, 50.0, 14.0))] {
+    for (name, s) in [
+        ("on", &on),
+        ("off", &off),
+        ("on again", &on),
+        ("off again", &off),
+        ("on, other sensitivity", &stacked(1.0, 90.0, 1.0)),
+        ("on, other expand", &stacked(1.0, 50.0, 14.0)),
+    ] {
         let (got, want) = (render_cached(&src, &info, s, &req(), &cache), render(&src, &info, s, &req()));
         assert_eq!(got.image.data, want.image.data, "film dust {name} under a Source filter: the cached render is the uncached one");
     }

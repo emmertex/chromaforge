@@ -57,7 +57,9 @@ impl Lut3d {
         // an input domain with no width (or backwards, or narrower than `apply` can resolve: it clamps the span to
         // `MIN_DOMAIN_SPAN`) would turn the LUT into a step function; a span too wide for a float is no domain either
         if min.iter().zip(&max).any(|(lo, hi)| !((hi - lo) >= MIN_DOMAIN_SPAN && (hi - lo).is_finite())) {
-            return Err(format!("DOMAIN_MAX {max:?} must be above DOMAIN_MIN {min:?} in every channel, by at least {MIN_DOMAIN_SPAN} and not beyond a float"));
+            return Err(format!(
+                "DOMAIN_MAX {max:?} must be above DOMAIN_MIN {min:?} in every channel, by at least {MIN_DOMAIN_SPAN} and not beyond a float"
+            ));
         }
         if data.len() != size * size * size {
             return Err(format!("expected {} entries, found {}", size * size * size, data.len()));

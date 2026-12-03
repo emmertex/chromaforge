@@ -114,7 +114,18 @@ fn every_local_adjustment_field_is_held_to_its_range_when_far_past_it() {
     let base = serde_json::to_value(LocalAdjustments::default()).unwrap();
     let mut keys: Vec<String> = base.as_object().unwrap().iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect();
     // (written only while they are not 0)
-    let left_out = ["recolor", "recolor_r", "recolor_g", "recolor_b", "recolor_range", "recolor_from_r", "recolor_from_g", "recolor_from_b", "lens_blur", "lens_blur_boost"];
+    let left_out = [
+        "recolor",
+        "recolor_r",
+        "recolor_g",
+        "recolor_b",
+        "recolor_range",
+        "recolor_from_r",
+        "recolor_from_g",
+        "recolor_from_b",
+        "lens_blur",
+        "lens_blur_boost",
+    ];
     keys.extend(left_out.iter().filter(|k| base.get(**k).is_none()).map(|k| k.to_string()));
     assert!(keys.len() >= 40, "the walk finds the numeric fields: {}", keys.len());
     for key in keys {
@@ -147,7 +158,9 @@ fn masked(f: impl FnOnce(&mut Mask)) -> DevelopSettings {
 /// just inside and just past each end.
 #[test]
 fn a_masks_refine_and_feather_are_kept_to_0_to_100() {
-    for (given, want) in [(-0.001, 0.0), (0.0, 0.0), (0.001, 0.001), (99.999, 99.999), (100.0, 100.0), (100.001, 100.0), (1e300, 100.0), (-1e300, 0.0)] {
+    for (given, want) in
+        [(-0.001, 0.0), (0.0, 0.0), (0.001, 0.001), (99.999, 99.999), (100.0, 100.0), (100.001, 100.0), (1e300, 100.0), (-1e300, 0.0)]
+    {
         let s = after(masked(|m| (m.refine, m.feather) = (given, given)));
         assert_eq!((s.masks[0].refine, s.masks[0].feather), (want, want), "{given}");
     }
@@ -229,13 +242,32 @@ fn point_color_samples_are_kept_in_range_in_a_mask_and_on_the_photo() {
 #[test]
 fn brush_strokes_are_kept_in_range_in_a_mask_and_in_lens_blur() {
     let stroke = |v: f64| BrushStroke { size: v, feather: v, flow: v, density: v, ..Default::default() };
-    let brush = |v: f64| masked(|m| m.components.push(MaskComponent { anchor: None, name: None, op: crate::MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke(v)] } }));
+    let brush = |v: f64| {
+        masked(|m| {
+            m.components.push(MaskComponent {
+                anchor: None,
+                name: None,
+                op: crate::MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Brush { strokes: vec![stroke(v)] },
+            })
+        })
+    };
     let strokes_of = |s: &DevelopSettings| match &s.masks[0].components[0].shape {
         MaskShape::Brush { strokes } => strokes[0].clone(),
         other => panic!("{other:?}"),
     };
     let d = BrushStroke::default();
-    for (given, size, percent) in [(-0.5, 0.0, 0.0), (0.0, 0.0, 0.0), (0.5, 0.5, 0.5), (2.0, 2.0, 2.0), (2.001, 2.0, 2.001), (1e300, 2.0, 100.0), (100.0, 2.0, 100.0), (100.001, 2.0, 100.0)] {
+    for (given, size, percent) in [
+        (-0.5, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (0.5, 0.5, 0.5),
+        (2.0, 2.0, 2.0),
+        (2.001, 2.0, 2.001),
+        (1e300, 2.0, 100.0),
+        (100.0, 2.0, 100.0),
+        (100.001, 2.0, 100.0),
+    ] {
         let st = strokes_of(&after(brush(given)));
         assert_eq!((st.size, st.feather, st.flow, st.density), (size, percent, percent, percent), "{given}");
         // Lens Blur's Focus and Blur brushes are held the same way

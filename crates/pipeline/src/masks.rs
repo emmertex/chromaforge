@@ -2225,7 +2225,8 @@ mod tests {
         use lcc_develop::{BRUSH_MODEL_LRC, BrushStroke};
         let (w, h) = (200usize, 100usize);
         let frame = Frame::new(w, h, &lcc_develop::DevelopSettings::default(), true);
-        let stroke = |size: f64, model: u8| BrushStroke { points: vec![Point::new(0.2, 0.5), Point::new(0.8, 0.5)], size, model, ..Default::default() };
+        let stroke =
+            |size: f64, model: u8| BrushStroke { points: vec![Point::new(0.2, 0.5), Point::new(0.8, 0.5)], size, model, ..Default::default() };
         for model in [0u8, BRUSH_MODEL_LRC] {
             for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX] {
                 let bd = brush_dabs(&stroke(bad, model), &frame, w, h);
@@ -2241,7 +2242,9 @@ mod tests {
             let f = frame.clone();
             let img = Rgb32f::new(w, h);
             let l = Plane::new(w, h);
-            let both = MaskShape::Brush { strokes: vec![stroke(f64::NAN, model), BrushStroke { points: vec![Point::new(0.5, 0.5)], size: 0.05, model, ..Default::default() }] };
+            let both = MaskShape::Brush {
+                strokes: vec![stroke(f64::NAN, model), BrushStroke { points: vec![Point::new(0.5, 0.5)], size: 0.05, model, ..Default::default() }],
+            };
             let alpha = shape_alpha(&both, &f, w, h, &img, &l, 0.0, None);
             assert!(alpha.get(100, 50) > 0.5 && alpha.data.iter().all(|v| v.is_finite()), "model {model}");
             assert!(alpha.get(20, 50) < 0.01, "model {model}: the NaN stroke's line is not there");

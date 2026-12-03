@@ -1047,12 +1047,9 @@ fn the_auto_bw_mix_ignores_pixels_that_are_not_numbers() {
         }
         mix(&img, &info, &s)
     };
-    for (what, p) in [
-        ("+inf", [f32::INFINITY, 0.2, 0.2]),
-        ("-inf", [0.2, f32::NEG_INFINITY, 0.2]),
-        ("NaN", [0.2, 0.2, f32::NAN]),
-        ("all NaN", [f32::NAN; 3]),
-    ] {
+    for (what, p) in
+        [("+inf", [f32::INFINITY, 0.2, 0.2]), ("-inf", [0.2, f32::NEG_INFINITY, 0.2]), ("NaN", [0.2, 0.2, f32::NAN]), ("all NaN", [f32::NAN; 3])]
+    {
         let (got, skipped) = with(&[(100, p)]);
         assert_eq!(skipped, 1, "{what}: one pixel left out");
         assert!(got.iter().all(|v| v.is_finite()), "{what}: {got:?}");

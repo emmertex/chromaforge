@@ -2149,7 +2149,8 @@ mod tests {
         // the block, with the exposure written as text
         let (a, b) = (good.find("<lc:settings>").unwrap() + "<lc:settings>".len(), good.find("</lc:settings>").unwrap());
         let json = &good[a..b];
-        let mut v: serde_json::Value = serde_json::from_str(&json.replace("&quot;", "\"").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")).unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(&json.replace("&quot;", "\"").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")).unwrap();
         v["light"]["exposure"] = serde_json::json!("a lot");
         let wrong = good.replacen(json, &v.to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"), 1);
         let sc = super::parse_sidecar(&wrong, crate::crs::Target::Rendered).unwrap();

@@ -93,7 +93,14 @@ fn depth_with(model: &DepthModel, src: &Rgb32f, info: &SourceInfo, s: &DevelopSe
 
 /// [`depth_with`] against a given memory and clock (`now`: what the failure's age is read against, and what it is
 /// stamped with), so the expiry is testable without waiting and without the process-wide memory.
-fn depth_in(cache: &Mutex<Memory>, now: std::time::Instant, model: &DepthModel, src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
+fn depth_in(
+    cache: &Mutex<Memory>,
+    now: std::time::Instant,
+    model: &DepthModel,
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+) -> Option<Plane> {
     let mut frame = crate::frame_for(src, info, s, false);
     // stored unflipped: sampling applies the render's flips (as the other automatic grids)
     frame.flip_h = false;
