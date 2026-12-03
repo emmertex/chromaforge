@@ -954,3 +954,65 @@ fn synced_names_avoid_files_taken_by_earlier_photos_of_the_batch_and_by_files_th
     let third = super::catalog::synced_path(&s, lib, &mut listed, "other", "key1");
     assert_eq!(third, lib.dir.join("Synced").join("other-key1"));
 }
+
+fn hub(waker: Option<super::Waker>) -> super::Hub {
+    super::Hub::new("me".into(), crate::activity::Activity::default(), waker)
+}
+
+/// A job queued from an exchange thread calls the app's waker and marks jobs pending until the
+/// tick takes them; a job queued with no waker (headless) only marks.
+#[test]
+fn a_queued_job_wakes_the_app_and_stays_pending_until_the_tick() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc::channel};
+    let woken = Arc::new(AtomicUsize::new(0));
+    let w = woken.clone();
+    let h = Arc::new(hub(Some(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    }))));
+    assert!(!h.pending.load(Ordering::SeqCst));
+    let h2 = h.clone();
+    std::thread::spawn(move || {
+        let (tx, _rx) = channel();
+        h2.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    })
+    .join()
+    .unwrap();
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    assert!(h.pending.load(Ordering::SeqCst));
+    assert_eq!(super::lock(&h.jobs).len(), 1);
+
+    // no waker: the old behaviour (the job waits for the tick), and nothing panics
+    let quiet = hub(None);
+    let (tx, _rx) = channel();
+    quiet.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    assert!(quiet.pending.load(Ordering::SeqCst));
+    assert_eq!(super::lock(&quiet.jobs).len(), 1);
+}
+
+/// The waker registered on the state reaches a hub started later, and `jobs_pending` follows the
+/// hub; `sync.tick` (here with no service) leaves a state without a hub not pending.
+#[test]
+fn the_state_hands_its_waker_to_the_hub_and_reports_pending_jobs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc::channel};
+    let woken = Arc::new(AtomicUsize::new(0));
+    let w = woken.clone();
+    let mut st = super::State::default();
+    assert!(!st.jobs_pending());
+    st.set_waker(Some(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    })));
+    let h = Arc::new(super::Hub::new("me".into(), crate::activity::Activity::default(), st.waker.clone()));
+    st.hub = Some(h.clone());
+    assert!(!st.jobs_pending());
+    let (tx, _rx) = channel();
+    h.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    assert!(st.jobs_pending());
+    // replaced on a running hub
+    st.set_waker(None);
+    let (tx, _rx) = channel();
+    h.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    assert_eq!(woken.load(Ordering::SeqCst), 1, "a removed waker is not called");
+}

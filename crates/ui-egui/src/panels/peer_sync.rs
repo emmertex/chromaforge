@@ -66,6 +66,8 @@ pub struct PeerSyncUi {
     errors: BTreeMap<String, String>,
     /// When `sync.tick` last ran.
     ticked: f64,
+    /// The engine was given a waker that repaints on a queued job ([`pump`]).
+    waker_set: bool,
     /// Until when ticks run at [`TICK_BUSY`]: an exchange is going.
     busy_until: f64,
     setup: Option<Setup>,
@@ -117,6 +119,13 @@ fn error_line(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str) {
 /// keep the status known; tick while sync runs.
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
+    if !app.peer_sync.waker_set {
+        // an exchange thread that queues a job wakes the next frame, which ticks at once (below)
+        // instead of the job waiting for the timer
+        app.peer_sync.waker_set = true;
+        let ctx = ctx.clone();
+        app.session.device_sync.set_waker(Some(std::sync::Arc::new(move || ctx.request_repaint())));
+    }
     let closed = now - app.peer_sync.seen > STOP_AFTER;
     if app.peer_sync.finding.is_some() && closed {
         app.peer_sync.finding = None;
@@ -141,7 +150,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         }
     }
     let every = if exchanging(&app.peer_sync.status) || now < app.peer_sync.busy_until { TICK_BUSY } else { TICK_EVERY };
-    if running(&app.peer_sync.status) && now - app.peer_sync.ticked >= every {
+    if running(&app.peer_sync.status) && tick_due(now, app.peer_sync.ticked, every, app.session.device_sync.jobs_pending()) {
         app.peer_sync.ticked = now;
         match app.session.execute("sync.tick", &json!({})) {
             // (the tick says whether it answered an exchange's jobs or started one: no status call needed)
@@ -157,6 +166,12 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         let next = if exchanging(&app.peer_sync.status) || now < app.peer_sync.busy_until { TICK_BUSY } else { TICK_EVERY };
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(next));
     }
+}
+
+/// Whether `sync.tick` should run this frame: when the timer says so, or at once when an exchange
+/// thread has a job waiting for it (the timer only paces the periodic exchange scheduling).
+fn tick_due(now: f64, ticked: f64, every: f64, jobs_pending: bool) -> bool {
+    jobs_pending || now - ticked >= every
 }
 
 /// Whether the last status shows an exchange with some device running.
@@ -994,5 +1009,15 @@ mod tests {
         assert!(!exchanging(&json!({"running": true})));
         assert!(!exchanging(&json!({"running": true, "links": {"d1": {"running": false}, "d2": {}}})));
         assert!(exchanging(&json!({"running": true, "links": {"d1": {"running": false}, "d2": {"running": true}}})));
+    }
+
+    /// A queued job ticks the next frame whatever the interval says; with none, the interval rules.
+    #[test]
+    fn a_waiting_job_ticks_at_once_and_otherwise_the_interval_rules() {
+        assert!(!tick_due(10.0, 9.9, TICK_EVERY, false), "idle: not before the interval");
+        assert!(!tick_due(10.0, 9.9, TICK_BUSY, false), "busy: not before its shorter interval");
+        assert!(tick_due(10.0 + TICK_EVERY, 10.0, TICK_EVERY, false), "the interval passed");
+        assert!(tick_due(10.0, 10.0, TICK_EVERY, true), "a job is waiting: tick now");
+        assert!(tick_due(10.0, f64::NEG_INFINITY, TICK_EVERY, false), "first tick after start");
     }
 }
