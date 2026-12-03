@@ -349,7 +349,15 @@ fn uncompressed_chunk_too_sparse(present: u64, need: u64) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, packing: Packing, cpp: usize, bits: u32, float: bool) -> Result<ChunkPx> {
-    let src = chunk_bytes(data, c).ok_or_else(|| RawError::Corrupt("chunk offset past end of file".into()))?;
+    let src = chunk_bytes(data, c).ok_or_else(|| {
+        RawError::Corrupt(format!(
+            "image data chunk {} (at byte {}, {} long) lies past the end of the {}-byte file",
+            c.index,
+            c.offset,
+            c.len,
+            data.len()
+        ))
+    })?;
     let (cw, ch, vw, vh) = chunk_dims(info, c);
     let n = cw.checked_mul(ch).and_then(|v| v.checked_mul(cpp)).ok_or(RawError::Limit("chunk too large"))?;
     if n > MAX_SAMPLES {
@@ -802,7 +810,10 @@ mod lossy_tests {
         assert!(read_image_in(crate::Mode::Header, &file, &missing, ByteOrder::Little, Packing::Msb).is_err());
         // the second strip starts past the end of the file
         let past_end = strip_info(comp::NONE, vec![0, 100], vec![8, 8]);
-        assert!(read_image(&file, &past_end, ByteOrder::Little, Packing::Msb).is_err());
+        let err = read_image(&file, &past_end, ByteOrder::Little, Packing::Msb).unwrap_err();
+        // ...and the error says which strip, where it starts and how long the file is
+        let want = "image data chunk 1 (at byte 100, 8 long) lies past the end of the 16-byte file";
+        assert_eq!(err, RawError::Corrupt(want.into()));
     }
 
     /// A small image whose uncompressed tile claims to be enormous (2048 x 2048 nominal, a few bytes of data) is
