@@ -334,6 +334,11 @@ fn status(s: &Session) -> Value {
     json!({"active": running.is_some(), "running": running, "last": s.colour_scan.last.as_ref().map(Summary::json)})
 }
 
+/// Is a job going through its photos?
+pub(crate) fn busy(s: &Session) -> bool {
+    s.colour_scan.job.is_some()
+}
+
 /// `sourceColour.pump {pace?}`: cheap to call every frame.
 pub(crate) fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     follow_library(s);
