@@ -21,7 +21,7 @@ Peer-to-peer LAN sync of catalogs or selected collections without a central serv
   - **Collections**: each device keeps its own catalog and lists only permitted collections.
 - **Collection ownership & grants**: each collection has one owner (device or Immich server). Unfiled photos per device form `unfiled:<device>`.
   - Grants: `none` (unshared), `preview` (previews + edits, no adds), `serve` (originals + edits, no adds), `sync` (bidirectional adds + originals).
-  - Takes (clamped by grant): `none`, `previews` (edits return), `fullQuality` (originals + edits return), `fullSync` (bidirectional adds).
+  - Takes (clamped by grant): `none`, `thumbnails` (small previews, edits return; `preview` grant allows it, Immich albums don't offer it), `previews` (edits return), `fullQuality` (originals + edits return), `fullSync` (bidirectional adds).
 - **Undecided collections**: collections created in Catalogue mode stay *undecided* until answered via `sync.allow` or `sync.skip`.
 - **Per-photo merge**: develop settings, rating, flag, label, and metadata merge field-by-field via hybrid logical clock (HLC, latest wins).
 
@@ -56,27 +56,50 @@ Rekeying (`Replica::rekey`):
 
 Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica generation (`Session::sync_pill`, `Session::sync_collection_pill`):
 - Origin: **L**ocal, **R**emote, **I**mmich, **E**qual (all devices).
-- Local depth: **F**ull, **P**review, **N**one.
+- Local depth: **F**ull, **P**review, **T**humbnail, **N**one.
 - Sync direction: `↑` (local ahead), `↓` (remote ahead), none (in step); arrow pulses during transfer.
 
 ## Exchange protocol
 
 1. Starts on demand (`sync.find`, or at launch if paired). App uses `Reach::Lan` (`with_default_peers`); all other sessions bind `127.0.0.1` (`Reach::Loopback`).
-2. Per-peer thread: handshake hello (app version, clock, group, invitation) → record batch exchange until quiescent → missing file transfers (smart previews or originals) in 1 MiB frames into resumable `.part` files.
+2. Per-peer thread: handshake hello (app version, clock, group, invitation) → record batch exchange until quiescent → missing file transfers (thumbnails, smart previews or originals) in 1 MiB frames into resumable `.part` files.
 3. Threads never access the catalog directly; `sync.tick` (called 1/s by app while sync runs) services requests on the single catalog writer.
 4. Trigger cadence: ~2 s after local change, 20 s idle, or immediate via **Sync Now**.
+
+## Thumbnails and previews
+
+- How much of a photo a device holds is a `Depth` (`lcc_sync::pill`): `none` < `thumb` < `preview` < `full`.
+  `Depth::LEVELS` lists the levels; the per-collection progress on the Sync screen ("Thumbnails 900 / 5,000 ·
+  Previews …", `device_sync::progress`) counts each.
+- A **thumbnail** is a small smart preview: the same `.lcsp` format (`smart::encode_as` with `smart::THUMB`:
+  1024 px long edge, JPEG quality 80, mattes shrunk to a quarter of that), so it opens and edits like a smart
+  preview, at its size. It is kept in `<catalogue>/Thumbnails/<xx>/`, named like the smart preview, so a photo
+  can hold both; a smart preview wins when there is one. A photo with only a thumbnail renders from it by the
+  smart-preview path (`MediaCache::source_ref_plain`, and the render worker's fallback `smart::thumb_beside`);
+  `Session::sync_thumbnail_only` tells such a photo apart.
+- A device asks for the depth it takes; the device with the original serves the file it has
+  (`catalog::locate`). The device holding the originals **builds ahead** (`device_sync::build`): from
+  `sync.tick`, at most every 10 s and only after the replica or the catalogue changed, it queues each photo
+  whose thumbnail or smart preview another device of the group takes (a device that takes the originals gets
+  neither) and that it hasn't found built this session. Half the cores (at most 4, 2 on Android) build them,
+  one photo per worker, each a one-thread pool at background priority (`lcc_sysmem::background_thread_priority`:
+  nice 10 on Linux and Android, the lowest priority short of idle on Windows), decoding a photo once for both
+  proxies. A file that is complete and of the current encoding (`smart::is_current`) is left as it is. A proxy
+  asked for before it is built goes to the front of the queue and is answered "later"; one whose original
+  can't be read is answered "not here" and tried again after 10 minutes.
 
 ## Files on disk
 
 - `Chromaforge/sync/peers.json`: device identity and paired peers.
 - `<catalogue>/sync/replica.json`: catalog replica (group, collections, records).
 - `<catalogue>/Synced/`: peer-fetched originals and previews.
+- `<catalogue>/Smart Previews/`, `<catalogue>/Thumbnails/`: smart previews and thumbnails, made here or fetched.
 
 ## Known limits
 
 Tracked in [gaps.md](gaps.md) (gaps 31–33):
 - Virtual copies, versions, history, and hierarchical keyword trees do not sync.
-- Requires matching `lcc_sync::proto::release_line` (first two version numbers; patch releases sync, #1294). Pairing `lcc-peer-v2` (≥26.47.0) rejects ≤26.46 ("connection closed" on older peer).
+- Requires matching `lcc_sync::proto::VERSION` (3 since thumbnails; older refused with "update the app on both devices") and `lcc_sync::proto::release_line` (first two version numbers; patch releases sync, #1294). Pairing `lcc-peer-v2` (≥26.47.0) rejects ≤26.46 ("connection closed" on older peer).
 - Max clock skew: 5 minutes (refused with error beyond that).
 - LAN only; mDNS is IPv4 on one interface without RFC 6762 probing; untested against Apple Bonjour / Android NSD.
 - Re-importing identical bytes maps to the existing photo, not a new one.
