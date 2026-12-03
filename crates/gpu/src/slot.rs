@@ -202,18 +202,24 @@ fn replace(made: Result<Gpu, String>) {
             }
         }
         Err(why) => {
-            if let Some(l) = s.lost.as_mut() {
-                l.attempts += 1;
-                l.at = Instant::now();
-            }
-            let tried = s.recoveries.saturating_add(s.lost.as_ref().map_or(0, |l| l.attempts));
+            let gave_up = failed_attempt(&mut s, Instant::now());
             drop(s);
             log::warn!("gpu: replacing the lost device failed ({why})");
-            if tried >= MAX_RECOVERIES {
+            if gave_up {
                 event(EventKind::GaveUp, given_up_text());
             }
         }
     }
+}
+
+/// An attempt to replace the lost device failed at `now`: it is counted and the pause starts again. Returns whether that
+/// was the last one ([`exhausted`]: the GPU stays off from here), for the "gave up" event; `false` when nothing is lost.
+fn failed_attempt(s: &mut Slot, now: Instant) -> bool {
+    let recoveries = s.recoveries;
+    let Some(l) = s.lost.as_mut() else { return false };
+    l.attempts += 1;
+    l.at = now;
+    exhausted(l, recoveries)
 }
 
 /// A card chosen on purpose took over: a fresh start, not a recovery (nothing lost, nothing counted, nothing to forgive).
@@ -236,7 +242,7 @@ fn replaced(s: &mut Slot, now: Instant) -> Option<Lost> {
 fn begin_loss(s: &mut Slot, reason: &str, now: Instant) -> u32 {
     s.recoveries = forgiven(s.recoveries, s.recovered_at, now);
     s.lost = Some(Lost { reason: reason.to_string(), at: now, attempts: 0 });
-    MAX_RECOVERIES.saturating_sub(s.recoveries)
+    remaining(s.recoveries, 0)
 }
 
 /// `recoveries` as the next loss counts them: none when the latest replacement (`recovered_at`) has been in use for
@@ -249,10 +255,17 @@ fn forgiven(recoveries: u32, recovered_at: Option<Instant>, now: Instant) -> u32
     }
 }
 
+/// How many more replacements may be tried after `recoveries` of this run of losses and `attempts` that failed since: the
+/// one place [`MAX_RECOVERIES`] is counted down (the count [`exhausted`], [`due`], [`stopped_for_good`] and the loss
+/// report all stop at).
+fn remaining(recoveries: u32, attempts: u32) -> u32 {
+    MAX_RECOVERIES.saturating_sub(recoveries.saturating_add(attempts))
+}
+
 /// Whether the recoveries of this run of losses and the attempts that failed since reached [`MAX_RECOVERIES`]: no
 /// further attempt is made ([`due`]), and the GPU stays off until the app is started again.
 fn exhausted(l: &Lost, recoveries: u32) -> bool {
-    recoveries.saturating_add(l.attempts) >= MAX_RECOVERIES
+    remaining(recoveries, l.attempts) == 0
 }
 
 fn due(l: &Lost, recoveries: u32) -> bool {
@@ -262,7 +275,10 @@ fn due(l: &Lost, recoveries: u32) -> bool {
 /// The device is lost and will not be replaced again (the same count [`due`] stops at), as opposed to lost and waiting
 /// out its pause.
 pub(crate) fn stopped_for_good() -> bool {
-    let s = slot();
+    stopped(&slot())
+}
+
+fn stopped(s: &Slot) -> bool {
     s.lost.as_ref().is_some_and(|l| exhausted(l, s.recoveries))
 }
 
@@ -486,6 +502,81 @@ mod tests {
             assert_eq!(due(&l, recoveries), !stops, "{recoveries} + {attempts}");
         }
         assert!(!due(&lost(0, Duration::ZERO), 0), "the pause is not over");
+    }
+
+    /// How many replacements are left is one count, down from [`MAX_RECOVERIES`] by the recoveries and the failed attempts
+    /// together, and never below none.
+    #[test]
+    fn the_replacements_left_count_down_from_the_cap() {
+        assert_eq!(MAX_RECOVERIES, 5, "the cap the prose says (`gpu_prose_follows_the_constants`)");
+        for (recoveries, attempts, left) in
+            [(0, 0, 5), (1, 0, 4), (0, 1, 4), (2, 2, 1), (3, 1, 1), (4, 1, 0), (3, 2, 0), (5, 0, 0), (u32::MAX, 1, 0), (0, u32::MAX, 0)]
+        {
+            assert_eq!(remaining(recoveries, attempts), left, "{recoveries} recoveries, {attempts} failed attempts");
+        }
+    }
+
+    /// A loss reports the replacements left from the recoveries alone (no attempt has failed yet): the last one is told
+    /// as the end of it.
+    #[test]
+    fn a_loss_reports_what_is_left_from_the_recoveries() {
+        for recoveries in 0..=7u32 {
+            let mut s = Slot { recoveries, ..empty_slot() };
+            assert_eq!(begin_loss(&mut s, "x", Instant::now()), 5u32.saturating_sub(recoveries), "{recoveries} recoveries");
+        }
+    }
+
+    /// `stopped_for_good` (what "stopped" and "paused" are told by) counts the recoveries of the run as well as the failed
+    /// attempts, and only for a device that is lost.
+    #[test]
+    fn the_slot_is_stopped_for_good_by_recoveries_and_attempts_together() {
+        let lost = |attempts: u32| Some(Lost { reason: "x".into(), at: Instant::now(), attempts });
+        for (recoveries, attempts, stopped_for_good) in
+            [(0, 0, false), (4, 0, false), (5, 0, true), (4, 1, true), (3, 1, false), (0, 4, false), (0, 5, true)]
+        {
+            let s = Slot { recoveries, lost: lost(attempts), ..empty_slot() };
+            assert_eq!(stopped(&s), stopped_for_good, "{recoveries} recoveries, {attempts} failed attempts");
+        }
+        assert!(!stopped(&Slot { recoveries: 9, ..empty_slot() }), "nothing lost: nothing stopped");
+    }
+
+    /// A failed attempt to replace the device is counted, starts the pause again, and is the last one exactly when the
+    /// recoveries and the failed attempts reach the cap (the "gave up" event is told then, and not a moment before).
+    #[test]
+    fn a_failed_attempt_is_counted_and_the_last_one_is_told() {
+        let t0 = Instant::now();
+        for recoveries in 0..MAX_RECOVERIES {
+            let mut s = Slot { recoveries, ..empty_slot() };
+            begin_loss(&mut s, "x", t0);
+            let last = MAX_RECOVERIES - recoveries;
+            for attempt in 1..=last {
+                let now = t0 + Duration::from_secs(u64::from(attempt));
+                assert_eq!(failed_attempt(&mut s, now), attempt == last, "{recoveries} recoveries, attempt {attempt} of {last}");
+                let l = s.lost.as_ref().expect("still lost");
+                assert_eq!((l.attempts, l.at), (attempt, now), "counted, and the pause starts from it");
+            }
+            assert!(stopped(&s));
+        }
+        assert!(!failed_attempt(&mut empty_slot(), t0), "nothing lost: nothing to count");
+    }
+
+    /// The forgiveness is ten minutes of use, not "STABLE_FOR" whatever it is: 9 min 59 s is not forgiven, 10 min is.
+    #[test]
+    fn a_replacement_is_forgiven_after_ten_minutes_exactly() {
+        let now = Instant::now();
+        let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).expect("an instant that far back");
+        assert_eq!(STABLE_FOR, Duration::from_secs(600), "the ten minutes the prose says");
+        assert_eq!(forgiven(3, Some(ago(599)), now), 3, "9 min 59 s: not forgiven");
+        assert_eq!(forgiven(3, Some(ago(600)), now), 0, "10 min: forgiven");
+        assert_eq!(forgiven(3, Some(ago(601)), now), 0);
+        let mut s = empty_slot();
+        begin_loss(&mut s, "x", ago(1000));
+        replaced(&mut s, ago(600));
+        assert_eq!(begin_loss(&mut s, "x", now), 5, "through the loss itself: a replacement of 10 min is forgiven");
+        let mut s = empty_slot();
+        begin_loss(&mut s, "x", ago(1000));
+        replaced(&mut s, ago(599));
+        assert_eq!(begin_loss(&mut s, "x", now), 4, "and one of 9 min 59 s is not");
     }
 
     #[test]

@@ -87,7 +87,7 @@ pub use wgpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub use instance::new_instance;
 #[cfg(not(target_arch = "wasm32"))]
-pub use slot::{EventKind, GpuEvent, MAX_RECOVERIES};
+pub use slot::{EventKind, GpuEvent, MAX_RECOVERIES, STABLE_FOR};
 
 /// The AHD demosaic of a Bayer mosaic on the GPU ([`demosaic::ahd`]): `None` when there is no GPU (always in the
 /// browser), it is turned off, or the device failed; the caller demosaics on the CPU.
@@ -608,10 +608,10 @@ pub fn last_loss() -> Option<String> {
     }
 }
 
-/// Lost devices replaced in the current run of losses: after five of them,
-/// or that many failed attempts, the GPU stays off until the app is started again. A replacement that then worked for ten
-/// minutes is forgiven when the next device fails, and the count starts again there, so five hiccups a day apart over a
-/// week are not "five restarts"; until that next loss this still shows the previous run's count.
+/// Lost devices replaced in the current run of losses: after [`MAX_RECOVERIES`] of them, counting the failed attempts
+/// too, the GPU stays off until the app is started again. A replacement that then worked for [`STABLE_FOR`] is forgiven
+/// when the next device fails, and the count starts again there, so hiccups a day apart over a week are not a run of
+/// restarts; until that next loss this still shows the previous run's count.
 pub fn recoveries() -> u32 {
     #[cfg(not(target_arch = "wasm32"))]
     {
