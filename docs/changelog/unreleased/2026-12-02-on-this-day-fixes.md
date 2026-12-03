@@ -1,2 +1,0 @@
-## Library
-- **On This Day**: the day controls are a row under the grid's header in every layout (Classic and Compact had none; Modern's card covered the grid), the view no longer overwrites the sort of other views, the photo count follows the day shown with a filter on, stepping days undoes as **Change Source**, and **View ▸ Open On This Day Memories** switches to the Library grid from any module.
