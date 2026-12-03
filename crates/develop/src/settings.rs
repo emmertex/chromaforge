@@ -2006,6 +2006,55 @@ local_wire!(
 );
 
 impl LocalAdjustments {
+    /// Every slider held to its range (not finite: 0): what `mask.adjust` keeps and what settings arriving as JSON
+    /// (a sidecar, a preset, `develop.merge`) get, so a stored `exposure` of 1e30 cannot reach `exp2` as infinity and
+    /// turn the pixels it touches to NaN.
+    pub fn clamped(mut self) -> LocalAdjustments {
+        let a = &mut self;
+        let c = |v: &mut f64, lo: f64, hi: f64| *v = if v.is_finite() { v.clamp(lo, hi) } else { 0.0 };
+        c(&mut a.exposure, -4.0, 4.0);
+        for v in [
+            &mut a.temp,
+            &mut a.tint,
+            &mut a.contrast,
+            &mut a.highlights,
+            &mut a.shadows,
+            &mut a.whites,
+            &mut a.blacks,
+            &mut a.texture,
+            &mut a.clarity,
+            &mut a.dehaze,
+            &mut a.saturation,
+            &mut a.sharpness,
+            &mut a.noise,
+            &mut a.moire,
+            &mut a.defringe,
+        ] {
+            c(v, -100.0, 100.0);
+        }
+        c(&mut a.lens_blur, 0.0, 100.0);
+        c(&mut a.lens_blur_boost, 0.0, 100.0);
+        c(&mut a.hue, -LOCAL_HUE_MAX, LOCAL_HUE_MAX);
+        c(&mut a.color_hue, 0.0, 360.0);
+        c(&mut a.color_sat, 0.0, 100.0);
+        for v in [&mut a.grade_shadows_hue, &mut a.grade_midtones_hue, &mut a.grade_highlights_hue, &mut a.grade_global_hue] {
+            c(v, 0.0, 360.0);
+        }
+        for v in [&mut a.grade_shadows_sat, &mut a.grade_midtones_sat, &mut a.grade_highlights_sat, &mut a.grade_global_sat] {
+            c(v, 0.0, 100.0);
+        }
+        for v in [&mut a.grade_shadows_lum, &mut a.grade_midtones_lum, &mut a.grade_highlights_lum, &mut a.grade_global_lum] {
+            c(v, -100.0, 100.0);
+        }
+        c(&mut a.recolor, 0.0, 100.0);
+        c(&mut a.recolor_range, -100.0, 100.0);
+        for v in [&mut a.recolor_r, &mut a.recolor_g, &mut a.recolor_b, &mut a.recolor_from_r, &mut a.recolor_from_g, &mut a.recolor_from_b] {
+            c(v, 0.0, 1.0);
+        }
+        c(&mut a.amount, 0.0, 200.0);
+        self
+    }
+
     /// The mask's colour-grading wheels (shadows, midtones, highlights, global) as [`Wheel`]s.
     pub fn grading_wheels(&self) -> [Wheel; 4] {
         let w = |hue: f64, sat: f64, lum: f64| Wheel { hue, sat, lum };

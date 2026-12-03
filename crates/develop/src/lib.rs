@@ -119,6 +119,31 @@ impl DevelopSettings {
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
             *p = lcc_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
         }
+        // the masks' own sliders, curves and mixers go through the same range check: nothing else holds them, and
+        // `exposure: 1e30` reaches `exp2` as infinity (0 x inf is NaN: black pixels, NaN in a float export)
+        for m in &mut self.masks {
+            m.adjust = m.adjust.clamped();
+            let curve = &mut m.curve;
+            for p in [&mut curve.master, &mut curve.red, &mut curve.green, &mut curve.blue].into_iter().flatten() {
+                let unit = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                *p = lcc_geom::Point::new(unit(p.x), unit(p.y));
+            }
+            let mixer = &mut m.mixer;
+            for band in [
+                &mut mixer.red,
+                &mut mixer.orange,
+                &mut mixer.yellow,
+                &mut mixer.green,
+                &mut mixer.aqua,
+                &mut mixer.blue,
+                &mut mixer.purple,
+                &mut mixer.magenta,
+            ] {
+                for v in [&mut band.hue, &mut band.sat, &mut band.lum] {
+                    *v = if v.is_finite() { v.clamp(-100.0, 100.0) } else { 0.0 };
+                }
+            }
+        }
         self.tone_eq = self.tone_eq.sanitized();
         for ch in Levels::CHANNELS {
             if let Some(c) = self.levels.channel_mut(ch) {
@@ -331,6 +356,8 @@ mod tests_process;
 mod tests_skin;
 #[cfg(test)]
 mod tests_tone_eq;
+#[cfg(test)]
+mod tests_untrusted_ranges;
 
 #[cfg(test)]
 mod tests {
