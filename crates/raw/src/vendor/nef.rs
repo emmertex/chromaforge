@@ -544,15 +544,22 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
 fn uncompressed(bytes: &[u8], info: &ImageInfo, order: ByteOrder, mn: Option<&makernote::MakerNote>, rows: usize) -> Result<RawData> {
     let (w, h) = (info.width as usize, info.height as usize);
     let bits = info.bits() as u32;
-    let row_samples = w * info.samples_per_pixel as usize;
+    // a mosaic has one sample per pixel (the other branches refuse more, and so does the full decode's check, which
+    // the header probe never reaches)
+    if info.samples_per_pixel != 1 {
+        return Err(RawError::Unsupported(format!("NEF uncompressed with {} samples per pixel", info.samples_per_pixel)));
+    }
+    let row_samples = w;
     let chunks = info.chunks(bytes.len() as u64);
     let rows_in_first = chunks.first().map(|c| c.height as usize).unwrap_or(h).max(1);
     let bytes_per_row = chunks.first().map(|c| c.len as usize / rows_in_first).unwrap_or(0);
-    let packing = if bytes_per_row >= row_samples * 2 {
+    // (saturating: header values, which a 32-bit `usize` could wrap)
+    let row_bits = bytes_per_row.saturating_mul(8);
+    let packing = if bytes_per_row >= row_samples.saturating_mul(2) {
         Packing::Word16
-    } else if bits == 12 && bytes_per_row * 8 >= row_samples * 12 && bytes_per_row * 8 < row_samples * 13 {
+    } else if bits == 12 && row_bits >= row_samples.saturating_mul(12) && row_bits < row_samples.saturating_mul(13) {
         // the row's own size (a strip may be padded past the last row, which skews `bytes_per_row`)
-        if nrw_data(mn).is_some() && (row_samples * 12).div_ceil(8).is_multiple_of(4) { Packing::Words32Msb } else { Packing::Msb }
+        if nrw_data(mn).is_some() && row_samples.saturating_mul(12).div_ceil(8).is_multiple_of(4) { Packing::Words32Msb } else { Packing::Msb }
     } else if info.compression == 1 && bits != 8 && bits != 16 {
         return Err(RawError::Unsupported(format!("NEF uncompressed packing ({bytes_per_row} bytes per {row_samples}-sample row)")));
     } else {
@@ -1613,6 +1620,25 @@ pub(crate) mod tests {
         assert!(short[w * 3 + 10..].iter().all(|v| *v == 0));
         // a strip that starts at the end of the file has nothing to salvage
         assert!(matches!(crate::decode(&packed[..packed.len() - stride * h]), Err(RawError::Corrupt(_))));
+    }
+
+    /// An uncompressed raw IFD with more than one sample per pixel is no mosaic: refused by the header probe as by the
+    /// full decode (the probe used to pass it, and the decode failed on the data length).
+    #[test]
+    fn an_uncompressed_raw_with_several_samples_per_pixel_is_refused_in_both_modes() {
+        let (w, h) = (16usize, 4usize);
+        let file = |spp: u16| {
+            let mut raw = cfa_ifd(1, 14, vec![vec![0x10; w * h * 2 * spp as usize]], w as u32, h as u32, h as u32);
+            raw.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![spp]));
+            raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![14; spp as usize]));
+            nef_raw_in(ByteOrder::Big, "NIKON TEST", raw, None)
+        };
+        for spp in [2u16, 3, 4] {
+            for mode in [Mode::Header, Mode::Full] {
+                assert!(matches!(decode(&file(spp), mode), Err(RawError::Unsupported(_))), "{spp} samples, {mode:?}");
+            }
+        }
+        assert!(decode(&file(1), Mode::Header).is_ok() && decode(&file(1), Mode::Full).is_ok());
     }
 
     /// The NRW block's black level is taken below a quarter of the sample range and not at it (1024 of 12 bits).
