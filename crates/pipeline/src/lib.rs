@@ -557,6 +557,9 @@ impl StageCache {
         };
         for e in self.lock().iter() {
             add(Arc::as_ptr(&e.sampled) as usize, size(&e.sampled));
+            if let Some((_, d)) = &e.dusted {
+                add(Arc::as_ptr(d) as usize, size(d));
+            }
             if let Some((_, f)) = &e.filtered {
                 add(Arc::as_ptr(f) as usize, size(f));
             }
@@ -607,7 +610,11 @@ struct CacheEntry {
     src: Arc<Rgb32f>,
     geo: u64,
     sampled: Arc<Rgb32f>,
-    /// `sampled` after the Source plug-in filters, keyed by [`Plan::source_key`] (and draft).
+    /// `sampled` with the film dust of the infrared pass filled in, keyed by [`film_dust_key`]: `sampled` itself stays
+    /// the plain resample, which the key `geo` stands for (it does not include the film dust settings, so a dusted
+    /// image kept there came back after Film Dust was turned off or its sensitivity lowered).
+    dusted: Option<(u64, Arc<Rgb32f>)>,
+    /// `sampled` (dusted) after the Source plug-in filters, keyed by [`Plan::source_key`] (and draft).
     filtered: Option<(u64, Arc<Rgb32f>)>,
     lin: Option<(u64, Arc<Rgb32f>)>,
     /// The denoised image before Smooth Skin (the same buffer as `lin` when Smooth Skin is off): a
@@ -1169,14 +1176,24 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         },
     };
     lap("sample", &mut t);
-    // film dust: the infrared pass's marks filled in before anything reads the pixels
-    let sampled = if s.film_dust.on() && info.infrared.is_some() {
-        let mut img = (*sampled).clone();
-        film_dust::stage(&mut img, src_img, info, s, frame);
-        lap("film dust", &mut t);
-        Arc::new(img)
+    // film dust: the infrared pass's marks filled in before anything reads the pixels. The cache keeps the plain
+    // resample (`raw`) under `geo` and the dusted copy under its own key.
+    let raw = sampled;
+    let (sampled, dusted) = if s.film_dust.on() && info.infrared.is_some() {
+        let key = film_dust_key(info, s);
+        let hit = cached.as_ref().and_then(|e| e.dusted.clone()).filter(|(k, _)| *k == key);
+        let d = match hit {
+            Some((_, d)) => d,
+            None => {
+                let mut img = (*raw).clone();
+                film_dust::stage(&mut img, src_img, info, s, frame);
+                lap("film dust", &mut t);
+                Arc::new(img)
+            }
+        };
+        (d.clone(), Some((key, d)))
     } else {
-        sampled
+        (raw.clone(), None)
     };
 
     // Source plug-in filters: cached by their stack; a draft that can't reuse a result runs them
@@ -1272,7 +1289,8 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
             c.put(CacheEntry {
                 src: a.clone(),
                 geo,
-                sampled,
+                sampled: raw,
+                dusted,
                 filtered,
                 lin: Some((lin_key, lin)),
                 nr: nr.map(|n| (nr_key, n)),
@@ -1589,6 +1607,8 @@ mod tests_dehaze;
 mod tests_draft_nr;
 #[cfg(test)]
 mod tests_geometry;
+#[cfg(test)]
+mod tests_film_dust_cache;
 #[cfg(test)]
 mod tests_glow;
 #[cfg(test)]
