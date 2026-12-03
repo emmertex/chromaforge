@@ -426,6 +426,40 @@ pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u
     write_new_unique_progress(candidates, data, &NoProgress)
 }
 
+/// How many numbered names ([`first_free_numbered`]) a search tries before it gives up: `a-2` … `a-999999`. One
+/// limit for every place that numbers a clashing file name (export, Edit In, publishing, a catalog's copied
+/// originals), so none runs out sooner than the others (FX-235).
+pub const NUMBERED_NAME_TRIES: u32 = 1_000_000;
+
+/// `name` as stem and extension, split at the last dot. A leading dot (a hidden file's) starts no extension:
+/// `.hidden` has the stem `.hidden`. (The one rule of where a clash number goes.)
+pub fn split_extension(name: &str) -> (&str, Option<&str>) {
+    match name.rfind('.').filter(|&i| i > 0) {
+        Some(i) => (name.get(..i).unwrap_or(name), name.get(i + 1..)),
+        None => (name, None),
+    }
+}
+
+/// The name `stem-n.ext` (`stem-n` with no extension): `a`, `jpg`, 2 is `a-2.jpg`. `stem` may carry a folder in
+/// front (`dir/a`): it is kept as given.
+pub fn numbered_name(stem: &str, ext: Option<&str>, n: u32) -> String {
+    match ext {
+        Some(x) => format!("{stem}-{n}.{x}"),
+        None => format!("{stem}-{n}"),
+    }
+}
+
+/// The first of `stem-from.ext`, `stem-{from+1}.ext`, … (below [`NUMBERED_NAME_TRIES`]) that `free` accepts, or
+/// `None` when every one is taken: the caller reports that, it never reuses a taken name.
+pub fn first_free_numbered(stem: &str, ext: Option<&str>, from: u32, free: impl FnMut(&str) -> bool) -> Option<String> {
+    first_free_numbered_below(stem, ext, from, NUMBERED_NAME_TRIES, free)
+}
+
+/// [`first_free_numbered`] with its own bound (the numbers `from..below`).
+pub fn first_free_numbered_below(stem: &str, ext: Option<&str>, from: u32, below: u32, mut free: impl FnMut(&str) -> bool) -> Option<String> {
+    (from..below).map(|n| numbered_name(stem, ext, n)).find(|name| free(name))
+}
+
 /// Bytes per write (and at most per read back) of [`write_new_unique_progress`], so `progress`
 /// hears from a slow volume often.
 const PROGRESS_CHUNK: usize = 4 << 20;
@@ -744,6 +778,35 @@ mod tests {
             assert!(read_no_follow_max(&d.join("z"), 1 << 20).is_err(), "a link to an endless source");
         }
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// One rule for where a clash number goes, and for which numbers are tried (FX-235).
+    #[test]
+    fn numbered_names_split_at_the_last_dot_and_start_where_asked() {
+        // a leading dot starts no extension; neither does a name with no dot
+        assert_eq!(split_extension("a.jpg"), ("a", Some("jpg")));
+        assert_eq!(split_extension("a.b.jpg"), ("a.b", Some("jpg")));
+        assert_eq!(split_extension(".hidden"), (".hidden", None));
+        assert_eq!(split_extension("noext"), ("noext", None));
+        assert_eq!(split_extension("a."), ("a", Some("")));
+        assert_eq!(split_extension(""), ("", None));
+        assert_eq!(numbered_name("a", Some("jpg"), 2), "a-2.jpg");
+        assert_eq!(numbered_name("dir/a", None, 7), "dir/a-7");
+        // the first free one from `from` on; a taken number is stepped over
+        let taken = ["a-2.jpg", "a-3.jpg"];
+        assert_eq!(first_free_numbered("a", Some("jpg"), 2, |n| !taken.contains(&n)).as_deref(), Some("a-4.jpg"));
+        assert_eq!(first_free_numbered("a", Some("jpg"), 1, |_| true).as_deref(), Some("a-1.jpg"), "`from` itself is tried");
+        // the bound: below / at / above the last number tried
+        let all_but = |last: u32| move |n: &str| n == numbered_name("a", None, last);
+        assert_eq!(first_free_numbered_below("a", None, 2, 6, all_but(5)).as_deref(), Some("a-5"), "the last number below the bound");
+        assert_eq!(first_free_numbered_below("a", None, 2, 6, all_but(6)), None, "the bound itself is not tried");
+        assert_eq!(first_free_numbered_below("a", None, 2, 6, all_but(7)), None);
+        assert_eq!(first_free_numbered_below("a", None, 6, 6, |_| true), None, "an empty range");
+        assert_eq!(first_free_numbered_below("a", None, 2, 6, |_| false), None, "all taken");
+        assert_eq!(NUMBERED_NAME_TRIES, 1_000_000);
+        let last = NUMBERED_NAME_TRIES - 1;
+        assert_eq!(first_free_numbered("a", None, 2, |n| n == numbered_name("a", None, last)).as_deref(), Some("a-999999"));
+        assert_eq!(first_free_numbered("a", None, 2, |n| n == numbered_name("a", None, last + 1)), None);
     }
 
     fn temp(tag: &str) -> PathBuf {

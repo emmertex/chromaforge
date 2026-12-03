@@ -858,7 +858,7 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
         contact: p.meta.contact.clone(),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
-        rating: Some(p.rating.min(5) as i8),
+        rating: Some(file_rating(p.rating)),
         label: p.label.map(|l| cat.label_name(l)),
         // (never the file's modification time standing in for a capture time nobody stated)
         capture_time: p.captured_stated().and_then(lcc_meta::DateTime::parse_iso),
@@ -892,29 +892,30 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
     // the pixel-filter stack goes in its own namespace, not in `lc:settings`
     let filters: Vec<lcc_meta::XmpPluginFilter> = p.develop.plugin_filters.iter().map(crate::cmd::plugin_filters::to_xmp).collect();
     // (a lens picked from the lens database goes with the settings as `optics.lens`, issue #307)
+    // (`None`: the settings can't be written as JSON, so the packet carries no `lc:settings` rather than an empty one)
     let settings = if filters.is_empty() {
-        serde_json::to_string(&*p.develop).unwrap_or_default()
+        settings_json(&*p.develop)
     } else {
         let mut d = (*p.develop).clone();
         d.plugin_filters.clear();
-        serde_json::to_string(&d).unwrap_or_default()
+        settings_json(&d)
     };
     // portable: the flat-field map goes with the settings (another catalog reads it back); settings without one are
     // written exactly as before
-    let settings = match p.develop.optics.vignetting_calibration.as_ref().and_then(|id| cat.vignetting_map(id)) {
-        Some(r) => {
+    let settings = match (settings, p.develop.optics.vignetting_calibration.as_ref().and_then(|id| cat.vignetting_map(id))) {
+        (Some(settings), Some(r)) => {
             let mut v: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
             lcc_develop::embed_portable(&mut v, |_| Some(r.map.clone()));
-            serde_json::to_string(&v).unwrap_or(settings)
+            Some(serde_json::to_string(&v).unwrap_or(settings))
         }
-        None => settings,
+        (settings, _) => settings,
     };
     let flag = match p.flag {
         Flag::None => "none",
         Flag::Pick => "pick",
         Flag::Reject => "reject",
     };
-    let mut lc = vec![("settings", settings.as_str())];
+    let mut lc: Vec<(&str, &str)> = settings.as_deref().map(|j| ("settings", j)).into_iter().collect();
     if all {
         lc.push(("flag", flag));
     }
@@ -942,6 +943,20 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
     }
     let video: Vec<(&str, &str)> = video.iter().map(|(k, v)| (*k, v.as_str())).collect();
     lcc_meta::write_xmp_filters(&meta, &lc, &fields, &video, &filters)
+}
+
+/// `settings` as the JSON a sidecar's `lc:settings` carries. A value that can't be serialised (a map keyed by
+/// something other than a string, a failing `Serialize`) is logged and left out, not written as an empty string that
+/// reads back as "no settings" without a word.
+fn settings_json<T: Serialize + ?Sized>(settings: &T) -> Option<String> {
+    serde_json::to_string(settings).map_err(|e| log::warn!("the develop settings can't be written to the sidecar ({e}); it carries none")).ok()
+}
+
+/// A photo's star rating as a file stores it: 0 to 5 (a larger stored value is five, as the reader's `clamp(0, 5)`
+/// takes it; a bare `as i8` made 128 and up negative, which the reader takes for Reject). The one place that
+/// narrows a rating for a sidecar or an export.
+pub(crate) fn file_rating(rating: u8) -> i8 {
+    i8::try_from(rating.min(5)).unwrap_or(5)
 }
 
 /// The properties the app writes and owns in a sidecar: replaced on every save (removed when
@@ -987,20 +1002,54 @@ pub const OWNED: &[&str] = &[
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
 pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
 
-/// Merge the app's fresh packet (`fresh`) into an XMP packet another writer produced (`existing`)
-/// the way a sidecar save does: the app's properties ([`OWNED`], [`OWNED_IF_STATED`]) replace
-/// theirs, everything else — another editor's `crs:` settings, history, unknown namespaces — is
-/// kept. An empty `existing` takes `fresh`; an unreadable one is an error, never a silent
-/// replacement (the caller leaves the other side as it is).
-///
-/// Used by IMM-SIDECARS to fill Immich's sidecar with the app's metadata and develop settings
-/// without dropping what Immich or another writer already had.
-pub fn merge_packet(existing: &str, fresh: &str) -> std::result::Result<String, String> {
-    if existing.trim().is_empty() {
-        return Ok(fresh.to_string());
+/// The app's side of a merge into an XMP packet another writer produced: the photo (whose capture time and cleared
+/// position decide the rules) and its fresh packets. Update DNG Metadata and Immich sidecar sync merge through it, so
+/// they follow the same rules as a sidecar save ([`merge_save`]): a year-only capture time removes the file's older
+/// full `exif:DateTimeOriginal`, and a position cleared here removes the GPS tags still stating it (FX-13).
+#[derive(Clone, Debug)]
+pub(crate) struct SavePacket {
+    pub(crate) photo: Arc<Photo>,
+    pub(crate) packets: Packets,
+}
+
+impl SavePacket {
+    pub(crate) fn of(p: &Arc<Photo>, cat: &lcc_catalog::Catalog) -> SavePacket {
+        SavePacket { photo: p.clone(), packets: Packets::of(p, cat) }
     }
-    let rules = lcc_meta::MergeRules { owned: OWNED, owned_if_present: OWNED_IF_STATED };
-    lcc_meta::merge_xmp(existing, fresh, rules).map_err(|e| e.to_string())
+
+    /// The packet to write over `existing`: the app's properties ([`OWNED`], [`OWNED_IF_STATED`] and the photo's own
+    /// rules) replace theirs, everything else — another editor's `crs:` settings, history, unknown namespaces — is
+    /// kept. An empty `existing` takes the whole fresh packet; an unreadable one is an error, never a silent
+    /// replacement (the caller leaves the other side as it is).
+    pub(crate) fn merge_into(&self, existing: &str) -> std::result::Result<String, String> {
+        if existing.trim().is_empty() {
+            return Ok(self.packets.with_gps.clone());
+        }
+        merge_save(existing, &self.photo, &self.packets).map_err(|e| e.to_string())
+    }
+
+    /// `fresh` as both packets of a photo with a full capture time and no position cleared: only the always-owned
+    /// rules apply.
+    #[cfg(test)]
+    pub(crate) fn plain(fresh: &str) -> SavePacket {
+        let photo =
+            Photo::new(lcc_catalog::PhotoId(1), lcc_catalog::Source::File { path: "/x/a.jpg".into() }, "a.jpg", "JPEG", 1, 1, "2026-01-01T00:00:00");
+        SavePacket { photo: Arc::new(photo), packets: Packets { with_gps: fresh.into(), without_gps: fresh.into() } }
+    }
+}
+
+/// The one set of rules for writing photo `p`'s packets over a packet another writer made (`old`): the app's
+/// properties replace theirs; a position the sidecar already states the same stays in its own form, and one cleared
+/// here goes ([`GpsOnSave`]); a capture time of a year or a month alone is stated in `photoshop:DateCreated` only, so
+/// an `exif:DateTimeOriginal` already there (an earlier full time) is removed rather than left to outrank it on the
+/// next read. Sidecar saves, Update DNG Metadata and Immich sidecar sync all merge through this.
+fn merge_save(old: &str, p: &Photo, packets: &Packets) -> std::result::Result<String, lcc_meta::XmpError> {
+    let gps = GpsOnSave::of(p, old);
+    let partial_capture = p.captured.as_deref().and_then(lcc_catalog::dates::partial_capture).is_some();
+    let owned: Vec<&str> = OWNED.iter().chain(gps.owned_tags()).copied().chain(partial_capture.then_some("exif:DateTimeOriginal")).collect();
+    let rules = lcc_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
+    let fresh = if gps.write() { &packets.with_gps } else { &packets.without_gps };
+    lcc_meta::merge_xmp(old, fresh, rules)
 }
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
@@ -1096,6 +1145,7 @@ fn sidecar_contents(path: &Path, p: &Photo, cat: &lcc_catalog::Catalog, stamp: &
 
 /// A photo's fresh packets: the whole one, and the one without its GPS position (merged into a sidecar that already
 /// states that position, or one cleared here). Made from the catalog, so a background write needs no catalog.
+#[derive(Clone, Debug)]
 pub(crate) struct Packets {
     pub(crate) with_gps: String,
     pub(crate) without_gps: String,
@@ -1107,9 +1157,7 @@ impl Packets {
     }
 }
 
-/// [`sidecar_contents`] from the photo's packets already made. A capture time of a year or a month alone is stated
-/// in `photoshop:DateCreated` only, so an `exif:DateTimeOriginal` already there (an earlier full time) is removed
-/// rather than left to outrank it on the next read.
+/// [`sidecar_contents`] from the photo's packets already made, merged by [`merge_save`].
 fn merged_contents(path: &Path, p: &Photo, packets: &Packets, stamp: &str) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match read_capped(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
@@ -1122,12 +1170,7 @@ fn merged_contents(path: &Path, p: &Photo, packets: &Packets, stamp: &str) -> st
     }
     let why = match std::str::from_utf8(&bytes) {
         Ok(old) => {
-            let gps = GpsOnSave::of(p, old);
-            let partial_capture = p.captured.as_deref().and_then(lcc_catalog::dates::partial_capture).is_some();
-            let owned: Vec<&str> = OWNED.iter().chain(gps.owned_tags()).copied().chain(partial_capture.then_some("exif:DateTimeOriginal")).collect();
-            let rules = lcc_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
-            let fresh = if gps.write() { &packets.with_gps } else { &packets.without_gps };
-            match lcc_meta::merge_xmp(old, fresh, rules) {
+            match merge_save(old, p, packets) {
                 Ok(merged) => return Ok((merged, true, None)),
                 // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
                 // that is valid but over the parser's complexity limits: fail the save and keep the file as it
@@ -2041,6 +2084,31 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// Settings that can't be written as JSON are left out of the packet (and logged), not written as an empty
+    /// string; ones that can, including a non-finite number (JSON has `null` for it), are written whole.
+    #[test]
+    fn settings_that_cant_be_serialised_are_left_out_not_written_empty() {
+        use std::collections::BTreeMap;
+        struct Failing;
+        impl serde::Serialize for Failing {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("refuses"))
+            }
+        }
+        // a map keyed by a pair has no JSON form
+        let pair_keys: BTreeMap<(u8, u8), u8> = BTreeMap::from([((1, 2), 3)]);
+        assert_eq!(super::settings_json(&Failing), None);
+        assert_eq!(super::settings_json(&pair_keys), None);
+        assert_eq!(super::settings_json(&BTreeMap::from([("a", 1)])).as_deref(), Some(r#"{"a":1}"#));
+        assert_eq!(super::settings_json(&[f64::NAN, f64::INFINITY, 1.5]).as_deref(), Some("[null,null,1.5]"));
+        assert_eq!(super::settings_json(&()).as_deref(), Some("null"));
+        // the photo's own settings are written, and the packet carries them
+        let p = photo();
+        let packet = super::sidecar_packet(&p, &lcc_catalog::Catalog::new());
+        assert!(packet.contains("<lc:settings>"), "{packet}");
+        assert!(matches!(super::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().develop, Some(DevelopPatch::Full(_))));
+    }
+
     /// Issue #2674: a WebP keeps its EXIF and XMP chunks after the image data, a TIFF's first IFD can follow its strips
     /// and a JPEG's Exif other long segments, so the orientation can be past the first [`super::ORIENTATION_SPAN`] of
     /// the file. Every file gives what the import gives reading it whole: Exif over XMP wherever each is, a WebP's last
@@ -2050,7 +2118,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lcc-file-orientation-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let exif = lcc_meta::write_exif(&lcc_meta::Metadata { orientation: Some(lcc_meta::Orientation::Rotate90), ..Default::default() });
+        let exif = lcc_meta::write_exif(&lcc_meta::Metadata { orientation: Some(lcc_meta::Orientation::Rotate90), ..Default::default() }).unwrap();
         let span = super::ORIENTATION_SPAN as usize;
         let (o6, o8) = (Some(lcc_meta::Orientation::Rotate90), Some(lcc_meta::Orientation::Rotate270));
         // a WebP: VP8X, then `chunks`
@@ -2070,7 +2138,7 @@ mod tests {
         let exif_chunk = (&b"EXIF"[..], [&b"Exif\0\0"[..], &exif].concat());
         // an EXIF chunk over the span (orientation 6 too), one stating no orientation, and an XMP packet stating 8
         let huge_exif = (&b"EXIF"[..], [&b"Exif\0\0"[..], &exif, &vec![0; span]].concat());
-        let plain = lcc_meta::write_exif(&lcc_meta::Metadata::default());
+        let plain = lcc_meta::write_exif(&lcc_meta::Metadata::default()).unwrap();
         let plain_chunk = (&b"EXIF"[..], [&b"Exif\0\0"[..], &plain].concat());
         let packet = lcc_meta::write_xmp(&lcc_meta::Metadata { orientation: o8, ..Default::default() }, None);
         let xmp_chunk = (&b"XMP "[..], packet.clone().into_bytes());
@@ -2884,7 +2952,7 @@ mod jpeg_header_tests {
 <xmp:Rating>5</xmp:Rating><lc:settings>{{"version":1}}</lc:settings></rdf:Description></rdf:RDF></x:xmpmeta>"#,
             lcc_meta::LC_NS
         );
-        let out = super::merge_packet(existing, &fresh).unwrap();
+        let out = super::SavePacket::plain(&fresh).merge_into(existing).unwrap();
         let d = lcc_meta::parse_xmp(&out).unwrap();
         assert_eq!(d.metadata.rating, Some(5), "ours replaces theirs");
         assert_eq!(d.metadata.caption.as_deref(), Some("From the catalog"));
@@ -2892,7 +2960,39 @@ mod jpeg_header_tests {
         assert!(out.contains("other:Secret='keep me'"), "unknown namespaces stay:\n{out}");
         assert!(d.lc_settings.is_some(), "the develop settings are there");
         // an empty sidecar takes the fresh packet; an unreadable one is refused, not replaced
-        assert_eq!(super::merge_packet("", &fresh).unwrap(), fresh);
-        assert!(super::merge_packet("<not xmp", &fresh).is_err());
+        assert_eq!(super::SavePacket::plain(&fresh).merge_into("").unwrap(), fresh);
+        assert!(super::SavePacket::plain(&fresh).merge_into("<not xmp").is_err());
+    }
+
+    /// Update DNG Metadata and Immich sidecar sync merge by the sidecar save's rules (FX-13): a capture time of a year
+    /// alone removes the full `exif:DateTimeOriginal` another writer left (it would outrank the year on the next
+    /// read), and a position cleared here removes the GPS tags still stating it. A different position stays.
+    #[test]
+    fn a_merged_packet_drops_an_older_full_date_and_a_cleared_position() {
+        use lcc_catalog::{Photo, PhotoId, Source};
+        use std::sync::Arc;
+        let old = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:other="http://example.invalid/ns/"
+ exif:DateTimeOriginal="2026-01-14T05:58:48" exif:GPSLatitude="48,51.5N" exif:GPSLongitude="2,17.4E" other:Keep="precious"/>
+</rdf:RDF></x:xmpmeta>"#;
+        let stated = lcc_meta::parse_xmp(old).unwrap().metadata.gps.map(|g| (g.latitude, g.longitude)).unwrap();
+        let mut p = Photo::new(PhotoId(1), Source::File { path: "/x/IMG_1.dng".into() }, "IMG_1.dng", "DNG", 4, 3, "2026-01-01T00:00:00");
+        p.captured = Some("1974".into());
+        p.meta.gps_removed = Some(stated);
+        let cat = lcc_catalog::Catalog::default();
+        let save = |p: &Photo| super::SavePacket::of(&Arc::new(p.clone()), &cat).merge_into(old).unwrap();
+        let merged = save(&p);
+        let props = lcc_meta::parse_xmp(&merged).unwrap().properties;
+        assert_eq!(props.get("photoshop:DateCreated"), Some(&vec!["1974".to_string()]), "{merged}");
+        assert_eq!(props.get("exif:DateTimeOriginal"), None, "the older full time is gone: {merged}");
+        assert_eq!(lcc_meta::parse_xmp(&merged).unwrap().metadata.gps, None, "the cleared position is gone: {merged}");
+        assert!(merged.contains("precious"), "another writer's data stays: {merged}");
+        // a position another app wrote after the clear stays, as a full capture time replaces theirs
+        p.meta.gps_removed = Some((stated.0 + 1.0, stated.1));
+        p.captured = Some("1983-04-12T10:00:00".into());
+        let merged = save(&p);
+        let props = lcc_meta::parse_xmp(&merged).unwrap().properties;
+        assert_eq!(props.get("exif:DateTimeOriginal"), Some(&vec!["1983-04-12T10:00:00".to_string()]), "{merged}");
+        assert!(lcc_meta::parse_xmp(&merged).unwrap().metadata.gps.is_some(), "{merged}");
     }
 }

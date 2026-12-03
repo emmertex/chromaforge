@@ -107,6 +107,30 @@ fn several_presets_never_replace_another_file_of_the_run() {
     assert_eq!((files_in(&two).len(), r["written"].as_u64()), (3, Some(2)), "{:?} {r}", files_in(&two));
 }
 
+/// FX-190: under Skip, Export with Several Presets skipped the second of two presets sharing a folder and a naming
+/// (and the second of two photos one preset names alike) as if an earlier run had written the name. They now take a
+/// number, as under Overwrite; a second run skips them all, its files being from before it.
+#[test]
+fn several_presets_under_skip_number_a_name_the_run_wrote() {
+    let dir = lcc_testkit::TempDir::new("lcc-run-presets-skip");
+    let mut s = Session::with_demo();
+    let two = dir.join("two");
+    for (name, edge) in [("A", 32), ("B", 24)] {
+        save_preset(&mut s, name, json!({"format": "jpeg", "longEdge": edge, "naming": "{name}", "conflict": "skip", "dir": two.to_string_lossy()}));
+    }
+    save_preset(
+        &mut s,
+        "Fixed",
+        json!({"format": "jpeg", "longEdge": 32, "naming": "fixed", "conflict": "skip", "dir": dir.join("one").to_string_lossy()}),
+    );
+    let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let r = s.execute("export.runPresets", &json!({"presetIds": ["A", "B", "Fixed"], "ids": ids})).unwrap();
+    assert_eq!((files_in(&two).len(), files_in(&dir.join("one")).len(), r["written"].as_u64()), (4, 2, Some(6)), "{r}");
+    // run again: everything is from before, nothing written or replaced
+    let r = s.execute("export.runPresets", &json!({"presetIds": ["A", "B", "Fixed"], "ids": ids})).unwrap();
+    assert_eq!((files_in(&two).len(), files_in(&dir.join("one")).len(), r["written"].as_u64()), (4, 2, Some(0)), "{r}");
+}
+
 /// `fallbackDir` (what the desktop sends once it asked for a folder) is the folder of the presets that name none; a
 /// preset with its own folder keeps it. `dir` replaces every preset's folder, as documented.
 #[test]
@@ -132,4 +156,55 @@ fn several_presets_keep_their_own_folders_beside_one_that_names_none() {
     for bad in [json!(5), json!(""), json!(["x"])] {
         assert!(s.execute("export.runPresets", &json!({"presetIds": ["None"], "ids": ids, "fallbackDir": bad})).is_err(), "{bad}");
     }
+}
+
+/// FX-217: `export.runPresets` and `export.contactSheet` run a whole export on the calling thread, so a window's own
+/// export (a worker holding a row of kind `export`) could run beside them and race it for the same folders. They are
+/// refused while an `export` row is in flight, as the window's `app.runPresets` is, and nothing is written; other
+/// kinds of task don't count (a face scan, a preview build), and the row's end lifts the refusal.
+#[test]
+fn the_export_commands_are_refused_while_another_export_runs() {
+    use crate::activity::Cancel;
+    let dir = lcc_testkit::TempDir::new("lcc-export-busy");
+    let mut s = Session::with_demo();
+    let out = dir.join("out");
+    save_preset(&mut s, "Small", json!({"format": "jpeg", "longEdge": 32, "dir": out.to_string_lossy()}));
+    let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let sheet = dir.join("sheet.pdf");
+    let presets = json!({"presetIds": ["Small"], "ids": ids});
+    let contact = json!({"path": sheet.to_string_lossy(), "ids": ids, "columns": 3, "rows": 3});
+    // below: another kind of task is no export
+    let other = s.activity.start("faces", "Finding faces", Cancel::No);
+    for (cmd, p) in [("export.runPresets", &presets), ("export.contactSheet", &contact)] {
+        assert!(s.execute(cmd, p).is_ok(), "{cmd} runs beside a task of another kind");
+    }
+    drop(other);
+    for f in [&out, &sheet] {
+        let _ = std::fs::remove_dir_all(f);
+        let _ = std::fs::remove_file(f);
+    }
+    // at: an export row, one already being stopped included (it holds its files until it ends); and a batch row of
+    // kind `export` (the window's own)
+    let rows = [s.activity.start("export", "Exporting", Cancel::Yes), s.activity.start_batch("export", "Exporting", Cancel::Yes)];
+    for row in &rows {
+        for stopping in [false, true] {
+            if stopping {
+                s.activity.cancel(row.id()).unwrap();
+            }
+            for (cmd, p) in [("export.runPresets", &presets), ("export.contactSheet", &contact)] {
+                let e = s.execute(cmd, p).expect_err(cmd).to_string();
+                assert!(e.contains("already running"), "{cmd}: {e}");
+            }
+        }
+    }
+    assert!(!out.exists() && !sheet.exists(), "nothing written while another export runs");
+    assert_eq!(s.previous_export.iter().map(|p| p.0).collect::<Vec<_>>(), ids, "a refused run leaves Previous Export alone");
+    // above: once the exports end, both run
+    drop(rows);
+    for (cmd, p) in [("export.runPresets", &presets), ("export.contactSheet", &contact)] {
+        assert!(s.execute(cmd, p).is_ok(), "{cmd} runs once the other export has ended");
+    }
+    assert_eq!(files_in(&out).len(), 2);
+    assert!(sheet.exists());
+    assert!(s.activity.list().is_empty(), "their rows end with them");
 }

@@ -1,6 +1,6 @@
 # Licence status
 
-Snapshot: 2026-11-30, after the GPL conversion. Source of truth: each crate's
+Snapshot: 2026-12-01, after the GPL conversion. Source of truth: each crate's
 `Cargo.toml`, `NOTICE`, `LICENSE*`, and the per-file notices named below. This
 document is an inventory, not legal advice.
 
@@ -17,6 +17,12 @@ document is an inventory, not legal advice.
 - A crate's manifest licence is **package-level**. An adopted file can still be
   under its original licence, named in `NOTICE` or its file header. That is why
   some entries below are marked **ambiguous**.
+
+## Contributor consent
+
+- @Kaan88: I consent to licensing my own original contributions to Chromaforge
+  under the GNU General Public License, version 3 or any later version
+  (GPL-3.0-or-later).
 
 ## Workspace crates
 
@@ -61,6 +67,7 @@ Several of these contain adopted permissive modules; see
 | `lcc-segment` | `GPL-3.0-or-later OR Apache-2.0` | SAM 2/3, DINOv2, OWLv2, Depth Anything, EoMT ports, Apache-2.0 | Package dual-license |
 | `lcc-tflite` | `GPL-3.0-or-later OR Apache-2.0` | TensorFlow Lite schema/behaviour and MediaPipe data, Apache-2.0 | Package dual-license |
 | `lcc-libraw` | `GPL-3.0-or-later` | LibRaw itself is LGPL-2.1 (or CDDL-1.0), linked opt-in | GPL-only wrapper; LGPL notice stays |
+| `lcc-dnglab` | `GPL-3.0-or-later` | dnglab's `rawler` crate is LGPL-2.1, a crates.io dependency (opt-in `dnglab` feature) | GPL-only wrapper; LGPL notice stays |
 
 ## Modules with file-level licences
 
@@ -101,6 +108,7 @@ crate package stays GPL-only and the file/header carries the original licence.
 | `LICENSE` | MIT text | Deliberately kept for adopted MIT modules; core GPL text is `LICENSE-GPL-3.0.txt` |
 | `LICENSE-APACHE` in `crates/segment` / `crates/fetch` | Apache-2.0 | Adopted-module notices |
 | `LICENSE-LibRaw-LGPL-2.1.txt` | LGPL-2.1 | LibRaw notice |
+| `crates/dnglab/LICENSE-rawler-LGPL-2.1.txt` | LGPL-2.1 | rawler (dnglab) notice |
 | craft-fonts (external build input) | OFL | Fetched by packaging scripts; not MIT core code |
 
 ## Ambiguities

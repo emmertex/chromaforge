@@ -89,7 +89,7 @@ impl Headless {
     /// (see `lcc_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
     /// With `path` and no `format`, the format follows the path's extension.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lcc_engine::export::{Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch};
+        use lcc_engine::export::{BatchStop, Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch_outcome};
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
         // PNG for a `path` that names no format; `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
@@ -138,7 +138,7 @@ impl Headless {
         let stop_on_error = total == 1;
         let mut hook = self.progress.take();
         let mut cancelled = false;
-        let files = run_batch(
+        let outcome = run_batch_outcome(
             items,
             &opts,
             &Destination::on_disk(dir.to_string(), exact.map(str::to_string)),
@@ -149,18 +149,25 @@ impl Headless {
                 cancelled = hook.as_mut().is_some_and(|h| !h(done, total, name));
                 !cancelled
             },
-        )?;
+        );
+        // a single photo that failed is an error (it wrote nothing); a batch stopped by a cancel still reports, marks
+        // and hands on the files it wrote, saying it stopped (FX-187)
+        if let Some(BatchStop::Failed(e)) = &outcome.stopped
+            && !outcome.wrote_any()
+        {
+            return Err(e.clone());
+        }
         if !cancelled && let Some(hook) = hook.as_mut() {
             cancelled = !hook(total, total, "");
         }
-        if cancelled {
-            return Err("cancelled".into());
-        }
+        let stopped = outcome.stopped.as_ref().map(BatchStop::name);
+        let files = outcome.files;
         lcc_engine::export::mark_exported(&mut self.session, &files);
         // Single-photo exports also report path/width/height at the top level (back-compat); a
         // per-file error is never promoted to the top level.
         let mut out = files.first().filter(|file| file.get("error").is_none()).cloned().unwrap_or_else(|| json!({}));
-        if let Some(photos) = after.run(&files, false) {
+        // (a cancelled export adds nothing to Photos, as in the app)
+        if let Some(photos) = after.run(&files, cancelled) {
             out["applePhotos"] = photos;
         }
         // plug-in export hooks, then the plug-in destination the export named (if any)
@@ -169,6 +176,9 @@ impl Headless {
             out["plugins"] = json!(r);
         }
         out["files"] = json!(files);
+        if let Some(stopped) = stopped {
+            out["stopped"] = json!(stopped);
+        }
         Ok(out)
     }
 }
@@ -398,6 +408,33 @@ mod tests {
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FX-187: a headless batch cancelled part-way (the client's cancel) still reports the files it wrote, marks
+    /// their photos exported and says it stopped, rather than ending in an error that drops them. A cancel that
+    /// comes only once every photo is written leaves the batch complete.
+    #[test]
+    fn a_cancelled_headless_batch_reports_and_marks_what_it_wrote() {
+        for cancel_at in [1, 2, 3] {
+            let out = std::env::temp_dir().join(format!("lc-mcp-cancel-export-{}-{cancel_at}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&out);
+            let mut h = Headless::demo();
+            let ids: Vec<u64> = h.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+            // (the hook is called before each photo with the photos done, then once with the total)
+            h.set_progress(Some(Box::new(move |done, _, _| done < cancel_at)));
+            let r = h.call("app.export", json!({"ids": ids, "dir": out.to_string_lossy(), "longEdge": 32, "format": "png"})).unwrap();
+            let files = r["files"].as_array().unwrap();
+            assert_eq!(files.len(), cancel_at, "{cancel_at}: {r}");
+            assert_eq!(r.get("stopped").and_then(Value::as_str), (cancel_at < ids.len()).then_some("cancelled"), "{cancel_at}: {r}");
+            for (i, id) in ids.iter().enumerate() {
+                let exported = h.session.catalog.photo(PhotoId(*id)).unwrap().exported.is_some();
+                assert_eq!(exported, i < cancel_at, "{cancel_at}: photo {i} marked exported only when written: {r}");
+            }
+            for f in files {
+                assert!(Path::new(f["path"].as_str().unwrap()).is_file(), "{cancel_at}: {r}");
+            }
+            let _ = std::fs::remove_dir_all(&out);
+        }
     }
 
     /// Upstream #4737 (issue #4714): a missing original in a headless export is reported per file, and later photos still export.

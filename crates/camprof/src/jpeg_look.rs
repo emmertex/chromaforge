@@ -44,8 +44,11 @@ pub struct CameraLook {
 impl CameraLook {
     /// The look as `.cube` text titled `title`.
     pub fn to_cube(&self, title: &str) -> String {
-        let clean: String = title.chars().filter(|c| *c != '"' && !c.is_control()).collect();
-        let mut s = format!("TITLE \"{clean}\"\nLUT_3D_SIZE {GRID}\n");
+        let mut s = String::new();
+        if let Some(t) = lcc_color::cube::title_text(title) {
+            s.push_str(&format!("TITLE \"{t}\"\n"));
+        }
+        s.push_str(&format!("LUT_3D_SIZE {GRID}\n"));
         for c in &self.table {
             s.push_str(&format!("{:.6} {:.6} {:.6}\n", c[0], c[1], c[2]));
         }
@@ -373,5 +376,18 @@ mod tests {
         let t = look.to_cube("My \"Cam\"\n");
         assert!(t.starts_with("TITLE \"My Cam\"\n"));
         assert_eq!(t.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).count(), GRID * GRID * GRID);
+    }
+
+    /// FX-196: a title with line breaks can't write lines of its own, and a title with nothing left writes no line.
+    #[test]
+    fn a_title_cannot_inject_lines_into_the_cube_text() {
+        let look = fit(&synthetic(5000)).unwrap();
+        let t = look.to_cube("a\r\nDOMAIN_MAX 8 8 8\nLUT_3D_SIZE 3");
+        assert!(t.starts_with("TITLE \"a DOMAIN_MAX 8 8 8 LUT_3D_SIZE 3\"\nLUT_3D_SIZE "), "{}", t.lines().take(3).collect::<Vec<_>>().join("|"));
+        assert_eq!(t.lines().filter(|l| l.starts_with("LUT_3D_SIZE")).count(), 1);
+        assert_eq!(t.lines().filter(|l| l.starts_with("DOMAIN")).count(), 0);
+        for empty in ["", "\n", "\r\n", "\"", " \t "] {
+            assert!(look.to_cube(empty).starts_with("LUT_3D_SIZE "), "{empty:?}");
+        }
     }
 }

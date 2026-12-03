@@ -63,8 +63,9 @@ impl Lut3d {
     /// The LUT as a `.cube` file ([`Self::parse_cube`] reads it back).
     pub fn to_cube(&self) -> String {
         let mut s = String::with_capacity(self.data.len() * 28 + 128);
-        if let Some(t) = self.title.as_deref().filter(|t| !t.trim().is_empty()) {
-            s.push_str(&format!("TITLE \"{}\"\n", t.replace('"', "'")));
+        // a title with a line break would write the rest of itself as lines of the file (FX-196)
+        if let Some(t) = self.title.as_deref().and_then(lcc_color::cube::title_text) {
+            s.push_str(&format!("TITLE \"{t}\"\n"));
         }
         s.push_str(&format!("LUT_3D_SIZE {}\n", self.size));
         if self.domain_min != [0.0; 3] || self.domain_max != [1.0; 3] {
@@ -172,6 +173,32 @@ mod tests {
         let back = Lut3d::parse_cube(&l.to_cube()).unwrap();
         assert_eq!((back.size, back.title.as_deref()), (5, Some("test")));
         assert!(back.data.iter().zip(&l.data).all(|(a, b)| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-5)));
+    }
+
+    /// FX-196: a title with line breaks can't write lines of its own into the file.
+    #[test]
+    fn a_title_with_line_breaks_cannot_inject_lines() {
+        let l = |title: &str| {
+            Lut3d::parse_cube(&cube(|c| c, 2)).map(|mut l| {
+                l.title = Some(title.into());
+                l
+            })
+        };
+        for title in ["a\nDOMAIN_MAX 8 8 8\nLUT_3D_SIZE 3", "a\rDOMAIN_MAX 8 8 8", "a\r\nDOMAIN_MAX 8 8 8", "a\"\nDOMAIN_MAX 8 8 8"] {
+            let text = l(title).unwrap().to_cube();
+            assert!(text.starts_with("TITLE \"a"), "{text:?}");
+            assert_eq!(text.matches("TITLE").count(), 1, "{text:?}");
+            assert_eq!(text.lines().filter(|x| x.starts_with("DOMAIN") || x.starts_with("LUT_3D_SIZE")).count(), 1, "{text:?}");
+            let back = Lut3d::parse_cube(&text).unwrap();
+            assert_eq!((back.size, back.domain_min, back.domain_max), (2, [0.0; 3], [1.0; 3]), "{title:?}");
+            assert_eq!(back.data.len(), 8);
+            assert!(back.title.as_deref().is_some_and(|t| t.starts_with('a') && !t.contains(['\n', '\r'])), "{:?}", back.title);
+        }
+        // a title of nothing but such characters writes no TITLE line
+        for title in ["\n", "\r\n", "\"", " \t\r\n\"", ""] {
+            let text = l(title).unwrap().to_cube();
+            assert!(text.starts_with("LUT_3D_SIZE 2\n"), "{title:?}: {text:?}");
+        }
     }
 
     #[test]

@@ -1,0 +1,2 @@
+### A JPEG export no longer fails on very long metadata
+- A photo whose caption, keywords or alt text are too long for a JPEG (more than about 64 KB) used to stop its export, and with Stop on error the whole batch, with an error that named nothing to change. The JPEG is now written without its largest text fields and the finished export says which ones and how large they were. TIFF, PNG, WebP and JPEG XL keep the whole text.

@@ -1369,9 +1369,10 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
                 open = true;
                 set_tree_open(app, ui, &key, open_id, true);
             }
+            let sel = app.session.source == LibrarySource::Album(a.id);
             let resp =
-                row_sensed(app, ui, &format!("folder:{}", a.id.0), Icon::Folder, &a.name, None, None, false, indent, Sense::click_and_drag(), None);
-            // a folder is no source, so its row folds it too; the triangle is the same click, aimed
+                row_sensed(app, ui, &format!("folder:{}", a.id.0), Icon::Folder, &a.name, None, None, sel, indent, Sense::click_and_drag(), None);
+            // the name shows the photos of the set's collections; only the triangle folds it
             let has_children = all.get(&Some(a.id)).is_some_and(|v| !v.is_empty());
             if resp.drag_started() {
                 app.ui.dragging_album = Some(a.id.0);
@@ -1388,9 +1389,9 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
                 // the triangle sits on the row and takes its clicks: the menu opens from it too
                 folder_menu(app, &tri, a);
             }
-            // one click, one toggle: the triangle's is not the row's as well
+            // the triangle's click is not the row's as well
             if resp.clicked() && !toggled {
-                set_tree_open(app, ui, &key, open_id, !open);
+                let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
             }
             folder_menu(app, &resp, a);
             if draw_open {
@@ -1823,23 +1824,34 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
             });
             crate::widgets::register(ui.ctx(), "button:albumImport", menu.response.rect);
         }
-        if !a.folder
-            && !a.is_smart()
-            && !a.quick
-            && ui
-                .button(crate::i18n::tr("Duplicate Collection"))
-                .on_hover_text(crate::i18n::tr("Another collection with the same photos, to arrange in its own order"))
-                .clicked()
-        {
-            match app.run("album.duplicate", json!({"id": a.id.0})) {
-                Ok(r) => {
-                    if let Some(n) = r.field("id").as_u64() {
-                        let _ = app.run("library.source", json!({"kind": "album", "id": n}));
-                    }
-                }
-                Err(e) => app.toast_error(ui.ctx(), e),
+        if !a.quick {
+            let label = if a.folder {
+                "Duplicate Collection Set"
+            } else if a.is_smart() {
+                "Duplicate Smart Collection"
+            } else {
+                "Duplicate Collection"
+            };
+            let mut b = ui.button(crate::i18n::tr(label));
+            register(ui.ctx(), format!("albumDuplicate:{}", a.id.0), b.rect);
+            if label == "Duplicate Collection" {
+                b = b.on_hover_text(crate::i18n::tr("Another collection with the same photos, to arrange in its own order"));
             }
-            ui.close();
+            if b.clicked() {
+                match app.run("album.duplicate", json!({"id": a.id.0})) {
+                    Ok(r) => {
+                        // a set isn't a source of its own: only a collection is shown
+                        if let Some(n) = r.field("id").as_u64().filter(|_| !a.folder) {
+                            let _ = app.run("library.source", json!({"kind": "album", "id": n}));
+                        }
+                        if let Some(n) = r.field("skipped").as_u64().filter(|n| *n > 0) {
+                            app.toast(ui.ctx(), crate::i18n::tr_format!("Saved creations not copied: {n}", n = n));
+                        }
+                    }
+                    Err(e) => app.toast_error(ui.ctx(), e),
+                }
+                ui.close();
+            }
         }
         if !a.folder && !a.is_smart() {
             let is_target = app.session.target_album == Some(a.id) || (app.session.target_album.is_none() && a.quick);

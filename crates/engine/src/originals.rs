@@ -10,11 +10,24 @@ use std::path::{Path, PathBuf};
 use lcc_catalog::safe_file::same_file;
 use lcc_catalog::{Catalog, Source};
 
+#[cfg(test)]
+thread_local! {
+    /// Guards over a whole catalog made on this thread ([`OriginalGuard::new`]; tests: an export run makes one).
+    pub(crate) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The library's originals and their sidecars, looked up by file name.
+///
+/// Making a guard only lists the originals (a pass over the catalog); the lookup by file name, about fifteen entries
+/// per photo, is made by the first check that needs it. A guard is made on the UI thread and checked on the thread that
+/// writes, and a library of 100,000 photos takes ~360 ms to index and ~13 ms to list (FX-231, FX-232).
 #[derive(Debug, Default)]
 pub struct OriginalGuard {
-    /// lower-case file name → (path on disk, what it is: "the original of IMG_1.CR3", …)
-    by_name: HashMap<String, Vec<(PathBuf, String)>>,
+    /// The originals as protected: (path on disk, the photo's file name).
+    originals: Vec<(PathBuf, String)>,
+    /// lower-case file name → (path on disk, what it is: "the original of IMG_1.CR3", …), made from `originals` by the
+    /// first check.
+    by_name: std::sync::OnceLock<HashMap<String, Vec<(PathBuf, String)>>>,
     /// The entries of `by_name` that are symlinks, by the lower-case name of the file each one
     /// resolves to, found on the first check that needs them from folder listings (one `read_dir`
     /// per folder, no per-file open: a `read_link` per original took minutes on Windows).
@@ -24,6 +37,8 @@ pub struct OriginalGuard {
 impl OriginalGuard {
     /// The originals of every photo in `catalog`.
     pub fn new(catalog: &Catalog) -> Self {
+        #[cfg(test)]
+        MADE.with(|m| m.set(m.get() + 1));
         let mut g = Self::default();
         for p in catalog.photos() {
             if let Source::File { path } = &p.source {
@@ -35,19 +50,40 @@ impl OriginalGuard {
 
     /// Protect `path` (an original named `label`) and its sidecars (`IMG_1.xmp`, `IMG_1.CR3.xmp`).
     pub fn add(&mut self, path: &Path, label: &str) {
-        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
-        self.links = std::sync::OnceLock::new();
-        let mut put = |file: String, p: PathBuf, what: String| self.by_name.entry(file.to_lowercase()).or_default().push((p, what));
-        put(name.clone(), path.to_path_buf(), format!("the original of {label}"));
-        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        put(format!("{stem}.xmp"), path.with_extension("xmp"), format!("the XMP sidecar of {label}"));
-        put(format!("{name}.xmp"), PathBuf::from(format!("{}.xmp", path.to_string_lossy())), format!("the XMP sidecar of {label}"));
-        // every other spelling the reader accepts (`.XMP`, `.Xmp`, a recased photo extension)
-        for c in crate::sidecar::sidecar_candidates(&path.to_string_lossy(), crate::sidecar::SidecarNaming::Stem) {
-            if let Some(file) = c.file_name().map(|n| n.to_string_lossy().to_string()) {
-                put(file, c, format!("the XMP sidecar of {label}"));
-            }
+        if path.file_name().is_none() {
+            return;
         }
+        self.by_name = std::sync::OnceLock::new();
+        self.links = std::sync::OnceLock::new();
+        self.originals.push((path.to_path_buf(), label.to_string()));
+    }
+
+    /// How many originals it protects.
+    #[cfg(test)]
+    pub(crate) fn originals_len(&self) -> usize {
+        self.originals.len()
+    }
+
+    /// The lookup by lower-case file name, made on first use.
+    fn index(&self) -> &HashMap<String, Vec<(PathBuf, String)>> {
+        self.by_name.get_or_init(|| {
+            let mut by_name: HashMap<String, Vec<(PathBuf, String)>> = HashMap::new();
+            for (path, label) in &self.originals {
+                let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+                let mut put = |file: String, p: PathBuf, what: String| by_name.entry(file.to_lowercase()).or_default().push((p, what));
+                put(name.clone(), path.clone(), format!("the original of {label}"));
+                let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                put(format!("{stem}.xmp"), path.with_extension("xmp"), format!("the XMP sidecar of {label}"));
+                put(format!("{name}.xmp"), PathBuf::from(format!("{}.xmp", path.to_string_lossy())), format!("the XMP sidecar of {label}"));
+                // every other spelling the reader accepts (`.XMP`, `.Xmp`, a recased photo extension)
+                for c in crate::sidecar::sidecar_candidates(&path.to_string_lossy(), crate::sidecar::SidecarNaming::Stem) {
+                    if let Some(file) = c.file_name().map(|n| n.to_string_lossy().to_string()) {
+                        put(file, c, format!("the XMP sidecar of {label}"));
+                    }
+                }
+            }
+            by_name
+        })
     }
 
     /// `Err` (a message for the user) when writing `target` would replace a protected file, or
@@ -62,7 +98,7 @@ impl OriginalGuard {
             names.push(n);
         }
         for n in &names {
-            for (p, what) in self.by_name.get(n).into_iter().flatten() {
+            for (p, what) in self.index().get(n).into_iter().flatten() {
                 if same_file(p, target) {
                     return Err(format!(
                         "{} is {what} in the library: The app never writes over an original (choose another folder or file name)",
@@ -95,7 +131,7 @@ impl OriginalGuard {
     /// asked instead; a folder that is gone, and a dangling link, have nothing to replace.
     fn resolve_links(&self) -> HashMap<String, Vec<(PathBuf, String)>> {
         let mut by_folder: HashMap<&Path, Vec<(String, &PathBuf, &String)>> = HashMap::new();
-        for (p, what) in self.by_name.values().flatten() {
+        for (p, what) in self.index().values().flatten() {
             if let Some(name) = p.file_name() {
                 by_folder.entry(folder_of(p)).or_default().push((name.to_string_lossy().to_lowercase(), p, what));
             }
@@ -137,19 +173,35 @@ impl OriginalGuard {
     }
 
     /// A new file with a sidecar's name in that sidecar's folder would be read back as the
-    /// photo's edits. The folders are compared by identity, so `sub/../` or a link counts.
+    /// photo's edits; one at the path of an original that is missing would be read as that photo
+    /// (a render in place of its raw, FX-185). The folders are compared by identity, so `sub/../` or
+    /// a link counts; a folder that isn't there yet (the original's folder went with it) by its path.
     fn check_new(&self, target: &Path) -> Result<(), String> {
-        if !is_xmp(target) {
-            return Ok(());
-        }
         let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Ok(()) };
-        for (p, what) in self.by_name.get(&name).into_iter().flatten() {
-            if same_file(folder_of(p), folder_of(target)) {
+        for (p, what) in self.index().get(&name).into_iter().flatten() {
+            if same_folder(folder_of(p), folder_of(target)) {
                 return Err(format!("{} would become {what} in the library (choose another folder or file name)", target.display()));
             }
         }
         Ok(())
     }
+
+    /// Whether a file written at `target`, where nothing is now, would become a catalogued photo's
+    /// original or sidecar ([`OriginalGuard::check`] refuses it). Exports count such a name as taken,
+    /// so Unique moves past it and Skip skips it, as for an original that is there.
+    pub fn claims(&self, target: &Path) -> bool {
+        std::fs::symlink_metadata(target).is_err() && self.check_new(target).is_err()
+    }
+}
+
+/// Whether folders `a` and `b` are the same: by identity when both are there, by path when one is
+/// missing (a missing original's folder may be created by the write itself).
+fn same_folder(a: &Path, b: &Path) -> bool {
+    if a.exists() && b.exists() {
+        return same_file(a, b);
+    }
+    let norm = |p: &Path| p.components().filter(|c| *c != std::path::Component::CurDir).collect::<PathBuf>();
+    norm(a) == norm(b)
 }
 
 fn is_xmp(path: &Path) -> bool {
@@ -179,14 +231,19 @@ impl crate::Session {
     }
 
     /// `Err` when writing `path` would replace a catalogued photo's original or sidecar, or
-    /// create one of its sidecars. A free path that isn't an `.xmp` (the usual case) is answered
-    /// without building the guard over the whole library.
+    /// create one of its sidecars or a missing original. A free path that isn't an `.xmp` and that
+    /// no photo's original is named (the usual case) is answered without building the guard over
+    /// the whole library.
     pub fn check_write_target(&self, path: &str) -> Result<(), String> {
         let path = Path::new(path);
         if std::fs::symlink_metadata(path).is_err() {
             unresolvable_dot_dot(path)?;
-            if !is_xmp(path) {
-                return Ok(()); // nothing there to replace, and no sidecar to create
+            let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            let an_originals_name = |n: &str| {
+                self.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if Path::new(path).file_name().is_some_and(|f| f.to_string_lossy().to_lowercase() == n)))
+            };
+            if !is_xmp(path) && !name.as_deref().is_some_and(an_originals_name) {
+                return Ok(()); // nothing there to replace, and no sidecar or missing original to create
             }
         }
         self.original_guard().check(path)
@@ -388,6 +445,37 @@ mod tests {
         assert!(g.check(&d.join("sub/../new.jpg")).is_ok(), "a `..` that resolves, to a free name");
         std::fs::remove_dir(d.join("sub")).unwrap();
         assert!(!d.join("missing").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Making a guard only lists the originals; the lookup by file name (about fifteen entries per photo) is made by
+    /// the first check, wherever that runs (FX-231, FX-232): the UI thread made it, 360 ms for 100,000 photos, for
+    /// every Export preview and batch.
+    #[test]
+    fn the_lookup_of_originals_is_made_by_the_first_check_not_by_the_guard() {
+        let d = std::env::temp_dir().join(format!("lc-originals-lazy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("IMG_1.jpg"), d.join("IMG_2.jpg"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let mut c = Catalog::default();
+        let p = Photo::new(PhotoId(1), Source::File { path: a.to_string_lossy().to_string() }, "IMG_1.jpg", "JPEG", 10, 10, "2026-01-01");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let mut g = OriginalGuard::new(&c);
+        assert_eq!(g.originals_len(), 1);
+        assert!(g.by_name.get().is_none(), "nothing indexed by making the guard");
+        assert!(g.check(&a).is_err());
+        assert!(g.by_name.get().is_some(), "the first check indexed it");
+        assert!(g.check(&b).is_ok(), "a file that is not an original");
+        // an original added later is protected too: the index is made again
+        g.add(&b, "IMG_2.jpg");
+        assert!(g.by_name.get().is_none());
+        assert!(g.check(&b).unwrap_err().contains("original of IMG_2.jpg"));
+        assert!(g.check(&a).is_err(), "and the first one still");
+        // a path with no file name is not an original
+        g.add(Path::new("/"), "root");
+        assert_eq!(g.originals_len(), 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

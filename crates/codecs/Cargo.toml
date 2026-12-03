@@ -13,6 +13,8 @@ lcc-brand = { workspace = true }
 lcc-geom = { workspace = true }
 lcc-color = { workspace = true }
 lcc-raster = { workspace = true }
+# the Exif block of a TIFF export is read back into the file's own IFDs (FX-188)
+lcc-tiff = { workspace = true }
 lcc-heif = { workspace = true, optional = true }
 serde = { workspace = true }
 bytemuck = { workspace = true }
@@ -22,7 +24,6 @@ image = { workspace = true, features = ["gif", "bmp"] }
 zune-jpeg = { workspace = true }
 zune-core = { workspace = true }
 jpeg-decoder = { workspace = true }
-jpeg-encoder = { workspace = true }
 png = { workspace = true }
 tiff = { workspace = true }
 image-webp = { workspace = true }
@@ -66,6 +67,8 @@ avif = ["dep:ravif", "dep:rav1e", "dep:avif-serialize"]
 lcc-fuzzkit = { workspace = true }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lcc-testkit = { workspace = true }
+# tests and the benchmark example compare the parallel JPEG encoder with it, and make files it alone writes (CMYK)
+jpeg-encoder = { workspace = true }
 # JPEG XL tests read encoded samples without our colour conversion
 jxl-oxide = { workspace = true }
 proptest = { workspace = true }

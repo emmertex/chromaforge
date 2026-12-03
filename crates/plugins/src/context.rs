@@ -26,8 +26,9 @@
 //! | `program.start`       | the program in `programs`   | [`HostApi::start_program`] (native only; not in a job) |
 //! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled` | a job only | [`JobReporter`] |
 //!
-//! In a job, writes to the catalog (`metadata.setStandard`, `library.add`) are refused, and once
-//! the job is cancelled every call but `job.cancelled` fails with "cancelled".
+//! In a job, `library.remove`, `develop.setCrop` and `photo.virtualCopy` are refused (its host holds
+//! `metadata.setStandard` and `library.add` until the job ends), and once the job is cancelled
+//! every call but `job.cancelled` fails with "cancelled".
 
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
@@ -482,7 +483,7 @@ impl CallContext<'_> {
             if job.cancelled() {
                 return Err("cancelled".into());
             }
-            if matches!(method, "metadata.setStandard" | "library.add" | "library.remove" | "develop.setCrop" | "photo.virtualCopy") {
+            if matches!(method, "library.remove" | "develop.setCrop" | "photo.virtualCopy") {
                 return Err(format!("{method}: writes to the catalog aren't available in a job yet"));
             }
             if method == "program.start" {

@@ -68,7 +68,7 @@ pub(crate) fn write_png(path: &Path, seed: u8) {
 }
 
 pub(crate) fn synthetic_psd_with_metadata(metadata: &lcc_meta::Metadata) -> Vec<u8> {
-    let exif = lcc_meta::write_exif(metadata);
+    let exif = lcc_meta::write_exif(metadata).unwrap();
     let xmp = lcc_meta::write_xmp(metadata, None);
     let pixels = [40, 80, 120];
     let image = lcc_codecs::EncodeImage::new(1, 1, 3, lcc_codecs::Samples::U8(&pixels));
@@ -77,7 +77,7 @@ pub(crate) fn synthetic_psd_with_metadata(metadata: &lcc_meta::Metadata) -> Vec<
 }
 
 pub(crate) fn synthetic_psb_with_metadata(metadata: &lcc_meta::Metadata) -> Vec<u8> {
-    let exif = lcc_meta::write_exif(metadata);
+    let exif = lcc_meta::write_exif(metadata).unwrap();
     let xmp = lcc_meta::write_xmp(metadata, None);
     let pixels = [1024u16, 2048, 3072];
     let image = lcc_codecs::EncodeImage::new(1, 1, 3, lcc_codecs::Samples::U16(&pixels));
@@ -606,7 +606,7 @@ const STORED_FRAME_REGIONS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
 /// A JPEG of 32 × 24 pixels stored sideways (Exif orientation 6, shown 24 × 32), with `packet` embedded when given.
 fn write_turned_jpeg(path: &Path, packet: Option<&str>) {
     let img = lcc_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
-    let exif = lcc_meta::write_exif(&lcc_meta::Metadata { orientation: Some(lcc_meta::Orientation::Rotate90), ..Default::default() });
+    let exif = lcc_meta::write_exif(&lcc_meta::Metadata { orientation: Some(lcc_meta::Orientation::Rotate90), ..Default::default() }).unwrap();
     let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), xmp: packet, ..Default::default() };
     let bytes = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(path, bytes).unwrap();
@@ -1232,7 +1232,7 @@ fn all_metadata_lists_exif_and_xmp() {
     let dir = temp_dir("allmeta");
     let path = dir.join("tagged.jpg");
     let img = lcc_raster::Rgba8 { width: 16, height: 8, data: vec![[90, 120, 200, 255]; 128] };
-    let exif = lcc_meta::write_exif(&lcc_meta::Metadata { make: Some("Maker".into()), iso: Some(800), ..Default::default() });
+    let exif = lcc_meta::write_exif(&lcc_meta::Metadata { make: Some("Maker".into()), iso: Some(800), ..Default::default() }).unwrap();
     let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
     let jpg = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(&path, jpg).unwrap();
@@ -1555,7 +1555,7 @@ fn external_edit_copy_as_psd_round_trips() {
     let src = dir.join("pier.png");
     let capture = lcc_meta::DateTime::parse_iso("2023-05-14T14:40:39").unwrap();
     let source_meta = lcc_meta::Metadata { capture_time: Some(capture), title: Some("Dated original".into()), ..Default::default() };
-    let exif = lcc_meta::write_exif(&source_meta);
+    let exif = lcc_meta::write_exif(&source_meta).unwrap();
     let xmp = lcc_meta::write_xmp(&source_meta, None);
     let rgba = lcc_raster::Rgba8::from_fn(40, 24, |x, y| [(x * 6) as u8, (y * 9) as u8, 40, 255]);
     let png = lcc_codecs::encode_png(
@@ -1701,7 +1701,7 @@ fn gps_typed_in_is_saved_to_xmp() {
 fn write_png_at(path: &Path, lat: f64, lon: f64) {
     let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[90, 120, 150, 255]; 64] };
     let gps = lcc_meta::Metadata { gps: Some(lcc_meta::Gps { latitude: lat, longitude: lon, altitude: None }), ..Default::default() };
-    let exif = lcc_meta::write_exif(&gps);
+    let exif = lcc_meta::write_exif(&gps).unwrap();
     let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
     std::fs::write(path, lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &meta).unwrap()).unwrap();
 }
@@ -1955,7 +1955,8 @@ fn write_jpeg(path: &Path, capture: Option<&str>) {
     let (w, h) = (32usize, 24usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 7) as u8, (i / w * 9) as u8, 90, 255]).collect();
     let img = lcc_raster::Rgba8 { width: w, height: h, data };
-    let exif = capture.map(|c| lcc_meta::write_exif(&lcc_meta::Metadata { capture_time: lcc_meta::DateTime::parse_iso(c), ..Default::default() }));
+    let exif =
+        capture.map(|c| lcc_meta::write_exif(&lcc_meta::Metadata { capture_time: lcc_meta::DateTime::parse_iso(c), ..Default::default() }).unwrap());
     let meta = lcc_codecs::EncodeMeta { exif: exif.as_deref(), ..Default::default() };
     let bytes = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(path, bytes).unwrap();
@@ -2767,10 +2768,10 @@ fn a_save_replaces_the_plugin_fields_in_an_existing_sidecar() {
     let meta = lcc_meta::Metadata::default();
     let old = lcc_meta::write_xmp_filters(&meta, &[], &[("plug", "k", "old-value")], &[], &[]);
     let new = lcc_meta::write_xmp_filters(&meta, &[], &[("plug", "k", "new-value")], &[], &[]);
-    let merged = crate::sidecar::merge_packet(&old, &new).unwrap();
+    let merged = crate::sidecar::SavePacket::plain(&new).merge_into(&old).unwrap();
     assert!(merged.contains("new-value") && !merged.contains("old-value"), "{merged}");
     // and a field the app no longer has is removed
     let none = lcc_meta::write_xmp_filters(&meta, &[], &[], &[], &[]);
-    let cleared = crate::sidecar::merge_packet(&old, &none).unwrap();
+    let cleared = crate::sidecar::SavePacket::plain(&none).merge_into(&old).unwrap();
     assert!(!cleared.contains("old-value"), "{cleared}");
 }

@@ -1,6 +1,6 @@
 # CI and landing changes
 
-> **Last updated:** 2026-11-29 · **Change:** major (`main`, `staging` and `release` are permanent: rulesets name them, fixes go to `main` and come back to `staging` through a `sync/` branch, a PR to `release` must carry `main`'s tree); major (PRs to `staging` run the fast gate only, no tests; the full suite gates the batch PR `staging` → `main`; Brand on batch PRs only; Windows ARM64 weekly + dispatch; Immich and Print nightly only); patch (the nightly Report job also runs on dispatches on `main`, so a green dispatch closes the failure issue); minor (2026-11-24: `cargo xtask bench` runs the probes and gates on budgets); patch (dependency updates: the hand-held `windows` 0.62.2 lockfile pin); minor (PRs run the tests of the changed crates and their dependents; the nightly full run covers macOS and Windows, files an issue when red, and a red nightly blocks `release.yml`); minor (nightly `Fuzz` runs all targets in parallel in one job); minor (nightly `Fuzz` workflow: every pure-Rust fuzz target for 30 minutes, crash inputs as artifacts); minor (nightly workflow: corpus + fonts full run with a skip gate, GPU equivalence on lavapipe and WARP); minor (timing probes and benchmarks run with `CHROMAFORGE_PROBES=1` and otherwise record a `probe` skip); minor (generated demo photos are kept on disk across test processes); minor (the fast gate checks that the fork catalogs are sorted); minor (the full run also checks the x86_64 Android target); major (no repeated runs: a push to main skips a tree its PR run tested, no CI on pushes to `release`, Brand only on PRs and built in the runner cache, Windows ARM64 only when packaging inputs change, sccache, one cargo run per target for the fast gate's wasm/Android checks); minor (release jobs upload straight to the draft release, not via Actions artifacts); major (every workflow on self-hosted runners, containers on gpu0, fork PRs approved after review); minor (test retries, flaky reports and the test quarantine for the full run); major (fast PR gate; full test runs only before a release); major (created: PR-only main, self-hosted runner, local status)
+> **Last updated:** 2026-11-29 · **Change:** minor (`CHROMAFORGE_SKIP_LAN_TESTS` skips every test that starts the device-sync service, through `lcc_testkit::lan_tests`); major (`main`, `staging` and `release` are permanent: rulesets name them, fixes go to `main` and come back to `staging` through a `sync/` branch, a PR to `release` must carry `main`'s tree); major (PRs to `staging` run the fast gate only, no tests; the full suite gates the batch PR `staging` → `main`; Brand on batch PRs only; Windows ARM64 weekly + dispatch; Immich and Print nightly only); patch (the nightly Report job also runs on dispatches on `main`, so a green dispatch closes the failure issue); minor (2026-11-24: `cargo xtask bench` runs the probes and gates on budgets); patch (dependency updates: the hand-held `windows` 0.62.2 lockfile pin); minor (PRs run the tests of the changed crates and their dependents; the nightly full run covers macOS and Windows, files an issue when red, and a red nightly blocks `release.yml`); minor (nightly `Fuzz` runs all targets in parallel in one job); minor (nightly `Fuzz` workflow: every pure-Rust fuzz target for 30 minutes, crash inputs as artifacts); minor (nightly workflow: corpus + fonts full run with a skip gate, GPU equivalence on lavapipe and WARP); minor (timing probes and benchmarks run with `CHROMAFORGE_PROBES=1` and otherwise record a `probe` skip); minor (generated demo photos are kept on disk across test processes); minor (the fast gate checks that the fork catalogs are sorted); minor (the full run also checks the x86_64 Android target); major (no repeated runs: a push to main skips a tree its PR run tested, no CI on pushes to `release`, Brand only on PRs and built in the runner cache, Windows ARM64 only when packaging inputs change, sccache, one cargo run per target for the fast gate's wasm/Android checks); minor (release jobs upload straight to the draft release, not via Actions artifacts); major (every workflow on self-hosted runners, containers on gpu0, fork PRs approved after review); minor (test retries, flaky reports and the test quarantine for the full run); major (fast PR gate; full test runs only before a release); major (created: PR-only main, self-hosted runner, local status)
 
 ## How changes land: `staging`, then batched into `main`
 
@@ -286,7 +286,7 @@ that run is not `success`, a push to `release` fails before any draft is made; a
 such nightly at all it warns and continues. To release after a red nightly: fix it on `main`, dispatch Nightly (or
 wait for the next one) and push to `release` once it is green.
 
-**Skip gate.** `cargo xtask skips check` reads the skips of `target/ci/report.json` (each `lcc_testkit::skip!`, per
+**Skip gate.** `cargo xtask skips check` reads the skips of `target/ci/report.json` (each `lcc_testkit::skip!`, and `lcc_testkit::lan_tests`, per
 need: `gpu`, `corpus`, `fonts`, `model`, …) and fails when a need has more than [`ci/skip-allowlist.toml`](../ci/skip-allowlist.toml)
 allows; a need it doesn't list allows none, and a report whose test step didn't run is an error, not a pass. The gate
 runs after a red `cargo xtask ci` too. The committed caps start as upper bounds (the `skip!` sites in the tree; `fonts`
@@ -330,10 +330,17 @@ after a deliberate change to a model's outputs, regenerate with `CHROMAFORGE_MOD
 ## Checked in person, not on CI
 
 - **macOS LAN pairing check** (peer sync): finding and pairing devices over the LAN times out on the macOS CI runner,
-  so the five tests that need it (`crates/peer` service pairing and refusal; engine `peers` pairing, exchange and
-  chain) skip on macOS when `CI` is set. They still run on Linux and Windows CI and locally on a Mac. Before calling
-  peer sync done on macOS, pair two real Macs (and a Mac with another OS) on one network, exchange edits, and remove
-  this skip once the runner's discovery problem is understood.
+  so the two tests that need discovery (`crates/peer` `two_devices_find_each_other_and_pair`; engine
+  `a_shared_collection_brings_photos_files_and_edits_both_ways`) skip on macOS when `CI` is set. They still run on
+  Linux and Windows CI and locally on a Mac. Before calling peer sync done on macOS, pair two real Macs (and a Mac
+  with another OS) on one network, exchange edits, and remove this skip once the runner's discovery problem is
+  understood.
+- **LAN tests on a developer's Mac** (`CHROMAFORGE_SKIP_LAN_TESTS`): every test in `lcc-peer` and `lcc-engine` that
+  starts the device-sync service binds a TCP listener on all interfaces and joins the mDNS group, so macOS asks
+  "accept incoming network connections?" for each rebuilt test binary (`lcc_peer-<hash>`, `lcc_engine-<hash>`) and
+  the run waits for the answer. Set the variable to anything but empty or `0` and they skip with a `system` skip
+  that names it (`lcc_testkit::lan_tests`, first in each such test; a source-scan test in each crate fails for a
+  test that starts the service without it). CI doesn't set it.
 
 ## Retries, flaky tests and the quarantine
 
@@ -380,7 +387,7 @@ status is only as trustworthy as the run behind it: post it only from a real, co
 
 ## Skips and opt-in probes
 
-A test that can't run here calls `lcc_testkit::skip!(Need, "why")`; `cargo xtask ci` collects the skips in
+A test that can't run here calls `lcc_testkit::skip!(Need, "why")` (the LAN tests call `lcc_testkit::lan_tests`, which records a `system` skip); `cargo xtask ci` collects the skips in
 `target/ci/report.json` and `summary.md`. Timing probes and benchmarks are not `#[ignore]`d: they start with
 `if !lcc_testkit::probe("what") { return; }`, which records a `probe` skip unless `CHROMAFORGE_PROBES=1` is set. Run them
 in release, for example `CHROMAFORGE_PROBES=1 cargo test --release -p lcc-pipeline --lib bench_ -- --nocapture`.

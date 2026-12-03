@@ -1,7 +1,9 @@
 //! Background export: the Export dialog, File → Export with Preset and Export with Previous hand
 //! their batch to a worker thread so the window stays responsive. Photos are prepared on the UI
-//! thread ([`lcc_engine::export::prepare_export`]: cheap, needs the session) and rendered,
-//! encoded and written on the worker (several side by side: [`run_batch_cancellable`]); its row in the
+//! thread ([`lcc_engine::export::prepare_export`]: cheap, ~17 µs per JPEG photo, but it needs the session;
+//! the lookup of the library's originals they are checked against is made by the worker's first check, not
+//! there, FX-232) and rendered, encoded and written on the worker (several side by side:
+//! [`run_batch_cancellable`]); its row in the
 //! activity stack shows the count, the file in progress and ✕ (issue #345).
 //!
 //! Needs [`crate::Services::write_shared`] (a thread-safe writer); without it (web) the batch runs
@@ -131,6 +133,8 @@ fn start_next(app: &mut LccApp, ctx: &egui::Context) {
         let guard = Arc::new(app.session.original_guard());
         for item in &mut items {
             item.use_guard(guard.clone());
+            // and its privacy choices as the library has them now (FX-243)
+            item.refresh_privacy(&app.session);
         }
         match start_now(app, items, opts, to, after, then) {
             Ok(_) => {

@@ -424,6 +424,12 @@ impl Activity {
         lock(&self.inner.tasks).iter().find(|e| e.parent.is_none() && (e.batch || KINDS.contains(&e.kind))).map(|e| e.kind)
     }
 
+    /// Whether a task of `kind` that is not a photo's row under a batch is in flight (one being stopped counts: it
+    /// holds its files until it ends).
+    pub fn is_running(&self, kind: &str) -> bool {
+        lock(&self.inner.tasks).iter().any(|e| e.parent.is_none() && e.kind == kind)
+    }
+
     /// Register a task; it is listed until the returned guard is dropped. `label` is English (the frontend
     /// translates it).
     pub fn start(&self, kind: &'static str, label: &str, cancel: Cancel) -> TaskGuard {
@@ -512,11 +518,26 @@ impl Activity {
         lock(&self.inner.finished).iter().cloned().collect()
     }
 
+    /// Tasks that were asked to stop and still hold their row: what Quit Anyway waits for.
+    pub fn stopping(&self) -> Vec<TaskInfo> {
+        lock(&self.inner.tasks).iter().filter(|e| e.is_cancellable() && e.is_cancelled()).map(|e| e.info()).collect()
+    }
+
     /// Tasks that quitting would cut short: cancellable ones not already stopping.
     pub fn running_cancellable(&self) -> Vec<TaskInfo> {
         lock(&self.inner.tasks).iter().filter(|e| e.is_cancellable() && !e.is_cancelled()).map(|e| e.info()).collect()
     }
 }
+
+/// How long Quit Anyway waits for the tasks it asked to stop, before the process ends anyway.
+pub const QUIT_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a plug-in gets to wind down once quitting tells it to: shorter than [`QUIT_DRAIN`], so a plug-in that
+/// stalls can't hold the app past its own limit.
+pub const PLUGIN_QUIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long the drain may take before the quit prompt swaps its buttons for a spinner.
+pub const QUIT_SPINNER_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A task's place in the list, held by whoever owns the job; dropping it removes the row.
 pub struct TaskGuard {
@@ -771,6 +792,23 @@ mod tests {
         }));
         assert!(r.is_err());
         assert!(a.list().is_empty());
+    }
+
+    #[test]
+    fn the_plug_in_window_is_shorter_than_the_app_timer() {
+        assert!(PLUGIN_QUIT_WINDOW < QUIT_DRAIN, "a stalled plug-in must not hold the app past its own limit");
+        assert!(QUIT_SPINNER_AFTER < PLUGIN_QUIT_WINDOW);
+    }
+
+    #[test]
+    fn stopping_lists_cancelled_tasks_until_they_end() {
+        let a = Activity::default();
+        let g = a.start("export", "Exporting", Cancel::Yes);
+        assert!(a.stopping().is_empty(), "nothing was asked to stop");
+        assert_eq!(a.cancel_all(), 1);
+        assert_eq!(a.stopping().len(), 1);
+        drop(g);
+        assert!(a.stopping().is_empty(), "the row goes when the task ends");
     }
 
     #[test]

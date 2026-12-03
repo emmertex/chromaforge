@@ -1,6 +1,5 @@
 //! Filtering, search and sorting.
 
-use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
 use crate::{AlbumId, Catalog, ColorLabel, Flag, MediaKind, Photo, PhotoId};
@@ -651,6 +650,21 @@ pub(crate) struct Prepared {
     only: Option<std::collections::HashSet<PhotoId>>,
     /// A pass over many photos: the catalog's kept search text is made when missing.
     whole: bool,
+    /// [`Filter::capture_month_day`] as numbers (month, day); `None` without it.
+    month_day: Option<(u32, u32)>,
+}
+
+impl Prepared {
+    /// What every filter has, whatever the pass: the library folder and the calendar day asked for.
+    fn base(filter: &Filter) -> Self {
+        Prepared { root: filter.library_root(), only: None, whole: false, month_day: filter.capture_month_day.as_deref().and_then(month_day_of) }
+    }
+}
+
+/// `MM-DD` as (month, day) when it is well-formed (the callers that take it from a command check it first).
+fn month_day_of(day: &str) -> Option<(u32, u32)> {
+    let (m, d) = day.split_once('-')?;
+    Some((m.parse().ok()?, d.parse().ok()?))
 }
 
 /// A photo's place in the shuffle for `seed`.
@@ -1042,6 +1056,12 @@ impl Filter {
             (None, Some(b)) => v.push(format!("captured until {b}")),
             _ => {}
         }
+        if let Some(day) = &self.capture_month_day {
+            v.push(match self.capture_before_year {
+                Some(year) => format!("captured on {day} before {year}"),
+                None => format!("captured on {day}"),
+            });
+        }
         for f in self.facets.iter().filter(|f| !f.is_empty()) {
             let mut any: Vec<&str> = f.values.iter().map(String::as_str).collect();
             if f.none {
@@ -1101,13 +1121,13 @@ impl Filter {
 
     /// [`Filter::prepare`] for testing one photo (the `only` ids are looked through, not hashed).
     pub(crate) fn prepare_one(&self) -> Prepared {
-        Prepared { root: self.library_root(), only: None, whole: false }
+        Prepared::base(self)
     }
 
     /// What [`Filter::matches_in`] needs worked out once for a pass over many photos rather than
     /// once per photo: the library folder's identity and the `only` ids as a set.
     pub(crate) fn prepare(&self) -> Prepared {
-        Prepared { root: self.library_root(), only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()), whole: true }
+        Prepared { only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()), whole: true, ..Prepared::base(self) }
     }
 
     /// [`Filter::library_folder`] as a folder identity ([`folder_key`]); `None` without a choice.
@@ -1233,15 +1253,26 @@ impl Filter {
         {
             return false;
         }
-        if let Some(day) = self.capture_month_day.as_deref() {
-            let Some(captured) = p.captured.as_deref().filter(|c| c.get(..10).is_some()) else { return false };
-            // Parse the stored prefix directly: capture_start deliberately turns a year/month-only
-            // timestamp into the first day of its period, but that is not a known capture day.
-            // Malformed and non-ASCII metadata simply won't match.
-            let Some(date) = captured.get(..10).and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) else {
+        // Read from the stored prefix directly: capture_start deliberately turns a year/month-only
+        // timestamp into the first day of its period, but that is not a known capture day. A
+        // strict `YYYY-MM-DD` of ASCII digits (so nothing is allocated per photo, and chrono's
+        // lenient `%Y-%m-%d`, which also reads `+2025-1-3`, lets no oddity through); malformed and
+        // non-ASCII metadata simply won't match.
+        if let Some((want_month, want_day)) = prepared.month_day {
+            let Some(c) = p.captured.as_deref().and_then(|c| c.get(..10)) else { return false };
+            let b = c.as_bytes();
+            let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+            if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') || !(digits(0..4) && digits(5..7) && digits(8..10)) {
                 return false;
-            };
-            if date.format("%m-%d").to_string() != day || self.capture_before_year.is_some_and(|year| date.year() >= year) {
+            }
+            let num = |r: std::ops::Range<usize>| c.get(r).and_then(|d| d.parse::<i32>().ok()).unwrap_or(i32::MAX);
+            let (year, month, day) = (num(0..4), num(5..7), num(8..10));
+            let Ok(month) = u32::try_from(month) else { return false };
+            let Ok(day) = u32::try_from(day) else { return false };
+            if (month, day) != (want_month, want_day)
+                || chrono::NaiveDate::from_ymd_opt(year, month, day).is_none()
+                || self.capture_before_year.is_some_and(|before| year >= before)
+            {
                 return false;
             }
         }

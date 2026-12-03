@@ -47,17 +47,33 @@ mod psd;
 mod sniff;
 pub mod space;
 mod tiff_codec;
+mod tiff_exif;
 pub mod video;
 mod webp;
 
 pub use avif_gainmap::encode_avif_gain_map;
 pub use encode::{
-    ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, Samples, TiffCompression, WEBP_LOSSY,
-    WEBP_MAX_SIDE, encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq, encode_psd, encode_tiff,
-    encode_tiff_associated, encode_webp_lossless, encode_webp_lossy, hlg_signal,
+    ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, Samples, TiffCompression,
+    WEBP_LOSSLESS_MAX_SIDE, WEBP_LOSSY, WEBP_MAX_SIDE, encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq,
+    encode_psd, encode_tiff, encode_tiff_associated, encode_webp_lossless, encode_webp_lossy, hlg_signal, webp_max_side,
 };
 pub use exr_encode::{ACESCG, ExrOptions, encode_exr};
+#[cfg(feature = "jxl")]
+pub use jxl::{SourceColourFacts as JxlSourceColour, source_colour as jxl_source_colour};
+/// What a JPEG XL file's headers say about its source colour (always `None` in a build without JPEG XL).
+#[cfg(not(feature = "jxl"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JxlSourceColour {
+    pub bits: u8,
+    pub gray: bool,
+    pub icc: Option<Vec<u8>>,
+}
+#[cfg(not(feature = "jxl"))]
+pub fn jxl_source_colour(_: &[u8]) -> Option<JxlSourceColour> {
+    None
+}
 pub use jxl_encode::{JxlColour, JxlEffort, JxlOptions, encode_jxl, encode_jxl_gain_map};
+pub use png_codec::icc_profile as png_icc_profile;
 pub use sniff::{Format, sniff};
 pub use space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};
 
