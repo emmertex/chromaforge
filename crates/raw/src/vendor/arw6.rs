@@ -620,11 +620,15 @@ mod tests {
         assert_eq!(cap % 32, 0, "a 16-sample-wide tile of an even height");
         // bytes the plausibility rule needs for `cap` samples, plus one: it must not be what refuses these
         let data = (cap - FREE_TILE_SAMPLES) / MAX_SAMPLES_PER_TILE_BYTE + 1;
+        // which check refuses the sample over the cap depends on which cap is in force: ARW6's own, the image check after
+        // the tile table (64-bit: 200 M < 2^30), or, where `MAX_SAMPLES` is the lower cap (32-bit: 2^27), the tile table's
+        // own bound on one tile, which it meets first
+        let refusal = if MAX_ARW6_SAMPLES < crate::MAX_SAMPLES { "ARW6 image too large" } else { "ARW6 tile too large" };
         for (samples, over) in [(cap - 32, false), (cap, false), (cap + 32, true)] {
             let (w, h) = (16usize, samples / 16);
             let strip = table_only_strip(w as u32, h as u32, data);
             let e = decode(&strip, w, h, crate::Mode::Header).unwrap_err();
-            assert_eq!(matches!(&e, RawError::Limit("ARW6 image too large")), over, "{samples} samples: {e:?}");
+            assert_eq!(matches!(&e, RawError::Limit(m) if *m == refusal), over, "{samples} samples: {e:?}");
             assert!(!matches!(&e, RawError::Corrupt(m) if m.contains("too short for its size")), "{samples} samples: {e:?}");
         }
     }
