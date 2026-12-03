@@ -405,6 +405,56 @@ fn a_deep_window_grows_for_a_spots_source_as_an_8_bit_one_does() {
     }
 }
 
+// Given a 16-bit or HDR window, Smooth Skin, the Tone Equalizer and Lens Blur (a mask's) read beyond it as they do at 8
+// bits: the rendered window is grown by each one's reach at every depth (the deep path cuts it back as well), where it was
+// grown at 8 bits only. The reach of each is checked to be what grows it, so a fixture that stopped growing anything
+// would not pass for the right reason.
+#[test]
+fn a_deep_window_grows_for_skin_the_tone_equalizer_and_lens_blur_as_an_8_bit_one_does() {
+    use crate::{OutputDepth, plan};
+    use lcc_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, SkinSmoothing};
+    let win = PixelWindow { x: 380, y: 240, w: 200, h: 160 };
+    let ppl = crate::geometry::Frame::new(480, 320, &DevelopSettings::default(), true).px_per_long(W);
+    let mut tone = DevelopSettings::default();
+    tone.tone_eq.ev3 = 1.0;
+    let skin = crate::tests_skin::settings(SkinSmoothing { amount: 50.0, ..Default::default() }, 0.1, |_, _| true);
+    let blur = DevelopSettings {
+        masks: vec![Mask {
+            id: 1,
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Radial { center: lcc_geom::Point::new(0.5, 0.5), rx: 0.3, ry: 0.3, angle: 0.0, feather: 20.0, invert: false },
+            }],
+            adjust: LocalAdjustments { lens_blur: 60.0, ..Default::default() },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cases: [(&str, DevelopSettings, f64); 3] = [
+        ("tone equalizer", tone.clone(), crate::tone_eq::reach(&tone, ppl)),
+        ("smooth skin", skin.clone(), crate::skin::reach(&skin, ppl)),
+        ("lens blur", blur.clone(), crate::lens_blur::reach(&blur, ppl)),
+    ];
+    let src = scene();
+    let at = |s: &DevelopSettings, depth: OutputDepth| {
+        let p = plan(&src, &SourceInfo::default(), s, &RenderRequest { depth, window: Some(win), ..RenderRequest::fit(W, H) });
+        (p.w, p.h)
+    };
+    for (name, s, reach) in cases {
+        assert!(reach >= 4.0, "{name}: the fixture reads {reach} px around a pixel");
+        let narrow = at(&DevelopSettings::default(), OutputDepth::U8);
+        assert_eq!(narrow, (win.w, win.h), "a window with no such effect is not grown");
+        let grown = at(&s, OutputDepth::U8);
+        assert!(grown.0 > win.w && grown.1 > win.h, "{name}: the 8-bit window is grown ({grown:?})");
+        for depth in [OutputDepth::U16, OutputDepth::F32Hdr] {
+            assert_eq!(at(&s, depth), grown, "{name}: the {depth:?} window is grown as the 8-bit one is");
+        }
+    }
+}
+
 // Given a spot just outside the window whose feathered edge reaches in, the window shows it
 #[test]
 fn a_spot_overlapping_the_window_edge_matches_the_whole_render() {
