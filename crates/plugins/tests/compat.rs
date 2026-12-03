@@ -481,3 +481,230 @@ fn the_import_hook_and_library_remove_features_are_known() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_fs_files_feature_is_known() {
+    let dir = folder("fs-files");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.files", "1.0.0", &["fsFiles"], false), None, false).unwrap();
+    assert!(m.get("t.files").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("fs-files-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.files", "1.0.0", &["fsFiles"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["fsFiles".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_folder_settings_and_secrets_features_are_known() {
+    let dir = folder("settings-kinds");
+    let mut m = Manager::open(&dir).unwrap();
+    for feature in ["folderSettings", "secrets"] {
+        m.install_bytes(&plugin(&format!("t.{feature}"), "1.0.0", &[feature], false), None, false).unwrap();
+        assert!(m.get(&format!("t.{feature}")).is_some());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("settings-kinds-missing");
+    let mut m = Manager::open_with_features(&dir, &["fsFiles"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.kinds", "1.0.0", &["folderSettings", "secrets"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["folderSettings".into(), "secrets".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_publish_batch_feature_is_known() {
+    let dir = folder("publish-batch");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.batch", "1.0.0", &["publishBatch"], false), None, false).unwrap();
+    assert!(m.get("t.batch").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("publish-batch-missing");
+    let mut m = Manager::open_with_features(&dir, &["publishServices"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.batch", "1.0.0", &["publishBatch"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["publishBatch".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A grant written by an older version (no `secrets`) reads as before; the new group round-trips.
+#[test]
+fn the_secrets_group_round_trips() {
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": [], "fs": []})).unwrap();
+    assert!(!old.secrets);
+    let new = Permissions { secrets: true, ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["secrets"], true);
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("secrets"), Some(lcc_plugins::Group::Secrets));
+}
+
+#[test]
+fn the_import_files_and_library_import_features_are_known() {
+    let dir = folder("import-files");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.importfiles", "1.0.0", &["importFiles", "libraryImport"], false), None, false).unwrap();
+    assert!(m.get("t.importfiles").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("import-files-missing");
+    let mut m = Manager::open_with_features(&dir, &["beforeImport", "afterImport"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.importfiles", "1.0.0", &["importFiles", "libraryImport"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["importFiles".into(), "libraryImport".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A grant written by an older version (no `libraryImport`) reads as before; the new group
+/// round-trips.
+#[test]
+fn the_library_import_group_round_trips() {
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": [], "fs": []})).unwrap();
+    assert!(!old.library_import);
+    let new = Permissions { library_import: true, ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["libraryImport"], true);
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("libraryImport"), Some(lcc_plugins::Group::LibraryImport));
+}
+
+#[test]
+fn the_job_spawn_program_run_and_convert_features_are_known() {
+    let dir = folder("spawn-run-convert");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.spawn", "1.0.0", &["jobSpawn", "programRun", "convert"], false), None, false).unwrap();
+    assert!(m.get("t.spawn").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("spawn-run-convert-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs", "programs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.spawn", "1.0.0", &["jobSpawn", "programRun", "convert"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["jobSpawn".into(), "programRun".into(), "convert".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `httpFiles` is known; a version without it refuses a plug-in that requires it. A grant written
+/// before trusted certificates existed reads as before, and one with them round-trips (the field is
+/// left out when empty, so older versions read new grants too).
+#[test]
+fn the_http_files_feature_is_known_and_certificate_grants_round_trip() {
+    let dir = folder("http-files");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.http", "1.0.0", &["httpFiles"], false), None, false).unwrap();
+    assert!(m.get("t.http").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder("http-files-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.http", "1.0.0", &["httpFiles"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["httpFiles".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": ["nas.local"], "fs": []})).unwrap();
+    assert!(old.certificates.is_empty());
+    assert!(serde_json::to_value(&old).unwrap().get("certificates").is_none());
+    let fp = "AB:".repeat(31) + "AB";
+    let new = Permissions { network: vec!["nas.local".into()], certificates: vec![format!("nas.local {fp}")], ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["certificates"][0], format!("nas.local {fp}"));
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("certificate"), Some(lcc_plugins::Group::Certificate));
+}
+
+/// `sftp` is known; a version without it refuses a plug-in that requires it. A grant written before
+/// SFTP existed reads as before, and one with SFTP hosts and trusted host keys round-trips (both
+/// left out when empty, so older versions read new grants too).
+#[test]
+fn the_sftp_feature_is_known_and_host_key_grants_round_trip() {
+    let dir = folder("sftp");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.sftp", "1.0.0", &["sftp"], false), None, false).unwrap();
+    assert!(m.get("t.sftp").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder("sftp-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.sftp", "1.0.0", &["sftp"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["sftp".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": ["nas.local"], "fs": []})).unwrap();
+    assert!(old.sftp.is_empty() && old.host_keys.is_empty());
+    let v = serde_json::to_value(&old).unwrap();
+    assert!(v.get("sftp").is_none() && v.get("hostKeys").is_none());
+    let fp = format!("SHA256:{}", "Ab+/".repeat(10) + "xyz");
+    let new = Permissions { sftp: vec!["nas.local".into()], host_keys: vec![format!("nas.local:22 {fp}")], ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["sftp"][0], "nas.local");
+    assert_eq!(v["hostKeys"][0], format!("nas.local:22 {fp}"));
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("sftp"), Some(lcc_plugins::Group::Sftp));
+    assert_eq!(lcc_plugins::Group::parse("hostKey"), Some(lcc_plugins::Group::HostKey));
+}
+
+/// `print` is known; a version without it refuses a plug-in that requires it. A grant written
+/// before printing existed reads as before, and one with `print` round-trips (left out when false,
+/// so older versions read new grants too).
+#[test]
+fn the_print_feature_is_known_and_print_grants_round_trip() {
+    let dir = folder("print");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.print", "1.0.0", &["print"], false), None, false).unwrap();
+    assert!(m.get("t.print").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder("print-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.print", "1.0.0", &["print"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["print".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let old: Permissions = serde_json::from_value(json!({"catalog": true, "network": [], "fs": []})).unwrap();
+    assert!(!old.print);
+    assert!(serde_json::to_value(&old).unwrap().get("print").is_none());
+    let new = Permissions { print: true, certificates: vec![format!("192.168.1.20 {}", "AB:".repeat(31) + "AB")], ..Default::default() };
+    let v = serde_json::to_value(&new).unwrap();
+    assert_eq!(v["print"], true);
+    assert_eq!(serde_json::from_value::<Permissions>(v).unwrap(), new);
+    assert_eq!(lcc_plugins::Group::parse("print"), Some(lcc_plugins::Group::Print));
+}
+
+/// A program grant written by an older version (no `hooks`) reads as before and doesn't cover an
+/// entry that asks for `hooks`; one with it round-trips.
+#[test]
+fn a_program_grant_without_hooks_does_not_cover_an_entry_with_them() {
+    let old: Permissions = serde_json::from_value(json!({"programs": [{"id": "conv", "name": "Converter", "linuxExe": "conv"}]})).unwrap();
+    assert!(!old.programs[0].hooks);
+    let asks: Permissions =
+        serde_json::from_value(json!({"programs": [{"id": "conv", "name": "Converter", "linuxExe": "conv", "hooks": true}]})).unwrap();
+    assert!(old.intersect(&asks).programs.is_empty(), "the standing grant is the user's to give");
+    assert_eq!(asks.intersect(&asks).programs.len(), 1);
+    assert_eq!(asks.intersect(&old).programs.len(), 1, "a grant with hooks covers an entry without them");
+    let v = serde_json::to_value(&asks).unwrap();
+    assert_eq!(v["programs"][0]["hooks"], true);
+    assert!(serde_json::to_value(&old).unwrap()["programs"][0].get("hooks").is_none(), "written only when set");
+}
+
+/// `watch` and `timers` are known; a version without them refuses a plug-in that requires them,
+/// and the hooks need their feature in `requires`. A `plugins.json` entry written before
+/// background work existed reads as before.
+#[test]
+fn the_watch_and_timers_features_are_known() {
+    let dir = folder("watch-timers");
+    let mut m = Manager::open(&dir).unwrap();
+    m.install_bytes(&plugin("t.bg", "1.0.0", &["watch", "timers"], false), None, false).unwrap();
+    assert!(m.get("t.bg").is_some());
+    assert!(m.get("t.bg").unwrap().background().is_empty());
+    assert!(plugins_json(&dir)["plugins"]["t.bg"].get("background").is_none(), "nothing written while there is none");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = folder("watch-timers-missing");
+    let mut m = Manager::open_with_features(&dir, &["jobs"]).unwrap();
+    let e = m.install_bytes_by_user(&plugin("t.bg", "1.0.0", &["watch", "timers"], false), None, false).unwrap_err();
+    assert_eq!(e, Error::Unsupported(vec!["watch".into(), "timers".into()]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (hooks, needs) in [(json!({"watch": true}), "watch"), (json!({"timer": true}), "timers")] {
+        let bytes = module(&json!({"id": "t.hooks", "name": "Test", "version": "1.0.0", "hooks": hooks}));
+        let e = Manager::in_memory().install_bytes(&bytes, None, false).unwrap_err().to_string();
+        assert!(e.contains(needs), "{e}");
+    }
+}

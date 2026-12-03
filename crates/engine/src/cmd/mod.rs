@@ -80,12 +80,21 @@ pub mod marketplace;
 pub(crate) mod plugin_develop;
 pub(crate) mod plugin_filters;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_fs;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_held;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_jobs;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_library;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_print;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_programs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod plugin_secrets;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_sftp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugins;
 /// The web build has no plug-ins: plug-in fields read from XMP have nowhere to go.
@@ -100,24 +109,52 @@ pub mod plugins {
     }
     /// The web build has no plug-ins, so no import hook: every file imports as is.
     pub struct BeforeImportHook;
-    impl BeforeImportHook {
-        pub fn filter(&self, files: Vec<String>, _cancel: &std::sync::atomic::AtomicBool, _skipped: &mut usize) -> Vec<String> {
-            files
+    /// No import hooks, so nothing to check replacements against.
+    #[derive(Debug, Default)]
+    pub(crate) struct FoundFiles;
+    impl FoundFiles {
+        pub(crate) fn new(_files: &[String]) -> FoundFiles {
+            FoundFiles
         }
     }
+    impl BeforeImportHook {
+        pub(crate) fn filter(
+            &self,
+            files: Vec<String>,
+            _found: Option<&FoundFiles>,
+            _mode: crate::import::HookMode,
+            _cancel: &std::sync::atomic::AtomicBool,
+            _skipped: &mut usize,
+        ) -> (Vec<String>, Vec<crate::import::Replaced>) {
+            (files, Vec::new())
+        }
+    }
+    /// No import hooks, so no scratch folder for them.
+    #[derive(Debug)]
+    pub struct ImportScratch;
     pub fn before_import_hook(_s: &crate::Session, _source: serde_json::Value, _attended: bool) -> Option<std::sync::Arc<BeforeImportHook>> {
         None
     }
-    pub fn before_import_files(
+    pub(crate) struct HookedFiles {
+        pub files: Vec<String>,
+        pub replaced: Vec<crate::import::Replaced>,
+        pub scratch: Option<std::sync::Arc<ImportScratch>>,
+    }
+    pub(crate) fn before_import_files(
         _s: &mut crate::Session,
         files: Vec<String>,
+        _mode: crate::import::HookMode,
+        _attended: bool,
         _cancel: &std::sync::atomic::AtomicBool,
         _skipped: &mut usize,
-    ) -> Vec<String> {
-        files
+    ) -> HookedFiles {
+        HookedFiles { files, replaced: Vec::new(), scratch: None }
     }
-    pub fn after_import(_s: &mut crate::Session, _ids: &[u64]) -> Vec<serde_json::Value> {
+    pub fn after_import(_s: &mut crate::Session, _ids: &[u64], _origins: &[(u64, crate::import::ImportOrigin)]) -> Vec<serde_json::Value> {
         Vec::new()
+    }
+    pub(crate) fn wants_import_origins(_s: &crate::Session) -> bool {
+        false
     }
     pub fn import_source(_s: &crate::Session) -> serde_json::Value {
         serde_json::json!({"kind": "allPhotos"})

@@ -49,6 +49,21 @@ pub(super) fn relay_sender() -> Sender<HostRequest> {
 /// Answers the catalog requests of `program.end` hooks and plug-in jobs from `s` (the app, once per frame).
 pub fn answer_requests(s: &mut Session) {
     ANSWERED.store(true, Ordering::Relaxed);
+    // plug-ins' background hooks reach this session (its library, its activity stack)
+    crate::plugin_background::attach(s);
+    answer_pending(s);
+}
+
+/// Tests: back to a process nobody answers for, as before the first [`answer_requests`].
+#[cfg(test)]
+pub(crate) fn forget_answered() {
+    ANSWERED.store(false, Ordering::Relaxed);
+}
+
+/// Answers the requests waiting now from `s`, without telling calls that the session answers
+/// them from now on (a hook on the session's thread waiting for its plug-in: see
+/// [`lcc_plugins::HostApi::waiting`]).
+pub(super) fn answer_pending(s: &mut Session) {
     loop {
         let req = {
             let g = RELAY.lock().unwrap_or_else(PoisonError::into_inner);
@@ -64,6 +79,29 @@ pub fn answer_requests(s: &mut Session) {
     }
 }
 
+/// Wakes whatever answers relayed requests ([`set_waker`]).
+static WAKER: Mutex<Option<crate::availability::Waker>> = Mutex::new(None);
+
+/// What to call when a plug-in call on a worker relays a request, or a background hook starts:
+/// the app asks for a frame, so [`answer_requests`] runs even while its window is idle (a
+/// background hook fires with nobody at the window). Set once; later calls replace it.
+pub fn set_waker(wake: crate::availability::Waker) {
+    *WAKER.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
+}
+
+/// Whether [`set_waker`] has been called.
+pub fn has_waker() -> bool {
+    WAKER.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+}
+
+/// Calls the waker ([`set_waker`]), if any.
+pub(super) fn wake() {
+    let w = WAKER.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(w) = w {
+        w();
+    }
+}
+
 /// Whether something answers relayed requests in this process ([`answer_requests`] has run).
 pub(super) fn answered() -> bool {
     ANSWERED.load(Ordering::Relaxed)
@@ -76,7 +114,8 @@ pub fn hooks_running() -> bool {
 
 /// What a `program.end` hook sees: catalog requests relayed to the session's thread when the app
 /// answers them (refused at once otherwise), and the session's desktop to look programs up.
-/// Starting a program from there is refused: a run starts from a command, whose user is there.
+/// Starting a program from there is refused: a run starts from a command, whose user is there
+/// (unless the program's entry says `hooks: true`, a standing grant).
 struct HookHost(RelayHost);
 
 impl HookHost {
@@ -101,6 +140,11 @@ impl HostApi for HookHost {
         self.0.ask_within(Relayed::LibraryAdd, params, ANSWER_WAIT)
     }
 
+    fn library_import(&mut self, params: &Value) -> Result<Value, String> {
+        self.reachable()?;
+        self.0.ask_within(Relayed::LibraryImport, params, ANSWER_WAIT)
+    }
+
     fn photo_pixels(&mut self, photo: &str, long_edge: u32) -> Result<Value, String> {
         self.reachable()?;
         self.0.pixels_within(photo, long_edge, Some(ANSWER_WAIT))
@@ -120,8 +164,105 @@ impl HostApi for HookHost {
         self.0.find_program(program)
     }
 
-    fn start_program(&mut self, _: StartRequest) -> Result<(), String> {
-        Err("program.start is not available in program.end; start the program from a command".into())
+    fn start_program(&mut self, run: StartRequest) -> Result<(), String> {
+        if !run.program.hooks {
+            return Err("program.start is not available in program.end; start the program from a command".into());
+        }
+        self.reachable()?;
+        self.0.start_program(run)
+    }
+
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        self.0.copy_file(req, tick)
+    }
+
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<Value, String> {
+        self.reachable()?;
+        self.0.ask_within(Relayed::Secret(req.clone()), &Value::Null, ANSWER_WAIT)
+    }
+
+    fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> Result<Value, String> {
+        self.0.spawn_job(req)
+    }
+
+    fn run_program(&mut self, run: StartRequest, stop: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+        if !run.program.hooks {
+            return Err(super::plugins::HOOK_NO_RUN.into());
+        }
+        self.0.run_program(run, stop)
+    }
+
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
+        self.0.write_dng(req)
+    }
+
+    fn sftp_host_key(&mut self, host: &str, port: u16) -> Result<String, String> {
+        self.0.sftp_host_key(host, port)
+    }
+
+    fn sftp_open(
+        &mut self,
+        target: &lcc_plugins::sftp::SftpTarget,
+    ) -> Result<Box<dyn lcc_plugins::sftp::SftpConn>, lcc_plugins::sftp::SftpOpenError> {
+        self.0.sftp_open(target)
+    }
+
+    fn sftp_server(&mut self, name: &str, login: bool) -> Result<lcc_plugins::sftp::SavedServer, String> {
+        self.reachable()?;
+        super::plugins::sftp_server_via(name, login, |m, p| self.0.ask_within(m, p, ANSWER_WAIT))
+    }
+
+    fn print_printers(&mut self, server: &str) -> Result<Value, String> {
+        self.0.print_printers(server)
+    }
+    fn print_info(&mut self, printer: &lcc_plugins::print::PrintTarget) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.0.print_info(printer)
+    }
+    fn print_send(
+        &mut self,
+        printer: &lcc_plugins::print::PrintTarget,
+        job: &lcc_plugins::print::PrintJob,
+    ) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.0.print_send(printer, job)
+    }
+    fn print_status(&mut self, printer: &lcc_plugins::print::PrintTarget, job: i32) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.0.print_status(printer, job)
+    }
+}
+
+/// Runs `run` to its end on this thread for `program.run` ([`HostApi::run_program`]): started
+/// through `desktop`, looked at every [`lcc_plugins::RUN_TICK`]. When it exits, its folder comes
+/// back with its exit code and the program may run again. When `stop()` says so first, the wait
+/// ends with an error and a thread of its own waits for the program: its folder (and its claim on
+/// the program) stay until it exits.
+pub(super) fn run_now(desktop: &dyn crate::desktop::Desktop, run: StartRequest, stop: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+    let StartRequest { program, found, args, dir, reservation, .. } = run;
+    let mut child = desktop.start_program(&found, &args, dir.path()).map_err(|e| format!("{} could not be started: {e}", program.name))?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => {
+                drop(reservation);
+                return Ok(lcc_plugins::Ran { code: exit.code, dir });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // nothing can tell when it ends: its folder goes with the call's error
+                log::warn!("lost track of a plug-in's program {}: {e}", program.name);
+                return Err(format!("lost track of {} ({e})", program.name));
+            }
+        }
+        if stop() {
+            let watch = move || {
+                wait_for_exit(child.as_mut());
+                drop(dir);
+                drop(reservation);
+            };
+            if let Err(e) = std::thread::Builder::new().name("plugin-program".into()).spawn(watch) {
+                log::warn!("no thread to wait for {}; its run folder goes now ({e})", program.name);
+            }
+            return Err(format!("stopped waiting for {}; it goes on, and what it makes won't come back to this call", program.name));
+        }
+        std::thread::sleep(lcc_plugins::RUN_TICK);
     }
 }
 
@@ -191,7 +332,9 @@ fn call_end(
 ) {
     let started = std::time::Instant::now();
     let mut pending = loop {
-        let r = manager_for(library).get_or_insert_with(Manager::in_memory).program_end_call(plugin, run, program, status, code, dir);
+        // a slice of the plug-in's queued work is waited for, and gives way at its end
+        let until = std::time::Instant::now() + super::plugin_jobs::HOOK_WAIT;
+        let r = super::plugin_jobs::begin_hook(library, plugin, &mut host, until, |m| m.program_end_call(plugin, run, program, status, code, dir));
         match r {
             Ok(p) => break p,
             Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < BUSY_WAIT => std::thread::sleep(Duration::from_millis(200)),
@@ -204,4 +347,86 @@ fn call_end(
     let outcome = pending.run(&mut host);
     // the manager logs a failed hook in the plug-in's log
     let _ = manager_for(library).get_or_insert_with(Manager::in_memory).end(pending, Some(outcome));
+}
+
+/// Where background hooks of plug-ins go ([`crate::plugin_background`]): the session's library
+/// (plug-in data is per library), a host relaying catalog requests to its thread like a
+/// `program.end` hook's, and its activity stack for the row a running hook shows.
+#[derive(Clone)]
+pub(crate) struct BackgroundTo {
+    library: String,
+    host: RelayHost,
+    activity: crate::activity::Activity,
+}
+
+impl BackgroundTo {
+    /// For session `s` and the library it has open now.
+    pub(crate) fn of(s: &Session) -> BackgroundTo {
+        BackgroundTo { library: s.plugin_library.clone(), host: RelayHost::new(relay_sender(), s), activity: s.activity.clone() }
+    }
+
+    /// The library generation it was made for ([`Session::library_generation`]).
+    pub(crate) fn library_generation(&self) -> u64 {
+        self.host.library_generation()
+    }
+
+    /// The plug-in library its hooks' data is kept in.
+    pub(crate) fn library(&self) -> &str {
+        &self.library
+    }
+
+    /// Calls plug-in `plugin`'s hook for `event` here (a worker of the background service), with a
+    /// row in the activity stack while it runs; waits while the plug-in is busy (a slice of its
+    /// queued work, another hook), up to [`BUSY_WAIT`]. Failures go to its log (the manager logs a
+    /// failed hook), and come back for the service's own log.
+    pub(crate) fn deliver(&self, plugin: &str, plugin_name: &str, event: &crate::plugin_background::Event) -> Result<(), String> {
+        use crate::plugin_background::Event;
+        let label = match event {
+            // the plug-in's name isn't translated, the text around it is
+            Event::Watch { .. } => "Handling new files ({plugin})",
+            Event::Timer { .. } => "Running a timer ({plugin})",
+        };
+        let guard = self.activity.start("pluginBackground", label, Cancel::No);
+        guard.name("plugin", plugin_name);
+        HOOKS.fetch_add(1, Ordering::Relaxed);
+        // the window draws its row, and looks for the hook's requests from now on
+        wake();
+        let r = self.deliver_now(plugin, event);
+        HOOKS.fetch_sub(1, Ordering::Relaxed);
+        drop(guard);
+        r
+    }
+
+    fn deliver_now(&self, plugin: &str, event: &crate::plugin_background::Event) -> Result<(), String> {
+        use crate::plugin_background::Event;
+        let mut host = HookHost(self.host.clone());
+        let started = std::time::Instant::now();
+        let mut pending = loop {
+            let until = std::time::Instant::now() + super::plugin_jobs::HOOK_WAIT;
+            let r = super::plugin_jobs::begin_hook(&self.library, plugin, &mut host, until, |m| match event {
+                Event::Watch { id, files, .. } => m.watch_call(plugin, id, files),
+                Event::Timer { id } => m.timer_call(plugin, id),
+            });
+            match r {
+                Ok(p) => break p,
+                Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < BUSY_WAIT => std::thread::sleep(Duration::from_millis(200)),
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let outcome = pending.run(&mut host);
+        manager_for(&self.library).get_or_insert_with(Manager::in_memory).end(pending, Some(outcome)).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// Adds `line` to plug-in `id`'s log (the background service's notes: a folder it can't look in).
+pub(crate) fn background_log(id: &str, line: &str) {
+    super::plugins::plugin_log(id, line);
+}
+
+/// What should run in the background now ([`lcc_plugins::Manager::background_plan`]): taken under
+/// the plug-in manager's lock, the folders checked after it is released (resolving a path on a
+/// share that stopped answering can take long; the UI's plug-in commands wait on that lock).
+pub(crate) fn background_plan() -> Vec<lcc_plugins::background::Planned> {
+    let candidates = super::plugins::manager().as_ref().map(Manager::background_candidates).unwrap_or_default();
+    candidates.into_iter().filter_map(lcc_plugins::background::Candidate::checked).collect()
 }

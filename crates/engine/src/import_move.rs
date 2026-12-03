@@ -64,6 +64,8 @@ pub(crate) enum Fault {
     NoLink,
     /// Writing the copy fails half-way (implies `NoLink`).
     FailWrite,
+    /// [`Fault::FailWrite`] for a file whose name holds `unwritable` only (one file of an import).
+    FailWriteMarked,
     /// The copy comes out different from the original, caught by the verification (implies `NoLink`).
     Corrupt,
     /// Removing the source fails (as on a read-only card).
@@ -166,6 +168,11 @@ fn wait_open(g: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
     }
 }
 
+/// [`Fault::FailWriteMarked`] holds for a copy from `src`.
+fn marked_to_fail(src: &Source<'_>) -> bool {
+    injected(Fault::FailWriteMarked) && matches!(src, Source::Path(p) if p.file_name().is_some_and(|n| n.to_string_lossy().contains("unwritable")))
+}
+
 fn injected(f: Fault) -> bool {
     #[cfg(test)]
     {
@@ -196,24 +203,35 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
 /// The XMP sidecars beside `src`, both naming conventions (`IMG_1.xmp`, `IMG_1.CR3.xmp`; the
 /// `.xmp` extension in any case): (path, named after the stem).
 pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
-    let (Some(dir), Some(name)) = (src.parent(), src.file_name().map(|n| n.to_string_lossy().to_string())) else { return Vec::new() };
-    let stem = src.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let Some(dir) = src.parent() else { return Vec::new() };
     let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    let mut out: Vec<(PathBuf, bool)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
+    sidecars_among(src, xmp_files(rd))
+}
+
+/// The XMP files of a folder listing (files only).
+pub(crate) fn xmp_files(rd: fs::ReadDir) -> Vec<PathBuf> {
+    rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) && p.is_file()).collect()
+}
+
+/// [`sidecars_of`] among `xmp` (the XMP files of `src`'s folder, [`xmp_files`]).
+pub(crate) fn sidecars_among(src: &Path, xmp: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, bool)> {
+    let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else { return Vec::new() };
+    let stem = src.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut out: Vec<(PathBuf, bool)> = xmp
+        .into_iter()
+        .filter_map(|path| {
+            let n = path.file_name()?.to_string_lossy().to_string();
             let (base, ext) = n.rsplit_once('.')?;
-            if !ext.eq_ignore_ascii_case("xmp") || !e.path().is_file() {
+            if !ext.eq_ignore_ascii_case("xmp") {
                 return None;
             }
             // `IMG_1.cr3.xmp` names `IMG_1.CR3` too: some apps lower-case the photo's extension
             let full = base == name
                 || base.rsplit_once('.').is_some_and(|(s, x)| s == stem && name.rsplit_once('.').is_some_and(|(_, y)| x.eq_ignore_ascii_case(y)));
             if full {
-                Some((e.path(), false))
+                Some((path, false))
             } else if base == stem {
-                Some((e.path(), true))
+                Some((path, true))
             } else {
                 None
             }
@@ -444,7 +462,7 @@ fn create_dir_durable(dir: &Path) -> io::Result<()> {
 /// `dst` = `src` without touching `src`: a hard link, else a verified copy. Never overwrites
 /// (`AlreadyExists` when `dst` is taken).
 fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt);
+    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt) || marked_to_fail(&Source::Path(src));
     if !force_copy && !is_symlink(src) {
         on(Side::Dest);
         match fs::hard_link(src, dst) {
@@ -474,16 +492,94 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
 /// call first tells the job which volume it is on, and the flush counts as
 /// [`crate::memory::flushing`].
 pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lcc_preview::Hash128>) -> io::Result<()> {
+    copy_verified_watched(src, dst, expect, None)
+}
+
+/// Someone watching a copy ([`copy_verified_watched`]) from another thread: the bytes read so far,
+/// and a flag that stops it.
+#[derive(Clone, Default)]
+pub(crate) struct CopyWatch {
+    pub(crate) bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The source of a watched copy: counts what it reads into [`CopyWatch::bytes`], and fails
+/// ("cancelled") once [`CopyWatch::cancel`] is set.
+struct Watched<'a, R> {
+    inner: R,
+    watch: &'a CopyWatch,
+}
+
+impl<R: Read> Read for Watched<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if self.watch.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        self.watch.bytes.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// [`copy_verified`], reporting to `watch` when given (and stopped by it: the partial copy is
+/// removed, as on any failure).
+pub(crate) fn copy_verified_watched(src: &Path, dst: &Path, expect: Option<lcc_preview::Hash128>, watch: Option<&CopyWatch>) -> io::Result<()> {
+    copy_verified_from(Source::Path(src), dst, &|_| Ok(()), expect, watch).map(|_| ())
+}
+
+/// [`copy_verified_watched`] from a source already open (a plug-in's `fs.copy` opens it checked,
+/// so a link swapped in for its path afterwards is never followed): the copy is verified against
+/// that open file, never the path. `check_dst` runs on the new file `dst` before anything is
+/// written to it (a folder swapped for a link: refused, the file it made removed). → the bytes
+/// copied. (Not in the web build, which has no `fs.copy`.)
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn copy_verified_open(
+    src: &File,
+    dst: &Path,
+    check_dst: &dyn Fn(&Path) -> io::Result<()>,
+    expect: Option<lcc_preview::Hash128>,
+    watch: Option<&CopyWatch>,
+) -> io::Result<u64> {
+    copy_verified_from(Source::File(src), dst, check_dst, expect, watch)
+}
+
+/// Where [`copy_verified_from`] reads.
+enum Source<'a> {
+    Path(&'a Path),
+    /// An open file ([`copy_verified_open`]; not in the web build).
+    #[cfg(not(target_arch = "wasm32"))]
+    File(&'a File),
+}
+
+fn copy_verified_from(
+    src: Source<'_>,
+    dst: &Path,
+    check_dst: &dyn Fn(&Path) -> io::Result<()>,
+    expect: Option<lcc_preview::Hash128>,
+    watch: Option<&CopyWatch>,
+) -> io::Result<u64> {
     on(Side::Dest);
     let mut out = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let r = (|| {
+        check_dst(dst)?;
         on(Side::Source);
-        let mut inp = File::open(src)?;
-        if injected(Fault::FailWrite) {
+        let unwatched = CopyWatch::default();
+        let file = match src {
+            Source::Path(p) => File::open(p)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::File(f) => {
+                let mut f = f.try_clone()?;
+                io::Seek::rewind(&mut f)?;
+                f
+            }
+        };
+        let mut inp = Watched { inner: file, watch: watch.unwrap_or(&unwatched) };
+        if injected(Fault::FailWrite) || marked_to_fail(&src) {
             out.write_all(b"partial")?;
             return Err(io::Error::other("write failed (injected)"));
         }
-        copy_in_chunks(&mut inp, &mut out)?;
+        let n = copy_in_chunks(&mut inp, &mut out)?;
         #[cfg(test)]
         if injected(Fault::Slow) {
             COPY_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(std::thread::current().id());
@@ -502,17 +598,31 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lcc_preview::
             lcc_catalog::safe_file::sync_file(&out, false)
         })?;
         on(Side::Source);
-        if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
+        let modified = match src {
+            Source::Path(p) => fs::metadata(p).and_then(|m| m.modified()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::File(f) => f.metadata().and_then(|m| m.modified()),
+        };
+        if let Ok(m) = modified {
             on(Side::Dest);
             let _ = out.set_modified(m);
         }
-        match expect {
-            Some(h) if hash_file(dst)? != h => {
+        let same = match (expect, src) {
+            (Some(h), _) => hash_file(dst)? == h,
+            (None, Source::Path(p)) => same_bytes(p, dst)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            (None, Source::File(f)) => {
+                let mut f = f.try_clone()?;
+                io::Seek::rewind(&mut f)?;
+                same_content(f, dst)?
+            }
+        };
+        match (same, expect) {
+            (true, _) => Ok(n),
+            (false, Some(_)) => {
                 Err(io::Error::other("the copy differs from the original as it was read for the import (a bad copy, or the file changed meanwhile)"))
             }
-            Some(_) => Ok(()),
-            None if !same_bytes(src, dst)? => Err(io::Error::other("the copy differs from the original")),
-            None => Ok(()),
+            (false, None) => Err(io::Error::other("the copy differs from the original")),
         }
     })();
     drop(out);
@@ -577,7 +687,12 @@ pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     on(Side::Source);
-    let fa = File::open(a)?;
+    same_content(File::open(a)?, b)
+}
+
+/// Does the rest of open file `fa` (on a copy's source) hold the same bytes as file `b` (on its
+/// destination)?
+fn same_content(fa: File, b: &Path) -> io::Result<bool> {
     on(Side::Dest);
     let fb = File::open(b)?;
     let (mut fa, mut fb) = (crate::bounded_read::counting(fa), crate::bounded_read::counting_as(ByteKind::ReadBack, fb));
