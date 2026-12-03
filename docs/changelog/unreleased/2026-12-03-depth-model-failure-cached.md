@@ -1,3 +1,3 @@
 ## Fixes
 
-- **A failing depth model no longer re-runs at every edit:** when the depth model gave nothing usable (or crashed), Lens Blur and Depth Range masks asked it again on every slider tick, each time under a lock that holds up other renders. The failure is remembered for 30 seconds per photo, and forgotten when the model is installed again.
+- **A failing depth model no longer re-runs at every edit:** when the depth model gave nothing usable (or crashed), Lens Blur and Depth Range masks asked it again on every slider tick, each time under a lock that holds up other renders. The failure is remembered for 30 seconds per photo, then the model is asked again (a busy device may be free by then), and it is forgotten when the model is installed again. A Depth Range mask whose depth model failed once picks the depth up on a later render instead of staying without it, and a run of photos the model fails on no longer pushes the good depth maps out of the memory.
