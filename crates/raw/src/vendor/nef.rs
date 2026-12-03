@@ -441,7 +441,11 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     {
         *d = img;
     }
-    // the E5700's four-colour (CYGM) filter becomes linear RGB (gray-world balance, approximate colour)
+    // the E5700's four-colour (CYGM) filter becomes linear RGB (gray-world balance, approximate colour). This runs
+    // for the colour-filter tag alone, whether or not the field de-interlacing above took place: a CYGM mosaic has no
+    // other way to be developed, and a file whose preview-agreement gate failed is still two stacked fields, which no
+    // conversion can turn into a picture (it is converted anyway; pinned by
+    // `cygm_conversion_runs_when_the_fields_were_not_interleaved`)
     let cygm = matches!(
         (raw.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(t::CFA_PATTERN_EP)),
         (Some([2, 2]), Some(p)) if p == coolpix::CYGM_PATTERN
@@ -1966,6 +1970,21 @@ pub(crate) mod tests {
         assert!(r.cfa.is_none());
         let (expected, _) = coolpix::cygm_to_rgb(&img, w, h, coolpix::CYGM_PATTERN).unwrap();
         assert!(r.data == RawData::U16(expected), "full decode retains the intended sensor geometry");
+    }
+
+    /// The CYGM conversion is taken for the colour-filter tag, not for a successful field de-interlace: with no
+    /// preview to confirm the fields, the stored rows go through it as they are.
+    #[test]
+    fn cygm_conversion_runs_when_the_fields_were_not_interleaved() {
+        let (w, h) = (128usize, 96usize);
+        let scene = smooth_scene(w, h);
+        let img: Vec<u16> =
+            (0..w * h).map(|i| scene[((i / w) & !1) * w + ((i % w) & !1)] / 2 * if (i / w) % 2 == 1 && i % 2 == 0 { 1 } else { 2 }).collect();
+        let stacked = two_fields(&img, w, h, false);
+        let r = crate::decode(&coolpix_file("E5700", [5, 3, 1, 4], w, h, &stacked)).unwrap();
+        assert_eq!((r.cpp, r.cfa.is_none()), (3, true));
+        let (as_stored, _) = coolpix::cygm_to_rgb(&stacked, w, h, coolpix::CYGM_PATTERN).unwrap();
+        assert!(r.data == RawData::U16(as_stored), "the stored rows, converted");
     }
 
     #[test]

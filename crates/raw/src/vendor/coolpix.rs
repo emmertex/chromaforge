@@ -17,7 +17,8 @@
 //! and tight 12-bit layout, then requires independent camera-preview geometry agreement. Scene statistics
 //! alone cannot establish a storage format. Missing or ambiguous previews leave stored rows intact.
 //! Only field order is per model.
-//! The CYGM conversion is taken for the `[5, 3, 1, 4]` colour-filter tag.
+//! The CYGM conversion is taken for the `[5, 3, 1, 4]` colour-filter tag, whether or not the fields were found
+//! stacked: a file whose preview gate fails is converted as stored (still two stacked fields, so not a picture).
 //!
 //! CYGM to RGB is deliberately simple. Each of the four colour planes is bilinearly interpolated to full resolution,
 //! scaled by per-plane gains that make the scene average neutral (gray-world: mean Y = mean C = mean M = 2 x mean G;
