@@ -1022,6 +1022,8 @@ pub fn render(
             groups2(w, rows.min(h - y0), [16, 16]),
         );
     }
+    // (the plan's warnings: worked out once, for whichever way the render returns)
+    let warnings = lcc_pipeline::plan_warnings(plan);
     if let Some(slot) = display.filter(|_| can_display(gpu, plan, req)) {
         // (the canvas a fill covers past the photo's edge counts as the photo, as on the CPU)
         let filled_past_edge = lcc_pipeline::genpatch::edge_fill(s, info.generated.as_ref()).is_some();
@@ -1029,14 +1031,7 @@ pub fn render(
         let (frame, histogram) = to_texture(&mut cx, &out, w, h, coverage.as_deref())?;
         lap("finish + present", &mut t, &mut cx);
         *slot = Some(frame);
-        return Some(Rendered {
-            image: Rgba8 { width: 0, height: 0, data: Vec::new() },
-            histogram,
-            deep: None,
-            warnings: lcc_pipeline::plan_warnings(plan),
-            coverage,
-            alpha: None,
-        });
+        return Some(Rendered { image: Rgba8 { width: 0, height: 0, data: Vec::new() }, histogram, deep: None, warnings, coverage, alpha: None });
     }
     // the alpha a mask overlay shows: copied out before the readback below submits
     let overlay_mask = req.overlay.mask(s).map(|m| {
@@ -1192,7 +1187,7 @@ pub fn render(
         if let Some(k) = plan.keep {
             image = image.crop(k.x, k.y, k.w, k.h);
         }
-        return Some(Rendered { image, histogram, deep: None, warnings: lcc_pipeline::plan_warnings(plan), coverage, alpha: None });
+        return Some(Rendered { image, histogram, deep: None, warnings, coverage, alpha: None });
     }
     if deep {
         if samples.len() != 3 * n {
@@ -1206,7 +1201,7 @@ pub fn render(
             Some(k) => (deep.crop(k.x, k.y, k.w, k.h), image.crop(k.x, k.y, k.w, k.h)),
             None => (deep, image),
         };
-        return Some(Rendered { image, histogram, deep: Some(deep), warnings: lcc_pipeline::plan_warnings(plan), coverage, alpha: None });
+        return Some(Rendered { image, histogram, deep: Some(deep), warnings, coverage, alpha: None });
     }
     lcc_pipeline::visualize::apply(&mut image, req.overlay, plan, overlay_mask.as_ref(), all_overlay_alphas.as_deref());
     // a Sharpening view is drawn on the CPU from the sharpening band: two planes read back, only
@@ -1220,7 +1215,7 @@ pub fn render(
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
     }
-    Some(Rendered { image, histogram, deep: None, warnings: lcc_pipeline::plan_warnings(plan), coverage, alpha: None })
+    Some(Rendered { image, histogram, deep: None, warnings, coverage, alpha: None })
 }
 
 /// Words of the `hist_k` kernel's output: five 256-bin channels, the total, the vectorscope grid and
