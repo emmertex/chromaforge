@@ -392,7 +392,12 @@ fn read_quad_tiles(bytes: &[u8], info: &ImageInfo) -> Result<Vec<u16>> {
                 // a tile cut off by the end of the file is no tile: the decoder tolerates a stream that runs out a few
                 // bytes early (zeros fill the rest of the frame), which would show as a black patch
                 if (src.len() as u64) < c.len {
-                    return Err(RawError::Corrupt(format!("lossless ARW tile {} is cut off: {} of {} bytes are in the file", c.index, src.len(), c.len)));
+                    return Err(RawError::Corrupt(format!(
+                        "lossless ARW tile {} is cut off: {} of {} bytes are in the file",
+                        c.index,
+                        src.len(),
+                        c.len
+                    )));
                 }
                 // a tile's frame is half its nominal width and height with four components, so it holds the tile's
                 // samples: no more are decoded, however small the tile (adapted from craft-libs #2232)
