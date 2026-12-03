@@ -490,7 +490,137 @@ fn quit_with_a_running_task_asks_and_quit_anyway_cancels() {
     assert!(!g.is_cancelled() && h.app.quit_prompt.is_none() && !h.app.quit_confirmed, "Cancel keeps the task running");
     assert!(!crate::panels::notices::may_close(&mut h.app), "the next quit asks again");
     click(&mut h, "button:quitAnyway");
-    assert!(g.is_cancelled() && h.quit_requested());
+    assert!(g.is_cancelled(), "Quit Anyway asks the task to stop");
+    // the task ends as soon as it sees the flag: the drain is over and the window closes
+    drop(g);
+    h.step();
+    h.step();
+    assert!(h.quit_requested());
+}
+
+/// Starts a task, answers the quit prompt with Quit Anyway and leaves the task running (so the app waits for it).
+fn quit_anyway_with_a_stubborn_task(h: &mut Headless) -> lcc_engine::activity::TaskGuard {
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    wait_visible(h);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    click(h, "button:quitAnyway");
+    g
+}
+
+#[test]
+fn quit_anyway_with_nothing_left_running_closes_at_once() {
+    let mut h = demo();
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    wait_visible(&mut h);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    // the task ends while the prompt is open: nothing is left to wait for
+    drop(g);
+    click(&mut h, "button:quitAnyway");
+    assert!(h.app.quit_drain.is_none(), "no draining state");
+    assert!(h.quit_requested(), "the window closes at once");
+}
+
+#[test]
+fn quit_anyway_waits_for_a_task_that_stops_in_time() {
+    let mut h = demo();
+    let g = quit_anyway_with_a_stubborn_task(&mut h);
+    assert!(g.is_cancelled() && h.app.quit_drain.is_some() && !h.quit_requested(), "it waits for the task");
+    assert!(!has(&h, "button:quitAnyway"), "the buttons are gone while it waits");
+    // a second quit request (the OS, the Dock) doesn't restart the wait
+    let started = h.app.quit_drain.as_ref().map(|d| d.started);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    assert_eq!(h.app.quit_drain.as_ref().map(|d| d.started), started);
+    drop(g);
+    h.step();
+    h.step();
+    assert!(h.app.quit_drain.is_none() && h.quit_requested());
+}
+
+#[test]
+fn quit_anyway_ends_when_the_timer_runs_out_and_the_log_names_the_task() {
+    let mut h = demo();
+    let g = quit_anyway_with_a_stubborn_task(&mut h);
+    assert!(!h.quit_requested());
+    // the app's timer, run out
+    if let Some(d) = h.app.quit_drain.as_mut() {
+        d.started = -1.0e9;
+    }
+    h.step();
+    h.step();
+    assert!(h.app.quit_drain.is_none() && h.quit_requested(), "the process ends with the task still running");
+    drop(g);
+}
+
+#[test]
+fn a_task_started_during_the_wait_does_not_raise_the_tasks_question_again() {
+    let mut h = demo();
+    let g = quit_anyway_with_a_stubborn_task(&mut h);
+    let late = h.app.session.activity.start("import", "Importing", Cancel::Yes);
+    drop(g);
+    h.step();
+    h.step();
+    assert!(h.app.quit_drain.is_none() && h.app.quit_prompt.is_none(), "no second question: {:?}", h.app.quit_prompt);
+    assert!(h.quit_requested(), "the wait ended, so the window closes");
+    assert!(!h.app.quit_tasks_answered, "the answer is for this quit only");
+    assert!(late.is_cancelled(), "the late task was asked to stop before the app ends");
+    drop(late);
+}
+
+#[test]
+fn the_spinner_joins_the_card_at_half_a_second() {
+    let mut h = demo();
+    let g = quit_anyway_with_a_stubborn_task(&mut h);
+    let shapes_at = |h: &mut Headless, elapsed: f64| {
+        let now = h.view.ctx.input(|i| i.time);
+        if let Some(d) = h.app.quit_drain.as_mut() {
+            d.started = now - elapsed;
+            d.timeout = lcc_engine::activity::QUIT_DRAIN * 1_000_000_000; // the timer stays out of it
+        }
+        h.step();
+        h.step();
+        h.view.shapes.len()
+    };
+    let before = shapes_at(&mut h, 0.3);
+    let steady = shapes_at(&mut h, 0.3);
+    let after = shapes_at(&mut h, 0.7);
+    assert_eq!(before, steady, "the card alone draws the same each frame");
+    assert!(after > before, "the spinner is drawn once the wait is noticeable ({before} shapes, then {after})");
+    drop(g);
+}
+
+#[test]
+fn the_wait_shows_a_spinner_after_half_a_second_and_refuses_input() {
+    let mut h = demo();
+    // full screen is on beneath the prompt: Esc would leave it
+    h.app.ui.fullscreen = true;
+    let g = quit_anyway_with_a_stubborn_task(&mut h);
+    // under the threshold the prompt looks as it did
+    if let Some(d) = h.app.quit_drain.as_mut() {
+        d.started = f64::MAX / 2.0; // just begun, by any clock
+    }
+    h.step();
+    assert!(h.painted_text().join("\n").contains("Waiting for"), "the card is up from the first frame, so the dim layer doesn't flicker");
+    if let Some(d) = h.app.quit_drain.as_mut() {
+        d.started = -1.0e9;
+        d.timeout = lcc_engine::activity::QUIT_DRAIN * 1_000_000_000; // past the spinner threshold, not the timer
+    }
+    h.step();
+    let text = h.painted_text().join("\n");
+    assert!(text.contains("Waiting for") && text.contains("Exporting"), "names what is still stopping:\n{text}");
+    assert!(!has(&h, "button:quitAnyway") && !has(&h, "button:quitCancel"));
+    // control requests get a refusal, not a hang
+    let r = h.request("engine.execute", json!({"command": "library.selectAll", "params": {}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("shutting down")), "{r}");
+    // Esc changes nothing: the wait goes on, the prompt stays, and the window beneath doesn't react
+    let before = (h.app.ui.fullscreen, h.app.ui.dialog.is_some(), h.app.ui.tool.clone());
+    h.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.step();
+    assert!(h.app.quit_drain.is_some() && !h.quit_requested() && g.is_cancelled(), "Esc leaves the wait as it was");
+    assert_eq!(before, (h.app.ui.fullscreen, h.app.ui.dialog.is_some(), h.app.ui.tool.clone()), "nothing beneath the prompt reacted");
+    assert!(h.app.ui.fullscreen, "Esc didn't leave full screen beneath the prompt");
+    drop(g);
 }
 
 #[test]
@@ -1073,4 +1203,166 @@ fn the_export_dialog_exports_the_photos_it_was_opened_for() {
     got.sort();
     want.sort();
     assert_eq!(got, want, "the export wrote the selection at the click, not the photos the dialog was opened for");
+}
+
+/// The watchdog ends a drain the frame loop never finishes (a window that draws no frames), and says what was running.
+#[test]
+fn the_watchdog_ends_the_process_when_the_frame_loop_cannot() {
+    let h = demo();
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ended.clone();
+    let ctx = egui::Context::default();
+    let ms = Duration::from_millis;
+    let drain = crate::QuitDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(30), move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    std::thread::sleep(ms(400));
+    assert!(ended.load(std::sync::atomic::Ordering::SeqCst), "a drain nothing ended is ended by the watchdog");
+    drop(drain);
+}
+
+#[test]
+fn a_drain_that_ends_normally_stops_the_watchdog() {
+    let h = demo();
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ended.clone();
+    let ctx = egui::Context::default();
+    let ms = Duration::from_millis;
+    let drain = crate::QuitDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(30), move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    drop(drain); // the frame loop ended the wait
+    std::thread::sleep(ms(400));
+    assert!(!ended.load(std::sync::atomic::Ordering::SeqCst), "the watchdog did nothing");
+}
+
+#[test]
+fn a_drain_the_frame_loop_has_ended_stops_the_watchdog_while_it_still_saves() {
+    let mut h = demo();
+    let g = quit_anyway_with_a_stubborn_task(&mut h);
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ended.clone();
+    let ms = Duration::from_millis;
+    // the drain the frame loop steps, with a watchdog on short times
+    let now = h.view.ctx.input(|i| i.time);
+    let drain = crate::QuitDrain::start_with(now, &h.view.ctx, &h.app.session.activity, ms(30), ms(30), move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    // something else holds a clone, as `show` does while the quit's saves run: dropping can't be what stops the watchdog
+    let held = drain.clone();
+    h.app.quit_drain = Some(drain);
+    drop(g);
+    h.step();
+    h.step();
+    assert!(h.app.quit_drain.is_none() && h.quit_requested(), "the frame loop ended the wait");
+    std::thread::sleep(ms(400));
+    assert!(!ended.load(std::sync::atomic::Ordering::SeqCst), "the watchdog stood down when the wait was over");
+    drop(held);
+}
+
+/// While Quit Anyway waits, files dropped on the window start nothing, and the native menu (which asks
+/// `keyboard::owner`) treats the prompt as a modal: only Quit gets through, and Quit doesn't restart the wait.
+#[test]
+fn the_wait_ignores_dropped_files_and_holds_the_native_menu_back() {
+    let mut h = demo();
+    let g = quit_anyway_with_a_stubborn_task(&mut h);
+    let dir = lcc_testkit::TempDir::new("lcc-quit-drain-drop");
+    let photo = dir.join("a.png");
+    std::fs::write(&photo, b"not really a png").expect("a file to drop");
+    h.app.drop_pending = vec![photo.to_string_lossy().to_string()];
+    h.step();
+    h.step();
+    assert!(h.app.ui.dialog.is_none(), "a drop opened a review during the wait: {:?}", h.app.ui.dialog.is_some());
+    assert!(!h.app.notices.iter().any(|n| n.contains("drop")), "{:?}", h.app.notices);
+    assert_eq!(h.app.session.activity.list().len(), 1, "the drop started no task of its own");
+    // the native menu: the prompt owns the keyboard, so every item but Quit is dropped
+    let owner = crate::keyboard::owner(&h.app, &h.view.ctx);
+    assert_eq!(owner, crate::keyboard::Owner::Modal);
+    assert_eq!(crate::keyboard::menu_choice(owner, "view.zoomIn", Some("Cmd+="), false), crate::keyboard::MenuChoice::Drop);
+    assert_eq!(crate::keyboard::menu_choice(owner, "app.quit", None, false), crate::keyboard::MenuChoice::Run);
+    // …and the Quit it lets through (the host asks may_close) neither closes nor restarts the wait
+    let started = h.app.quit_drain.as_ref().map(|d| d.started);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    assert_eq!(h.app.quit_drain.as_ref().map(|d| d.started), started);
+    drop(g);
+}
+
+/// At the app's timer the watchdog wakes the UI (a repaint request), well before it ends anything.
+#[test]
+fn the_watchdog_wakes_the_ui_at_the_timer_before_it_ends_anything() {
+    let h = demo();
+    let ctx = egui::Context::default();
+    let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w = woken.clone();
+    ctx.set_request_repaint_callback(move |_| {
+        w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ended.clone();
+    let ms = Duration::from_millis;
+    let drain = crate::QuitDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(2000), move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    std::thread::sleep(ms(400));
+    assert!(woken.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the UI was asked to draw a frame at the timer");
+    assert!(!ended.load(std::sync::atomic::Ordering::SeqCst), "the grace period was still running");
+    drop(drain);
+}
+
+/// The real last resort, in a child process (it really ends it): the test binary runs this test again with
+/// `LCC_QUIT_WATCHDOG_CHILD` set, where the drain is never ended by anything, and the parent checks it exited
+/// cleanly and well before the child's own 20 s give-up.
+#[test]
+fn the_watchdog_really_ends_the_process() {
+    let h = demo();
+    if std::env::var_os("LCC_QUIT_WATCHDOG_CHILD").is_some() {
+        let ctx = egui::Context::default();
+        let ms = Duration::from_millis;
+        let _drain = crate::QuitDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(30), crate::end_process);
+        std::thread::sleep(Duration::from_secs(20));
+        panic!("the watchdog did not end the process");
+    }
+    let t0 = std::time::Instant::now();
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", "tests_activity::the_watchdog_really_ends_the_process", "--nocapture", "--test-threads=1"])
+        .env("LCC_QUIT_WATCHDOG_CHILD", "1")
+        .output()
+        .expect("the child test run");
+    assert!(out.status.success(), "the child did not end cleanly: {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("the_watchdog_really_ends_the_process"), "the child ran this test");
+    assert!(t0.elapsed() < Duration::from_secs(15), "the watchdog ended it, not the child's 20 s wait: {:?}", t0.elapsed());
+}
+
+/// During the wait the window answers the OS: a resize, a minimise and a lost focus leave the wait as it was, and a close request (the close button, the system) is cancelled and
+/// doesn't restart it.
+#[test]
+fn the_window_answers_the_os_during_the_wait() {
+    let mut h = demo();
+    let g = quit_anyway_with_a_stubborn_task(&mut h);
+    h.step();
+    let started = h.app.quit_drain.as_ref().map(|d| d.started);
+    // a resize, a minimise and a lost focus: the card is still there, and nothing ends or restarts the wait
+    h.size = egui::vec2(900.0, 600.0);
+    h.window_occluded = true;
+    h.window_focused = false;
+    h.step();
+    h.step();
+    assert!(h.app.quit_drain.is_some() && !h.quit_requested(), "the wait goes on");
+    assert_eq!(h.app.quit_drain.as_ref().map(|d| d.started), started, "it wasn't restarted");
+    h.window_occluded = false;
+    h.window_focused = true;
+    h.step();
+    assert!(h.painted_text().join("\n").contains("Waiting for"), "the card is drawn at the new size");
+    // the OS asks the window to close: cancelled, the wait unchanged
+    h.window_commands.clear();
+    h.host_close = true;
+    h.step();
+    assert!(h.window_commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose)), "the close is cancelled while the tasks stop");
+    assert!(h.app.quit_drain.is_some() && !h.quit_requested());
+    assert_eq!(h.app.quit_drain.as_ref().map(|d| d.started), started, "a second quit didn't restart the wait");
+    // and when the task has stopped, the window closes
+    drop(g);
+    h.step();
+    h.step();
+    assert!(h.quit_requested(), "the wait ended with the task");
 }

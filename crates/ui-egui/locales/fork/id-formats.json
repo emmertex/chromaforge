@@ -257,6 +257,7 @@
   "Version {version} is installed": "Versi {version} terinstal",
   "Video in {dir}": "Video di {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Kalibrasi vignet tidak diterapkan pada {n} foto: tidak ada referensi untuk kamera, lensa, dan bukaannya",
+  "Waiting for {names} to stop…": "Menunggu {names} berhenti…",
   "Waiting to export {total} photo{}": "Menunggu untuk mengekspor {total} foto{:.0}",
   "What {name} does with it:": "Apa yang dilakukan {name} dengannya:",
   "Where should the Capture One catalog “{catalog}” go?": "Ke mana katalog Capture One “{catalog}” diimpor?",

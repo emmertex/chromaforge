@@ -239,6 +239,7 @@
   "Version {version} is installed": "Установлена версия {version}",
   "Video in {dir}": "Видео в {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Калибровка виньетирования не применена к {n} фото: нет эталона для их камеры, объектива и диафрагмы",
+  "Waiting for {names} to stop…": "Ожидание остановки: {names}…",
   "Waiting to export {total} photo{}": "Ожидает экспорта фото: {total}{:.0}",
   "Where should the Capture One catalog “{catalog}” go?": "Куда импортировать каталог Capture One «{catalog}»?",
   "Your own curve files go in {folder}": "Свои файлы кривых кладите в {folder}",

@@ -50,6 +50,7 @@ pub(crate) fn answer_waiting(app: &LccApp) -> bool {
         || app.help.open
         // the quit questions and the settings-file notice
         || app.quit_prompt.is_some()
+        || app.quit_drain.is_some()
         || !app.notices.is_empty()
         || catalog_dialog_modal(app)
         || app.onboarding.wizard.is_some()
