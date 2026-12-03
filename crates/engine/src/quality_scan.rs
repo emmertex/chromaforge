@@ -177,6 +177,17 @@ pub fn jpeg_encoded(photo: &Photo) -> bool {
             && ["jpg", "jpeg", "jpe", "jfif"].iter().any(|e| photo.format.eq_ignore_ascii_case(e)))
 }
 
+/// Whether the scan measures JPEG blockiness of `photo`: it is JPEG-encoded ([`jpeg_encoded`]) and its own pixels are no more
+/// than the measure size ([`lcc_pipeline::quality::MEASURE_EDGE`], the edge of the thumbnail the scan reads). The scan reads
+/// a thumbnail of a larger photo, on which the 8-pixel block grid is narrower than a pixel and a "clean" 100 would be a
+/// guess, so its compression factor is not measured (absent). A photo whose size is not known (0) is not measured either.
+pub fn blockiness_measured(photo: &Photo) -> bool {
+    jpeg_encoded(photo)
+        && photo.width > 0
+        && photo.height > 0
+        && lcc_pipeline::quality::blockiness_visible(photo.width as usize, photo.height as usize)
+}
+
 /// Score one decoded source: the factors, their combined score, and the verdict the two cutoffs
 /// read from it.
 pub fn score(img: &lcc_raster::Rgb32f, options: &ScanOptions, jpeg: bool) -> QualityScan {
@@ -339,6 +350,13 @@ struct Frame {
     source: crate::media::SourceRef,
 }
 
+impl Frame {
+    /// The frame of `photo` read through `source`: blockiness is measured when [`blockiness_measured`] says it can be seen.
+    fn of(photo: &Photo, source: crate::media::SourceRef) -> Frame {
+        Frame { id: photo.id, flag: photo.flag, jpeg: blockiness_measured(photo), source }
+    }
+}
+
 /// A background scan: the photos still to do, the batch measuring now, and everything measured so
 /// far (kept until the run ends and it is all written in one undo step).
 pub struct QualityScanRun {
@@ -394,7 +412,7 @@ impl Session {
             // (cloned out: `source_ref` takes `&mut self`)
             let Some(photo) = self.catalog.photo(id).cloned() else { continue };
             let source = self.media.source_ref(&photo, crate::media::SourceLevel::Thumb);
-            frames.push(Frame { id, flag: photo.flag, jpeg: jpeg_encoded(&photo), source });
+            frames.push(Frame::of(&photo, source));
         }
         if frames.is_empty() {
             return None;
@@ -768,6 +786,50 @@ mod tests {
         assert!(!jpeg_encoded(&p));
         p.preview_only = Some("unsupported variant".into());
         assert!(jpeg_encoded(&p), "a preview-only raw is scored on the camera's JPEG");
+    }
+
+    /// A JPEG larger than the thumbnail the scan reads is not measured for blockiness (a thumbnail of it shows no block
+    /// grid): at the thumbnail edge exactly it is, one pixel over (either side) it is not, nor is a photo of no known size;
+    /// and the scan's measure size is the thumbnail level's edge.
+    #[test]
+    fn blockiness_is_not_measured_on_a_photo_larger_than_the_thumbnail() {
+        use lcc_catalog::Photo;
+        let edge = crate::media::SourceLevel::Thumb.max_edge();
+        assert_eq!(edge, lcc_pipeline::quality::MEASURE_EDGE, "the scan measures at the edge of the thumbnail it reads");
+        let photo = |w: u32, h: u32| Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "JPEG", w, h, "2026-01-01");
+        let e = edge as u32;
+        assert!(blockiness_measured(&photo(e, e / 2)));
+        assert!(blockiness_measured(&photo(e / 2, e)));
+        assert!(!blockiness_measured(&photo(e + 1, 10)));
+        assert!(!blockiness_measured(&photo(10, e + 1)));
+        assert!(!blockiness_measured(&photo(6000, 4000)));
+        assert!(!blockiness_measured(&photo(0, 0)), "the size is not known");
+        // a raw's preview-only JPEG: large, so not measured either (and a raw is not JPEG at all)
+        let mut raw = photo(6000, 4000);
+        raw.format = "CR3".into();
+        raw.kind = lcc_catalog::MediaKind::Raw;
+        assert!(!blockiness_measured(&raw));
+        raw.preview_only = Some("unsupported variant".into());
+        assert!(!blockiness_measured(&raw), "its preview is a large JPEG");
+    }
+
+    /// The scan's frames carry the answer: a small JPEG's is measured for blockiness, the same photo at a larger size is not
+    /// (read through the session's own sources, as a scan does).
+    #[test]
+    fn the_scans_frame_for_a_large_jpeg_is_not_measured_for_blockiness() {
+        let mut s = crate::Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut photo: Photo = (**s.catalog.photo(id).expect("a demo photo")).clone();
+        photo.format = "JPEG".into();
+        photo.kind = lcc_catalog::MediaKind::Image;
+        photo.preview_only = None;
+        let edge = crate::media::SourceLevel::Thumb.max_edge() as u32;
+        for (w, h, measured) in [(edge, edge, true), (edge + 1, edge, false)] {
+            photo.width = w;
+            photo.height = h;
+            let source = s.media.source_ref(&photo, crate::media::SourceLevel::Thumb);
+            assert_eq!(Frame::of(&photo, source).jpeg, measured, "{w}x{h}");
+        }
     }
 
     /// The scan writes a flag only onto an unflagged photo (or one whose flag an earlier scan
