@@ -557,7 +557,9 @@ fn uncompressed(bytes: &[u8], info: &ImageInfo, order: ByteOrder, mn: Option<&ma
     if rows >= h {
         return read_image(bytes, info, order, packing);
     }
-    // the whole image's limits apply either way; then only the strips holding the first `rows` rows are unpacked
+    // the whole image's limits apply either way (`read_image` below sees `rows` rows only); then only the strips
+    // holding the first `rows` rows are unpacked
+    check_image(bytes, info)?;
     let top = ImageInfo { height: rows as u32, ..info.clone() };
     read_image(bytes, &top, order, packing)
 }
@@ -1542,6 +1544,30 @@ pub(crate) mod tests {
         for s in 0..3 {
             assert_eq!(back.black.at(3, 5, s, 3), img.black.at(3, 5, s, 3));
         }
+    }
+
+    /// The header probe of an uncompressed NEF unpacks the first `MASK_ROWS` rows only, but the file's whole-image limits
+    /// (sample count, a strip for every row) are checked either way: what the full decode refuses, the probe refuses
+    /// with the same kind of error, instead of importing an editable raw that fails at the first render.
+    #[test]
+    fn the_probe_of_an_uncompressed_nef_applies_the_whole_images_limits() {
+        let (w, rps) = (16usize, 128usize);
+        let strip = |rows: usize| -> Vec<u8> { (0..w * rows).flat_map(|i| (100 + i as u16).to_be_bytes()).collect() };
+        let file = |h: u32, strips: usize| nef(1, 14, (0..strips).map(|_| strip(rps)).collect(), w as u32, h, rps as u32);
+        // a healthy file: both modes agree
+        let good = file(256, 2);
+        assert_eq!(decode(&good, Mode::Header).unwrap().info(), decode(&good, Mode::Full).unwrap().info());
+        // a strip table that stops below the probe's rows: 3 strips of the 4 rows 256 .. 512 need
+        let short = file(512, 3);
+        assert!(matches!(decode(&short, Mode::Full), Err(RawError::Corrupt(_))));
+        assert!(matches!(decode(&short, Mode::Header), Err(RawError::Corrupt(_))), "{:?}", decode(&short, Mode::Header).map(|r| r.info()));
+        // a header claiming far more samples than the decoder takes
+        let huge = file(1 << 28, 1);
+        assert!(matches!(decode(&huge, Mode::Full), Err(RawError::Limit(_))));
+        assert!(matches!(decode(&huge, Mode::Header), Err(RawError::Limit(_))));
+        // the same header with a height inside the limits and every strip present is fine in both modes
+        let exact = file(3 * rps as u32, 3);
+        assert!(decode(&exact, Mode::Header).is_ok() && decode(&exact, Mode::Full).is_ok());
     }
 
     /// The NRW block's black level is taken below a quarter of the sample range and not at it (1024 of 12 bits).
