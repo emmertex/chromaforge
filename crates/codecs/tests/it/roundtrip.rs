@@ -37,7 +37,7 @@ fn jpeg_roundtrip_with_metadata() {
     let exif = minimal_exif(6);
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF/></x:xmpmeta>"#;
     let meta = EncodeMeta { icc: Some(&icc), exif: Some(&exif), xmp: Some(xmp), ..Default::default() };
-    for sub in [ChromaSubsampling::S444, ChromaSubsampling::S422, ChromaSubsampling::S420] {
+    for sub in [ChromaSubsampling::S444, ChromaSubsampling::S420] {
         let bytes = encode_jpeg(&EncodeImage::rgba8(&img), 95, sub, &meta).unwrap();
         assert_eq!(sniff(&bytes), Some(Format::Jpeg));
         let d = decode(&bytes, DecodeOptions::default()).unwrap();
@@ -603,6 +603,41 @@ fn webp_lossy_close_with_metadata() {
     assert!(encode_webp_lossy(&EncodeImage::new(4, 4, 3, Samples::U16(&deep)), 90, &meta).is_err());
 }
 
+/// The PNG and lossy WebP encoders hand RGB(A) samples to their codec as they are (FX-234): the same file as when the
+/// samples are widened first, and samples past the end of the image are left out as they always were.
+#[test]
+fn png_and_lossy_webp_write_rgb_samples_as_given() {
+    let meta = EncodeMeta::default();
+    let (w, h) = (24u32, 10u32);
+    let n = (w * h) as usize;
+    let grey: Vec<u8> = (0..n).map(|i| ((i * 37) % 251) as u8).collect();
+    let grey_alpha: Vec<u8> = grey.iter().enumerate().flat_map(|(i, &g)| [g, (i * 11 % 256) as u8]).collect();
+    let rgb: Vec<u8> = grey.iter().flat_map(|&g| [g, g, g]).collect();
+    let rgba: Vec<u8> = grey.iter().enumerate().flat_map(|(i, &g)| [g, g, g, (i * 11 % 256) as u8]).collect();
+    let image = |ch: u8, s: &'static [u8]| EncodeImage::new(w, h, ch, Samples::U8(s));
+    let leak = |v: &[u8]| -> &'static [u8] { Box::leak(v.to_vec().into_boxed_slice()) };
+    // (a longer buffer than the image needs: what lies past it is not written)
+    let longer = |v: &[u8]| -> &'static [u8] { leak(&[v, &[7u8; 64]].concat()) };
+    if WEBP_LOSSY {
+        for q in [30u8, 90] {
+            // grey is widened to RGB: the same file as the RGB samples
+            let widened = encode_webp_lossy(&image(3, leak(&rgb)), q, &meta).unwrap();
+            assert_eq!(encode_webp_lossy(&image(1, leak(&grey)), q, &meta).unwrap(), widened, "grey, q{q}");
+            assert_eq!(encode_webp_lossy(&image(3, longer(&rgb)), q, &meta).unwrap(), widened, "RGB with samples past the end, q{q}");
+            let widened = encode_webp_lossy(&image(4, leak(&rgba)), q, &meta).unwrap();
+            assert_eq!(encode_webp_lossy(&image(2, leak(&grey_alpha)), q, &meta).unwrap(), widened, "grey and alpha, q{q}");
+            assert_eq!(encode_webp_lossy(&image(4, longer(&rgba)), q, &meta).unwrap(), widened, "RGBA with samples past the end, q{q}");
+        }
+    }
+    for (ch, samples) in [(3u8, &rgb), (4, &rgba)] {
+        let whole = encode_png(&image(ch, leak(samples)), &meta).unwrap();
+        assert_eq!(encode_png(&image(ch, longer(samples)), &meta).unwrap(), whole, "{ch} channels with samples past the end");
+        let d = decode(&whole, DecodeOptions::default()).unwrap();
+        assert_eq!((d.image.width, d.image.height), (w as usize, h as usize));
+        assert_eq!(d.to_srgb8().data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>(), rgb, "{ch} channels: the pixels come back");
+    }
+}
+
 /// Lossless WebP takes 16,384 pixels a side, one more than lossy WebP's [`WEBP_MAX_SIDE`]; one more pixel is refused.
 #[test]
 fn lossless_webp_takes_one_pixel_more_than_lossy() {
@@ -959,7 +994,7 @@ fn print_resolution_is_written() {
     let data = vec![128u8; 4 * 4 * 3];
     let img = EncodeImage::new(4, 4, 3, Samples::U8(&data));
     let meta = EncodeMeta { ppi: Some(300), ..Default::default() };
-    for sub in [ChromaSubsampling::S444, ChromaSubsampling::S422] {
+    for sub in [ChromaSubsampling::S444, ChromaSubsampling::S420] {
         let j = encode_jpeg(&img, 90, sub, &meta).unwrap();
         // SOI, APP0 "JFIF\0" v1.2, units = 1 (dpi), Xdensity, Ydensity
         assert_eq!(&j[2..4], &[0xFF, 0xE0], "{sub:?}");

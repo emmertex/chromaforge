@@ -109,12 +109,15 @@ photo turned `r` shows `r + k`, so each votes for one `r`, averaged in log-proba
 Turns at or above the classifier's threshold are applied when every photo of the run has an answer, as one
 "Auto Orient" history step built like Rotate Left/Right (crop and masks turn too); a photo turned by hand meanwhile
 is left alone. The run's row is `mlOrient` "Detecting orientation · n of m"; its ✕ stops it and nothing is turned.
-`ml.orientation.fit {ids?, out?, steps?}` fits the classifier on the library's photos as shown, taken to be upright:
+`ml.orientation.fit {ids?, out?, steps?, wait?}` fits the classifier on the library's photos as shown, taken to be upright:
 softmax regression by full-batch gradient descent in plain Rust, one photo in five (by a hash of its id) held out to
 measure view and pooled accuracy and to choose the lowest threshold whose held-out answers are 98 % right, then
 fitted again on all of them; saved as `<models>/orientation-<model id>.json`, which is used when its `embedder` is
-the installed model's exact tag. A head built in for a model (`lcc_ml::orient::builtin`) is used otherwise; none
-ships yet. `ml.orientation.status` names the classifier in use, its fit report and the last run's answer.
+the installed model's exact tag. With `wait: false` (used by **Settings ▸ AI Models ▸ Orientation classifier**),
+both embedding and fitting run asynchronously on the shared AI queue under the cancellable `mlOrient` activity row
+and finish via `ml.pump`; `ml.orientation.clear` deletes the fitted file. A head built in for a model
+(`lcc_ml::orient::builtin`) is used otherwise; none ships yet. `ml.orientation.status` names the classifier in use,
+its fit report, active fit progress and the last runs' answers.
 
 ## What's next
 

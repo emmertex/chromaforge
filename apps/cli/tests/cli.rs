@@ -836,6 +836,35 @@ fn render_export_options() {
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("unknown extension"));
 }
 
+/// FX-216: `render` names an Original's sidecar as every export does (everything before the last dot is the stem), and
+/// writes a file and its sidecar or neither: a sidecar that can't be written (its name is a folder) leaves no copy of the
+/// file, and the error names it (FX-214).
+#[test]
+fn render_names_its_sidecar_like_every_export_and_writes_both_or_neither() {
+    let input = tmp("sc-in.png");
+    gradient_png(&input);
+    let dir = input.parent().unwrap().to_path_buf();
+    let render = |out: &std::path::Path| {
+        Command::new(BIN)
+            .args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--set", "light.exposure=1", "--opt", "format=original"])
+            .output()
+            .unwrap()
+    };
+    // several dots: the stem is everything before the last one
+    let out = dir.join("album.v1.final.png");
+    let o = render(&out);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(dir.join("album.v1.final.xmp").is_file(), "the sidecar takes the stem");
+    assert!(!dir.join("album.xmp").exists() && !dir.join("album.v1.xmp").exists());
+    // a sidecar that can't be written: no copy without it
+    let out = dir.join("copy.png");
+    std::fs::create_dir(dir.join("copy.xmp")).unwrap();
+    let o = render(&out);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("copy.xmp"), "{err}");
+    assert!(!out.exists(), "a copy without its edits was left behind");
+}
+
 #[test]
 fn commands_subcommand_lists_registry() {
     let o = Command::new(BIN).args(["commands", "--json"]).output().unwrap();

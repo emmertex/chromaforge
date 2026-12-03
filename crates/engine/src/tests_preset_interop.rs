@@ -931,3 +931,143 @@ fn a_lightroom_start_number_is_taken_across_the_accepted_range() {
     assert_eq!(start("Past"), 1, "past the range: the default start");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Parse the `value` table of a Lightroom export preset written as `body` (a list of `key = value` entries).
+fn lr_value(body: &str) -> crate::preset_import::Lua {
+    crate::preset_import::parse_lua(&format!("s = {{ value = {{ {body} }} }}")).unwrap().get("value").unwrap().clone()
+}
+
+/// The four values Lightroom writes for "If file exists", under its own key `collisionHandling`: "Rename" is our Add
+/// number, so it says nothing; "Ask what to do" has no counterpart (an export never stops to ask), so the report names
+/// it and what the preset does instead; Overwrite and Skip map and say nothing.
+#[test]
+fn lightroom_existing_files_setting_ask_is_reported_and_the_others_are_not() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    let read = |v: &str| lr_export_params(&lr_value(&format!(r#"format = "JPEG", collisionHandling = "{v}""#)));
+    let (p, unmapped) = read("ask");
+    assert!(p.get("conflict").is_none(), "{p:?}");
+    assert_eq!(unmapped.len(), 1, "{unmapped:?}");
+    assert!(unmapped[0].contains("Ask what to do") && unmapped[0].contains("adds a number"), "{unmapped:?}");
+    let (p, unmapped) = read("rename");
+    assert!(p.get("conflict").is_none() && unmapped.is_empty(), "{p:?} {unmapped:?}");
+    let (p, unmapped) = read("overwrite");
+    assert_eq!((p.get("conflict").and_then(Value::as_str), unmapped.is_empty()), (Some("overwrite"), true), "{unmapped:?}");
+    let (p, unmapped) = read("skip");
+    assert_eq!((p.get("conflict").and_then(Value::as_str), unmapped.is_empty()), (Some("skip"), true), "{unmapped:?}");
+    // a value Lightroom does not write is still named, as before
+    let (_, unmapped) = read("mystery");
+    assert!(unmapped.iter().any(|u| u.contains("mystery")), "{unmapped:?}");
+    // the report reaches the import result and the stored preset
+    let dir = temp_dir("export-lr-ask");
+    let text = lr_export("/tmp/x").replace("export_collisionHandling = \"rename\"", "export_collisionHandling = \"ask\"");
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [write(&dir.join("Ask.lrtemplate"), &text)]})).unwrap();
+    assert!(r["imported"][0]["unmapped"].to_string().contains("Ask what to do"), "{r}");
+    assert!(s.export_presets[0].unmapped.iter().any(|u| u.contains("Ask what to do")), "{:?}", s.export_presets[0].unmapped);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lightroom writes `naming_sequenceNumber_*` (Sequence #), `naming_operationSequence_*` (Image #) and
+/// `naming_sequenceTotal_*` (Total #). Only the first has a counterpart (`{seq:N}`); the other two are reported as unknown
+/// file name tokens. The spellings `naming_imageNumber_*` and `naming_totalNumber_*` are not ones Lightroom writes
+/// (it renders the second as nothing), so they are no longer read as the sequence number: they are reported like any
+/// unknown token (before, a total came out as `{seq}`).
+#[test]
+fn lightroom_numbering_tokens_map_only_the_sequence_number() {
+    let name = |t: &str| export_preset_files::lr_naming(t);
+    for (digits, ours) in [("1Digit", "{seq:1}"), ("3Digits", "{seq:3}"), ("9Digits", "{seq:9}")] {
+        let (n, unknown) = name(&format!("{{{{naming_sequenceNumber_{digits}}}}}"));
+        assert_eq!((n.as_str(), unknown.is_empty()), (ours, true), "{digits}");
+    }
+    // Image # and Total # as Lightroom writes them: reported, left out of the name
+    let (n, unknown) = name("{{image_name}}-{{naming_operationSequence_3Digits}}-of-{{naming_sequenceTotal_2Digits}}");
+    assert_eq!(n, "{name}--of-");
+    assert_eq!(unknown, ["naming_operationSequence_3Digits", "naming_sequenceTotal_2Digits"]);
+    // spellings Lightroom does not write: reported, never `{seq}`
+    let (n, unknown) = name("{{naming_imageNumber_4Digits}}|{{naming_totalNumber_2Digits}}|{{naming_imageNumber}}");
+    assert_eq!(n, "||", "{n}");
+    assert_eq!(unknown, ["naming_imageNumber_4Digits", "naming_totalNumber_2Digits", "naming_imageNumber"]);
+    // and through a whole preset the report names them
+    let (_, unmapped) = crate::cmd::export_preset_files::lr_export_params(&lr_value(
+        r#"format = "JPEG", renamingTokensOn = true, tokens = "{{naming_totalNumber_2Digits}}{{naming_sequenceTotal_2Digits}}""#,
+    ));
+    assert_eq!(unmapped, ["file name token `naming_totalNumber_2Digits`", "file name token `naming_sequenceTotal_2Digits`"]);
+}
+
+/// A preset read from a file has one list of settings it could not carry over: the row in the import report, the
+/// stored preset and (for a Lightroom file) the importer's own list are the same, for a Lightroom file and for ours.
+#[test]
+fn a_presets_unmapped_list_is_the_same_in_the_report_and_the_stored_preset() {
+    let dir = temp_dir("export-preset-unmapped-once");
+    let lr = write(
+        &dir.join("Faces.lrtemplate"),
+        &lr_export("/tmp/x").replace("LR_useWatermark = true,", "LR_useWatermark = true,\n\t\tLR_includeFaceTagsAsKeywords = false,"),
+    );
+    let native = dir.join("Own.lcexport");
+    std::fs::write(&native, export_preset_file(vec![json!({"name": "Own", "params": {"format": "jpeg", "quality": 80, "futureKey": 1}})])).unwrap();
+    for path in [lr, native.to_string_lossy().to_string()] {
+        let mut s = Session::new();
+        let r = s.execute("export.importPresets", &json!({"paths": [path]})).unwrap();
+        let row: Vec<&str> = r["imported"][0]["unmapped"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!row.is_empty(), "{r}");
+        assert_eq!(row, s.export_presets[0].unmapped.iter().map(String::as_str).collect::<Vec<_>>(), "{path}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The settings of an `.lcexport` file that name one export run rather than a preset (`id`, `ids`, `path`, `preset`,
+/// `background`, `pluginDestination`: which photos, where, which preset, in the background, to which plug-in) are left
+/// out of the imported preset and not listed in the report: our own exporter never writes them into a preset, so
+/// listing them would be noise next to the settings that were really not carried over (`futureKey`). `dir`, the
+/// destination folder, is a setting and is kept.
+#[test]
+fn export_run_parameters_in_an_own_preset_file_are_dropped_without_a_report_line() {
+    let dir = temp_dir("export-preset-run-params");
+    let params = json!({
+        "format": "jpeg", "quality": 80, "dir": "/tmp/out", "futureKey": 1,
+        "id": 3, "ids": [1, 2], "path": "/tmp/a.jpg", "preset": "Other", "background": true, "pluginDestination": "x",
+    });
+    let file = dir.join("Run.lcexport");
+    std::fs::write(&file, export_preset_file(vec![json!({"name": "Run", "params": params})])).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let p = &s.export_presets[0].params;
+    for k in ["id", "ids", "path", "preset", "background", "pluginDestination"] {
+        assert!(p.get(k).is_none(), "{k} in {p}");
+    }
+    assert_eq!((p["quality"].as_i64(), p["dir"].as_str()), (Some(80), Some("/tmp/out")), "{p}");
+    assert_eq!(r["imported"][0]["unmapped"], json!(["futureKey"]), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Lightroom preset with no `size_doConstrain` key imports at full size (`longEdge: 0`): Lightroom always writes the
+/// key, so such a file did not come from it, and the other size keys are not read. With the key `false` the other
+/// size keys are ignored too, and are not reported as settings without a counterpart. With it `true` they are read.
+#[test]
+fn a_lightroom_preset_without_constrain_imports_at_full_size() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    let sizes = r#"size_maxWidth = 800, size_maxHeight = 600, size_resizeType = "wh", size_units = "pixels", size_doNotEnlarge = true, size_megapixels = 3, size_percentage = 50"#;
+    for constrain in ["", "size_doConstrain = false,"] {
+        let (p, unmapped) = lr_export_params(&lr_value(&format!(r#"format = "JPEG", {constrain} {sizes}"#)));
+        assert_eq!(p.get("longEdge"), Some(&json!(0)), "[{constrain}] {p:?}");
+        for k in ["width", "height", "fit", "dontEnlarge", "megapixels", "percent", "shortEdge"] {
+            assert!(p.get(k).is_none(), "[{constrain}] {k} in {p:?}");
+        }
+        assert!(!unmapped.iter().any(|u| u.contains("size_")), "[{constrain}] {unmapped:?}");
+    }
+    let (p, _) = lr_export_params(&lr_value(&format!(r#"format = "JPEG", size_doConstrain = true, {sizes}"#)));
+    assert_eq!((p.get("width"), p.get("height"), p.get("longEdge")), (Some(&json!(800)), Some(&json!(600)), None), "{p:?}");
+}
+
+/// Lightroom's JPEG quality is a fraction of 1: 1 is 100 and 0.01 is 1 (both round-trip through Lightroom itself);
+/// a value above 1 is read as already a percentage.
+#[test]
+fn a_lightroom_jpeg_quality_is_a_fraction_of_one() {
+    use crate::cmd::export_preset_files::lr_export_params;
+    let quality = |q: &str| lr_export_params(&lr_value(&format!(r#"format = "JPEG", jpeg_quality = {q}"#))).0.get("quality").and_then(Value::as_i64);
+    assert_eq!(quality("1"), Some(100));
+    assert_eq!(quality("0.01"), Some(1));
+    assert_eq!(quality("0.8"), Some(80));
+    assert_eq!(quality("2"), Some(2), "above 1: a percentage already");
+    assert_eq!(quality("85"), Some(85));
+}

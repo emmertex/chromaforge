@@ -7,7 +7,9 @@
 
 use serde_json::{Value, json};
 
-use crate::export::{BatchStop, Destination, DestinationMode, ExportOptions, PreparedExport, TakenNames, prepare_batch, run_batch_sharing};
+use crate::export::{
+    BatchStop, Destination, DestinationMode, ExportOptions, PreparedExport, TakenNames, prepare_batch_guarded, prepare_guarded, run_batch_sharing,
+};
 
 /// The most presets one run takes.
 pub const MAX_PRESETS: usize = 32;
@@ -156,10 +158,12 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
         .map(|id| Step { photo: *id, label: s.catalog.photo(*id).map(|ph| ph.file_name.clone()).unwrap_or_default(), items: Vec::new() })
         .collect();
     let mut failed = Vec::new();
+    // one guard over the library's originals for the whole run, not one per preset and per photo (FX-231)
+    let guard = std::sync::Arc::new(s.original_guard());
     for (ri, r) in recipes.iter().enumerate() {
         // per photo, so `{seq}` numbers as an export with this preset alone would and one photo's
         // problem (a demo photo exported as its original) doesn't stop the others
-        match prepare_batch(s, &ids, &r.opts) {
+        match prepare_batch_guarded(s, &ids, &r.opts, &guard) {
             Ok(items) => {
                 for (step, item) in steps.iter_mut().zip(items) {
                     step.items.push((ri, item));
@@ -167,7 +171,7 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
             }
             Err(_) => {
                 for (seq, step) in steps.iter_mut().enumerate() {
-                    match crate::export::prepare_export(s, step.photo, &r.opts, seq + 1) {
+                    match prepare_guarded(s, step.photo, &r.opts, seq + 1, guard.clone()) {
                         Ok(item) => step.items.push((ri, item)),
                         Err(e) => failed.push(json!({"photo": step.photo.0, "preset": r.name, "error": e})),
                     }
@@ -188,9 +192,11 @@ impl Prepared {
         self.steps.is_empty()
     }
 
-    /// The photos of the run, in order: what Previous Export holds afterwards ([`crate::Session::record_export`]).
+    /// The photos of the run, each once, in the order of their first step: what Previous Export holds afterwards
+    /// ([`crate::Session::record_export`], which keeps what it is given as it is).
     pub fn photos(&self) -> Vec<lcc_catalog::PhotoId> {
-        self.steps.iter().map(|s| s.photo).collect()
+        let mut seen = std::collections::HashSet::new();
+        self.steps.iter().map(|s| s.photo).filter(|id| seen.insert(*id)).collect()
     }
 
     /// The plug-in export destination the whole run was given (`pluginDestination`): it gets every file of every
@@ -200,9 +206,11 @@ impl Prepared {
     }
 
     /// Export photo by photo, each decoded once for all recipes; `progress(done, file)` before each
-    /// photo. A set `cancel` stops it between steps; the files written so far stay. The run is one export as far
-    /// as its own files go: one never replaces another, whichever photo and preset wrote it ([`TakenNames`]).
-    pub fn run(self, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(usize, &str)) -> Report {
+    /// photo. A set `cancel` stops it at once: between photos and presets, and within the one in flight, which gives
+    /// up at its next step (decode, render, encode) and writes nothing; the files written so far stay (FX-218). The
+    /// run is one export as far as its own files go: one never replaces another, whichever photo and preset wrote it
+    /// ([`TakenNames`]).
+    pub fn run(self, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>, progress: &mut dyn FnMut(usize, &str)) -> Report {
         use std::sync::atomic::Ordering;
         let Prepared { recipes, steps, failed, .. } = self;
         let mut per: Vec<Vec<Value>> = vec![Vec::new(); recipes.len()];
@@ -212,7 +220,6 @@ impl Prepared {
             }
         }
         let stopped = || cancel.load(Ordering::Relaxed);
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (mut decodes, photos) = (0, steps.len());
         let mut cancelled = false;
         let mut taken = TakenNames::default();
@@ -236,7 +243,8 @@ impl Prepared {
                     break;
                 }
                 let (Some(r), Some(out)) = (recipes.get(ri), per.get_mut(ri)) else { continue };
-                flag.store(false, Ordering::Relaxed);
+                // (the run's own cancel flag, so a cancel reaches the photo in flight; with a flag the batch's one photo
+                // renders on a lane thread of its own, which is what lets the run leave at once)
                 let outcome = run_batch_sharing(
                     vec![item],
                     &r.opts,
@@ -245,7 +253,7 @@ impl Prepared {
                     &|path| std::path::Path::new(path).exists(),
                     false,
                     &mut |_, _| !stopped(),
-                    Some(flag.clone()),
+                    Some(cancel.clone()),
                     &mut taken,
                 );
                 // (a failed photo is an entry of `files`: the run doesn't stop at a failure)
@@ -270,9 +278,16 @@ impl Prepared {
 /// its files are written: mark the photos exported, make them Previous Export, run the plug-in export hooks and the
 /// plug-in destination (`pluginDestination`; results in `plugins`).
 ///
+/// The run is on the calling thread, as every engine command is (the CLI and the MCP server have no other; the desktop
+/// app's control channel answers on its UI thread, where the row's ✕ can't be clicked until the run is over: a window
+/// that wants the background run uses `app.runPresets`, which goes through [`prepare`] and [`Prepared::run`] on a
+/// worker). Refused while another export is in flight ([`crate::export::ensure_none_running`]), as `app.runPresets` is
+/// (FX-217).
+///
 /// Not done, because they can't mean one thing for several presets: Apple Photos (a preset that adds to it is
 /// refused by [`prepare`]) and Export with Previous (`last_export` holds one preset's options, and a run has several).
 pub fn run_command(s: &mut crate::Session, p: &Value) -> Result<Value, String> {
+    crate::export::ensure_none_running(&s.activity)?;
     let prepared = prepare(s, p)?;
     let (photos, destination) = (prepared.photos(), prepared.plugin_destination().cloned());
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -329,7 +344,6 @@ mod tests {
             json!({"presetIds": [""]}),
             json!({"presetIds": ["No Such Preset"], "ids": [id]}),
             json!({"presetIds": ["Small", "small"], "ids": [id]}),
-            json!({"presetIds": vec!["Small"; MAX_PRESETS + 1], "ids": [id]}),
             json!({"presetIds": ["Small"], "ids": [u64::MAX]}),
             json!({"presetIds": ["Small"], "ids": [-1]}),
             json!({"presetIds": ["Small"], "ids": "x"}),
@@ -343,6 +357,54 @@ mod tests {
         s.execute("export.savePreset", &json!({"name": "Nowhere", "params": {"format": "jpeg", "longEdge": 32}})).unwrap();
         let err = s.execute("export.runPresets", &json!({"presetIds": ["Nowhere"], "ids": [id]})).unwrap_err().to_string();
         assert!(err.contains("dir"), "{err}");
+    }
+
+    /// The cap is on the number of presets (FX-242): 33 distinct ones are refused, naming the cap, before anything is
+    /// written; 32 are accepted, and so is one fewer. (33 copies of one name are refused too, but by the duplicate
+    /// check, which says nothing of the cap.)
+    #[test]
+    fn at_most_the_cap_of_distinct_presets_are_accepted() {
+        assert_eq!(MAX_PRESETS, 32, "the manual and this test name the number");
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-cap");
+        let mut s = Session::with_demo();
+        let names: Vec<String> = (1..=MAX_PRESETS + 1).map(|i| format!("Preset {i:02}")).collect();
+        for n in &names {
+            let d = dir.join(n);
+            s.execute("export.savePreset", &json!({"name": n, "params": {"format": "jpeg", "longEdge": 32, "dir": d.to_string_lossy()}})).unwrap();
+        }
+        let id = s.visible_cloned()[0].0;
+        let mut try_with = |count: usize| prepare(&mut s, &json!({"presetIds": &names[..count], "ids": [id]})).map(|p| p.recipes.len());
+        for count in [MAX_PRESETS - 1, MAX_PRESETS] {
+            assert_eq!(try_with(count), Ok(count), "{count} presets");
+        }
+        let err = try_with(MAX_PRESETS + 1).expect_err("one past the cap is refused");
+        assert!(err.contains("33 presets") && err.contains("at most 32"), "{err}");
+        assert!(!dir.join(&names[0]).exists(), "nothing written for a refused run");
+        // the cap counts the names given and is checked before the duplicate check: a long list of one name is a
+        // list over the cap
+        let twice = prepare(&mut s, &json!({"presetIds": vec![names[0].as_str(); MAX_PRESETS + 1], "ids": [id]})).err().unwrap();
+        assert!(twice.contains("at most 32"), "the cap is checked first: {twice}");
+    }
+
+    /// Previous Export holds each photo of a run once, in the run's order, however many presets exported it (and
+    /// whatever the steps hold: the same photo twice, or in several steps, is one photo).
+    #[test]
+    fn previous_export_holds_each_photo_of_a_run_once_in_order() {
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-once");
+        let mut s = session_with_presets(&dir);
+        let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
+        // exported by two presets each, asked for in an order that is not the catalog's, one photo named twice
+        let order = [ids[2], ids[0], ids[2], ids[1]];
+        s.execute("export.runPresets", &json!({"presetIds": ["Small", "Smaller"], "ids": order})).unwrap();
+        let prev: Vec<u64> = s.previous_export.iter().map(|p| p.0).collect();
+        assert_eq!(prev, vec![ids[2], ids[0], ids[1]], "once each, first-seen order");
+        // the photos of a run set up with a photo in several steps
+        let mut prepared = prepare(&mut s, &json!({"presetIds": ["Small", "Smaller"], "ids": [ids[0], ids[1]]})).unwrap();
+        for photo in [ids[1], ids[0], ids[1], ids[2]] {
+            prepared.steps.push(Step { photo: lcc_catalog::PhotoId(photo), label: String::new(), items: Vec::new() });
+        }
+        let photos: Vec<u64> = prepared.photos().iter().map(|p| p.0).collect();
+        assert_eq!(photos, vec![ids[0], ids[1], ids[2]]);
     }
 
     #[test]
@@ -445,7 +507,7 @@ mod tests {
         let mut s = session_with_presets(&dir);
         let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
         let prepared = prepare(&mut s, &json!({"presetIds": ["Small", "Smaller"], "ids": ids})).unwrap();
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let report = prepared.run(&cancel, &mut |done, _| {
             if done == 1 {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -453,5 +515,139 @@ mod tests {
         });
         assert!(report.cancelled);
         assert_eq!(report.json()["written"], 2);
+    }
+
+    /// A cancel reaches the photo in flight (FX-218): the run leaves at once though that photo's decode is stuck, and
+    /// writes nothing more. The run used to hand its photos a flag of its own that nothing set, so it waited for the
+    /// photo in flight to finish, however long that took.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancel_interrupts_the_photo_in_flight() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-inflight");
+        let (mut s, ids, _lib) = crate::tests_export::library_of_jpegs("run-presets-inflight", 2);
+        let out = dir.join("Small");
+        s.execute("export.savePreset", &json!({"name": "Small", "params": {"format": "jpeg", "longEdge": 64, "dir": out.to_string_lossy()}}))
+            .unwrap();
+        // the first decode (the run's shared one) fails, which leaves the photo to its own export, whose decode then
+        // blocks, so the photo is in flight when the cancel comes
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+        let calls = AtomicUsize::new(0);
+        let inner = s.media.file_loader.clone().expect("a session with file hooks");
+        s.media.file_loader = Some(Arc::new(move |path: &str, edge, options| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Err("the shared decode fails".to_string()),
+            1 => {
+                entered_tx.lock().unwrap().send(()).ok();
+                release_rx.lock().unwrap().recv_timeout(Duration::from_secs(30)).ok();
+                Err("released".to_string())
+            }
+            _ => inner(path, edge, options),
+        }));
+        let raw: Vec<u64> = ids.iter().map(|p| p.0).collect();
+        let prepared = prepare(&mut s, &json!({"presetIds": ["Small"], "ids": raw})).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+        let c = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let report = prepared.run(&c, &mut |_, _| {});
+            done_tx.send((report.cancelled, report.files.len())).ok();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(30)).expect("the first photo is in flight");
+        cancel.store(true, Ordering::Relaxed);
+        let result = done_rx.recv_timeout(Duration::from_secs(10));
+        // (let the photo in flight go whatever happened, so the run ends)
+        release_tx.send(()).ok();
+        let (cancelled, files) = result.expect("the run leaves within moments of the cancel, the photo in flight still stuck");
+        worker.join().unwrap();
+        assert!(cancelled);
+        assert_eq!(files, 0, "the photo in flight wrote nothing");
+        assert!(std::fs::read_dir(&out).map(|d| d.count()).unwrap_or(0) == 0, "nothing was written");
+    }
+
+    /// A cancel ends the shared decode's wait for memory (FX-220): the run leaves at once though the first photo is
+    /// still waiting for the export memory, and writes nothing. The decode takes its memory from the same gate as the
+    /// export, and an uninterruptible wait for it would have made the cancel wait for whoever holds it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancel_ends_the_wait_for_memory_of_the_shared_decode() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-gatewait");
+        let mut s = session_with_presets(&dir);
+        let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        let prepared = prepare(&mut s, &json!({"presetIds": ["Small", "Smaller"], "ids": ids})).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        // every other photo of the process waits for memory while this test holds the gate: the first photo of the
+        // run is then waiting for its memory when the cancel comes
+        let gate = crate::memory::export_gate();
+        let held = gate.acquire(gate.usage().1);
+        let c = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let report = prepared.run(&c, &mut |done, _| {
+                if done == 0 {
+                    started_tx.send(()).ok();
+                }
+            });
+            done_tx.send((report.cancelled, report.files.len())).ok();
+        });
+        started_rx.recv_timeout(Duration::from_secs(30)).expect("the run starts");
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::Relaxed);
+        let result = done_rx.recv_timeout(Duration::from_secs(10));
+        // (give the memory back whatever happened, so the run and the other tests can go on)
+        drop(held);
+        let (cancelled, files) = result.expect("the run leaves within moments of the cancel, the first photo still waiting for memory");
+        worker.join().unwrap();
+        assert!(cancelled);
+        assert_eq!(files, 0, "nothing was written");
+        std::thread::sleep(Duration::from_millis(300));
+        for name in ["Small", "Smaller"] {
+            let written = std::fs::read_dir(dir.join(name)).map(|d| d.count()).unwrap_or(0);
+            assert_eq!(written, 0, "{name}: nothing was written");
+        }
+    }
+
+    /// A run's presets of a photo whose decoder panics (FX-220): that photo fails for each preset, with the panic as
+    /// its error, and the run goes on with the others instead of ending ("stopped unexpectedly", nothing marked
+    /// exported, no plug-in hooks). Every decode, the shared one included, holds the export memory gate.
+    #[test]
+    fn a_decoder_panic_is_that_photos_error_and_the_run_goes_on() {
+        use std::sync::{Arc, Mutex};
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-panic");
+        let (mut s, ids, _lib) = crate::tests_export::library_of_jpegs("run-presets-panic", 3);
+        for (name, edge) in [("Small", 64), ("Smaller", 48)] {
+            let d = dir.join(name);
+            s.execute("export.savePreset", &json!({"name": name, "params": {"format": "jpeg", "longEdge": edge, "dir": d.to_string_lossy()}}))
+                .unwrap();
+        }
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let h = held.clone();
+        crate::tests_export::decoder_panics_on(&mut s, "IMG_2.jpg", move |bytes| h.lock().unwrap().push(bytes));
+        let raw: Vec<u64> = ids.iter().map(|p| p.0).collect();
+        let r = s.execute("export.runPresets", &json!({"presetIds": ["Small", "Smaller"], "ids": raw})).expect("the run ends, not in the panic");
+        assert_eq!((r["photos"].as_u64(), r["written"].as_u64(), r["cancelled"].as_bool()), (Some(3), Some(4), Some(false)), "{r}");
+        assert_eq!(r["decodes"], 2, "the two photos that decode: {r}");
+        for p in r["presets"].as_array().unwrap() {
+            let files = p["files"].as_array().unwrap();
+            let failed: Vec<_> = files.iter().filter(|f| f.get("error").is_some()).collect();
+            assert_eq!(failed.len(), 1, "{p}");
+            assert_eq!((failed[0]["photo"].as_u64(), failed[0]["file"].as_str()), (Some(ids[1].0), Some("IMG_2.jpg")), "{p}");
+            let why = failed[0]["error"].as_str().unwrap_or_default();
+            assert!(why.contains("failed unexpectedly") && why.contains("decoder bug"), "{p}");
+            assert_eq!(files.len(), 3, "{p}");
+        }
+        // the photos that exported are marked, the one that failed is not
+        let exported = |i: usize| s.catalog.photo(ids[i]).unwrap().exported.is_some();
+        assert_eq!((exported(0), exported(1), exported(2)), (true, false, true));
+        // each decode held the export memory
+        let held = held.lock().unwrap();
+        assert!(!held.is_empty() && held.iter().all(|b| *b > 0), "{held:?}");
     }
 }

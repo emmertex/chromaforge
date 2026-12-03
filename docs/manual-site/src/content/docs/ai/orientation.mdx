@@ -20,19 +20,21 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## The orientation classifier
 
-Auto orient puts a small classifier (a few thousand numbers) on top of the CLIP model. You can fit one for your own photos:
+Auto orient puts a small classifier (a few thousand numbers) on top of the CLIP model. You can fit one for your own photos directly in Chromaforge:
 
-1. Open a library whose photos all stand the right way up (several hundred photos or more works best).
-2. Run `ml.orientation.fit` from the command line or a script: `chromaforge-cli run --library <path> ml.orientation.fit '{}'`. Each photo is rendered, turned four ways and looked at; one photo in five is held out to measure the result and choose how sure an answer must be. Only the numbers are kept, never the photos.
-3. The classifier is saved next to the models (`orientation-clip-vit-b32-laion2b.json`) and Auto orient uses it from then on. `ml.orientation.status` shows which classifier is in use and how accurate it measured.
+1. Open a library whose photos all stand the right way up (at least 10 photos; several hundred photos or more works best).
+2. Open **Settings ▸ AI Models** and click **Fit from Open Library** under **Orientation classifier**. Fitting runs in the background with a **"Fitting the orientation classifier"** progress row in the activity stack (its **✕** cancels it). Each photo is rendered, turned four ways and looked at; one photo in five is held out to measure the result and choose how sure an answer must be. Only the numbers are kept, never the photos.
+3. Once finished, the classifier is saved next to the models (`orientation-clip-vit-b32-laion2b.json`) and Auto orient uses it right away. **Settings ▸ AI Models** shows its status, photo count, accuracy, fit date and path, with buttons to **Re-fit from Open Library** or **Clear…** the fitted weights.
+
+You can also fit from the command line or a script: `chromaforge-cli run --library <path> ml.orientation.fit '{}'`. `ml.orientation.status` shows which classifier is in use and how accurate it measured, and `ml.orientation.clear` removes the fitted file.
 
 ## Limits
 
-- No classifier ships with the app yet: until one is fitted, Auto orient says so and does nothing.
+- No classifier ships with the app yet: clicking **Auto Orient (AI)** before fitting shows a prompt with a button to open **Settings ▸ AI Models** and fit one.
 - Not run during import yet: select the photos and run it.
 - It turns, it never flips: a mirrored scan stays mirrored.
 - The web build cannot run the CLIP model, so Auto orient is not there.
 
 <Aside type="note" title="Scripts and agents">
-`photo.autoOrient {ids?, minConfidence?, apply?, wait?}` is the same command. `apply: false` only reports what it would turn; `wait: true` returns the answer, one entry per photo with its turn and confidence.
+`photo.autoOrient {ids?, minConfidence?, apply?, wait?}` is the same command. `apply: false` only reports what it would turn; `wait: true` returns the answer, one entry per photo with its turn and confidence. `ml.orientation.fit {ids?, out?, steps?, wait?}` defaults to `wait: true` for scripts and accepts `wait: false` to run in the background via `ml.pump`.
 </Aside>
