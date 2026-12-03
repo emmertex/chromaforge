@@ -147,6 +147,20 @@ pub(crate) fn check_samples_fit_bytes(samples: u64, bytes: u64, per_byte: u64, f
     if implausible_for_bytes(samples, bytes, per_byte, free) { Err(err()) } else { Ok(()) }
 }
 
+/// [`implausible_for_bytes`] for a coder whose rate is a fraction of a sample a byte: `samples` that cannot come out of
+/// `bytes` of data when every sample codes at least `bits_per_sample` bits, i.e. more than `8 * bytes / bits_per_sample`
+/// of them (exact: `samples * bits_per_sample > 8 * bytes`, no rounding of the rate, no free allowance). The per-byte
+/// form needs a whole number of samples a byte; this one states 8 / 6 (ORF) as it is. Saturating on both sides, so a
+/// hostile count cannot wrap the comparison.
+pub(crate) fn implausible_for_bits(samples: u64, bytes: u64, bits_per_sample: u64) -> bool {
+    samples.saturating_mul(bits_per_sample) > bytes.saturating_mul(8)
+}
+
+/// [`implausible_for_bits`] as a `Result`, as [`check_samples_fit_bytes`] is of [`implausible_for_bytes`].
+pub(crate) fn check_samples_fit_bits(samples: u64, bytes: u64, bits_per_sample: u64, err: impl FnOnce() -> RawError) -> Result<()> {
+    if implausible_for_bits(samples, bytes, bits_per_sample) { Err(err()) } else { Ok(()) }
+}
+
 /// Errors from raw decoding.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RawError {
@@ -1951,6 +1965,33 @@ mod checked_arithmetic_tests {
 
     /// The shared "claimed samples against coded bytes" bound: `bytes * per_byte + free` samples are allowed, one more
     /// is not, and a hostile count or byte count cannot wrap the comparison.
+    /// The bit form is exact at its ceiling (8 / 6 samples a byte: 8 samples need 6 bytes, not 5), at a few sizes and
+    /// rates, and refuses exactly what the per-byte form does where the rate is a whole number a byte.
+    #[test]
+    fn implausible_for_bits_is_exact_at_the_ceiling() {
+        // 6 bits a sample: 4 samples per 3 bytes
+        for bytes in [0u64, 1, 2, 3, 6, 7, 1000, 1 << 30] {
+            let at = bytes * 4 / 3; // the most samples `bytes` hold at 6 bits each
+            assert!(!implausible_for_bits(at, bytes, 6), "{bytes} bytes: {at} samples is the ceiling");
+            assert!(implausible_for_bits(at + 1, bytes, 6), "{bytes} bytes: one over");
+            assert!(at == 0 || !implausible_for_bits(at - 1, bytes, 6), "{bytes} bytes: one under");
+        }
+        assert!(!implausible_for_bits(8, 6, 6) && implausible_for_bits(8, 5, 6), "8 samples: 6 bytes yes, 5 no");
+        assert!(!implausible_for_bits(0, 0, 6) && implausible_for_bits(1, 0, 6), "nothing from nothing; a sample from no bytes");
+        assert!(!implausible_for_bits(2, 1, 3) && implausible_for_bits(3, 1, 3), "3 bits a sample: 8/3 a byte, 2 fit in one, not 3");
+        assert!(!implausible_for_bits(8, 3, 3) && implausible_for_bits(9, 3, 3), "...and 8 in 3 bytes, not 9");
+        // a whole number a byte agrees with the per-byte form with no free allowance (1 bit a sample = 8 a byte)
+        for (samples, bytes) in [(0u64, 0u64), (8, 1), (9, 1), (800, 100), (801, 100), (u64::MAX, 1)] {
+            assert_eq!(implausible_for_bits(samples, bytes, 1), implausible_for_bytes(samples, bytes, 8, 0), "{samples} in {bytes}");
+        }
+        // saturating: a hostile count cannot wrap into plausibility
+        assert!(implausible_for_bits(u64::MAX, 1 << 40, 6) && implausible_for_bits(u64::MAX / 2, 1, 6));
+        assert!(!implausible_for_bits(u64::MAX, u64::MAX, 1), "all the bytes there are");
+        let refuse = || RawError::Corrupt("short".into());
+        assert_eq!(check_samples_fit_bits(8, 6, 6, refuse), Ok(()));
+        assert_eq!(check_samples_fit_bits(8, 5, 6, refuse), Err(RawError::Corrupt("short".into())));
+    }
+
     #[test]
     fn implausible_for_bytes_is_exact_at_the_allowance() {
         let (per_byte, free) = (7u64, 100u64);
