@@ -380,10 +380,67 @@ impl Drop for Tracked {
     }
 }
 
+/// How a poll of this thread ends in a test (see [`simulate_poll`]): a timeout, another poll error, or a panic with
+/// the given text (wgpu's do once a Vulkan or DX12 device is lost, #1858; the text is whatever the test says, because
+/// nothing decides by it).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SimulatedPoll {
+    Timeout,
+    Other,
+    Panic(&'static str),
+}
+
+/// What wgpu 30's poll panics with once a device is lost (a test's stand-in for the real text).
+#[cfg(test)]
+pub(crate) const LOST_POLL_PANIC: &str = "Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost (simulated)";
+
 #[cfg(test)]
 thread_local! {
-    /// Polls on this thread panic as wgpu's do once a Vulkan or DX12 device is lost (#1858).
-    static SIMULATED_LOST_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SIMULATED_POLL: std::cell::Cell<Option<SimulatedPoll>> = const { std::cell::Cell::new(None) };
+    /// Where a module's retirement of its own device goes in a test while [`record_retirements`] is armed on this
+    /// thread: recorded instead of marking the (process-wide) card broken, so tests of the retirement do not retire
+    /// the card for the tests running beside them.
+    static RETIREMENTS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Polls on this thread end as `how` says until the guard is dropped: the device is polled for real first (the work
+/// it was waited on finishes), then the result is replaced.
+#[cfg(test)]
+pub(crate) fn simulate_poll(how: SimulatedPoll) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SIMULATED_POLL.with(|c| c.set(None));
+        }
+    }
+    SIMULATED_POLL.with(|c| c.set(Some(how)));
+    Reset
+}
+
+/// Until the returned guard is dropped, a module's retirement of its device through [`wait_outcome`] is recorded
+/// (with the reason) rather than carried out; [`RetirementLog::take`] gives what was recorded.
+#[cfg(test)]
+pub(crate) fn record_retirements() -> RetirementLog {
+    RETIREMENTS.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    RetirementLog
+}
+
+#[cfg(test)]
+pub(crate) struct RetirementLog;
+
+#[cfg(test)]
+impl RetirementLog {
+    pub(crate) fn take(&self) -> Vec<String> {
+        RETIREMENTS.with(|r| r.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+impl Drop for RetirementLog {
+    fn drop(&mut self) {
+        RETIREMENTS.with(|r| *r.borrow_mut() = None);
+    }
 }
 
 /// Why a [`Gpu::poll`] (or [`poll_device`]) failed. Typed, not text: what a failed wait means decides what happens to
@@ -394,7 +451,7 @@ thread_local! {
 pub(crate) enum PollFailure {
     /// The wait ran out of time: the GPU is busy, not broken.
     Timeout,
-    /// The device is lost (or its poll panicked, as wgpu's do once a Vulkan or DX12 device is lost).
+    /// The device is lost: wgpu said so, or its poll panicked (as wgpu's do once a Vulkan or DX12 device is lost).
     Lost(String),
     /// Any other error of the poll.
     Other(String),
@@ -431,11 +488,15 @@ fn record_device_error(into: &std::sync::Mutex<Option<String>>, text: &str) {
 /// [`Gpu::poll`], which also remembers the loss.
 pub(crate) fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollStatus, PollFailure> {
     let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let polled = device.poll(t);
         #[cfg(test)]
-        if SIMULATED_LOST_POLL.with(std::cell::Cell::get) {
-            panic!("Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost (simulated)");
+        match SIMULATED_POLL.with(std::cell::Cell::get) {
+            Some(SimulatedPoll::Timeout) => return Err(wgpu::PollError::Timeout),
+            Some(SimulatedPoll::Other) => return Err(wgpu::PollError::WrongSubmissionIndex(0, 0)),
+            Some(SimulatedPoll::Panic(text)) => panic!("{text}"),
+            None => {}
         }
-        device.poll(t)
+        polled
     }));
     match polled {
         Ok(r) => r.map_err(PollFailure::from),
@@ -443,17 +504,19 @@ pub(crate) fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wg
     }
 }
 
-/// What a panic out of `Device::poll` means. wgpu 30 panics once the device is lost ("Parent device is lost"): that is
-/// [`PollFailure::Lost`], with the payload's own text. Any other panic (a bug, an unrelated assertion) keeps its text as
-/// [`PollFailure::Other`]: the poll failed, but nothing says the device is gone, and a healthy device is not retired for it.
+/// What a panic out of `Device::poll` means: a lost device, always. wgpu 30 panics there once the device is lost
+/// ("Parent device is lost") and gives no typed signal of it that is available at that point (the device-lost callback
+/// of a [`Gpu`] and of the modules' devices runs on wgpu's own schedule, not before the panic), so the payload is not
+/// read for a reason: its text is kept as the message and nothing decides by it. A panic that is not a loss would
+/// retire a healthy device, which is replaced; the other way round, a lost device that was taken for a healthy one is
+/// polled and panics again for every job, so a lost device is the safe reading of any panic out of a poll.
 fn poll_panic(payload: &(dyn std::any::Any + Send)) -> PollFailure {
     let text = payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "Device::poll panicked (no message)".into());
-    let lower = text.to_lowercase();
-    if lower.contains("device is lost") || lower.contains("device lost") { PollFailure::Lost(text) } else { PollFailure::Other(text) }
+    PollFailure::Lost(text)
 }
 
 /// What a failed wait of a module's own device (the denoisers', the face models', CLIP's) means for the job and the
@@ -465,7 +528,12 @@ pub(crate) fn wait_outcome(waited: Result<wgpu::PollStatus, PollFailure>, what: 
         Ok(_) => Ok(()),
         Err(e) => {
             if matches!(e, PollFailure::Lost(_)) {
-                retire(&format!("the GPU did not finish {what}: {e}"));
+                let why = format!("the GPU did not finish {what}: {e}");
+                #[cfg(test)]
+                if RETIREMENTS.with(|r| r.borrow_mut().as_mut().map(|log| log.push(why.clone())).is_some()) {
+                    return Err(format!("the GPU did not finish: {e}"));
+                }
+                retire(&why);
             }
             Err(format!("the GPU did not finish: {e}"))
         }
@@ -987,7 +1055,7 @@ impl Gpu {
     /// device is lost, wgpu 30 panics in `poll` rather than returning an error (a device error is
     /// not a `PollError`), and the buffer pool polls from destructors ([`Gpu::trim`]), where a
     /// second panic while a failed render unwinds aborts the process. A lost device is not polled
-    /// again; a poll that panics counts as one and stops the GPU.
+    /// again; a poll that panics counts as a lost device too (whatever its text says: [`poll_panic`]) and stops the GPU.
     pub(crate) fn poll(&self, t: wgpu::PollType) -> Result<wgpu::PollStatus, PollFailure> {
         if self.lost.load(Ordering::Relaxed) {
             return Err(PollFailure::Lost("the device is lost".into()));
@@ -1824,7 +1892,7 @@ mod tests {
         };
         let src = g.upload(&[1u32; 1024]);
         drop(g.upload(&[2u32; 1024])); // pooled: trimming it polls
-        super::SIMULATED_LOST_POLL.with(|c| c.set(true));
+        let _sim = super::simulate_poll(super::SimulatedPoll::Panic(super::LOST_POLL_PANIC));
         // a render (caught as `try_render` catches it) whose readback finds the device lost
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _trim = TrimOnDrop(g.clone());
@@ -1984,24 +2052,54 @@ mod tests {
         assert_eq!(super::groups_over_limit(u32::MAX, "k", [u32::MAX; 3]), None, "no count is over a limit of u32::MAX");
     }
 
-    /// A panic out of `Device::poll` is a lost device only when its text says so (wgpu 30: "Parent device is lost"); any other
-    /// panic keeps its text and does not retire the device.
+    /// A panic out of `Device::poll` is a lost device whatever its text says (nothing decides by wgpu's wording: a
+    /// reworded "lost" must not leave a lost device in service): the text is only the message.
     #[test]
-    fn a_poll_panic_is_a_lost_device_only_when_it_names_one() {
+    fn a_poll_panic_is_a_lost_device_whatever_it_says() {
         use super::{PollFailure, poll_panic};
         let lost = "Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost";
         assert_eq!(poll_panic(&lost), PollFailure::Lost(lost.into()), "a &str payload");
         assert_eq!(poll_panic(&lost.to_string()), PollFailure::Lost(lost.into()), "a String payload");
-        assert!(matches!(poll_panic(&"Device Lost: removed"), PollFailure::Lost(_)), "case does not matter");
         let other = "index out of bounds: the len is 3 but the index is 7";
-        assert_eq!(poll_panic(&other), PollFailure::Other(other.into()), "an unrelated panic keeps its text");
-        assert!(matches!(poll_panic(&42u32), PollFailure::Other(_)), "a payload that is no text");
-        // end to end: the classification decides whether a module's own device is retired
-        let mut retired = 0;
-        let _ = super::wait_outcome(Err(poll_panic(&other)), "a tile", |_| retired += 1);
-        assert_eq!(retired, 0);
-        let _ = super::wait_outcome(Err(poll_panic(&lost)), "a tile", |_| retired += 1);
-        assert_eq!(retired, 1);
+        assert_eq!(poll_panic(&other), PollFailure::Lost(other.into()), "an unrelated text: still a lost device, text kept");
+        assert_eq!(poll_panic(&"wgpu says the adapter went away"), PollFailure::Lost("wgpu says the adapter went away".into()), "a reworded loss");
+        assert!(matches!(poll_panic(&42u32), PollFailure::Lost(_)), "a payload that is no text");
+    }
+
+    /// End to end on a real device: a poll that panics with text that names no loss retires a module's own device (one with
+    /// no lost flag of its own to ask), a typed timeout or other poll error does not.
+    #[test]
+    fn a_panicking_poll_on_a_module_device_retires_it_whatever_the_text() {
+        use super::{SimulatedPoll, poll_device, record_retirements, simulate_poll, wait_outcome};
+        let Some(g) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        let log = record_retirements();
+        for (how, retires) in [
+            (SimulatedPoll::Panic("index out of bounds: the len is 3 but the index is 7"), true),
+            (SimulatedPoll::Panic(super::LOST_POLL_PANIC), true),
+            (SimulatedPoll::Timeout, false),
+            (SimulatedPoll::Other, false),
+        ] {
+            let sim = simulate_poll(how);
+            let waited = poll_device(&g.device, wgpu::PollType::Poll);
+            drop(sim);
+            let r = wait_outcome(waited, "a tile", |_| unreachable!("recorded instead"));
+            assert!(r.is_err(), "{how:?}: the job fails");
+            assert_eq!(log.take().len(), usize::from(retires), "{how:?}");
+        }
+        // and a poll that is not simulated is no failure
+        assert!(wait_outcome(poll_device(&g.device, wgpu::PollType::Poll), "a tile", |_| unreachable!()).is_ok());
+    }
+
+    /// A device keeps the FIRST error it raised (the ones after it are usually its consequences).
+    #[test]
+    fn a_device_keeps_the_first_error_it_raised() {
+        let into = std::sync::Mutex::new(None);
+        super::record_device_error(&into, "first");
+        super::record_device_error(&into, "a consequence");
+        assert_eq!(into.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref(), Some("first"));
     }
 
     /// A timeout is its own kind of failure, not a message to be compared: the readback decides between a busy GPU (this
@@ -2035,9 +2133,9 @@ mod tests {
             view_formats: &[],
         });
         assert!(super::read_texture(&g.device, &g.queue, &texture, 8, 8).is_ok(), "a healthy device reads it");
-        super::SIMULATED_LOST_POLL.with(|c| c.set(true));
+        let sim = super::simulate_poll(super::SimulatedPoll::Panic(super::LOST_POLL_PANIC));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::read_texture(&g.device, &g.queue, &texture, 8, 8)));
-        super::SIMULATED_LOST_POLL.with(|c| c.set(false));
+        drop(sim);
         let r = r.expect("read_texture did not panic");
         assert!(r.as_ref().is_err_and(|e| e.contains("lost")), "{r:?}");
     }
