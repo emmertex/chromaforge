@@ -513,6 +513,44 @@ mod tests {
         out
     }
 
+    /// A row 2^21 columns wide whose `mag` has drifted up (it starts at 4095 and grows by 2 every 64 columns) and whose
+    /// every difference is +16383: `diff * (mag * 2 + 1)` passes 2^31 from about column 1.97 M, where an `i32` product
+    /// wraps (or panics, with overflow checks) and the sample comes out 0 instead of the clamped maximum.
+    #[test]
+    fn a_wide_row_with_a_drifted_quantizer_clamps_instead_of_overflowing() {
+        let (w, h) = (1usize << 21, 1usize);
+        let mut out = vec![0u8; 16];
+        out[1] = 13; // 14-bit samples: maximum 16383
+        out[9] = 3; // explicit lengths, a pmode bit, and the quantizer left to the stream (bit 2 clear)
+        out[12..14].copy_from_slice(&100u16.to_le_bytes());
+        let mut b = Writer::default();
+        for tab in (0..w.saturating_sub(15)).step_by(16) {
+            if tab % 64 == 0 {
+                if tab == 0 {
+                    b.put(3, 2); // mag = the next 12 bits
+                    b.put(4095, 12);
+                } else {
+                    b.put(2, 2); // mag + 2
+                }
+            }
+            b.put(0, 1); // pmode 7: predicts from the sample 16 columns back
+            for _ in 0..4 {
+                b.put(3, 2); // each length is given in 4 bits
+            }
+            for _ in 0..4 {
+                b.put(15, 4);
+            }
+            for _ in 0..16 {
+                b.put(0x3fff, 15); // +16383
+            }
+        }
+        out.extend(b.finish());
+        let (d, depth) = decode_v2(&out, w, h).unwrap();
+        assert_eq!((d.len(), depth), (w, 14));
+        let wrong = d.iter().position(|&v| v != 16383);
+        assert_eq!(wrong, None, "every sample is clamped to the maximum; the first that is not is column {wrong:?}");
+    }
+
     #[test]
     fn block_coding_round_trips() {
         let (w, h) = (48, 4);
