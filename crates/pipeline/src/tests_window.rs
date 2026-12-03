@@ -387,6 +387,24 @@ fn a_remove_spot_without_a_source_is_filled_in_the_window_as_in_the_whole_render
     assert!(hmax > max, "a heal (max {hmax}) must be further from the fill than the window's render (max {max})");
 }
 
+// Given a 16-bit or HDR window, the effects that read beyond it grow the window as they do at 8 bits: a spot whose
+// source lies outside the window used to be cut at the edge, because only 8-bit windows were grown
+#[test]
+fn a_deep_window_grows_for_a_spots_source_as_an_8_bit_one_does() {
+    use crate::OutputDepth;
+    use lcc_develop::SpotMode;
+    let s = with_spot(SpotMode::Clone, (0.40, 0.5), Some((0.12, 0.05)));
+    let win = PixelWindow { x: 250, y: 200, w: 200, h: 200 };
+    for depth in [OutputDepth::U16, OutputDepth::F32Hdr] {
+        let req = RenderRequest { depth, ..RenderRequest::fit(W, H) };
+        let f = render(&scene(), &SourceInfo::default(), &s, &req).image;
+        let w = render(&scene(), &SourceInfo::default(), &s, &RenderRequest { window: Some(win), ..req }).image;
+        assert_eq!((w.width, w.height), (win.w, win.h), "{depth:?}: the window's own size");
+        let (max, mean) = compare_inset(&f, &w, win, 0);
+        assert!(max <= 1 && mean <= 0.1, "{depth:?}: max {max} (<= 1), mean {mean:.3} (<= 0.1)");
+    }
+}
+
 // Given a spot just outside the window whose feathered edge reaches in, the window shows it
 #[test]
 fn a_spot_overlapping_the_window_edge_matches_the_whole_render() {

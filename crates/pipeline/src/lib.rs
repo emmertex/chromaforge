@@ -753,16 +753,18 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
                 let (pw, ph) = (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1));
                 fixed_air = Some(local::frame_airlight(aux(), info, s, &frame, pw, ph));
             }
-            // (spots grow the rendered window; only 8-bit renders are cut back to the request)
-            let work = if req.depth == OutputDepth::U8 { spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win) } else { win };
+            // (spots grow the rendered window, and so do the effects below; every depth is cut back to the request by
+            // `keep`: 8-bit only was the rule before the deep path cut its window back, and left a zoomed HDR or 16-bit
+            // window with its spots, Smooth Skin, Tone Equalizer and Lens Blur cut off at its edge)
+            let work = spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win);
             // and so does Smooth Skin, which reads the skin around what it changes
-            let work = if req.depth == OutputDepth::U8 { grow_window(work, skin::reach(s, px_per_long), full_w, full_h) } else { work };
+            let work = grow_window(work, skin::reach(s, px_per_long), full_w, full_h);
             // (the retouch of people's parts is per pixel: retouch::reach is 0)
-            let work = if req.depth == OutputDepth::U8 { grow_window(work, retouch::reach(s, px_per_long), full_w, full_h) } else { work };
-            // and so does the Tone Equalizer, whose mask is smoothed
-            let work = if req.depth == OutputDepth::U8 { grow_window(work, tone_eq::reach(s, px_per_long), full_w, full_h) } else { work };
+            let work = grow_window(work, retouch::reach(s, px_per_long), full_w, full_h);
+            // and the Tone Equalizer, whose mask is smoothed
+            let work = grow_window(work, tone_eq::reach(s, px_per_long), full_w, full_h);
             // and Lens Blur, which gathers from up to its largest radius away
-            let work = if req.depth == OutputDepth::U8 { grow_window(work, lens_blur::reach(s, px_per_long), full_w, full_h) } else { work };
+            let work = grow_window(work, lens_blur::reach(s, px_per_long), full_w, full_h);
             // The joint colour NR (process V8) reads a chain of neighbours across its scales: keep
             // those reads outside the requested window too, at every depth (cut back below)
             let work = grow_window(work, joint_nr_reach(s, detail_scale), full_w, full_h);
