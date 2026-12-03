@@ -35,6 +35,11 @@ const MAX_ENTRIES: u64 = 8192;
 const MAX_BOXES: usize = 4096;
 /// Child IFDs listed by one `SubIFDs` entry.
 const MAX_CHILDREN: u64 = 4096;
+/// Entries read in all, and `SubIFDs` values looked at in all, however many directories the walk reaches: the per-IFD
+/// caps above multiply (1024 directories x 8192 entries x 4096 values is 3.4e10 steps) and queued-offset dedup does
+/// not bound reads of zero or repeated values. `lcc_tiff`'s own reader holds the same 65,536 entries.
+const MAX_TOTAL_ENTRIES: u64 = 65_536;
+const MAX_TOTAL_CHILD_VALUES: u64 = 65_536;
 /// Pending child-IFD offsets the walker may queue at once: no more than it can ever visit
 /// (the same [`MAX_IFDS`] the seen set is held to, deduplicated as they are popped), so an alley
 /// of hostile `SubIFDs` entries can't grow the queue into the tens of millions of pointers.
@@ -334,6 +339,7 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
     // per entry would scan the ranges of every entry before it — quadratic in the metadata
     // this walker collects.
     let mut spans: Vec<(u64, u64)> = Vec::new();
+    let (mut entries_read, mut child_values) = (0u64, 0u64);
     while let Some(off) = stack.pop() {
         if off == 0 || off >= len || seen.len() >= MAX_IFDS || !seen.insert(off) {
             continue;
@@ -347,6 +353,10 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
         let n_read = n.min(len.saturating_sub(table) / entry).min(MAX_ENTRIES);
         if n_read == 0 {
             continue;
+        }
+        entries_read += n_read;
+        if entries_read > MAX_TOTAL_ENTRIES {
+            return Err("too many IFD entries to walk");
         }
         let table_end = table.saturating_add(n_read * entry);
         // the reader reads the next-IFD pointer only when every entry fits
@@ -383,6 +393,10 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
             }
             // the reader follows every `SubIFDs` value and the first value of the other pointers
             let take = if tag == t::SUB_IFDS { count.min(MAX_CHILDREN) } else { count.min(1) };
+            child_values += take;
+            if child_values > MAX_TOTAL_CHILD_VALUES {
+                return Err("too many SubIFDs values to walk");
+            }
             for k in 0..take {
                 if let Some(v) = unsigned(data, order, typ, start + k * typ.size() as u64) {
                     if v == 0 || v >= len || !queued.insert(v) {
@@ -677,6 +691,61 @@ mod tests {
         loaded.insert(0, len as u64);
         let mut w = Want::new(&tiff, &loaded);
         assert_eq!(walk_tiff(&mut w, 0, &tiff, &[]), Err("too many child IFDs queued to visit"));
+    }
+
+    /// A TIFF whose first IFD holds `entries` `SubIFDs` entries of 4096 values apiece, every value 0 (never queued).
+    fn zero_subifds_tiff(entries: u32) -> Vec<u8> {
+        let values_at = 8 + 2 + entries * 12 + 4;
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        tiff.extend_from_slice(&(entries as u16).to_le_bytes());
+        for _ in 0..entries {
+            for part in [t::SUB_IFDS.to_le_bytes().as_slice(), &4u16.to_le_bytes(), &(MAX_CHILDREN as u32).to_le_bytes(), &values_at.to_le_bytes()] {
+                tiff.extend_from_slice(part);
+            }
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend(vec![0u8; 4 * MAX_CHILDREN as usize]);
+        tiff
+    }
+
+    fn walk(tiff: &[u8]) -> Result<Ranges, &'static str> {
+        let mut loaded = Ranges::new();
+        loaded.insert(0, tiff.len() as u64);
+        let mut w = Want::new(tiff, &loaded);
+        walk_tiff(&mut w, 0, tiff, &[])
+    }
+
+    /// Zero (or repeated) `SubIFDs` values are never queued, so the pending cap does not see them: 8192 entries of 4096
+    /// of them are 33 million reads, and a thousand directories of those 3.4e10. The total is bounded: 16 entries (65,536
+    /// values) are walked, a 17th is refused.
+    #[test]
+    fn subifds_values_that_are_never_queued_are_still_bounded_in_all() {
+        assert!(walk(&zero_subifds_tiff(16)).is_ok());
+        assert_eq!(walk(&zero_subifds_tiff(17)), Err("too many SubIFDs values to walk"));
+        assert_eq!(walk(&zero_subifds_tiff(8192)), Err("too many SubIFDs values to walk"));
+    }
+
+    /// A chain of IFDs of 8192 entries each: 8 (65,536 entries) are walked, a 9th is refused.
+    #[test]
+    fn entries_in_all_directories_are_bounded() {
+        let chain = |ifds: u32| {
+            let n = 8192u32;
+            let ifd_len = 2 + n * 12 + 4;
+            let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+            for k in 0..ifds {
+                tiff.extend_from_slice(&(n as u16).to_le_bytes());
+                for _ in 0..n {
+                    for part in [t::MAKE.to_le_bytes().as_slice(), &2u16.to_le_bytes(), &1u32.to_le_bytes(), &0u32.to_le_bytes()] {
+                        tiff.extend_from_slice(part);
+                    }
+                }
+                let next = if k + 1 < ifds { 8 + (k + 1) * ifd_len } else { 0 };
+                tiff.extend_from_slice(&next.to_le_bytes());
+            }
+            tiff
+        };
+        assert!(walk(&chain(8)).is_ok());
+        assert_eq!(walk(&chain(9)), Err("too many IFD entries to walk"));
     }
 
     /// A TIFF with many out-of-line values across 512 directories is planned in one sort and
