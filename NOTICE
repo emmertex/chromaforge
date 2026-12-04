@@ -340,6 +340,13 @@ its builtin operators; no TensorFlow code was copied. Its MediaPipe landmark ind
 from MediaPipe's face_landmarks_connections (Copyright 2023 The MediaPipe Authors, Apache License
 2.0). Ported into Chromaforge from OneSlips' fork.
 
+crates/pipeline/src/mask_space.rs (OneSlips' own design, ported into Chromaforge from OneSlips' fork of the
+upstream app in November 2026 with OneSlips as co-author, commits 422c4a663 and 1f6754186; the later review
+fixes of the second commit are adapted from upstream pull request #3550) moves a mask's coordinates when the
+photo is turned or its corrections change. The fork it comes from is MIT-licensed like the upstream app (see
+the upstream attribution above); neither the file nor the commits record any other licence for it, and none
+is claimed here.
+
 crates/camprof (lcc-camprof) ports the camera-profiling engine of RADcamProfiles
 (https://github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine), Copyright (c) 2026 RAD Films -
 Roman Alurkoff (@OneSlips), licensed under the MIT License and relicensed under the MIT License or the

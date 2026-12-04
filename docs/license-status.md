@@ -91,6 +91,7 @@ crate package stays GPL-only and the file/header carries the original licence.
 | `crates/ui-egui/locales/*` | MIT or Apache-2.0 (contributor translations) | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch, listed in `assets/ATTRIBUTION.md` |
 | `crates/ui-egui/src/icons.rs` (Lucide subset) | ISC (Lucide; portions Feather/MIT) | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch |
 | `crates/ui-egui/src/eyedropper.rs` | MIT (OneSlips) | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch |
+| `crates/pipeline/src/mask_space.rs` | Not stated: OneSlips' own design from his fork, which is MIT like the upstream app (see `NOTICE`) | `lcc-pipeline` GPL-only | **Ambiguous:** no file-level licence recorded; a maintainer must say whether it is original work under the project licence or an MIT port |
 | `crates/camdb/src/calibration.rs` | Data constant `MIT OR Apache-2.0` | `lcc-camdb` GPL-only | **Ambiguous:** code says MIT/Apache, package says GPL-only |
 | `crates/camdb/data/cameras/libraw.toml` | LGPL-2.1 (LibRaw) | `lcc-camdb` GPL-only | Compatible; LGPL notice stays |
 | `crates/camdb/data/cameras/dcraw.toml` | dcraw's own "free for all uses" statement, Foveon block excluded | `lcc-camdb` GPL-only | **Ambiguous:** not an SPDX licence |
