@@ -46,7 +46,9 @@
 //! for a difference category `n` followed by the top `W - prefix length` bits of the T.81 additional bits (the low
 //! bits are dropped); the difference is the centre of the magnitude bin that was kept. The predictor is the same
 //! as above and the running value is not clamped (only the sample index is, before the curve lookup). The camera
-//! ends the strip with 0 to 7 one-bits after the last full row, which the decoder checks.
+//! ends the strip with 0 to 7 one-bits after the last full row; the decoder does not read those bits, it checks that
+//! what is left after the last decoded row is `0..8` bits past a whole number of fixed-rate rows, and at most four such
+//! rows (one body stores two rows more than the image).
 //!
 //! Not supported (returned as [`RawError::Unsupported`], the embedded preview is used instead):
 //! - "Lossy after split" files whose fixed-rate section does not end within the last byte of the strip (see
