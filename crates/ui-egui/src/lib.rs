@@ -105,6 +105,7 @@ mod modern_library;
 mod modern_menu;
 pub mod modern_sheets;
 mod modern_sources;
+mod modern_swipe;
 pub mod module;
 pub mod motion;
 mod notes_view;

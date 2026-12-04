@@ -170,6 +170,12 @@ impl ModernUi {
     pub(crate) fn finger_scroll(&self) -> bool {
         self.scroller.finger_scroll()
     }
+
+    /// The last press was a mouse's (or a pen's without touch), not a finger's: it gets the
+    /// desktop's behaviour (no swipe, no scroll of its own).
+    pub(crate) fn mouse(&self) -> bool {
+        self.mouse
+    }
 }
 
 // (derivable only where `cfg!(target_os = "android")` is false)
@@ -592,6 +598,7 @@ pub(crate) fn center(app: &mut LccApp, ui: &mut egui::Ui, m: &'static dyn module
         return;
     }
     gestures(app, ui, canvas);
+    // (the swipe between photos runs in the photo's drawing, `panels::detail`)
     if !app.ui.modern.chrome {
         hint(ui, area);
         return;
