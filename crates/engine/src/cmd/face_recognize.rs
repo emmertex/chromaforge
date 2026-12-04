@@ -2097,7 +2097,7 @@ mod imp {
                 min_score: crate::faces_worker::REGION_SCORE,
                 named_only: true,
                 selected_regions: Some(selected_regions),
-                prototype_plan: (!confirmed_targets.is_empty()).then(|| PrototypePlan {
+                prototype_plan: (!confirmed_targets.is_empty()).then_some(PrototypePlan {
                     faces: confirmed_targets,
                     rebuild_embeddings,
                     replace: replace_prototypes,
