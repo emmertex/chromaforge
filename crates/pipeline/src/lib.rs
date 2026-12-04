@@ -800,22 +800,29 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             // window with its spots, Smooth Skin, Tone Equalizer and Lens Blur cut off at its edge)
             // (and the generated patches it touches, whole: the grain a patch is given is fitted from its whole rectangle)
             let patches = genpatch::patch_boxes(s, info.generated.as_ref(), &frame, full_w, full_h);
-            let work = spots::window_for_reads_with(s, &frame, full_w, full_h, px_per_long, win, &patches);
-            // and so does Smooth Skin, which reads the skin around what it changes
-            let work = grow_window(work, skin::reach(s, px_per_long), full_w, full_h);
-            // (the retouch of people's parts is per pixel: retouch::reach is 0)
-            let work = grow_window(work, retouch::reach(s, px_per_long), full_w, full_h);
-            // and the Tone Equalizer, whose mask is smoothed
-            let work = grow_window(work, tone_eq::reach(s, px_per_long), full_w, full_h);
-            // and Lens Blur, which gathers from up to its largest radius away
-            let work = grow_window(work, lens_blur::reach(s, px_per_long, mask_cap), full_w, full_h);
-            // and film dust, which fills a mark from the pixels around it, ring after ring
+            // The stages that read the image AFTER the spots (the joint colour NR of process V8, which reads a chain of
+            // neighbours across its scales; Smooth Skin, which reads the skin around what it changes; the retouch of
+            // people's parts, which is per pixel (`retouch::reach` is 0); the Tone Equalizer, whose mask is smoothed; Lens
+            // Blur, which gathers from up to its largest radius away; and Glow, whose halos reach into the window from
+            // outside it) read the spot-applied pixels across their whole reach: the window those stages read is
+            // grown first, then the spots are looked for in THAT, so a spot that touches only the reach ring is held
+            // whole with its source (grown the other way round, such a spot was cut at the grown window's edge and read its
+            // source edge-clamped there, so the ring the stages read differed from the whole render's).
+            let after_spots = |w: PixelWindow| {
+                let w = grow_window(w, skin::reach(s, px_per_long), full_w, full_h);
+                let w = grow_window(w, retouch::reach(s, px_per_long), full_w, full_h);
+                let w = grow_window(w, tone_eq::reach(s, px_per_long), full_w, full_h);
+                let w = grow_window(w, lens_blur::reach(s, px_per_long, mask_cap), full_w, full_h);
+                let w = grow_window(w, joint_nr_reach(s, detail_scale), full_w, full_h);
+                grow_window(w, glow::reach(s, px_per_long), full_w, full_h)
+            };
+            let spots_window = |w: PixelWindow| spots::window_for_reads_checked_with(s, &frame, full_w, full_h, px_per_long, w, &patches);
+            // (a stroke or span too wide for the spot growth gives no answer in the grown window: the order a window
+            // that is held by its spots first was grown in before, so what worked still does)
+            let work = spots_window(after_spots(win)).unwrap_or_else(|| after_spots(spots_window(win).unwrap_or(win)));
+            // and film dust, which fills a mark from the pixels around it, ring after ring (it runs BEFORE the spots, on
+            // the resample they read, so it grows what the spots grew)
             let work = grow_window(work, film_dust::reach(s, info), full_w, full_h);
-            // The joint colour NR (process V8) reads a chain of neighbours across its scales: keep
-            // those reads outside the requested window too, at every depth (cut back below)
-            let work = grow_window(work, joint_nr_reach(s, detail_scale), full_w, full_h);
-            // and Glow's halos reach into the window from outside it, at every depth
-            let work = grow_window(work, glow::reach(s, px_per_long), full_w, full_h);
             if work != win {
                 keep = Some(PixelWindow { x: win.x - work.x, y: win.y - work.y, ..win });
             }

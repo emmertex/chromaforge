@@ -732,3 +732,123 @@ fn a_bright_subject_s_whites_reach_its_own_highlights() {
     let (b, a) = (before.get(x, y)[1], after.get(x, y)[1]);
     assert!(a > b.saturating_add(12), "Whites +100 brightens the patch's highlights: {b} → {a}");
 }
+
+// ---- A spot in the ring an effect after the spots reads -----------------------------------------
+
+/// A Clone spot (radius 2 % of the long edge) whose work box lies wholly left of `win`, `gap` px from it, and whose
+/// source is 0.2 of the width further left, with `s` as the rest of the edit; the spot's box is checked to be where it
+/// is said to be (so the fixture says what it means).
+fn with_spot_left_of(s: DevelopSettings, win: PixelWindow, gap: f64) -> DevelopSettings {
+    with_spot_left_of_in(s, win, gap, (W, H), (480, 320))
+}
+
+/// [`with_spot_left_of`] for an output of `out` pixels of a source of `src` pixels.
+fn with_spot_left_of_in(mut s: DevelopSettings, win: PixelWindow, gap: f64, out: (usize, usize), src: (usize, usize)) -> DevelopSettings {
+    use lcc_develop::{Spot, SpotMode};
+    use lcc_geom::Point;
+    let (ow, oh) = out;
+    let frame = crate::geometry::Frame::new(src.0, src.1, &s, true);
+    let ppl = frame.px_per_long(ow);
+    let at = |cx: f64| Spot {
+        mode: SpotMode::Clone,
+        points: vec![Point::new(cx, 0.5)],
+        size: 0.02,
+        feather: 30.0,
+        opacity: 100.0,
+        source_offset: Some(Point::new(-0.2, 0.05)),
+        generated: None,
+        auto: None,
+    };
+    let first = crate::spots::spot_reads(&at(0.3), &frame, ow, oh, ppl).map(|(t, _)| t.x1).unwrap_or(0.0);
+    // (the box's right edge moves with the centre one for one)
+    let cx = 0.3 + (win.x as f64 - gap - first) / ow as f64;
+    let sp = at(cx);
+    let Some((target, _)) = crate::spots::spot_reads(&sp, &frame, ow, oh, ppl) else { unreachable!("a spot on the frame has a layout") };
+    assert!(
+        target.x1 <= win.x as f64 - gap + 1.0 && target.x1 >= win.x as f64 - gap - 1.0,
+        "the spot's box ends {gap} px left of the window: {target:?}"
+    );
+    s.spots.push(sp);
+    s
+}
+
+/// The plan of `win` of `src` rendered at `out` holds the whole of the spot of [`with_spot_left_of_in`] (its box and its
+/// source) though only the ring an effect reads touches it.
+fn assert_the_window_holds_the_spot(name: &str, s: &DevelopSettings, src: &Rgb32f, out: (usize, usize), win: PixelWindow) {
+    let req = RenderRequest { window: Some(win), ..RenderRequest::fit(out.0, out.1) };
+    let p = crate::plan(src, &SourceInfo::default(), s, &req);
+    let Some(keep) = p.keep else { panic!("{name}: the window is grown") };
+    let (x0, y0) = ((win.x - keep.x) as f64, (win.y - keep.y) as f64);
+    let (x1, y1) = (x0 + p.w as f64, y0 + p.h as f64);
+    let frame = crate::geometry::Frame::new(src.width, src.height, s, true);
+    let Some((target, source)) = crate::spots::spot_reads(&s.spots[0], &frame, out.0, out.1, frame.px_per_long(out.0)) else {
+        panic!("{name}: the spot has a layout")
+    };
+    for (what, r) in [("box", target), ("source", source)] {
+        let r = r.intersect(&Rect::new(0.0, 0.0, out.0 as f64, out.1 as f64));
+        assert!(x0 <= r.x0 && y0 <= r.y0 && x1 >= r.x1 && y1 >= r.y1, "{name}: the window ({x0}, {y0})..({x1}, {y1}) holds the spot's {what} {r:?}");
+    }
+}
+
+// Given a Clone spot that touches only the ring an effect AFTER the spots reads around the window (not the window itself),
+// the window is grown to hold the spot and its source: the effect takes the spot-applied pixels of its whole ring. The
+// spots were looked for in the window BEFORE those effects grew it, so a spot in the ring was cut at the grown window's
+// edge and read its source clamped there (and lens blur's pixels at the window's edge differed from the whole render's).
+#[test]
+fn a_spot_in_the_ring_an_effect_reads_is_held_whole_by_the_window() {
+    use lcc_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+    let win = PixelWindow { x: 400, y: 200, w: 300, h: 240 };
+    let ppl = |s: &DevelopSettings| crate::geometry::Frame::new(480, 320, s, true).px_per_long(W);
+    // the Tone Equalizer (a smoothed mask)
+    let mut tone = DevelopSettings::default();
+    for (i, v) in [(1, 2.0), (2, -2.0), (3, 2.0), (4, -2.0), (5, 2.0)] {
+        controls::set(&mut tone, &format!("toneEq.ev{i}"), v);
+    }
+    let reach = crate::tone_eq::reach(&tone, ppl(&tone));
+    assert!(reach >= 40.0, "the fixture's Tone Equalizer reads {reach} px around a pixel");
+    // (the spot ends 20 px left of the window: in the ring, short of the window)
+    let s = with_spot_left_of(tone, win, 20.0);
+    assert_the_window_holds_the_spot("tone equalizer", &s, &scene(), (W, H), win);
+    // a mask's Lens Blur (gathers at full weight)
+    let blur = DevelopSettings {
+        masks: vec![Mask {
+            id: 1,
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Radial { center: lcc_geom::Point::new(0.5, 0.5), rx: 0.5, ry: 0.5, angle: 0.0, feather: 0.0, invert: false },
+            }],
+            adjust: LocalAdjustments { lens_blur: 100.0, ..Default::default() },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let reach = crate::lens_blur::reach(&blur, ppl(&blur), usize::MAX);
+    assert!(reach >= 20.0, "the fixture's blur reads {reach} px around a pixel");
+    let s = with_spot_left_of(blur, win, reach / 2.0);
+    assert_the_window_holds_the_spot("lens blur", &s, &scene(), (W, H), win);
+    // the joint colour NR (process V8: a chain of neighbours across its scales)
+    let (w, h, small) = (768usize, 128usize, PixelWindow { x: 600, y: 32, w: 96, h: 64 });
+    let mut nr = DevelopSettings { process: lcc_develop::Process::V8.version(), ..Default::default() };
+    nr.detail.nr_color = 25.0;
+    nr.detail.nr_color_smoothness = 0.0;
+    let reach = crate::joint_nr_reach(&nr, 1.0);
+    assert!(reach >= 8.0, "the fixture's colour NR reads {reach} px around a pixel");
+    let s = with_spot_left_of_in(nr, small, reach / 2.0, (w, h), (w, h));
+    assert_the_window_holds_the_spot("colour NR", &s, &crate::tests::colour_noise_scene(w, h, w * 2 / 3), (w, h), small);
+}
+
+// Given the same spot at the Tone Equalizer's ring, the window shows the whole render's pixels at its edge (the
+// equalizer's guided filter alone differs from the whole render by up to 3 levels there, a mean of 0.013: the spot adds
+// nothing to it)
+#[test]
+fn a_spot_in_the_tone_equalizer_s_ring_leaves_the_window_as_close_to_the_whole_render() {
+    let win = PixelWindow { x: 400, y: 200, w: 300, h: 240 };
+    let mut tone = DevelopSettings::default();
+    for (i, v) in [(1, 2.0), (2, -2.0), (3, 2.0), (4, -2.0), (5, 2.0)] {
+        controls::set(&mut tone, &format!("toneEq.ev{i}"), v);
+    }
+    check_whole("spot in the tone equalizer's ring", &with_spot_left_of(tone, win, 20.0), win, 3, 0.05);
+}
