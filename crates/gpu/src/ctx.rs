@@ -812,6 +812,13 @@ fn constants() -> String {
         let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
         s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
     }
+    // the base curve's per-channel share (`ToneMap::colour`) runs in linear Rec.709: BT.2087 matrices and the process-V10
+    // wide curve space's gamma (`finish::CURVE_SPACE_GAMMA`), one source with the CPU's
+    for (name, m) in [("TO_709", lcc_pipeline::tone::TO_709), ("FROM_709", lcc_pipeline::tone::FROM_709)] {
+        let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
+        s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
+    }
+    s += &format!("const CURVE_SPACE_GAMMA: f32 = {:?};\n", lcc_pipeline::finish::CURVE_SPACE_GAMMA);
     s += &format!(
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\nconst RGB_CONTRAST_N: u32 = {RGB_CONTRAST_N}u;\n"
     );
@@ -1938,6 +1945,29 @@ mod tests {
         }
         assert!(consts.contains(&format!("const DEFRINGE_FEATHER: f32 = {DEFRINGE_HUE_FEATHER:?};")));
         assert!(consts.contains(&format!("const DEFRINGE_EDGE = vec2<f32>({:?}, {:?});", DEFRINGE_EDGE[0], DEFRINGE_EDGE[1])));
+    }
+
+    /// The BT.2087 matrices of a base curve's channel share and the wide curve space's gamma are the pipeline's constants,
+    /// injected with the others, and the kernel uses them by name: a matrix row or `1.8` typed back into `finish.wgsl`
+    /// (which agrees by luck until the CPU's number moves, with no GPU runner to see it) fails here.
+    #[test]
+    fn the_709_matrices_and_the_curve_space_gamma_are_injected_and_used_by_name() {
+        let consts = super::constants();
+        let src = include_str!("wgsl/finish.wgsl");
+        for name in ["TO_709", "FROM_709", "CURVE_SPACE_GAMMA"] {
+            assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
+            assert!(src.contains(name), "finish.wgsl does not use {name}");
+        }
+        let gamma = lcc_pipeline::finish::CURVE_SPACE_GAMMA;
+        assert!(consts.contains(&format!("const CURVE_SPACE_GAMMA: f32 = {gamma:?};")));
+        for row in lcc_pipeline::tone::TO_709.iter().chain(&lcc_pipeline::tone::FROM_709) {
+            let typed = format!("{:?}, {:?}, {:?}", row[0], row[1], row[2]);
+            assert!(consts.contains(&typed), "the row {typed} is not injected");
+            for v in row {
+                assert!(!src.contains(&format!("{:?}", v.abs())), "the number {v:?} is typed into finish.wgsl");
+            }
+        }
+        assert!(!src.contains("1.8"), "the curve space's gamma is typed into finish.wgsl");
     }
 
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
