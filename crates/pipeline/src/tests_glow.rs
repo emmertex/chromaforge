@@ -70,30 +70,26 @@ fn glow_brightens_and_stays_bounded() {
 fn threshold_gates_the_glow() {
     let src = bright_patch();
     let base = out(&src, &DevelopSettings::default());
-    // the dark field alone never reaches a high threshold: nothing glows, the render is unchanged
-    let shut = out(
-        &src,
-        &glow(|g| {
-            g.amount = 100.0;
-            g.threshold = 90.0;
-        }),
-    );
-    assert_eq!(base.get(10, 10), shut.get(10, 10), "a dark pixel above no threshold stays as it was");
+    let at = |threshold: f64| {
+        out(
+            &src,
+            &glow(|g| {
+                g.amount = 100.0;
+                g.threshold = threshold;
+                g.spread = 60.0;
+            }),
+        )
+    };
+    // a pixel just beside the patch (10 px from its edge, in the halo) takes light from a patch that is above the threshold
+    // (the patch's encoded luminance is about 0.95) and none from one that is below it: at 90 (0.88) the patch glows, at 99
+    // (0.97) it does not, and the render is the plain one there
+    let beside = (80, 80);
+    let (below, above) = (at(99.0), at(90.0));
+    assert!(above.get(beside.0, beside.1)[1] > base.get(beside.0, beside.1)[1] + 5, "a patch over the threshold glows");
+    assert_eq!(below.get(beside.0, beside.1), base.get(beside.0, beside.1), "a patch under the threshold does not");
+    assert_eq!(below.data, base.data, "nothing glows under the threshold: the render is the plain one");
     // and a low threshold makes more of the picture glow than a high one
-    let low = out(
-        &src,
-        &glow(|g| {
-            g.amount = 100.0;
-            g.threshold = 0.0;
-        }),
-    );
-    let high = out(
-        &src,
-        &glow(|g| {
-            g.amount = 100.0;
-            g.threshold = 60.0;
-        }),
-    );
+    let (low, high) = (at(0.0), at(60.0));
     assert!(mean(&low) > mean(&high), "lower thresholds take in more sources");
 }
 
