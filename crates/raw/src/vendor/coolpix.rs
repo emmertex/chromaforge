@@ -115,10 +115,21 @@ fn preview_agrees(d: &[u16], w: usize, h: usize, first_even: bool, rgb: &[u8], p
     // All four quadrants must agree, preventing one edge or a repeated half from deciding.
     // Measured real-file quadrant correlations exceed 0.86; the ordinary mild horizon
     // correlates better in its original order. Keep a substantial absolute and relative margin.
-    regions.iter().all(|pair| match (pair[0].correlation(), pair[1].correlation()) {
-        (Some(original), Some(proposed)) => proposed >= 0.8 && proposed >= original + 0.2,
+    regions.iter().all(|pair| quadrant_confirms(pair[0].correlation(), pair[1].correlation()))
+}
+
+/// Smallest correlation with the preview the proposed (de-interlaced) rows must reach in a quadrant.
+const MIN_PROPOSED_CORRELATION: f64 = 0.8;
+/// How far above the stored rows' own correlation the proposed rows' must be.
+const MIN_CORRELATION_MARGIN: f64 = 0.2;
+
+/// One quadrant's verdict: the rows as proposed correlate with the preview at least [`MIN_PROPOSED_CORRELATION`] and at
+/// least [`MIN_CORRELATION_MARGIN`] better than the rows as stored do; a quadrant too flat to correlate (`None`) confirms nothing.
+fn quadrant_confirms(original: Option<f64>, proposed: Option<f64>) -> bool {
+    match (original, proposed) {
+        (Some(original), Some(proposed)) => proposed >= MIN_PROPOSED_CORRELATION && proposed >= original + MIN_CORRELATION_MARGIN,
         _ => false,
-    })
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -352,6 +363,132 @@ mod tests {
         // too small or odd-height frames are never stacked
         assert!(!fields_stacked(&full[..w * 8], w, 8, &[2, 1, 1, 0], true));
         assert!(!fields_stacked(&full[..w * 69], w, 69, &[2, 1, 1, 0], true));
+    }
+
+    /// A stacked frame whose every row is constant along its columns: stored row 0 is `base`, each next one adds
+    /// `incs[row % 3]`, except across the seam between the fields (stored rows `h/2 - 1` and `h/2`), which adds
+    /// `seam`. With the sampled rows of [`row_gap`] (every third) all adding `incs[0]` and `incs[0] + incs[1]`, the
+    /// gaps are exact: `g1 = incs[0]`, `g2 = incs[0] + incs[1]` (when the seam sits at a multiple of 3, e.g. h = 66),
+    /// and the seam statistic is exactly `seam`.
+    fn ramp_stack(w: usize, h: usize, incs: [u16; 3], seam: u16, base: u16) -> Vec<u16> {
+        let mut row = base;
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            out.extend(std::iter::repeat_n(row, w));
+            row += if y + 1 == h / 2 { seam } else { incs[y % 3] };
+        }
+        out
+    }
+
+    const BAYER: [u8; 4] = [2, 1, 1, 0];
+
+    /// `g1 < 0.9 g2`: the neighbouring stored rows must differ clearly less than rows two apart. Exact fixtures at
+    /// the edge (g1 = 9, g2 = 10 is exactly 0.9: refused) and just beside it.
+    #[test]
+    fn the_row_gap_ratio_is_pinned_at_nine_tenths() {
+        let (w, h) = (64usize, 66usize);
+        let stacked = |incs| fields_stacked(&ramp_stack(w, h, incs, 100, 3000), w, h, &BAYER, true);
+        assert!(stacked([8, 1, 8]), "g1 = 8, g2 = 9: 0.889");
+        assert!(!stacked([9, 1, 9]), "g1 = 9, g2 = 10: exactly 0.9 is not under it");
+        assert!(!stacked([10, 1, 10]), "g1 = 10, g2 = 11: 0.909");
+        assert!(stacked([8, 8, 8]), "g1 = 8, g2 = 16: 0.5");
+    }
+
+    /// The seam between the fields must exceed four times the neighbouring-row gap: with g1 = 8, 32 is refused and 33
+    /// accepted.
+    #[test]
+    fn the_seam_must_exceed_four_row_gaps() {
+        let (w, h) = (64usize, 66usize);
+        let stacked = |seam| fields_stacked(&ramp_stack(w, h, [8, 1, 8], seam, 3000), w, h, &BAYER, true);
+        assert!(!stacked(8), "no seam at all");
+        assert!(!stacked(31));
+        assert!(!stacked(32), "exactly four gaps is not over");
+        assert!(stacked(33));
+        assert!(stacked(200));
+    }
+
+    /// The fields must agree on the green light to within a quarter of it (a horizon in a normal frame does not): the
+    /// stored halves here differ by 279 at the sampled rows, over a mean light of about `base + 223`: 0.2 of it passes, 0.3
+    /// does not. Patterns with no usable green (unknown colour codes, a missing tag, CYGM) skip the test.
+    #[test]
+    fn the_green_agreement_window_is_a_quarter_of_the_light() {
+        let (w, h) = (64usize, 66usize);
+        let stacked = |base, pattern: &[u8]| fields_stacked(&ramp_stack(w, h, [8, 1, 8], 100, base), w, h, pattern, true);
+        assert!(stacked(1170, &BAYER), "about 0.2");
+        assert!(!stacked(700, &BAYER), "about 0.3");
+        assert!(stacked(1170, &BAYER[..2]) && stacked(700, &BAYER[..2]), "a pattern that is not four entries is not tested");
+        assert!(stacked(700, &[2, 1, 1, 3]), "an unknown colour code skips the test");
+        assert!(stacked(700, &CYGM_PATTERN), "CYGM has no green pair and skips it");
+        assert!(stacked(700, &[0, 0, 2, 2]), "no green in a row pair skips it");
+        // exactly a quarter (a gentle ramp of 1 a row, seam 116, base 504: the halves differ by 4 x the light's mean), which agrees
+        let exact = |base| fields_stacked(&ramp_stack(w, h, [1, 1, 1], 116, base), w, h, &BAYER, true);
+        assert!(exact(504), "difference equal to a quarter of the light is within it");
+        assert!(exact(505) && !exact(503));
+        // which green pairs with which: the other field order compares the greens the other way round
+        assert!(!stacked(700, &[2, 1, 1, 0]) && !fields_stacked(&ramp_stack(w, h, [8, 1, 8], 100, 700), w, h, &BAYER, false));
+    }
+
+    /// At least 64 columns and 64 rows, an even number of rows and the whole raster present.
+    #[test]
+    fn the_size_gates_of_the_scene_test_are_pinned() {
+        let stacked = |w: usize, h: usize| fields_stacked(&ramp_stack(w, h, [8, 1, 8], 100, 3000), w, h, &BAYER, true);
+        for (w, h) in [(64, 64), (64, 66), (65, 64), (200, 66)] {
+            assert!(stacked(w, h), "{w} x {h}");
+        }
+        for (w, h) in [(62, 66), (63, 66), (64, 62), (64, 60), (64, 8), (8, 64), (64, 65), (64, 67)] {
+            assert!(!stacked(w, h), "{w} x {h}");
+        }
+        let d = ramp_stack(64, 66, [8, 1, 8], 100, 3000);
+        assert!(fields_stacked(&d, 64, 66, &BAYER, true));
+        assert!(!fields_stacked(&d[..d.len() - 1], 64, 66, &BAYER, true), "a raster one sample short");
+    }
+
+    /// A stacked `w x h` frame of the shared smooth scene and a grey preview of `pw x ph` sampled from the same
+    /// scene, as the camera's JPEG would show it.
+    fn agrees(w: usize, h: usize, pw: usize, ph: usize) -> bool {
+        use super::super::nef::tests::{smooth_scene, two_fields};
+        let image = smooth_scene(w, h);
+        let stored = two_fields(&image, w, h, true);
+        let rgb: Vec<u8> = (0..pw * ph)
+            .flat_map(|i| {
+                let (x, y) = (i % pw * w / pw, i / pw * h / ph);
+                [((f32::from(image[y * w + x]) / 4095.0).sqrt().clamp(0.0, 1.0) * 255.0) as u8; 3]
+            })
+            .collect();
+        preview_agrees(&stored, w, h, true, &rgb, pw, ph)
+    }
+
+    /// The preview must be at least 64 x 48, the frame at least 64 x 64 and even tall, and the aspects within 1 %.
+    #[test]
+    fn the_preview_size_and_aspect_gates_are_pinned() {
+        assert!(agrees(128, 96, 64, 48), "the smallest preview");
+        assert!(agrees(128, 96, 128, 96));
+        // the preview's width and height, each one under its minimum on frames of the same aspect
+        assert!(!agrees(126, 96, 63, 48), "63 wide");
+        assert!(!agrees(128, 94, 64, 47), "47 high");
+        // the frame's: 85 x 64 and 64 x 64 are the smallest, one row or column under is not
+        assert!(agrees(85, 64, 64, 48), "64 rows");
+        assert!(!agrees(82, 62, 64, 48), "62 rows");
+        assert!(agrees(64, 64, 64, 64), "64 columns");
+        assert!(!agrees(62, 64, 64, 66), "62 columns");
+        assert!(!agrees(128, 95, 64, 48), "an odd number of rows");
+        // the aspect, 128 : 96 against preview sizes of 200 x ph: ph = 150 is exact; 0.7 % off agrees, 1.3 % does not
+        assert!(agrees(128, 96, 200, 150));
+        assert!(agrees(128, 96, 200, 151) && agrees(128, 96, 200, 149));
+        assert!(!agrees(128, 96, 200, 152) && !agrees(128, 96, 200, 148));
+        // exactly 1 % off (a = 200 x 225, b = 150 x 297) is within it
+        assert!(agrees(200, 150, 297, 225));
+    }
+
+    #[test]
+    fn a_quadrant_confirms_from_080_and_a_margin_of_020_over_the_stored_rows() {
+        assert!(quadrant_confirms(Some(-1.0), Some(0.8)), "exactly 0.8 reaches it");
+        assert!(!quadrant_confirms(Some(-1.0), Some(0.79)));
+        assert!(quadrant_confirms(Some(0.0), Some(0.95)));
+        assert!(quadrant_confirms(Some(0.74), Some(0.95)), "0.21 over");
+        assert!(!quadrant_confirms(Some(0.76), Some(0.95)), "0.19 over");
+        assert!(!quadrant_confirms(Some(0.95), Some(0.95)), "no better than stored");
+        assert!(!quadrant_confirms(None, Some(0.99)) && !quadrant_confirms(Some(0.0), None) && !quadrant_confirms(None, None));
     }
 
     #[test]

@@ -2080,14 +2080,14 @@ pub(crate) mod tests {
     }
 
     /// The strip of a sensor image `img` with its even lines in the first (`first_even`) or the second field.
-    fn two_fields(img: &[u16], w: usize, h: usize, first_even: bool) -> Vec<u16> {
+    pub(in crate::vendor) fn two_fields(img: &[u16], w: usize, h: usize, first_even: bool) -> Vec<u16> {
         let lines = |start: usize| (start..h).step_by(2).flat_map(|y| img[y * w..(y + 1) * w].to_vec()).collect::<Vec<u16>>();
         let (even, odd) = (lines(0), lines(1));
         if first_even { [even, odd].concat() } else { [odd, even].concat() }
     }
 
     /// A smooth scene with a little per-colour texture, sized like nothing in particular.
-    fn smooth_scene(w: usize, h: usize) -> Vec<u16> {
+    pub(in crate::vendor) fn smooth_scene(w: usize, h: usize) -> Vec<u16> {
         (0..w * h)
             .map(|i| {
                 let (x, y) = ((i % w) as f64 / w as f64, (i / w) as f64 / h as f64);
@@ -2115,6 +2115,21 @@ pub(crate) mod tests {
             assert_eq!(r.data, RawData::U16(img.clone()), "{model}");
             assert_eq!(r.cfa.as_ref().unwrap().name(), "BGGR", "{model}");
         }
+    }
+
+    /// The preview gate reads a file of up to 32 MiB (the bound on its work) and nothing larger: the same valid file
+    /// confirms at exactly 32 MiB and not at one byte more.
+    #[test]
+    fn the_preview_gate_reads_files_up_to_32_mib_and_no_larger() {
+        let (w, h) = (96usize, 80usize);
+        let img = smooth_scene(w, h);
+        let stored = two_fields(&img, w, h, true);
+        let mut bytes = coolpix_file_with_preview("E8400", [2, 1, 1, 0], w, h, &stored, &img);
+        assert!(coolpix::preview_confirms_fields(&bytes, &stored, w, h, true), "the file confirms before it is padded");
+        bytes.resize(32 * 1024 * 1024, 0);
+        assert!(coolpix::preview_confirms_fields(&bytes, &stored, w, h, true), "32 MiB exactly");
+        bytes.push(0);
+        assert!(!coolpix::preview_confirms_fields(&bytes, &stored, w, h, true), "32 MiB and a byte");
     }
 
     #[test]
