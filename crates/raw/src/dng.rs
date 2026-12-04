@@ -408,8 +408,10 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
         _ => Rect::new(0, 0, full_w, full_h),
     };
     let crop = default_crop(raw.f64s(t::DEFAULT_CROP_ORIGIN).as_deref(), raw.f64s(t::DEFAULT_CROP_SIZE).as_deref(), active_area);
-    // the developed size, which the metadata reports whatever copy the samples come from
-    let developed = (crop.width, crop.height);
+    // the developed size, which the metadata reports whatever copy the samples come from: the one rule `RawInfo::developed_size`
+    // applies (the crop, else the area, rows stretched by a tall pixel), in the main image's pixels
+    let pixel_aspect = default_scale_aspect(raw.f64s(t::DEFAULT_SCALE).as_deref());
+    let developed = crate::developed_size_of(crop, active_area, pixel_aspect);
     let (active_area, crop) = if (full_w, full_h) == (w, h) {
         (active_area, crop)
     } else {
@@ -509,7 +511,7 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
         color,
         wb_multipliers,
         linearized,
-        pixel_aspect: default_scale_aspect(raw.f64s(t::DEFAULT_SCALE).as_deref()),
+        pixel_aspect,
         opcodes,
         metadata,
         lens_metadata: Default::default(),
@@ -1036,5 +1038,34 @@ mod tests {
         }
         let img = decode_as(&cfa_dng(8, 6, &stored, &tags(7.0)), Mode::Full, RawFormat::Dng).unwrap();
         assert_eq!(img.crop, Rect::new(7, 0, 1, 4), "one pixel inside");
+    }
+
+    /// What the file's metadata calls its size is the developed size ([`RawInfo::developed_size`]): the crop (or the area when
+    /// the crop is a pixel or less), the rows stretched by a tall pixel (`DefaultScale`), exactly as the NEF reader reports it.
+    #[test]
+    fn the_metadata_size_is_the_developed_size_tall_pixels_included() {
+        use lcc_tiff::Value;
+        let stored: Vec<u16> = (0..8 * 6).collect();
+        let crop = |x: f64, y: f64, cw: f64, ch: f64| {
+            vec![(t::DEFAULT_CROP_ORIGIN, Value::Double(vec![x, y])), (t::DEFAULT_CROP_SIZE, Value::Double(vec![cw, ch]))]
+        };
+        let scale = |h: f64, v: f64| (t::DEFAULT_SCALE, Value::Double(vec![h, v]));
+        let cases: Vec<(&str, Vec<(u16, Value)>, (u32, u32), f32)> = vec![
+            ("square pixels, no crop", vec![], (8, 6), 1.0),
+            ("a 1:2 tall pixel: the rows are doubled", vec![scale(1.0, 2.0)], (8, 12), 2.0),
+            ("a 2:3 pixel (1.5)", vec![scale(2.0, 3.0)], (8, 9), 1.5),
+            ("a 1:1.4 pixel is not a tall pixel", vec![scale(1.0, 1.4)], (8, 6), 1.0),
+            ("a crop and a tall pixel", [crop(1.0, 1.0, 4.0, 3.0), vec![scale(1.0, 2.0)]].concat(), (4, 6), 2.0),
+            ("a crop one pixel wide is no crop (as the developed size has it)", crop(2.0, 0.0, 1.0, 4.0), (8, 6), 1.0),
+            ("a crop one pixel high is no crop", crop(0.0, 2.0, 4.0, 1.0), (8, 6), 1.0),
+            ("a crop two pixels each way is a crop", crop(0.0, 0.0, 2.0, 2.0), (2, 2), 1.0),
+        ];
+        for (what, tags, want, aspect) in cases {
+            let img = decode_as(&cfa_dng(8, 6, &stored, &tags), Mode::Full, RawFormat::Dng).unwrap();
+            assert_eq!((img.metadata.width, img.metadata.height), (Some(want.0), Some(want.1)), "{what}");
+            assert_eq!(img.pixel_aspect, aspect, "{what}");
+            let (w, h) = img.into_info().developed_size();
+            assert_eq!((w as u32, h as u32), want, "{what}: the metadata and the developed size agree");
+        }
     }
 }

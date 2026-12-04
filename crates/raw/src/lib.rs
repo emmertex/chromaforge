@@ -597,13 +597,21 @@ pub fn stretched_height(height: usize, aspect: f32) -> usize {
     if (aspect - 1.0).abs() < 0.01 { height } else { ((height as f32 * aspect).round() as usize).max(1) }
 }
 
+/// Size of the developed image before orientation, from a default `crop`, the `active_area` and the pixel aspect: the crop
+/// (clipped to the area), else the whole area when the crop is a pixel or less on either side, with the rows stretched for
+/// non-square pixels. The one rule [`RawInfo::developed_size`] and the readers that put the developed size in their metadata
+/// ([`RawImage::metadata`]'s `width`/`height`) share.
+pub(crate) fn developed_size_of(crop: Rect, active_area: Rect, pixel_aspect: f32) -> (usize, usize) {
+    let c = crop.clipped(active_area.width, active_area.height);
+    let (w, h) = if c.width > 1 && c.height > 1 { (c.width, c.height) } else { (active_area.width, active_area.height) };
+    (w, stretched_height(h, pixel_aspect))
+}
+
 impl RawInfo {
     /// Size of the developed image before orientation: the default crop, else the active area, with the rows
     /// stretched for non-square pixels.
     pub fn developed_size(&self) -> (usize, usize) {
-        let c = self.crop.clipped(self.active_area.width, self.active_area.height);
-        let (w, h) = if c.width > 1 && c.height > 1 { (c.width, c.height) } else { (self.active_area.width, self.active_area.height) };
-        (w, stretched_height(h, self.pixel_aspect))
+        developed_size_of(self.crop, self.active_area, self.pixel_aspect)
     }
 }
 
