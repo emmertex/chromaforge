@@ -61,6 +61,9 @@ pub(crate) fn as_recipe(own: &DevelopSettings, synced: &mut DevelopSettings) {
 struct Found {
     id: PhotoId,
     mode: Upright,
+    /// What the analysis was worked out for ([`lcc_pipeline::upright::analysis_basis`] of the settings and source info it
+    /// read): orientation, Optics, the Optics switch, the embedded lens. A result is landed only while the photo still has it.
+    basis: u64,
     result: Result<Homography, String>,
 }
 
@@ -113,10 +116,17 @@ impl Session {
             self.upright_queue(todo);
         } else {
             for (id, mode) in todo {
+                let basis = self.upright_basis(id);
                 let result = self.upright_now(id, mode);
-                self.upright_land(Found { id, mode, result });
+                self.upright_land(Found { id, mode, basis, result });
             }
         }
+    }
+
+    /// What an analysis of photo `id`, worked out now, depends on ([`Found::basis`]).
+    fn upright_basis(&self, id: PhotoId) -> u64 {
+        let d = self.develop_of(id).unwrap_or_default();
+        lcc_pipeline::upright::analysis_basis(&self.source_info(id), &d)
     }
 
     /// Photo `id`'s correction for `mode`, worked out now.
@@ -131,6 +141,11 @@ impl Session {
 
     /// Give photo `f.id` what its analysis found, when its settings still ask for that mode without a
     /// correction (an edit made meanwhile wins). No undo step: the app worked it out, not the user.
+    ///
+    /// A correction is a homography in the frame the analysis looked at: an edit made while it was being worked out
+    /// that changes that frame (a rotate, the lens profile or its switch, the Optics settings) makes it wrong for the
+    /// photo as it now is, and it would have become the photo's stored correction for good. Such a result is not
+    /// landed; the photo is analysed again as it now is (the edit itself did not queue it: its photo was pending).
     fn upright_land(&mut self, f: Found) {
         let t = match f.result {
             Ok(t) => t,
@@ -142,6 +157,11 @@ impl Session {
         let Some(photo) = self.catalog.photo(f.id) else { return };
         let mut d = (*photo.develop).clone();
         if d.geometry.upright != f.mode || d.geometry.upright_transform.is_some() || d.geometry.lrc_upright.is_some() {
+            return;
+        }
+        if self.upright_basis(f.id) != f.basis {
+            log::info!("Upright on photo {}: its frame changed while it was analysed; analysing again", f.id.0);
+            self.upright_queue(vec![(f.id, f.mode)]);
             return;
         }
         d.geometry.upright_transform = Some(t);
@@ -161,7 +181,8 @@ impl Session {
             let d = self.develop_of(id).unwrap_or_default();
             let src = self.media.source_ref(&p, SourceLevel::Preview);
             let info = self.source_info(id);
-            jobs.push((id, mode, src, info, d));
+            let basis = lcc_pipeline::upright::analysis_basis(&info, &d);
+            jobs.push((id, mode, basis, src, info, d));
         }
         if jobs.is_empty() {
             return;
@@ -181,9 +202,9 @@ impl Session {
         let guard = uj.guard.get_or_insert_with(|| self.activity.start_batch("upright", "Upright", Cancel::Flag(cancel.clone())));
         guard.progress(0, total);
         let spawned = std::thread::Builder::new().name("upright".into()).spawn(move || {
-            for (id, mode, src, info, d) in jobs {
+            for (id, mode, basis, src, info, d) in jobs {
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(Found { id, mode, result: Err("cancelled".into()) });
+                    let _ = tx.send(Found { id, mode, basis, result: Err("cancelled".into()) });
                     continue;
                 }
                 let result = src.load_source().map(|r| {
@@ -191,7 +212,7 @@ impl Session {
                     let a = lcc_pipeline::upright::analyze_source(aux.as_deref().unwrap_or(&r.image), &info, &d);
                     lcc_pipeline::upright::solve(mode, &a)
                 });
-                if tx.send(Found { id, mode, result }).is_err() {
+                if tx.send(Found { id, mode, basis, result }).is_err() {
                     return;
                 }
             }
@@ -201,8 +222,9 @@ impl Session {
             let ids: Vec<(PhotoId, Upright)> = self.upright_jobs.pending.drain().collect();
             self.upright_jobs.guard = None;
             for (id, mode) in ids {
+                let basis = self.upright_basis(id);
                 let result = self.upright_now(id, mode);
-                self.upright_land(Found { id, mode, result });
+                self.upright_land(Found { id, mode, basis, result });
             }
         }
     }
@@ -210,8 +232,9 @@ impl Session {
     #[cfg(target_arch = "wasm32")]
     fn upright_queue(&mut self, todo: Vec<(PhotoId, Upright)>) {
         for (id, mode) in todo {
+            let basis = self.upright_basis(id);
             let result = self.upright_now(id, mode);
-            self.upright_land(Found { id, mode, result });
+            self.upright_land(Found { id, mode, basis, result });
         }
     }
 

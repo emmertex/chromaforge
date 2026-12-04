@@ -790,8 +790,7 @@ const ANALYSIS_LONG: usize = 1024;
 /// segment detection and vanishing points. Cached per source + optics settings.
 pub fn analyze_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Analysis {
     static CACHE: Mutex<Vec<(u64, Analysis)>> = Mutex::new(Vec::new());
-    let key = crate::optics::fingerprint(src)
-        ^ lcc_develop::DevelopSettings { optics: s.optics.clone(), orientation: s.orientation, ..Default::default() }.hash64().rotate_left(17);
+    let key = crate::optics::fingerprint(src) ^ analysis_basis(info, s).rotate_left(17);
     if let Ok(c) = CACHE.lock()
         && let Some((_, a)) = c.iter().find(|(k, _)| *k == key)
     {
@@ -805,6 +804,22 @@ pub fn analyze_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> A
         }
     }
     a
+}
+
+/// What an Upright analysis of a source depends on besides the source's pixels: the lens-corrected frame it looks
+/// at ([`analysis_luminance`]) is the oriented photo with its Optics section's corrections (manual and profile,
+/// the Optics section switched on or off, Remove CA, the vignetting calibration) and the file's embedded lens
+/// data. Two settings with the same basis have the same analysis of the same pixels: it keys the analysis cache
+/// ([`analyze_source`]), and a result worked out for one basis is not for a photo whose settings have another
+/// (the engine's background worker lands a result only when the photo's basis is still the one it was computed for).
+pub fn analysis_basis(info: &SourceInfo, s: &DevelopSettings) -> u64 {
+    let settings = lcc_develop::DevelopSettings {
+        optics: s.optics.clone(),
+        orientation: s.orientation,
+        disabled_sections: s.disabled_sections.clone(),
+        ..Default::default()
+    };
+    crate::hash_of((settings.hash64(), format!("{:?}", info.lens)))
 }
 
 /// The most Auto straighten turns a photo (degrees). Measured on 68 photos straightened by hand
@@ -1047,5 +1062,69 @@ mod tests {
         // the vanishing point is where the posts meet: far above the photo, on the axis
         let v = three.vertical_vp.unwrap_or_default();
         assert!(v[0].abs() < 1e-6 * v[1].abs().max(1.0) && (v[1] / v[2] + 14.4).abs() < 0.5, "{v:?}");
+    }
+
+    fn barrel_lens() -> lcc_develop::EmbeddedLens {
+        lcc_develop::EmbeddedLens {
+            warp: Some(lcc_develop::EmbeddedWarp { planes: [[1.0, -0.12, 0.0, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
+            ..Default::default()
+        }
+    }
+
+    /// The basis of an analysis is what the lens-corrected frame depends on, no more: orientation, the Optics settings,
+    /// the Optics section's switch and the embedded lens change it; the rest of an edit (exposure, crop, the Upright mode
+    /// itself, Transform sliders) does not, so those edits keep their cached analysis.
+    #[test]
+    fn the_analysis_basis_is_what_the_lens_corrected_frame_depends_on() {
+        let info = SourceInfo { lens: Some(barrel_lens()), ..Default::default() };
+        let base = DevelopSettings::default();
+        let b = analysis_basis(&info, &base);
+        assert_eq!(analysis_basis(&info, &base.clone()), b, "deterministic");
+        let changes = |edit: &dyn Fn(&mut DevelopSettings)| {
+            let mut s = base.clone();
+            edit(&mut s);
+            analysis_basis(&info, &s) != b
+        };
+        assert!(changes(&|s| s.orientation = lcc_geom::Orientation::Rotate90), "orientation");
+        assert!(changes(&|s| s.optics.distortion = 20.0), "manual distortion");
+        assert!(changes(&|s| s.optics.lens_profile = true), "the profile switch");
+        assert!(changes(&|s| s.optics.remove_ca = true), "Remove CA");
+        assert!(changes(&|s| s.disabled_sections.push("optics".into())), "the Optics section's eye");
+        assert!(analysis_basis(&SourceInfo::default(), &base) != b, "the embedded lens");
+        let mut other = barrel_lens();
+        if let Some(w) = other.warp.as_mut() {
+            w.planes[0][1] = -0.05;
+        }
+        assert!(analysis_basis(&SourceInfo { lens: Some(other), ..Default::default() }, &base) != b, "another lens");
+        assert!(!changes(&|s| s.light.exposure = 1.0), "exposure");
+        assert!(!changes(&|s| s.crop.geometry.rect = lcc_geom::Rect::new(0.1, 0.1, 0.9, 0.9)), "the crop");
+        assert!(!changes(&|s| s.geometry.upright = Upright::Auto), "the Upright mode");
+        assert!(!changes(&|s| s.geometry.rotate = 3.0), "the Transform sliders");
+    }
+
+    /// The cached analysis is the analysis of the settings it is asked for: asking after another basis (the Optics section
+    /// switched off, another lens) answers for the new one, not the old one's lines.
+    #[test]
+    fn the_cached_analysis_follows_the_optics_section_and_the_lens() {
+        use crate::tests_geometry::{grid_value, synth};
+        let (w, h) = (600usize, 400usize);
+        // posts 37 px apart (a spacing no other test uses, so no other test shares the cache entry)
+        let src = synth(w, h, |p| p, |p| [grid_value(p, 37.0); 3]);
+        let lens = SourceInfo { lens: Some(barrel_lens()), ..Default::default() };
+        let mut on = DevelopSettings::default();
+        on.optics.lens_profile = true;
+        let mut off = on.clone();
+        off.disabled_sections.push("optics".into());
+        let fresh = |info: &SourceInfo, s: &DevelopSettings| analyze(&detect_segments(&analysis_luminance(&src, info, s, ANALYSIS_LONG)));
+        let (lines_on, lines_off) = (fresh(&lens, &on), fresh(&lens, &off));
+        assert!(lines_on.vertical != lines_off.vertical, "the profile moves the lines (else this test sees nothing)");
+        // cached: first with the profile on, then asked with the section off (same pixels, same optics settings)
+        assert_eq!(analyze_source(&src, &lens, &on).vertical, lines_on.vertical);
+        assert_eq!(analyze_source(&src, &lens, &off).vertical, lines_off.vertical, "the section switched off");
+        // and without the file's lens at all
+        let plain = SourceInfo::default();
+        let lines_plain = fresh(&plain, &on);
+        assert!(lines_plain.vertical != lines_on.vertical);
+        assert_eq!(analyze_source(&src, &plain, &on).vertical, lines_plain.vertical, "no embedded lens");
     }
 }
