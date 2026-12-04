@@ -23,7 +23,8 @@
 //! A file this is not sure about is **refused**, never patched on a guess: a DNG written by Adobe
 //! software (Lightroom and the DNG Converter keep their own preview and fast-load data consistent
 //! with their own metadata), a file without a `DNGVersion`, directories that cannot be read or that
-//! store a tag twice, and a classic TIFF that would outgrow 32-bit offsets.
+//! store a tag twice, a directory with more entries than the reader reads (8192; the first one 1024), and a classic TIFF
+//! that would outgrow 32-bit offsets.
 //! The caller writes the result atomically (temp file, sync, rename); nothing here touches the disk.
 //!
 //! Sources: Adobe DNG Specification 1.7 (preview IFDs, `PreviewApplicationName`,

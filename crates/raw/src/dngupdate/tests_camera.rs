@@ -136,11 +136,12 @@ fn camera_preview(jpeg: &[u8], w: u32, h: u32) -> IfdBuilder {
 /// `raw_named_ours`, the raw's directory also carries this app's `PreviewApplicationName` (a full-resolution image is
 /// still not a preview).
 fn camera_dng(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bool) -> Vec<u8> {
-    camera_dng_with(order, big, extra, raw_named_ours, |_| {})
+    camera_dng_with(order, big, extra, raw_named_ours, 0, |_| {})
 }
 
-/// [`camera_dng`] with `tweak` applied to the raw's directory before the file is written (more entries, say).
-fn camera_dng_with(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bool, tweak: impl FnOnce(&mut IfdBuilder)) -> Vec<u8> {
+/// [`camera_dng`] with `ours` previews of this app's making (a full-size JPEG each, named by this app) after the camera's, and
+/// `tweak` applied to the raw's directory before the file is written (more entries, say).
+fn camera_dng_with(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bool, ours: usize, tweak: impl FnOnce(&mut IfdBuilder)) -> Vec<u8> {
     let (mut raw, _) = raw_directory(order);
     tweak(&mut raw);
     if raw_named_ours {
@@ -170,6 +171,11 @@ fn camera_dng_with(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bo
         IfdBuilder::new().with(t::DATE_TIME_ORIGINAL, Value::Ascii("2026:01:01 10:00:00".into())).with(t::MAKER_NOTE, Value::Undefined(maker_note())),
     );
     ifd0.add_sub_ifd(raw).add_sub_ifd(camera_preview(&jpeg(24, 18), 24, 18));
+    for _ in 0..ours {
+        let mut ours = camera_preview(&jpeg(24, 18), 24, 18);
+        ours.set(PREVIEW_APPLICATION_NAME, Value::Ascii(lcc_brand::DISPLAY_NAME.into()));
+        ifd0.add_sub_ifd(ours);
+    }
     for i in 0..extra {
         let mut small = IfdBuilder::new();
         small
@@ -393,7 +399,7 @@ fn a_directory_the_reader_parses_is_protected_whole_whatever_its_size() {
         let limit = lcc_tiff::DEFAULT_MAX_ENTRIES;
         for total in [MAX_ENTRIES - 1, MAX_ENTRIES, MAX_ENTRIES + 1, 1100, limit - 1, limit] {
             let what = format!("{order:?}, BigTIFF {big}, a directory of {total} entries");
-            let file = camera_dng_with(order, big, 0, false, with_filler(total - base));
+            let file = camera_dng_with(order, big, 0, false, 0, with_filler(total - base));
             let raw = Tiff::parse(&file).expect("parses").ifds[0].sub_ifds[0].clone();
             assert_eq!(raw.entries.len(), total, "{what}: fixture: the reader reads them all");
             let (slot, values) = raw_directory_spans(&file, l);
@@ -412,7 +418,7 @@ fn a_directory_the_reader_parses_is_protected_whole_whatever_its_size() {
         // one past what the reader reads: it takes the first 8192 entries and the rest are never listed, so the file is refused
         // (by `check` too) rather than updated with the values of those entries unguarded
         for total in [limit + 1, limit + 100] {
-            let over = camera_dng_with(order, big, 0, false, with_filler(total - base));
+            let over = camera_dng_with(order, big, 0, false, 0, with_filler(total - base));
             let read = Tiff::parse(&over).expect("parses").ifds[0].sub_ifds[0].entries.len();
             assert_eq!(read, limit, "{order:?}: fixture: the reader cuts a directory of {total} entries at its limit");
             for r in [update(&over, &jpeg(32, 24), XMP).map(|_| ()), check(&over)] {
@@ -437,5 +443,175 @@ fn a_directory_declaring_more_entries_than_the_file_holds_is_refused() {
     assert!(Tiff::parse(&file).is_ok(), "fixture: the reader still reads what is there");
     for r in [update(&file, &jpeg(32, 24), XMP).map(|_| ()), check(&file)] {
         assert!(r.is_err_and(|e| e.to_string().contains("past the end")), "refused as cut short");
+    }
+}
+
+/// A DNG whose IFD0 has exactly `n` entries (at least 3): `DNGVersion`, an `XMP` packet, a `SubIFDs` list naming one small
+/// foreign directory, and `n - 3` private SHORT tags.
+fn dng_with_ifd0_entries(n: usize) -> Vec<u8> {
+    let mut ifd0 = IfdBuilder::new()
+        .with(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]))
+        .with(t::XMP, Value::Byte(b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">a packet long enough to sit out of line</x:xmpmeta>".to_vec()));
+    for i in 0..n - 3 {
+        ifd0.set(40_000 + i as u16, Value::Short(vec![i as u16]));
+    }
+    ifd0.add_sub_ifd(IfdBuilder::new().with(t::NEW_SUBFILE_TYPE, Value::Long(vec![1])).with(t::IMAGE_WIDTH, Value::Long(vec![3])));
+    TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).expect("writes")
+}
+
+/// The first directory's entry count, 1 to 1024: below and at the limit the file is taken (and, with XMP and SubIFDs entries
+/// already there, comes out the same size and can be updated again), above it, and at zero, it is refused with the count.
+#[test]
+fn the_first_directory_may_have_one_to_a_thousand_and_twenty_four_entries() {
+    for n in [3, 4, MAX_ENTRIES - 1, MAX_ENTRIES] {
+        let file = dng_with_ifd0_entries(n);
+        assert!(check(&file).is_ok(), "{n} entries: {:?}", check(&file));
+        let once = update(&file, &jpeg(32, 24), XMP).unwrap_or_else(|e| panic!("{n} entries: {e}"));
+        let ifd0 = Tiff::parse(&once.bytes).expect("parses").ifds[0].clone();
+        assert_eq!(ifd0.entries.len(), n, "{n} entries: XMP and SubIFDs were there, so none are added");
+        assert!(update(&once.bytes, &jpeg(32, 24), XMP).is_ok(), "{n} entries: and again");
+    }
+    let too_many = dng_with_ifd0_entries(MAX_ENTRIES + 1);
+    for r in [check(&too_many), update(&too_many, &jpeg(32, 24), XMP).map(|_| ())] {
+        assert!(r.is_err_and(|e| e.to_string().contains("1025 entries")), "one past the limit is refused, with the count");
+    }
+    // a directory of a single entry (just the DNGVersion) is a directory; none is not
+    let one = IfdBuilder::new().with(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+    let one = TiffWriter::new(ByteOrder::Little, false).write(&[one]).expect("writes");
+    assert!(check(&one).is_ok(), "{:?}", check(&one));
+    assert!(update(&one, &jpeg(32, 24), XMP).is_ok());
+    let mut none = one.clone();
+    let ifd0 = u32::from_le_bytes([none[4], none[5], none[6], none[7]]) as usize;
+    none[ifd0..ifd0 + 2].copy_from_slice(&0u16.to_le_bytes());
+    assert!(check(&none).is_err_and(|e| e.to_string().contains("0 entries")));
+}
+
+/// The protected walk goes 16 directories deep (a child of a child of ...) and no deeper: the directory slot of the one at
+/// depth 16 is guarded, the one at 17 is not (the reader's own limit is ten, so a parsed file never gets there; the walk takes a
+/// hand-built tree).
+#[test]
+fn the_protected_walk_stops_at_depth_sixteen() {
+    let l = Layout { order: ByteOrder::Little, big: false };
+    // directories of one (empty) entry at offsets 64 * depth, so each slot is (64 d, 64 d + 18)
+    let mut file = vec![0u8; 64 * 24];
+    for d in 1..=20usize {
+        file[64 * d..64 * d + 2].copy_from_slice(&1u16.to_le_bytes());
+    }
+    let slot = |d: usize| (64 * d, 64 * d + 18);
+    for via in ["SubIFDs", "Exif"] {
+        let mut ifd = Ifd { offset: 64 * 20, ..Ifd::default() };
+        for d in (1..20usize).rev() {
+            let mut parent = Ifd { offset: 64 * d as u64, ..Ifd::default() };
+            if via == "SubIFDs" {
+                parent.sub_ifds.push(ifd);
+            } else {
+                parent.exif = Some(Box::new(ifd));
+            }
+            ifd = parent;
+        }
+        let mut ifd0 = Ifd { offset: 0, ..Ifd::default() };
+        if via == "SubIFDs" {
+            ifd0.sub_ifds.push(ifd);
+        } else {
+            ifd0.exif = Some(Box::new(ifd));
+        }
+        let tiff = Tiff { order: ByteOrder::Little, bigtiff: false, ifds: vec![ifd0] };
+        let spans = protected(&file, &tiff, l);
+        for d in 1..=20usize {
+            assert_eq!(spans.contains(&slot(d)), d <= 16, "via {via}: the directory at depth {d}");
+        }
+    }
+}
+
+/// A JPEG of `segments` APPn segments (no body) before a baseline frame header of a 16 × 16 three-component picture.
+fn jpeg_with_segments(segments: usize) -> Vec<u8> {
+    let mut j = vec![0xFF, 0xD8];
+    for _ in 0..segments {
+        j.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x02]);
+    }
+    j.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 8, 0, 16, 0, 16, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    j
+}
+
+/// The frame header is looked for in the first 256 markers: the 256th is found, the 257th is not.
+#[test]
+fn the_jpeg_frame_is_found_within_two_hundred_and_fifty_six_markers() {
+    for (segments, found) in [(0, true), (254, true), (255, true), (256, false), (257, false), (1000, false)] {
+        let r = jpeg_frame(&jpeg_with_segments(segments));
+        assert_eq!(r.is_ok(), found, "{segments} segments before the frame: {:?}", r.as_ref().map(|f| (f.width, f.height)));
+        if let Ok(f) = r {
+            assert_eq!((f.width, f.height), (16, 16));
+        }
+    }
+}
+
+/// A preview is three-component and 8-bit: a grey JPEG (one component) is refused, and so is a frame header that says one,
+/// two or four components or 12-bit precision, with the one three-component picture of the same kind accepted.
+#[test]
+fn only_a_three_component_eight_bit_jpeg_is_a_preview() {
+    let good = jpeg(16, 12);
+    assert!(jpeg_frame(&good).is_ok());
+    let sof = good.windows(2).position(|w| w == [0xFF, 0xC0]).expect("a baseline frame header");
+    // the layout of the header: marker (2), length (2), precision (1), height (2), width (2), components (1)
+    for components in [0u8, 1, 2, 4] {
+        let mut j = good.clone();
+        j[sof + 9] = components;
+        assert!(jpeg_frame(&j).is_err_and(|e| e.to_string().contains("three components")), "{components} components");
+    }
+    let mut twelve = good.clone();
+    twelve[sof + 4] = 12;
+    assert!(jpeg_frame(&twelve).is_err(), "12-bit precision");
+    let mut grey = Vec::new();
+    jpeg_encoder::Encoder::new(&mut grey, 85).encode(&[128u8; 16 * 12], 16, 12, jpeg_encoder::ColorType::Luma).expect("encodes");
+    assert!(jpeg_frame(&grey).is_err_and(|e| e.to_string().contains("three components")), "a grey JPEG");
+    let file = camera_dng(ByteOrder::Little, false, 0, false);
+    assert!(update(&file, &grey, XMP).is_err(), "a grey JPEG is not written as a YCbCr preview");
+}
+
+/// The preview and the XMP packet each have a size limit (64 MiB, 16 MiB): at it the update goes through, one byte over, or
+/// empty, it is refused before anything is built.
+#[test]
+fn the_preview_and_the_packet_are_held_to_their_limits() {
+    let file = dng_with_ifd0_entries(3);
+    let padded = |len: usize| {
+        let mut j = jpeg(16, 12);
+        j.resize(len, 0);
+        j
+    };
+    assert!(update(&file, &padded(MAX_PREVIEW + 1), XMP).is_err_and(|e| e.to_string().contains("too large")), "one byte over");
+    assert!(update(&file, &[], XMP).is_err(), "no preview");
+    let at_limit = update(&file, &padded(MAX_PREVIEW), XMP).expect("a preview of exactly the limit");
+    assert_eq!(at_limit.preview_size, (16, 12));
+    let packet = |len: usize| {
+        let mut x = XMP.to_vec();
+        x.resize(len, b' ');
+        x
+    };
+    let small = jpeg(16, 12);
+    assert!(update(&file, &small, &packet(MAX_XMP + 1)).is_err_and(|e| e.to_string().contains("too large")), "one byte over");
+    assert!(update(&file, &small, b"").is_err(), "no packet");
+    let done = update(&file, &small, &packet(MAX_XMP)).expect("a packet of exactly the limit");
+    assert_eq!(Tiff::parse(&done.bytes).expect("parses").ifds[0].bytes(t::XMP).map(<[u8]>::len), Some(MAX_XMP));
+}
+
+/// Only a single preview of this app's is replaced in place: with one, the same-size new preview takes its place (nothing
+/// appended for the picture), with two, neither slot is reused (both are cleared and the new one is appended), and both are
+/// counted as replaced.
+#[test]
+fn the_space_of_a_preview_of_ours_is_reused_only_when_there_is_one() {
+    for (order, big) in LAYOUTS {
+        let what = format!("{order:?}, BigTIFF {big}");
+        let preview = jpeg(24, 18);
+        let one = camera_dng_with(order, big, 0, false, 1, |_| {});
+        let done = update(&one, &preview, XMP).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(done.replaced_previews, 1, "{what}");
+        assert!(done.appended_bytes < preview.len(), "{what}: the one preview's space is reused ({} appended)", done.appended_bytes);
+        let two = camera_dng_with(order, big, 0, false, 2, |_| {});
+        let done = update(&two, &preview, XMP).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(done.replaced_previews, 2, "{what}");
+        assert!(done.appended_bytes >= preview.len(), "{what}: with two, the new preview is appended ({} appended)", done.appended_bytes);
+        let after = Tiff::parse(&done.bytes).expect("parses");
+        assert_eq!(after.ifds[0].sub_ifds.len(), 3, "{what}: the raw, the camera's, one of ours");
+        assert_eq!(pixels(&done.bytes), pixels(&two), "{what}: the raw");
     }
 }
