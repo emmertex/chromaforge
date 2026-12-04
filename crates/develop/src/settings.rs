@@ -2259,13 +2259,19 @@ impl Default for BrushStroke {
 /// The place of a colour range sample picked before its pins existed (no pin shows for it).
 pub const UNKNOWN_COLOR_AREA: [f64; 4] = [-1.0, -1.0, -1.0, -1.0];
 
+/// Whether a colour range sample's picked place is on the photo (a pin shows for it): every number finite and in 0..1.
+/// [`UNKNOWN_COLOR_AREA`] and anything off the photo is not a place.
+pub fn is_color_pin(area: &[f64; 4]) -> bool {
+    area.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+}
+
 /// A colour range's pins: each place its samples were picked (`areas`, one per sample, see
 /// [`MaskShape::ColorRange`]) and the samples it gave (consecutive ones from the same place make
 /// one pin). Places not known (or not on the photo) have no pin.
 pub fn color_range_pins(areas: &[[f64; 4]]) -> Vec<([f64; 4], std::ops::Range<usize>)> {
     let mut out: Vec<([f64; 4], std::ops::Range<usize>)> = Vec::new();
     for (i, a) in areas.iter().enumerate() {
-        if !a.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+        if !is_color_pin(a) {
             continue;
         }
         match out.last_mut() {
