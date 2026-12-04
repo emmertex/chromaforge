@@ -651,6 +651,16 @@ fn reduced_matches_full(bytes: &[u8]) -> bool {
     lcc_raw::probe(bytes) != Some(lcc_raw::RawFormat::Cr3) || crate::raw_decoder::reads_with_lcc(bytes)
 }
 
+/// [`load_vec_reduced`] only where the raw decodes at a reduced size for `max_edge` (a C-RAW CR3's coarsest wavelet
+/// levels, [`lcc_raw::reduces_for`]): the loupe's quick picture between its thumbnail and its sharp render. `Err` for
+/// every other file, before anything is decoded, so no second full decode runs beside the sharp render's.
+pub fn load_vec_reduced_only(bytes: Vec<u8>, max_edge: usize, options: LoadOptions) -> Result<(Rgb32f, SourceInfo, bool), String> {
+    if !lcc_raw::reduces_for(&bytes, max_edge) || !reduced_matches_full(&bytes) {
+        return Err("no reduced decode for this file".into());
+    }
+    load_vec_reduced(bytes, max_edge, options)
+}
+
 /// [`load_vec`] that also develops the photo's cached denoised picture (`spec`) from the same decode: the plain
 /// picture, the denoised one (`None` when it cannot be read or does not fit this raw: the plain one is then all
 /// there is) and the source facts. Both pictures are the same size.
@@ -1731,6 +1741,14 @@ pub fn fs_reduced_loader() -> ReducedLoader {
     Arc::new(|path: &str, max_edge: usize, options: LoadOptions| fs_load(path, max_edge, |bytes| load_vec_reduced(bytes, max_edge, options.at(path))))
 }
 
+/// The filesystem loader of the loupe's quick picture: [`load_vec_reduced_only`] of the file, gated like
+/// [`fs_hooks`]' loader.
+pub fn fs_draft_loader() -> ReducedLoader {
+    Arc::new(|path: &str, max_edge: usize, options: LoadOptions| {
+        fs_load(path, max_edge, |bytes| load_vec_reduced_only(bytes, max_edge, options.at(path)))
+    })
+}
+
 /// Bytes per pixel a plain (non-raw) decode holds at its peak: the 8-bit samples plus the whole image widened to
 /// float (13 for grey, 15 for RGB; measured in #1476). 16-bit samples add a few more.
 const DECODE_BYTES_PER_PIXEL: u64 = 18;
@@ -1826,6 +1844,7 @@ impl crate::Session {
         let (l, p) = fs_hooks();
         self.media.file_loader = Some(l);
         self.media.reduced_loader = Some(fs_reduced_loader());
+        self.media.draft_loader = Some(fs_draft_loader());
         self.media.file_probe = Some(p);
         self.media.preview_loader = Some(fs_preview_loader());
         self.media.denoise.loader = Some(fs_pair_loader());
@@ -3763,6 +3782,8 @@ pub(crate) mod tests {
         let mut s = crate::Session::new().with_fs();
         let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
         let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        // (browsed, not imported: only those stand in with their camera JPEG)
+        s.catalog.apply(lcc_catalog::Op::SetLocal { id, local: true }).unwrap();
         // loupe: an unedited raw opens on its embedded preview…
         let q = s.quick_view_job(id, 1600, true).unwrap().run();
         assert_eq!(q.quick, Some(QuickSource::Embedded));
@@ -3830,6 +3851,8 @@ pub(crate) mod tests {
         let mut s = crate::Session::new().with_fs();
         let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
         let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        // (browsed, not imported: only those stand in with their camera JPEG)
+        s.catalog.apply(lcc_catalog::Op::SetLocal { id, local: true }).unwrap();
         s.media.preview_loader = Some(std::sync::Arc::new(|_: &str, _| None));
         let job = s.thumb_job(id, 128).unwrap();
         let q = s.quick_thumb_job(&job).unwrap().run();
@@ -3838,11 +3861,11 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An unedited raw's grid thumbnail is its camera JPEG, never rendered: that JPEG is what the photo keeps showing
-    /// once its original is missing and an update has changed the thumbnails' keys; with the file back, the camera
-    /// JPEG is read from it again.
+    /// An imported raw's grid thumbnail is its render (never its camera JPEG): that render is what the photo keeps
+    /// showing once its original is missing and an update has changed the thumbnails' keys; with the file back, the
+    /// thumbnail is rendered from it again.
     #[test]
-    fn a_missing_raw_keeps_its_camera_jpeg_thumbnail_through_an_update() {
+    fn a_missing_raw_keeps_its_thumbnail_through_an_update() {
         use crate::media::QuickSource;
         let dir = std::env::temp_dir().join(format!("lc-kept-raw-{}", std::process::id()));
         let (src, lib) = (dir.join("card"), dir.join("lib"));
@@ -3856,7 +3879,8 @@ pub(crate) mod tests {
             let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
             let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
             let job = s.thumb_job(id, 128).unwrap();
-            assert_eq!(s.quick_thumb_job(&job).unwrap().run().quick, Some(QuickSource::Embedded));
+            assert!(s.quick_thumb_job(&job).is_none(), "an imported raw's first thumbnail is its render");
+            assert!(job.run().rendered.is_ok());
             let t = std::time::Instant::now();
             while s.media.rendered.queued_bytes() > 0 && t.elapsed() < std::time::Duration::from_secs(30) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -3870,16 +3894,16 @@ pub(crate) mod tests {
         s.open_library(&lib, false).unwrap();
         s.media.thumb_version += crate::media::KEPT_VERSIONS + 1;
         let job = s.thumb_job(id, 128).unwrap();
-        let q = s.quick_thumb_job(&job).unwrap().run();
+        let q = job.clone().run();
         assert_eq!((q.quick, q.placement), (Some(QuickSource::Kept), None), "the kept thumbnail, claiming no placement");
-        let img = q.rendered.expect("the kept camera JPEG").image;
-        assert_eq!((img.width, img.height), (96, 64), "the camera JPEG it showed before");
-        // the card is back with another picture in the file: its camera JPEG is read again
+        let img = q.rendered.expect("the kept thumbnail").image;
+        assert_eq!(img.width.max(img.height), 128, "the thumbnail it showed before");
+        // the card is back with another picture in the file: its thumbnail is rendered from it again
         std::fs::rename(dir.join("card-out"), &src).unwrap();
         std::fs::write(&path, cr3_with_preview(80, 40)).unwrap();
-        let q = s.quick_thumb_job(&job).unwrap().run();
-        assert_eq!(q.quick, Some(QuickSource::Embedded));
-        assert_eq!(q.rendered.unwrap().image.width, 80, "read from the file, not the kept thumbnail");
+        let q = job.run();
+        assert_ne!(q.quick, Some(QuickSource::Kept), "read from the file, not the kept thumbnail");
+        assert!(q.rendered.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
