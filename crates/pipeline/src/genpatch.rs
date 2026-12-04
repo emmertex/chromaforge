@@ -56,15 +56,10 @@ pub fn shown(spots: &[lcc_develop::Spot], store: Option<&GenStore>) -> Vec<Optio
 }
 
 /// A point of the transformed image (normalized, as spots are) in source pixels (EXIF-oriented): through the frame's
-/// lens and perspective warp, then back through its orientation.
+/// lens and perspective warp, then back through its orientation ([`Frame::transformed_to_source`]).
 pub fn transformed_to_source(frame: &Frame, p: Point) -> Point {
-    let q = Point::new(p.x * frame.ow, p.y * frame.oh);
-    let g = match &frame.warp {
-        Some(w) => w.to_source(q, 1),
-        None => q,
-    };
-    let (x, y) = frame.orient.inverse().map(g.x, g.y, frame.ow, frame.oh);
-    Point::new(x, y)
+    let s = frame.transformed_to_source(p);
+    Point::new(s.x * frame.src_w as f64, s.y * frame.src_h as f64)
 }
 
 /// The fill of the crop's area past the photo that a render of `s` shows ([`lcc_develop::DevelopSettings::edge_fill`],
@@ -78,19 +73,10 @@ pub fn edge_fill(s: &lcc_develop::DevelopSettings, store: Option<&GenStore>) -> 
 /// blank canvas (unless `past_edge`: a fill of that canvas is placed there too).
 fn mapper(frame: &Frame, w: usize, h: usize, past_edge: bool) -> impl Fn(usize, usize) -> Option<SourcePos> + '_ {
     let o2t = frame.out_to_oriented(w, h);
-    let inv = frame.orient.inverse();
-    let (sw, sh) = (frame.src_w.max(1) as f64, frame.src_h.max(1) as f64);
     move |x, y| {
-        let (g, gain) = match &frame.warp {
-            Some(wp) => {
-                let (_, g) = if past_edge { wp.frame_past_edge(&o2t, x, y)? } else { wp.frame(&o2t, x, y)? };
-                (g, if wp.has_gain() { wp.gain(g) } else { 1.0 })
-            }
-            None => (o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)), 1.0),
-        };
-        let (sx, sy) = inv.map(g.x, g.y, frame.ow, frame.oh);
-        let (nx, ny) = (sx / sw, sy / sh);
-        (nx.is_finite() && ny.is_finite()).then_some(SourcePos { nx, ny, gain })
+        let (g, gain) = frame.out_pixel_to_photo(&o2t, x, y, past_edge)?;
+        let s = frame.photo_to_source(Point::new(g.x / frame.ow, g.y / frame.oh));
+        (s.x.is_finite() && s.y.is_finite()).then_some(SourcePos { nx: s.x, ny: s.y, gain })
     }
 }
 
@@ -203,13 +189,24 @@ mod tests {
 
     /// A 400×300 source with a red "object" at 50 %, its patch (the grey that should be there).
     fn scene() -> (Rgb32f, GenStore, Spot) {
-        let src = Rgb32f::from_fn(400, 300, |x, y| if (x as f32 - 200.0).hypot(y as f32 - 150.0) < 20.0 { [0.8, 0.05, 0.05] } else { [0.18; 3] });
+        scene_at(200.0, 150.0)
+    }
+
+    /// [`scene`] with the object at source pixel (`cx`, `cy`).
+    fn scene_at(cx: f32, cy: f32) -> (Rgb32f, GenStore, Spot) {
+        let src =
+            Rgb32f::from_fn(400, 300, |x, y| if (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) < 20.0 { [0.8, 0.05, 0.05] } else { [0.18; 3] });
         let rgb = Rgb32f::from_fn(80, 80, |_, _| [0.18; 3]);
         let alpha = Plane::from_fn(80, 80, |x, y| if (x as f32 - 40.0).hypot(y as f32 - 40.0) < 30.0 { 1.0 } else { 0.0 });
-        let info =
-            PatchInfo { rect: [160.0 / 400.0, 110.0 / 300.0, 240.0 / 400.0, 190.0 / 300.0], source_w: 400, source_h: 300, ..Default::default() };
+        let (cx, cy) = (f64::from(cx), f64::from(cy));
+        let info = PatchInfo {
+            rect: [(cx - 40.0) / 400.0, (cy - 40.0) / 300.0, (cx + 40.0) / 400.0, (cy + 40.0) / 300.0],
+            source_w: 400,
+            source_h: 300,
+            ..Default::default()
+        };
         let layer = Arc::new(PatchLayer::new(info, rgb, alpha).unwrap());
-        let mut spot = Spot { mode: SpotMode::Generate, points: vec![Point::new(0.5, 0.5)], size: 25.0 / 400.0, ..Default::default() };
+        let mut spot = Spot { mode: SpotMode::Generate, points: vec![Point::new(cx / 400.0, cy / 300.0)], size: 25.0 / 400.0, ..Default::default() };
         spot.generated = Some(GenFill { id: "00000000000000aa".into(), variants: 1, stroke: spot.stroke_key(), scale: 1.0, ..Default::default() });
         (src, GenStore(Arc::new(One(layer))), spot)
     }
@@ -235,6 +232,37 @@ mod tests {
                 let q = none.data[cy * none.width + cx];
                 assert!(q[0] > q[1] + 60, "the red object is still there: {q:?}");
             }
+        }
+    }
+
+    /// The patch lands on the object it covers however the output is framed: with the output flipped, turned, or the
+    /// photo warped by a lens or a keystone (the patch is in source coordinates; the chain from each output pixel to them is
+    /// `Frame::out_pixel_to_photo`), an object away from the centre loses its red and nothing else changes colour.
+    #[test]
+    fn the_patch_covers_an_object_off_centre_under_flips_turns_and_warps() {
+        let (src, store, spot) = scene_at(95.0, 80.0);
+        let cases: [(&str, fn(&mut DevelopSettings)); 6] = [
+            ("flip h", |s| s.crop.flip_h = true),
+            ("flip v", |s| s.crop.flip_v = true),
+            ("turned", |s| s.orientation = lcc_geom::Orientation::Rotate270),
+            ("lens distortion", |s| s.optics.distortion = 80.0),
+            ("keystone", |s| {
+                s.geometry.vertical = 30.0;
+                s.geometry.rotate = 4.0;
+            }),
+            ("flip h, turned, distortion", |s| {
+                s.crop.flip_h = true;
+                s.orientation = lcc_geom::Orientation::Rotate90;
+                s.optics.distortion = -60.0;
+            }),
+        ];
+        let red = |img: &lcc_raster::Rgba8| img.data.iter().filter(|p| p[0] > p[1].saturating_add(50)).count();
+        for (name, edit) in cases {
+            let mut s = DevelopSettings { spots: vec![spot.clone()], ..Default::default() };
+            edit(&mut s);
+            let (with, without) = (render(&src, &s, Some(&store), 400), render(&src, &s, None, 400));
+            assert!(red(&without) > 1000, "{name}: the object is drawn without its patch ({} red pixels)", red(&without));
+            assert!(red(&with) < 40, "{name}: the patch covers it ({} red pixels left of {})", red(&with), red(&without));
         }
     }
 

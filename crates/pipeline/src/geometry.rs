@@ -360,7 +360,7 @@ impl Frame {
     /// The warp mask coordinates go through: the lens / perspective warp when masks are on the
     /// photo and it moves pixels, else none (mask coordinates are then normalized coordinates).
     pub fn mask_warp(&self) -> Option<&Warp> {
-        self.warp.as_ref().filter(|w| self.masks_on_photo && w.moves_pixels())
+        self.photo_warp().filter(|_| self.masks_on_photo)
     }
 
     /// Output pixel → mask coordinates (see [`Frame::masks_on_photo`]).
@@ -399,6 +399,87 @@ impl Frame {
     /// Mask coordinates → normalized coordinates of this frame's transformed image.
     pub fn mask_to_norm(&self, n: Point) -> Point {
         mask_to_norm(self.mask_warp(), self.ow, self.oh, n)
+    }
+
+    /// A position of the oriented photo (normalized: the EXIF-oriented source with this frame's user orientation, before
+    /// the warp; where masks and the stored segmentations live) → the same place on the EXIF-oriented source, normalized.
+    /// The one place the user orientation is undone; [`Frame::source_to_photo`] is its inverse.
+    pub fn photo_to_source(&self, p: Point) -> Point {
+        photo_to_source(self.orient, p)
+    }
+
+    /// [`Frame::photo_to_source`] the other way: a position of the EXIF-oriented source (normalized) on the oriented photo.
+    pub fn source_to_photo(&self, p: Point) -> Point {
+        source_to_photo(self.orient, p)
+    }
+
+    /// What output pixel `(x, y)` of a render shows (`o2t` = [`Frame::out_to_oriented`] of that render): its
+    /// position on the oriented photo in pixels (`ow × oh`, before the warp; the green plane under a lens that moves the
+    /// colours apart) and the vignetting gain there. `None` on blank canvas past the photo's edge, unless `past_edge`
+    /// (a fill of that canvas is placed there too: [`crate::genpatch::apply_edge_fill`]); `None` too where the warp
+    /// gives no finite position (`past_edge` only; the other test is the edge).
+    ///
+    /// The one definition of "output pixel → warp → photo" every per-pixel reader of the source shares (the generated
+    /// patches, the camera's local tone map, the segmentation mattes): they used to write the chain out by hand and
+    /// differed in what they did past the edge.
+    pub fn out_pixel_to_photo(&self, o2t: &Affine, x: usize, y: usize, past_edge: bool) -> Option<(Point, f32)> {
+        match &self.warp {
+            Some(wp) => {
+                let (_, g) = if past_edge { wp.frame_past_edge(o2t, x, y)? } else { wp.frame(o2t, x, y)? };
+                Some((g, if wp.has_gain() { wp.gain(g) } else { 1.0 }))
+            }
+            None => Some((o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)), 1.0)),
+        }
+    }
+
+    /// The warp the photo's pixels go through (whether the masks are on the photo or not): the lens / perspective warp
+    /// when it moves pixels, else none. [`Frame::mask_warp`] is this one for a frame whose masks are on the photo.
+    fn photo_warp(&self) -> Option<&Warp> {
+        self.warp.as_ref().filter(|w| w.moves_pixels())
+    }
+
+    /// A position of the transformed image (normalized: where spots, red eye and the crop live) → the same place on
+    /// the EXIF-oriented source, normalized: through the lens and perspective warp, then back through the user
+    /// orientation. [`Frame::source_to_transformed`] is its inverse.
+    pub fn transformed_to_source(&self, p: Point) -> Point {
+        let q = Point::new(p.x * self.ow, p.y * self.oh);
+        let g = match self.photo_warp() {
+            Some(w) => w.to_source(q, 1),
+            None => q,
+        };
+        self.photo_to_source(Point::new(g.x / self.ow, g.y / self.oh))
+    }
+
+    /// The inverse of [`Frame::transformed_to_source`] (within a hundredth of a pixel). `None` where the warp cannot
+    /// be inverted (far outside a strong one) or the position is not a number.
+    pub fn source_to_transformed(&self, p: Point) -> Option<Point> {
+        let n = self.source_to_photo(p);
+        let t = match self.photo_warp() {
+            Some(w) => {
+                let t = w.from_source(Point::new(n.x * self.ow, n.y * self.oh))?;
+                Point::new(t.x / self.ow, t.y / self.oh)
+            }
+            None => n,
+        };
+        (t.x.is_finite() && t.y.is_finite()).then_some(t)
+    }
+
+    /// Where a position of a `w × h` render of this frame (output pixels; pixel centres at `+ 0.5`) lies on the
+    /// EXIF-oriented source, normalized: through the crop, the flips, the lens and perspective warp and the user
+    /// orientation, whatever the position is (blank canvas past the photo's edge is mapped too). `None` for a position
+    /// that is not a number. [`Frame::source_to_out`] is the inverse. A pixel's own reading of the source, with the
+    /// blank canvas left out, is [`Frame::out_pixel_to_photo`].
+    pub fn out_to_source(&self, w: usize, h: usize) -> impl Fn(Point) -> Option<Point> + use<> {
+        let (f, to_norm) = (self.clone(), self.out_to_norm(w, h));
+        move |p: Point| Some(f.transformed_to_source(to_norm.apply(p))).filter(|s| s.x.is_finite() && s.y.is_finite())
+    }
+
+    /// Where a position of the EXIF-oriented source (normalized) falls in a `w × h` render of this frame (output
+    /// pixels): the inverse of [`Frame::out_to_source`] (within a hundredth of a pixel). `None` where the warp cannot be
+    /// inverted or the position is not a number.
+    pub fn source_to_out(&self, w: usize, h: usize) -> impl Fn(Point) -> Option<Point> + use<> {
+        let (f, to_out) = (self.clone(), self.norm_to_out(w, h));
+        move |p: Point| f.source_to_transformed(p).map(|t| to_out.apply(t)).filter(|q| q.x.is_finite() && q.y.is_finite())
     }
 
     /// Convert normalized oriented coordinates to "long-edge units" (isotropic), used by mask shapes.
@@ -961,6 +1042,193 @@ mod tests {
         let f = Frame::new(48_000, 48_000, &s, true);
         assert_eq!(f.fit(54_000, 13_000), (54_000, 13_000));
     }
+
+    const ALL_ORIENTATIONS: [Orientation; 8] = [
+        Orientation::Normal,
+        Orientation::Rotate90,
+        Orientation::Rotate180,
+        Orientation::Rotate270,
+        Orientation::FlipH,
+        Orientation::Transverse,
+        Orientation::FlipV,
+        Orientation::Transpose,
+    ];
+
+    /// The settings every coordinate-chain test below runs under: each flip combination, each orientation, and each kind
+    /// of warp (a lens's distortion, a Transform keystone with a turn, both with an angled crop).
+    fn chain_cases() -> Vec<(String, DevelopSettings, bool)> {
+        let warps: [(&str, fn(&mut DevelopSettings)); 4] = [
+            ("no warp", |_| {}),
+            ("lens distortion", |s| s.optics.distortion = 60.0),
+            ("transform", |s| {
+                s.geometry.vertical = 35.0;
+                s.geometry.horizontal = -20.0;
+                s.geometry.rotate = 5.0;
+            }),
+            ("both, cropped", |s| {
+                s.optics.distortion = -50.0;
+                s.geometry.vertical = 25.0;
+                s.crop.geometry.rect = Rect::new(0.1, 0.15, 0.85, 0.9);
+                s.crop.geometry.angle = 3.0;
+            }),
+        ];
+        let mut out = Vec::new();
+        for (wname, warp) in warps {
+            for o in ALL_ORIENTATIONS {
+                for (fh, fv) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let mut s = DevelopSettings { orientation: o, ..Default::default() };
+                    s.crop.flip_h = fh;
+                    s.crop.flip_v = fv;
+                    warp(&mut s);
+                    // (only the crop-carrying case is drawn cropped; the others are the whole photo)
+                    let cropped = wname == "both, cropped";
+                    out.push((format!("{wname}, {o:?}, flip h {fh} v {fv}"), s, cropped));
+                }
+            }
+        }
+        out
+    }
+
+    /// The user orientation is undone the way the raster's own `oriented` did it, for each of the eight, and
+    /// `source_to_photo` undoes that (it replaced a hand-written copy in the red-eye detector).
+    #[test]
+    fn photo_to_source_undoes_every_orientation_the_way_the_raster_did() {
+        let img = Rgb32f::from_fn(5, 3, |x, y| [x as f32, y as f32, 0.0]);
+        for o in ALL_ORIENTATIONS {
+            let f = Frame::new(5, 3, &DevelopSettings { orientation: o, ..Default::default() }, false);
+            let r = img.oriented(o);
+            for y in 0..r.height {
+                for x in 0..r.width {
+                    let n = Point::new((x as f64 + 0.5) / r.width as f64, (y as f64 + 0.5) / r.height as f64);
+                    let s = f.photo_to_source(n);
+                    let (sx, sy) = ((s.x * 5.0) as usize, (s.y * 3.0) as usize);
+                    assert_eq!(r.get(x, y), img.get(sx, sy), "{o:?} at {x},{y}");
+                    let back = f.source_to_photo(s);
+                    assert!((back.x - n.x).abs() < 1e-12 && (back.y - n.y).abs() < 1e-12, "{o:?}");
+                }
+            }
+        }
+    }
+
+    /// An output position maps to the source it reads and back to itself, under every flip, orientation and warp: the
+    /// round trip is the identity within a hundredth of a pixel (the Newton inverse of the warp), and the mapping
+    /// is the one the sampler draws with (a source whose pixels hold their own position shows, at each output pixel, the
+    /// position `out_to_source` names for it).
+    #[test]
+    fn output_to_source_and_back_is_the_identity_and_names_what_the_sampler_reads() {
+        let (sw, sh) = (240usize, 160usize);
+        let src = Rgb32f::from_fn(sw, sh, |x, y| [(x as f32 + 0.5) / sw as f32, (y as f32 + 0.5) / sh as f32, 0.0]);
+        let mut drawn = 0;
+        for (name, s, cropped) in chain_cases() {
+            let f = Frame::new(sw, sh, &s, cropped);
+            let (nw, nh) = f.native_size();
+            let (w, h) = ((nw.round() as usize).max(8), (nh.round() as usize).max(8));
+            let (to_src, to_out) = (f.out_to_source(w, h), f.source_to_out(w, h));
+            let out = f.sample(&src, w, h);
+            for j in 1..12 {
+                for i in 1..12 {
+                    let p = Point::new(w as f64 * i as f64 / 12.0, h as f64 * j as f64 / 12.0);
+                    let Some(q) = to_src(p) else { panic!("{name}: no source for {p:?}") };
+                    let back = to_out(q).unwrap_or_else(|| panic!("{name}: {q:?} does not come back"));
+                    assert!((back.x - p.x).hypot(back.y - p.y) < 0.01, "{name}: {p:?} -> {q:?} -> {back:?}");
+                    // the pixel that holds p shows the source's own position there, when p is on the photo
+                    let (px, py) = ((p.x - 0.5).round() as usize, (p.y - 0.5).round() as usize);
+                    let c = Point::new(px as f64 + 0.5, py as f64 + 0.5);
+                    let Some(s) = to_src(c) else { continue };
+                    if (0.02..0.98).contains(&s.x) && (0.02..0.98).contains(&s.y) {
+                        let v = out.get(px, py);
+                        assert!(
+                            (f64::from(v[0]) - s.x).abs() < 2e-3 && (f64::from(v[1]) - s.y).abs() < 2e-3,
+                            "{name}: pixel {px},{py} shows {v:?}, the mapping says {s:?}"
+                        );
+                        drawn += 1;
+                    }
+                }
+            }
+        }
+        // (the check above is not vacuous: most pixels of most cases are on the photo)
+        assert!(drawn > 3000, "{drawn} pixels compared");
+    }
+
+    /// The per-pixel reader and the continuous mapping say the same thing, and blank canvas is `None` unless the
+    /// caller asks for the canvas past the edge (a keystone leaves the corners of the output blank).
+    #[test]
+    fn a_pixels_reading_of_the_photo_is_the_continuous_mapping_and_blank_canvas_has_none() {
+        let (sw, sh) = (240usize, 160usize);
+        for (name, s, cropped) in chain_cases().into_iter().step_by(5) {
+            let f = Frame::new(sw, sh, &s, cropped);
+            let (nw, nh) = f.native_size();
+            let (w, h) = ((nw.round() as usize).max(8), (nh.round() as usize).max(8));
+            let (o2t, to_src) = (f.out_to_oriented(w, h), f.out_to_source(w, h));
+            for (x, y) in [(w / 2, h / 2), (w / 5, h / 3), (w - 3, 2), (1, h - 2)] {
+                let c = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+                let want = to_src(c).unwrap_or_else(|| panic!("{name}"));
+                if let Some((g, gain)) = f.out_pixel_to_photo(&o2t, x, y, false) {
+                    let got = f.photo_to_source(Point::new(g.x / f.ow, g.y / f.oh));
+                    assert!((got.x - want.x).abs() < 1e-9 && (got.y - want.y).abs() < 1e-9, "{name}: {got:?} vs {want:?}");
+                    assert_eq!(gain, 1.0, "{name}: a warp without vignetting has no gain");
+                }
+                // past the edge (and on it) the reader may only differ by saying `Some` where the plain one says `None`
+                let past = f.out_pixel_to_photo(&o2t, x, y, true).expect("a finite position");
+                let got = f.photo_to_source(Point::new(past.0.x / f.ow, past.0.y / f.oh));
+                assert!((got.x - want.x).abs() < 1e-9 && (got.y - want.y).abs() < 1e-9, "{name}");
+            }
+        }
+        // a keystone that leaves the corners blank: the corner pixel reads no photo, and the fill's reader places it anyway
+        let mut s = DevelopSettings::default();
+        s.geometry.vertical = 60.0;
+        s.geometry.rotate = 12.0;
+        let f = Frame::new(sw, sh, &s, false);
+        let o2t = f.out_to_oriented(sw, sh);
+        let blank = [(0, 0), (sw - 1, 0), (0, sh - 1), (sw - 1, sh - 1)]
+            .into_iter()
+            .filter(|&(x, y)| f.out_pixel_to_photo(&o2t, x, y, false).is_none())
+            .count();
+        assert!(blank >= 2, "these settings leave blank corners: {blank}");
+        assert!([(0, 0), (sw - 1, 0), (0, sh - 1), (sw - 1, sh - 1)].into_iter().all(|(x, y)| f.out_pixel_to_photo(&o2t, x, y, true).is_some()));
+    }
+
+    /// A position of the transformed image (where spots and red eye are stored) maps to the source and back; flips do not
+    /// enter it (they are on the output, not on the transformed image), the user orientation and the warp do.
+    #[test]
+    fn transformed_positions_map_to_the_source_and_back_and_ignore_the_flips() {
+        for (name, s, _) in chain_cases() {
+            let f = Frame::new(240, 160, &s, false);
+            let mut unflipped = s.clone();
+            unflipped.crop.flip_h = false;
+            unflipped.crop.flip_v = false;
+            let g = Frame::new(240, 160, &unflipped, false);
+            for p in [Point::new(0.5, 0.5), Point::new(0.2, 0.3), Point::new(0.8, 0.7), Point::new(0.05, 0.9)] {
+                let q = f.transformed_to_source(p);
+                assert_eq!(q, g.transformed_to_source(p), "{name}: flips are on the output");
+                let back = f.source_to_transformed(q).unwrap_or_else(|| panic!("{name}: {q:?} does not come back"));
+                assert!((back.x * f.ow - p.x * f.ow).hypot(back.y * f.oh - p.y * f.oh) < 0.01, "{name}: {p:?} -> {q:?} -> {back:?}");
+            }
+        }
+        // a quarter turn puts the transformed image's top-left at the stored image's bottom-left
+        let s = DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+        let p = Frame::new(400, 300, &s, false).transformed_to_source(Point::new(0.0, 0.0));
+        assert!(p.x.abs() < 1e-9 && (p.y - 1.0).abs() < 1e-9, "{p:?}");
+        // far outside a strong warp the inverse says so instead of guessing
+        let mut s = DevelopSettings::default();
+        s.optics.distortion = 100.0;
+        s.geometry.vertical = -100.0;
+        s.geometry.horizontal = -100.0;
+        let f = Frame::new(240, 160, &s, false);
+        assert!(f.source_to_transformed(Point::new(f64::NAN, 0.5)).is_none());
+    }
+}
+
+/// [`Frame::photo_to_source`] for the user orientation `o` (a frame's [`Frame::orient`]).
+pub fn photo_to_source(o: Orientation, p: Point) -> Point {
+    let (x, y) = o.inverse().map(p.x, p.y, 1.0, 1.0);
+    Point::new(x, y)
+}
+
+/// [`Frame::source_to_photo`] for the user orientation `o`.
+pub fn source_to_photo(o: Orientation, p: Point) -> Point {
+    let (x, y) = o.map(p.x, p.y, 1.0, 1.0);
+    Point::new(x, y)
 }
 
 /// Mask coordinates `n` (on the photo before `warp`, normalized to `ow × oh`) → normalized
