@@ -150,6 +150,20 @@ fn white_levels(entries: &[f64], default_white: f32) -> Vec<f32> {
     if entries.is_empty() { vec![default_white] } else { entries.iter().map(|&v| level(v)).collect() }
 }
 
+/// The default crop from `DefaultCropOrigin` and `DefaultCropSize` (both, two values each), inside `area`: rounded to whole
+/// pixels and clipped to the area. The whole area when either tag is missing or the wrong length, when the size is under
+/// one pixel or the origin negative or NaN, and when the clip leaves nothing (an origin on or past the area's far edge,
+/// which would otherwise be a zero-size crop that develops as the whole area while the file's metadata reported 0).
+fn default_crop(origin: Option<&[f64]>, size: Option<&[f64]>, area: Rect) -> Rect {
+    let whole = Rect::new(0, 0, area.width, area.height);
+    let (Some([x, y]), Some([cw, ch])) = (origin, size) else { return whole };
+    if !(*cw >= 1.0 && *ch >= 1.0 && *x >= 0.0 && *y >= 0.0) {
+        return whole;
+    }
+    let crop = Rect::new(x.round() as usize, y.round() as usize, cw.round() as usize, ch.round() as usize).clipped(area.width, area.height);
+    if crop.width == 0 || crop.height == 0 { whole } else { crop }
+}
+
 fn mat3(v: Option<Vec<f64>>) -> Option<Mat3> {
     let v = v?;
     if v.len() != 9 || v.iter().any(|x| !x.is_finite()) {
@@ -393,12 +407,7 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
         }
         _ => Rect::new(0, 0, full_w, full_h),
     };
-    let crop = match (raw.f64s(t::DEFAULT_CROP_ORIGIN).as_deref(), raw.f64s(t::DEFAULT_CROP_SIZE).as_deref()) {
-        (Some([x, y]), Some([cw, ch])) if *cw >= 1.0 && *ch >= 1.0 && *x >= 0.0 && *y >= 0.0 => {
-            Rect::new(x.round() as usize, y.round() as usize, cw.round() as usize, ch.round() as usize).clipped(active_area.width, active_area.height)
-        }
-        _ => Rect::new(0, 0, active_area.width, active_area.height),
-    };
+    let crop = default_crop(raw.f64s(t::DEFAULT_CROP_ORIGIN).as_deref(), raw.f64s(t::DEFAULT_CROP_SIZE).as_deref(), active_area);
     // the developed size, which the metadata reports whatever copy the samples come from
     let developed = (crop.width, crop.height);
     let (active_area, crop) = if (full_w, full_h) == (w, h) {
@@ -973,5 +982,59 @@ mod tests {
         let img = decode_as(&bytes, Mode::Full, RawFormat::Dng).unwrap();
         assert_eq!(img.white, vec![1.0]);
         assert_eq!(img.data, RawData::F32(vec![0.25, 1.0, 0.5, 0.75]), "the infinite sample is the white, finite ones are kept");
+    }
+
+    /// The default crop at the edges of every test it makes: a 100 x 80 area.
+    #[test]
+    fn the_default_crop_is_validated_at_its_edges_and_never_collapses() {
+        let area = Rect::new(10, 20, 100, 80);
+        let whole = Rect::new(0, 0, 100, 80);
+        let crop = |o: &[f64], s: &[f64]| default_crop(Some(o), Some(s), area);
+        // a plain crop, and its edges: it may touch the area's far edge exactly
+        assert_eq!(crop(&[4.0, 6.0], &[50.0, 40.0]), Rect::new(4, 6, 50, 40));
+        assert_eq!(crop(&[0.0, 0.0], &[100.0, 80.0]), whole, "the whole area, stated");
+        assert_eq!(crop(&[50.0, 40.0], &[50.0, 40.0]), Rect::new(50, 40, 50, 40), "ends exactly at the edge");
+        // larger than the area: clipped, not refused
+        assert_eq!(crop(&[50.0, 40.0], &[60.0, 50.0]), Rect::new(50, 40, 50, 40));
+        // a size of exactly one pixel counts; under one does not
+        assert_eq!(crop(&[3.0, 3.0], &[1.0, 1.0]), Rect::new(3, 3, 1, 1));
+        assert_eq!(crop(&[3.0, 3.0], &[0.999, 5.0]), whole);
+        assert_eq!(crop(&[3.0, 3.0], &[5.0, 0.999]), whole);
+        assert_eq!(crop(&[3.0, 3.0], &[0.0, 0.0]), whole);
+        // an origin of zero counts; a negative one does not
+        assert_eq!(crop(&[0.0, 7.0], &[10.0, 10.0]), Rect::new(0, 7, 10, 10));
+        assert_eq!(crop(&[-0.5, 7.0], &[10.0, 10.0]), whole);
+        assert_eq!(crop(&[7.0, -0.5], &[10.0, 10.0]), whole);
+        // fractions round to the nearest pixel
+        assert_eq!(crop(&[4.4, 6.6], &[10.4, 10.6]), Rect::new(4, 7, 10, 11));
+        // an origin on or past the far edge leaves nothing: the whole area, never a zero-size crop
+        assert_eq!(crop(&[100.0, 0.0], &[10.0, 10.0]), whole, "x at the width");
+        assert_eq!(crop(&[0.0, 80.0], &[10.0, 10.0]), whole, "y at the height");
+        assert_eq!(crop(&[500.0, 500.0], &[10.0, 10.0]), whole, "far past");
+        assert_eq!(crop(&[99.0, 0.0], &[10.0, 10.0]), Rect::new(99, 0, 1, 10), "one pixel inside is a one-pixel-wide crop");
+        assert_eq!(crop(&[f64::INFINITY, 0.0], &[10.0, 10.0]), whole);
+        // NaN anywhere, a missing tag, a tag of the wrong length
+        assert_eq!(crop(&[f64::NAN, 0.0], &[10.0, 10.0]), whole);
+        assert_eq!(crop(&[0.0, 0.0], &[f64::NAN, 10.0]), whole);
+        assert_eq!(default_crop(None, Some(&[10.0, 10.0]), area), whole);
+        assert_eq!(default_crop(Some(&[1.0, 1.0]), None, area), whole);
+        assert_eq!(default_crop(Some(&[1.0]), Some(&[10.0, 10.0]), area), whole);
+        assert_eq!(default_crop(Some(&[1.0, 1.0, 1.0]), Some(&[10.0, 10.0]), area), whole);
+    }
+
+    /// An origin past the active area makes the file's metadata size the whole area, as the developed size is, rather than
+    /// 0 x 0.
+    #[test]
+    fn a_crop_origin_past_the_area_does_not_report_a_zero_size() {
+        use lcc_tiff::Value;
+        let stored: Vec<u16> = (0..48).collect();
+        let tags = |x: f64| [(t::DEFAULT_CROP_ORIGIN, Value::Double(vec![x, 0.0])), (t::DEFAULT_CROP_SIZE, Value::Double(vec![4.0, 4.0]))];
+        for x in [8.0, 9.0, 1000.0] {
+            let img = decode_as(&cfa_dng(8, 6, &stored, &tags(x)), Mode::Full, RawFormat::Dng).unwrap();
+            assert_eq!(img.crop, Rect::new(0, 0, 8, 6), "origin {x}");
+            assert_eq!((img.metadata.width, img.metadata.height), (Some(8), Some(6)), "origin {x}");
+        }
+        let img = decode_as(&cfa_dng(8, 6, &stored, &tags(7.0)), Mode::Full, RawFormat::Dng).unwrap();
+        assert_eq!(img.crop, Rect::new(7, 0, 1, 4), "one pixel inside");
     }
 }
