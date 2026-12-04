@@ -199,6 +199,33 @@ fn a_mouse_drag_is_not_a_swipe() {
     assert_eq!(rect(&h, &thumb), Some(before), "the grid didn't scroll as a finger's swipe would");
 }
 
+/// A trackpad's (or a mouse wheel's) scroll over the Modern grid on a computer is egui's scroll
+/// area's, as on Classic: the grid's scroll-ahead, which draws a scroll in the frame it comes in,
+/// takes only the swipe scroller's finger scrolls.
+#[test]
+fn a_trackpad_scroll_over_the_modern_grid_is_left_to_the_scroll_area() {
+    let mut h = library([1280.0, 800.0]);
+    h.app.ui.modern.mouse_in_tests = true;
+    let at = rect(&h, "grid:scroll").expect("the grid").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(at));
+    h.step();
+    let top = h.app.grid_scroll.unwrap_or(0.0);
+    // a trackpad's small steps (egui applies them unsmoothed, all in this frame)
+    for _ in 0..3 {
+        h.app.synthetic.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -6.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.step();
+    assert!(!h.app.ui.modern.finger_scroll(), "a trackpad's scroll is no finger's");
+    assert_eq!(h.app.grid_scroll.unwrap_or(0.0), top, "the scroll area takes it after the rows are laid out, not ahead of them");
+    h.settle(SETTLE);
+    assert!(h.app.grid_scroll.unwrap_or(0.0) > top + 10.0, "and the grid scrolls ({top} → {:?})", h.app.grid_scroll);
+}
+
 #[test]
 fn a_long_press_picks_photos_and_taps_then_add_until_back() {
     let mut h = library([600.0, 900.0]);

@@ -99,6 +99,7 @@ pub mod menus;
 pub mod merge;
 pub mod modern;
 mod modern_dock;
+mod modern_fling;
 mod modern_input;
 mod modern_library;
 mod modern_menu;
@@ -529,6 +530,8 @@ mod tests_tool_pan;
 mod tests_tool_profiles;
 #[cfg(test)]
 mod tests_tool_row;
+#[cfg(test)]
+mod tests_touch_feel;
 #[cfg(test)]
 mod tests_unsaved;
 #[cfg(all(test, not(target_arch = "wasm32")))]

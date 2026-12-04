@@ -164,6 +164,12 @@ impl ModernUi {
     pub(crate) fn gesture_busy(&self) -> bool {
         self.scroller.busy()
     }
+
+    /// This frame's scroll is a finger's (the swipe scroller's), not a mouse wheel's or a
+    /// trackpad's: only it is applied ahead of the grid's layout ([`crate::modern_input::scroll_ahead`]).
+    pub(crate) fn finger_scroll(&self) -> bool {
+        self.scroller.finger_scroll()
+    }
 }
 
 // (derivable only where `cfg!(target_os = "android")` is false)
