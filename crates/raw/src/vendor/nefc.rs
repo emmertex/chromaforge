@@ -759,6 +759,105 @@ mod tests {
         assert!(decode_rows(&[0; 4], 0, 5, 0, 14, &t).is_err());
     }
 
+    /// The stream-end slack: a row may end up to 64 bits past the strip (the bit reader yields zeros there, and the
+    /// container clamps a strip to the file), more is truncation. All-zero data is `00` + seven zero bits for every
+    /// sample of the 14-bit lossless table (nine bits, difference -127), so a one-row picture of `w` samples consumes
+    /// exactly `9 w` bits and the strip of `len` bytes is `9 w - 8 len - 64` bits over the allowance.
+    #[test]
+    fn a_strip_may_end_sixty_four_bits_short_but_not_sixty_five() {
+        let t = DecodeTable { encoding: Encoding::Lossless, seeds: [[16383; 2]; 2], split: 0 };
+        // (width, strip bytes, bits over the allowance): 576 bits against 8*64 + 64, 585 against 8*65 + 64, 567 against 8*63 + 64
+        for (w, len, over) in [(64usize, 64usize, 0i32), (64, 63, 8), (64, 65, -8), (65, 65, 1), (65, 66, -7), (65, 64, 9), (63, 63, -1), (63, 62, 7)]
+        {
+            assert_eq!(9 * w as i32 - (8 * len as i32 + 64), over, "the case table: {w} samples, {len} bytes");
+            let r = decode_rows(&vec![0u8; len], w, 1, 1, 14, &t);
+            if over > 0 {
+                assert!(matches!(r, Err(RawError::Corrupt(_))), "{w} samples, {len} bytes ({over} bits over): {r:?}");
+            } else {
+                let out = r.unwrap_or_else(|e| panic!("{w} samples, {len} bytes ({over} bits over): {e:?}"));
+                assert_eq!(out.len(), w);
+                assert_eq!(out[0], 16383 - 127, "the zero tail is read as zeros, not skipped");
+            }
+        }
+    }
+
+    /// The end of a "lossy after split" strip: the fixed-rate section must leave `left` bits that are `0..8` past a
+    /// whole number of `w * (bits - 4)`-bit rows and at most four rows. Row 0 here is four Huffman samples of 24 or 25
+    /// bits (so the strip's last byte holds 0 or 7 padding bits), followed by two fixed-rate rows of 32 bits (64 bits)
+    /// and `extra` whole bytes of ones, so `left = padding + 8 * extra` and one row is 32 bits.
+    #[test]
+    fn the_end_of_a_split_strip_is_pinned_at_the_residue_and_row_bounds() {
+        const ROW0_24: &str = "011 100 011 100 011 100 011 100";
+        const ROW0_25: &str = "011 100 011 100 011 100 010 1000";
+        const FIXED: &str = "11111110 11110100 11100111 01110000 00000001 11111110 01111111 11111110";
+        let t = split_table(0x40, 252, 4, 4095, 1);
+        let run = |row0: &str, extra: usize| {
+            let mut strip = pack(&format!("{row0} {FIXED}"));
+            strip.extend(std::iter::repeat_n(0xff, extra));
+            decode(&strip, 4, 3, 12, &t)
+        };
+        // (row 0, extra bytes, the residue bits left after the two rows, whether it is accepted)
+        let cases = [
+            (ROW0_24, 0usize, 0usize, true),
+            (ROW0_24, 1, 8, false),
+            (ROW0_24, 4, 32, true),
+            (ROW0_24, 16, 128, true),
+            (ROW0_24, 17, 136, false),
+            (ROW0_24, 20, 160, false),
+            (ROW0_25, 0, 7, true),
+            (ROW0_25, 3, 31, false),
+            (ROW0_25, 4, 39, true),
+            (ROW0_25, 16, 135, true),
+            (ROW0_25, 17, 143, false),
+            (ROW0_25, 20, 167, false),
+        ];
+        for (row0, extra, left, ok) in cases {
+            let r = run(row0, extra);
+            let bits = row0.chars().filter(|c| !c.is_whitespace()).count() + FIXED.chars().filter(|c| !c.is_whitespace()).count();
+            assert_eq!((8 - bits % 8) % 8 + 8 * extra, left, "the case table: {} bit row 0, {extra} extra bytes", bits - 64);
+            if ok {
+                assert!(r.is_ok(), "{left} bits left should end the strip: {r:?}");
+            } else {
+                assert!(matches!(r, Err(RawError::Unsupported(_))), "{left} bits left should be refused: {r:?}");
+            }
+        }
+    }
+
+    /// The clip budget: `n / 1000 + 16` out-of-range samples of the decoded `w * rows` are tolerated (a handful of
+    /// edge pixels in real files), one more is a wrong table or a corrupt stream. Samples of -1 spaced three apart
+    /// in a 1000-sample row are clipped one each.
+    #[test]
+    fn the_clip_budget_is_sixteen_plus_a_thousandth_of_the_samples() {
+        let t = lossless(14);
+        let run = |w: usize, clipped: usize| {
+            let mut img = vec![1000i32; w];
+            for k in 0..clipped {
+                img[2 + 3 * k] = -1;
+            }
+            decode_rows(&encode(&img, w, &LOSSLESS_14, t.seeds), w, 1, 1, 14, &t)
+        };
+        // (samples, the budget): the thousandth rounds down
+        for (w, budget) in [(999usize, 16usize), (1000, 17), (1999, 17), (2000, 18), (3000, 19)] {
+            let at = run(w, budget).unwrap_or_else(|e| panic!("{w} samples, {budget} clipped: {e:?}"));
+            assert_eq!(at.iter().filter(|&&v| v == 0).count(), budget, "the clipped samples are the ones at zero");
+            let over = run(w, budget + 1);
+            assert!(matches!(over, Err(RawError::Corrupt(_))), "{w} samples, {} clipped: {over:?}", budget + 1);
+        }
+    }
+
+    /// Samples clamped in the fixed-rate rows are not counted (the running value there is unclamped and only the
+    /// index is, module docs): two rows of the lowest word (-508 every sample, all clamped to index 0) are far over
+    /// the 16-sample budget of this 60-sample picture and still decode.
+    #[test]
+    fn clamped_samples_of_the_fixed_rate_rows_are_not_counted() {
+        let t = split_table(0x40, 252, 4, 4095, 1);
+        let row0 = "11110 ".repeat(20);
+        let fixed = "00000000 ".repeat(40);
+        let out = decode(&pack(&format!("{row0}{fixed}")), 20, 3, 12, &t).unwrap();
+        assert!(out[20..].iter().all(|&v| v == 0), "rows 1 and 2 are all the lowest index");
+        assert!(out[..20].iter().all(|&v| v == 252), "row 0 is the seed");
+    }
+
     /// A long run of the largest difference drove a predictor past i32: a panic in builds with overflow checks,
     /// wrapped values otherwise (issue #1515). Both the row and the column predictors now stop with an error.
     #[test]
