@@ -2,8 +2,10 @@
 //! flips — and the mapping between output pixels and normalized coordinates (used by masks, spots and
 //! on-canvas tools).
 //!
-//! Normalized coordinates (masks, spots, crop) refer to the *transformed* image: the oriented source after
-//! lens correction and perspective, at the source's size. Everything is sampled in one resample.
+//! Normalized coordinates of spots, red eye and the crop refer to the *transformed* image: the oriented source after
+//! lens correction and perspective, at the source's size. Masks are on the photo before the warp
+//! ([`Frame::masks_on_photo`], [`Frame::for_mask`], `lcc_develop::Mask::on_photo`), or on the transformed image for an
+//! older one. Everything is sampled in one resample.
 
 use lcc_develop::{DevelopSettings, EmbeddedLens};
 use lcc_geom::{Affine, CropGeometry, Homography, Orientation, Point, Rect};
@@ -465,7 +467,9 @@ impl Frame {
     }
 
     /// Sample the source into a `w × h` output buffer: orientation, crop, rotation, flips — one
-    /// bilinear resample from a pre-filtered (area-downscaled) copy, so minification never aliases.
+    /// bilinear resample from a pre-filtered (area-downscaled) copy. The prefilter follows the whole
+    /// crop-to-output ratio, so an even shrink never aliases; a strong keystone that compresses part of
+    /// the picture more than that ratio is sampled bilinearly there (a quality limit, not a guarantee).
     pub fn sample(&self, src: &Rgb32f, w: usize, h: usize) -> Rgb32f {
         let prepared = self.prepared(src, w, h, self.downscale, |i, w, h, f| Ok(resize(i, w, h, f)));
         infallible(prepared.and_then(|(plan, base)| self.sample_base(base, plan, w, h, |w, h| Ok(Rgb32f::new(w, h)))))
@@ -629,14 +633,13 @@ pub fn perspective(s: &DevelopSettings, ow: f64, oh: f64) -> Homography {
     crate::transform::manual(&s.geometry).mul(&crate::upright::homography(&s.geometry, ow, oh))
 }
 
-/// One resample through the warp: `o2t` maps output px → transformed px, the warp maps those to source px
-/// (scaled by `sx, sy` into `base`).
 /// The image of a [`Frame::sample_base`] whose allocator never fails ([`Rgb32f::new`]).
 fn infallible(r: Result<Rgb32f, AllocError>) -> Rgb32f {
     r.unwrap_or_else(|_| Rgb32f::new(0, 0))
 }
 
-/// `out` is the `w × h` output buffer.
+/// One resample through the warp: `o2t` maps output px → transformed px, the warp maps those to source px
+/// (scaled by `sx, sy` into `base`). `out` is the `w × h` output buffer.
 fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, mut out: Rgb32f) -> Rgb32f {
     let w = out.width;
     let per_channel = wp.per_channel();
@@ -701,9 +704,6 @@ pub(crate) fn bilinear_plane(a: &Plane, x: f64, y: f64) -> f32 {
     let bot = at(x0, y0 + 1.0) + (at(x0 + 1.0, y0 + 1.0) - at(x0, y0 + 1.0)) * tx;
     top + (bot - top) * ty
 }
-
-/// Whole-image rectangle in normalized coordinates.
-pub const FULL: Rect = Rect::UNIT;
 
 #[cfg(test)]
 mod tests {
