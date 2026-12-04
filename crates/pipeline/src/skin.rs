@@ -129,7 +129,7 @@ pub fn reach(s: &DevelopSettings, ppl: f64) -> f64 {
     (3.0 * LOW * d).ceil().min(1e6)
 }
 
-/// `log2(x)` for a positive, finite `x`, to about 1e-7 (a few times faster than `f32::log2`):
+/// `log2(x)` for a positive, finite `x`, to an absolute error under 2e-6 (a few times faster than `f32::log2`):
 /// the exponent, and the mantissa's logarithm by the series of atanh.
 #[inline]
 pub(crate) fn fast_log2(x: f32) -> f32 {
