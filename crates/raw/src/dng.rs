@@ -9,6 +9,7 @@ use lcc_color::Xy;
 use lcc_geom::Orientation;
 use lcc_tiff::tags::{self as t, photometric};
 use lcc_tiff::{ByteOrder, Ifd, Tiff};
+use rayon::prelude::*;
 
 /// The main raw IFD: full-resolution (NewSubfileType 0) CFA or LinearRaw image with the most pixels.
 pub(crate) fn raw_ifd(tiff: &Tiff) -> Option<&Ifd> {
@@ -36,6 +37,22 @@ fn vc5_image(bytes: &[u8], ifd: &Ifd, info: &lcc_tiff::image::ImageInfo) -> Resu
     crate::vc5::decode(src, w, h, layout)
 }
 
+/// Most fields an interleave factor may name. The spec sets no bound on the value (it is only "the number of interleaved
+/// fields"); this caps the field table we build and the permutation, and rejects a hostile tag.
+const MAX_INTERLEAVE_FACTOR: usize = 16;
+
+/// Whether the interleave factors read from a file are ones [`deinterleave`] takes: both 1 (or absent, or 0 beside a 1:
+/// no interleave), else both within `1..=MAX_INTERLEAVE_FACTOR`. The one rule the full decode and the header probe share.
+fn check_interleave(rows: usize, cols: usize) -> Result<()> {
+    if rows <= 1 && cols <= 1 {
+        return Ok(());
+    }
+    if !(1..=MAX_INTERLEAVE_FACTOR).contains(&rows) || !(1..=MAX_INTERLEAVE_FACTOR).contains(&cols) {
+        return Err(RawError::Unsupported(format!("interleave factors {rows} × {cols}")));
+    }
+    Ok(())
+}
+
 /// Undo the DNG 1.7 row/column interleave, which reorders the stored raster without changing its
 /// size: with `RowInterleaveFactor = n` the rows are stored as `n` consecutive fields, field `g`
 /// holding rows `g, g+n, g+2n, …` of the image (and likewise for columns).
@@ -48,19 +65,14 @@ fn vc5_image(bytes: &[u8], ifd: &Ifd, info: &lcc_tiff::image::ImageInfo) -> Resu
 /// it is the wrong colour as well (`RowInterleaveFactor = ColumnInterleaveFactor = 2` is what DNG
 /// 1.7 JPEG XL files from Adobe's converter carry).
 fn deinterleave(data: &mut RawData, w: usize, h: usize, cpp: usize, rows: usize, cols: usize) -> Result<()> {
+    check_interleave(rows, cols)?;
     if rows <= 1 && cols <= 1 {
         return Ok(());
     }
-    // The spec sets no bound on the value (it is only "the number of interleaved fields"); this
-    // caps the field table we build and the permutation, and rejects a hostile tag.
-    if !(1..=16).contains(&rows) || !(1..=16).contains(&cols) {
-        return Err(RawError::Unsupported(format!("interleave factors {rows} × {cols}")));
-    }
     let (map_r, map_c) = (field_map(h, rows), field_map(w, cols));
-    let dest = |r: usize, c: usize| map_r[r] * w + map_c[c];
     match data {
-        RawData::U16(v) => permute(v, w, h, cpp, dest),
-        RawData::F32(v) => permute(v, w, h, cpp, dest),
+        RawData::U16(v) => permute(v, w, h, cpp, &map_r, &map_c),
+        RawData::F32(v) => permute(v, w, h, cpp, &map_r, &map_c),
     }
 }
 
@@ -88,20 +100,43 @@ fn field_map(len: usize, n: usize) -> Vec<usize> {
     map
 }
 
-/// Move every `cpp`-sample pixel of `v` from its stored position to `dest(r, c)`, the image
-/// position it belongs at. The permutation is not its own inverse, so it needs a destination.
-fn permute<T: Copy + Default, F: Fn(usize, usize) -> usize>(v: &mut Vec<T>, w: usize, h: usize, cpp: usize, dest: F) -> Result<()> {
+/// `n` default-valued samples, or [`RawError::Limit`] when the allocator refuses: a file's own size claim must not abort the
+/// process (the decoded raster is already alive, so a rearranged copy is up to twice the image).
+fn alloc_samples<T: Copy + Default>(n: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| RawError::Limit("not enough memory to rearrange an interleaved image"))?;
+    v.resize(n, T::default());
+    Ok(v)
+}
+
+/// Move every `cpp`-sample pixel of `v` from its stored position to the image position it belongs at: stored row `r`
+/// becomes image row `map_r[r]`, stored column `c` image column `map_c[c]`. The permutation is not its own inverse, so it
+/// needs a destination. The output rows are filled in parallel, each from the one stored row that maps to it.
+fn permute<T: Copy + Default + Send + Sync>(v: &mut Vec<T>, w: usize, h: usize, cpp: usize, map_r: &[usize], map_c: &[usize]) -> Result<()> {
     let n = w.checked_mul(h).and_then(|n| n.checked_mul(cpp)).ok_or_else(|| RawError::Corrupt("image too large".into()))?;
-    if v.len() != n {
+    if v.len() != n || map_r.len() != h || map_c.len() != w {
         return Err(RawError::Corrupt("mosaic size does not match the image".into()));
     }
-    let mut out = vec![T::default(); n];
-    for r in 0..h {
-        for c in 0..w {
-            let (from, to) = ((r * w + c) * cpp, dest(r, c) * cpp);
-            out[to..to + cpp].copy_from_slice(&v[from..from + cpp]);
-        }
+    if n == 0 {
+        return Ok(());
     }
+    // image row -> the stored row that holds it
+    let mut stored_of = vec![0usize; h];
+    for (stored, &image) in map_r.iter().enumerate() {
+        *stored_of.get_mut(image).ok_or_else(|| RawError::Corrupt("interleave map outside the image".into()))? = stored;
+    }
+    let row_len = w * cpp;
+    let stored_rows: Vec<&[T]> = v.chunks_exact(row_len).collect();
+    let mut out = alloc_samples::<T>(n)?;
+    out.par_chunks_exact_mut(row_len).zip(stored_of.par_iter()).for_each(|(row, &stored)| {
+        let Some(src) = stored_rows.get(stored) else { return };
+        for (pixel, &to) in src.chunks_exact(cpp).zip(map_c) {
+            if let Some(dst) = row.get_mut(to * cpp..to * cpp + cpp) {
+                dst.copy_from_slice(pixel);
+            }
+        }
+    });
+    drop(stored_rows);
     *v = out;
     Ok(())
 }
@@ -726,5 +761,95 @@ mod tests {
         // A hostile factor is an error, not a scrambled image.
         let mut hostile = RawData::U16(image);
         assert!(deinterleave(&mut hostile, 8, 6, 1, 1 << 20, 1).is_err());
+    }
+
+    /// The factor bound is 1..=16 on each axis, inclusive at both ends: 0 and 17 are refused (beside a real interleave on
+    /// the other axis), 1 and 16 are taken, and every case is judged from the picture, not from the tag.
+    #[test]
+    fn the_interleave_factor_bound_is_one_to_sixteen_on_each_axis() {
+        let (w, h) = (32usize, 32usize);
+        let image: Vec<u16> = (0..(w * h) as u16).collect();
+        // the stored order the plain reading of the tag gives for `n` fields over 32 lines, written out literally:
+        // field g holds lines g, g+n, ...
+        let order = |n: usize| -> Vec<usize> { (0..n).flat_map(|g| (g..32).step_by(n)).collect() };
+        for (rows, cols, ok) in [
+            (2, 0, false),
+            (2, 1, true),
+            (2, 16, true),
+            (2, 17, false),
+            (0, 2, false),
+            (1, 2, true),
+            (16, 2, true),
+            (17, 2, false),
+            (16, 16, true),
+            (17, 17, false),
+        ] {
+            let mut data = RawData::U16(store(&image, w, &order(rows.max(1)), &order(cols.max(1))));
+            let result = deinterleave(&mut data, w, h, 1, rows, cols);
+            assert_eq!(result.is_ok(), ok, "factors {rows} × {cols}");
+            if ok {
+                assert_eq!(samples(&data), image, "factors {rows} × {cols} undo the interleave");
+            } else {
+                assert!(matches!(result, Err(RawError::Unsupported(_))), "{rows} × {cols}: a refusal is `Unsupported`");
+                assert_ne!(samples(&data), image, "a refused raster is left as stored");
+            }
+        }
+    }
+
+    /// 0 and 1 mean "no interleave" in any combination: the raster is left as stored, and that is not an error.
+    #[test]
+    fn factors_of_zero_and_one_alone_leave_the_raster_as_stored() {
+        let image: Vec<u16> = (0..48).collect();
+        for (rows, cols) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let mut data = RawData::U16(image.clone());
+            deinterleave(&mut data, 8, 6, 1, rows, cols).unwrap();
+            assert_eq!(samples(&data), image, "{rows} × {cols}");
+        }
+    }
+
+    /// A factor larger than the dimension names empty trailing fields: the lines keep their order, and nothing indexes past
+    /// the field table (the never-crash guard of `field_map`; without it the offsets subtract below zero).
+    #[test]
+    fn a_factor_larger_than_the_dimension_is_the_identity_and_never_panics() {
+        for (w, h, rows, cols) in [(3usize, 5usize, 1usize, 8usize), (5, 3, 16, 1), (3, 2, 16, 8), (1, 1, 2, 2), (2, 1, 16, 16)] {
+            let image: Vec<u16> = (0..(w * h) as u16).collect();
+            let mut data = RawData::U16(image.clone());
+            deinterleave(&mut data, w, h, 1, rows, cols).unwrap();
+            assert_eq!(samples(&data), image, "{w} × {h} with factors {rows} × {cols}");
+        }
+        // the field maps themselves: one line per field then empty ones
+        assert_eq!(field_map(3, 8), vec![0, 1, 2]);
+        assert_eq!(field_map(1, 16), vec![0]);
+    }
+
+    /// Whole pixels move, whatever their sample count, and floating-point rasters take the same permutation.
+    #[test]
+    fn pixels_of_several_samples_and_float_rasters_are_rearranged_whole() {
+        let (w, h, cpp) = (4usize, 6usize, 3usize);
+        let rows_img = [0, 2, 4, 1, 3, 5];
+        let cols_img = [0, 2, 1, 3];
+        let image: Vec<u16> = (0..(w * h * cpp) as u16).collect();
+        let mut stored = vec![0u16; image.len()];
+        for (sr, &ir) in rows_img.iter().enumerate() {
+            for (sc, &ic) in cols_img.iter().enumerate() {
+                stored[(sr * w + sc) * cpp..][..cpp].copy_from_slice(&image[(ir * w + ic) * cpp..][..cpp]);
+            }
+        }
+        let mut data = RawData::U16(stored.clone());
+        deinterleave(&mut data, w, h, cpp, 2, 2).unwrap();
+        assert_eq!(samples(&data), image);
+        let mut float = RawData::F32(stored.iter().map(|&v| f32::from(v)).collect());
+        deinterleave(&mut float, w, h, cpp, 2, 2).unwrap();
+        assert_eq!(float, RawData::F32(image.iter().map(|&v| f32::from(v)).collect()));
+    }
+
+    /// A raster whose length is not the image's is refused, not read past; and a refused allocation is a limit error
+    /// rather than an abort.
+    #[test]
+    fn a_raster_that_is_not_the_image_is_refused_and_an_impossible_allocation_is_a_limit() {
+        let mut short = RawData::U16(vec![0; 10]);
+        assert!(matches!(deinterleave(&mut short, 8, 6, 1, 2, 2), Err(RawError::Corrupt(_))));
+        assert!(matches!(alloc_samples::<u16>(usize::MAX), Err(RawError::Limit(_))));
+        assert_eq!(alloc_samples::<u16>(3).unwrap(), vec![0, 0, 0]);
     }
 }
