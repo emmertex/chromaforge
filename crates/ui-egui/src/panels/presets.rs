@@ -565,7 +565,9 @@ fn show_folder_node(
             if ui.button(crate::i18n::tr(if marked { "Remove from At Import" } else { "Add to At Import" })).clicked() {
                 let _ = app.run("preset.forImport", json!({"id": pid}));
             }
-            if ui.button(crate::i18n::tr("Hide")).clicked() {
+            let hide = ui.button(crate::i18n::tr("Hide"));
+            register(ui.ctx(), "item:presetHide", hide.rect);
+            if hide.clicked() {
                 let _ = app.run("preset.hide", json!({"id": pid, "hidden": true}));
                 app.toast(ui.ctx(), crate::i18n::tr("Hidden: Manage Presets… shows it again"));
             }
@@ -576,12 +578,18 @@ fn show_folder_node(
                 return;
             }
             ui.separator();
-            if ui.add_enabled(app.session.active().is_some(), egui::Button::new(crate::i18n::tr("Update with Current Settings…"))).clicked()
+            let update = ui.add_enabled(app.session.active().is_some(), egui::Button::new(crate::i18n::tr("Update with Current Settings…")));
+            register(ui.ctx(), "item:presetUpdate", update.rect);
+            if update.clicked()
                 && let Err(e) = app.run("dialog.updatePreset", json!({"id": pid}))
             {
                 app.toast_error(ui.ctx(), e);
             }
-            if app.session.preset_undo.as_ref().is_some_and(|(id, _)| *id == pid) && ui.button(crate::i18n::tr("Undo Update")).clicked() {
+            let undo = app.session.preset_undo.as_ref().is_some_and(|(id, _)| *id == pid).then(|| ui.button(crate::i18n::tr("Undo Update")));
+            if let Some(undo) = &undo {
+                register(ui.ctx(), "item:presetUndoUpdate", undo.rect);
+            }
+            if undo.is_some_and(|u| u.clicked()) {
                 match app.run("preset.undoUpdate", json!({})) {
                     Ok(_) => app.toast(ui.ctx(), crate::i18n::tr_format!("“{name}” has its old settings again", name = pname)),
                     Err(e) => app.toast_error(ui.ctx(), e),
