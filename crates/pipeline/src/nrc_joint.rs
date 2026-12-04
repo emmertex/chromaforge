@@ -273,15 +273,14 @@ fn distance_run(a: [&[f32]; 3], b: [&[f32]; 3], noise: &JointNoise, out: &mut [f
     }
 }
 
-/// The exchange weight `exp(−max(distance, path))`; exactly 1 when both are 0 (no `exp` needed).
+/// The exchange weight of a direct neighbour, `exp(−distance)` (its path is the distance itself); exactly 1 for a distance of
+/// 0 (no `exp` needed).
 #[inline]
-fn weight(distance: f32, path: f32) -> f32 {
-    let m = distance.max(path);
-    if m == 0.0 { 1.0 } else { (-m).exp() }
+fn weight(distance: f32) -> f32 {
+    if distance == 0.0 { 1.0 } else { (-distance).exp() }
 }
 
-/// `weight(distance, path)` with the path given as exp(−path): min(exp(−distance), that), and no `exp`
-/// for a distance of 0.
+/// The weight of a longer path: min(exp(−distance), `path`), with the path given as exp(−path), and no `exp` for a distance of 0.
 #[inline]
 fn path_weight(distance: f32, path: f32) -> f32 {
     if distance == 0.0 { path } else { (-distance).exp().min(path) }
@@ -711,11 +710,11 @@ fn denoise_with(img: &mut Rgb32f, params: &NrcParams, step: usize, detail: f32, 
                     *link = [0.0; 2];
                     *out = [1.0; 2];
                     if x + 1 < w {
-                        link[0] = weight(d0, d0);
+                        link[0] = weight(d0);
                         out[0] = link[0];
                     }
                     if y + 1 < h {
-                        link[1] = weight(d1, d1);
+                        link[1] = weight(d1);
                         out[1] = link[1];
                     }
                 }
