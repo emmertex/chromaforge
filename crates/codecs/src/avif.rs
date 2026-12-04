@@ -11,7 +11,9 @@
 //! profile: then the profile describes the samples and they go through it as they are. A hostile
 //! file is an error, not an abort: extents, container counts, transform properties and grid tiles
 //! are capped, a grid is held to a pixel budget and must cover its output, and the decode honours
-//! `max_pixels` and `max_bytes`. Alpha (an auxiliary image)
+//! `max_pixels` and `max_bytes`. A picture whose size differs from its item's `ispe` is resampled to
+//! the `ispe` size, as libavif does (no `ispe` mismatch is refused; a grid's own `ispe` is not
+//! consulted, its header gives the output size). Alpha (an auxiliary image)
 //! is ignored: the colour image is shown as if over black, as Lightroom shows it. EXIF and XMP come
 //! from `lcc_meta` (`crates/meta/src/heif.rs`), the reader import uses. Native only: on wasm32 a
 //! panic aborts instead of unwinding, so the web build refuses AVIF rather than risk the decoder.
@@ -507,8 +509,10 @@ fn displayed(mut w: u32, mut h: u32, ts: &[Transform]) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-/// The size of the primary item: its `ispe`, or a grid's output size. A grid whose `ispe` says
-/// something else than its own header is refused, so the header and the decode cannot disagree.
+/// The size of the primary item: its `ispe`, or a grid's output size. A grid's own `ispe` is not
+/// consulted: libavif 1.4.2 decodes a grid at its header's size whatever the grid item's `ispe`
+/// says (measured with an `ispe` smaller than, equal to and larger than a 128 × 128 header), so
+/// the header and the decode read the one number.
 fn primary_size(c: &Container) -> Result<(u32, u32)> {
     let id = c.primary;
     let ty = match c.item_type(id) {
@@ -516,16 +520,7 @@ fn primary_size(c: &Container) -> Result<(u32, u32)> {
         Some(_) => return Err(Error::Unsupported(F, "the primary item is not an AV1 image or a grid")),
         None => return Err(bad("the primary item is not described")),
     };
-    let ispe = c.ispe(id);
-    let (w, h) = if &ty == b"grid" {
-        let (_, _, size) = grid_header(&c.data(id)?)?;
-        if ispe.is_some_and(|s| s != size) {
-            return Err(bad("the grid's ispe differs from its output size"));
-        }
-        size
-    } else {
-        ispe.ok_or_else(|| bad("the primary item has no size (ispe)"))?
-    };
+    let (w, h) = if &ty == b"grid" { grid_header(&c.data(id)?)?.2 } else { c.ispe(id).ok_or_else(|| bad("the primary item has no size (ispe)"))? };
     if w == 0 || h == 0 {
         return Err(bad("zero dimension"));
     }
@@ -550,7 +545,7 @@ pub(crate) fn gain_map(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)>
     if c.ispe(gain_id).is_some_and(|(w, h)| u64::from(w) * u64::from(h) > MAX_GAIN_MAP_PIXELS) {
         return None;
     }
-    let p = decode_item(&c, gain_id).ok()?;
+    let p = decode_item(&c, gain_id, &DecodeOptions::default()).ok()?;
     let (w, h) = (p.w, p.h);
     let luma = p.planes.first()?;
     if w == 0 || h == 0 || w as u64 * h as u64 > MAX_GAIN_MAP_PIXELS || luma.len() < w * h {
@@ -830,16 +825,55 @@ fn apply_transforms<T: Copy + Default + Send + Sync>(mut v: Vec<T>, mut w: usize
     Ok((v, w, h))
 }
 
-/// Decode one image item and check its picture against the item's `ispe`: AV1 has no coded
-/// padding, so a size that differs is a malformed file, not something to crop.
-fn decode_item(c: &Container, id: u32) -> Result<Pic> {
+/// What resampling a picture to another size holds a pixel of the new size: the planes it ends
+/// as ([`PLANE_BYTES_PER_PIXEL`]) and the `f32` copy of each plane and its intermediate pass.
+const SCALE_BYTES_PER_PIXEL: u64 = PLANE_BYTES_PER_PIXEL + 24;
+
+/// One plane of `pw` × `ph` samples resampled to `nw` × `nh`, kept to the sample range of `bits`.
+fn scale_plane(src: &[u16], (pw, ph): (usize, usize), (nw, nh): (usize, usize), bits: u8) -> Result<Vec<u16>> {
+    let too_large = || Error::TooLarge(nw as u64, nh as u64);
+    let mut data: Vec<f32> = Vec::new();
+    data.try_reserve_exact(src.len()).map_err(|_| too_large())?;
+    data.extend(src.iter().map(|&v| f32::from(v)));
+    let img = lcc_raster::Image { width: pw, height: ph, data };
+    let img = lcc_raster::resample::try_resize(&img, nw, nh, lcc_raster::resample::Filter::Bilinear).map_err(|_| too_large())?;
+    let max = f32::from(u16::MAX >> (16 - u32::from(bits.clamp(1, 16))));
+    let mut out: Vec<u16> = Vec::new();
+    out.try_reserve_exact(img.data.len()).map_err(|_| too_large())?;
+    out.extend(img.data.iter().map(|&v| v.round().clamp(0.0, max) as u16));
+    Ok(out)
+}
+
+/// A picture resampled to `w` × `h` (its chroma planes to the matching subsampled size).
+fn scale_pic(p: Pic, w: u32, h: u32, opts: &DecodeOptions) -> Result<Pic> {
+    // by the target size, before anything of it is allocated
+    crate::convert::check_budget(F, u64::from(w), u64::from(h), SCALE_BYTES_PER_PIXEL, opts)?;
+    let (nw, nh) = (w as usize, h as usize);
+    let chroma = |w: usize, h: usize| (((w + p.ssx) >> p.ssx).max(1), ((h + p.ssy) >> p.ssy).max(1));
+    let planes = if p.mono {
+        [scale_plane(&p.planes[0], (p.w, p.h), (nw, nh), p.bits)?, Vec::new(), Vec::new()]
+    } else {
+        let (from, to) = (chroma(p.w, p.h), chroma(nw, nh));
+        [
+            scale_plane(&p.planes[0], (p.w, p.h), (nw, nh), p.bits)?,
+            scale_plane(&p.planes[1], from, to, p.bits)?,
+            scale_plane(&p.planes[2], from, to, p.bits)?,
+        ]
+    };
+    Ok(Pic { w: nw, h: nh, planes, ..p })
+}
+
+/// Decode one image item at the size its `ispe` declares. An AV1 picture is not padded, so when
+/// its size differs from the `ispe` it is resampled to it. libavif 1.4.2 does the same, for the
+/// primary item and for the tiles of a grid, larger or smaller than the picture alike; it refuses
+/// only an `ispe` of zero. (Measured by patching the `ispe` of files `avifenc` wrote: `avifdec`
+/// decodes a 33 × 17 picture as 32 × 16, 34 × 17, 40 × 20 and 1 × 1.)
+fn decode_item(c: &Container, id: u32, opts: &DecodeOptions) -> Result<Pic> {
     let p = decode_av1(c, id)?;
-    if let Some((w, h)) = c.ispe(id)
-        && (u64::from(w), u64::from(h)) != (p.w as u64, p.h as u64)
-    {
-        return Err(bad(format!("an item says it is {w}×{h} (ispe) but its AV1 picture is {}×{}", p.w, p.h)));
+    match c.ispe(id) {
+        Some((w, h)) if (u64::from(w), u64::from(h)) != (p.w as u64, p.h as u64) => scale_pic(p, w, h, opts),
+        _ => Ok(p),
     }
-    Ok(p)
 }
 
 /// The least a decode of a picture of the declared size holds: RGB at 16 bits.
@@ -948,7 +982,7 @@ fn grid_canvas<T: Sample>(c: &Container, g: &Grid, first: Pic, nclx: Nclx, opts:
         let p = match first.take() {
             Some(p) => p,
             None => {
-                let p = decode_item(c, t)?;
+                let p = decode_item(c, t, opts)?;
                 if (p.w, p.h, p.bits) != (tw, th, bits) {
                     return Err(bad("grid tiles differ in size or bit depth"));
                 }
@@ -1006,7 +1040,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let icc = c.props_of(id).find_map(|p| if let Prop::Icc(b) = p { Some(b.clone()) } else { None });
     let grid = if c.item_type(id) == Some(*b"grid") { Some(grid_layout(&c)?) } else { None };
     // the picture, or the grid's first tile, tells the colour description when the file has none
-    let first = decode_item(&c, grid.as_ref().and_then(|g| g.tiles.first().copied()).unwrap_or(id))?;
+    let first = decode_item(&c, grid.as_ref().and_then(|g| g.tiles.first().copied()).unwrap_or(id), opts)?;
     let nclx = file_nclx.unwrap_or(first.nclx);
     // PQ and HLG decode to linear light; with an ICC profile the profile describes the samples
     // and the colour management reads them through it, so they stay as they are.
@@ -1029,8 +1063,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         let hint = crate::space::SourceSpace::from_cicp(nclx.primaries, nclx.transfer);
         (Buf::U16(rgb), Meta { icc, exif, xmp, orientation: Some(1), hint, ..Default::default() }, w, h, bits)
     };
-    // the size the file declared and the picture agree ([`decode_item`], [`primary_size`]), so
-    // the buffer's size is the source size
+    // the picture has been brought to the size the file declared ([`decode_item`], [`primary_size`]),
+    // so the buffer's size is the source size
     let source =
         (u32::try_from(w).map_err(|_| Error::TooLarge(w as u64, h as u64))?, u32::try_from(h).map_err(|_| Error::TooLarge(w as u64, h as u64))?);
     let raw = Raw { width: w, height: h, model: Model::Rgb, alpha: false, premultiplied: false, buf, bit_depth: bits };
@@ -1833,33 +1867,114 @@ mod tests {
         malformed(crate::decode(&f, opts()), "tile count");
     }
 
+    /// The donor with its `ispe` box replaced.
+    fn declared(d: &Donor, w: u32, h: u32) -> Donor {
+        let props = d.props.iter().map(|p| if p.get(4..8) == Some(b"ispe") { ispe_box(w, h) } else { p.clone() }).collect();
+        Donor { data: d.data.clone(), props }
+    }
+
+    fn mean_green(d: &Decoded) -> f32 {
+        d.image.data.iter().map(|p| p[1]).sum::<f32>() / d.image.data.len() as f32
+    }
+
+    /// libavif 1.4.2 decodes a picture at the size its `ispe` declares, larger or smaller than the
+    /// AV1 picture alike (resampled); so do we, and the header reads the same size.
     #[test]
-    fn the_declared_size_must_match_the_picture() {
+    fn a_picture_is_resampled_to_its_declared_size() {
         let d = donor(32, 16);
-        let with_ispe = |w: u32, h: u32| {
-            let props: Vec<Vec<u8>> = d.props.iter().map(|p| if p.get(4..8) == Some(b"ispe") { ispe_box(w, h) } else { p.clone() }).collect();
-            let ix: Vec<u8> = (1..=props.len() as u8).collect();
-            container(1, &[item(1, b"av01", &d.data, &ix)], &props, &[])
-        };
-        let f = with_ispe(32, 16);
-        assert_eq!(crate::decode(&f, opts()).unwrap().width, 32);
-        for (w, h) in [(33, 16), (32, 17), (16, 32), (64, 64)] {
-            let f = with_ispe(w, h);
-            // the header reads the declared size; the decode refuses it
-            assert_eq!(header(&f).unwrap().0, w);
-            malformed(crate::decode(&f, opts()), "ispe");
+        let whole = mean_green(&crate::decode(&single(&d, &[]), opts()).unwrap());
+        // one more or fewer on either side, a swap, upscales, odd sizes under 4:2:0 chroma, a single pixel
+        for (w, h) in [(33, 16), (32, 17), (31, 16), (32, 15), (16, 32), (64, 64), (33, 17), (17, 9), (16, 8), (1, 1), (1, 16), (32, 1)] {
+            let f = single(&declared(&d, w, h), &[]);
+            assert_eq!(header(&f).unwrap(), (w, h, 1), "{w}×{h}");
+            let img = crate::decode(&f, opts()).unwrap();
+            assert_eq!((img.width, img.height, img.source_width, img.source_height), (w, h, w, h), "{w}×{h}");
+            // the picture is the same one at another size: its mean colour stays (resampling cannot
+            // move it far; not asked of a strip or a pixel, where the average of sample values is not that of light)
+            if w >= 16 && h >= 8 {
+                let drift = (mean_green(&img) - whole).abs();
+                assert!(drift < 0.05, "{w}×{h}: the mean moved by {drift}");
+            }
         }
-        // a grid whose ispe disagrees with its header is refused by both
+        // the declared size, not the picture's, is what a crop and a quarter turn work from
+        let f = single(&declared(&d, 40, 20), &[clap_box(clap(21, 9, 0, 0)), irot(1)]);
+        assert_eq!(header(&f).unwrap(), (9, 21, 1));
+        assert_eq!(crate::decode(&f, opts()).unwrap().width, 9);
+        // an aperture the picture would hold but the declared size does not is refused
+        let f = single(&declared(&d, 16, 8), &[clap_box(clap(21, 9, 0, 0))]);
+        malformed(header(&f), "impossible rectangle");
+        malformed(crate::decode(&f, opts()), "impossible rectangle");
+        // libavif refuses a zero `ispe` too
+        for (w, h) in [(0, 16), (32, 0), (0, 0)] {
+            let f = single(&declared(&d, w, h), &[]);
+            malformed(header(&f), "zero dimension");
+            malformed(crate::decode(&f, opts()), "zero dimension");
+        }
+    }
+
+    /// The target of a resample is sized by the file, so it is held to the budget before it is allocated.
+    #[test]
+    fn the_declared_size_is_held_to_the_budget() {
         let d = donor(16, 16);
-        let f = grid_of(&d, 1, 1, (16, 16), &[2], Some((16, 15)));
-        malformed(header(&f), "grid's ispe");
-        malformed(crate::decode(&f, opts()), "grid's ispe");
-        // and a tile whose ispe disagrees with its picture
-        let props: Vec<Vec<u8>> = d.props.iter().map(|p| if p.get(4..8) == Some(b"ispe") { ispe_box(8, 8) } else { p.clone() }).collect();
-        let ix: Vec<u8> = (1..=props.len() as u8).collect();
-        let f =
-            container(1, &[item(1, b"grid", &grid_payload(1, 1, 16, 16), &[]), item(2, b"av01", &d.data, &ix)], &props, &[(*b"dimg", 1, vec![2])]);
-        malformed(crate::decode(&f, opts()), "ispe");
+        // the primary item: refused by the declared size before anything is decoded
+        let f = single(&declared(&d, 30_000, 30_000), &[]);
+        assert!(matches!(crate::decode(&f, DecodeOptions { max_pixels: 1 << 20, ..opts() }), Err(Error::TooLarge(30_000, 30_000))));
+        // a tile of a grid whose output is small: refused when its resample is asked for
+        let tiles = declared(&d, 30_000, 30_000);
+        let ix: Vec<u8> = (1..=tiles.props.len() as u8).collect();
+        let f = container(
+            1,
+            &[item(1, b"grid", &grid_payload(1, 1, 16, 16), &[]), item(2, b"av01", &tiles.data, &ix)],
+            &tiles.props,
+            &[(*b"dimg", 1, vec![2])],
+        );
+        assert!(matches!(crate::decode(&f, DecodeOptions { max_pixels: 1 << 20, ..opts() }), Err(Error::TooLarge(30_000, 30_000))));
+        // the byte budget counts the planes and the resample's float copies: 30 bytes a pixel
+        let f = single(&declared(&d, 32, 32), &[]);
+        let at = |max_bytes: u64| crate::decode(&f, DecodeOptions { max_bytes, ..opts() });
+        assert!(at(32 * 32 * SCALE_BYTES_PER_PIXEL).is_ok());
+        assert!(matches!(at(32 * 32 * SCALE_BYTES_PER_PIXEL - 1), Err(Error::TooLarge(32, 32))));
+    }
+
+    /// libavif 1.4.2 reads a grid's output size from its header alone: an `ispe` on the grid item
+    /// that is smaller, equal or larger changes nothing (measured on a 2 × 2 grid of 64 × 64 tiles).
+    #[test]
+    fn a_grids_own_ispe_is_not_consulted() {
+        let d = donor(16, 16);
+        for ispe in [None, Some((16, 16)), Some((16, 15)), Some((15, 16)), Some((8, 8)), Some((200, 200))] {
+            let f = grid_of(&d, 1, 1, (16, 16), &[2], ispe);
+            assert_eq!(header(&f).unwrap(), (16, 16, 1), "{ispe:?}");
+            let g = crate::decode(&f, opts()).unwrap();
+            assert_eq!((g.width, g.height, g.source_width, g.source_height), (16, 16, 16, 16), "{ispe:?}");
+        }
+    }
+
+    /// A tile whose `ispe` is not its picture's size is resampled to it, and the tiles lay out at
+    /// the `ispe` size: libavif 1.4.2 places the second 64-wide tile of a patched grid at 80 when its
+    /// `ispe` says 80, and refuses the grid when the tiles, so sized, do not cover the output.
+    #[test]
+    fn grid_tiles_are_resampled_to_their_declared_size() {
+        let d = donor(16, 16);
+        let grid = |tile: u32, rows: usize, cols: usize, out: u16| {
+            let t = declared(&d, tile, tile);
+            let ix: Vec<u8> = (1..=t.props.len() as u8).collect();
+            let cells: Vec<u16> = (2..2 + (rows * cols) as u16).collect();
+            let mut items = vec![item(1, b"grid", &grid_payload(rows, cols, out, out), &[])];
+            items.extend(cells.iter().map(|&i| item(i, b"av01", &t.data, &ix)));
+            container(1, &items, &t.props, &[(*b"dimg", 1, cells)])
+        };
+        // tiles declared larger than their pictures, and smaller
+        for (tile, out) in [(24, 16), (24, 40), (20, 40), (12, 24), (18, 33)] {
+            let f = grid(tile, 2, 2, out);
+            assert_eq!(header(&f).unwrap(), (u32::from(out), u32::from(out), 1), "tile {tile}, output {out}");
+            let g = crate::decode(&f, opts()).unwrap();
+            assert_eq!((g.width, g.height), (u32::from(out), u32::from(out)), "tile {tile}, output {out}");
+        }
+        // tiles that, at their declared size, fall short of the output
+        malformed(crate::decode(&grid(12, 2, 2, 25), opts()), "do not cover");
+        malformed(crate::decode(&grid(8, 1, 1, 16), opts()), "do not cover");
+        // a tile with a zero `ispe`
+        malformed(crate::decode(&grid(0, 1, 1, 16), opts()), "zero dimension");
     }
 
     #[test]
