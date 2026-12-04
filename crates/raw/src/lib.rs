@@ -463,11 +463,22 @@ pub fn decode(bytes: &[u8]) -> Result<RawImage> {
 /// that keeps reduced-resolution copies of its LinearRaw image (Lightroom's HDR and panorama merges keep 256 to 2048
 /// px ones) decodes the smallest that covers it. The image has the full one's levels, colour and metadata; its
 /// active area and crop are scaled to its size. `Ok(None)` when the file keeps no such copy: decode it whole.
+///
+/// A Canon C-RAW CR3 (wavelet coded) decodes only the coarsest wavelet levels that cover `min_long`: a 1/4-size
+/// mosaic from 1/16 of its samples for a thumbnail, a 1/2-size one for a picture up to about 2000 px
+/// (`vendor::cr3::decode_reduced`). Its colour and levels are the full decode's; lossless CR3s decode whole.
 pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
-    if probe(bytes) != Some(RawFormat::Dng) {
-        return Ok(None);
+    match probe(bytes) {
+        Some(RawFormat::Dng) => Ok(dng::decode_reduced(bytes, min_long)?.map(lift_clipped)),
+        Some(RawFormat::Cr3) => vendor::cr3::decode_reduced(bytes, min_long),
+        _ => Ok(None),
     }
-    Ok(dng::decode_reduced(bytes, min_long)?.map(lift_clipped))
+}
+
+/// Whether [`decode_reduced`] decodes this file at a reduced size for `min_long` px, from its headers alone: a
+/// C-RAW CR3 with a wavelet level to skip. DNGs with reduced copies, lossless CR3s and other formats answer `false`.
+pub fn reduces_for(bytes: &[u8], min_long: usize) -> bool {
+    probe(bytes) == Some(RawFormat::Cr3) && vendor::cr3::reduces_for(bytes, min_long)
 }
 
 /// Everything [`decode`] learns about a raw file except its samples: geometry, orientation, CFA,
