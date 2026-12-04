@@ -156,14 +156,16 @@ fn pack_mask(id: u16, view: MaskView, color: [u8; 3], opacity: u8) -> u64 {
     id as u64 | view.index() << 16 | rgb << 20 | (opacity.min(100) as u64) << 44
 }
 
-fn unpack_mask(v: u64) -> Overlay {
+/// The inverse of [`pack_mask`]: (id, view, colour, opacity), the one decode of the packed layout
+/// ([`Overlay::Mask`] and [`Overlay::AllMasks`] both read it; the latter has no id).
+fn unpack_mask(v: u64) -> (u16, MaskView, [u8; 3], u8) {
     let rgb = (v >> 20) & 0xff_ffff;
-    Overlay::Mask {
-        id: (v & 0xffff) as u16,
-        view: MaskView::ALL.get(((v >> 16) & 0xf) as usize).copied().unwrap_or_default(),
-        color: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
-        opacity: ((v >> 44) & 0x7f).min(100) as u8,
-    }
+    (
+        (v & 0xffff) as u16,
+        MaskView::ALL.get(((v >> 16) & 0xf) as usize).copied().unwrap_or_default(),
+        [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
+        ((v >> 44) & 0x7f).min(100) as u8,
+    )
 }
 
 impl Overlay {
@@ -192,15 +194,14 @@ impl Overlay {
             2 => Overlay::Spots(v.clamp(0.0, 100.0) as u8),
             7 => Overlay::FilmDust,
             8 => Overlay::Infrared,
-            3 if v.is_finite() && v >= 0.0 => unpack_mask(v as u64),
+            3 if v.is_finite() && v >= 0.0 => {
+                let (id, view, color, opacity) = unpack_mask(v as u64);
+                Overlay::Mask { id, view, color, opacity }
+            }
             4 => Overlay::HdrRange,
             5 if v.is_finite() && v >= 0.0 => {
-                let rgb = (v as u64 >> 20) & 0xff_ffff;
-                Overlay::AllMasks {
-                    view: MaskView::ALL.get(((v as u64 >> 16) & 0xf) as usize).copied().unwrap_or_default(),
-                    color: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
-                    opacity: ((v as u64 >> 44) & 0x7f).min(100) as u8,
-                }
+                let (_, view, color, opacity) = unpack_mask(v as u64);
+                Overlay::AllMasks { view, color, opacity }
             }
             6 => Overlay::Clipping(match v as u64 {
                 1 => Some(true),
@@ -550,6 +551,27 @@ mod tests {
                 assert_eq!(Overlay::from_parts(kind, v), Overlay::None, "kind {kind}, word {v}");
             }
         }
+    }
+
+    /// Both packed mask overlays round-trip through the (kind, value) pair for every view with a colour whose three
+    /// channels differ (a swapped or shifted channel shows), and read through one decode.
+    #[test]
+    fn mask_overlays_round_trip_with_a_colour_whose_channels_differ() {
+        for color in [[12u8, 200, 77], [255, 0, 0], [0, 255, 0], [0, 0, 255], [1, 2, 3], [255, 254, 253]] {
+            for view in MaskView::ALL {
+                for opacity in [0u8, 1, 50, 100] {
+                    let mask = Overlay::Mask { id: 513, view, color, opacity };
+                    let all = Overlay::AllMasks { view, color, opacity };
+                    for o in [mask, all] {
+                        let (k, v) = o.to_parts();
+                        assert_eq!(Overlay::from_parts(k, v), o, "{o:?}");
+                    }
+                }
+            }
+        }
+        // the id belongs to Mask alone: AllMasks' word carries none
+        let (k, v) = Overlay::AllMasks { view: MaskView::Color, color: [9, 8, 7], opacity: 5 }.to_parts();
+        assert_eq!(Overlay::from_parts(k, v), Overlay::AllMasks { view: MaskView::Color, color: [9, 8, 7], opacity: 5 });
     }
 
     #[test]
