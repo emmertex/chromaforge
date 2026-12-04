@@ -1,5 +1,13 @@
 //! Base rendering profiles. A profile is a look applied *underneath* the user's sliders (the sliders
-//! stay at their displayed values); `profile.amount` (0–200 %) scales it. All looks are our own.
+//! stay at their displayed values); `profile.amount` (0–200 %) scales it. Every look is our own design except
+//! `lc.eboda`, which is fitted to another app's output (below).
+//!
+//! **Provenance of `lc.eboda`.** Its slider deltas were fitted by a Nelder-Mead search over this app's own
+//! sliders against rendered output only: the other app is Adobe Lightroom Classic, the reference is its Adobe
+//! Color export of one Leica SL photograph (a DNG, through the Adobe Standard camera profile; mean ΔE 12.2
+//! before, 1.2 after the fit), and nothing of Lightroom's (curve, table, profile, file or rendered picture) is
+//! copied or shipped: only the numbers in the `lc.eboda` arm are. This is black-box measurement as AGENTS.md
+//! allows it; `NOTICE` carries the entry. The repository does not record the photo owner's agreement.
 //!
 //! Every look is a set of *deltas* on the user's settings, each multiplied by the amount: slider
 //! offsets (contrast, saturation, colour mixer, B&W mix…), colour-grading wheels (added as colour
@@ -52,9 +60,10 @@ pub fn effective(s: &DevelopSettings) -> Cow<'_, DevelopSettings> {
     let add = |v: &mut f64, d: f64| *v = (*v + d * k).clamp(-100.0, 100.0);
     match id {
         // ---- Basic
-        // Eboda Colour: a camera profile's colour (`.dcp`) with the default tone rendered the way the other app's
-        // default colour profile renders it, fitted to that app's export of one photo (observed output only; no
-        // curve or table of its is copied). Brighter by most of a stop, more contrast and colour, rolled-off whites.
+        // Eboda Colour: a camera profile's colour (`.dcp`) with the default tone rendered the way Lightroom Classic's
+        // Adobe Color profile renders it, fitted to its export of one photo (see the module doc: observed output only,
+        // no curve or table of Lightroom's is copied). Brighter by most of a stop, more contrast and colour, rolled-off
+        // whites.
         "lc.eboda" => {
             e.light.exposure = (e.light.exposure + 0.9 * k).clamp(-5.0, 5.0);
             add(&mut e.light.contrast, 62.0);
