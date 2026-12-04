@@ -68,8 +68,8 @@ fn fix_active(s: &mut Session) {
     if let Some(a) = s.selection.active
         && !vis.contains(&a)
         && let Some(st) = s.catalog.stack_of(a)
+        && let Some(top) = vis.iter().copied().find(|p| st.photos.contains(p)).or_else(|| st.top())
     {
-        let top = vis.iter().copied().find(|p| st.photos.contains(p)).unwrap_or(st.top());
         s.selection = Selection::single(top);
     }
 }
