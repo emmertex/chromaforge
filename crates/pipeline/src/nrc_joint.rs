@@ -20,6 +20,12 @@ pub struct JointNoise {
 }
 
 impl JointNoise {
+    /// The model of a frame whose noise could not be measured (too small, no usable samples): no noise (variance at the
+    /// floor of 1e-14 in every channel).
+    pub(crate) fn unmeasured() -> JointNoise {
+        JointNoise { model: NrcNoise { alpha: [0.0; 3], beta: [1e-14; 3] }, ymax: [0.0; 3], tolerance: 1.0 }
+    }
+
     /// The variance of channel `i` (0 to 2) at luminance `y`, held at the brightest band the noise was
     /// measured on; another index gives the smallest variance, as [`NrcNoise::var`].
     pub fn var(&self, i: usize, y: f32) -> f32 {
@@ -38,7 +44,7 @@ fn yuv(c: [f32; 3]) -> [f32; 3] {
 /// cannot force a shadow scene's extrapolated highlight noise arbitrarily high.
 fn noise_model(img: &Rgb32f) -> JointNoise {
     if img.width < 3 || img.height < 3 {
-        return JointNoise { model: NrcNoise { alpha: [0.0; 3], beta: [1e-14; 3] }, ymax: [0.0; 3], tolerance: 1.0 };
+        return JointNoise::unmeasured();
     }
     let mut samples = Vec::new();
     push_samples(img, noise_sample_stride(img.len()), &mut samples);
@@ -107,7 +113,7 @@ pub fn noise_of_tiles(tiles: &[Rgb32f]) -> JointNoise {
         push_samples(t, stride, &mut samples);
     }
     if samples.is_empty() {
-        return JointNoise { model: NrcNoise { alpha: [0.0; 3], beta: [1e-14; 3] }, ymax: [0.0; 3], tolerance: 1.0 };
+        return JointNoise::unmeasured();
     }
     noise_from_samples(samples)
 }
@@ -175,8 +181,7 @@ fn fit_noise(samples: Vec<NoiseSample>) -> JointNoise {
             pts.push((y, variance, band.len() as f64));
         }
     }
-    let mut model = NrcNoise { alpha: [0.0; 3], beta: [1e-14; 3] };
-    let mut ymax = [0.0; 3];
+    let JointNoise { mut model, mut ymax, .. } = JointNoise::unmeasured();
     for (i, pts) in pts.iter().enumerate() {
         if pts.is_empty() {
             continue;
@@ -1417,6 +1422,17 @@ mod tests {
             let mut sorted = v;
             sorted.sort_by(f32::total_cmp);
             assert_eq!(median8(v), 0.5 * (sorted[3] + sorted[4]), "{v:?}");
+        }
+    }
+
+    /// A frame whose noise cannot be measured (under 3 px, or no usable sample) has the no-noise model: every variance at the
+    /// floor, whatever the luminance, and the edge tolerance neutral.
+    #[test]
+    fn a_frame_without_a_measurement_has_the_no_noise_model() {
+        let all_nan = Rgb32f::filled(8, 8, [f32::NAN; 3]);
+        for noise in [noise_model(&Rgb32f::new(2, 9)), noise_of_tiles(&[all_nan]), noise_of_tiles(&[])] {
+            assert!((0..3).all(|i| [0.0, 0.3, 5.0].iter().all(|&y| noise.var(i, y) == 1e-14)), "{noise:?}");
+            assert_eq!(noise.tolerance, 1.0);
         }
     }
 }
