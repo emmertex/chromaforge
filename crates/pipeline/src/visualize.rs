@@ -609,6 +609,42 @@ mod tests {
         assert!(opacity <= 100);
     }
 
+    /// The colour views scale the tint by the overlay's opacity: at 0 the photo (or its grey) shows untouched, at 100 the
+    /// colour in full, at 50 the midpoint, and with a half-covering alpha the two factors multiply (a quarter). Opacity
+    /// beyond 100 is held to 100.
+    #[test]
+    fn the_colour_overlay_s_opacity_scales_the_tint() {
+        let photo = [100u8, 150, 200, 255];
+        let col = [255u8, 0, 40];
+        let one = |view: MaskView, alpha: f32, opacity: u8| {
+            let mut img = Rgba8::from_fn(1, 1, |_, _| photo);
+            mask_view(&mut img, &Plane { width: 1, height: 1, data: vec![alpha] }, view, col, opacity);
+            img.data[0]
+        };
+        let near = |got: [u8; 4], want: [f32; 3], what: &str| {
+            for k in 0..3 {
+                assert!((got[k] as f32 - want[k]).abs() <= 1.0, "{what}: channel {k}: {got:?} vs {want:?}");
+            }
+            assert_eq!(got[3], 255, "{what}: opaque");
+        };
+        let grey = 0.2126 * 100.0 + 0.7152 * 150.0 + 0.0722 * 200.0;
+        let lerp = |from: [f32; 3], f: f32| -> [f32; 3] { std::array::from_fn(|k| from[k] + (col[k] as f32 - from[k]) * f) };
+        let p = [100.0, 150.0, 200.0];
+        for (view, base) in [(MaskView::Color, p), (MaskView::ColorOnBw, [grey; 3])] {
+            near(one(view, 1.0, 0), base, "opacity 0 shows the base");
+            near(one(view, 1.0, 100), lerp(base, 1.0), "opacity 100 is the colour");
+            near(one(view, 1.0, 50), lerp(base, 0.5), "opacity 50 is the midpoint");
+            near(one(view, 1.0, 20), lerp(base, 0.2), "opacity 20");
+            near(one(view, 0.5, 50), lerp(base, 0.25), "alpha and opacity multiply");
+            near(one(view, 0.0, 100), base, "no mask, no tint");
+            near(one(view, 1.0, 250), lerp(base, 1.0), "opacity beyond 100 is held to 100");
+        }
+        // the image views take no opacity: it changes nothing
+        for view in [MaskView::ImageOnBw, MaskView::ImageOnBlack, MaskView::ImageOnWhite, MaskView::WhiteOnBlack] {
+            assert_eq!(one(view, 0.5, 100), one(view, 0.5, 0), "{view:?}");
+        }
+    }
+
     /// `mask_view` meets planes that lie: data shorter than the declared size (even empty), a size that is not the
     /// image's, a declared size whose product overflows, and NaN / infinite / out-of-range alphas. It never panics;
     /// a plane that does not cover the image leaves it alone, a bad alpha counts as 0 (NaN, infinity) or is clamped.
