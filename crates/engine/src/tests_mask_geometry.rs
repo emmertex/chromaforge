@@ -204,3 +204,36 @@ fn a_click_off_the_photo_on_an_old_object_mask_is_refused() {
     assert!(e.contains("outside the photo"), "{e}");
     assert_eq!(active_dev(&s).masks, d.masks, "nothing changed");
 }
+
+/// Old masks (on the corrected frame) are attached through a frame that carries the Upright the render uses: with an
+/// automatic Upright mode and no stored analysis there is none to carry, so the mask stays where it was drawn (on the
+/// corrected frame) until the analysis is stored, and is attached by the first edit after that.
+#[test]
+fn old_masks_wait_for_a_pending_upright_analysis_to_be_attached() {
+    use lcc_develop::Upright;
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let apply = |s: &mut Session, d: &lcc_develop::DevelopSettings| {
+        s.catalog.apply(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d.clone()), label: "Set".into(), edited: None }).unwrap()
+    };
+    let mut d = active_dev(&s);
+    d.geometry.upright = Upright::Auto;
+    d.geometry.vertical = 25.0;
+    let p = Point::new(0.3, 0.4);
+    let mut old = radial_at(p);
+    old.on_photo = false;
+    d.masks = vec![old];
+    apply(&mut s, &d);
+    s.execute("mask.adjust", &json!({"id": 1, "values": {"exposure": 1.0}})).unwrap();
+    let now = active_dev(&s);
+    assert!(!now.masks[0].on_photo, "not attached through a frame without the Upright the render applies");
+    assert_eq!(centre(&now).0, p, "and not moved");
+    // once the analysis is stored, the next edit attaches it (a stored transform stands for the analysis)
+    let mut stored = now.clone();
+    stored.geometry.upright_transform = Some(lcc_geom::Homography([1.0, 0.02, 0.0, 0.0, 1.0, 0.0, 0.05, 0.0, 1.0]));
+    apply(&mut s, &stored);
+    s.execute("mask.adjust", &json!({"id": 1, "values": {"exposure": 0.5}})).unwrap();
+    let after = active_dev(&s);
+    assert!(after.masks[0].on_photo);
+    assert!((centre(&after).0.x - p.x).hypot(centre(&after).0.y - p.y) > 0.001, "attached through the transform: its numbers moved");
+}

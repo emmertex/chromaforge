@@ -2125,8 +2125,8 @@ impl Session {
         };
         let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
         if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
-            let kept_frame = before.as_ref().and_then(|b| self.mask_frame(id, b));
-            let new_frame = self.mask_frame(id, &settings);
+            let kept_frame = before.as_ref().and_then(|b| self.attach_frame(id, b));
+            let new_frame = self.attach_frame(id, &settings);
             for m in &mut settings.masks {
                 let kept = before.as_ref().is_some_and(|b| b.masks.contains(m));
                 if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
@@ -2186,7 +2186,7 @@ impl Session {
         if d.masks.iter().all(|m| m.on_photo) {
             return;
         }
-        let Some(frame) = self.mask_frame(id, drawn) else { return };
+        let Some(frame) = self.attach_frame(id, drawn) else { return };
         for m in &mut d.masks {
             lcc_pipeline::mask_space::attach(m, &frame);
         }
@@ -2195,6 +2195,18 @@ impl Session {
     /// Whether photo `id` is a video clip.
     pub(crate) fn is_clip(&self, id: PhotoId) -> bool {
         self.catalog.photo(id).is_some_and(|p| p.kind == lcc_catalog::MediaKind::Video)
+    }
+
+    /// [`Session::mask_frame`] to attach old masks through (`None`: they stay on the corrected frame for now). Not
+    /// while `d` names an automatic Upright mode whose analysis is not stored yet ([`lcc_pipeline::upright::pending`]):
+    /// the render solves it per photo, a frame built here carries no Upright, and a mask attached through it would
+    /// then be rendered through the whole correction (moving by all of it). The mask is attached by the first edit
+    /// made once the analysis is stored.
+    fn attach_frame(&self, id: PhotoId, d: &DevelopSettings) -> Option<lcc_pipeline::geometry::Frame> {
+        if lcc_pipeline::upright::pending(&d.effective()) {
+            return None;
+        }
+        self.mask_frame(id, d)
     }
 
     /// The uncropped frame of photo `id` under settings `d`, with its lens: where mask
