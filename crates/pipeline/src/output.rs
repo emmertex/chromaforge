@@ -147,6 +147,9 @@ impl OutputSpace {
 pub struct DisplaySpace {
     /// Linear display RGB ← linear Rec.2020 (the inverse of the matrix [`DisplaySpace::new`] takes).
     pub from_working: [[f32; 3]; 3],
+    /// Linear Rec.2020 ← linear display RGB (the matrix [`DisplaySpace::new`] took): what reads a pixel drawn
+    /// into the display's primaries back as a working-space colour.
+    pub to_working: [[f32; 3]; 3],
     /// Luminance weights of the display's linear RGB (gamut mapping).
     pub luma: [f32; 3],
     /// Identifies the display profile (part of render keys).
@@ -163,7 +166,7 @@ impl DisplaySpace {
         if all.clone().any(|v| !v.is_finite()) || (luma.iter().sum::<f64>() - 1.0).abs() > 1e-3 {
             return None;
         }
-        Some(DisplaySpace { from_working: from.to_f32(), luma: luma.map(|v| v as f32), id })
+        Some(DisplaySpace { from_working: from.to_f32(), to_working: to_working.to_f32(), luma: luma.map(|v| v as f32), id })
     }
 
     /// A display that is exactly `space`'s primaries (tests, and the sRGB identity).

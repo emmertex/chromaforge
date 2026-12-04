@@ -1,5 +1,6 @@
 //! Diagnostic views drawn over a finished render ([`Overlay`]), shared by the CPU and GPU renderers
-//! (they run on the 8-bit result, after the histogram is taken).
+//! (they run on the 8-bit result, after the histogram is taken, in the display's primaries
+//! when the render has a display profile).
 //!
 //! - **Point Color range:** the photo is rendered without that sample's own adjustment; pixels
 //!   inside the sample's range keep their colour, the rest turn grey (weighted by the range).
@@ -276,8 +277,10 @@ pub fn adjust_settings(o: Overlay, s: &mut Cow<'_, DevelopSettings>) {
 
 /// Draw overlay `o` over `img` (rendered with `plan`). `mask` is the evaluated alpha of the mask
 /// an [`Overlay::Mask`] shows, at the image's size (see [`Overlay::mask`]); `masks` is the set of
-/// alphas an [`Overlay::AllMasks`] shows, one per visible mask with components.
-pub fn apply(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, mask: Option<&Plane>, masks: Option<&[Plane]>) {
+/// alphas an [`Overlay::AllMasks`] shows, one per visible mask with components. `display` is the
+/// display profile `img` was rendered into ([`crate::RenderRequest::display`]): its pixels are in
+/// that display's primaries, and a view that reads colours (Point Color's range) decodes them there.
+pub fn apply(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, mask: Option<&Plane>, masks: Option<&[Plane]>, display: Option<&crate::DisplaySpace>) {
     match o {
         // drawn by the renderer from the HDR rendition ([`hdr_range`])
         Overlay::None | Overlay::HdrRange => {}
@@ -286,7 +289,7 @@ pub fn apply(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, mask: Option<&Plane>,
         Overlay::Clipping(mode) => clipping(img, mode),
         Overlay::PointColorRange(i) => {
             if let Some(p) = plan.settings.point_colors.get(i as usize) {
-                point_color_range(img, &PointK::new(p));
+                point_color_range(img, &PointK::new(p), display);
             }
         }
         Overlay::Spots(t) => spots(img, t, plan.px_per_long),
@@ -463,8 +466,14 @@ fn clipping(img: &mut Rgba8, mode: Option<bool>) {
     }
 }
 
-fn point_color_range(img: &mut Rgba8, k: &PointK) {
-    let m = SRGB.to_space(&REC2020).to_f32();
+/// The Point Color range view of `img`: each pixel is decoded to the working space the real stage
+/// evaluates in (linear Rec.2020) from the primaries it was drawn in: sRGB, or `display`'s with the
+/// same sRGB curve ([`crate::DisplaySpace`]).
+fn point_color_range(img: &mut Rgba8, k: &PointK, display: Option<&crate::DisplaySpace>) {
+    let m = match display {
+        Some(d) => d.to_working,
+        None => SRGB.to_space(&REC2020).to_f32(),
+    };
     let lut: Vec<f32> = (0..256).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
     let w = img.width;
     for_rows(&mut img.data, w, |_, row| {
@@ -607,6 +616,86 @@ mod tests {
         // a word past the packed layout's 51 bits still decodes inside its fields
         let Overlay::Mask { opacity, .. } = Overlay::from_parts(3, 1e300) else { panic!("a huge word is still a mask word") };
         assert!(opacity <= 100);
+    }
+
+    /// The Point Color range view reads the colours it was drawn in: a render into a wide-gamut display's
+    /// primaries is decoded with those primaries, so the pixels it keeps are the ones the stage selects (which
+    /// evaluates the working-space colour, whatever the display). The sample sits some degrees of hue off a
+    /// saturated colour, so its weight there is partial and sensitive to a mis-decode.
+    #[test]
+    fn the_point_color_range_view_decodes_in_the_display_primaries() {
+        use crate::{DisplaySpace, OutputSpace};
+        use lcc_color::transfer::linear_to_srgb;
+        let to_2020 = SRGB.to_space(&REC2020).to_f32();
+        let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2]) };
+        // a saturated orange, as the working-space colour the stage would see
+        let srgb = [200u8, 110, 40];
+        let c = mul(&to_2020, srgb.map(|v| srgb_to_linear(v as f32 / 255.0)));
+        let [l, ch, h] = lab_to_lch(oklab_from_2020(c));
+        let sample = lcc_develop::PointColor { lum: l as f64, chroma: ch as f64, hue: h.to_degrees() as f64 + 17.0, ..Default::default() };
+        let k = PointK::new(&sample);
+        let want = k.weight(l, ch, h);
+        assert!((0.15..0.85).contains(&want), "the sample must give a partial weight here (got {want})");
+        // the weight the view applied to a pixel: out = grey + (px - grey) * a
+        let kept = |px: [u8; 3], display: Option<&DisplaySpace>| -> f32 {
+            let mut img = Rgba8::from_fn(1, 1, |_, _| [px[0], px[1], px[2], 255]);
+            point_color_range(&mut img, &k, display);
+            let o = img.data[0];
+            let grey = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
+            let k = (0..3).max_by(|&a, &b| (px[a] as f32 - grey).abs().total_cmp(&(px[b] as f32 - grey).abs())).unwrap_or(0);
+            (o[k] as f32 - grey) / (px[k] as f32 - grey)
+        };
+        // sRGB, no display profile: as before
+        assert!((kept(srgb, None) - want).abs() < 0.03, "sRGB: {} vs {want}", kept(srgb, None));
+        // the same colour drawn into a wide-gamut display's primaries (sRGB curve): the same weight
+        for (space, id) in [(OutputSpace::DisplayP3, 1), (OutputSpace::Rec2020, 2)] {
+            let d = DisplaySpace::of(space, id).unwrap();
+            let px = mul(&d.from_working, c).map(|v| (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8);
+            let got = kept(px, Some(&d));
+            // (8-bit pixels at this steep an edge: the weight moves ~0.03 per level of rounding)
+            assert!((got - want).abs() < 0.1, "{space:?}: kept {got}, the stage's weight {want}");
+            // (read as sRGB, as the view once did, it would not be)
+            let wrong = kept(px, None);
+            assert!((wrong - want).abs() > 0.2, "{space:?}: the colour read as sRGB gives {wrong}, not distinguishable from {want}");
+        }
+    }
+
+    /// The display profile reaches the view through `render`: with a wide-gamut display the overlay keeps the same
+    /// share of a patch's colour as the render without a display profile, judged from each render's own plain pixels.
+    #[test]
+    fn a_render_with_a_display_profile_draws_the_point_color_range_by_the_stage_s_weight() {
+        use crate::{DisplaySpace, OutputSpace};
+        let src = Rgb32f::filled(8, 8, [0.45, 0.14, 0.03]);
+        let info = SourceInfo::default();
+        let plain = |display: Option<DisplaySpace>| {
+            render(&src, &info, &DevelopSettings::default(), &RenderRequest { display, ..RenderRequest::fit(8, 8) }).image
+        };
+        // the patch's colour as the working space sees it, from a render's pixel and the primaries it is in
+        let decode = |px: [u8; 4], m: [[f32; 3]; 3]| -> [f32; 3] {
+            let lin = [px[0], px[1], px[2]].map(|v| srgb_to_linear(v as f32 / 255.0));
+            std::array::from_fn(|r| m[r][0] * lin[0] + m[r][1] * lin[1] + m[r][2] * lin[2])
+        };
+        let base = plain(None).data[0];
+        let [l, ch, h] = lab_to_lch(oklab_from_2020(decode(base, SRGB.to_space(&REC2020).to_f32())));
+        let sample = lcc_develop::PointColor { lum: l as f64, chroma: ch as f64, hue: h.to_degrees() as f64 + 17.0, ..Default::default() };
+        let mut s = DevelopSettings::default();
+        s.point_colors.push(sample);
+        let k = PointK::new(&sample);
+        let shown = |display: Option<DisplaySpace>, m: [[f32; 3]; 3]| -> (f32, f32) {
+            let plain = plain(display).data[0];
+            let req = RenderRequest { display, overlay: Overlay::PointColorRange(0), ..RenderRequest::fit(8, 8) };
+            let o = render(&src, &info, &s, &req).image.data[0];
+            let [l, ch, h] = lab_to_lch(oklab_from_2020(decode(plain, m)));
+            let grey = 0.2126 * plain[0] as f32 + 0.7152 * plain[1] as f32 + 0.0722 * plain[2] as f32;
+            let c = (0..3).max_by(|&a, &b| (plain[a] as f32 - grey).abs().total_cmp(&(plain[b] as f32 - grey).abs())).unwrap_or(0);
+            ((o[c] as f32 - grey) / (plain[c] as f32 - grey), k.weight(l, ch, h))
+        };
+        let (kept, want) = shown(None, SRGB.to_space(&REC2020).to_f32());
+        assert!((0.1..0.9).contains(&want), "a partial weight under sRGB ({want})");
+        assert!((kept - want).abs() < 0.1, "sRGB: kept {kept}, the stage's weight {want}");
+        let d = DisplaySpace::of(OutputSpace::Rec2020, 5).unwrap();
+        let (kept, want) = shown(Some(d), d.to_working);
+        assert!((kept - want).abs() < 0.1, "wide-gamut display: kept {kept}, the weight of the colour that is there {want}");
     }
 
     /// The colour views scale the tint by the overlay's opacity: at 0 the photo (or its grey) shows untouched, at 100 the

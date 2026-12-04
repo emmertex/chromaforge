@@ -1207,7 +1207,7 @@ pub fn render(
         };
         return Some(Rendered { image, histogram, deep: Some(deep), warnings, coverage, alpha: None });
     }
-    lcc_pipeline::visualize::apply(&mut image, req.overlay, plan, overlay_mask.as_ref(), all_overlay_alphas.as_deref());
+    lcc_pipeline::visualize::apply(&mut image, req.overlay, plan, overlay_mask.as_ref(), all_overlay_alphas.as_deref(), req.display.as_ref());
     // a Sharpening view is drawn on the CPU from the sharpening band: two planes read back, only
     // while that view shows
     if let (Some(sh), true) = (prep.sharpen.as_ref(), matches!(req.overlay, lcc_pipeline::Overlay::Sharpen(_))) {

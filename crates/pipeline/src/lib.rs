@@ -1482,7 +1482,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         overlay_alpha(req.overlay, &plan, &prep)
     };
     let masks = overlay_alphas_all(req.overlay, &plan, &prep);
-    visualize::apply(&mut image, req.overlay, &plan, mask.as_ref(), masks.as_deref());
+    visualize::apply(&mut image, req.overlay, &plan, mask.as_ref(), masks.as_deref(), req.display.as_ref());
     if let Some(b) = prep.sharpen_blur.as_deref() {
         visualize::sharpen_view(req.overlay, &mut image, &plan.settings, &prep.log_l, b);
     }
