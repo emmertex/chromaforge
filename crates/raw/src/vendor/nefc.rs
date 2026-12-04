@@ -57,11 +57,16 @@
 //!   lossy value range anyway.
 
 use super::pef::{Bits, Huffman, diff};
-use crate::{MAX_SAMPLES, RawError, Result};
+use crate::{RawError, Result, check_samples_fit_bits, checked_nonzero_samples};
 use lcc_tiff::ByteOrder;
 
 /// A table code word whose symbol was never observed (see the module docs).
 const UNSEEN: u8 = u8::MAX;
+
+/// The fewest bits a sample can take in a strip (a code word is at least two bits long): `w × h` samples need at least
+/// `w × h × 2 / 8` bytes of data, and a strip with fewer is truncated (checked by the shared
+/// [`check_samples_fit_bits`], exact: no allowance for a fraction of a byte).
+const MIN_BITS_PER_SAMPLE: u64 = 2;
 
 /// Canonical Huffman table: number of codes of length 1..=16 and the symbols (difference categories) in code order.
 struct Table {
@@ -239,12 +244,12 @@ pub(crate) fn decode_rows(src: &[u8], w: usize, h: usize, rows: usize, bits: u32
     if bits != 12 && bits != 14 {
         return Err(RawError::Unsupported(format!("Nikon compressed NEF with {bits}-bit samples")));
     }
-    let whole = w.checked_mul(h).filter(|&n| n > 0 && n <= MAX_SAMPLES).ok_or(RawError::Limit("NEF image size"))?;
+    let whole = checked_nonzero_samples(&[w, h])?;
     // every code word is at least 2 bits long: a strip that can't hold the image is truncated (also bounds the
     // allocation by the file size)
-    if whole / 4 > src.len() {
-        return Err(RawError::Corrupt(format!("NEF: {} bytes of compressed data for {w}x{h} pixels", src.len())));
-    }
+    check_samples_fit_bits(whole as u64, src.len() as u64, MIN_BITS_PER_SAMPLE, || {
+        RawError::Corrupt(format!("NEF: {} bytes of compressed data for {w}x{h} pixels", src.len()))
+    })?;
     let rows = rows.min(h);
     let n = w.saturating_mul(rows);
     let huff = Huffman::new(
@@ -728,6 +733,30 @@ mod tests {
         assert_eq!(top[..], decode(&src, w, h, 14, &t).unwrap()[..w * MASK_ROWS]);
         assert_eq!(decode_rows(&src, w, h, h + 5, 14, &t).unwrap().len(), w * h, "rows are clamped to the height");
         assert!(decode_rows(&src[..w * h / 4 - 1], w, h, 1, 14, &t).is_err(), "a strip too short for the image is corrupt in any mode");
+    }
+
+    /// The size bound of a strip is the shared exact one: `w × h` samples fit in `len` bytes at two bits a sample, so
+    /// `4 × len` is the most a strip of `len` bytes may claim. `rows = 0` decodes nothing, so the answer is the size
+    /// check alone: `Ok` when it passes, `Err` when it does not. (The old `whole / 4 > len` form let 1-3 samples more
+    /// than that through.)
+    #[test]
+    fn a_strip_may_claim_at_most_four_samples_a_byte() {
+        let t = lossless(14);
+        for len in [1usize, 2, 8, 100] {
+            let src = vec![0u8; len];
+            let at = 4 * len;
+            // a one-row picture of `samples` columns, so every count is a legal rectangle
+            for (samples, fits) in [(at - 1, true), (at, true), (at + 1, false), (at + 2, false), (at + 3, false), (at + 4, false), (at + 5, false)] {
+                let r = decode_rows(&src, samples, 1, 0, 14, &t);
+                assert_eq!(r.is_ok(), fits, "{samples} samples in {len} bytes: {r:?}");
+                if !fits {
+                    assert!(matches!(r, Err(RawError::Corrupt(_))), "{samples} samples in {len} bytes: {r:?}");
+                }
+            }
+        }
+        // the empty strip claims nothing and a zero-sized image is not a picture at all
+        assert!(decode_rows(&[], 1, 1, 0, 14, &t).is_err());
+        assert!(decode_rows(&[0; 4], 0, 5, 0, 14, &t).is_err());
     }
 
     /// A long run of the largest difference drove a predictor past i32: a panic in builds with overflow checks,
