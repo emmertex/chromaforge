@@ -5,7 +5,7 @@
 //! half-resolution component grids, per-component decomposition in CDT, long packet headers, and
 //! horizontal-before-vertical inverse lifting. See `docs/nikon-he.md` for provenance and limits.
 
-use crate::{RawError, Result, checked_nonzero_samples};
+use crate::{RawError, Result, check_samples_fit_bytes, checked_nonzero_samples};
 use oxideav_jpegxs::entropy::packet_body::PrecinctState;
 use oxideav_jpegxs::entropy::{self, BandGeometry, PacketEntry, PacketLayout, PrecinctGeometry, PrecinctTop};
 
@@ -14,6 +14,12 @@ const BANDS: usize = 25;
 /// covers (two rows of each half-resolution component, i.e. four of the picture).
 const MIN_WIDTH: usize = 64;
 const PRECINCT_ROWS: usize = 4;
+/// The most samples a codestream byte is allowed to claim. Every group of four coefficients carries a bitplane count
+/// (coded per group, or per run of groups), so even a flat picture costs a fraction of a bit a sample; 64 samples to
+/// the byte (an eighth of a bit each) is far below that and below any real file. A header that names a bigger
+/// picture than its bytes could code must not make [`decode`] reserve buffers of the size it names from a few
+/// kilobytes of headers (NEFDNG-13). A bound, not a rate: it refuses only what no codestream can be.
+const MAX_SAMPLES_PER_BYTE: u64 = 64;
 /// The layout of a precinct as the entropy decoder reads it: a 12-byte header (`Lprc`, `Q`, `R`, the predictor
 /// modes, `Fs` flags: `fixture` writes these fields), then eight packets (two precinct lines of four components,
 /// [`geometry`]) of at least their seven-byte long header each. A slice starts with a six-byte marker segment and the
@@ -227,6 +233,9 @@ fn preflight(bytes: &[u8], width: usize, height: usize, bits: u32) -> Result<Pre
     let count = dimensions(width, height, bits)?;
     let mut reader = Reader { rest: bytes };
     let header = header(&mut reader, bytes.len(), width, height)?;
+    check_samples_fit_bytes(count as u64, bytes.len() as u64, MAX_SAMPLES_PER_BYTE, 0, || {
+        corrupt(format!("{} bytes of codestream for {width}x{height} pixels", bytes.len()))
+    })?;
     // Reject implausibly short input before reserving image-sized storage.
     if reader.rest.len() < shortest_data(height, header.slice_height) {
         return Err(corrupt("insufficient data for the declared dimensions"));
@@ -1007,6 +1016,48 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// A header-only codestream (its picture headers, the minimum of zeros for its precincts) that names a picture far
+    /// bigger than its bytes could code is refused by the probe and by `decode` before `decode` reserves anything image
+    /// sized: 8192 x 8192 samples (over 0.5 GB of buffers) from a few hundred bytes (NEFDNG-13). The bound is 64
+    /// samples a byte, exact: a picture of 64 x the strip's length passes it, the next size up (counts are multiples
+    /// of eight here) does not.
+    #[test]
+    fn a_codestream_cannot_claim_more_than_64_samples_a_byte() {
+        let base = fixture(70, 12);
+        let headers = &base[..headers_end(&base)];
+        // the strip of `width x height` with `data` zeros after the picture headers, the dimensions patched in
+        let strip = |width: usize, height: usize, data: usize| {
+            let mut bytes = [headers, &vec![0u8; data]].concat();
+            bytes[50..52].copy_from_slice(&(width as u16).to_be_bytes());
+            bytes[52..54].copy_from_slice(&(height as u16).to_be_bytes());
+            declared(bytes)
+        };
+        let enough = shortest_data(4, 1);
+        let total = headers.len() + enough;
+        let width_at_the_bound = 16 * total; // 16 * total * 4 rows = 64 samples a byte
+        assert!(width_at_the_bound.is_multiple_of(2) && (MIN_WIDTH..=65534).contains(&width_at_the_bound));
+        for (width, ok) in [(width_at_the_bound - 2, true), (width_at_the_bound, true), (width_at_the_bound + 2, false), (65534, false)] {
+            let bytes = strip(width, 4, enough);
+            assert_eq!(bytes.len(), total);
+            let (probed, decoded) = (probe(&bytes, width, 4, 14), decode(&bytes, width, 4, 14));
+            if ok {
+                assert_eq!(probed, Ok(1008), "{width} x 4 in {total} bytes");
+                // (the zeros are no codestream body: the preflight accepts, the entropy decode refuses)
+                assert!(decoded.is_err());
+            } else {
+                assert!(matches!(probed, Err(RawError::Corrupt(_))), "{width} x 4 in {total} bytes: {probed:?}");
+                assert!(matches!(decoded, Err(RawError::Corrupt(_))), "{width} x 4 in {total} bytes: {decoded:?}");
+            }
+        }
+        // the hostile shape of the finding: the biggest picture the header can name, with the precinct headers it
+        // takes to pass a height-only guard, and no body (every Lprc is zero)
+        let rows = 8192;
+        let enough = shortest_data(rows, 1);
+        let hostile = strip(8192, rows, enough);
+        assert!(matches!(probe(&hostile, 8192, rows, 14), Err(RawError::Corrupt(_))), "{} bytes", hostile.len());
+        assert!(matches!(decode(&hostile, 8192, rows, 14), Err(RawError::Corrupt(_))));
     }
 
     /// The band weights: a gain is 0..=15 and a priority is a distinct value below 25, each at its edge.
