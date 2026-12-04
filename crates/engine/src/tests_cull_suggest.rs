@@ -60,3 +60,31 @@ fn analyze_suggests_and_applies_stars_and_flags() {
     // somewhere in the library, unrated photos did get ratings and unflagged ones flags
     assert!(r["rated"].as_u64().unwrap_or(0) + r["flagged"].as_u64().unwrap_or(0) > 0, "nothing applied");
 }
+
+/// Without the face model, eyes-open is unknown, never a guess from a stored face box, and the
+/// answer says why (a typed reason) instead of leaving the gap unexplained.
+#[test]
+fn a_stored_face_box_is_not_eyes_open_and_a_missing_model_is_reported() {
+    use crate::tests_face_recognize::{region, set_regions};
+
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    // every photo has a stored face region, as an imported XMP/MWG region would give
+    for id in &vis {
+        set_regions(&mut s, *id, vec![region(0.3, None)]);
+    }
+    let ids = vis.iter().map(|i| i.0).collect::<Vec<_>>();
+    let r = s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
+    let rows = r["photos"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), vis.len());
+    for row in &rows {
+        assert!(row["eyesOpen"].is_null(), "a face box is not a measurement of the eyes: {row}");
+        let id = lcc_catalog::PhotoId(row["id"].as_u64().unwrap_or(0));
+        assert_eq!(s.catalog.photo(id).and_then(|p| p.analysis).and_then(|a| a.eyes_open), None, "nothing stored as eyes_open");
+        assert!(row["cullScore"].is_number(), "the score is still made, with the eyes term neutral");
+    }
+    let why = &r["eyesUnavailable"];
+    assert!(matches!(why["reason"].as_str(), Some("modelNotInstalled" | "modelUnusable")), "typed reason: {why}");
+    assert!(why["message"].as_str().is_some_and(|m| !m.is_empty()), "an actionable message: {why}");
+    assert_eq!(why["photos"].as_u64(), Some(vis.len() as u64), "every photo's eyes went unmeasured");
+}
