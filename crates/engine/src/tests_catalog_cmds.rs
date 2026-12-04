@@ -72,6 +72,7 @@ fn backup_integrity_and_optimise_on_a_disk_catalog() {
     assert_eq!(info["onDisk"], true, "{info}");
     let r = s.execute("catalog.checkIntegrity", &json!({})).unwrap();
     assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["inconsistencies"], json!([]), "a sound catalog: nothing a repair would change, and the list is there");
     let root = lib.join("my-backups");
     let r = s.execute("catalog.backup", &json!({"dir": root.to_string_lossy()})).unwrap();
     let out = PathBuf::from(r["backup"].as_str().unwrap());
@@ -176,6 +177,11 @@ fn export_as_catalog_then_import_it_back_with_a_rule() {
     // the exported photos point at their copies: importing adds them as new photos
     let plan = s.execute("catalog.import", &json!({"path": entry, "preview": true})).unwrap();
     assert_eq!(plan["newPhotos"].as_array().unwrap().len(), 2, "{plan}");
+    // a sound catalog left nothing out: the numbers a window says are there, and zero (the detail is in `read` and `dropped`)
+    for key in ["readLeftOut", "readEventsFailed", "droppedTotal"] {
+        assert_eq!(plan[key], 0, "{key}: {plan}");
+    }
+    assert!(plan["read"].is_object() && plan["dropped"].is_object(), "{plan}");
     assert_eq!(s.catalog.len(), 3, "a preview changes nothing");
     let r = s.execute("catalog.import", &json!({"path": entry})).unwrap();
     assert_eq!(r["imported"], true);

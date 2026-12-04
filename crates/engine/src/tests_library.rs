@@ -112,7 +112,9 @@ fn threshold_compaction_runs_in_the_background() {
 }
 
 #[test]
-fn close_writes_snapshot_and_view_state() {
+fn close_saves_the_state_and_the_view_and_the_next_open_reads_it_back() {
+    // a short session: the closing step makes the catalog log durable and leaves the store alone (a library that was not
+    // changed is not rewritten, so a backup doesn't copy it again); the next open replays the log to the state at close
     let dir = temp_dir("close");
     let mut s = open(&dir, true);
     let ids = s.visible_cloned();
@@ -120,14 +122,37 @@ fn close_writes_snapshot_and_view_state() {
     s.execute("photo.rate", &json!({"rating": 2})).unwrap();
     let expect = s.catalog.to_snapshot();
     s.close_library().unwrap();
-    assert_eq!(std::fs::metadata(dir.join("catalog.log")).unwrap().len(), 0);
+    assert!(std::fs::metadata(dir.join("catalog.log")).unwrap().len() > 0, "the edit is in the log, not in the store yet");
     drop(s); // one session per library (issue #99)
 
     let s2 = open(&dir, true);
     let r = &s2.library.as_ref().unwrap().report;
-    assert_eq!(r.replayed, 0);
+    assert!(r.replayed > 0 && r.failed == 0, "the edit is replayed from the log: {r:?}");
     assert_eq!(s2.catalog.to_snapshot(), expect);
     assert_eq!(s2.selection.active, Some(ids[3]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The long-log twin: a log that has reached the size that compacts it during a session is checkpointed by the close, and
+/// the log is empty after it, as every close used to leave it.
+#[test]
+fn close_checkpoints_a_log_that_has_reached_the_compaction_size() {
+    let dir = temp_dir("close-long");
+    let mut s = open(&dir, true);
+    let ids = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [ids[3].0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    // (the session's own limit, lowered after the edits so that the close finds the log at it)
+    s.library.as_mut().unwrap().journal_mut().policy = lcc_catalog::SnapshotPolicy { max_records: 1, max_bytes: u64::MAX };
+    let expect = s.catalog.to_snapshot();
+    s.close_library().unwrap();
+    assert_eq!(std::fs::metadata(dir.join("catalog.log")).unwrap().len(), 0, "the closing checkpoint reset the log");
+    drop(s);
+
+    let s2 = open(&dir, true);
+    assert_eq!(s2.library.as_ref().unwrap().report.replayed, 0);
+    assert_eq!(s2.catalog.to_snapshot(), expect);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1145,4 +1170,45 @@ fn a_damaged_thumbnail_cache_opens_and_its_bad_files_go() {
     assert!(d.size() > 0);
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log with one damaged record in the middle: the library opens at the state before it, and says so in plain words, with
+/// the file that keeps the changes after it. A sound log says nothing. (Closing no longer compacts the log, so a damaged
+/// record can cost weeks of edits; the user must not find out only from their ratings.)
+#[test]
+fn a_library_whose_log_is_damaged_part_way_tells_the_user_at_open() {
+    let dir = temp_dir("damaged-log");
+    let mut s = open(&dir, true);
+    let ids = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [ids[3].0]})).unwrap();
+    for rating in [1, 2, 3, 4, 5, 1] {
+        s.execute("photo.rate", &json!({"rating": rating})).unwrap();
+    }
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut sound = open(&dir, true);
+    assert!(sound.take_library_warnings().iter().all(|w| !w.contains("damaged part-way")), "a sound log says nothing");
+    sound.close_library().unwrap();
+    drop(sound);
+
+    // one byte flipped inside the second record
+    let log_path = dir.join(lcc_catalog::journal::LOG);
+    let mut bytes = std::fs::read(&log_path).unwrap();
+    let newlines: Vec<usize> = bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i).collect();
+    assert!(newlines.len() >= 4, "the session left several records: {}", newlines.len());
+    bytes[newlines[0] + 20] ^= 0x01;
+    std::fs::write(&log_path, &bytes).unwrap();
+
+    let mut s = open(&dir, true);
+    let report = s.library.as_ref().unwrap().report.clone();
+    let kept = report.damaged.clone().expect("the damaged log was kept under a name");
+    assert!(dir.join(&kept).exists(), "{kept}");
+    let warnings = s.take_library_warnings();
+    let said = warnings.iter().find(|w| w.contains("damaged part-way")).unwrap_or_else(|| panic!("no notice: {warnings:?}"));
+    assert!(said.contains(&kept) && said.contains("nothing was deleted"), "{said}");
+    assert!(s.take_library_warnings().is_empty(), "handed out once");
+    let info = s.execute("library.info", &json!({})).unwrap();
+    assert!(info["settingsWarnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains(&kept)))), "{info}");
+    drop(s);
 }

@@ -252,12 +252,32 @@ pub(crate) fn photo_key(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fl
 /// [`analyze`] of `src` under `s`, cached: a slider drag, a zoomed window or an export of the
 /// same photo reuses it ([`photo_key`]).
 pub fn for_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Arc<AutoMasks> {
+    for_source_with(src, info, s, || crate::depth_model::depth(src, info, s))
+}
+
+/// [`for_source`] with the depth grid's source given (`depth`: only called when `s` has a Depth Range mask). An analysis
+/// whose depth model gave nothing is cached without a grid, and the depth is asked for again at the next call (the depth
+/// model remembers its own failures for a while, [`crate::depth_model`]) so a Depth Range mask picks it up once the
+/// model works, as Lens Blur does; it is not a verdict on the photo for as long as the analysis stays cached.
+fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: impl Fn() -> Option<Plane>) -> Arc<AutoMasks> {
     let (t, tint) = crate::local::effective_wb(info, s);
     let want_depth = crate::depth_model::wanted(s);
     let want_subject = subject_needed(s) && has_subject_model();
     let key = photo_key(src, info, s, false, "auto", (t.to_bits(), tint.to_bits(), want_depth, want_subject));
-    if let Some((_, a)) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key) {
-        return a.clone();
+    let hit = CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, a)| a.clone());
+    if let Some(a) = hit {
+        if !want_depth || a.depth.is_some() {
+            return a;
+        }
+        // the earlier run of the depth model gave nothing: ask again
+        let Some(grid) = depth() else { return a };
+        let mut with = (*a).clone();
+        with.depth = Some(grid);
+        let with = Arc::new(with);
+        if let Some(slot) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = with.clone();
+        }
+        return with;
     }
     let mut analysed = analyze(&proxy(src, info, s));
     if want_subject && let Some(subject) = model_subject(src, info, s) {
@@ -267,7 +287,7 @@ pub fn for_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Arc<A
         crate::scene_model::apply(&mut analysed, &scene);
     }
     if want_depth {
-        analysed.depth = crate::depth_model::depth(src, info, s);
+        analysed.depth = depth();
     }
     let a = Arc::new(analysed);
     let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -702,6 +722,54 @@ fn landscape(lab: &[[f32; 3]], smoothness: &[f32], sky: &Sky, w: usize, h: usize
 mod tests {
     use super::*;
 
+    /// A photo whose depth model gave nothing is not stuck without a depth grid for as long as its analysis stays
+    /// cached: the next render asks again (as Lens Blur does), uses the grid once there is one, and then stops asking.
+    #[test]
+    fn a_depth_range_mask_picks_up_the_depth_model_once_it_works() {
+        use std::cell::Cell;
+        let _caches = crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut s = DevelopSettings::default();
+        s.masks.push(lcc_develop::Mask {
+            id: 1,
+            components: vec![lcc_develop::MaskComponent {
+                anchor: None,
+                name: None,
+                op: lcc_develop::MaskOp::Add,
+                invert: false,
+                shape: lcc_develop::MaskShape::DepthRange { lo: 0.0, hi: 0.5, feather: 0.1 },
+            }],
+            ..Default::default()
+        });
+        // (this test's own picture: the analysis cache is process-wide)
+        let src = Rgb32f::from_fn(32, 24, |x, y| [x as f32 / 32.0, y as f32 / 24.0, 0.4231]);
+        let info = SourceInfo::default();
+        let asked = Cell::new(0usize);
+        let answer: Cell<Option<f32>> = Cell::new(None);
+        let depth = || {
+            asked.set(asked.get() + 1);
+            answer.get().map(|v| Plane { width: 4, height: 3, data: vec![v; 12] })
+        };
+        let first = for_source_with(&src, &info, &s, depth);
+        assert!(first.depth.is_none(), "the model gave nothing");
+        let again = for_source_with(&src, &info, &s, depth);
+        assert!(again.depth.is_none());
+        assert_eq!(asked.get(), 2, "the failed depth is asked for again, not cached as a verdict");
+        answer.set(Some(0.25));
+        let now = for_source_with(&src, &info, &s, depth);
+        assert_eq!(now.depth.as_ref().map(|d| d.data[0]), Some(0.25), "the grid is used once the model works");
+        assert_eq!(asked.get(), 3);
+        // and it stays: no more questions, and the rest of the analysis is what it was
+        let kept = for_source_with(&src, &info, &s, depth);
+        assert_eq!(asked.get(), 3);
+        assert_eq!(kept.depth, now.depth);
+        assert_eq!(kept.subject, first.subject);
+        // a photo with no Depth Range mask never asks
+        let plain = DevelopSettings::default();
+        let other = Rgb32f::from_fn(32, 24, |x, y| [y as f32 / 24.0, x as f32 / 32.0, 0.5171]);
+        assert!(for_source_with(&other, &info, &plain, depth).depth.is_none());
+        assert_eq!(asked.get(), 3);
+    }
+
     /// The stored grid is in unflipped image coordinates: a crop flip is applied once, by the
     /// render frame in [`sample`], not also to the analysis proxy.
     #[test]
@@ -739,6 +807,8 @@ mod tests {
                 }
             })
         };
+        // (the cache is process-wide, and a test of the depth model's installs clears it)
+        let _caches = crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
         let s = DevelopSettings::default();
         let id = |key| Some(crate::SourceIdentity { key, size: [6000, 4000] });
         let photo = SourceInfo { identity: id(0x5eed_0001), ..Default::default() };

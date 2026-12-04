@@ -47,9 +47,10 @@ fn path(op: &str, value: &str) -> serde_json::Value {
     json!({"field": "filePath", "op": op, "value": value})
 }
 
-/// Every album's count in `c`, each album counted alone (no pass, rules worked out per photo).
+/// Every album's count in `c`, each album counted alone (no pass, rules worked out per photo), but for the collection sets: the tally keeps no count for a set
+/// ([`AlbumTally`]: a set's count would go stale when a collection in it changes).
 fn counted_alone(c: &Catalog) -> Vec<(AlbumId, usize)> {
-    let mut v: Vec<_> = c.albums().map(|a| (a.id, c.album_count(a.id))).collect();
+    let mut v: Vec<_> = c.albums().filter(|a| !a.folder).map(|a| (a.id, c.album_count(a.id))).collect();
     v.sort_unstable();
     v
 }

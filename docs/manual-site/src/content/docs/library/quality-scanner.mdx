@@ -22,20 +22,29 @@ import { Aside } from '@astrojs/starlight/components';
 
 | Factor | What it is | 100 means |
 | --- | --- | --- |
-| **Blur (sharpness)** | Detail energy in the photo's sharpest areas, at thumbnail size — the measure **Assisted Culling** shows as Focus | crisp |
+| **Blur (sharpness)** | Detail energy in the photo's sharpest areas, at thumbnail size — the measure **Assisted Culling** shows as Focus. With **Face-aware sharpness** on (the default), it is read inside detected faces instead, so background bokeh doesn't count against it | crisp |
 | **Noise** | The grain in the photo's flattest areas, against what a clean photo carries | grain-free |
 | **Exposure** | How much of the frame isn't clipped, and how close its tones sit to a well-exposed middle | nothing blown or crushed, mid-tones where they belong |
 | **Compression artifacts** | The step across JPEG's 8-pixel block edges against the photo's other edges | no visible blocks |
 
-- **Compression artifacts** are measured on JPEG sources only: a raw's data was never JPEG encoded, and a preview-only raw is measured on the camera JPEG it keeps. A factor that isn't measured shows as absent, not as 0.
+- **Compression artifacts** are measured on JPEG files only: a raw's data was never JPEG encoded, and a preview-only raw is not measured either (the scan reads a thumbnail of the camera JPEG it keeps, which is far larger than 512 px). Blocks are only visible at the thumbnail size the scan reads (512 px on the long edge), so a JPEG larger than that, or one whose size the library doesn't know, is not measured for them: its **Compression artifacts** factor is absent and the score is the mean of the other factors, rather than a "clean" 100 nobody checked. A factor that isn't measured shows as absent, not as 0. A photo with no factor that has a weight and was measured (only **Compression artifacts** weighted, and it wasn't measured) has no score: it stays **Pending**, with no flag or stars from the scan, and is not rejected for it.
 - **The score** is the factors' weighted mean; a weight of 0 leaves a factor out of it (it is still measured and shown), and every weight at 0 is refused — there would be nothing to score.
+
+## Face-aware sharpness
+
+- **Face-aware sharpness (ignore background bokeh)** is a toggle under **Basic Factors**, on by default. With it on, a photo that has detected faces has its **Blur (sharpness)** measured inside the face boxes the catalog already stores (from **Detect Faces** or face regions read from XMP), rather than across the whole frame.
+- **Why**: a Portrait Mode or shallow depth-of-field photo keeps most of the frame deliberately out of focus. Measuring sharpness across all of it would call a tack-sharp portrait blurry; measuring it on the face scores the subject, so the bokeh is not penalized.
+- **Several faces** combine by area, so the largest face (the primary subject) weighs most; a small soft face beside a sharp one only lowers the score a little. A face too small to measure at thumbnail size is left out.
+- **No faces, no change**: a photo with no detected faces (a landscape, a building, an object) automatically uses whole-frame sharpness, exactly as before. Faces you chose to **ignore** are not measured.
+- **The other three factors stay whole-frame**: noise, exposure and compression artifacts describe the photo as a whole, not its subject.
+- Turn the toggle **off** to measure sharpness across the whole frame for every photo, as the scanner did before.
 
 ## Scanning
 
 - **Scope**: the selected photos (else the photos in view), the folder shown (the Folders panel's or Browse's; its subfolders too when the view shows them), or the whole catalog — the library's photos, the ones a score can stay on.
-- **Unscanned only** is the default: a scan measures photos no scan has scored. **Scan photos that have a score already (rescan all)** measures every photo in scope again and overwrites its score.
+- **Unscanned only** is the default: a scan measures photos no scan has scored, and photos whose stored score holds a **Compression artifacts** value the scan would no longer measure (scanned by an older version, which called every large JPEG clean). **Scan photos that have a score already (rescan all)** measures every photo in scope again and overwrites its score.
 - **Pick Flags**: **Accepted at or above** and **Rejected at or below** are the two cutoffs (70 and 25 to start) and can't cross.
-- **Basic Factors**: each factor's weight, 0 to 10.
+- **Basic Factors**: each factor's weight, 0 to 10, and the **Face-aware sharpness** toggle (above).
 - **In the background**: the Activity stack shows how far the scan is and can stop it.
 
 ## Pick Flags
@@ -85,10 +94,12 @@ import { Aside } from '@astrojs/starlight/components';
 chromaforge-cli quality-scan --library ~/Pictures/MyLibrary --accepted 75 --rejected 20 --apply-flags
 chromaforge-cli quality-scan --library ~/Pictures/MyLibrary --auto-rate --auto-flag --overwrite-metadata
 chromaforge-cli quality-scan --connect --scope selection --rescan --star-breaks 15,35,50,65,80
+chromaforge-cli quality-scan --library ~/Pictures/MyLibrary --no-face-aware
 chromaforge-cli run --library ~/Pictures/MyLibrary photo.qualityScan '{"scope": "catalog", "wait": true, "autoRate": true}'
 ```
 
-- **`photo.qualityScan`** takes `scope` (`selected`, `view`, `folder` with `path`, or `catalog`), `ids`, `accepted`, `rejected`, `applyFlags`, `rescan`, `weights`, `autoRate`, `overwriteMetadata`, `starBreaks` (five numbers, 0–100, not decreasing), `wait`, `cancel` and `status`.
+- **`photo.qualityScan`** takes `scope` (`selected`, `view`, `folder` with `path`, or `catalog`), `ids`, `accepted`, `rejected`, `applyFlags`, `rescan`, `weights`, `faceAware` (bool, default `true`), `autoRate`, `overwriteMetadata`, `starBreaks` (five numbers, 0–100, not decreasing), `wait`, `cancel` and `status`.
+- **`faceAware`** measures sharpness inside the photo's detected face boxes so background bokeh doesn't lower the score, falling back to the whole frame when a photo has no measurable face; `--no-face-aware` (or `faceAware: false`) measures the whole frame for every photo.
 - The summary carries `rated` (photos whose rating the scan changed) beside `flagged`, `accepted`, `pending` and `rejected`, and each photo in `photos` carries the `rating` it has after the scan.
 - **`photo.qualityScanPump`** takes a finished background scan in and writes it; the MCP server reaches the same commands. See [Commands](../../automate/commands/) and [Command line](../../automate/cli/).
 

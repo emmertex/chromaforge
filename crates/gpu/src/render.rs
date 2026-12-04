@@ -17,6 +17,11 @@ use lcc_raster::{Histogram, Plane, Rgb32f, Rgba8};
 use crate::ctx::{Buf, FailKind, Gpu, fail, groups1, groups2};
 use crate::params::{Present, finish_block};
 
+// Smooth Skin's member mask is two 32-bit words and the kernel stops at 64 faces (`o >= 64u`): a larger settings limit would
+// make the card drop faces 65 and up (the CPU keeps them) without a word.
+const _: () =
+    assert!(lcc_develop::MAX_SKIN_FACES == 64, "the GPU's skin kernel holds 64 faces: widen the member mask and `skin.wgsl` with the limit");
+
 /// Device-resident stages of one view, kept next to the CPU [`lcc_pipeline::StageCache`]
 /// (as its extension). Holds the last two output sizes, like the CPU cache.
 #[derive(Default)]
@@ -69,6 +74,9 @@ struct Planes {
 #[derive(Clone)]
 struct MaskBufs {
     key: u64,
+    /// How many masks the planes hold (the render's kept masks, [`lcc_pipeline::masks::kept_within`]): planes built
+    /// under another cap are not these, whatever the document's key says.
+    kept: usize,
     chroma: Option<u32>,
     mattes: Option<Arc<lcc_pipeline::masks::Mattes>>,
     alpha: Arc<MaskAlpha>,
@@ -103,8 +111,9 @@ impl MaskAlpha {
 }
 
 impl MaskBufs {
-    fn fits(&self, key: u64, chroma: Option<u32>, mattes: Option<&Arc<lcc_pipeline::masks::Mattes>>) -> bool {
+    fn fits(&self, key: u64, kept: usize, chroma: Option<u32>, mattes: Option<&Arc<lcc_pipeline::masks::Mattes>>) -> bool {
         self.key == key
+            && self.kept == kept
             && self.chroma == chroma
             && match (&self.mattes, mattes) {
                 (None, None) => true,
@@ -247,8 +256,11 @@ impl<'a> Cx<'a> {
     pub fn run(&mut self, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
         let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
         self.gpu.run(enc, name, p, bufs, groups);
+        if crate::ctx::failed() {
+            return; // refused (over the device's limit, or the render had failed): nothing was recorded to flush
+        }
         // every kernel runs 256 invocations per workgroup
-        self.pending += groups.iter().map(|g| *g as u64).product::<u64>() * 256;
+        self.pending = self.pending.saturating_add(groups.iter().fold(1u64, |n, g| n.saturating_mul(u64::from(*g))).saturating_mul(256));
         if self.pending >= FLUSH_INVOCATIONS {
             self.flush();
         }
@@ -337,7 +349,7 @@ impl<'a> Cx<'a> {
     /// buffer fails the render over to the CPU instead of raising a validation error.
     pub fn copy_range(&mut self, src: &Buf, from: usize, dst: &Buf, to: usize, len: usize) {
         if from.checked_add(len).is_none_or(|e| e > src.len) || to.checked_add(len).is_none_or(|e| e > dst.len) {
-            fail(FailKind::Fatal, format!("copy of {len} values at {from} → {to} past a buffer of {} / {}", src.len, dst.len));
+            fail(FailKind::Caller, format!("copy of {len} values at {from} → {to} past a buffer of {} / {}", src.len, dst.len));
             return;
         }
         if len == 0 {
@@ -896,14 +908,17 @@ pub fn render(
     lap("planes", &mut t, &mut cx);
 
     // 4. masks (kept with the planes)
-    let (masks, terms, curves) = masks(&mut cx, src, &lin, &prep, plan, &mut host, &mut planes);
+    // (the one list of masks this render applies: its planes, terms, curves, Point Color / mixer / tone lists
+    // (`FinishParams::new` over the same cap) and overlays all follow it)
+    let kept = kept_masks(plan);
+    let (masks, terms, curves) = masks(&mut cx, src, &lin, &prep, plan, &kept, &mut host, &mut planes);
     lap("masks", &mut t, &mut cx);
     if let Some(c) = stages {
         c.put(Entry { src: src.clone(), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, draft_col, planes });
     }
 
     // 5. per-pixel stage
-    let mut fp = FinishParams::new(s, &plan.frame, info, w, h, plan.px_per_long, prep.air, req.space);
+    let mut fp = finish_params(plan, info, prep.air, req.space, deep);
     // soft proofing as the CPU's `finish` sets it up (an output-device table never gets here: see `render`)
     fp.proof = req.proof.map(|pr| pr.params(req.space));
     // (a deep render is in the output space, as on the CPU: `finish::finish_deep`)
@@ -938,8 +953,14 @@ pub fn render(
     // the histogram's words follow the image (one readback for both)
     let out = cx.zeroed(n + HIST_WORDS + if deep { 3 * n } else { 0 });
     if fault == Some(crate::Fault::Validation) {
-        // a dispatch the device rejects (too many workgroups)
-        cx.run("box_h", &[0; 5], &[Some(&aux), Some(&out)], [gpu.device.limits().max_compute_workgroups_per_dimension + 1, 1, 1]);
+        // a command the device rejects whatever its limits (a buffer that can be used for nothing): the render's error scope
+        // takes it for a device error, as a validation error raised by a real command
+        drop(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("injected validation fault"),
+            size: 16,
+            usage: wgpu::BufferUsages::empty(),
+            mapped_at_creation: false,
+        }));
     }
     // in bands of rows: each dispatch (and submission) stays short on a slow GPU
     let mut rows = (BAND_PIXELS / w.max(1) / 16 * 16).max(16); // whole workgroups: bands never overlap
@@ -1004,6 +1025,8 @@ pub fn render(
             groups2(w, rows.min(h - y0), [16, 16]),
         );
     }
+    // (the plan's warnings: worked out once, for whichever way the render returns)
+    let warnings = lcc_pipeline::plan_warnings(plan);
     if let Some(slot) = display.filter(|_| can_display(gpu, plan, req)) {
         // (the canvas a fill covers past the photo's edge counts as the photo, as on the CPU)
         let filled_past_edge = lcc_pipeline::genpatch::edge_fill(s, info.generated.as_ref()).is_some();
@@ -1011,43 +1034,34 @@ pub fn render(
         let (frame, histogram) = to_texture(&mut cx, &out, w, h, coverage.as_deref())?;
         lap("finish + present", &mut t, &mut cx);
         *slot = Some(frame);
-        return Some(Rendered {
-            image: Rgba8 { width: 0, height: 0, data: Vec::new() },
-            histogram,
-            deep: None,
-            warnings: Vec::new(),
-            coverage,
-            alpha: None,
-        });
+        return Some(Rendered { image: Rgba8 { width: 0, height: 0, data: Vec::new() }, histogram, deep: None, warnings, coverage, alpha: None });
     }
     // the alpha a mask overlay shows: copied out before the readback below submits
     let overlay_mask = req.overlay.mask(s).map(|m| {
-        let list = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(w, h));
-        match list.map(|m| m.id).position(|id| id == m.id).zip(masks.as_ref()).and_then(|(mi, all)| all.plane(&mut cx, mi, n)) {
+        match kept.iter().map(|m| m.id).position(|id| id == m.id).zip(masks.as_ref()).and_then(|(mi, all)| all.plane(&mut cx, mi, n)) {
             Some(plane) => Ok(plane),
             None => Err(m),
         }
     });
     // every visible mask's alpha, for `Overlay::AllMasks` (one tint over all masks at once).
-    // The masks buffer holds each visible mask's alpha back-to-back in the same `list` order the
+    // The masks buffer holds each visible mask's alpha back-to-back in the same `kept` order the
     // single-mask overlay uses, so read the whole buffer back in ONE GPU->CPU transfer and split it
     // on the CPU, instead of one synchronous readback per mask (which stalls the pipeline N times).
     let all_overlay_alphas: Option<Vec<Plane>> = if matches!(req.overlay, lcc_pipeline::Overlay::AllMasks { .. }) {
         masks.as_ref().map(|all| {
-            let list: Vec<_> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(w, h)).collect();
-            if list.is_empty() {
+            if kept.is_empty() {
                 return Vec::new();
             }
             let all = match &**all {
                 MaskAlpha::Joined(b) => b,
                 // (planes too big for one buffer: one readback each)
                 MaskAlpha::Split { planes, .. } => {
-                    return planes.iter().take(list.len()).map(|b| Plane { width: w, height: h, data: cx.read(b, n.min(b.len)) }).collect();
+                    return planes.iter().take(kept.len()).map(|b| Plane { width: w, height: h, data: cx.read(b, n.min(b.len)) }).collect();
                 }
             };
-            let raw: Vec<f32> = cx.read(all, n * list.len());
-            let mut alphas = Vec::with_capacity(list.len());
-            for mi in 0..list.len() {
+            let raw: Vec<f32> = cx.read(all, n * kept.len());
+            let mut alphas = Vec::with_capacity(kept.len());
+            for mi in 0..kept.len() {
                 let s = mi * n;
                 alphas.push(Plane { width: w, height: h, data: raw.get(s..s + n).map(<[f32]>::to_vec).unwrap_or_default() });
             }
@@ -1174,7 +1188,7 @@ pub fn render(
         if let Some(k) = plan.keep {
             image = image.crop(k.x, k.y, k.w, k.h);
         }
-        return Some(Rendered { image, histogram, deep: None, warnings: Vec::new(), coverage, alpha: None });
+        return Some(Rendered { image, histogram, deep: None, warnings, coverage, alpha: None });
     }
     if deep {
         if samples.len() != 3 * n {
@@ -1188,7 +1202,7 @@ pub fn render(
             Some(k) => (deep.crop(k.x, k.y, k.w, k.h), image.crop(k.x, k.y, k.w, k.h)),
             None => (deep, image),
         };
-        return Some(Rendered { image, histogram, deep: Some(deep), warnings: Vec::new(), coverage, alpha: None });
+        return Some(Rendered { image, histogram, deep: Some(deep), warnings, coverage, alpha: None });
     }
     lcc_pipeline::visualize::apply(&mut image, req.overlay, plan, overlay_mask.as_ref(), all_overlay_alphas.as_deref());
     // a Sharpening view is drawn on the CPU from the sharpening band: two planes read back, only
@@ -1202,7 +1216,7 @@ pub fn render(
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
     }
-    Some(Rendered { image, histogram, deep: None, warnings: Vec::new(), coverage, alpha: None })
+    Some(Rendered { image, histogram, deep: None, warnings, coverage, alpha: None })
 }
 
 /// Words of the `hist_k` kernel's output: five 256-bin channels, the total, the vectorscope grid and
@@ -1383,7 +1397,7 @@ fn pre_nr(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
 fn post_nr(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, host: &mut Host) -> Buf {
     let (w, h) = (plan.w, plan.h);
     let s = &*plan.settings;
-    let lens = lcc_pipeline::lens_blur::renders(s, plan.lens_blur.as_deref());
+    let lens = lcc_pipeline::lens_blur::renders(s, plan.lens_blur.as_deref(), plan.mask_cap());
     if !lcc_pipeline::skin_needs_cpu(s) && !lens {
         return img;
     }
@@ -1458,13 +1472,13 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
                 *word |= 1 << (m % 32);
             }
         }
-        let faces = work.faces.len().min(64);
+        let faces = work.faces.len().min(lcc_develop::MAX_SKIN_FACES);
         let mut p = vec![w as u32, rx0 as u32, ry0 as u32, rw as u32, rh as u32, ox as u32, oy as u32, cw as u32, ch as u32];
         p.extend([mf, mw, mh, lf, lw, lh].map(|v| v as u32));
         p.extend([b.all as u32, faces as u32, mask[0], mask[1]]);
         p.extend(consts.map(f32::to_bits));
         p.extend([skin::MIN_COVER, skin::SHINE[0], skin::SHINE[1], kr, kg, kb, eps].map(f32::to_bits));
-        p.extend(work.faces.iter().take(64).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
+        p.extend(work.faces.iter().take(lcc_develop::MAX_SKIN_FACES).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
         cx.run("skin_combine", &p, &[Some(img), Some(&cov), Some(&lab), Some(&fine), Some(&mid), Some(&low)], groups);
     }
     if let Some(t) = t {
@@ -1942,7 +1956,7 @@ struct Prep {
 fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, planes: &mut Planes) -> Prep {
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
-    let sig = local::plane_sigmas(&plan.settings, plan.px_per_long, plan.frame.ow.max(plan.frame.oh), req.quality);
+    let sig = local::plane_sigmas(&plan.settings, plan.px_per_long, plan.frame.ow.max(plan.frame.oh), req.quality, plan.mask_cap());
     let log_l = match &planes.log_l {
         Some(b) => b.clone(),
         None => {
@@ -1999,6 +2013,15 @@ const MAX_DABS: usize = 65_536;
 /// Most words of brush data (stroke records, dab centres, tile lists): indices are stored as
 /// `f32`, exact below 2²⁴.
 const MAX_BRUSH_WORDS: usize = 8 << 20;
+/// Whether the brush kernel takes these strokes of one mask: at most [`MAX_DABS`] dabs across them, no pen pressure (the
+/// kernel varies neither radius nor flow per dab), and no stroke the CPU thins when it stamps it
+/// ([`lcc_pipeline::masks::thins_when_stamped`]: the kernel runs every dab, so a stroke whose opacity builds from overlap
+/// would come out heavier than the reference). Otherwise the CPU rasterizes the mask.
+fn brush_kernel_takes(dabs: &[lcc_pipeline::masks::BrushDabs]) -> bool {
+    dabs.iter().map(|d| d.dabs.len()).sum::<usize>() <= MAX_DABS
+        && dabs.iter().all(|d| d.pressure.is_empty() && !lcc_pipeline::masks::thins_when_stamped(d))
+}
+
 /// Words per stroke record in [`brush_aux`].
 const STROKE_WORDS: usize = 20;
 
@@ -2329,6 +2352,25 @@ fn refine_support(sigma: f32) -> usize {
     one.saturating_mul(2).saturating_add(1)
 }
 
+/// The finish kernel's parameters for `plan`: the CPU's ([`FinishParams::new`], over the plan's own mask cap) and the one rule
+/// the GPU adds to them: a deep (HDR) render's 8-bit companion is rounded, not dithered (`DeepImage::to_rgba8`; the kernel
+/// dithers whenever told to, and the CPU's deep path never reads the flag). Every GPU render builds its parameters here, so
+/// the rule is not a line each caller must remember.
+fn finish_params(plan: &Plan<'_>, info: &SourceInfo, air: f32, space: lcc_pipeline::OutputSpace, deep: bool) -> FinishParams {
+    let mut fp = FinishParams::new(&plan.settings, &plan.frame, info, plan.w, plan.h, plan.px_per_long, air, space, plan.mask_cap());
+    if deep {
+        fp.dither = false;
+    }
+    fp
+}
+
+/// The masks this render applies, in order: [`lcc_pipeline::masks::kept_within`] at the plan's cap
+/// ([`Plan::mask_cap`], from the WHOLE output frame, so a zoomed window keeps the export's masks and an over-cap
+/// document renders as the CPU renders it). The one list every per-mask table of a GPU render is built over.
+fn kept_masks<'a>(plan: &'a Plan<'_>) -> Vec<&'a lcc_develop::Mask> {
+    lcc_pipeline::masks::kept_within(&plan.settings.masks, plan.mask_cap()).collect()
+}
+
 /// Evaluate the masks (`lcc_pipeline::masks::evaluate`): their alpha planes (concatenated,
 /// followed by the blurred chromaticity when local Moiré / Noise need it; kept with the view's
 /// planes, [`MaskBufs`]), their adjustment terms and their local Curves. Shapes without a kernel (Sky, Subject, …) run on the CPU.
@@ -2339,13 +2381,11 @@ fn masks(
     lin: &Buf,
     prep: &Prep,
     plan: &Plan<'_>,
+    list: &[&lcc_develop::Mask],
     host: &mut Host,
     planes: &mut Planes,
 ) -> (Option<Arc<MaskAlpha>>, Vec<[f32; MASK_TERMS]>, Vec<Option<[Lut1; 3]>>) {
     let s = &*plan.settings;
-    // as the CPU path keeps them: the first `max_masks`, so over-cap documents render the same
-    let list: Vec<_> =
-        s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(lcc_pipeline::masks::max_masks(plan.w, plan.h)).collect();
     if list.is_empty() {
         return (None, Vec::new(), Vec::new());
     }
@@ -2360,11 +2400,11 @@ fn masks(
     let curves = list.iter().map(|m| local_curve_luts(&m.curve)).collect();
     let key = lcc_pipeline::masks::alpha_key(&s.masks, s.light.exposure as f32, plan.w, plan.h, plan.mattes.as_deref());
     let chroma = planes.chroma.as_ref().filter(|_| prep.chroma.is_some()).map(|(k, _)| *k);
-    if let Some(m) = planes.masks.as_ref().filter(|m| m.fits(key, chroma, plan.mattes.as_ref())) {
+    if let Some(m) = planes.masks.as_ref().filter(|m| m.fits(key, list.len(), chroma, plan.mattes.as_ref())) {
         return (Some(m.alpha.clone()), terms, curves);
     }
-    let alpha = Arc::new(mask_alpha(cx, src, lin, prep, plan, host, &list));
-    planes.masks = Some(MaskBufs { key, chroma, mattes: plan.mattes.clone(), alpha: alpha.clone() });
+    let alpha = Arc::new(mask_alpha(cx, src, lin, prep, plan, host, list));
+    planes.masks = Some(MaskBufs { key, kept: list.len(), chroma, mattes: plan.mattes.clone(), alpha: alpha.clone() });
     (Some(alpha), terms, curves)
 }
 
@@ -2494,14 +2534,13 @@ fn mask_plane(
                         })
                         .collect();
                     // pen pressure varies radius and flow per dab, which the kernel doesn't take: the CPU rasterizes it
-                    let auxes: Option<Vec<Vec<f32>>> =
-                        if dabs.iter().map(|d| d.dabs.len()).sum::<usize>() > MAX_DABS || dabs.iter().any(|d| !d.pressure.is_empty()) {
-                            None
-                        } else if dabs.iter().any(|d| d.auto) {
-                            dabs.iter().map(|d| brush_aux(&[d], false, w, h)).collect()
-                        } else {
-                            brush_aux(&dabs.iter().collect::<Vec<_>>(), true, w, h).map(|a| vec![a])
-                        };
+                    let auxes: Option<Vec<Vec<f32>>> = if !brush_kernel_takes(&dabs) {
+                        None
+                    } else if dabs.iter().any(|d| d.auto) {
+                        dabs.iter().map(|d| brush_aux(&[d], false, w, h)).collect()
+                    } else {
+                        brush_aux(&dabs.iter().collect::<Vec<_>>(), true, w, h).map(|a| vec![a])
+                    };
                     if auxes.is_none() {
                         None
                     } else if dabs.iter().any(|d| d.auto) {
@@ -2619,7 +2658,162 @@ fn mask_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lcc_develop::DevelopSettings;
+    use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+
+    fn dabs_of(n: usize, r: f64) -> lcc_pipeline::masks::BrushDabs {
+        lcc_pipeline::masks::BrushDabs {
+            dabs: vec![lcc_geom::Point::new(10.0, 10.0); n],
+            r,
+            hard: 0.0,
+            lrc: None,
+            flow: 100.0,
+            density: 100.0,
+            erase: false,
+            auto: false,
+            auto_scale: 1.0,
+            pressure: Vec::new(),
+        }
+    }
+
+    /// What the brush kernel takes (REVIEW2-76): a stroke the CPU thins when it stamps it (over 4e9 pixel visits) is left to
+    /// the CPU, so a renderer that runs every dab does not paint a huge stroke heavier than the reference. Boundaries at
+    /// the work budget (1,000 dabs of 2,000 x 2,000 visits are exactly 4e9), the dab count and pen pressure.
+    #[test]
+    fn a_stroke_the_cpu_thins_is_not_run_dab_by_dab_on_the_gpu() {
+        assert!(brush_kernel_takes(&[dabs_of(1000, 999.0)]), "4e9 visits: at the budget the CPU stamps every dab too");
+        assert!(!brush_kernel_takes(&[dabs_of(1001, 999.0)]), "one dab over it: the CPU thins, so the CPU renders it");
+        assert!(brush_kernel_takes(&[dabs_of(999, 999.0)]), "below it");
+        // the budget is the stroke's own: two strokes each at it are two strokes the CPU stamps whole
+        assert!(brush_kernel_takes(&[dabs_of(1000, 999.0), dabs_of(1000, 999.0)]));
+        assert!(!brush_kernel_takes(&[dabs_of(10, 3.0), dabs_of(1001, 999.0)]), "one thinned stroke among others");
+        // the kernel's own limits
+        assert!(brush_kernel_takes(&[dabs_of(MAX_DABS, 3.0)]), "exactly MAX_DABS dabs");
+        assert!(!brush_kernel_takes(&[dabs_of(MAX_DABS - 5, 3.0), dabs_of(6, 3.0)]), "MAX_DABS + 1 across strokes");
+        let mut pressured = dabs_of(3, 3.0);
+        pressured.pressure = vec![0.5; 3];
+        assert!(!brush_kernel_takes(&[pressured]), "pen pressure is the CPU's");
+        assert!(brush_kernel_takes(&[]), "no strokes: nothing the kernel cannot take");
+    }
+
+    fn whole_frame_mask(id: u32) -> Mask {
+        let shape = MaskShape::Radial { center: lcc_geom::Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false };
+        Mask { id, components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() }
+    }
+
+    /// What the host got wrong fails the render but not the device (REVIEW2 low 8): a copy past a buffer, and a curve table
+    /// of the wrong length (it would shift every later offset of the parameter block), are the caller's mistakes.
+    #[test]
+    fn a_hosts_own_mistakes_fail_the_render_not_the_device() {
+        use crate::ctx::{FailKind, take_failure};
+        let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);
+        let info = lcc_pipeline::SourceInfo::default();
+        let s = DevelopSettings::default();
+        let plan = lcc_pipeline::plan(&src, &info, &s, &lcc_pipeline::RenderRequest::fit(8, 8));
+        let mut fp = finish_params(&plan, &info, 0.0, lcc_pipeline::OutputSpace::Srgb, false);
+        let table = |n: usize| lcc_color::spline::Lut1 { v: vec![0.5; n] };
+        let (good, bad) = (crate::params::CURVE_N as usize, crate::params::CURVE_N as usize + 1);
+        let present = crate::params::Present { clarity: false, texture: false, sharpen: false, dark: false, chroma: false };
+        let _ = take_failure();
+        fp.curves = Some([table(good), table(good), table(good)]);
+        let (block, _) = crate::params::finish_block(&fp, &[], &[], &present);
+        assert!(!block.is_empty() && take_failure().is_none(), "tables of the right length are no failure");
+        fp.curves = Some([table(good), table(bad), table(good)]);
+        let (block, _) = crate::params::finish_block(&fp, &[], &[], &present);
+        assert!(block.is_empty(), "no block is handed out");
+        assert_eq!(take_failure().map(|f| f.kind), Some(FailKind::Caller), "a table one entry too long");
+        fp.curves = Some([table(good - 1), table(good), table(good)]);
+        let _ = crate::params::finish_block(&fp, &[], &[], &present);
+        assert_eq!(take_failure().map(|f| f.kind), Some(FailKind::Caller), "and one entry too short");
+
+        let Some(gpu) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device (the copy)");
+            return;
+        };
+        let _scope = crate::ctx::RenderScope::new(&gpu);
+        let _ = take_failure();
+        let (a, b) = (gpu.upload(&[0u32; 8]), gpu.upload(&[0u32; 8]));
+        let mut cx = Cx::new(&gpu);
+        cx.copy_range(&a, 4, &b, 0, 4);
+        cx.copy_range(&a, 0, &b, 4, 4);
+        assert!(take_failure().is_none(), "a copy to the end of either buffer is no failure");
+        cx.copy_range(&a, 4, &b, 0, 5);
+        assert_eq!(take_failure().map(|f| f.kind), Some(FailKind::Caller), "one word past the source");
+        cx.copy_range(&a, 0, &b, 4, 5);
+        assert_eq!(take_failure().map(|f| f.kind), Some(FailKind::Caller), "one word past the destination");
+        cx.copy_range(&a, usize::MAX, &b, 0, 2);
+        assert_eq!(take_failure().map(|f| f.kind), Some(FailKind::Caller), "an offset that overflows");
+    }
+
+    #[test]
+    fn a_deep_renders_8_bit_companion_is_rounded_not_dithered() {
+        let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);
+        let info = lcc_pipeline::SourceInfo::default();
+        let s = DevelopSettings::default();
+        let plan = lcc_pipeline::plan(&src, &info, &s, &lcc_pipeline::RenderRequest::fit(8, 8));
+        let space = lcc_pipeline::OutputSpace::Srgb;
+        assert!(finish_params(&plan, &info, 0.0, space, false).dither, "an ordinary render of a current process is dithered");
+        assert!(!finish_params(&plan, &info, 0.0, space, true).dither, "a deep one is not");
+    }
+
+    /// The masks a render applies are `kept_within` the plan's cap, hidden and empty ones passed over (no device: the plan
+    /// of a tiny image given the whole-frame size of a huge export, so its cap is the floor of 16).
+    #[test]
+    fn the_masks_of_a_render_are_the_first_live_ones_up_to_the_plans_cap() {
+        let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);
+        let mut list: Vec<Mask> = (1..=20).map(whole_frame_mask).collect();
+        list[1].visible = false;
+        list[2].components.clear();
+        let s = DevelopSettings { masks: list, ..Default::default() };
+        let mut plan = lcc_pipeline::plan(&src, &lcc_pipeline::SourceInfo::default(), &s, &lcc_pipeline::RenderRequest::fit(8, 8));
+        let ids = |plan: &Plan<'_>| kept_masks(plan).iter().map(|m| m.id).collect::<Vec<_>>();
+        // the tiny frame itself has room for every mask
+        assert_eq!(ids(&plan).len(), 18, "20 masks, one hidden, one empty");
+        plan.full_size = (20_000, 20_000);
+        assert_eq!(plan.mask_cap(), 16);
+        let kept = ids(&plan);
+        assert_eq!(kept.len(), 16, "the cap of the whole frame, not of the 8 x 8 plane");
+        assert_eq!(&kept[..3], &[1, 4, 5], "in order, the hidden and the empty one passed over");
+        assert_eq!(kept.last(), Some(&18), "the 16th live mask is the last one kept");
+    }
+
+    /// Alpha planes built for one cap are not reused under another (the key of the document does not carry the cap): the
+    /// number of masks they hold is part of what they fit.
+    #[test]
+    fn planes_built_for_another_number_of_masks_are_not_reused() {
+        let planes =
+            MaskBufs { key: 7, kept: 16, chroma: None, mattes: None, alpha: Arc::new(MaskAlpha::Split { planes: Vec::new(), chroma: None }) };
+        assert!(planes.fits(7, 16, None, None), "the same key, count and chromaticity fit");
+        assert!(!planes.fits(7, 17, None, None), "one more mask: not these planes");
+        assert!(!planes.fits(7, 15, None, None), "one fewer: not these planes");
+        assert!(!planes.fits(8, 16, None, None), "another document");
+        assert!(!planes.fits(7, 16, Some(3), None), "another chromaticity");
+    }
+
+    /// A dispatch the device's limit refuses records nothing, so it is not counted towards the next flush (a refused huge
+    /// dispatch used to push `pending` past `FLUSH_INVOCATIONS` and cost an extra submission, and its product could
+    /// overflow); one that is recorded counts, saturating.
+    #[test]
+    fn a_refused_dispatch_is_not_counted_as_pending_work() {
+        let Some(gpu) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        let max = gpu.device.limits().max_compute_workgroups_per_dimension;
+        let Some(over) = max.checked_add(1) else {
+            lcc_testkit::skip!(Gpu, "the adapter's workgroup limit is u32::MAX: no dispatch is over it");
+            return;
+        };
+        let _scope = crate::ctx::RenderScope::new(&gpu);
+        let _ = crate::ctx::take_failure();
+        let (a, out) = (gpu.upload(&[0u32; 64]), gpu.upload(&[0u32; 64]));
+        let mut cx = Cx::new(&gpu);
+        cx.run("box_h", &[0; 5], &[Some(&a), Some(&out)], [1, 1, 1]);
+        assert_eq!(cx.pending, 256, "a recorded dispatch counts its invocations");
+        cx.run("box_h", &[0; 5], &[Some(&a), Some(&out)], [over, over, over]);
+        assert_eq!(cx.pending, 256, "a refused one adds nothing");
+        assert!(crate::ctx::take_failure().is_some_and(|f| f.kind == FailKind::Limit), "and is the render's failure");
+        drop(cx);
+    }
 
     /// The colour NR of processes V1–V7 (`local::colour_nr`) on the device matches the CPU: the 3 × 3
     /// chromaticity median exactly (it is a selection), the whole step to float rounding. The median's

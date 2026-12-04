@@ -389,3 +389,65 @@ fn scan_ratings_are_filterable() {
     want.sort_unstable();
     assert_eq!(shown, want, "the filter's answer is the scan's rating, through the same op");
 }
+
+/// Face-aware sharpness through the whole command (issue #1857): the face boxes stored in the
+/// catalog reach the measurement — the stored sharpness is the pipeline's face-box measure on the
+/// photo's own source — and `faceAware: false` measures the whole frame instead.
+#[test]
+fn scan_reads_the_catalogs_face_boxes_for_sharpness() {
+    use lcc_pipeline::quality::{QualityFactors, QualityWeights};
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    // a face box on the photo (a fifth of the frame, off-centre), as Face Detection would store it
+    let face = lcc_geom::Rect { x0: 0.35, y0: 0.30, x1: 0.55, y1: 0.55 };
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions.push(lcc_meta::Region { rect: face, kind: lcc_meta::RegionKind::Face, name: None, description: None });
+    s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+
+    // face-aware (the default): the stored sharpness is the face-box measure on the photo's source
+    let r = s.execute("photo.qualityScan", &json!({"ids": [id.0], "wait": true, "rescan": true})).unwrap();
+    assert_eq!(r["failed"].as_u64().unwrap_or(1), 0, "{r}");
+    let aware_stored = s.catalog.photo(id).unwrap().analysis.and_then(|a| a.quality).unwrap().sharpness;
+    let src = s.source_now(id, crate::media::SourceLevel::Thumb).unwrap();
+    // (the demo photos are larger than the measure size, so the scan measures no blockiness on them:
+    // the same gate the scan's frames use)
+    let jpeg = crate::quality_scan::blockiness_measured(s.catalog.photo(id).unwrap());
+    let aware_expected = QualityFactors::measure_with_faces(&src, QualityWeights::default(), jpeg, &[face]).sharpness;
+    assert!((aware_stored - aware_expected).abs() < 1e-3, "stored {aware_stored} vs the face-box measure {aware_expected}");
+
+    // faceAware off: the whole frame is measured, exactly as the pipeline's whole-frame measure
+    let r = s.execute("photo.qualityScan", &json!({"ids": [id.0], "wait": true, "rescan": true, "faceAware": false})).unwrap();
+    assert_eq!(r["failed"].as_u64().unwrap_or(1), 0, "{r}");
+    let whole_stored = s.catalog.photo(id).unwrap().analysis.and_then(|a| a.quality).unwrap().sharpness;
+    let whole_expected = QualityFactors::measure(&src, QualityWeights::default(), jpeg).sharpness;
+    assert!((whole_stored - whole_expected).abs() < 1e-3, "stored {whole_stored} vs the whole-frame measure {whole_expected}");
+}
+
+/// `wait` runs the scan inside the command, under a row that can still be stopped (from another
+/// connection): it stops between batches, keeps the scores it measured and says it was cancelled.
+#[test]
+fn a_waited_scan_stops_when_its_row_is_cancelled_and_keeps_what_it_measured() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().map(|i| i.0).collect();
+    assert!(ids.len() > 8, "more photos than one batch: {}", ids.len());
+    let activity = s.activity.clone();
+    let stopper = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < until {
+            if let Some(t) = activity.list().into_iter().find(|t| t.kind == "qualityScan" && t.done > 0) {
+                assert!(t.cancellable, "the waited scan's row can be stopped");
+                activity.cancel(t.id).unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    });
+    let r = s.execute("photo.qualityScan", &json!({"ids": ids, "wait": true})).unwrap();
+    assert!(stopper.join().unwrap(), "the row showed progress: {r}");
+    assert_eq!(r["cancelled"], true, "{r}");
+    let measured = r["measured"].as_u64().unwrap();
+    assert!(measured > 0 && (measured as usize) < ids.len(), "stopped part way: {r}");
+    let scored = ids.iter().filter(|id| s.catalog.photo(lcc_catalog::PhotoId(**id)).unwrap().analysis.and_then(|a| a.quality).is_some()).count();
+    assert_eq!(scored as u64, measured, "every score measured is stored whole, and only those");
+}

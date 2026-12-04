@@ -351,7 +351,7 @@ impl Session {
                 SkinPurpose::Smooth => "Finding skin",
                 SkinPurpose::Blemishes(_) => "Finding blemishes",
             };
-            let task = self.activity.start("retouch", label, crate::activity::Cancel::No);
+            let task = self.activity.start("retouch", label, crate::activity::Cancel::Drop("writes nothing: the UI thread applies what it finds"));
             let spawned = std::thread::Builder::new().name("skin".into()).spawn(move || {
                 let _task = task;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

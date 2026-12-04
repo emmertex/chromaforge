@@ -1910,17 +1910,16 @@ mod tests {
         }
         h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), t);
         h.settle(SETTLE);
+        let rect = region(None).rect;
+        let face = |photo: u64, score: f32| crate::panels::person::Face { photo, index: 0, rect, region_rect: rect, score };
         let page = crate::panels::person::PersonPage {
             name: "Jane Doe".into(),
             total: 1,
-            confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0 }],
-            more: ids[1..6]
-                .iter()
-                .zip([0.95, 0.80, 0.80, 0.80, 0.60])
-                .map(|(id, score)| crate::panels::person::Face { photo: id.0, index: 0, rect: region(None).rect, score })
-                .collect(),
+            confirmed: vec![face(ids[0].0, 0.0)],
+            more: ids[1..6].iter().zip([0.95, 0.80, 0.80, 0.80, 0.60]).map(|(id, score)| face(id.0, score)).collect(),
             ready: true,
             pending: 0,
+            prototype: None,
         };
         let set_page = |h: &mut Headless| {
             h.app.caches.person_page = Some((

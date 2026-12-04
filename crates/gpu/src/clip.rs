@@ -21,6 +21,7 @@ use bytemuck::{Pod, Zeroable};
 
 pub use crate::ai::Card;
 use crate::cards::AdapterKey;
+use crate::ctx::sat_u32;
 
 /// Longest wait for one batch before the device is given up on.
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -108,7 +109,7 @@ fn dev_for(card_key: Option<&str>) -> Result<Arc<Dev>, String> {
 
 fn dev_on(card: Card) -> Result<Arc<Dev>, String> {
     if let Some(why) = broken_reason_on(card) {
-        return Err(format!("stopped after a GPU failure: {why}"));
+        return Err(crate::Unavailable::Stopped(why).to_string());
     }
     if let Some(why) = crate::switched_off() {
         return Err(why);
@@ -116,7 +117,7 @@ fn dev_on(card: Card) -> Result<Arc<Dev>, String> {
     let slot = DEVS.get(card.index()).ok_or(crate::ai::NO_SECOND_CARD)?;
     let _work = match slot.get() {
         Some(_) => None,
-        None => Some(crate::exit::enter().ok_or("the app is closing")?),
+        None => Some(crate::exit::enter().ok_or(crate::CLOSING)?),
     };
     slot.get_or_init(|| create_device(card).map(Arc::new)).as_ref().map(Arc::clone).map_err(|e| e.clone())
 }
@@ -129,28 +130,28 @@ fn dev_named(key: AdapterKey) -> Result<Arc<Dev>, String> {
     if let Some(existing) = map.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned() {
         let d = existing?;
         if let Some(why) = dev_broken_reason(&d) {
-            return Err(format!("stopped after a GPU failure: {why}"));
+            return Err(crate::Unavailable::Stopped(why).to_string());
         }
         return Ok(d);
     }
-    let _work = crate::exit::enter().ok_or("the app is closing")?;
+    let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
     let created = create_named_device(key.clone()).map(Arc::new);
     let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
     let res = guard.entry(key).or_insert(created).clone();
     let d = res?;
     if let Some(why) = dev_broken_reason(&d) {
-        return Err(format!("stopped after a GPU failure: {why}"));
+        return Err(crate::Unavailable::Stopped(why).to_string());
     }
     Ok(d)
 }
 
 fn create_device(card: Card) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     crate::init::create(backends, move || make_device(backends, card))
 }
 
 fn create_named_device(key: AdapterKey) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     crate::init::create(backends, move || make_named_device(backends, &key))
 }
 
@@ -506,7 +507,7 @@ pub fn tower_for(card_key: Option<&str>, spec: TowerSpec, blocks: &[BlockRef<'_>
     if (hi as u64) * 4 > max_binding_bytes(&dev) {
         return Err(format!("{}: a CLIP weight is larger than a storage buffer may be", dev.info.name));
     }
-    let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+    let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
     let scope = dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let uploaded = upload_blocks(&dev, blocks);
     if let Some(e) = pollster::block_on(scope.pop()) {
@@ -553,7 +554,7 @@ pub fn vision_tower_for(card_key: Option<&str>, spec: &VisionTowerSpec<'_>) -> R
     if max_weight_bytes > max_binding_bytes(&dev) {
         return Err(format!("{}: a CLIP vision weight is larger than a storage buffer may be", dev.info.name));
     }
-    let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+    let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
     let mut pos_with_cls = spec.position_embedding.to_vec();
     if let Some(first_row) = pos_with_cls.get_mut(..h) {
         for (slot, &cls) in first_row.iter_mut().zip(spec.class_embedding) {
@@ -623,7 +624,7 @@ pub fn text_tower_for(card_key: Option<&str>, spec: &TextTowerSpec<'_>) -> Resul
     if max_weight_bytes > max_binding_bytes(&dev) {
         return Err(format!("{}: a CLIP text weight is larger than a storage buffer may be", dev.info.name));
     }
-    let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+    let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
     let zeros_proj_b = vec![0.0f32; embed_dim];
     let scope = dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let token_emb = upload_f32(&dev, "clip tok emb", spec.token_embedding);
@@ -733,15 +734,19 @@ fn dispatch_and_readback(
     out_bytes: u64,
     expected_len: usize,
 ) -> Result<Vec<f32>, String> {
+    // every pass's workgroups, checked as dispatched (the shape checks of the callers refuse a batch before it allocates)
+    let max = d.limits.max_compute_workgroups_per_dimension;
+    let checked = passes.iter().map(|p| crate::ctx::Groups::new(max, label, p.groups)).collect::<Result<Vec<_>, String>>()?;
     let staging = d.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("clip read-back"),
         size: out_bytes.max(4),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let binds: Vec<(wgpu::BindGroup, &wgpu::ComputePipeline, [u32; 3])> = passes
+    let binds: Vec<(wgpu::BindGroup, &wgpu::ComputePipeline, crate::ctx::Groups)> = passes
         .iter()
-        .map(|p| {
+        .zip(checked)
+        .map(|(p, groups)| {
             let u = crate::upload::buffer_init(&d.device, &d.queue, Some("clip params"), bytemuck::bytes_of(&p.params), wgpu::BufferUsages::UNIFORM);
             let [b1, b2, b3, b4] = p.bufs;
             let bind = d.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -755,16 +760,16 @@ fn dispatch_and_readback(
                     wgpu::BindGroupEntry { binding: 4, resource: b4.as_entire_binding() },
                 ],
             });
-            (bind, p.pipeline, p.groups)
+            (bind, p.pipeline, groups)
         })
         .collect();
     let mut enc = d.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
     {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
-        for (bind, pipeline, [gx, gy, gz]) in &binds {
+        for (bind, pipeline, groups) in &binds {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind, &[]);
-            pass.dispatch_workgroups(*gx, *gy, *gz);
+            groups.dispatch(&mut pass);
         }
     }
     enc.copy_buffer_to_buffer(src, 0, &staging, 0, out_bytes);
@@ -775,7 +780,7 @@ fn dispatch_and_readback(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    let waited = d.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(TIMEOUT) });
+    let waited = crate::ctx::poll_device(&d.device, wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(TIMEOUT) });
     let [oom, validation] = scopes;
     let (validation, oom) = (pollster::block_on(validation.pop()), pollster::block_on(oom.pop()));
     if let Some(e) = oom {
@@ -785,10 +790,7 @@ fn dispatch_and_readback(
         mark_dev_broken(d, &format!("device error: {e}"));
         return Err(format!("the GPU reported an error: {e}"));
     }
-    if let Err(e) = waited {
-        mark_dev_broken(d, &format!("the GPU did not finish a CLIP batch: {e}"));
-        return Err(format!("the GPU did not finish: {e}"));
-    }
+    crate::ctx::wait_outcome(waited, "a CLIP batch", |why| mark_dev_broken(d, why))?;
     match rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(format!("reading the result back failed: {e}")),
@@ -828,16 +830,14 @@ impl ClipTower {
             return Err("invalid CLIP batch shape".into());
         }
         let d = &self.dev;
-        let max_groups = d.limits.max_compute_workgroups_per_dimension as usize;
         let bh = batch.checked_mul(s.heads).ok_or("a batch too large")?;
-        if rows > max_groups || bh > max_groups || rows.div_ceil(16) > max_groups {
-            return Err("a CLIP batch too large for one dispatch".into());
-        }
+        // (refused before anything is allocated; the passes' own counts are checked again as dispatched)
+        crate::ctx::check_groups(&d.limits, "a CLIP batch", &[[sat_u32(rows), sat_u32(bh), sat_u32(rows.div_ceil(16))]])?;
         let big = rows.checked_mul(s.intermediate).ok_or("a batch too large")? as u64 * 4;
         if big > max_binding_bytes(d) {
             return Err("a CLIP batch too large for one buffer".into());
         }
-        let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+        let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
         let scopes = [d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), d.device.push_error_scope(wgpu::ErrorFilter::Validation)];
         let width_bytes = (rows * s.hidden) as u64 * 4;
         let state = crate::upload::buffer_init(
@@ -904,18 +904,20 @@ impl ClipVisionTower {
         }
         let rows = batch.checked_mul(self.seq).ok_or("a batch too large")?;
         let d = &self.dev;
-        let max_groups = d.limits.max_compute_workgroups_per_dimension as usize;
         let bh = batch.checked_mul(self.heads).ok_or("a batch too large")?;
         let max_lin_n = self.hidden.max(self.intermediate).max(self.embed_dim);
-        if rows > max_groups || bh > max_groups || rows.div_ceil(16) > max_groups || max_lin_n.div_ceil(16) > max_groups {
-            return Err("a CLIP vision batch too large for one dispatch".into());
-        }
+        // (refused before anything is allocated; the passes' own counts are checked again as dispatched)
+        crate::ctx::check_groups(
+            &d.limits,
+            "a CLIP vision batch",
+            &[[sat_u32(rows), sat_u32(bh), sat_u32(rows.div_ceil(16))], [sat_u32(max_lin_n.div_ceil(16)), 1, 1]],
+        )?;
         let big = rows.checked_mul(self.intermediate).ok_or("a batch too large")? as u64 * 4;
         let in_bytes = (expected_in as u64) * 4;
         if big.max(in_bytes) > max_binding_bytes(d) {
             return Err("a CLIP vision batch too large for one buffer".into());
         }
-        let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+        let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
         let scopes = [d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), d.device.push_error_scope(wgpu::ErrorFilter::Validation)];
 
         let width_bytes = (rows * self.hidden) as u64 * 4;
@@ -1017,17 +1019,19 @@ impl ClipTextTower {
             return Err("invalid CLIP text token length".into());
         }
         let d = &self.dev;
-        let max_groups = d.limits.max_compute_workgroups_per_dimension as usize;
         let bh = batch.checked_mul(self.heads).ok_or("a batch too large")?;
         let max_lin_n = self.hidden.max(self.intermediate).max(self.embed_dim);
-        if rows > max_groups || bh > max_groups || rows.div_ceil(16) > max_groups || max_lin_n.div_ceil(16) > max_groups {
-            return Err("a CLIP text batch too large for one dispatch".into());
-        }
+        // (refused before anything is allocated; the passes' own counts are checked again as dispatched)
+        crate::ctx::check_groups(
+            &d.limits,
+            "a CLIP text batch",
+            &[[sat_u32(rows), sat_u32(bh), sat_u32(rows.div_ceil(16))], [sat_u32(max_lin_n.div_ceil(16)), 1, 1]],
+        )?;
         let big = rows.checked_mul(self.intermediate).ok_or("a batch too large")? as u64 * 4;
         if big > max_binding_bytes(d) {
             return Err("a CLIP text batch too large for one buffer".into());
         }
-        let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+        let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
         let scopes = [d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), d.device.push_error_scope(wgpu::ErrorFilter::Validation)];
 
         let width_bytes = (rows * self.hidden) as u64 * 4;
@@ -1259,6 +1263,78 @@ mod tests {
             let worst = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0f32, f32::max);
             assert!(worst < 1e-3, "causal {causal}: GPU differs from the definition by {worst}");
         }
+    }
+
+    /// The wait of a CLIP batch: a timeout or another poll error fails the batch and leaves the device in service, a poll
+    /// that panics fails it and retires the device (REVIEW2-190). The retirement is real (REVIEW3-23, -37), so it runs in a
+    /// process of its own.
+    #[test]
+    fn a_batch_whose_wait_failed_retires_the_device_only_when_it_is_lost() {
+        if crate::ctx::run_test_in_child("clip::tests::a_batch_whose_wait_failed_child").is_none() {
+            lcc_testkit::skip!(Gpu, "no GPU for the CLIP kernels");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_batch_whose_wait_failed_retires_the_device_only_when_it_is_lost"]
+    fn a_batch_whose_wait_failed_child() {
+        if adapter().is_err() {
+            println!("CHILD: no GPU");
+            return;
+        }
+        let spec = TowerSpec { hidden: 24, intermediate: 40, heads: 3, causal: false, eps: 1e-5 };
+        let owned = make_owned_blocks(1, spec.hidden, spec.intermediate);
+        let blocks = as_block_refs(&owned);
+        let t = tower(spec, &blocks).unwrap();
+        let x = values(2 * 5 * spec.hidden, 0.5);
+        let other = t.dev.card.other();
+        crate::ctx::check_the_wait_of_a_module("clip", || dev_broken_reason(&t.dev), || broken_reason_on(other), || t.run(&x, 2, 5).map(|_| ()));
+        println!("CHILD: survived");
+    }
+
+    /// A batch whose dispatch the device's workgroup limit refuses fails that batch, not the device (REVIEW2-189): the
+    /// passes' counts are checked as they are dispatched (the callers' own shape checks refuse a batch before it
+    /// allocates, but are not what stands between a pass and the device).
+    #[test]
+    fn a_batch_over_the_workgroup_limit_fails_the_batch_not_the_device() {
+        if let Err(e) = adapter() {
+            lcc_testkit::skip!(Gpu, "no GPU for the CLIP kernels: {e}");
+            return;
+        }
+        let spec = TowerSpec { hidden: 24, intermediate: 40, heads: 3, causal: false, eps: 1e-5 };
+        let owned = make_owned_blocks(1, spec.hidden, spec.intermediate);
+        let blocks = as_block_refs(&owned);
+        let t = tower(spec, &blocks).unwrap();
+        let x = values(2 * 5 * spec.hidden, 0.5);
+        let why = crate::ctx::check_the_limit_of_a_module("clip", Some(&|| dev_broken_reason(&t.dev).is_none()), || t.run(&x, 2, 5).map(|_| ()));
+        assert!(why.contains("over the device's limit of 0"), "{why}");
+    }
+
+    /// A batch with more (batch x heads) attention workgroups than the device allows along an axis is refused before
+    /// anything is allocated, as that batch's failure: the device is not retired for a dispatch it would reject, and a batch
+    /// at exactly the limit runs (REVIEW2-189).
+    #[test]
+    fn a_batch_over_the_attention_workgroup_limit_is_refused_up_front_and_at_it_runs() {
+        if let Err(e) = adapter() {
+            lcc_testkit::skip!(Gpu, "no GPU for the CLIP kernels: {e}");
+            return;
+        }
+        let spec = TowerSpec { hidden: 24, intermediate: 40, heads: 3, causal: false, eps: 1e-5 };
+        let owned = make_owned_blocks(1, spec.hidden, spec.intermediate);
+        let blocks = as_block_refs(&owned);
+        let t = tower(spec, &blocks).unwrap();
+        let max = t.dev.limits.max_compute_workgroups_per_dimension as usize;
+        // (one attention workgroup per batch x head: `max / heads` is the largest batch at the limit)
+        let at = max / spec.heads;
+        if at + 1 > 1 << 20 {
+            lcc_testkit::skip!(Gpu, "the adapter's workgroup limit is {max}: a batch over it is too big to build here");
+            return;
+        }
+        let x = vec![0.1f32; (at + 1) * spec.hidden];
+        let e = t.run(&x, at + 1, 1).expect_err("one batch more than the device has workgroups for");
+        assert!(e.contains("over the device's limit") && e.contains(&max.to_string()), "{e}");
+        assert!(dev_broken_reason(&t.dev).is_none(), "the device stays in service");
+        assert!(t.run(&x[..at * spec.hidden], at, 1).is_ok(), "a batch of exactly the limit's workgroups runs");
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub fn logic(app: &mut LccApp) {
     if app.gpu_notice && app.gpu_applied == Some(true) && gpu::ready() {
         app.gpu_notice = false;
         if !gpu::available() {
-            app.notices.extend(gpu_notice(gpu::unavailable_reason().as_deref(), app.ui.settings.gpu));
+            app.notices.extend(gpu_notice(gpu::unavailable().as_ref(), app.ui.settings.gpu));
         }
     }
 }
@@ -72,11 +72,13 @@ pub fn font_notice(problems: &[lcc_engine::fonts::FontProblem]) -> Option<String
 }
 
 /// What to tell the user when GPU rendering is on (`enabled`) but the GPU could not be used for `reason`: only when no
-/// graphics adapter was found at all ("no GPU adapter among …", e.g. no Vulkan loader on Linux), which makes every
-/// render much slower without saying so. Nothing when it was turned off (preference, `<PREFIX>_GPU`), a software
-/// adapter was skipped, or it failed later; Settings ▸ Performance and Help ▸ System Info show those.
-pub fn gpu_notice(reason: Option<&str>, enabled: bool) -> Option<String> {
-    if !enabled || !reason?.starts_with("no GPU adapter") {
+/// graphics adapter was found at all ([`lcc_engine::gpu::Unavailable::NoAdapter`], e.g. no Vulkan loader on Linux),
+/// which makes every render much slower without saying so. Nothing when it was turned off (preference,
+/// `<PREFIX>_GPU`), a software adapter was skipped, or it failed later; Settings ▸ Performance and Help ▸ System Info
+/// show those.
+pub fn gpu_notice(reason: Option<&lcc_engine::gpu::Unavailable>, enabled: bool) -> Option<String> {
+    use lcc_engine::gpu::Unavailable;
+    if !enabled || !matches!(reason, Some(Unavailable::NoAdapter(_))) {
         return None;
     }
     let mut text =
@@ -89,25 +91,23 @@ pub fn gpu_notice(reason: Option<&str>, enabled: bool) -> Option<String> {
 }
 
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
-/// can be cancelled (an import, an export…) are asked about first; then changes that couldn't be
-/// written are retried — the log, then a snapshot of everything in memory.
+/// can be cancelled (an import, an export…) and those that can't be stopped but must finish (moving photos, Photos
+/// importing) are asked about first; then changes that couldn't be written are retried — the log, then a snapshot of
+/// everything in memory. Tasks that lose nothing when cut off ([`Cancel::Drop`](lcc_engine::activity::Cancel::Drop))
+/// are not asked about; the log names any still running as the window closes.
 pub fn may_close(app: &mut LccApp) -> bool {
     if app.quit_confirmed {
-        return true;
+        return closing(app);
     }
     // a second quit request while the tasks stop doesn't restart the wait
     if app.quit_drain.is_some() {
         return false;
     }
     // before the library is touched: a Cancel here keeps working with it
-    let running = if app.quit_tasks_answered { Vec::new() } else { app.session.activity.running_cancellable() };
-    if !running.is_empty() {
-        let names = running.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
-        app.quit_prompt = Some(QuitPrompt::Tasks(if running.len() == 1 {
-            crate::i18n::tr_format!("1 task is still running: {names}. Quitting stops it.", names = names)
-        } else {
-            crate::i18n::tr_format!("{n} tasks are still running: {names}. Quitting stops them.", n = running.len(), names = names)
-        }));
+    if !app.quit_tasks_answered
+        && let Some(text) = tasks_question(&app.session.activity)
+    {
+        app.quit_prompt = Some(QuitPrompt::Tasks(text));
         return false;
     }
     // a catalog backup due: asked once, as Lightroom Classic asks when it closes (the web keeps no catalog folder);
@@ -119,7 +119,7 @@ pub fn may_close(app: &mut LccApp) -> bool {
         return false;
     }
     if app.session.unsaved().is_none() {
-        return true;
+        return closing(app);
     }
     let _ = app.session.persist();
     if app.session.unsaved().is_some()
@@ -128,7 +128,7 @@ pub fn may_close(app: &mut LccApp) -> bool {
         log::error!("quit: catalog not saved: {e}");
     }
     match app.session.unsaved() {
-        None => true,
+        None => closing(app),
         Some((n, e)) => {
             app.quit_prompt = Some(QuitPrompt::Unsaved(crate::i18n::tr_format!(
                 "{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.",
@@ -140,6 +140,52 @@ pub fn may_close(app: &mut LccApp) -> bool {
             false
         }
     }
+}
+
+/// What the quit prompt says about running tasks: the ones quitting stops, and the ones it can't stop and may cut off;
+/// `None` when neither is running.
+fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
+    let names = |tasks: &[lcc_engine::activity::TaskInfo]| tasks.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
+    let (running, must) = (activity.running_cancellable(), activity.running_must_finish());
+    let stops = match running.len() {
+        0 => None,
+        1 => Some(crate::i18n::tr_format!("1 task is still running: {names}. Quitting stops it.", names = names(&running))),
+        n => Some(crate::i18n::tr_format!("{n} tasks are still running: {names}. Quitting stops them.", n = n, names = names(&running))),
+    };
+    let cut = match must.len() {
+        0 => None,
+        1 => Some(crate::i18n::tr_format!("1 task can't be stopped and may be cut off if you quit now: {names}.", names = names(&must))),
+        n => Some(crate::i18n::tr_format!("{n} tasks can't be stopped and may be cut off if you quit now: {names}.", n = n, names = names(&must))),
+    };
+    match (stops, cut) {
+        (None, None) => None,
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The window closes now: the log names the tasks still running, which end with the process (once, and
+/// saying so when they outlasted the wait after Quit Anyway).
+fn closing(app: &mut LccApp) -> bool {
+    let when = match app.quit_wait_timed_out.take() {
+        Some(t) => format!("when the {t:?} wait ended"),
+        None => "as the window closed".to_string(),
+    };
+    log_still_running(&app.session.activity, &when);
+    app.quit_closing = true;
+    true
+}
+
+/// Names every task still running in the log (`when`: at what point), whether or not it can be cancelled.
+pub(crate) fn log_still_running(activity: &lcc_engine::activity::Activity, when: &str) {
+    for line in still_running(activity, when) {
+        log::warn!("{line}");
+    }
+}
+
+/// [`log_still_running`]'s lines.
+pub(crate) fn still_running(activity: &lcc_engine::activity::Activity, when: &str) -> Vec<String> {
+    activity.list().iter().map(|t| format!("quit: {} was still running {when}", t.label)).collect()
 }
 
 enum Choice {
@@ -163,15 +209,16 @@ fn backup_hint() -> Option<String> {
 /// One frame of the wait after Quit Anyway: the prompt stays up (it takes every click and key), swaps its buttons for
 /// a spinner once the wait is noticeable, and quits when the tasks have stopped or the app's timer ends.
 fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::QuitDrain) {
-    let left = app.session.activity.stopping();
+    let left = app.session.activity.quit_waits_for();
     let elapsed = std::time::Duration::try_from_secs_f64((ctx.input(|i| i.time) - drain.started).max(0.0)).unwrap_or(std::time::Duration::ZERO);
     let timed_out = elapsed >= drain.timeout;
     if left.is_empty() || timed_out {
         drain.finish();
         // a task that started during the wait is asked to stop too: the app ends right after, and it would be cut off
         app.session.activity.cancel_all();
-        for t in &left {
-            log::warn!("quit: {} was still running after {:?}", t.label, drain.timeout);
+        // (logged once, as the window closes)
+        if timed_out {
+            app.quit_wait_timed_out = Some(drain.timeout);
         }
         app.quit_drain = None;
         // the drain ends here: the unsaved-changes question still comes first, and a later quit request goes through
@@ -266,8 +313,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         app.quit_prompt = None;
         if matches!(choice, Choice::QuitAnyway) {
             app.session.activity.cancel_all();
-            // the tasks get a short time to stop before the library closes under them
-            if !app.session.activity.stopping().is_empty() {
+            // the tasks get a short time to stop (or, those that can't, to finish) before the library closes under them
+            if !app.session.activity.quit_waits_for().is_empty() {
                 app.quit_drain = Some(crate::QuitDrain::start(ctx.input(|i| i.time), ctx, &app.session.activity));
                 ctx.request_repaint();
                 return;
@@ -294,7 +341,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         match choice {
             Choice::Retry => app.exit_backup = Some(true),
             Choice::QuitAnyway => app.exit_backup = Some(false),
-            Choice::Cancel | Choice::Ok => return,
+            Choice::Cancel | Choice::Ok => {
+                // this quit is over: a later one doesn't log that its tasks outlasted this one's wait
+                app.quit_wait_timed_out = None;
+                return;
+            }
         }
         if may_close(app) {
             app.ui.quit = true;
@@ -324,7 +375,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 app.quit_confirmed = true;
                 app.ui.quit = true;
             }
-            Choice::Cancel | Choice::Ok => app.quit_prompt = None,
+            Choice::Cancel | Choice::Ok => {
+                app.quit_prompt = None;
+                app.quit_wait_timed_out = None;
+            }
         }
         return;
     }
@@ -358,17 +412,25 @@ mod tests {
 
     #[test]
     fn the_gpu_notice_is_only_for_a_missing_adapter() {
-        let none = "no GPU adapter among Backends(VULKAN | GL) (No suitable graphics adapter found)";
-        let text = gpu_notice(Some(none), true).expect("no adapter: say so");
+        use lcc_engine::gpu::Unavailable;
+        let none = Unavailable::NoAdapter("no GPU adapter among Backends(VULKAN | GL) (No suitable graphics adapter found)".into());
+        let text = gpu_notice(Some(&none), true).expect("no adapter: say so");
         assert!(text.starts_with("No graphics processor found") && text.contains("System Info"), "{text}");
         assert_eq!(text.contains("nix develop"), cfg!(target_os = "linux"), "{text}");
-        assert_eq!(gpu_notice(Some(none), false), None, "the preference is off");
+        assert_eq!(gpu_notice(Some(&none), false), None, "the preference is off");
+        // the kind decides, not the words: the same text under any other kind says nothing, and a reworded
+        // no-adapter reason still says it
+        assert!(gpu_notice(Some(&Unavailable::NoAdapter("the graphics stack is missing".into())), true).is_some(), "a reworded reason");
         for reason in [
-            format!("disabled by {}=0", lcc_brand::env_var("GPU")),
-            format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND")),
-            "disabled by the GPU rendering preference (app.gpu)".to_string(),
-            "software adapter (llvmpipe (LLVM 19.1.7, 256 bits)) skipped: the CPU pipeline is faster".to_string(),
-            "stopped after a GPU failure: device lost".to_string(),
+            Unavailable::SwitchedOffByEnvironment(format!("disabled by {}=0", lcc_brand::env_var("GPU"))),
+            Unavailable::SwitchedOffByEnvironment(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))),
+            Unavailable::SwitchedOffByPreference,
+            Unavailable::Closing,
+            Unavailable::CouldNotStart("software adapter (llvmpipe (LLVM 19.1.7, 256 bits)) skipped: the CPU pipeline is faster".into()),
+            Unavailable::CouldNotStart("no GPU adapter among Backends(VULKAN) (the text, under another kind)".into()),
+            Unavailable::Stopped("device lost".into()),
+            Unavailable::Paused("device lost".into()),
+            Unavailable::NoBrowserPath,
         ] {
             assert_eq!(gpu_notice(Some(&reason), true), None, "{reason}");
         }

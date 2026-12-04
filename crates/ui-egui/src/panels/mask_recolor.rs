@@ -36,6 +36,11 @@ fn spec(id: &'static str, label: &'static str, min: f64, max: f64) -> ControlSpe
     }
 }
 
+/// The Amount and Range sliders, with the `LocalAdjustments` field each sets.
+pub(crate) fn amount_range_specs() -> [(ControlSpec, &'static str); 2] {
+    [(spec("recolor", "Amount", 0.0, 100.0), "recolor"), (spec("recolorRange", "Range", -100.0, 100.0), "recolor_range")]
+}
+
 /// The mask's Recolor colour as an 8-bit sRGB triple (black = unset).
 fn rgb8(m: &Mask) -> [u8; 3] {
     let a = &m.adjust;
@@ -90,7 +95,7 @@ pub(crate) fn section(app: &mut LccApp, ui: &mut egui::Ui, m: &Mask) {
     }
     crate::widgets::slider_group(ui, FLYOUT, |ui| {
         // Amount (0 = off) and Range, through mask.recolor
-        for (s, key) in [(spec("recolor", "Amount", 0.0, 100.0), "amount"), (spec("recolorRange", "Range", -100.0, 100.0), "range")] {
+        for ((s, _), key) in amount_range_specs().into_iter().zip(["amount", "range"]) {
             let v = match key {
                 "amount" => a.recolor,
                 _ => a.recolor_range,

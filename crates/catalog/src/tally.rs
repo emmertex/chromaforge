@@ -128,10 +128,14 @@ impl Members {
     }
 }
 
-/// [`Catalog::album_count`] of every album, as of one revision of the catalog.
+/// [`Catalog::album_count`] of every album that is not a collection set, as of one revision of the catalog. (A set's
+/// count works its smart collections out again and goes stale when one of them changes without an op on the set:
+/// the sidebar shows none, so none is kept; ask [`Catalog::album_count`].)
 #[derive(Clone, Debug)]
 pub struct AlbumTally {
     revision: u64,
+    /// The plug-in number fields' setting the counts were made under ([`crate::rules::numeric_fields_generation`]).
+    generation: u64,
     counts: HashMap<AlbumId, usize>,
     /// The smart albums' photos.
     members: HashMap<AlbumId, Members>,
@@ -152,7 +156,8 @@ impl AlbumTally {
         smart.sort_by_key(|id| height_of(*id).unwrap_or(usize::MAX));
         let held_by = |id: AlbumId| {
             let mut held = Members::none();
-            for p in cat.photos().filter(|p| cat.album_contains(id, p)) {
+            let holds = cat.album_test(id);
+            for p in cat.photos().filter(|p| holds(p)) {
                 held.set(p.id, true);
             }
             held
@@ -176,10 +181,10 @@ impl AlbumTally {
             counts.insert(*id, held.len());
             members.insert(*id, held);
         }
-        for album in cat.albums().filter(|a| !a.is_smart()) {
+        for album in cat.albums().filter(|a| !a.is_smart() && !a.folder) {
             counts.insert(album.id, cat.album_count(album.id));
         }
-        AlbumTally { revision: cat.revision, counts, members }
+        AlbumTally { revision: cat.revision, generation: crate::rules::numeric_fields_generation(), counts, members }
     }
 
     /// The count of each album.
@@ -200,6 +205,10 @@ impl AlbumTally {
     /// its revisions: a library that is loaded takes a range of its own (and then nothing is followed), but two
     /// catalogs both counting from 0 look like one.
     pub fn update(&mut self, cat: &Catalog) -> bool {
+        // (rules on a plug-in field are read another way once the engine says it holds numbers, with no op: not followed)
+        if self.generation != crate::rules::numeric_fields_generation() {
+            return false;
+        }
         if self.revision == cat.revision {
             return true;
         }
@@ -217,13 +226,14 @@ impl AlbumTally {
     /// is an op on the album, and not followed).
     fn follow(&mut self, cat: &Catalog, touched: &[PhotoId], changed: Aspects) {
         for (album, held) in &mut self.members {
+            let holds = cat.album_test(*album);
             for id in touched {
-                held.set(*id, cat.photo(*id).is_some_and(|p| cat.album_contains(*album, p)));
+                held.set(*id, cat.photo(*id).is_some_and(|p| holds(p)));
             }
             self.counts.insert(*album, held.len());
         }
         if changed.any_of(Aspects::PRESENCE) {
-            for album in cat.albums().filter(|a| !a.is_smart()) {
+            for album in cat.albums().filter(|a| !a.is_smart() && !a.folder) {
                 self.counts.insert(album.id, cat.album_count(album.id));
             }
         }
@@ -239,24 +249,26 @@ impl AlbumTally {
 #[derive(Clone, Debug)]
 pub struct FilterTally {
     revision: u64,
+    /// As [`AlbumTally`]'s: the setting of the plug-in number fields the count was made under.
+    generation: u64,
     members: Members,
 }
 
 impl FilterTally {
     /// Counted from every photo.
     pub fn of(cat: &Catalog, filter: &Filter) -> FilterTally {
-        let prepared = filter.prepare();
+        let prepared = filter.prepare(cat);
         let mut members = Members::none();
         for p in cat.photos().filter(|p| filter.matches_in(p, cat, &prepared)) {
             members.set(p.id, true);
         }
-        FilterTally { revision: cat.revision, members }
+        FilterTally { revision: cat.revision, generation: crate::rules::numeric_fields_generation(), members }
     }
 
     /// What a pass that already listed the photos matching the filter at `revision` knows: those photos, not asked
     /// again. `matching` has to be every photo `filter` matches at that revision, each once, and no other, in any order.
     pub fn from_matching(revision: u64, matching: &[PhotoId]) -> FilterTally {
-        FilterTally { revision, members: Members::of_ids(matching) }
+        FilterTally { revision, generation: crate::rules::numeric_fields_generation(), members: Members::of_ids(matching) }
     }
 
     /// How many photos match.
@@ -279,11 +291,14 @@ impl FilterTally {
     /// [`MAX_FOLLOWED`] photos or more than photos, or is not remembered. The count is then untouched and to be made
     /// again with [`FilterTally::of`]. `cat` has to be the catalog counted, further along (see [`AlbumTally::update`]).
     pub fn update(&mut self, cat: &Catalog, filter: &Filter) -> bool {
+        if self.generation != crate::rules::numeric_fields_generation() {
+            return false;
+        }
         if self.revision == cat.revision {
             return true;
         }
         let Some(touched) = cat.touched_since(self.revision).filter(|touched| touched.len() <= MAX_FOLLOWED) else { return false };
-        let prepared = filter.prepare_one();
+        let prepared = filter.prepare_one(cat);
         for id in touched {
             self.members.set(id, cat.photo(id).is_some_and(|p| filter.matches_in(p, cat, &prepared)));
         }
@@ -302,9 +317,19 @@ fn chain_heights(cat: &Catalog) -> HashMap<AlbumId, Option<usize>> {
         tallest: usize,
         loops: bool,
     }
+    // (a smart album that tests a collection set tests the smart albums inside it: a set is no step of evaluation, but
+    // what it holds is)
     let tests = |id: AlbumId| -> Vec<AlbumId> {
         let tested = cat.album(id).and_then(|a| a.smart.as_deref()).map(Filter::albums_tested).unwrap_or_default();
-        tested.into_iter().filter(|t| cat.album(*t).is_some_and(Album::is_smart)).collect()
+        let mut out = Vec::new();
+        for t in tested {
+            match cat.album(t) {
+                Some(a) if a.is_smart() => out.push(t),
+                Some(a) if a.folder => out.extend(cat.folder_collections(t).iter().copied().filter(|c| cat.album(*c).is_some_and(Album::is_smart))),
+                _ => {}
+            }
+        }
+        out
     };
     let frame = |id: AlbumId| Frame { id, tests: tests(id), next: 0, tallest: 0, loops: false };
     let mut done: HashMap<AlbumId, Option<usize>> = HashMap::new();

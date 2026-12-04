@@ -982,3 +982,123 @@ fn a_draft_has_the_large_scale_tone_of_the_full_render() {
         }
     }
 }
+
+/// The Colour / Luminance Range pickers take what a control channel or an agent sends: a point that is not a place is
+/// no pixel (NaN floored to the photo's top-left pixel), and an area far outside the photo is nothing, not an overflow
+/// of the pixel indexes (`[1e30; 4]` saturates to i64::MAX, and the click's one-pixel margin wrapped or panicked).
+#[test]
+fn the_range_pickers_refuse_hostile_places_without_panicking() {
+    use lcc_geom::Point;
+    let src = scene();
+    let (info, s, req) = (SourceInfo::default(), DevelopSettings::default(), RenderRequest::fit(120, 80));
+    for (x, y) in [(f64::NAN, 0.5), (0.5, f64::NAN), (f64::INFINITY, 0.5), (f64::NEG_INFINITY, f64::NAN), (1e300, 1e300), (-1e300, 0.5)] {
+        assert_eq!(crate::color_range_sample(&src, &info, &s, &req, Point::new(x, y)), None, "({x}, {y})");
+    }
+    assert!(crate::color_range_sample(&src, &info, &s, &req, Point::new(0.5, 0.5)).is_some(), "the middle of the photo is a place");
+    // a finite point can still map to infinity or NaN once scaled and turned (inf - inf): through a rotated and a
+    // straightened frame too, it is no pixel, where `NaN as i64` is 0, the top-left one
+    let mut turned = DevelopSettings::default();
+    turned.geometry.rotate = 10.0;
+    turned.geometry.vertical = 30.0;
+    for edit in [&turned, &s] {
+        for (x, y) in [(1e308, 1e308), (1e308, -1e308), (-1e308, 1e308), (1.7e308, 1.7e308), (f64::MAX, f64::MAX)] {
+            assert_eq!(crate::color_range_sample(&src, &info, edit, &req, Point::new(x, y)), None, "({x}, {y})");
+        }
+    }
+    for area in [[1e30; 4], [-1e30; 4], [1e300, 1e300, 1e300, 1e300], [f64::NAN, 0.0, 0.5, 0.5], [0.0, f64::INFINITY, 0.5, 0.5]] {
+        assert_eq!(crate::range_area_pixels(&src, &info, &s, &req, area), None, "{area:?}");
+    }
+    assert!(crate::range_area_pixels(&src, &info, &s, &req, [0.4, 0.4, 0.6, 0.6]).is_some(), "an area inside the photo has pixels");
+}
+
+/// A `.cube` whose input domain has no width is refused (it made the LUT a step function), at its exact boundary.
+#[test]
+fn a_cube_domain_must_have_width() {
+    use crate::lut::Lut3d;
+    let body = |min: &str, max: &str| format!("LUT_3D_SIZE 2\nDOMAIN_MIN {min}\nDOMAIN_MAX {max}\n{}", "0 0 0\n".repeat(8));
+    assert!(Lut3d::parse_cube(&body("0 0 0", "1 1 1")).is_ok());
+    assert!(Lut3d::parse_cube(&body("0 0 0", "0.000001 1 1")).is_ok(), "a tiny width is a width");
+    assert!(Lut3d::parse_cube(&body("0.5 0.5 0.5", "0.5 0.5 0.5")).is_err(), "no width");
+    assert!(Lut3d::parse_cube(&body("0 0 0", "1 0 1")).is_err(), "no width in one channel");
+    assert!(Lut3d::parse_cube(&body("1 0 0", "0 1 1")).is_err(), "backwards");
+    // the floor `apply` clamps the span to (1e-6): at it is a domain, just under it is not (it would read as 1e-6 wide)
+    assert!(Lut3d::parse_cube(&body("0 0 0", "0.0000009 1 1")).is_err(), "narrower than the floor");
+    assert!(Lut3d::parse_cube(&body("0 0 0", "1 1 0.00000099")).is_err(), "narrower than the floor in the last channel");
+    assert!(Lut3d::parse_cube(&body("0 0 0", "1 1 0.0000011")).is_ok(), "just over the floor");
+    // a span too wide for a float is no domain
+    assert!(Lut3d::parse_cube(&body("-3e38 0 0", "3e38 1 1")).is_err(), "span overflows");
+    assert!(Lut3d::parse_cube(&body("-1e30 0 0", "1e30 1 1")).is_ok(), "a very wide but finite domain");
+}
+
+/// A `.cube` header is read exactly: a keyword that changes what the table means is refused by name (the range keywords, a
+/// repeated size or domain line), a byte-order mark before the first line is skipped, and what changes no colour (a title,
+/// a keyword this reader does not know, a near miss of a range keyword) is ignored as before.
+#[test]
+fn a_cube_header_is_read_exactly() {
+    use crate::lut::{Lut3d, RANGE_KEYWORDS};
+    let data = "0 0 0\n".repeat(8);
+    let cube = |header: &str| format!("{header}\n{data}");
+    assert!(Lut3d::parse_cube(&cube("LUT_3D_SIZE 2")).is_ok());
+    // a byte-order mark (an editor's UTF-8 save) is not a bad first line
+    assert_eq!(Lut3d::parse_cube(&cube("\u{feff}LUT_3D_SIZE 2")).map(|l| l.size), Ok(2));
+    assert_eq!(Lut3d::parse_cube(&cube("\u{feff}# made by a grader\nLUT_3D_SIZE 2")).map(|l| l.size), Ok(2));
+    // the range keywords change the mapping: refused, naming the keyword, wherever they stand
+    // the keywords real files use are among them, whatever else the list holds
+    for kw in ["LUT_3D_INPUT_RANGE", "LUT_IN_VIDEO_RANGE"] {
+        assert!(Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{kw} 0.0 1.0"))).is_err(), "{kw}");
+    }
+    for kw in RANGE_KEYWORDS {
+        for line in [format!("{kw} 0.0 1.0"), kw.to_string(), format!("  {kw}\t16 235")] {
+            let e = Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{line}"))).unwrap_err();
+            assert!(e.contains(kw), "{line:?}: {e}");
+            let before = Lut3d::parse_cube(&cube(&format!("{line}\nLUT_3D_SIZE 2"))).unwrap_err();
+            assert!(before.contains(kw), "{line:?} first: {before}");
+        }
+        // only the keyword itself: a longer name is another keyword, which changes nothing here
+        assert!(Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{kw}_X 1"))).is_ok(), "{kw}_X");
+    }
+    // a size or a domain given twice is refused, even twice the same (the file contradicts itself or was joined)
+    let twice = |a: &str, b: &str| Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{a}\n{b}"))).unwrap_err();
+    assert!(twice("LUT_3D_SIZE 2", "LUT_3D_SIZE 2").contains("LUT_3D_SIZE"));
+    assert!(twice("DOMAIN_MIN 0 0 0", "DOMAIN_MIN 0 0 0").contains("DOMAIN_MIN"));
+    assert!(twice("DOMAIN_MAX 1 1 1", "DOMAIN_MAX 2 2 2").contains("DOMAIN_MAX"));
+    // once each, and the domain pair in either order, are fine
+    let ok = Lut3d::parse_cube(&cube("LUT_3D_SIZE 2\nDOMAIN_MAX 2 2 2\nDOMAIN_MIN 0 0 0")).unwrap();
+    assert_eq!((ok.domain_min, ok.domain_max), ([0.0; 3], [2.0; 3]));
+    // a title (twice: the last is the name), and a keyword that changes no colour, are ignored
+    let named = Lut3d::parse_cube(&cube("TITLE \"a\"\nTITLE \"b\"\nLUT_3D_SIZE 2\nSOMETHING_ELSE 1 2 3")).unwrap();
+    assert_eq!(named.title.as_deref(), Some("b"));
+}
+
+/// The automatic B&W mix of a photo with an infinite or NaN pixel is numbers (it was NaN in every band), and those pixels
+/// are left out exactly: counted, not read as black (a NaN clamped to 0 was a black pixel pulling the mean down).
+#[test]
+fn the_auto_bw_mix_ignores_pixels_that_are_not_numbers() {
+    use crate::auto::auto_bw_mix_counted as mix;
+    let (info, s) = (SourceInfo::default(), DevelopSettings::default());
+    let src = scene();
+    let (clean, none) = mix(&src, &info, &s);
+    assert_eq!(none, 0, "a clean picture leaves nothing out");
+    // each kind alone, then the three together, at pixels of their own
+    let with = |bad: &[(usize, [f32; 3])]| {
+        let mut img = src.clone();
+        for (i, p) in bad {
+            img.data[*i] = *p;
+        }
+        mix(&img, &info, &s)
+    };
+    for (what, p) in
+        [("+inf", [f32::INFINITY, 0.2, 0.2]), ("-inf", [0.2, f32::NEG_INFINITY, 0.2]), ("NaN", [0.2, 0.2, f32::NAN]), ("all NaN", [f32::NAN; 3])]
+    {
+        let (got, skipped) = with(&[(100, p)]);
+        assert_eq!(skipped, 1, "{what}: one pixel left out");
+        assert!(got.iter().all(|v| v.is_finite()), "{what}: {got:?}");
+    }
+    let (dirty, skipped) = with(&[(100, [f32::INFINITY, 0.2, 0.2]), (200, [f32::NAN; 3]), (300, [0.2, f32::NEG_INFINITY, 0.2])]);
+    assert_eq!(skipped, 3);
+    // the same pixels as NaN or as +inf are left out alike: the result does not depend on which they were
+    let (other, other_skipped) = with(&[(100, [f32::NAN; 3]), (200, [f32::INFINITY; 3]), (300, [f32::NAN, 0.2, 0.2])]);
+    assert_eq!((other, other_skipped), (dirty, 3));
+    // and what is left is what the picture's colours separate into: two or three pixels of 38,400 do not move a slider by more than rounding
+    assert!(clean.iter().zip(&dirty).all(|(a, b)| (a - b).abs() <= 1.0), "{clean:?} vs {dirty:?}");
+}

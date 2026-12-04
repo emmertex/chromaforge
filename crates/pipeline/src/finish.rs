@@ -437,6 +437,7 @@ impl FinishParams {
         px_per_long: f64,
         air_pre: f32,
         space: OutputSpace,
+        mask_cap: usize,
     ) -> FinishParams {
         let effects = s.section_enabled("effects");
         let (clar, tex, dehaze) = if effects {
@@ -498,8 +499,8 @@ impl FinishParams {
             rgb_contrast,
             lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
             ops: ColorOps::new(s),
-            local_points: crate::colorops::mask_point_ks(s),
-            local_mixers: crate::colorops::mask_mixer_ks(s),
+            local_points: crate::colorops::mask_point_ks(s, mask_cap),
+            local_mixers: crate::colorops::mask_mixer_ks(s, mask_cap),
             brightness,
             curve_space,
             curves,
@@ -696,7 +697,7 @@ pub(crate) fn finish(
     post: &Post<'_, '_>,
 ) -> Rgba8 {
     let (w, h) = (p.img.width, p.img.height);
-    let mut fp = FinishParams::new(s, frame, info, w, h, p.px_per_long, p.air, space);
+    let mut fp = FinishParams::new(s, frame, info, w, h, p.px_per_long, p.air, space, p.mask_cap);
     fp.proof = proof.map(|pr| pr.params(space));
     if let Some(d) = display {
         fp.for_display(d, proof);
@@ -730,7 +731,7 @@ pub(crate) fn finish_deep(
 ) -> DeepImage {
     use lcc_color::transfer::srgb_to_linear;
     let (w, h) = (p.img.width, p.img.height);
-    let mut fp = FinishParams::new(s, frame, info, w, h, p.px_per_long, p.air, space);
+    let mut fp = FinishParams::new(s, frame, info, w, h, p.px_per_long, p.air, space, p.mask_cap);
     fp.proof = proof.map(|pr| pr.params(space));
     let trc = fp.out_trc;
     let samples = match depth {

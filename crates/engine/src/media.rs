@@ -1678,7 +1678,7 @@ impl RenderJob {
         let keep_source = !was_loaded && !self.discard_source;
         // The app is closing (issue #620): nobody is left to show this, and quitting waits for the
         // jobs that are running. Without this, one that lost the GPU mid-way would render on the CPU.
-        let closing = || lcc_gpu::shutting_down().then(|| "the app is closing".to_string());
+        let closing = || lcc_gpu::shutting_down().then(|| lcc_gpu::CLOSING.to_string());
         let source = match closing() {
             Some(e) => Err(e),
             None => self.source.load_source_of(self.source_key).and_then(|s| closing().map_or(Ok(s), Err)),

@@ -29,8 +29,10 @@ pub struct Stack {
 }
 
 impl Stack {
-    pub fn top(&self) -> PhotoId {
-        self.photos[0]
+    /// The photo on top of the stack; `None` for a stack without members (none is kept: [`crate::Catalog::repair`] takes it
+    /// off when a catalog loads).
+    pub fn top(&self) -> Option<PhotoId> {
+        self.photos.first().copied()
     }
     pub fn position(&self, id: PhotoId) -> Option<usize> {
         self.photos.iter().position(|p| *p == id)
@@ -603,8 +605,9 @@ pub struct QualityScan {
     /// Freedom from JPEG blockiness, 0..100; absent for a raw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression: Option<f32>,
-    /// The combined 0..100 score the thresholds read. Always there (a scan with every factor
-    /// switched off is refused, so a stored scan has a score).
+    /// The combined 0..100 score the thresholds read. Always there; 0 with a `Pending` verdict when no factor was both
+    /// weighted and measured for the photo (only compression weighted, and not measured for a raw or a JPEG over the thumbnail
+    /// size): nothing was scored, and that is not a bad score.
     pub score: f32,
     /// What the score asked the Pick Flag to be when it was scored (the engine writes the flag
     /// with this); kept so the Library can filter and sort by it without a run.

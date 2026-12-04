@@ -140,6 +140,7 @@ pub mod soft_keyboard;
 pub mod softpaint;
 pub mod space_hand;
 pub mod speed_edit;
+pub mod stack;
 pub mod state;
 pub mod surface;
 pub mod surface_icons;
@@ -873,7 +874,7 @@ pub struct Perf {
     pub was_busy: bool,
 }
 
-/// Quit Anyway waiting for the tasks it asked to stop (`panels::notices`).
+/// Quit Anyway waiting for the tasks it asked to stop, and those that must finish (`panels::notices`).
 #[derive(Clone, Debug)]
 pub struct QuitDrain {
     /// egui's clock (seconds) when the wait began: `Instant::now` panics in the browser.
@@ -952,7 +953,7 @@ impl QuitDrain {
                 if over() {
                     return;
                 }
-                let left = activity.stopping();
+                let left = activity.list();
                 // the frame loop may have ended the drain while the list was made: it quits the usual way (with its saves)
                 if over() {
                     return;
@@ -1044,6 +1045,11 @@ pub struct LccApp {
     /// The Tasks question has been answered (Quit Anyway) and the drain is over: the quit goes on to its other
     /// questions without asking about tasks again, whatever started during the wait.
     pub quit_tasks_answered: bool,
+    /// The wait after Quit Anyway ended on its timer: the log at close says the tasks it names outlasted it.
+    pub quit_wait_timed_out: Option<std::time::Duration>,
+    /// The quit questions allowed the close: the close request the host sends back for the app's own close goes
+    /// through without asking again (a task that can't be stopped is still running) or logging twice.
+    pub quit_closing: bool,
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
@@ -1503,6 +1509,8 @@ impl LccApp {
             quit_confirmed: false,
             quit_drain: None,
             quit_tasks_answered: false,
+            quit_wait_timed_out: None,
+            quit_closing: false,
             exit_backup: None,
             control_rx: None,
             midi_rx: None,
@@ -1883,7 +1891,7 @@ impl LccApp {
                 // from File ▸ Libraries or Library Settings
                 "catalog.backup" => r.as_ref().ok().map(|v| format!("{} {}", i18n::tr("Catalog backed up to"), v["backup"].as_str().unwrap_or(""))),
                 "catalog.checkIntegrity" if r.as_ref().is_ok_and(|v| v["ok"] == true) => {
-                    Some(i18n::tr("The catalog passed the integrity test").to_string())
+                    Some(integrity_passed_message(r.as_ref().unwrap_or(&Value::Null)))
                 }
                 "catalog.checkIntegrity" => Some(i18n::tr("The catalog failed the integrity test: back it up and optimize it").to_string()),
                 "catalog.optimize" => Some(i18n::tr("Catalog optimized").to_string()),
@@ -2704,8 +2712,9 @@ impl LccApp {
         self.sync_theme(ctx);
         panels::notices::logic(self);
         panels::cells::auto_read(self);
-        // closing the window (or Quit) with changes only in memory: retry, else ask first
-        if ctx.input(|i| i.viewport().close_requested()) && !panels::notices::may_close(self) {
+        // closing the window (or Quit) with changes only in memory: retry, else ask first; the request that comes
+        // back for a close the quit questions already allowed goes through
+        if ctx.input(|i| i.viewport().close_requested()) && !std::mem::take(&mut self.quit_closing) && !panels::notices::may_close(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         // (once a frame: a pass drawn again after a discard has no input of its own, and still the
@@ -2850,7 +2859,7 @@ impl LccApp {
                     import::auto_import_take(app, &r);
                 };
                 // listed every few seconds: quiet, no row in the activity stack
-                if let Err(e) = tasks::spawn(self, LABEL, None, work, done) {
+                if let Err(e) = tasks::spawn(self, LABEL, tasks::Row::None("listed every few seconds; a row would only flicker"), work, done) {
                     log::warn!("{e}");
                 }
             }
@@ -3831,6 +3840,8 @@ pub struct Caches {
     pub faces_indexed: u64,
     pub faces_pending: u64,
     pub faces_next_pump: f64,
+    /// Last face-maintenance task id whose completion toast has already been shown.
+    pub faces_maintenance_notified: Option<u64>,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,
     /// When to ask the source-colour reader again (`focus_scan::pump`).
@@ -4581,5 +4592,37 @@ mod gpu_warm_up_tests {
         assert!(!super::gpu_warm_up_due(0), "not before the first frame is drawn");
         assert!(!super::gpu_warm_up_due(1), "not while the swapchain is new");
         assert!((2..10).any(super::gpu_warm_up_due), "within the first few frames");
+    }
+}
+
+/// What a passed integrity test says. When opening found things a repair would change (never changed on their own),
+/// they are said, not hidden; an id counter that was behind is not one of them (it is lifted as the library opens).
+pub(crate) fn integrity_passed_message(done: &Value) -> String {
+    let found = done["inconsistencies"].as_array().map_or(0, |all| all.iter().filter(|c| c["kind"] != "counters").count());
+    if found > 0 {
+        i18n::tr_format!("The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.", n = found)
+    } else {
+        i18n::tr("The catalog passed the integrity test").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests_integrity_message {
+    use serde_json::json;
+
+    /// A passed integrity test says so; when opening found things a repair would change it says that too, but an id
+    /// counter that was behind is not one of them, and an answer with no list (an older engine) says only that it passed.
+    #[test]
+    fn a_passed_integrity_test_says_what_opening_found_but_not_counters() {
+        let plain = super::integrity_passed_message(&json!({"ok": true}));
+        assert_eq!(super::integrity_passed_message(&json!({"ok": true, "inconsistencies": []})), plain);
+        let counters = json!({"ok": true, "inconsistencies": [{"kind": "counters", "message": "an id counter was behind"}]});
+        assert_eq!(super::integrity_passed_message(&counters), plain, "a counter lifted in memory is not an inconsistency");
+        let two = json!({"ok": true, "inconsistencies": [
+            {"kind": "counters", "message": "x"}, {"kind": "stackRemoved", "message": "a stack of one"}, {"kind": "folderLink", "message": "a loop"}
+        ]});
+        let said = super::integrity_passed_message(&two);
+        assert_ne!(said, plain);
+        assert!(said.contains('2') && !said.contains('3'), "the two that count: {said}");
     }
 }

@@ -1,0 +1,3 @@
+### Collection sets count their photos, and smart collections that depend on a broken one say so
+- Asking for the collections of a library through the command line or MCP now gives a collection set the number of photos in the collections inside it (each photo once, trashed photos left out); it said 0 while the set's list and grid showed photos. The sidebar still shows no number beside a set.
+- A smart collection that tests another smart collection whose rules need fixing now shows the same ⚠ and tooltip as the collection that has the broken rule, and so does one whose On This Day day can't be read. Edit Smart Collection is unchanged.

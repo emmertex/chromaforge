@@ -49,8 +49,14 @@ impl Buf {
     }
 }
 
+/// The least alpha (float) a colour is recovered under: below it the colour is left as the sample holds it (premultiplied,
+/// about 0) rather than divided into a huge number by an alpha that small, as the resize path does
+/// (`fit` with alpha) and [`crate::unflatten`] do.
+pub(crate) const VISIBLE_ALPHA: f32 = 1.0 / 1024.0;
+
 /// Divide associated alpha out of the colour samples of interleaved pixels of `ch` channels, the
-/// last of which is alpha (integer colour is capped at full scale; zero alpha leaves the colour).
+/// last of which is alpha (integer colour is capped at full scale; zero alpha leaves the colour, and so does a float
+/// alpha below [`VISIBLE_ALPHA`]).
 fn unpremultiply(buf: &mut Buf, ch: usize) {
     fn each<T: Copy>(v: &mut [T], ch: usize, f: impl Fn(T, T) -> T) {
         if ch < 2 {
@@ -70,14 +76,14 @@ fn unpremultiply(buf: &mut Buf, ch: usize) {
         // (non-finite samples clipped first, as the colour conversion and the alpha plane clip them)
         Buf::F32(v) => each(v, ch, |c, a| {
             let (c, a) = (normalize_float(c), normalize_float(a).clamp(0.0, 1.0));
-            if a > 0.0 { c / a } else { c }
+            if a >= VISIBLE_ALPHA { c / a } else { c }
         }),
     }
 }
 
 /// Clip non-finite device samples before colour conversion, preserving finite extended range.
 #[inline]
-fn normalize_float(value: f32) -> f32 {
+pub(crate) fn normalize_float(value: f32) -> f32 {
     if value == f32::INFINITY {
         1.0
     } else if value.is_finite() {
@@ -210,7 +216,7 @@ pub(crate) fn finish(format: Format, mut raw: Raw, meta: Meta, source_dims: (u32
                     for (p, av) in img.data.iter_mut().zip(a.data.iter_mut()) {
                         // (no colour to recover where there's next to no alpha: it stays the weighted value, ~0)
                         // (clamped at 0: a negative lobe next to an edge, divided by a small alpha, undershoots)
-                        if av.is_finite() && *av >= 1.0 / 1024.0 {
+                        if av.is_finite() && *av >= VISIBLE_ALPHA {
                             *p = p.map(|c| (c / *av).max(0.0));
                         }
                         // the filter rings a little past 0 and 1: the plane is straight alpha 0..1, as
@@ -459,5 +465,34 @@ mod size_limit_tests {
         assert!(matches!(check_size(Format::Tiff, u64::MAX, u64::MAX, &opts), Err(Error::TooLarge(..))));
         assert!(matches!(check_size(Format::Tiff, 0, 5, &opts), Err(Error::Malformed(..))));
         assert!(matches!(check_size(Format::Tiff, u64::MAX, 0, &opts), Err(Error::Malformed(..))));
+    }
+}
+
+#[cfg(test)]
+mod unpremultiply_tests {
+    use super::*;
+
+    /// A float colour under a tiny alpha is left as it is (about 0, premultiplied) instead of being divided into a huge number: at
+    /// the floor it is divided, just under it it is not, zero alpha leaves it, and the integer arms are as before.
+    #[test]
+    fn a_float_colour_under_a_tiny_alpha_is_not_divided_out() {
+        let at = |c: f32, a: f32| {
+            let mut buf = Buf::F32(vec![c, c, c, a]);
+            unpremultiply(&mut buf, 4);
+            let Buf::F32(v) = buf else { return [0.0; 3] };
+            [v[0], v[1], v[2]]
+        };
+        assert_eq!(at(0.25, 0.5), [0.5; 3], "an ordinary alpha divides");
+        assert_eq!(at(0.001, VISIBLE_ALPHA), [0.001 / VISIBLE_ALPHA; 3], "at the floor it divides");
+        let under = VISIBLE_ALPHA * 0.999;
+        assert_eq!(at(0.001, under), [0.001; 3], "just under the floor the colour stays");
+        assert_eq!(at(0.001, 1e-30), [0.001; 3], "a tiny alpha does not make a huge colour");
+        assert_eq!(at(0.25, 0.0), [0.25; 3], "zero alpha leaves it");
+        assert_eq!(at(0.25, f32::NAN), [0.25; 3], "a NaN alpha counts as 0");
+        // the integer arms are unchanged: 8-bit alpha 1 of 255 still divides (it is above the float floor), 0 leaves
+        let mut b = Buf::U8(vec![1, 1, 1, 1, 9, 9, 9, 0]);
+        unpremultiply(&mut b, 4);
+        let Buf::U8(v) = b else { return };
+        assert_eq!(v, [255, 255, 255, 1, 9, 9, 9, 0]);
     }
 }

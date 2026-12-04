@@ -139,9 +139,6 @@ impl Progress {
     }
 }
 
-/// Why no device is created once the process is ending ([`crate::begin_shutdown`]).
-const CLOSING: &str = "the app is closing";
-
 /// What a creation thread carries besides the work: the stuck-state it reports to, the shutdown
 /// gate it counts as GPU work on, and the crash sentinel it runs under.
 struct Scope {
@@ -180,7 +177,7 @@ fn create_on<T: Send + 'static>(
     }
     // the thread's own share of "GPU work in flight", released when the driver work really ends
     // (before the result is sent; with the thread when it was given up on)
-    let work = gate.enter().ok_or(CLOSING)?;
+    let work = gate.enter().ok_or(crate::CLOSING)?;
     let phase = Arc::new(AtomicU8::new(WAITING));
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_phase = Arc::clone(&phase);
@@ -501,7 +498,7 @@ mod tests {
         assert!(!marker.exists());
         // once the process is ending, nothing is created
         GATE.close();
-        assert_eq!(create_on::<u32>(local.scope(), Duration::from_secs(30), B, || Ok(1)), Err(CLOSING.to_string()));
+        assert_eq!(create_on::<u32>(local.scope(), Duration::from_secs(30), B, || Ok(1)), Err(crate::CLOSING.to_string()));
     }
 
     // Given a creation that returned (a device or a reason), its thread is no longer GPU work in

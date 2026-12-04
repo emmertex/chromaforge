@@ -474,7 +474,15 @@ fn confirmed(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let ppp = ui.ctx().pixels_per_point();
     let active = app.session.filter.person.clone();
+    let known_keys: std::collections::HashSet<String> = people.iter().map(|p| p.name.trim().to_lowercase()).collect();
+    app.ui.people_confirmed_selected.retain(|k| known_keys.contains(k));
+    if app.ui.people_confirmed_selected.is_empty() {
+        app.ui.people_confirmed_anchor = None;
+    }
+    confirmed_people_bar(app, ui, &people, &listed, !chips.is_empty());
+    let selecting_people = !app.ui.people_confirmed_selected.is_empty();
     let edge = card_edge(thumb);
+    let mut card_hit: Option<(CardHit, usize)> = None;
     egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
         let width = ui.available_width();
         let cols = columns(width, edge);
@@ -486,11 +494,16 @@ fn confirmed(app: &mut LccApp, ui: &mut egui::Ui) {
         let mut shown = 0;
         for row in first..last {
             for col in 0..cols {
-                let Some(&person) = listed.get(row * cols + col) else { break };
+                let i = row * cols + col;
+                let Some(&person) = listed.get(i) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (edge + GAP), PAD + row as f32 * row_h);
-                let selected = active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&person.name));
-                card(app, ui, person, Rect::from_min_size(min, vec2(edge, edge + NAME_H)), edge, ppp, selected);
+                let picked = app.ui.people_confirmed_selected.contains(&person.name.trim().to_lowercase());
+                let selected = picked || active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&person.name));
+                let h = card(app, ui, person, Rect::from_min_size(min, vec2(edge, edge + NAME_H)), edge, ppp, selected, picked, selecting_people);
+                if h != CardHit::Nothing {
+                    card_hit = Some((h, i));
+                }
             }
         }
         if listed.is_empty() {
@@ -505,6 +518,158 @@ fn confirmed(app: &mut LccApp, ui: &mut egui::Ui) {
         }
         // the picture cache keeps all of them (a fixed budget would evict and re-request the same few every frame)
         app.renderer.want_variants(shown);
+    });
+    if let Some((hit, i)) = card_hit
+        && let Some(&person) = listed.get(i)
+    {
+        match hit {
+            CardHit::Open => {
+                super::person::clear_confirmed_selection(app);
+                let _ = app.run("view.person", json!({"name": person.name}));
+            }
+            CardHit::Select(range) => select_confirmed_person(app, &listed, i, range),
+            CardHit::TrainOne => {
+                super::person::run_prototype_training(
+                    app,
+                    ui.ctx(),
+                    json!({"mode": "trainPrototypes", "people": [person.name], "recognizeAfter": true}),
+                );
+            }
+            CardHit::MaintainOne => {
+                let _ =
+                    app.run("dialog.faceMaintenance", json!({"mode": "trainPrototypes", "people": [person.name], "confirmedCount": person.count}));
+            }
+            CardHit::Nothing => {}
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum CardHit {
+    Nothing,
+    Open,
+    Select(bool),
+    TrainOne,
+    MaintainOne,
+}
+
+/// Toggle confirmed person `i` in `listed`, or with `range` select every person from the anchor
+/// through `i` (Shift-click).
+pub(crate) fn select_confirmed_person(app: &mut LccApp, listed: &[&Person], i: usize, range: bool) {
+    let Some(person) = listed.get(i) else { return };
+    match app.ui.people_confirmed_anchor.filter(|_| range) {
+        Some(a) => {
+            for p in listed.get(a.min(i)..=a.max(i)).unwrap_or_default() {
+                app.ui.people_confirmed_selected.insert(p.name.trim().to_lowercase());
+            }
+        }
+        None => {
+            let key = person.name.trim().to_lowercase();
+            if !app.ui.people_confirmed_selected.remove(&key) {
+                app.ui.people_confirmed_selected.insert(key);
+            }
+            app.ui.people_confirmed_anchor = Some(i);
+        }
+    }
+}
+
+/// Select the top `count` highest-count confirmed people (by confirmed face count, descending).
+pub(crate) fn select_top_people(app: &mut LccApp, listed: &[&Person], count: usize) {
+    let mut ranked: Vec<(usize, String)> = listed.iter().map(|p| (p.count, p.name.trim().to_lowercase())).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    app.ui.people_confirmed_selected.clear();
+    for (_, key) in ranked.into_iter().take(count) {
+        app.ui.people_confirmed_selected.insert(key);
+    }
+    app.ui.people_confirmed_anchor = None;
+}
+
+/// Selected people's canonical names and their combined confirmed face count.
+pub(crate) fn selected_people_summary(people: &[Person], selected: &std::collections::HashSet<String>) -> (Vec<String>, usize) {
+    let mut names = Vec::new();
+    let mut faces = 0usize;
+    for person in people {
+        if selected.contains(&person.name.trim().to_lowercase()) {
+            names.push(person.name.clone());
+            faces = faces.saturating_add(person.count);
+        }
+    }
+    (names, faces)
+}
+
+/// Action bar above the Confirmed people grid: multi-select helpers (Select All, Top-N highest-count),
+/// live selected people & confirmed-face count indicator, one-click Train Prototypes, and Face Maintenance.
+fn confirmed_people_bar(app: &mut LccApp, ui: &mut egui::Ui, people: &[Person], listed: &[&Person], has_filter: bool) {
+    if listed.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let (selected_names, selected_faces) = selected_people_summary(people, &app.ui.people_confirmed_selected);
+    let total_confirmed_faces: usize = listed.iter().map(|p| p.count).sum();
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(PAD - 4.0);
+        if selected_names.is_empty() {
+            let text = crate::i18n::tr_format!("{count} confirmed faces ready for prototype training", count = total_confirmed_faces);
+            ui.label(RichText::new(text).color(t.text_dim));
+        } else {
+            let text =
+                crate::i18n::tr_format!("{people} people selected ({faces} confirmed faces)", people = selected_names.len(), faces = selected_faces);
+            ui.label(RichText::new(text).font(t.semibold(12.5)).color(t.text));
+        }
+        let all_picked = listed.iter().all(|p| app.ui.people_confirmed_selected.contains(&p.name.trim().to_lowercase()));
+        let all_btn = ui.add_enabled(!all_picked, egui::Button::new(crate::i18n::tr("Select All")));
+        register(ui.ctx(), "people:selectAllConfirmed", all_btn.rect);
+        if all_btn.clicked() {
+            app.ui.people_confirmed_selected = listed.iter().map(|p| p.name.trim().to_lowercase()).collect();
+            app.ui.people_confirmed_anchor = None;
+        }
+        let top_tip = crate::i18n::tr("Select the people with the most confirmed faces");
+        for cap in [10usize, 25] {
+            if listed.len() > cap {
+                let top_btn = ui.button(crate::i18n::tr_format!("Top {count}", count = cap)).on_hover_text(top_tip);
+                register(ui.ctx(), format!("people:selectTopConfirmed:{cap}"), top_btn.rect);
+                if top_btn.clicked() {
+                    select_top_people(app, listed, cap);
+                }
+            }
+        }
+        if selected_names.is_empty() {
+            let all_tip = crate::i18n::tr("Train recognition prototypes from all confirmed faces in this view");
+            let train_btn = ui.button(crate::i18n::tr("Train Prototypes")).on_hover_text(all_tip);
+            register(ui.ctx(), "people:trainAllConfirmed", train_btn.rect);
+            if train_btn.clicked() {
+                let scope = if has_filter { "filter" } else { "all" };
+                super::person::run_prototype_training(app, ui.ctx(), json!({"mode": "trainPrototypes", "scope": scope}));
+            }
+            let maint_tip = crate::i18n::tr("Open Face Maintenance to train prototypes or rebuild named faces");
+            let maint_btn = ui.button(crate::i18n::tr("Face Maintenance…")).on_hover_text(maint_tip);
+            register(ui.ctx(), "people:maintenanceAllConfirmed", maint_btn.rect);
+            if maint_btn.clicked() {
+                let _ = app.run("dialog.faceMaintenance", json!({"mode": "trainPrototypes"}));
+            }
+            return;
+        }
+        let train_tip = crate::i18n::tr("Train recognition prototypes from the selected people's confirmed faces");
+        let train_btn = ui.button(crate::i18n::tr("Train Prototypes")).on_hover_text(train_tip);
+        register(ui.ctx(), "people:trainSelectedConfirmed", train_btn.rect);
+        let names = json!(selected_names);
+        if train_btn.clicked() {
+            let params = json!({"mode": "trainPrototypes", "people": names.clone(), "recognizeAfter": true});
+            super::person::run_prototype_training(app, ui.ctx(), params);
+        }
+        let maint_tip = crate::i18n::tr("Open Face Maintenance scoped to the selected people");
+        let maint_btn = ui.button(crate::i18n::tr("Face Maintenance…")).on_hover_text(maint_tip);
+        register(ui.ctx(), "people:maintenanceSelectedConfirmed", maint_btn.rect);
+        if maint_btn.clicked() {
+            let params = json!({"mode": "trainPrototypes", "people": names, "confirmedCount": selected_faces});
+            let _ = app.run("dialog.faceMaintenance", params);
+        }
+        let clear_btn = ui.button(crate::i18n::tr("Clear"));
+        register(ui.ctx(), "people:clearConfirmedSelection", clear_btn.rect);
+        if clear_btn.clicked() {
+            app.ui.people_confirmed_selected.clear();
+            app.ui.people_confirmed_anchor = None;
+        }
     });
 }
 
@@ -657,9 +822,23 @@ fn face_card(
     resp.on_hover_text(tooltip)
 }
 
-/// A person's card in the Confirmed category: their face, the number of photos they are in, their name. A click opens
-/// their page; the context menu renames them.
-pub(super) fn card(app: &mut LccApp, ui: &mut egui::Ui, person: &Person, r: Rect, edge: f32, ppp: f32, selected: bool) {
+/// A person's card in the Confirmed category: their face, the number of photos they are in, their name.
+/// A click opens their page (or toggles selection while multi-selecting); Ctrl/⌘-click, Shift-click, or
+/// the corner tick selects people for bulk prototype training and Face Maintenance; the context menu
+/// selects, trains, opens Face Maintenance, or renames them.
+#[allow(clippy::too_many_arguments)]
+fn card(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    person: &Person,
+    r: Rect,
+    edge: f32,
+    ppp: f32,
+    selected: bool,
+    picked: bool,
+    selecting: bool,
+) -> CardHit {
+    let t = Tokens::get(ui.ctx());
     let tooltip = crate::i18n::tr_format!("{}: show their photos", person.name);
     let resp = face_card(
         app,
@@ -675,17 +854,51 @@ pub(super) fn card(app: &mut LccApp, ui: &mut egui::Ui, person: &Person, r: Rect
         ("person", egui::Id::new(("person-card", &person.name))),
         selected,
     );
+    let face = Rect::from_min_size(r.min, vec2(edge, edge));
+    let tick_rect = Rect::from_min_size(pos2(face.left() + 4.0, face.bottom() - 26.0), vec2(22.0, 22.0));
+    let tick_resp = ui.interact(tick_rect, egui::Id::new(("person-card-tick", &person.name)), Sense::click());
+    register(ui.ctx(), format!("person-card-tick:{}", person.name), tick_rect);
+    let hovered = resp.hovered() || tick_resp.hovered();
+    if hovered || picked || selecting {
+        let p = ui.painter();
+        let c = tick_rect.center();
+        let fill = if picked { t.accent } else { Color32::from_rgba_unmultiplied(30, 30, 30, 200) };
+        p.circle_filled(c, 10.0, fill);
+        p.circle_stroke(c, 10.0, Stroke::new(1.2, Color32::WHITE));
+        if picked {
+            p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(1.8, Color32::WHITE));
+            p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)], Stroke::new(1.8, Color32::WHITE));
+        }
+    }
     let full = person.name.clone();
+    let mut hit = CardHit::Nothing;
     crate::widgets::context_menu(&resp, |ui| {
+        let pick_label = if picked { crate::i18n::tr("Deselect Person") } else { crate::i18n::tr("Select Person") };
+        if ui.button(pick_label).clicked() {
+            hit = CardHit::Select(false);
+        }
+        if ui.button(crate::i18n::tr("Train Prototype")).clicked() {
+            hit = CardHit::TrainOne;
+        }
+        if ui.button(crate::i18n::tr("Face Maintenance…")).clicked() {
+            hit = CardHit::MaintainOne;
+        }
+        ui.separator();
         let r = ui.button(crate::i18n::tr("Rename Person…"));
         register(ui.ctx(), "personMenu:rename", r.rect);
         if r.clicked() {
             open_rename(app, &full);
         }
     });
-    if resp.clicked() {
-        let _ = app.run("view.person", json!({"name": person.name}));
+    let modifiers = ui.input(|i| i.modifiers);
+    if hit != CardHit::Nothing {
+        // chosen from context menu
+    } else if tick_resp.clicked() || (resp.clicked() && (modifiers.command || modifiers.shift)) {
+        hit = CardHit::Select(modifiers.shift);
+    } else if resp.clicked() {
+        hit = if selecting { CardHit::Select(false) } else { CardHit::Open };
     }
+    hit
 }
 
 /// The Rename Person dialog, prefilled with the name the card shows.
@@ -897,5 +1110,28 @@ mod tests {
                 assert!(rows * cols >= n, "every face has a cell: {n} faces, {cols} x {rows}");
             }
         }
+    }
+
+    #[test]
+    fn confirmed_people_multi_select_supports_range_top_n_and_face_count_summary() {
+        let mut app = LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let make = |name: &str, count: usize, photo: u64| Person {
+            name: name.to_string(),
+            count,
+            photo: lcc_catalog::PhotoId(photo),
+            face: lcc_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 },
+        };
+        let people = [make("Alice", 12, 1), make("Bob", 140, 2), make("Carol", 5, 3), make("Dave", 85, 4)];
+        let listed: Vec<&Person> = people.iter().collect();
+        select_confirmed_person(&mut app, &listed, 0, false);
+        select_confirmed_person(&mut app, &listed, 2, true);
+        let (names, total) = selected_people_summary(&people, &app.ui.people_confirmed_selected);
+        assert_eq!(names, vec!["Alice", "Bob", "Carol"]);
+        assert_eq!(total, 157);
+        // Top-N selects highest-count confirmed people first.
+        select_top_people(&mut app, &listed, 2);
+        let (top_names, top_total) = selected_people_summary(&people, &app.ui.people_confirmed_selected);
+        assert_eq!(top_names, vec!["Bob", "Dave"]);
+        assert_eq!(top_total, 225);
     }
 }

@@ -296,6 +296,22 @@ impl Journal {
         log::info!("catalog: loaded {} photos from {} in {:.0} ms", catalog.len(), db_path.display(), t.elapsed().as_secs_f64() * 1e3);
         report.failed += bad;
         report.unreadable = bad;
+        // The store is used as it was read: nothing of it is repaired, renumbered or pruned on opening, since a repair
+        // that is wrong for one store (a record the load couldn't read, an old log written against the unrepaired state,
+        // History a user is deep in) loses data for good, and none of the damage it would fix arises in normal use. What
+        // the load did is protective: the id counters lie past every key in the store, unreadable records included.
+        // What a repair WOULD change is found on a copy and reported.
+        report.misfiled = db.misfiled();
+        report.damage_found = catalog.damage_found();
+        if db.counters_lifted() {
+            report.damage_found.push(crate::RepairNote {
+                kind: crate::RepairKind::Counters,
+                message: "id counters behind the ids in the store: moved past them".into(),
+            });
+        }
+        for r in &report.damage_found {
+            log::warn!("{}: {}", db_path.display(), r.message);
+        }
         let log = store.read(LOG).map_err(ioe)?;
         // An older build wrote the store: mark it with this build's format before anything is
         // appended to the log, as the JSON snapshot is upgraded, so the older build refuses the

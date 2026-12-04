@@ -297,15 +297,27 @@ fn gpu_lost_marker_path() -> Option<std::path::PathBuf> {
 /// Why the GPU was lost, when the device failed in this process (a driver reset, a hang, the
 /// Windows watchdog), even if a new device replaced it since: `None` when it never failed.
 fn gpu_lost_reason() -> Option<String> {
-    lost_reason_from(lcc_engine::gpu::last_loss(), lcc_engine::gpu::unavailable_reason())
+    lost_reason_from(lcc_engine::gpu::last_loss(), lcc_engine::gpu::unavailable())
 }
 
 /// [`gpu_lost_reason`] from the session's latest device failure (`last_loss`, kept after a new device
 /// replaced it) and why renders don't use the GPU now (`unavailable`). A first loss reads "paused after a
 /// GPU failure, restarting the graphics card: …" while the replacement is pending, so the reason comes
-/// from `last_loss`; "stopped after a GPU failure: …" also covers a device marked broken without a loss.
-fn lost_reason_from(last_loss: Option<String>, unavailable: Option<String>) -> Option<String> {
-    last_loss.filter(|r| !r.trim().is_empty()).or_else(|| unavailable?.strip_prefix("stopped after a GPU failure: ").map(str::to_string))
+/// from `last_loss`; [`Unavailable::Stopped`](lcc_engine::gpu::Unavailable) also covers a device marked broken without a
+/// loss. `unavailable` is the typed value, not its text: the reason is the variant's own field.
+fn lost_reason_from(last_loss: Option<String>, unavailable: Option<lcc_engine::gpu::Unavailable>) -> Option<String> {
+    use lcc_engine::gpu::Unavailable;
+    last_loss.filter(|r| !r.trim().is_empty()).or_else(|| match unavailable? {
+        Unavailable::Stopped(why) => Some(why),
+        // not a failure of the device (switched off, closing, no adapter, a pause that has a loss record of its own, ...)
+        Unavailable::SwitchedOffByEnvironment(_)
+        | Unavailable::SwitchedOffByPreference
+        | Unavailable::Closing
+        | Unavailable::Paused(_)
+        | Unavailable::NoAdapter(_)
+        | Unavailable::CouldNotStart(_)
+        | Unavailable::NoBrowserPath => None,
+    })
 }
 
 /// Record that the app stopped after the GPU was lost, for the next launch.
@@ -2409,21 +2421,24 @@ mod tests {
     /// renders on the CPU. Only "stopped after" counted, and no marker was written.
     #[test]
     fn a_first_gpu_loss_is_recorded_while_its_replacement_is_pending() {
+        use lcc_engine::gpu::Unavailable;
         let lost = "device lost (Unknown): Unexpected error variant (driver implementation is at fault)";
-        let paused = format!("paused after a GPU failure, restarting the graphics card: {lost}");
-        assert_eq!(lost_reason_from(Some(lost.into()), Some(paused)).as_deref(), Some(lost));
+        let paused = || Some(Unavailable::Paused(lost.into()));
+        assert_eq!(lost_reason_from(Some(lost.into()), paused()).as_deref(), Some(lost));
         // the new device came up before the window stopped: the loss is still this session's
         assert_eq!(lost_reason_from(Some(lost.into()), None).as_deref(), Some(lost));
         // a device marked broken without a loss record, after the recoveries ran out
-        assert_eq!(lost_reason_from(None, Some(format!("stopped after a GPU failure: {lost}"))).as_deref(), Some(lost));
+        assert_eq!(lost_reason_from(None, Some(Unavailable::Stopped(lost.into()))).as_deref(), Some(lost));
         // no failure: a panic for another reason turns nothing off
-        assert_eq!(lost_reason_from(None, Some("disabled by the GPU rendering preference (app.gpu)".into())), None);
+        assert_eq!(lost_reason_from(None, Some(Unavailable::SwitchedOffByPreference)), None);
+        // and with a loss record absent, a pause alone is not a recorded loss (its reason is in `last_loss`)
+        assert_eq!(lost_reason_from(None, paused()), None);
         assert_eq!(lost_reason_from(None, None), None);
         assert_eq!(lost_reason_from(Some("  ".into()), None), None);
         // and what the stop then writes: the next start says why and renders on the CPU
         let d = dir("gpu-lost-paused");
         let m = d.join("gpu-lost.marker");
-        let reason = lost_reason_from(Some(lost.into()), Some(format!("paused after a GPU failure, restarting the graphics card: {lost}")));
+        let reason = lost_reason_from(Some(lost.into()), paused());
         if let Some(r) = &reason {
             record_gpu_lost(Some(&m), r);
         }

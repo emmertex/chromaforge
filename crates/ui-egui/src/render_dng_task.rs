@@ -101,7 +101,26 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
             app.render_dng = None;
-            app.toast(ctx, crate::i18n::tr("Render to DNG stopped unexpectedly"));
+            app.toast_error(ctx, crate::i18n::tr("Render to DNG stopped unexpectedly"));
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_died_tests {
+    use super::*;
+
+    #[test]
+    fn a_render_whose_worker_died_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<Rendered>, bool)>();
+        drop(tx);
+        let guard = app.session.activity.start("renderDng", "Rendering to DNG", Cancel::Flag(Arc::new(AtomicBool::new(false))));
+        let library_generation = app.session.library_generation();
+        app.render_dng = Some(RenderDngTask { total: 1, done: Arc::new(AtomicUsize::new(0)), rx, guard, library_generation });
+        poll(&mut app, &ctx);
+        assert!(app.render_dng.is_none());
+        assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
     }
 }

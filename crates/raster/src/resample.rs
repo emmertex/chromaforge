@@ -1,6 +1,6 @@
 //! Separable resampling with precomputed filter weights.
 
-use crate::{AllocError, Image, Rgba8, par_rows};
+use crate::{AllocError, AllocErrorKind, Image, Rgba8, par_rows};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
@@ -135,7 +135,7 @@ pub fn try_resize<T: Pixel>(img: &Image<T>, w: usize, h: usize, filter: Filter) 
     let (w, h) = (w.max(1), h.max(1));
     if img.width == w && img.height == h {
         let mut data = Vec::new();
-        data.try_reserve_exact(img.data.len()).map_err(|_| AllocError { width: w, height: h })?;
+        data.try_reserve_exact(img.data.len()).map_err(|_| AllocError { width: w, height: h, kind: AllocErrorKind::OutOfMemory })?;
         data.extend_from_slice(&img.data);
         return Ok(Image { width: w, height: h, data });
     }
