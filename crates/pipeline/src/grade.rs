@@ -280,7 +280,8 @@ impl GradeLut {
         &self.data
     }
 
-    /// Look up one linear working-space colour: display-encoded sRGB, 0..1.
+    /// Look up one linear working-space colour: display-encoded sRGB, 0..1. A finite input channel clamps into
+    /// 0..1; a non-finite one (NaN, +inf, -inf) reads as 0, as in the GPU twin.
     pub fn lookup(&self, c: [f32; 3]) -> [f32; 3] {
         let n = LUT_SIZE;
         let top = (SHAPER_SIZE - 1) as f32;
@@ -562,6 +563,18 @@ mod tests {
         for c in [[f32::NAN; 3], [f32::INFINITY, -1.0, 1e30], [-0.0, 0.0, 2.0]] {
             assert!(lut.lookup(c).iter().all(|v| v.is_finite()));
         }
+        // The rule, per channel: a finite value clamps into 0..1, and a non-finite one (NaN and both
+        // infinities) reads as 0 — the same as the GPU twin (video_lut.wgsl), not as white. (The raster
+        // sample rule sends +inf to 1; decoded video frames carry none.)
+        let (black, white) = (lut.lookup([0.0; 3]), lut.lookup([1.0; 3]));
+        assert_ne!(black, white, "the baked grade tells black from white");
+        for nonfinite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(lut.lookup([nonfinite; 3]), black, "{nonfinite} reads as 0");
+        }
+        assert_eq!(lut.lookup([1e30; 3]), white, "a huge finite value clamps to 1");
+        assert_eq!(lut.lookup([-1e30; 3]), black, "a huge negative one to 0");
+        // channels are independent: one NaN channel does not take the others with it
+        assert_eq!(lut.lookup([f32::NAN, 1.0, 1.0]), lut.lookup([0.0, 1.0, 1.0]));
     }
 
     /// A lattice whose values are a fixed non-linear function of the lattice point (a product term and a
