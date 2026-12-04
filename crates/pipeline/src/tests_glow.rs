@@ -333,6 +333,21 @@ fn the_hv_ratio_stretches_the_halo_the_documented_way() {
     assert!(((wide_h * wide_v).sqrt() / (even_h * even_v).sqrt() - 1.0).abs() < 0.1);
 }
 
+// Given a point source, Spread is 0.25 % of the long edge at 0 to 10 % at 100, exponentially between
+#[test]
+fn spread_sets_the_halos_width_against_the_long_edge() {
+    let (w, h) = (1200, 1200);
+    for (spread, sigma) in [(0.0, 0.0025), (50.0, 0.0025 * 40f32.sqrt()), (100.0, 0.1)] {
+        let halo = halo_of(w, h, 4, Glow { spread, ..Glow::default() });
+        let width = halo_width(&halo, w, h, true) / w as f32;
+        // (the source's own 4 px add to it: sigma of a 4-px square is 1.2 px)
+        let expected = (sigma * sigma + (1.2 / w as f32).powi(2)).sqrt();
+        assert!((width / expected - 1.0).abs() < 0.2, "Spread {spread}: the halo is {width} of the long edge wide, {expected} expected");
+        let tall = halo_width(&halo, w, h, false) / w as f32;
+        assert!((tall / width - 1.0).abs() < 0.05, "an even halo at Spread {spread}: {width} wide, {tall} high");
+    }
+}
+
 // Given a small window (a thumbnail, a draft preview: under about 768 px on its long side) the H/V Ratio gives the
 // halo the same shape as in a large one: the proxy's cells keep their ratio instead of being cut to the window's pixels
 // on one axis (a 300 px window at Ratio 100 had a halo twice as wide as it was high, not four times)
