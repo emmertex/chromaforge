@@ -144,7 +144,8 @@ pub(crate) fn parse_table(t: &[u8], order: ByteOrder, bits: u32) -> Result<Decod
             if v1 == 0x10 {
                 Encoding::Lossy(points)
             } else {
-                split = u16_at(562).unwrap_or(0) as usize;
+                // a table that ends before the split value is cut off, not one without a fixed-rate section
+                split = u16_at(562).ok_or_else(short)? as usize;
                 // type 2: `n` points covering `range` codes, one every `range / (n - 1)`; the curve's first interval
                 // rises by exactly that step (identity in the dark part) and the table version sets the span:
                 // `0x20` covers all 2^bits codes, `0x40` the first quarter (see the module docs)
@@ -618,6 +619,33 @@ mod tests {
         assert_eq!(decode(&src, 4, 2, 12, &parsed).unwrap(), vec![0, 1600, 100, 900, 400, 400, 1600, 0]);
     }
 
+    /// A type-2 table carries its split value at offset 562 (two bytes): the curve alone ends at 12 + 2 * 257 = 526, and
+    /// a table cut anywhere between 526 and 563 bytes used to read as "no split" instead of as cut off. Type 1 has no
+    /// such field, so a type-1 table of any length that holds its curve is complete.
+    #[test]
+    fn a_type_2_table_must_reach_its_split_value() {
+        for v1 in [0x20, 0x40] {
+            let full = hand_table(v1, 252, if v1 == 0x40 { 4 } else { 16 }, 4095);
+            assert!(full.len() > 564);
+            let parsed = |len: usize| parse_table(&full[..len], ByteOrder::Little, 12);
+            for len in [526, 527, 561, 562, 563] {
+                assert!(matches!(parsed(len), Err(RawError::Corrupt(_))), "{len} bytes of a 0x{v1:02x} table: {:?}", parsed(len));
+            }
+            for len in [564, 565, 624] {
+                assert_eq!(parsed(len).map(|t| t.split), Ok(0), "{len} bytes of a 0x{v1:02x} table");
+            }
+            // the split value is read from where it is
+            let mut split = full[..564].to_vec();
+            split[562..564].copy_from_slice(&7u16.to_le_bytes());
+            assert_eq!(parse_table(&split, ByteOrder::Little, 12).map(|t| t.split), Ok(7));
+        }
+        let mut t1 = vec![0x44, 0x10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 5];
+        for v in [0u16, 100, 400, 900, 1600] {
+            t1.extend_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(parse_table(&t1, ByteOrder::Big, 12).map(|t| t.split), Ok(0));
+    }
+
     #[test]
     fn rejects_unsupported_and_malformed_tables() {
         let unsupported = |r: Result<DecodeTable>| matches!(r, Err(RawError::Unsupported(_)));
@@ -770,7 +798,8 @@ mod tests {
     fn a_strip_may_end_sixty_four_bits_short_but_not_sixty_five() {
         let t = DecodeTable { encoding: Encoding::Lossless, seeds: [[16383; 2]; 2], split: 0 };
         // (width, strip bytes, bits over the allowance): 576 bits against 8*64 + 64, 585 against 8*65 + 64, 567 against 8*63 + 64
-        for (w, len, over) in [(64usize, 64usize, 0i32), (64, 63, 8), (64, 65, -8), (65, 65, 1), (65, 66, -7), (65, 64, 9), (63, 63, -1), (63, 62, 7)] {
+        for (w, len, over) in [(64usize, 64usize, 0i32), (64, 63, 8), (64, 65, -8), (65, 65, 1), (65, 66, -7), (65, 64, 9), (63, 63, -1), (63, 62, 7)]
+        {
             assert_eq!(9 * w as i32 - (8 * len as i32 + 64), over, "the case table: {w} samples, {len} bytes");
             let r = decode_rows(&vec![0u8; len], w, 1, 1, 14, &t);
             if over > 0 {
