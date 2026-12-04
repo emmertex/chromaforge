@@ -46,6 +46,31 @@ fn smooth(img: &mut Rgb32f, s: &DevelopSettings) {
     skin::apply(img, s, &frame, ppl);
 }
 
+/// The largest difference (8-bit levels) between the window `win` of the whole render of `src` and a render of the window
+/// alone (which the pipeline grows by each stage's reach and cuts back): a stage that reads less than it declares shows here.
+fn window_error(src: &Rgb32f, s: &DevelopSettings, win: crate::PixelWindow) -> u8 {
+    use crate::{RenderRequest, SourceInfo, render};
+    let (w, h) = (src.width, src.height);
+    let info = SourceInfo::default();
+    let full = render(src, &info, s, &RenderRequest::fit(w, h)).image;
+    let part = render(src, &info, s, &RenderRequest { window: Some(win), ..RenderRequest::fit(w, h) }).image;
+    let mut worst = 0u8;
+    for y in 0..win.h {
+        for x in 0..win.w {
+            let (a, b) = (full.data[(win.y + y) * w + win.x + x], part.data[y * win.w + x]);
+            for k in 0..3 {
+                worst = worst.max(a[k].abs_diff(b[k]));
+            }
+        }
+    }
+    worst
+}
+
+/// A skin-coloured image with a step of one stop at column `at` (a shadow's edge, the side of a nose).
+fn stepped(w: usize, h: usize, at: usize) -> Rgb32f {
+    Rgb32f::from_fn(w, h, |x, _| SKIN.map(|c| if x < at { c } else { c * 0.5 }))
+}
+
 /// A skin-coloured image whose luminance carries `bands` (wavelength in eye distances, relative
 /// amplitude) as sinusoids along x, eyes `eyes_px` apart.
 fn banded(w: usize, h: usize, eyes_px: f64, bands: &[(f64, f32)]) -> Rgb32f {
