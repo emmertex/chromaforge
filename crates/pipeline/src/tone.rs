@@ -1160,4 +1160,70 @@ mod tests {
         assert_eq!(hdr_lift(0.8, 4.0, 5.0, 1.49), 0.8);
         assert!(hdr_lift(0.8, 4.0, 5.0, 1.6) > 0.8);
     }
+
+    /// The fit's knots as measured (issue #1371): the display-value shift at each knot of `WB_X` for a slider at +100
+    /// and -100. Written out here on purpose: a new fit changes these numbers deliberately, a typo in the tables does not.
+    const MEASURED_WHITES_UP: [f32; 12] = [0.0, 0.008, 0.061, 0.113, 0.177, 0.243, 0.281, 0.288, 0.236, 0.168, 0.10, 0.06];
+    const MEASURED_WHITES_DOWN: [f32; 12] = [0.0, -0.002, -0.005, -0.010, -0.018, -0.031, -0.044, -0.061, -0.088, -0.101, -0.117, -0.115];
+    const MEASURED_BLACKS_UP: [f32; 12] = [0.04, 0.085, 0.105, 0.103, 0.098, 0.084, 0.067, 0.050, 0.029, 0.019, 0.008, 0.0];
+    const MEASURED_BLACKS_DOWN: [f32; 12] = [-0.06, -0.076, -0.139, -0.189, -0.182, -0.148, -0.120, -0.088, -0.056, -0.037, -0.015, 0.0];
+
+    #[test]
+    fn the_whites_and_blacks_response_goes_through_every_measured_knot() {
+        // knot positions of the fit (12, from black to white), written out too
+        let knots = [0.0f32, 0.075, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.925, 1.0];
+        assert_eq!(WB_X, knots);
+        for (i, &p) in knots.iter().enumerate() {
+            let at = |w: f32, b: f32| w_b_shift(p, w, b);
+            for (name, got, want) in [
+                ("Whites +100", at(1.0, 0.0), MEASURED_WHITES_UP[i]),
+                ("Whites -100", at(-1.0, 0.0), MEASURED_WHITES_DOWN[i]),
+                ("Blacks +100", at(0.0, 1.0), MEASURED_BLACKS_UP[i]),
+                ("Blacks -100", at(0.0, -1.0), MEASURED_BLACKS_DOWN[i]),
+            ] {
+                assert!((got - want).abs() < 1e-6, "{name} at knot {i} (p = {p}): {got} vs the measured {want}");
+            }
+            // the two sliders add
+            let both = at(0.6, -0.4);
+            let sum = 0.6 * MEASURED_WHITES_UP[i] + 0.4 * MEASURED_BLACKS_DOWN[i];
+            assert!((both - sum).abs() < 1e-6, "knot {i}: {both} vs {sum}");
+        }
+    }
+
+    #[test]
+    fn the_whites_and_blacks_response_is_smooth_directed_linear_in_the_slider_and_acts_where_it_should() {
+        let n = 1000;
+        let shift = |w: f32, b: f32, i: usize| w_b_shift(i as f32 / n as f32, w, b);
+        for (name, w, b, sign) in
+            [("Whites +", 1.0, 0.0, 1.0f32), ("Whites -", -1.0, 0.0, -1.0), ("Blacks +", 0.0, 1.0, 1.0), ("Blacks -", 0.0, -1.0, -1.0)]
+        {
+            let mut prev = shift(w, b, 0);
+            for i in 0..=n {
+                let v = shift(w, b, i);
+                // direction: a positive slider only ever lifts, a negative one only ever lowers
+                assert!(v * sign >= -1e-7, "{name} at {}: {v}", i as f32 / n as f32);
+                // smooth: no step between neighbouring samples (the steepest segment of the fit is ~0.7 per unit)
+                assert!((v - prev).abs() < 0.003, "{name} jumps at {}: {prev} -> {v}", i as f32 / n as f32);
+                prev = v;
+                // linear in the slider's size, and the sign picks the table
+                let half = shift(w * 0.5, b * 0.5, i);
+                assert!((half - v * 0.5).abs() < 1e-6, "{name} at {}: half slider {half} vs half {}", i as f32 / n as f32, v * 0.5);
+            }
+        }
+        // where they act: Whites leave black alone and peak in the upper midtones (the 0.65 knot), Blacks reach black
+        // and have nothing left at white
+        assert_eq!(shift(1.0, 0.0, 0), 0.0);
+        assert_eq!(shift(-1.0, 0.0, 0), 0.0);
+        let peak_up = (0..=n).max_by(|&a, &b| shift(1.0, 0.0, a).total_cmp(&shift(1.0, 0.0, b))).unwrap_or(0) as f32 / n as f32;
+        assert!((0.55..=0.75).contains(&peak_up), "Whites + peaks at {peak_up}");
+        assert!(shift(0.0, 1.0, 0) > 0.03 && shift(0.0, -1.0, 0) < -0.05, "Blacks move black itself");
+        assert_eq!(shift(0.0, 1.0, n), 0.0);
+        assert_eq!(shift(0.0, -1.0, n), 0.0);
+        assert!(shift(0.0, 1.0, 100) > 0.09 && shift(0.0, 1.0, 900).abs() < 0.02, "Blacks act on the lower half and fade towards white");
+        // outside 0..1 the response holds its end values
+        assert_eq!(w_b_shift(-0.5, 1.0, 0.0), w_b_shift(0.0, 1.0, 0.0));
+        assert_eq!(w_b_shift(1.5, 1.0, 0.0), w_b_shift(1.0, 1.0, 0.0));
+        // no slider, no shift
+        assert_eq!(w_b_shift(0.5, 0.0, 0.0), 0.0);
+    }
 }
