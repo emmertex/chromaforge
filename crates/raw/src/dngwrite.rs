@@ -82,6 +82,9 @@ fn lossy_source(raw: &RawImage, long_edge: Option<u32>) -> Result<RawImage> {
         // list 1 and 2 work on the undemosaiced data and list 3 is applied by `develop`
         opcodes: crate::OpcodeLists::default(),
         linearized: true,
+        // `develop` has stretched the rows already: the stored picture is square-pixelled, and the file says so (no
+        // `DefaultScale`), else a reader would stretch it a second time
+        pixel_aspect: 1.0,
         ..raw.clone()
     })
 }
@@ -407,6 +410,11 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     ifd.set(t::ACTIVE_AREA, Value::Long(vec![a.y as u32, a.x as u32, (a.y + a.height) as u32, (a.x + a.width) as u32]));
     ifd.set(t::DEFAULT_CROP_ORIGIN, Value::Long(vec![raw.crop.x as u32, raw.crop.y as u32]));
     ifd.set(t::DEFAULT_CROP_SIZE, Value::Long(vec![raw.crop.width as u32, raw.crop.height as u32]));
+    // a tall pixel (a D1X/D1H frame is stored squashed 2:1): the reader takes `pixel_aspect` from this tag alone, so a file
+    // without it re-reads as the squashed picture. `DefaultScale` is (horizontal, vertical), the vertical scale the ratio.
+    if raw.pixel_aspect.is_finite() && !crate::is_square_pixel(raw.pixel_aspect) {
+        ifd.set(t::DEFAULT_SCALE, rat_vec(&[1.0, f64::from(raw.pixel_aspect)]));
+    }
 
     let c = &raw.color;
     for (i, tag) in [t::CALIBRATION_ILLUMINANT_1, t::CALIBRATION_ILLUMINANT_2].into_iter().enumerate() {

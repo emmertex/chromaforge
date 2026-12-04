@@ -592,9 +592,15 @@ pub(crate) fn tall_pixel_ratio(ratio: f64) -> Option<f64> {
     (TALL_PIXEL_MIN..=TALL_PIXEL_MAX).contains(&ratio).then_some(ratio)
 }
 
+/// Whether a pixel height over width of `aspect` is square for the purposes of the stretch: within 1 % of 1. The one rule
+/// [`stretched_height`] (what the developed size does with it) and the DNG writer (whether to write `DefaultScale`) share.
+pub(crate) fn is_square_pixel(aspect: f32) -> bool {
+    (aspect - 1.0).abs() < 0.01
+}
+
 /// Rows of a picture `height` rows tall once its pixels (taller than wide by `aspect`) are made square.
 pub fn stretched_height(height: usize, aspect: f32) -> usize {
-    if (aspect - 1.0).abs() < 0.01 { height } else { ((height as f32 * aspect).round() as usize).max(1) }
+    if is_square_pixel(aspect) { height } else { ((height as f32 * aspect).round() as usize).max(1) }
 }
 
 /// Size of the developed image before orientation, from a default `crop`, the `active_area` and the pixel aspect: the crop

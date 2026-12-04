@@ -66,9 +66,19 @@ fn synthetic(w: usize, h: usize, cfa: Option<Cfa>, cpp: usize) -> RawImage {
     }
 }
 
-fn assert_same(a: &RawImage, b: &RawImage) {
+/// `b` (a decode of the DNG written from `a`) describes the same raw image as `a`. `stored_bits` is the bit depth the file
+/// says: 16 for storage that writes 16-bit words (uncompressed, Deflate), else the source's own (the LJ92 depth).
+fn assert_same(a: &RawImage, b: &RawImage, stored_bits: u32) {
     assert_eq!((a.width, a.height, a.cpp), (b.width, b.height, b.cpp));
     assert_eq!(a.data, b.data);
+    assert_eq!(b.bits, stored_bits, "the bit depth the file states");
+    assert_eq!(a.linearized, b.linearized);
+    assert_eq!(a.pixel_aspect, b.pixel_aspect, "the pixel shape is written (DefaultScale) and read back");
+    assert_eq!(a.info().developed_size(), b.info().developed_size(), "the developed size survives");
+    // the white balance travels as AsShotNeutral, the reciprocal of the multipliers (a source with the multipliers only)
+    if let (Some(m), None, Some(n)) = (a.wb_multipliers, a.color.as_shot_neutral, b.color.as_shot_neutral) {
+        assert!((0..3).all(|i| (n[i] * f64::from(m[i]) - 1.0).abs() < 1e-5), "neutral {n:?} for multipliers {m:?}");
+    }
     assert_eq!(a.cfa, b.cfa);
     assert_eq!(a.active_area, b.active_area);
     assert_eq!(a.crop, b.crop);
@@ -157,13 +167,61 @@ fn writer_roundtrip_all_layouts() {
                     .unwrap();
                     assert_eq!(probe(&bytes), Some(RawFormat::Dng));
                     let back = decode(&bytes).unwrap();
-                    assert_same(&raw, &back);
+                    assert_same(&raw, &back, if matches!(comp, DngCompression::Uncompressed) { 16 } else { 14 });
                     // the header-only probe describes the same image
                     assert_eq!(lcc_raw::probe_info(&bytes).unwrap(), back.info());
                 }
             }
         }
     }
+}
+
+/// A D1X/D1H frame is stored squashed (pixel height over width 2) and the NEF reader says so in `pixel_aspect`. The DNG
+/// written from it must say so too (`DefaultScale`, the only thing the reader derives the shape from): re-read, the
+/// same pixel shape and the same developed size, in every storage the writer has. A square pixel writes no tag.
+#[test]
+fn a_tall_pixel_raw_keeps_its_shape_through_a_dng() {
+    for aspect in [2.0f32, 1.5, 3.0, 4.0] {
+        let mut raw = synthetic(64, 48, Some(Cfa::bayer("RGGB").unwrap()), 1);
+        raw.pixel_aspect = aspect;
+        raw.wb_multipliers = Some([2.0, 1.0, 1.5]);
+        raw.color.as_shot_neutral = None;
+        let (w, h) = raw.info().developed_size();
+        assert_eq!((w, h), (64 - 12, ((48 - 8) as f32 * aspect).round() as usize), "fixture: the stretched crop");
+        for comp in [DngCompression::Uncompressed, DngCompression::Lj92 { tile: 16 }, DngCompression::Deflate { tile: 32, half: false }] {
+            let bytes = write_dng(&raw, &DngWriteOptions { compression: comp, ..Default::default() }).unwrap();
+            let back = decode(&bytes).unwrap();
+            assert_eq!(back.pixel_aspect, aspect, "{comp:?}, aspect {aspect}");
+            assert_eq!(back.info().developed_size(), (w, h), "{comp:?}, aspect {aspect}");
+            assert_eq!((back.metadata.width, back.metadata.height), (Some(w as u32), Some(h as u32)), "{comp:?}, aspect {aspect}: the metadata size");
+            assert_eq!(lcc_raw::probe_info(&bytes).unwrap().developed_size(), (w, h), "{comp:?}: the header probe");
+        }
+    }
+    // square pixels (also one within the rounding the stretch ignores) write no DefaultScale
+    for aspect in [1.0f32, 1.005, 0.995] {
+        let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);
+        raw.pixel_aspect = aspect;
+        let bytes = write_dng(&raw, &DngWriteOptions::default()).unwrap();
+        let tiff = lcc_tiff::Tiff::parse(&bytes).unwrap();
+        assert!(!tiff.ifds[0].contains(t::DEFAULT_SCALE), "aspect {aspect}");
+        assert_eq!(decode(&bytes).unwrap().pixel_aspect, 1.0);
+    }
+}
+
+/// A lossy DNG stores the developed picture, whose rows `develop` has already stretched: it must not be stretched a
+/// second time on reading (no `DefaultScale`, a square pixel), and it has the source's developed size.
+#[test]
+fn a_lossy_dng_of_a_tall_pixel_raw_is_not_stretched_twice() {
+    let mut raw = synthetic(64, 48, Some(Cfa::bayer("RGGB").unwrap()), 1);
+    raw.pixel_aspect = 2.0;
+    let (w, h) = raw.info().developed_size();
+    let opts = DngWriteOptions { compression: DngCompression::LossyJpeg { tile: 32, quality: 90, long_edge: None }, ..Default::default() };
+    let bytes = write_dng(&raw, &opts).unwrap();
+    assert!(!lcc_tiff::Tiff::parse(&bytes).unwrap().ifds[0].contains(t::DEFAULT_SCALE));
+    let back = decode(&bytes).unwrap();
+    assert_eq!(back.pixel_aspect, 1.0);
+    assert_eq!((back.crop.width, back.crop.height), (w, h), "the picture is the developed size, once");
+    assert_eq!(back.info().developed_size(), (w, h));
 }
 
 #[test]
@@ -185,7 +243,7 @@ fn deflate_roundtrips_integer_and_float() {
                     },
                 )
                 .unwrap();
-                assert_same(&raw, &decode(&bytes).unwrap());
+                assert_same(&raw, &decode(&bytes).unwrap(), 16);
             }
         }
     }
