@@ -322,6 +322,59 @@ fn a_windowed_render_reads_the_room_it_needs() {
     assert_ne!(skin::key(&s), skin::key(&t), "a slider changes the key");
 }
 
+/// Pixel by pixel, not by the formula: a window whose edge is 30 px from a one-stop step reads the step across the
+/// evening band's reach (a face 100 px between the eyes: its low band is 22 px wide, 3 sigma 66 px), so it matches the
+/// whole render. A reach under about 30 px leaves the step out of the window and changes its edge pixels by a few levels.
+#[test]
+fn a_window_matches_the_whole_render_across_a_strong_edge_within_the_bands_reach() {
+    let (w, h) = (800, 300);
+    let s = settings(SkinSmoothing { amount: 100.0, even_tone: 100.0, ..Default::default() }, 0.125, |_, _| true);
+    assert!(skin::reach(&s, w as f64) >= 60.0, "the fixture's skin reads {} px around a pixel", skin::reach(&s, w as f64));
+    let win = crate::PixelWindow { x: 430, y: 100, w: 60, h: 40 };
+    let error = window_error(&stepped(w, h, 400), &s, win);
+    assert!(error <= 1, "the window differs from the whole render by {error} levels");
+    // the same on the step's other side
+    let win = crate::PixelWindow { x: 310, y: 100, w: 60, h: 40 };
+    let error = window_error(&stepped(w, h, 400), &s, win);
+    assert!(error <= 1, "the window left of the step differs from the whole render by {error} levels");
+}
+
+/// Skin without a face (somebody facing away): the bands are measured by an average portrait's eye distance
+/// ([`skin::NO_FACE_EYES`] of the long edge), the skin is smoothed at that scale and a window reads that scale's room.
+#[test]
+fn skin_without_a_face_is_smoothed_at_an_average_portraits_scale() {
+    // 1000 px wide: the assumed eye distance is 40 px (0.04). Bumps of 0.1 d (4 px) are the middle band, blotches of
+    // 0.5 d (20 px) the low band, which Amount leaves alone
+    let (w, h, d) = (1000usize, 300usize, 40.0);
+    let amount = SkinSmoothing { amount: 100.0, ..Default::default() };
+    let mut faceless = settings(amount, 0.2, |_, _| true);
+    if let Some(a) = faceless.skin_analysis.as_mut() {
+        a.faces = vec![];
+    }
+    let kept = |wl: f64| {
+        let before = banded(w, h, d, &[(wl, 0.04)]);
+        let mut after = before.clone();
+        smooth(&mut after, &faceless);
+        amplitude(&after, h / 2, 300, 700, wl * d) / amplitude(&before, h / 2, 300, 700, wl * d)
+    };
+    let (bumps, blotches) = (kept(0.1), kept(0.5));
+    assert!(bumps < 0.5, "the middle band is softened without a face too: {bumps:.3}");
+    assert!(blotches > 0.75, "a face this size keeps blotches of its own size: {blotches:.3}");
+    // a windowed render asks for room around the window
+    let reach = skin::reach(&faceless, w as f64);
+    assert!(reach > 0.0, "a faceless analysis still reads around a pixel: {reach}");
+    // and a window of it matches the whole render: the stop's edge 12 px left of the window (the assumed face's low band
+    // is 7 px wide) is within the room the window reads
+    let evened = SkinSmoothing { amount: 100.0, even_tone: 100.0, ..Default::default() };
+    let mut faceless = settings(evened, 0.2, |_, _| true);
+    if let Some(a) = faceless.skin_analysis.as_mut() {
+        a.faces = vec![];
+    }
+    let win = crate::PixelWindow { x: 412, y: 100, w: 60, h: 40 };
+    let error = window_error(&stepped(w, h, 400), &faceless, win);
+    assert!(error <= 1, "a window of faceless skin differs from the whole render by {error} levels");
+}
+
 #[test]
 fn a_whole_render_with_smooth_skin_matches_a_windowed_one() {
     use crate::{PixelWindow, RenderRequest, SourceInfo, render};
