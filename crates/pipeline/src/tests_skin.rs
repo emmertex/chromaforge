@@ -339,6 +339,36 @@ fn a_window_matches_the_whole_render_across_a_strong_edge_within_the_bands_reach
     assert!(error <= 1, "the window left of the step differs from the whole render by {error} levels");
 }
 
+/// A real segmentation's edge is soft (logits -4 to +4): the retouch fades out with the skin's coverage down to the
+/// cells whose logit is -4 (2 %), it does not stop at a hard edge where the coverage is still a quarter.
+#[test]
+fn the_retouch_fades_out_over_the_segmentations_soft_edge() {
+    let (w, h, d) = (800usize, 300usize, 100.0);
+    // logit -4 at x = 0.4, 0 at 0.5, +4 at 0.6, then on up to the full skin (a ramp of 40 per unit of the long edge)
+    let ramp = |x: f64, _: f64| ((x - 0.5) * 40.0) as f32;
+    let s = settings_soft(SkinSmoothing { amount: 100.0, ..Default::default() }, d / w as f64, ramp);
+    let before = banded(w, h, d, &[(0.06, 0.05)]);
+    let frame = Frame::new(w, h, &s, true);
+    let work = skin::plan(w, h, &s, &frame, frame.px_per_long(w)).expect("skin is found");
+    // the coverage plane reaches out to where the logit is about -4 (x = 320), not to where it is -1 (x = 380)
+    assert!(work.origin.0 <= 330, "the coverage starts at column {}, the skin's soft edge at 320", work.origin.0);
+    let mut after = before.clone();
+    smooth(&mut after, &s);
+    // the mean change per column band: some at 5 % coverage (x = 340), a good deal less than inside the skin (x = 600)
+    let change = |x0: usize, x1: usize| {
+        let mut sum = 0.0f64;
+        for y in 0..h {
+            for x in x0..x1 {
+                sum += f64::from((after.data[y * w + x][1] - before.data[y * w + x][1]).abs());
+            }
+        }
+        sum / ((x1 - x0) * h) as f64
+    };
+    let (edge, inside) = (change(334, 346), change(594, 606));
+    assert!(edge > 0.0, "the soft edge's few percent of skin is retouched too");
+    assert!(edge < 0.2 * inside, "and by that share: {edge:.5} against {inside:.5} inside");
+}
+
 /// Skin without a face (somebody facing away): the bands are measured by an average portrait's eye distance
 /// ([`skin::NO_FACE_EYES`] of the long edge), the skin is smoothed at that scale and a window reads that scale's room.
 #[test]
