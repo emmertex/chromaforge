@@ -1246,4 +1246,63 @@ mod tests {
             }
         }
     }
+
+    /// `pilot_pick`: the mean along the clearly smoother axis where the other is above 4 and more than 4 times as rough,
+    /// the blur otherwise, fading in between 0.8 and 1.25 times that bound (the table, at and around each edge).
+    #[test]
+    fn the_pilot_picks_the_smoother_axis_only_where_the_other_is_clearly_rougher() {
+        let (o, mh, mv) = ([1.0, 2.0, 3.0], [10.0, 20.0, 30.0], [100.0, 200.0, 300.0]);
+        let pick = |vh: f32, vvar: f32| pilot_pick(o, mh, vh, mv, vvar);
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-3 * y.abs().max(1.0));
+        // horizontal much rougher: the vertical mean; the other way: the horizontal mean
+        assert_eq!(pick(100.0, 1.0), mv);
+        assert_eq!(pick(1.0, 100.0), mh);
+        // both smooth, both rough, or the same: the blur
+        assert_eq!(pick(1.0, 1.0), o);
+        assert_eq!(pick(100.0, 100.0), o);
+        assert_eq!(pick(4.0, 4.0), o);
+        // the floor of 4: a roughness of 3 against a vertical that is dead flat is not "above 4" (a flat patch of noise
+        // must not choose an axis), 4.2 is on the way, 5 (1.25 times the floor) is chosen
+        assert_eq!(pick(3.0, 0.0), o, "below the floor of 4: the blur");
+        assert_eq!(pick(3.2, 0.0), o, "0.8 times the floor: the fade has not begun");
+        assert!(near(pick(4.2, 0.0), [58.7, 117.4, 176.1]), "{:?}: the fade, 58 % of the way to the vertical mean", pick(4.2, 0.0));
+        assert_eq!(pick(5.0, 0.0), mv, "1.25 times the floor: chosen");
+        assert_eq!(pick(5.0, 0.0), pick(500.0, 0.0));
+        // the bound is 4 times the other axis' roughness where that is above 1
+        assert_eq!(pick(10.0, 2.0), mv, "exactly 1.25 times 4 x 2");
+        assert!(near(pick(9.6, 2.0), [96.6, 193.2, 289.8]), "{:?}: 1.2 times the bound, 97 % of the way", pick(9.6, 2.0));
+        assert_eq!(pick(6.4, 2.0), o, "0.8 times the bound");
+        // symmetric
+        assert_eq!(pick(0.0, 5.0), mh);
+        assert_eq!(pick(0.0, 3.0), o);
+    }
+
+    /// The noise line through exact bands is the line, resting on the brightest band; a band at 4.5 times the line still
+    /// counts (its weight is fading), one at 5.5 times does not and cannot move the line or the support.
+    #[test]
+    fn the_robust_line_follows_the_bands_it_trusts() {
+        let (a, b) = (0.003f64, 2e-5f64);
+        let line = |y: f64| a * y + b;
+        let exact: Vec<(f64, f64, f64)> = (0..16).map(|i| (0.05 + 0.06 * i as f64, line(0.05 + 0.06 * i as f64), 1000.0)).collect();
+        let (fa, fb, top) = robust_line(&exact);
+        assert!((fa - a).abs() < 1e-9 && (fb - b).abs() < 1e-9, "{fa} {fb}");
+        assert_eq!(top, 0.95f32);
+        let with_bright = |excess: f64| {
+            let mut pts = exact.clone();
+            pts.push((0.99, excess * line(0.99), 1000.0));
+            robust_line(&pts)
+        };
+        let (_, _, top45) = with_bright(4.5);
+        assert_eq!(top45, 0.99f32, "a band at 4.5 times the noise still counts");
+        let (fa, fb, top55) = with_bright(5.5);
+        assert_eq!(top55, 0.95f32, "a band at 5.5 times the noise does not");
+        assert!((fa - a).abs() < 1e-9 && (fb - b).abs() < 1e-9, "and does not move the line: {fa} {fb}");
+        // a dim outlier among the bands is dropped too
+        let mut dim = exact.clone();
+        if let Some(p) = dim.get_mut(2) {
+            p.1 *= 30.0;
+        }
+        let (fa, fb, top) = robust_line(&dim);
+        assert!((fa - a).abs() < 0.05 * a && (fb - b).abs() < 0.2 * b && top == 0.95f32, "{fa} {fb} {top}");
+    }
 }
