@@ -144,6 +144,13 @@ Highlights, Shadows, Whites, Blacks, Saturation, Vibrance and four tone-curve re
 photograph (a DNG, through the Adobe Standard camera profile). Only the fitted slider deltas ship: no Adobe or
 Lightroom files, curves, tables, profiles, assets or rendered images, and not the photograph.
 
+The Whites and Blacks response tables (WHITES_UP, WHITES_DOWN, BLACKS_UP and BLACKS_DOWN in crates/pipeline/src/tone.rs,
+issue #1371) are black-box measurements of Adobe Lightroom Classic's slider response. Method: Lightroom's exports of
+one raw with each slider at +100 and -100, measured as the mean change of export luminance per tonal band, with our
+own response curves fitted to the result (one knot per band). Sample set: one Sony A7 V raw. The same measurement
+also fitted the Highlights and Shadows tonal weights in crates/pipeline/src/finish.rs (and the kernel's
+copy of them). Only the fitted numbers ship: no Adobe or Lightroom files, assets, rendered images or the photograph.
+
 The Nikon small raw (sRAW) colour constants (SMALL_RAW_R_GAIN, SMALL_RAW_B_GAIN and SMALL_RAW_WHITE in
 crates/raw/src/vendor/nef.rs) come with the sRAW decoder ported from storytold/lightcraft pull request #673
 (contributed by radialmonster to LightCraft, licensed under the MIT License or the Apache License 2.0). The gains
