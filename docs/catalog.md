@@ -205,6 +205,18 @@ My Catalog/
   finds the store changed by another writer (its changes stay in the log). `backup_if_due` makes the backup and
   leaves out its optimise. Skipped photo records also fail the integrity test (`stored_photos != photos`).
 
+- **Damaged log**: a record that fails its checksum with a good record after it ends the replay there (a record can't
+  follow a missing one); the whole log is kept as `catalog.log.damaged-<seq>` and the library carries on from the last
+  good record (`LoadReport::damaged`). A log can hold many sessions' edits (the close no longer compacts it), so the
+  engine says so at every such open (`damaged_log_notice` in `crates/engine/src/library.rs`, shown through
+  `Library::settings_warnings` like the torn-tail and unreadable-record notices), naming the file, and `library.info` →
+  `load.damaged` reports it. A bad record with nothing good after it is a torn end, not damage: dropped, and not
+  counted as left out by the reader an import uses (`transfer::load_readonly_with_report`).
+- **Stale head record**: the load lifts the id counters past every key in the store (`CatalogDb::counters_lifted`); the
+  lifted counters live in memory, and the first checkpoint that writes anything also writes the head (`head_behind`),
+  so a photo removed meanwhile does not give its id to the next one after a reopen. A checkpoint that would write
+  nothing stays a no-op, so a library opened and closed with no edit is still not written.
+
 ## Export as library / import from another library
 
 `crates/catalog/src/transfer.rs`: `export_catalog(catalog, ExportOptions { photos, include_originals,
@@ -246,7 +258,13 @@ both). Photos match by file path and virtual-copy name, so a photo whose origina
   the dialog names it. The problem window words each failure by its cause (damaged only after a failed integrity
   check; in use, newer, another app's, missing, permission).
 - **Backup**: engine commands `catalog.backup {dir?}`, `catalog.checkIntegrity`, `catalog.optimize` and
-  `catalog.backupIfDue`, which the desktop app runs on exit before the closing checkpoint.
+  `catalog.backupIfDue`, which the desktop app runs on exit before the closing step. **What close does:** a library that was not
+  changed is left exactly as it is (no file is written, so a file-level backup copies nothing); after a short session the close only
+  makes `catalog.log` durable and the next open replays it, and the store (`catalog.redb`) is checkpointed at close only when the
+  log has reached the size that compacts it during a session (2,000 records or 16 MiB), when a change isn't in the log (it is
+  saved), or after a failed log write. The catalog is therefore **`catalog.redb` plus `catalog.log`**: copy the folder (or both
+  files together) by hand; `catalog.redb` alone can lag the log by up to that size, and restoring only an older `catalog.redb` over
+  the folder's log keeps the log as `catalog.log.damaged-<seq>`. The backup, the integrity test and Optimise save everything first.
 - **Catalog Settings…** (Edit menu, `dialog.catalogSettings` → `catalog.settings`): backup schedule, folder, integrity
   test, optimise after backup; standard preview size, 1:1 discard, previews at import. The preview settings live in
   `catalog-settings.json` (`previews`), no longer in the library's `prefs.json` (read from there once, moved on the next

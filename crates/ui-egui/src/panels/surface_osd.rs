@@ -286,39 +286,63 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         // nothing over the photo; what changed meanwhile is not saved up for later either
         take_report(app);
         app.surface.action = None;
+        app.surface.pill_since = None;
+        app.surface.pill_d = None;
         return;
     }
-    let Some((readout, age)) = current(app) else { return };
-    let osd = app.surface.settings().osd.clone();
-    let display = f64::from(osd.display_ms) / 1000.0;
-    let fade = if age <= display { 1.0 } else { (1.0 - (age - display) / FADE).clamp(0.0, 1.0) } as f32;
-    if fade <= 0.0 || readout.title.is_empty() {
-        if fade <= 0.0 {
+    take_report(app);
+    let Some((readout, _, fade)) = visible(app) else {
+        if peek(app).is_some_and(|(_, age)| fade_at(&app.surface.settings().osd, age) <= 0.0) {
             app.surface.action = None;
         }
+        app.surface.pill_since = None;
+        app.surface.pill_d = None;
         return;
-    }
+    };
+    let osd = app.surface.settings().osd.clone();
+    app.surface.pill_since.get_or_insert_with(|| ctx.input(|i| i.time));
     ctx.request_repaint_after(std::time::Duration::from_millis(30));
-    let area = app.canvas_rect.unwrap_or_else(|| ctx.content_rect());
-    paint(ctx, area, &osd, &readout, fade);
+    // where it sits is the stack's to say: the messages on screen share the window with it
+    if let Some(rect) = crate::stack::layout(app, ctx).pill() {
+        let area = app.canvas_rect.unwrap_or_else(|| ctx.content_rect());
+        let from_top = matches!(osd.position, OsdPosition::Top | OsdPosition::TopEdge);
+        app.surface.pill_d = Some((osd.position, if from_top { rect.top() - area.top() } else { area.bottom() - rect.bottom() }));
+        paint(ctx, rect, &osd, &readout, fade);
+    }
 }
 
-/// Draw `r` over `area` with the overlay settings `osd` (`fade` 0…1).
-pub fn paint(ctx: &egui::Context, area: Rect, osd: &ls::settings::OsdSettings, r: &Readout, fade: f32) {
+/// How opaque the pill is `age` seconds after its change (1 while it shows, then fading out over [`FADE`]).
+fn fade_at(osd: &ls::settings::OsdSettings, age: f64) -> f32 {
+    let display = f64::from(osd.display_ms) / 1000.0;
+    (if age <= display { 1.0 } else { (1.0 - (age - display) / FADE).clamp(0.0, 1.0) }) as f32
+}
+
+/// What the pill shows now, its age (s) and how opaque it is, or `None` while nothing shows (nothing to say, faded
+/// out, or held off the photo). Reads only.
+pub fn visible(app: &LccApp) -> Option<(Readout, f64, f32)> {
+    if app.surface.osd_held {
+        return None;
+    }
+    let (readout, age) = peek(app)?;
+    let fade = fade_at(&app.surface.settings().osd, age);
+    (fade > 0.0 && !readout.title.is_empty()).then_some((readout, age, fade))
+}
+
+/// The size of the pill saying `r` in `area` at the settings' size.
+pub fn pill_size(area: Rect, osd: &ls::settings::OsdSettings, r: &Readout) -> egui::Vec2 {
     let s = osd.size.clamp(0.5, 2.0) as f32;
     let height = (HEIGHT + if r.caption.is_empty() { 0.0 } else { CAPTION_H }) * s;
-    let y = match osd.position {
-        OsdPosition::TopEdge => area.top() + 20.0 + height / 2.0,
-        OsdPosition::Top => area.top() + 80.0 + height / 2.0,
-        OsdPosition::BottomEdge => area.bottom() - 20.0 - height / 2.0,
-        OsdPosition::Bottom => area.bottom() - 80.0 - height / 2.0,
-    };
+    vec2((WIDTH * s).min(area.width() - 16.0).max(160.0), height)
+}
+
+/// Draw `r` in `rect` (where the stack puts it) with the overlay settings `osd` (`fade` 0…1).
+pub fn paint(ctx: &egui::Context, rect: Rect, osd: &ls::settings::OsdSettings, r: &Readout, fade: f32) {
+    let s = osd.size.clamp(0.5, 2.0) as f32;
+    let height = rect.height();
     let opacity = osd.opacity.clamp(0.1, 1.0) as f32 * fade;
     let (cr, cg, cb) = ls::settings::rgb(&osd.background).unwrap_or((32, 32, 32));
     let t = Tokens::get(ctx);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("surface_osd")));
-    let width = (WIDTH * s).min(area.width() - 16.0).max(160.0);
-    let rect = Rect::from_center_size(pos2(area.center().x, y), vec2(width, height));
     let radius = (HEIGHT * s / 2.0).min(height / 2.0);
     painter.rect_filled(rect, radius, Color32::from_rgb(cr, cg, cb).gamma_multiply(opacity));
     painter.rect_stroke(rect, radius, egui::Stroke::new(1.0, Color32::from_white_alpha(40).gamma_multiply(fade)), egui::StrokeKind::Inside);

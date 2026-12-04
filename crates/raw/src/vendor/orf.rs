@@ -160,48 +160,65 @@ pub(crate) fn cfa_from_data(d: &[u16], w: usize, a: Rect) -> Cfa {
     Cfa::bayer_static(if main < anti { "GRBG" } else { "RGGB" })
 }
 
-/// Byte offsets of the stored rows of the two-field 12-bit layout, or `None` unless every condition holds
-/// exactly: odd height, even width, `strips` (offset, byte count; the whole table, not just the strips that fit the
+/// Byte offsets of the stored rows of the two-field 12-bit layout, or why it is not that layout, unless every condition
+/// holds exactly: odd height, even width, `strips` (offset, byte count; the whole table, not just the strips that fit the
 /// rows-per-strip grid, since the field seam leaves a short strip) that are whole rows summing to
 /// `width × height × 1.5` bytes, exactly one gap between consecutive strips (the second field starts right after
 /// it, at row `(height + 1) / 2`), and a last row, right after the final strip, inside the file. Returns
 /// `height + 1` offsets.
-fn field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize) -> Option<Vec<usize>> {
-    let rb = w.checked_mul(3)? / 2;
+fn field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize) -> std::result::Result<Vec<usize>, &'static str> {
+    let mut rows = Vec::new();
+    collect_field_rows(strips, w, h, file_len, &mut rows)?;
+    Ok(rows)
+}
+
+/// [`field_rows`] into a caller's `rows` (left holding what was collected when it fails), which grows strip by strip,
+/// each strip checked against the file: a header's `h` of 2^29 reserves nothing here (a test looks at `rows`).
+fn collect_field_rows(strips: &[(u64, u64)], w: usize, h: usize, file_len: usize, rows: &mut Vec<usize>) -> std::result::Result<(), &'static str> {
+    const SHAPE: &str = "it needs an even width, an odd height of at least 3 and two or more strips";
+    const TOTAL: &str = "the strips do not add up to the picture's rows";
+    const STRIP: &str = "a strip is empty, is not whole rows or runs past the end of the file";
+    const OVERLAP: &str = "two strips overlap";
+    const SEAM: &str = "a gap between strips is not at the field seam";
+    const GAPS: &str = "it needs exactly one gap between strips and a row for every line";
+    const TAIL: &str = "the last row is outside the file";
+    let rb = w.checked_mul(3).ok_or(SHAPE)? / 2;
     if rb == 0 || !w.is_multiple_of(2) || h.is_multiple_of(2) || h < 3 || strips.len() < 2 {
-        return None;
+        return Err(SHAPE);
     }
     let h0 = h.div_ceil(2);
-    let total = strips.iter().try_fold(0u64, |a, s| a.checked_add(s.1))?;
-    if total != (rb as u64).checked_mul(h as u64)? {
-        return None;
+    let total = strips.iter().try_fold(0u64, |a, s| a.checked_add(s.1)).ok_or(TOTAL)?;
+    if Some(total) != (rb as u64).checked_mul(h as u64) {
+        return Err(TOTAL);
     }
-    let mut rows = Vec::with_capacity(h + 1);
     let mut gaps = 0;
     let mut end = None;
     for &(offset, len) in strips {
-        let next_end = offset.checked_add(len).filter(|e| len > 0 && len % rb as u64 == 0 && *e <= file_len as u64)?;
+        let next_end = offset.checked_add(len).filter(|e| len > 0 && len % rb as u64 == 0 && *e <= file_len as u64).ok_or(STRIP)?;
         match end {
-            Some(e) if offset < e => return None,
+            Some(e) if offset < e => return Err(OVERLAP),
             // the gap must be the field seam
             Some(e) if offset > e => {
                 if rows.len() != h0 {
-                    return None;
+                    return Err(SEAM);
                 }
                 gaps += 1;
             }
             _ => {}
         }
         end = Some(next_end);
-        let (offset, rb) = (usize::try_from(offset).ok()?, rb);
-        rows.extend((0..usize::try_from(len).ok()? / rb).map(|r| offset + r * rb));
+        let (offset, per_strip) = (usize::try_from(offset).map_err(|_| STRIP)?, usize::try_from(len).map_err(|_| STRIP)? / rb);
+        rows.extend((0..per_strip).map(|r| offset + r * rb));
     }
-    let tail = usize::try_from(end?).ok()?;
-    if gaps != 1 || rows.len() != h || tail.checked_add(rb)? > file_len {
-        return None;
+    let tail = usize::try_from(end.ok_or(SHAPE)?).map_err(|_| TAIL)?;
+    if gaps != 1 || rows.len() != h {
+        return Err(GAPS);
+    }
+    if tail.checked_add(rb).is_none_or(|e| e > file_len) {
+        return Err(TAIL);
     }
     rows.push(tail);
-    Some(rows)
+    Ok(())
 }
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
@@ -214,6 +231,8 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let total = chunks.iter().fold(0u64, |a, c| a.saturating_add(c.len));
     let stated = cfa_from_exif(&tiff);
     let mut two_field = false;
+    // why the two-field 12-bit reading did not fit, for the error of a file that fits no layout
+    let mut two_field_failure: Option<&'static str> = None;
     let (mut data, bits) = if info.compression != 1 {
         return Err(RawError::Unsupported(format!("ORF compression {}", info.compression)));
     } else if total >= (n as u64) * 2 {
@@ -251,7 +270,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         (RawData::U16(d), 12)
     } else if let Some(rows) = (info.bits() == 12 && info.samples_per_pixel == 1 && info.planar != 2 && info.offsets.len() == info.byte_counts.len())
         .then(|| field_rows(&info.offsets.iter().copied().zip(info.byte_counts.iter().copied()).collect::<Vec<_>>(), w, h, bytes.len()))
-        .flatten()
+        .and_then(|rows| rows.map_err(|why| two_field_failure = Some(why)).ok())
     {
         two_field = true;
         let d = if mode == Mode::Full || stated.is_none() {
@@ -271,10 +290,19 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         (RawData::U16(d), 12)
     } else if matches!(info.bits(), 12 | 16) && chunks.len() == 1 && info.samples_per_pixel == 1 && total * 8 < (n as u64) * 12 {
         let src = chunk_bytes(bytes, &chunks[0]).ok_or_else(|| RawError::Corrupt("ORF strip outside file".into()))?;
-        let d = if mode == Mode::Full || stated.is_none() { decode_compressed(src, w, h)? } else { Vec::new() };
+        let d = if mode == Mode::Full || stated.is_none() {
+            decode_compressed(src, w, h)?
+        } else {
+            // (a probe of a file that states its colour filter does not decode, but refuses what Full refuses for its size)
+            compressed_stream(src, n)?;
+            Vec::new()
+        };
         (RawData::U16(d), 12)
     } else {
-        return Err(RawError::Unsupported("Olympus ORF layout".into()));
+        return Err(RawError::Unsupported(match two_field_failure {
+            Some(why) => format!("Olympus ORF layout (not the two-field 12-bit one: {why})"),
+            None => "Olympus ORF layout".into(),
+        }));
     };
     let RawData::U16(ref mut samples) = data else { return Err(RawError::Unsupported("float ORF".into())) };
     let bits = if bits == 16 && samples.iter().step_by(7).filter(|v| *v & 15 != 0).count() * 700 <= n {
@@ -423,6 +451,15 @@ fn magnitude_bits(st: &[i32; 3]) -> u32 {
     nbits
 }
 
+/// Fewest bits one compressed sample takes: the 3-bit head, at least the terminating one bit of the zero run, and the
+/// 2 magnitude bits `magnitude_bits` never goes below. This is the same "claimed samples against coded bytes" bound as
+/// [`crate::implausible_for_bytes`] (ARW6, CRX, SRW, ARW1 at 3 a byte, the lossless-JPEG readers at 8 and 512 free),
+/// but exact rather than slack, and with no free allowance: the coder cannot spend fewer bits, so 8 / 6 samples a byte
+/// is a ceiling no file can exceed, not a hostile-input guess. It states the ratio in bits (`n * 6 > 8 * bytes`)
+/// because 8 / 6 is not a whole number of samples a byte, through [`crate::implausible_for_bits`], the shared helper
+/// of that form (the same refusal as `implausible_for_bytes(3 * n, bytes, 4, 0)` for every size).
+const MIN_SAMPLE_BITS: u64 = 6;
+
 /// The prediction for sample (x, y) from already decoded same-colour neighbours.
 fn predict(out: &[u16], w: usize, x: usize, y: usize) -> i32 {
     let at = |xx: usize, yy: usize| i32::from(out.get(yy * w + xx).copied().unwrap_or(0));
@@ -444,6 +481,19 @@ fn predict(out: &[u16], w: usize, x: usize, y: usize) -> i32 {
     }
 }
 
+/// The entropy stream of a compressed strip (after its 7-byte header), refused when it cannot hold one code per sample of
+/// an `n`-sample picture. Every sample codes at least `MIN_SAMPLE_BITS` (3 head bits, the terminating one of the run, and
+/// the two-bit minimum of `magnitude_bits`): a stream that cannot is refused before anything is sized from the header, so
+/// a file of a hundred bytes cannot claim 2^30 samples (`out` and the decode loop). A header probe asks it too, so that it
+/// never reports a size a full decode refuses.
+fn compressed_stream(src: &[u8], n: usize) -> Result<&[u8]> {
+    let stream = src.get(7..).ok_or_else(|| RawError::Corrupt("ORF compressed strip too short".into()))?;
+    crate::check_samples_fit_bits(n as u64, stream.len() as u64, MIN_SAMPLE_BITS, || {
+        RawError::Corrupt("ORF compressed data is too short for the image".into())
+    })?;
+    Ok(stream)
+}
+
 /// Decodes the Olympus compressed 12-bit stream: a 7-byte header, then one MSB-first bit stream for the whole
 /// image. Each sample codes a residual against a prediction from the same-colour neighbours two columns left, two
 /// rows up and diagonally (median-edge detector, with a mean in flat areas). The residual is `sign`, two raw low
@@ -451,7 +501,7 @@ fn predict(out: &[u16], w: usize, x: usize, y: usize) -> i32 {
 /// average and a counter of small values; all three reset at each row.
 pub(crate) fn decode_compressed(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
     let n = w.checked_mul(h).ok_or(RawError::Limit("image too large"))?;
-    let stream = src.get(7..).ok_or_else(|| RawError::Corrupt("ORF compressed strip too short".into()))?;
+    let stream = compressed_stream(src, n)?;
     let mut out = vec![0u16; n];
     let mut bits = Bits::new(stream);
     for y in 0..h {
@@ -879,7 +929,26 @@ mod tests {
         assert_eq!(crate::probe_info(&bytes).unwrap(), r.info());
         // the table without the gap: sizes no longer add up
         let e = crate::decode(&two_field(false)).map(|_| ());
-        assert!(matches!(e, Err(RawError::Unsupported(_))), "{e:?}");
+        assert!(matches!(&e, Err(RawError::Unsupported(m)) if m.contains("two-field 12-bit") && m.contains("do not add up")), "{e:?}");
+    }
+
+    /// A header whose height is 2^29 + 1 with a table of strips that sum to its rows but run past a 1000-byte file reserves
+    /// no row offsets in proportion to the claim (it used to reserve `h + 1` of them, 4 GiB, before looking at a strip): the
+    /// collection grows with the strips it has checked, so on failure `rows` holds only those.
+    #[test]
+    fn a_huge_claimed_height_reserves_no_row_offsets() {
+        let (w, h) = (4usize, (1usize << 29) + 1);
+        let rb = w * 3 / 2;
+        // two strips of whole rows summing to `h` rows: the first inside the file, the second far outside it
+        let strips = [(0u64, 600u64), (600, (rb * h) as u64 - 600)];
+        let mut rows = Vec::new();
+        assert!(collect_field_rows(&strips, w, h, 1000, &mut rows).is_err());
+        assert_eq!(rows.len(), 600 / rb, "only the strip inside the file was collected");
+        assert!(rows.capacity() < 1 << 12, "{} row offsets reserved for a claim of {h} rows", rows.capacity());
+        // a claim the table does not back is refused before any row is collected
+        let mut rows = Vec::new();
+        assert!(collect_field_rows(&strips[..1], w, h, 1000, &mut rows).is_err());
+        assert_eq!(rows.capacity(), 0);
     }
 
     #[test]
@@ -889,18 +958,23 @@ mod tests {
         let good = [chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 200, 2)];
         let rows = field_rows(&good, 8, 5, 236).unwrap();
         assert_eq!(rows, [100, 112, 124, 200, 212, 224]);
+        // each way of not being the layout says which, for the error of a file that fits no layout
+        let why = |strips: &[(u64, u64)], w: usize, h: usize, file_len: usize| field_rows(strips, w, h, file_len).unwrap_err();
         // the last row must be inside the file
-        assert!(field_rows(&good, 8, 5, 235).is_none());
+        assert!(why(&good, 8, 5, 235).contains("last row is outside"));
         // the gap is the field seam: not after two rows, not absent, not twice
-        assert!(field_rows(&[chunk(0, 100, 2), chunk(1, 140, 1), chunk(2, 164, 2)], 8, 5, 300).is_none());
-        assert!(field_rows(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 136, 2)], 8, 5, 300).is_none());
-        assert!(field_rows(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 200, 1), chunk(3, 300, 1)], 8, 5, 400).is_none());
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 140, 1), chunk(2, 164, 2)], 8, 5, 300).contains("not at the field seam"));
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 136, 2)], 8, 5, 300).contains("exactly one gap"));
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 200, 1), chunk(3, 300, 1)], 8, 5, 400).contains("not at the field seam"));
         // overlapping strips, sizes that don't add up, even height, odd width, a single strip
-        assert!(field_rows(&[chunk(0, 100, 2), chunk(1, 120, 1), chunk(2, 200, 2)], 8, 5, 300).is_none());
-        assert!(field_rows(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 200, 1)], 8, 5, 300).is_none());
-        assert!(field_rows(&good, 8, 4, 300).is_none());
-        assert!(field_rows(&good, 7, 5, 300).is_none());
-        assert!(field_rows(&good[..1], 8, 5, 300).is_none());
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 120, 1), chunk(2, 200, 2)], 8, 5, 300).contains("overlap"));
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 200, 1)], 8, 5, 300).contains("do not add up"));
+        assert!(why(&good, 8, 4, 300).contains("odd height"));
+        assert!(why(&good, 7, 5, 300).contains("even width"));
+        assert!(why(&good[..1], 8, 5, 300).contains("two or more strips"));
+        // a strip that is not whole rows, one past the end of the file, an empty one
+        assert!(why(&[chunk(0, 100, 2), (124, 18), (200, 18)], 8, 5, 300).contains("whole rows"));
+        assert!(why(&[chunk(0, 100, 2), chunk(1, 124, 1), chunk(2, 290, 2)], 8, 5, 300).contains("past the end of the file"));
     }
 
     #[test]
@@ -1097,5 +1171,82 @@ mod tests {
         for cut in [good.len() - 1, good.len() / 2, 50] {
             let _ = crate::decode(&good[..cut]);
         }
+    }
+
+    fn too_short(r: Result<Vec<u16>>) -> bool {
+        matches!(r, Err(RawError::Corrupt(m)) if m.contains("too short for the image"))
+    }
+
+    /// A header that names more samples than the stream can code is refused before the image is sized from it: a
+    /// file of a few dozen bytes claiming 2^30 samples must neither allocate them nor loop over them (it took about
+    /// 2 GiB and tens of seconds, also in header mode when the Exif CFA pattern is missing).
+    #[test]
+    fn compressed_header_claiming_more_samples_than_the_stream_holds_is_refused() {
+        let strip = vec![0u8; 16];
+        for (w, h) in [(1usize << 30, 1usize), (1, 1 << 30), (32768, 32768), (usize::MAX, 2)] {
+            assert!(decode_compressed(&strip, w, h).is_err(), "{w}x{h}");
+        }
+        let bytes = orf_with(1 << 30, 1, 12, strip, None);
+        for mode in [Mode::Header, Mode::Full] {
+            let t = std::time::Instant::now();
+            assert!(super::decode(&bytes, mode).is_err(), "{mode:?}");
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "{mode:?}: {:?}", t.elapsed());
+        }
+    }
+
+    /// The same refusal when the file states its colour filter (so a probe needs no samples and skips the decode): a probe
+    /// never reports a size that a full decode refuses.
+    #[test]
+    fn a_probe_of_a_file_that_states_its_filter_refuses_what_a_decode_refuses() {
+        let too_short = |r: Result<RawImage>| matches!(r, Err(RawError::Corrupt(m)) if m.contains("too short for the image"));
+        let bytes = orf_with(1 << 30, 1, 12, vec![0u8; 16], Some(RGGB));
+        for mode in [Mode::Header, Mode::Full] {
+            assert!(too_short(super::decode(&bytes, mode)), "{mode:?}");
+        }
+        // and the boundary is the same for both: 16 samples need 12 bytes after the 7-byte header (and 19 bytes is still
+        // short of the 24 an uncompressed 12-bit strip of them would be, which is what makes it this layout)
+        for (strip, refused) in [(7 + 12, false), (7 + 11, true)] {
+            let bytes = orf_with(16, 1, 12, vec![0u8; strip], Some(RGGB));
+            for mode in [Mode::Header, Mode::Full] {
+                assert_eq!(too_short(super::decode(&bytes, mode)), refused, "{strip} bytes, {mode:?}");
+            }
+        }
+    }
+
+    /// The boundary of that rule: 8 samples need 48 bits, so a stream of 6 bytes after the 7-byte header is enough
+    /// (whatever it decodes to) and one of 5 is not.
+    #[test]
+    fn compressed_stream_of_exactly_six_bits_per_sample_is_not_refused_for_its_size() {
+        let at = [vec![0u8; 7 + 6], vec![0xffu8; 7 + 6]];
+        for s in &at {
+            assert!(!too_short(decode_compressed(s, 8, 1)), "6 bytes for 8 samples");
+        }
+        assert!(too_short(decode_compressed(&[0u8; 7 + 5], 8, 1)), "5 bytes for 8 samples");
+        // zero samples need no stream at all beyond the header
+        assert!(!too_short(decode_compressed(&[0u8; 7], 0, 5)));
+    }
+
+    /// `compressed_stream` accepts exactly the sizes the hand-written comparison it replaced did
+    /// (`bytes * 8 < n * 6` refuses), and exactly what `implausible_for_bytes(3 * n, bytes, 4, 0)` does, at every small
+    /// size, at the 4-bytes-per-3-samples boundary for several sizes, and for hostile counts.
+    #[test]
+    fn compressed_stream_accepts_exactly_what_the_old_comparison_did() {
+        let old_refuses = |bytes: usize, n: usize| (bytes as u64).saturating_mul(8) < (n as u64).saturating_mul(MIN_SAMPLE_BITS);
+        let mut cases: Vec<(usize, usize)> = (0..=48).flat_map(|bytes| (0..=70).map(move |n| (bytes, n))).collect();
+        for bytes in [100usize, 4095, 4096, 1 << 20] {
+            let at = bytes * 4 / 3;
+            cases.extend([at - 1, at, at + 1, at + 2].map(|n| (bytes, n)));
+        }
+        cases.extend([(10, usize::MAX), (10, usize::MAX / 6), (10, usize::MAX / 6 + 1), (0, usize::MAX), (1 << 20, 1 << 30)]);
+        for (bytes, n) in cases {
+            let src = vec![0u8; 7 + bytes];
+            let refused = compressed_stream(&src, n).is_err();
+            assert_eq!(refused, old_refuses(bytes, n), "{bytes} bytes, {n} samples");
+            if n <= usize::MAX / 3 {
+                assert_eq!(refused, crate::implausible_for_bytes(3 * n as u64, bytes as u64, 4, 0), "{bytes} bytes, {n} samples (per-byte form)");
+            }
+        }
+        // the header itself is not the stream: under 7 bytes is refused whatever n is
+        assert!(compressed_stream(&[0u8; 6], 0).is_err() && compressed_stream(&[0u8; 7], 0).is_ok());
     }
 }

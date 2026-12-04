@@ -3396,3 +3396,66 @@ fn people_selection_opens_scoped_face_maintenance() {
     assert_eq!(mode, "recognize");
     assert_eq!(scope, "people");
 }
+
+#[test]
+fn face_maintenance_dialog_takes_train_prototypes_scoped_to_people() {
+    let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
+    let result = crate::menus::run_ui_command(
+        &mut app,
+        "dialog.faceMaintenance",
+        &json!({
+            "mode": "trainPrototypes",
+            "people": ["Ann", "  ", "Bea"],
+            "confirmedCount": 31,
+            "maxPerPerson": 25,
+            "rebuildEmbeddings": false,
+            "recognizeAfter": true
+        }),
+    );
+    assert!(matches!(result, Some(Ok(_))));
+    let Some(crate::state::Dialog::FaceMaintenance {
+        mode,
+        scope,
+        people,
+        confirmed_faces,
+        confirmed_count,
+        max_per_person,
+        rebuild_embeddings,
+        recognize_after,
+        ..
+    }) = &app.ui.dialog
+    else {
+        panic!("train prototypes did not open face maintenance: {:?}", app.ui.dialog);
+    };
+    assert_eq!(mode, "trainPrototypes");
+    assert_eq!(scope, "confirmed", "selected people train their confirmed faces");
+    assert_eq!(people, &["Ann".to_string(), "Bea".to_string()], "blank names are dropped");
+    assert!(confirmed_faces.is_empty());
+    assert_eq!(*confirmed_count, 31);
+    assert_eq!(*max_per_person, 25);
+    assert!(!*rebuild_embeddings);
+    assert!(*recognize_after);
+}
+
+#[test]
+fn face_maintenance_dialog_takes_confirmed_face_snapshots_and_caps_the_cap() {
+    let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
+    let faces = json!([{"photo": 7, "index": 1, "rect": {"x0": 0.1, "y0": 0.2, "x1": 0.5, "y1": 0.6}}]);
+    let result = crate::menus::run_ui_command(
+        &mut app,
+        "dialog.faceMaintenance",
+        &json!({"mode": "rebuildNamed", "faces": faces, "maxPerPerson": 99_999, "rebuildEmbeddings": true}),
+    );
+    assert!(matches!(result, Some(Ok(_))));
+    let Some(crate::state::Dialog::FaceMaintenance { mode, scope, confirmed_faces, confirmed_count, max_per_person, rebuild_embeddings, .. }) =
+        &app.ui.dialog
+    else {
+        panic!("a confirmed face snapshot did not open face maintenance");
+    };
+    assert_eq!(mode, "rebuildNamed", "the dialog keeps the mode it was opened with");
+    assert_eq!(scope, "confirmed");
+    assert_eq!(confirmed_faces.len(), 1);
+    assert_eq!(*confirmed_count, 1, "the count follows the snapshot");
+    assert_eq!(*max_per_person, 10_000, "the per-person cap stops at the engine's limit");
+    assert!(*rebuild_embeddings);
+}

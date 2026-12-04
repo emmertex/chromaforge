@@ -175,6 +175,7 @@ impl GradeLut {
             mask_tone: Vec::new(),
             recolor: Vec::new(),
             px_per_long: plan.px_per_long,
+            mask_cap: plan.mask_cap(),
         };
         // (a grading LUT for video: no plug-in filters)
         let none = crate::plugin_filters::Stack::empty();

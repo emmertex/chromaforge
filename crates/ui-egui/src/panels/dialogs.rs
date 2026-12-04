@@ -613,15 +613,33 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Lower it when a panning or moving burst splits into several groups.")).color(t.text_dim));
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Scores stay on the photos: filter or make smart collections with Focus, Eyes Open, Aesthetic and Cull Score.")).color(t.text_dim));
                 }
-                Dialog::FaceMaintenance { mode, scope, folders, album_ids, album_choice, include_subfolders, min_score, behavior, confirm_reset } => {
+                Dialog::FaceMaintenance {
+                    mode,
+                    scope,
+                    folders,
+                    album_ids,
+                    album_choice,
+                    include_subfolders,
+                    min_score,
+                    behavior,
+                    confirm_reset,
+                    confirmed_faces,
+                    people,
+                    confirmed_count,
+                    max_per_person,
+                    rebuild_embeddings,
+                    recognize_after,
+                } => {
                     ui.label(egui::RichText::new(crate::i18n::tr("Named, ignored, and manually drawn face regions are preserved by scans.")).color(t.text_label));
                     ui.add_space(4.0);
+                    let has_confirmed_selection = !confirmed_faces.is_empty() || !people.is_empty();
                     let mode_label = match mode.as_str() {
                         "recognize" => "Recognize Existing Faces",
                         "clear" => "Clear Selected Face Data",
                         "new" => "Scan New Items",
                         "rebuild" => "Rebuild All Embeddings",
                         "rebuildNamed" => "Rebuild Named Faces",
+                        "trainPrototypes" => "Train Face Prototypes",
                         "rescan" => "Rescan and Merge",
                         "reset" => "Reset All Face Data",
                         _ => "Detect and Recognize",
@@ -639,19 +657,28 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     ("new", "Scan New Items"),
                                     ("rebuild", "Rebuild All Embeddings"),
                                     ("rebuildNamed", "Rebuild Named Faces"),
+                                    ("trainPrototypes", "Train Face Prototypes"),
                                     ("rescan", "Rescan and Merge"),
                                     ("reset", "Reset All Face Data"),
                                 ] {
+                                    let disabled = (scope == "people" && matches!(value, "rebuildNamed" | "trainPrototypes"))
+                                        || (scope != "people" && value == "clear");
                                     let r = ui
-                                        .add_enabled_ui(!(scope == "people" && value == "rebuildNamed") && !(scope != "people" && value == "clear"), |ui| {
-                                            ui.pick_value(mode, value.to_string(), crate::i18n::tr(label))
-                                        })
+                                        .add_enabled_ui(!disabled, |ui| ui.pick_value(mode, value.to_string(), crate::i18n::tr(label)))
                                         .inner;
+                                    if r.clicked() && scope == "confirmed" && !matches!(value, "trainPrototypes" | "rebuildNamed" | "reset") {
+                                        *scope = "all".to_string();
+                                    }
                                     crate::widgets::register(ui.ctx(), format!("faceMaintenance:mode:{value}"), r.rect);
                                 }
                             });
                         crate::widgets::register(ui.ctx(), "combo:faceMaintenanceMode", combo.response.rect);
                     });
+                    if mode == "rebuildNamed" {
+                        ui.add_space(6.0);
+                        let why = crate::i18n::tr("Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.");
+                        crate::dialog_frame::note(ui, egui::RichText::new(why).color(t.text_dim));
+                    }
                     if mode == "reset" {
                         ui.add_space(6.0);
                         crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Reset removes every face region, name, recognition example, and decision across the catalog, then pauses the face scan.")).color(t.caution));
@@ -665,27 +692,45 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(crate::i18n::tr("Face scan")).font(t.semibold(12.5)).color(t.text));
                         let selected_count = app.session.selected().len();
+                        let confirmed_mode = matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed");
                         ui.horizontal_wrapped(|ui| {
                             for (value, label) in [
                                 ("visible", "the photos in view"),
                                 ("selected", "the selected photos"),
                                 ("people", "selected faces in People"),
+                                ("confirmed", "selected confirmed faces in People"),
                                 ("all", "the whole catalog"),
                                 ("folder", "Folder"),
                                 ("album", "Collection"),
                             ] {
                                 let enabled = match value {
                                     "selected" => selected_count > 0,
-                                    "people" => !app.ui.unnamed_selected.is_empty(),
+                                    "people" => !app.ui.unnamed_selected.is_empty() && !confirmed_mode,
+                                    "confirmed" => has_confirmed_selection && confirmed_mode,
                                     _ => true,
                                 };
-                                let r = ui.add_enabled_ui(enabled, |ui| {
-                                    ui.radio_value(scope, value.to_string(), crate::i18n::tr(label))
-                                }).inner;
+                                let r = ui
+                                    .add_enabled_ui(enabled, |ui| ui.radio_value(scope, value.to_string(), crate::i18n::tr(label)))
+                                    .inner;
                                 crate::widgets::register(ui.ctx(), format!("faceMaintenance:scope:{value}"), r.rect);
                             }
                         });
                         match scope.as_str() {
+                            "confirmed" => {
+                                let summary = if !confirmed_faces.is_empty() {
+                                    crate::i18n::tr_format!(
+                                        "{count} confirmed faces selected for prototype training.",
+                                        count = confirmed_faces.len()
+                                    )
+                                } else {
+                                    crate::i18n::tr_format!(
+                                        "{people} people selected ({faces} confirmed faces).",
+                                        people = people.len(),
+                                        faces = *confirmed_count
+                                    )
+                                };
+                                crate::dialog_frame::note(ui, egui::RichText::new(summary).color(t.text_dim));
+                            }
                             "people" => {
                                 if matches!(mode.as_str(), "detect" | "new" | "rescan") {
                                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Detection runs on the entire photos containing the selected faces, including other faces in those photos.")).color(t.caution));
@@ -733,6 +778,41 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             }
                             _ => {}
                         }
+                        if confirmed_mode {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(crate::i18n::tr("Max faces per person")).color(t.text_label));
+                                for (cap, label) in [(0usize, "All"), (25, "25"), (50, "50"), (100, "100"), (250, "250")] {
+                                    let text = if cap == 0 { crate::i18n::tr(label).to_string() } else { label.to_string() };
+                                    let r = ui.selectable_label(*max_per_person == cap, text);
+                                    if r.clicked() {
+                                        *max_per_person = cap;
+                                    }
+                                    crate::widgets::register(ui.ctx(), format!("faceMaintenance:maxPerPerson:{cap}"), r.rect);
+                                }
+                            });
+                            if mode == "trainPrototypes" {
+                                let r = crate::dialog_frame::checkbox(
+                                    ui,
+                                    rebuild_embeddings,
+                                    crate::i18n::tr("Rebuild embeddings for selected confirmed faces"),
+                                );
+                                crate::widgets::register(ui.ctx(), "check:faceMaintenanceRebuildEmbeddings", r.rect);
+                            }
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                recognize_after,
+                                crate::i18n::tr("Run recognition on unconfirmed faces afterward"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:faceMaintenanceRecognizeAfter", r.rect);
+                            crate::dialog_frame::note(
+                                ui,
+                                egui::RichText::new(crate::i18n::tr(
+                                    "Updated prototypes are saved for the active model and used immediately in People and face suggestions.",
+                                ))
+                                .color(t.text_dim),
+                            );
+                        }
                         if matches!(mode.as_str(), "detect" | "new" | "rescan") {
                             ui.add_space(6.0);
                             let r = ui.add(
@@ -763,6 +843,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     apply_flags,
                     rescan,
                     weights,
+                    face_aware,
                     auto_rate,
                     overwrite_metadata,
                     star_breaks,
@@ -868,6 +949,17 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         ui,
                         egui::RichText::new(crate::i18n::tr(
                             "The score is the factors' weighted mean; 0 leaves one out of it (it is still measured).",
+                        ))
+                        .color(t.text_dim),
+                    );
+                    // face-aware sharpness (issue #1857): read the blur measure inside detected
+                    // faces so a deliberately soft background (Portrait Mode / bokeh) is not penalized
+                    let r = crate::dialog_frame::checkbox(ui, face_aware, crate::i18n::tr("Face-aware sharpness (ignore background bokeh)"));
+                    crate::widgets::register(ui.ctx(), "check:qualityFaceAware", r.rect);
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr(
+                            "Sharpness is measured inside detected faces; photos without faces use the whole frame.",
                         ))
                         .color(t.text_dim),
                     );
@@ -2051,6 +2143,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::Cull { .. } => "Cull",
                     Dialog::QualityScanner { .. } => "Scan",
                     Dialog::FaceMaintenance { mode, .. } if mode == "reset" => "Reset Face Data",
+                    Dialog::FaceMaintenance { mode, .. } if mode == "trainPrototypes" => "Train Prototypes",
                     Dialog::FaceMaintenance { .. } => "Scan",
                     Dialog::CopySettings { .. } => "Copy",
                     Dialog::PasteSettings { .. } => "Paste",
@@ -2069,12 +2162,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 };
                 let face_maintenance_blocked = matches!(
                     &dlg,
-                    Dialog::FaceMaintenance { mode, scope, folders, album_ids, album_choice, confirm_reset, .. }
+                    Dialog::FaceMaintenance { mode, scope, folders, album_ids, album_choice, confirm_reset, confirmed_faces, people, .. }
                         if (mode == "reset" && !*confirm_reset)
                             || (scope == "folder" && folders.trim().is_empty())
                             || (scope == "album" && album_ids.is_empty() && album_choice.is_none())
                             || (scope == "selected" && app.session.selected().is_empty())
-                            || (mode != "reset" && scope == "people" && (app.ui.unnamed_selected.is_empty() || mode == "rebuildNamed"))
+                            || (mode != "reset" && scope == "people" && (app.ui.unnamed_selected.is_empty() || matches!(mode.as_str(), "rebuildNamed" | "trainPrototypes")))
+                            || (mode != "reset" && scope == "confirmed" && ((confirmed_faces.is_empty() && people.is_empty()) || !matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed")))
                             || (mode == "clear" && scope != "people")
                 );
                 let can_confirm = !rename_blocked
@@ -2207,7 +2301,27 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 app.toast(ctx, crate::i18n::tr("Reset"));
                 close = true;
             }
-            Ok(_) if matches!(dlg, Dialog::FaceMaintenance { .. }) => close = true,
+            Ok(r) if matches!(dlg, Dialog::FaceMaintenance { .. }) => {
+                if let (Some(trained), Some(people)) = (r.field("trainedFaces").as_u64(), r.field("peopleUpdated").as_u64())
+                    && r.field("state").as_str() == Some("complete")
+                {
+                    app.caches.faces_maintenance_notified = r.field("taskId").as_u64();
+                    app.toast(
+                        ctx,
+                        crate::i18n::tr_format!(
+                            "Trained prototypes from {faces} confirmed faces across {people} people.",
+                            faces = trained,
+                            people = people
+                        ),
+                    );
+                } else if matches!(&dlg, Dialog::FaceMaintenance { mode, .. } if mode == "trainPrototypes")
+                    && r.field("state").as_str() == Some("scanning")
+                {
+                    let total = r.field("total").as_u64().unwrap_or(0);
+                    app.toast(ctx, crate::i18n::tr_format!("Training prototypes ({photos} photos to embed)…", photos = total));
+                }
+                close = true;
+            }
             Ok(r) if matches!(dlg, Dialog::NewAlbum { .. }) && r.get("skipped").and_then(serde_json::Value::as_u64).is_some_and(|n| n > 0) => {
                 // albums hold library photos (issue #684): say which part of the selection stayed out
                 crate::panels::grid::toast_skipped(app, ctx, &r);
@@ -2376,6 +2490,9 @@ pub struct QualityScanSettings {
     pub rescan: bool,
     /// Blur, noise, exposure, compression.
     pub weights: [f32; 4],
+    /// Measure sharpness inside detected faces so background bokeh doesn't lower the score
+    /// (on by default; photos without faces use the whole frame).
+    pub face_aware: bool,
     /// Write the star ratings the scores ask for.
     pub auto_rate: bool,
     /// "Overwrite existing": write ratings and flags even onto photos the user set.
@@ -2393,6 +2510,7 @@ impl Default for QualityScanSettings {
             apply_flags: false,
             rescan: false,
             weights: [1.0; 4],
+            face_aware: true,
             auto_rate: false,
             overwrite_metadata: false,
             star_breaks: [20.0, 40.0, 55.0, 70.0, 85.0],
@@ -2458,6 +2576,8 @@ impl QualityScanSettings {
             apply_flags: flag(&r, "applyFlags"),
             rescan: flag(&r, "rescan"),
             weights,
+            // (on by default: a choice file from before the toggle existed keeps it on)
+            face_aware: r.get("faceAware").and_then(serde_json::Value::as_bool).unwrap_or(d.face_aware),
             auto_rate: flag(&r, "autoRate"),
             overwrite_metadata: flag(&r, "overwriteMetadata"),
             star_breaks,
@@ -2473,6 +2593,7 @@ impl QualityScanSettings {
             "applyFlags": self.apply_flags,
             "rescan": self.rescan,
             "weights": self.weights,
+            "faceAware": self.face_aware,
             "autoRate": self.auto_rate,
             "overwriteMetadata": self.overwrite_metadata,
             "starBreaks": self.star_breaks,
@@ -2555,7 +2676,7 @@ pub(crate) fn show_model_folder(app: &mut LccApp) -> Result<serde_json::Value, S
         crate::tasks::spawn(
             app,
             "Show in File Manager",
-            Some("openModelFolder"),
+            crate::tasks::Row::Show("openModelFolder", lcc_engine::activity::Cancel::Drop("asks the OS to show a folder")),
             move || open_folder(&folder),
             |app, ctx, result| {
                 if let Err(e) = result {
@@ -2869,10 +2990,29 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
             r
         }
-        Dialog::FaceMaintenance { mode, scope, folders, album_ids, album_choice, include_subfolders, min_score, behavior, confirm_reset } => {
+        Dialog::FaceMaintenance {
+            mode,
+            scope,
+            folders,
+            album_ids,
+            album_choice,
+            include_subfolders,
+            min_score,
+            behavior,
+            confirm_reset,
+            confirmed_faces,
+            people,
+            confirmed_count: _,
+            max_per_person,
+            rebuild_embeddings,
+            recognize_after,
+        } => {
             if mode == "reset" {
                 let result = app.run("faces.reset", json!({"confirmed": confirm_reset}))?;
                 app.caches.faces_epoch = app.caches.faces_epoch.wrapping_add(1);
+                app.caches.person_page = None;
+                app.caches.unnamed = None;
+                app.caches.face_hints = None;
                 app.caches.faces_next_pump = 0.0;
                 return Ok(result);
             }
@@ -2882,6 +3022,15 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                 "people" => {
                     let selected: Vec<_> = app.ui.unnamed_selected.iter().copied().collect();
                     *params.field_mut("faces") = json!(super::unnamed::selection_snapshot(app, &selected)?);
+                }
+                "confirmed" => {
+                    if !confirmed_faces.is_empty() {
+                        *params.field_mut("faces") = json!(confirmed_faces);
+                    } else if !people.is_empty() {
+                        *params.field_mut("people") = json!(people);
+                    } else {
+                        return Err(crate::i18n::tr("Select at least one confirmed face or person").to_string());
+                    }
                 }
                 "folder" => {
                     let paths: Vec<&str> = folders.lines().map(str::trim).filter(|path| !path.is_empty()).collect();
@@ -2907,15 +3056,38 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                 }
                 _ => return Err(crate::i18n::tr("Choose a valid face-maintenance scope").to_string()),
             }
+            if matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed") {
+                if *max_per_person > 0 {
+                    *params.field_mut("maxPerPerson") = json!(*max_per_person);
+                }
+                if mode == "trainPrototypes" {
+                    *params.field_mut("rebuildEmbeddings") = json!(*rebuild_embeddings);
+                }
+                *params.field_mut("recognizeAfter") = json!(*recognize_after);
+            }
             if mode == "rescan" {
                 *params.field_mut("behavior") = json!(behavior);
             }
             let result = app.run("faces.maintain", params)?;
             app.caches.faces_epoch = app.caches.faces_epoch.wrapping_add(1);
+            app.caches.person_page = None;
+            app.caches.unnamed = None;
+            app.caches.face_hints = None;
             app.caches.faces_next_pump = 0.0;
             Ok(result)
         }
-        Dialog::QualityScanner { scope, accepted, rejected, apply_flags, rescan, weights, auto_rate, overwrite_metadata, star_breaks } => {
+        Dialog::QualityScanner {
+            scope,
+            accepted,
+            rejected,
+            apply_flags,
+            rescan,
+            weights,
+            face_aware,
+            auto_rate,
+            overwrite_metadata,
+            star_breaks,
+        } => {
             let settings = QualityScanSettings {
                 scope: scope.clone(),
                 accepted: *accepted,
@@ -2923,6 +3095,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                 apply_flags: *apply_flags,
                 rescan: *rescan,
                 weights: *weights,
+                face_aware: *face_aware,
                 auto_rate: *auto_rate,
                 overwrite_metadata: *overwrite_metadata,
                 star_breaks: *star_breaks,
@@ -2951,6 +3124,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                     "exposure": weights[2],
                     "compression": weights[3],
                 },
+                "faceAware": *face_aware,
                 "autoRate": *auto_rate,
                 "overwriteMetadata": *overwrite_metadata,
                 "starBreaks": star_breaks,
@@ -5412,11 +5586,14 @@ mod quality_scanner_dialog_tests {
             "check:qualityRescan",
             "check:qualityApplyFlags",
             "field:qualityWeight:0",
+            "check:qualityFaceAware",
             "check:qualityAutoRate",
             "check:qualityOverwrite",
         ] {
             assert!(h.app.widgets.iter().any(|(w, _)| w == id), "{id} is not drawn");
         }
+        // face-aware sharpness is on by default (issue #1857)
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: true, .. })), "face-aware sharpness starts on");
         assert!(!h.app.widgets.iter().any(|(w, _)| w == "field:qualityStarBreak:0"), "the star breaks show once their switch is on");
         // the ratings switch: the five thresholds appear under it
         let r = h.request("ui.clickWidget", json!({"id": "check:qualityAutoRate"}), T);
@@ -5468,6 +5645,48 @@ mod quality_scanner_dialog_tests {
         }
     }
 
+    /// The face-aware sharpness toggle (issue #1857) starts on, can be switched off, and what is
+    /// confirmed is kept for the next opening (and handed to `photo.qualityScan` as `faceAware`).
+    #[test]
+    fn the_face_aware_toggle_is_kept_and_reopens() {
+        let app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
+        let mut h = Headless::new(app, [1400.0, 1800.0], 1.0);
+        h.step();
+        h.app.run("dialog.qualityScan", json!({})).unwrap();
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: true, .. })), "starts on");
+        assert!(h.app.widgets.iter().any(|(w, _)| w == "check:qualityFaceAware"), "the toggle is drawn");
+        // switch it off and confirm: the choice is kept
+        let r = h.request("ui.clickWidget", json!({"id": "check:qualityFaceAware"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: false, .. })), "the click switched it off");
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let kept = h.app.ui.quality_scan_settings.clone().expect("the settings are kept");
+        assert!(!kept.face_aware, "the off choice is kept");
+        assert_eq!(kept.choices()["faceAware"], json!(false), "it is remembered as faceAware");
+        // the next opening starts from what was confirmed
+        h.app.run("dialog.qualityScan", json!({})).unwrap();
+        h.step();
+        h.step();
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: false, .. })), "reopens off");
+        // stop the scan the confirm started, so nothing is left running when the test ends
+        let _ = h.app.run("photo.qualityScan", json!({"cancel": true}));
+        for _ in 0..400 {
+            h.step();
+            if h.app.session.quality_scan.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for _ in 0..10 {
+            h.step();
+        }
+    }
+
     /// What the dialog remembered comes back with the next opening — across restarts, through the
     /// choices `dialog.remember` kept — and a value that isn't one (out of range, crossing
     /// breakpoints) falls back to the default.
@@ -5484,6 +5703,7 @@ mod quality_scanner_dialog_tests {
                     apply_flags,
                     rescan,
                     weights,
+                    face_aware,
                     auto_rate,
                     overwrite_metadata,
                     star_breaks,
@@ -5494,6 +5714,7 @@ mod quality_scanner_dialog_tests {
                     apply_flags: *apply_flags,
                     rescan: *rescan,
                     weights: *weights,
+                    face_aware: *face_aware,
                     auto_rate: *auto_rate,
                     overwrite_metadata: *overwrite_metadata,
                     star_breaks: *star_breaks,
@@ -5511,6 +5732,7 @@ mod quality_scanner_dialog_tests {
             "applyFlags": true,
             "rescan": true,
             "weights": [1.0, 0.5, 2.0, 0.0],
+            "faceAware": false,
             "autoRate": true,
             "overwriteMetadata": true,
             "starBreaks": [10.0, 30.0, 50.0, 75.0, 95.0],
@@ -5524,6 +5746,7 @@ mod quality_scanner_dialog_tests {
         assert_eq!(s.weights, [1.0, 0.5, 2.0, 0.0]);
         assert_eq!(s.star_breaks, [10.0, 30.0, 50.0, 75.0, 95.0]);
         assert!(s.auto_rate && s.overwrite_metadata);
+        assert!(!s.face_aware, "the remembered face-aware choice (off) comes back");
         // nothing remembered: the defaults
         h.app.ui.dialog = None;
         h.app.run("dialog.remember", json!({"dialog": "qualityScan", "choices": {}})).unwrap();

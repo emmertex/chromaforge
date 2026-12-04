@@ -442,6 +442,10 @@ pub enum ImportWarningCode {
     UprightGeometry,
     /// One or more other XMP develop fields have no mapping in the app.
     UnmappedXmp,
+    /// The app's own saved develop settings in a sidecar (`lc:settings`) could not be read whole (a newer build wrote them, or
+    /// the file is damaged): `fields` names what was left out, `lc:settings` for the whole block or `lc:settings.<key>` for each
+    /// key of it. What could be read was used ([`crate::sidecar::SidecarData::settings_warning`]).
+    SettingsUnreadable,
     /// Copy as DNG: the import was cancelled while the raw waited to be converted; it was imported
     /// as its raw copy.
     DngCancelled,
@@ -2454,7 +2458,11 @@ impl ImportJob {
         };
         let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
         let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
-            Ok(sc) => Some(sc),
+            Ok(mut sc) => {
+                // (the context string is made only for a sidecar that has something to say)
+                sc.warnings.extend(sc.settings_warning(|| format!("import {path}")));
+                Some(sc)
+            }
             Err(e) => {
                 log::warn!("import {path}: XMP: {e}");
                 None
@@ -3365,7 +3373,17 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                         purge.push(*old);
                     }
                 }
-                let sidecar = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default());
+                let sidecar = sidecar.map(|sc| sc.resolve_label(&s.catalog));
+                // (a sidecar that says nothing a photo could take is dropped, whatever it says about itself: its unreadable
+                // settings are still reported)
+                if let Some(blank) = sidecar.as_ref().filter(|sc| sc.is_blank()) {
+                    report.warnings.extend(blank.warnings.iter().cloned().map(|mut warning| {
+                        warning.path = path.clone();
+                        warning.photo = Some(id.0);
+                        warning
+                    }));
+                }
+                let sidecar = sidecar.filter(|sc| !sc.is_blank());
                 // the photo is upright as the file's own orientation turns it, when the file states one
                 let sidecar = sidecar.map(|sc| crate::sidecar::SidecarData {
                     orientation: info.orientation.or(sc.orientation),

@@ -6,6 +6,12 @@ use std::collections::HashSet;
 /// The default [`ParseOptions::max_entries`]: the most entries read from one IFD. Every reader of IFDs in the workspace
 /// takes its limit from here (the image decoders' EXIF walker in `lcc-codecs` does), so one directory reads the same in all of them.
 pub const DEFAULT_MAX_ENTRIES: usize = 8192;
+/// The default [`ParseOptions::max_ifds`]: the most IFDs visited in all (chain and children, every copy of a shared one).
+pub const DEFAULT_MAX_IFDS: usize = 1024;
+/// The default [`ParseOptions::max_entries_total`]: the most entries read across all IFDs. `lcc-raw`'s sparse header
+/// walk holds itself to the same figures (it decides which bytes of a file a reader needs, so it must not stop later
+/// than the reader does).
+pub const DEFAULT_MAX_ENTRIES_TOTAL: usize = 65536;
 
 /// Limits applied while parsing. The defaults are generous for real files and safe for hostile ones.
 #[derive(Clone, Debug)]
@@ -36,10 +42,10 @@ pub struct ParseOptions {
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
-            max_ifds: 1024,
+            max_ifds: DEFAULT_MAX_IFDS,
             max_depth: 10,
             max_entries: DEFAULT_MAX_ENTRIES,
-            max_entries_total: 65536,
+            max_entries_total: DEFAULT_MAX_ENTRIES_TOTAL,
             value_budget: None,
             follow_children: true,
             accept_raw_magic: true,

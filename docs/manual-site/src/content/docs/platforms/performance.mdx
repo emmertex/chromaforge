@@ -39,7 +39,7 @@ import Shot from '../../../components/Shot.astro';
 - **Modern**: a floating card under the Library / Develop switch, three rows and "+N more".
 - **Full-screen preview** (F): a quiet card top right with the running task's name and a thin bar, several as "N operations in progress…" over a bar each.
 - Preview builds asked for while one runs wait for their turn and start by themselves when it ends; **Stop Building Previews** stops the running one and drops the waiting ones.
-- Quitting asks first while a stoppable task is running.
+- **Quitting** asks first while a task is running that quitting would stop or cut off. The prompt names the tasks that can't be stopped (moving files, writing metadata to files, renaming the catalog): **Quit Anyway** waits a few seconds for them and for the tasks it stops, then quits. Tasks that lose nothing when cut off (a face scan, an export preview, counting the cache) don't make Quit ask; the log names every task still running at exit.
 
 <Aside type="note" title="Modern layout">
   Settings: **Edit ▸ Settings… ▸ Performance**.

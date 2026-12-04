@@ -1,0 +1,2293 @@
+{
+ "comment": "Every place the app raises an on-screen message, with its class. Made by tools/toast_sites.py; classes are edited by hand.",
+ "classes": [
+  "failure",
+  "refusal",
+  "guidance",
+  "progress",
+  "result",
+  "button",
+  "sticky",
+  "pill",
+  "script",
+  "clear"
+ ],
+ "sites": [
+  {
+   "key": "apps/web/src/web.rs::import_dropped::toast::Close the open dialog, then drop the files again",
+   "class": "guidance"
+  },
+  {
+   "key": "apps/web/src/web.rs::import_dropped::toast::<notice>",
+   "class": "result"
+  },
+  {
+   "key": "apps/web/src/web.rs::import_dropped::toast_error::<lcc_ui_egui::i18n::dropped_import_failed(&e)>",
+   "class": "failure"
+  },
+  {
+   "key": "apps/web/src/web.rs::logic::Toast::new::<text>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/book.rs::op::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/camera_roll.rs::poll::toast::There are no photos in the camera roll",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/camera_roll.rs::poll::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/camera_roll.rs::poll::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/camera_roll.rs::prompt::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/catalog_ui.rs::show::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/catalog_ui.rs::show::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/catalog_ui.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/chart_profile.rs::build_now::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/control.rs::handle::clear_toast::<key>",
+   "class": "clear"
+  },
+  {
+   "key": "crates/ui-egui/src/control.rs::handle::Toast::new::<text>",
+   "class": "script",
+   "note": "ui.toast"
+  },
+  {
+   "key": "crates/ui-egui/src/control.rs::handle::show_toast::<toast>",
+   "class": "script",
+   "note": "ui.toast"
+  },
+  {
+   "key": "crates/ui-egui/src/control.rs::handle::toast_with_action::<text>",
+   "class": "button"
+  },
+  {
+   "key": "crates/ui-egui/src/control.rs::handle::Toast::sticky::<text>",
+   "class": "sticky"
+  },
+  {
+   "key": "crates/ui-egui/src/control.rs::export_active::toast_error::<e.clone()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/creations_ui.rs::double_clicked::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/creations_ui.rs::double_clicked::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast::DNG previews were updated in a different catalog",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast_error::<msg>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast_error::Updating the DNG previews stopped unexpectedly",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/docking.rs::show::toast_error::Panel layout could not be restored: {error}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/docking.rs::show::toast_error::Panel move was not applied: {error}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/duplicates_ui.rs::start_similar::toast::Search stopped; the groups are the ones already found",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/duplicates_ui.rs::start_similar::toast::<summary_text(&report)>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/duplicates_ui.rs::start_similar::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/duplicates_ui.rs::show::toast::Find Duplicates… brings the window back with its marks",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/duplicates_ui.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/duplicates_ui.rs::show::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/duplicates_ui.rs::show::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/duplicates_ui.rs::apply::toast::Stacked {n} group{}",
+   "class": "result",
+   "note": "stack.group: the pill counts photos, this counts groups"
+  },
+  {
+   "key": "crates/ui-egui/src/edit_in.rs::run_choice::toast_error::Couldn't open the editor: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/edit_in.rs::run_choice::toast_error::Couldn't open the editor: {e}#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/edit_in.rs::after_command::Toast::new::Couldn't open the editor: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/edit_in.rs::after_command::Toast::new::Couldn't open the editor: {e}#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/edit_in.rs::start_editor::Toast::new::Couldn't open the editor: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/edit_in.rs::reload::toast::Updated the edits saved in the external editor",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/edit_in.rs::pump::toast_error::Couldn't open the editor: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/edit_in.rs::run_preset::toast::<what.to_string()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/edit_in.rs::run_preset::toast_error::<e.clone()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_task.rs::start_next::toast_error::A waiting export could not start: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_task.rs::poll_photos::toast_error::<msg>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_task.rs::poll_photos::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/export_task.rs::poll::toast_error::<msg>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_task.rs::poll::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/export_task.rs::poll::toast_error::Export stopped unexpectedly",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/eye_strip.rs::reject_pump::Toast::new::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::report_orient_fit::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::report_orient_fit::toast::Orientation classifier fit cancelled",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::report_orient_fit::toast_error::Could not fit orientation classifier: {why}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/folder_poll.rs::add_waiting::toast_error::{path}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/folder_poll.rs::follow_link::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/folder_poll.rs::notice::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/help_link.rs::poll::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::poll_scan::toast_error::Scan failed",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::poll_scan::toast_error::Could not read {name}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::poll_scan::toast::No photos found",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::drop_paths::toast::Finish the catalog import before adding photos",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::drop_paths::toast::An import is running",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::drop_paths::toast_error::Import failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::tick::toast_error::Import failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::finish::toast_error::{} {line} · {}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::finish::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::finish::toast_error::{line} · {}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::finish::toast::<msg.trim_start_matches([' ', '·', '・']).to_string()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::finish::toast::<msg>#2",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::show_existing::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::recipe_section::toast::Saved as a preset",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::recipe_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::preset_stack_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_screen.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_screen.rs::sources::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::tabs::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::browse::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::sources::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar::toast::Importing {n} photos…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::show_segments::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::subfolders_check::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::preset_row::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/libtools.rs::paint_cell::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/libtools.rs::painter_bar::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_import.rs::terminal::toast::<message>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/machine_test.rs::poll::toast::<crate::i18n::tr(&report.summary).to_string()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/machine_test.rs::poll::toast::Test stopped: the settings are as they were.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/machine_test.rs::poll::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::No place found",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::Filled the location of {n} photos",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::Downloaded {n} place names (GeoNames, CC-BY 4.0)",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::bar::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::location_matches::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::style_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::locations_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::place_at_location::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::track_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::track_section::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::track_section::toast::<msg>",
+   "class": "result",
+   "note": "map.autoTag: adds the skipped counts the pill does not carry"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::track_section::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::geocode_section::toast::Looking up locations…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::geocode_section::toast::Filled the location of {n} photos",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::geocode_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/view.rs::canvas::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/view.rs::canvas::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/view.rs::canvas::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/view.rs::locations::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/view.rs::location_drag_follow::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/view.rs::location_editor::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/memories_bar.rs::show::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/memories_bar.rs::show::report::<result>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/memories_bar.rs::step::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menubar.rs::show_in_window::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::panel::toast::{name} Off",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::panel::toast::{name} On",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::<said.clone()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast_error::<e.clone()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::Auto Advance On",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::Slideshow · Space pauses · Esc ends",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::<crate::i18n::tr(label)>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::Layout Image On",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::Layout Image On#2",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::<next.label()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::<tool_overlay_toast(mode)>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::Found {n} missing photo{}; {left} still missing{unsure}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast_error::<e.clone()>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::<msg>",
+   "class": "result",
+   "note": "map.autoTag: adds the skipped counts the pill does not carry"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast_error::<msg>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::<msg>#2",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::<msg>#3",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast_error::<e.clone()>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast_error::<e.clone()>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::<msg>#4",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::<msg>#5",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast_error::<e.clone()>#5",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::Exported {} effect preset{}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast_error::<e.clone()>#6",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::Exported the camera profile for {}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::Exported the look as a LUT",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast_error::<e.clone()>#7",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::Exported {} preset{}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::<msg>#6",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::run_ui_command::toast::Exported {} point curve preset{}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast::Smart collections update automatically: change their rules, or use Photo ▸ Delete Photo",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast::Removed {what} from {name}",
+   "class": "result",
+   "note": "album.removePhotos: check whether the pill reports an album change"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::ask_delete_rejected::toast::No rejected photos here",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::edit_in::toast_error::Couldn't open the editor: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::edit_in_default::toast_error::Couldn't open the editor: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast_error::Couldn't open the editor: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::{name} opened for editing; it is stacked with the original",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::{n} photos opened for editing; each is stacked with its original",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::open_original_in::toast_error::<e.clone()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::open_original_in::toast_error::Couldn't open the editor: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::open_original_in::toast::{name} opened in the other editor",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::open_original_in::toast::{n} originals opened in the other editor",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/merge.rs::say::Toast::new::<text>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/merge.rs::iso_hint::Toast::new::<text>",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/merge.rs::poll::toast::<message>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/merge.rs::poll::toast::{what} merge cancelled",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/merge.rs::poll::toast_error::{what} merge failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/merge.rs::poll::toast_error::{what} merge failed: {e}#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern.rs::import_menu::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_dock.rs::dock::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_library.rs::search::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_library.rs::flag_row::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_library.rs::field::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_menu.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_sheets.rs::poll::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_sheets.rs::poll::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_sheets.rs::poll::toast_error::{}: {e}#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_sheets.rs::poll::toast_error::Saving to Pictures stopped unexpectedly",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_sheets.rs::export_sheet::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/modern_sources.rs::picker::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/notes_view.rs::open_link::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/notifications.rs::test_fire::toast_as::<text>",
+   "class": "script",
+   "note": "the Test button"
+  },
+  {
+   "key": "crates/ui-egui/src/notifications.rs::test_fire::toast_with_action::<text>",
+   "class": "button"
+  },
+  {
+   "key": "crates/ui-egui/src/notifications.rs::test_fire::toast_as::<text>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/notifications.rs::test_fire::clear_toast::<TEST_KEY>",
+   "class": "clear"
+  },
+  {
+   "key": "crates/ui-egui/src/notifications.rs::test_fire::Toast::sticky::A test persistent warning. It stays until you dismiss it.",
+   "class": "sticky"
+  },
+  {
+   "key": "crates/ui-egui/src/onboarding.rs::close::toast_error::<e.clone()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/onboarding.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/onboarding.rs::show::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/activity.rs::announce_finished::toast_error::<text>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/activity.rs::announce_finished::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ai_models.rs::sam3_folder::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ai_models.rs::sam3_folder::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ai_models.rs::sam3_folder::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/alternatives.rs::show::toast::{n} alternatives in the catalog",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/alternatives.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/bottombar.rs::centre::toast::<crate::i18n::tr(msg)>",
+   "class": "result",
+   "note": "pasting repeats the pill (develop.paste), copying does not"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/bottombar.rs::right_side::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/classic.rs::library_sync_bar::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/classic_crop.rs::extend_controls::toast_error::Fill Edges failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/collections.rs::import_item::toast::Collection imported: {n} photos found, {m} not in this catalog",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/collections.rs::import_item::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/collections.rs::export_item::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::after_edit_saved::toast::Uploading the edited version to Immich…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::after_edit_saved::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::versions_ui::toast_error::Immich: {}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::versions_ui::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::versions_ui::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::versions_ui::toast::Uploading the edited version to Immich…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::versions_ui::toast_error::<e.to_string()>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::answer_in::toast::Unlocked: locked-folder photos are now visible to link, import and sync until Immich locks the session again.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::answer_in::toast_error::<message>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::answer_in::toast::Immich is rescanning {} libraries",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::answer_in::toast::Imported the faces of {} photos from Immich",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::answer_in::toast::Sent {} names to Immich",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::report::toast_error::error",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::report::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::confirm_box::toast_error::error",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::confirm_box::toast_error::<m>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::confirm_box::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::pump::toast::Imported {} from Immich ({} already in the catalog, {} failed)",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::pump::toast::Pulled {} XMP sidecars ({} written beside the originals, {} skipped)",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::pump::toast::Pushed {} XMP sidecars ({} written beside the originals, {} skipped)",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::pump::toast_error::Could not download the original from Immich: {}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::pump::toast::Downloading the original from Immich…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::pump::toast_error::error",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::pump::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::unlock_box::toast::reason",
+   "class": "refusal",
+   "note": "the reason a request did not start"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::unlock_box::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::sidecar_section::toast::Pushing XMP sidecars to Immich…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::sidecar_section::toast_error::error",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::sidecar_section::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::sidecar_section::toast::Pulling XMP sidecars from Immich…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::sidecar_section::toast_error::error#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::sidecar_section::toast_error::<e.to_string()>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::extlib::toast::Pushing XMP sidecars to Immich…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::extlib::toast_error::error",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::extlib::toast::reason",
+   "class": "refusal",
+   "note": "the reason a request did not start"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/connections.rs::extlib::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/denoise.rs::watch_downloads::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/detail.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/detail.rs::general_interaction::toast::<crate::i18n::tr(&message)>",
+   "class": "refusal",
+   "note": "a spot that cannot be read"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/detail.rs::general_interaction::toast::<crate::i18n::tr(&message)>#2",
+   "class": "refusal",
+   "note": "a spot that cannot be read"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Saved watermark preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Reset",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#5",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#6",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Photos whose capture time can't be read were left as they were",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show_model_folder::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::sam_model_body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::sam_model_body::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::confirm_dialog::toast_with_action::<text>",
+   "class": "button"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::confirm_dialog::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::start_export::toast::Saved export preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::start_export::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::export_presets::toast::Saved export preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::export_presets::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::export_presets::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::export_presets::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::export_screen::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::export_settings::toast::Saved export preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::export_settings::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::naming_presets_row::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::naming_presets_row::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::tool_profile_row::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::lens_blur_body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::section_with::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::section_with::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::soft_proofing::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::set_tat::toast::Targeted adjustment on: drag up or down on the photo · Esc to stop",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::wb_rows::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::{}. {}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::commit_vignetting_calibration::toast::Vignetting calibration created",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::vignetting_calibration_section::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::lens_picker::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::reload_preview_only::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::reload_preview_only::toast::This raw is now developed from its raw data",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::reload_preview_only::toast::This raw variant still can't be decoded",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/empty_library.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::take_step::toast::Face recognition is on",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::mirror_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::mirror_section::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::mirror_section::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::gpu_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::gpu_section::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::settings_tab::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::scan_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::watch_downloads::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/folders.rs::subfolder_photos_item::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/folders.rs::add_folder_items::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::earlier_fills::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::remove_section::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::generate::toast::Add your {} API key in Settings → Generative Fill first.",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::start::toast_error::Generative Fill failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::settings_tab::toast::API key saved",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::settings_tab::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::Add a generative fill service and your API key in Settings → Generative Fill first.",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::Accept {}'s terms first: generate a fill once with the Remove tool's Generative mode, which shows what is sent.",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast_error::Fill Edges failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::frame::toast::Edges filled",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::frame::toast::Fill Edges cancelled",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::frame::toast_error::Fill Edges failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::frame::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::frame::toast::Generative Fill cancelled",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::frame::toast_error::Generative Fill failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/index_controls.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/keymap.rs::apply::toast::Removed from {}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/keymap.rs::apply::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/keymap.rs::capture::toast::That key can't be used as a shortcut",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/keyword_list.rs::drop_keyword::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/keyword_list.rs::drop_target::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/keywording.rs::remove::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::section_drag::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::sections_menu::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::local_rows::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_tree::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::finish_drop::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::drop_target::toast::<super::grid::albums_hint()>",
+   "class": "refusal",
+   "note": "a drop that is not allowed"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::drop_target::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::drop_target::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_menu::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_menu::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_menu::toast::Saved creations not copied: {n}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_menu::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_menu::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_menu::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_menu::toast_error::<e>#5",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_drop_target::toast::<why>",
+   "class": "refusal",
+   "note": "a drop that is not allowed"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::say_nothing_moved::toast::Already in “{}”",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::move_photos_here::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::locate_missing_item::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::add_new_item::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::synchronize_item::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::export_folder_item::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::export_folder_item::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_label_menu::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast::{n} photos relinked",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#5",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#6",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast::Path copied",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#7",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#8",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#9",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/lens_blur.rs::brush_refinement::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/lens_blur.rs::mask_block::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/lens_blur.rs::mask_block::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/lens_blur.rs::brush_overlay::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/library_problem.rs::hold_dropped::toast::The photos are imported once a catalog is open",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/marketplace.rs::poll::toast::from",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/marketplace.rs::poll::toast::Updated {name} to version {version}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/marketplace.rs::poll::toast::Updated {count} plug-ins",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/mask_effects.rs::apply::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/mask_effects.rs::row_menu::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/mask_effects.rs::manage_body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/mask_effects.rs::start_style_brush::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/mask_effects.rs::start_style_brush::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::section_header::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::section_header::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::mask_rows::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::who_picker::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::roles_window::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_object::toast::Click the object to select it · ⌥-click leaves a part out",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the photo to pick a colour · ⇧-click adds more",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the object to select it · ⌥-click leaves a part out",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata.rs::toolbar::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata.rs::gps::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata.rs::gps::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata.rs::gps::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::orientation_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::orientation_section::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::orientation_section::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::model_row::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/mod.rs::toast_action::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/notifications.rs::settings_tab::toast_as::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/peer_sync.rs::dialogs::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/person.rs::batch_bar::toast_error::<error>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/person.rs::batch_bar::toast_error::<error>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/person.rs::confirm_above::toast_error::<error>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/person.rs::show::toast_error::<error>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugin_filters.rs::body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::run::toast::<m.to_string()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::after_export::toast_error::Plug-in export hooks are still running from the last export",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::after_export::toast_error::{} {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::job_ended::toast_error::{} {label}: {e}{note}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::job_ended::toast::<n>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::job_ended::toast::{m} ({n})",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::job_ended::toast::<n>#2",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::report::toast_error::{} {first}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::report::toast::<m.to_string()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::metadata_section::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::ask_ui::toast::<agent_click()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::ask_ui::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::ask_ui::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::ask_ui::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::ask_ui::toast_error::<e.to_string()>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::toast_result::toast::message",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::poll_updates::toast::Updated {name} to version {version}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::deliver_message::Toast::sticky::<text>",
+   "class": "sticky"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast::<applied_message(&pname, &out)>",
+   "class": "result",
+   "note": "preset.apply: adds skipped AI masks, which the pill does not carry"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast::Hidden: Manage Presets… shows it again",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast::“{name}” has its old settings again",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets.rs::picker_frame::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets_manager.rs::body::toast::Built-in presets restored ({n} changes undone)",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets_manager.rs::body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/profile_manager.rs::body::toast::Deleted. It was its camera's default: that camera's raws now start from its built-in colour.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/profile_manager.rs::body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::body::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::body::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::setup_form::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast::A publish is already running",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast::Nothing to publish",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<msg>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<e.to_string()>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/quick_develop.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/quick_develop.rs::quick_set::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/quick_develop.rs::quick_set::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/quick_develop.rs::steps::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/range_pick.rs::run::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/retouch.rs::report::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/retouch.rs::find_blemishes::toast::Finding blemishes…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/retouch.rs::find_blemishes::toast::<text>",
+   "class": "result",
+   "note": "\"Healed n\" repeats the pill (spot.findBlemishes); \"No blemishes found\" does not"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::custom_aspect::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::custom_aspect::toast_error::The aspect needs two positive numbers with a ratio between 1:20 and 20:1",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::film_dust_mask::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::remove::toast::Removing dust from {n} photos",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::remove::toast::No dust spots found",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::remove::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::keywording::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::upright_note::toast::<note.to_string()>",
+   "class": "refusal",
+   "note": "Upright found nothing to correct"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings.rs::general_tab::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings.rs::import_tab::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings.rs::lens_profiles::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings.rs::lens_profiles::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings.rs::lens_profiles::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings.rs::exports_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings.rs::smart_previews::toast::{msg} ({failed} failed)",
+   "class": "result",
+   "note": "a partly failed folder change says how many failed"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings.rs::smart_previews::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings.rs::shared_store::toast::This catalog now keeps its own presets",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings.rs::shared_store::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings_develop.rs::edit::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings_develop.rs::settings_tab::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings_develop.rs::settings_tab::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings_external.rs::settings_tab::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings_external.rs::form::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings_external.rs::form::toast_error::<e.to_string()>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/settings_folders.rs::settings_tab::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/slide_templates.rs::act::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/slide_templates.rs::act::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/slide_templates.rs::section::toast::Saved template {name}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/slide_templates.rs::section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/suggested.rs::apply::toast_error::<error>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/suggested.rs::apply::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/suggested.rs::apply::toast_with_action::<text>",
+   "class": "button"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/suggested.rs::apply::toast::<text>#2",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/tether_bar.rs::camera_controls::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/tether_bar.rs::camera_controls::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/tether_bar.rs::live_view::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/tether_bar.rs::scan::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/tether_bar.rs::scan::toast::{} {n}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/tether_bar.rs::settings_window::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/topbar.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/topbar.rs::show::toast_with_action::Download the semantic search model to search by description.",
+   "class": "button"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/topbar.rs::show::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/topbar.rs::show::toast_with_action::Download the semantic search model to search by description.#2",
+   "class": "button"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/topbar.rs::show::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/unnamed.rs::naming_bar::toast_error::<error>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/unnamed.rs::naming_bar::toast_error::<error>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/unnamed.rs::tile::toast_error::<error>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/unnamed.rs::tile::toast_with_action::Automatic grouping restored",
+   "class": "button"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/unnamed.rs::tile::toast_error::<error>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/unnamed.rs::tile::toast_error::<error>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/update.rs::poll::toast::{app} {version} is available (Help ▸ Check for Updates…)",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/update.rs::body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/update.rs::install::toast::<message>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/update.rs::install::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/update.rs::settings::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/pick.rs::failed::toast_error::{} {error}\\n{}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/pick.rs::poll::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/pick.rs::answer_after_restart::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/pick.rs::answer_after_restart::toast_error::The app was restarted while the file dialog was open: please choose again",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/pick.rs::answer_after_restart::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::persist_reported::toast_error::Print settings not saved: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::run_inner::toast::{n} paper size(s) from the printer",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::run_inner::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::run_inner::toast_error::<e.to_string()>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::run_inner::toast::{n} printer(s) found",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::run_inner::toast_error::<e.to_string()>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::start::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::start::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::cmd::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_view.rs::run::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_view.rs::settings::toast::Imported {name}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/print_view.rs::settings::toast::Exported to {path}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/print_view.rs::settings::toast::Moved {name} to {folder}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/quality_scan.rs::pump::Toast::new::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/quick_bar.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/recheck.rs::tick::toast::1 raw can now be developed from its raw data",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/recheck.rs::tick::toast::{n} raws can now be developed from their raw data",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/reload.rs::command::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/reload.rs::command::toast::<message>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/render_dng_task.rs::poll::toast::Render to DNG finished in a different catalog; DNGs were not imported",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/render_dng_task.rs::poll::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/render_dng_task.rs::poll::toast_error::Render to DNG stopped unexpectedly",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/shortcuts.rs::handle::toast::paused",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/shortcuts.rs::handle::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/shortcuts.rs::handle::toast::<text>",
+   "class": "result",
+   "note": "adding repeats the pill (develop.pluginFilter.addTo); \"already on\" does not"
+  },
+  {
+   "key": "crates/ui-egui/src/shortcuts.rs::handle::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/shortcuts.rs::handle::toast::added",
+   "class": "result",
+   "note": "album.toggleTarget: check whether the pill reports an album change"
+  },
+  {
+   "key": "crates/ui-egui/src/shortcuts.rs::handle::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/shortcuts.rs::canvas_nudge::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_export.rs::poll::toast_error::<msg>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_export.rs::poll::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::export::toast::<msg.clone()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::export::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::run_reporting::toast::<w.to_string()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::run_reporting::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::right_column::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::right_column::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/surface.rs::tick::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/surface.rs::clear_answered_pairings::clear_toast::<&key>",
+   "class": "clear"
+  },
+  {
+   "key": "crates/ui-egui/src/surface.rs::pair::Toast::sticky::<text>",
+   "class": "sticky"
+  },
+  {
+   "key": "crates/ui-egui/src/sync.rs::poll::toast_error::Scan failed",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/sync.rs::poll_run::toast::{name}: {text}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/sync.rs::poll_run::toast_error::{name}: {text}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/tasks.rs::poll::toast_error::{} failed",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/template_browser.rs::dispatch::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/video_ui.rs::show_bar::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/video_ui.rs::handle_keys::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/video_view.rs::update::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/video_view.rs::fail::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/web_module.rs::start::toast::<st.status.clone()>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/web_module.rs::start::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/web_module.rs::start::toast_error::<e>#2",
+   "class": "failure"
+  }
+ ]
+}

@@ -799,7 +799,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 crate::tasks::spawn(
                     app,
                     "Reading printer paper sizes",
-                    None,
+                    crate::tasks::Row::Show("printer", lcc_engine::activity::Cancel::Drop("asks the printer about itself; writes nothing")),
                     move || lcc_print::ipp::printer_info(&uri),
                     |app, ctx, r| {
                         sync_trust(&mut app.print);
@@ -913,7 +913,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 crate::tasks::spawn(
                     app,
                     "Finding printers",
-                    None,
+                    crate::tasks::Row::Show("printer", lcc_engine::activity::Cancel::Drop("asks the print server for its printers; writes nothing")),
                     move || lcc_print::send::find_printers(&server),
                     |app, ctx, r| match r {
                         Ok(list) => {
@@ -1050,12 +1050,22 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     let write = app.services.write_shared.clone();
     app.print.busy = true;
     let dest = settings.destination.clone();
-    let work = move || -> Result<Value, String> {
-        let mut src = lcc_engine::creations::run_jobs(jobs, infos)?;
+    // the row's ✕ and Quit stop it between renders and pages, before anything is written or sent;
+    // from the last page on (the file written, the job sent) it can't stop, and the row says so
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = cancel.clone();
+    let work = move |handle: lcc_engine::activity::TaskHandle| -> Result<Value, String> {
+        let mut src = lcc_engine::creations::run_jobs_until(jobs, infos, &|| stop.load(std::sync::atomic::Ordering::Relaxed))?;
         src.sharpen_for_print(settings.job.sharpening, settings.job.media);
         src.apply_print_color(&color);
         let text = lcc_print::text::ShapedText::with_system_fonts();
-        let progress = &mut |_: usize, _: usize| true;
+        let progress = &mut |page: usize, pages: usize| {
+            if page.saturating_add(1) >= pages {
+                handle.set_cancellable(false);
+            }
+            // (read after turning it off: a stop accepted before is still honoured)
+            !stop.load(std::sync::atomic::Ordering::Relaxed)
+        };
         let write_file = |path: &str, bytes: &[u8]| -> Result<(), String> {
             match &write {
                 Some(w) => w(path, bytes),
@@ -1127,7 +1137,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
         }
     };
-    crate::tasks::spawn(app, "Printing", Some("export"), work, |app, ctx, r: Result<Value, String>| {
+    crate::tasks::spawn_tracked(app, "Printing", "export", cancel, work, |app, ctx, r: Result<Value, String>| {
         app.print.busy = false;
         sync_trust(&mut app.print);
         match r {

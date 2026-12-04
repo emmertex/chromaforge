@@ -616,9 +616,6 @@ mod tests {
         for (os, arch, file) in [
             (Os::Windows, "x64", format!("{bin}-0.8.1-windows-x64.msi")),
             (Os::Windows, "arm64", format!("{bin}-0.8.1-windows-arm64.msi")),
-            // a release from before the per-architecture images: both Macs fall back to the universal one
-            (Os::Macos, "arm64", format!("{bin}-0.8.1-macos-universal.dmg")),
-            (Os::Macos, "x64", format!("{bin}-0.8.1-macos-universal.dmg")),
             (Os::Linux, "x86_64", format!("{bin}-0.8.1-linux-x86_64.AppImage")),
             (Os::Linux, "aarch64", format!("{bin}-0.8.1-linux-aarch64.AppImage")),
         ] {
@@ -627,6 +624,11 @@ mod tests {
             assert_eq!(u.asset.name, file, "{os:?} {arch}");
             assert!(u.asset.url.ends_with(&format!("/releases/download/v0.8.1/{file}")), "{}", u.asset.url);
             assert_eq!(u.sha256.as_deref().map(str::len), Some(64), "the feed's own hash is reported (and not trusted)");
+        }
+        // 0.8.1's universal image is not one this updater takes: a Mac gets nothing from that feed
+        for arch in ["arm64", "x64"] {
+            let o = Options { target: Some(Target { os: Os::Macos, arch }), ..older.clone() };
+            assert!(matches!(run(&o, &release_0_8_1()), Err(UpdateError::NoAssetFor { .. })), "{arch}");
         }
         let bsd = Options { target: Some(Target { os: Os::Freebsd, arch: "x86_64" }), ..older };
         assert!(matches!(run(&bsd, &release_0_8_1()), Err(UpdateError::NoAssetFor { .. })), "0.8.1 shipped no FreeBSD file");
@@ -650,57 +652,32 @@ mod tests {
         assert!(matches!(run(&portable, &feed("1.2.0")), Err(UpdateError::NoAssetFor { .. })));
     }
 
-    /// A release with the per-architecture macOS images beside the universal one, named for the
-    /// architectures this updater asks for, and sized as they are (the universal image holds both
-    /// builds).
-    fn transition_release() -> String {
-        let bin = lcc_brand::BINARY;
-        let slug = |arch| Target::of("macos", arch).map_or("none", |t| t.arch);
-        let files = [
-            (format!("{bin}-2.0.0-macos-universal.dmg"), 380_000_000),
-            (format!("{bin}-2.0.0-macos-{}.dmg", slug("aarch64")), 180_000_000),
-            (format!("{bin}-2.0.0-macos-{}.dmg", slug("x86_64")), 190_000_000),
-            (format!("{bin}-2.0.0-windows-x64.msi"), 150_000_000),
-        ];
+    /// A release whose assets are these (name, size) pairs, for the macOS tests below.
+    fn release_with(files: &[(String, u64)]) -> String {
         let assets: Vec<serde_json::Value> =
             files.iter().map(|(f, size)| serde_json::json!({"name": f, "browser_download_url": on_release(f), "size": size})).collect();
         serde_json::json!([{"tag_name": "v2.0.0", "name": "App v2.0.0", "body": "notes", "assets": assets}]).to_string()
     }
 
-    /// Each Mac takes the image for its own architecture, and the universal one only when the
-    /// release has none (#1228).
+    /// Each Mac takes the image for its own architecture and never the other's (#1228); a release
+    /// without its own image offers it nothing, not a universal one (#1269).
     #[test]
-    fn each_mac_takes_its_own_image_and_falls_back_to_the_universal_one() {
+    fn each_mac_takes_its_own_image() {
         let bin = lcc_brand::BINARY;
-        for arch in ["arm64", "x64"] {
-            let o = Options { target: Some(Target { os: Os::Macos, arch }), ..opts() };
-            let u = run(&o, &transition_release()).expect("a check").expect("an update");
-            assert_eq!(u.asset.name, format!("{bin}-2.0.0-macos-{arch}.dmg"), "{arch}");
-        }
-        // without the Apple silicon image, Apple silicon takes the universal one, never the Intel one
-        let no_arm = transition_release().replace(&format!("{bin}-2.0.0-macos-arm64.dmg"), "readme.md");
+        let arm_image = format!("{bin}-2.0.0-macos-arm64.dmg");
+        let intel_image = format!("{bin}-2.0.0-macos-x64.dmg");
+        let universal = format!("{bin}-2.0.0-macos-universal.dmg");
         let arm = Options { target: Some(Target { os: Os::Macos, arch: "arm64" }), ..opts() };
-        assert_eq!(run(&arm, &no_arm).expect("a check").expect("an update").asset.name, format!("{bin}-2.0.0-macos-universal.dmg"));
-        // its own image wins on architecture, not on size
-        let small_universal = transition_release().replace("380000000", "1000");
-        assert_eq!(run(&arm, &small_universal).expect("a check").expect("an update").asset.name, format!("{bin}-2.0.0-macos-arm64.dmg"));
-    }
-
-    /// The installed builds from before the per-architecture images took any file named
-    /// `-macos-universal`, `-macos-aarch64` or `-macos-x86_64` and picked the smallest (their
-    /// `Target::matches_name` and `Release::best_asset` before this change). On a release
-    /// with the new images they still have to take the universal one: the arm64 image is smaller,
-    /// and an Intel Mac that took it could not start the app.
-    #[test]
-    fn installs_from_before_the_per_architecture_images_still_take_the_universal_one() {
-        let release = crate::release::newest(&transition_release(), false).expect("a release");
-        let old_pick = release
-            .assets
-            .iter()
-            .filter(|a| a.kind == Kind::Dmg)
-            .filter(|a| ["-macos-universal", "-macos-x86_64", "-macos-aarch64"].iter().any(|s| a.name.to_ascii_lowercase().contains(s)))
-            .min_by_key(|a| a.size)
-            .map(|a| a.name.as_str());
-        assert_eq!(old_pick, Some(format!("{}-2.0.0-macos-universal.dmg", lcc_brand::BINARY).as_str()));
+        let intel = Options { target: Some(Target { os: Os::Macos, arch: "x64" }), ..opts() };
+        let both = release_with(&[(arm_image.clone(), 180_000_000), (intel_image.clone(), 190_000_000)]);
+        assert_eq!(run(&arm, &both).expect("a check").expect("an update").asset.name, arm_image);
+        assert_eq!(run(&intel, &both).expect("a check").expect("an update").asset.name, intel_image);
+        // with only the Intel image, Apple silicon is offered nothing, not the Intel one
+        let intel_only = release_with(&[(intel_image.clone(), 190_000_000)]);
+        assert!(matches!(run(&arm, &intel_only), Err(UpdateError::NoAssetFor { .. })), "an Intel image is not Apple silicon's");
+        // a release that still has a universal image but neither Mac's own: neither Mac takes it
+        let universal_only = release_with(&[(universal, 380_000_000)]);
+        assert!(matches!(run(&arm, &universal_only), Err(UpdateError::NoAssetFor { .. })), "no universal fallback");
+        assert!(matches!(run(&intel, &universal_only), Err(UpdateError::NoAssetFor { .. })), "no universal fallback");
     }
 }

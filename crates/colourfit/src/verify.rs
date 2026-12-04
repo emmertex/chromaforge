@@ -51,6 +51,9 @@ pub struct PhotoResult {
     pub raw: String,
     pub export: String,
     pub settings_from: SettingsFrom,
+    /// The export's own saved settings could not all be read, so the render used only what could be: the comparison is
+    /// against a partly edited render, and this result is not one of a whole export's settings.
+    pub settings_partial: bool,
     /// The colour space the export (and so the app's render) was written in.
     pub space: &'static str,
     /// Groups of controls the edit used ([`dataset::edited_groups`]).
@@ -171,27 +174,43 @@ fn as_edit(xmp: &str) -> String {
     out
 }
 
+/// How much of an export's settings a parsed sidecar gives the render: (applied, partial). Settings that could not be read at
+/// all are not applied (the comparison is then against an unedited render); ones read in part are applied but partial, so a
+/// result is not taken for the whole export's settings.
+fn settings_use(sc: &lcc_engine::sidecar::SidecarData) -> (bool, bool) {
+    (sc.develop.is_some(), sc.settings_warning(|| "the export's settings".to_string()).is_some())
+}
+
 /// Import `raw`, apply the export's settings if it carries them, render a 16-bit TIFF in `space`.
-fn render_ours(raw: &Path, export_xmp: Option<&str>, space: &str, edge: u32) -> std::result::Result<(Vec<u8>, bool), String> {
+/// The app's render of one raw: the TIFF, and how much of the export's saved settings it used.
+struct Ours {
+    bytes: Vec<u8>,
+    /// The export's settings were applied (at least in part).
+    applied: bool,
+    /// Only part of them: some of the export's own saved settings could not be read, so the render is of the readable part.
+    partial: bool,
+}
+
+fn render_ours(raw: &Path, export_xmp: Option<&str>, space: &str, edge: u32) -> std::result::Result<Ours, String> {
     use lcc_engine::export::{ExportOptions, export_photo};
     let mut s = lcc_engine::Session::new().with_fs();
     let abs = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
     let r = s.execute("library.import", &json!({"paths": [abs.display().to_string()]})).map_err(|e| format!("import failed: {e}"))?;
     let id = r["imported"].get(0).and_then(serde_json::Value::as_u64).ok_or("not a readable raw")?;
     let id = PhotoId(id);
-    let mut applied = false;
+    let (mut applied, mut partial) = (false, false);
     if let Some(xmp) = export_xmp {
         let photo = s.catalog.photo(id).ok_or("the imported photo is missing")?;
         let target = lcc_engine::crs::Target::for_photo(photo);
         let sc = lcc_engine::sidecar::parse_sidecar(&as_edit(xmp), target).map_err(|e| format!("the export's settings: {e}"))?;
+        (applied, partial) = settings_use(&sc);
         let op = s.sidecar_op(id, sc).map_err(|e| e.to_string())?;
         s.commit("Settings from the export", op).map_err(|e| e.to_string())?;
-        applied = true;
     }
     let p = json!({"format": "tiff", "bitDepth": 16, "colorSpace": space, "longEdge": edge, "metadata": "none"});
     let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
     let e = export_photo(&mut s, id, &o, 1)?;
-    Ok((e.bytes, applied))
+    Ok(Ours { bytes: e.bytes, applied, partial })
 }
 
 /// Check every raw/export pair under `raws` and `exports`. `progress` is called before each photo with
@@ -220,7 +239,7 @@ pub fn verify(raws: &[PathBuf], exports: &[ExportSet], opts: &VerifyOptions, pro
         let space = export_space(&theirs);
         let embedded = lcc_engine::crs::has_adjustments(&props) || props.keys().any(|k| k.starts_with("crs:"));
         let side = if embedded { None } else { sidecar_props(raw) };
-        let (ours, applied) = match render_ours(raw, xmp.as_deref().filter(|_| embedded), space, edge) {
+        let Ours { bytes: ours, applied, partial } = match render_ours(raw, xmp.as_deref().filter(|_| embedded), space, edge) {
             Ok(r) => r,
             Err(e) => {
                 skipped.push((raw_name, e));
@@ -238,6 +257,7 @@ pub fn verify(raws: &[PathBuf], exports: &[ExportSet], opts: &VerifyOptions, pro
                 raw: raw_name,
                 export: export_name,
                 settings_from,
+                settings_partial: partial,
                 space,
                 groups,
                 stats: rep.overall.clone(),
@@ -276,6 +296,8 @@ pub fn text(r: &VerifyReport) -> String {
             SettingsFrom::Defaults => "default",
         };
         let name: String = p.raw.chars().take(40).collect();
+        // (a partly read export's settings are marked, and said below)
+        let from = if p.settings_partial { format!("{from}*") } else { from.to_string() };
         let _ = writeln!(
             s,
             "{:<40} {:>8} {:>6.2} {:>6.2}   {:>+6.2} {:>+6.2}  {}",
@@ -298,6 +320,9 @@ pub fn text(r: &VerifyReport) -> String {
             let _ = writeln!(s, "  {f}: {why}");
         }
     }
+    if r.photos.iter().any(|p| p.settings_partial) {
+        s.push_str("\n* only part of the export's saved settings could be read: the app's render used that part\n");
+    }
     s.push_str("\nΔE: per-photo CIEDE2000 of the app's render against the export · ΔL* > 0: the app's render is lighter · ΔC* > 0: more saturated\n");
     s
 }
@@ -305,6 +330,20 @@ pub fn text(r: &VerifyReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::as_edit;
+
+    /// An export whose own saved settings read in part is applied, and says it is partial; whole, applied and not partial; not
+    /// at all, not applied (and not "partial": there is nothing of it to take).
+    #[test]
+    fn an_exports_partly_read_settings_are_marked_partial() {
+        let packet = |settings: &str| lcc_meta::write_xmp(&lcc_meta::Metadata::default(), Some(settings));
+        let read = |settings: &str| {
+            let sc = lcc_engine::sidecar::parse_sidecar(&packet(settings), lcc_engine::crs::Target::Rendered).unwrap();
+            super::settings_use(&sc)
+        };
+        assert_eq!(read(r#"{"effects": {"clarity": 40}}"#), (true, false), "read whole");
+        assert_eq!(read(r#"{"light": "bright", "effects": {"clarity": 40}}"#), (true, true), "one key unreadable: applied, in part");
+        assert_eq!(read(r#"{"light": "bright"}"#), (false, true), "nothing readable: not applied");
+    }
 
     #[test]
     fn an_exports_already_applied_flag_is_dropped_and_nothing_else() {

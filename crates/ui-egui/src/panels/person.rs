@@ -13,19 +13,37 @@ use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos
 use serde_json::{Value, json};
 
 use crate::LccApp;
+use crate::json_ext::JsonExt;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
 const PAD: f32 = 20.0;
 const SECTION_H: f32 = 56.0;
 
-/// One face: which photo, which of its regions, the box to show it by, and (for the "More" faces) how alike.
+/// One face: which photo, which of its regions, the display crop (`rect`), the exact catalog
+/// region box (`region_rect`, for validated confirmed-face commands), and (for "More") how alike.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Face {
     pub photo: u64,
     pub index: usize,
     pub rect: lcc_geom::Rect,
+    pub region_rect: lcc_geom::Rect,
     pub score: f32,
+}
+
+/// Summary of the persisted trained identity prototype for this person (if trained).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrototypeInfo {
+    /// The confirmed faces recognition matches them against.
+    pub faces: usize,
+    /// The faces the training chose, embedded or not.
+    pub selected: usize,
+    /// The confirmed faces the training left out of matching (a cap, or a picked subset).
+    pub excluded: usize,
+    pub trained_at: String,
+    /// A face the training used has since been renamed, moved or removed: the prototype no longer fits the
+    /// person's faces, and retraining brings it back in line.
+    pub stale: bool,
 }
 
 /// What `faces.person` said about one person.
@@ -38,15 +56,21 @@ pub struct PersonPage {
     /// Recognition is on, so an empty "More" means "none yet" and not "not looking".
     pub ready: bool,
     pub pending: usize,
+    pub prototype: Option<PrototypeInfo>,
 }
 
 fn face_of(v: &Value) -> Option<Face> {
     let rect = |r: &Value| Some(lcc_geom::Rect { x0: r["x0"].as_f64()?, y0: r["y0"].as_f64()?, x1: r["x1"].as_f64()?, y1: r["y1"].as_f64()? });
+    let raw_rect = rect(&v["rect"]);
+    let view_rect = rect(&v["view"]);
+    // shown by the detector's box when the scan has one: every face equally close
+    let display = view_rect.or(raw_rect)?;
+    let region = raw_rect.unwrap_or(display);
     Some(Face {
         photo: v["photo"].as_u64()?,
         index: usize::try_from(v["index"].as_u64()?).ok()?,
-        // shown by the detector's box when the scan has one: every face equally close
-        rect: rect(&v["view"]).or_else(|| rect(&v["rect"]))?,
+        rect: display,
+        region_rect: region,
         score: v["score"].as_f64().unwrap_or(0.0) as f32,
     })
 }
@@ -54,6 +78,14 @@ fn face_of(v: &Value) -> Option<Face> {
 /// The engine's answer as a page (anything that does not make sense is left out).
 pub fn parse(v: &Value) -> PersonPage {
     let faces = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(face_of).collect()).unwrap_or_default();
+    let prototype = v.get("prototype").filter(|p| p.is_object()).and_then(|p| {
+        let faces = usize::try_from(p["faces"].as_u64()?).ok()?;
+        let selected = usize::try_from(p["selected"].as_u64().unwrap_or(faces as u64)).ok().unwrap_or(faces);
+        let excluded = usize::try_from(p["excluded"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let trained_at = p["trainedAt"].as_str().unwrap_or("").to_string();
+        let stale = p["stale"].as_bool().unwrap_or(false);
+        Some(PrototypeInfo { faces, selected, excluded, trained_at, stale })
+    });
     PersonPage {
         name: v["name"].as_str().unwrap_or("").to_string(),
         total: v["total"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
@@ -61,6 +93,7 @@ pub fn parse(v: &Value) -> PersonPage {
         more: faces("more"),
         ready: v["ready"] == true,
         pending: v["pendingPhotos"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
+        prototype,
     }
 }
 
@@ -105,8 +138,14 @@ enum Hit {
     Confirm,
     ConfirmAbove,
     Dismiss,
-    /// Ctrl/⌘-click or the tick: add or take away from the selection; `true` with Shift: a range.
+    /// Ctrl/⌘-click or the tick on a "More" tile: add or take away from the selection; `true` with Shift: a range.
     Select(bool),
+    /// Ctrl/⌘-click, Shift-click, or corner tick on a Confirmed tile.
+    SelectConfirmed(bool),
+    /// Confirmed face context menu: train prototype from this face.
+    TrainConfirmedOne,
+    /// Confirmed face context menu: open Face Maintenance for this face.
+    MaintainConfirmedOne,
     /// The context menu's "Assign to Someone Else…": select this face alone and type a name.
     AssignOne,
     /// The context menu's "Reject".
@@ -149,6 +188,173 @@ fn clear_selection(app: &mut LccApp) {
     app.ui.person_assign.clear();
     app.ui.person_anchor = None;
     app.ui.person_assign_focus = false;
+}
+
+pub(crate) fn clear_confirmed_selection(app: &mut LccApp) {
+    app.ui.person_confirmed_selected.clear();
+    app.ui.person_confirmed_anchor = None;
+}
+
+fn confirmed_face_area(f: &Face) -> f64 {
+    let w = (f.region_rect.x1 - f.region_rect.x0).max(0.0);
+    let h = (f.region_rect.y1 - f.region_rect.y0).max(0.0);
+    let area = w * h;
+    if area.is_finite() { area } else { 0.0 }
+}
+
+/// Toggle confirmed face `i` of `confirmed`, or with `range` select every confirmed face from the
+/// anchor through `i` (Shift-click).
+pub(crate) fn select_confirmed(app: &mut LccApp, confirmed: &[Face], i: usize, range: bool) {
+    let Some(f) = confirmed.get(i) else { return };
+    match app.ui.person_confirmed_anchor.filter(|_| range) {
+        Some(a) => {
+            for f in confirmed.get(a.min(i)..=a.max(i)).unwrap_or_default() {
+                app.ui.person_confirmed_selected.insert((f.photo, f.index));
+            }
+        }
+        None => {
+            let key = (f.photo, f.index);
+            if !app.ui.person_confirmed_selected.remove(&key) {
+                app.ui.person_confirmed_selected.insert(key);
+            }
+            app.ui.person_confirmed_anchor = Some(i);
+        }
+    }
+}
+
+/// Select the top `count` largest confirmed faces (by region area) for high-count prototype training.
+pub(crate) fn select_top_confirmed(app: &mut LccApp, confirmed: &[Face], count: usize) {
+    let mut ranked: Vec<(f64, u64, usize)> = confirmed.iter().map(|f| (confirmed_face_area(f), f.photo, f.index)).collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+    app.ui.person_confirmed_selected.clear();
+    for (_, photo, index) in ranked.into_iter().take(count) {
+        app.ui.person_confirmed_selected.insert((photo, index));
+    }
+    app.ui.person_confirmed_anchor = None;
+}
+
+/// Snapshot of selected confirmed faces with exact catalog `rect` coordinates, ready for
+/// `faces.maintain`, `faces.trainPrototypes`, or `dialog.faceMaintenance`.
+pub(crate) fn confirmed_selection_snapshot(confirmed: &[Face], selected: &std::collections::HashSet<(u64, usize)>) -> Vec<Value> {
+    let mut out: Vec<(&Face, (u64, usize))> =
+        confirmed.iter().filter(|f| selected.contains(&(f.photo, f.index))).map(|f| (f, (f.photo, f.index))).collect();
+    out.sort_unstable_by_key(|(_, key)| *key);
+    out.into_iter()
+        .map(|(f, _)| {
+            json!({
+                "photo": f.photo,
+                "index": f.index,
+                "rect": {"x0": f.region_rect.x0, "y0": f.region_rect.y0, "x1": f.region_rect.x1, "y1": f.region_rect.y1},
+            })
+        })
+        .collect()
+}
+
+/// Run `faces.maintain` in `trainPrototypes` mode, refresh face caches, and show clear progress or
+/// completion feedback (confirmed faces trained and people updated).
+pub(crate) fn run_prototype_training(app: &mut LccApp, ctx: &egui::Context, params: Value) {
+    match app.run("faces.maintain", params) {
+        Ok(r) => {
+            app.caches.faces_epoch = app.caches.faces_epoch.wrapping_add(1);
+            app.caches.person_page = None;
+            app.caches.unnamed = None;
+            app.caches.face_hints = None;
+            app.caches.faces_next_pump = 0.0;
+            if let (Some(trained), Some(people)) = (r.field("trainedFaces").as_u64(), r.field("peopleUpdated").as_u64())
+                && r.field("state").as_str() == Some("complete")
+            {
+                app.caches.faces_maintenance_notified = r.field("taskId").as_u64();
+                app.toast(
+                    ctx,
+                    crate::i18n::tr_format!(
+                        "Trained prototypes from {faces} confirmed faces across {people} people.",
+                        faces = trained,
+                        people = people
+                    ),
+                );
+            } else if r.field("state").as_str() == Some("scanning") {
+                let total = r.field("total").as_u64().unwrap_or(0);
+                app.toast(ctx, crate::i18n::tr_format!("Training prototypes ({photos} photos to embed)…", photos = total));
+            }
+        }
+        Err(error) => app.toast_error(ctx, error),
+    }
+}
+
+/// Toolbar above the confirmed faces grid: quick Select All / Top-N bulk helpers, live selected count
+/// indicator, direct Train Prototype action, and Face Maintenance hand-off (issue #1886).
+fn confirmed_bar(app: &mut LccApp, ui: &mut egui::Ui, shown_name: &str, confirmed: &[Face]) {
+    if confirmed.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let selected_count = app.ui.person_confirmed_selected.len();
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(PAD - 4.0);
+        if selected_count > 0 {
+            let text = crate::i18n::tr_format!("{count} confirmed faces selected", count = selected_count);
+            ui.label(RichText::new(text).font(t.semibold(12.5)).color(t.text));
+        } else {
+            let text = crate::i18n::tr("Select confirmed faces for prototype training:");
+            ui.label(RichText::new(text).color(t.text_dim));
+        }
+        let all_picked = selected_count == confirmed.len();
+        let all_btn = ui.add_enabled(!all_picked, egui::Button::new(crate::i18n::tr("Select All")));
+        register(ui.ctx(), "person:selectAllConfirmed", all_btn.rect);
+        if all_btn.clicked() {
+            app.ui.person_confirmed_selected = confirmed.iter().map(|f| (f.photo, f.index)).collect();
+            app.ui.person_confirmed_anchor = None;
+        }
+        let top_tip = crate::i18n::tr("Select the largest confirmed faces for prototype training");
+        for cap in [25usize, 50, 100, 250] {
+            if confirmed.len() > cap {
+                let top_btn = ui.button(crate::i18n::tr_format!("Top {count}", count = cap)).on_hover_text(top_tip);
+                register(ui.ctx(), format!("person:selectTopConfirmed:{cap}"), top_btn.rect);
+                if top_btn.clicked() {
+                    select_top_confirmed(app, confirmed, cap);
+                }
+            }
+        }
+        if selected_count == 0 {
+            let tip = crate::i18n::tr("Train this person's recognition prototype from their confirmed faces");
+            let train_btn = ui.button(crate::i18n::tr("Train Prototype")).on_hover_text(tip);
+            register(ui.ctx(), "person:trainAllConfirmed", train_btn.rect);
+            if train_btn.clicked() {
+                let params = json!({"mode": "trainPrototypes", "people": [shown_name], "recognizeAfter": true});
+                run_prototype_training(app, ui.ctx(), params);
+            }
+            let tip = crate::i18n::tr("Open Face Maintenance for this person's confirmed faces");
+            let maint_btn = ui.button(crate::i18n::tr("Face Maintenance…")).on_hover_text(tip);
+            register(ui.ctx(), "person:maintenanceAllConfirmed", maint_btn.rect);
+            if maint_btn.clicked() {
+                let count = confirmed.len();
+                let params = json!({"mode": "trainPrototypes", "people": [shown_name], "confirmedCount": count});
+                let _ = app.run("dialog.faceMaintenance", params);
+            }
+            return;
+        }
+        let tip = crate::i18n::tr("Train this person's recognition prototype from the selected confirmed faces");
+        let train_btn = ui.button(crate::i18n::tr("Train Prototype")).on_hover_text(tip);
+        register(ui.ctx(), "person:trainSelectedConfirmed", train_btn.rect);
+        if train_btn.clicked() {
+            let faces = confirmed_selection_snapshot(confirmed, &app.ui.person_confirmed_selected);
+            let params = json!({"mode": "trainPrototypes", "faces": faces, "recognizeAfter": true});
+            run_prototype_training(app, ui.ctx(), params);
+        }
+        let tip = crate::i18n::tr("Open Face Maintenance scoped to the selected confirmed faces");
+        let maint_btn = ui.button(crate::i18n::tr("Face Maintenance…")).on_hover_text(tip);
+        register(ui.ctx(), "person:maintenanceSelectedConfirmed", maint_btn.rect);
+        if maint_btn.clicked() {
+            let faces = confirmed_selection_snapshot(confirmed, &app.ui.person_confirmed_selected);
+            let params = json!({"mode": "trainPrototypes", "faces": faces});
+            let _ = app.run("dialog.faceMaintenance", params);
+        }
+        let clear_btn = ui.button(crate::i18n::tr("Clear"));
+        register(ui.ctx(), "person:clearConfirmedSelection", clear_btn.rect);
+        if clear_btn.clicked() {
+            clear_confirmed_selection(app);
+        }
+    });
 }
 
 /// Toggle face `i` of `more`, or with `range` select every face from the last one clicked.
@@ -309,6 +515,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
         let back = crate::widgets::arrow_button(ui, crate::i18n::tr("People"), crate::icons::Icon::ChevronLeft, true);
         register(ui.ctx(), "person:back", back.rect);
         if back.clicked() {
+            clear_confirmed_selection(app);
             let _ = app.run("view.people", json!({}));
         }
         ui.label(RichText::new(&shown_name).font(t.semibold(15.0)).color(t.text));
@@ -319,6 +526,26 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
         }
         let count = if page.total == 1 { "1 face".to_string() } else { format!("{} faces", page.total) };
         ui.label(RichText::new(count).color(t.text_dim));
+        if let Some(proto) = &page.prototype {
+            let badge = ui.label(RichText::new(crate::i18n::tr_format!("Prototype: {faces} faces", faces = proto.faces)).color(t.accent));
+            let tip = if proto.excluded > 0 {
+                crate::i18n::tr_format!(
+                    "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching",
+                    date = proto.trained_at,
+                    faces = proto.faces,
+                    excluded = proto.excluded
+                )
+            } else {
+                crate::i18n::tr_format!("Trained on {date} from {faces} confirmed faces", date = proto.trained_at, faces = proto.faces)
+            };
+            badge.on_hover_text(tip);
+            if proto.stale {
+                let mark = ui.label(RichText::new(crate::i18n::tr("Stale")).color(t.caution));
+                let hint =
+                    crate::i18n::tr("A face it was trained on has since been renamed, moved or removed: retrain to match the faces as they are now");
+                mark.on_hover_text(hint);
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(PAD - 4.0);
             let photos = ui.button(crate::i18n::tr("Show photos")).on_hover_text(crate::i18n::tr("Their photos in the grid"));
@@ -371,10 +598,15 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
     if app.ui.person_selected.is_empty() {
         app.ui.person_anchor = None;
     }
+    let confirmed_present: std::collections::HashSet<(u64, usize)> = page.confirmed.iter().map(|f| (f.photo, f.index)).collect();
+    app.ui.person_confirmed_selected.retain(|k| confirmed_present.contains(k));
+    if app.ui.person_confirmed_selected.is_empty() {
+        app.ui.person_confirmed_anchor = None;
+    }
+    confirmed_bar(app, ui, &shown_name, &page.confirmed);
     batch_bar(app, ui, &shown_name);
-    let dismissed = &app.ui.dismissed_faces;
-    let more: Vec<&Face> = page.more.iter().filter(|f| !dismissed.contains(&(f.photo, f.index))).collect();
     let selecting = !app.ui.person_selected.is_empty();
+    let confirmed_selecting = !app.ui.person_confirmed_selected.is_empty();
     let ppp = ui.ctx().pixels_per_point();
     let edge = super::people::tile_edge(app.ui.thumb_size);
     let mut hit: Option<(Hit, Face, usize)> = None;
@@ -395,11 +627,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
         let mut shown = 0;
         for row in visible(PAD, confirmed_rows) {
             for col in 0..cols {
-                let Some(f) = page.confirmed.get(row * cols + col) else { break };
+                let i = row * cols + col;
+                let Some(f) = page.confirmed.get(i) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (edge + super::people::TILE_GAP), PAD + row as f32 * row_h);
-                if let Hit::Open = tile(app, ui, Rect::from_min_size(min, vec2(edge, edge)), f, ppp, false, &shown_name, 0, false) {
-                    hit = Some((Hit::Open, f.clone(), 0));
+                let mut h = tile(app, ui, Rect::from_min_size(min, vec2(edge, edge)), f, ppp, false, &shown_name, 0, confirmed_selecting);
+                if confirmed_selecting && h == Hit::Open {
+                    h = Hit::SelectConfirmed(false);
+                }
+                if h != Hit::Nothing {
+                    hit = Some((h, f.clone(), i));
                 }
             }
         }
@@ -465,6 +702,24 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
                 app.ui.dismissed_faces.insert((f.photo, f.index));
             }
             Hit::Select(range) => select(app, &more, i, range),
+            Hit::SelectConfirmed(range) => select_confirmed(app, &page.confirmed, i, range),
+            Hit::TrainConfirmedOne => {
+                let single = json!([{
+                    "photo": f.photo,
+                    "index": f.index,
+                    "rect": {"x0": f.region_rect.x0, "y0": f.region_rect.y0, "x1": f.region_rect.x1, "y1": f.region_rect.y1},
+                }]);
+                // `merge` adds this face to what the person was trained on, instead of training from this one face
+                run_prototype_training(app, ui.ctx(), json!({"mode": "trainPrototypes", "faces": single, "merge": true, "recognizeAfter": true}));
+            }
+            Hit::MaintainConfirmedOne => {
+                let single = json!([{
+                    "photo": f.photo,
+                    "index": f.index,
+                    "rect": {"x0": f.region_rect.x0, "y0": f.region_rect.y0, "x1": f.region_rect.x1, "y1": f.region_rect.y1},
+                }]);
+                let _ = app.run("dialog.faceMaintenance", json!({"mode": "trainPrototypes", "faces": single}));
+            }
             Hit::AssignOne => {
                 clear_selection(app);
                 app.ui.person_selected.insert((f.photo, f.index));
@@ -497,16 +752,16 @@ fn tile(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, f: &Face, ppp: f32, more: 
     let above_rect = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0), vec2(24.0, 20.0));
     let above_resp = more.then(|| ui.interact(above_rect, egui::Id::new(("more-face-above", f.photo, f.index)), Sense::click()));
     let tick_rect = Rect::from_min_size(pos2(r.left() + 4.0, r.bottom() - 26.0), vec2(22.0, 22.0));
-    let tick_resp = more.then(|| ui.interact(tick_rect, egui::Id::new(("more-face-tick", f.photo, f.index)), Sense::click()));
+    let tick_salt = if more { "more-face-tick" } else { "person-face-tick" };
+    let tick_resp = ui.interact(tick_rect, egui::Id::new((tick_salt, f.photo, f.index)), Sense::click());
     if more {
         register(ui.ctx(), format!("more-face-above:{}:{}", f.photo, f.index), above_rect);
-        register(ui.ctx(), format!("more-face-tick:{}:{}", f.photo, f.index), tick_rect);
     }
-    let picked = more && app.ui.person_selected.contains(&(f.photo, f.index));
-    let hovered = resp.hovered()
-        || x_resp.as_ref().is_some_and(|x| x.hovered())
-        || above_resp.as_ref().is_some_and(|x| x.hovered())
-        || tick_resp.as_ref().is_some_and(|x| x.hovered());
+    register(ui.ctx(), format!("{tick_salt}:{}:{}", f.photo, f.index), tick_rect);
+    let picked =
+        if more { app.ui.person_selected.contains(&(f.photo, f.index)) } else { app.ui.person_confirmed_selected.contains(&(f.photo, f.index)) };
+    let hovered =
+        resp.hovered() || x_resp.as_ref().is_some_and(|x| x.hovered()) || above_resp.as_ref().is_some_and(|x| x.hovered()) || tick_resp.hovered();
     let p = ui.painter();
     p.rect_filled(r, 3.0, t.canvas);
     if let Some(job) = app.session.face_job(lcc_catalog::PhotoId(f.photo), f.rect, (r.width() * ppp).ceil() as usize)
@@ -522,7 +777,7 @@ fn tile(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, f: &Face, ppp: f32, more: 
     if picked {
         p.rect_stroke(r, 3.0, Stroke::new(3.0, t.accent), StrokeKind::Inside);
     }
-    if more && (hovered || picked || selecting) {
+    if hovered || picked || selecting {
         // the tick that selects: filled when selected
         let c = tick_rect.center();
         let fill = if picked { t.accent } else { Color32::from_rgba_unmultiplied(30, 30, 30, 200) };
@@ -575,7 +830,7 @@ fn tile(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, f: &Face, ppp: f32, more: 
         let modifiers = ui.input(|i| i.modifiers);
         if hit != Hit::Nothing {
             // chosen from the menu
-        } else if tick_resp.as_ref().is_some_and(|x| x.clicked()) || (resp.clicked() && (modifiers.command || modifiers.shift)) {
+        } else if tick_resp.clicked() || (resp.clicked() && (modifiers.command || modifiers.shift)) {
             hit = Hit::Select(modifiers.shift);
         } else if x_resp.as_ref().is_some_and(|x| x.clicked()) {
             hit = Hit::Dismiss;
@@ -587,7 +842,27 @@ fn tile(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, f: &Face, ppp: f32, more: 
     } else {
         let tip = crate::i18n::tr_format!("{name}: click to open this photo", name = name);
         super::face_preview::on_hover(app, &resp, f.photo, f.rect, Some(tip));
-        if resp.clicked() {
+        resp.context_menu(|ui| {
+            let pick_label = if picked { crate::i18n::tr("Deselect Face") } else { crate::i18n::tr("Select Face") };
+            if ui.button(pick_label).clicked() {
+                hit = Hit::SelectConfirmed(false);
+                ui.close();
+            }
+            if ui.button(crate::i18n::tr("Train Prototype")).clicked() {
+                hit = Hit::TrainConfirmedOne;
+                ui.close();
+            }
+            if ui.button(crate::i18n::tr("Face Maintenance…")).clicked() {
+                hit = Hit::MaintainConfirmedOne;
+                ui.close();
+            }
+        });
+        let modifiers = ui.input(|i| i.modifiers);
+        if hit != Hit::Nothing {
+            // chosen from the menu
+        } else if tick_resp.clicked() || (resp.clicked() && (modifiers.command || modifiers.shift)) {
+            hit = Hit::SelectConfirmed(modifiers.shift);
+        } else if resp.clicked() {
             hit = Hit::Open;
         }
     }
@@ -600,7 +875,8 @@ mod tests {
 
     #[test]
     fn all_above_uses_score_including_later_ties_and_only_visible_faces() {
-        let face = |photo, score| Face { photo, index: 0, rect: lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, score };
+        let r = lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
+        let face = |photo, score| Face { photo, index: 0, rect: r, region_rect: r, score };
         // The tie is deliberately after a lower-score tile: an index slice would miss it.
         let candidates = [face(1, 0.95), face(2, 0.80), face(3, 0.70), face(4, 0.80), face(5, 0.60)];
         let dismissed = (2_u64, 0_usize);
@@ -641,15 +917,49 @@ mod tests {
                 {"photo": "x", "index": 0, "rect": {"x0": 0.1, "y0": 0.2, "x1": 0.3, "y1": 0.5}},
             ],
             "more": [{"photo": 9, "index": 2, "score": 0.5, "rect": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}}],
+            "prototype": {"faces": 12, "selected": 15, "excluded": 3, "trainedAt": "2026-12-04", "stale": true},
         });
         let page = parse(&v);
         assert_eq!((page.name.as_str(), page.total, page.ready, page.pending), ("Jane Doe", 2, true, 7));
         assert_eq!(page.confirmed.len(), 1, "a face without a box or a photo is dropped");
         assert_eq!((page.confirmed[0].photo, page.confirmed[0].index), (3, 0));
         assert_eq!((page.more.len(), page.more[0].score), (1, 0.5));
+        assert_eq!(page.prototype, Some(PrototypeInfo { faces: 12, selected: 15, excluded: 3, trained_at: "2026-12-04".to_string(), stale: true }));
+        // a prototype trained before `excluded` and `stale` existed still reads: nothing left out, and current
+        let older = parse(&json!({"prototype": {"faces": 4, "selected": 4, "trainedAt": "2026-12-01"}}));
+        assert_eq!(older.prototype.map(|p| (p.excluded, p.stale)), Some((0, false)));
         // nothing, or nonsense, is an empty page and not a crash
         for bad in [Value::Null, json!([]), json!({"confirmed": "x", "more": 5, "total": -1})] {
             assert_eq!(parse(&bad), PersonPage::default(), "{bad}");
         }
+    }
+
+    #[test]
+    fn confirmed_multi_select_supports_range_top_n_and_exact_region_rect_snapshot() {
+        let mut app = LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let make = |photo: u64, size: f64| {
+            let region = lcc_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.1 + size, y1: 0.1 + size };
+            let view = lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
+            Face { photo, index: 0, rect: view, region_rect: region, score: 0.0 }
+        };
+        let confirmed = [make(1, 0.1), make(2, 0.5), make(3, 0.2), make(4, 0.6), make(5, 0.3)];
+        select_confirmed(&mut app, &confirmed, 1, false);
+        select_confirmed(&mut app, &confirmed, 3, true);
+        assert_eq!(app.ui.person_confirmed_selected.len(), 3);
+        assert!(app.ui.person_confirmed_selected.contains(&(2, 0)));
+        assert!(app.ui.person_confirmed_selected.contains(&(3, 0)));
+        assert!(app.ui.person_confirmed_selected.contains(&(4, 0)));
+        // Top-N selects the largest faces by region_rect area.
+        select_top_confirmed(&mut app, &confirmed, 2);
+        assert_eq!(app.ui.person_confirmed_selected.len(), 2);
+        assert!(app.ui.person_confirmed_selected.contains(&(4, 0)));
+        assert!(app.ui.person_confirmed_selected.contains(&(2, 0)));
+        // Snapshot emits region_rect (catalog box), not display view crop.
+        let snap = confirmed_selection_snapshot(&confirmed, &app.ui.person_confirmed_selected);
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0]["photo"], 2);
+        assert!((snap[0]["rect"]["x1"].as_f64().unwrap() - 0.6).abs() < 1e-6);
+        assert_eq!(snap[1]["photo"], 4);
+        assert!((snap[1]["rect"]["x1"].as_f64().unwrap() - 0.7).abs() < 1e-6);
     }
 }

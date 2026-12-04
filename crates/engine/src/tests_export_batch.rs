@@ -174,7 +174,7 @@ fn the_export_commands_are_refused_while_another_export_runs() {
     let presets = json!({"presetIds": ["Small"], "ids": ids});
     let contact = json!({"path": sheet.to_string_lossy(), "ids": ids, "columns": 3, "rows": 3});
     // below: another kind of task is no export
-    let other = s.activity.start("faces", "Finding faces", Cancel::No);
+    let other = s.activity.start("faces", "Finding faces", Cancel::Drop("test"));
     for (cmd, p) in [("export.runPresets", &presets), ("export.contactSheet", &contact)] {
         assert!(s.execute(cmd, p).is_ok(), "{cmd} runs beside a task of another kind");
     }

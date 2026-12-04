@@ -22,6 +22,10 @@ pub struct FoundFace {
     pub signature: Value,
 }
 
+/// Tests: how long `people.learn` waits before each photo, so a stop lands part way.
+#[cfg(test)]
+pub(crate) static LEARN_STEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Faces kept per photo look (the segment key), so a second People mask doesn't run the models.
 #[derive(Default)]
 pub(crate) struct Appearance {
@@ -65,6 +69,14 @@ fn overlap(a: [f64; 4], b: [f64; 4]) -> f64 {
 }
 
 impl Session {
+    /// Tests: what `photo_appearance` answers for `id` without a model.
+    #[cfg(test)]
+    pub(crate) fn seed_appearance(&mut self, id: PhotoId, faces: Vec<FoundFace>) {
+        if let Some(key) = self.appearance_key(id) {
+            self.appearance.seen.insert(key, Arc::new(faces));
+        }
+    }
+
     pub(crate) fn appearance_key(&self, id: PhotoId) -> Option<u64> {
         self.segment_key_of(id)
     }
@@ -305,6 +317,45 @@ mod tests {
         assert_eq!(r["learned"], 0, "{r}");
         let id = s.active().unwrap();
         assert!(s.known_appearance(id).is_some(), "the look is kept");
+    }
+
+    /// `people.learn` over several photos runs under a row whose ✕ stops it between photos: it
+    /// says it was stopped and doesn't look at the photos after.
+    #[test]
+    fn learning_stops_between_photos_when_its_row_is_cancelled() {
+        use std::sync::atomic::Ordering;
+        let mut s = Session::with_demo();
+        let ids: Vec<PhotoId> = s.visible_cloned().iter().map(|i| i.0).take(20).map(PhotoId).collect();
+        assert!(ids.len() >= 10, "{}", ids.len());
+        for id in &ids {
+            s.seed_appearance(*id, Vec::new());
+        }
+        LEARN_STEP_MS.store(50, Ordering::Relaxed);
+        let activity = s.activity.clone();
+        let stopper = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::time::Instant::now() < until {
+                if let Some(t) = activity.list().into_iter().find(|t| t.kind == "people" && t.done > 0) {
+                    activity.cancel(t.id).unwrap();
+                    return Some(t.total);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            None
+        });
+        let t0 = std::time::Instant::now();
+        let r = s.execute("people.learn", &serde_json::json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}));
+        let took = t0.elapsed();
+        LEARN_STEP_MS.store(0, Ordering::Relaxed);
+        let total = stopper.join().unwrap().expect("the row showed progress");
+        let r = r.unwrap();
+        assert_eq!(total, ids.len() as u64);
+        assert_eq!(r["stopped"], true, "{r}");
+        assert!(took < std::time::Duration::from_millis(50 * ids.len() as u64 / 2), "stopped part way, not after every photo: {took:?}");
+        assert!(s.activity.list().iter().all(|t| t.kind != "people"), "the row goes with it");
+        // not stopped: every photo, and `stopped: false`
+        let r = s.execute("people.learn", &serde_json::json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(r["stopped"], false, "{r}");
     }
 
     #[test]

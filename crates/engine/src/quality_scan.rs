@@ -23,12 +23,21 @@
 //!
 //! The pixels are measured on the CPU, on several lanes at once: the scan is a decode and a few
 //! passes over the plane, and the decode dominates.
+//!
+//! **Face-aware sharpness** (issue #1857, on by default): when a photo carries detected face boxes
+//! in the catalog (`meta.regions` of kind Face), the blur/sharpness factor is measured inside them
+//! rather than across the whole frame, so a Portrait Mode / shallow depth-of-field photo whose
+//! background is deliberately soft is scored on its subject, not its bokeh. Photos without a
+//! measurable face fall back to whole-frame sharpness; `faceAware: false` measures the whole frame
+//! for every photo. The other three factors stay whole-frame.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use lcc_catalog::{Flag, Op, Photo, PhotoId, QualityScan, QualityVerdict, Source};
+use lcc_geom::Rect;
+use lcc_meta::RegionKind;
 use lcc_pipeline::quality::{QualityFactors, QualityWeights};
 use serde_json::{Value, json};
 
@@ -57,6 +66,10 @@ pub struct ScanOptions {
     pub rescan: bool,
     /// The factors measured and their weights.
     pub weights: QualityWeights,
+    /// Measure sharpness inside the photo's detected face boxes (the catalog's face regions) so a
+    /// deliberately soft background (Portrait Mode, bokeh) does not lower the score; a photo with
+    /// no measurable face falls back to whole-frame sharpness. On by default (issue #1857).
+    pub face_aware: bool,
     /// Write the star rating the score asks for (only onto photos the user never rated themselves).
     pub auto_rate: bool,
     /// "Overwrite existing": write the rating and the flag even onto photos the user rated/flagged.
@@ -79,6 +92,7 @@ impl Default for ScanOptions {
             apply_flags: false,
             rescan: false,
             weights: QualityWeights::default(),
+            face_aware: true,
             auto_rate: false,
             overwrite_metadata: false,
             star_breaks: DEFAULT_STAR_BREAKS,
@@ -113,6 +127,7 @@ impl ScanOptions {
             apply_flags: p.get("applyFlags").and_then(Value::as_bool).unwrap_or(d.apply_flags),
             rescan: p.get("rescan").and_then(Value::as_bool).unwrap_or(d.rescan),
             weights,
+            face_aware: p.get("faceAware").and_then(Value::as_bool).unwrap_or(d.face_aware),
             auto_rate: p.get("autoRate").and_then(Value::as_bool).unwrap_or(d.auto_rate),
             overwrite_metadata: p.get("overwriteMetadata").and_then(Value::as_bool).unwrap_or(d.overwrite_metadata),
             star_breaks,
@@ -168,8 +183,8 @@ fn star_breaks(p: &Value) -> Result<[f32; 5]> {
     Ok(out)
 }
 
-/// Whether a photo's source is (or was made from) a JPEG: blockiness is measured on it. A raw's
-/// own data was never JPEG encoded (its embedded preview was, but the raw data is what is
+/// Whether a photo's source is (or was made from) a JPEG, so its blockiness could be looked at ([`blockiness_measured`]
+/// decides whether it is). A raw's own data was never JPEG encoded (its embedded preview was, but the raw data is what is
 /// scored); a preview-only raw is scored on the camera's JPEG, so it is.
 pub fn jpeg_encoded(photo: &Photo) -> bool {
     photo.preview_only.is_some()
@@ -177,29 +192,82 @@ pub fn jpeg_encoded(photo: &Photo) -> bool {
             && ["jpg", "jpeg", "jpe", "jfif"].iter().any(|e| photo.format.eq_ignore_ascii_case(e)))
 }
 
+/// Whether the scan measures JPEG blockiness of `photo`: it is a JPEG file ([`jpeg_encoded`]) and its own pixels are no more
+/// than the measure size ([`lcc_pipeline::quality::MEASURE_EDGE`], the edge of the thumbnail the scan reads). The scan reads
+/// a thumbnail of a larger photo, on which the 8-pixel block grid is narrower than a pixel and a "clean" 100 would be a
+/// guess, so its compression factor is not measured (absent). A photo whose size is not known (0) is not measured either.
+/// A preview-only raw never is: the scan reads a thumbnail of its camera JPEG, which the catalog holds no size for (the
+/// photo's own size is the raw's), and the camera's JPEG is larger than the measure size.
+pub fn blockiness_measured(photo: &Photo) -> bool {
+    jpeg_encoded(photo)
+        && photo.preview_only.is_none()
+        && photo.width > 0
+        && photo.height > 0
+        && lcc_pipeline::quality::blockiness_visible(photo.width as usize, photo.height as usize)
+}
+
+/// Whether a stored scan carries a compression factor that this build would not measure for `photo` ([`blockiness_measured`]):
+/// a scan made before JPEGs over the measure size lost theirs stored a "clean" 100 there that nobody checked (the factors
+/// carry no version of the build that measured them). Such a scan is measured again by an "unscanned only" scan, as if it
+/// had none; a scan whose factor is absent, or measured for a photo this build measures, is kept.
+fn stale_compression(photo: &Photo, scan: &QualityScan) -> bool {
+    scan.compression.is_some() && !blockiness_measured(photo)
+}
+
 /// Score one decoded source: the factors, their combined score, and the verdict the two cutoffs
-/// read from it.
+/// read from it. Sharpness is measured across the whole frame; [`score_with_faces`] reads it inside
+/// the photo's face boxes instead (issue #1857).
 pub fn score(img: &lcc_raster::Rgb32f, options: &ScanOptions, jpeg: bool) -> QualityScan {
-    let factors: QualityFactors = QualityFactors::measure(img, options.weights, jpeg);
+    score_with_faces(img, options, jpeg, &[])
+}
+
+/// [`score`] with face-aware sharpness: `faces` are the photo's face boxes (normalized, on the
+/// upright photo — the frame the decoded source is in). When the scan is face-aware and a box is
+/// measurable, sharpness is read inside the boxes rather than across the whole frame; an empty list
+/// (or `face_aware` off, which leaves the list empty upstream) measures the whole frame.
+pub fn score_with_faces(img: &lcc_raster::Rgb32f, options: &ScanOptions, jpeg: bool, faces: &[Rect]) -> QualityScan {
+    let factors: QualityFactors = QualityFactors::measure_with_faces(img, options.weights, jpeg, faces);
     score_from_factors(factors, options)
+}
+
+/// The face boxes a face-aware scan reads sharpness from: the photo's stored Face regions, named or
+/// detected. An `IgnoredFace` is one the user chose to leave out (as people and matching leave it
+/// out), so it is not measured. The boxes are normalized on the upright (EXIF-oriented) photo — the
+/// same frame the decoded source is in: the file's own orientation is applied at decode, and the
+/// user's Rotate Left/Right is a render-time turn the scan's source does not carry.
+fn face_regions(photo: &Photo) -> Vec<Rect> {
+    photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face).map(|r| r.rect).collect()
 }
 
 /// The scan `factors` ask for, as [`score`] stores it.
 fn score_from_factors(factors: QualityFactors, options: &ScanOptions) -> QualityScan {
-    // (a scan with every factor at weight 0 is refused, so a measured photo has a score)
+    // (a scan with every factor at weight 0 is refused, but a photo can still have no factor that is both weighted and
+    // measured: compression alone weighted, and not measured for a raw or a JPEG over the measure size. It then has no score,
+    // which is neither a bad one nor a good one: stored as 0 with a Pending verdict, so it is never rejected for it)
     let score = factors.score.unwrap_or(0.0);
+    let verdict = match factors.score {
+        Some(s) => QualityVerdict::of(s, options.accepted, options.rejected),
+        None => QualityVerdict::Pending,
+    };
     QualityScan {
         sharpness: factors.sharpness,
         noise: factors.noise,
         exposure: factors.exposure,
         compression: factors.compression,
         score,
-        verdict: QualityVerdict::of(score, options.accepted, options.rejected),
+        verdict,
         // (the flag and rating records are for the run that stores the scan: a measurement writes
         // neither yet)
         flag_written: None,
         rating_written: None,
     }
+}
+
+/// Whether `scan` has a score: some factor was both weighted by `options` and measured (compression is not measured for every
+/// photo, [`blockiness_measured`]). When none was, the scan stores 0 and a Pending verdict ([`score_from_factors`]).
+fn was_scored(scan: &QualityScan, options: &ScanOptions) -> bool {
+    let w = options.weights;
+    w.blur > 0.0 || w.noise > 0.0 || w.exposure > 0.0 || (w.compression > 0.0 && scan.compression.is_some())
 }
 
 /// The star rating a 0..100 `score` asks for with these breakpoints: `0` below the first, `5` at
@@ -226,7 +294,8 @@ pub fn flag_after(photo: &Photo, previous: Option<QualityScan>, scan: &QualitySc
 /// one an earlier scan wrote (a rescan may change its own), or — with `overwrite_metadata` —
 /// whatever is there now; a rating the user set stays. Mirrors [`flag_after`].
 pub fn rating_after(photo: &Photo, previous: Option<QualityScan>, scan: &QualityScan, options: &ScanOptions) -> u8 {
-    if !options.auto_rate {
+    // (a scan nothing could be scored for asks for no stars: its 0 is not a score)
+    if !options.auto_rate || !was_scored(scan, options) {
         return photo.rating;
     }
     let star = star_of(scan.score, &options.star_breaks);
@@ -336,7 +405,20 @@ struct Frame {
     id: PhotoId,
     flag: Flag,
     jpeg: bool,
+    /// The face boxes sharpness is read from when the scan is face-aware (empty otherwise, or when
+    /// the photo has no face regions): the whole frame is measured then.
+    faces: Vec<Rect>,
     source: crate::media::SourceRef,
+}
+
+impl Frame {
+    /// The frame of `photo` read through `source`: blockiness is measured when [`blockiness_measured`] says it can be seen,
+    /// and the face boxes sharpness is read from are carried when the scan is face-aware (issue #1857; empty otherwise, so
+    /// the whole frame is measured).
+    fn of(photo: &Photo, source: crate::media::SourceRef, options: &ScanOptions) -> Frame {
+        let faces = if options.face_aware { face_regions(photo) } else { Vec::new() };
+        Frame { id: photo.id, flag: photo.flag, jpeg: blockiness_measured(photo), faces, source }
+    }
 }
 
 /// A background scan: the photos still to do, the batch measuring now, and everything measured so
@@ -394,7 +476,7 @@ impl Session {
             // (cloned out: `source_ref` takes `&mut self`)
             let Some(photo) = self.catalog.photo(id).cloned() else { continue };
             let source = self.media.source_ref(&photo, crate::media::SourceLevel::Thumb);
-            frames.push(Frame { id, flag: photo.flag, jpeg: jpeg_encoded(&photo), source });
+            frames.push(Frame::of(&photo, source, &options));
         }
         if frames.is_empty() {
             return None;
@@ -406,8 +488,11 @@ impl Session {
         let spawned = std::thread::Builder::new().name("quality-scan".into()).spawn(move || {
             use rayon::prelude::*;
             frames.into_par_iter().for_each_with(tx, |tx, frame| {
-                let measured =
-                    frame.source.load().map_err(|e| format!("can't read the {}: {e}", frame.id.0)).map(|img| score(&img, &options, frame.jpeg));
+                let measured = frame
+                    .source
+                    .load()
+                    .map_err(|e| format!("can't read the {}: {e}", frame.id.0))
+                    .map(|img| score_with_faces(&img, &options, frame.jpeg, &frame.faces));
                 match &measured {
                     Ok(_) => handle.item_done(),
                     Err(why) => handle.item_failed(why),
@@ -624,7 +709,7 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
             clips += 1;
             continue;
         }
-        if !options.rescan && photo.analysis.and_then(|a| a.quality).is_some() {
+        if !options.rescan && photo.analysis.and_then(|a| a.quality).is_some_and(|q| !stale_compression(photo, &q)) {
             skipped += 1;
             continue;
         }
@@ -640,11 +725,14 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let total = queue.len() as u64;
     if p.get("wait").and_then(Value::as_bool).unwrap_or(false) {
-        let task = s.activity.start_batch("qualityScan", "Scanning image quality", Cancel::No);
+        // the row's ✕ (from an agent's other connection, a test) stops it between batches, as in
+        // the background; what was measured is kept
+        let cancel = Arc::new(AtomicBool::new(false));
+        let task = s.activity.start_batch("qualityScan", "Scanning image quality", Cancel::Flag(cancel.clone()));
         s.quality_scan = Some(QualityScanRun {
             queue: queue.into(),
             options,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
             inflight: None,
             results: Vec::new(),
             measured: 0,
@@ -656,19 +744,7 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
             task,
         });
         // run the state machine to the end right here: the frame it ends on is the summary
-        // (the state machine answers its summary; this is what it would say if it could not run)
-        let mut summary = json!({"active": false, "done": true, "measured": 0, "skipped": skipped, "clips": clips, "photos": []});
-        for _ in 0..MAX_TARGETS {
-            let step = s.quality_scan_advance();
-            if step["done"] == true {
-                summary = step;
-                break;
-            }
-            if step["active"] != true {
-                break;
-            }
-        }
-        return Ok(summary);
+        return Ok(s.wait_for_quality_scan(WAIT_LIMIT));
     }
     // a run already cancelled is over as far as a new scan is concerned: it is left for its own
     // pump to write (what it measured before the ✕ is kept — a stopped scan is not a lost one),
@@ -697,6 +773,37 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"started": true, "done": false, "photos": total, "skipped": skipped, "clips": clips}))
 }
 
+/// How long `wait: true` runs a scan before it gives the caller the scan's progress instead of its summary.
+const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+impl Session {
+    /// Runs the scan that is active to its end right here (`wait: true`) and answers its summary. A batch measures on its own
+    /// threads, so while one runs this sleeps a moment between steps that moved nothing rather than spin. Past `limit` it
+    /// stops waiting and answers the scan's progress (`done: false`, `active: true`, how many are measured and remaining, and
+    /// `timedOut: true`): the scan itself goes on, to be taken in by `photo.qualityScanPump` or looked at with `status`, and
+    /// is never reported as done before it is. A scan that ends without a summary answers what the state machine says.
+    fn wait_for_quality_scan(&mut self, limit: std::time::Duration) -> Value {
+        let began = std::time::Instant::now();
+        let mut last: Option<(Value, Value)> = None;
+        loop {
+            let step = self.quality_scan_advance();
+            if step["done"] == true || step["active"] != true {
+                return step;
+            }
+            if began.elapsed() >= limit {
+                let mut progress = step;
+                progress["timedOut"] = json!(true);
+                return progress;
+            }
+            let now = (step["measured"].clone(), step["remaining"].clone());
+            if last.as_ref() == Some(&now) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            last = Some(now);
+        }
+    }
+}
+
 /// Cheap every frame: moves a background scan along and answers its progress; the frame it ends,
 /// its summary (once).
 pub fn pump(s: &mut Session, _: &Value) -> Result<Value> {
@@ -710,7 +817,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Image Quality Scan",
             ["Library"],
             None,
-            "{scope?: selected|view|folder|catalog (selected with `ids`, else the selection or the photo in view; view: the photos in view; folder: the folder shown (the Folders panel's or Browse's), or `path`; catalog: the whole library), ids?, path?, subfolders?: bool (true), accepted?: 0..100 (70), rejected?: 0..100 (25), applyFlags?: bool (false), rescan?: bool (false), weights?: {blur, noise, exposure, compression: 0..10 (1)}, autoRate?: bool (false), overwriteMetadata?: bool (false), starBreaks?: [number, number, number, number, number] ([20, 40, 55, 70, 85]; the scores at which a star steps up), wait?: bool, cancel?: bool, status?: bool}: score photos for technical quality (sharpness or blur, noise, exposure and JPEG compression artifacts) and store each score on the photo with a verdict from the two cutoffs; `applyFlags` also writes Pick / Reject onto photos the user has not flagged (a flag an earlier scan wrote is the scan's own, so a rescan may change it) and `autoRate` writes the star rating the score asks for the same way (a rating the user set always stays; `overwriteMetadata` replaces both, \"Overwrite existing\"); `rescan` measures photos that carry a score already; runs in the background (an activity row, cancellable: cancelling keeps what it measured) and `wait` runs it now → the summary {active: false, done: true, measured, skipped, clips, accepted, pending, rejected, flagged, rated, failed, failures, cancelled, photos} or, started in the background, {started: true, done: false, photos, skipped, clips}",
+            "{scope?: selected|view|folder|catalog (selected with `ids`, else the selection or the photo in view; view: the photos in view; folder: the folder shown (the Folders panel's or Browse's), or `path`; catalog: the whole library), ids?, path?, subfolders?: bool (true), accepted?: 0..100 (70), rejected?: 0..100 (25), applyFlags?: bool (false), rescan?: bool (false), weights?: {blur, noise, exposure, compression: 0..10 (1)}, faceAware?: bool (true), autoRate?: bool (false), overwriteMetadata?: bool (false), starBreaks?: [number, number, number, number, number] ([20, 40, 55, 70, 85]; the scores at which a star steps up), wait?: bool, cancel?: bool, status?: bool}: score photos for technical quality (sharpness or blur, noise, exposure and JPEG compression artifacts) and store each score on the photo with a verdict from the two cutoffs; `faceAware` measures sharpness inside the photo's detected face boxes (the catalog's face regions) so a Portrait Mode / bokeh background does not lower the score, falling back to the whole frame when a photo has no measurable face (the other factors stay whole-frame); `applyFlags` also writes Pick / Reject onto photos the user has not flagged (a flag an earlier scan wrote is the scan's own, so a rescan may change it) and `autoRate` writes the star rating the score asks for the same way (a rating the user set always stays; `overwriteMetadata` replaces both, \"Overwrite existing\"); `rescan` measures photos that carry a score already; runs in the background (an activity row, cancellable: cancelling keeps what it measured) and `wait` runs it now → the summary {active: false, done: true, measured, skipped, clips, accepted, pending, rejected, flagged, rated, failed, failures, cancelled, photos} or, started in the background, {started: true, done: false, photos, skipped, clips}",
             always,
             quality_scan
         ),
@@ -768,6 +875,163 @@ mod tests {
         assert!(!jpeg_encoded(&p));
         p.preview_only = Some("unsupported variant".into());
         assert!(jpeg_encoded(&p), "a preview-only raw is scored on the camera's JPEG");
+    }
+
+    /// A JPEG larger than the thumbnail the scan reads is not measured for blockiness (a thumbnail of it shows no block
+    /// grid): at the thumbnail edge exactly it is, one pixel over (either side) it is not, nor is a photo of no known size;
+    /// and the scan's measure size is the thumbnail level's edge.
+    #[test]
+    fn blockiness_is_not_measured_on_a_photo_larger_than_the_thumbnail() {
+        use lcc_catalog::Photo;
+        let edge = crate::media::SourceLevel::Thumb.max_edge();
+        assert_eq!(edge, lcc_pipeline::quality::MEASURE_EDGE, "the scan measures at the edge of the thumbnail it reads");
+        let photo = |w: u32, h: u32| Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "JPEG", w, h, "2026-01-01");
+        let e = edge as u32;
+        assert!(blockiness_measured(&photo(e, e / 2)));
+        assert!(blockiness_measured(&photo(e / 2, e)));
+        assert!(!blockiness_measured(&photo(e + 1, 10)));
+        assert!(!blockiness_measured(&photo(10, e + 1)));
+        assert!(!blockiness_measured(&photo(6000, 4000)));
+        assert!(!blockiness_measured(&photo(0, 0)), "the size is not known");
+        // either side of the size unknown is not known (a width of 0 with a height, a height of 0 with a width)
+        assert!(!blockiness_measured(&photo(0, 100)) && !blockiness_measured(&photo(100, 0)));
+        // and a small file that is not a JPEG has no JPEG blocks to see, at a size that would be measured
+        let png = Photo { format: "PNG".into(), ..photo(300, 200) };
+        assert!(!jpeg_encoded(&png) && !blockiness_measured(&png));
+        // a raw's preview-only JPEG: large, so not measured either (and a raw is not JPEG at all)
+        let mut raw = photo(6000, 4000);
+        raw.format = "CR3".into();
+        raw.kind = lcc_catalog::MediaKind::Raw;
+        assert!(!blockiness_measured(&raw));
+        raw.preview_only = Some("unsupported variant".into());
+        assert!(!blockiness_measured(&raw), "its preview is a large JPEG");
+        // whatever size the catalog holds for it (the raw's): a preview-only raw is never measured for blockiness, as the
+        // manual says, and as the thumbnail of its camera JPEG shows no block grid
+        for (w, h) in [(100, 100), (e, e), (1, 1)] {
+            let mut small = photo(w, h);
+            small.format = "CR3".into();
+            small.kind = lcc_catalog::MediaKind::Raw;
+            small.preview_only = Some("unsupported variant".into());
+            assert!(jpeg_encoded(&small) && !blockiness_measured(&small), "{w}x{h}");
+        }
+    }
+
+    /// A scan nothing could be scored for is not a bad scan (REVIEW3-34): with only compression weighted, and compression not
+    /// measured (a raw, a JPEG over the thumbnail size), no factor has both a weight and a measure, so the verdict is Pending
+    /// where a score of 0 would be Rejected, no flag or star is asked for, and a measured one is judged as always.
+    #[test]
+    fn a_scan_with_nothing_to_score_is_pending_not_rejected() {
+        let only_compression = ScanOptions {
+            weights: QualityWeights { blur: 0.0, noise: 0.0, exposure: 0.0, compression: 1.0 },
+            auto_rate: true,
+            apply_flags: true,
+            ..ScanOptions::default()
+        };
+        let factors = |compression| QualityFactors { sharpness: 80.0, noise: 80.0, exposure: 80.0, compression, score: None };
+        let unmeasured = score_from_factors(factors(None), &only_compression);
+        assert_eq!((unmeasured.verdict, unmeasured.score), (QualityVerdict::Pending, 0.0), "{unmeasured:?}");
+        assert_eq!(QualityVerdict::of(0.0, only_compression.accepted, only_compression.rejected), QualityVerdict::Rejected, "(what 0 would be)");
+        let photo = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "JPEG", 4000, 3000, "2026-01-01");
+        assert_eq!(flag_after(&photo, None, &unmeasured, &only_compression), Flag::None, "no Reject is written");
+        let rated = Photo { rating: 3, ..photo.clone() };
+        assert_eq!(rating_after(&rated, None, &unmeasured, &only_compression), 3, "no star is asked for");
+        let previous = QualityScan { rating_written: Some(3), ..QualityScan::default() };
+        assert_eq!(rating_after(&rated, Some(previous), &unmeasured, &only_compression), 3, "not even over a rating an earlier scan wrote");
+        // measured, the compression is the score, and the cutoffs read it
+        let measured = score_from_factors(QualityFactors { score: Some(10.0), ..factors(Some(10.0)) }, &only_compression);
+        assert_eq!((measured.verdict, measured.score), (QualityVerdict::Rejected, 10.0));
+        assert_eq!(rating_after(&rated, None, &measured, &only_compression), rated.rating, "(a rating a user set stays)");
+        let unrated = Photo { rating: 0, ..photo };
+        assert_eq!(rating_after(&unrated, None, &measured, &only_compression), 0, "10 is below the first star");
+        // with a factor weighted that is measured for every photo the scan scores as ever
+        let all = ScanOptions::default();
+        let scored = score_from_factors(QualityFactors { score: Some(90.0), ..factors(None) }, &all);
+        assert_eq!(scored.verdict, QualityVerdict::Accepted);
+    }
+
+    /// A scan stored before JPEGs over the thumbnail size lost their compression factor carries a "clean" 100 for one nobody
+    /// measured (REVIEW3-30): "unscanned only" measures it again, and keeps a scan whose factor is absent, or measured for a
+    /// photo this build measures (a JPEG at the thumbnail size, which has one).
+    #[test]
+    fn a_stored_compression_factor_this_build_would_not_measure_is_measured_again() {
+        let edge = crate::media::SourceLevel::Thumb.max_edge() as u32;
+        let photo = |w: u32, h: u32| Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "JPEG", w, h, "2026-01-01");
+        let with = |c: Option<f32>| QualityScan { compression: c, score: 80.0, ..QualityScan::default() };
+        assert!(stale_compression(&photo(6000, 4000), &with(Some(100.0))), "a large JPEG with a factor: stale");
+        assert!(stale_compression(&photo(edge + 1, 10), &with(Some(100.0))), "one pixel over the edge");
+        assert!(!stale_compression(&photo(edge, edge), &with(Some(100.0))), "at the edge it is measured");
+        assert!(!stale_compression(&photo(edge - 1, 10), &with(Some(60.0))), "below it too");
+        assert!(!stale_compression(&photo(6000, 4000), &with(None)), "no factor is nothing to remeasure");
+        assert!(stale_compression(&photo(0, 0), &with(Some(100.0))), "a size not known is not measured now");
+        // and through the command: the stale scan is measured again, the others are skipped
+        let mut s = crate::Session::with_demo();
+        let base = s.visible_cloned()[0];
+        let make = |s: &mut crate::Session, n: u64, w: u32, compression: Option<f32>| {
+            let mut p: Photo = (**s.catalog.photo(base).expect("a demo photo")).clone();
+            p.id = PhotoId(7000 + n);
+            p.format = "JPEG".into();
+            p.kind = lcc_catalog::MediaKind::Image;
+            p.preview_only = None;
+            p.analysis = None;
+            (p.width, p.height) = (w, w);
+            let id = p.id;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            let analysis = lcc_catalog::Analysis { quality: Some(with(compression)), ..Default::default() };
+            s.catalog.apply(Op::SetAnalysis { id, analysis: Some(analysis) }).unwrap();
+            id
+        };
+        let (stale, absent, small) = (make(&mut s, 1, 4000, Some(100.0)), make(&mut s, 2, 4000, None), make(&mut s, 3, edge, Some(100.0)));
+        let r = s.execute("photo.qualityScan", &json!({"ids": [stale.0, absent.0, small.0], "wait": true})).unwrap();
+        assert_eq!((r["measured"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(2)), "{r}");
+        assert_eq!(r["photos"][0]["id"], stale.0, "{r}");
+        assert!(
+            s.catalog.photo(stale).unwrap().analysis.and_then(|a| a.quality).is_some_and(|q| q.compression.is_none()),
+            "no false clean 100 stays"
+        );
+    }
+
+    /// `wait: true` waits on the scan, and past its limit answers the scan's progress, not a summary that says done (REVIEW3-35):
+    /// with no time at all it reports `done: false` with the real counts and goes on in the background, and a further wait
+    /// takes the real summary.
+    #[test]
+    fn waiting_past_the_limit_answers_progress_never_a_made_up_summary() {
+        let mut s = crate::Session::with_demo();
+        let ids: Vec<u64> = s.visible_cloned().iter().take(4).map(|i| i.0).collect();
+        let r = s.execute("photo.qualityScan", &json!({"ids": ids, "rescan": true})).unwrap();
+        assert_eq!(r["started"], true, "{r}");
+        let r = s.wait_for_quality_scan(std::time::Duration::ZERO);
+        assert_eq!((r["done"].clone(), r["active"].clone(), r["timedOut"].clone()), (json!(false), json!(true), json!(true)), "{r}");
+        assert_eq!(r["photos"], 4, "{r}");
+        assert!(r["measured"].is_u64() && r["remaining"].is_u64(), "the actual counts: {r}");
+        // the run is still there, and another scan is refused while it is
+        let again = s.execute("photo.qualityScan", &json!({"ids": ids, "rescan": true}));
+        assert!(again.is_err(), "a scan is in progress");
+        let r = s.wait_for_quality_scan(std::time::Duration::from_secs(300));
+        assert_eq!(r["done"], true, "{r}");
+        assert!(r["measured"].as_u64().unwrap_or(0) >= 4, "the real summary: {r}");
+        assert!(r.get("timedOut").is_none(), "{r}");
+        // nothing running: what the state machine says, not a summary
+        let r = s.wait_for_quality_scan(std::time::Duration::ZERO);
+        assert_eq!((r["active"].clone(), r["done"].clone()), (json!(false), json!(false)), "{r}");
+    }
+
+    /// The scan's frames carry the answer: a small JPEG's is measured for blockiness, the same photo at a larger size is not
+    /// (read through the session's own sources, as a scan does).
+    #[test]
+    fn the_scans_frame_for_a_large_jpeg_is_not_measured_for_blockiness() {
+        let mut s = crate::Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut photo: Photo = (**s.catalog.photo(id).expect("a demo photo")).clone();
+        photo.format = "JPEG".into();
+        photo.kind = lcc_catalog::MediaKind::Image;
+        photo.preview_only = None;
+        let edge = crate::media::SourceLevel::Thumb.max_edge() as u32;
+        for (w, h, measured) in [(edge, edge, true), (edge + 1, edge, false)] {
+            photo.width = w;
+            photo.height = h;
+            let source = s.media.source_ref(&photo, crate::media::SourceLevel::Thumb);
+            assert_eq!(Frame::of(&photo, source, &ScanOptions::default()).jpeg, measured, "{w}x{h}");
+        }
     }
 
     /// The scan writes a flag only onto an unflagged photo (or one whose flag an earlier scan
@@ -872,5 +1136,79 @@ mod tests {
         // names a scan does not take are ignored rather than refused, so a command written by hand
         // (or with a key this scanner never had) still runs
         assert!(parse(json!({"gpu": true, "precision": "fp16", "batchSize": 8})).is_ok());
+    }
+
+    /// Face-aware sharpness is on by default and reads as a bool (issue #1857).
+    #[test]
+    fn face_aware_defaults_on_and_parses() {
+        let parse = |v: Value| ScanOptions::parse(&v);
+        assert!(parse(json!({})).map(|o| o.face_aware).unwrap_or(false), "on by default");
+        assert!(parse(json!({"faceAware": null})).map(|o| o.face_aware).unwrap_or(false), "absent takes the default");
+        assert_eq!(parse(json!({"faceAware": false})).map(|o| o.face_aware).ok(), Some(false));
+        assert_eq!(parse(json!({"faceAware": true})).map(|o| o.face_aware).ok(), Some(true));
+        // a non-bool is not read as one: the default stands (the scanner ignores what it cannot use)
+        assert!(parse(json!({"faceAware": "yes"})).map(|o| o.face_aware).unwrap_or(false));
+    }
+
+    /// A portrait for the face-aware tests: a smooth gradient background (the bokeh) with a
+    /// fine-detail face box — the only sharp part of the frame.
+    fn portrait(face: Rect, sharp: bool) -> lcc_raster::Rgb32f {
+        let (x0, y0, x1, y1) = (
+            (face.x0 * 256.0).round() as usize,
+            (face.y0 * 256.0).round() as usize,
+            (face.x1 * 256.0).round() as usize,
+            (face.y1 * 256.0).round() as usize,
+        );
+        let mut data = vec![[0f32; 3]; 256 * 256];
+        for y in 0..256 {
+            for x in 0..256 {
+                let v = if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    if sharp { if (x / 2 + y / 2) % 2 == 0 { 0.65 } else { 0.25 } } else { 0.45 }
+                } else {
+                    0.30 + 0.30 * (x as f32 / 256.0)
+                };
+                data[y * 256 + x] = [v, v, v];
+            }
+        }
+        lcc_raster::Rgb32f { width: 256, height: 256, data }
+    }
+
+    /// Scoring with face boxes reads the sharp subject, not the soft background; with no boxes it is
+    /// exactly the whole-frame score (issue #1857).
+    #[test]
+    fn face_aware_scoring_reads_the_face_boxes() {
+        let face = Rect { x0: 0.35, y0: 0.30, x1: 0.55, y1: 0.55 };
+        let img = portrait(face, true);
+        let options = ScanOptions::default();
+        let whole = score(&img, &options, true);
+        let aware = score_with_faces(&img, &options, true, &[face]);
+        assert!(whole.sharpness < 5.0, "the bokeh background drags the whole frame down: {}", whole.sharpness);
+        assert!(aware.sharpness > 20.0, "the sharp face reads as sharp: {}", aware.sharpness);
+        assert!(aware.sharpness > whole.sharpness + 15.0, "{} vs {}", aware.sharpness, whole.sharpness);
+        assert_eq!(score_with_faces(&img, &options, true, &[]), whole, "no boxes: the whole frame");
+        // blur-only weights isolate sharpness: the combined score is the face's sharpness
+        let blur_only = ScanOptions { weights: QualityWeights { blur: 1.0, noise: 0.0, exposure: 0.0, compression: 0.0 }, ..ScanOptions::default() };
+        let aware_blur = score_with_faces(&img, &blur_only, true, &[face]);
+        assert!((aware_blur.score - aware_blur.sharpness).abs() < 1e-3, "{} vs {}", aware_blur.score, aware_blur.sharpness);
+        // a blurred face still reads low: face-aware rescues deliberate bokeh, not missed focus
+        let blurred = score_with_faces(&portrait(face, false), &options, true, &[face]);
+        assert!(blurred.sharpness < 5.0, "{}", blurred.sharpness);
+    }
+
+    /// The boxes a face-aware scan reads are the photo's Face regions — named or detected — and not
+    /// an IgnoredFace (one the user chose to leave out) or another kind of region.
+    #[test]
+    fn face_regions_reads_face_boxes_not_ignored() {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "JPEG", 4, 4, "2026-01-01");
+        let face = Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.5 };
+        let ignored = Rect { x0: 0.6, y0: 0.6, x1: 0.8, y1: 0.9 };
+        p.meta.regions = vec![
+            lcc_meta::Region { rect: face, kind: RegionKind::Face, name: Some("Ann".into()), description: None },
+            lcc_meta::Region { rect: ignored, kind: RegionKind::IgnoredFace, name: None, description: None },
+            lcc_meta::Region { rect: face, kind: RegionKind::Pet, name: None, description: None },
+        ];
+        assert_eq!(face_regions(&p), vec![face], "only the Face region, not the ignored one or the pet");
+        p.meta.regions.clear();
+        assert!(face_regions(&p).is_empty(), "a photo with no regions carries no boxes");
     }
 }
