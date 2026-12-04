@@ -387,6 +387,56 @@ fn a_body_dust_map_finds_faint_dust_on_later_photos() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What Remove Dust finds on a photo does not depend on how the photo is edited: it measures every photo on one render
+/// without the look (the body's map keeps the dip it measured, which a tone curve, contrast or black and white bends).
+#[test]
+fn remove_dust_measures_the_photo_not_its_edit() {
+    let _maps = crate::sensor_maps::change_generation();
+    let dir = temp_dir("sensor-dust-look");
+    let (w, h) = (900usize, 600usize);
+    let spots = [(180.0f32, 140.0f32), (600.0, 300.0)];
+    let data: Vec<[u8; 4]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let mut v = 0.5 + 0.3 * (y / h as f32);
+            for (cx, cy) in spots {
+                v -= 0.07 * (-((x - cx).powi(2) + (y - cy).powi(2)) / (2.0 * 25.0)).exp();
+            }
+            let b = (v * 255.0) as u8;
+            [b, b, (b as f32 * 1.15).min(255.0) as u8, 255]
+        })
+        .collect();
+    let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&lcc_raster::Rgba8 { width: w, height: h, data }), &Default::default()).unwrap();
+    std::fs::write(dir.join("sky.png"), png).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("sky.png").to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let plain = (*s.develop_of(id).unwrap()).clone();
+    let look = s.execute("spot.findDust", &json!({"add": false})).unwrap();
+    assert_eq!(look["found"], 2, "{look}");
+    for (name, edit) in [
+        (
+            "contrast, exposure and a curve",
+            (|d: &mut lcc_develop::DevelopSettings| {
+                d.light.contrast = 90.0;
+                d.light.exposure = -1.2;
+                d.curve.shadows = -60.0;
+            }) as fn(&mut lcc_develop::DevelopSettings),
+        ),
+        ("black and white with grain", |d| {
+            d.treatment = lcc_develop::Treatment::Bw;
+            d.grain.amount = 70.0;
+        }),
+    ] {
+        let mut d = plain.clone();
+        edit(&mut d);
+        s.set_develop(id, d, "edit").unwrap();
+        let r = s.execute("spot.findDust", &json!({"add": false})).unwrap();
+        assert_eq!(r["spots"], look["spots"], "{name}: the same dust, measured the same");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The edits the dust tests run under: a flip, a lens correction, a keystone, and a quarter turn with a flip and a lens.
 fn dust_edits() -> [(&'static str, fn(&mut lcc_develop::DevelopSettings)); 5] {
     [

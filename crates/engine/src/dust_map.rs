@@ -277,6 +277,40 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
     out
 }
 
+/// The settings the dust analysis renders a photo with: its geometry (orientation, flips, lens and perspective
+/// corrections: where the positions are) and nothing of its look, so every photo of a body is measured on one scale.
+/// The detector decodes the 8-bit render as scene-linear light and compares dips against fixed limits, and the body's
+/// map keeps the dip, strength and radius it measured; a shadow that multiplies the light by one factor is that factor
+/// only on a render without a tone curve, contrast, black and white, noise reduction, grain, local adjustments, a
+/// creative profile or a vignette to bend it, and the photos of a body are edited differently. Kept: the white balance
+/// (a per-colour factor the dip is relative to), the sensor and outlier repairs (decode-time, they set which decoded
+/// source is reused), the manual lateral CA, the lens profile and flat-field map (the lens's own), the sections' eyes,
+/// and the spots the user made or moved (untagged; they heal dust the finder should not find again). Auto-dust spots are
+/// dropped: they would hide the dust.
+pub fn analysis_settings(s: &lcc_develop::DevelopSettings) -> lcc_develop::DevelopSettings {
+    use lcc_develop::{DevelopSettings, Optics};
+    let mut a = DevelopSettings::default();
+    a.wb = s.wb;
+    a.sensor = s.sensor;
+    a.detail.nr_outliers = s.detail.nr_outliers;
+    a.orientation = s.orientation;
+    a.crop.flip_h = s.crop.flip_h;
+    a.crop.flip_v = s.crop.flip_v;
+    a.geometry = s.geometry.clone();
+    // (a manual vignette and the defringe change the light the dust is measured in; the lens's own correction stays)
+    let d = Optics::default();
+    a.optics = Optics {
+        vignetting: d.vignetting,
+        vignetting_midpoint: d.vignetting_midpoint,
+        defringe_purple_amount: d.defringe_purple_amount,
+        defringe_green_amount: d.defringe_green_amount,
+        ..s.optics.clone()
+    };
+    a.disabled_sections = s.disabled_sections.clone();
+    a.spots = without_auto_dust(s).spots;
+    a
+}
+
 /// Settings without their auto-dust spots (the ones a user moved or resized are theirs, untagged, and stay).
 pub fn without_auto_dust(s: &lcc_develop::DevelopSettings) -> lcc_develop::DevelopSettings {
     let mut s = s.clone();
@@ -415,6 +449,59 @@ mod tests {
         // off the middle the position is mirrored back to where the shadow is on the unflipped picture
         let off = make_spot(&blot, &flipped(true, true), 0.3, 0.2, 6.0 / 200.0, auto);
         assert!((off.points[0].x - 0.7).abs() < 1e-9 && (off.points[0].y - 0.8).abs() < 1e-9, "{:?}", off.points);
+    }
+
+    /// The analysis sees the photo's geometry and none of its look: photos that differ only in tone, colour, effects,
+    /// local edits and creative profile are measured on one render; the geometry, the white balance, the sensor repairs
+    /// and the user's own spots are kept and the auto-dust spots are not.
+    #[test]
+    fn the_analysis_render_keeps_the_geometry_and_drops_the_look() {
+        use lcc_develop::{DevelopSettings, Spot, SpotMode, Treatment};
+        let mut base = DevelopSettings::default();
+        base.orientation = Orientation::Rotate90;
+        base.crop.flip_h = true;
+        base.crop.geometry.rect = lcc_geom::Rect::new(0.1, 0.1, 0.6, 0.6);
+        base.optics.distortion = 30.0;
+        base.optics.lens_profile = true;
+        base.geometry.vertical = 12.0;
+        base.wb.temp = 4300.0;
+        base.sensor.pixel_fix = 0.0;
+        base.detail.nr_outliers = true;
+        let user = Spot { mode: SpotMode::Heal, points: vec![Point::new(0.4, 0.4)], ..Default::default() };
+        let auto = Spot { auto: Some(AutoSpot { kind: AutoSpotKind::Dust, confirmed: false, confidence: 0.9 }), ..user.clone() };
+        base.spots = vec![user.clone(), auto];
+        // the same photo with its look edited every way
+        let mut edited = base.clone();
+        edited.light.exposure = -1.3;
+        edited.light.contrast = 80.0;
+        edited.curve.highlights = -40.0;
+        edited.treatment = Treatment::Bw;
+        edited.color.saturation = -50.0;
+        edited.grain.amount = 60.0;
+        edited.detail.nr_luminance = 70.0;
+        edited.detail.sharpen_amount = 90.0;
+        edited.effects.dehaze = 40.0;
+        edited.optics.vignetting = -60.0;
+        edited.optics.defringe_purple_amount = 50.0;
+        edited.vignette.amount = -40.0;
+        edited.profile.id = "lc.vivid".into();
+        edited.profile.base_curve = "base:Contrasty".into();
+        edited.red_eye.push(Default::default());
+        edited.masks.push(Default::default());
+        edited.skin.amount = 80.0;
+        let (a, b) = (analysis_settings(&base), analysis_settings(&edited));
+        assert_eq!(a, b, "the look is not part of the analysis render");
+        assert_eq!(a.orientation, Orientation::Rotate90);
+        assert!(a.crop.flip_h && !a.crop.flip_v, "the flips stay (the positions are read off a flipped render)");
+        assert_eq!((a.optics.distortion, a.optics.lens_profile, a.geometry.vertical), (30.0, true, 12.0));
+        assert_eq!((a.wb.temp, a.sensor.pixel_fix, a.detail.nr_outliers), (4300.0, 0.0, true));
+        assert_eq!(a.spots, vec![user], "the user's own spot stays, the auto-dust one does not");
+        assert_eq!((a.optics.vignetting, a.optics.defringe_purple_amount), (0.0, 0.0));
+        // and the geometry is what the frame the analysis is drawn with is built from
+        assert_eq!(
+            Frame::new(400, 300, &a, false),
+            Frame::new(400, 300, &DevelopSettings { crop: lcc_develop::Crop { geometry: Default::default(), ..base.crop }, ..base.clone() }, false)
+        );
     }
 
     /// What `choose` returns matches what the render does with a spot: an Even Out spot carries no source (and the

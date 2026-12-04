@@ -283,12 +283,12 @@ struct DustItem {
     frame: Option<lcc_pipeline::geometry::Frame>,
 }
 
-/// The render jobs of `ids` for dust analysis (uncropped, without auto-dust spots), oldest first.
+/// The render jobs of `ids` for dust analysis (uncropped, geometry only: [`dust_map::analysis_settings`]), oldest first.
 fn dust_items(s: &mut Session, ids: &[PhotoId]) -> Vec<DustItem> {
     let mut items: Vec<(Option<String>, DustItem)> = Vec::new();
     for &id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
-        let settings = dust_map::without_auto_dust(&s.develop_of(id).unwrap_or_default());
+        let settings = dust_map::analysis_settings(&s.develop_of(id).unwrap_or_default());
         let Some(job) = s.preview_job(id, dust_map::EDGE, dust_map::EDGE, false, &settings) else { continue };
         let frame = s.mask_frame(id, &settings);
         items.push((ph.captured.clone(), DustItem { id, job, user: settings.orientation, shot: shot_of_photo(&ph), frame }));
