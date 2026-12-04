@@ -359,6 +359,40 @@ pub const SHINE: [f32; 2] = [SHINE_MARGIN, SHINE_STRENGTH];
 /// Luminance weights and the logs' offset (see [`to_lab`]).
 pub const LAB_CONSTANTS: [f32; 4] = [KR, KG, KB, EPS];
 
+/// The box of output pixels `(x0, x1, y0, y1)` (a pixel wider on every side, cut to the `w × h` render) over which `b`,
+/// a box of the oriented photo (normalized: where stored segmentation grids live), shows in the render of `on`
+/// (a frame whose masks are on the photo, [`Frame::for_mask`]). A lens or a perspective correction bends the box's
+/// edges, so its edges are walked, not just its corners; a point the warp cannot place (far outside a strong one)
+/// makes the whole render the box. `None` when the box misses the render. Shared by Smooth Skin and the retouch of
+/// people's parts, which drew the same box from the corners of an unwarped one.
+pub(crate) fn photo_box_in_output(on: &Frame, b: [f64; 4], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    const STEPS: usize = 24;
+    let to_out = on.mask_to_out(w, h);
+    let (mut bx0, mut bx1, mut by0, mut by1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    let mut placed = true;
+    for i in 0..=STEPS {
+        let t = i as f64 / STEPS as f64;
+        let (x, y) = (b[0] + (b[2] - b[0]) * t, b[1] + (b[3] - b[1]) * t);
+        for p in [Point::new(x, b[1]), Point::new(x, b[3]), Point::new(b[0], y), Point::new(b[2], y)] {
+            match to_out(p).filter(|q| q.x.is_finite() && q.y.is_finite()) {
+                Some(q) => {
+                    (bx0, bx1) = (bx0.min(q.x), bx1.max(q.x));
+                    (by0, by1) = (by0.min(q.y), by1.max(q.y));
+                }
+                None => placed = false,
+            }
+        }
+    }
+    let clampx = |v: f64| lcc_develop::clamp_finite(v, 0.0, w as f64, 0.0) as usize;
+    let clampy = |v: f64| lcc_develop::clamp_finite(v, 0.0, h as f64, 0.0) as usize;
+    let (x0, x1, y0, y1) = if placed {
+        (clampx(bx0.floor() - 1.0), clampx(bx1.ceil() + 1.0), clampy(by0.floor() - 1.0), clampy(by1.ceil() + 1.0))
+    } else {
+        (0, w, 0, h)
+    };
+    (x1 > x0 && y1 > y0).then_some((x0, x1, y0, y1))
+}
+
 /// Work out Smooth Skin for an image of `w × h` (the output-resolution, scene-linear image `frame`
 /// draws), `ppl` output pixels per unit of the long edge: `None` when it changes nothing (off, no
 /// skin, a damaged stored analysis).
@@ -369,30 +403,19 @@ pub fn plan(w: usize, h: usize, s: &DevelopSettings, frame: &Frame, ppl: f64) ->
     if w < 2 || h < 2 || !(ppl.is_finite() && ppl > 0.0) {
         return None;
     }
-    // where the skin is, in output pixels
+    // where the skin is, in output pixels: the stored grid is on the photo before the warp (the oriented photo, no
+    // flips, no lens or perspective correction: `segment_key`), so its coordinates go through the frame's mask seam
+    let on = frame.for_mask(true);
     let b = grid.bounds_above(MIN_LOGIT)?;
-    let to_out = frame.norm_to_out(w, h);
-    let corners = [Point::new(b[0], b[1]), Point::new(b[2], b[1]), Point::new(b[0], b[3]), Point::new(b[2], b[3])].map(|c| to_out.apply(c));
-    let (bx0, bx1) = corners.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| (lo.min(c.x), hi.max(c.x)));
-    let (by0, by1) = corners.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| (lo.min(c.y), hi.max(c.y)));
-    let clampx = |v: f64| lcc_develop::clamp_finite(v, 0.0, w as f64, 0.0) as usize;
-    let clampy = |v: f64| lcc_develop::clamp_finite(v, 0.0, h as f64, 0.0) as usize;
-    let (sx0, sx1, sy0, sy1) = (clampx(bx0.floor() - 1.0), clampx(bx1.ceil() + 1.0), clampy(by0.floor() - 1.0), clampy(by1.ceil() + 1.0));
-    if sx1 <= sx0 || sy1 <= sy0 {
-        return None;
-    }
+    let (sx0, sx1, sy0, sy1) = photo_box_in_output(&on, b, w, h)?;
     // the skin's coverage over that box
-    let to_norm = frame.out_to_norm(w, h);
+    let to_photo = on.out_to_mask(w, h);
     let (mw, mh) = (sx1 - sx0, sy1 - sy0);
     let mut cover = Plane::new(mw, mh);
     let t = crate::profiling().then(std::time::Instant::now);
     par_rows(&mut cover.data, mw, |y, row| {
-        // (the map to normalized coordinates is affine: step along the row)
-        let p0 = to_norm.apply(Point::new(sx0 as f64 + 0.5, (sy0 + y) as f64 + 0.5));
-        let p1 = to_norm.apply(Point::new(sx0 as f64 + 1.5, (sy0 + y) as f64 + 0.5));
-        let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
         for (x, v) in row.iter_mut().enumerate() {
-            let n = Point::new(p0.x + dx * x as f64, p0.y + dy * x as f64);
+            let n = to_photo.apply(Point::new((sx0 + x) as f64 + 0.5, (sy0 + y) as f64 + 0.5));
             let l = grid.logit(n);
             *v = 1.0 / (1.0 + fast_exp2(-l * std::f32::consts::LOG2_E));
         }
@@ -400,13 +423,15 @@ pub fn plan(w: usize, h: usize, s: &DevelopSettings, frame: &Frame, ppl: f64) ->
     if let Some(t) = t {
         eprintln!("    skin coverage ({mw}×{mh}): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     }
+    // (a face centre the warp cannot place on the output is left out, as a face the models did not find)
+    let to_out = on.mask_to_out(w, h);
     let mut faces: Vec<FacePx> = a
         .faces
         .iter()
         .filter(|f| f.eyes.is_finite() && f.eyes > 0.0 && f.x.is_finite() && f.y.is_finite())
-        .map(|f| {
-            let c = to_out.apply(Point::new(f.x, f.y));
-            FacePx { x: c.x, y: c.y, d: (f.eyes.min(1.0) * ppl).max(1.0) }
+        .filter_map(|f| {
+            let c = to_out(Point::new(f.x, f.y)).filter(|c| c.x.is_finite() && c.y.is_finite())?;
+            Some(FacePx { x: c.x, y: c.y, d: (f.eyes.min(1.0) * ppl).max(1.0) })
         })
         .collect();
     if faces.is_empty() {

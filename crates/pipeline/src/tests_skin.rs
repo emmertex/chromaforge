@@ -360,3 +360,96 @@ fn reduce_shine_tones_down_hot_spots_and_leaves_the_rest() {
     smooth(&mut same, &settings(SkinSmoothing::default(), d / w as f64, |x, _| x < 0.75));
     assert_eq!(same.data, before.data);
 }
+
+/// A 400 × 300 dark source with a bright dot of radius 14 at the source pixel `at`, and where the render of `s` (the
+/// frame's own resampler, the whole photo) shows it: the frame, the output size and the dot's centre in output pixels.
+pub(crate) fn dot_in_render(s: &DevelopSettings, at: (f64, f64)) -> (Frame, usize, usize, lcc_geom::Point) {
+    let src = Rgb32f::from_fn(400, 300, |x, y| if (x as f64 + 0.5 - at.0).hypot(y as f64 + 0.5 - at.1) < 14.0 { [1.0; 3] } else { [0.1; 3] });
+    let frame = Frame::new(400, 300, s, false);
+    let (nw, nh) = frame.native_size();
+    let (w, h) = (nw.round() as usize, nh.round() as usize);
+    let out = frame.sample(&src, w, h);
+    let (mut n, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
+    for (i, p) in out.data.iter().enumerate() {
+        // (the blank canvas past a warp is a light grey, 0.55: only the dot is brighter than 0.8)
+        if p[0] > 0.8 {
+            n += 1.0;
+            sx += (i % w) as f64 + 0.5;
+            sy += (i / w) as f64 + 0.5;
+        }
+    }
+    assert!(n > 100.0, "the dot is in the render ({n} pixels)");
+    (frame, w, h, lcc_geom::Point::new(sx / n, sy / n))
+}
+
+/// The edits the stored-grid tests run under: a stored skin or part grid is on the photo before the warp, so every one of
+/// these moves where the photo's content is in the render, and the coverage has to move with it.
+pub(crate) fn warped_edits() -> [(&'static str, fn(&mut DevelopSettings)); 5] {
+    [
+        ("flip v", |s| s.crop.flip_v = true),
+        ("lens distortion", |s| s.optics.distortion = 100.0),
+        ("keystone and turn", |s| {
+            s.geometry.vertical = 45.0;
+            s.geometry.rotate = 6.0;
+        }),
+        ("flip h, quarter turn, distortion", |s| {
+            s.crop.flip_h = true;
+            s.orientation = Orientation::Rotate90;
+            s.optics.distortion = -60.0;
+        }),
+        ("quarter turn and keystone", |s| {
+            s.orientation = Orientation::Rotate270;
+            s.geometry.vertical = -40.0;
+        }),
+    ]
+}
+
+/// Smooth Skin's coverage and its faces follow the photo's content through the lens correction, the keystone, the
+/// turns and the flips: the grid the models made is on the photo before the warp (their input is the photo with the
+/// orientation only), so a skin found on a dot is still on the dot in the render. (They were read as coordinates of the
+/// corrected picture: displaced by the warp, by percent of the long edge.)
+#[test]
+fn the_skin_and_the_faces_follow_the_photo_through_the_warp() {
+    let at = (310.0, 70.0);
+    for (name, edit) in warped_edits() {
+        let mut s = DevelopSettings::default();
+        edit(&mut s);
+        let (frame, w, h, dot) = dot_in_render(&s, at);
+        // the dot on the oriented photo, where the stored grid and the face are
+        let p = frame.source_to_photo(lcc_geom::Point::new(at.0 / 400.0, at.1 / 300.0));
+        let (ow, oh) = (frame.ow, frame.oh);
+        let mut set = settings(SkinSmoothing { amount: 100.0, ..Default::default() }, 0.1, |x, y| ((x - p.x) * ow).hypot((y - p.y) * oh) < 20.0);
+        set.skin_analysis.as_mut().expect("the analysis").faces = vec![SkinFace { x: p.x, y: p.y, eyes: 0.1 }];
+        set.orientation = s.orientation;
+        set.optics = s.optics.clone();
+        set.geometry = s.geometry.clone();
+        set.crop = s.crop;
+        set.skin_analysis.as_mut().expect("the analysis").orientation = s.orientation;
+        let frame = Frame::new(400, 300, &set, false);
+        let ppl = frame.px_per_long(w);
+        let work = skin::plan(w, h, &set, &frame, ppl).expect("skin is found");
+        let (mut n, mut cx, mut cy) = (0.0f64, 0.0f64, 0.0f64);
+        for (i, c) in work.cover.data.iter().enumerate() {
+            let (x, y) = ((i % work.cover.width + work.origin.0) as f64 + 0.5, (i / work.cover.width + work.origin.1) as f64 + 0.5);
+            n += f64::from(*c);
+            cx += f64::from(*c) * x;
+            cy += f64::from(*c) * y;
+        }
+        let (cx, cy) = (cx / n, cy / n);
+        assert!(
+            (cx - dot.x).hypot(cy - dot.y) < 3.0,
+            "{name}: the coverage is centred at ({cx:.1}, {cy:.1}), the dot is at ({:.1}, {:.1})",
+            dot.x,
+            dot.y
+        );
+        let face = work.faces.first().expect("one face");
+        assert!(
+            (face.x - dot.x).hypot(face.y - dot.y) < 3.0,
+            "{name}: the face is at ({:.1}, {:.1}), the dot is at ({:.1}, {:.1})",
+            face.x,
+            face.y,
+            dot.x,
+            dot.y
+        );
+    }
+}
