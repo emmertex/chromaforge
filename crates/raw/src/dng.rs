@@ -1454,4 +1454,24 @@ mod tests {
             assert_eq!(reduced_pick(sq, &[(tag, Value::Short(vec![1]))], &[(500, 500)], 100), None, "tag {tag}");
         }
     }
+
+    /// A plain (non-DNG) CFA TIFF is taken as DNG-like only for integer samples of 1 to 16 bits with a stated white balance.
+    #[test]
+    fn a_plain_cfa_tiff_is_dng_like_only_for_integer_samples_with_a_white_balance() {
+        use lcc_tiff::Value;
+        let stored: Vec<u16> = (0..48).collect();
+        let neutral = (t::AS_SHOT_NEUTRAL, Value::Double(vec![0.5, 1.0, 0.7]));
+        let plain = |tags: &[(u16, Value)]| {
+            let bytes = cfa_dng(8, 6, &stored, tags);
+            is_plain_cfa_tiff(&Tiff::parse(&bytes).unwrap(), &bytes)
+        };
+        assert!(plain(&[neutral.clone()]), "integer, 16 bits, a neutral");
+        assert!(!plain(&[]), "no white balance");
+        assert!(!plain(&[neutral.clone(), (t::SAMPLE_FORMAT, Value::Short(vec![3])), (t::BITS_PER_SAMPLE, Value::Short(vec![32]))]), "float");
+        assert!(!plain(&[neutral.clone(), (t::SAMPLE_FORMAT, Value::Short(vec![3]))]), "half-precision float, 16 bits");
+        assert!(plain(&[neutral.clone(), (t::BITS_PER_SAMPLE, Value::Short(vec![1]))]), "1 bit");
+        assert!(!plain(&[neutral.clone(), (t::BITS_PER_SAMPLE, Value::Short(vec![17]))]), "17 bits");
+        assert!(!plain(&[neutral.clone(), (t::SAMPLES_PER_PIXEL, Value::Short(vec![3]))]), "three samples a pixel");
+        assert!(!plain(&[neutral, (t::COMPRESSION, Value::Short(vec![5]))]), "a compression nothing here reads");
+    }
 }
