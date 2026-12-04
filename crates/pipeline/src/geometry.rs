@@ -668,10 +668,10 @@ mod tests {
     fn a_crop_far_past_the_photo_keeps_the_native_size_near_the_source() {
         let mut s = DevelopSettings::default();
         s.crop.geometry = lcc_geom::CropGeometry { rect: lcc_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0), angle: 5.0 };
-        let (w, h) = crate::native_output_size(6000, 4000, &s);
+        let (w, h) = crate::native_output_size(6000, 4000, &s, None);
         assert!(w <= 12_000.0 && h <= 8_000.0, "{w} x {h}");
         // an untouched photo is its own size
-        assert_eq!(crate::native_output_size(6000, 4000, &DevelopSettings::default()), (6000.0, 4000.0));
+        assert_eq!(crate::native_output_size(6000, 4000, &DevelopSettings::default(), None), (6000.0, 4000.0));
     }
 
     #[test]

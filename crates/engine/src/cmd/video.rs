@@ -234,7 +234,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     // …and its crop, as the loupe and export show it
     let frame = if lcc_pipeline::grade::video_is_framed(&develop) {
         let framing = lcc_pipeline::grade::video_framing(&develop);
-        let (w, h) = lcc_pipeline::native_output_size(frame.width, frame.height, &framing);
+        let (w, h) = lcc_pipeline::native_output_size(frame.width, frame.height, &framing, None);
         let (w, h) = ((w.round() as usize).clamp(1, frame.width.max(frame.height)), (h.round() as usize).clamp(1, frame.width.max(frame.height)));
         lcc_pipeline::grade::frame_video(&frame, &framing, w, h)
     } else {

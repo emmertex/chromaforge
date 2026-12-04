@@ -470,15 +470,19 @@ pub(crate) struct Prepared {
     pub mask_cap: usize,
 }
 
-/// Output size for a source of `src_w × src_h` under `s`, fitting `max_w × max_h`.
-pub fn output_size(src_w: usize, src_h: usize, s: &DevelopSettings, req: &RenderRequest) -> (usize, usize) {
-    req.size(&geometry::Frame::new(src_w, src_h, s, req.apply_crop))
+/// Output size for a source of `src_w × src_h` under `s`, fitting `max_w × max_h`. `lens` is the
+/// source's embedded lens ([`SourceInfo::lens`]; `None` for a source without one): the render's
+/// frame shrinks the crop inside the corrected photo, so a size asked without the lens would be the
+/// unshrunk crop's and the render would not fill it.
+pub fn output_size(src_w: usize, src_h: usize, s: &DevelopSettings, lens: Option<&lcc_develop::EmbeddedLens>, req: &RenderRequest) -> (usize, usize) {
+    req.size(&geometry::Frame::with_lens(src_w, src_h, s, req.apply_crop, lens))
 }
 
 /// Size of the cropped output of a `src_w × src_h` source under `s` at the source's own resolution
-/// (what a full-size export produces).
-pub fn native_output_size(src_w: usize, src_h: usize, s: &DevelopSettings) -> (f64, f64) {
-    geometry::Frame::new(src_w, src_h, s, true).native_size()
+/// (what a full-size export produces); `lens` as for [`output_size`]. The one thing it cannot know
+/// without the pixels is the shrink an estimated lateral CA adds ([`frame_for`], Remove CA).
+pub fn native_output_size(src_w: usize, src_h: usize, s: &DevelopSettings, lens: Option<&lcc_develop::EmbeddedLens>) -> (f64, f64) {
+    geometry::Frame::with_lens(src_w, src_h, s, true, lens).native_size()
 }
 
 /// The geometric frame `render` uses for `src` (lens data, automatic CA estimate included).
@@ -1651,7 +1655,7 @@ fn plan_preserves_matching_box_size() {
 #[test]
 fn an_exact_box_past_the_pixel_ceiling_is_shrunk() {
     let s = DevelopSettings::default();
-    let (w, h) = output_size(3000, 2000, &s, &RenderRequest::exact(27_720, 18_480));
+    let (w, h) = output_size(3000, 2000, &s, None, &RenderRequest::exact(27_720, 18_480));
     assert!(w as f64 * h as f64 <= geometry::MAX_RENDER_PIXELS, "{w}x{h} is past the render pixel ceiling");
 }
 

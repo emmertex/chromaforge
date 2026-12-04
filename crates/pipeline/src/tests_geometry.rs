@@ -676,3 +676,43 @@ fn an_extended_crop_shows_blank_canvas_and_its_fill() {
     // on the photo the fill's weight is 0: the photo as it was
     assert_eq!(blank.image.data[50 * 250 + 200], filled.image.data[50 * 250 + 200]);
 }
+
+/// The size queries (`output_size`, `native_output_size`: what an export's width and height, its size limit
+/// and its memory check are worked out from) draw the frame the render draws, embedded lens included. Without the
+/// lens they gave the unshrunk crop's size, and the render, which shrinks the crop inside the corrected photo,
+/// did not fill the size the export asked for.
+#[test]
+fn the_size_queries_see_the_embedded_lens_the_render_uses() {
+    let (w, h) = (300usize, 200usize);
+    let src = Rgb32f::from_fn(w, h, |x, y| [0.05 + 0.002 * x as f32, 0.1 + 0.002 * y as f32, 0.3]);
+    let lens_with = |k: f64| EmbeddedLens {
+        warp: Some(EmbeddedWarp { planes: [[1.0, k, 0.0, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
+        ..Default::default()
+    };
+    let mut s = DevelopSettings::default();
+    s.optics.lens_profile = true;
+    let mut shrunk_cases = 0;
+    for k in [-0.08, 0.08] {
+        let info = SourceInfo { lens: Some(lens_with(k)), ..SourceInfo::default() };
+        let render_frame = crate::frame_for(&src, &info, &s, true);
+        let native = crate::native_output_size(w, h, &s, info.lens.as_ref());
+        assert_eq!(native, render_frame.native_size(), "k {k}: the size query is the render's frame");
+        let unlensed = crate::native_output_size(w, h, &s, None);
+        assert_eq!(unlensed, (w as f64, h as f64));
+        if native.0 < unlensed.0 - 1.0 {
+            shrunk_cases += 1;
+            // the crop is pulled in about its centre: same aspect, fewer source pixels
+            assert!(((native.0 / native.1) - (w as f64 / h as f64)).abs() < 0.01, "k {k}: {native:?}");
+            // a full-size export asks for the native size: the query and the render agree on it, and the render needs no
+            // enlargement of the corrected area to fill it
+            let exact = (native.0.round() as usize, native.1.round() as usize);
+            let req = RenderRequest { exact_size: true, ..RenderRequest::fit(exact.0, exact.1) };
+            assert_eq!(crate::output_size(w, h, &s, info.lens.as_ref(), &req), exact, "k {k}");
+            let full = render(&src, &info, &s, &req).image;
+            assert_eq!((full.width, full.height), exact, "k {k}");
+            let crop = render_frame.crop.rect_px(render_frame.ow, render_frame.oh);
+            assert!((crop.width() - exact.0 as f64).abs() < 1.0, "k {k}: the render's crop is {} px wide, the export {}", crop.width(), exact.0);
+        }
+    }
+    assert!(shrunk_cases >= 1, "one sign of the correction pulls the crop in");
+}
