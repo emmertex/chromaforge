@@ -81,10 +81,15 @@ pub(crate) fn selection(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) ->
     }
     let sel = Arc::new(sel);
     let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if c.len() >= CACHE_LEN {
-        c.remove(0);
+    // a result of a model that was replaced while it ran is the old model's: it is used for this render, never kept
+    // (an install writes the model before it empties this cache, so a model still installed here is emptied after us)
+    let current = MODEL.read().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|m| Arc::ptr_eq(m, &model));
+    if current {
+        if c.len() >= CACHE_LEN {
+            c.remove(0);
+        }
+        c.push((key, sel.clone()));
     }
-    c.push((key, sel.clone()));
     Some(sel)
 }
 
@@ -374,5 +379,37 @@ mod tests {
             assert!(Arc::ptr_eq(&first, &crate::auto_mask::for_source(&src, &info, &s)), "a flip analysed the photo again");
         }
         assert_eq!(m.runs(), 1, "a flip ran the model again");
+    }
+
+    /// A model replaced while it runs: its result is used for the render it was started for, but not kept as the new
+    /// model's answer for the photo (it would be shown for as long as the cache holds it).
+    #[test]
+    fn a_result_of_a_model_replaced_while_it_ran_is_not_kept() {
+        let m = Installed::new(|sky| Some(valid(sky)));
+        let (src, info, s) = (photo(80.0), SourceInfo::default(), DevelopSettings::default());
+        // the first run installs another model (a settings change in the middle of the run)
+        let replaced = Arc::new(AtomicUsize::new(0));
+        let counted = replaced.clone();
+        let newer: Arc<SceneModel> = Arc::new(move |rgb: &[u8], w: usize, h: usize| {
+            if (w, h) != INPUT {
+                return None;
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(valid(Plane { width: w, height: h, data: vec![f32::from(rgb[0]); w * h] }))
+        });
+        let swapper = newer.clone();
+        set_scene_model(Some(Arc::new(move |rgb: &[u8], w: usize, h: usize| {
+            if (w, h) != INPUT {
+                return None;
+            }
+            set_scene_model(Some(swapper.clone()));
+            Some(valid(Plane { width: w, height: h, data: vec![f32::from(rgb[0]); w * h] }))
+        })));
+        assert!(selection(&src, &info, &s).is_some(), "the run still answers its own render");
+        assert_eq!(replaced.load(Ordering::SeqCst), 0);
+        // the new model is asked, not handed the old one's answer
+        assert!(selection(&src, &info, &s).is_some());
+        assert_eq!(replaced.load(Ordering::SeqCst), 1, "the old model's result was kept for the new one");
+        assert_eq!(m.runs(), 0);
     }
 }
