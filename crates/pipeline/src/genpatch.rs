@@ -55,8 +55,8 @@ pub fn shown(spots: &[lcc_develop::Spot], store: Option<&GenStore>) -> Vec<Optio
     spots.iter().map(|sp| sp.shown_gen().and_then(|g| store?.0.patch(&g.id, g.variant))).collect()
 }
 
-/// A point of the transformed image (normalized, as spots are) in source pixels (EXIF-oriented),
-/// for a source of `src_w × src_h`.
+/// A point of the transformed image (normalized, as spots are) in source pixels (EXIF-oriented): through the frame's
+/// lens and perspective warp, then back through its orientation.
 pub fn transformed_to_source(frame: &Frame, p: Point) -> Point {
     let q = Point::new(p.x * frame.ow, p.y * frame.oh);
     let g = match &frame.warp {

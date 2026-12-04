@@ -319,7 +319,8 @@ fn box_pad(spot: &Spot) -> f32 {
 }
 
 /// Whether `spot` is rebuilt from its surroundings (content-aware synthesis) rather than copied from
-/// one source: Fill, Generate (until its patch is there) and a Remove spot without a source.
+/// one source: Fill, Generate and a Remove spot without a source. (A Generate spot is laid out as a fill, which is what
+/// [`apply`] would draw; the render skips one whose patch is not there, so it changes nothing until it is.)
 pub fn synthesises(spot: &Spot) -> bool {
     matches!(spot.mode, SpotMode::Fill | SpotMode::Generate) || (spot.mode == SpotMode::Remove && spot.source_offset.is_none())
 }
@@ -647,7 +648,8 @@ pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64) {
 }
 
 /// [`apply`], leaving out the spots marked in `skip` (generative spots whose patch was composited
-/// already, see [`crate::genpatch`]). A generative spot without a patch renders as a Fill.
+/// already, see [`crate::genpatch`]); the caller also marks a generative spot that has no patch (not generated yet, moved
+/// since, or its file missing): it changes nothing, with no content-aware stand-in.
 /// Content-aware fills never copy from other spots or from `avoid` (`[x0, y0, x1, y1]` boxes in
 /// output pixels: faces).
 pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, skip: &[bool], avoid: &[[f32; 4]]) {
@@ -766,7 +768,7 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
         }
         // Clone: Direct 1:1 copy of source patch, feathered and opacity-blended.
         // Heal: Texture transfer from source patch with tone/gradient separation matching target surroundings.
-        // Remove: Heal with an automatically chosen source matching target surroundings.
+        // Remove: with a source, Heal from it; without one (a brushed stroke) it is a Fill ([`synthesises`]).
         // Fill: Direct content-aware patch-match completion.
         let low = if heal {
             // Tone correction from the spot's *surroundings* only: normalized convolution of
@@ -1085,7 +1087,7 @@ mod tests {
         let target_val = img_remove.get(25, 50)[0];
         assert!(target_val < 0.5, "Remove healed blot with tone matching: {target_val}");
 
-        // Pixels outside radius + pad (pad is r = 5px, radius is 5px) are completely unchanged
+        // Pixels outside the box (radius 5 px plus 1.5 radii of tone ring: 12.5 px) are completely unchanged
         for y in 0..h {
             for x in 0..w {
                 let dx = (x as isize - 25).abs();

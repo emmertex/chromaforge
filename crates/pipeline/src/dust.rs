@@ -7,7 +7,7 @@
 //!    px, scaled with the image) finds round dips; the local maxima over the threshold are kept.
 //! 2. **Measured** on linear RGB: the mean in a disc (1.3 sigma) against the ring around it (2–3.5 sigma), per
 //!    colour: the dip (`1 − disc / ring`) and the ring's texture (its luminance spread over its mean).
-//! 3. **Kept** when the dip is between the sensitivity's minimum and 40 %, *neutral* (each colour's dip within a
+//! 3. **Kept** when the dip is between the sensitivity's minimum and 30 % ([`MAX_DIP`]), *neutral* (each colour's dip within a
 //!    quarter of the mean dip — a pebble, a shell, a mole or a shadow is coloured differently from what's around it,
 //!    a dust shadow is not), the ring *smooth* (texture under 40 % of the dip) and bright enough to see a shadow in.
 //! 4. **Alone and round:** another dip within 6 sigma (debris on sand, pebbles, footprints come in fields) or an
