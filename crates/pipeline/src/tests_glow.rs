@@ -314,6 +314,25 @@ fn gamma_sets_the_falloff_of_the_halo() {
     }
 }
 
+// Given a point source, H/V Ratio at 100 spreads the halo horizontally (the ratio of the widths is 4: the slider's
+// 0.25..4), at 0 vertically, at 50 evenly
+#[test]
+fn the_hv_ratio_stretches_the_halo_the_documented_way() {
+    let (w, h) = (1200, 1200);
+    let width = |ratio: f64| {
+        let halo = halo_of(w, h, 4, Glow { ratio, spread: 40.0, ..Glow::default() });
+        (halo_width(&halo, w, h, true), halo_width(&halo, w, h, false))
+    };
+    let (even_h, even_v) = width(50.0);
+    assert!((even_h / even_v - 1.0).abs() < 0.05, "an even halo: {even_h} wide, {even_v} high");
+    let (wide_h, wide_v) = width(100.0);
+    assert!((3.2..=4.8).contains(&(wide_h / wide_v)), "Ratio 100: {wide_h} wide, {wide_v} high (4 times)");
+    let (tall_h, tall_v) = width(0.0);
+    assert!((3.2..=4.8).contains(&(tall_v / tall_h)), "Ratio 0: {tall_h} wide, {tall_v} high (a quarter)");
+    // the geometric mean stays the even halo's: the ratio spreads one axis as much as it narrows the other
+    assert!(((wide_h * wide_v).sqrt() / (even_h * even_v).sqrt() - 1.0).abs() < 0.1);
+}
+
 // Given a small window (a thumbnail, a draft preview: under about 768 px on its long side) the H/V Ratio gives the
 // halo the same shape as in a large one: the proxy's cells keep their ratio instead of being cut to the window's pixels
 // on one axis (a 300 px window at Ratio 100 had a halo twice as wide as it was high, not four times)
