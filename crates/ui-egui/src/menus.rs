@@ -2833,7 +2833,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 if let Some(values) = p.get("faces").and_then(Value::as_array)
                     && !values.is_empty()
                 {
-                    *confirmed_faces = values.clone();
+                    confirmed_faces.clone_from(values);
                     *people = Vec::new();
                     *confirmed_count = values.len();
                     *scope = "confirmed".to_string();
