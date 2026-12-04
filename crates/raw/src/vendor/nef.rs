@@ -208,7 +208,8 @@ struct MeasuredBody {
 ///   4800 × 3200. Fitting renders of the full data to Lightroom's exports (feature matches, homography) puts
 ///   Lightroom's frame, the camera JPEG's size, at (18, 10) and (6, 6): within 0.5 px mean on DSC_1316, DSC_2763
 ///   and DSC_1486. Without it, renders are larger than Lightroom's and its crops land up to 6 px off (18 px in
-///   full frame).
+///   full frame). NOTICE records this black-box measurement
+///   (source app, method, sample set); only the offsets ship.
 /// * **NIKON D90** (550 compressed 12-bit NEFs from one body, 10 measured): the data is 4352 × 2868 and its last 42
 ///   columns (from 4310) are filler at a flat ~254 whatever the exposure, above the dark image samples (black 0), so
 ///   the masked-column test keeps them and they develop as a pink band on the right. The camera's 4288 × 2848 JPEG
@@ -788,6 +789,8 @@ fn packed(bytes: &[u8], info: &ImageInfo, rows: usize) -> Result<RawData> {
 /// follows from the luma equation with the BT.601 weights. The chroma is upsampled horizontally with linear
 /// interpolation, centred between the two pixels of a pair. Output is linear RGB scaled by 16 (to a 14-bit range),
 /// like Sony's downsized ARWs.
+///
+/// Provenance of the gains: NOTICE (ported from storytold/lightcraft#673; the regression's sample files are not recorded).
 const SMALL_RAW_WHITE: f32 = 1023.0;
 const SMALL_RAW_SCALE: f32 = 16.0;
 const SMALL_RAW_CHROMA_ZERO: f32 = 2048.0;
