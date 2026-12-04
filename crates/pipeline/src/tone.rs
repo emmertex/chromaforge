@@ -1226,4 +1226,43 @@ mod tests {
         // no slider, no shift
         assert_eq!(w_b_shift(0.5, 0.0, 0.0), 0.0);
     }
+
+    /// The largest `f32` below 1.
+    fn just_below_one() -> f32 {
+        f32::from_bits(1.0f32.to_bits() - 1)
+    }
+
+    #[test]
+    fn a_camera_curves_knots_stay_below_white_above_black_and_in_order() {
+        let ok = knots();
+        assert!(CameraTone::new(ok).is_some());
+        let with = |i: usize, p: [f32; 2]| {
+            let mut k = ok;
+            k[i] = p;
+            CameraTone::new(k)
+        };
+        let last = ok[31];
+        // a knot must stay below white: 1.0 itself is out (`rolloff_past` needs a positive gap), the float below it in
+        assert!(with(31, [last[0], 1.0]).is_none(), "the last knot at white");
+        assert!(with(31, [last[0], just_below_one()]).is_some(), "the last knot a float below white");
+        assert!(with(31, [last[0], 1.5]).is_none());
+        assert!(with(5, [ok[5][0], 1.0]).is_none(), "a knot at white in the middle (the ones after it are not above it)");
+        // x strictly increases, from above 0: a first knot at 0, or two at one x, is out
+        assert!(with(0, [0.0, 0.0]).is_none(), "a first knot at x = 0");
+        assert!(with(0, [f32::MIN_POSITIVE, 0.0]).is_some(), "a first knot just above 0");
+        assert!(with(0, [-0.001, 0.0]).is_none());
+        assert!(with(7, [ok[6][0], ok[7][1]]).is_none(), "a knot at the previous x");
+        assert!(with(7, [f32::from_bits(ok[6][0].to_bits() + 1), ok[7][1]]).is_some(), "a knot a float past the previous x");
+        // y never falls (flat is allowed), and starts at or above 0
+        assert!(with(7, [ok[7][0], ok[6][1] - 1e-6]).is_none(), "a knot below the previous y");
+        assert!(with(7, [ok[7][0], ok[6][1]]).is_some(), "a knot level with the previous y");
+        assert!(with(0, [ok[0][0], -1e-9]).is_none(), "a first knot below black");
+        assert!(with(0, [ok[0][0], 0.0]).is_some());
+        // non-finite in either coordinate, in any knot
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(with(10, [bad, ok[10][1]]).is_none(), "x {bad}");
+            assert!(with(10, [ok[10][0], bad]).is_none(), "y {bad}");
+            assert!(with(31, [ok[31][0], bad]).is_none(), "last y {bad}");
+        }
+    }
 }
