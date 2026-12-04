@@ -346,16 +346,7 @@ mod tests {
         let (w, h) = (96usize, 70usize);
         let full: Vec<u16> = (0..w * h).map(|i| 1000 + ((i / w) * 8 + (i % w) * 3) as u16).collect();
         for first_even in [true, false] {
-            let stacked = {
-                let mut v = Vec::new();
-                let order = if first_even { [0, 1] } else { [1, 0] };
-                for start in order {
-                    for y in (start..h).step_by(2) {
-                        v.extend_from_slice(&full[y * w..(y + 1) * w]);
-                    }
-                }
-                v
-            };
+            let stacked = super::super::nef::tests::two_fields(&full, w, h, first_even);
             assert!(fields_stacked(&stacked, w, h, &[2, 1, 1, 0], first_even));
             assert_eq!(deinterlace(&stacked, w, h, first_even).unwrap(), full);
         }
