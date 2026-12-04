@@ -992,3 +992,326 @@ fn the_spots_view_of_a_window_is_the_whole_renders_to_the_window_edge() {
     assert!(crate::visualize::reach(overlay, ppl) >= 3.0 * 0.006 * ppl * 0.9, "the view reads about three sigma around a pixel");
     assert_eq!(crate::visualize::reach(Overlay::None, ppl), 0.0);
 }
+
+// ---- Window-vs-whole parity of the geometry, the repair stages and the generated patches ----------
+//
+// Every case renders a window of the output and the whole output of one edit and compares them over every pixel of the
+// window (inset 0): the claim is "the window shows the whole render's pixels", to the resample's own rounding, whatever
+// warps, flips and repairs sit between the source and the output. The pre-existing tests above run the default
+// source and a crop; a warp (lens, perspective, Upright, CA, flat field), an extended crop, a flip beside a spot, red-eye,
+// dust spot or generated patch, and defringe had none.
+
+/// One edit of one source to compare: the source, what is known about it, the settings and the output size it fits.
+struct Case {
+    name: &'static str,
+    src: Rgb32f,
+    info: SourceInfo,
+    s: DevelopSettings,
+    out: (usize, usize),
+}
+
+/// The windows every case is cut at: one away from every edge, one at the frame's origin and one at its far corner.
+fn windows_of(out: (usize, usize)) -> [PixelWindow; 3] {
+    let (w, h) = out;
+    [
+        PixelWindow { x: w * 3 / 10, y: h * 28 / 100, w: w * 40 / 100, h: h * 45 / 100 },
+        PixelWindow { x: 0, y: 0, w: w / 3, h: h / 3 },
+        PixelWindow { x: w - w / 3, y: h - h / 3, w: w / 3, h: h / 3 },
+    ]
+}
+
+/// The worst difference and the mean difference between `case`'s windows and the same pixels of its whole render, and the
+/// number of pixels compared (to say the comparison saw something).
+fn window_against_whole(case: &Case) -> (u8, f64) {
+    let req = RenderRequest::fit(case.out.0, case.out.1);
+    let whole = render(&case.src, &case.info, &case.s, &req).image;
+    // (a crop or a turn of another shape than the frame fits the output box by one side)
+    let (fits_w, fits_h) = (whole.width + 1 >= case.out.0, whole.height + 1 >= case.out.1);
+    assert!(
+        whole.width <= case.out.0 && whole.height <= case.out.1 && (fits_w || fits_h),
+        "{}: {}x{} in {:?}",
+        case.name,
+        whole.width,
+        whole.height,
+        case.out
+    );
+    let shown = (whole.width, whole.height);
+    // (the edit is really there: the whole render is not the plain one)
+    let plain =
+        render(&case.src, &SourceInfo { generated: case.info.generated.clone(), ..Default::default() }, &DevelopSettings::default(), &req).image;
+    assert!(whole.data != plain.data, "{}: the edit changes the picture", case.name);
+    let (mut worst, mut sum) = (0u8, 0.0);
+    let wins = windows_of(shown);
+    for win in wins {
+        let part = render(&case.src, &case.info, &case.s, &RenderRequest { window: Some(win), ..req }).image;
+        assert_eq!((part.width, part.height), (win.w, win.h), "{}: the window's own size", case.name);
+        let (max, mean) = compare_inset(&whole, &part, win, 0);
+        worst = worst.max(max);
+        sum += mean;
+    }
+    (worst, sum / wins.len() as f64)
+}
+
+/// Every case is judged to `max_ok` levels at worst and `mean_ok` on average over its windows.
+fn assert_windows_match(cases: Vec<Case>, max_ok: u8, mean_ok: f64) {
+    for case in cases {
+        let (max, mean) = window_against_whole(&case);
+        eprintln!("PARITY {}: max {max}, mean {mean:.4}", case.name);
+        assert!(max <= max_ok && mean <= mean_ok, "{}: max {max} (≤ {max_ok}), mean {mean:.4} (≤ {mean_ok})", case.name);
+    }
+}
+
+fn demo_case(name: &'static str, edit: impl FnOnce(&mut DevelopSettings, &mut SourceInfo)) -> Case {
+    let (mut s, mut info) = (DevelopSettings::default(), SourceInfo::default());
+    edit(&mut s, &mut info);
+    Case { name, src: scene(), info, s, out: (W, H) }
+}
+
+/// A lens that bends the picture (barrel, a little off centre) and darkens its corners.
+fn embedded_lens() -> lcc_develop::EmbeddedLens {
+    lcc_develop::EmbeddedLens {
+        warp: Some(lcc_develop::EmbeddedWarp {
+            planes: [[1.0, 0.03, 0.0, 0.0, 0.001, 0.002]; 3],
+            center: lcc_geom::Point::new(0.48, 0.52),
+            radius: 0.6,
+        }),
+        vignette: Some(lcc_develop::EmbeddedVignette { k: [0.3, 0.1, 0.0, 0.0, 0.0], center: lcc_geom::Point::new(0.5, 0.5), radius: 0.6 }),
+        stages: Default::default(),
+    }
+}
+
+// Given a lens or perspective warp, a window is the whole render's pixels: manual distortion and vignetting, a lens profile
+// (the file's own correction), a manual keystone with a stored Upright transform, and lateral CA (manual, and estimated
+// from the photo)
+#[test]
+fn warped_windows_match_the_whole_render() {
+    let upright = lcc_geom::Homography([0.99, -0.03, 0.0, 0.03, 0.99, 0.0, 0.0002, 0.0001, 1.0]);
+    assert_windows_match(
+        vec![
+            demo_case("manual distortion", |s, _| s.optics.distortion = 40.0),
+            demo_case("manual vignetting", |s, _| s.optics.vignetting = -60.0),
+            demo_case("lens profile", |s, info| {
+                info.lens = Some(embedded_lens());
+                s.optics.lens_profile = true;
+            }),
+            demo_case("keystone and rotate", |s, _| {
+                s.geometry.vertical = 25.0;
+                s.geometry.rotate = 3.0;
+            }),
+            demo_case("stored Upright transform", |s, _| {
+                s.geometry.upright = lcc_develop::Upright::Full;
+                s.geometry.upright_transform = Some(upright);
+            }),
+            demo_case("manual CA", |s, _| {
+                s.optics.ca_red = 40.0;
+                s.optics.ca_blue = -40.0;
+            }),
+            demo_case("estimated CA", |s, _| s.optics.remove_ca = true),
+        ],
+        1,
+        0.02,
+    );
+}
+
+// Given a source larger than the output (the resample's area prefilter runs, `k > 1.25`) under a warp, a window is the
+// whole render's pixels
+#[test]
+fn a_window_of_a_downscaled_warped_render_matches_the_whole_render() {
+    let src = lcc_scenes::demo_library()[0].render(1920, 1280);
+    let mut s = DevelopSettings::default();
+    s.optics.distortion = 40.0;
+    s.crop.geometry.angle = 3.0;
+    assert_windows_match(vec![Case { name: "downscaled, distortion and straighten", src, info: SourceInfo::default(), s, out: (W, H) }], 1, 0.02);
+}
+
+// Given a flat-field map (a raw's light fall-off measured from a reference shot), a window is the whole render's: the gain
+// is read at source positions through the window's own frame
+#[test]
+fn a_flat_field_window_matches_the_whole_render() {
+    let (src, map, info) = crate::vignetting_calibration::tests::raw_scene();
+    let mut s = crate::vignetting_calibration::tests::settings(Some(map), 100.0);
+    s.optics.vignetting = -30.0;
+    s.crop.flip_h = true;
+    assert_windows_match(vec![Case { name: "flat field, flipped", src, info, s, out: (480, 320) }], 1, 0.02);
+}
+
+// Given a crop extended past the photo's edge, a window shows the same blank canvas and the same photo, and the same
+// coverage (what is the photo and what is not)
+#[test]
+fn an_extended_crop_window_matches_the_whole_render() {
+    let mut s = DevelopSettings::default();
+    s.crop.extend = true;
+    s.crop.geometry.rect = Rect { x0: -0.1, y0: -0.05, x1: 1.08, y1: 1.1 };
+    s.crop.geometry.angle = 2.0;
+    let case = Case { name: "extended crop", src: scene(), info: SourceInfo::default(), s, out: (W, H) };
+    let req = RenderRequest::fit(W, H);
+    let whole = render(&case.src, &case.info, &case.s, &req);
+    assert!(whole.coverage.is_some(), "the crop reaches past the photo");
+    for win in windows_of((whole.image.width, whole.image.height)) {
+        let part = render(&case.src, &case.info, &case.s, &RenderRequest { window: Some(win), ..req });
+        // (no coverage mask: the window is wholly the photo)
+        let covers = |c: &Option<std::sync::Arc<lcc_raster::Coverage>>, x: usize, y: usize| c.as_ref().is_none_or(|c| c.covers(x, y));
+        let mut differing = 0;
+        for y in 0..win.h {
+            for x in 0..win.w {
+                differing += usize::from(covers(&whole.coverage, win.x + x, win.y + y) != covers(&part.coverage, x, y));
+            }
+        }
+        assert!(differing <= win.w + win.h, "{win:?}: {differing} pixels are the photo in one render and not in the other");
+    }
+    assert_windows_match(vec![case], 1, 0.02);
+}
+
+// ---- Spots, red-eye and patches under flips and warps --------------------------------------------
+
+/// The photo's flips and warps the repair stages are tested under: none, each flip, both, and a warp alone and with a flip.
+fn framings() -> Vec<(&'static str, fn(&mut DevelopSettings))> {
+    vec![
+        ("no flip", |_| {}),
+        ("flip h", |s| s.crop.flip_h = true),
+        ("flip v", |s| s.crop.flip_v = true),
+        ("flip h and v", |s| {
+            s.crop.flip_h = true;
+            s.crop.flip_v = true;
+        }),
+        ("distortion", |s| s.optics.distortion = 40.0),
+        ("flip h and distortion", |s| {
+            s.crop.flip_h = true;
+            s.optics.distortion = -40.0;
+        }),
+        ("flip v, turned and keystone", |s| {
+            s.crop.flip_v = true;
+            s.orientation = Orientation::Rotate90;
+            s.geometry.vertical = 20.0;
+        }),
+    ]
+}
+
+/// A grey photo with a field of red discs (6 px across 24 px cells): an ellipse laid anywhere on it holds a red pupil.
+fn red_pupils() -> Rgb32f {
+    Rgb32f::from_fn(480, 320, |x, y| {
+        let (dx, dy) = ((x % 24) as f32 - 11.5, (y % 24) as f32 - 11.5);
+        if dx.hypot(dy) < 6.0 { [0.6, 0.08, 0.06] } else { [0.2, 0.19, 0.18] }
+    })
+}
+
+fn with_framing(name: &'static str, framing: fn(&mut DevelopSettings), edit: impl FnOnce(&mut DevelopSettings)) -> Case {
+    let mut s = DevelopSettings::default();
+    framing(&mut s);
+    edit(&mut s);
+    Case { name, src: scene(), info: SourceInfo::default(), s, out: (W, H) }
+}
+
+// Given a Clone, a Heal, an Even Out (dust) spot or red eye (each stored at a place on the photo) under a flip or a warp, a
+// window is the whole render's pixels, the spot's box and the pupil included (the stored coordinates go through the same
+// output -> warp -> flip -> source chain in both)
+#[test]
+fn spots_and_red_eye_under_flips_and_warps_match_the_whole_render() {
+    use lcc_develop::SpotMode;
+    let mut cases = Vec::new();
+    for (name, framing) in framings() {
+        for (what, mode, at) in
+            [("clone", SpotMode::Clone, (0.32, 0.45)), ("heal", SpotMode::Heal, (0.62, 0.4)), ("dust", SpotMode::Flat, (0.5, 0.62))]
+        {
+            let label: &'static str = Box::leak(format!("{what} under {name}").into_boxed_str());
+            cases.push(with_framing(label, framing, |s| {
+                let mut sp = clone_spot(at);
+                sp.mode = mode;
+                sp.size = 0.03;
+                sp.source_offset = (mode != SpotMode::Flat).then(|| lcc_geom::Point::new(0.12, -0.06));
+                s.spots.push(sp);
+            }));
+        }
+        let label: &'static str = Box::leak(format!("red eye under {name}").into_boxed_str());
+        let mut case = with_framing(label, framing, |s| {
+            s.red_eye.push(lcc_develop::RedEye { center: lcc_geom::Point::new(0.45, 0.42), rx: 0.04, ry: 0.03, ..Default::default() });
+            s.red_eye.push(lcc_develop::RedEye { center: lcc_geom::Point::new(0.7, 0.6), rx: 0.04, ry: 0.03, pet: true, ..Default::default() });
+        });
+        case.src = red_pupils();
+        cases.push(case);
+    }
+    assert_windows_match(cases, 1, 0.02);
+}
+
+// ---- Generated patches and the fill of an extended crop ------------------------------------------
+
+/// The patch files of a test photo: variation 0 of each id.
+struct Patches(Vec<(&'static str, std::sync::Arc<lcc_genfill::PatchLayer>)>);
+
+impl crate::genpatch::PatchSource for Patches {
+    fn patch(&self, id: &str, _: u32) -> Option<std::sync::Arc<lcc_genfill::PatchLayer>> {
+        self.0.iter().find(|(i, _)| *i == id).map(|(_, l)| l.clone())
+    }
+}
+
+/// A patch of a flat colour with a round alpha, `side` source pixels square, centred at normalized (`cx`, `cy`) of the
+/// 480 x 320 source.
+fn round_patch(cx: f64, cy: f64, side: usize, colour: [f32; 3]) -> std::sync::Arc<lcc_genfill::PatchLayer> {
+    let (hw, hh) = (side as f64 / 2.0 / 480.0, side as f64 / 2.0 / 320.0);
+    let info = lcc_genfill::PatchInfo { rect: [cx - hw, cy - hh, cx + hw, cy + hh], source_w: 480, source_h: 320, ..Default::default() };
+    let r = side as f32 / 2.0;
+    let rgb = Rgb32f::from_fn(side, side, |_, _| colour);
+    let alpha = lcc_raster::Plane::from_fn(side, side, |x, y| if (x as f32 + 0.5 - r).hypot(y as f32 + 0.5 - r) < r * 0.8 { 1.0 } else { 0.0 });
+    std::sync::Arc::new(lcc_genfill::PatchLayer::new(info, rgb, alpha).expect("a patch"))
+}
+
+/// A Generate spot showing patch `id`, at normalized (`cx`, `cy`).
+fn generate_spot(id: &str, cx: f64, cy: f64) -> lcc_develop::Spot {
+    let mut spot =
+        lcc_develop::Spot { mode: lcc_develop::SpotMode::Generate, points: vec![lcc_geom::Point::new(cx, cy)], size: 0.04, ..Default::default() };
+    spot.generated = Some(lcc_develop::GenFill { id: id.into(), variants: 1, stroke: spot.stroke_key(), scale: 1.0, ..Default::default() });
+    spot
+}
+
+// Given generated patches (one across the window's left edge, one inside it, one in the far corner), under flips and
+// warps, a window is the whole render's pixels: the patch is placed through the frame's own mapping and held whole
+#[test]
+fn generated_patches_under_flips_and_warps_match_the_whole_render() {
+    let store = crate::genpatch::GenStore(std::sync::Arc::new(Patches(vec![
+        ("00000000000000aa", round_patch(0.3, 0.45, 80, [0.55, 0.2, 0.2])),
+        ("00000000000000bb", round_patch(0.5, 0.55, 60, [0.2, 0.45, 0.25])),
+        ("00000000000000cc", round_patch(0.85, 0.8, 50, [0.2, 0.25, 0.5])),
+    ])));
+    let mut cases = Vec::new();
+    for (name, framing) in framings() {
+        let label: &'static str = Box::leak(format!("generated patches under {name}").into_boxed_str());
+        let mut case = with_framing(label, framing, |s| {
+            s.spots.push(generate_spot("00000000000000aa", 0.3, 0.45));
+            s.spots.push(generate_spot("00000000000000bb", 0.5, 0.55));
+            s.spots.push(generate_spot("00000000000000cc", 0.85, 0.8));
+        });
+        case.info.generated = Some(store.clone());
+        cases.push(case);
+    }
+    // (the patch's grain is fitted from the pixels around it: a window holds the patch whole, so the fit is the whole render's)
+    assert_windows_match(cases, 1, 0.02);
+}
+
+// Given a crop extended past the photo and filled with a patch, under a flip and a warp, a window is the whole render's
+#[test]
+fn the_fill_of_an_extended_crop_matches_the_whole_render_in_a_window() {
+    let id = "00000000000000ee";
+    // the patch covers the photo and a margin of it on every side
+    let info = lcc_genfill::PatchInfo { rect: [-0.2, -0.2, 1.2, 1.2], source_w: 480, source_h: 320, ..Default::default() };
+    let (pw, ph) = (140, 96);
+    let rgb = Rgb32f::from_fn(pw, ph, |x, y| [0.25 + 0.2 * x as f32 / pw as f32, 0.3, 0.2 + 0.2 * y as f32 / ph as f32]);
+    let alpha = lcc_raster::Plane::from_fn(pw, ph, |_, _| 1.0);
+    let layer = std::sync::Arc::new(lcc_genfill::PatchLayer::new(info, rgb, alpha).expect("a patch"));
+    let store = crate::genpatch::GenStore(std::sync::Arc::new(Patches(vec![("00000000000000ee", layer)])));
+    let mut cases = Vec::new();
+    for (name, framing) in framings().into_iter().take(6) {
+        let label: &'static str = Box::leak(format!("extended crop with its fill under {name}").into_boxed_str());
+        let mut case = with_framing(label, framing, |s| {
+            s.crop.extend = true;
+            s.crop.geometry.rect = Rect { x0: -0.12, y0: -0.1, x1: 1.1, y1: 1.12 };
+            s.edge_fill = Some(lcc_develop::EdgeFill {
+                kind: lcc_develop::EdgeFillKind::Generative,
+                fill: lcc_develop::GenFill { id: id.into(), variants: 1, scale: 1.0, ..Default::default() },
+                rect: [-0.2, -0.2, 1.2, 1.2],
+            });
+        });
+        case.info.generated = Some(store.clone());
+        cases.push(case);
+    }
+    assert_windows_match(cases, 1, 0.02);
+}
