@@ -244,7 +244,7 @@ pub(crate) fn expand_preset_paths_with_seen(paths: &[String], seen: &mut std::co
 }
 
 /// What the walk of one folder named in an import left out, kept by [`expand_preset_paths_reporting`]
-/// (only a folder with something to say gets one).
+/// (only a folder with something to say gets one; files that are not presets are not a failure and are not counted).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FolderWalk {
     /// The folder as it was named.
@@ -253,12 +253,10 @@ pub(crate) struct FolderWalk {
     pub truncated: bool,
     /// Folders inside it whose contents couldn't be listed (permissions, gone offline).
     pub unreadable: usize,
-    /// Files in it that are not preset files, left out.
-    pub skipped: usize,
 }
 
 /// The files [`expand_preset_paths_with_seen`] gives, and for each folder whether its walk was cut
-/// or skipped anything. `limits` bounds each folder's walk.
+/// or could not list a folder inside it. `limits` bounds each folder's walk.
 #[derive(Debug, Default)]
 pub(crate) struct Expanded {
     pub files: Vec<String>,
@@ -293,8 +291,8 @@ pub(crate) fn expand_preset_paths_reporting(
         let path = Path::new(p);
         if path.is_dir() {
             let w = crate::walk::files_in_with_seen(path, None, limits, preset_file, None, seen);
-            if w.truncated || w.unreadable > 0 || w.skipped > 0 {
-                folders.push(FolderWalk { folder: p.clone(), truncated: w.truncated, unreadable: w.unreadable, skipped: w.skipped });
+            if w.truncated || w.unreadable > 0 {
+                folders.push(FolderWalk { folder: p.clone(), truncated: w.truncated, unreadable: w.unreadable });
             }
             out.extend(w.files.into_iter().map(|f| f.to_string_lossy().to_string()));
         } else {

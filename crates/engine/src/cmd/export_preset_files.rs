@@ -975,10 +975,8 @@ fn walk_rows(folders: &[FolderWalk], limits: crate::walk::Limits) -> Vec<Value> 
             ]));
         }
         if f.unreadable > 0 {
-            rows.push(json!([
-                f.folder,
-                format!("{} folders inside could not be listed (no permission, or gone offline): their export presets were not read", f.unreadable)
-            ]));
+            let which = if f.unreadable == 1 { "1 folder inside".to_string() } else { format!("{} folders inside", f.unreadable) };
+            rows.push(json!([f.folder, format!("{which} could not be listed (no permission, or gone offline): their export presets were not read")]));
         }
     }
     rows
@@ -1064,7 +1062,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Export Presets",
             [],
             None,
-            "{paths: [file or folder], dryRun?: true|false (default false; any other value is refused, nothing read or written)}: .lcexport, Lightroom Classic export presets (.lrtemplate) and .zip bundles of these: format, quality, file-size limit, colour space, bit depth, sizing, sharpening, metadata, file naming, destination folder and subfolder; a name in use by a different preset (or a built-in) becomes `name (2)`, an identical preset is skipped; preset.import (Import Profiles & Presets…) routes these files here too → {imported: [{name, file, unmapped: [settings not carried over], params?, skipped?}], failed: [[file, reason]]} (a folder whose walk was cut at its limit, had folders that could not be listed or held files that are not presets gets a failed row for each, naming the folder)",
+            "{paths: [file or folder], dryRun?: true|false (default false; any other value is refused, nothing read or written)}: .lcexport, Lightroom Classic export presets (.lrtemplate) and .zip bundles of these: format, quality, file-size limit, colour space, bit depth, sizing, sharpening, metadata, file naming, destination folder and subfolder; a name in use by a different preset (or a built-in) becomes `name (2)`, an identical preset is skipped; preset.import (Import Profiles & Presets…) routes these files here too → {imported: [{name, file, unmapped: [settings not carried over], params?, skipped?}], failed: [[file, reason]]} (a folder whose walk was cut at its limit, or had folders inside that could not be listed, gets a failed row for each, naming the folder; files in it that are not presets are skipped without a row)",
             always,
             import
         ),

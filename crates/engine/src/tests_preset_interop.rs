@@ -1248,6 +1248,6 @@ fn an_export_preset_import_reports_a_folder_it_could_not_list() {
     let r = r.unwrap();
     assert_eq!(r["imported"].as_array().map(Vec::len), Some(2), "{r}");
     let failed = r["failed"].to_string();
-    assert!(failed.contains("1 folders inside could not be listed") && failed.contains("presets"), "{failed}");
+    assert!(failed.contains("1 folder inside could not be listed") && failed.contains("presets"), "{failed}");
     let _ = std::fs::remove_dir_all(&dir);
 }
