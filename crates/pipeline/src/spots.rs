@@ -518,10 +518,11 @@ fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bo
     let flat: Vec<f32> = tgt.iter().flatten().map(|v| v.max(0.0).sqrt()).collect();
     let guide = lcc_inpaint::Guide { exclude: exclude.iter().any(|e| *e).then_some(exclude.as_slice()) };
     let params = lcc_inpaint::CompleteParams { seed, ..Default::default() };
+    // (`None`, with nothing to cancel it, means the exclusions leave no whole patch to copy from: the membrane then,
+    // never an unguided completion, which would copy from the faces and the other spots they are there to keep out)
     let out = lcc_inpaint::complete_guided(bw, bh, 3, &flat, &hole, &guide, &params, &|| false)
         .ok()
         .flatten()
-        .or_else(|| lcc_inpaint::complete(bw, bh, 3, &flat, &hole, &params))
         .unwrap_or_else(|| lcc_inpaint::membrane_fill(bw, bh, 3, &flat, &hole));
     let (pixels, _) = out.as_chunks::<3>();
     for (d, v) in src.iter_mut().zip(pixels) {
@@ -1464,5 +1465,26 @@ mod tests {
         assert_eq!(surround_sigma(10.0), 6.0);
         assert_eq!(own_sigma(2.0), 1.0);
         assert_eq!(own_sigma(40.0), 6.0);
+    }
+
+    /// When the faces and other spots to keep out leave no whole patch to copy from, a fill is the membrane of its
+    /// surroundings (smooth), not a completion that copies the stripes from the very area it must not copy from.
+    #[test]
+    fn a_fill_with_nothing_allowed_to_copy_from_does_not_copy() {
+        let (w, h) = (80, 60);
+        let make = || Rgb32f::from_fn(w, h, |x, _| if (x / 4) % 2 == 0 { [0.2; 3] } else { [0.7; 3] });
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let spot = Spot { mode: SpotMode::Fill, points: vec![Point::new(0.5, 0.5)], size: 0.1, feather: 0.0, ..Default::default() };
+        let row = |img: &Rgb32f| (34..46).map(|x| img.get(x, 30)[0]).collect::<Vec<f32>>();
+        let spread = |v: &[f32]| v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min);
+        // nothing excluded: the stripes run on through the hole
+        let mut open = make();
+        apply(&mut open, std::slice::from_ref(&spot), &frame, frame.px_per_long(w));
+        assert!(spread(&row(&open)) > 0.3, "{:?}", row(&open));
+        // the whole frame is a face to keep out: no patch to copy, so the membrane, which has no stripes in it
+        let mut avoided = make();
+        apply_skipping(&mut avoided, std::slice::from_ref(&spot), &frame, frame.px_per_long(w), &[], &[[0.0, 0.0, w as f32, h as f32]]);
+        assert!(spread(&row(&avoided)) < 0.25, "{:?}", row(&avoided));
+        assert!(avoided.data.iter().flatten().all(|v| v.is_finite()));
     }
 }
