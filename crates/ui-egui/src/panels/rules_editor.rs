@@ -82,10 +82,14 @@ fn number_value(ui: &mut egui::Ui, v: &mut Value, field: &str) {
         "aperture" => (0.0, 64.0, 0.05),
         "exposureBias" => (-20.0, 20.0, 0.05),
         "keywordCount" | "personCount" => (0.0, 1000.0, 0.05),
-        "longEdge" | "shortEdge" => (0.0, 100_000.0, 10.0),
+        "longEdge" | "shortEdge" | "longEdgeUncropped" | "shortEdgeUncropped" => (0.0, 100_000.0, 10.0),
+        "bitsPerChannel" => (0.0, 64.0, 1.0),
         _ => (0.0, 100_000.0, 0.5),
     };
-    let whole = matches!(field, "rating" | "iso" | "keywordCount" | "personCount" | "longEdge" | "shortEdge");
+    let whole = matches!(
+        field,
+        "rating" | "iso" | "keywordCount" | "personCount" | "longEdge" | "shortEdge" | "longEdgeUncropped" | "shortEdgeUncropped" | "bitsPerChannel"
+    );
     // the range limits dragging; a stored value outside it (a rating of 9 from an agent) is shown
     // as it is, marked by the check, not quietly clamped to something that matches
     let dv = egui::DragValue::new(&mut n).range(lo..=hi).clamp_existing_to_range(false).speed(speed);

@@ -375,8 +375,8 @@ pub fn plan(w: usize, h: usize, s: &DevelopSettings, frame: &Frame, ppl: f64) ->
     let corners = [Point::new(b[0], b[1]), Point::new(b[2], b[1]), Point::new(b[0], b[3]), Point::new(b[2], b[3])].map(|c| to_out.apply(c));
     let (bx0, bx1) = corners.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| (lo.min(c.x), hi.max(c.x)));
     let (by0, by1) = corners.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| (lo.min(c.y), hi.max(c.y)));
-    let clampx = |v: f64| if v.is_finite() { v.clamp(0.0, w as f64) as usize } else { 0 };
-    let clampy = |v: f64| if v.is_finite() { v.clamp(0.0, h as f64) as usize } else { 0 };
+    let clampx = |v: f64| lcc_develop::clamp_finite(v, 0.0, w as f64, 0.0) as usize;
+    let clampy = |v: f64| lcc_develop::clamp_finite(v, 0.0, h as f64, 0.0) as usize;
     let (sx0, sx1, sy0, sy1) = (clampx(bx0.floor() - 1.0), clampx(bx1.ceil() + 1.0), clampy(by0.floor() - 1.0), clampy(by1.ceil() + 1.0));
     if sx1 <= sx0 || sy1 <= sy0 {
         return None;

@@ -1,0 +1,3 @@
+## Fixes
+
+- **Damaged Canon CRW and lossless-JPEG raws are refused or read correctly instead of decoding wrongly:** a CRW picture of more than eight rows whose width is not a multiple of 8 stopped decoding part-way and returned a picture with the rest wrong; and a lossless JPEG whose Huffman table held a symbol above 16 (not a valid difference category) produced wrong samples. These two are now errors. A second frame header in one lossless-JPEG stream used to add its components to the first one's (up to 255); it now replaces the first, as a decoder reading the stream in order would see it, and the stream decodes.

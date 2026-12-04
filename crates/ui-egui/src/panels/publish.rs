@@ -508,6 +508,17 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
             if f > 0 {
                 let first = r.field("failed")[0].field("error").as_str().unwrap_or_default();
                 msg.push_str(&format!(" · {} {f}: {first}", crate::i18n::tr("failed")));
+            }
+            // the service's last step failed (`publish.end`), or a record couldn't be saved
+            let warning = r.field("warnings")[0].as_str().filter(|w| !w.is_empty());
+            if let Some(w) = warning {
+                msg.push_str(&format!(" · {w}"));
+            }
+            if let Some(url) = r.field("url").as_str().filter(|u| !u.is_empty()) {
+                msg.push('\n');
+                msg.push_str(&crate::i18n::tr_format!("The collection is at {url}", url = url));
+            }
+            if f > 0 || warning.is_some() {
                 app.toast_error(ctx, msg);
             } else {
                 app.toast(ctx, msg);
@@ -515,7 +526,16 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
         }
         Err(e) => app.toast_error(ctx, e.to_string()),
     };
-    if let Err(e) = crate::tasks::spawn(app, TASK, None, work, done) {
+    if let Err(e) = crate::tasks::spawn(
+        app,
+        TASK,
+        crate::tasks::Row::Show(
+            "publish",
+            lcc_engine::activity::Cancel::MustFinish("uploads and removes on the service; the links are recorded when it ends"),
+        ),
+        work,
+        done,
+    ) {
         app.toast_error(ctx, e);
     }
 }

@@ -17,10 +17,15 @@ pub struct Lut3d {
 }
 
 impl Lut3d {
-    /// Parse a `.cube` file.
+    /// Parse a `.cube` file (a leading UTF-8 byte-order mark is skipped, as the other readers do). A header keyword that
+    /// changes what the table means is not skipped: a repeated `LUT_3D_SIZE`, `DOMAIN_MIN` or `DOMAIN_MAX`, and the
+    /// range keywords ([`RANGE_KEYWORDS`]), make it an error naming the keyword; `TITLE` and the other keywords
+    /// change nothing about the colours and are ignored.
     pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
+        let text = text.trim_start_matches('\u{feff}');
         let (mut size, mut title) = (0usize, None);
         let (mut min, mut max) = ([0.0f32; 3], [1.0f32; 3]);
+        let (mut has_domain_min, mut has_domain_max) = (false, false);
         let mut data = Vec::new();
         let three = |rest: &str| -> Option<[f32; 3]> {
             // a token that is not a number rejects the line (it must not be skipped over)
@@ -32,9 +37,17 @@ impl Lut3d {
             if l.is_empty() || l.starts_with('#') {
                 continue;
             }
+            if let Some(kw) = RANGE_KEYWORDS.iter().find(|k| l.split_whitespace().next() == Some(**k)) {
+                return Err(format!(
+                    "{kw} is not supported: it changes how the table's input or output range is read, and this reader applies a .cube to the full 0..1 range (a table with DOMAIN_MIN / DOMAIN_MAX is read as written)"
+                ));
+            }
             if let Some(r) = l.strip_prefix("TITLE") {
                 title = Some(r.trim().trim_matches('"').to_string());
             } else if let Some(r) = l.strip_prefix("LUT_3D_SIZE") {
+                if size != 0 {
+                    return Err("LUT_3D_SIZE is given twice".into());
+                }
                 size = r.trim().parse().map_err(|_| format!("bad LUT_3D_SIZE `{}`", r.trim()))?;
                 if !(2..=256).contains(&size) {
                     return Err(format!("LUT_3D_SIZE {size} out of range"));
@@ -42,17 +55,30 @@ impl Lut3d {
             } else if l.starts_with("LUT_1D_SIZE") {
                 return Err("1D LUTs are not supported (only 3D .cube files)".into());
             } else if let Some(r) = l.strip_prefix("DOMAIN_MIN") {
+                if std::mem::replace(&mut has_domain_min, true) {
+                    return Err("DOMAIN_MIN is given twice".into());
+                }
                 min = three(r).ok_or("bad DOMAIN_MIN")?;
             } else if let Some(r) = l.strip_prefix("DOMAIN_MAX") {
+                if std::mem::replace(&mut has_domain_max, true) {
+                    return Err("DOMAIN_MAX is given twice".into());
+                }
                 max = three(r).ok_or("bad DOMAIN_MAX")?;
             } else if l.starts_with(|c: char| c.is_ascii_alphabetic()) {
-                // other keywords (LUT_IN_VIDEO_RANGE…) are ignored
+                // the other keywords change nothing about the colours (the range ones were refused above)
             } else {
                 data.push(three(l).ok_or_else(|| format!("bad line `{l}`"))?);
             }
         }
         if size == 0 {
             return Err("not a 3D .cube LUT (no LUT_3D_SIZE)".into());
+        }
+        // an input domain with no width (or backwards, or narrower than `apply` can resolve: it clamps the span to
+        // `MIN_DOMAIN_SPAN`) would turn the LUT into a step function; a span too wide for a float is no domain either
+        if min.iter().zip(&max).any(|(lo, hi)| !((hi - lo) >= MIN_DOMAIN_SPAN && (hi - lo).is_finite())) {
+            return Err(format!(
+                "DOMAIN_MAX {max:?} must be above DOMAIN_MIN {min:?} in every channel, by at least {MIN_DOMAIN_SPAN} and not beyond a float"
+            ));
         }
         if data.len() != size * size * size {
             return Err(format!("expected {} entries, found {}", size * size * size, data.len()));
@@ -87,7 +113,7 @@ impl Lut3d {
         let mut idx = [0usize; 3];
         let mut frac = [0.0f32; 3];
         for k in 0..3 {
-            let span = (self.domain_max[k] - self.domain_min[k]).max(1e-6);
+            let span = (self.domain_max[k] - self.domain_min[k]).max(MIN_DOMAIN_SPAN);
             let x = (((c[k] - self.domain_min[k]) / span).clamp(0.0, 1.0)) * s;
             let i = (x.floor() as usize).min(n - 2);
             idx[k] = i;
@@ -103,6 +129,15 @@ impl Lut3d {
         lerp(lerp(c00, c10, frac[1]), lerp(c01, c11, frac[1]), frac[2])
     }
 }
+
+/// The header keywords that change how a table's input or output range is read (Resolve's and Adobe's `LUT_3D_INPUT_RANGE`,
+/// the video-range flags): a file carrying one would be applied as full range here, so it is refused rather than loaded with
+/// wrong colours.
+pub const RANGE_KEYWORDS: [&str; 3] = ["LUT_3D_INPUT_RANGE", "LUT_IN_VIDEO_RANGE", "LUT_OUT_VIDEO_RANGE"];
+
+/// The narrowest input domain a LUT has (per channel): `apply` clamps the span to it, so a narrower one is refused when
+/// the file is read. The GPU kernel's `lut_apply` clamps to the same number (`LUT_MIN_SPAN`, injected from here).
+pub const MIN_DOMAIN_SPAN: f32 = 1e-6;
 
 fn registry() -> &'static RwLock<HashMap<String, Arc<Lut3d>>> {
     static R: OnceLock<RwLock<HashMap<String, Arc<Lut3d>>>> = OnceLock::new();
@@ -140,6 +175,35 @@ pub fn is_lut_profile(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A domain narrower than the floor (only a table built in code has one: a file's is refused) is resolved at the
+    /// floor, not at its own width and not at some other number: half the floor's width above the minimum is halfway up
+    /// the table. (`apply` used a literal of its own; the kernel's `LUT_MIN_SPAN` is this constant.)
+    #[test]
+    fn a_domain_narrower_than_the_floor_is_resolved_at_the_floor() {
+        // a 2-point ramp, black to white, over a domain of half the floor's width
+        let ramp = |lo: f32, width: f32| Lut3d {
+            size: 2,
+            data: (0..8).map(|i| [(i & 1) as f32; 3]).collect(),
+            domain_min: [lo; 3],
+            domain_max: [lo + width; 3],
+            title: None,
+        };
+        let narrow = ramp(0.0, MIN_DOMAIN_SPAN / 2.0);
+        let mid = narrow.apply([MIN_DOMAIN_SPAN / 2.0; 3]);
+        assert!((mid[0] - 0.5).abs() < 1e-3, "half the floor in is halfway up a table resolved at the floor: {mid:?}");
+        assert!((narrow.apply([MIN_DOMAIN_SPAN / 4.0; 3])[0] - 0.25).abs() < 1e-3);
+        assert_eq!(narrow.apply([MIN_DOMAIN_SPAN * 2.0; 3]), [1.0; 3], "past the floor: the top");
+        // a domain at exactly the floor (the narrowest a file may have) and one just above it are not clamped further
+        let at = ramp(0.0, MIN_DOMAIN_SPAN);
+        assert!((at.apply([MIN_DOMAIN_SPAN / 2.0; 3])[0] - 0.5).abs() < 1e-3, "at the floor");
+        let above = ramp(0.0, MIN_DOMAIN_SPAN * 2.0);
+        assert!((above.apply([MIN_DOMAIN_SPAN / 2.0; 3])[0] - 0.25).abs() < 1e-3, "just above it: its own width");
+        // and the file's own bound is the same number
+        let file = |hi: f32| format!("LUT_3D_SIZE 2\nDOMAIN_MAX {hi} {hi} {hi}\n{}", "0 0 0\n".repeat(8));
+        assert!(Lut3d::parse_cube(&file(MIN_DOMAIN_SPAN)).is_ok(), "a domain of exactly the floor is read");
+        assert!(Lut3d::parse_cube(&file(MIN_DOMAIN_SPAN * 0.9)).is_err(), "one narrower than it is refused");
+    }
 
     fn cube(f: impl Fn([f32; 3]) -> [f32; 3], n: usize) -> String {
         let mut s = format!("TITLE \"test\"\nLUT_3D_SIZE {n}\n");

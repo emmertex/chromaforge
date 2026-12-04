@@ -15,6 +15,8 @@
 //! values between the measured Feathers are interpolated with a monotone cubic, so the inverse ([`feather_of`])
 //! is exact.
 
+use crate::clamp_finite;
+
 /// Feather values the tables were measured at.
 const FEATHERS: [f64; 6] = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0];
 /// `Radius / R0` at [`FEATHERS`].
@@ -33,7 +35,7 @@ pub const DAB_SPACING: f64 = 0.30;
 /// Lightroom's Size slider (1..100) → the core radius `R0` as a fraction of the photo's long side, painted at
 /// Fit on the screen it was measured on. Only the feel of a Size slider: strokes store the photo-unit radius.
 pub fn size_to_core(size: f64) -> f64 {
-    let s = if size.is_finite() { size.clamp(0.0, 100.0) } else { 0.0 };
+    let s = clamp_finite(size, 0.0, 100.0, 0.0);
     0.002322 * s + 0.0000218 * s * s
 }
 
@@ -47,7 +49,7 @@ pub fn core_to_size(core: f64) -> f64 {
 
 /// Monotone cubic (Fritsch–Carlson) through `(xs, ys)` at `x`, clamped to the ends. `xs` increasing.
 fn pchip(xs: &[f64; 6], ys: &[f64; 6], x: f64) -> f64 {
-    let x = if x.is_finite() { x.clamp(xs[0], xs[5]) } else { xs[0] };
+    let x = clamp_finite(x, xs[0], xs[5], xs[0]);
     let mut k = 0;
     while k < 4 && x > xs[k + 1] {
         k += 1;
@@ -71,7 +73,7 @@ fn pchip(xs: &[f64; 6], ys: &[f64; 6], x: f64) -> f64 {
 }
 
 fn feather01(feather: f64) -> f64 {
-    if feather.is_finite() { feather.clamp(0.0, 100.0) } else { 0.0 }
+    clamp_finite(feather, 0.0, 100.0, 0.0)
 }
 
 /// `Radius / R0` at `feather` (0..100): how far the soft halo reaches outside the core.
@@ -87,7 +89,7 @@ pub fn center_weight(feather: f64) -> f64 {
 /// The Feather (0..100) whose [`center_weight`] is `cw`; the inverse of it (a hostile value is clamped, NaN is
 /// Feather 0).
 pub fn feather_of(cw: f64) -> f64 {
-    let cw = if cw.is_finite() { cw.clamp(0.0, 1.0) } else { 1.0 };
+    let cw = clamp_finite(cw, 0.0, 1.0, 1.0);
     // center_weight falls monotonically: bisect
     let (mut lo, mut hi) = (0.0f64, 100.0f64);
     for _ in 0..50 {

@@ -177,6 +177,20 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("format", "File Format", Kind::Text),
     ("duration", "Video Duration", Kind::Number),
     ("fileSize", "File Size (MB)", Kind::Number),
+    ("bitsPerChannel", "Bits Per Channel", Kind::Number),
+    (
+        "sourceColorMode",
+        "Source Color Mode",
+        Kind::Choice(&[
+            ("rgb", "RGB"),
+            ("gray", "Grayscale"),
+            ("cmyk", "CMYK"),
+            ("lab", "Lab"),
+            ("raw", "Raw (colour filter array)"),
+            ("other", "Other"),
+        ]),
+    ),
+    ("sourceColorProfile", "Source Color Profile", Kind::Text),
     ("sameContent", "Same Content as Another Photo", Kind::Bool),
     // Date
     ("captureDate", "Capture Date", Kind::Date),
@@ -232,6 +246,11 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("height", "Height (pixels)", Kind::Number),
     ("aspect", "Aspect Ratio", Kind::Choice(&[("landscape", "Landscape (wide)"), ("portrait", "Portrait (tall)"), ("square", "Square")])),
     ("megapixels", "Megapixels", Kind::Number),
+    ("longEdgeUncropped", "Long Edge (uncropped)", Kind::Number),
+    ("shortEdgeUncropped", "Short Edge (uncropped)", Kind::Number),
+    ("widthUncropped", "Width (uncropped, pixels)", Kind::Number),
+    ("heightUncropped", "Height (uncropped, pixels)", Kind::Number),
+    ("megapixelsUncropped", "Megapixels (uncropped)", Kind::Number),
     // Develop
     ("edited", "Has Edits", Kind::Bool),
     ("hasAdjustments", "Has Adjustments", Kind::Bool),
@@ -275,7 +294,23 @@ pub const TOP_LEVEL_FIELDS: &[&str] = &["rating", "flag", "label", "text"];
 /// once or in [`TOP_LEVEL_FIELDS`].
 pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ("Source", &["album", "virtualCopy", "copyName", "stacked", "immich", "publishedVia", "publishCollection"]),
-    ("File", &["fileName", "extension", "filePath", "folder", "kind", "format", "duration", "fileSize", "sameContent"]),
+    (
+        "File",
+        &[
+            "fileName",
+            "extension",
+            "filePath",
+            "folder",
+            "kind",
+            "format",
+            "duration",
+            "fileSize",
+            "bitsPerChannel",
+            "sourceColorMode",
+            "sourceColorProfile",
+            "sameContent",
+        ],
+    ),
     ("Date", &["captureDate", "importDate", "editDate", "lastExported", "captureMonth", "captureDay"]),
     ("Keywords & People", &["keywords", "keywordCount", "person", "personCount", "faceCount"]),
     (
@@ -296,7 +331,22 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ),
     ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso", "flash", "exposureBias", "cameraSerial"]),
     ("Location", &["location", "sublocation", "city", "state", "country", "countryCode", "hasGps"]),
-    ("Size", &["longEdge", "shortEdge", "width", "height", "aspect", "megapixels"]),
+    (
+        "Size",
+        &[
+            "longEdge",
+            "shortEdge",
+            "width",
+            "height",
+            "aspect",
+            "megapixels",
+            "longEdgeUncropped",
+            "shortEdgeUncropped",
+            "widthUncropped",
+            "heightUncropped",
+            "megapixelsUncropped",
+        ],
+    ),
     (
         "Develop",
         &[
@@ -715,6 +765,10 @@ pub(crate) fn smart_album_holds(id: crate::AlbumId, photo: crate::PhotoId, match
 /// How deep smart albums may test smart albums before the innermost counts as holding nothing.
 pub(crate) const MAX_ALBUM_DEPTH: usize = 32;
 
+/// How deep rule groups may nest in a smart album's rules ([`RuleSet::nesting`]): far past anything a person builds, and
+/// well inside what the walks over the rules (recursion on the nesting) carry on a small stack.
+pub const MAX_RULE_NESTING: usize = 64;
+
 /// Run `f` as the evaluation of smart album `id`'s rules: `None` (so it holds nothing) when `id`
 /// is already being evaluated (a loop the check would refuse, saved anyway) or the chain is
 /// deeper than [`MAX_ALBUM_DEPTH`]. Loops cost one pass round them, never a stack overflow.
@@ -851,19 +905,75 @@ pub fn plugin_field(field: &str) -> Option<&str> {
 /// The plug-in metadata fields that hold numbers (`"<plug-in id>/<key>"`): rules compare them as
 /// numbers (is ≥, is between, …). The catalog doesn't know plug-ins: the engine says which, from
 /// the installed plug-ins' manifests ([`set_numeric_plugin_fields`]); others are text.
-static NUMERIC_PLUGIN_FIELDS: std::sync::RwLock<std::collections::BTreeSet<String>> = std::sync::RwLock::new(std::collections::BTreeSet::new());
-
-/// Which plug-in metadata fields hold numbers (`"<plug-in id>/<key>"`, as in [`crate::Photo::plugin_fields`]).
 pub fn set_numeric_plugin_fields(keys: impl IntoIterator<Item = String>) {
-    let keys: std::collections::BTreeSet<String> = keys.into_iter().collect();
-    let mut g = NUMERIC_PLUGIN_FIELDS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if *g != keys {
-        *g = keys;
-    }
+    numeric_fields::replace(keys.into_iter().collect());
 }
 
 fn is_numeric_plugin_field(key: &str) -> bool {
-    NUMERIC_PLUGIN_FIELDS.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(key)
+    numeric_fields::contains(key)
+}
+
+/// Counts the changes [`set_numeric_plugin_fields`] made: rules read for a pass, and counts made of them, are kept only
+/// for one count (how a rule on a plug-in field is read changes with no op).
+pub(crate) fn numeric_fields_generation() -> u64 {
+    numeric_fields::generation()
+}
+
+/// The plug-in number fields: one setting for the process (the engine says which fields hold numbers).
+#[cfg(not(test))]
+mod numeric_fields {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{PoisonError, RwLock};
+
+    static FIELDS: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn replace(keys: BTreeSet<String>) {
+        let mut g = FIELDS.write().unwrap_or_else(PoisonError::into_inner);
+        if *g != keys {
+            *g = keys;
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn contains(key: &str) -> bool {
+        FIELDS.read().unwrap_or_else(PoisonError::into_inner).contains(key)
+    }
+
+    pub(super) fn generation() -> u64 {
+        GENERATION.load(Ordering::Relaxed)
+    }
+}
+
+/// In the tests the setting is the test thread's own, so tests that change it can't change it under tests that run beside
+/// them (and a tally of another test is not told its plug-in fields changed).
+#[cfg(test)]
+mod numeric_fields {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
+
+    thread_local! {
+        static FIELDS: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+        static GENERATION: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn replace(keys: BTreeSet<String>) {
+        FIELDS.with_borrow_mut(|g| {
+            if *g != keys {
+                *g = keys;
+                GENERATION.set(GENERATION.get() + 1);
+            }
+        });
+    }
+
+    pub(super) fn contains(key: &str) -> bool {
+        FIELDS.with_borrow(|g| g.contains(key))
+    }
+
+    pub(super) fn generation() -> u64 {
+        GENERATION.get()
+    }
 }
 
 /// A plug-in field's value as rules and searches see it: text, `true` / `false`, a number as written.
@@ -1241,10 +1351,295 @@ fn date_op(op: &str, have: Option<&str>, value: &Value) -> bool {
     }
 }
 
+/// Whether the matcher can give a rule a meaning, from the rule alone (see [`RuleSet::unreadable`]; the collections an
+/// Album rule names are looked at there).
+fn unreadable_rule(field: &str, op: &str, value: &Value) -> bool {
+    let Some(kind) = field_kind(field) else { return true };
+    // an Album rule saved when Album was a number field (≥, between…) always matched as "isn't": `upgrade` rewrites
+    // it, and the matcher keeps reading it that way; a plug-in's number field tested with an operator only text
+    // has (contains…) is tested as text, while `is` and `isn't` stay numbers (a value that is none is unreadable)
+    let text_on_plugin = kind == Kind::Number
+        && plugin_field(field).is_some()
+        && ops_for(Kind::Text).iter().any(|o| o.0 == op)
+        && !ops_for(Kind::Number).iter().any(|o| o.0 == op);
+    if kind != Kind::Album && !text_on_plugin && !ops_for(kind).iter().any(|o| o.0 == op) {
+        return true;
+    }
+    if !takes_value(op) {
+        return false;
+    }
+    match kind {
+        Kind::Bool => bool_value(value).is_none(),
+        Kind::Album => album_rule_id(value).is_none(),
+        Kind::Number if !text_on_plugin => match value {
+            Value::Array(a) if op == "between" && a.len() == 2 => a.iter().any(|v| number_problem(field, v).is_some()),
+            _ if op == "between" => true,
+            v => number_problem(field, v).is_some(),
+        },
+        // (reversed dates are a rule that matches nothing, which is a meaning)
+        Kind::Date => date_problem(field, op, value).is_some_and(|(issue, _)| issue != Issue::DatesReversed),
+        // a value that is none of the choices names no photo, which is a meaning too (so a colour label's custom name
+        // that was removed or renamed is a rule that matches none, and `isn't` of it every photo: not read as unknown)
+        Kind::Choice(_) => false,
+        Kind::Text | Kind::Keywords | Kind::Number => match value {
+            Value::String(s) => s.trim().is_empty(),
+            // (a number or a yes/no is read as its text: `plugin:x/done is true` finds "true")
+            Value::Number(_) | Value::Bool(_) => false,
+            _ => true,
+        },
+    }
+}
+
+/// A rule's answer for one photo, in three values: a rule the matcher can't give a meaning answers "unknown", which is
+/// neither a yes nor a no. Groups combine them as Kleene's logic does: a no in an all-group is a no whatever else is
+/// unknown, a yes in an any-group is a yes, and the opposite of unknown is unknown, so a none-group (the opposite of
+/// an any-group) around an unknown rule is unknown too. Only a yes lists a photo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tri {
+    True,
+    False,
+    Unknown,
+}
+
+impl Tri {
+    fn of(b: bool) -> Tri {
+        if b { Tri::True } else { Tri::False }
+    }
+
+    fn not(self) -> Tri {
+        match self {
+            Tri::True => Tri::False,
+            Tri::False => Tri::True,
+            Tri::Unknown => Tri::Unknown,
+        }
+    }
+}
+
+/// How the matcher reads one rule, decided once per pass over many photos (never per photo).
+#[derive(Debug)]
+enum Reading {
+    /// An ordinary rule: the matcher's answer is the answer.
+    Read,
+    /// A rule that can't be given a meaning (a field this build doesn't know, an operator the field lacks, a value
+    /// that is none of its kind, an "isn't" of a collection that is gone or can't be read): unknown for every photo.
+    Unknown,
+    /// "In" a collection that is gone: nobody is, so no.
+    False,
+    /// "In" a smart album that can't be read as a whole: the photos it lists (its own rules answered in three values),
+    /// kept in the [`Nested`] map of the pass.
+    Nested(crate::AlbumId),
+}
+
+#[derive(Debug)]
+enum Kid {
+    Rule(Reading),
+    Group(Plan),
+}
+
+/// A rule set read once for a pass ([`Walk::plan`]): what each rule and group of it answers by, beside the rules.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    mode: Match,
+    kids: Vec<Kid>,
+    /// Every rule in it is an ordinary one: the plain evaluation gives the same answer.
+    plain: bool,
+}
+
+impl Plan {
+    /// Every rule in it is an ordinary one: the plain evaluation gives the same answer.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.plain
+    }
+}
+
+/// The smart albums a pass tests that can't be read as a whole, each prepared as a filter of its own.
+pub(crate) type Nested = std::collections::HashMap<crate::AlbumId, std::sync::Arc<crate::query::Prepared>>;
+
+/// One look at a rule set, for a pass: which collections its rules lead to are gone or can't be read ([`Walk::degraded`]),
+/// and, from that, how each rule is read ([`Walk::plan`]). Smart albums are looked at once each, and never deeper than
+/// the evaluation goes ([`MAX_ALBUM_DEPTH`]).
+#[derive(Default)]
+pub(crate) struct Walk {
+    /// How many smart albums are on the evaluation's stack where the walked rules are evaluated, the album they belong
+    /// to included ([`Walk::at`]): the depth the albums below them are counted from.
+    base: usize,
+    /// The smart albums being looked at, outermost first (a loop is not looked at again). Only smart albums: that is
+    /// what evaluation counts toward its depth.
+    chain: Vec<crate::AlbumId>,
+    /// The collection sets being looked at, to end a loop through one (a set holds no depth of its own).
+    set_chain: Vec<crate::AlbumId>,
+    /// What was found of each album already looked at.
+    done: std::collections::HashMap<crate::AlbumId, bool>,
+    /// The prepared filters of the smart albums that are read as "in it" only.
+    subs: Nested,
+}
+
+/// How many smart albums are being evaluated on this thread right now (`0` outside an evaluation).
+pub(crate) fn evaluating_depth() -> usize {
+    EVALUATING.with_borrow(Vec::len)
+}
+
+impl Walk {
+    /// A walk over rules that are evaluated with `base` smart albums on the evaluation's stack (the album they belong
+    /// to counted): `evaluating_depth()` for a filter of someone's, one more for the rules of an album. A pass that
+    /// reads rules in the middle of an evaluation continues its count instead of starting again.
+    pub(crate) fn at(base: usize) -> Walk {
+        Walk { base, ..Walk::default() }
+    }
+
+    /// Whether `id` is being looked at already (a loop).
+    fn on_path(&self, id: crate::AlbumId) -> bool {
+        self.chain.contains(&id) || self.set_chain.contains(&id)
+    }
+
+    /// Whether a smart album looked at now, below the ones on the chain, would be deeper than evaluation goes
+    /// ([`MAX_ALBUM_DEPTH`] smart albums on the stack, the one asked about the last).
+    fn too_deep(&self) -> bool {
+        self.base + self.chain.len() + 1 > MAX_ALBUM_DEPTH
+    }
+
+    fn set_degraded(&mut self, rules: &RuleSet, cat: &Catalog) -> bool {
+        rules.rules.iter().any(|r| self.rule_degraded(r, cat))
+    }
+
+    fn rule_degraded(&mut self, rule: &Rule, cat: &Catalog) -> bool {
+        match rule {
+            Rule::Group { group } => self.set_degraded(group, cat),
+            Rule::Field { field, op, value } => {
+                unreadable_rule(field, op, value) || (field == "album" && album_rule_id(value).is_some_and(|id| self.album_degraded(id, cat)))
+            }
+        }
+    }
+
+    /// Whether collection `id` is gone, or is a smart album that can't be read as a whole (a rule it can't read, a
+    /// collection its rules or its album field test that is gone or can't be read in turn, a Memories day it can't
+    /// read), or a collection set that holds one: what it holds then says nothing about who is not in it.
+    pub(crate) fn album_degraded(&mut self, id: crate::AlbumId, cat: &Catalog) -> bool {
+        let Some(album) = cat.album(id) else { return true };
+        let smart = album.smart.is_some();
+        if !smart && !album.folder {
+            return false;
+        }
+        if let Some(known) = self.done.get(&id) {
+            return *known;
+        }
+        // a loop is evaluated as holding nothing, and refused when edited: it is not looked at again here
+        if self.on_path(id) {
+            return false;
+        }
+        // (only smart albums count toward the depth: a set is no step of evaluation)
+        if smart && self.too_deep() {
+            return true;
+        }
+        if smart { &mut self.chain } else { &mut self.set_chain }.push(id);
+        let bad = match album.smart.as_deref() {
+            Some(filter) => {
+                filter.memories_problem().is_some()
+                    || filter.album.is_some_and(|a| self.album_degraded(a, cat))
+                    || filter.rule_set.as_ref().is_some_and(|rs| self.set_degraded(rs, cat))
+            }
+            None => cat.folder_collections(id).to_vec().into_iter().any(|c| self.album_degraded(c, cat)),
+        };
+        if smart { &mut self.chain } else { &mut self.set_chain }.pop();
+        self.done.insert(id, bad);
+        bad
+    }
+
+    /// How a filter's album field reads, as a positive "in it": `(nothing is in it, the smart album that is read as
+    /// "in it" only)`. A collection that is gone has nobody; a smart album that can't be read as a whole is the photos
+    /// it lists ([`Reading::Nested`]), the same as an `album is` rule gives, so a view of it, its list and its count agree.
+    pub(crate) fn album_field(&mut self, id: crate::AlbumId, cat: &Catalog) -> (bool, Option<crate::AlbumId>) {
+        // (a collection that is gone: the same listing as a plain "in it" would give, nobody; said here as what it means)
+        let Some(album) = cat.album(id) else { return (true, None) };
+        if album.smart.is_some() && !self.chain.contains(&id) && self.album_degraded(id, cat) {
+            return match self.sub(id, cat) {
+                Some(()) => (false, Some(id)),
+                None => (true, None),
+            };
+        }
+        (false, None)
+    }
+
+    /// `rules` read for a pass. `negated`: the answer of the set is used as the opposite (it sits in a none-group, an
+    /// odd number of times), where "in a collection that is gone" can't be taken for a plain no.
+    pub(crate) fn plan(&mut self, rules: &RuleSet, cat: &Catalog, negated: bool) -> Plan {
+        let inner = negated != (rules.mode == Match::None);
+        let kids: Vec<Kid> = rules
+            .rules
+            .iter()
+            .map(|r| match r {
+                Rule::Group { group } => Kid::Group(self.plan(group, cat, inner)),
+                Rule::Field { .. } => Kid::Rule(self.reading(r, cat, inner)),
+            })
+            .collect();
+        let plain = kids.iter().all(|k| match k {
+            Kid::Rule(r) => matches!(r, Reading::Read),
+            Kid::Group(g) => g.plain,
+        });
+        Plan { mode: rules.mode, kids, plain }
+    }
+
+    fn reading(&mut self, rule: &Rule, cat: &Catalog, negated: bool) -> Reading {
+        let Rule::Field { field, op, value } = rule else { return Reading::Read };
+        if unreadable_rule(field, op, value) {
+            return Reading::Unknown;
+        }
+        let Some(id) = (field == "album").then(|| album_rule_id(value)).flatten() else { return Reading::Read };
+        // (an Album rule with any operator but "is" always meant "isn't")
+        let is = op == "is";
+        match cat.album(id) {
+            // (not observable beside Unknown in a positive position, where no answer can change which photos end up
+            // a yes; it is kept apart for what it says: nobody is in a collection that is gone)
+            None if is && !negated => Reading::False,
+            None => Reading::Unknown,
+            Some(a) if (a.smart.is_some() || a.folder) && !self.on_path(id) && self.album_degraded(id, cat) => {
+                if !is || negated {
+                    Reading::Unknown
+                } else if a.smart.is_some() {
+                    self.sub(id, cat).map_or(Reading::False, |()| Reading::Nested(id))
+                } else {
+                    // a set is in when one of its collections is, each read on its own
+                    Reading::Read
+                }
+            }
+            Some(_) => Reading::Read,
+        }
+    }
+
+    /// Prepare smart album `id`'s filter for being asked "is it in you" ([`Reading::Nested`]); `None` when it is deeper
+    /// than evaluation goes. (That is a bound for the walk: evaluation cuts at the same depth and holds nothing there,
+    /// so what a deeper album would have said can't show.)
+    fn sub(&mut self, id: crate::AlbumId, cat: &Catalog) -> Option<()> {
+        if self.subs.contains_key(&id) {
+            return Some(());
+        }
+        let filter = cat.album(id)?.smart.as_deref()?;
+        if self.too_deep() {
+            return None;
+        }
+        self.chain.push(id);
+        let prepared = filter.prepare_in(cat, self);
+        self.chain.pop();
+        self.subs.insert(id, std::sync::Arc::new(prepared));
+        Some(())
+    }
+
+    /// What the walk found to prepare: the smart albums read as "in it" only.
+    pub(crate) fn into_nested(self) -> Nested {
+        self.subs
+    }
+}
+
 impl Rule {
+    /// Whether `p` meets the rule. A rule that can't be read is unknown, not a no: see [`RuleSet::matches`].
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
+        RuleSet { mode: Match::All, rules: vec![self.clone()] }.matches(p, cat)
+    }
+
+    /// The matcher's own answer for a rule it can read: a group is its set's, a rule its field's.
+    pub(crate) fn eval(&self, p: &Photo, cat: &Catalog) -> bool {
         let (field, op, value) = match self {
-            Rule::Group { group } => return group.matches(p, cat),
+            Rule::Group { group } => return group.eval(p, cat),
             Rule::Field { field, op, value } => (field.as_str(), op.as_str(), value),
         };
         let m = &p.meta;
@@ -1289,6 +1684,11 @@ impl Rule {
             "copyName" => text(p.copy_name.as_deref().unwrap_or("")),
             "stacked" => yes(cat.stack_of(p.id).is_some()),
             "sameContent" => yes(cat.has_same_content(p)),
+            // what the file's header says; a photo not read yet (or a file that says nothing) has no depth, and
+            // matches no rule on the mode or the profile (Lightroom's own name for no profile is Untagged)
+            "bitsPerChannel" => num_op(op, p.meta.source_colour.as_ref().filter(|c| c.bits > 0).map(|c| f64::from(c.bits)), value),
+            "sourceColorMode" => p.meta.source_colour.as_ref().is_some_and(|c| (c.model.id() == want) == (op == "is")),
+            "sourceColorProfile" => p.meta.source_colour.as_ref().is_some_and(|c| text(if c.profile.is_empty() { "Untagged" } else { &c.profile })),
             "immich" => {
                 let want = if want == "notlinked" { "notLinked" } else { want.as_str() };
                 crate::query::immich_state_is(cat, p.id, want) == (op == "is")
@@ -1364,8 +1764,19 @@ impl Rule {
                     _ => text_op(op, &folder, &want),
                 }
             }
-            "width" => num_op(op, Some(p.width as f64), value),
-            "height" => num_op(op, Some(p.height as f64), value),
+            // the shown frame: turned by the orientation and cut by the crop, as Lightroom's Width and Height
+            "width" => num_op(op, Some(p.shown_size().0.round()), value),
+            "height" => num_op(op, Some(p.shown_size().1.round()), value),
+            "widthUncropped" => num_op(op, Some(p.uncropped_size().0), value),
+            "heightUncropped" => num_op(op, Some(p.uncropped_size().1), value),
+            "longEdgeUncropped" | "shortEdgeUncropped" => {
+                let (w, h) = p.uncropped_size();
+                num_op(op, Some(if field == "longEdgeUncropped" { w.max(h) } else { w.min(h) }), value)
+            }
+            "megapixelsUncropped" => {
+                let (w, h) = p.uncropped_size();
+                num_op(op, Some(w * h / 1e6), value)
+            }
             "copyright" => text(&m.copyright),
             "copyrightStatus" => {
                 let want = crate::CopyrightStatus::parse(&want);
@@ -1428,7 +1839,8 @@ impl Rule {
             "album" => {
                 let id = album_rule_id(value);
                 // a smart album's photos are its matches; one being evaluated (a loop) holds none
-                id.is_some_and(|a| cat.album_contains(a, p)) == (op == "is")
+                // (read once with the rule set: a collection that is gone or unreadable makes the set unreadable)
+                id.is_some_and(|a| cat.album_contains_nested(a, p)) == (op == "is")
             }
             f => match plugin_field(f) {
                 // a number field compares as a number (a rule saved with a text operator still
@@ -1445,15 +1857,85 @@ impl Rule {
 }
 
 impl RuleSet {
+    /// Whether `p` meets the rules. A rule the matcher can't give a meaning (a field this build doesn't know, an
+    /// operator the field lacks, a value that is none of its kind, an "isn't" of a collection that is gone) answers
+    /// "unknown", and groups combine the three answers as Kleene's logic does ([`Tri`]): a photo another rule of an
+    /// any-group meets is still listed, one an all-group's other rule rules out is out, and a none-group or an
+    /// "isn't" around an unknown rule lists nothing instead of everyone. Only a yes lists a photo.
+    ///
+    /// Read once per call: a pass over many photos reads the rules once ([`crate::Filter`]'s queries do).
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
+        let mut walk = Walk::at(evaluating_depth());
+        let plan = walk.plan(self, cat, false);
+        let nested = walk.into_nested();
+        self.eval3(&plan, &nested, p, cat) == Tri::True
+    }
+
+    /// The matcher's own answer for a set it can read throughout (a pass over many photos asks once).
+    pub(crate) fn eval(&self, p: &Photo, cat: &Catalog) -> bool {
         if self.rules.is_empty() {
             return self.mode != Match::Any;
         }
         match self.mode {
-            Match::All => self.rules.iter().all(|r| r.matches(p, cat)),
-            Match::Any => self.rules.iter().any(|r| r.matches(p, cat)),
-            Match::None => !self.rules.iter().any(|r| r.matches(p, cat)),
+            Match::All => self.rules.iter().all(|r| r.eval(p, cat)),
+            Match::Any => self.rules.iter().any(|r| r.eval(p, cat)),
+            Match::None => !self.rules.iter().any(|r| r.eval(p, cat)),
         }
+    }
+
+    /// The answer in three values, by how each rule was read for the pass ([`Walk::plan`]).
+    pub(crate) fn eval3(&self, plan: &Plan, nested: &Nested, p: &Photo, cat: &Catalog) -> Tri {
+        if self.rules.is_empty() {
+            return Tri::of(self.mode != Match::Any);
+        }
+        let answer = |rule: &Rule, kid: &Kid| match (rule, kid) {
+            (Rule::Group { group }, Kid::Group(plan)) => group.eval3(plan, nested, p, cat),
+            (rule, Kid::Rule(Reading::Read)) => Tri::of(rule.eval(p, cat)),
+            (_, Kid::Rule(Reading::False)) => Tri::False,
+            (_, Kid::Rule(Reading::Nested(id))) => Tri::of(cat.member_of_unreadable(*id, p, nested)),
+            _ => Tri::Unknown,
+        };
+        // (stops at the first answer that settles the group)
+        let mut unknown = false;
+        let (settles, otherwise) = match plan.mode {
+            Match::All => (Tri::False, Tri::True),
+            Match::Any | Match::None => (Tri::True, Tri::False),
+        };
+        let mut result = None;
+        for (rule, kid) in self.rules.iter().zip(&plan.kids) {
+            match answer(rule, kid) {
+                t if t == settles => {
+                    result = Some(settles);
+                    break;
+                }
+                Tri::Unknown => unknown = true,
+                _ => {}
+            }
+        }
+        let any_or_all = result.unwrap_or(if unknown { Tri::Unknown } else { otherwise });
+        if plan.mode == Match::None { any_or_all.not() } else { any_or_all }
+    }
+
+    /// How deep the groups nest: 1 for rules with no group in them. Counted without recursion, so a set nested thousands of
+    /// levels deep (a replayed log, a direct op) can be asked.
+    pub fn nesting(&self) -> usize {
+        let mut deepest = 0;
+        let mut open = vec![(self, 1usize)];
+        while let Some((set, level)) = open.pop() {
+            deepest = deepest.max(level);
+            open.extend(set.rules.iter().filter_map(|r| match r {
+                Rule::Group { group } => Some((group, level.saturating_add(1))),
+                Rule::Field { .. } => None,
+            }));
+        }
+        deepest
+    }
+
+    /// Whether some rule (nested groups included) can't be given a meaning, or tests a collection that is gone or a
+    /// smart album that can't be read in turn. Such a rule answers "unknown" ([`RuleSet::matches`]), or, for "is in" a
+    /// collection that is gone, no. [`RuleSet::check`] reports these (and more) to people.
+    pub fn unreadable(&self, cat: &Catalog) -> bool {
+        Walk::at(evaluating_depth()).set_degraded(self, cat)
     }
 
     /// Whether matches depend on the clock ("in the last…" rules, nested groups included): the
@@ -2381,6 +2863,67 @@ mod tests {
             !m(&empty, "aspect", "is", json!("landscape")) && !m(&empty, "aspect", "is", json!("square")) && m(&empty, "longEdge", "is", json!(0))
         );
         assert!(m(&empty, "megapixels", "is", json!(0)));
+    }
+
+    /// Bits Per Channel, Source Color Mode and Source Color Profile read what the source file's header said; a photo
+    /// not read yet matches none of them, and a file with no profile is Lightroom's `Untagged`.
+    #[test]
+    fn source_colour_fields_follow_what_the_file_said() {
+        use lcc_meta::{ColourModel, SourceColour};
+        let cat = Catalog::new();
+        let mut p = photo(1);
+        let m = |p: &Photo, field: &str, op: &str, value: serde_json::Value| {
+            rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, &cat)
+        };
+        for (field, op, value) in [
+            ("bitsPerChannel", "is", json!(8)),
+            ("sourceColorMode", "is", json!("rgb")),
+            ("sourceColorMode", "isNot", json!("rgb")),
+            ("sourceColorProfile", "contains", json!("srgb")),
+            ("sourceColorProfile", "is", json!("Untagged")),
+        ] {
+            assert!(!m(&p, field, op, value), "{field} {op}: a photo not read yet matches no colour rule");
+        }
+        p.meta.source_colour = Some(SourceColour { bits: 16, model: ColourModel::Rgb, profile: "Display P3".into(), version: 1 });
+        assert!(m(&p, "bitsPerChannel", "is", json!(16)) && !m(&p, "bitsPerChannel", "is", json!(8)) && m(&p, "bitsPerChannel", "gte", json!(10)));
+        assert!(
+            m(&p, "sourceColorMode", "is", json!("rgb"))
+                && m(&p, "sourceColorMode", "isNot", json!("raw"))
+                && !m(&p, "sourceColorMode", "is", json!("raw"))
+        );
+        assert!(m(&p, "sourceColorProfile", "is", json!("display p3")) && m(&p, "sourceColorProfile", "contains", json!("P3")));
+        assert!(!m(&p, "sourceColorProfile", "is", json!("Untagged")));
+        p.meta.source_colour = Some(SourceColour { bits: 14, model: ColourModel::Raw, profile: String::new(), version: 1 });
+        assert!(m(&p, "sourceColorProfile", "is", json!("Untagged")) && !m(&p, "sourceColorProfile", "isEmpty", json!("")));
+        assert!(m(&p, "sourceColorMode", "is", json!("raw")) && m(&p, "bitsPerChannel", "is", json!(14)));
+        p.meta.source_colour = Some(SourceColour::nothing_found());
+        assert!(!m(&p, "bitsPerChannel", "is", json!(0)), "a file that says nothing has no depth");
+        assert!(m(&p, "sourceColorMode", "is", json!("other")));
+    }
+
+    /// Width and Height are the shown frame, like the edges; the uncropped fields are the whole frame
+    /// (turned by the orientation, never cut by the crop).
+    #[test]
+    fn width_and_height_follow_the_crop_and_the_uncropped_fields_do_not() {
+        let cat = Catalog::new();
+        let mut p = photo(1); // 6000 × 4000
+        let m = |p: &Photo, field: &str, op: &str, value: serde_json::Value| {
+            rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, &cat)
+        };
+        assert!(m(&p, "width", "is", json!(6000)) && m(&p, "height", "is", json!(4000)));
+        assert!(m(&p, "widthUncropped", "is", json!(6000)) && m(&p, "heightUncropped", "is", json!(4000)));
+        let mut s = (*p.develop).clone();
+        s.orientation = lcc_geom::Orientation::Rotate90;
+        // a square crop of the rotated frame: 4000 wide, 4000 of its 6000 tall
+        s.crop.geometry.rect = lcc_geom::Rect::new(0.0, 1.0 / 6.0, 1.0, 5.0 / 6.0);
+        p.develop = std::sync::Arc::new(s);
+        assert!(m(&p, "width", "is", json!(4000)) && m(&p, "height", "is", json!(4000)), "the crop, after the turn");
+        assert!(!m(&p, "height", "is", json!(6000)));
+        assert!(m(&p, "widthUncropped", "is", json!(4000)) && m(&p, "heightUncropped", "is", json!(6000)), "the turn, not the crop");
+        assert!(m(&p, "longEdgeUncropped", "is", json!(6000)) && m(&p, "shortEdgeUncropped", "is", json!(4000)));
+        assert!(m(&p, "longEdge", "is", json!(4000)), "the cropped edge is the crop's");
+        assert!(m(&p, "megapixelsUncropped", "is", json!(24)) && m(&p, "megapixels", "is", json!(16)));
+        assert!(m(&p, "megapixelsUncropped", "gte", json!(20)) && !m(&p, "megapixels", "gte", json!(20)));
     }
 
     /// Any Searchable Text also finds the state / province, the alt text, a person on a face and

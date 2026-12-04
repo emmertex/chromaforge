@@ -102,12 +102,9 @@ impl Stack {
                 (f.plugin.clone(), build, Value::Object(f.params.clone()).to_string(), analysis, f.mask)
             })
             .collect();
-        // the stack runs on the source with its film dust filled in: a change there is a new input
-        let film = info
-            .infrared
-            .as_ref()
-            .filter(|_| s.film_dust.on())
-            .map(|ir| (ir.width, ir.height, s.film_dust.sensitivity.to_bits(), s.film_dust.expand.to_bits()));
+        // the stack runs on the source with its film dust filled in: a change there is a new input, and what makes
+        // it one is what the render's own caches key on ([`crate::film_dust_key`], which asks `film_dust::active`)
+        let film = crate::film_dust_key(info, s);
         let prefixes: Vec<u64> = (0..=descs.len()).map(|k| crate::hash_of((descs.get(..k).unwrap_or_default().to_vec(), film))).collect();
         let key = prefixes.last().copied().unwrap_or_default();
         let masks =
@@ -521,5 +518,32 @@ mod tests_analysis_input {
         s.orientation = lcc_geom::Orientation::Rotate90;
         let (_, w, h) = uncropped_input(&src, &s, 1024);
         assert_eq!((w, h), (200, 400));
+    }
+
+    /// The stack's key follows film dust removal as the render's other caches see it ([`crate::film_dust::active`]): dust on
+    /// without an infrared pass is no change, dust off with one is no change, and with both the key follows the pass itself
+    /// (not only its size) and the sensitivity.
+    #[test]
+    fn the_stacks_key_follows_when_film_dust_is_active() {
+        let key = |info: &crate::SourceInfo, s: &DevelopSettings| Stack::resolve(info, s, FilterStage::Source).key;
+        let plane = |v: f32| Some(Arc::new(lcc_raster::Plane::from_fn(8, 8, |_, _| v)));
+        let ir = plane(0.9);
+        let dust = |on: bool, sensitivity: f64| {
+            let mut s = DevelopSettings::default();
+            s.film_dust.remove = if on { 1.0 } else { 0.0 };
+            s.film_dust.sensitivity = sensitivity;
+            s
+        };
+        let without = crate::SourceInfo::default();
+        let with = crate::SourceInfo { infrared: ir.clone(), ..Default::default() };
+        let off = key(&without, &dust(false, 50.0));
+        assert_eq!(key(&without, &dust(true, 50.0)), off, "dust on, no infrared pass: nothing is filled");
+        assert_eq!(key(&with, &dust(false, 50.0)), off, "an infrared pass, dust off: nothing is filled");
+        let active = key(&with, &dust(true, 50.0));
+        assert_ne!(active, off, "dust on over an infrared pass changes the input");
+        assert_ne!(key(&with, &dust(true, 60.0)), active, "its sensitivity too");
+        assert_eq!(key(&with, &dust(true, 50.0)), active, "the same input, the same key");
+        let other = crate::SourceInfo { infrared: plane(0.2), ..Default::default() };
+        assert_ne!(key(&other, &dust(true, 50.0)), active, "another pass of the same size is another input");
     }
 }

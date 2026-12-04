@@ -3073,12 +3073,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             #[cfg(test)]
             let test_delay = app.ui.find_missing_test_delay;
-            let work = move || {
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = cancel.clone();
+            let work = move |_: lcc_engine::activity::TaskHandle| {
                 #[cfg(test)]
                 if let Some(d) = test_delay {
                     std::thread::sleep(d);
                 }
-                lcc_engine::cmd::missing::plan_find_missing(&candidates, &folder)
+                lcc_engine::cmd::missing::plan_find_missing_until(&candidates, &folder, &|| stop.load(std::sync::atomic::Ordering::Relaxed))
             };
             let done = |app: &mut LccApp, ctx: &egui::Context, plan: Result<lcc_engine::cmd::missing::FindPlan, String>| {
                 // relinked under the session as it is now: photos relinked meanwhile and files
@@ -3108,14 +3110,17 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         app.ui.last_find_missing_result = Some(Ok(v));
                     }
                     Err(e) => {
-                        app.toast_error(ctx, e.clone());
+                        // stopped from its row: the user knows, and nothing changed
+                        if e != lcc_engine::cmd::missing::FIND_MISSING_STOPPED {
+                            app.toast_error(ctx, e.clone());
+                        }
                         app.ui.last_find_missing_result = Some(Err(e));
                     }
                 }
             };
             app.ui.last_find_missing = None;
             app.ui.last_find_missing_result = None;
-            if let Err(e) = crate::tasks::spawn(app, LABEL, Some("findMissing"), work, done) {
+            if let Err(e) = crate::tasks::spawn_tracked(app, LABEL, "findMissing", cancel, work, done) {
                 return Some(Err(e));
             }
             if wait {

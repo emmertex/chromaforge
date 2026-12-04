@@ -167,15 +167,33 @@ pub fn auto_tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTo
 /// lightness — bands brighter than average get brighter, darker ones darker — so areas that
 /// differ only in colour stay apart in grey. Bands with almost no colourful pixels stay at 0.
 pub fn auto_bw_mix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> [f64; 8] {
+    auto_bw_mix_counted(src, info, s).0
+}
+
+/// [`auto_bw_mix`], and how many of the measured pixels were left out because a channel was NaN or infinite.
+pub fn auto_bw_mix_counted(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> ([f64; 8], usize) {
     use lcc_color::perceptual::{lab_to_lch, oklab_from_2020};
     let mut img = lcc_raster::resample::fit(src, 512, 512, lcc_raster::resample::Filter::Box);
+    // a pixel with a NaN or infinite channel (a damaged float file) is left out, as `scene_luminances` does. It is
+    // told here, before the white balance: that clamps at 0, which turns a NaN (and minus infinity) into a black pixel
+    // that would pull the mean down, and leaves only +infinity to be seen later
+    let finite: Vec<bool> = img.data.iter().map(|p| p.iter().all(|v| v.is_finite())).collect();
     let base = DevelopSettings { wb: s.wb, light: s.light, process: s.process, ..DevelopSettings::default() };
     crate::local::scene_linear_pre(&mut img, info, &base);
     let gain = 2f32.powf(base.light.exposure as f32);
     let (mut mass, mut sum_l) = ([0f64; 8], [0f64; 8]);
-    let (mut all_l, mut n) = (0f64, 0usize);
-    for p in &img.data {
+    let (mut all_l, mut n, mut skipped) = (0f64, 0usize, 0usize);
+    for (p, &ok) in img.data.iter().zip(&finite) {
+        if !ok {
+            skipped += 1;
+            continue;
+        }
         let lch = lab_to_lch(oklab_from_2020(p.map(|v| (v * gain).max(0.0))));
+        // (finite channels can still overflow in the conversion)
+        if !lch.iter().all(|v| v.is_finite()) {
+            skipped += 1;
+            continue;
+        }
         all_l += lch[0] as f64;
         n += 1;
         let k = (lch[1] / 0.2).min(1.0) as f64; // as in the B&W conversion
@@ -189,17 +207,18 @@ pub fn auto_bw_mix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> [f64
         }
     }
     if n == 0 {
-        return [0.0; 8];
+        return ([0.0; 8], skipped);
     }
     let mean = all_l / n as f64;
     let total: f64 = mass.iter().sum();
-    std::array::from_fn(|i| {
+    let mix = std::array::from_fn(|i| {
         if total <= 0.0 || mass[i] / total < 0.01 {
             return 0.0;
         }
         let sep = sum_l[i] / mass[i] - mean;
         (sep * 400.0).clamp(-60.0, 60.0).round()
-    })
+    });
+    (mix, skipped)
 }
 
 /// Grey-world white balance weighted towards mid-tone, low-chroma pixels. Returns (temp, tint).

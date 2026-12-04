@@ -210,21 +210,23 @@ impl Sort {
             SortKey::Rating => a.rating.cmp(&b.rating),
             SortKey::FileSize => a.file_size.cmp(&b.file_size),
             SortKey::Random => shuffle_rank(self.seed, a.id).cmp(&shuffle_rank(self.seed, b.id)),
-            SortKey::Quality => {
-                let qa = a.analysis.and_then(|x| x.quality).map(|q| q.score);
-                let qb = b.analysis.and_then(|x| x.quality).map(|q| q.score);
-                match (qa, qb) {
-                    (Some(x), Some(y)) => x.total_cmp(&y),
-                    (None, None) => std::cmp::Ordering::Equal,
-                    // unscanned photos have no place among scores: first when ascending
-                    (None, Some(_)) => std::cmp::Ordering::Less,
-                    (Some(_), None) => std::cmp::Ordering::Greater,
-                }
-            }
+            SortKey::Quality => quality_rank(a).cmp(&quality_rank(b)),
         }
         .then_with(|| if self.key.ties_by_name() { cmp_name(&a.file_name, &b.file_name) } else { std::cmp::Ordering::Equal })
         .then(a.id.cmp(&b.id));
         if self.ascending { o } else { o.reverse() }
+    }
+}
+
+/// Where a photo stands among the Image Quality scores: unscanned photos rank below every score (first ascending,
+/// last descending); the score is read to a thousandth (the stored score's precision) and one higher, so a measured
+/// 0 stays above "no score at all"; a score outside 0..100 counts as the nearest end, a score that is not a number
+/// as none. The one reading of a Quality sort: [`Sort::order`] and the sort a query runs both use it, so a photo put
+/// among a listed order lands where a fresh sort would put it.
+fn quality_rank(p: &Photo) -> u64 {
+    match p.analysis.and_then(|a| a.quality) {
+        Some(q) if q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
+        _ => 0,
     }
 }
 
@@ -309,6 +311,7 @@ pub(crate) struct Sorted {
     seed: u64,
     structural: u64,
     other: u64,
+    quality: u64,
     len: usize,
     /// Photo ids by rank.
     order: Vec<PhotoId>,
@@ -328,6 +331,8 @@ pub(crate) struct SortCache {
     structural: u64,
     /// Any other sort key changed (rating, edit time, file size).
     other: u64,
+    /// A photo's Image Quality scan changed (the Quality order reads nothing else of a photo).
+    quality: u64,
     entries: std::sync::Mutex<Vec<std::sync::Arc<Sorted>>>,
 }
 
@@ -349,6 +354,44 @@ impl std::fmt::Debug for SortCache {
     }
 }
 
+/// How smart albums' rules were read ([`Filter::prepare_one`]), kept for the revision they were read at, so asking
+/// whether one photo after another is in an album reads them once.
+#[derive(Default)]
+pub(crate) struct PreparedCache(std::sync::Mutex<((u64, u64), std::collections::HashMap<crate::AlbumId, std::sync::Arc<Prepared>>)>);
+
+impl PreparedCache {
+    /// `key`: the revision and the generation of the plug-in number fields the rules were read with.
+    pub(crate) fn get(&self, key: (u64, u64), id: crate::AlbumId, read: impl FnOnce() -> Prepared) -> std::sync::Arc<Prepared> {
+        let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.0 != key {
+            *g = (key, Default::default());
+        }
+        g.1.entry(id).or_insert_with(|| std::sync::Arc::new(read())).clone()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).1.clear();
+    }
+}
+
+impl Clone for PreparedCache {
+    fn clone(&self) -> Self {
+        PreparedCache::default()
+    }
+}
+
+impl PartialEq for PreparedCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for PreparedCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreparedCache")
+    }
+}
+
 /// Orders worth keeping: below this a sort is cheaper than the bookkeeping.
 const CACHE_SORT_FROM: usize = 2_000;
 
@@ -362,13 +405,26 @@ impl SortCache {
         }
     }
 
+    /// The Image Quality scans changed: the kept Quality order is retired, the other kept orders are not.
+    pub(crate) fn bump_quality(&mut self) {
+        self.quality = self.quality.wrapping_add(1);
+    }
+
+    /// The kept order of `key` (shuffle `seed`) if it is still served, for tests that ask what an op retired.
+    #[cfg(test)]
+    pub(crate) fn kept(&self, key: SortKey, seed: u64, len: usize) -> Option<std::sync::Arc<Sorted>> {
+        let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.iter().find(|e| self.valid(e, key, seed, len)).cloned()
+    }
+
     fn valid(&self, e: &Sorted, key: SortKey, seed: u64, len: usize) -> bool {
-        let only_structural = matches!(key, SortKey::CaptureDate | SortKey::ImportDate | SortKey::Random);
-        e.key == key
-            && (key != SortKey::Random || e.seed == seed)
-            && e.len == len
-            && e.structural == self.structural
-            && (only_structural || e.other == self.other)
+        // what each key's order reads, beyond which photos exist, their capture times and file names (`structural`)
+        let current = match key {
+            SortKey::CaptureDate | SortKey::ImportDate | SortKey::Random => true,
+            SortKey::Quality => e.quality == self.quality,
+            SortKey::EditDate | SortKey::FileName | SortKey::Rating | SortKey::FileSize | SortKey::Custom => e.other == self.other,
+        };
+        e.key == key && (key != SortKey::Random || e.seed == seed) && e.len == len && e.structural == self.structural && current
     }
 
     /// The order of `all` (the catalog's photos in id order) by `sort`, built when missing. `None`
@@ -396,6 +452,7 @@ impl SortCache {
             seed: sort.seed,
             structural: self.structural,
             other: self.other,
+            quality: self.quality,
             len: all.len(),
             order,
             rank,
@@ -488,13 +545,7 @@ fn sort_photos<'a>(v: Vec<&'a Photo>, sort: &Sort) -> Vec<PhotoId> {
         SortKey::Rating => (none, none, |p, _| u64::from(p.rating)),
         SortKey::FileSize => (none, none, |p, _| p.file_size),
         SortKey::Random => (none, none, |p, seed| shuffle_rank(seed, p.id)),
-        // Unscanned photos rank below every score (first ascending, last descending), as
-        // `Sort::order` puts them; the score is kept to a thousandth (the stored score's
-        // precision) and one higher, so a measured 0 stays above "no score at all".
-        SortKey::Quality => (none, none, |p, _| match p.analysis.and_then(|a| a.quality) {
-            Some(q) if q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
-            _ => 0,
-        }),
+        SortKey::Quality => (none, none, |p, _| quality_rank(p)),
         SortKey::FileName => {
             let mut keyed: Vec<(String, u64)> = v.into_iter().map(|p| (p.file_name.to_lowercase(), p.id.0)).collect();
             keyed.sort_unstable_by(|a, b| {
@@ -650,21 +701,79 @@ pub(crate) struct Prepared {
     only: Option<std::collections::HashSet<PhotoId>>,
     /// A pass over many photos: the catalog's kept search text is made when missing.
     whole: bool,
-    /// [`Filter::capture_month_day`] as numbers (month, day); `None` without it.
+    /// [`Filter::capture_month_day`] as numbers (month, day); `None` without it, or when the Memories fields
+    /// can't be read ([`Prepared::memories_unreadable`]).
     month_day: Option<(u32, u32)>,
+    /// The Memories fields hold something that can't be read ([`Filter::memories_problem`]): no photo matches,
+    /// rather than the filter dropping what it can't read and matching every one.
+    memories_unreadable: bool,
+    /// The filter's album field names a collection that is gone, or a smart album that can't be read as a whole: no
+    /// photo is in it.
+    rules_unreadable: bool,
+    /// How the rules were read for the pass ([`crate::rules::Walk::plan`]); `None` when every rule is an ordinary one.
+    plan: Option<crate::rules::Plan>,
+    /// The smart albums the rules test that can't be read as a whole, prepared as filters of their own.
+    nested: crate::rules::Nested,
+    /// The filter's album field names a smart album that can't be read as a whole: a photo is in it when that album
+    /// lists it ([`crate::rules::Walk::album_field`]).
+    album_nested: Option<crate::AlbumId>,
 }
 
 impl Prepared {
     /// What every filter has, whatever the pass: the library folder and the calendar day asked for.
-    fn base(filter: &Filter) -> Self {
-        Prepared { root: filter.library_root(), only: None, whole: false, month_day: filter.capture_month_day.as_deref().and_then(month_day_of) }
+    fn base(filter: &Filter, rules_unreadable: bool, plan: Option<crate::rules::Plan>) -> Self {
+        let memories_unreadable = filter.memories_problem().is_some();
+        let month_day = filter.capture_month_day.as_deref().filter(|_| !memories_unreadable).and_then(month_day_of);
+        Prepared {
+            root: filter.library_root(),
+            only: None,
+            whole: false,
+            month_day,
+            memories_unreadable,
+            rules_unreadable,
+            plan,
+            nested: Default::default(),
+            album_nested: None,
+        }
     }
 }
 
-/// `MM-DD` as (month, day) when it is well-formed (the callers that take it from a command check it first).
+/// Whether `day` is a calendar day written `MM-DD`: two digits, a hyphen, two digits, naming a day that exists in a
+/// leap year (so `02-29` is one, `02-30` and `13-01` are not). The one reading of the Memories day in the catalog: the
+/// matcher and [`Filter::memories_problem`] use it. (The engine's commands still carry a copy of it, `valid_memories_day`,
+/// until they call this.)
+pub fn valid_month_day(day: &str) -> bool {
+    month_day_of(day).is_some()
+}
+
+/// `MM-DD` as (month, day) when it is a calendar day ([`valid_month_day`]).
 fn month_day_of(day: &str) -> Option<(u32, u32)> {
-    let (m, d) = day.split_once('-')?;
-    Some((m.parse().ok()?, d.parse().ok()?))
+    let b = day.as_bytes();
+    if b.len() != 5 || b.get(2) != Some(&b'-') || !b.iter().enumerate().all(|(i, c)| i == 2 || c.is_ascii_digit()) {
+        return None;
+    }
+    let month = day.get(..2)?.parse::<u32>().ok()?;
+    let date = day.get(3..)?.parse::<u32>().ok()?;
+    chrono::NaiveDate::from_ymd_opt(2000, month, date).map(|_| (month, date))
+}
+
+impl Filter {
+    /// What is wrong with the Memories (On This Day) fields, if anything: a day that is not a calendar day
+    /// (`MM-DD`, February 29 included), a year outside 1 to 9999, or a year without a day. A filter with such a
+    /// problem matches no photo (a day it can't read must not widen the view to every photo). The engine's commands refuse
+    /// the same three things, with their own copy of the check until they call this.
+    pub fn memories_problem(&self) -> Option<&'static str> {
+        if self.capture_month_day.as_deref().is_some_and(|day| !valid_month_day(day)) {
+            return Some("captureMonthDay must be a valid MM-DD date");
+        }
+        if self.capture_before_year.is_some_and(|year| !(1..=9999).contains(&year)) {
+            return Some("captureBeforeYear must be a year from 1 to 9999");
+        }
+        if self.capture_before_year.is_some() && self.capture_month_day.is_none() {
+            return Some("captureBeforeYear needs captureMonthDay");
+        }
+        None
+    }
 }
 
 /// A photo's place in the shuffle for `seed`.
@@ -1116,18 +1225,54 @@ impl Filter {
     }
 
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
-        self.matches_in(p, cat, &self.prepare_one())
+        self.matches_in(p, cat, &self.prepare_one(cat))
     }
 
     /// [`Filter::prepare`] for testing one photo (the `only` ids are looked through, not hashed).
-    pub(crate) fn prepare_one(&self) -> Prepared {
-        Prepared::base(self)
+    pub(crate) fn prepare_one(&self, cat: &Catalog) -> Prepared {
+        self.prepare_one_at(cat, crate::rules::evaluating_depth())
+    }
+
+    /// [`Filter::prepare_one`] for the rules of a smart album that is itself evaluated (its listing, its count, a
+    /// question whether a photo is in it): one more album on the evaluation's stack than the filter of someone's has.
+    pub(crate) fn prepare_album_one(&self, cat: &Catalog) -> Prepared {
+        self.prepare_one_at(cat, crate::rules::evaluating_depth() + 1)
+    }
+
+    fn prepare_one_at(&self, cat: &Catalog, base: usize) -> Prepared {
+        let mut walk = crate::rules::Walk::at(base);
+        let mut prepared = self.prepare_in(cat, &mut walk);
+        prepared.nested = walk.into_nested();
+        prepared
+    }
+
+    /// [`Filter::prepare_one`] as a part of a walk over the albums that test one another: the rules read (each once),
+    /// the album field checked.
+    pub(crate) fn prepare_in(&self, cat: &Catalog, walk: &mut crate::rules::Walk) -> Prepared {
+        let (rules_unreadable, album_nested) = self.album.map_or((false, None), |a| walk.album_field(a, cat));
+        let plan = self.rule_set.as_ref().map(|rs| walk.plan(rs, cat, false)).filter(|plan| !plan.is_plain());
+        Prepared { album_nested, ..Prepared::base(self, rules_unreadable, plan) }
+    }
+
+    /// [`Filter::prepare_one`] for the filter of a smart album tested by an Album rule that can be read as a whole
+    /// (the rule set that holds the rule was read, the smart albums it leads to with it): every rule is an ordinary one.
+    pub(crate) fn prepare_nested(&self) -> Prepared {
+        Prepared::base(self, false, None)
     }
 
     /// What [`Filter::matches_in`] needs worked out once for a pass over many photos rather than
     /// once per photo: the library folder's identity and the `only` ids as a set.
-    pub(crate) fn prepare(&self) -> Prepared {
-        Prepared { only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()), whole: true, ..Prepared::base(self) }
+    pub(crate) fn prepare(&self, cat: &Catalog) -> Prepared {
+        self.whole(self.prepare_one(cat))
+    }
+
+    /// [`Filter::prepare`] for the rules of a smart album that is itself evaluated ([`Filter::prepare_album_one`]).
+    pub(crate) fn prepare_album(&self, cat: &Catalog) -> Prepared {
+        self.whole(self.prepare_album_one(cat))
+    }
+
+    fn whole(&self, prepared: Prepared) -> Prepared {
+        Prepared { only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()), whole: true, ..prepared }
     }
 
     /// [`Filter::library_folder`] as a folder identity ([`folder_key`]); `None` without a choice.
@@ -1140,7 +1285,13 @@ impl Filter {
     /// [`Filter::matches`] with what [`Filter::prepare`] works out done already, so a query over a
     /// big library does that once, not once per photo.
     pub(crate) fn matches_in(&self, p: &Photo, cat: &Catalog, prepared: &Prepared) -> bool {
-        if p.deleted != self.deleted {
+        self.matches_in_with(p, cat, prepared, &prepared.nested)
+    }
+
+    /// [`Filter::matches_in`] with the prepared filters of the smart albums that can't be read as a whole, kept by the
+    /// pass that asked.
+    pub(crate) fn matches_in_with(&self, p: &Photo, cat: &Catalog, prepared: &Prepared, nested: &crate::rules::Nested) -> bool {
+        if prepared.rules_unreadable || prepared.memories_unreadable || p.deleted != self.deleted {
             return false;
         }
         if self.in_library.is_some_and(|want| p.in_library() != want) {
@@ -1176,10 +1327,15 @@ impl Filter {
         if self.edited.is_some_and(|e| e != p.is_edited()) {
             return false;
         }
-        if let Some(rs) = &self.rule_set
-            && !rs.matches(p, cat)
-        {
-            return false;
+        if let Some(rs) = &self.rule_set {
+            // (only a yes lists a photo: a rule the matcher can't read answers unknown, see `RuleSet::matches`)
+            let listed = match &prepared.plan {
+                Some(plan) => rs.eval3(plan, nested, p, cat) == crate::rules::Tri::True,
+                None => rs.eval(p, cat),
+            };
+            if !listed {
+                return false;
+            }
         }
         if !self.flags.is_empty() && !self.flags.contains(&p.flag) {
             return false;
@@ -1232,7 +1388,10 @@ impl Filter {
             }
         }
         if let Some(a) = self.album
-            && !cat.album_contains(a, p)
+            && !match prepared.album_nested {
+                Some(id) => cat.member_of_unreadable(id, p, nested),
+                None => cat.album_contains_nested(a, p),
+            }
         {
             return false;
         }
@@ -1413,7 +1572,7 @@ impl Catalog {
         }
         let listed: std::collections::HashSet<PhotoId> = was.iter().copied().filter(|id| touched.binary_search(id).is_ok()).collect();
         let mut ids: Vec<PhotoId> = was.iter().copied().filter(|id| !listed.contains(id)).collect();
-        let (prepared, within_prepared) = (filter.prepare_one(), within.map(Filter::prepare_one));
+        let (prepared, within_prepared) = (filter.prepare_one(self), within.map(|w| w.prepare_one(self)));
         for id in touched {
             let Some(p) = self.photo(*id) else { continue };
             let kept = within.zip(within_prepared.as_ref()).is_some_and(|(w, wp)| listed.contains(id) && w.matches_in(p, self, wp));
@@ -1428,7 +1587,7 @@ impl Catalog {
 
     /// How many of the photos matching `filter` carry each culling mark (the filter bar's counts).
     pub fn tally(&self, filter: &Filter) -> Tally {
-        let prepared = filter.prepare();
+        let prepared = filter.prepare(self);
         let mut t = Tally::default();
         for p in self.photos().filter(|p| filter.matches_in(p, self, &prepared)) {
             t.total += 1;
@@ -1471,7 +1630,7 @@ impl Catalog {
 
     /// How many photos match `filter`: [`Catalog::query`]'s length without its sorting.
     pub fn count(&self, filter: &Filter) -> usize {
-        let prepared = filter.prepare();
+        let prepared = filter.prepare(self);
         self.photos().filter(|p| filter.matches_in(p, self, &prepared)).count()
     }
 
@@ -1488,9 +1647,9 @@ impl Catalog {
         cached: bool,
         keeping: Option<(&std::collections::HashSet<PhotoId>, &Filter)>,
     ) -> Vec<PhotoId> {
-        let prepared = filter.prepare();
+        let prepared = filter.prepare(self);
         // `within` only decides for the few kept photos: worked out per photo, not hashed
-        let within_prepared = keeping.map(|(_, within)| within.prepare_one());
+        let within_prepared = keeping.map(|(_, within)| within.prepare_one(self));
         let keep = |p: &&Photo| {
             filter.matches_in(p, self, &prepared)
                 || keeping.zip(within_prepared.as_ref()).is_some_and(|((kept, within), wp)| kept.contains(&p.id) && within.matches_in(p, self, wp))
@@ -1645,7 +1804,7 @@ impl Catalog {
     pub fn people_in(&self, filter: &Filter) -> Vec<Person> {
         let filter = Filter { person: None, people: Vec::new(), ..filter.clone() };
         let mut m: std::collections::HashMap<String, (Person, f64)> = Default::default();
-        let prepared = filter.prepare();
+        let prepared = filter.prepare(self);
         for p in self.photos().filter(|p| filter.matches_in(p, self, &prepared)) {
             let mut seen: Vec<String> = Vec::new();
             for r in p.meta.regions.iter().filter(|r| r.kind == lcc_meta::RegionKind::Face) {

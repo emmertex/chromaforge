@@ -2574,7 +2574,7 @@ pub(crate) fn show_model_folder(app: &mut LccApp) -> Result<serde_json::Value, S
         crate::tasks::spawn(
             app,
             "Show in File Manager",
-            Some("openModelFolder"),
+            crate::tasks::Row::Show("openModelFolder", lcc_engine::activity::Cancel::Drop("asks the OS to show a folder")),
             move || open_folder(&folder),
             |app, ctx, result| {
                 if let Err(e) = result {

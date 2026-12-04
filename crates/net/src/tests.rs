@@ -184,6 +184,37 @@ fn multipart_upload_streams_with_progress() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A body streamed from a reader goes out whole with its length and content type, with progress;
+/// a reader shorter or longer than announced fails the request.
+#[test]
+fn a_reader_body_streams_and_a_wrong_length_fails() {
+    let (port, seen, h) = serve(1, |r| response("200 OK", &[], format!("{}", r.body.len()).as_bytes()));
+    let data = vec![0x5Au8; 200_000];
+    let mut last = (0, None);
+    let mut progress = |s: u64, t: Option<u64>| last = (s, t);
+    let r = client()
+        .put(&format!("http://127.0.0.1:{port}/up"))
+        .body_reader("image/x-raw", Box::new(std::io::Cursor::new(data.clone())), 200_000)
+        .progress(&mut progress)
+        .send()
+        .unwrap();
+    assert_eq!(r.text().unwrap(), "200000");
+    assert_eq!(last, (200_000, Some(200_000)));
+    h.join().unwrap();
+    let req = seen.lock().unwrap()[0].clone();
+    assert_eq!(req.header("content-type"), Some("image/x-raw"));
+    assert_eq!(req.body, data);
+    for (have, said) in [(10usize, 20u64), (30, 20)] {
+        let (port, _, h) = serve(1, |_| response("200 OK", &[], b""));
+        let r = client().put(&format!("http://127.0.0.1:{port}/up")).body_reader("x/y", Box::new(std::io::Cursor::new(vec![1u8; have])), said).send();
+        assert!(matches!(&r, Err(NetError::Io(_))), "{have} bytes said to be {said}: {r:?}");
+        drop(h);
+    }
+    // a content type that can't be sent is refused before connecting
+    let r = client().put("http://127.0.0.1:9/").body_reader("a\r\nb", Box::new(std::io::empty()), 0).send();
+    assert!(matches!(r, Err(NetError::BadHeader(_))), "{r:?}");
+}
+
 #[test]
 fn redirects_keep_credentials_on_the_origin_only() {
     let (other, other_seen, h2) = serve(1, |_| response("200 OK", &[], b"elsewhere"));

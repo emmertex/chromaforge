@@ -29,33 +29,42 @@
 
 pub mod about;
 mod b64;
+pub mod background;
 mod context;
 pub mod manager;
 pub mod manifest;
 pub mod marketplace;
+pub mod paths;
 pub mod permissions;
+pub mod print;
 pub mod programs;
 pub mod publish;
 mod runtime;
 mod safe_io;
 pub mod settings;
+pub mod sftp;
 pub mod signature;
 mod store;
 pub mod updates;
 
 pub use about::About;
-pub use context::{HostApi, JobReporter, JobUnit, NoHost, PIXELS_DEFAULT_EDGE, PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, Unwatched};
+pub use context::{
+    COPY_TICK, CopyRequest, DngRequest, HostApi, JobReporter, JobUnit, MAX_FORM_NAME, MAX_FORM_PARTS, MAX_HTTP_TIMEOUT_SECS, MAX_JOB_LABEL,
+    MAX_RESPONSE_HEADERS, MAX_SECRET_BYTES, MAX_SPAWNED, NoHost, PIXELS_DEFAULT_EDGE, PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, RUN_TICK, SecretOp,
+    SecretRequest, SpawnRequest, Unwatched, secret_service,
+};
 pub use manager::{
-    Begun, Denial, Failed, Installed, LastCheck, Manager, PendingCall, Pin, Prepared, RequestState, SettingsView, SignerAnswer, UpdateCheck,
-    duplicate_error, read_module,
+    BeforeImportAsk, Begun, Denial, Failed, Installed, LastCheck, Manager, PendingCall, Pin, Prepared, RequestState, SettingsView, SignerAnswer,
+    UpdateCheck, duplicate_error, read_module,
 };
 pub use manifest::{
     CommandDecl, DestinationDecl, Field, FieldKind, HOST_FEATURES, Header, Hooks, MAX_PICTURE_BYTES, MAX_QUICK_ACTIONS, Manifest, MetadataField,
     PublishDecl,
 };
-pub use permissions::{FsRoot, Group, Permissions, Request, refused_root};
-pub use programs::{EndStatus, Exit, Found, ProgramDecl, Reservation, RunDir, Running, StartRequest};
+pub use permissions::{FsRoot, Group, Permissions, Request, cert_key, cert_value, host_key_key, host_key_value, local_network_host, refused_root};
+pub use programs::{EndStatus, Exit, Found, ProgramDecl, Ran, Reservation, RunDir, Running, StartRequest};
 pub use runtime::{ABI_VERSION, Inspection, Limits, LogLine, LogSource, MANIFEST_SECTION, ManifestSource, Outcome, Plugin};
+pub use safe_io::open_checked;
 pub use settings::SettingsStore;
 pub use signature::{MAX_SIGNATURE_BYTES, SIGNATURE_SECTION, Signature, Signer};
 pub use store::NamespaceStore;
@@ -114,6 +123,20 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// `text` with each of `secrets` (values a plug-in handled) replaced by `[secret]`, longest first so
+/// one secret inside another doesn't leave a piece showing.
+pub fn redact(text: &str, secrets: &[String]) -> String {
+    let mut sorted: Vec<&String> = secrets.iter().filter(|s| !s.is_empty()).collect();
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut out = text.to_string();
+    for s in sorted {
+        if out.contains(s.as_str()) {
+            out = out.replace(s.as_str(), "[secret]");
+        }
+    }
+    out
+}
 
 /// "needs `a` and `b`, which this version of the app doesn't have".
 fn missing_message(missing: &[String]) -> String {

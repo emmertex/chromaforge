@@ -45,6 +45,7 @@ pub(crate) const V_RESOLUTION: u8 = 0x32;
 pub(crate) const V_RANGE: u8 = 0x33;
 pub(crate) const V_BEG_COLLECTION: u8 = 0x34;
 pub(crate) const V_END_COLLECTION: u8 = 0x37;
+pub(crate) const V_TEXT_WO_LANG: u8 = 0x41;
 pub(crate) const V_NAME_WO_LANG: u8 = 0x42;
 pub(crate) const V_KEYWORD: u8 = 0x44;
 pub(crate) const V_URI: u8 = 0x45;
@@ -468,12 +469,14 @@ pub fn set_trust_on_first_use(on: bool) {
     TOFU.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// IPP over TLS: one HTTPS POST through `lcc-net`.
+/// IPP over TLS: one HTTPS POST through `lcc-net`. `extra`: fingerprints trusted for this
+/// request only, besides the app's list.
 #[cfg(not(target_arch = "wasm32"))]
-fn send_tls(u: &IppUri, msg: &Message, document: &[u8]) -> Result<Message> {
+fn send_tls(u: &IppUri, msg: &Message, document: &[u8], extra: &[String]) -> Result<Message> {
     let key = u.host_header();
     let mut trust = lcc_net::Trust::new();
-    let pins: Vec<String> = trusted().iter().filter(|(k, _)| *k == key).map(|(_, f)| f.clone()).collect();
+    let mut pins: Vec<String> = trusted().iter().filter(|(k, _)| *k == key).map(|(_, f)| f.clone()).collect();
+    pins.extend(extra.iter().cloned());
     for f in &pins {
         if let Some(fp) = lcc_net::Fingerprint::parse(f) {
             trust = trust.with_pinned(fp);
@@ -514,15 +517,22 @@ fn send_tls(u: &IppUri, msg: &Message, document: &[u8]) -> Result<Message> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn send_tls(_: &IppUri, _: &Message, _: &[u8]) -> Result<Message> {
+fn send_tls(_: &IppUri, _: &Message, _: &[u8], _: &[String]) -> Result<Message> {
     Err(PrintError::Ipp("printing to a printer is not available in the web app".into()))
 }
 
 /// Sends `msg` followed by `document` to `uri` and returns the parsed response.
 pub fn send(uri: &str, msg: &Message, document: &[u8]) -> Result<Message> {
+    send_pinned(uri, msg, document, &[])
+}
+
+/// [`send`], an `ipps://` printer also trusted when its certificate's SHA-256 fingerprint is one
+/// of `pins` (`AB:CD:…`; trusted for this request only, never added to the app's list): what a
+/// plug-in's own trusted certificates add.
+pub fn send_pinned(uri: &str, msg: &Message, document: &[u8], pins: &[String]) -> Result<Message> {
     let u = IppUri::parse(uri)?;
     if u.tls {
-        return send_tls(&u, msg, document);
+        return send_tls(&u, msg, document, pins);
     }
     let addr = (u.host.as_str(), u.port)
         .to_socket_addrs()
@@ -766,6 +776,11 @@ pub fn pwg_media_size(name: &str) -> Option<Size> {
 
 /// Get-Printer-Attributes: formats, media sizes and margins.
 pub fn printer_info(uri: &str) -> Result<PrinterInfo> {
+    printer_info_pinned(uri, &[])
+}
+
+/// [`printer_info`] with certificates trusted for this request only ([`send_pinned`]).
+pub fn printer_info_pinned(uri: &str, pins: &[String]) -> Result<PrinterInfo> {
     let req = [
         "printer-name",
         "printer-state",
@@ -790,7 +805,7 @@ pub fn printer_info(uri: &str) -> Result<PrinterInfo> {
         "requested-attributes",
         req.iter().map(|s| Value::Text((*s).into())).collect(),
     );
-    let resp = send(uri, &msg, &[])?;
+    let resp = send_pinned(uri, &msg, &[], pins)?;
     if !resp.is_success() {
         return Err(PrintError::Ipp(format!("Get-Printer-Attributes failed: status 0x{:04x}", resp.code)));
     }
@@ -893,6 +908,23 @@ pub fn print_job(uri: &str, user: &str, job_name: &str, format: &str, copies: u3
 
 /// [`print_job`] with the printer's own options (paper type, tray, quality, two-sided).
 pub fn print_job_with(uri: &str, user: &str, job_name: &str, format: &str, copies: u32, driver: &DriverOptions, document: &[u8]) -> Result<i32> {
+    print_job_pinned(uri, &JobTicket { user, name: job_name, format, copies, driver }, document, &[])
+}
+
+/// Who sends a Print-Job, what it is called, its format (`application/pdf`, `image/jpeg`), copies
+/// (1-999) and the printer's own options.
+#[derive(Clone, Copy, Debug)]
+pub struct JobTicket<'a> {
+    pub user: &'a str,
+    pub name: &'a str,
+    pub format: &'a str,
+    pub copies: u32,
+    pub driver: &'a DriverOptions,
+}
+
+/// [`print_job_with`] with certificates trusted for this request only ([`send_pinned`]).
+pub fn print_job_pinned(uri: &str, t: &JobTicket<'_>, document: &[u8], pins: &[String]) -> Result<i32> {
+    let JobTicket { user, name: job_name, format, copies, driver } = *t;
     let mut msg = Message::request(OP_PRINT_JOB, 1, uri)
         .with(V_NAME_WO_LANG, "requesting-user-name", vec![Value::Text(user.into())])
         .with(V_NAME_WO_LANG, "job-name", vec![Value::Text(job_name.into())])
@@ -904,7 +936,7 @@ pub fn print_job_with(uri: &str, user: &str, job_name: &str, format: &str, copie
     if !job.is_empty() {
         msg.groups.push(Group { tag: TAG_JOB, attrs: job });
     }
-    let resp = send(uri, &msg, document)?;
+    let resp = send_pinned(uri, &msg, document, pins)?;
     if !resp.is_success() {
         let why = resp.attr(TAG_OPERATION, "status-message").and_then(|a| a.values.first()).and_then(Value::as_str).unwrap_or("").to_string();
         return Err(PrintError::Ipp(format!("Print-Job failed: status 0x{:04x} {why}", resp.code)));
@@ -949,6 +981,11 @@ impl JobState {
 
 /// Get-Job-Attributes: the state of job `job_id` on the printer at `uri`.
 pub fn job_state(uri: &str, user: &str, job_id: i32) -> Result<JobState> {
+    job_state_pinned(uri, user, job_id, &[])
+}
+
+/// [`job_state`] with certificates trusted for this request only ([`send_pinned`]).
+pub fn job_state_pinned(uri: &str, user: &str, job_id: i32, pins: &[String]) -> Result<JobState> {
     let msg = Message::request(OP_GET_JOB_ATTRIBUTES, 1, uri)
         .with(V_INTEGER, "job-id", vec![Value::Int(job_id)])
         .with(V_NAME_WO_LANG, "requesting-user-name", vec![Value::Text(user.into())])
@@ -957,7 +994,7 @@ pub fn job_state(uri: &str, user: &str, job_id: i32) -> Result<JobState> {
             "requested-attributes",
             vec![Value::Text("job-state".into()), Value::Text("job-state-reasons".into()), Value::Text("job-state-message".into())],
         );
-    let resp = send(uri, &msg, &[])?;
+    let resp = send_pinned(uri, &msg, &[], pins)?;
     if !resp.is_success() {
         return Err(PrintError::Ipp(format!("Get-Job-Attributes failed: status 0x{:04x}", resp.code)));
     }

@@ -172,6 +172,7 @@ pub fn inspect(app: &LccApp, ctx: &egui::Context) -> Value {
         "copied": app.copied,
         "toasts": toasts_json(app, ctx),
         "toastAction": toast_action_json(app, ctx),
+        "stack": crate::stack::json(app, ctx),
         "osd": crate::panels::surface_osd::state_json(app),
         "notices": app.notices,
         "quitPrompt": app.quit_prompt.as_ref().map(crate::QuitPrompt::text),

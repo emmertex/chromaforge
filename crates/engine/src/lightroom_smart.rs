@@ -353,6 +353,16 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
             };
             choice("treatment", op, id).ok_or_else(unsupported)
         }
+        "bitDepth" => number_rule("bitsPerChannel", op, c).ok_or_else(unsupported),
+        // Lightroom stores the TIFF photometric number: 2 is RGB, 32803 a colour filter array; no other has been seen
+        "colorMode" => {
+            let id = match num(value) {
+                Some(2.0) => "rgb",
+                Some(32803.0) => "raw",
+                _ => return Err(unsupported()),
+            };
+            choice("sourceColorMode", op, id).ok_or_else(unsupported)
+        }
         "aspectRatio" => {
             let id = value.and_then(Lua::str).filter(|v| ["landscape", "portrait", "square"].contains(v)).ok_or_else(unsupported)?;
             choice("aspect", op, id).ok_or_else(unsupported)
@@ -364,15 +374,11 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
             _ => Err(unsupported()),
         },
         "shutterSpeed" => shutter(op, num(value).ok_or_else(unsupported)?, num(c.get("value2"))).ok_or_else(unsupported),
-        // the cropped sizes are the shown photo's; the uncropped ones (`longEdge`, `width` …) have no field yet
-        "longEdgeCropped" | "shortEdgeCropped" | "megapixelsCropped" => {
-            let target = match name {
-                "longEdgeCropped" => "longEdge",
-                "shortEdgeCropped" => "shortEdge",
-                _ => "megapixels",
-            };
-            number_rule(target, op, c).ok_or_else(unsupported)
+        // the cropped sizes are the shown photo's; the plain names are the whole frame
+        "longEdgeCropped" | "shortEdgeCropped" | "widthCropped" | "heightCropped" | "megapixelsCropped" => {
+            number_rule(name.trim_end_matches("Cropped"), op, c).ok_or_else(unsupported)
         }
+        "longEdge" | "shortEdge" | "width" | "height" | "megapixels" => number_rule(&format!("{name}Uncropped"), op, c).ok_or_else(unsupported),
         "fileFormat" => {
             let raw = value.and_then(Lua::str).unwrap_or_default();
             let raw_upper = raw.to_ascii_uppercase();
@@ -409,6 +415,7 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
                 // Lightroom's `location` is its Sublocation; Cf's `location` also searches city, state and country
                 "location" => "sublocation",
                 "cameraSN" => "cameraSerial",
+                "colorProfile" => "sourceColorProfile",
                 "altText" => "altText",
                 "extDescr" => "extendedDescription",
                 "labelText" => "labelText",
@@ -667,8 +674,20 @@ mod tests {
             (r#"criteria = "longEdgeCropped", operation = ">=", value = 4000"#, Some(("longEdge", "gte", json!(4000.0)))),
             (r#"criteria = "shortEdgeCropped", operation = "<", value = 3000"#, Some(("shortEdge", "lt", json!(3000.0)))),
             (r#"criteria = "megapixelsCropped", operation = ">", value = 10"#, Some(("megapixels", "gt", json!(10.0)))),
-            (r#"criteria = "widthCropped", operation = ">", value = 3000"#, None),
-            (r#"criteria = "longEdge", operation = ">=", value = 4000"#, None),
+            (r#"criteria = "bitDepth", operation = "==", value = 16"#, Some(("bitsPerChannel", "is", json!(16.0)))),
+            (r#"criteria = "bitDepth", operation = ">", value = 8"#, Some(("bitsPerChannel", "gt", json!(8.0)))),
+            (r#"criteria = "colorMode", operation = "==", value = 2"#, Some(("sourceColorMode", "is", json!("rgb")))),
+            (r#"criteria = "colorMode", operation = "!=", value = 32803"#, Some(("sourceColorMode", "isNot", json!("raw")))),
+            (r#"criteria = "colorMode", operation = "==", value = 5"#, None),
+            (r#"criteria = "colorProfile", operation = "any", value = "sRGB""#, Some(("sourceColorProfile", "contains", json!("sRGB")))),
+            (r#"criteria = "colorProfile", operation = "==", value = "Display P3""#, Some(("sourceColorProfile", "is", json!("Display P3")))),
+            (r#"criteria = "widthCropped", operation = ">", value = 3000"#, Some(("width", "gt", json!(3000.0)))),
+            (r#"criteria = "heightCropped", operation = "<", value = 4000"#, Some(("height", "lt", json!(4000.0)))),
+            (r#"criteria = "longEdge", operation = ">=", value = 4000"#, Some(("longEdgeUncropped", "gte", json!(4000.0)))),
+            (r#"criteria = "shortEdge", operation = "<", value = 3000"#, Some(("shortEdgeUncropped", "lt", json!(3000.0)))),
+            (r#"criteria = "width", operation = ">", value = 3000"#, Some(("widthUncropped", "gt", json!(3000.0)))),
+            (r#"criteria = "height", operation = "<", value = 4000"#, Some(("heightUncropped", "lt", json!(4000.0)))),
+            (r#"criteria = "megapixels", operation = ">", value = 10"#, Some(("megapixelsUncropped", "gt", json!(10.0)))),
             (
                 r#"criteria = "lastExportTimestamp", operation = "inLast", value = 3"#,
                 Some(("lastExported", "inLast", json!({"n": 3.0, "unit": "day"}))),

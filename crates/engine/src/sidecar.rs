@@ -247,12 +247,28 @@ pub struct SidecarData {
     /// The pixel-filter plug-in stack (`lcpx:filters`), checked, uids reassigned; `None` when the sidecar has none
     /// (then `lc:settings`, if any, decides).
     pub plugin_filters: Option<Vec<lcc_develop::PluginFilter>>,
+    /// Why the packet's own `lc:settings` block was not (fully) used, when it was present but could not be read whole
+    /// (not JSON, or a key of the wrong type): what serde said, with the name of each key that was dropped. A block that
+    /// is JSON reads key by key ([`DevelopPatch::Readable`]); one that is not reads as nothing, and the reader then falls
+    /// back to the other develop fields the packet carries, if any. [`SidecarData::settings_warning`] reports it.
+    pub settings_error: Option<String>,
+    /// The parts of the `lc:settings` block that were dropped, by name (the closed form of `settings_error`):
+    /// `lc:settings` when the whole block was refused, else `lc:settings.<key>` for each key of it that could not be read.
+    pub settings_dropped: Vec<String>,
 }
+
+/// The name [`SidecarData::settings_dropped`] and the warning built from it use for the whole `lc:settings` block.
+const SETTINGS_BLOCK: &str = "lc:settings";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DevelopPatch {
     /// Our own complete settings (`lc:settings`).
     Full(Box<DevelopSettings>),
+    /// Our own settings (`lc:settings`) of which only some top-level keys could be read: the JSON of those keys, and the
+    /// names of the keys that could not. Applied to a photo ([`lcc_develop::DevelopSettings::merged_readable`]) every key
+    /// that read takes the sidecar's value (the default when the sidecar leaves it out: serialization omits a group at its
+    /// default), and only the unreadable keys stay as the photo has them.
+    Readable { kept: Value, dropped: Vec<String> },
     /// Mapped `crs:` fields (partial JSON, merged like a preset).
     Partial(Value),
 }
@@ -337,13 +353,43 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
         out.label = Some(ColorLabel::parse(l.trim()));
         out.label_text = Some(l.trim().to_string());
     }
-    let full = d.lc_settings.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|mut v| {
-        // (a flat-field map comes with them: taken out, the settings reference it)
-        out.vignetting_maps.extend(lcc_develop::absorb_portable(&mut v));
-        DevelopSettings::from_untrusted_json(&v).ok()
+    // (a block that can't be read whole is not silent, nor lost whole: a key that does not read costs that key, and
+    // `settings_error` / `settings_dropped` say which and why, so the caller can name the file)
+    let full = d.lc_settings.as_deref().and_then(|j| {
+        let mut v = match serde_json::from_str::<Value>(j) {
+            Ok(v) => v,
+            Err(e) => {
+                out.settings_error = Some(e.to_string());
+                out.settings_dropped = vec![SETTINGS_BLOCK.to_string()];
+                return None;
+            }
+        };
+        // (a flat-field map comes with them: taken out, the settings reference it. It is stored when the block gives any
+        // settings that read, and not from a block refused whole, which leaves no map behind; a block whose `optics` key is
+        // the one dropped stores a map nothing references: a harmless extra row)
+        let maps = lcc_develop::absorb_portable(&mut v);
+        let read = match DevelopSettings::from_untrusted_json_keeping_readable(&v) {
+            Ok(r) => r,
+            Err(e) => {
+                out.settings_error = Some(e.to_string());
+                out.settings_dropped = vec![SETTINGS_BLOCK.to_string()];
+                return None;
+            }
+        };
+        if read.dropped.is_empty() {
+            out.vignetting_maps.extend(maps);
+            return Some(DevelopPatch::Full(Box::new(read.settings)));
+        }
+        out.settings_error = Some(read.dropped.iter().map(|(k, why)| format!("{k}: {why}")).collect::<Vec<_>>().join("; "));
+        out.settings_dropped = read.dropped.iter().map(|(k, _)| format!("{SETTINGS_BLOCK}.{k}")).collect();
+        let any = read.kept.as_object().is_some_and(|o| !o.is_empty());
+        if any {
+            out.vignetting_maps.extend(maps);
+        }
+        any.then_some(DevelopPatch::Readable { kept: read.kept, dropped: read.dropped.into_iter().map(|(k, _)| k).collect() })
     });
     out.develop = match full {
-        Some(s) => Some(DevelopPatch::Full(Box::new(s))),
+        Some(patch) => Some(patch),
         None if crate::crs::has_adjustments(&d.properties) => {
             let (partial, unmapped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), target, crate::crs_masks::DEFAULT_ASPECT);
             // Lightroom's default profiles are named by nearly every sidecar; our own starting look stands
@@ -525,6 +571,17 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     }
     let mut develop = match &sc.develop {
         Some(DevelopPatch::Full(s)) => (**s).clone(),
+        // (every key that read takes the sidecar's value, only the unreadable ones stay the photo's; the settings are our
+        // own, so no Lightroom frame fitting). A merge that is refused leaves the photo as it is and says so
+        Some(DevelopPatch::Readable { kept, dropped }) => match p.develop.merged_readable(kept, dropped) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!(
+                    "the readable part of a sidecar's develop settings could not be merged ({e}); the photo's develop settings are left as they are"
+                );
+                (*p.develop).clone()
+            }
+        },
         Some(DevelopPatch::Partial(v)) => {
             let mut v = v.clone();
             if p.width > 0 && p.height > 0 {
@@ -562,6 +619,52 @@ fn same_xmp_values(a: &Photo, b: &Photo) -> bool {
 }
 
 impl SidecarData {
+    /// The typed warning for this sidecar's `lc:settings` block, when it was not (fully) used ([`SidecarData::settings_error`]):
+    /// code [`crate::import::ImportWarningCode::SettingsUnreadable`] naming what was dropped, with no path or photo (the
+    /// reader that holds them fills them in). The one producer of it: every reader of a sidecar calls it and puts what it
+    /// returns in its own report, in this shape. It also says it in the log, once per call, with `file`, which is made only
+    /// when there is something to say. `None` (and `file` unused) when the block read whole or there was none.
+    pub fn settings_warning(&self, file: impl FnOnce() -> String) -> Option<crate::import::ImportWarning> {
+        self.settings_error.as_ref()?;
+        if let Some(m) = self.settings_problem(&file()) {
+            log::warn!("{m}");
+        }
+        Some(crate::import::ImportWarning {
+            path: String::new(),
+            code: crate::import::ImportWarningCode::SettingsUnreadable,
+            profile: None,
+            mode: None,
+            fields: self.settings_dropped.clone(),
+            photo: None,
+        })
+    }
+
+    /// The plain line for [`Self::settings_warning`]: the file, why its settings block was not (fully) used, and what is used
+    /// instead (said from what the reader actually took, not assumed).
+    pub fn settings_problem(&self, file: &str) -> Option<String> {
+        let why = self.settings_error.as_ref()?;
+        // (`Full` is only produced when nothing was dropped, so there is no error to say it for)
+        let instead = match &self.develop {
+            Some(DevelopPatch::Readable { .. }) => "the keys that could be read are used and the others are left as they are",
+            Some(DevelopPatch::Partial(_)) => "only the other adjustment fields the file carries are used",
+            Some(DevelopPatch::Full(_)) | None => "the photo's develop settings are left as they are",
+        };
+        Some(format!("{file}: the saved develop settings can't be read ({why}); {instead}"))
+    }
+
+    /// Whether the sidecar says nothing a photo could take (the same as `SidecarData::default()`), not counting what it says
+    /// about itself: the unreadable-settings diagnostics. An import drops such a sidecar rather than carry it.
+    pub fn is_blank(&self) -> bool {
+        if self.develop.is_some() {
+            return false;
+        }
+        let mut bare = self.clone();
+        bare.settings_error = None;
+        bare.settings_dropped.clear();
+        bare.warnings.retain(|w| w.code != crate::import::ImportWarningCode::SettingsUnreadable);
+        bare == SidecarData::default()
+    }
+
     /// The ops that store the flat-field map these settings carried in `cat` (none when it has it already): ahead of
     /// the ops that apply them. The map links to no photo; the catalog finds its reference by the raw's SHA-1.
     pub fn vignetting_calibration_ops(&self, cat: &lcc_catalog::Catalog, now: &str) -> Vec<Op> {
@@ -858,7 +961,7 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
         contact: p.meta.contact.clone(),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
-        rating: Some(p.rating.min(5) as i8),
+        rating: Some(file_rating(p.rating)),
         label: p.label.map(|l| cat.label_name(l)),
         // (never the file's modification time standing in for a capture time nobody stated)
         capture_time: p.captured_stated().and_then(lcc_meta::DateTime::parse_iso),
@@ -892,29 +995,30 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
     // the pixel-filter stack goes in its own namespace, not in `lc:settings`
     let filters: Vec<lcc_meta::XmpPluginFilter> = p.develop.plugin_filters.iter().map(crate::cmd::plugin_filters::to_xmp).collect();
     // (a lens picked from the lens database goes with the settings as `optics.lens`, issue #307)
+    // (`None`: the settings can't be written as JSON, so the packet carries no `lc:settings` rather than an empty one)
     let settings = if filters.is_empty() {
-        serde_json::to_string(&*p.develop).unwrap_or_default()
+        settings_json(&*p.develop)
     } else {
         let mut d = (*p.develop).clone();
         d.plugin_filters.clear();
-        serde_json::to_string(&d).unwrap_or_default()
+        settings_json(&d)
     };
     // portable: the flat-field map goes with the settings (another catalog reads it back); settings without one are
     // written exactly as before
-    let settings = match p.develop.optics.vignetting_calibration.as_ref().and_then(|id| cat.vignetting_map(id)) {
-        Some(r) => {
+    let settings = match (settings, p.develop.optics.vignetting_calibration.as_ref().and_then(|id| cat.vignetting_map(id))) {
+        (Some(settings), Some(r)) => {
             let mut v: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
             lcc_develop::embed_portable(&mut v, |_| Some(r.map.clone()));
-            serde_json::to_string(&v).unwrap_or(settings)
+            Some(serde_json::to_string(&v).unwrap_or(settings))
         }
-        None => settings,
+        (settings, _) => settings,
     };
     let flag = match p.flag {
         Flag::None => "none",
         Flag::Pick => "pick",
         Flag::Reject => "reject",
     };
-    let mut lc = vec![("settings", settings.as_str())];
+    let mut lc: Vec<(&str, &str)> = settings.as_deref().map(|j| ("settings", j)).into_iter().collect();
     if all {
         lc.push(("flag", flag));
     }
@@ -942,6 +1046,20 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
     }
     let video: Vec<(&str, &str)> = video.iter().map(|(k, v)| (*k, v.as_str())).collect();
     lcc_meta::write_xmp_filters(&meta, &lc, &fields, &video, &filters)
+}
+
+/// `settings` as the JSON a sidecar's `lc:settings` carries. A value that can't be serialised (a map keyed by
+/// something other than a string, a failing `Serialize`) is logged and left out, not written as an empty string that
+/// reads back as "no settings" without a word.
+fn settings_json<T: Serialize + ?Sized>(settings: &T) -> Option<String> {
+    serde_json::to_string(settings).map_err(|e| log::warn!("the develop settings can't be written to the sidecar ({e}); it carries none")).ok()
+}
+
+/// A photo's star rating as a file stores it: 0 to 5 (a larger stored value is five, as the reader's `clamp(0, 5)`
+/// takes it; a bare `as i8` made 128 and up negative, which the reader takes for Reject). The one place that
+/// narrows a rating for a sidecar or an export.
+pub(crate) fn file_rating(rating: u8) -> i8 {
+    i8::try_from(rating.min(5)).unwrap_or(5)
 }
 
 /// The properties the app writes and owns in a sidecar: replaced on every save (removed when
@@ -1713,7 +1831,8 @@ impl Session {
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, naming) else { return Ok(None) };
         let sc = parse_sidecar(&packet, crate::crs::Target::for_photo(p)).map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
-        let sc = sc.with_file_orientation(orig);
+        let mut sc = sc.with_file_orientation(orig);
+        sc.warnings.extend(sc.settings_warning(|| from.display().to_string()));
         let mut warnings = sc.warnings.clone();
         for warning in &mut warnings {
             warning.path = orig.to_string();
@@ -2069,6 +2188,300 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// Settings that can't be written as JSON are left out of the packet (and logged), not written as an empty
+    /// string; ones that can, including a non-finite number (JSON has `null` for it), are written whole.
+    #[test]
+    fn settings_that_cant_be_serialised_are_left_out_not_written_empty() {
+        use std::collections::BTreeMap;
+        struct Failing;
+        impl serde::Serialize for Failing {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("refuses"))
+            }
+        }
+        // a map keyed by a pair has no JSON form
+        let pair_keys: BTreeMap<(u8, u8), u8> = BTreeMap::from([((1, 2), 3)]);
+        assert_eq!(super::settings_json(&Failing), None);
+        assert_eq!(super::settings_json(&pair_keys), None);
+        assert_eq!(super::settings_json(&BTreeMap::from([("a", 1)])).as_deref(), Some(r#"{"a":1}"#));
+        assert_eq!(super::settings_json(&[f64::NAN, f64::INFINITY, 1.5]).as_deref(), Some("[null,null,1.5]"));
+        assert_eq!(super::settings_json(&()).as_deref(), Some("null"));
+        // the photo's own settings are written, and the packet carries them
+        let p = photo();
+        let packet = super::sidecar_packet(&p, &lcc_catalog::Catalog::new());
+        assert!(packet.contains("<lc:settings>"), "{packet}");
+        assert!(matches!(super::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().develop, Some(DevelopPatch::Full(_))));
+    }
+
+    /// A saved settings block with one wrong-typed field is read in part (`Readable`: the sections that read are used, the
+    /// one that did not is named, and the packet's other develop fields do not stand in), and it is not silent: the reader
+    /// says why, so the caller can name the file. A good block, and a packet without one, say nothing.
+    #[test]
+    fn a_settings_block_that_cant_be_read_says_why() {
+        let p = photo();
+        let good = super::sidecar_packet(&p, &lcc_catalog::Catalog::new());
+        let sc = super::parse_sidecar(&good, crate::crs::Target::Rendered).unwrap();
+        assert!(sc.settings_error.is_none() && matches!(sc.develop, Some(DevelopPatch::Full(_))));
+        // the block, with the exposure written as text
+        let (a, b) = (good.find("<lc:settings>").unwrap() + "<lc:settings>".len(), good.find("</lc:settings>").unwrap());
+        let json = &good[a..b];
+        let mut v: serde_json::Value =
+            serde_json::from_str(&json.replace("&quot;", "\"").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")).unwrap();
+        v["light"]["exposure"] = serde_json::json!("a lot");
+        let wrong = good.replacen(json, &v.to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"), 1);
+        let sc = super::parse_sidecar(&wrong, crate::crs::Target::Rendered).unwrap();
+        let Some(DevelopPatch::Readable { kept, dropped }) = &sc.develop else { panic!("read in part, not whole or not at all: {:?}", sc.develop) };
+        assert_eq!(dropped, &["light".to_string()]);
+        assert!(kept.get("light").is_none(), "the unreadable section is not among those kept: {kept}");
+        let why = sc.settings_error.clone().expect("it says why");
+        assert!(why.contains("exposure") || why.contains("invalid type"), "{why}");
+        // the warning names the file and says why
+        let line = sc.settings_problem("/shots/a.xmp").expect("a warning");
+        assert!(line.contains("/shots/a.xmp") && line.contains(&why), "{line}");
+        assert_eq!(super::parse_sidecar(&good, crate::crs::Target::Rendered).unwrap().settings_problem("/shots/a.xmp"), None);
+        // a block that is not JSON at all says so too
+        let garbled = good.replacen(json, "{not json", 1);
+        assert!(super::parse_sidecar(&garbled, crate::crs::Target::Rendered).unwrap().settings_error.is_some());
+        // and a packet that carries no block has nothing to say
+        let none = good.replacen(&good[good.find("<lc:settings>").unwrap()..good.find("</lc:settings>").unwrap() + "</lc:settings>".len()], "", 1);
+        assert!(!none.contains("lc:settings"));
+        assert!(super::parse_sidecar(&none, crate::crs::Target::Rendered).unwrap().settings_error.is_none());
+    }
+
+    /// The packet `good` with its `lc:settings` block changed by `edit` (the JSON the block holds).
+    fn packet_with_settings(good: &str, edit: impl FnOnce(&mut serde_json::Value)) -> String {
+        let (a, b) = (good.find("<lc:settings>").unwrap() + "<lc:settings>".len(), good.find("</lc:settings>").unwrap());
+        let json = &good[a..b];
+        let mut v: serde_json::Value =
+            serde_json::from_str(&json.replace("&quot;", "\"").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")).unwrap();
+        edit(&mut v);
+        good.replacen(json, &v.to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"), 1)
+    }
+
+    /// One key the reader cannot read costs that key, not the saved settings (REVIEW2-156): the others are taken, and what is
+    /// left as the photo has it is not reset; the sidecar names what was dropped, by key, in a typed list and in the text.
+    /// A block that is not JSON is still refused whole, a block that reads says nothing, and the warning is made once.
+    #[test]
+    fn one_unreadable_settings_key_costs_only_that_key() {
+        let mut p = photo();
+        let good = super::sidecar_packet(&p, &lcc_catalog::Catalog::new());
+        let wrong = packet_with_settings(&good, |v| {
+            v["light"]["exposure"] = serde_json::json!("a lot");
+            v["effects"]["clarity"] = serde_json::json!(40.0);
+        });
+        let sc = super::parse_sidecar(&wrong, crate::crs::Target::Rendered).unwrap();
+        assert!(matches!(sc.develop, Some(DevelopPatch::Readable { .. })), "{:?}", sc.develop);
+        assert_eq!(sc.settings_dropped, ["lc:settings.light"]);
+        let why = sc.settings_error.clone().expect("it says why");
+        assert!(why.starts_with("light:"), "the key is named: {why}");
+        // applied to a photo that has its own exposure, the exposure stays and the readable key lands
+        let mut d = (*p.develop).clone();
+        d.light.exposure = 1.25;
+        p.develop = std::sync::Arc::new(d);
+        assert!(super::merge_into(&mut p, &sc, "now"));
+        assert_eq!((p.develop.light.exposure, p.develop.effects.clarity), (1.25, 40.0));
+        // the one typed warning names the dropped key, under its own code (not another editor's unmapped fields), and the
+        // file's name is made only when there is something to say
+        let w = sc.settings_warning(|| "/shots/a.xmp".to_string()).expect("a warning");
+        assert_eq!(w.fields, ["lc:settings.light"]);
+        assert_eq!(w.code, crate::import::ImportWarningCode::SettingsUnreadable);
+        assert_eq!((w.path.as_str(), w.photo), ("", None), "the reader that holds them fills them in");
+        let line = sc.settings_problem("/shots/a.xmp").unwrap();
+        assert!(line.contains("/shots/a.xmp") && line.contains("keys that could be read are used"), "{line}");
+        // a block that reads whole: no error, no warning, nothing dropped
+        let whole = super::parse_sidecar(&good, crate::crs::Target::Rendered).unwrap();
+        let made = std::cell::Cell::new(false);
+        assert_eq!(
+            whole.settings_warning(|| {
+                made.set(true);
+                String::new()
+            }),
+            None
+        );
+        assert!(!made.get(), "the context is made only when there is something to say");
+        assert!(whole.settings_error.is_none() && whole.settings_dropped.is_empty() && whole.warnings.is_empty(), "{:?}", whole.warnings);
+        // JSON that is not settings at all (a number) is refused whole, and the line says the photo's settings stay
+        let number = packet_with_settings(&good, |v| *v = serde_json::json!(7));
+        let refused = super::parse_sidecar(&number, crate::crs::Target::Rendered).unwrap();
+        assert_eq!(refused.settings_dropped, ["lc:settings"]);
+        assert!(refused.develop.is_none());
+        assert_eq!(refused.settings_warning(|| "/shots/b.xmp".to_string()).unwrap().fields, ["lc:settings"]);
+        assert!(refused.settings_problem("/shots/b.xmp").unwrap().contains("left as they are"));
+        // text that is not JSON: the same, whole
+        let garbled = good.replacen(&good[good.find("<lc:settings>").unwrap() + 13..good.find("</lc:settings>").unwrap()], "{not json", 1);
+        let sc = super::parse_sidecar(&garbled, crate::crs::Target::Rendered).unwrap();
+        assert_eq!((sc.settings_dropped, sc.develop), (vec!["lc:settings".to_string()], None));
+    }
+
+    /// A sidecar written after the user reset a group (serialization leaves a group at its default out), with one key that cannot
+    /// be read, resets that group on the photo as the same sidecar read whole would, and leaves only the unreadable key as the
+    /// photo has it: not the photo's old value of the reset group (REVIEW3-06).
+    #[test]
+    fn a_sidecar_with_an_unreadable_key_still_resets_the_groups_it_leaves_out() {
+        let written = photo();
+        assert_eq!(written.develop.glow, lcc_develop::DevelopSettings::default().glow, "the sidecar's photo has Glow at its default");
+        let good = super::sidecar_packet(&written, &lcc_catalog::Catalog::new());
+        let wrong = packet_with_settings(&good, |v| {
+            assert!(v.get("glow").is_none(), "the block leaves a default group out");
+            v["light"] = serde_json::json!("a lot");
+            v["effects"]["clarity"] = serde_json::json!(40.0);
+        });
+        let sc = super::parse_sidecar(&wrong, crate::crs::Target::Rendered).unwrap();
+        // this machine's photo has its own Glow and exposure
+        let mut p = photo();
+        let mut d = (*p.develop).clone();
+        d.glow.amount = 35.0;
+        d.light.exposure = 1.25;
+        d.effects.clarity = 5.0;
+        p.develop = std::sync::Arc::new(d);
+        assert!(super::merge_into(&mut p, &sc, "now"));
+        assert_eq!(p.develop.glow, lcc_develop::DevelopSettings::default().glow, "Glow is reset, as the sidecar says");
+        assert_eq!(p.develop.light.exposure, 1.25, "the unreadable key stays the photo's own");
+        assert_eq!(p.develop.effects.clarity, 40.0, "a key that read lands");
+        // the same sidecar when everything reads: also reset
+        let whole = super::parse_sidecar(&good, crate::crs::Target::Rendered).unwrap();
+        let mut q = photo();
+        let mut d = (*q.develop).clone();
+        d.glow.amount = 35.0;
+        q.develop = std::sync::Arc::new(d);
+        assert!(super::merge_into(&mut q, &whole, "now"));
+        assert_eq!(q.develop.glow, lcc_develop::DevelopSettings::default().glow);
+    }
+
+    /// The flat-field map a block carries is stored with settings that reference it, and not from a block that is refused whole.
+    #[test]
+    fn a_settings_blocks_flat_field_map_is_kept_only_with_settings_that_read() {
+        let mut p = photo();
+        let evs: Vec<f64> = (0..12).map(|i| 0.5 * f64::from(i) / 11.0).collect();
+        let map = lcc_develop::EmbeddedVignettingMap::from_ev([6000, 4000], [4, 3], None, Default::default(), &evs).unwrap();
+        let mut d = (*p.develop).clone();
+        d.optics.vignetting_calibration = Some(lcc_develop::VignettingMapId::of(&map));
+        p.develop = std::sync::Arc::new(d);
+        let good = super::sidecar_packet(&p, &lcc_catalog::Catalog::new());
+        let with_map = packet_with_settings(&good, |v| lcc_develop::embed_portable(v, |_| Some(map.clone())));
+        assert!(with_map.contains("vignetting_calibration_map"), "the fixture carries a map");
+        assert_eq!(super::parse_sidecar(&with_map, crate::crs::Target::Rendered).unwrap().vignetting_maps.len(), 1, "settings that read");
+        let one_key_wrong = packet_with_settings(&with_map, |v| v["light"]["exposure"] = serde_json::json!("x"));
+        let sc = super::parse_sidecar(&one_key_wrong, crate::crs::Target::Rendered).unwrap();
+        assert_eq!(sc.vignetting_maps.len(), 1, "settings that read in part keep theirs");
+        // every key unreadable: the block is refused, and no map is left behind
+        let none_read = packet_with_settings(&with_map, |v| {
+            // (`process` reads whatever it is given, so it is left out: every other key holds something it cannot read)
+            v.as_object_mut().unwrap().remove("process");
+            let keys: Vec<String> = v.as_object().unwrap().keys().filter(|k| *k != "optics").cloned().collect();
+            for k in keys {
+                v[k] = serde_json::json!(true);
+            }
+            // (the optics carry the map, and one field of them that does not read: the section is dropped with the rest)
+            v["optics"]["vignetting_calibration_amount"] = serde_json::json!("x");
+        });
+        let sc = super::parse_sidecar(&none_read, crate::crs::Target::Rendered).unwrap();
+        assert!(sc.develop.is_none() && sc.vignetting_maps.is_empty(), "{:?}", sc.develop);
+        assert!(!sc.settings_dropped.is_empty());
+    }
+
+    /// `is_blank` leaves out what a sidecar says about itself, and decides on every other field by equality with the default: a
+    /// field added to [`SidecarData`] later must be placed here, as one a photo could take (nothing to do: it makes the sidecar
+    /// not blank) or as a diagnostic (reset in `is_blank` and listed in `diagnostics` below), before this compiles.
+    #[test]
+    fn every_field_of_a_sidecar_is_either_taken_or_a_diagnostic() {
+        let SidecarData {
+            rating: _,
+            flag: _,
+            label: _,
+            label_text: _,
+            title: _,
+            caption: _,
+            copyright: _,
+            copyright_marked: _,
+            usage_terms: _,
+            copyright_url: _,
+            creator: _,
+            contact: _,
+            location: _,
+            city: _,
+            state: _,
+            country: _,
+            country_code: _,
+            alt_text: _,
+            extended_description: _,
+            headline: _,
+            description_writer: _,
+            category: _,
+            supplemental_categories: _,
+            subject_code: _,
+            gps: _,
+            keywords: _,
+            regions: _,
+            regions_drawn_on: _,
+            orientation: _,
+            regions_turn: _,
+            turned_to: _,
+            captured: _,
+            develop: _,
+            vignetting_maps: _,
+            video_trim: _,
+            video_poster: _,
+            warnings: _,
+            plugin_fields: _,
+            plugin_filters: _,
+            // the diagnostics
+            settings_error: _,
+            settings_dropped: _,
+        } = SidecarData::default();
+        let diagnostics: [fn(&mut SidecarData); 3] = [
+            |sc| sc.settings_error = Some("light: invalid type".into()),
+            |sc| sc.settings_dropped = vec!["lc:settings.light".into()],
+            |sc| {
+                sc.warnings.extend(Some(crate::import::ImportWarning {
+                    path: String::new(),
+                    code: crate::import::ImportWarningCode::SettingsUnreadable,
+                    profile: None,
+                    mode: None,
+                    fields: vec!["lc:settings.light".into()],
+                    photo: None,
+                }))
+            },
+        ];
+        for (i, set) in diagnostics.iter().enumerate() {
+            let mut sc = SidecarData::default();
+            set(&mut sc);
+            assert!(sc.is_blank(), "diagnostic {i} alone leaves the sidecar blank");
+        }
+    }
+
+    /// A sidecar that holds nothing but an unreadable settings block says nothing a photo could take: it is blank, as one
+    /// without the block would be, whatever it says about itself (the error text, the dropped names, their warning), while
+    /// any one real field makes it not blank.
+    #[test]
+    fn an_unreadable_settings_block_alone_leaves_a_blank_sidecar() {
+        let mut sc = SidecarData::default();
+        assert!(sc.is_blank());
+        sc.settings_error = Some("light: invalid type".into());
+        sc.settings_dropped = vec!["lc:settings".into()];
+        sc.warnings.extend(sc.settings_warning(|| "/shots/a.xmp".to_string()));
+        assert!(!sc.warnings.is_empty(), "the diagnostics are there");
+        assert!(sc.is_blank(), "and do not make the sidecar something to carry");
+        assert_ne!(sc, SidecarData::default(), "(the plain equality that used to decide it said otherwise)");
+        // anything a photo could take makes it not blank: a rating, a develop patch, another warning
+        let mut rated = sc.clone();
+        rated.rating = Some(3);
+        assert!(!rated.is_blank());
+        let mut patched = sc.clone();
+        patched.develop = Some(DevelopPatch::Readable { kept: serde_json::json!({}), dropped: Vec::new() });
+        assert!(!patched.is_blank());
+        let mut other = sc.clone();
+        other.warnings.push(crate::import::ImportWarning {
+            path: String::new(),
+            code: crate::import::ImportWarningCode::CameraProfile,
+            profile: Some("Adobe Vivid".into()),
+            mode: None,
+            fields: Vec::new(),
+            photo: None,
+        });
+        assert!(!other.is_blank(), "a warning of another kind is something to report");
+    }
+
     /// Issue #2674: a WebP keeps its EXIF and XMP chunks after the image data, a TIFF's first IFD can follow its strips
     /// and a JPEG's Exif other long segments, so the orientation can be past the first [`super::ORIENTATION_SPAN`] of
     /// the file. Every file gives what the import gives reading it whole: Exif over XMP wherever each is, a WebP's last

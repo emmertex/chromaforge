@@ -27,7 +27,7 @@ import { Aside } from '@astrojs/starlight/components';
 | **Exposure** | How much of the frame isn't clipped, and how close its tones sit to a well-exposed middle | nothing blown or crushed, mid-tones where they belong |
 | **Compression artifacts** | The step across JPEG's 8-pixel block edges against the photo's other edges | no visible blocks |
 
-- **Compression artifacts** are measured on JPEG sources only: a raw's data was never JPEG encoded, and a preview-only raw is measured on the camera JPEG it keeps. A factor that isn't measured shows as absent, not as 0.
+- **Compression artifacts** are measured on JPEG files only: a raw's data was never JPEG encoded, and a preview-only raw is not measured either (the scan reads a thumbnail of the camera JPEG it keeps, which is far larger than 512 px). Blocks are only visible at the thumbnail size the scan reads (512 px on the long edge), so a JPEG larger than that, or one whose size the library doesn't know, is not measured for them: its **Compression artifacts** factor is absent and the score is the mean of the other factors, rather than a "clean" 100 nobody checked. A factor that isn't measured shows as absent, not as 0. A photo with no factor that has a weight and was measured (only **Compression artifacts** weighted, and it wasn't measured) has no score: it stays **Pending**, with no flag or stars from the scan, and is not rejected for it.
 - **The score** is the factors' weighted mean; a weight of 0 leaves a factor out of it (it is still measured and shown), and every weight at 0 is refused — there would be nothing to score.
 
 ## Face-aware sharpness
@@ -42,7 +42,7 @@ import { Aside } from '@astrojs/starlight/components';
 ## Scanning
 
 - **Scope**: the selected photos (else the photos in view), the folder shown (the Folders panel's or Browse's; its subfolders too when the view shows them), or the whole catalog — the library's photos, the ones a score can stay on.
-- **Unscanned only** is the default: a scan measures photos no scan has scored. **Scan photos that have a score already (rescan all)** measures every photo in scope again and overwrites its score.
+- **Unscanned only** is the default: a scan measures photos no scan has scored, and photos whose stored score holds a **Compression artifacts** value the scan would no longer measure (scanned by an older version, which called every large JPEG clean). **Scan photos that have a score already (rescan all)** measures every photo in scope again and overwrites its score.
 - **Pick Flags**: **Accepted at or above** and **Rejected at or below** are the two cutoffs (70 and 25 to start) and can't cross.
 - **Basic Factors**: each factor's weight, 0 to 10, and the **Face-aware sharpness** toggle (above).
 - **In the background**: the Activity stack shows how far the scan is and can stop it.

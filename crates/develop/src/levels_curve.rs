@@ -10,6 +10,7 @@
 //! The marker is the input that comes out as 0.5: it runs from about 0.72 (midtone -1) through 0.5 (neutral) to
 //! about 0.25 (midtone +1), and flattens toward both ends.
 
+use crate::clamp_finite;
 use crate::levels_table::{MIDTONE_CURVES, MIDTONE_KNOTS, MIDTONE_M, MIDTONE_S0, MIDTONE_S1};
 
 /// Samples in a [`MidtoneTable`] (`t = j / 256`).
@@ -57,7 +58,7 @@ fn interp_m(ys: &[f64; 13], x: f64) -> f64 {
 impl MidtoneTable {
     /// The curve for the signed midtone `m` (limited to -1..+1; not a number: 0).
     pub fn new(m: f64) -> MidtoneTable {
-        let m = if m.is_finite() { m.clamp(-1.0, 1.0) } else { 0.0 };
+        let m = clamp_finite(m, -1.0, 1.0, 0.0);
         let mut y = [0.0f32; MIDTONE_SAMPLES];
         let mut run = 0.0f64;
         for (j, out) in y.iter_mut().enumerate() {

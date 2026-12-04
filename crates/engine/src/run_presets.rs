@@ -7,7 +7,9 @@
 
 use serde_json::{Value, json};
 
-use crate::export::{BatchStop, Destination, DestinationMode, ExportOptions, PreparedExport, TakenNames, prepare_batch, run_batch_sharing};
+use crate::export::{
+    BatchStop, Destination, DestinationMode, ExportOptions, PreparedExport, TakenNames, prepare_batch_guarded, prepare_guarded, run_batch_sharing,
+};
 
 /// The most presets one run takes.
 pub const MAX_PRESETS: usize = 32;
@@ -156,10 +158,12 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
         .map(|id| Step { photo: *id, label: s.catalog.photo(*id).map(|ph| ph.file_name.clone()).unwrap_or_default(), items: Vec::new() })
         .collect();
     let mut failed = Vec::new();
+    // one guard over the library's originals for the whole run, not one per preset and per photo (FX-231)
+    let guard = std::sync::Arc::new(s.original_guard());
     for (ri, r) in recipes.iter().enumerate() {
         // per photo, so `{seq}` numbers as an export with this preset alone would and one photo's
         // problem (a demo photo exported as its original) doesn't stop the others
-        match prepare_batch(s, &ids, &r.opts) {
+        match prepare_batch_guarded(s, &ids, &r.opts, &guard) {
             Ok(items) => {
                 for (step, item) in steps.iter_mut().zip(items) {
                     step.items.push((ri, item));
@@ -167,7 +171,7 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
             }
             Err(_) => {
                 for (seq, step) in steps.iter_mut().enumerate() {
-                    match crate::export::prepare_export(s, step.photo, &r.opts, seq + 1) {
+                    match prepare_guarded(s, step.photo, &r.opts, seq + 1, guard.clone()) {
                         Ok(item) => step.items.push((ri, item)),
                         Err(e) => failed.push(json!({"photo": step.photo.0, "preset": r.name, "error": e})),
                     }
@@ -300,6 +304,7 @@ pub fn run_command(s: &mut crate::Session, p: &Value) -> Result<Value, String> {
     crate::export::mark_exported(s, &report.files);
     // the Previous Export source in the Library panel, as after `app.export`
     s.record_export(&photos);
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut out = report.json();
     // plug-in export hooks, then the destination the run named: given every file the presets wrote
     #[cfg(not(target_arch = "wasm32"))]

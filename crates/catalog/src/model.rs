@@ -293,6 +293,12 @@ pub struct Meta {
     /// Catalog format 12.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<lcc_meta::FocusPoint>,
+    /// What the source file says about its colour (bits per channel, colour model, ICC profile name), read from
+    /// its header at import and by the background pass for photos from before; `None` = not read yet, a value
+    /// with empty parts = read and nothing found. Read-only: never written to XMP. Left out of the catalog JSON
+    /// when unread, so older catalogs read unchanged. Catalog format 25.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_colour: Option<lcc_meta::SourceColour>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -597,8 +603,9 @@ pub struct QualityScan {
     /// Freedom from JPEG blockiness, 0..100; absent for a raw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression: Option<f32>,
-    /// The combined 0..100 score the thresholds read. Always there (a scan with every factor
-    /// switched off is refused, so a stored scan has a score).
+    /// The combined 0..100 score the thresholds read. Always there; 0 with a `Pending` verdict when no factor was both
+    /// weighted and measured for the photo (only compression weighted, and not measured for a raw or a JPEG over the thumbnail
+    /// size): nothing was scored, and that is not a bad score.
     pub score: f32,
     /// What the score asked the Pick Flag to be when it was scored (the engine writes the flag
     /// with this); kept so the Library can filter and sort by it without a run.
@@ -902,12 +909,16 @@ impl Photo {
     pub fn extension(&self) -> &str {
         self.file_name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map_or("", |(_, ext)| ext)
     }
+    /// Width and height in pixels of the whole frame, turned by the photo's orientation and not cut by its crop.
+    pub fn uncropped_size(&self) -> (f64, f64) {
+        let (w, h) = (self.width as f64, self.height as f64);
+        if self.develop.orientation.swaps_axes() { (h, w) } else { (w, h) }
+    }
     /// Width and height in pixels as the photo is shown: turned by its orientation and cut by its
     /// crop. Straightening and Constrain Crop shrink the crop without changing its shape, so the
     /// aspect is exact and the edges can read a little larger than an export.
     pub fn shown_size(&self) -> (f64, f64) {
-        let (w, h) = (self.width as f64, self.height as f64);
-        let (w, h) = if self.develop.orientation.swaps_axes() { (h, w) } else { (w, h) };
+        let (w, h) = self.uncropped_size();
         let r = self.develop.crop.geometry.rect;
         // a crop read from a file or an agent is hostile: no NaN, nothing outside the frame
         let part = |len: f64| if len.is_finite() { len.clamp(0.0, 1.0) } else { 1.0 };

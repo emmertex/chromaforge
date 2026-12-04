@@ -55,16 +55,27 @@ pub(crate) fn ask_key(command: &str, account: &str) -> String {
     format!("{command}:{account}")
 }
 
+/// The reason an [`ask`] of one request can't be stopped, and needn't be waited for.
+pub(crate) const ONE_REQUEST: crate::activity::Cancel =
+    crate::activity::Cancel::Drop("one request, bounded by the connection timeouts: cut off, it reached the server or it didn't");
+
 /// Run a server call off the session thread, for a command's `background: true`: `work` runs on
 /// a worker under an activity row (`label`), and its result waits under `key` until
 /// `immich.answer {key}` takes it. One call per key at a time. The window never waits for the
 /// network: these calls block for up to the connection timeouts when a server is slow or gone.
-pub(crate) fn ask(s: &mut Session, key: String, label: &str, work: impl FnOnce(&crate::activity::TaskGuard) -> Value + Send + 'static) -> Value {
+/// `cancel` says why the row can't be stopped: [`ONE_REQUEST`] for a call of one request.
+pub(crate) fn ask(
+    s: &mut Session,
+    key: String,
+    label: &str,
+    cancel: crate::activity::Cancel,
+    work: impl FnOnce(&crate::activity::TaskGuard) -> Value + Send + 'static,
+) -> Value {
     if !s.remote.asking.insert(key.clone()) {
         return json!({"started": false, "key": key, "reason": "already running"});
     }
     s.remote.answers.remove(&key);
-    let task = s.activity.start("immich", label, crate::activity::Cancel::No);
+    let task = s.activity.start("immich", label, cancel);
     let tx = s.remote.sender();
     let k = key.clone();
     std::thread::spawn(move || {
@@ -321,7 +332,7 @@ fn auth_status(s: &mut Session, p: &Value) -> Result<Value> {
         Err(e) => failure(&e),
     };
     if bool_or(p, "background", false) {
-        return Ok(ask(s, ask_key(C, &id), "Checking Immich's locked folders", move |_| work()));
+        return Ok(ask(s, ask_key(C, &id), "Checking Immich's locked folders", ONE_REQUEST, move |_| work()));
     }
     Ok(work())
 }
@@ -356,7 +367,7 @@ fn unlock_session(s: &mut Session, p: &Value) -> Result<Value> {
         Err(e) => failure(&e),
     };
     if bool_or(p, "background", false) {
-        return Ok(ask(s, ask_key(C, &id), "Unlocking Immich's locked folders", move |_| work()));
+        return Ok(ask(s, ask_key(C, &id), "Unlocking Immich's locked folders", ONE_REQUEST, move |_| work()));
     }
     Ok(work())
 }
@@ -1212,7 +1223,7 @@ fn libraries(s: &mut Session, p: &Value) -> Result<Value> {
         })
     };
     if bool_or(p, "background", false) {
-        return Ok(ask(s, ask_key(C, &id), "Reading Immich's external libraries", move |_| work()));
+        return Ok(ask(s, ask_key(C, &id), "Reading Immich's external libraries", ONE_REQUEST, move |_| work()));
     }
     Ok(work())
 }
@@ -1310,7 +1321,7 @@ fn scan_libraries(s: &mut Session, p: &Value) -> Result<Value> {
         json!({"ok": true, "scanned": ids})
     };
     if bool_or(p, "background", false) {
-        return Ok(ask(s, ask_key(C, &id), "Rescanning Immich's external libraries", move |_| work()));
+        return Ok(ask(s, ask_key(C, &id), "Rescanning Immich's external libraries", ONE_REQUEST, move |_| work()));
     }
     Ok(work())
 }

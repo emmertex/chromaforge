@@ -264,7 +264,11 @@ pub(crate) fn offer_gpu(
     }
     let (device_choice, prec, cache_dir) = configured_gpu(s);
     lcc_gpu::faces::set_cache_dir(cache_dir);
-    let task = s.activity.start("facesGpu", "Checking the GPU for faces", crate::activity::Cancel::No);
+    let task = s.activity.start(
+        "facesGpu",
+        "Checking the GPU for faces",
+        crate::activity::Cancel::Drop("one GPU check that writes nothing; the next start checks again"),
+    );
     task.detail(what);
     set_gpu_state(what, GpuState { checking: true, ..GpuState::default() });
     let spawned = std::thread::Builder::new().name(format!("faces-gpu-{what}")).spawn(move || {

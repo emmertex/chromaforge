@@ -29,6 +29,13 @@ impl OsWatch {
     /// Watch `dirs` (catalog spelling, `/`-separated). Fails only when the OS has no watcher at
     /// all; single folders that can't be watched are in [`OsWatch::unwatched`].
     pub fn start(dirs: &[String], cancel: &std::sync::atomic::AtomicBool) -> Result<OsWatch, String> {
+        OsWatch::start_with(dirs, false, cancel)
+    }
+
+    /// [`OsWatch::start`], each folder with its subfolders when `recursive` (a plug-in's watched
+    /// folder, [`crate::plugin_background`]): [`OsWatch::any_change`] then says when to look.
+    pub fn start_with(dirs: &[String], recursive: bool, cancel: &std::sync::atomic::AtomicBool) -> Result<OsWatch, String> {
+        let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
         let (tx, rx) = channel();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res
@@ -45,7 +52,7 @@ impl OsWatch {
                 unwatched.push(d.clone());
                 continue;
             }
-            match watcher.watch(Path::new(d), RecursiveMode::NonRecursive) {
+            match watcher.watch(Path::new(d), mode) {
                 Ok(()) => watched.push(d.clone()),
                 Err(e) => {
                     log::info!("folder notifications: {d}: {e} (polled instead)");
@@ -67,6 +74,21 @@ impl OsWatch {
             }
         }
         touched(&paths, &self.watched)
+    }
+
+    /// Whether anything changed below the watched folders since the last call (events taken).
+    pub fn any_change(&self) -> bool {
+        let mut any = false;
+        let mut n = 0usize;
+        while self.rx.try_recv().is_ok() {
+            any = true;
+            n += 1;
+            // a flood of events: enough to say "look"
+            if n > 100_000 {
+                break;
+            }
+        }
+        any
     }
 
     /// How many folders are watched.

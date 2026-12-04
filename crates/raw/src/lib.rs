@@ -94,8 +94,28 @@ use lcc_color::Xy;
 use lcc_tiff::{Tiff, TiffError};
 use serde::{Deserialize, Serialize};
 
-/// Upper bound on decoded samples (guards allocations driven by header values).
-pub const MAX_SAMPLES: usize = 1 << 30;
+/// The cap [`MAX_SAMPLES`] has on a target whose pointers are `pointer_bits` wide (a function of the width so that both
+/// arms are testable on any host). On a 32-bit target (the web build) 2^30 samples of `u16` already pass `isize::MAX`
+/// bytes (2^31 - 1), where Rust panics with "capacity overflow" instead of returning an allocation error, and a float
+/// copy fails above 2^29: 2^27 (134 M, over a 100 MP sensor) keeps every buffer holding that many samples a legal
+/// allocation (512 MiB as `f32`), and so the largest buffer a decode builds from a one-sample-per-pixel mosaic's pixel
+/// count: three `f32` a pixel (12 bytes: 1.5 GiB). A buffer of four `f32` a pixel at the cap would be 2 GiB, which no
+/// decode builds from a count that has not first multiplied the samples in.
+pub const fn max_samples_for(pointer_bits: u32) -> usize {
+    if pointer_bits >= 64 { 1 << 30 } else { 1 << 27 }
+}
+
+/// Upper bound on the samples of a decoded picture (guards allocations driven by header values), counted in samples:
+/// a decoder of a one-sample-per-pixel mosaic compares its width × height (which is its sample count), and every
+/// decoder whose pixels carry more samples compares the whole product, width × height × samples per pixel
+/// ([`checked_samples`] with the planes among its dimensions, the generic TIFF path's `check_image` and
+/// `decode_chunk`, FITS planes, NEFX and Coolpix RGB at three). So a 4-sample image is refused at a quarter of the
+/// pixels a mosaic may have, and a sample buffer is never more than this many elements. The cap is what bounds the
+/// decoders, not a recoverable failure: they build their `u16` sample buffers with plain `vec![0u16; n]` (an over-allocation
+/// aborts), and only the develop path (`RawImage::normalized`, the demosaiced picture) allocates fallibly, through
+/// `lcc_raster::try_vec` / `Rgb32f::try_new`. So do not raise the cap on the assumption that an allocation failure is
+/// survivable. See [`max_samples_for`].
+pub const MAX_SAMPLES: usize = max_samples_for(usize::BITS);
 
 /// `dims` multiplied together (width × height × samples …), or a `Limit` error when the product overflows `usize`
 /// (a 32-bit `usize` on wasm32 wraps on ordinary 16-bit header dimensions) or passes [`MAX_SAMPLES`].
@@ -110,6 +130,35 @@ pub(crate) fn checked_samples(dims: &[usize]) -> Result<usize> {
 /// Returns `None` on overflow, zero, or when the product exceeds [`MAX_SAMPLES`].
 pub(crate) fn checked_pixel_count(width: u64, height: u64) -> Option<u64> {
     width.checked_mul(height).filter(|&n| n > 0 && n <= MAX_SAMPLES as u64)
+}
+
+/// Whether `samples` cannot come out of `bytes` of coded data: more than `bytes * per_byte + free` of them. The one
+/// form of every "a header may not claim more samples than its data could hold" bound (ARW6, CRX, SRW, and the
+/// generic TIFF path): each codec names its own `per_byte`, a limit far above what its coder reaches on a real
+/// picture, and its own `free` allowance for tiny or flat files, and documents why. Saturating, so a hostile count
+/// cannot wrap the comparison.
+pub(crate) fn implausible_for_bytes(samples: u64, bytes: u64, per_byte: u64, free: u64) -> bool {
+    samples > bytes.saturating_mul(per_byte).saturating_add(free)
+}
+
+/// [`implausible_for_bytes`] as a `Result`: `Err(err())` (a `Corrupt` the codec words itself) when `samples` cannot
+/// come out of `bytes`.
+pub(crate) fn check_samples_fit_bytes(samples: u64, bytes: u64, per_byte: u64, free: u64, err: impl FnOnce() -> RawError) -> Result<()> {
+    if implausible_for_bytes(samples, bytes, per_byte, free) { Err(err()) } else { Ok(()) }
+}
+
+/// [`implausible_for_bytes`] for a coder whose rate is a fraction of a sample a byte: `samples` that cannot come out of
+/// `bytes` of data when every sample codes at least `bits_per_sample` bits, i.e. more than `8 * bytes / bits_per_sample`
+/// of them (exact: `samples * bits_per_sample > 8 * bytes`, no rounding of the rate, no free allowance). The per-byte
+/// form needs a whole number of samples a byte; this one states 8 / 6 (ORF) as it is. Saturating on both sides, so a
+/// hostile count cannot wrap the comparison.
+pub(crate) fn implausible_for_bits(samples: u64, bytes: u64, bits_per_sample: u64) -> bool {
+    samples.saturating_mul(bits_per_sample) > bytes.saturating_mul(8)
+}
+
+/// [`implausible_for_bits`] as a `Result`, as [`check_samples_fit_bytes`] is of [`implausible_for_bytes`].
+pub(crate) fn check_samples_fit_bits(samples: u64, bytes: u64, bits_per_sample: u64, err: impl FnOnce() -> RawError) -> Result<()> {
+    if implausible_for_bits(samples, bytes, bits_per_sample) { Err(err()) } else { Ok(()) }
 }
 
 /// Errors from raw decoding.
@@ -893,7 +942,8 @@ impl RawImage {
         let stage1: Option<Vec<f32>> = if self.opcodes.list1.is_empty() {
             None
         } else {
-            let mut v: Vec<f32> = (0..self.data.len()).map(|i| self.data.get(i)).collect();
+            let mut v = normalized_buffer(self.data.len(), self.width, self.height)?;
+            v.iter_mut().enumerate().for_each(|(i, o)| *o = self.data.get(i));
             opcodes::apply_list(&self.opcodes.list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), 65535.0);
             Some(v)
         };
@@ -904,7 +954,10 @@ impl RawImage {
         // white level per sample; the range is taken against each site's own black (not the mean), so a
         // clipped site reads exactly 1.0 even when black differs per colour site
         let whites: Vec<f32> = (0..cpp).map(|s| self.white_at(s)).collect();
-        let mut out = vec![0f32; a.width * a.height * cpp];
+        // reserved fallibly: a header naming a picture the machine cannot hold (an image near MAX_SAMPLES that decoded
+        // from a small file) is an error, not an abort in the allocator
+        let samples = a.width.checked_mul(a.height).and_then(|n| n.checked_mul(cpp)).ok_or(RawError::Limit("image too large"))?;
+        let mut out = normalized_buffer(samples, a.width, a.height)?;
         let row_len = a.width * cpp;
         use rayon::prelude::*;
         out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| {
@@ -935,7 +988,7 @@ impl RawImage {
         }
         let n = self.normalized()?;
         // the demosaiced picture is the biggest buffer: refuse it with an error rather than abort on allocation
-        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(|_| RawError::Limit("not enough memory to develop this raw"))?);
+        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(develop_alloc_error)?);
         // (X-Trans interpolates the white-balanced mosaic; Bayer methods ignore the gains)
         let rgb = demosaic::demosaic_with(&n, method, demosaic::Options { balance: self.wb_multipliers });
         drop(n);
@@ -951,7 +1004,7 @@ impl RawImage {
             return Ok(self.finish_demosaiced(rgb));
         }
         let n = self.normalized()?;
-        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(|_| RawError::Limit("not enough memory to develop this raw"))?);
+        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(develop_alloc_error)?);
         let accelerated = match &n.cfa {
             Some(cfa) if n.cpp == 1 && cfa.is_bayer() && n.width >= 4 && n.height >= 4 => {
                 let pattern = [cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)];
@@ -977,7 +1030,7 @@ impl RawImage {
         }
         self.validate()?;
         let (w, a) = (self.width, self.active_area);
-        let mut out = Rgb32f::try_new(a.width, a.height).map_err(|_| RawError::Limit("not enough memory to develop this raw"))?;
+        let mut out = Rgb32f::try_new(a.width, a.height).map_err(develop_alloc_error)?;
         let whites: [f32; 3] = std::array::from_fn(|s| self.white_at(s));
         use rayon::prelude::*;
         if a.width > 0 {
@@ -1020,9 +1073,163 @@ impl RawImage {
     }
 }
 
+/// A zeroed `Vec<f32>` of `samples` for [`RawImage::normalized`] (the active area `width` × `height`), or `Limit` when
+/// the machine cannot give that much (and not an abort in the allocator, which `vec![0.0; len]` is). The one place
+/// `normalized` allocates, so a test can make it fail (see `test_support::FAIL_OVER`).
+fn normalized_buffer(samples: usize, width: usize, height: usize) -> Result<Vec<f32>> {
+    #[cfg(test)]
+    if test_support::FAIL_OVER.with(|f| f.get()).is_some_and(|max| samples > max) {
+        return Err(RawError::Limit(NORMALIZED_MEMORY));
+    }
+    lcc_raster::try_vec(samples, 0.0, width, height).map_err(develop_alloc_error)
+}
+
+/// The `RawError` for a buffer of a develop that [`lcc_raster`] could not give: a size that overflows or passes its cap
+/// is "too large" (a fact about the picture), only a refusal by the allocator is "not enough memory" (a fact about the
+/// machine). Read from the error's own kind, so it follows `try_vec`'s rule instead of copying it. Every allocation of
+/// the develop path (`normalized`, the demosaiced picture, the three-sample copy) is worded through here.
+fn develop_alloc_error(e: lcc_raster::AllocError) -> RawError {
+    RawError::Limit(if e.is_size() { NORMALIZED_TOO_LARGE } else { NORMALIZED_MEMORY })
+}
+
+const NORMALIZED_MEMORY: &str = "not enough memory to develop this raw";
+const NORMALIZED_TOO_LARGE: &str = "this raw is too large to develop";
+
+#[cfg(test)]
+mod test_support {
+    use std::cell::Cell;
+    thread_local! {
+        /// While set, [`super::normalized_buffer`] fails for more samples than this on the calling thread.
+        pub(super) static FAIL_OVER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every buffer a decode builds from the pixel cap (u16, f32 and three-channel f32 copies) stays a legal Rust
+    /// allocation on the platform's pointer width, whichever: both arms of the cap are checked here on any host.
+    #[test]
+    fn the_sample_cap_keeps_its_buffers_legal_allocations() {
+        for (bits, max_alloc) in [(32u32, i32::MAX as u64), (64, i64::MAX as u64)] {
+            let cap = max_samples_for(bits) as u64;
+            assert!(cap * 12 <= max_alloc, "{bits}-bit: 3 x f32 per pixel is {} bytes", cap * 12);
+            assert!(cap * 4 <= max_alloc && cap * 2 <= max_alloc);
+            assert!(cap >= 100_000_000, "{bits}-bit: a 100 MP sensor still decodes");
+        }
+        // the claim's edge: a 16-byte pixel at the 32-bit cap is exactly 2 GiB, one byte more than a 32-bit allocation
+        // may be, so the cap does not promise RGBA f32 buffers (nothing a decode builds is that big a pixel)
+        assert_eq!(max_samples_for(32) as u64 * 16, 1 << 31);
+        assert!(max_samples_for(32) as u64 * 16 > i32::MAX as u64);
+        // the cap the build has is the arm for its own pointer width
+        assert_eq!(MAX_SAMPLES, max_samples_for(usize::BITS));
+    }
+
+    /// The two arms of the cap: 2^30 where pointers are 64 bits wide (and wider), 2^27 on 32 and 16.
+    #[test]
+    fn the_sample_cap_has_both_arms() {
+        assert_eq!(max_samples_for(64), 1 << 30);
+        assert_eq!(max_samples_for(128), 1 << 30);
+        assert_eq!(max_samples_for(32), 1 << 27);
+        assert_eq!(max_samples_for(16), 1 << 27);
+    }
+
+    /// The cap counts samples, not pixels: `checked_samples` refuses a product over it however it splits into width,
+    /// height and samples per pixel, and accepts exactly the cap. A 4-sample picture whose pixel count is within the
+    /// cap but whose sample count is not (the case the doc once got wrong) is refused.
+    #[test]
+    fn the_sample_cap_counts_samples_not_pixels() {
+        let cap = MAX_SAMPLES;
+        let pixels = cap / 2;
+        assert!(checked_samples(&[pixels, 1]).is_ok(), "a mosaic of half the cap in pixels");
+        assert!(checked_samples(&[pixels, 1, 2]).is_ok_and(|n| n == cap), "2 samples a pixel: exactly the cap is accepted");
+        assert!(matches!(checked_samples(&[pixels, 1, 4]), Err(RawError::Limit(_))), "4 samples a pixel over half the cap");
+        assert!(matches!(checked_samples(&[pixels + 1, 1, 2]), Err(RawError::Limit(_))), "one pixel over at 2 samples");
+        assert!(checked_samples(&[cap / 4, 1, 4]).is_ok_and(|n| n == cap), "a quarter of the pixels at 4 samples: exactly the cap");
+        assert!(matches!(checked_samples(&[cap / 4 + 1, 1, 4]), Err(RawError::Limit(_))), "one pixel over at 4 samples");
+        assert!(checked_samples(&[cap, 1]).is_ok_and(|n| n == cap) && matches!(checked_samples(&[cap + 1, 1]), Err(RawError::Limit(_))));
+        assert!(matches!(checked_samples(&[usize::MAX, 2]), Err(RawError::Limit(_))), "a product that wraps is no picture");
+    }
+
+    /// A sample count no allocator can satisfy is a `Limit`, not an abort: the buffer helper fails on an impossible size...
+    #[test]
+    fn a_normalized_buffer_too_big_to_reserve_is_an_error() {
+        assert!(matches!(normalized_buffer(usize::MAX / 2, 1, 1), Err(RawError::Limit(_))));
+        assert!(matches!(normalized_buffer(isize::MAX as usize, 1, 1), Err(RawError::Limit(_))));
+        // over lcc_raster's cap on one buffer, by one sample (the arithmetic in the cap's own units: no width-dependent
+        // product), is a size, not a shortage; one sample under it is a request the allocator may decide
+        let over = lcc_raster::MAX_IMAGE_BYTES / std::mem::size_of::<f32>() + 1;
+        assert_eq!(normalized_buffer(over, 1, 1), Err(RawError::Limit(NORMALIZED_TOO_LARGE)));
+        // the mapping, on constructed errors of each kind (an at-cap request needs no 64 GiB allocation to test it)
+        use lcc_raster::{AllocError, AllocErrorKind::*};
+        for (kind, want) in [(Overflow, NORMALIZED_TOO_LARGE), (TooLarge, NORMALIZED_TOO_LARGE), (OutOfMemory, NORMALIZED_MEMORY)] {
+            assert_eq!(develop_alloc_error(AllocError { width: 3, height: 4, kind }), RawError::Limit(want), "{kind:?}");
+        }
+        // the demosaic and three-sample sites ask `Rgb32f::try_new` and map with the same function: a picture whose pixel
+        // count wraps and one past the byte cap are each "too large" there (neither allocates anything)
+        for (w, h) in [(usize::MAX / 2, 4), (1usize << 20, 1 << 20)] {
+            let e = lcc_raster::Rgb32f::try_new(w, h).unwrap_err();
+            assert_eq!(develop_alloc_error(e), RawError::Limit(NORMALIZED_TOO_LARGE), "{w} x {h}");
+        }
+        assert_eq!(normalized_buffer(usize::MAX, 1, 1), Err(RawError::Limit(NORMALIZED_TOO_LARGE)), "a size that wraps");
+        // a reservation the allocator refuses reads as a shortage (see `normalized_reports_a_buffer_it_cannot_reserve`)
+        test_support::FAIL_OVER.with(|f| f.set(Some(8)));
+        assert_eq!(normalized_buffer(9, 1, 1), Err(RawError::Limit(NORMALIZED_MEMORY)));
+        assert_eq!(normalized_buffer(8, 2, 4).map(|v| v.len()), Ok(8));
+        test_support::FAIL_OVER.with(|f| f.set(None));
+        assert_eq!(normalized_buffer(16, 4, 4).unwrap(), vec![0.0; 16]);
+        assert!(normalized_buffer(0, 0, 0).unwrap().is_empty());
+    }
+
+    /// ...and `normalized` (the output buffer and, with OpcodeList1, the float copy) allocates only through it: a
+    /// failing reservation makes it return the error. (An image too big to reserve cannot be built to test it: its data
+    /// must be as big.) Reverting `normalized` to `vec![0f32; n]` makes the first two assertions fail.
+    #[test]
+    fn normalized_reports_a_buffer_it_cannot_reserve() {
+        let (w, h) = (6usize, 4usize);
+        let mut raw = RawImage {
+            format: RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: RawData::U16(vec![500; w * h]),
+            cfa: Cfa::bayer("RGGB"),
+            bits: 12,
+            black: BlackLevel::uniform(64.0),
+            white: vec![1023.0],
+            active_area: Rect::new(0, 0, w, h),
+            crop: Rect::new(0, 0, w, h),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+        };
+        // an active area smaller than the sensor: the output (12 samples) is smaller than the raw-value copy (24)
+        raw.active_area = Rect::new(1, 1, 4, 3);
+        let limit = |max: Option<usize>| test_support::FAIL_OVER.with(|f| f.set(max));
+        assert!(raw.normalized().is_ok(), "the premise: this image normalises");
+        // the output buffer: one sample over the limit
+        limit(Some(11));
+        let out = raw.normalized();
+        limit(None);
+        assert!(matches!(out, Err(RawError::Limit(_))), "output buffer: {:?}", out.map(|n| n.data.len()));
+        // the float copy for a raw-value opcode list is a buffer of its own: the output fits, the copy does not
+        raw.opcodes.list1.push(Opcode::Unknown { id: 0x7fff, flags: 1, params: Vec::new() });
+        limit(Some(23));
+        let copy = raw.normalized();
+        limit(None);
+        assert!(matches!(copy, Err(RawError::Limit(_))), "opcode copy: {:?}", copy.map(|n| n.data.len()));
+        // with both exactly at the limit it goes through
+        limit(Some(24));
+        let at = raw.normalized();
+        limit(None);
+        assert!(at.is_ok(), "{:?}", at.map(|n| n.data.len()));
+    }
 
     /// Three-sample data (a LinearRaw DNG, a merged NEFX) is developed straight from the samples, without the
     /// normalised copy; the numbers are the ones `normalized` and the pass-through demosaic always gave.
@@ -1756,6 +1963,54 @@ mod tests {
 mod checked_arithmetic_tests {
     use super::*;
 
+    /// The shared "claimed samples against coded bytes" bound: `bytes * per_byte + free` samples are allowed, one more
+    /// is not, and a hostile count or byte count cannot wrap the comparison.
+    /// The bit form is exact at its ceiling (8 / 6 samples a byte: 8 samples need 6 bytes, not 5), at a few sizes and
+    /// rates, and refuses exactly what the per-byte form does where the rate is a whole number a byte.
+    #[test]
+    fn implausible_for_bits_is_exact_at_the_ceiling() {
+        // 6 bits a sample: 4 samples per 3 bytes
+        for bytes in [0u64, 1, 2, 3, 6, 7, 1000, 1 << 30] {
+            let at = bytes * 4 / 3; // the most samples `bytes` hold at 6 bits each
+            assert!(!implausible_for_bits(at, bytes, 6), "{bytes} bytes: {at} samples is the ceiling");
+            assert!(implausible_for_bits(at + 1, bytes, 6), "{bytes} bytes: one over");
+            assert!(at == 0 || !implausible_for_bits(at - 1, bytes, 6), "{bytes} bytes: one under");
+        }
+        assert!(!implausible_for_bits(8, 6, 6) && implausible_for_bits(8, 5, 6), "8 samples: 6 bytes yes, 5 no");
+        assert!(!implausible_for_bits(0, 0, 6) && implausible_for_bits(1, 0, 6), "nothing from nothing; a sample from no bytes");
+        assert!(!implausible_for_bits(2, 1, 3) && implausible_for_bits(3, 1, 3), "3 bits a sample: 8/3 a byte, 2 fit in one, not 3");
+        assert!(!implausible_for_bits(8, 3, 3) && implausible_for_bits(9, 3, 3), "...and 8 in 3 bytes, not 9");
+        // a whole number a byte agrees with the per-byte form with no free allowance (1 bit a sample = 8 a byte)
+        for (samples, bytes) in [(0u64, 0u64), (8, 1), (9, 1), (800, 100), (801, 100), (u64::MAX, 1)] {
+            assert_eq!(implausible_for_bits(samples, bytes, 1), implausible_for_bytes(samples, bytes, 8, 0), "{samples} in {bytes}");
+        }
+        // saturating: a hostile count cannot wrap into plausibility
+        assert!(implausible_for_bits(u64::MAX, 1 << 40, 6) && implausible_for_bits(u64::MAX / 2, 1, 6));
+        assert!(!implausible_for_bits(u64::MAX, u64::MAX, 1), "all the bytes there are");
+        let refuse = || RawError::Corrupt("short".into());
+        assert_eq!(check_samples_fit_bits(8, 6, 6, refuse), Ok(()));
+        assert_eq!(check_samples_fit_bits(8, 5, 6, refuse), Err(RawError::Corrupt("short".into())));
+    }
+
+    #[test]
+    fn implausible_for_bytes_is_exact_at_the_allowance() {
+        let (per_byte, free) = (7u64, 100u64);
+        let allowed = 10 * per_byte + free;
+        assert!(!implausible_for_bytes(allowed, 10, per_byte, free), "exactly the allowance");
+        assert!(implausible_for_bytes(allowed + 1, 10, per_byte, free), "one over");
+        assert!(!implausible_for_bytes(allowed - 1, 10, per_byte, free), "one under");
+        assert!(!implausible_for_bytes(free, 0, per_byte, free) && implausible_for_bytes(free + 1, 0, per_byte, free), "no bytes: the free part");
+        assert!(!implausible_for_bytes(0, 0, 0, 0), "nothing from nothing");
+        assert!(implausible_for_bytes(1, 0, 0, 0), "a sample from no bytes and no allowance");
+        // saturation: u64::MAX bytes at any rate allow every count, and u64::MAX samples are refused from few bytes
+        assert!(!implausible_for_bytes(u64::MAX, u64::MAX, 2, 0));
+        assert!(implausible_for_bytes(u64::MAX, 1, per_byte, free));
+        // the wrapper hands back the codec's own error, and only when the helper says so
+        let err = || RawError::Corrupt("mine".into());
+        assert_eq!(check_samples_fit_bytes(allowed, 10, per_byte, free, err), Ok(()));
+        assert_eq!(check_samples_fit_bytes(allowed + 1, 10, per_byte, free, err), Err(RawError::Corrupt("mine".into())));
+    }
+
     #[test]
     fn checked_pixel_count_accepts_up_to_the_cap_and_rejects_wraps() {
         // 65536 × 65536 = 2^32 wraps to 0 on wasm32 usize; u64 math keeps it exact.
@@ -1765,17 +2020,15 @@ mod checked_arithmetic_tests {
         assert_eq!(checked_pixel_count(u64::from(u32::MAX), 2), None);
         // inputs wider than a 32-bit usize reach the gate untruncated (2^40 × 2^40 overflows u64).
         assert_eq!(checked_pixel_count(1 << 40, 1 << 40), None);
-        // checked pixel count over cap rejected
-        {
-            // MAX_SAMPLES = 2^30; one over is rejected.
-            assert_eq!(checked_pixel_count((1 << 30) + 1, 1), None);
-            assert_eq!(checked_pixel_count(1, (1 << 30) + 1), None);
-        }
-        // checked pixel count at cap accepted
-        {
-            assert_eq!(checked_pixel_count(1 << 30, 1), Some(1 << 30));
-            assert_eq!(checked_pixel_count(1 << 15, 1 << 15), Some(1 << 30));
-        }
+        // over the cap (whichever pointer width this is built for) rejected, and at it accepted
+        let cap = MAX_SAMPLES as u64;
+        assert_eq!(checked_pixel_count(cap + 1, 1), None);
+        assert_eq!(checked_pixel_count(1, cap + 1), None);
+        assert_eq!(checked_pixel_count(cap, 1), Some(cap));
+        assert_eq!(checked_pixel_count(1, cap), Some(cap));
+        assert_eq!(checked_pixel_count(1 << 13, cap >> 13), Some(cap));
+        assert_eq!(checked_pixel_count(1 << 13, (cap >> 13) + 1), None);
+        assert_eq!(checked_pixel_count(0, 1), None, "an empty picture is none");
         // checked pixel count small accepted
         {
             assert_eq!(checked_pixel_count(100, 100), Some(10_000));

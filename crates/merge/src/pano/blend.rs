@@ -25,7 +25,11 @@ impl Buf {
 
     /// [`Self::new`] that returns an error instead of aborting when the buffer can't be had.
     pub fn try_new(w: usize, h: usize, c: usize) -> Result<Buf, lcc_raster::AllocError> {
-        let n = w.checked_mul(h).and_then(|p| p.checked_mul(c)).ok_or(lcc_raster::AllocError { width: w, height: h })?;
+        let n = w.checked_mul(h).and_then(|p| p.checked_mul(c)).ok_or(lcc_raster::AllocError {
+            width: w,
+            height: h,
+            kind: lcc_raster::AllocErrorKind::Overflow,
+        })?;
         Ok(Buf { w, h, c, data: lcc_raster::try_vec(n, 0.0, w, h)? })
     }
 }
