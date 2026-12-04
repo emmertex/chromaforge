@@ -7,10 +7,13 @@
 
 use lcc_develop::{DevelopSettings, EmbeddedLens};
 use lcc_geom::{Affine, CropGeometry, Homography, Orientation, Point, Rect};
-use lcc_raster::resample::{Filter, resize, try_resize};
-use lcc_raster::{AllocError, Coverage, Plane, Rgb32f, par_rows};
+use lcc_raster::resample::{Filter, Pixel, resize, try_resize};
+use lcc_raster::{AllocError, Coverage, Image, Plane, Rgb32f, par_rows};
 
 use crate::optics::{Warp, reorient_lens};
+
+/// The area-downscale filter an alpha plane takes in place of one that rings ([`Frame::alpha_filter`]).
+pub const ALPHA_PREFILTER: Filter = Filter::Mitchell;
 
 /// Linear value of areas outside the source after a warp (a light neutral, like an empty canvas).
 pub const BLANK: [f32; 3] = [0.55, 0.55, 0.55];
@@ -429,38 +432,57 @@ impl Frame {
         Some(warp.coverage(&o2t, w, h)).filter(|c| !c.is_full())
     }
 
+    /// The source, oriented as this frame's user orientation says: borrowed when that is none (rotating
+    /// or flipping makes a copy).
+    fn oriented<'a, T: Pixel>(&self, src: &'a Image<T>) -> std::borrow::Cow<'a, Image<T>> {
+        if self.orient == Orientation::Normal {
+            std::borrow::Cow::Borrowed(src)
+        } else {
+            std::borrow::Cow::Owned(src.oriented(self.orient))
+        }
+    }
+
+    /// The prologue of every sampling of a `w × h` output ([`Self::sample`], [`Self::try_sample`],
+    /// [`Self::sample_alpha`]): `src` oriented, the [`SamplePlan`], and the source prefiltered to the plan's
+    /// size with `filter` when the plan shrinks it. `resize_to` is the resize (the failing one reserves its
+    /// buffers with `try_reserve`). Kept in one place so a change to the orientation or the prefilter reaches
+    /// colour and alpha alike.
+    fn prepared<'a, T: Pixel>(
+        &self,
+        src: &'a Image<T>,
+        w: usize,
+        h: usize,
+        filter: Filter,
+        resize_to: impl Fn(&Image<T>, usize, usize, Filter) -> Result<Image<T>, AllocError>,
+    ) -> Result<(SamplePlan, std::borrow::Cow<'a, Image<T>>), AllocError> {
+        let o = self.oriented(src);
+        let plan = self.sample_plan(src.width, src.height, w, h);
+        let base = match plan.prefilter {
+            Some((nw, nh)) => std::borrow::Cow::Owned(resize_to(&o, nw, nh, filter)?),
+            None => o,
+        };
+        Ok((plan, base))
+    }
+
     /// Sample the source into a `w × h` output buffer: orientation, crop, rotation, flips — one
     /// bilinear resample from a pre-filtered (area-downscaled) copy, so minification never aliases.
     pub fn sample(&self, src: &Rgb32f, w: usize, h: usize) -> Rgb32f {
-        let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
-        let o = oriented.as_ref().unwrap_or(src);
-        let plan = self.sample_plan(src.width, src.height, w, h);
-        let base = match plan.prefilter {
-            Some((nw, nh)) => std::borrow::Cow::Owned(resize(o, nw, nh, self.downscale)),
-            None => std::borrow::Cow::Borrowed(o),
-        };
-        infallible(self.sample_base(base, plan, w, h, |w, h| Ok(Rgb32f::new(w, h))))
+        let prepared = self.prepared(src, w, h, self.downscale, |i, w, h, f| Ok(resize(i, w, h, f)));
+        infallible(prepared.and_then(|(plan, base)| self.sample_base(base, plan, w, h, |w, h| Ok(Rgb32f::new(w, h)))))
     }
 
     /// [`Self::sample`] that returns an error instead of aborting when the prefiltered copy or the
     /// `w × h` output can't be had (past [`lcc_raster::MAX_IMAGE_BYTES`] or the allocator's reach):
     /// the buffers are reserved with `try_reserve` before anything is written.
     pub fn try_sample(&self, src: &Rgb32f, w: usize, h: usize) -> Result<Rgb32f, AllocError> {
-        let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
-        let o = oriented.as_ref().unwrap_or(src);
-        let plan = self.sample_plan(src.width, src.height, w, h);
-        let base = match plan.prefilter {
-            Some((nw, nh)) => std::borrow::Cow::Owned(try_resize(o, nw, nh, self.downscale)?),
-            None => std::borrow::Cow::Borrowed(o),
-        };
+        let (plan, base) = self.prepared(src, w, h, self.downscale, try_resize)?;
         self.sample_base(base, plan, w, h, Rgb32f::try_new)
     }
 
     /// [`Frame::sample`] of each of `windows` of this frame at its `full_w × full_h` output size: the
     /// same pixels, with the source oriented and prefiltered once for all of them rather than per window.
     pub fn sample_windows(&self, src: &Rgb32f, full_w: usize, full_h: usize, windows: &[crate::PixelWindow]) -> Vec<Rgb32f> {
-        let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
-        let o = oriented.as_ref().unwrap_or(src);
+        let o = self.oriented(src);
         let plans: Vec<(Frame, SamplePlan)> = windows
             .iter()
             .map(|t| {
@@ -474,7 +496,7 @@ impl Frame {
             if let Some(dims) = plan.prefilter
                 && !bases.iter().any(|b| b.0 == dims)
             {
-                bases.push((dims, resize(o, dims.0, dims.1, frame.downscale)));
+                bases.push((dims, resize(&o, dims.0, dims.1, frame.downscale)));
             }
         }
         plans
@@ -483,7 +505,7 @@ impl Frame {
             .map(|((frame, plan), t)| {
                 let base = match plan.prefilter.and_then(|dims| bases.iter().find(|b| b.0 == dims)) {
                     Some(b) => std::borrow::Cow::Borrowed(&b.1),
-                    None => std::borrow::Cow::Borrowed(o),
+                    None => std::borrow::Cow::Borrowed(&*o),
                 };
                 infallible(frame.sample_base(base, plan, t.w, t.h, |w, h| Ok(Rgb32f::new(w, h))))
             })
@@ -520,16 +542,20 @@ impl Frame {
     }
 
     /// [`Self::sample`] for an alpha plane of the same source (`src` the size of its pixels): the
-    /// same resample through the same mapping, without the lens's vignette gain or per-channel
+    /// same orientation, prefilter size and mapping, without the lens's vignette gain or per-channel
     /// shifts (alpha follows green). What the mapping brings in from outside the source is 0.
+    ///
+    /// The prefilter is the pixels' own ([`Frame::downscale`]) except that it never rings: an alpha plane,
+    /// a segmentation matte or a film-dust map is a coverage in 0..1, and Lanczos's negative lobes (the
+    /// pixels' filter when sharpening judged in the loupe or exporting, [`crate::Downscale`]) put a halo
+    /// of values past a soft edge that the clamp below cannot take out. [`ALPHA_PREFILTER`] is used
+    /// in its place: the same prefilter size and the same mapping, so the edge sits where the pixels'
+    /// edge does within the filters' difference (well under a pixel).
     pub fn sample_alpha(&self, src: &Plane, w: usize, h: usize) -> Plane {
-        let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
-        let o = oriented.as_ref().unwrap_or(src);
-        let plan = self.sample_plan(src.width, src.height, w, h);
-        let base = match plan.prefilter {
-            Some((nw, nh)) => std::borrow::Cow::Owned(resize(o, nw, nh, Filter::Mitchell)),
-            None => std::borrow::Cow::Borrowed(o),
-        };
+        let filter = self.alpha_filter();
+        // (the prefilter's allocation failure is not an error here: a failing resize aborts, as `sample`'s does)
+        let prepared = self.prepared(src, w, h, filter, |i, w, h, f| Ok(resize(i, w, h, f)));
+        let Ok((plan, base)) = prepared else { return Plane::new(w, h) };
         let mut out = match (plan.mode, self.warp.as_ref()) {
             (SampleMode::Copy, _) => base.into_owned(),
             (SampleMode::Warp(o2t), Some(warp)) => {
@@ -544,11 +570,19 @@ impl Frame {
             (SampleMode::Warp(o2t), None) => sample_alpha_affine(&base, Affine::scale(plan.sx, plan.sy) * o2t, w, h),
             (SampleMode::Affine(xf), _) => sample_alpha_affine(&base, xf, w, h),
         };
-        // (the Mitchell prefilter rings a little past 0 and 1)
+        // (even the least ringing filter overshoots a little past 0 and 1)
         for a in &mut out.data {
             *a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
         }
         out
+    }
+
+    /// The prefilter of [`Frame::sample_alpha`]: the pixels' when it does not ring, [`ALPHA_PREFILTER`] when it does.
+    pub fn alpha_filter(&self) -> Filter {
+        match self.downscale {
+            Filter::Lanczos3 => ALPHA_PREFILTER,
+            other => other,
+        }
     }
 
     /// The crop rectangle as a quad in normalized oriented coordinates (for overlays).
@@ -654,7 +688,7 @@ fn alpha_at(a: &Plane, x: f64, y: f64) -> f32 {
 
 /// Bilinear sample of `a` at pixel coordinates `(x, y)`, reading the edge pixel past the edge (as
 /// `Rgb32f::sample_bilinear` does); 0 for an empty plane or a coordinate that is not finite.
-fn bilinear_plane(a: &Plane, x: f64, y: f64) -> f32 {
+pub(crate) fn bilinear_plane(a: &Plane, x: f64, y: f64) -> f32 {
     if a.data.is_empty() || !x.is_finite() || !y.is_finite() {
         return 0.0;
     }

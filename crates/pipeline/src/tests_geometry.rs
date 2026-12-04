@@ -763,3 +763,88 @@ fn an_extended_crop_keeps_its_extent_when_remove_ca_estimates_a_shift() {
     let shrunk = crate::frame_for(&src, &info, &s, true);
     assert!(shrunk.crop.rect.width() < 1.0 - 1e-4, "a cut crop is constrained: {:?}", shrunk.crop.rect);
 }
+
+/// The alpha plane is prefiltered like the pixels where that filter does not ring (Mitchell), and with
+/// [`crate::geometry::ALPHA_PREFILTER`] where it does (Lanczos3, the Sharp / full-quality-shrink filter): the
+/// matte's edge stays where the pixels' edge is, and a coverage plane gets no halo. Checked on a frame that shrinks
+/// its source 3x, so the prefilter really runs.
+#[test]
+fn alpha_is_prefiltered_like_the_pixels_without_ringing() {
+    use crate::geometry::{ALPHA_PREFILTER, Frame};
+    use lcc_raster::Plane;
+    let (w, h) = (300usize, 60usize);
+    // a soft matte: 1 left of x = 150.3, 0 right of it, a one-pixel ramp between
+    let edge = 150.3;
+    let plane = Plane::from_fn(w, h, |x, _| (edge + 0.5 - (x as f64 + 0.5)).clamp(0.0, 1.0) as f32);
+    let grey = Rgb32f::from_fn(w, h, |x, y| [plane.get(x, y); 3]);
+    let (ow, oh) = (100usize, 20usize);
+    // where the matte crosses one half along the middle row, sub-pixel, by linear interpolation
+    let crossing = |row: &[f32]| {
+        let i = row.windows(2).position(|p| p[0] >= 0.5 && p[1] < 0.5).expect("a crossing");
+        i as f64 + 0.5 + f64::from((row[i] - 0.5) / (row[i] - row[i + 1]))
+    };
+    let mid = |p: &[f32]| p[(oh / 2) * ow..(oh / 2 + 1) * ow].to_vec();
+    let mut by_filter = Vec::new();
+    for filter in [Filter::Mitchell, Filter::Lanczos3] {
+        let mut f = Frame::new(w, h, &DevelopSettings::default(), true);
+        f.downscale = filter;
+        assert!(f.sample_plan(w, h, ow, oh).prefilter.is_some(), "the frame shrinks its source");
+        let alpha = f.sample_alpha(&plane, ow, oh);
+        assert!(alpha.data.iter().all(|a| (0.0..=1.0).contains(a)));
+        // the edge is where the pixels' edge is, to a fraction of an output pixel
+        let pixels = f.sample(&grey, ow, oh);
+        let pixel_row: Vec<f32> = (0..ow).map(|x| pixels.get(x, oh / 2)[1]).collect();
+        let (ca, cp) = (crossing(&mid(&alpha.data)), crossing(&pixel_row));
+        assert!((ca - cp).abs() < 0.1, "{filter:?}: alpha edge at {ca:.3}, pixels' at {cp:.3}");
+        assert!((ca - edge / 3.0).abs() < 0.1, "{filter:?}: the edge is at {} not {ca:.3}", edge / 3.0);
+        if filter == Filter::Mitchell {
+            // Mitchell is the pixels' filter: the same numbers
+            for (a, p) in mid(&alpha.data).iter().zip(&pixel_row) {
+                assert!((a - p.clamp(0.0, 1.0)).abs() < 1e-5);
+            }
+        }
+        by_filter.push(alpha.data);
+    }
+    // a Lanczos3 frame's alpha is the non-ringing filter's, exactly
+    assert_eq!(by_filter[0], by_filter[1], "alpha takes {ALPHA_PREFILTER:?} when the pixels would ring");
+}
+
+/// `sample`, `try_sample` and the windows of `sample_windows` are one resample: the same pixels through an
+/// orientation, a crop, a prefilter and a warp. (The orient / plan / prefilter prologue is written once; a change
+/// to it must move all of them together.)
+#[test]
+fn the_sampling_entry_points_give_the_same_pixels() {
+    use crate::PixelWindow;
+    use crate::geometry::Frame;
+    use lcc_geom::{Orientation, Rect};
+    let (w, h) = (240usize, 160usize);
+    let src = Rgb32f::from_fn(w, h, |x, y| [grid_value(Point::new(x as f64 + 0.5, y as f64 + 0.5), 24.0), 0.2 + 0.003 * x as f32, 0.1 + 0.004 * y as f32]);
+    let mut turned = DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+    turned.crop.geometry.rect = Rect::new(0.1, 0.2, 0.9, 0.7);
+    turned.crop.flip_h = true;
+    let mut lens = DevelopSettings::default();
+    lens.optics.distortion = 30.0;
+    for (name, s) in [("plain", DevelopSettings::default()), ("turned and cropped", turned), ("lens", lens)] {
+        for filter in [Filter::Mitchell, Filter::Lanczos3] {
+            let mut f = Frame::new(w, h, &s, true);
+            f.downscale = filter;
+            for (ow, oh) in [(80usize, 56usize), (200, 130)] {
+                let a = f.sample(&src, ow, oh);
+                let b = f.try_sample(&src, ow, oh).expect("a small resample allocates");
+                assert_eq!(a.data, b.data, "{name} {filter:?} {ow}×{oh}: try_sample");
+                // the whole output as two windows (a split in x) gives the same pixels
+                let half = ow / 2;
+                let wins = [PixelWindow { x: 0, y: 0, w: half, h: oh }, PixelWindow { x: half, y: 0, w: ow - half, h: oh }];
+                let parts = f.sample_windows(&src, ow, oh, &wins);
+                for (win, part) in wins.iter().zip(&parts) {
+                    for y in 0..oh {
+                        for x in 0..win.w {
+                            let (got, want) = (part.get(x, y), a.get(win.x + x, y));
+                            assert!((0..3).all(|c| (got[c] - want[c]).abs() < 1e-3), "{name} {filter:?} {ow}×{oh}: window pixel {x},{y}: {got:?} vs {want:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
