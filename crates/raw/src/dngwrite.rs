@@ -79,11 +79,7 @@ fn lossy_source(raw: &RawImage, long_edge: Option<u32>) -> Result<RawImage> {
         return Err(RawError::Corrupt("empty image".into()));
     }
     let inv = 1.0 / LOSSY_GAMMA as f32;
-    let data: Vec<u16> = rgb
-        .data
-        .par_iter()
-        .flat_map_iter(|px| px.map(|v| lossy_code(v, inv)))
-        .collect();
+    let data: Vec<u16> = rgb.data.par_iter().flat_map_iter(|px| px.map(|v| lossy_code(v, inv))).collect();
     let full = crate::Rect::new(0, 0, w, h);
     Ok(RawImage {
         width: w,
@@ -131,20 +127,60 @@ fn is_bare_name_of(software: &str, names: &[&str]) -> bool {
 /// (3.9 s vs 0.55 s on 4 cores) to save 3 % of the file (266 vs 275 MB); 5–12 % on raw and rendered DNGs.
 const DEFLATE_LEVEL: u8 = 1;
 
-/// Largest Deflate tile edge the writer pads to (`tile` is caller-supplied in [`DngCompression::Deflate`]):
-/// square-tile buffers grow with the square, so an unclamped edge lets a request pad a tiny valid image into
-/// a multi-gigabyte buffer and billions of edge-replicate iterations. 2048² samples (≤ 24 MB of f32) is far
-/// above the 256 default and every real tile this writer makes.
-const MAX_DEFLATE_TILE: u32 = 2048;
+/// Largest tile edge the writer pads to, for every coding (`tile` is caller-supplied in [`DngCompression`]): square-tile
+/// buffers grow with the square, so an unclamped edge lets a request pad a tiny valid image into a multi-gigabyte buffer and
+/// billions of edge-replicate iterations. 2048² samples (at most four channels: 32 MiB of padding per tile, ≤ 24 MB of f32
+/// for one) is far above the 256 default and every real tile this writer makes. One bound for lossless JPEG, Deflate and
+/// lossy tiles alike (the lossy one was 4096 once: a request for a tiny image padded it to 4096² × 3).
+const MAX_TILE_EDGE: u32 = 2048;
 
-/// The largest lossless-JPEG tile edge: the Deflate bound. JPEG's 16-bit dimension limit alone would let a tiny image
-/// pad every tile to 65,534² samples; at most four channels keep this at 32 MiB of padding per tile (adapted from
-/// craft-libs #1759).
-const MAX_LJ92_TILE: usize = MAX_DEFLATE_TILE as usize;
+/// What a tile edge past [`MAX_TILE_EDGE`] does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PastMax {
+    /// The edge is held to the bound (Deflate and lossy tiles: the file is a DNG either way).
+    Clamp,
+    /// The request is refused (lossless JPEG tiles, which have always refused: an error tells the caller what it asked).
+    Refuse,
+}
 
-/// `tile` aligned down to a multiple of 16 and clamped to [`MAX_DEFLATE_TILE`].
-fn deflate_tile(tile: u32) -> usize {
-    (tile.max(16) & !15).min(MAX_DEFLATE_TILE) as usize
+/// The one rule for a requested tile edge: `tile` rounded down to a multiple of `unit` (a power of two), at least `unit`, then
+/// held to [`MAX_TILE_EDGE`] or refused past it ([`PastMax`]). The unit is the coding's: 16 for Deflate and lossy tiles,
+/// 2 for lossless JPEG (a CFA tile is stored as two interleaved components of half its width). A tile of 2049 aligns to 2048
+/// first, so it is within the bound, 2050 is not.
+fn tile_edge(tile: u32, unit: u32, past_max: PastMax) -> Result<usize> {
+    let aligned = tile.max(unit) & !(unit - 1);
+    if aligned > MAX_TILE_EDGE {
+        return match past_max {
+            PastMax::Clamp => Ok(MAX_TILE_EDGE as usize),
+            PastMax::Refuse => Err(RawError::Limit("tile too large")),
+        };
+    }
+    Ok(aligned as usize)
+}
+
+/// Tiles of `tile` pixels a side over a `w × h` raster: columns, and in all.
+fn tile_grid(w: usize, h: usize, tile: usize) -> (usize, usize) {
+    let across = w.div_ceil(tile);
+    (across, across.saturating_mul(h.div_ceil(tile)))
+}
+
+/// The samples of tile number `index` (row-major in a grid `across` tiles wide) of the `w × h` raster `v` of `cpp` samples a
+/// pixel: `tile × tile` pixels, interleaved as `v` is. Pixels past the right and bottom edges repeat the last column and row
+/// (edge replication, which compresses to almost nothing), the one gather every tile coding uses.
+fn gather_tile<T: Copy + Default>(v: &[T], (w, h, cpp): (usize, usize, usize), tile: usize, across: usize, index: usize) -> Vec<T> {
+    let (tx, ty) = (index % across * tile, index / across * tile);
+    let mut out = vec![T::default(); tile * tile * cpp];
+    for (y, row) in out.chunks_exact_mut(tile * cpp).enumerate() {
+        let sy = (ty + y).min(h.saturating_sub(1));
+        let src = v.get(sy * w * cpp..(sy + 1) * w * cpp).unwrap_or_default();
+        for (x, px) in row.chunks_exact_mut(cpp).enumerate() {
+            let sx = (tx + x).min(w.saturating_sub(1));
+            if let Some(from) = src.get(sx * cpp..(sx + 1) * cpp) {
+                px.copy_from_slice(from);
+            }
+        }
+    }
+    out
 }
 
 /// IEEE 754 binary32 → binary16 bits: round to nearest, ties to even; a value past the half range (65520 and up) is
@@ -490,31 +526,26 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
 
     match (&raw.data, opts.compression) {
         (RawData::F32(v), DngCompression::Deflate { tile, half }) => {
-            let tile = deflate_tile(tile);
+            let tile = tile_edge(tile, 16, PastMax::Clamp)?;
             let bp = if half { 2 } else { 4 };
             ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![(bp * 8) as u16; cpp]));
             ifd.set(t::SAMPLE_FORMAT, Value::Short(vec![3; cpp]));
             ifd.set(t::COMPRESSION, Value::Short(vec![compression::ADOBE_DEFLATE]));
             ifd.set(t::PREDICTOR, Value::Short(vec![3]));
-            let (ta, td) = (w.div_ceil(tile), h.div_ceil(tile));
-            let tiles: Vec<Vec<u8>> = (0..ta * td)
+            let (across, count) = tile_grid(w, h, tile);
+            let tiles: Vec<Vec<u8>> = (0..count)
                 .into_par_iter()
                 .map(|i| {
-                    let (tx, ty) = (i % ta * tile, i / ta * tile);
-                    let mut buf = Vec::with_capacity(tile * tile * cpp * bp);
+                    let samples = gather_tile(v, (w, h, cpp), tile, across, i);
+                    let mut buf = Vec::with_capacity(samples.len() * bp);
                     let mut row = Vec::with_capacity(tile * cpp * bp);
-                    for y in 0..tile {
-                        let sy = (ty + y).min(h - 1);
+                    for samples in samples.chunks_exact(tile * cpp) {
                         row.clear();
-                        for x in 0..tile {
-                            let sx = (tx + x).min(w - 1);
-                            for s in 0..cpp {
-                                let f = v[(sy * w + sx) * cpp + s];
-                                if half {
-                                    row.extend_from_slice(&f32_to_f16(half_sample(f)).to_be_bytes());
-                                } else {
-                                    row.extend_from_slice(&f.to_bits().to_be_bytes());
-                                }
+                        for &f in samples {
+                            if half {
+                                row.extend_from_slice(&f32_to_f16(half_sample(f)).to_be_bytes());
+                            } else {
+                                row.extend_from_slice(&f.to_bits().to_be_bytes());
                             }
                         }
                         buf.extend_from_slice(&float_predict(&row, tile * cpp, bp, cpp));
@@ -538,26 +569,17 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
         }
         (RawData::U16(v), DngCompression::LossyJpeg { tile, quality, .. }) => {
             // `lossy_source` made 3-sample 8-bit codes
-            let tile = (tile.clamp(16, 4096) & !15) as usize;
+            let tile = tile_edge(tile, 16, PastMax::Clamp)?;
             ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![8; cpp]));
             ifd.set(t::COMPRESSION, Value::Short(vec![compression::LOSSY_JPEG]));
             ifd.set(t::LINEARIZATION_TABLE, Value::Short(lossy_linearization()));
+            // (the JPEG encoder holds it to this range as well, so removing this line changes nothing: it states the contract)
             let quality = quality.clamp(1, 100);
-            let (ta, td) = (w.div_ceil(tile), h.div_ceil(tile));
-            let tiles: Vec<Vec<u8>> = (0..ta * td)
+            let (across, count) = tile_grid(w, h, tile);
+            let tiles: Vec<Vec<u8>> = (0..count)
                 .into_par_iter()
                 .map(|i| {
-                    let (tx, ty) = (i % ta * tile, i / ta * tile);
-                    let mut buf = Vec::with_capacity(tile * tile * 3);
-                    for y in 0..tile {
-                        let sy = (ty + y).min(h - 1);
-                        for x in 0..tile {
-                            let sx = (tx + x).min(w - 1);
-                            for s in 0..3 {
-                                buf.push(v.get((sy * w + sx) * cpp + s.min(cpp - 1)).map_or(0, |&c| c.min(255) as u8));
-                            }
-                        }
-                    }
+                    let buf: Vec<u8> = gather_tile(v, (w, h, cpp), tile, across, i).into_iter().map(|c| c.min(255) as u8).collect();
                     let mut out = Vec::new();
                     jpeg_encoder::Encoder::new(&mut out, quality)
                         .encode(&buf, tile as u16, tile as u16, jpeg_encoder::ColorType::Rgb)
@@ -574,7 +596,15 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
             let bits = (16 - maxv.leading_zeros()).max(raw.bits.min(16)).max(2) as u8;
             ifd.set(
                 t::BITS_PER_SAMPLE,
-                Value::Short(vec![if matches!(opts.compression, DngCompression::Uncompressed) { 16 } else { bits as u16 }; cpp]),
+                // (16-bit words in both the uncompressed and the Deflate storage, the data's own depth in the lossless JPEG)
+                Value::Short(vec![
+                    if matches!(opts.compression, DngCompression::Uncompressed | DngCompression::Deflate { .. }) {
+                        16
+                    } else {
+                        bits as u16
+                    };
+                    cpp
+                ]),
             );
             match opts.compression {
                 DngCompression::Uncompressed => {
@@ -591,25 +621,16 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
                     ifd.set_image(ImageData::Strips { rows_per_strip: rows as u32, strips });
                 }
                 DngCompression::Deflate { tile, .. } => {
-                    let tile = deflate_tile(tile);
-                    ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![16; cpp]));
+                    let tile = tile_edge(tile, 16, PastMax::Clamp)?;
                     ifd.set(t::COMPRESSION, Value::Short(vec![compression::ADOBE_DEFLATE]));
                     ifd.set(t::PREDICTOR, Value::Short(vec![2]));
-                    let (ta, td) = (w.div_ceil(tile), h.div_ceil(tile));
-                    let tiles: Vec<Vec<u8>> = (0..ta * td)
+                    let (across, count) = tile_grid(w, h, tile);
+                    let tiles: Vec<Vec<u8>> = (0..count)
                         .into_par_iter()
                         .map(|i| {
-                            let (tx, ty) = (i % ta * tile, i / ta * tile);
-                            let mut buf = Vec::with_capacity(tile * tile * cpp * 2);
-                            let mut row = vec![0u16; tile * cpp];
-                            for y in 0..tile {
-                                let sy = (ty + y).min(h - 1);
-                                for x in 0..tile {
-                                    let sx = (tx + x).min(w - 1);
-                                    for s in 0..cpp {
-                                        row[x * cpp + s] = v[(sy * w + sx) * cpp + s];
-                                    }
-                                }
+                            let mut samples = gather_tile(v, (w, h, cpp), tile, across, i);
+                            let mut buf = Vec::with_capacity(samples.len() * 2);
+                            for row in samples.chunks_exact_mut(tile * cpp) {
                                 for i in (cpp..row.len()).rev() {
                                     row[i] = row[i].wrapping_sub(row[i - cpp]);
                                 }
@@ -623,26 +644,13 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
                 // handled above (the data is converted first)
                 DngCompression::LossyJpeg { .. } => return Err(RawError::Unsupported("lossy DNG of this data".into())),
                 DngCompression::Lj92 { tile } => {
-                    let tile = (tile.max(2) & !1) as usize;
-                    if tile > MAX_LJ92_TILE {
-                        return Err(RawError::Limit("tile too large"));
-                    }
+                    let tile = tile_edge(tile, 2, PastMax::Refuse)?;
                     ifd.set(t::COMPRESSION, Value::Short(vec![compression::JPEG]));
-                    let (ta, td) = (w.div_ceil(tile), h.div_ceil(tile));
-                    let tiles: Vec<Vec<u8>> = (0..ta * td)
+                    let (across, count) = tile_grid(w, h, tile);
+                    let tiles: Vec<Vec<u8>> = (0..count)
                         .into_par_iter()
                         .map(|i| {
-                            let (tx, ty) = (i % ta * tile, i / ta * tile);
-                            let mut buf = Vec::with_capacity(tile * tile * cpp);
-                            for y in 0..tile {
-                                let sy = (ty + y).min(h - 1);
-                                for x in 0..tile {
-                                    let sx = (tx + x).min(w - 1);
-                                    for s in 0..cpp {
-                                        buf.push(v[(sy * w + sx) * cpp + s]);
-                                    }
-                                }
-                            }
+                            let buf = gather_tile(v, (w, h, cpp), tile, across, i);
                             if cpp == 1 {
                                 ljpeg::encode(&buf, tile / 2, tile, 2, bits, 1, 0)
                             } else {
@@ -965,7 +973,12 @@ mod tests {
             raw.color.profile.gain_table_map = Some(gain_map(gamma));
             cases.push((what.to_string(), raw, opts(DngCompression::Uncompressed), need));
         }
-        let wr2 = crate::Opcode::WarpRectilinear2 { planes: vec![[0.0; crate::opcodes::WR2_LEN]; 3], center: [0.5, 0.5], reciprocal: false, optional: false };
+        let wr2 = crate::Opcode::WarpRectilinear2 {
+            planes: vec![[0.0; crate::opcodes::WR2_LEN]; 3],
+            center: [0.5, 0.5],
+            reciprocal: false,
+            optional: false,
+        };
         let fix = crate::Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 };
         for (what, list, need) in [("a WarpRectilinear2 opcode", vec![fix.clone(), wr2], [1, 6]), ("a 1.3 opcode", vec![fix], [1, 3])] {
             let mut raw = tiny_raw();
@@ -1004,6 +1017,135 @@ mod tests {
         for name in lcc_brand::LEGACY_BARE_SOFTWARE_NAMES {
             assert!(is_legacy_software(name), "{name}");
         }
+    }
+
+    /// The tile edge rule at the edges of each of its conditions (the table every coding takes it from): rounded down to a
+    /// multiple of the unit, never below it, held to 2048 or refused past it, the alignment applied before the bound.
+    #[test]
+    fn the_tile_edge_rule_is_pinned_at_every_edge() {
+        let clamp = |tile| tile_edge(tile, 16, PastMax::Clamp).expect("clamping never refuses");
+        for (tile, want) in [
+            (0, 16),
+            (1, 16),
+            (15, 16),
+            (16, 16),
+            (17, 16),
+            (31, 16),
+            (32, 32),
+            (47, 32),
+            (2031, 2016),
+            (2032, 2032),
+            (2047, 2032),
+            (2048, 2048),
+            (2049, 2048),
+            (2063, 2048),
+            (4096, 2048),
+            (u32::MAX, 2048),
+        ] {
+            assert_eq!(clamp(tile), want, "unit 16, tile {tile}");
+        }
+        let refuse = |tile| tile_edge(tile, 2, PastMax::Refuse).ok();
+        for (tile, want) in [
+            (0, Some(2)),
+            (1, Some(2)),
+            (2, Some(2)),
+            (3, Some(2)),
+            (4, Some(4)),
+            (255, Some(254)),
+            (256, Some(256)),
+            (2046, Some(2046)),
+            (2047, Some(2046)),
+            (2048, Some(2048)),
+            // odd, so aligned down to 2048 first: within the bound
+            (2049, Some(2048)),
+            (2050, None),
+            (2051, None),
+            (65534, None),
+            (u32::MAX, None),
+        ] {
+            assert_eq!(refuse(tile), want, "unit 2, tile {tile}");
+        }
+        assert!(matches!(tile_edge(2050, 2, PastMax::Refuse), Err(RawError::Limit("tile too large"))));
+    }
+
+    /// The tile width written to the file for each coding and each requested edge, and (for the lossless codings) the samples
+    /// read back unchanged: the policy is one, whichever tile coder takes it.
+    #[test]
+    fn every_tile_coding_writes_the_edge_the_rule_gives() {
+        let tile_width = |dng: &[u8]| {
+            let tiff = lcc_tiff::Tiff::parse(dng).expect("parses");
+            let ifd = &tiff.ifds[0];
+            assert_eq!(ifd.u32(t::TILE_LENGTH), ifd.u32(t::TILE_WIDTH), "square tiles");
+            ifd.u32(t::TILE_WIDTH).expect("tiled")
+        };
+        let raw = tiny_raw();
+        let deflate = |raw: &RawImage, tile, half| {
+            let opts = DngWriteOptions { compression: DngCompression::Deflate { tile, half }, ..DngWriteOptions::default() };
+            write_dng(raw, &opts).expect("writes")
+        };
+        for (tile, want) in [(0, 16), (15, 16), (16, 16), (17, 16), (2047, 2032), (2048, 2048), (2049, 2048), (4096, 2048)] {
+            assert_eq!(tile_width(&deflate(&raw, tile, false)), want, "deflate, integer, tile {tile}");
+            assert_eq!(tile_width(&deflate(&float_raw(), tile, true)), want, "deflate, half float, tile {tile}");
+        }
+        assert_eq!(crate::decode(&deflate(&raw, 17, false)).expect("decodes").data, raw.data, "padded tiles read back");
+        let lj92 = |tile| write_dng(&raw, &DngWriteOptions { compression: DngCompression::Lj92 { tile }, ..DngWriteOptions::default() });
+        for (tile, want) in [(0, 2), (1, 2), (2, 2), (3, 2), (4, 4), (2046, 2046), (2047, 2046), (2048, 2048), (2049, 2048)] {
+            let dng = lj92(tile).unwrap_or_else(|e| panic!("lj92 tile {tile}: {e}"));
+            assert_eq!(tile_width(&dng), want, "lj92, tile {tile}");
+            assert_eq!(crate::decode(&dng).expect("decodes").data, raw.data, "lj92 tile {tile}: the samples");
+        }
+        for tile in [2050, 2051, 65534, u32::MAX] {
+            assert!(matches!(lj92(tile), Err(RawError::Limit("tile too large"))), "lj92, tile {tile}");
+        }
+        let mosaic = RawImage { cfa: Some(crate::Cfa::bayer("RGGB").expect("a Bayer pattern")), ..tiny_raw() };
+        for (tile, want) in [(15, 16), (17, 16), (2047, 2032), (2049, 2048), (4096, 2048)] {
+            let opts =
+                DngWriteOptions { compression: DngCompression::LossyJpeg { tile, quality: 90, long_edge: None }, ..DngWriteOptions::default() };
+            assert_eq!(tile_width(&write_dng(&mosaic, &opts).expect("writes")), want, "lossy, tile {tile}");
+        }
+    }
+
+    /// The lossy quality is held to 1..=100: below and above are the ends, and the ends themselves differ from their
+    /// neighbours (so neither end is clamped further in).
+    #[test]
+    fn the_lossy_quality_is_held_to_one_through_one_hundred() {
+        let mosaic = RawImage { cfa: Some(crate::Cfa::bayer("RGGB").expect("a Bayer pattern")), ..tiny_raw() };
+        let at = |quality| {
+            let opts =
+                DngWriteOptions { compression: DngCompression::LossyJpeg { tile: 16, quality, long_edge: None }, ..DngWriteOptions::default() };
+            write_dng(&mosaic, &opts).expect("writes")
+        };
+        assert_eq!(at(0), at(1), "0 is held to 1");
+        assert_ne!(at(1), at(2), "1 is not held further up");
+        assert_ne!(at(99), at(100), "100 is not held further down");
+        assert_eq!(at(101), at(100), "101 is held to 100");
+        assert_eq!(at(255), at(100), "255 is held to 100");
+    }
+
+    /// Edge replication of the one gather every tile coding uses: tiles hold `tile × tile` pixels of every sample, pixels past the
+    /// right and bottom edge repeat the last column and row, in a grid of tiles numbered row-major.
+    #[test]
+    fn a_tile_gather_replicates_the_last_column_and_row() {
+        // a 3 × 2 raster of 2 samples a pixel: pixel (x, y) = [10 y + x, 100 + 10 y + x]
+        let v: Vec<u16> = (0..2).flat_map(|y| (0..3).flat_map(move |x| [10 * y + x, 100 + 10 * y + x])).collect();
+        let at = |x: u16, y: u16| [10 * y + x, 100 + 10 * y + x];
+        assert_eq!(tile_grid(3, 2, 4), (1, 1));
+        let whole = gather_tile(&v, (3, 2, 2), 4, 1, 0);
+        let want: Vec<u16> = [0u16, 1, 2, 2]
+            .iter()
+            .flat_map(|&x| at(x, 0))
+            .chain([0u16, 1, 2, 2].iter().flat_map(|&x| at(x, 1)))
+            .chain([0u16, 1, 2, 2].iter().flat_map(|&x| at(x, 1)))
+            .chain([0u16, 1, 2, 2].iter().flat_map(|&x| at(x, 1)))
+            .collect();
+        assert_eq!(whole, want, "one 4 × 4 tile");
+        // 2 × 2 tiles over the same raster: 2 across, 2 in all; the second starts at column 2
+        assert_eq!(tile_grid(3, 2, 2), (2, 2));
+        assert_eq!(gather_tile(&v, (3, 2, 2), 2, 2, 0), [at(0, 0), at(1, 0), at(0, 1), at(1, 1)].concat());
+        assert_eq!(gather_tile(&v, (3, 2, 2), 2, 2, 1), [at(2, 0), at(2, 0), at(2, 1), at(2, 1)].concat());
+        // exact multiples have no padding and a count of exactly the tiles needed (4 × 4 over 2 × 2 tiles)
+        assert_eq!(tile_grid(4, 4, 2), (2, 4));
+        assert_eq!(tile_grid(5, 4, 2), (3, 6), "one pixel past a multiple needs another column of tiles");
     }
 
     /// An 8×8 linear 12-bit raw.
