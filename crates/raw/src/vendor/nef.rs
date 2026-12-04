@@ -791,6 +791,11 @@ fn packed(bytes: &[u8], info: &ImageInfo, rows: usize) -> Result<RawData> {
 /// like Sony's downsized ARWs.
 ///
 /// Provenance of the gains: NOTICE (ported from storytold/lightcraft#673; the regression's sample files are not recorded).
+///
+/// **Limit:** the gains are applied to every NEF with this layout, whatever the body (the model is not consulted, and
+/// [`RawImage`] has no flag that its colour is approximate): sRAW from a body other than the two fitted ones can have its
+/// chroma off by up to the spread between them, about 30 %. A model gate (refuse or flag the unfitted bodies) is an open
+/// question; until it is answered the behaviour is pinned by a test.
 const SMALL_RAW_WHITE: f32 = 1023.0;
 const SMALL_RAW_SCALE: f32 = 16.0;
 const SMALL_RAW_CHROMA_ZERO: f32 = 2048.0;
@@ -2446,6 +2451,26 @@ pub(crate) mod tests {
                     assert!((got - want).abs() < 0.1, "({x},{y}) channel {i}: {got} vs {want}");
                 }
             }
+        }
+    }
+
+    /// The sRAW colour constants were fitted on two bodies (D810, D4S) and are applied to every NEF that has the
+    /// layout, the model never consulted: the same strip decodes to the same colour on any body. This pins that as the
+    /// current decision (an open question: gate or flag it), so changing it is a visible choice.
+    #[test]
+    fn small_raw_colour_does_not_depend_on_the_model() {
+        let (w, h) = (8usize, 3usize);
+        let groups: Vec<[u16; 4]> =
+            (0..h * w / 2).map(|i| [300 + 7 * i as u16, 310 + 7 * i as u16, 2048 + 3 * i as u16, 2048 - 5 * i as u16]).collect();
+        let strip = small_strip(&groups, w);
+        let decoded = |model: &str| {
+            let bytes = nef_model_in(ByteOrder::Big, model, 34713, 12, vec![strip.clone()], w as u32, h as u32, h as u32, None);
+            let img = crate::decode(&bytes).unwrap();
+            (img.data, img.white, img.black, img.wb_multipliers)
+        };
+        let fitted = decoded("NIKON D810");
+        for model in ["NIKON D4S", "NIKON D5", "NIKON D850", "NIKON Z 9", "", "NOT A NIKON"] {
+            assert!(decoded(model) == fitted, "{model:?}");
         }
     }
 
