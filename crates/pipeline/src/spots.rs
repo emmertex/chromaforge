@@ -308,8 +308,7 @@ pub fn window_for_reads_checked(
     let r = r.round_out();
     let (x, y) = (r.x0 as usize, r.y0 as usize);
     Some(
-        crate::PixelWindow { x, y, w: (r.x1 as usize).saturating_sub(x).max(1), h: (r.y1 as usize).saturating_sub(y).max(1) }
-            .clamped(full_w, full_h),
+        crate::PixelWindow { x, y, w: (r.x1 as usize).saturating_sub(x).max(1), h: (r.y1 as usize).saturating_sub(y).max(1) }.clamped(full_w, full_h),
     )
 }
 
@@ -1505,10 +1504,17 @@ mod tests {
         let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
         // a zigzag over the frame, a pixel-wide brush: `passes` passes of 30,000 px of path, about a dab a pixel
         let settings = |passes: usize| {
-            let points: Vec<Point> = (0..=passes).map(|k| Point::new(0.02 + 0.96 * (k % 2) as f64, 0.02 + 0.96 * (k as f64 / passes.max(1) as f64))).collect();
+            let points: Vec<Point> =
+                (0..=passes).map(|k| Point::new(0.02 + 0.96 * (k % 2) as f64, 0.02 + 0.96 * (k as f64 / passes.max(1) as f64))).collect();
             let stroke = BrushStroke { points, size: 0.00002, auto_mask: true, ..Default::default() };
             let mask = Mask {
-                components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                components: vec![MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
                 ..Default::default()
             };
             DevelopSettings { masks: vec![mask], ..Default::default() }

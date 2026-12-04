@@ -755,7 +755,9 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         let picked: Vec<Option<lcc_geom::Point>> = settings
             .spots
             .iter()
-            .map(|sp| sp.source_offset.or_else(|| spots::needs_picked_source(sp).then(|| spots::pick_source(aux(), info, &settings, sp, None)).flatten()))
+            .map(|sp| {
+                sp.source_offset.or_else(|| spots::needs_picked_source(sp).then(|| spots::pick_source(aux(), info, &settings, sp, None)).flatten())
+            })
             .collect();
         for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {
             sp.source_offset = o;

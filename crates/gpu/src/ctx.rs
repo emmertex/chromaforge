@@ -1871,14 +1871,23 @@ mod tests {
         let consts = super::constants();
         let kernel = |entry: &str| super::MODULES.iter().find(|m| m.entries.contains(&entry)).map(|m| m.src).unwrap_or_default();
         let eye = kernel("redeye_k");
-        for name in [
-            "EYE_RED_DISC", "EYE_PET_DISC", "EYE_RED_GATE", "EYE_CATCH_EDGE", "EYE_PET_BLACK", "EYE_PET_DARKEN", "EYE_RED_DARKEN", "EYE_CATCH_LEVEL",
-        ] {
+        for name in
+            ["EYE_RED_DISC", "EYE_PET_DISC", "EYE_RED_GATE", "EYE_CATCH_EDGE", "EYE_PET_BLACK", "EYE_PET_DARKEN", "EYE_RED_DARKEN", "EYE_CATCH_LEVEL"]
+        {
             assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
             assert!(eye.contains(name), "redeye_k does not use {name}");
         }
         let spot = kernel("spot_score");
-        for name in ["RING_SPOKES", "RING_RADII", "RING_N", "SCORE_INSIDE_WEIGHT", "SPOT_OUTSIDE_ALPHA", "SPOT_WEIGHT_FLOOR", "SPOT_GAIN_FLOOR", "SPOT_GAIN_RANGE"] {
+        for name in [
+            "RING_SPOKES",
+            "RING_RADII",
+            "RING_N",
+            "SCORE_INSIDE_WEIGHT",
+            "SPOT_OUTSIDE_ALPHA",
+            "SPOT_WEIGHT_FLOOR",
+            "SPOT_GAIN_FLOOR",
+            "SPOT_GAIN_RANGE",
+        ] {
             assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
             assert!(spot.contains(name), "spot.wgsl does not use {name}");
         }

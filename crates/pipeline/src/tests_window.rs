@@ -443,7 +443,9 @@ fn an_even_out_spot_is_not_given_a_source() {
     use lcc_develop::SpotMode;
     let src = scene();
     for window in [None, Some(MID)] {
-        for (mode, picks) in [(SpotMode::Flat, false), (SpotMode::Fill, false), (SpotMode::Remove, false), (SpotMode::Heal, true), (SpotMode::Clone, true)] {
+        for (mode, picks) in
+            [(SpotMode::Flat, false), (SpotMode::Fill, false), (SpotMode::Remove, false), (SpotMode::Heal, true), (SpotMode::Clone, true)]
+        {
             let s = with_spot(mode, (0.5, 0.5), None);
             let p = crate::plan(&src, &SourceInfo::default(), &s, &RenderRequest { window, ..RenderRequest::fit(W, H) });
             assert_eq!(p.settings.spots[0].source_offset.is_some(), picks, "{mode:?}, window {window:?}");
