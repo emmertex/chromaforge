@@ -131,7 +131,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             Err(TryRecvError::Disconnected) => {
                 // the worker died (a panic, already logged)
                 let t = app.tasks.running.remove(i);
-                app.toast(ctx, crate::i18n::tr_format!("{} failed", t.label));
+                app.toast_error(ctx, crate::i18n::tr_format!("{} failed", t.label));
             }
         }
     }
@@ -187,5 +187,22 @@ pub fn wait_for(app: &mut LccApp, ctx: &egui::Context, label: &str, timeout: std
         let _ = timeout;
         poll(app, ctx);
         !app.tasks.is_running(label)
+    }
+}
+
+#[cfg(test)]
+mod worker_died_tests {
+    use super::*;
+
+    #[test]
+    fn a_task_whose_worker_died_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = channel::<Finish>();
+        drop(tx);
+        app.tasks.running.push(Task { label: "Find Missing Photos".into(), rx, _guard: None });
+        poll(&mut app, &ctx);
+        assert!(app.tasks.running.is_empty());
+        assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
     }
 }

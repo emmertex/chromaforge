@@ -898,7 +898,7 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
         }
         Err(_) => {
             app.scan = None;
-            app.toast(ctx, crate::i18n::tr("Scan failed"));
+            app.toast_error(ctx, crate::i18n::tr("Scan failed"));
             return;
         }
     };
@@ -3010,5 +3010,35 @@ mod tests {
         d.last_clicked = Some(99);
         d.click(2, true);
         assert_eq!(d.checked, [true, true, false, false, true, true]);
+    }
+}
+
+#[cfg(test)]
+mod worker_died_tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_scan_whose_worker_died_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel::<ScanOutput>();
+        drop(tx);
+        let progress = std::sync::Arc::new(ScanProgress::default());
+        let guard = scan_guard(&app, &progress, false);
+        app.scan = Some(ScanTask {
+            progress,
+            rx,
+            copy: false,
+            destination: None,
+            album: None,
+            browse: false,
+            sources: vec!["/folder".into()],
+            guard,
+            subfolders: true,
+            camera_roll: false,
+        });
+        poll_scan(&mut app, &ctx);
+        assert!(app.scan.is_none());
+        assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
     }
 }

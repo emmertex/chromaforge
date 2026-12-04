@@ -579,7 +579,7 @@ impl WebApp {
                 }
                 Err(e) => {
                     log::warn!("import: {e}");
-                    self.app.toast(ctx, lcc_ui_egui::i18n::dropped_import_failed(&e));
+                    self.app.toast_error(ctx, lcc_ui_egui::i18n::dropped_import_failed(&e));
                 }
             }
         }
