@@ -129,16 +129,19 @@ impl Halo {
     fn new(img: &[[f32; 3]], w: usize, h: usize, p: &Params, px_per_long: f64) -> Halo {
         let long = w.max(h) as f32;
         let frame_long = if px_per_long.is_finite() && px_per_long >= 1.0 { px_per_long as f32 } else { long };
-        // a quarter of the window, kept between 384 and 1024 cells (never more cells than the
-        // window has pixels): a halo holds no finer detail, and every size renders the same field
+        // a quarter of the window, kept between 384 and 1024 cells along its long side (and no more
+        // than its pixels there): a halo holds no finer detail, and every size renders the same field
         // (within the proxy's tolerance)
         let target = (long * 0.25).clamp(384.0, 1024.0).min(long.max(1.0));
         let k = long / target;
         // the H/V ratio lives here: resampling x by k·√ratio and y by k/√ratio, then sampling
-        // back, spreads the halo √ratio times wider horizontally than vertically
+        // back, spreads the halo √ratio times wider horizontally than vertically. A cell may be
+        // narrower than a pixel on one axis (a small window, ratio away from 1): the axes' cells
+        // keep their ratio there, not clamped to the window's pixels on one side, which gave a
+        // thumbnail or a draft preview a halo of another shape than the export's
         let r = p.ratio.sqrt();
-        let pw = ((w as f32 / (k * r)).round() as usize).clamp(1, w.max(1));
-        let ph = ((h as f32 * r / k).round() as usize).clamp(1, h.max(1));
+        let pw = ((w as f32 / (k * r)).round() as usize).max(1);
+        let ph = ((h as f32 * r / k).round() as usize).max(1);
         // the cells as they came out after rounding, so the proxy covers the window exactly
         let (cw, ch) = (w as f32 / pw as f32, h as f32 / ph as f32);
         let mut proxy = Rgb32f { width: pw, height: ph, data: vec![[0.0; 3]; pw * ph] };

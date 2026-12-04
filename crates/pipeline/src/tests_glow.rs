@@ -258,3 +258,57 @@ fn glow_only_adds_light_and_recovery_gives_sources_back() {
         assert!(kept[32 * w + 20][1] > before[32 * w + 20][1], "{mode:?}: the halo stays with Recovery");
     }
 }
+
+// ---- The halo's shape, straight on the post-pass ----------------------------------------------------------------
+
+/// A `w × h` window of dark grey with a white square of `size` px at its centre: one glow source, a point to the halo.
+fn point_source(w: usize, h: usize, size: usize) -> Vec<[f32; 3]> {
+    let (cx, cy) = (w / 2, h / 2);
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            if x.abs_diff(cx) < size / 2 && y.abs_diff(cy) < size / 2 { [1.0; 3] } else { [0.02; 3] }
+        })
+        .collect()
+}
+
+/// The halo (the light Glow adds, Add mode at Amount 100, only the sources glow) of a source of `size` px, as the green
+/// channel of a `w × h` field, for `glow`'s Spread, Gain, Gamma and H/V Ratio.
+fn halo_of(w: usize, h: usize, size: usize, glow: Glow) -> Vec<f32> {
+    let g = Glow { amount: 100.0, threshold: 50.0, mode: GlowComposite::Add, recovery: 0.0, ..glow };
+    let params = crate::glow::Params::of(&g).expect("glow is on");
+    let before = point_source(w, h, size);
+    let mut after = before.clone();
+    crate::glow::apply(&mut after, w, h, &params, w as f64);
+    before.iter().zip(&after).map(|(b, a)| a[1] - b[1]).collect()
+}
+
+/// The root mean square distance (px) of a halo's light from the window's centre along row `h / 2` (`horizontal`) or
+/// column `w / 2`, past the source's own pixels: the width of the halo on that axis (a Gaussian's sigma).
+fn halo_width(halo: &[f32], w: usize, h: usize, horizontal: bool) -> f32 {
+    let (n, centre) = if horizontal { (w, w / 2) } else { (h, h / 2) };
+    let at = |i: usize| if horizontal { halo[(h / 2) * w + i] } else { halo[i * w + w / 2] };
+    let (mut sum, mut second) = (0.0f32, 0.0f32);
+    for i in 0..n {
+        let d = i as f32 - centre as f32;
+        sum += at(i);
+        second += at(i) * d * d;
+    }
+    (second / sum.max(1e-9)).sqrt()
+}
+
+// Given a small window (a thumbnail, a draft preview: under about 768 px on its long side) the H/V Ratio gives the
+// halo the same shape as in a large one: the proxy's cells keep their ratio instead of being cut to the window's pixels
+// on one axis (a 300 px window at Ratio 100 had a halo twice as wide as it was high, not four times)
+#[test]
+fn the_hv_ratio_holds_in_a_small_window() {
+    for (w, h) in [(300usize, 300usize), (200, 150), (500, 300)] {
+        for (ratio, wide) in [(100.0, true), (0.0, false)] {
+            let halo = halo_of(w, h, 2, Glow { ratio, spread: 60.0, ..Glow::default() });
+            let (across, up) = (halo_width(&halo, w, h, true), halo_width(&halo, w, h, false));
+            let shape = if wide { across / up } else { up / across };
+            assert!((3.2..=4.8).contains(&shape), "{w}x{h} at Ratio {ratio}: {across} wide, {up} high (4 times the other way)");
+        }
+    }
+}
+
