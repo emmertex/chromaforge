@@ -252,11 +252,17 @@ const PROOF_PROFILES_KEPT: usize = 8;
 pub fn register_proof_profile(id: u64, lut: ProofLut) -> u64 {
     let id = id.max(1);
     let mut v = PROOF_PROFILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    insert_proof_profile(&mut v, id, lut);
+    id
+}
+
+/// `lut` as `id` (the newest), replacing a table already there under `id`, and only the newest
+/// [`PROOF_PROFILES_KEPT`] kept.
+fn insert_proof_profile(v: &mut Vec<(u64, std::sync::Arc<ProofLut>)>, id: u64, lut: ProofLut) {
     v.retain(|(k, _)| *k != id);
     v.push((id, std::sync::Arc::new(lut)));
     let extra = v.len().saturating_sub(PROOF_PROFILES_KEPT);
     v.drain(..extra);
-    id
 }
 
 /// The table registered as `id`.
@@ -423,10 +429,162 @@ mod tests {
         }
     }
 
+    // ---- ProofLut ----
+
+    fn zeros(n: usize) -> Vec<[f32; 4]> {
+        vec![[0.0; 4]; n * n * n]
+    }
+
+    /// The size bounds: a table is 2..=129 entries a side (a 1-entry cube has nothing to
+    /// interpolate; 129 is the largest cube a profile builder makes), `n³` entries, all finite.
+    #[test]
+    fn a_proof_table_takes_two_to_129_entries_a_side() {
+        assert!(ProofLut::new(0, Vec::new()).is_none(), "0 a side");
+        assert!(ProofLut::new(1, zeros(1)).is_none(), "1 a side");
+        assert!(ProofLut::new(2, zeros(2)).is_some(), "2 a side");
+        assert!(ProofLut::new(129, zeros(129)).is_some(), "129 a side");
+        assert!(ProofLut::new(130, zeros(130)).is_none(), "130 a side");
+        // the entry count must be n³
+        let mut short = zeros(3);
+        short.pop();
+        assert!(ProofLut::new(3, short).is_none(), "one entry short");
+        let mut long = zeros(3);
+        long.push([0.0; 4]);
+        assert!(ProofLut::new(3, long).is_none(), "one entry over");
+        // and finite
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut d = zeros(3);
+            d[13][3] = bad;
+            assert!(ProofLut::new(3, d).is_none(), "{bad} entry");
+        }
+    }
+
+    /// A table whose entry at node `(i, j, k)` is `[r, g / 2, b / 4, r]` of the node's code values
+    /// (`i / (n - 1)` …): trilinear sampling of it gives back those linear functions of the code value.
+    fn ramp(n: usize) -> ProofLut {
+        let m = (n - 1) as f32;
+        let mut d = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                for k in 0..n {
+                    let (r, g, b) = (i as f32 / m, j as f32 / m, k as f32 / m);
+                    d.push([r, g * 0.5, b * 0.25, r]);
+                }
+            }
+        }
+        ProofLut::new(n, d).expect("a valid table")
+    }
+
+    /// Sampling is trilinear over the sRGB-encoded working colour: each output channel follows its
+    /// own input channel (not another's), between nodes too, whatever the table's size.
+    #[test]
+    fn sampling_a_proof_table_follows_each_channel_between_the_nodes() {
+        let enc = |v: f32| lcc_color::transfer::linear_to_srgb(v);
+        for n in [2usize, 3, 5, 17] {
+            let lut = ramp(n);
+            for rgb in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.18, 0.5, 0.9], [0.9, 0.02, 0.33], [0.5, 0.5, 0.5]] {
+                let (c, gamut) = lut.sample(rgb);
+                let want = [enc(rgb[0]), enc(rgb[1]) * 0.5, enc(rgb[2]) * 0.25];
+                for k in 0..3 {
+                    assert!((c[k] - want[k]).abs() < 1e-4, "n {n} {rgb:?} channel {k}: {} vs {}", c[k], want[k]);
+                }
+                assert!((gamut - enc(rgb[0])).abs() < 1e-4, "n {n} {rgb:?} gamut distance {gamut}");
+            }
+        }
+        // outside 0..1 is held at the edge, not read past the table
+        let lut = ramp(4);
+        assert_eq!(lut.sample([2.0, -1.0, 0.5]), lut.sample([1.0, 0.0, 0.5]));
+        // a hostile sample point still answers (no panic)
+        let _ = lut.sample([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+    }
+
+    /// The registry keeps the newest eight tables: the ninth drops the oldest, registering an id again
+    /// replaces its table and makes it the newest.
+    #[test]
+    fn the_proof_registry_keeps_the_newest_eight() {
+        let tiny = |x: f32| ProofLut::new(2, vec![[x; 4]; 8]).expect("a valid table");
+        let mut v = Vec::new();
+        for id in 1..=8u64 {
+            insert_proof_profile(&mut v, id, tiny(id as f32));
+        }
+        let ids = |v: &Vec<(u64, std::sync::Arc<ProofLut>)>| v.iter().map(|(k, _)| *k).collect::<Vec<_>>();
+        assert_eq!(ids(&v), (1..=8).collect::<Vec<_>>(), "eight tables all stay");
+        insert_proof_profile(&mut v, 9, tiny(9.0));
+        assert_eq!(ids(&v), (2..=9).collect::<Vec<_>>(), "the ninth drops the oldest only");
+        // an id registered again is replaced, not added twice, and becomes the newest
+        insert_proof_profile(&mut v, 5, tiny(50.0));
+        assert_eq!(ids(&v), vec![2, 3, 4, 6, 7, 8, 9, 5]);
+        assert_eq!(v.last().map(|(_, l)| l.sample([0.0; 3]).1), Some(50.0), "the new table is the one kept");
+        insert_proof_profile(&mut v, 10, tiny(10.0));
+        assert_eq!(ids(&v), vec![3, 4, 6, 7, 8, 9, 5, 10], "the re-registered id outlives the older ones");
+        // id 0 means "none": it registers as 1 and is never found as 0
+        assert_eq!(register_proof_profile(0, tiny(1.0)), 1);
+        assert!(proof_profile(0).is_none());
+    }
+
     // ---- DeepImage ----
 
     fn deep_u16(w: usize, h: usize, samples: Vec<u16>) -> DeepImage {
         DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples: DeepSamples::U16(samples) }
+    }
+
+    /// 16-bit samples reduce to 8 bits by rounding to the nearest code (65535 / 255 = 257 steps a
+    /// code), over every 16-bit value; the companion is opaque.
+    #[test]
+    fn sixteen_bit_samples_round_to_the_nearest_eight_bit_code() {
+        let mut v: Vec<u16> = (0..=u16::MAX).collect();
+        while v.len() % 3 != 0 {
+            v.push(0);
+        }
+        let n = v.len() / 3;
+        let img = deep_u16(n, 1, v.clone());
+        let out = img.to_rgba8();
+        assert_eq!(out.data.len(), n);
+        for (p, c) in out.data.iter().zip(v.chunks(3)) {
+            for k in 0..3 {
+                let want = (c[k] as f64 / 257.0).round() as u8;
+                assert_eq!(p[k], want, "16-bit {}", c[k]);
+            }
+            assert_eq!(p[3], 255, "opaque");
+        }
+    }
+
+    /// Float samples are display-encoded with the space's curve and rounded to the nearest code,
+    /// in every output space; out-of-range samples hold at the ends.
+    #[test]
+    fn float_samples_encode_and_round_to_the_nearest_eight_bit_code() {
+        for space in OutputSpace::ALL {
+            let trc = space.trc();
+            let xs: Vec<f32> = (0..=2000).map(|i| i as f32 / 2000.0).collect();
+            let mut samples: Vec<f32> = xs.iter().flat_map(|x| [*x, *x, *x]).collect();
+            // out of range and not a number
+            samples.extend([2.0, 2.0, 2.0, -1.0, -1.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+            let n = samples.len() / 3;
+            let img = DeepImage { width: n, height: 1, space, samples: DeepSamples::F32(samples) };
+            let out = img.to_rgba8();
+            for (p, x) in out.data.iter().zip(&xs) {
+                let exact = trc.encode(*x) * 255.0;
+                assert!((p[0] as f32 - exact).abs() <= 0.5 + 1e-3, "{space:?} {x}: code {} for {exact}", p[0]);
+                assert_eq!(p[0], p[1]);
+                assert_eq!(p[3], 255);
+            }
+            let tail = &out.data[xs.len()..];
+            assert_eq!(tail[0][0], 255, "{space:?}: above 1 is white");
+            assert_eq!(tail[1][0], 0, "{space:?}: below 0 is black");
+            assert_eq!(out.data[0][0], 0);
+            assert_eq!(out.data[xs.len() - 1][0], 255);
+        }
+    }
+
+    /// Samples fewer than the size claims convert what is there and leave the rest, without panicking.
+    #[test]
+    fn a_short_deep_image_converts_what_it_has() {
+        let img = deep_u16(4, 2, vec![65535; 3 * 5]);
+        let out = img.to_rgba8();
+        assert_eq!(out.data.len(), 8);
+        assert!(out.data[..5].iter().all(|p| p[..3] == [255, 255, 255]));
+        assert!(out.data[5..].iter().all(|p| p[..3] == [0, 0, 0]));
+        assert!(deep_u16(0, 0, Vec::new()).to_rgba8().data.is_empty());
     }
 
     /// 6 × 4, each sample its own pixel's coordinates: `x * 100 + y` in every channel.
