@@ -1036,6 +1036,29 @@ mod tests {
         assert!(c.dist(Point::new(150.0, 100.0)) < 1e-9);
     }
 
+    /// The manual vignetting slider (the test the cleanup of 48a277e97 deleted): the centre is untouched, the corners are
+    /// brightened (+100 is 1.5 stops at the corners, 2.8×) more than the middle of the way out, and a negative amount darkens
+    /// them; the midpoint moves where the lift starts.
+    #[test]
+    fn manual_vignette_brightens_corners() {
+        let gain_at = |amount: f64, midpoint: f64, at: Point| {
+            let mut s = DevelopSettings::default();
+            s.optics.vignetting = amount;
+            s.optics.vignetting_midpoint = midpoint;
+            Warp::from_settings(300.0, 200.0, &s, None).gain(at)
+        };
+        let (centre, halfway, corner) = (Point::new(150.0, 100.0), Point::new(75.0, 50.0), Point::new(0.0, 0.0));
+        assert!((gain_at(100.0, 50.0, centre) - 1.0).abs() < 1e-6, "the centre is not lifted");
+        let (h, c) = (gain_at(100.0, 50.0, halfway), gain_at(100.0, 50.0, corner));
+        assert!(c > 2.5 && c < 3.2, "+100 lifts the corners about 1.5 stops: {c}");
+        assert!(h > 1.0 && h < c, "half-way out is lifted less than the corner: {h} vs {c}");
+        let dark = gain_at(-100.0, 50.0, corner);
+        assert!(dark < 0.5 && dark > 0.2, "-100 darkens the corners: {dark}");
+        // a higher midpoint keeps the lift to the edge: less at half-way out
+        assert!(gain_at(100.0, 90.0, halfway) < h, "midpoint 90 vs 50 at half-way out");
+        assert!(gain_at(0.0, 50.0, corner) == 1.0, "no amount, no gain");
+    }
+
     #[test]
     fn reorient_keeps_centre_mapping() {
         let lens = EmbeddedLens {
