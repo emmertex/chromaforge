@@ -363,3 +363,45 @@ fn the_hv_ratio_holds_in_a_small_window() {
     }
 }
 
+// Given Ratio 0 or 100, the window grows by the halo's widest axis: the same room both ways, twice the even halo's
+#[test]
+fn a_windows_room_is_the_halos_widest_axis_at_both_ends_of_the_ratio() {
+    let room = |ratio: f64| {
+        let mut s = DevelopSettings::default();
+        s.glow = Glow { amount: 100.0, spread: 40.0, ratio, ..Glow::default() };
+        crate::glow::reach(&s, 1000.0)
+    };
+    let (tall, even, wide) = (room(0.0), room(50.0), room(100.0));
+    assert!(even > 10.0, "{even}");
+    assert!((tall / even - 2.0).abs() < 1e-3 && (wide / even - 2.0).abs() < 1e-3, "room at Ratio 0 {tall}, 50 {even}, 100 {wide}");
+}
+
+// Given a zoomed window of a halo that stretches vertically (Ratio 0) or horizontally (100), above or beside a source
+// that is within the widest axis' reach but outside the narrow one's, the window shows the whole render's halo
+#[test]
+fn a_zoomed_window_shows_the_halos_that_reach_in_along_the_stretched_axis() {
+    let src = Rgb32f::from_fn(1200, 800, |x, y| {
+        let inside = (550..650).contains(&x) && (350..450).contains(&y);
+        if inside { [0.9, 0.85, 0.7] } else { [0.02, 0.025, 0.03] }
+    });
+    let info = SourceInfo::default();
+    for (ratio, win) in [(0.0, crate::PixelWindow { x: 560, y: 250, w: 80, h: 60 }), (100.0, crate::PixelWindow { x: 450, y: 380, w: 60, h: 40 })] {
+        let s = glow(|g| {
+            g.amount = 100.0;
+            g.spread = 40.0;
+            g.ratio = ratio;
+        });
+        let whole = render(&src, &info, &s, &RenderRequest::fit(1200, 800)).image;
+        let part = render(&src, &info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(1200, 800) }).image;
+        let (mut worst, mut lift) = (0, 0);
+        for y in 0..win.h {
+            for x in 0..win.w {
+                let (a, b) = (whole.get(win.x + x, win.y + y), part.get(x, y));
+                worst = worst.max((a[1] as i32 - b[1] as i32).abs());
+                lift = lift.max(a[1] as i32 - 20);
+            }
+        }
+        assert!(lift > 8, "Ratio {ratio}: the window lies in the halo ({lift} levels over the dark field)");
+        assert!(worst <= 2, "Ratio {ratio}: the window differs from the whole render by {worst} levels");
+    }
+}
