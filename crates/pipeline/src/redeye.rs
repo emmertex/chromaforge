@@ -13,7 +13,7 @@
 //! dark pupil and can add a catchlight.
 
 use lcc_develop::RedEye;
-use lcc_geom::{Orientation, Point};
+use lcc_geom::Point;
 use lcc_raster::Rgb32f;
 
 use crate::for_rows;
@@ -70,30 +70,17 @@ pub struct Pupil {
     pub found: bool,
 }
 
-/// Normalized point of the user-oriented image → normalized point of the source (inverse of
-/// `Rgb32f::oriented`: undo the quarter turns, then the flip).
-pub fn oriented_to_source(o: Orientation, p: Point) -> Point {
-    let (flip, turns) = o.to_parts();
-    let (mut u, mut v) = (p.x, p.y);
-    for _ in 0..turns {
-        // a clockwise turn maps source (x, y) to (1 − y, x)
-        (u, v) = (v, 1.0 - u);
-    }
-    if flip {
-        u = 1.0 - u;
-    }
-    Point::new(u, v)
-}
-
 #[inline]
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Find the pupil inside `eye`'s ellipse on `src` (the EXIF-oriented source; `o` = the user
-/// orientation, `ow × oh` = the oriented image size in any unit).
-pub fn detect(src: &Rgb32f, o: Orientation, ow: f64, oh: f64, eye: &RedEye) -> Pupil {
+/// Find the pupil inside `eye`'s ellipse on `src` (the EXIF-oriented source). The ellipse and the pupil found are on
+/// the transformed image (normalized, as spots are); the pixels are read where `frame` puts each of its points on the
+/// source: through the lens and perspective warp and the user orientation ([`Frame::transformed_to_source`]).
+pub fn detect(src: &Rgb32f, frame: &Frame, eye: &RedEye) -> Pupil {
+    let (ow, oh) = (frame.ow, frame.oh);
     let long = ow.max(oh);
     let (rx, ry) = (eye.rx.max(1e-4), eye.ry.max(1e-4));
     let fallback = Pupil { center: eye.center, radius: 0.5 * rx.min(ry), found: false };
@@ -112,7 +99,11 @@ pub fn detect(src: &Rgb32f, o: Orientation, ow: f64, oh: f64, eye: &RedEye) -> P
             if !(0.0..1.0).contains(&n.x) || !(0.0..1.0).contains(&n.y) {
                 continue;
             }
-            let s = oriented_to_source(o, n);
+            // (a point the warp puts past the photo's edge has no pixel: blank canvas)
+            let s = frame.transformed_to_source(n);
+            if !(0.0..1.0).contains(&s.x) || !(0.0..1.0).contains(&s.y) {
+                continue;
+            }
             let (px, py) = ((s.x * src.width as f64) as usize, (s.y * src.height as f64) as usize);
             samples.push((n, src.data[py.min(src.height - 1) * src.width + px.min(src.width - 1)]));
         }
@@ -152,7 +143,7 @@ pub fn detect(src: &Rgb32f, o: Orientation, ow: f64, oh: f64, eye: &RedEye) -> P
 }
 
 /// Resolve the eyes for a `w × h` render of `frame` (`ppl` = output pixels per long-edge unit).
-pub fn resolve(src: &Rgb32f, eyes: &[RedEye], orientation: Orientation, frame: &Frame, w: usize, h: usize, ppl: f64) -> Vec<EyeK> {
+pub fn resolve(src: &Rgb32f, eyes: &[RedEye], frame: &Frame, w: usize, h: usize, ppl: f64) -> Vec<EyeK> {
     if eyes.is_empty() {
         return Vec::new();
     }
@@ -160,7 +151,7 @@ pub fn resolve(src: &Rgb32f, eyes: &[RedEye], orientation: Orientation, frame: &
     eyes.iter()
         .take(lcc_develop::MAX_RED_EYES)
         .map(|e| {
-            let p = detect(src, orientation, frame.ow, frame.oh, e);
+            let p = detect(src, frame, e);
             let r = (p.radius * (0.5 + e.pupil_size.clamp(0.0, 100.0) / 100.0)).min(e.rx.max(e.ry) * 1.1);
             let c = to_out.apply(p.center);
             let r_px = (r * ppl) as f32;
@@ -218,21 +209,9 @@ pub fn apply(img: &mut Rgb32f, eyes: &[EyeK]) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn orientation_inverse_matches_raster() {
-        let img = Rgb32f::from_fn(5, 3, |x, y| [x as f32, y as f32, 0.0]);
-        use Orientation::*;
-        for o in [Normal, Rotate90, Rotate180, Rotate270, FlipH, Transverse, FlipV, Transpose] {
-            let r = img.oriented(o);
-            for y in 0..r.height {
-                for x in 0..r.width {
-                    let n = Point::new((x as f64 + 0.5) / r.width as f64, (y as f64 + 0.5) / r.height as f64);
-                    let s = oriented_to_source(o, n);
-                    let (sx, sy) = ((s.x * 5.0) as usize, (s.y * 3.0) as usize);
-                    assert_eq!(r.get(x, y), img.get(sx, sy), "{o:?} at {x},{y}");
-                }
-            }
-        }
+    /// The detector reads a whole-image frame without flips or warp (the plain case).
+    fn plain(w: usize, h: usize) -> Frame {
+        Frame::new(w, h, &lcc_develop::DevelopSettings::default(), false)
     }
 
     /// A skin-coloured patch with a red pupil of radius `pr` at (cx, cy) (pixels).
@@ -255,7 +234,7 @@ mod tests {
         let src = eye_image(40, 20, 18.0, 10.0, 2.0, [0.5, 0.04, 0.04]);
         let s = lcc_develop::DevelopSettings { red_eye: vec![RedEye::default(); 10_000], ..Default::default() };
         let frame = Frame::new(40, 20, &s, true);
-        let eyes = resolve(&src, &s.red_eye, Orientation::Normal, &frame, 40, 20, 40.0);
+        let eyes = resolve(&src, &s.red_eye, &frame, 40, 20, 40.0);
         assert_eq!(eyes.len(), lcc_develop::MAX_RED_EYES);
     }
 
@@ -292,27 +271,26 @@ mod tests {
     fn detection_finds_a_red_pupil_and_falls_back_when_there_is_nothing_to_find() {
         let (w, h) = (400, 200);
         let eye = ellipse();
-        let o = Orientation::Normal;
         // a pupil of radius 6 px at (180, 104)
-        let found = detect(&eye_image(w, h, 180.0, 104.0, 6.0, RED), o, w as f64, h as f64, &eye);
+        let found = detect(&eye_image(w, h, 180.0, 104.0, 6.0, RED), &plain(w, h), &eye);
         assert!(found.found);
         assert!((found.center.x * w as f64 - 180.0).abs() < 2.0 && (found.center.y * h as f64 - 104.0).abs() < 2.0, "{found:?}");
         let radius_px = found.radius * w as f64;
         assert!((4.5..8.5).contains(&radius_px), "radius {radius_px} px for a 6 px pupil");
         // no red anywhere: nothing found, the ellipse centre, half its smaller radius
         let skin = Rgb32f::from_fn(w, h, |_, _| [0.45, 0.3, 0.22]);
-        let none = detect(&skin, o, w as f64, h as f64, &eye);
+        let none = detect(&skin, &plain(w, h), &eye);
         assert!(!none.found);
         assert_eq!(none.center, eye.center);
         assert!((none.radius - 0.04).abs() < 1e-12, "{none:?}");
         // a speck under half a pixel is under what the grid (a sample every 2 px here) can see: not a pupil
-        let speck = detect(&eye_image(w, h, 180.0, 104.0, 0.5, RED), o, w as f64, h as f64, &eye);
+        let speck = detect(&eye_image(w, h, 180.0, 104.0, 0.5, RED), &plain(w, h), &eye);
         assert!(!speck.found && speck.center.x.is_finite() && speck.center.y.is_finite(), "{speck:?}");
         // an ellipse wholly off the image has no samples
         let off = RedEye { center: Point::new(1.6, 0.5), ..eye };
-        assert!(!detect(&eye_image(w, h, 180.0, 104.0, 6.0, RED), o, w as f64, h as f64, &off).found);
+        assert!(!detect(&eye_image(w, h, 180.0, 104.0, 6.0, RED), &plain(w, h), &off).found);
         // an image with no pixels
-        let empty = detect(&Rgb32f::new(0, 0), o, w as f64, h as f64, &eye);
+        let empty = detect(&Rgb32f::new(0, 0), &plain(w, h), &eye);
         assert!(!empty.found && empty.center == eye.center);
     }
 
@@ -324,7 +302,7 @@ mod tests {
         let (w, h) = (400, 200);
         let src = Rgb32f::from_fn(w, h, |x, _| if x >= w - 6 { RED } else { [0.45, 0.3, 0.22] });
         let eye = RedEye { center: Point::new(0.995, 0.5), rx: 0.1, ry: 0.08, ..Default::default() };
-        let p = detect(&src, Orientation::Normal, w as f64, h as f64, &eye);
+        let p = detect(&src, &plain(w, h), &eye);
         assert!(p.found);
         assert!(p.center.x < 1.0 && p.center.x > 0.97, "the centre {:?} is on the image, over the red strip", p.center);
     }
@@ -335,18 +313,17 @@ mod tests {
     fn pet_detection_needs_a_glow_that_stands_out() {
         let (w, h) = (400, 200);
         let eye = RedEye { pet: true, ..ellipse() };
-        let o = Orientation::Normal;
         // a green-white tapetum glow (any colour) of radius 6 px in a dark iris
         let glow = eye_image(w, h, 182.0, 100.0, 6.0, [0.9, 1.0, 0.8]);
-        let p = detect(&glow, o, w as f64, h as f64, &eye);
+        let p = detect(&glow, &plain(w, h), &eye);
         assert!(p.found, "{p:?}");
         assert!((p.center.x * w as f64 - 182.0).abs() < 2.0 && (p.center.y * h as f64 - 100.0).abs() < 2.0, "{p:?}");
         // a flat bright ellipse has no glow in it
         let flat = Rgb32f::from_fn(w, h, |_, _| [0.8, 0.8, 0.8]);
-        assert!(!detect(&flat, o, w as f64, h as f64, &eye).found);
+        assert!(!detect(&flat, &plain(w, h), &eye).found);
         // nor does a black one
         let black = Rgb32f::from_fn(w, h, |_, _| [0.0; 3]);
-        assert!(!detect(&black, o, w as f64, h as f64, &eye).found);
+        assert!(!detect(&black, &plain(w, h), &eye).found);
     }
 
     /// The pupil that is drawn is at most 1.1 times the ellipse's longer radius, however large Pupil Size makes it, and
@@ -360,21 +337,21 @@ mod tests {
         // red all over: the detected pupil fills the ellipse, and 100 % Pupil Size would make it half as large again
         let all_red = Rgb32f::from_fn(w, h, |_, _| RED);
         let big = RedEye { pupil_size: 100.0, ..ellipse() };
-        let e = resolve(&all_red, &[big], Orientation::Normal, &frame, w, h, ppl)[0];
+        let e = resolve(&all_red, &[big], &frame, w, h, ppl)[0];
         let cap = 1.1 * 0.1 * ppl as f32;
         assert!(e.r <= cap * 1.001 && e.r >= cap * 0.99, "{} px against the cap of {cap}", e.r);
         // the detected size at 50 % is kept, under the cap
-        let kept = resolve(&all_red, &[RedEye { pupil_size: 50.0, ..ellipse() }], Orientation::Normal, &frame, w, h, ppl)[0];
+        let kept = resolve(&all_red, &[RedEye { pupil_size: 50.0, ..ellipse() }], &frame, w, h, ppl)[0];
         assert!(kept.r < cap && kept.r > 0.5 * cap, "{} against {cap}", kept.r);
         // a catchlight on a pet eye: 0.4 pupil radii to the right, 0.22 of its radius
         let glow = eye_image(w, h, 182.0, 100.0, 6.0, [0.9, 1.0, 0.8]);
         let pet = RedEye { pet: true, catchlight: Some(Point::new(0.4, -0.3)), ..ellipse() };
-        let p = resolve(&glow, &[pet], Orientation::Normal, &frame, w, h, ppl)[0];
+        let p = resolve(&glow, &[pet], &frame, w, h, ppl)[0];
         let (lx, ly, lr) = p.catchlight.expect("a pet eye with a catchlight has one");
         assert!((lx - (p.cx + 0.4 * p.r)).abs() < 0.01 && (ly - (p.cy - 0.3 * p.r)).abs() < 0.01, "{lx},{ly} against {p:?}");
         assert!((lr - 0.22 * p.r).abs() < 0.01 || lr == 0.5, "{lr}");
         // a red eye has none, whatever was asked
-        let red = resolve(&glow, &[RedEye { pet: false, ..pet }], Orientation::Normal, &frame, w, h, ppl)[0];
+        let red = resolve(&glow, &[RedEye { pet: false, ..pet }], &frame, w, h, ppl)[0];
         assert!(red.catchlight.is_none());
     }
 
@@ -430,8 +407,83 @@ mod tests {
         }
         for pet in [false, true] {
             let eye = RedEye { pet, ..ellipse() };
-            let p = detect(&src, Orientation::Normal, w as f64, h as f64, &eye);
+            let p = detect(&src, &plain(w, h), &eye);
             assert!(!p.found && p.center == eye.center && p.radius.is_finite(), "pet {pet}: {p:?}");
+        }
+    }
+
+    /// The settings of the warped cases below: a lens, a keystone, and a quarter turn with a lens.
+    fn warped_cases() -> [(&'static str, lcc_develop::DevelopSettings); 4] {
+        use lcc_develop::DevelopSettings;
+        let mut lens = DevelopSettings::default();
+        lens.optics.distortion = 100.0;
+        let mut keystone = DevelopSettings::default();
+        keystone.geometry.vertical = 70.0;
+        keystone.geometry.rotate = 8.0;
+        let mut turned = lens.clone();
+        turned.orientation = lcc_geom::Orientation::Rotate90;
+        let mut flipped = keystone.clone();
+        flipped.crop.flip_h = true;
+        flipped.orientation = lcc_geom::Orientation::Rotate270;
+        [("lens", lens), ("keystone", keystone), ("lens, turned", turned), ("keystone, flipped, turned", flipped)]
+    }
+
+    /// The ellipse is on the transformed image and the pupil is on the photo, so with a lens correction, a keystone or a
+    /// turn the pixels the detector reads are the warped ones: an eye away from the centre, drawn round the pupil as
+    /// the render shows it, finds that pupil (it read the unwarped photo, where the pupil is a displaced distance away,
+    /// and found nothing: the ellipse's own centre).
+    #[test]
+    fn detection_follows_the_warp_to_a_pupil_away_from_the_centre() {
+        let (w, h) = (400usize, 200usize);
+        for (name, s) in warped_cases() {
+            // the pupil on the photo (EXIF-oriented source pixels), off-centre
+            let (px, py) = (340.0f32, 40.0f32);
+            let src = eye_image(w, h, px, py, 6.0, RED);
+            let frame = Frame::new(w, h, &s, false);
+            let source = Point::new(f64::from(px) / w as f64, f64::from(py) / h as f64);
+            let at = frame.source_to_transformed(source).expect("the pupil is on the photo");
+            // (the warp moves it, in source pixels, further than the ellipse (8 px) and the pupil (6 px) reach together:
+            // read unwarped, the ellipse would not hold the pupil)
+            let naive = frame.photo_to_source(at);
+            let moved = ((naive.x - source.x) * w as f64).hypot((naive.y - source.y) * h as f64);
+            assert!(moved > 16.0, "{name}: the warp moves the pupil only {moved} px");
+            let eye = RedEye { center: at, rx: 0.02, ry: 0.02, ..Default::default() };
+            let p = detect(&src, &frame, &eye);
+            assert!(p.found, "{name}: no pupil found at {at:?}");
+            assert!((p.center.x - at.x).abs() < 0.004 && (p.center.y - at.y).abs() < 0.004, "{name}: pupil at {:?}, expected {at:?}", p.center);
+        }
+    }
+
+    /// The same through a render: the red of an off-centre pupil is gone where the render shows it, on a lens-corrected,
+    /// keystoned, turned or flipped photo (the ellipse is smaller than the fallback disc would need to be, so a pupil
+    /// the detector missed stays red at its rim).
+    #[test]
+    fn a_render_corrects_an_off_centre_pupil_on_a_warped_photo() {
+        use crate::{RenderRequest, SourceInfo, render};
+        let (w, h) = (400usize, 200usize);
+        let src = eye_image(w, h, 340.0, 40.0, 6.0, RED);
+        let info = SourceInfo::default();
+        let redness = |p: [u8; 4]| i32::from(p[0]) - i32::from(p[1]);
+        for (name, s) in warped_cases() {
+            let req = RenderRequest::fit(w, w);
+            let plain = render(&src, &info, &s, &req).image;
+            // where the render shows the pupil: the centroid of its red
+            let (mut n, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
+            for (i, p) in plain.data.iter().enumerate() {
+                if redness(*p) > 80 {
+                    n += 1.0;
+                    sx += (i % plain.width) as f64 + 0.5;
+                    sy += (i / plain.width) as f64 + 0.5;
+                }
+            }
+            assert!(n > 20.0, "{name}: the pupil is visible in the render ({n} red pixels)");
+            // (the render's flips are on the output: its position on the transformed image is `out_to_norm` of it)
+            let centre = Frame::new(w, h, &s, true).out_to_norm(plain.width, plain.height).apply(Point::new(sx / n, sy / n));
+            let mut fixed = s.clone();
+            fixed.red_eye.push(RedEye { center: centre, rx: 0.025, ry: 0.025, ..Default::default() });
+            let out = render(&src, &info, &fixed, &req).image;
+            let left = out.data.iter().filter(|p| redness(**p) > 80).count();
+            assert!((left as f64) < 0.25 * n, "{name}: {left} of {n} red pixels left");
         }
     }
 
@@ -441,7 +493,7 @@ mod tests {
         assert_eq!(lcc_develop::MAX_RED_EYES, 64);
         let src = eye_image(40, 20, 18.0, 10.0, 2.0, RED);
         let frame = Frame::new(40, 20, &lcc_develop::DevelopSettings::default(), true);
-        let at = |n: usize| resolve(&src, &vec![RedEye::default(); n], Orientation::Normal, &frame, 40, 20, 40.0).len();
+        let at = |n: usize| resolve(&src, &vec![RedEye::default(); n], &frame, 40, 20, 40.0).len();
         assert_eq!((at(0), at(1), at(63), at(64), at(65), at(5_000)), (0, 1, 63, 64, 64, 64));
     }
 }
