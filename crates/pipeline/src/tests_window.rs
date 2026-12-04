@@ -605,8 +605,8 @@ fn joint_colour_nr_measures_the_noise_of_the_whole_frame() {
         let req = RenderRequest::fit(w, h);
         let f = render(&src, &SourceInfo::default(), &s, &req).image;
         let part = render(&src, &SourceInfo::default(), &s, &RenderRequest { window: Some(win), ..req }).image;
-        let (max, mean) = compare_inset(&f, &part, win, win.w / 4);
-        assert!(max <= 2 && mean <= 0.1, "{w}×{h}: max {max}, mean {mean:.3}");
+        let (max, mean) = compare_inset(&f, &part, win, 0);
+        assert!(max <= 1 && mean <= 0.02, "{w}×{h}: max {max}, mean {mean:.3}");
     }
 }
 
