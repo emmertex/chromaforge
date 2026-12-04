@@ -70,6 +70,18 @@ impl TargetSpec {
         if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }
     }
 
+    /// The value at `p` (0…1) of the range, the inverse of [`TargetSpec::position`], snapped to
+    /// the value's display precision (a fader or absolute knob sets it).
+    pub fn value_at(&self, p: f64) -> f64 {
+        let p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
+        let v = match controls::find(&self.id) {
+            Some(spec) => spec.value_at(p),
+            None => self.min + p * (self.max - self.min),
+        };
+        let scale = 10f64.powi(i32::from(self.decimals.min(6)));
+        self.clamp((v * scale).round() / scale)
+    }
+
     /// The largest change one flush may make: the whole range (a runaway delta never overshoots
     /// by more than a slider's travel).
     pub fn max_delta(&self) -> f64 {
