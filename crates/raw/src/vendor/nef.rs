@@ -790,7 +790,7 @@ fn packed(bytes: &[u8], info: &ImageInfo, rows: usize) -> Result<RawData> {
 /// interpolation, centred between the two pixels of a pair. Output is linear RGB scaled by 16 (to a 14-bit range),
 /// like Sony's downsized ARWs.
 ///
-/// Provenance of the gains: NOTICE (ported from storytold/lightcraft#673; the regression's sample files are not recorded).
+/// Provenance of the gains: NOTICE (ported with the decoder from the upstream project's pull request #673; the regression's sample files are not recorded).
 ///
 /// **Limit:** the gains are applied to every NEF with this layout, whatever the body (the model is not consulted, and
 /// [`RawImage`] has no flag that its colour is approximate): sRAW from a body other than the two fitted ones can have its
