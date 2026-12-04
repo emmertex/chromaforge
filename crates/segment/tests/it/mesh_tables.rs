@@ -25,6 +25,6 @@ fn every_index_the_detector_uses_exists_in_the_models_mesh() {
         .collect();
     assert!(all.iter().all(|i| *i < mesh::POINTS), "an index past the 468 face points");
     // (the detector accepts a mesh of at least its points: the models give 478, the irises last)
-    assert!(mesh::POINTS <= mediapipe::MESH_POINTS);
+    const { assert!(mesh::POINTS <= mediapipe::MESH_POINTS) };
     assert!(mediapipe::IRISES.iter().all(|(c, _)| *c >= mesh::POINTS), "the irises follow the face points");
 }
