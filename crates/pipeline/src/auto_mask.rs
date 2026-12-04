@@ -177,7 +177,9 @@ fn bilinear(p: &Plane, fx: f32, fy: f32) -> f32 {
 
 /// The uncropped frame the analysis grid is stored in: no crop and no output flips, because
 /// [`sample`] maps the grid through the render frame's own flips (flipping here would apply them twice).
-fn analysis_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Frame {
+/// Every analysis of the photo takes its pixels through this frame, the Subject and scene models'
+/// input included: a model fed the flipped photo returns a flipped grid.
+pub(crate) fn analysis_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Frame {
     let mut frame = crate::frame_for(src, info, s, false);
     frame.flip_h = false;
     frame.flip_v = false;
@@ -202,14 +204,15 @@ const CACHE_LEN: usize = 16;
 /// Long edge of the frame [`photo_key`] describes a photo's framing with.
 const KEY_EDGE: f64 = 1024.0;
 
-/// Key of a per-photo analysis of `src` under `s` (`flips`: whether the framing's flips count;
-/// `extra`: what else the analysis depends on). With the source's [`SourceInfo::identity`] it is
-/// the same at every size the photo is decoded at: the framing is described on a frame of a fixed
+/// Key of a per-photo analysis of `src` under `s` (`extra`: what else the analysis depends on). The
+/// framing it describes is [`analysis_frame`]'s: output flips never count, since the grids are stored
+/// unflipped, so toggling a flip keeps the analysis and the models' selections. With the source's
+/// [`SourceInfo::identity`] it is the same at every size the photo is decoded at: the framing is described on a frame of a fixed
 /// size with the source's aspect, so the loupe's preview-size source, a 1:1 window's and an
 /// export's full-size one share the analysis (the Subject model took 18–160 s on the processor,
 /// and ran again for each). Without an identity, or when a Source filter changes the pixels the
 /// analysis sees: the size, framing and (strided) pixels.
-pub(crate) fn photo_key(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, flips: bool, what: &str, extra: impl Hash) -> u64 {
+pub(crate) fn photo_key(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, what: &str, extra: impl Hash) -> u64 {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     (what, extra).hash(&mut hs);
     let filtered = s.active_plugin_filters(lcc_develop::FilterStage::Source).next().is_some();
@@ -226,18 +229,12 @@ pub(crate) fn photo_key(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fl
             let k = KEY_EDGE / w.max(h);
             let (kw, kh) = (((w * k).round() as usize).max(1), ((h * k).round() as usize).max(1));
             let mut frame = Frame::with_lens(kw, kh, s, false, info.lens.as_ref());
-            if !flips {
-                frame.flip_h = false;
-                frame.flip_v = false;
-            }
+            frame.flip_h = false;
+            frame.flip_v = false;
             (id.key, format!("{frame:?}")).hash(&mut hs);
         }
         None => {
-            let mut frame = crate::frame_for(src, info, s, false);
-            if !flips {
-                frame.flip_h = false;
-                frame.flip_v = false;
-            }
+            let frame = analysis_frame(src, info, s);
             (src.width, src.height, format!("{frame:?}")).hash(&mut hs);
             // the pixels themselves (strided: ~4096 samples)
             let step = (src.data.len() / 4096).max(1);
@@ -263,7 +260,7 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
     let (t, tint) = crate::local::effective_wb(info, s);
     let want_depth = crate::depth_model::wanted(s);
     let want_subject = subject_needed(s) && has_subject_model();
-    let key = photo_key(src, info, s, false, "auto", (t.to_bits(), tint.to_bits(), want_depth, want_subject));
+    let key = photo_key(src, info, s, "auto", (t.to_bits(), tint.to_bits(), want_depth, want_subject));
     let hit = CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, a)| a.clone());
     if let Some(a) = hit {
         if !want_depth || a.depth.is_some() {
@@ -368,8 +365,8 @@ pub fn model_input(img: &Rgb32f) -> Vec<u8> {
 /// The installed model's Subject selection of `src` under `s` (cached), if there is a model.
 fn model_subject(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
     let model = SUBJECT_MODEL.read().unwrap_or_else(PoisonError::into_inner).clone()?;
-    let frame = crate::frame_for(src, info, s, false);
-    let key = photo_key(src, info, s, true, "subject", ());
+    let frame = analysis_frame(src, info, s);
+    let key = photo_key(src, info, s, "subject", ());
     let cached = || SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone());
     if let Some(p) = cached() {
         return Some(p);
@@ -849,5 +846,79 @@ mod tests {
         let grid = Plane::new(0, 0);
         let f = Frame::new(10, 10, &DevelopSettings::default(), true);
         assert!(sample(&grid, &f, 10, 10).data.iter().all(|v| *v == 0.0));
+    }
+
+    /// Removes the Subject model a test installed, also when the test fails.
+    struct SubjectModelGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for SubjectModelGuard {
+        fn drop(&mut self) {
+            set_subject_model(None);
+        }
+    }
+
+    /// The Subject model is given the photo as it is, not as the crop's flips show it: with Flip H
+    /// on, the Subject grid shown is the mirror of the unflipped one, and a flip is not another
+    /// photo (the model runs once). Before, the model was fed the flipped photo and the mask came
+    /// out mirrored.
+    #[test]
+    fn a_flipped_photo_gets_the_mirror_of_the_subject() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // a photo no other test uses, brightening from left to right, and what the model is given of it
+        const W: usize = 48;
+        const H: usize = 18;
+        let input = (MODEL_EDGE, MODEL_EDGE * H / W);
+        let src = Rgb32f::from_fn(W, H, |x, _| [0.1 + 0.8 * x as f32 / W as f32, 0.3, 0.3]);
+        let _guard = SubjectModelGuard { _lock: crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner) };
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        let model: Arc<SubjectModel> = Arc::new(move |rgb: &[u8], w: usize, h: usize| {
+            if (w, h) != input {
+                return None;
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(Plane { width: w, height: h, data: (0..w * h).map(|i| f32::from(rgb[i * 3]) / 255.0).collect() })
+        });
+        set_subject_model(Some(model.clone()));
+        let with_subject = |h: bool, v: bool| {
+            let mut s = DevelopSettings::default();
+            s.crop.flip_h = h;
+            s.crop.flip_v = v;
+            s.masks = vec![lcc_develop::Mask {
+                id: 1,
+                components: vec![lcc_develop::MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: Default::default(),
+                    invert: false,
+                    shape: MaskShape::Subject,
+                }],
+                ..Default::default()
+            }];
+            s
+        };
+        // (`fresh`: the same model installed again, which empties the caches, so what is checked is
+        // what the model was given, not what an earlier run left)
+        let shown = |s: &DevelopSettings, fresh: bool| {
+            if fresh {
+                set_subject_model(Some(model.clone()));
+            }
+            let a = for_source(&src, &SourceInfo::default(), s);
+            sample(&a.subject, &Frame::new(W, H, s, true), W, H)
+        };
+        let plain = shown(&with_subject(false, false), true);
+        assert!(plain.get(W - 3, 4) > plain.get(2, 4) + 0.1, "the model's subject brightens to the right");
+        let mirrored = shown(&with_subject(true, false), true);
+        let upside_down = shown(&with_subject(false, true), true);
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        // a flip is not another photo: no further run
+        shown(&with_subject(true, true), false);
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "a flip ran the model again");
+        for (x, y) in [(2, 4), (10, 9), (W - 3, 4), (W - 1, 17)] {
+            assert!((mirrored.get(x, y) - plain.get(W - 1 - x, y)).abs() < 1e-4, "({x}, {y}) Flip H");
+            assert!((upside_down.get(x, y) - plain.get(x, H - 1 - y)).abs() < 1e-4, "({x}, {y}) Flip V");
+        }
     }
 }
