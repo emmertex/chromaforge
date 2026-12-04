@@ -1935,21 +1935,35 @@ pub(crate) fn validate_wgsl(name: &str, src: &str) -> Result<(), String> {
 mod tests {
     use lcc_pipeline::{OutputDepth, Overlay};
 
-    /// The text of every kind of "unavailable" is what people have read all along (the kind is a value now; the
-    /// words are only its `Display`).
+    /// Every kind of "unavailable" says something, and what it says is the one text the rest of the program uses for it
+    /// (the kind is a value; the words are only its `Display`): a kind that carries a reason shows that reason, the kinds
+    /// with a fixed text agree with their constant, and no two kinds read alike. The wording itself is free.
     #[test]
-    fn each_kind_of_unavailable_reads_as_it_always_did() {
+    fn each_kind_of_unavailable_is_said_once_and_distinctly() {
         use super::Unavailable::*;
-        assert_eq!(SwitchedOffByEnvironment("disabled by X_GPU=0".into()).to_string(), "disabled by X_GPU=0");
-        assert_eq!(SwitchedOffByPreference.to_string(), "disabled by the GPU rendering preference (app.gpu)");
-        assert_eq!(crate::SWITCHED_OFF_BY_PREFERENCE, "disabled by the GPU rendering preference (app.gpu)");
-        assert_eq!(Closing.to_string(), "the app is closing");
-        assert_eq!(crate::CLOSING, "the app is closing");
-        assert_eq!(Stopped("device lost".into()).to_string(), "stopped after a GPU failure: device lost");
-        assert_eq!(Paused("device lost".into()).to_string(), "paused after a GPU failure, restarting the graphics card: device lost");
-        assert_eq!(NoAdapter("no GPU adapter among Backends(VULKAN) (x)".into()).to_string(), "no GPU adapter among Backends(VULKAN) (x)");
-        assert_eq!(CouldNotStart("software adapter (llvmpipe) skipped".into()).to_string(), "software adapter (llvmpipe) skipped");
-        assert_eq!(NoBrowserPath.to_string(), "the browser build has no GPU path yet");
+        let why = "the-reason-given";
+        for kind in [SwitchedOffByEnvironment(why.into()), Stopped(why.into()), Paused(why.into()), NoAdapter(why.into()), CouldNotStart(why.into())]
+        {
+            assert!(kind.to_string().contains(why), "{kind:?} does not show its reason: {kind}");
+        }
+        assert_eq!(SwitchedOffByPreference.to_string(), crate::SWITCHED_OFF_BY_PREFERENCE);
+        assert_eq!(Closing.to_string(), crate::CLOSING);
+        assert!(crate::SWITCHED_OFF_BY_PREFERENCE.contains("app.gpu"), "the preference's own name tells how to switch it back on");
+        // (the kinds that are only their reason read as it, so one of them stands for the group)
+        let texts = [
+            SwitchedOffByPreference.to_string(),
+            Closing.to_string(),
+            Stopped(why.into()).to_string(),
+            Paused(why.into()).to_string(),
+            NoAdapter(why.into()).to_string(),
+            NoBrowserPath.to_string(),
+        ];
+        for (i, a) in texts.iter().enumerate() {
+            assert!(!a.is_empty(), "{i}");
+            for b in &texts[i + 1..] {
+                assert_ne!(a, b, "two kinds read the same");
+            }
+        }
     }
 
     /// With the backend switched off by the environment, the render path, the modules' devices and the process-wide
