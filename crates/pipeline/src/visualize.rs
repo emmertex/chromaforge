@@ -187,19 +187,23 @@ impl Overlay {
         }
     }
 
-    /// Inverse of [`Overlay::to_parts`] (unknown kinds: no overlay).
+    /// Inverse of [`Overlay::to_parts`] (unknown kinds, and a value that is not a number or infinite: no
+    /// overlay; a negative value saturates to the lowest one of its kind, and for a packed mask word is no overlay).
     pub fn from_parts(kind: u8, v: f64) -> Overlay {
+        if !v.is_finite() {
+            return Overlay::None;
+        }
         match kind {
             1 => Overlay::PointColorRange(v as u8),
             2 => Overlay::Spots(v.clamp(0.0, 100.0) as u8),
             7 => Overlay::FilmDust,
             8 => Overlay::Infrared,
-            3 if v.is_finite() && v >= 0.0 => {
+            3 if v >= 0.0 => {
                 let (id, view, color, opacity) = unpack_mask(v as u64);
                 Overlay::Mask { id, view, color, opacity }
             }
             4 => Overlay::HdrRange,
-            5 if v.is_finite() && v >= 0.0 => {
+            5 if v >= 0.0 => {
                 let (_, view, color, opacity) = unpack_mask(v as u64);
                 Overlay::AllMasks { view, color, opacity }
             }
@@ -315,14 +319,19 @@ pub fn apply(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, mask: Option<&Plane>,
     }
 }
 
-/// Draw mask alpha `a` over `img` as `view`.
+/// Draw mask alpha `a` over `img` as `view`. A plane that isn't the image's size, or whose data is shorter than
+/// its declared size, leaves the image as it is; a NaN or infinite alpha counts as 0.
 pub fn mask_view(img: &mut Rgba8, a: &Plane, view: MaskView, color: [u8; 3], opacity: u8) {
+    let w = img.width;
+    let covers = (a.width, a.height) == (img.width, img.height) && a.width.checked_mul(a.height).is_some_and(|n| a.data.len() >= n);
+    if !covers {
+        return;
+    }
     let op = opacity.min(100) as f32 / 100.0;
     let col = color.map(|c| c as f32);
-    let w = img.width;
     for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
-            let a = a.data[y * w + x].clamp(0.0, 1.0);
+            let a = a.data.get(y * w + x).copied().filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 1.0));
             let p = [px[0] as f32, px[1] as f32, px[2] as f32];
             let grey = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
             let out: [f32; 3] = match view {
@@ -572,6 +581,67 @@ mod tests {
         // the id belongs to Mask alone: AllMasks' word carries none
         let (k, v) = Overlay::AllMasks { view: MaskView::Color, color: [9, 8, 7], opacity: 5 }.to_parts();
         assert_eq!(Overlay::from_parts(k, v), Overlay::AllMasks { view: MaskView::Color, color: [9, 8, 7], opacity: 5 });
+    }
+
+    /// A request word from outside (a web worker's message) never panics and never invents an overlay: unknown
+    /// kinds, NaN and infinity are no overlay for every kind; a negative number saturates (or, for the packed
+    /// masks, is no overlay); an enormous one is held inside its kind's range.
+    #[test]
+    fn from_parts_meets_hostile_words() {
+        for kind in 0..=255u8 {
+            for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(Overlay::from_parts(kind, v), Overlay::None, "kind {kind}, word {v}");
+            }
+            for v in [-1.0, -1e300, 1e300, f64::MAX, f64::MIN_POSITIVE, 1e19] {
+                let _ = Overlay::from_parts(kind, v);
+            }
+        }
+        for kind in 10..=255u8 {
+            assert_eq!(Overlay::from_parts(kind, 1.0), Overlay::None, "unknown kind {kind}");
+        }
+        assert_eq!(Overlay::from_parts(2, -5.0), Overlay::Spots(0));
+        assert_eq!(Overlay::from_parts(2, 1e300), Overlay::Spots(100));
+        assert_eq!(Overlay::from_parts(9, 1e300), Overlay::Sharpen(SharpenView::Masking));
+        assert_eq!(Overlay::from_parts(9, -1.0), Overlay::Sharpen(SharpenView::Amount));
+        assert_eq!(Overlay::from_parts(1, 1e300), Overlay::PointColorRange(255));
+        // a word past the packed layout's 51 bits still decodes inside its fields
+        let Overlay::Mask { opacity, .. } = Overlay::from_parts(3, 1e300) else { panic!("a huge word is still a mask word") };
+        assert!(opacity <= 100);
+    }
+
+    /// `mask_view` meets planes that lie: data shorter than the declared size (even empty), a size that is not the
+    /// image's, a declared size whose product overflows, and NaN / infinite / out-of-range alphas. It never panics;
+    /// a plane that does not cover the image leaves it alone, a bad alpha counts as 0 (NaN, infinity) or is clamped.
+    #[test]
+    fn mask_view_meets_hostile_planes() {
+        let photo = || Rgba8::from_fn(4, 3, |x, y| [(40 + 30 * x) as u8, (60 + 20 * y) as u8, 90, 255]);
+        for view in MaskView::ALL {
+            let mut img = photo();
+            for short in [0usize, 1, 11] {
+                mask_view(&mut img, &Plane { width: 4, height: 3, data: vec![1.0; short] }, view, [255, 0, 0], 100);
+                assert_eq!(img, photo(), "{view:?}: {short} of 12 alphas");
+            }
+            for (w, h) in [(3, 4), (8, 3), (4, 2), (0, 0), (usize::MAX, 2), (usize::MAX, usize::MAX)] {
+                mask_view(&mut img, &Plane { width: w, height: h, data: vec![1.0; 12] }, view, [255, 0, 0], 100);
+                assert_eq!(img, photo(), "{view:?}: a {w}x{h} plane");
+            }
+        }
+        // a plane with more data than it declares is read for its declared size
+        let mut img = photo();
+        mask_view(&mut img, &Plane { width: 4, height: 3, data: vec![1.0; 40] }, MaskView::WhiteOnBlack, [0; 3], 100);
+        assert!(img.data.iter().all(|p| *p == [255; 4]));
+        // alphas: NaN and both infinities count as 0, the rest clamp into 0..1
+        let mut data = vec![0.0f32; 12];
+        data[..6].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3.0, 7.0, 0.5]);
+        let mut img = photo();
+        mask_view(&mut img, &Plane { width: 4, height: 3, data }, MaskView::WhiteOnBlack, [0; 3], 100);
+        let grey: Vec<u8> = img.data.iter().map(|p| p[0]).collect();
+        assert_eq!(&grey[..6], &[0, 0, 0, 0, 255, 128]);
+        assert!(img.data.iter().all(|p| p[3] == 255 && p[0] == p[1] && p[1] == p[2]));
+        // (Color keeps the photo under a NaN alpha, rather than painting black)
+        let mut img = photo();
+        mask_view(&mut img, &Plane { width: 4, height: 3, data: vec![f32::NAN; 12] }, MaskView::Color, [255, 0, 0], 100);
+        assert_eq!(img, photo());
     }
 
     #[test]
