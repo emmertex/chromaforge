@@ -37,7 +37,8 @@ explicit unsupported error and retain the usual embedded-preview fallback.
 
 The parser checks marker sizes, declared codestream length, IFD/picture dimensions, slice indices,
 weights, complete packet/precinct bounds and the end marker. Image allocation is capped at
-64 Mi sensor samples (67,108,864). Unsupported precision, decomposition, column layouts and vendor
+the decoders' shared sample limit (`MAX_SAMPLES`: 2^30 on 64-bit targets, 2^27 on the web build; over it is a limit
+error, not damage), and the header probe and the decode run the same checks before any sample is read. Unsupported precision, decomposition, column layouts and vendor
 parameters fail explicitly. Coefficient and component bounds keep subsequent lifting arithmetic
 within its integer range.
 

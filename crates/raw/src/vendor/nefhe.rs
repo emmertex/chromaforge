@@ -5,12 +5,24 @@
 //! half-resolution component grids, per-component decomposition in CDT, long packet headers, and
 //! horizontal-before-vertical inverse lifting. See `docs/nikon-he.md` for provenance and limits.
 
-use crate::{RawError, Result};
+use crate::{RawError, Result, checked_nonzero_samples};
 use oxideav_jpegxs::entropy::packet_body::PrecinctState;
 use oxideav_jpegxs::entropy::{self, BandGeometry, PacketEntry, PacketLayout, PrecinctGeometry, PrecinctTop};
 
-const MAX_PIXELS: usize = 64 * 1024 * 1024;
 const BANDS: usize = 25;
+/// The narrowest picture the profile's five horizontal wavelet levels are defined for, and the grid of rows a precinct
+/// covers (two rows of each half-resolution component, i.e. four of the picture).
+const MIN_WIDTH: usize = 64;
+const PRECINCT_ROWS: usize = 4;
+/// The layout of a precinct as the entropy decoder reads it: a 12-byte header (`Lprc`, `Q`, `R`, the predictor
+/// modes, `Fs` flags: `fixture` writes these fields), then eight packets (two precinct lines of four components,
+/// [`geometry`]) of at least their seven-byte long header each. A slice starts with a six-byte marker segment and the
+/// codestream ends with a two-byte marker.
+const PRECINCT_HEADER_BYTES: usize = 12;
+const PACKET_HEADER_BYTES: usize = 7;
+const PACKETS_PER_PRECINCT: usize = 8;
+const SLICE_MARKER_BYTES: usize = 6;
+const END_MARKER_BYTES: usize = 2;
 pub(super) const MAGIC: [u8; 4] = [0xff, 0x10, 0xff, 0x50];
 
 fn corrupt(why: impl std::fmt::Display) -> RawError {
@@ -178,33 +190,61 @@ fn geometry(width: usize, weights: &[(u8, u8); BANDS]) -> (PrecinctGeometry, Vec
     (PrecinctGeometry { bands, ng: 4, ss: 8, br: 4, fs: 1, rm: 0, rl: 0, lh: 1, short_packet_header: false }, packets)
 }
 
-/// Validate a codestream's headers and return its encoded black level without decoding any samples: the header
-/// probe of a High Efficiency NEF (issue #1304). Applies the same checks as [`decode`] up to the entropy-coded data,
-/// so a strip the probe accepts fails in [`decode`] only on a damaged body.
-pub(super) fn probe(bytes: &[u8], width: usize, height: usize, bits: u32) -> Result<u16> {
-    width.checked_mul(height).filter(|&n| n <= MAX_PIXELS).ok_or_else(|| corrupt("image exceeds the pixel limit"))?;
-    if bits != 14 || width < 64 || !width.is_multiple_of(2) || height < 4 || !height.is_multiple_of(4) {
+/// The shortest data a codestream of `height` picture rows and `slice_height` precincts a slice can have after its
+/// headers: every precinct's header and eight packet headers, every slice's marker, and the end marker. Anything
+/// shorter is refused before image-sized storage is reserved.
+fn shortest_data(height: usize, slice_height: usize) -> usize {
+    let precincts = height / PRECINCT_ROWS;
+    let per_precinct = PRECINCT_HEADER_BYTES + PACKETS_PER_PRECINCT * PACKET_HEADER_BYTES;
+    precincts
+        .saturating_mul(per_precinct)
+        .saturating_add(precincts.div_ceil(slice_height.max(1)).saturating_mul(SLICE_MARKER_BYTES))
+        .saturating_add(END_MARKER_BYTES)
+}
+
+/// The sample count of a `width × height` picture the profile can hold, or why not: over the shared sample cap is
+/// `Limit` and a zero-sized picture the shared no-samples error; anything but a 14-bit picture with an even width of at
+/// least [`MIN_WIDTH`] and a height that is a multiple of four (so at least four) is unsupported.
+fn dimensions(width: usize, height: usize, bits: u32) -> Result<usize> {
+    let count = checked_nonzero_samples(&[width, height])?;
+    if bits != 14 || width < MIN_WIDTH || !width.is_multiple_of(2) || !height.is_multiple_of(PRECINCT_ROWS) {
         return Err(unsupported("requires a 14-bit image with even width >= 64 and height divisible by four"));
     }
+    Ok(count)
+}
+
+/// What [`preflight`] has established about a codestream: its parsed headers, the data after them and the sample count.
+struct Preflight<'a> {
+    header: Header,
+    reader: Reader<'a>,
+    count: usize,
+}
+
+/// Every check that does not need the entropy-coded data, in one place for [`probe`] and [`decode`] (so they cannot
+/// disagree on what a valid header is, issue #1304): the picture's dimensions, the headers against them, whether the
+/// strip could hold that many samples at all, and whether it is long enough for the precincts it declares.
+fn preflight(bytes: &[u8], width: usize, height: usize, bits: u32) -> Result<Preflight<'_>> {
+    let count = dimensions(width, height, bits)?;
     let mut reader = Reader { rest: bytes };
     let header = header(&mut reader, bytes.len(), width, height)?;
-    Ok(header.transfer.black)
+    // Reject implausibly short input before reserving image-sized storage.
+    if reader.rest.len() < shortest_data(height, header.slice_height) {
+        return Err(corrupt("insufficient data for the declared dimensions"));
+    }
+    Ok(Preflight { header, reader, count })
+}
+
+/// Validate a codestream's headers and return its encoded black level without decoding any samples: the header
+/// probe of a High Efficiency NEF (issue #1304). It is [`preflight`], the same function [`decode`] starts with, so a
+/// strip the probe accepts fails in [`decode`] only on a damaged body.
+pub(super) fn probe(bytes: &[u8], width: usize, height: usize, bits: u32) -> Result<u16> {
+    Ok(preflight(bytes, width, height, bits)?.header.transfer.black)
 }
 
 /// Decode to the original 14-bit Bayer sample domain; also return its encoded black level.
 pub(super) fn decode(bytes: &[u8], width: usize, height: usize, bits: u32) -> Result<(Vec<u16>, u16)> {
-    let count = width.checked_mul(height).filter(|&n| n <= MAX_PIXELS).ok_or_else(|| corrupt("image exceeds the pixel limit"))?;
-    if bits != 14 || width < 64 || !width.is_multiple_of(2) || height < 4 || !height.is_multiple_of(4) {
-        return Err(unsupported("requires a 14-bit image with even width >= 64 and height divisible by four"));
-    }
-    let mut reader = Reader { rest: bytes };
-    let header = header(&mut reader, bytes.len(), width, height)?;
+    let Preflight { header, mut reader, count } = preflight(bytes, width, height, bits)?;
     let (w, h) = (width / 2, height / 2);
-    // Each precinct has a 12-byte header and eight seven-byte packet headers, before any
-    // entropy payload. Reject implausibly short input before reserving image-sized storage.
-    if reader.rest.len() < (h / 2) * (12 + 8 * 7) + (h / 2).div_ceil(header.slice_height) * 6 + 2 {
-        return Err(corrupt("insufficient data for the declared dimensions"));
-    }
     let (geom, packets) = geometry(w, &header.weights);
     // The precincts and their entropy-coded bodies, in order. Slices are independent (each resets the vertical
     // prediction), so they are decoded in parallel below.
@@ -605,6 +645,19 @@ pub(super) mod tests {
         }
     }
 
+    /// Offset of the first slice marker of a [`fixture`]: the end of its headers.
+    fn headers_end(bytes: &[u8]) -> usize {
+        bytes.windows(2).position(|w| w == [0xff, 0x20]).unwrap()
+    }
+
+    /// `bytes` with its declared codestream length (the PIH's first field, which `header` compares to the strip's) set
+    /// to its actual length, after the edits a test made.
+    fn declared(mut bytes: Vec<u8>) -> Vec<u8> {
+        let len = bytes.len() as u32;
+        bytes[42..46].copy_from_slice(&len.to_be_bytes());
+        bytes
+    }
+
     /// 300 deterministic byte mutations of four fixtures (which make the bands non-constant, or fail) keep the
     /// decoder's contracts, whatever the mutation does: a decode is repeatable (the slices and components decode in
     /// parallel, which must not show in the result), is a `w x h` picture inside the 14-bit range with a black level
@@ -844,10 +897,142 @@ pub(super) mod tests {
             bad[at] = value;
             assert!(decode(&bad, 70, 12, 14).is_err(), "accepted mutation at {at}");
         }
-        assert!(decode(&bytes, 72, 12, 14).is_err());
-        assert!(decode(&bytes, 70, 12, 8).is_err());
-        assert!(decode(&bytes, usize::MAX, 12, 14).is_err());
-        assert!(decode(&bytes, 65534, 65532, 14).is_err());
+        // dimensions the IFD gives that the codestream header does not: a damaged file (an odd width or a bit depth
+        // other than 14 is the profile's own limit, pinned by `the_picture_dimensions_are_pinned_at_each_edge`)
+        assert!(matches!(decode(&bytes, 72, 12, 14), Err(RawError::Corrupt(_))));
+        assert!(matches!(decode(&bytes, 70, 16, 14), Err(RawError::Corrupt(_))));
+        assert!(matches!(decode(&bytes, usize::MAX, 12, 14), Err(RawError::Limit(_))));
+        assert!(matches!(decode(&bytes, 65534, 65532, 14), Err(RawError::Limit(_))));
+    }
+
+    /// The preconditions of the profile and of the sample cap, at and on each side of every edge. The one function
+    /// both `probe` and `decode` start with answers: width at least 64 and even, height a multiple of four, 14 bits.
+    #[test]
+    fn the_picture_dimensions_are_pinned_at_each_edge() {
+        let unsupported = |r: Result<usize>| matches!(r, Err(RawError::Unsupported(_)));
+        for (w, h) in [(64usize, 4usize), (64, 8), (66, 4), (66, 8), (70, 12), (1000, 500), (65534, 4)] {
+            assert_eq!(dimensions(w, h, 14), Ok(w * h), "{w}x{h}");
+        }
+        for w in [2usize, 32, 62, 63, 65, 67, 129] {
+            assert!(unsupported(dimensions(w, 8, 14)), "width {w}");
+        }
+        for h in [1usize, 2, 3, 5, 6, 7, 9, 10, 11] {
+            assert!(unsupported(dimensions(64, h, 14)), "height {h}");
+        }
+        for bits in [0u32, 8, 12, 13, 15, 16] {
+            assert!(unsupported(dimensions(64, 8, bits)), "{bits} bits");
+        }
+        // nothing to decode is the shared no-samples error, whichever dimension is zero
+        for (w, h) in [(0usize, 8usize), (64, 0), (0, 0)] {
+            assert_eq!(dimensions(w, h, 14), Err(crate::no_samples()), "{w}x{h}");
+        }
+        // the sample cap is the shared one, `Limit` and not damage: the largest legal picture passes it, four rows more
+        // (the next legal height) do not, and a product that overflows is a limit too
+        let wide = 4096;
+        let rows = crate::MAX_SAMPLES / wide;
+        assert_eq!(dimensions(wide, rows, 14), Ok(crate::MAX_SAMPLES));
+        assert!(matches!(dimensions(wide, rows + PRECINCT_ROWS, 14), Err(RawError::Limit(_))));
+        assert!(matches!(dimensions(usize::MAX, 4, 14), Err(RawError::Limit(_))));
+        assert!(matches!(dimensions(usize::MAX / 2 + 2, 4, 14), Err(RawError::Limit(_))));
+    }
+
+    /// `probe` and `decode` are one preflight: for every picture size and bit depth tried against a fixture, from
+    /// valid sizes to each precondition it breaks, they accept together and refuse with the same error.
+    #[test]
+    fn probe_and_decode_agree_on_everything_before_the_entropy_data() {
+        let mut accepted = 0;
+        for (fw, fh) in [(64usize, 4usize), (64, 8), (66, 4), (70, 12), (130, 36)] {
+            let bytes = fixture(fw, fh);
+            for (w, h, bits) in [
+                (fw, fh, 14u32),
+                (fw, fh, 12),
+                (fw, fh, 15),
+                (fw - 2, fh, 14),
+                (fw + 1, fh, 14),
+                (fw + 2, fh, 14),
+                (fw, fh + 1, 14),
+                (fw, fh + 4, 14),
+                (fw, fh - 2, 14),
+                (fw, fh - 4, 14),
+                (0, fh, 14),
+                (fw, 0, 14),
+                (usize::MAX, fh, 14),
+            ] {
+                let (probed, decoded) = (probe(&bytes, w, h, bits), decode(&bytes, w, h, bits));
+                assert_eq!(probed.is_ok(), decoded.is_ok(), "{fw}x{fh} fixture as {w}x{h} at {bits} bits");
+                if let (Ok(black), Ok((samples, decoded_black))) = (&probed, &decoded) {
+                    accepted += 1;
+                    assert_eq!((samples.len(), *black), (w * h, *decoded_black));
+                }
+                assert_eq!(probed.err(), decoded.err(), "{fw}x{fh} fixture as {w}x{h} at {bits} bits");
+            }
+        }
+        assert_eq!(accepted, 5, "exactly the five fixtures at their own size and depth");
+    }
+
+    /// A codestream shorter than its precincts' own headers is refused before anything is reserved, and the bound is
+    /// exact: `shortest_data` bytes after the headers pass the preflight (the entropy data is not looked at there),
+    /// one byte fewer do not. The values are computed by hand from the layout: per precinct a 12-byte header and eight
+    /// seven-byte packet headers (68 bytes), per slice a six-byte marker, and a two-byte end marker.
+    #[test]
+    fn the_shortest_codestream_is_exact() {
+        for (rows, slice_height, want) in
+            [(4usize, 1usize, 76usize), (8, 1, 150), (8, 2, 144), (12, 1, 224), (12, 2, 218), (12, 4, 212), (36, 4, 632)]
+        {
+            assert_eq!(shortest_data(rows, slice_height), want, "{rows} rows, {slice_height} precincts a slice");
+        }
+        assert_eq!(shortest_data(12, 0), shortest_data(12, 1), "a zero slice height is read as one, not a division by zero");
+        // the constants it is made of are the layout's: the fixture's precinct headers and the geometry's packets
+        let bytes = fixture(70, 12);
+        let end = headers_end(&bytes);
+        let (geom, packets) = geometry(35, &[(0u8, 0u8); BANDS]);
+        assert_eq!(packets.len(), PACKETS_PER_PRECINCT);
+        let mut rest = &bytes[end..];
+        rest = &rest[SLICE_MARKER_BYTES..];
+        let ph = entropy::parse_precinct_header(rest, &geom).unwrap();
+        assert_eq!(ph.header_bytes, PRECINCT_HEADER_BYTES);
+        assert!(bytes.len() - end >= shortest_data(12, 1), "a real strip is never shorter than the shortest");
+        // the exact boundary through the preflight, for several picture sizes and slice heights
+        for (w, h, slice_height) in [(70usize, 12usize, 1usize), (64, 8, 2), (130, 36, 4), (66, 4, 1)] {
+            let base = fixture_sliced(w, h, slice_height);
+            let headers = &base[..headers_end(&base)];
+            let at = shortest_data(h, slice_height);
+            for (len, ok) in [(at - 1, false), (at, true), (at + 1, true)] {
+                let strip = declared([headers, &vec![0u8; len]].concat());
+                let r = preflight(&strip, w, h, 14).map(|p| p.reader.rest.len());
+                if ok {
+                    assert_eq!(r, Ok(len), "{w}x{h}, slice height {slice_height}, {len} bytes of data");
+                } else {
+                    assert!(matches!(r, Err(RawError::Corrupt(_))), "{w}x{h}, slice height {slice_height}, {len} bytes of data: {r:?}");
+                }
+            }
+        }
+    }
+
+    /// The band weights: a gain is 0..=15 and a priority is a distinct value below 25, each at its edge.
+    #[test]
+    fn band_gains_and_priorities_are_pinned_at_their_edges() {
+        let bytes = fixture(70, 12);
+        let weights = bytes.windows(2).position(|w| w == [0xff, 0x14]).unwrap() + 4;
+        let probe_with = |edits: &[(usize, u8, u8)]| {
+            let mut bad = bytes.clone();
+            for &(band, gain, priority) in edits {
+                bad[weights + 2 * band] = gain;
+                bad[weights + 2 * band + 1] = priority;
+            }
+            probe(&bad, 70, 12, 14)
+        };
+        assert_eq!(probe_with(&[]), Ok(1008));
+        assert_eq!(probe_with(&[(3, 14, 3)]), Ok(1008));
+        assert_eq!(probe_with(&[(3, 15, 3)]), Ok(1008), "15 is the largest gain");
+        for gain in [16u8, 17, 255] {
+            assert!(matches!(probe_with(&[(3, gain, 3)]), Err(RawError::Corrupt(_))), "gain {gain}");
+        }
+        // priorities are a permutation of 0..25: swapping two is fine, 24 is the largest, 25 and a repeat are not
+        assert_eq!(probe_with(&[(0, 0, 24), (24, 0, 0)]), Ok(1008));
+        assert!(matches!(probe_with(&[(24, 0, 25)]), Err(RawError::Corrupt(_))));
+        assert!(matches!(probe_with(&[(24, 0, 255)]), Err(RawError::Corrupt(_))));
+        assert!(matches!(probe_with(&[(24, 0, 23)]), Err(RawError::Corrupt(_))), "a repeated priority");
     }
 
     #[test]
