@@ -128,6 +128,7 @@ mv "$WORK/bin/$BRAND_BINARY" "$APP/Contents/MacOS/$NAME"
 ICNS="$(find "$ROOT/assets/app-icon" -maxdepth 1 -name '*.icns' | sort | head -n 1)"
 # cp -c where it clones every source this build copies from (the icon, the craft-fonts checkout, the DMG files, the
 # README and licences), into the build folder: tested once here, plain cp otherwise (packaging/env.sh).
+# $CRAFT_FONTS_DIR is set by prepare_fonts above, so the probe's use of it is safe under set -u.
 clone_probe "$WORK" "$ICNS" "$CRAFT_FONTS_DIR/fonts/manifest.txt" "$HERE/dmg/background.tiff" \
   "$HERE/dmg/dmg-layout.DS_Store" "$ROOT/README.md"
 echo "==> cp: ${CP_CLONE[*]:-plain cp (no APFS clone here)}"
@@ -299,7 +300,7 @@ verify_dmg_app() {
       local cfg
       cfg="$(mktemp -d "$WORK/verify-cfg.XXXXXX")" || cfg=""
       if [[ -n "$cfg" ]]; then
-        env "${BRAND_ENV_PREFIX}CONFIG_DIR=$cfg" "$copy/$NAME.app/Contents/MacOS/$CLI" --version || rc=1
+        env "${BRAND_ENV_PREFIX}_CONFIG_DIR=$cfg" "$copy/$NAME.app/Contents/MacOS/$CLI" --version || rc=1
         rm -rf "$cfg"
       else
         echo "error: could not make a scratch settings folder for the CLI check" >&2
