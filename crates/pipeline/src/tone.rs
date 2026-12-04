@@ -194,6 +194,50 @@ pub const ROLLOFF_KNEE: f32 = 0.5;
 /// Scene EV over grey where [`ToneMap::hdr`] starts lifting highlights above the SDR curve.
 const HDR_FROM_EV: f32 = 1.5;
 
+/// Scene EV over grey of table entry `i`: the axis every table builder here walks.
+fn lut_ev(i: usize) -> f32 {
+    LUT_MIN_EV + (LUT_MAX_EV - LUT_MIN_EV) * i as f32 / (LUT_N - 1) as f32
+}
+
+/// An HDR peak as the builders read it: a broken one (NaN, infinite) or one below SDR white is SDR white (1).
+fn sane_peak(peak: f32) -> f32 {
+    if peak.is_finite() { peak.max(1.0) } else { 1.0 }
+}
+
+/// Scene EV over grey of the white point at Whites `whites` (−100..100): 2.9 EV at 0, 1.6 EV per full slider.
+fn white_ev(whites: f64) -> f32 {
+    2.9 - 1.6 * (whites as f32 / 100.0)
+}
+
+/// Scene EV where the HDR lift of [`hdr_lift`] reaches `peak`: one stop past the white point `white_ev` moved up by the
+/// headroom (`peak` in stops), and at least half a stop past where it starts.
+fn hdr_top(white_ev: f32, peak: f32) -> f32 {
+    (white_ev + peak.log2() + 1.0).max(HDR_FROM_EV + 0.5)
+}
+
+/// The HDR lift: above SDR (`peak` > 1) an SDR display value `o` gains up to `peak − 1` more along a smoothstep in scene
+/// EV `ev`, from [`HDR_FROM_EV`] to `top` ([`hdr_top`]), and stays within 0..=`peak`; at `peak` 1 it is `o`. The one
+/// definition of the lift, so the generic, camera and base-curve tables (and an HDR display table) lift alike.
+fn hdr_lift(o: f32, peak: f32, top: f32, ev: f32) -> f32 {
+    if peak > 1.0 { (o + (peak - 1.0) * smooth(HDR_FROM_EV, top, ev)).clamp(0.0, peak) } else { o }
+}
+
+/// Contrast, Whites and Blacks all at 0: the identity (the table builders and [`ToneMap::adjust`] skip their work then).
+fn sliders_neutral(contrast: f64, whites: f64, blacks: f64) -> bool {
+    contrast == 0.0 && whites == 0.0 && blacks == 0.0
+}
+
+/// The perceptual-domain response of Contrast `c`, Whites `w` and Blacks `b` (each −1..1) on a display value `p`
+/// (gamma 2.2, 0..1 and above), without any shoulder: an S-curve anchored at 0, grey (`m`, its position in `p`) and 1,
+/// then the Whites/Blacks shift. [`ToneMap::display_hdr`] and [`ToneMap::adjust`] are this plus their own ends.
+fn tone_response(p: f32, c: f32, w: f32, b: f32, m: f32) -> f32 {
+    let mut p = p;
+    if p <= 1.0 {
+        p += c * 0.35 * (p - m) * (1.0 - (2.0 * p - 1.0).powi(2));
+    }
+    p + w_b_shift(p, w, b)
+}
+
 /// Linear Rec.2020 to linear Rec.709 and back (BT.2087), for the per-channel share of a base curve.
 pub const TO_709: [[f32; 3]; 3] = [[1.660491, -0.587641, -0.072850], [-0.124550, 1.132900, -0.008349], [-0.018151, -0.100579, 1.118730]];
 pub const FROM_709: [[f32; 3]; 3] = [[0.627404, 0.329283, 0.043313], [0.069097, 0.919540, 0.011362], [0.016391, 0.088013, 0.895595]];
@@ -229,16 +273,16 @@ impl ToneMap {
     }
 
     fn camera_with(curve: impl Fn(f32) -> f32, chroma: [f32; CHROMA_N], contrast: f64, whites: f64, blacks: f64, peak: f32) -> ToneMap {
-        let peak = if peak.is_finite() { peak.max(1.0) } else { 1.0 };
+        let peak = sane_peak(peak);
         let adjustment = Self::display(contrast, whites, blacks);
-        let neutral = contrast == 0.0 && whites == 0.0 && blacks == 0.0;
-        let top = (2.9 - 1.6 * (whites as f32 / 100.0) + peak.log2() + 1.0).max(HDR_FROM_EV + 0.5);
+        let neutral = sliders_neutral(contrast, whites, blacks);
+        let top = hdr_top(white_ev(whites), peak);
         let lut = (0..LUT_N)
             .map(|i| {
-                let ev = LUT_MIN_EV + (LUT_MAX_EV - LUT_MIN_EV) * i as f32 / (LUT_N - 1) as f32;
+                let ev = lut_ev(i);
                 let y = curve(GREY * 2f32.powf(ev));
                 let o = if neutral { y } else { adjustment.apply(y) };
-                if peak > 1.0 { (o + (peak - 1.0) * smooth(HDR_FROM_EV, top, ev)).clamp(0.0, peak) } else { o }
+                hdr_lift(o, peak, top, ev)
             })
             .collect();
         ToneMap { lut, chroma, share: 0.0, colour_map: None }
@@ -250,17 +294,11 @@ impl ToneMap {
     /// carries a factor of its slider); the result is in 0..=1 and, over `y`, non-decreasing for the slider ranges the
     /// tests cover (the table builders still run [`monotone`] over the whole table).
     pub fn adjust(y: f32, contrast: f64, whites: f64, blacks: f64) -> f32 {
-        if contrast == 0.0 && whites == 0.0 && blacks == 0.0 {
+        if sliders_neutral(contrast, whites, blacks) {
             return y;
         }
         let (c, w, b) = ((contrast / 100.0) as f32, (whites / 100.0) as f32, (blacks / 100.0) as f32);
-        let m = GREY.powf(1.0 / 2.2);
-        let mut p = y.max(0.0).powf(1.0 / 2.2);
-        if p <= 1.0 {
-            // S-curve anchored at 0, grey and 1
-            p += c * 0.35 * (p - m) * (1.0 - (2.0 * p - 1.0).powi(2));
-        }
-        p += w_b_shift(p, w, b);
+        let p = tone_response(y.max(0.0).powf(1.0 / 2.2), c, w, b, GREY.powf(1.0 / 2.2));
         p.max(0.0).powf(2.2).clamp(0.0, 1.0)
     }
 
@@ -283,15 +321,15 @@ impl ToneMap {
     /// [`ToneMap::camera_hdr`] orders them), then the HDR lift to `peak` exactly as [`ToneMap::camera_hdr`] does it
     /// (so `peak` 1 is the SDR table, and an HDR render matches it up to 1.5 EV over grey).
     pub fn film(curve: &lcc_develop::base_curve::BaseCurve, white_scale: f32, contrast: f64, whites: f64, blacks: f64, peak: f32) -> ToneMap {
-        let peak = if peak.is_finite() { peak.max(1.0) } else { 1.0 };
+        let peak = sane_peak(peak);
         let scale = if white_scale.is_finite() && white_scale > 0.0 { white_scale } else { 1.0 };
-        let top = (2.9 - 1.6 * (whites as f32 / 100.0) + peak.log2() + 1.0).max(HDR_FROM_EV + 0.5);
+        let top = hdr_top(white_ev(whites), peak);
         let lut = (0..LUT_N)
             .map(|i| {
-                let ev = LUT_MIN_EV + (LUT_MAX_EV - LUT_MIN_EV) * i as f32 / (LUT_N - 1) as f32;
+                let ev = lut_ev(i);
                 let y = curve.eval_luminance(GREY * 2f32.powf(ev) / scale).clamp(0.0, 1.0);
                 let o = ToneMap::adjust(y, contrast, whites, blacks);
-                if peak > 1.0 { (o + (peak - 1.0) * smooth(HDR_FROM_EV, top, ev)).clamp(0.0, peak) } else { o }
+                hdr_lift(o, peak, top, ev)
             })
             .collect();
         let share = curve.channel_share;
@@ -328,12 +366,13 @@ impl ToneMap {
     }
 
     fn generic(contrast: f64, whites: f64, blacks: f64, peak: f32, rolloff: bool) -> ToneMap {
-        let peak = if peak.is_finite() { peak.max(1.0) } else { 1.0 };
+        let peak = sane_peak(peak);
         let c = (contrast / 100.0) as f32;
         let slope = if c >= 0.0 { 1.0 + 0.55 * c } else { 1.0 + 0.4 * c };
         // White point: scene luminance (after contrast) that maps to display 1.0.
-        let white_ev = 2.9 - 1.6 * (whites as f32 / 100.0);
+        let white_ev = white_ev(whites);
         let wl = GREY * 2f32.powf(white_ev);
+        let top = hdr_top(white_ev, peak);
         let pre = 1.0 + GREY / wl; // keep grey near grey
         let b = (blacks / 100.0) as f32;
         // extended Reinhard with white point wl: y(1 + y/wl²)/(1 + y), reaching 1 at wl
@@ -344,7 +383,7 @@ impl ToneMap {
         let knee = [knee, reinhard(knee)];
         let lut = (0..LUT_N)
             .map(|i| {
-                let ev = LUT_MIN_EV + (LUT_MAX_EV - LUT_MIN_EV) * i as f32 / (LUT_N - 1) as f32;
+                let ev = lut_ev(i);
                 let y = GREY * 2f32.powf(ev * slope) * pre;
                 let mut o = if rolloff && y > knee[0] && knee[1] < 1.0 { rolloff_past(y, knee, knee_slope, 0.0) } else { reinhard(y) };
                 o = o.min(1.0);
@@ -359,11 +398,7 @@ impl ToneMap {
                     let k = b * 0.03;
                     o = k + (1.0 - k) * o;
                 }
-                if peak > 1.0 {
-                    let top = (white_ev + peak.log2() + 1.0).max(HDR_FROM_EV + 0.5);
-                    o += (peak - 1.0) * smooth(HDR_FROM_EV, top, ev * slope);
-                }
-                o.clamp(0.0, peak)
+                hdr_lift(o, peak, top, ev * slope).clamp(0.0, peak)
             })
             .collect();
         ToneMap { lut, chroma: NO_CHROMA, share: 0.0, colour_map: None }
@@ -378,27 +413,20 @@ impl ToneMap {
     /// source, e.g. a decoded gain-map image) pass through and roll off softly towards `peak`
     /// instead of clipping at 1; SDR sources (≤ 1) render as with [`ToneMap::display`].
     pub fn display_hdr(contrast: f64, whites: f64, blacks: f64, peak: f32) -> ToneMap {
-        let peak = if peak.is_finite() { peak.max(1.0) } else { 1.0 };
+        let peak = sane_peak(peak);
         let c = (contrast / 100.0) as f32;
         let w = (whites / 100.0) as f32;
         let b = (blacks / 100.0) as f32;
         let m = GREY.powf(1.0 / 2.2);
         // Neutral sliders are the identity up to white (issue #1945): the SDR shoulder below would
         // pull 1.0 down to 0.9875 (8-bit 255 to 254), so it only shapes an edited curve.
-        let neutral = c == 0.0 && w == 0.0 && b == 0.0;
+        let neutral = sliders_neutral(contrast, whites, blacks);
         let lut = (0..LUT_N)
             .map(|i| {
-                let ev = LUT_MIN_EV + (LUT_MAX_EV - LUT_MIN_EV) * i as f32 / (LUT_N - 1) as f32;
+                let ev = lut_ev(i);
                 let y = GREY * 2f32.powf(ev);
-                let mut p = y.powf(1.0 / 2.2);
-                if p <= 1.0 {
-                    // S-curve anchored at 0, grey and 1
-                    p += c * 0.35 * (p - m) * (1.0 - (2.0 * p - 1.0).powi(2));
-                    // whites and blacks: broad tonal responses fitted to Lightroom's
-                    p += w_b_shift(p, w, b);
-                } else {
-                    p += w_b_shift(p, w, b);
-                }
+                // S-curve, whites and blacks: broad tonal responses fitted to Lightroom's
+                let p = tone_response(y.powf(1.0 / 2.2), c, w, b, m);
                 let mut o = p.max(0.0).powf(2.2);
                 // short shoulder (SDR, edited curves): slope 1 at 0.95, reaching 1.0 at 1.05
                 if peak > 1.0 && o > 0.95 {
@@ -540,7 +568,7 @@ pub struct RgbContrast {
 
 impl RgbContrast {
     pub fn new(base: &ToneMap, full: &ToneMap, blacks: f64, peak: f32) -> Self {
-        let peak = if peak.is_finite() && peak > 0.0 { peak.max(1.0) } else { 1.0 };
+        let peak = sane_peak(peak);
         let inv_peak = 1.0 / peak;
         let zero = if blacks > 0.0 { full.lut.first().copied().unwrap_or(0.0) } else { 0.0 };
         let u0 = base.lut.first().copied().unwrap_or(0.0);
@@ -991,6 +1019,112 @@ mod tests {
             assert!(rc.apply(f32::NEG_INFINITY).is_finite());
             assert!(rc.apply(-0.5).is_finite());
             assert!(rc.apply(0.5).is_finite());
+        }
+    }
+
+    /// Contrast, Whites and Blacks settings the shared-code tests walk: each alone at both signs and a few mixes.
+    const SLIDER_SETS: [(f64, f64, f64); 9] = [
+        (30.0, 0.0, 0.0),
+        (-30.0, 0.0, 0.0),
+        (0.0, 40.0, 0.0),
+        (0.0, -40.0, 0.0),
+        (0.0, 0.0, 40.0),
+        (0.0, 0.0, -40.0),
+        (100.0, 100.0, -100.0),
+        (-100.0, -100.0, 100.0),
+        (60.0, -40.0, 30.0),
+    ];
+
+    #[test]
+    fn adjust_is_the_display_response_up_to_the_shoulder() {
+        // `adjust` and `display_hdr` share one response (`tone_response`); `display` adds the table's interpolation
+        // and, above 0.95, the shoulder
+        for (c, w, b) in SLIDER_SETS {
+            let display = ToneMap::display(c, w, b);
+            for i in 1..=90 {
+                let y = i as f32 / 100.0;
+                let (a, d) = (ToneMap::adjust(y, c, w, b), display.apply(y));
+                if a >= 0.94 {
+                    continue; // the shoulder starts at 0.95
+                }
+                assert!((a - d).abs() < 2e-3, "{c} {w} {b} at {y}: adjust {a}, display {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn adjust_has_no_jump_at_white_as_a_slider_leaves_zero() {
+        // (the base-curve path, `ToneMap::film`, uses `adjust`: its look must not step as a slider leaves zero)
+        for (c, w, b) in [(0.01, 0.0, 0.0), (-0.01, 0.0, 0.0), (0.0, 0.01, 0.0), (0.0, -0.01, 0.0), (0.0, 0.0, 0.01), (0.0, 0.0, -0.01)] {
+            for y in [0.5f32, 0.9, 0.95, 0.999, 1.0] {
+                let (moved, still) = (ToneMap::adjust(y, c, w, b), ToneMap::adjust(y, 0.0, 0.0, 0.0));
+                assert_eq!(still, y, "neutral sliders are the identity");
+                assert!((moved - still).abs() < 1e-3, "{c} {w} {b} at {y}: {moved} vs {still}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_exactly_zero_sliders_are_neutral() {
+        assert!(sliders_neutral(0.0, 0.0, 0.0) && sliders_neutral(-0.0, 0.0, -0.0));
+        for (c, w, b) in [(1e-9, 0.0, 0.0), (0.0, -1e-9, 0.0), (0.0, 0.0, f64::MIN_POSITIVE), (f64::NAN, 0.0, 0.0)] {
+            assert!(!sliders_neutral(c, w, b), "{c} {w} {b}");
+        }
+        for y in [0.0f32, 0.3, 1.0, 1.7] {
+            assert_eq!(ToneMap::adjust(y, 0.0, -0.0, 0.0), y);
+        }
+    }
+
+    #[test]
+    fn the_hdr_lift_is_one_function_every_builder_uses() {
+        let (peak, top) = (4.0f32, 5.0f32);
+        // SDR (peak 1): the value itself, however far over white and wherever it is
+        for (o, ev) in [(0.0f32, -3.0f32), (0.5, 2.0), (1.0, 10.0), (1.7, 5.0)] {
+            assert_eq!(hdr_lift(o, 1.0, top, ev), o);
+        }
+        // below where it starts, and where it starts: nothing added
+        for ev in [-10.0f32, 0.0, 1.4, HDR_FROM_EV] {
+            assert_eq!(hdr_lift(0.8, peak, top, ev), 0.8, "{ev}");
+        }
+        // past `top` the whole headroom, never above the peak, rising in between
+        // halfway along the smoothstep (3.25 EV, between 1.5 and 5) half the headroom (peak - 1 = 3) is added
+        assert!((hdr_lift(0.9, peak, top, 3.25) - 2.4).abs() < 1e-6);
+        assert_eq!(hdr_lift(1.0, peak, top, top), peak);
+        assert_eq!(hdr_lift(3.9, peak, top, 9.0), peak);
+        let mut prev = 0.0;
+        for i in 0..=100 {
+            let o = hdr_lift(0.9, peak, top, HDR_FROM_EV + (top - HDR_FROM_EV) * i as f32 / 100.0);
+            assert!(o >= prev && o <= peak, "{i}: {o}");
+            prev = o;
+        }
+        // the end of the lift moves with the white point (Whites) and the headroom, and is at least half a stop on
+        assert!(hdr_top(white_ev(-100.0), 4.0) > hdr_top(white_ev(0.0), 4.0));
+        assert!(hdr_top(white_ev(0.0), 8.0) > hdr_top(white_ev(0.0), 4.0));
+        assert_eq!(hdr_top(-20.0, 1.0), HDR_FROM_EV + 0.5);
+    }
+
+    #[test]
+    fn every_builder_lifts_alike_matches_sdr_below_the_start_and_reaches_the_peak() {
+        let curve = CameraTone::new(knots()).unwrap();
+        // (no Contrast: the generic curve scales its EV axis by it, which moves where the lift starts in the table)
+        for (c, w, b) in [(0.0, 0.0, 0.0), (0.0, 30.0, -20.0)] {
+            let peak = 4.0f32;
+            let pairs: [(&str, ToneMap, ToneMap); 4] = [
+                ("camera", ToneMap::camera_hdr(&curve, c, w, b, 1.0), ToneMap::camera_hdr(&curve, c, w, b, peak)),
+                ("camera rolloff", ToneMap::camera_rolloff_hdr(&curve, c, w, b, 1.0), ToneMap::camera_rolloff_hdr(&curve, c, w, b, peak)),
+                ("generic", ToneMap::hdr(c, w, b, 1.0), ToneMap::hdr(c, w, b, peak)),
+                ("generic rolloff", ToneMap::rolloff_hdr(c, w, b, 1.0), ToneMap::rolloff_hdr(c, w, b, peak)),
+            ];
+            for (name, sdr, hdr) in pairs {
+                for i in 0..LUT_N {
+                    let ev = lut_ev(i);
+                    if ev < HDR_FROM_EV - 0.2 {
+                        assert_eq!(hdr.lut()[i], sdr.lut()[i], "{name} {c} {w} {b}: {ev} EV is under the lift's start");
+                    }
+                }
+                assert!((hdr.lut()[LUT_N - 1] - peak).abs() < 2e-3, "{name}: the table ends at the peak, {}", hdr.lut()[LUT_N - 1]);
+                assert!(hdr.lut().iter().all(|v| (0.0..=peak).contains(v)), "{name}");
+            }
         }
     }
 }
