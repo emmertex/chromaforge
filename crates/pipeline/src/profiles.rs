@@ -49,225 +49,222 @@ fn fade(pts: &mut Vec<Point>, black: f64, white: f64, k: f64) {
     }
 }
 
-/// The settings the pipeline actually renders: user settings plus the profile's look.
+/// The looks, once: `LOOK_IDS` and the arms [`apply_look`] dispatches on are both written by this one list, so an id
+/// cannot be listed without an arm, nor have an arm without being listed. Each arm edits `e` (a copy of the user's
+/// settings) by the amount factor `k`; `add` moves a slider by a delta scaled by `k`.
+macro_rules! looks {
+    (|$e:ident, $k:ident, $add:ident| $($id:literal => $body:block)*) => {
+        /// Ids of the looks [`effective`] implements (besides the identity `lc.color`).
+        pub const LOOK_IDS: &[&str] = &[$($id),*];
+
+        /// Apply look `id` to `e` at amount factor `k`; false when `id` is no look.
+        fn apply_look(id: &str, $e: &mut DevelopSettings, $k: f64) -> bool {
+            let $add = |v: &mut f64, d: f64| *v = (*v + d * $k).clamp(-100.0, 100.0);
+            match id {
+                $($id => {
+                    $body
+                    true
+                })*
+                _ => false,
+            }
+        }
+    };
+}
+
+/// The settings the pipeline actually renders: user settings plus the profile's look. An amount that is NaN or not
+/// positive is no look at all (the user's settings, borrowed); above 200 % it is 200 %.
 pub fn effective(s: &DevelopSettings) -> Cow<'_, DevelopSettings> {
-    let k = (s.profile.amount / 100.0).clamp(0.0, 2.0);
+    let amount = s.profile.amount;
+    let k = (amount / 100.0).clamp(0.0, 2.0);
     let id = s.profile.id.as_str();
     if id == "lc.color" || id.is_empty() || k == 0.0 {
         return Cow::Borrowed(s);
     }
     let mut e = s.clone();
-    let add = |v: &mut f64, d: f64| *v = (*v + d * k).clamp(-100.0, 100.0);
-    match id {
-        // ---- Basic
-        // Eboda Colour: a camera profile's colour (`.dcp`) with the default tone rendered the way Lightroom Classic's
-        // Adobe Color profile renders it, fitted to its export of one photo (see the module doc: observed output only,
-        // no curve or table of Lightroom's is copied). Brighter by most of a stop, more contrast and colour, rolled-off
-        // whites.
-        "lc.eboda" => {
-            e.light.exposure = (e.light.exposure + 0.9 * k).clamp(-5.0, 5.0);
-            add(&mut e.light.contrast, 62.0);
-            add(&mut e.light.highlights, 2.0);
-            add(&mut e.light.shadows, 15.0);
-            add(&mut e.light.whites, -22.0);
-            add(&mut e.light.blacks, -4.0);
-            add(&mut e.color.saturation, 53.0);
-            add(&mut e.color.vibrance, -24.0);
-            add(&mut e.curve.highlights, -5.0);
-            add(&mut e.curve.lights, 10.0);
-            add(&mut e.curve.darks, -1.0);
-            add(&mut e.curve.shadows, -39.0);
-        }
-        "lc.neutral" => {
-            add(&mut e.light.contrast, -18.0);
-            add(&mut e.color.saturation, -10.0);
-            add(&mut e.light.highlights, -10.0);
-            add(&mut e.light.shadows, 8.0);
-        }
-        "lc.vivid" => {
-            add(&mut e.light.contrast, 16.0);
-            add(&mut e.color.saturation, 14.0);
-            add(&mut e.color.vibrance, 14.0);
-            add(&mut e.light.blacks, -6.0);
-        }
-        "lc.landscape" => {
-            add(&mut e.light.contrast, 10.0);
-            add(&mut e.color.vibrance, 10.0);
-            add(&mut e.mixer.green.sat, 14.0);
-            add(&mut e.mixer.aqua.sat, 10.0);
-            add(&mut e.mixer.blue.sat, 14.0);
-            add(&mut e.mixer.blue.lum, -6.0);
-            add(&mut e.effects.clarity, 6.0);
-        }
-        "lc.portrait" => {
-            add(&mut e.light.contrast, -6.0);
-            add(&mut e.mixer.orange.sat, -8.0);
-            add(&mut e.mixer.orange.lum, 6.0);
-            add(&mut e.mixer.red.sat, -5.0);
-            add(&mut e.effects.texture, -6.0);
-        }
-        "lc.mono" => {
-            e.treatment = Treatment::Bw;
-            add(&mut e.light.contrast, 8.0);
-        }
-        // ---- Film
-        "lc.film.warm-print" => {
-            add(&mut e.light.contrast, 6.0);
-            add(&mut e.color.saturation, -4.0);
-            add(&mut e.mixer.orange.lum, 4.0);
-            fade(&mut e.curve.master, 0.04, 0.97, k);
-            wheel(&mut e.grading.highlights, 40.0, 18.0, 0.0, k);
-            wheel(&mut e.grading.shadows, 25.0, 8.0, 0.0, k);
-        }
-        "lc.film.cool-fade" => {
-            add(&mut e.light.contrast, -8.0);
-            add(&mut e.color.saturation, -10.0);
-            fade(&mut e.curve.master, 0.07, 0.95, k);
-            wheel(&mut e.grading.shadows, 210.0, 16.0, 0.0, k);
-            wheel(&mut e.grading.highlights, 190.0, 6.0, 0.0, k);
-        }
-        "lc.film.golden-hour" => {
-            add(&mut e.color.vibrance, 10.0);
-            add(&mut e.curve.highlights, -8.0);
-            add(&mut e.mixer.orange.sat, 8.0);
-            add(&mut e.mixer.yellow.hue, -6.0);
-            wheel(&mut e.grading.global, 45.0, 10.0, 0.0, k);
-            wheel(&mut e.grading.highlights, 35.0, 20.0, 0.0, k);
-        }
-        "lc.film.faded-slide" => {
-            add(&mut e.light.contrast, 14.0);
-            add(&mut e.color.vibrance, 8.0);
-            add(&mut e.color.saturation, 6.0);
-            add(&mut e.curve.shadows, 10.0);
-            fade(&mut e.curve.blue, 0.06, 1.0, k);
-            fade(&mut e.curve.red, 0.0, 0.97, k);
-        }
-        // ---- Cinematic
-        "lc.cine.teal-amber" => {
-            add(&mut e.light.contrast, 10.0);
-            add(&mut e.mixer.orange.sat, 6.0);
-            add(&mut e.mixer.green.hue, 20.0);
-            add(&mut e.mixer.green.sat, -20.0);
-            add(&mut e.mixer.blue.hue, -8.0);
-            wheel(&mut e.grading.shadows, 195.0, 30.0, 0.0, k);
-            wheel(&mut e.grading.highlights, 38.0, 24.0, 0.0, k);
-        }
-        "lc.cine.night-blue" => {
-            add(&mut e.light.contrast, 12.0);
-            add(&mut e.color.saturation, -12.0);
-            add(&mut e.curve.darks, -8.0);
-            wheel(&mut e.grading.shadows, 220.0, 28.0, -4.0, k);
-            wheel(&mut e.grading.midtones, 215.0, 10.0, 0.0, k);
-        }
-        "lc.cine.desert-heat" => {
-            add(&mut e.light.contrast, 8.0);
-            add(&mut e.curve.lights, 6.0);
-            add(&mut e.mixer.blue.sat, -25.0);
-            add(&mut e.mixer.aqua.sat, -20.0);
-            wheel(&mut e.grading.global, 32.0, 16.0, 0.0, k);
-            wheel(&mut e.grading.highlights, 48.0, 12.0, 0.0, k);
-        }
-        "lc.cine.neon-dusk" => {
-            add(&mut e.light.contrast, 10.0);
-            add(&mut e.color.vibrance, 18.0);
-            add(&mut e.mixer.magenta.sat, 12.0);
-            add(&mut e.mixer.purple.sat, 12.0);
-            wheel(&mut e.grading.shadows, 265.0, 22.0, 0.0, k);
-            wheel(&mut e.grading.highlights, 330.0, 14.0, 0.0, k);
-        }
-        // ---- Muted
-        "lc.muted.matte-soft" => {
-            add(&mut e.light.contrast, -12.0);
-            add(&mut e.color.saturation, -14.0);
-            add(&mut e.curve.highlights, -6.0);
-            fade(&mut e.curve.master, 0.08, 0.96, k);
-        }
-        "lc.muted.bleached" => {
-            add(&mut e.light.contrast, 22.0);
-            add(&mut e.color.saturation, -38.0);
-            add(&mut e.curve.lights, 6.0);
-            add(&mut e.effects.clarity, 8.0);
-        }
-        "lc.muted.pastel-haze" => {
-            add(&mut e.light.contrast, -18.0);
-            add(&mut e.color.saturation, -20.0);
-            add(&mut e.color.vibrance, 12.0);
-            fade(&mut e.curve.master, 0.1, 1.0, k);
-            wheel(&mut e.grading.highlights, 330.0, 6.0, 0.0, k);
-            wheel(&mut e.grading.shadows, 200.0, 6.0, 0.0, k);
-        }
-        "lc.muted.quiet-green" => {
-            add(&mut e.light.contrast, -4.0);
-            add(&mut e.color.saturation, -8.0);
-            add(&mut e.mixer.green.sat, -30.0);
-            add(&mut e.mixer.green.hue, -10.0);
-            add(&mut e.mixer.yellow.sat, -18.0);
-            add(&mut e.mixer.aqua.sat, -15.0);
-            fade(&mut e.curve.master, 0.04, 1.0, k);
-        }
-        // ---- B&W
-        "lc.bw.mono-rich" => {
-            e.treatment = Treatment::Bw;
-            add(&mut e.light.contrast, 18.0);
-            add(&mut e.curve.darks, -8.0);
-            add(&mut e.curve.lights, 6.0);
-            add(&mut e.bw_mix.red, 8.0);
-            add(&mut e.bw_mix.orange, 10.0);
-            add(&mut e.bw_mix.blue, -12.0);
-        }
-        "lc.bw.red-filter" => {
-            e.treatment = Treatment::Bw;
-            add(&mut e.light.contrast, 12.0);
-            add(&mut e.bw_mix.red, 40.0);
-            add(&mut e.bw_mix.orange, 30.0);
-            add(&mut e.bw_mix.yellow, 10.0);
-            add(&mut e.bw_mix.green, -20.0);
-            add(&mut e.bw_mix.aqua, -30.0);
-            add(&mut e.bw_mix.blue, -45.0);
-        }
-        "lc.bw.soft" => {
-            e.treatment = Treatment::Bw;
-            add(&mut e.light.contrast, -14.0);
-            add(&mut e.bw_mix.orange, 12.0);
-            fade(&mut e.curve.master, 0.06, 0.97, k);
-        }
-        "lc.bw.sepia" => {
-            e.treatment = Treatment::Bw;
-            add(&mut e.light.contrast, 6.0);
-            fade(&mut e.curve.master, 0.04, 0.98, k);
-            wheel(&mut e.grading.shadows, 28.0, 18.0, 0.0, k);
-            wheel(&mut e.grading.highlights, 45.0, 14.0, 0.0, k);
-        }
-        _ => return Cow::Borrowed(s),
-    }
-    Cow::Owned(e)
+    if apply_look(id, &mut e, k) { Cow::Owned(e) } else { Cow::Borrowed(s) }
 }
 
-/// Ids of the looks [`effective`] implements (besides the identity `lc.color`).
-pub const LOOK_IDS: &[&str] = &[
-    "lc.eboda",
-    "lc.neutral",
-    "lc.vivid",
-    "lc.landscape",
-    "lc.portrait",
-    "lc.mono",
-    "lc.film.warm-print",
-    "lc.film.cool-fade",
-    "lc.film.golden-hour",
-    "lc.film.faded-slide",
-    "lc.cine.teal-amber",
-    "lc.cine.night-blue",
-    "lc.cine.desert-heat",
-    "lc.cine.neon-dusk",
-    "lc.muted.matte-soft",
-    "lc.muted.bleached",
-    "lc.muted.pastel-haze",
-    "lc.muted.quiet-green",
-    "lc.bw.mono-rich",
-    "lc.bw.red-filter",
-    "lc.bw.soft",
-    "lc.bw.sepia",
-];
+looks! { |e, k, add|
+    // ---- Basic
+    // Eboda Colour: a camera profile's colour (`.dcp`) with the default tone rendered the way Lightroom Classic's
+    // Adobe Color profile renders it, fitted to its export of one photo (see the module doc: observed output only,
+    // no curve or table of Lightroom's is copied). Brighter by most of a stop, more contrast and colour, rolled-off
+    // whites.
+    "lc.eboda" => {
+        e.light.exposure = (e.light.exposure + 0.9 * k).clamp(-5.0, 5.0);
+        add(&mut e.light.contrast, 62.0);
+        add(&mut e.light.highlights, 2.0);
+        add(&mut e.light.shadows, 15.0);
+        add(&mut e.light.whites, -22.0);
+        add(&mut e.light.blacks, -4.0);
+        add(&mut e.color.saturation, 53.0);
+        add(&mut e.color.vibrance, -24.0);
+        add(&mut e.curve.highlights, -5.0);
+        add(&mut e.curve.lights, 10.0);
+        add(&mut e.curve.darks, -1.0);
+        add(&mut e.curve.shadows, -39.0);
+    }
+    "lc.neutral" => {
+        add(&mut e.light.contrast, -18.0);
+        add(&mut e.color.saturation, -10.0);
+        add(&mut e.light.highlights, -10.0);
+        add(&mut e.light.shadows, 8.0);
+    }
+    "lc.vivid" => {
+        add(&mut e.light.contrast, 16.0);
+        add(&mut e.color.saturation, 14.0);
+        add(&mut e.color.vibrance, 14.0);
+        add(&mut e.light.blacks, -6.0);
+    }
+    "lc.landscape" => {
+        add(&mut e.light.contrast, 10.0);
+        add(&mut e.color.vibrance, 10.0);
+        add(&mut e.mixer.green.sat, 14.0);
+        add(&mut e.mixer.aqua.sat, 10.0);
+        add(&mut e.mixer.blue.sat, 14.0);
+        add(&mut e.mixer.blue.lum, -6.0);
+        add(&mut e.effects.clarity, 6.0);
+    }
+    "lc.portrait" => {
+        add(&mut e.light.contrast, -6.0);
+        add(&mut e.mixer.orange.sat, -8.0);
+        add(&mut e.mixer.orange.lum, 6.0);
+        add(&mut e.mixer.red.sat, -5.0);
+        add(&mut e.effects.texture, -6.0);
+    }
+    "lc.mono" => {
+        e.treatment = Treatment::Bw;
+        add(&mut e.light.contrast, 8.0);
+    }
+    // ---- Film
+    "lc.film.warm-print" => {
+        add(&mut e.light.contrast, 6.0);
+        add(&mut e.color.saturation, -4.0);
+        add(&mut e.mixer.orange.lum, 4.0);
+        fade(&mut e.curve.master, 0.04, 0.97, k);
+        wheel(&mut e.grading.highlights, 40.0, 18.0, 0.0, k);
+        wheel(&mut e.grading.shadows, 25.0, 8.0, 0.0, k);
+    }
+    "lc.film.cool-fade" => {
+        add(&mut e.light.contrast, -8.0);
+        add(&mut e.color.saturation, -10.0);
+        fade(&mut e.curve.master, 0.07, 0.95, k);
+        wheel(&mut e.grading.shadows, 210.0, 16.0, 0.0, k);
+        wheel(&mut e.grading.highlights, 190.0, 6.0, 0.0, k);
+    }
+    "lc.film.golden-hour" => {
+        add(&mut e.color.vibrance, 10.0);
+        add(&mut e.curve.highlights, -8.0);
+        add(&mut e.mixer.orange.sat, 8.0);
+        add(&mut e.mixer.yellow.hue, -6.0);
+        wheel(&mut e.grading.global, 45.0, 10.0, 0.0, k);
+        wheel(&mut e.grading.highlights, 35.0, 20.0, 0.0, k);
+    }
+    "lc.film.faded-slide" => {
+        add(&mut e.light.contrast, 14.0);
+        add(&mut e.color.vibrance, 8.0);
+        add(&mut e.color.saturation, 6.0);
+        add(&mut e.curve.shadows, 10.0);
+        fade(&mut e.curve.blue, 0.06, 1.0, k);
+        fade(&mut e.curve.red, 0.0, 0.97, k);
+    }
+    // ---- Cinematic
+    "lc.cine.teal-amber" => {
+        add(&mut e.light.contrast, 10.0);
+        add(&mut e.mixer.orange.sat, 6.0);
+        add(&mut e.mixer.green.hue, 20.0);
+        add(&mut e.mixer.green.sat, -20.0);
+        add(&mut e.mixer.blue.hue, -8.0);
+        wheel(&mut e.grading.shadows, 195.0, 30.0, 0.0, k);
+        wheel(&mut e.grading.highlights, 38.0, 24.0, 0.0, k);
+    }
+    "lc.cine.night-blue" => {
+        add(&mut e.light.contrast, 12.0);
+        add(&mut e.color.saturation, -12.0);
+        add(&mut e.curve.darks, -8.0);
+        wheel(&mut e.grading.shadows, 220.0, 28.0, -4.0, k);
+        wheel(&mut e.grading.midtones, 215.0, 10.0, 0.0, k);
+    }
+    "lc.cine.desert-heat" => {
+        add(&mut e.light.contrast, 8.0);
+        add(&mut e.curve.lights, 6.0);
+        add(&mut e.mixer.blue.sat, -25.0);
+        add(&mut e.mixer.aqua.sat, -20.0);
+        wheel(&mut e.grading.global, 32.0, 16.0, 0.0, k);
+        wheel(&mut e.grading.highlights, 48.0, 12.0, 0.0, k);
+    }
+    "lc.cine.neon-dusk" => {
+        add(&mut e.light.contrast, 10.0);
+        add(&mut e.color.vibrance, 18.0);
+        add(&mut e.mixer.magenta.sat, 12.0);
+        add(&mut e.mixer.purple.sat, 12.0);
+        wheel(&mut e.grading.shadows, 265.0, 22.0, 0.0, k);
+        wheel(&mut e.grading.highlights, 330.0, 14.0, 0.0, k);
+    }
+    // ---- Muted
+    "lc.muted.matte-soft" => {
+        add(&mut e.light.contrast, -12.0);
+        add(&mut e.color.saturation, -14.0);
+        add(&mut e.curve.highlights, -6.0);
+        fade(&mut e.curve.master, 0.08, 0.96, k);
+    }
+    "lc.muted.bleached" => {
+        add(&mut e.light.contrast, 22.0);
+        add(&mut e.color.saturation, -38.0);
+        add(&mut e.curve.lights, 6.0);
+        add(&mut e.effects.clarity, 8.0);
+    }
+    "lc.muted.pastel-haze" => {
+        add(&mut e.light.contrast, -18.0);
+        add(&mut e.color.saturation, -20.0);
+        add(&mut e.color.vibrance, 12.0);
+        fade(&mut e.curve.master, 0.1, 1.0, k);
+        wheel(&mut e.grading.highlights, 330.0, 6.0, 0.0, k);
+        wheel(&mut e.grading.shadows, 200.0, 6.0, 0.0, k);
+    }
+    "lc.muted.quiet-green" => {
+        add(&mut e.light.contrast, -4.0);
+        add(&mut e.color.saturation, -8.0);
+        add(&mut e.mixer.green.sat, -30.0);
+        add(&mut e.mixer.green.hue, -10.0);
+        add(&mut e.mixer.yellow.sat, -18.0);
+        add(&mut e.mixer.aqua.sat, -15.0);
+        fade(&mut e.curve.master, 0.04, 1.0, k);
+    }
+    // ---- B&W
+    "lc.bw.mono-rich" => {
+        e.treatment = Treatment::Bw;
+        add(&mut e.light.contrast, 18.0);
+        add(&mut e.curve.darks, -8.0);
+        add(&mut e.curve.lights, 6.0);
+        add(&mut e.bw_mix.red, 8.0);
+        add(&mut e.bw_mix.orange, 10.0);
+        add(&mut e.bw_mix.blue, -12.0);
+    }
+    "lc.bw.red-filter" => {
+        e.treatment = Treatment::Bw;
+        add(&mut e.light.contrast, 12.0);
+        add(&mut e.bw_mix.red, 40.0);
+        add(&mut e.bw_mix.orange, 30.0);
+        add(&mut e.bw_mix.yellow, 10.0);
+        add(&mut e.bw_mix.green, -20.0);
+        add(&mut e.bw_mix.aqua, -30.0);
+        add(&mut e.bw_mix.blue, -45.0);
+    }
+    "lc.bw.soft" => {
+        e.treatment = Treatment::Bw;
+        add(&mut e.light.contrast, -14.0);
+        add(&mut e.bw_mix.orange, 12.0);
+        fade(&mut e.curve.master, 0.06, 0.97, k);
+    }
+    "lc.bw.sepia" => {
+        e.treatment = Treatment::Bw;
+        add(&mut e.light.contrast, 6.0);
+        fade(&mut e.curve.master, 0.04, 0.98, k);
+        wheel(&mut e.grading.shadows, 28.0, 18.0, 0.0, k);
+        wheel(&mut e.grading.highlights, 45.0, 14.0, 0.0, k);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -304,6 +301,30 @@ mod tests {
             }
             assert_eq!(full.grain, s.grain, "{id} adds no grain");
             assert_eq!(full.profile, s.profile, "{id}");
+        }
+    }
+
+    fn with(id: &str, amount: f64) -> DevelopSettings {
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.profile.amount = amount;
+        s
+    }
+
+    #[test]
+    fn every_listed_look_renders_as_a_profile_and_ids_that_are_no_look_do_not() {
+        for id in LOOK_IDS {
+            let s = with(id, 100.0);
+            let e = effective(&s);
+            assert!(matches!(e, Cow::Owned(_)), "{id} has no look: it renders as no profile");
+            assert_ne!(*e, s, "{id} changes nothing at 100 %");
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(LOOK_IDS.iter().all(|id| seen.insert(*id)), "an id is listed twice");
+        assert!(!LOOK_IDS.contains(&"lc.color"), "lc.color is the identity, not a look");
+        for id in ["lc.color", "", "lc.nope", "lc.film.golden-hr", "LC.VIVID", "lc.vivid "] {
+            let s = with(id, 100.0);
+            assert!(matches!(effective(&s), Cow::Borrowed(_)), "{id:?} is no look and must leave the settings alone");
         }
     }
 }
