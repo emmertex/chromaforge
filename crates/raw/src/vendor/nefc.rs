@@ -309,9 +309,12 @@ pub(crate) fn decode_rows(src: &[u8], w: usize, h: usize, rows: usize, bits: u32
         // the fixed-rate section must fill the rest of the strip: whole rows of w words and 0..7 bits of padding.
         // A strip may hold a few more rows than the image (one body stores 4022 rows for 4020); anything else means
         // the file does not follow the rule, so refuse it instead of decoding it wrongly.
-        let left = (src.len() * 8).checked_sub(stream.consumed_bits());
+        let Some(left) = (src.len() * 8).checked_sub(stream.consumed_bits()) else {
+            // read past the strip's end (within the allowance of the check above): damaged, not a rule we do not know
+            return Err(RawError::Corrupt(format!("NEF: compressed data ends inside the fixed-rate rows from row {}", table.split)));
+        };
         let row_bits = w * word as usize;
-        if !left.is_some_and(|l| l % row_bits < 8 && l / row_bits <= 4) {
+        if !(left % row_bits < 8 && left / row_bits <= 4) {
             return Err(RawError::Unsupported(format!(
                 "Nikon \"lossy after split\" NEF whose fixed-rate section (from row {}) does not end within the last byte",
                 table.split
@@ -767,8 +770,7 @@ mod tests {
     fn a_strip_may_end_sixty_four_bits_short_but_not_sixty_five() {
         let t = DecodeTable { encoding: Encoding::Lossless, seeds: [[16383; 2]; 2], split: 0 };
         // (width, strip bytes, bits over the allowance): 576 bits against 8*64 + 64, 585 against 8*65 + 64, 567 against 8*63 + 64
-        for (w, len, over) in [(64usize, 64usize, 0i32), (64, 63, 8), (64, 65, -8), (65, 65, 1), (65, 66, -7), (65, 64, 9), (63, 63, -1), (63, 62, 7)]
-        {
+        for (w, len, over) in [(64usize, 64usize, 0i32), (64, 63, 8), (64, 65, -8), (65, 65, 1), (65, 66, -7), (65, 64, 9), (63, 63, -1), (63, 62, 7)] {
             assert_eq!(9 * w as i32 - (8 * len as i32 + 64), over, "the case table: {w} samples, {len} bytes");
             let r = decode_rows(&vec![0u8; len], w, 1, 1, 14, &t);
             if over > 0 {
@@ -820,6 +822,19 @@ mod tests {
             } else {
                 assert!(matches!(r, Err(RawError::Unsupported(_))), "{left} bits left should be refused: {r:?}");
             }
+        }
+    }
+
+    /// A strip that is cut inside the fixed-rate section has been read past its end: damage (`Corrupt`), not a body
+    /// that follows a rule we do not know (`Unsupported`).
+    #[test]
+    fn a_split_strip_cut_short_is_corrupt_not_unsupported() {
+        let t = split_table(0x40, 252, 4, 4095, 1);
+        let strip = pack(SPLIT_12);
+        assert!(decode(&strip, 4, 3, 12, &t).is_ok());
+        for cut in [10, 9, 8, 6] {
+            let r = decode(&strip[..cut], 4, 3, 12, &t);
+            assert!(matches!(r, Err(RawError::Corrupt(_))), "cut to {cut} bytes: {r:?}");
         }
     }
 
