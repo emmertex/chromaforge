@@ -503,10 +503,11 @@ fn extend_understated_strip(bytes: &[u8], info: &mut lcc_tiff::image::ImageInfo,
     }
 }
 
-/// Pixel height over width from `DefaultScale` (horizontal, vertical): only a clear 1.5 to 4 ratio counts (the rows stretch; a wider-than-tall pixel is left alone).
+/// Pixel height over width from `DefaultScale` (horizontal, vertical): only a tall pixel ([`crate::tall_pixel_ratio`]) counts
+/// (the rows stretch; a wider-than-tall pixel is left alone). The ratio is kept as stated, not rounded: `DefaultScale` is exact.
 fn default_scale_aspect(scale: Option<&[f64]>) -> f32 {
     match scale {
-        Some([h, v]) if *h > 0.0 && *v > 0.0 && (1.5..=4.0).contains(&(v / h)) => (v / h) as f32,
+        Some([h, v]) if *h > 0.0 && *v > 0.0 => crate::tall_pixel_ratio(v / h).map_or(1.0, |r| r as f32),
         _ => 1.0,
     }
 }
@@ -520,6 +521,26 @@ mod tests {
         assert_eq!(default_scale_aspect(Some(&[2.0, 1.0])), 1.0);
         assert_eq!(default_scale_aspect(Some(&[1.0, 1.2])), 1.0);
         assert_eq!(default_scale_aspect(None), 1.0);
+    }
+
+    /// The tall-pixel range edges, inclusive at both ends, and a stated ratio kept exactly (no rounding).
+    #[test]
+    fn default_scale_tall_pixel_edges_are_inclusive_and_unrounded() {
+        let aspect = |h: f64, v: f64| default_scale_aspect(Some(&[h, v]));
+        assert_eq!(aspect(1.0, 1.4), 1.0, "below 1.5");
+        assert_eq!(aspect(2.0, 2.9), 1.0, "1.45");
+        assert_eq!(aspect(1.0, 1.5), 1.5, "1.5 counts, and is not rounded to 2");
+        assert_eq!(aspect(2.0, 3.0), 1.5);
+        assert_eq!(aspect(1.0, 1.6), 1.6);
+        assert_eq!(aspect(1.0, 3.9), 3.9);
+        assert_eq!(aspect(1.0, 4.0), 4.0, "4 counts");
+        assert_eq!(aspect(2.0, 8.0), 4.0);
+        assert_eq!(aspect(1.0, 4.1), 1.0, "above 4");
+        assert_eq!(aspect(1.0, 8.0), 1.0);
+        assert_eq!(aspect(0.0, 2.0), 1.0, "a zero horizontal scale is no ratio");
+        assert_eq!(aspect(1.0, 0.0), 1.0);
+        assert_eq!(aspect(1.0, f64::NAN), 1.0);
+        assert_eq!(default_scale_aspect(Some(&[1.0])), 1.0, "not a pair");
     }
 
     use super::*;

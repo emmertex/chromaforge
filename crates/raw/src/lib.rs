@@ -577,6 +577,21 @@ fn square_pixels() -> f32 {
     1.0
 }
 
+/// Smallest pixel height-over-width ratio that counts as a tall pixel ([`tall_pixel_ratio`]), inclusive.
+pub(crate) const TALL_PIXEL_MIN: f64 = 1.5;
+/// Largest ratio that counts as a tall pixel, inclusive.
+pub(crate) const TALL_PIXEL_MAX: f64 = 4.0;
+
+/// The one definition of a "tall pixel": a pixel height over width from [`TALL_PIXEL_MIN`] to [`TALL_PIXEL_MAX`], both
+/// ends included (a frame squashed 3:1 or 2:1, as the D1X and D1H write). `Some(ratio)` unchanged inside the range, `None`
+/// outside it (square or wide pixels, a ratio too large to be a camera's, NaN): the rest is rounding or a stray tag.
+/// The NEF reader ([`vendor::nef`]) takes its ratio from resolution tags and a measured frame shape, both estimates of
+/// a whole number, so it rounds the result; the DNG reader takes `DefaultScale`, which states the ratio exactly, and
+/// keeps it as is.
+pub(crate) fn tall_pixel_ratio(ratio: f64) -> Option<f64> {
+    (TALL_PIXEL_MIN..=TALL_PIXEL_MAX).contains(&ratio).then_some(ratio)
+}
+
 /// Rows of a picture `height` rows tall once its pixels (taller than wide by `aspect`) are made square.
 pub fn stretched_height(height: usize, aspect: f32) -> usize {
     if (aspect - 1.0).abs() < 0.01 { height } else { ((height as f32 * aspect).round() as usize).max(1) }
@@ -1426,6 +1441,21 @@ mod tests {
         assert!(!tall.can_bin(2));
         assert_eq!(stretched_height(1324, 2.0), 2648);
         assert_eq!(stretched_height(1324, 1.0), 1324);
+    }
+
+    /// The tall-pixel rule at both of its edges: 1.5 and 4 are in, anything beyond them (by a hair or a lot) is out.
+    #[test]
+    fn tall_pixel_ratio_is_inclusive_at_both_ends() {
+        assert_eq!(tall_pixel_ratio(1.5), Some(1.5));
+        assert_eq!(tall_pixel_ratio(1.5 - 1e-9), None);
+        assert_eq!(tall_pixel_ratio(1.5 + 1e-9), Some(1.5 + 1e-9));
+        assert_eq!(tall_pixel_ratio(4.0), Some(4.0));
+        assert_eq!(tall_pixel_ratio(4.0 + 1e-9), None);
+        assert_eq!(tall_pixel_ratio(4.0 - 1e-9), Some(4.0 - 1e-9));
+        for r in [1.0, 1.2, 0.5, 0.0, -2.0, 8.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(tall_pixel_ratio(r), None, "{r}");
+        }
+        assert_eq!(tall_pixel_ratio(2.0), Some(2.0));
     }
 
     /// A maker-note crop (`PEF` AOC / `ORF` ImageProcessing) with an origin of `u64::MAX` used to

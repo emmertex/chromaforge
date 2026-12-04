@@ -317,10 +317,12 @@ fn measured_body(model: &str, w: usize, h: usize, bits: u32) -> Option<&'static 
 /// Pixel height over width from the raw IFD's resolution tags: the D1X and D1H write 600 x 300 per inch for a
 /// 4028 x 1324 frame, rows twice as tall as the columns are wide. When the tags give no such ratio (a D1X on
 /// firmware Ver.1.01 writes 600 x 600), a `frame` over twice as wide as it is tall, which no square-pixel body has,
-/// falls back to its shape over the embedded preview's (within 0.1 of a whole number). Only ratios from 1.5 to 4
-/// count (a frame squashed 3:1 or 2:1), the rest is rounding or a stray tag.
+/// falls back to its shape over the embedded preview's (within 0.1 of a whole number). Only a tall pixel
+/// ([`crate::tall_pixel_ratio`], 1.5 to 4 inclusive, the rule the DNG reader shares) counts; the ratio is then
+/// rounded to a whole number, because both sources are estimates of the whole-number ratio the camera used (so a
+/// resolution ratio of exactly 1.5 gives 2, where `DefaultScale` in a DNG keeps its stated 1.5).
 pub(crate) fn pixel_aspect_of(raw: &Ifd, bytes: &[u8], frame: Rect) -> f32 {
-    let tall = |r: f64| (1.5..=4.0).contains(&r).then(|| r.round());
+    let tall = |r: f64| crate::tall_pixel_ratio(r).map(f64::round);
     let tagged = match (raw.f64(t::X_RESOLUTION), raw.f64(t::Y_RESOLUTION)) {
         (Some(x), Some(y)) if x > 0.0 && y > 0.0 => tall(x / y),
         _ => None,
@@ -1075,6 +1077,27 @@ pub(crate) mod tests {
         assert_eq!(aspect((64, 32), (600, 600), Some((32, 32))), 1.0);
         let full = decode(&d1x((96, 32), (600, 600), Some((48, 32))), Mode::Full).unwrap();
         assert_eq!(full.info().developed_size(), (96, 64));
+    }
+
+    /// The NEF reader's tall-pixel edges (the shared [`crate::tall_pixel_ratio`] rule, then rounded): resolution tags
+    /// of 3:2 and 4:1 count, a hair beyond either does not; preview shapes round within 0.1 of a whole number only.
+    #[test]
+    fn nef_tall_pixel_edges_come_from_the_shared_rule() {
+        let aspect = |res, preview| decode(&d1x((96, 32), res, preview), Mode::Header).unwrap().pixel_aspect;
+        assert_eq!(aspect((449, 300), None), 1.0, "1.497 is below 1.5");
+        assert_eq!(aspect((450, 300), None), 2.0, "1.5 counts, and rounds to the whole number 2");
+        assert_eq!(aspect((451, 300), None), 2.0);
+        assert_eq!(aspect((1199, 300), None), 4.0, "3.997 rounds to 4");
+        assert_eq!(aspect((1200, 300), None), 4.0, "4 counts");
+        assert_eq!(aspect((1201, 300), None), 1.0, "4.003 is above 4");
+        assert_eq!(aspect((300, 600), None), 1.0, "a wide pixel is left alone");
+        // the preview route: the frame is 96 x 32, so the ratio is 3 * preview height / preview width
+        assert_eq!(aspect((600, 600), Some((1000, 683))), 2.0, "2.049: within 0.1 of 2");
+        assert_eq!(aspect((600, 600), Some((1000, 717))), 1.0, "2.151: not within 0.1 of a whole number");
+        assert_eq!(aspect((600, 600), Some((1000, 650))), 2.0, "1.95: within 0.1 of 2");
+        assert_eq!(aspect((600, 600), Some((1000, 617))), 1.0, "1.851: not within 0.1");
+        assert_eq!(aspect((600, 600), Some((1000, 1000))), 3.0, "a 3:1 frame over a square preview is 3");
+        assert_eq!(aspect((600, 600), Some((1000, 500))), 1.0, "1.5 is a tall pixel and 1.5 is not within 0.1 of 2");
     }
 
     /// A Nikon PreviewIFD offset that overflows the note's base counts as no preview.
