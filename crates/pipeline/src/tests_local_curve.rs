@@ -208,6 +208,8 @@ fn cached_mask_planes_render_what_a_fresh_render_does() {
 #[test]
 fn a_global_drag_keeps_the_mask_planes_of_a_photo_with_an_ai_mask() {
     use lcc_develop::LocalAdjustments;
+    // (the tests that install or remove a model empty the process-wide analysis cache: not while this one renders)
+    let _caches = crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let src = std::sync::Arc::new(Rgb32f::from_fn(W, H, |x, y| {
         let v = 0.05 + 0.6 * x as f32 / W as f32;
         [v, v * 0.9, v * (0.5 + y as f32 / H as f32)]
