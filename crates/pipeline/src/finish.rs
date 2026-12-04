@@ -53,6 +53,11 @@ pub fn sharpen_v4(s: &DevelopSettings) -> bool {
 /// Entries per tone-curve table ([`curve_luts`], [`local_curve_luts`]; the GPU kernel reads tables of this size).
 pub const CURVE_LUT_N: usize = 1024;
 
+// The tables the GPU kernel reads are all this size; a parametric table (`curve::PARAM_LUT`) goes to the
+// kernel as it is when no point curve is composed over it, and the RGB Contrast tables are sized to match.
+const _: () = assert!(crate::curve::PARAM_LUT == CURVE_LUT_N, "the parametric curve's table must be CURVE_LUT_N long");
+const _: () = assert!(crate::tone::RGB_CONTRAST_N == CURVE_LUT_N, "the RGB Contrast tables are CURVE_LUT_N long");
+
 /// A point curve as a table over `0..1`.
 fn point_lut(p: &[Point]) -> Lut1 {
     MonotoneCurve::new(&p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>()).to_lut(CURVE_LUT_N)
