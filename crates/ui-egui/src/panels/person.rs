@@ -13,6 +13,7 @@ use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos
 use serde_json::{Value, json};
 
 use crate::LccApp;
+use crate::json_ext::JsonExt;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -250,10 +251,10 @@ pub(crate) fn run_prototype_training(app: &mut LccApp, ctx: &egui::Context, para
             app.caches.unnamed = None;
             app.caches.face_hints = None;
             app.caches.faces_next_pump = 0.0;
-            if let (Some(trained), Some(people)) = (r["trainedFaces"].as_u64(), r["peopleUpdated"].as_u64())
-                && r["state"].as_str() == Some("complete")
+            if let (Some(trained), Some(people)) = (r.field("trainedFaces").as_u64(), r.field("peopleUpdated").as_u64())
+                && r.field("state").as_str() == Some("complete")
             {
-                app.caches.faces_maintenance_notified = r["taskId"].as_u64();
+                app.caches.faces_maintenance_notified = r.field("taskId").as_u64();
                 app.toast(
                     ctx,
                     crate::i18n::tr_format!(
@@ -262,8 +263,8 @@ pub(crate) fn run_prototype_training(app: &mut LccApp, ctx: &egui::Context, para
                         people = people
                     ),
                 );
-            } else if r["state"].as_str() == Some("scanning") {
-                let total = r["total"].as_u64().unwrap_or(0);
+            } else if r.field("state").as_str() == Some("scanning") {
+                let total = r.field("total").as_u64().unwrap_or(0);
                 app.toast(ctx, crate::i18n::tr_format!("Training prototypes ({photos} photos to embed)…", photos = total));
             }
         }
