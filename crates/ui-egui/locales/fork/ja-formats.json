@@ -217,6 +217,7 @@
   "Syncing: {what}.": "同期中：{what}。",
   "Tagged {n} photos from the tracklog": "トラックログから {n} 枚の写真にタグ付けしました",
   "Target: {name}": "ターゲット: {name}",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "カタログは整合性テストに失敗しました。開いたときに読み取れなかったレコード：{n} 件。バックアップから復元してください。",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "カタログは整合性テストに合格しましたが、{n} 件の項目に不整合があります。そのまま残されています。",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "アクティブな写真のチェックした設定を、選択中の他の {n} 枚にコピーします",
   "The collection is at {url}": "コレクションの場所: {url}",

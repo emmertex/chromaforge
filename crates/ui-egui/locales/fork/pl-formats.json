@@ -223,6 +223,7 @@
   "Tagged {n} photos from the tracklog": "Oznaczono zdjęcia na podstawie śladu GPS: {n}",
   "Target: {name}": "Cel: {name}",
   "The XMP sidecars of {n} photos couldn't be written (is their folder offline?). {app} keeps trying.": "Nie udało się zapisać plików pomocniczych XMP niektórych zdjęć (czy ich folder jest niedostępny?). Liczba zdjęć: {n}. {app} ponawia próby.",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "Katalog nie przeszedł testu integralności. Rekordy, których nie udało się odczytać przy otwarciu: {n}. Przywróć go z kopii zapasowej.",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "Katalog przeszedł test integralności, ale {n} elementów w nim jest niespójnych. Zostają bez zmian.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Zaznaczone ustawienia aktywnego zdjęcia zostaną skopiowane do innych zaznaczonych zdjęć (liczba: {n})",
   "The collection is at {url}": "Kolekcja jest pod adresem {url}",

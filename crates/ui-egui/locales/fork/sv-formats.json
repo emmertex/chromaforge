@@ -238,6 +238,7 @@
   "Tagged {n} photos from the tracklog": "Taggade {n} foton från spårloggen",
   "Target: {name}": "Mål: {name}",
   "The area is larger than {name} takes at full resolution: it will be softer than the rest of the photo ({}%).": "Området är större än {name} tar emot i full upplösning: det blir mjukare än resten av fotot ({} %).",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "Katalogen klarade inte integritetstestet. Poster som inte kunde läsas när den öppnades: {n}. Återställ den från en säkerhetskopia.",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "Katalogen klarade integritetstestet, men {n} poster i den är inkonsekventa. De lämnas som de är.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "De markerade inställningarna för det aktiva fotot kopieras till övriga valda foton: {n}",
   "The collection is at {url}": "Samlingen finns på {url}",

@@ -217,6 +217,7 @@
   "Syncing: {what}.": "正在同步：{what}。",
   "Tagged {n} photos from the tracklog": "已根据轨迹日志标记 {n} 张照片",
   "Target: {name}": "目标：{name}",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "目录未通过完整性测试。打开时无法读取的记录：{n} 条。请从备份中恢复。",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "目录通过了完整性测试，但其中有 {n} 项不一致。它们保持原样。",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "当前照片勾选的设置将复制到其他 {n} 张选中的照片",
   "The collection is at {url}": "收藏集位于 {url}",

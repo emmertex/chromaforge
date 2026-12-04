@@ -210,6 +210,7 @@
   "Syncing: {what}.": "Synchronisation : {what}.",
   "Tagged {n} photos from the tracklog": "{n} photos marquées depuis le tracé",
   "Target: {name}": "Cible : {name}",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "Le catalogue a échoué au test d’intégrité. Enregistrements qui n’ont pas pu être lus à l’ouverture : {n}. Restaurez-le à partir d’une sauvegarde.",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "Le catalogue a réussi le test d’intégrité, mais {n} éléments y sont incohérents. Ils sont laissés tels quels.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Les paramètres cochés de la photo active sont copiés vers {n} autre(s) photo(s) sélectionnée(s)",
   "The collection is at {url}": "La collection se trouve à {url}",

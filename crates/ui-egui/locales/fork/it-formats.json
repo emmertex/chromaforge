@@ -224,6 +224,7 @@
   "Tagged {n} photos from the tracklog": "{n} foto taggate dal tracklog",
   "Target: {name}": "Destinazione: {name}",
   "The XMP sidecars of {n} photos couldn't be written (is their folder offline?). {app} keeps trying.": "Impossibile scrivere i file XMP collaterali di alcune foto (la loro cartella è offline?): {n}. {app} continua a riprovare.",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "Il catalogo non ha superato la verifica di integrità. Record che non è stato possibile leggere all’apertura: {n}. Ripristinalo da un backup.",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "Il catalogo ha superato il test di integrità, ma {n} elementi al suo interno sono incoerenti. Restano come sono.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Le impostazioni selezionate della foto attiva vengono copiate su altre {n} foto selezionate",
   "The collection is at {url}": "La raccolta si trova in {url}",

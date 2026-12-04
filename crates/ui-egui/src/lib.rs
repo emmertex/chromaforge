@@ -1890,10 +1890,7 @@ impl LccApp {
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Catalog"))),
                 // from File ▸ Libraries or Library Settings
                 "catalog.backup" => r.as_ref().ok().map(|v| format!("{} {}", i18n::tr("Catalog backed up to"), v["backup"].as_str().unwrap_or(""))),
-                "catalog.checkIntegrity" if r.as_ref().is_ok_and(|v| v["ok"] == true) => {
-                    Some(integrity_passed_message(r.as_ref().unwrap_or(&Value::Null)))
-                }
-                "catalog.checkIntegrity" => Some(i18n::tr("The catalog failed the integrity test: back it up and optimize it").to_string()),
+                "catalog.checkIntegrity" => Some(integrity_result_message(r.as_ref().unwrap_or(&Value::Null))),
                 "catalog.optimize" => Some(i18n::tr("Catalog optimized").to_string()),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
                 // a build asked for while another runs waits for its turn (the menu stays open
@@ -4595,6 +4592,23 @@ mod gpu_warm_up_tests {
     }
 }
 
+/// What the integrity test says, passed or not. A catalog with records that could not be read is told so, with the
+/// advice that fits (a backup, not Optimise, which refuses while such a record is in the store); any other failure keeps
+/// the older advice.
+pub(crate) fn integrity_result_message(done: &Value) -> String {
+    let unreadable = done["unreadableRecords"].as_u64().unwrap_or(0);
+    if done["ok"] == true {
+        integrity_passed_message(done)
+    } else if unreadable > 0 {
+        i18n::tr_format!(
+            "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.",
+            n = unreadable
+        )
+    } else {
+        i18n::tr("The catalog failed the integrity test: back it up and optimize it").to_string()
+    }
+}
+
 /// What a passed integrity test says. When opening found things a repair would change (never changed on their own),
 /// they are said, not hidden; an id counter that was behind is not one of them (it is lifted as the library opens).
 pub(crate) fn integrity_passed_message(done: &Value) -> String {
@@ -4609,6 +4623,24 @@ pub(crate) fn integrity_passed_message(done: &Value) -> String {
 #[cfg(test)]
 mod tests_integrity_message {
     use serde_json::json;
+
+    /// A failed test says what failed: records that could not be read get their own message with the count (and no
+    /// advice to optimize, which refuses for them); an answer without the count (an older engine), or any other
+    /// failure, keeps the older advice; a pass is not a failure whatever else the answer holds.
+    #[test]
+    fn a_failed_integrity_test_names_unreadable_records_and_other_failures_keep_their_advice() {
+        let other = super::integrity_result_message(&json!({"ok": false, "storeOk": false}));
+        assert_eq!(super::integrity_result_message(&json!({"ok": false, "unreadableRecords": 0})), other);
+        assert_eq!(super::integrity_result_message(&json!({"ok": false})), other, "an older engine gives no count");
+        let said = super::integrity_result_message(&json!({"ok": false, "unreadableRecords": 12}));
+        assert_ne!(said, other);
+        assert!(said.contains("12"), "{said}");
+        let also = super::integrity_result_message(&json!({"ok": false, "unreadableRecords": 1, "storeOk": false}));
+        assert!(also.contains('1') && also != other, "unreadable records are said first, whatever else failed: {also}");
+        let passed = super::integrity_passed_message(&json!({"ok": true}));
+        assert_eq!(super::integrity_result_message(&json!({"ok": true, "unreadableRecords": 0})), passed);
+        assert_ne!(passed, other);
+    }
 
     /// A passed integrity test says so; when opening found things a repair would change it says that too, but an id
     /// counter that was behind is not one of them, and an answer with no list (an older engine) says only that it passed.
