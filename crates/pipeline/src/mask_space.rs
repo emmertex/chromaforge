@@ -289,7 +289,8 @@ fn map_rect(r: [f64; 4], f: &dyn Fn(Point) -> Point) -> [f64; 4] {
 /// is damaged (it is kept as it is).
 fn moved(s: &SegMask, fwd: &dyn Fn(Point) -> Point, back: &dyn Fn(Point) -> Point, outside: Option<&SegGrid>) -> Option<SegMask> {
     let old = SegGrid::new(s)?;
-    let side = usize::try_from(s.side).ok().filter(|v| (1..=4096).contains(v))?;
+    // (`SegGrid::new` above already refused a side past the stored selection's own cap)
+    let side = usize::try_from(s.side).ok().filter(|v| *v >= 1)?;
     let rect = s.rect.map(|r| map_rect(r, fwd)).filter(|b| b[2] > b[0] && b[3] > b[1]);
     let b = rect.unwrap_or([0.0, 0.0, 1.0, 1.0]);
     let logits: Vec<f32> = (0..side * side)
