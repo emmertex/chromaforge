@@ -339,6 +339,29 @@ pub(crate) mod tests {
         assert!(crate::decode(&edited(|_| {})).is_ok());
     }
 
+    /// The packing is measured for widths that are a multiple of 4 (four pixels are a whole 21 bytes); every other
+    /// width, the even ones included (2, 6, 10, 14: a row would end mid-byte), is refused rather than guessed, and
+    /// the multiples of 4 decode.
+    #[test]
+    fn only_multiples_of_four_are_read() {
+        for w in 0..=40usize {
+            assert_eq!(super::row_stride(w), (w > 0 && w % 4 == 0).then(|| w / 4 * 21), "width {w}");
+        }
+        let h = 3usize;
+        for w in [1usize, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 18] {
+            // a strip long enough for the rows rounded up to whole bytes, so only the width can be at fault
+            let rows = (w * 42).div_ceil(8);
+            let bytes = nefx_with(raw_ifd(w as u32, h as u32, vec![0x55; rows * h]), w, h);
+            for r in [crate::decode(&bytes).map(|_| ()), crate::probe_info(&bytes).map(|_| ())] {
+                assert!(matches!(r, Err(crate::RawError::Unsupported(_))), "width {w}: {r:?}");
+            }
+        }
+        for w in [4usize, 8, 12, 16, 20] {
+            let bytes = nefx(w, h, &samples(w, h));
+            assert!(crate::decode(&bytes).is_ok() && crate::probe_info(&bytes).is_ok(), "width {w}");
+        }
+    }
+
     /// Whatever the damage, decoding gives an error or a picture of the declared size, never a panic.
     fn survives(bytes: &[u8]) {
         if let Ok(img) = crate::decode(bytes)
