@@ -272,10 +272,7 @@ pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<Raw
 fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, format: RawFormat) -> Result<RawImage> {
     let ifd0 = &tiff.ifds[0];
     let raw = main;
-    let mut info = pixels.image()?;
-    if std::ptr::eq(pixels, raw) {
-        extend_understated_strip(bytes, &mut info, raw);
-    }
+    let info = if std::ptr::eq(pixels, raw) { raw_image_info(bytes, raw)? } else { pixels.image()? };
     let (w, h, cpp) = (info.width as usize, info.height as usize, info.samples_per_pixel as usize);
     // one sample (CFA or monochrome), RGB or four colours; two are neither and can't be developed (issue #1511)
     if !matches!(cpp, 1 | 3 | 4) {
@@ -292,8 +289,8 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
     // DNG 1.7 interleaved storage: the raster is a permutation of the mosaic, so undo it before
     // anything reads a sample as a pixel.
     if mode == Mode::Full {
-        let factor = |tag| pixels.u16(tag).map(usize::from).unwrap_or(1);
-        deinterleave(&mut data, w, h, cpp, factor(t::ROW_INTERLEAVE_FACTOR), factor(t::COLUMN_INTERLEAVE_FACTOR))?;
+        let (rows, cols) = interleave_factors(pixels);
+        deinterleave(&mut data, w, h, cpp, rows, cols)?;
     }
 
     // linearization table (integer data only)
@@ -470,6 +467,22 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
     };
     img.validate_for(mode)?;
     Ok(img)
+}
+
+/// The layout of the main raw IFD's image as the decoder reads it: the IFD's own description with the understated-strip
+/// repair ([`extend_understated_strip`]) applied. Everything that reads the main raw samples (the decode and the DNG digest
+/// check, which hashes them) starts here, so both read one strip the same way.
+pub(crate) fn raw_image_info(bytes: &[u8], raw: &Ifd) -> Result<lcc_tiff::image::ImageInfo> {
+    let mut info = raw.image()?;
+    extend_understated_strip(bytes, &mut info, raw);
+    Ok(info)
+}
+
+/// The DNG 1.7 `RowInterleaveFactor` and `ColumnInterleaveFactor` of an IFD (1 when absent): the one place the tags are read
+/// ([`deinterleave`] consumes them, and the DNG digest check treats a file that has any as not comparable).
+pub(crate) fn interleave_factors(ifd: &Ifd) -> (usize, usize) {
+    let factor = |tag| ifd.u16(tag).map(usize::from).unwrap_or(1);
+    (factor(t::ROW_INTERLEAVE_FACTOR), factor(t::COLUMN_INTERLEAVE_FACTOR))
 }
 
 /// Trust the file over `StripByteCounts` for an uncompressed single-strip integer image whose byte count is exactly
