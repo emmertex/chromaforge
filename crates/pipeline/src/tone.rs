@@ -909,6 +909,23 @@ mod tests {
             let y = i as f32 / 100.0;
             assert!((t.apply(y) - y).abs() < 2e-3, "{y} -> {}", t.apply(y));
         }
+        // 0.90 to 1.0 and a little past it: the shoulder only compresses (slope 1 where it starts at 0.95, an exponential
+        // towards the peak: it takes away at most d^2 / (2 (peak - 0.95)) at d over 0.95), at any HDR peak
+        for peak in [2.0f32, 4.0, 8.0, 32.0] {
+            let t = ToneMap::display_hdr(0.0, 0.0, 0.0, peak);
+            for i in 90..=105 {
+                let y = i as f32 / 100.0;
+                let (o, d) = (t.apply(y), (y - 0.95).max(0.0));
+                assert!(o <= y + 1e-4, "peak {peak}: {y} -> {o} is above its input");
+                assert!(y - o <= d * d / (2.0 * (peak - 0.95)) + 1e-3, "peak {peak}: {y} -> {o} loses more than the shoulder takes");
+            }
+            let w = t.apply(1.0);
+            assert!(w > 0.998 - 0.1 / peak, "peak {peak}: SDR white renders {w}");
+        }
+        // a small peak leaves little room for it: SDR white 1.0 renders as 0.9925 at peak 1.1 (docs/process-versions.md keeps
+        // the shoulder's look; this pins it so a change is a decision)
+        let low = ToneMap::display_hdr(0.0, 0.0, 0.0, 1.1).apply(1.0);
+        assert!((low - 0.9925).abs() < 5e-4, "{low}");
         let mut prev = 0.0;
         for i in 1..2000 {
             let o = t.apply(i as f32 / 100.0);
