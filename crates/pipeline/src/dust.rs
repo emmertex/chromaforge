@@ -203,7 +203,9 @@ impl DustField {
         }
         let long = self.w.max(self.h) as f64;
         // (a spot's radius covers its soft edge: the disc measuring its dip is a little smaller)
-        let r = (radius * long * 0.65).clamp(1.0, 0.03 * long) as f32;
+        // (`max` then `min`, not `clamp`: on a 32-33 px image the ceiling `0.03 * long` is under the 1 px floor and
+        // `f64::clamp` panics when min > max; the ceiling wins there, as the most the image can measure)
+        let r = (radius * long * 0.65).max(1.0).min(0.03 * long) as f32;
         let (cx, cy) = ((x * self.w as f64) as f32, (y * self.h as f64) as f32);
         // near an edge the ring is cut: measure as large as fits
         let fit = cx.min(cy).min(self.w as f32 - 1.0 - cx).min(self.h as f32 - 1.0 - cy) / 2.75;
@@ -415,6 +417,36 @@ mod tests {
         let field = DustField::new(&Rgba8 { width: 600, height: 400, data }).unwrap();
         let textured = (0..20).filter_map(|k| field.probe(0.05 + 0.045 * k as f64, 0.5, 0.01)).filter(|p| !p.testable).count();
         assert!(textured > 0);
+    }
+
+    /// The size gate of `DustField::new` and the probe radius bound at the smallest images: a 32-33 px long edge puts
+    /// the `0.03 * long` ceiling under the 1 px floor (a `clamp(1.0, ..)` panics there).
+    #[test]
+    fn the_size_gate_and_the_probe_bound_hold_at_31_32_33_px() {
+        let sq = |n: usize| Rgba8 { width: n, height: n, data: vec![[90, 100, 120, 255]; n * n] };
+        // 31 on either side is refused; 32 and 33 are analysed
+        assert!(DustField::new(&sq(31)).is_none());
+        assert!(DustField::new(&Rgba8 { width: 31, height: 64, data: vec![[0; 4]; 31 * 64] }).is_none());
+        assert!(DustField::new(&Rgba8 { width: 64, height: 31, data: vec![[0; 4]; 31 * 64] }).is_none());
+        assert!(DustField::new(&Rgba8 { width: 32, height: 31, data: vec![[0; 4]; 32 * 31] }).is_none());
+        for n in [32usize, 33, 34] {
+            let f = DustField::new(&sq(n)).unwrap_or_else(|| panic!("{n} px is analysed"));
+            // every radius, from nothing to far past the image, at the middle and near the edges: no panic
+            for radius in [0.0, 1e-6, 0.01, 0.05, 0.5, 1e9] {
+                for (x, y) in [(0.5, 0.5), (0.0, 0.0), (1.0, 1.0), (0.25, 0.75)] {
+                    let _ = f.probe(x, y, radius);
+                }
+            }
+            // a flat image has no dust
+            assert!(f.detect(100.0).is_empty());
+            // the middle of a flat image measures: smooth, no dip
+            let p = f.probe(0.5, 0.5, 0.05).unwrap_or_else(|| panic!("{n}: the middle measures"));
+            assert!(p.dip.abs() < 1e-3, "{n}: {p:?}");
+        }
+        // the long edge sets the ceiling, so a 32 x 1000 strip (long edge 1000) is a normal image
+        let strip = Rgba8 { width: 32, height: 1000, data: vec![[90, 100, 120, 255]; 32_000] };
+        let f = DustField::new(&strip).unwrap_or_else(|| panic!("a 32 x 1000 strip is analysed"));
+        let _ = f.probe(0.5, 0.5, 0.01);
     }
 
     #[test]
