@@ -250,6 +250,20 @@ fn usable_baseline_sharpness(v: f64) -> Option<f64> {
     (v.is_finite() && v > 0.0 && v <= MAX_BASELINE_SHARPNESS).then_some(v)
 }
 
+/// DNG tags kept as the file states them for a DNG export to write back ([`ColorData::passthrough`]): the noise model, the
+/// demosaic hint and the default user crop of the camera (or phone), and the render hints of the profile. Nothing in this app
+/// reads them; without this a DNG converted to a DNG lost them. An allow-list: the writer writes no other tag from there.
+pub(crate) const PASSTHROUGH_TAGS: [u16; 8] = [
+    t::BEST_QUALITY_SCALE,
+    t::SHADOW_SCALE,
+    t::ANTI_ALIAS_STRENGTH,
+    t::BAYER_GREEN_SPLIT,
+    t::COLORIMETRIC_REFERENCE,
+    t::NOISE_PROFILE,
+    t::DEFAULT_BLACK_RENDER,
+    t::DEFAULT_USER_CROP,
+];
+
 /// Colour tags: DNG puts them in IFD0, but some writers use the raw IFD; prefer the raw IFD.
 /// `order` is the file's byte order (for the binary gain-table-map tags).
 pub(crate) fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
@@ -267,6 +281,12 @@ pub(crate) fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
             + get(t::BASELINE_EXPOSURE_OFFSET).and_then(first_finite).unwrap_or(0.0),
         white_extension_ev: 0.0,
         raw_baseline_exposure: 0.0,
+        passthrough: {
+            let mut kept: Vec<(u16, lcc_tiff::Value)> =
+                PASSTHROUGH_TAGS.iter().filter_map(|&tag| raw.get(tag).or_else(|| ifd0.get(tag)).map(|e| (tag, e.value.clone()))).collect();
+            kept.sort_by_key(|(tag, _)| *tag);
+            kept
+        },
         // DNG 1.7 BaselineSharpness (IFD 0 or the enhanced IFD); implausible values are ignored
         baseline_sharpness: get(t::BASELINE_SHARPNESS).and_then(first_finite).and_then(usable_baseline_sharpness),
         profile: profile_look(ifd0, raw, order),

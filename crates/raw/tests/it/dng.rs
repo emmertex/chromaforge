@@ -686,6 +686,39 @@ fn profile_look_tags_are_read_from_ifd0() {
     }
 }
 
+/// The kept tags (noise profile, green split, default user crop, render hints) are read where a DNG puts them: in IFD 0
+/// (Adobe's layout, the raw in a SubIFD) or in the raw directory, which wins when both have one; the header-only probe sees
+/// the same; and a DNG export writes them back.
+#[test]
+fn the_noise_profile_and_other_kept_tags_are_read_from_ifd0_or_the_raw_directory() {
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let from_ifd0 = profile_dng(order, |ifd0| {
+            ifd0.set(t::NOISE_PROFILE, Value::Double(vec![1e-3, 2e-5]));
+            ifd0.set(t::BAYER_GREEN_SPLIT, Value::Long(vec![7]));
+            ifd0.set(t::DEFAULT_USER_CROP, Value::Rational(vec![(0, 1), (0, 1), (1, 1), (1, 1)]));
+        });
+        let img = decode(&from_ifd0).unwrap();
+        let tags: Vec<u16> = img.color.passthrough.iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, [t::BAYER_GREEN_SPLIT, t::NOISE_PROFILE, t::DEFAULT_USER_CROP], "{order:?}: in tag order");
+        assert_eq!(img.color.passthrough[1].1, Value::Double(vec![1e-3, 2e-5]));
+        assert_eq!(lcc_raw::probe_info(&from_ifd0).unwrap().color.passthrough, img.color.passthrough, "the probe");
+        let again = decode(&write_dng(&img, &DngWriteOptions { order, ..Default::default() }).unwrap()).unwrap();
+        assert_eq!(again.color.passthrough, img.color.passthrough, "{order:?}: written back");
+        // the raw directory's own tag wins over IFD 0's
+        let (w, h) = (8, 6);
+        let mut raw = base_ifd(w, h, 16, 3, false);
+        raw.set(t::COMPRESSION, Value::Short(vec![1]));
+        raw.set_image(ImageData::Strips { rows_per_strip: h as u32, strips: vec![u16_bytes(&pattern(w, h, 3, 16), order)] });
+        raw.set(t::NOISE_PROFILE, Value::Double(vec![5e-3, 6e-5]));
+        let both = dng_with(raw, order, |ifd0| {
+            ifd0.set(t::NOISE_PROFILE, Value::Double(vec![1e-3, 2e-5]));
+        });
+        assert_eq!(decode(&both).unwrap().color.passthrough, [(t::NOISE_PROFILE, Value::Double(vec![5e-3, 6e-5]))], "{order:?}");
+    }
+    // a file with none of them has none
+    assert!(decode(&profile_dng(ByteOrder::Little, |_| {})).unwrap().color.passthrough.is_empty());
+}
+
 /// Lossless JPEG XL codestream of `px` (`w × h × cpp` interleaved), 16-bit unless `eight`.
 fn jxl_encode(px: &[u16], w: usize, h: usize, cpp: usize, eight: bool) -> Vec<u8> {
     use zune_core::bit_depth::BitDepth;

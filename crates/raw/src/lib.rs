@@ -849,6 +849,12 @@ pub struct ColorData {
     /// as As Shot. Not a DNG tag; the render never applies it.
     #[serde(default)]
     pub balanced_as_shot: Option<[f32; 3]>,
+    /// DNG tags this app does not use itself but keeps so a DNG export writes them back (`dng::PASSTHROUGH_TAGS`: the
+    /// camera's `NoiseProfile`, `BayerGreenSplit`, `DefaultUserCrop` and the render hints `BestQualityScale`,
+    /// `DefaultBlackRender`, `ColorimetricReference`, `ShadowScale`, `AntiAliasStrength`), as the file states them, in tag
+    /// order. Empty for every other format.
+    #[serde(default)]
+    pub passthrough: Vec<(u16, lcc_tiff::Value)>,
 }
 
 /// A decoded raw image.

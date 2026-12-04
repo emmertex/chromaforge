@@ -89,6 +89,9 @@ fn lossy_source(raw: &RawImage, long_edge: Option<u32>) -> Result<RawImage> {
         // list 1 and 2 work on the undemosaiced data and list 3 is applied by `develop`
         opcodes: crate::OpcodeLists::default(),
         linearized: true,
+        // the picture is demosaiced, cropped and scaled: the camera's noise model, green split and user crop describe the
+        // mosaic, not this
+        color: crate::ColorData { passthrough: Vec::new(), ..raw.color.clone() },
         // `develop` has stretched the rows already: the stored picture is square-pixelled, and the file says so (no
         // `DefaultScale`), else a reader would stretch it a second time
         pixel_aspect: 1.0,
@@ -477,6 +480,10 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     if let Some(v) = c.baseline_sharpness {
         ifd.set(t::BASELINE_SHARPNESS, rat_vec(&[v]));
     }
+    // the tags this app does not use but keeps (the allow-list is the reader's: nothing else is written from there)
+    for (tag, value) in c.passthrough.iter().filter(|(tag, _)| crate::dng::PASSTHROUGH_TAGS.contains(tag)) {
+        ifd.set(*tag, value.clone());
+    }
     // the source's own profile look travels with its data (conversions, smart previews, merges)
     let p = &c.profile;
     let table_tags = |ifd: &mut IfdBuilder, table: &crate::profile::HsvTable, dims: u16, enc: u16| {
@@ -673,9 +680,15 @@ const BASELINE_BACKWARD: SpecVersion = (1, 3);
 /// The specification this writer targets: `DNGVersion` is never below it (nor below what the file needs).
 const WRITER_VERSION: SpecVersion = (1, 4);
 
+/// The tags the writer can put in the raw IFD that need more than [`BASELINE_BACKWARD`], with the DNG specification that
+/// introduced each (DNG 1.7 specification tag tables): `DefaultUserCrop` is 1.4, `ProfileGainTableMap` 1.6 and
+/// `ProfileGainTableMap2` 1.7. (`NoiseProfile`, `BayerGreenSplit` and `DefaultBlackRender` are 1.3, the baseline.)
+const TAG_REQUIRES: [(u16, SpecVersion); 3] =
+    [(t::DEFAULT_USER_CROP, (1, 4)), (t::PROFILE_GAIN_TABLE_MAP, (1, 6)), (t::PROFILE_GAIN_TABLE_MAP_2, (1, 7))];
+
 /// The `DNGVersion` and `DNGBackwardVersion` of the raw IFD `ifd` (four bytes each, patch levels 0): the backward version is the
 /// oldest DNG specification a reader must implement to read what is in `ifd` and `opcodes`, the highest requirement of
-/// [`BASELINE_BACKWARD`] and each feature found there; `DNGVersion` is that or [`WRITER_VERSION`], whichever is newer. The one
+/// [`BASELINE_BACKWARD`] and each feature found there ([`TAG_REQUIRES`] for tags); `DNGVersion` is that or [`WRITER_VERSION`], whichever is newer. The one
 /// place that knows which feature needs which version; it reads the IFD that is going to be written, so a feature added to
 /// the writer is counted or it is not written without anyone deciding so. Requirements (DNG 1.7 specification, "Compression",
 /// "SampleFormat", "Predictor" and the tag tables): Adobe Deflate, 32-bit or 16-bit float samples, the floating-point
@@ -695,8 +708,9 @@ fn dng_versions(ifd: &IfdBuilder, opcodes: &crate::OpcodeLists) -> ([u8; 4], [u8
     require((1, 4), shorts(t::COMPRESSION).iter().any(|c| [compression::ADOBE_DEFLATE, compression::LOSSY_JPEG].contains(c)));
     require((1, 4), shorts(t::SAMPLE_FORMAT).contains(&3));
     require((1, 4), shorts(t::PREDICTOR).iter().any(|p| [3, 34894, 34895].contains(p)));
-    require((1, 6), ifd.entries.contains_key(&t::PROFILE_GAIN_TABLE_MAP));
-    require((1, 7), ifd.entries.contains_key(&t::PROFILE_GAIN_TABLE_MAP_2));
+    for (tag, version) in TAG_REQUIRES {
+        require(version, ifd.entries.contains_key(&tag));
+    }
     for list in [&opcodes.list1, &opcodes.list2, &opcodes.list3] {
         if let Some(v) = opcodes::required_dng_version(list) {
             require(v, true);
@@ -903,7 +917,7 @@ mod tests {
         assert_eq!(back(true), vec![65504.0, 65504.0, 0.0, 0.0, -65504.0, -3.5, 65504.0, 0.25]);
         // 32-bit floats are not touched here (the reader makes them finite when it reads them)
         let wide = back(false);
-        assert_eq!(wide.get(0), Some(&70000.0));
+        assert_eq!(wide.first(), Some(&70000.0));
         assert_eq!(wide.get(5), Some(&-3.5));
     }
 
@@ -1373,6 +1387,54 @@ mod tests {
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&back), bits(&vals), "{order:?}");
         }
+    }
+
+    /// The tags a DNG source has that this app does not use (the camera's noise model, the demosaic hint, the default user
+    /// crop, the profile's render hints) are written back by a DNG export, as stated, in either byte order, in any storage; a
+    /// lossy DNG, whose picture is demosaiced and scaled, drops them; a tag outside the list is never written from there; and
+    /// the version tags follow (`DefaultUserCrop` is DNG 1.4).
+    #[test]
+    fn the_noise_profile_and_the_other_kept_tags_survive_a_dng_export() {
+        use lcc_tiff::Value;
+        let kept = vec![
+            (t::BAYER_GREEN_SPLIT, Value::Long(vec![5])),
+            (t::ANTI_ALIAS_STRENGTH, Value::Rational(vec![(3, 4)])),
+            (t::SHADOW_SCALE, Value::Rational(vec![(1, 1)])),
+            (t::BEST_QUALITY_SCALE, Value::Rational(vec![(5, 2)])),
+            (t::COLORIMETRIC_REFERENCE, Value::Short(vec![1])),
+            (t::NOISE_PROFILE, Value::Double(vec![1.5e-3, 2.5e-5, 3.5e-3, 4.5e-5])),
+            (t::DEFAULT_BLACK_RENDER, Value::Long(vec![1])),
+            (t::DEFAULT_USER_CROP, Value::Rational(vec![(1, 10), (1, 10), (9, 10), (9, 10)])),
+        ];
+        assert!(kept.windows(2).all(|w| w[0].0 < w[1].0), "fixture: in tag order, as the reader gives them");
+        assert_eq!(
+            kept.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            crate::dng::PASSTHROUGH_TAGS.iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(),
+            "fixture: every listed tag"
+        );
+        let with = |passthrough: Vec<(u16, Value)>| RawImage { color: crate::ColorData { passthrough, ..Default::default() }, ..tiny_raw() };
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            for compression in [DngCompression::Uncompressed, DngCompression::Lj92 { tile: 16 }, DngCompression::Deflate { tile: 16, half: false }] {
+                let dng = write_dng(&with(kept.clone()), &DngWriteOptions { compression, order, ..DngWriteOptions::default() }).expect("writes");
+                assert_eq!(crate::decode(&dng).expect("decodes").color.passthrough, kept, "{order:?}, {compression:?}");
+            }
+        }
+        // none in, none out; a tag outside the list is not written
+        let dng = write_dng(&with(Vec::new()), &DngWriteOptions::default()).expect("writes");
+        assert!(crate::decode(&dng).expect("decodes").color.passthrough.is_empty());
+        let stray = with(vec![(t::ORIENTATION, Value::Short(vec![6])), (40_000, Value::Long(vec![1]))]);
+        let dng = write_dng(&stray, &DngWriteOptions::default()).expect("writes");
+        assert!(crate::decode(&dng).expect("decodes").color.passthrough.is_empty(), "only the listed tags");
+        assert_eq!(crate::decode(&dng).expect("decodes").orientation, lcc_geom::Orientation::Normal, "and the stray tag changed nothing");
+        // the lossy DNG's picture is no mosaic
+        let mosaic = RawImage { cfa: crate::Cfa::bayer("RGGB"), ..with(kept.clone()) };
+        let lossy =
+            DngWriteOptions { compression: DngCompression::LossyJpeg { tile: 16, quality: 90, long_edge: None }, ..DngWriteOptions::default() };
+        assert!(crate::decode(&write_dng(&mosaic, &lossy).expect("writes")).expect("decodes").color.passthrough.is_empty(), "lossy");
+        // the version follows the tags: DefaultUserCrop is 1.4, the other kept tags are within the 1.3 baseline
+        let backward = |tags: Vec<(u16, Value)>| versions(&write_dng(&with(tags), &DngWriteOptions::default()).expect("writes")).1;
+        assert_eq!(backward(vec![(t::DEFAULT_USER_CROP, Value::Rational(vec![(0, 1), (0, 1), (1, 1), (1, 1)]))]), [1, 4, 0, 0]);
+        assert_eq!(backward(vec![(t::NOISE_PROFILE, Value::Double(vec![1e-3, 1e-5]))]), [1, 3, 0, 0]);
     }
 
     /// An 8×8 linear 12-bit raw.
