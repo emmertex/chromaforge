@@ -241,6 +241,11 @@ fn vec3(v: Option<Vec<f64>>) -> Option<[f64; 3]> {
     (v.len() == 3 && v.iter().all(|x| x.is_finite() && *x > 0.0)).then(|| [v[0], v[1], v[2]])
 }
 
+/// The first value of a numeric tag if it is a finite number (a FLOAT / DOUBLE tag can hold NaN or infinity).
+fn first_finite(values: Vec<f64>) -> Option<f64> {
+    values.first().copied().filter(|v| v.is_finite())
+}
+
 /// Largest `BaselineSharpness` taken as stated; above it the tag is a stray value and the pipeline's own default stands.
 const MAX_BASELINE_SHARPNESS: f64 = 16.0;
 
@@ -262,12 +267,12 @@ pub(crate) fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
         analog_balance: vec3(get(t::ANALOG_BALANCE)),
         as_shot_neutral: vec3(get(t::AS_SHOT_NEUTRAL)),
         as_shot_white_xy: get(t::AS_SHOT_WHITE_XY).filter(|v| v.len() == 2 && v[0] > 0.0 && v[1] > 0.0).map(|v| Xy::new(v[0], v[1])),
-        baseline_exposure: get(t::BASELINE_EXPOSURE).and_then(|v| v.first().copied()).filter(|v| v.is_finite()).unwrap_or(0.0)
-            + get(t::BASELINE_EXPOSURE_OFFSET).and_then(|v| v.first().copied()).filter(|v| v.is_finite()).unwrap_or(0.0),
+        baseline_exposure: get(t::BASELINE_EXPOSURE).and_then(first_finite).unwrap_or(0.0)
+            + get(t::BASELINE_EXPOSURE_OFFSET).and_then(first_finite).unwrap_or(0.0),
         white_extension_ev: 0.0,
         raw_baseline_exposure: 0.0,
         // DNG 1.7 BaselineSharpness (IFD 0 or the enhanced IFD); implausible values are ignored
-        baseline_sharpness: get(t::BASELINE_SHARPNESS).and_then(|v| v.first().copied()).and_then(usable_baseline_sharpness),
+        baseline_sharpness: get(t::BASELINE_SHARPNESS).and_then(first_finite).and_then(usable_baseline_sharpness),
         profile: profile_look(ifd0, raw, order),
         kelvin_presets: None,
         balanced_as_shot: None,
@@ -1313,5 +1318,67 @@ mod tests {
             assert_eq!(img.orientation, want, "{what}");
             assert_eq!(Some(img.orientation), Some(lcc_meta::extract(&bytes).orientation.unwrap_or(Orientation::Normal)), "{what}: the library's reading");
         }
+    }
+
+    /// `BaselineExposure` and its DNG 1.7 offset add up; an entry that is not a finite number reads as 0 in its place.
+    #[test]
+    fn the_baseline_exposure_is_the_sum_of_the_finite_entries() {
+        use lcc_tiff::Value;
+        let stored: Vec<u16> = (0..48).collect();
+        let exposure = |base: Option<Vec<f64>>, offset: Option<Vec<f64>>| {
+            let mut tags = Vec::new();
+            tags.extend(base.map(|v| (t::BASELINE_EXPOSURE, Value::Double(v))));
+            tags.extend(offset.map(|v| (t::BASELINE_EXPOSURE_OFFSET, Value::Double(v))));
+            decode_as(&cfa_dng(8, 6, &stored, &tags), Mode::Full, RawFormat::Dng).unwrap().color.baseline_exposure
+        };
+        assert_eq!(exposure(None, None), 0.0);
+        assert_eq!(exposure(Some(vec![0.5]), None), 0.5);
+        assert_eq!(exposure(None, Some(vec![0.25])), 0.25);
+        assert_eq!(exposure(Some(vec![0.5]), Some(vec![0.25])), 0.75);
+        assert_eq!(exposure(Some(vec![-1.5]), Some(vec![0.25])), -1.25);
+        assert_eq!(exposure(Some(vec![f64::NAN]), Some(vec![0.25])), 0.25, "NaN reads as 0");
+        assert_eq!(exposure(Some(vec![0.5]), Some(vec![f64::INFINITY])), 0.5, "infinity reads as 0");
+        assert_eq!(exposure(Some(vec![f64::NEG_INFINITY]), None), 0.0);
+        assert_eq!(exposure(Some(vec![0.5, 9.0]), None), 0.5, "only the first value counts");
+        assert_eq!(first_finite(vec![]), None);
+    }
+
+    /// `LinearizationTable` maps each stored sample to its table entry; a sample beyond the table's end reads the last entry
+    /// and an entry above 16 bits clamps to 65535 (pinned as deliberate, as the DNG reference reader does for a short table).
+    #[test]
+    fn the_linearization_table_clamps_a_short_table_and_a_wide_entry() {
+        use lcc_tiff::Value;
+        let stored: Vec<u16> = (0..48).map(|i| (i % 8) as u16).collect();
+        let decode = |table: Value| {
+            let img = decode_as(&cfa_dng(8, 6, &stored, &[(t::LINEARIZATION_TABLE, table)]), Mode::Full, RawFormat::Dng).unwrap();
+            (samples(&img.data), img.linearized)
+        };
+        // a table of 4 entries: samples 0..=3 are looked up, 4..=7 read the last entry
+        let (out, linearized) = decode(Value::Short(vec![0, 100, 200, 300]));
+        assert!(linearized);
+        let want = |f: fn(u16) -> u16| (0..48).map(|i| f((i % 8) as u16)).collect::<Vec<u16>>();
+        assert_eq!(out, want(|s| [0, 100, 200, 300][s.min(3) as usize]));
+        // a LONG-typed table with an entry above 16 bits: clamped
+        let (out, _) = decode(Value::Long(vec![0, 70_000, 65_536, 65_535, 1, 2, 3, 4]));
+        assert_eq!(out, want(|s| [0, 65_535, 65_535, 65_535, 1, 2, 3, 4][s as usize]));
+        // a one-entry table maps everything to it; an empty one is no table
+        assert_eq!(decode(Value::Short(vec![7])).0, vec![7; 48]);
+    }
+
+    /// A CFA with a fourth colour (an RGBE or CMYG sensor) is refused as such, not read as three-colour with a wrong plane.
+    #[test]
+    fn a_four_colour_cfa_is_refused_by_name() {
+        use lcc_tiff::Value;
+        let stored: Vec<u16> = (0..48).collect();
+        let tags = [(t::CFA_PLANE_COLOR, Value::Byte(vec![0, 1, 2, 3])), (t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 2, 3]))];
+        for mode in [Mode::Full, Mode::Header] {
+            let Err(RawError::Unsupported(why)) = decode_as(&cfa_dng(8, 6, &stored, &tags), mode, RawFormat::Dng) else {
+                panic!("a four-colour CFA must be refused as unsupported ({mode:?})")
+            };
+            assert!(why.contains("three colours"), "{why}");
+        }
+        // the same pattern over only three of the planes is fine
+        let three = [(t::CFA_PLANE_COLOR, Value::Byte(vec![0, 1, 2, 3])), (t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]))];
+        assert!(decode_as(&cfa_dng(8, 6, &stored, &three), Mode::Full, RawFormat::Dng).is_ok());
     }
 }
