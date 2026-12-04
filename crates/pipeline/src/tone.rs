@@ -1265,4 +1265,60 @@ mod tests {
             assert!(with(31, [ok[31][0], bad]).is_none(), "last y {bad}");
         }
     }
+
+    #[test]
+    fn a_camera_tone_reads_from_json_with_or_without_chroma_and_refuses_a_bad_one() {
+        let k = knots();
+        let tone = CameraTone::new(k).unwrap();
+        // a smart preview written before the chroma curve existed has no `chroma`: the neutral one
+        let old = serde_json::from_value::<CameraTone>(serde_json::json!({"knots": k})).unwrap();
+        assert_eq!(old.chroma(), &[1.0; CHROMA_N]);
+        assert_eq!(old, tone);
+        // a chroma curve survives a round trip
+        let shaped = tone.with_chroma([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 3.5, 4.0]).unwrap();
+        let back = serde_json::from_str::<CameraTone>(&serde_json::to_string(&shaped).unwrap()).unwrap();
+        assert_eq!(back, shaped);
+        assert_eq!(back.chroma()[7], 4.0);
+        // out of 0..=4, the wrong length, null, and a bad curve are all errors, never a clamped curve
+        let chroma = |c: serde_json::Value| serde_json::from_value::<CameraTone>(serde_json::json!({"knots": k, "chroma": c}));
+        assert!(chroma(serde_json::json!([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 4.1])).is_err(), "a chroma over 4");
+        assert!(chroma(serde_json::json!([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -0.1])).is_err(), "a negative chroma");
+        assert!(chroma(serde_json::json!([1.0, 1.0, 1.0])).is_err(), "a short chroma curve");
+        assert!(chroma(serde_json::json!([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, null])).is_err(), "a null (what NaN is written as)");
+        assert!(chroma(serde_json::json!([4.0, 0.0, 4.0, 0.0, 4.0, 0.0, 4.0, 0.0])).is_ok(), "both ends of the range");
+        let mut bad = k;
+        bad[31][1] = 1.0;
+        assert!(
+            serde_json::from_value::<CameraTone>(serde_json::json!({"knots": bad, "chroma": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]})).is_err(),
+            "a knot at white"
+        );
+    }
+
+    #[test]
+    fn with_chroma_takes_zero_to_four_inclusive_and_nothing_else() {
+        let tone = CameraTone::new(knots()).unwrap();
+        let above_four = f32::from_bits(4.0f32.to_bits() + 1);
+        let scaled = |v: f32| {
+            let mut c = [1.0f32; CHROMA_N];
+            c[3] = v;
+            tone.with_chroma(c)
+        };
+        assert!(scaled(0.0).is_some() && scaled(-0.0).is_some(), "0 is allowed (no colour)");
+        assert!(scaled(4.0).is_some(), "4 is allowed");
+        assert!(scaled(above_four).is_none(), "a float past 4 is not");
+        assert!(scaled(-f32::MIN_POSITIVE).is_none(), "below 0 is not");
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30] {
+            assert!(scaled(bad).is_none(), "{bad}");
+        }
+        // an accepted curve is kept as given, and the knots do not change
+        let c = scaled(2.5).unwrap();
+        assert_eq!(c.chroma()[3], 2.5);
+        assert_eq!(c.knots(), tone.knots());
+        // the first and last of the eight are checked too, not just the middle
+        for at in [0usize, CHROMA_N - 1] {
+            let mut c = [1.0f32; CHROMA_N];
+            c[at] = 4.5;
+            assert!(tone.with_chroma(c).is_none(), "entry {at}");
+        }
+    }
 }
