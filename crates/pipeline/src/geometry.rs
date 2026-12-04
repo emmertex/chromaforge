@@ -320,7 +320,8 @@ impl Frame {
     /// Output pixels per unit of the oriented image's long edge.
     pub fn px_per_long(&self, out_w: usize) -> f64 {
         let r = self.crop.rect_px(self.ow, self.oh);
-        out_w as f64 / r.width() * self.ow.max(self.oh)
+        // (a crop of no width counts as one source pixel, as in `aspect`: dividing by 0 made every radius infinite)
+        out_w as f64 / r.width().max(1.0) * self.ow.max(self.oh)
     }
 
     /// Affine from output pixel coordinates to oriented-image pixel coordinates.
@@ -768,6 +769,23 @@ mod tests {
             let (w, h) = f.fit(1000, 1000);
             assert!((1..=1000).contains(&w) && (1..=1000).contains(&h), "{rect:?}: {w}×{h}");
         }
+    }
+
+    /// A crop of no width (from an agent or a sidecar) gives a finite scale: `px_per_long` divided by the crop's width,
+    /// 0, and every radius a render sizes from it was infinite. Ordinary crops are as before.
+    #[test]
+    fn a_crop_of_no_width_has_a_finite_scale() {
+        let mut s = DevelopSettings::default();
+        let plain = Frame::new(400, 200, &s, true);
+        assert!((plain.px_per_long(400) - 400.0).abs() < 1e-9);
+        for rect in [Rect::new(0.5, 0.0, 0.5, 1.0), Rect::new(0.0, 0.0, 1e-9, 1.0), Rect::new(0.25, 0.0, 0.75, 1.0)] {
+            s.crop.geometry.rect = rect;
+            let f = Frame::new(400, 200, &s, true);
+            let k = f.px_per_long(100);
+            assert!(k.is_finite() && k > 0.0, "{rect:?}: {k}");
+        }
+        // the half-width crop: 100 output px over 200 source px of a 400 px long edge
+        assert!((Frame::new(400, 200, &s, true).px_per_long(100) - 200.0).abs() < 1e-9);
     }
 
     #[test]
