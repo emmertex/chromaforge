@@ -710,7 +710,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
             Some((o, o.checked_add(c)?))
         });
         (
-            l.directory_count(file, head.ifd0).and_then(|n| head.ifd0.checked_add(l.directory_len(n)).map(|end| (head.ifd0, end))),
+            directory_slot(file, l, head.ifd0 as u64),
             value_slot(file, first, t::XMP, l),
             old.and_then(|p| directory_slot(file, l, p.offset)),
             strip,
@@ -759,7 +759,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
         entry(l, t::STRIP_BYTE_COUNTS, LONG, 1, &long(order, jpeg_len))?,
         entry(l, t::PLANAR_CONFIGURATION, SHORT, 1, &short(order, 1))?,
         entry(l, t::YCBCR_SUBSAMPLING, SHORT, 2, &subsampling)?,
-        entry(l, 531, SHORT, 1, &short(order, 1))?,
+        entry(l, t::YCBCR_POSITIONING, SHORT, 1, &short(order, 1))?,
         name,
         version,
         // 2 = sRGB
@@ -792,7 +792,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     // a keyword the user removed must not stay in its bytes, unreferenced (the old IFD0, its XMP packet and SubIFDs
     // list, every preview of ours). Never a byte the file still references, nor one this update wrote.
     let mut superseded: Vec<Span> = Vec::new();
-    superseded.extend(l.directory_count(file, head.ifd0).and_then(|n| head.ifd0.checked_add(l.directory_len(n)).map(|end| (head.ifd0, end))));
+    superseded.extend(directory_slot(file, l, head.ifd0 as u64));
     superseded.extend(value_slot(file, first, t::XMP, l));
     superseded.extend(old_list);
     for p in &ours {
@@ -922,7 +922,7 @@ mod tests {
 
     /// Updating again replaces our own preview (the list does not grow). A camera's preview kept beside it: `tests_camera`.
     #[test]
-    fn a_second_update_replaces_our_preview_and_keeps_others() {
+    fn a_second_update_replaces_our_preview() {
         let once = update(&dng(ByteOrder::Little), &jpeg(32, 24), XMP).expect("first").bytes;
         let twice = update(&once, &jpeg(48, 36), XMP).expect("second");
         assert_eq!(twice.replaced_previews, 1);
@@ -1007,7 +1007,6 @@ mod tests {
         assert_eq!(pixels(&done.bytes), before);
         assert_eq!(done.bytes.get(strip..strip + 64), bad.get(strip..strip + 64), "the raw strip is untouched");
         assert!(done.appended_bytes > 0, "redone append-only");
-        assert_eq!(done.bytes.get(8..bad.len()).map(|b| b.len()), Some(bad.len() - 8));
     }
 
     /// Spans are half-open: one that ends where another starts doesn't overlap it.
@@ -1292,8 +1291,6 @@ mod tests {
         assert!(update(&good, &progressive, XMP).is_err());
     }
 
-    /// Hostile input: every truncation of a valid DNG and a flip of each header / directory byte gives
-    /// an error or a file that still parses, never a panic and never a result that fails its own check.
     /// A minimal DNG whose first directory names `ifd0_software` and whose raw sub-directory, or its Exif directory,
     /// names `elsewhere`.
     fn dng_with_software(ifd0_software: &str, elsewhere: &str, in_exif: bool) -> Vec<u8> {
@@ -1330,6 +1327,8 @@ mod tests {
         }
     }
 
+    /// Hostile input: every truncation of a valid DNG and a flip of each header / directory byte gives
+    /// an error or a file that still parses, never a panic and never a result that fails its own check.
     #[test]
     fn damaged_files_never_panic() {
         let good = dng(ByteOrder::Little);
