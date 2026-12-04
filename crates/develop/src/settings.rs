@@ -1639,8 +1639,8 @@ pub struct Optics {
     pub distortion: f64,
     pub vignetting: f64,
     pub vignetting_midpoint: f64,
-    /// Manual lateral chromatic aberration (red/cyan, blue/yellow fringes), −100..100, added to the
-    /// automatic estimate when `remove_ca` is on.
+    /// Manual lateral chromatic aberration (red/cyan, blue/yellow fringes), −100..100: applied whether or not
+    /// `remove_ca` is on (an independent slider, as in Lightroom), and added to the automatic estimate when it is.
     pub ca_red: f64,
     pub ca_blue: f64,
     /// A lens profile the user picked from the lens database for this photo (an adapted or manual lens, one its
