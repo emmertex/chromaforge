@@ -422,4 +422,71 @@ mod tests {
             assert!((o.luma().iter().sum::<f32>() - 1.0).abs() < 1e-4);
         }
     }
+
+    // ---- DeepImage ----
+
+    fn deep_u16(w: usize, h: usize, samples: Vec<u16>) -> DeepImage {
+        DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples: DeepSamples::U16(samples) }
+    }
+
+    /// 6 × 4, each sample its own pixel's coordinates: `x * 100 + y` in every channel.
+    fn coords() -> DeepImage {
+        let samples = (0..4).flat_map(|y| (0..6).flat_map(move |x| [x * 100 + y; 3])).collect::<Vec<u16>>();
+        deep_u16(6, 4, samples)
+    }
+
+    fn pixels(d: &DeepImage) -> Vec<u16> {
+        match &d.samples {
+            DeepSamples::U16(v) => v.iter().step_by(3).copied().collect(),
+            DeepSamples::F32(v) => v.iter().step_by(3).map(|f| *f as u16).collect(),
+        }
+    }
+
+    /// A crop inside the image is those pixels; one reaching past an edge is cut to the image; one
+    /// that starts outside, or asks for nothing, is empty.
+    #[test]
+    fn crop_takes_the_window_and_clamps_it_to_the_image() {
+        let c = coords().crop(2, 1, 3, 2);
+        assert_eq!((c.width, c.height), (3, 2));
+        assert_eq!(pixels(&c), vec![201, 301, 401, 202, 302, 402]);
+        // past the right and bottom edges
+        let c = coords().crop(4, 3, 10, 10);
+        assert_eq!((c.width, c.height), (2, 1));
+        assert_eq!(pixels(&c), vec![403, 503]);
+        // the whole image, and nothing
+        assert_eq!(coords().crop(0, 0, 6, 4), coords());
+        for (x, y, w, h) in [(6, 0, 3, 3), (0, 4, 3, 3), (1, 1, 0, 3), (1, 1, 3, 0), (99, 99, 1, 1)] {
+            let c = coords().crop(x, y, w, h);
+            assert_eq!(c.samples, DeepSamples::U16(Vec::new()), "crop {x},{y} {w}x{h}");
+            assert_eq!(c.width * c.height, 0);
+        }
+    }
+
+    /// A hostile crop rectangle (offsets and sizes at the top of `usize`) is clamped, not an
+    /// underflow or an overflow, for 16-bit and float images alike.
+    #[test]
+    fn a_hostile_crop_rectangle_is_clamped_not_a_panic() {
+        let f32_image =
+            DeepImage { width: 6, height: 4, space: OutputSpace::Srgb, samples: DeepSamples::F32((0..6 * 4 * 3).map(|i| i as f32).collect()) };
+        for img in [coords(), f32_image] {
+            for (x, y, w, h) in [
+                (usize::MAX, usize::MAX, usize::MAX, usize::MAX),
+                (usize::MAX, 0, 1, 1),
+                (0, usize::MAX, 1, 1),
+                (0, 0, usize::MAX, usize::MAX),
+                (3, 2, usize::MAX, usize::MAX),
+                (usize::MAX - 1, 1, 2, usize::MAX),
+            ] {
+                let c = img.crop(x, y, w, h);
+                assert!(c.width <= 6 && c.height <= 4, "crop {x},{y} {w}x{h} is {}x{}", c.width, c.height);
+                let n = match &c.samples {
+                    DeepSamples::U16(v) => v.len(),
+                    DeepSamples::F32(v) => v.len(),
+                };
+                assert_eq!(n, c.width * c.height * 3, "samples match the size");
+            }
+        }
+        // a short sample buffer is no worse
+        assert_eq!(deep_u16(6, 4, vec![1; 10]).crop(0, 0, 6, 4).width, 6);
+    }
 }
