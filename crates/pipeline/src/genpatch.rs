@@ -273,4 +273,46 @@ mod tests {
         let p = transformed_to_source(&f, Point::new(0.0, 0.0));
         assert!((p.x - 0.0).abs() < 1e-6 && (p.y - 300.0).abs() < 1e-6, "{p:?}");
     }
+
+    /// A face box becomes a box in output pixels a tenth of its size larger on every side (the margin the fill keeps
+    /// off a face), in any orientation; a box that is not a number excludes nothing.
+    #[test]
+    fn avoided_face_boxes_are_grown_by_a_tenth_on_each_side() {
+        let (w, h) = (400usize, 300usize);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        // the box is 0.2 wide and 0.1 high: margins of 0.02 and 0.01 of the image
+        let out = avoid_boxes(&[[0.2, 0.3, 0.4, 0.4]], &frame, w, h);
+        assert_eq!(out.len(), 1);
+        let want = [0.18 * 400.0, 0.29 * 300.0, 0.42 * 400.0, 0.41 * 300.0];
+        for (g, e) in out[0].iter().zip(want) {
+            assert!((f64::from(*g) - e).abs() < 0.05, "{:?} against {want:?}", out[0]);
+        }
+        // turned a quarter: the box moves with the picture, still a tenth larger on every side (the sides swap)
+        let s = DevelopSettings { orientation: lcc_geom::Orientation::Rotate90, ..Default::default() };
+        let turned = Frame::new(w, h, &s, true);
+        let (tw, th) = (h, w);
+        let o = avoid_boxes(&[[0.2, 0.3, 0.4, 0.4]], &turned, tw, th);
+        let (bw, bh) = (f64::from(o[0][2] - o[0][0]), f64::from(o[0][3] - o[0][1]));
+        assert!((bw / tw as f64 - 0.12).abs() < 1e-3 && (bh / th as f64 - 0.24).abs() < 1e-3, "{o:?}");
+        // a box that is not a number excludes nothing: none given, or one with no area (the min / max skip a NaN)
+        let hostile = avoid_boxes(&[[f64::NAN, 0.0, 1.0, 1.0], [0.0, 0.0, f64::INFINITY, 1.0]], &frame, w, h);
+        assert!(hostile.iter().all(|b| !(b[0] < b[2] && b[1] < b[3])), "{hostile:?}");
+    }
+
+    /// A patch smaller than a block of the coarse grid that finds the output pixels near it still lands, wherever it sits
+    /// between the grid's sample points (the grid is padded by two blocks).
+    #[test]
+    fn a_patch_between_the_coarse_grids_samples_still_lands() {
+        let (w, h) = (400usize, 300usize);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        // pixels 20..23 (x) by 20..23 (y): in the block 16..23, whose sample points sit at 16, 19, 23 (+ 0.5)
+        let (x0, y0, x1, y1) = (20.0, 20.0, 23.0, 23.0);
+        let info = PatchInfo { rect: [x0 / 400.0, y0 / 300.0, x1 / 400.0, y1 / 300.0], source_w: 400, source_h: 300, ..Default::default() };
+        let layer = PatchLayer::new(info, Rgb32f::from_fn(3, 3, |_, _| [0.8, 0.1, 0.1]), Plane::from_fn(3, 3, |_, _| 1.0)).unwrap();
+        let mut img = Rgb32f::from_fn(w, h, |_, _| [0.18; 3]);
+        apply_layer(&mut img, &layer, &frame, 7);
+        let p = img.get(21, 21);
+        assert!(p[0] > 0.5 && p[1] < 0.3, "the patch is drawn: {p:?}");
+        assert_eq!(img.get(40, 40), [0.18; 3], "and nothing far from it");
+    }
 }
