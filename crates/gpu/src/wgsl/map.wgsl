@@ -329,7 +329,7 @@ fn fringe_lab(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
     put_rgb(i, oklab(max(rgb_a(i), vec3<f32>(0.0))));
 }
 
-// `optics::hue_weight`: membership of hue h (deg) in [lo, hi] with 8° shoulders.
+// `optics::hue_weight`: membership of hue h (deg) in [lo, hi] with DEFRINGE_FEATHER° shoulders.
 fn fringe_hue_weight(h: f32, lo: f32, hi: f32) -> f32 {
     let mid = (lo + hi) / 2.0;
     let half = (hi - lo) / 2.0;
@@ -337,7 +337,7 @@ fn fringe_hue_weight(h: f32, lo: f32, hi: f32) -> f32 {
     if (d > 180.0) {
         d = 360.0 - d;
     }
-    return 1.0 - sstep(half, half + 8.0, d);
+    return 1.0 - sstep(half, half + DEFRINGE_FEATHER, d);
 }
 
 // Defringe, last step: desaturate fringe colours at edges (a: OkLab, b / c: lightness min / max
@@ -349,13 +349,13 @@ fn fringe_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgr
     if (i >= pu(0u)) {
         return;
     }
-    let edge = sstep(0.08, 0.25, c[i] - b[i]);
+    let edge = sstep(DEFRINGE_EDGE.x, DEFRINGE_EDGE.y, c[i] - b[i]);
     if (edge <= 0.0) {
         return;
     }
     let lab = rgb_a(i);
     let ch = sqrt(lab.y * lab.y + lab.z * lab.z);
-    let chroma_w = sstep(0.015, 0.05, ch);
+    let chroma_w = sstep(DEFRINGE_CHROMA.x, DEFRINGE_CHROMA.y, ch);
     if (chroma_w <= 0.0) {
         return;
     }

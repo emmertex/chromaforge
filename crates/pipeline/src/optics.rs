@@ -703,6 +703,15 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
 const PURPLE_HUES: (f32, f32) = (240.0, 360.0);
 const GREEN_HUES: (f32, f32) = (90.0, 210.0);
 
+/// Defringe acts where the lightness range around a pixel (OkLab L, max − min over the filter's window) rises through this
+/// smoothstep: from no edge to a full one. The GPU kernel reads these numbers from the prelude
+/// (`lcc_gpu`'s `constants()`), so the two cannot differ.
+pub const DEFRINGE_EDGE: [f32; 2] = [0.08, 0.25];
+/// ... and where the pixel's OkLab chroma rises through this one: a near-grey pixel has no fringe colour to take out.
+pub const DEFRINGE_CHROMA: [f32; 2] = [0.015, 0.05];
+/// The soft shoulder (degrees of OkLab hue) outside a hue range in which its weight falls from 1 to 0.
+pub const DEFRINGE_HUE_FEATHER: f32 = 8.0;
+
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -710,7 +719,7 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 
 /// Membership of hue `h` (deg) in `[lo, hi]` (deg) with soft shoulders.
 fn hue_weight(h: f32, lo: f32, hi: f32) -> f32 {
-    let feather = 8.0;
+    let feather = DEFRINGE_HUE_FEATHER;
     let mid = (lo + hi) / 2.0;
     let half = (hi - lo) / 2.0;
     let mut d = (h - mid).abs() % 360.0;
@@ -778,13 +787,13 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
     for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
-            let edge = smoothstep(0.08, 0.25, hi.data[i] - lo.data[i]);
+            let edge = smoothstep(DEFRINGE_EDGE[0], DEFRINGE_EDGE[1], hi.data[i] - lo.data[i]);
             if edge <= 0.0 {
                 continue;
             }
             let [ll, a, b] = lab[i];
             let c = a.hypot(b);
-            let chroma_w = smoothstep(0.015, 0.05, c);
+            let chroma_w = smoothstep(DEFRINGE_CHROMA[0], DEFRINGE_CHROMA[1], c);
             if chroma_w <= 0.0 {
                 continue;
             }
@@ -1198,6 +1207,91 @@ mod tests {
         let s1 = embedded_stage(&r.stages[0].unwrap(), m(p), 0, 200.0, 300.0);
         assert!(s1.dist(m(s0)) < 1e-6, "{s1:?} vs {:?}", m(s0));
         assert_eq!(reorient_lens(&lens, Orientation::Normal, 300.0, 200.0), lens);
+    }
+
+    /// A bright | dark edge in OkLab lightness (`l_hi` left of x = 20, `l_lo` right of it) with one fringe pixel on it
+    /// of OkLab chroma `chroma` and hue `hue` degrees, defringed at purple / green amounts of `purple` / `green`
+    /// (strength 1 from 8 on) and 1:1 scale (a 4 px radius at amount 10). The fringe pixel's chroma after, over its
+    /// chroma before.
+    fn fringe_kept(l_hi: f32, l_lo: f32, chroma: f32, hue: f32, purple: f64, green: f64) -> f32 {
+        let grey = |l: f32| oklab_to_2020([l, 0.0, 0.0]);
+        let (a, b) = (chroma * hue.to_radians().cos(), chroma * hue.to_radians().sin());
+        let fringe = oklab_to_2020([(l_hi + l_lo) / 2.0, a, b]);
+        let mut img = Rgb32f::from_fn(40, 20, |x, _| if x < 20 { grey(l_hi) } else { grey(l_lo) });
+        for y in 0..20 {
+            img.set(20, y, fringe);
+        }
+        let chroma_of = |p: [f32; 3]| {
+            let l = oklab_from_2020(p);
+            l[1].hypot(l[2])
+        };
+        let before = chroma_of(fringe);
+        let mut s = DevelopSettings::default();
+        (s.optics.defringe_purple_amount, s.optics.defringe_green_amount) = (purple, green);
+        defringe(&mut img, &s, 1.0);
+        chroma_of(img.get(20, 10)) / before
+    }
+
+    /// Defringe takes the colour out of a purple fringe at a high-contrast edge, and only there: the same pixel on a
+    /// flat area is left alone (the test the cleanup of 48a277e97 deleted, with its numbers as ranges).
+    #[test]
+    fn defringe_removes_purple_at_edges_only() {
+        let at_edge = fringe_kept(0.9, 0.2, 0.08, 300.0, 10.0, 0.0);
+        assert!(at_edge < 0.3, "a purple fringe on a bright | dark edge keeps {at_edge} of its chroma");
+        let flat = fringe_kept(0.5, 0.5, 0.08, 300.0, 10.0, 0.0);
+        assert!((flat - 1.0).abs() < 1e-3, "the same purple on a flat area keeps {flat}");
+        // nothing at all when no amount is set
+        assert!((fringe_kept(0.9, 0.2, 0.08, 300.0, 0.0, 0.0) - 1.0).abs() < 1e-3);
+    }
+
+    /// The edge gate: the lightness range around the pixel (here 2 × 0.08 .. 0.25 of OkLab L) takes the effect from
+    /// nothing at 0.08 to all of it at 0.25, by a smoothstep, so the half-way contrast takes half of the chroma.
+    /// At, below and above each end; a gate moved or widened shows at one of them.
+    #[test]
+    fn defringes_edge_gate_runs_from_008_to_025() {
+        let kept = |contrast: f32| fringe_kept(0.5 + contrast / 2.0, 0.5 - contrast / 2.0, 0.08, 300.0, 10.0, 0.0);
+        assert!((kept(0.05) - 1.0).abs() < 1e-3, "below the gate: {}", kept(0.05));
+        assert!((kept(0.08) - 1.0).abs() < 2e-3, "at its low end: {}", kept(0.08));
+        assert!((kept(0.165) - 0.5).abs() < 0.03, "half-way: {}", kept(0.165));
+        assert!(kept(0.25) < 0.02, "at its high end: {}", kept(0.25));
+        assert!(kept(0.4) < 0.02, "above it: {}", kept(0.4));
+        // and it only grows with the contrast
+        let steps: Vec<f32> = [0.1f32, 0.13, 0.17, 0.21, 0.24].iter().map(|c| kept(*c)).collect();
+        assert!(steps.windows(2).all(|w| w[1] < w[0]), "{steps:?}");
+    }
+
+    /// The chroma gate: a pixel with less than 0.015 of OkLab chroma has no fringe colour to take out and is left alone,
+    /// one with 0.05 or more is taken out whole, half-way between by a smoothstep.
+    #[test]
+    fn defringes_chroma_gate_runs_from_0015_to_005() {
+        let kept = |chroma: f32| fringe_kept(0.9, 0.2, chroma, 300.0, 10.0, 0.0);
+        assert!((kept(0.008) - 1.0).abs() < 1e-3, "below the gate: {}", kept(0.008));
+        assert!((kept(0.015) - 1.0).abs() < 2e-3, "at its low end: {}", kept(0.015));
+        assert!((kept(0.0325) - 0.5).abs() < 0.03, "half-way: {}", kept(0.0325));
+        assert!(kept(0.05) < 0.02, "at its high end: {}", kept(0.05));
+        assert!(kept(0.12) < 0.02, "above it: {}", kept(0.12));
+    }
+
+    /// The hue range has 8° shoulders: the default purple range (sliders 30..70 = OkLab 276°..324°) takes its whole
+    /// effect inside, half of it 4° past its edge, none 8° past it. The green range acts on greens only, each family
+    /// by its own amount.
+    #[test]
+    fn defringes_hue_range_has_eight_degree_shoulders() {
+        let purple = |hue: f32| fringe_kept(0.9, 0.2, 0.08, hue, 10.0, 0.0);
+        assert!(purple(300.0) < 0.02 && purple(324.0) < 0.02 && purple(276.0) < 0.02, "inside the range");
+        assert!((purple(328.0) - 0.5).abs() < 0.03, "4° past the high end: {}", purple(328.0));
+        assert!((purple(272.0) - 0.5).abs() < 0.03, "4° before the low end: {}", purple(272.0));
+        assert!((purple(332.0) - 1.0).abs() < 1e-3, "8° past it: {}", purple(332.0));
+        assert!((purple(340.0) - 1.0).abs() < 1e-3, "16° past it: {}", purple(340.0));
+        assert!((purple(150.0) - 1.0).abs() < 1e-3, "a green is not a purple fringe: {}", purple(150.0));
+        // green (sliders 40..60 = 138°..162°) with only a green amount
+        let green = |hue: f32| fringe_kept(0.9, 0.2, 0.08, hue, 0.0, 10.0);
+        assert!(green(150.0) < 0.02, "a green fringe: {}", green(150.0));
+        assert!((green(166.0) - 0.5).abs() < 0.03, "4° past the green range: {}", green(166.0));
+        assert!((green(300.0) - 1.0).abs() < 1e-3, "a purple is not a green fringe: {}", green(300.0));
+        // the amount scales the effect: strength is amount / 8 up to 1
+        let half = fringe_kept(0.9, 0.2, 0.08, 300.0, 4.0, 0.0);
+        assert!((half - 0.5).abs() < 0.03, "amount 4 takes half of it: {half}");
     }
 
     /// Found by fuzzing catalog snapshots: a defringe amount far past the sliders' 20 (from a

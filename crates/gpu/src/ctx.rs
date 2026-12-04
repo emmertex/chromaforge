@@ -856,6 +856,14 @@ fn constants() -> String {
             RED_DISC[0], RED_DISC[1], PET_DISC[0], PET_DISC[1], RED_GATE[0], RED_GATE[1], CATCH_EDGE[0], CATCH_EDGE[1]
         );
     }
+    // defringe's decision numbers (`optics::defringe`), shared with the kernel's `fringe_apply`
+    {
+        use lcc_pipeline::optics::{DEFRINGE_CHROMA, DEFRINGE_EDGE, DEFRINGE_HUE_FEATHER};
+        s += &format!(
+            "const DEFRINGE_EDGE = vec2<f32>({:?}, {:?});\nconst DEFRINGE_CHROMA = vec2<f32>({:?}, {:?});\nconst DEFRINGE_FEATHER: f32 = {DEFRINGE_HUE_FEATHER:?};\n",
+            DEFRINGE_EDGE[0], DEFRINGE_EDGE[1], DEFRINGE_CHROMA[0], DEFRINGE_CHROMA[1]
+        );
+    }
     use lcc_pipeline::masks::{AUTO_LRC_CHROMA, AUTO_LRC_EV, AUTO_TOL_CHROMA, AUTO_TOL_EV};
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
     s += &format!("const NCAND: u32 = {}u;\n", lcc_pipeline::spots::candidates(1.0).len());
@@ -1908,6 +1916,28 @@ mod tests {
         let consts = super::constants();
         let floor = lcc_pipeline::lut::MIN_DOMAIN_SPAN;
         assert!(consts.contains(&format!("const LUT_MIN_SPAN: f32 = {floor:?};")), "{consts}");
+    }
+
+    /// Defringe's decision numbers (the edge and chroma gates, the hue shoulder) are the CPU's constants, injected with
+    /// the others, and the kernel uses them by name: a literal typed back into `fringe_apply` (which agrees by luck until
+    /// the CPU's number moves, with no GPU runner to see it) leaves a name unused or a number in the source and fails here.
+    #[test]
+    fn defringes_decision_numbers_are_injected_and_used_by_name() {
+        use lcc_pipeline::optics::{DEFRINGE_CHROMA, DEFRINGE_EDGE, DEFRINGE_HUE_FEATHER};
+        let consts = super::constants();
+        let src = super::MODULES.iter().find(|m| m.entries.contains(&"fringe_apply")).map(|m| m.src).unwrap_or_default();
+        // (the defringe kernels are the tail of their module, from the hue weight on)
+        let fringe = src.split("fn fringe_hue_weight").nth(1).unwrap_or_default();
+        assert!(!fringe.is_empty(), "the defringe kernels moved");
+        for name in ["DEFRINGE_EDGE", "DEFRINGE_CHROMA", "DEFRINGE_FEATHER"] {
+            assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
+            assert!(fringe.contains(name), "the defringe kernel does not use {name}");
+        }
+        for typed in [DEFRINGE_EDGE[0], DEFRINGE_EDGE[1], DEFRINGE_CHROMA[0], DEFRINGE_CHROMA[1], DEFRINGE_HUE_FEATHER] {
+            assert!(!fringe.contains(&format!("{typed:?}")), "the number {typed:?} is typed into the defringe kernel");
+        }
+        assert!(consts.contains(&format!("const DEFRINGE_FEATHER: f32 = {DEFRINGE_HUE_FEATHER:?};")));
+        assert!(consts.contains(&format!("const DEFRINGE_EDGE = vec2<f32>({:?}, {:?});", DEFRINGE_EDGE[0], DEFRINGE_EDGE[1])));
     }
 
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
