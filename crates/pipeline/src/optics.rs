@@ -103,31 +103,49 @@ impl Warp {
         Point::new(self.w / 2.0, self.h / 2.0)
     }
 
+    // The embedded lens's parts that are in effect. A part acts only when its strength is not 0 AND the lens
+    // carries it; every predicate below and the map itself ask these, so a new lens part is added in one place.
+
+    /// The embedded `WarpRectilinear` distortion, when the profile's distortion strength is not 0.
+    fn lens_warp(&self) -> Option<EmbeddedWarp> {
+        if self.lens_dist != 0.0 { self.lens.and_then(|l| l.warp) } else { None }
+    }
+
+    /// The embedded `WarpRectilinear2` chain, when the profile's distortion strength is not 0.
+    fn lens_stages(&self) -> Option<EmbeddedLens> {
+        if self.lens_dist != 0.0 { self.lens.filter(|l| l.has_stages()) } else { None }
+    }
+
+    /// The embedded `FixVignetteRadial`, when the profile's vignetting strength is not 0.
+    fn lens_vignette(&self) -> Option<EmbeddedVignette> {
+        if self.lens_vig != 0.0 { self.lens.and_then(|l| l.vignette) } else { None }
+    }
+
     /// Whether pixels move at all.
     pub fn moves_pixels(&self) -> bool {
         self.persp != Homography::IDENTITY
             || self.k1 != 0.0
             || self.ca.iter().any(|c| *c != 0.0)
-            || (self.lens_dist != 0.0 && self.lens.is_some_and(|l| l.warp.is_some() || l.has_stages()))
+            || self.lens_warp().is_some()
+            || self.lens_stages().is_some()
     }
 
     /// Whether the embedded lens warp is a `WarpRectilinear2` chain, whose degree-14 polynomials are ill-conditioned
     /// in `f32` (terms of 1e5 cancelling to 1): a renderer that works in `f32` must sample on the CPU.
     pub fn needs_f64(&self) -> bool {
-        self.lens_dist != 0.0 && self.lens.is_some_and(|l| l.has_stages())
+        self.lens_stages().is_some()
     }
 
     /// Whether the colour planes are sampled at different positions.
     pub fn per_channel(&self) -> bool {
         self.ca[0] != self.ca[1]
             || self.ca[1] != self.ca[2]
-            || (self.lens_dist != 0.0 && self.lens.and_then(|l| l.warp).is_some_and(|w| w.planes[0] != w.planes[1] || w.planes[1] != w.planes[2]))
-            || (self.lens_dist != 0.0
-                && self.lens.is_some_and(|l| l.stages.iter().flatten().any(|s| s.planes[0] != s.planes[1] || s.planes[1] != s.planes[2])))
+            || self.lens_warp().is_some_and(|w| w.planes[0] != w.planes[1] || w.planes[1] != w.planes[2])
+            || self.lens_stages().is_some_and(|l| l.stages.iter().flatten().any(|s| s.planes[0] != s.planes[1] || s.planes[1] != s.planes[2]))
     }
 
     pub fn has_gain(&self) -> bool {
-        self.vig_stops != 0.0 || (self.lens_vig != 0.0 && self.lens.is_some_and(|l| l.vignette.is_some())) || self.field_amount() != 0.0
+        self.vig_stops != 0.0 || self.lens_vignette().is_some() || self.field_amount() != 0.0
     }
 
     /// The flat-field map's amount (0 without one).
@@ -182,15 +200,11 @@ impl Warp {
             let f = r2 * self.k1 + 1.0;
             (qx, qy) = (dx * f + c.x, dy * f + c.y);
         }
-        if self.lens_dist != 0.0
-            && let Some(wp) = self.lens.and_then(|l| l.warp)
-        {
+        if let Some(wp) = self.lens_warp() {
             let (sx, sy) = embedded_warp_real(&wp, qx, qy, ch, self.w, self.h);
             (qx, qy) = (qx + (sx - qx) * self.lens_dist, qy + (sy - qy) * self.lens_dist);
         }
-        if self.lens_dist != 0.0
-            && let Some(l) = self.lens.filter(|l| l.has_stages())
-        {
+        if let Some(l) = self.lens_stages() {
             // each opcode warps the image the one before it made, so the last one maps the output position first
             let (mut sx, mut sy) = (qx, qy);
             for st in l.stages.iter().rev().flatten() {
@@ -251,9 +265,7 @@ impl Warp {
             let r = (src.dist(self.centre()) / hd).min(1.5);
             g *= (self.vig_stops * r.powf(self.vig_power)).exp2();
         }
-        if self.lens_vig != 0.0
-            && let Some(v) = self.lens.and_then(|l| l.vignette)
-        {
+        if let Some(v) = self.lens_vignette() {
             g *= 1.0 + (embedded_vignette_gain(&v, src, self.w, self.h) - 1.0) * self.lens_vig;
         }
         if let Some(f) = self.field.as_deref()
@@ -1130,6 +1142,65 @@ mod tests {
         let mut st = stage(&[(0, 1.0)], c, 0.6, false);
         st.planes[0][0] = 1.01;
         assert!(chain(&[st]).per_channel());
+    }
+
+    /// `moves_pixels`, `needs_f64`, `per_channel` and `has_gain` say what the map really does, for every combination
+    /// of embedded lens parts (warp, `WarpRectilinear2` chain with equal or different planes, vignette) and strengths
+    /// (a part acts only when its strength is not 0 and the lens carries it). They are one rule written once
+    /// (`lens_warp`, `lens_stages`, `lens_vignette`); this ties each predicate to behaviour so a new lens part cannot
+    /// reach the map without them (or the other way round).
+    #[test]
+    fn the_lens_predicates_match_what_the_map_does() {
+        let c = Point::new(0.5, 0.5);
+        let probes = [Point::new(30.0, 20.0), Point::new(260.0, 40.0), Point::new(150.0, 100.0), Point::new(10.0, 190.0)];
+        let warp_of = |different_planes: bool| {
+            let mut planes = [[1.0, -0.05, 0.0, 0.0, 0.0, 0.0]; 3];
+            if different_planes {
+                planes[2][1] = -0.04;
+            }
+            EmbeddedWarp { planes, center: c, radius: 0.6 }
+        };
+        let stage_of = |different_planes: bool| {
+            let mut st = stage(&[(0, 1.0), (1, 0.1)], c, 0.6, false);
+            if different_planes {
+                st.planes[0][0] = 1.01;
+            }
+            st
+        };
+        let vignette = EmbeddedVignette { k: [0.3, 0.0, 0.0, 0.0, 0.0], center: c, radius: 0.6 };
+        let (mut seen, mut cases) = ([0usize; 4], 0usize);
+        for warp in [None, Some(false), Some(true)] {
+            for stages in [None, Some(false), Some(true)] {
+                for with_vignette in [false, true] {
+                    for (dist, vig) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                        let mut lens = EmbeddedLens { warp: warp.map(warp_of), vignette: with_vignette.then_some(vignette), ..Default::default() };
+                        if let Some(d) = stages {
+                            lens.stages[0] = Some(stage_of(d));
+                        }
+                        let mut wp = Warp::identity(300.0, 200.0);
+                        wp.lens = Some(lens);
+                        (wp.lens_dist, wp.lens_vig) = (dist, vig);
+                        cases += 1;
+                        let what = format!("warp {warp:?}, stages {stages:?}, vignette {with_vignette}, strengths {dist}/{vig}");
+                        let moves = probes.iter().any(|&p| wp.corrected_to_source(p, 1).dist(p) > 1e-9);
+                        let differs = probes.iter().any(|&p| wp.corrected_to_source(p, 0).dist(wp.corrected_to_source(p, 2)) > 1e-9);
+                        let gains = probes.iter().any(|&p| (wp.gain(p) - 1.0).abs() > 1e-6);
+                        assert_eq!(wp.moves_pixels(), moves, "moves_pixels: {what}");
+                        assert_eq!(wp.per_channel(), differs, "per_channel: {what}");
+                        assert_eq!(wp.has_gain(), gains, "has_gain: {what}");
+                        assert_eq!(wp.needs_f64(), dist != 0.0 && stages.is_some(), "needs_f64: {what}");
+                        for (n, b) in seen.iter_mut().zip([moves, differs, gains, wp.needs_f64()]) {
+                            *n += usize::from(b);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 0 && n < cases), "every predicate is both true and false somewhere: {seen:?}");
+        // a lens that carries nothing, at full strength, does nothing
+        let mut empty = Warp::identity(300.0, 200.0);
+        (empty.lens, empty.lens_dist, empty.lens_vig) = (Some(EmbeddedLens::default()), 1.0, 1.0);
+        assert!(empty.is_identity() && !empty.needs_f64());
     }
 
     #[test]
