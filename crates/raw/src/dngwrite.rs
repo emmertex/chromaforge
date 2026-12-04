@@ -1287,6 +1287,32 @@ mod tests {
         assert_eq!(blacks(per_sample, 3), vec![1.0, 2.0, 3.0]);
     }
 
+    /// `decode_unlifted` gives the samples as the writer stored them; `decode` raises a colour piled up below the stated white
+    /// to the white (the saturation lift), so for a raw whose samples clip early the two differ and only the first is the raw.
+    #[test]
+    fn decode_unlifted_returns_what_was_stored_and_decode_lifts_the_clipped_colour() {
+        let data: Vec<u16> = (0..64 * 64).map(|i| (528 + ((i % 64) * 60 + (i / 64) * 7) as u16 % 4000).min(3567)).collect();
+        let full = Rect::new(0, 0, 64, 64);
+        let raw = RawImage {
+            width: 64,
+            height: 64,
+            data: RawData::U16(data),
+            cfa: crate::Cfa::bayer("RGGB"),
+            black: BlackLevel::uniform(528.0),
+            white: vec![4095.0],
+            active_area: full,
+            crop: full,
+            ..tiny_raw()
+        };
+        let dng = write_dng(&raw, &DngWriteOptions::default()).expect("writes");
+        assert_eq!(crate::decode_unlifted(&dng).expect("decodes").data, raw.data, "as stored");
+        let lifted = crate::decode(&dng).expect("decodes");
+        assert_ne!(lifted.data, raw.data, "the clipped samples are raised to the white");
+        assert_eq!(lifted.info(), crate::decode_unlifted(&dng).expect("decodes").info(), "nothing else differs");
+        // a file that is not a DNG: the same answer as decode (the vendor decoders never lift)
+        assert!(crate::decode_unlifted(b"not a raw file").is_err());
+    }
+
     /// An 8×8 linear 12-bit raw.
     fn tiny_raw() -> RawImage {
         let (w, h) = (8usize, 8usize);

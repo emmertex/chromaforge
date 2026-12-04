@@ -472,6 +472,14 @@ pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
 }
 
+/// [`decode`] with the samples exactly as stored: a DNG (or CFA TIFF) is not given the saturation lift that [`decode`] applies
+/// ([`RawImage::lift_clipped_samples`], which raises a colour piled up below the stated white to the white). For checking
+/// what a writer stored against the samples it was given (Convert to DNG compares them): `decode` of a file written from a raw
+/// with an early-clipping channel is not that raw, by design.
+pub fn decode_unlifted(bytes: &[u8]) -> Result<RawImage> {
+    decode_with_lift(bytes, Mode::Full, false)
+}
+
 /// [`decode`] at a smaller size, for a picture whose default crop needs a long edge of only `min_long` px: a DNG
 /// that keeps reduced-resolution copies of its LinearRaw image (Lightroom's HDR and panorama merges keep 256 to 2048
 /// px ones) decodes the smallest that covers it. The image has the full one's levels, colour and metadata; its
@@ -517,6 +525,12 @@ pub(crate) enum Mode {
 }
 
 fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {
+    decode_with_lift(bytes, mode, true)
+}
+
+/// [`decode_with`]; `lift` says whether the DNG and CFA TIFF readers apply [`lift_clipped`] (the vendor decoders never do).
+fn decode_with_lift(bytes: &[u8], mode: Mode, lift: bool) -> Result<RawImage> {
+    let lift_clipped = |r: RawImage| if lift { lift_clipped(r) } else { r };
     match probe(bytes).ok_or(RawError::NotRaw)? {
         RawFormat::Dng => dng::decode(bytes, mode).map(lift_clipped),
         RawFormat::Cr2 => vendor::cr2::decode(bytes, mode),

@@ -62,21 +62,31 @@ pub(crate) fn write_dng_to(
         drop(bytes);
         let dng = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
             .map_err(|e| e.to_string())?;
-        let back = lcc_raw::decode(&dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
-        let same = match (&back.data, &raw.data) {
-            (lcc_raw::RawData::U16(a), lcc_raw::RawData::U16(b)) => a == b,
-            (lcc_raw::RawData::F32(a), lcc_raw::RawData::F32(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
-            _ => false,
-        };
-        if (back.width, back.height, back.cpp) != (raw.width, raw.height, raw.cpp) || !same {
-            return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
-        }
+        check_written(&raw, &dng, path)?;
         dng
     };
     crate::bounded_read::on(Side::Dest);
     let out = lcc_catalog::safe_file::write_new_unique_progress(names, &dng, &JobWrites)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
     Ok(out.to_string_lossy().to_string())
+}
+
+/// Check that `dng`, written from `raw`, decodes to the same raw data: size, samples per pixel and every sample (floats by
+/// their bits). The DNG is read back with [`lcc_raw::decode_unlifted`], the samples as stored: [`lcc_raw::decode`] raises a
+/// colour that piles up below the white level to the white (the saturation lift), so for a raw with a channel that clips
+/// early (a Nikon whose white comes from the data) it is not the samples that were written, and comparing that with the raw
+/// refused a conversion that was right.
+fn check_written(raw: &lcc_raw::RawImage, dng: &[u8], path: &str) -> std::result::Result<(), String> {
+    let back = lcc_raw::decode_unlifted(dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
+    let same = match (&back.data, &raw.data) {
+        (lcc_raw::RawData::U16(a), lcc_raw::RawData::U16(b)) => a == b,
+        (lcc_raw::RawData::F32(a), lcc_raw::RawData::F32(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+        _ => false,
+    };
+    if (back.width, back.height, back.cpp) != (raw.width, raw.height, raw.cpp) || !same {
+        return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
+    }
+    Ok(())
 }
 
 /// The DNG's write as the thread's I/O job sees it: bytes written and read back on the
@@ -1222,5 +1232,58 @@ mod tests {
         assert!(got.as_ref().is_err_and(|e| e.contains("not a regular file")), "{got:?}");
         assert!(!dir.join("a.dng").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 64 x 64 RGGB mosaic (12-bit, black 528) whose samples stop at `clip`: a sensor that saturates before its stated white.
+    fn clipping_mosaic(clip: u16) -> lcc_raw::RawImage {
+        let data = (0..64 * 64).map(|i| (528 + ((i % 64) * 60 + (i / 64) * 7) as u16 % 4000).min(clip)).collect();
+        lcc_raw::RawImage {
+            format: lcc_raw::RawFormat::Nef,
+            width: 64,
+            height: 64,
+            cpp: 1,
+            data: lcc_raw::RawData::U16(data),
+            cfa: lcc_raw::Cfa::bayer("RGGB"),
+            bits: 12,
+            black: lcc_raw::BlackLevel::uniform(528.0),
+            white: vec![4095.0],
+            active_area: lcc_raw::Rect::new(0, 0, 64, 64),
+            crop: lcc_raw::Rect::new(0, 0, 64, 64),
+            orientation: lcc_raw::Orientation::Normal,
+            color: Default::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: Default::default(),
+            metadata: Default::default(),
+            lens_metadata: Default::default(),
+        }
+    }
+
+    /// `decode` of a DNG lifts a colour piled up below the stated white to the white, so the DNG written from a raw whose
+    /// channels clip early does not decode to that raw: the conversion's own check must not call that a different raw. It
+    /// compares the samples as stored, and still refuses data that is different, a wrong size or the wrong kind of sample.
+    #[test]
+    fn a_raw_with_an_early_clipping_channel_converts_and_a_different_one_does_not() {
+        let raw = clipping_mosaic(3567);
+        let dng = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions::default()).expect("writes");
+        // fixture: the lift is what makes `decode` differ, so the old comparison refused this conversion
+        let lifted = lcc_raw::decode(&dng).expect("decodes");
+        assert_ne!(lifted.data, raw.data, "fixture: decode lifts the clipped samples to the white");
+        assert!(check_written(&raw, &dng, "a.nef").is_ok(), "{:?}", check_written(&raw, &dng, "a.nef"));
+        // data that is different is still refused: one sample changed after the write, a sample type, a size
+        let mut other = raw.clone();
+        if let lcc_raw::RawData::U16(d) = &mut other.data {
+            d[100] = d[100].wrapping_add(1);
+        }
+        assert!(check_written(&other, &dng, "a.nef").is_err_and(|e| e.contains("doesn't hold the same raw data")));
+        let floats = lcc_raw::RawImage { data: lcc_raw::RawData::F32(vec![0.5; 64 * 64]), ..raw.clone() };
+        assert!(check_written(&floats, &dng, "a.nef").is_err());
+        let taller = lcc_raw::RawImage { height: 32, data: lcc_raw::RawData::U16(vec![600; 64 * 32]), ..raw.clone() };
+        assert!(check_written(&taller, &dng, "a.nef").is_err());
+        // a raw that does not clip early passes as before, and a file that is no DNG says so
+        let plain = clipping_mosaic(u16::MAX);
+        assert!(check_written(&plain, &lcc_raw::write_dng(&plain, &lcc_raw::DngWriteOptions::default()).expect("writes"), "b.nef").is_ok());
+        assert!(check_written(&raw, b"not a dng", "a.nef").is_err_and(|e| e.contains("doesn't decode")));
     }
 }
