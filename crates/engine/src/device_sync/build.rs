@@ -179,6 +179,19 @@ impl Builder {
         true
     }
 
+    /// Moves the queued task that makes `target` to the front of the queue. `false` when no queued
+    /// task makes it (it is being made now, or isn't queued).
+    pub(crate) fn promote(&self, target: &Path) -> bool {
+        let mut q = lock(&self.queue);
+        let Some(i) = q.tasks.iter().position(|t| t.targets().any(|p| p == target)) else { return false };
+        if i > 0
+            && let Some(t) = q.tasks.remove(i)
+        {
+            q.tasks.push_front(t);
+        }
+        true
+    }
+
     /// Nothing queued or being made.
     pub(crate) fn idle(&self) -> bool {
         lock(&self.queue).pending.is_empty()
@@ -486,7 +499,11 @@ pub(crate) fn urgent(s: &mut Session, lib: &mut Lib, id: PhotoId, depth: Depth) 
     });
     let Some(target) = target else { return Err(()) };
     match b.state(&target) {
-        State::Pending => return Ok(()),
+        // (planned ahead and still waiting its turn: the device is waiting for it now)
+        State::Pending => {
+            b.promote(&target);
+            return Ok(());
+        }
         State::Failed => return Err(()),
         State::Done | State::Unknown => {}
     }
@@ -609,6 +626,31 @@ mod tests {
         assert!(crate::smart::is_current(&thumb, false));
         b.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A device asking for a file planned ahead but still waiting its turn moves it to the front
+    /// (the phone waits for it now; the plan's order could take an hour to reach it).
+    #[test]
+    fn asking_for_a_planned_file_moves_it_to_the_front() {
+        let b = Builder::new(1);
+        let path = |n: u64| PathBuf::from(format!("/nowhere/Thumbnails/ab/ab{n}.lcsp"));
+        {
+            // (queued straight in, so no worker takes them meanwhile)
+            let mut q = lock(&b.queue);
+            for n in 1..=4 {
+                q.pending.insert(path(n));
+                q.tasks.push_back(Task { thumb: Some(path(n)), ..demo(n, 10, 10) });
+            }
+        }
+        assert_eq!(b.state(&path(3)), State::Pending);
+        assert!(b.promote(&path(3)));
+        let order: Vec<u64> = lock(&b.queue).tasks.iter().map(|t| t.id.0).collect();
+        assert_eq!(order, [3, 1, 2, 4]);
+        assert!(b.promote(&path(3)), "already first");
+        assert!(!b.promote(&path(9)), "not queued");
+        assert_eq!(lock(&b.queue).tasks.len(), 4);
+        lock(&b.queue).tasks.clear();
+        b.close();
     }
 
     /// A photo whose source can't be read fails, and is neither planned nor built on request again
