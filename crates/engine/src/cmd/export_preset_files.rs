@@ -14,6 +14,7 @@ use super::metadata_files::{FreeNames, ext_of, stem_of};
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::export::{ExportOptions, ExportPreset, LIMIT_KB_RANGE, OutputSpace, PPI_RANGE, START_NUMBER_RANGE, builtin_presets, subfolder_problem};
 use crate::preset_import::{Lua, delocalize, parse_lua, read_zip};
+use crate::presets::FolderWalk;
 use crate::{Result, Session};
 
 /// File extension of exported export presets (JSON).
@@ -959,13 +960,43 @@ fn dry_run(p: &Value, cmd: &str) -> Result<bool> {
     }
 }
 
+/// The `failed` rows `[folder, reason]` for what the walks of the named folders left out: a walk cut
+/// at `limits`, and folders that could not be listed (files that are not presets are not a failure and are not listed).
+fn walk_rows(folders: &[FolderWalk], limits: crate::walk::Limits) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for f in folders {
+        if f.truncated {
+            rows.push(json!([
+                f.folder,
+                format!(
+                    "the folder walk stopped at its limit ({} levels deep or {} entries): export presets further down were not read",
+                    limits.max_depth, limits.max_entries
+                )
+            ]));
+        }
+        if f.unreadable > 0 {
+            rows.push(json!([
+                f.folder,
+                format!("{} folders inside could not be listed (no permission, or gone offline): their export presets were not read", f.unreadable)
+            ]));
+        }
+    }
+    rows
+}
+
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
+    import_with(s, p, crate::walk::Limits::default())
+}
+
+fn import_with(s: &mut Session, p: &Value, limits: crate::walk::Limits) -> Result<Value> {
     const C: &str = "export.importPresets";
     let paths = strict_strings(p, "paths", C, "file or folder paths")?.filter(|v| !v.is_empty()).ok_or_else(|| bad(C, "missing `paths`"))?;
     let dry = dry_run(p, C)?;
     let mut found = Vec::new();
     let mut failed = Vec::new();
-    for f in crate::presets::expand_preset_paths(&paths) {
+    let expanded = crate::presets::expand_preset_paths_reporting(&paths, &mut std::collections::HashSet::new(), limits);
+    failed.extend(walk_rows(&expanded.folders, limits));
+    for f in expanded.files {
         let bytes = match super::mask_effect_files::read_capped(&f) {
             Ok(b) => b,
             Err(e) => {
@@ -1033,7 +1064,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Export Presets",
             [],
             None,
-            "{paths: [file or folder], dryRun?: true|false (default false; any other value is refused, nothing read or written)}: .lcexport, Lightroom Classic export presets (.lrtemplate) and .zip bundles of these: format, quality, file-size limit, colour space, bit depth, sizing, sharpening, metadata, file naming, destination folder and subfolder; a name in use by a different preset (or a built-in) becomes `name (2)`, an identical preset is skipped; preset.import (Import Profiles & Presets…) routes these files here too → {imported: [{name, file, unmapped: [settings not carried over], params?, skipped?}], failed: [[file, reason]]}",
+            "{paths: [file or folder], dryRun?: true|false (default false; any other value is refused, nothing read or written)}: .lcexport, Lightroom Classic export presets (.lrtemplate) and .zip bundles of these: format, quality, file-size limit, colour space, bit depth, sizing, sharpening, metadata, file naming, destination folder and subfolder; a name in use by a different preset (or a built-in) becomes `name (2)`, an identical preset is skipped; preset.import (Import Profiles & Presets…) routes these files here too → {imported: [{name, file, unmapped: [settings not carried over], params?, skipped?}], failed: [[file, reason]]} (a folder whose walk was cut at its limit, had folders that could not be listed or held files that are not presets gets a failed row for each, naming the folder)",
             always,
             import
         ),

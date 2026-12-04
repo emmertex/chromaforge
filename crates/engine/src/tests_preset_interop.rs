@@ -1157,3 +1157,97 @@ fn a_wrong_typed_names_is_refused_and_writes_no_file() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn expand(folder: &std::path::Path, limits: crate::walk::Limits) -> crate::presets::Expanded {
+    crate::presets::expand_preset_paths_reporting(&[folder.to_string_lossy().to_string()], &mut std::collections::HashSet::new(), limits)
+}
+
+/// The walk limits are reported at the boundary: a folder of `n` entries read with a limit of `n - 1` is cut, with `n`
+/// and `n + 1` it is not; the same for the depth.
+#[test]
+fn an_expansion_reports_a_walk_cut_at_the_entry_and_depth_limits() {
+    use crate::walk::Limits;
+    let dir = temp_dir("export-preset-walk-limits");
+    let entries = dir.join("entries");
+    std::fs::create_dir_all(&entries).unwrap();
+    let n = 5;
+    for i in 0..n {
+        std::fs::write(entries.join(format!("p{i}.lcexport")), "{}").unwrap();
+    }
+    for (max_entries, truncated, files) in [(n - 1, true, n - 1), (n, false, n), (n + 1, false, n)] {
+        let e = expand(&entries, Limits { max_entries, ..Limits::default() });
+        assert_eq!((e.folders.first().map(|f| f.truncated).unwrap_or(false), e.files.len()), (truncated, files), "max_entries {max_entries}");
+    }
+    // a file at depth 3 (root, a, b): listed when the depth limit is 3 or more, cut at 2
+    let deep = dir.join("deep");
+    std::fs::create_dir_all(deep.join("a").join("b")).unwrap();
+    std::fs::write(deep.join("a").join("b").join("x.lcexport"), "{}").unwrap();
+    for (max_depth, truncated, files) in [(2, true, 0), (3, false, 1), (4, false, 1)] {
+        let e = expand(&deep, Limits { max_depth, ..Limits::default() });
+        assert_eq!((e.folders.first().map(|f| f.truncated).unwrap_or(false), e.files.len()), (truncated, files), "max_depth {max_depth}");
+    }
+    // nothing to report: no entry
+    let e = expand(&deep, Limits::default());
+    assert!(e.folders.is_empty(), "{:?}", e.folders);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import from a folder says what its walk left out: folders it could not list and a walk cut at the depth limit,
+/// each as a failed row naming the folder. Files that are not presets (a photo, a text file) are not a failure: no row.
+#[test]
+fn an_export_preset_import_reports_what_the_folder_walk_left_out() {
+    let dir = temp_dir("export-preset-walk-report");
+    let folder = dir.join("presets");
+    std::fs::create_dir_all(&folder).unwrap();
+    two_export_presets(&folder.join("two.lcexport"));
+    std::fs::write(folder.join("photo.jpg"), "x").unwrap();
+    std::fs::write(folder.join("notes.txt"), "x").unwrap();
+    let name = folder.to_string_lossy().to_string();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [name]})).unwrap();
+    assert_eq!(s.export_presets.len(), 2, "{r}");
+    assert_eq!(r["failed"], json!([]), "files that are not presets in a folder are not reported as failed: {r}");
+    // a walk cut at the depth limit (32 levels): the preset below it is not read, and the report says so
+    let mut deep = dir.join("deep");
+    for _ in 0..crate::walk::MAX_DEPTH + 1 {
+        deep = deep.join("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    two_export_presets(&deep.join("below.lcexport"));
+    let root = dir.join("deep").to_string_lossy().to_string();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [root]})).unwrap();
+    assert!(s.export_presets.is_empty(), "{r}");
+    let rows = r["failed"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{r}");
+    assert_eq!(rows[0][0], json!(root));
+    let why = rows[0][1].as_str().unwrap();
+    assert!(why.contains("stopped at its limit") && why.contains("32 levels") && why.contains("not read"), "{why}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder inside the import's folder that can't be listed is counted in the report, not silently left out.
+#[cfg(unix)]
+#[test]
+fn an_export_preset_import_reports_a_folder_it_could_not_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("export-preset-walk-unreadable");
+    let folder = dir.join("presets");
+    let locked = folder.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    two_export_presets(&folder.join("two.lcexport"));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        lcc_testkit::skip!(System, "permissions are not enforced here (running as root?)");
+        return;
+    }
+    let name = folder.to_string_lossy().to_string();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [name]}));
+    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    let r = r.unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(2), "{r}");
+    let failed = r["failed"].to_string();
+    assert!(failed.contains("1 folders inside could not be listed") && failed.contains("presets"), "{failed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
