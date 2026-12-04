@@ -1148,6 +1148,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         return;
     };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    // a photo that is only a thumbnail here (device sync) asks for its smart preview now that it is open
+    // (a map lookup; nothing after the first frame it is open)
+    app.session.sync_open(id);
     brief_info(app, ui.ctx(), id);
     let mut d = (*photo.develop).clone();
     // the full-screen preview shows the photo only: no tool overlays; nor does the Import tab's loupe, which has no
@@ -2191,6 +2194,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let top = if crate::modern::on(app) { crate::modern::chrome_top(app) } else { 12.0 };
         preview_only_pill(ui, canvas, why, top);
     }
+    if let Some(state) = app.session.sync_preview_state(id).filter(|_| !fullscreen) {
+        // (below the preview-only pill when both show)
+        let top = if crate::modern::on(app) { crate::modern::chrome_top(app) } else { 12.0 };
+        thumbnail_pill(ui, canvas, state, top + if photo.preview_only.is_some() { 32.0 } else { 0.0 });
+    }
     crate::widgets::context_menu(&resp, |ui| {
         // Masking: a pin right-clicked opens its mask's menu; elsewhere the selected AI mask can be
         // updated from here too
@@ -2795,6 +2803,30 @@ fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str, top: f32) {
     p.galley(pos2(r.left() + 29.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
     register(ui.ctx(), "notice:previewOnly:loupe", r);
     ui.interact(r, egui::Id::new("preview-only-pill"), Sense::hover()).on_hover_text(crate::widgets::preview_only_explanation(reason));
+}
+
+/// The words of the badge on a photo that is only a thumbnail on this device ([`thumbnail_pill`]).
+pub(crate) fn thumbnail_text(state: lcc_engine::device_sync::PreviewFetch) -> &'static str {
+    use lcc_engine::device_sync::PreviewFetch;
+    match state {
+        PreviewFetch::Thumbnail => crate::i18n::tr("Thumbnail"),
+        PreviewFetch::Fetching => crate::i18n::tr("Fetching preview…"),
+        PreviewFetch::Offline => crate::i18n::tr("Offline: editing thumbnail"),
+    }
+}
+
+/// A small pill at the canvas' top centre while the photo on screen is only a thumbnail on this device (device
+/// sync): says so, and whether its smart preview is on the way. Edits made meanwhile are kept and sync back as
+/// usual, and it goes once the preview is here (registered as `notice:syncThumbnail:loupe`).
+fn thumbnail_pill(ui: &egui::Ui, canvas: Rect, state: lcc_engine::device_sync::PreviewFetch, top: f32) {
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter_at(canvas);
+    let g = p.layout_no_wrap(thumbnail_text(state).to_string(), t.font(12.0), Color32::from_gray(225));
+    let size = vec2(g.size().x + 20.0, 20.0);
+    let r = Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, canvas.top().max(ui.ctx().content_rect().top()) + top), size);
+    p.rect_filled(r, 10.0, Color32::from_black_alpha(150));
+    p.galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    register(ui.ctx(), "notice:syncThumbnail:loupe", r);
 }
 
 /// One line of the info overlay for `photo`; `None` when the field is None or the photo has
@@ -8482,5 +8514,18 @@ mod mask_guide_tests {
             let guide: Vec<Pos2> = linear_guide(&m, start, end, at).concat();
             assert!(guide.iter().filter(|g| m.rect.expand(-2.0).contains(**g)).count() > 2, "{at:?}: the guide crosses the canvas");
         }
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_badge_tests {
+    use lcc_engine::device_sync::PreviewFetch;
+
+    /// Each state of a thumbnail-only photo has its own words, none empty (the editor's badge).
+    #[test]
+    fn each_preview_state_has_its_own_badge_text() {
+        let texts = [PreviewFetch::Thumbnail, PreviewFetch::Fetching, PreviewFetch::Offline].map(super::thumbnail_text);
+        assert!(texts.iter().all(|t| !t.is_empty()));
+        assert_eq!(texts.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{texts:?}");
     }
 }
