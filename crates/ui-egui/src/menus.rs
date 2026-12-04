@@ -1663,7 +1663,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 return Some(Ok(json!({"size": app.ui.thumb_size})));
             }
             let step = if up { crate::state::THUMB_SIZE_STEP } else { -crate::state::THUMB_SIZE_STEP };
-            app.ui.thumb_size = (app.ui.thumb_size + step).clamp(crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
+            app.ui.thumb_size = (app.ui.thumb_size + step).clamp(crate::panels::grid::thumb_min(app), crate::state::THUMB_SIZE_MAX);
             Ok(json!({"size": app.ui.thumb_size}))
         }
         "view.navigate" => {

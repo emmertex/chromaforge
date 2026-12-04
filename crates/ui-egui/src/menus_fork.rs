@@ -263,7 +263,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
         }
         "view.thumbLarger" | "view.thumbSmaller" => {
             let k = if id == "view.thumbLarger" { 1.15 } else { 1.0 / 1.15 };
-            app.ui.thumb_size = (app.ui.thumb_size * k).clamp(90.0, 480.0);
+            app.ui.thumb_size = (app.ui.thumb_size * k).clamp(crate::panels::grid::thumb_min(app), 480.0);
             Ok(json!({"thumbSize": app.ui.thumb_size}))
         }
         "library.first" | "library.last" => {

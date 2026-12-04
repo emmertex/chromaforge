@@ -15,10 +15,14 @@
 //! - it stays put for [`LONG_PRESS`]: the press goes through (press and hold, then drag), except
 //!   on a grid of photos, where it is reported as a long press (it starts a selection) and only a
 //!   following move goes through, as a drag of the selection.
+//! - a second finger lands: a pinch. Nothing the first finger did is a press, a tap, a scroll or
+//!   a long press any more, and its moves and lift are held back until every finger is up; the
+//!   touch events still reach egui, whose multi-touch reads the pinch (the grid's size, Develop's
+//!   zoom).
 //!
 //! Own design.
 
-use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, TouchPhase, Vec2};
+use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, TouchId, TouchPhase, Vec2};
 
 /// How far a finger may move and still be a tap or a hold (points).
 pub const SLOP: f32 = 10.0;
@@ -49,6 +53,8 @@ pub struct Scroller {
     /// Events for the coming frames, one batch a frame (a tap's release, a scroll's end).
     later: Vec<Vec<Event>>,
     time: Option<f64>,
+    /// The fingers on the screen now (touch events seen starting and not yet ended).
+    touches: Vec<TouchId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -65,6 +71,8 @@ enum State {
     Held { origin: Pos2, modifiers: Modifiers },
     /// The press went to the widgets; everything passes until the release.
     Through,
+    /// Two fingers or more: a pinch. The pointer events are held back until the last finger lifts.
+    Pinch,
 }
 
 /// What a frame's input amounted to.
@@ -119,6 +127,28 @@ impl Scroller {
                         }
                     }
                 }
+                Event::Touch { id, phase, .. } => {
+                    match phase {
+                        TouchPhase::Start => {
+                            if !self.touches.contains(&id) {
+                                self.touches.push(id);
+                            }
+                            if self.touches.len() >= 2
+                                && matches!(self.state, State::Pending { .. } | State::Scrolling { .. } | State::Fling { .. } | State::Held { .. })
+                            {
+                                if matches!(self.state, State::Scrolling { .. } | State::Fling { .. }) {
+                                    out.push(wheel(TouchPhase::End, Vec2::ZERO));
+                                }
+                                self.state = State::Pinch;
+                            }
+                        }
+                        TouchPhase::End | TouchPhase::Cancel => {
+                            self.touches.retain(|t| *t != id);
+                        }
+                        TouchPhase::Move => {}
+                    }
+                    out.push(e);
+                }
                 Event::PointerMoved(p) => match self.state.clone() {
                     State::Pending { origin, region, modifiers, .. } => {
                         let d = p - origin;
@@ -148,7 +178,7 @@ impl Scroller {
                             self.state = State::Through;
                         }
                     }
-                    State::Fling { .. } => {}
+                    State::Fling { .. } | State::Pinch => {}
                     State::Idle | State::Through => out.push(e),
                 },
                 Event::PointerButton { button: PointerButton::Primary, pressed: false, pos, modifiers } => match self.state.clone() {
@@ -173,7 +203,7 @@ impl Scroller {
                         }
                     }
                     State::Held { .. } => self.state = State::Idle,
-                    State::Fling { .. } => {}
+                    State::Fling { .. } | State::Pinch => {}
                     State::Idle | State::Through => {
                         out.push(e);
                         self.state = State::Idle;
@@ -182,7 +212,10 @@ impl Scroller {
                 },
                 // the finger lifted: while scrolling or gliding the hover must stay put
                 Event::PointerGone
-                    if matches!(self.state, State::Scrolling { .. } | State::Fling { .. } | State::Pending { .. } | State::Held { .. }) => {}
+                    if matches!(
+                        self.state,
+                        State::Scrolling { .. } | State::Fling { .. } | State::Pending { .. } | State::Held { .. } | State::Pinch
+                    ) => {}
                 // a tap's release waits for the next frame: the finger's lifting goes after it, or
                 // egui loses the pointer between the press and the release and sees no click
                 Event::PointerGone if !self.later.is_empty() => {
@@ -192,6 +225,10 @@ impl Scroller {
                 }
                 other => out.push(other),
             }
+        }
+        // the last finger of a pinch lifted (its release came in this frame's events, held back)
+        if self.state == State::Pinch && self.touches.is_empty() {
+            self.state = State::Idle;
         }
         // the frame's end: velocity, holds and glides
         match self.state.clone() {
@@ -329,6 +366,72 @@ mod tests {
         let release = e.iter().position(|e| matches!(e, Event::PointerButton { pressed: false, .. }));
         let gone = e.iter().position(|e| matches!(e, Event::PointerGone));
         assert!(matches!((release, gone), (Some(r), Some(g)) if r < g), "the release, then the lifting: {e:?}");
+    }
+
+    fn touch(id: u64, phase: TouchPhase, pos: Pos2) -> Event {
+        Event::Touch { device_id: egui::TouchDeviceId(0), id: TouchId(id), phase, pos, force: None }
+    }
+
+    fn pointer_events(events: &[Event]) -> usize {
+        events.iter().filter(|e| matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_) | Event::MouseWheel { .. })).count()
+    }
+
+    #[test]
+    fn a_second_finger_makes_a_pinch_that_neither_scrolls_taps_nor_selects() {
+        let mut s = Scroller::default();
+        let a = Pos2::new(100.0, 300.0);
+        let b = Pos2::new(180.0, 300.0);
+        frame(&mut s, 0.0, vec![touch(1, TouchPhase::Start, a), press(a, true, Modifiers::NONE)], Some(Region::Photos));
+        let (e, _) = frame(&mut s, 0.02, vec![touch(2, TouchPhase::Start, b)], Some(Region::Photos));
+        assert!(e.iter().any(|e| matches!(e, Event::Touch { .. })), "egui still sees the touches (its multi-touch reads the pinch)");
+        // the fingers move well past the slop, one and then both
+        let mut seen = Vec::new();
+        for i in 1..=8 {
+            let d = 12.0 * i as f32;
+            let (e, _) = frame(
+                &mut s,
+                0.02 + f64::from(i) / 60.0,
+                vec![
+                    touch(1, TouchPhase::Move, a - Vec2::new(d, 0.0)),
+                    Event::PointerMoved(a - Vec2::new(d, 0.0)),
+                    touch(2, TouchPhase::Move, b + Vec2::new(d, 0.0)),
+                ],
+                Some(Region::Photos),
+            );
+            seen.extend(e);
+        }
+        assert_eq!(pointer_events(&seen), 0, "no press, scroll or move reaches egui: {seen:?}");
+        // held past a long press: still nothing is selected
+        let (e, o) = frame(&mut s, 3.0, vec![], Some(Region::Photos));
+        assert!(o.long_press.is_none() && pointer_events(&e) == 0 && !o.busy);
+        // the lifts: no tap, no fling
+        let (e, o) = frame(
+            &mut s,
+            3.02,
+            vec![touch(2, TouchPhase::End, b), touch(1, TouchPhase::End, a), press(a, false, Modifiers::NONE), Event::PointerGone],
+            Some(Region::Photos),
+        );
+        assert_eq!(pointer_events(&e), 0, "{e:?}");
+        assert!(!s.scrolling() && !o.busy);
+        // and the next single touch is a fresh gesture again
+        frame(&mut s, 4.0, vec![touch(3, TouchPhase::Start, a), press(a, true, Modifiers::NONE)], Some(Region::Photos));
+        let (_, o) = frame(&mut s, 4.0 + LONG_PRESS + 0.2, vec![], Some(Region::Photos));
+        assert_eq!(o.long_press, Some(a));
+    }
+
+    #[test]
+    fn a_pinch_that_lands_on_a_scrolling_grid_stops_the_scroll() {
+        let mut s = Scroller::default();
+        let a = Pos2::new(100.0, 400.0);
+        frame(&mut s, 0.0, vec![touch(1, TouchPhase::Start, a), press(a, true, Modifiers::NONE)], Some(Region::Photos));
+        for i in 1..=4 {
+            frame(&mut s, f64::from(i) / 60.0, vec![Event::PointerMoved(a - Vec2::new(0.0, 40.0 * i as f32))], Some(Region::Photos));
+        }
+        assert!(s.scrolling());
+        let (e, _) = frame(&mut s, 0.1, vec![touch(2, TouchPhase::Start, Pos2::new(200.0, 300.0))], Some(Region::Photos));
+        assert!(e.iter().any(|e| matches!(e, Event::MouseWheel { phase: TouchPhase::End, .. })), "the scroll ends: {e:?}");
+        let (e, _) = frame(&mut s, 0.12, vec![Event::PointerMoved(a - Vec2::new(0.0, 300.0))], Some(Region::Photos));
+        assert_eq!(wheel_y(&e), 0.0, "and no more of it");
     }
 
     #[test]

@@ -132,12 +132,20 @@ fn the_shot_info_strip_keeps_clear_of_the_modern_dock() {
 /// library. It fades away again once the view stops.
 #[test]
 fn the_grid_fast_scroll_handle_appears_and_jumps_to_either_end() {
+    // the phone's handle and date label (a computer's Modern layout keeps the desktop's: `modern_library`'s tests)
     let mut h = library([360.0, 420.0]);
+    h.app.ui.modern.phone = true;
     assert!(rect(&h, "modern:scrollHandle").is_none(), "hidden before the view moves");
     // (a request at a time, inside the handle's fade, so it is still there to be grabbed)
     h.request("ui.dragWidget", json!({"id": "grid:scroll", "fx": 0.3, "fy": 0.5, "dy": -60.0, "steps": 6}), T);
     let handle = rect(&h, "modern:scrollHandle").expect("a swipe reveals it");
-    assert!(handle.height() >= 43.5, "the thumb is finger-sized ({handle:?})");
+    assert!(handle.height() >= 63.5, "the thumb is finger-sized ({handle:?})");
+    assert!(handle.width() >= 47.5, "and as wide as a thumb ({handle:?})");
+    // a small date pill left of the bar, level with the thumb, in place of the big position pop-up
+    let pill = rect(&h, "modern:scrollDate").expect("the date label by the handle");
+    assert!(pill.right() < handle.right() - 8.0 && pill.height() < 32.0, "a small pill beside the bar ({pill:?} by {handle:?})");
+    assert!(pill.center().y >= handle.top() - 1.0 && pill.center().y <= handle.bottom() + 1.0, "it follows the thumb ({pill:?} by {handle:?})");
+    assert!(rect(&h, "grid:scrollPosition").is_none(), "the old position pop-up is not drawn on the phone layout");
     // and it is drawn: a bright thumb bar on the grid's right edge (the track's 6 points end at
     // the thumb's right)
     let img = h.paint();
@@ -555,4 +563,56 @@ fn holding_shows_the_original_until_the_finger_lifts() {
         assert!(shown_at.is_some(), "{id}: holding shows the original");
         assert_eq!(h.app.ui.before_after, BeforeAfter::Off, "{id}: letting go shows the edit again");
     }
+}
+
+/// Two fingers on the library grid change its thumbnail size on the phone layout, down to the
+/// phone's minimum, without scrolling it, picking a photo or opening one.
+#[test]
+fn pinching_the_grid_changes_the_thumbnail_size_and_selects_nothing() {
+    let mut h = library([390.0, 700.0]);
+    exec(&mut h, "view.photoGrid", json!({}));
+    h.app.ui.thumb_size = 160.0;
+    h.step();
+    let selected = h.app.session.selection.ids.clone();
+    let grid = rect(&h, "grid:scroll").expect("the grid");
+    let mid = grid.center();
+    let touch = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId(id),
+        phase,
+        pos,
+        force: None,
+    };
+    let (a, b) = (mid - egui::vec2(30.0, 0.0), mid + egui::vec2(30.0, 0.0));
+    h.app.synthetic.push(touch(1, egui::TouchPhase::Start, a));
+    h.app.synthetic.push(egui::Event::PointerMoved(a));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.app.synthetic.push(touch(2, egui::TouchPhase::Start, b));
+    h.step();
+    // fingers together, then apart
+    for (sign, frames) in [(-1.0f32, 12), (1.0, 10)] {
+        let before = h.app.ui.thumb_size;
+        for i in 1..=frames {
+            let d = 30.0 + sign * (2.2 * i as f32);
+            let (pa, pb) = (mid - egui::vec2(d.max(3.0), 0.0), mid + egui::vec2(d.max(3.0), 0.0));
+            h.app.synthetic.push(touch(1, egui::TouchPhase::Move, pa));
+            h.app.synthetic.push(egui::Event::PointerMoved(pa));
+            h.app.synthetic.push(touch(2, egui::TouchPhase::Move, pb));
+            h.step();
+        }
+        let after = h.app.ui.thumb_size;
+        if sign < 0.0 {
+            assert!(after < before - 1.0, "fingers together make the thumbnails smaller ({before} → {after})");
+            assert!(after >= crate::state::THUMB_SIZE_MIN_PHONE, "never below the phone's minimum ({after})");
+        }
+    }
+    h.app.synthetic.push(touch(2, egui::TouchPhase::End, b));
+    h.app.synthetic.push(touch(1, egui::TouchPhase::End, a));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.app.synthetic.push(egui::Event::PointerGone);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.module, ModuleId::Library, "a pinch opens nothing");
+    assert!(!h.app.ui.modern.selecting, "and starts no picking");
+    assert_eq!(h.app.session.selection.ids, selected, "and picks no photo");
 }
