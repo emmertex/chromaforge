@@ -563,9 +563,7 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
             ifd.set(t::COMPRESSION, Value::Short(vec![compression::NONE]));
             let mut bytes = Vec::with_capacity(v.len() * 4);
             for &x in v {
-                let mut tmp = Vec::with_capacity(4);
-                opts.order.put_u32(&mut tmp, x.to_bits());
-                bytes.extend_from_slice(&tmp);
+                opts.order.put_u32(&mut bytes, x.to_bits());
             }
             ifd.set_image(ImageData::Strips { rows_per_strip: h as u32, strips: vec![bytes] });
         }
@@ -775,17 +773,7 @@ pub fn write_rendered_dng(
         lens_metadata: Default::default(),
     };
     let order = ByteOrder::Little;
-    write_dng(
-        &raw,
-        &DngWriteOptions {
-            compression: DngCompression::Deflate { tile: 256, half: true },
-            order,
-            xmp,
-            unique_camera_model: None,
-            exif: false,
-            preview: None,
-        },
-    )
+    write_dng(&raw, &DngWriteOptions { compression: DngCompression::Deflate { tile: 256, half: true }, order, xmp, ..DngWriteOptions::default() })
 }
 
 #[cfg(test)]
@@ -1375,6 +1363,22 @@ mod tests {
         assert_eq!(read([Some(a.clone()), Some(hsv(3, 10.0, true))]), [Some(a.clone()), None], "other encoding: the second is left out");
         let srgb = hsv(3, 0.0, true);
         assert_eq!(read([Some(srgb.clone()), Some(hsv(3, 10.0, true))]), [Some(srgb), Some(hsv(3, 10.0, true))], "both sRGB-encoded");
+    }
+
+    /// Uncompressed 32-bit float data is written in the file's byte order, exactly: every value (negative zero, subnormals and
+    /// the extremes included) reads back with the same bits in both orders (non-finite ones are made finite by the reader).
+    #[test]
+    fn uncompressed_float_samples_read_back_bit_for_bit_in_both_byte_orders() {
+        let vals = [0.0, -0.0, 1.0, -2.5, 0.1, f32::MIN_POSITIVE, f32::from_bits(1), f32::MAX, f32::MIN, 1e-30, 123456.78, 0.75];
+        let raw = RawImage { width: 4, height: 3, data: RawData::F32(vals.to_vec()), bits: 32, white: vec![1.0], ..tiny_raw() };
+        let raw = RawImage { active_area: Rect::new(0, 0, 4, 3), crop: Rect::new(0, 0, 4, 3), ..raw };
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let dng =
+                write_dng(&raw, &DngWriteOptions { compression: DngCompression::Uncompressed, order, ..DngWriteOptions::default() }).expect("writes");
+            let RawData::F32(back) = crate::decode(&dng).expect("decodes").data else { panic!("float data expected") };
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&back), bits(&vals), "{order:?}");
+        }
     }
 
     /// An 8×8 linear 12-bit raw.
