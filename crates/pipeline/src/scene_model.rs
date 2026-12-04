@@ -4,8 +4,10 @@
 //! The engine installs one ([`set_scene_model`]) only when the user chose it and its weights
 //! are in place (EoMT-S, COCO panoptic); otherwise nothing changes: the photo analysis of
 //! `auto_mask.rs` stands. This layer only calls the model: given the whole uncropped, oriented
-//! photo as 8-bit sRGB, it returns `0..1` grids over the same frame. Results are cached per photo
-//! (pixels and framing; white balance left out, so a WB drag never re-runs the model).
+//! photo as 8-bit sRGB (without the crop's flips: the grids are stored unflipped and sampled through the render's
+//! own, [`crate::auto_mask::analysis_frame`]), it returns `0..1` grids over the same frame. Results are cached for the
+//! last [`CACHE_LEN`] photos, by [`crate::auto_mask::photo_key`] (the photo's identity, else its pixels, and its
+//! framing; white balance and the flips left out, so a WB drag or a flip never re-runs the model).
 //!
 //! Sources: own design (the same hook as the Subject model's).
 
