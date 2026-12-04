@@ -21,7 +21,9 @@ use crate::masks::SegGrid;
 ///
 /// Points move exactly; a gradient's shape (a radial's radii and angle, a linear's direction and
 /// width) goes through the warp's local linear part at the gradient, so it covers the same region
-/// as long as the warp is close to linear across it (lens and perspective warps are smooth).
+/// as long as the warp is close to linear across it (lens and perspective warps are smooth). Where the warp's local
+/// linear part is not usable (not finite, or collapsed) a linear gradient's end goes through the warp alone, and a
+/// radial keeps its radii and angle and only its centre moves.
 pub fn attach(m: &mut Mask, frame: &Frame) {
     if m.on_photo {
         return;
