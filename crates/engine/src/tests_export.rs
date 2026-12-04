@@ -2509,36 +2509,28 @@ fn a_cancelled_export_stops_within_a_second() {
     let o = ExportOptions::from_json(&json!({"longEdge": 1600, "hdr": true}));
     let items = crate::export::prepare_batch(&mut s, &batch, &o).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let flag = cancel.clone();
-    let cancelled_at = Arc::new(std::sync::Mutex::new(None));
-    let at = cancelled_at.clone();
-    // cancel while the first photos are still rendering
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        *at.lock().unwrap() = Some(std::time::Instant::now());
-        flag.store(true, Ordering::Relaxed);
-    });
+    let cancelled_at = std::cell::Cell::new(None);
     let mut written = 0;
     let mut write = |_: &str, _: &[u8]| {
         written += 1;
         Ok(())
     };
     let to = crate::export::Destination::default();
-    let c = cancel.clone();
-    let files = crate::export::run_batch_cancellable(
-        items,
-        &o,
-        &to,
-        &mut write,
-        &|_| false,
-        false,
-        &mut |_, _| !c.load(Ordering::Relaxed),
-        Some(cancel.clone()),
-    )
-    .unwrap();
-    let after = cancelled_at.lock().unwrap().expect("cancelled").elapsed();
+    let flag = cancel.clone();
+    // Cancel when the batch asks to start placing the second photo: the first is written and the
+    // others are still in the lanes, whatever the machine's speed. (A timer fired after a fast
+    // machine had finished the whole batch, which made this test fail at random.)
+    let mut progress = |i: usize, _: &str| {
+        if i >= 1 {
+            cancelled_at.set(Some(std::time::Instant::now()));
+            flag.store(true, Ordering::Relaxed);
+        }
+        i < 1
+    };
+    let files = crate::export::run_batch_cancellable(items, &o, &to, &mut write, &|_| false, false, &mut progress, Some(cancel.clone())).unwrap();
+    let after = cancelled_at.get().expect("the batch never reached its second photo").elapsed();
     assert!(after < std::time::Duration::from_millis(1500), "returned {after:?} after the cancel");
-    assert!(files.len() < 12 && written == files.len(), "{} files, {written} written", files.len());
+    assert!(files.len() == 1 && written == 1, "{} files, {written} written; only the first photo was placed before the cancel", files.len());
 }
 
 /// The GPU and the processor at once: with one export at a time on the card and the processor

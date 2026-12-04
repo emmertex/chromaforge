@@ -103,6 +103,9 @@ pub(crate) struct SyncDone {
     /// Queued deletions that are no longer true: the asset is out of Immich's trash again and the
     /// photo is not in Recently Deleted.
     restored: Vec<String>,
+    /// The run was stopped (its activity row's ✕, Quit): pairs it didn't reach keep their old base, and the cursor
+    /// doesn't move, so the next run does them.
+    stopped: bool,
 }
 
 /// The stack part of a run.
@@ -254,10 +257,11 @@ fn start(s: &mut Session, account: &str, dry_run: bool, full: bool, background: 
     entry.running = true;
     let home = state_path(s, account);
     let job = Job { account: account.to_string(), dry_run, since, cfg, pairs, kept, queued, started: now, local_stacks, base_stacks, home };
+    // stops between photos; what it didn't reach waits for the next run
     let task =
-        s.activity.start("immich", if dry_run { "Previewing the Immich sync" } else { "Syncing metadata with Immich" }, crate::activity::Cancel::No);
+        s.activity.start("immich", if dry_run { "Previewing the Immich sync" } else { "Syncing metadata with Immich" }, crate::activity::Cancel::Yes);
     let run = move || {
-        let d = work(&client, job);
+        let d = work(&client, job, &|| task.is_cancelled());
         drop(task);
         d
     };
@@ -289,8 +293,8 @@ struct Job {
     base_stacks: Vec<lcc_immich::stacks::Group>,
 }
 
-/// The server side of a run (a worker thread, or inline).
-fn work(c: &lcc_immich::Client, job: Job) -> SyncDone {
+/// The server side of a run (a worker thread, or inline), until `halt()` says to stop.
+fn work(c: &lcc_immich::Client, job: Job, halt: &dyn Fn() -> bool) -> SyncDone {
     let Job { account, dry_run, since, cfg, pairs, kept, queued, started, local_stacks, base_stacks, home } = job;
     let linked_assets: BTreeSet<String> = pairs.iter().map(|p| p.asset.clone()).collect();
     let mut done = SyncDone {
@@ -307,6 +311,7 @@ fn work(c: &lcc_immich::Client, job: Job) -> SyncDone {
         stacks: None,
         home,
         restored: Vec::new(),
+        stopped: false,
     };
     // 1. what changed on the server since the last complete run
     let wanted: BTreeSet<&str> = pairs.iter().map(|p| p.asset.as_str()).collect();
@@ -321,15 +326,23 @@ fn work(c: &lcc_immich::Client, job: Job) -> SyncDone {
                 changed.insert(a.id.clone());
             }
         }
-        true
+        !halt()
     });
     if let Err(e) = listed {
         done.fatal = Some(e);
         return done;
     }
+    if halt() {
+        done.stopped = true;
+        return done;
+    }
     // 2. the candidates, each fetched with its tags
     let mut fetched: Vec<(Pair, Asset)> = Vec::new();
     for p in pairs {
+        if halt() {
+            done.stopped = true;
+            return done;
+        }
         let local_changed = p.item.base.as_ref().is_none_or(|b| *b != p.local);
         let pending = !p.item.conflicts.is_empty() || !p.item.forced.is_empty();
         let waiting = queued.contains(&p.asset);
@@ -409,11 +422,13 @@ fn work(c: &lcc_immich::Client, job: Job) -> SyncDone {
     }
     // 4. the Immich side
     if !dry_run {
-        push(c, &cfg, &mut results, &mut done);
+        push(c, &cfg, &mut results, &mut done, halt);
     }
     done.pairs = results.into_iter().map(|(p, _)| p).collect();
-    // 5. stacks
-    done.stacks = sync_stacks(c, &local_stacks, &base_stacks, &linked_assets, dry_run, &mut done.errors);
+    // 5. stacks (not after a stop: the old base stays, and the next run merges them)
+    if !done.stopped {
+        done.stacks = sync_stacks(c, &local_stacks, &base_stacks, &linked_assets, dry_run, &mut done.errors);
+    }
     done
 }
 
@@ -497,11 +512,15 @@ fn sync_stacks(
 /// of its tag changes. A pair the run never reached (the server went away part-way) or whose tags
 /// were not sent is marked not pushed, so [`finish`] keeps its old base and the next run sends
 /// the change again instead of reading the catalog's edit as "already synced".
-fn push(c: &lcc_immich::Client, cfg: &SyncConfig, results: &mut [(PairDone, Asset)], done: &mut SyncDone) {
+fn push(c: &lcc_immich::Client, cfg: &SyncConfig, results: &mut [(PairDone, Asset)], done: &mut SyncDone, halt: &dyn Fn() -> bool) {
     let mut stopped = false;
     for (p, a) in results.iter_mut() {
         if p.outcome.to_remote.is_empty() {
             continue;
+        }
+        if !stopped && halt() {
+            done.stopped = true;
+            stopped = true;
         }
         if stopped {
             // not reached
@@ -792,6 +811,7 @@ pub(crate) fn finish(s: &mut Session, d: SyncDone) -> Value {
         }
         // the cursor only moves past a run that left nothing behind for the listing
         if d.fatal.is_none()
+            && !d.stopped
             && !unsent
             && let Some(n) = &d.newest
             && st.synced_until.as_ref().is_none_or(|u| n > u)
@@ -821,6 +841,7 @@ pub(crate) fn finish(s: &mut Session, d: SyncDone) -> Value {
     }
     let mut v = json!({
         "ok": d.fatal.is_none(),
+        "stopped": d.stopped,
         "account": account,
         "dryRun": d.dry_run,
         "checked": d.checked,
@@ -1270,7 +1291,14 @@ fn push_people(s: &mut Session, p: &Value) -> Result<Value> {
         v
     };
     if bool_or(p, "background", false) {
-        return Ok(super::ask(s, super::ask_key(C, &id), "Sending names to Immich", move |_| work()));
+        return Ok(super::ask(
+            s,
+            super::ask_key(C, &id),
+            "Sending names to Immich",
+            // renames, then merges: cut off between them, Immich has half the change
+            crate::activity::Cancel::MustFinish("several renames and merges that belong together"),
+            move |_| work(),
+        ));
     }
     Ok(work())
 }
@@ -1346,7 +1374,7 @@ fn smart_search(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "immich.sync", "Sync Metadata with Immich", ["Library", "Immich"], None, "{account?, dryRun?: bool (only report what would change), full?: bool (look at every linked asset), background?: bool}: two-way metadata sync of linked photos (rating, favourite, archived, description, keywords ↔ tags, location, date; per-field rules in immich.setSync); conflicts wait in immich.syncConflicts, deletions in the queue → {ok, checked, pulled, pushed, conflicts, openConflicts, deletionsQueued, errors, changes? (dry run)} or {started}", always, sync_cmd),
+        cmd!(query "immich.sync", "Sync Metadata with Immich", ["Library", "Immich"], None, "{account?, dryRun?: bool (only report what would change), full?: bool (look at every linked asset), background?: bool}: two-way metadata sync of linked photos (rating, favourite, archived, description, keywords ↔ tags, location, date; per-field rules in immich.setSync); conflicts wait in immich.syncConflicts, deletions in the queue → {ok, stopped (a background run's row ✕ ended it between photos: what it didn't reach is looked at next time), checked, pulled, pushed, conflicts, openConflicts, deletionsQueued, errors, changes? (dry run)} or {started}", always, sync_cmd),
         cmd!(query "immich.syncStatus", "Immich Sync Status", [], None, "{account?, log?: n} → {running, last, preview (the last dry run, with its changes), nextRunInSeconds, syncedUntil, items, conflicts, deletions, log (activity, newest first), config, rules}", always, status),
         cmd!(query "immich.syncConflicts", "Immich Sync Conflicts", [], None, "{account?} → {conflicts: [{photo, assetId, fileName, field, catalog, immich, detected, decided?}]}", always, conflicts),
         cmd!(query "immich.resolveConflict", "Resolve Immich Sync Conflict", [], None, "{account?, keep: catalog|immich, ids?: photos, assetId?, field?, sync?: bool, background?: bool}: decide conflicts (default: all); the next sync applies them (sync: run it now) → {decided, sync?}", always, resolve),

@@ -39,8 +39,11 @@ use crate::{Album, AlbumId, Catalog, CatalogError, ColorLabel, Photo, PhotoId, R
 
 pub const DB_FILE: &str = "catalog.redb";
 pub(crate) const FORMAT: &str = crate::journal::V4_FORMAT;
+/// The largest store that "is this really another app's, or damaged?" copies to check (see `CatalogDb::damage_behind`):
+/// a bigger one is refused with what it says about itself, so a failed open never fills the temporary folder.
+const DAMAGE_CHECK_MAX_BYTES: u64 = 16 << 30;
 
-const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+pub(crate) const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const PHOTOS: TableDefinition<u64, &[u8]> = TableDefinition::new("photos");
 const SETTINGS: TableDefinition<u128, &[u8]> = TableDefinition::new("develop_settings");
 const COLLECTIONS: TableDefinition<u64, &[u8]> = TableDefinition::new("collections");
@@ -106,6 +109,12 @@ impl Head {
             saved_locations: c.saved_locations.clone(),
         }
     }
+}
+
+/// Whether two photo records are the same as far as the store holds them: the very `Arc`, or the same serialised record
+/// (what is not serialised, such as a plug-in field index built after the open, makes no difference to the store).
+fn photo_same(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
+    Arc::ptr_eq(a, b) || serde_json::to_vec(a.as_ref()).ok().is_some_and(|x| serde_json::to_vec(b.as_ref()).ok().is_some_and(|y| x == y))
 }
 
 /// A secondary index to look photos up by.
@@ -189,6 +198,16 @@ pub struct CatalogDb {
     last: CheckpointStats,
     /// Records the last load could not decode (see [`CatalogDb::unreadable`]).
     unreadable: usize,
+    /// Of those, the photos, collections and stacks filed under a key other than their own id.
+    misfiled: usize,
+    /// Whether the last load moved an id counter past the keys in the store.
+    counters_lifted: bool,
+    /// Whether the head record on disk is still behind the counters in memory (the load lifted them and no checkpoint has
+    /// written the head since). The baseline's head is the lifted one, so without this a checkpoint that does not move the
+    /// counters leaves the stale head behind, and a removed top id is handed out again after the next open.
+    head_behind: bool,
+    /// The `seq` the store holds (`meta.seq`) as of the last open, load or checkpoint.
+    stored_seq: u64,
 }
 
 /// What a checkpoint wrote.
@@ -394,13 +413,17 @@ impl CatalogDb {
             base: Baseline::default(),
             last: CheckpointStats::default(),
             unreadable: 0,
+            misfiled: 0,
+            counters_lifted: false,
+            head_behind: false,
+            stored_seq: 0,
         }
     }
 
     /// Open an existing store (without loading the catalog: see [`CatalogDb::load`]).
     fn open_inner(path: &Path) -> Result<CatalogDb> {
         let mut me = CatalogDb::at(path);
-        (_, me.generation, me.version) = me.check_format()?;
+        (me.stored_seq, me.generation, me.version) = me.check_format()?;
         Ok(me)
     }
 
@@ -439,8 +462,25 @@ impl CatalogDb {
     /// Check the store is a catalog this version reads; its `seq`, generation and format version
     /// (0 when the store has none).
     fn check_format(&self) -> Result<(u64, u64, u32)> {
-        let db = self.handle()?;
-        let r = db.begin_read().map_err(dberr)?;
+        // Read without writing: a writable open makes redb flush (and so change the file's modification time, which the
+        // backup media copy again) even when nothing is written to it. The store is opened writable only when it can't be
+        // read as it is (it wasn't closed cleanly and needs redb's own repair, or it is damaged: what is wrong with it is
+        // then reported by that open).
+        let read = match redb::ReadOnlyDatabase::open(&self.path) {
+            Ok(db) => db.begin_read().map_err(dberr).and_then(|r| Self::format_of(&r)),
+            Err(_) => self.handle().and_then(|db| db.begin_read().map_err(dberr)).and_then(|r| Self::format_of(&r)),
+        };
+        match read {
+            // a store that says it is another app's, or a newer format, may be a damaged one: a flipped bit in the
+            // format or version value reads as exactly that
+            Err(said @ (CatalogError::Foreign(_) | CatalogError::Newer(_))) => {
+                Err(damage_behind(&self.path, said, &std::env::temp_dir(), DAMAGE_CHECK_MAX_BYTES))
+            }
+            other => other,
+        }
+    }
+
+    fn format_of(r: &redb::ReadTransaction) -> Result<(u64, u64, u32)> {
         let t = r.open_table(META).map_err(dberr)?;
         let format = t.get("format").map_err(dberr)?.map(|v| v.value().to_vec()).unwrap_or_default();
         if format != FORMAT.as_bytes() {
@@ -550,7 +590,9 @@ impl CatalogDb {
         // photos, in batches decoded in parallel (bounded extra memory)
         let pt = r.open_table(PHOTOS).map_err(dberr)?;
         let mut batch: Vec<(u64, Vec<u8>)> = Vec::new();
-        let flush = |batch: &mut Vec<(u64, Vec<u8>)>, cat: &mut Catalog, bad: &mut usize| -> Result<()> {
+        let mut misfiled = 0usize;
+        let mut last_photo: Option<u64> = None;
+        let flush = |batch: &mut Vec<(u64, Vec<u8>)>, cat: &mut Catalog, bad: &mut usize, misfiled: &mut usize| -> Result<()> {
             let res = resolver.clone();
             let out = par_map(batch, 2048, |(id, json)| (*id, settings_ref::decode_scope(res.clone(), || serde_json::from_slice::<Photo>(json))))?;
             for (id, p) in out {
@@ -561,6 +603,7 @@ impl CatalogDb {
                     Ok(_) => {
                         log::warn!("catalog: photo record {id} holds another id; skipped");
                         *bad += 1;
+                        *misfiled += 1;
                     }
                     Err(e) => {
                         log::warn!("catalog: unreadable photo record {id}: {e}");
@@ -573,36 +616,58 @@ impl CatalogDb {
         };
         for e in pt.iter().map_err(dberr)? {
             let (k, v) = e.map_err(dberr)?;
+            // (the largest key counts whether or not the record reads: its id is in use)
+            last_photo = last_photo.max(Some(k.value()));
             batch.push((k.value(), v.value().to_vec()));
             if batch.len() >= 65_536 {
-                flush(&mut batch, &mut cat, &mut bad)?;
+                flush(&mut batch, &mut cat, &mut bad, &mut misfiled)?;
             }
         }
-        flush(&mut batch, &mut cat, &mut bad)?;
+        flush(&mut batch, &mut cat, &mut bad, &mut misfiled)?;
 
+        /// Read the records of `t`; `put` gets each one with its key and says whether it is filed under the id it holds
+        /// (a record that isn't is left alone in the store and counted, never put over the record of the real key).
+        /// Returns the largest key, read or not.
         fn each<V: serde::de::DeserializeOwned>(
             t: &impl ReadableTable<u64, &'static [u8]>,
             what: &str,
             bad: &mut usize,
-            mut put: impl FnMut(V),
-        ) -> Result<()> {
+            misfiled: &mut usize,
+            mut put: impl FnMut(u64, V) -> bool,
+        ) -> Result<Option<u64>> {
+            let mut last: Option<u64> = None;
             for e in t.iter().map_err(dberr)? {
                 let (k, v) = e.map_err(dberr)?;
+                last = last.max(Some(k.value()));
                 match serde_json::from_slice::<V>(v.value()) {
-                    Ok(x) => put(x),
+                    Ok(x) => {
+                        if !put(k.value(), x) {
+                            log::warn!("catalog: {what} record {} holds another id; skipped", k.value());
+                            *bad += 1;
+                            *misfiled += 1;
+                        }
+                    }
                     Err(err) => {
                         log::warn!("catalog: unreadable {what} record {}: {err}", k.value());
                         *bad += 1;
                     }
                 }
             }
-            Ok(())
+            Ok(last)
         }
-        each::<Album>(&r.open_table(COLLECTIONS).map_err(dberr)?, "collection", &mut bad, |a| {
-            cat.albums.insert(a.id, a);
+        let last_album = each::<Album>(&r.open_table(COLLECTIONS).map_err(dberr)?, "collection", &mut bad, &mut misfiled, |key, a| {
+            let ok = a.id.0 == key;
+            if ok {
+                cat.albums.insert(a.id, a);
+            }
+            ok
         })?;
-        each::<Stack>(&r.open_table(STACKS).map_err(dberr)?, "stack", &mut bad, |s| {
-            cat.stacks.insert(s.id, s);
+        let last_stack = each::<Stack>(&r.open_table(STACKS).map_err(dberr)?, "stack", &mut bad, &mut misfiled, |key, s| {
+            let ok = s.id.0 == key;
+            if ok {
+                cat.stacks.insert(s.id, s);
+            }
+            ok
         })?;
         let pv = r.open_table(PREVIEWS).map_err(dberr)?;
         for e in pv.iter().map_err(dberr)? {
@@ -645,8 +710,22 @@ impl CatalogDb {
             }
         }
         cat.remote = links.into_iter().collect();
-        cat.next_photo = cat.next_photo.max(cat.photos.keys().next_back().map_or(1, |k| k.0 + 1));
+        // No id counter lies at or below a key in the store: the next id issued must not be that of a record, one the load
+        // couldn't read included (the next save would write over it). The head record is the counters' own place, and a
+        // stale one is the damage this protects against.
+        let as_stored = (cat.next_photo, cat.next_album, cat.next_stack);
+        cat.next_photo = cat.next_photo.max(cat.photos.keys().next_back().map_or(1, |k| k.0.saturating_add(1)));
+        let before = (cat.next_photo, cat.next_album, cat.next_stack);
+        let past = |last: Option<u64>| last.map_or(0, |k| k.saturating_add(1));
+        cat.next_photo = cat.next_photo.max(past(last_photo));
+        cat.next_album = cat.next_album.max(past(last_album));
+        cat.next_stack = cat.next_stack.max(past(last_stack));
+        self.counters_lifted = (cat.next_photo, cat.next_album, cat.next_stack) != before;
+        // (the baseline's head is the lifted one: what is on disk is what the head record said)
+        self.head_behind = (cat.next_photo, cat.next_album, cat.next_stack) != as_stored;
         self.unreadable = bad;
+        self.misfiled = misfiled;
+        self.stored_seq = seq;
         self.base = Baseline {
             photos: cat.photos.iter().map(|(k, v)| (*k, v.clone())).collect(),
             albums: cat.albums.clone(),
@@ -701,6 +780,78 @@ impl CatalogDb {
         Ok((records, settings))
     }
 
+    /// Whether `cat` is what the store holds as of the last load or checkpoint, as far as a checkpoint writes it: every
+    /// photo is the very `Arc` that was read or written (or serialises as the same record), and the collections, stacks,
+    /// previews, remote links, flat-field maps and the head record are equal.
+    fn matches_baseline(&self, cat: &Catalog) -> bool {
+        cat.photos.len() == self.base.photos.len()
+            && cat.photos.iter().all(|(id, p)| self.base.photos.get(id).is_some_and(|b| photo_same(b, p)))
+            && self.base.albums == cat.albums
+            && self.base.stacks == cat.stacks
+            && self.base.previews == cat.previews
+            && self.base.remote == cat.remote
+            && self.base.vignetting_maps.len() == cat.vignetting_maps.len()
+            && cat.vignetting_maps.iter().all(|(id, r)| self.base.vignetting_maps.get(id).is_some_and(|b| Arc::ptr_eq(b, r) || **b == **r))
+            && self.base.head == Head::of(cat)
+    }
+
+    /// Whether the store file is still the one this session read or last wrote: its generation is the one held. A store that
+    /// something else replaced or changed (a restore, a sync tool) is not what the baseline describes.
+    pub(crate) fn is_as_left(&self) -> bool {
+        self.check_format().is_ok_and(|(_, generation, _)| generation == self.generation)
+    }
+
+    /// Whether `live` holds no change that the records of `log` (as appended after the store's `seq`) do not carry: the
+    /// store's baseline with those records applied is `live`, as far as a checkpoint writes it. This is what lets a close
+    /// leave the store alone and rely on the log: every change since the last checkpoint is in the log, the id counters
+    /// included (an id handed out and never used is a change the log does not hold, so it is not skipped). `false` when
+    /// the log can't be followed (a record out of order, one that doesn't apply, one that stops short of `last_seq`).
+    pub(crate) fn log_carries_every_change(&self, log: &[u8], last_seq: u64, live: &Catalog) -> bool {
+        let mut shadow = Catalog::new();
+        shadow.photos = self.base.photos.iter().map(|(k, v)| (*k, v.clone())).collect();
+        shadow.albums = self.base.albums.clone();
+        shadow.stacks = self.base.stacks.clone();
+        shadow.previews = self.base.previews.clone();
+        shadow.remote = self.base.remote.clone();
+        shadow.vignetting_maps = self.base.vignetting_maps.clone();
+        let h = self.base.head.clone();
+        (shadow.next_photo, shadow.next_album, shadow.next_stack) = (h.next_photo, h.next_album, h.next_stack);
+        shadow.label_names = h.label_names;
+        shadow.browsed = h.browsed;
+        shadow.keyword_list = h.keyword_list;
+        shadow.folder_records = h.folder_records;
+        shadow.saved_locations = h.saved_locations;
+        let mut next = self.stored_seq.saturating_add(1);
+        for line in log.split(|b| *b == b'\n') {
+            let Ok(line) = std::str::from_utf8(line) else { return false };
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some((seq, op)) = crate::journal::decode_record(line) else { return false };
+            if seq < next {
+                // (already in the store: a crash between a checkpoint and the log's reset)
+                continue;
+            }
+            if seq != next || shadow.apply(op).is_err() {
+                return false;
+            }
+            next = next.saturating_add(1);
+        }
+        if next.saturating_sub(1) != last_seq {
+            return false;
+        }
+        shadow.photos.len() == live.photos.len()
+            && shadow.photos.iter().all(|(id, p)| live.photos.get(id).is_some_and(|q| photo_same(p, q)))
+            && shadow.albums == live.albums
+            && shadow.stacks == live.stacks
+            && shadow.previews == live.previews
+            && shadow.remote == live.remote
+            && shadow.vignetting_maps.len() == live.vignetting_maps.len()
+            && live.vignetting_maps.iter().all(|(id, r)| shadow.vignetting_maps.get(id).is_some_and(|b| Arc::ptr_eq(b, r) || **b == **r))
+            && Head::of(&shadow) == Head::of(live)
+    }
+
     fn write_tables(&mut self, cat: &Catalog, seq: u64, mut full: bool) -> Result<CheckpointStats> {
         let t0 = web_time::Instant::now();
         let mut stats = CheckpointStats::default();
@@ -723,6 +874,15 @@ impl CatalogDb {
             }
             log::warn!("catalog: {} changed since it was loaded; rewriting it whole", self.path.display());
             full = true;
+        }
+        // Nothing changed since the store was read or last written, and it already holds this `seq`: there is nothing to
+        // write. (A commit would still rewrite `meta.seq` and `meta.generation` and so change the file, which every backup
+        // of it copies again; this is what makes a close with no edit, a backup or an integrity test of an unchanged catalog
+        // leave the file alone.)
+        if !full && seq == self.stored_seq && self.matches_baseline(cat) {
+            stats.bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+            self.last = stats;
+            return Ok(stats);
         }
         if full {
             self.base = Baseline::default();
@@ -765,7 +925,9 @@ impl CatalogDb {
             meta.insert("seq", seq.to_string().as_bytes()).map_err(dberr)?;
             meta.insert("generation", generation.to_string().as_bytes()).map_err(dberr)?;
             let head = Head::of(cat);
-            if full || head != self.base.head {
+            // (a stale head is written by the first checkpoint that happens anyway; one that would write nothing is
+            // not made for it, so opening and closing a library still touch no file)
+            if full || head != self.base.head || self.head_behind {
                 // (a head record the load can't read refuses the whole library)
                 if let Some(field) = crate::finite::non_finite_field(&head) {
                     return Err(CatalogError::Invalid(format!(
@@ -855,6 +1017,8 @@ impl CatalogDb {
         drop(db);
         self.generation = generation;
         self.version = crate::journal::VERSION;
+        self.stored_seq = seq;
+        self.head_behind = false;
         stats.bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
         stats.commit_ms = t1.elapsed().as_secs_f64() * 1e3;
 
@@ -906,6 +1070,8 @@ impl CatalogDb {
         };
         let CatalogDb { generation, version, known, base, last, .. } = fresh;
         (self.generation, self.version, self.known, self.base, self.last) = (generation, version, known, base, last);
+        // (the new file's head is `cat`'s)
+        self.head_behind = false;
         Ok(())
     }
 
@@ -1031,6 +1197,49 @@ impl CatalogDb {
     }
 }
 
+/// What a store that claims to be another app's, or a newer format, really is. redb checks page checksums only on a
+/// writable handle, which rewrites the file (even a healthy one), and opening must leave the store as it is: so the check
+/// runs on a private copy in `tmp`, removed again. A copy that fails its checksums makes the store damaged (restore it
+/// from a backup), whatever it says about itself; a copy that passes, or that can't be made or checked (no room, too
+/// large, an I/O error), leaves what the store said.
+pub(crate) fn damage_behind(path: &Path, said: CatalogError, tmp: &Path, max_bytes: u64) -> CatalogError {
+    match copy_fails_checksums(path, tmp, max_bytes) {
+        Some(true) => CatalogError::Corrupt(format!(
+            "{DB_FILE}: its pages fail their checksums, so what it says about itself can't be trusted (restore it from a backup)"
+        )),
+        Some(false) | None => said,
+    }
+}
+
+/// Whether a private copy of the store at `path` fails redb's checksum check; `None` when that couldn't be found out.
+fn copy_fails_checksums(path: &Path, tmp: &Path, max_bytes: u64) -> Option<bool> {
+    /// The copy, removed on drop.
+    struct Copy(PathBuf);
+    impl Drop for Copy {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if std::fs::metadata(path).ok()?.len() > max_bytes {
+        return None;
+    }
+    let copy = Copy(tmp.join(format!("catalog-check-{}-{}.redb", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
+    std::fs::copy(path, &copy.0).ok()?;
+    let checked = guarded("integrity check of a copy", || {
+        let mut db = open_database(&copy.0, false)?;
+        let intact = db.check_integrity().map_err(dberr)?;
+        // (the handle is closed before the copy goes)
+        drop(db);
+        Ok(intact)
+    });
+    match checked {
+        Ok(intact) => Some(!intact),
+        Err(CatalogError::Corrupt(_)) => Some(true),
+        Err(_) => None,
+    }
+}
+
 /// redb panics on some damaged files (an index out of range while reading its allocator state,
 /// for one): every call into it goes through here, so a damaged catalog is an error the user can
 /// act on (restore a backup), never a crash.
@@ -1101,6 +1310,16 @@ impl CatalogDb {
     /// the store whole from memory ([`CatalogDb::rewrite`], the rewrite after another writer).
     pub fn unreadable(&self) -> usize {
         self.unreadable
+    }
+
+    /// Of [`CatalogDb::unreadable`], the records filed under a key other than their own id (left in the store).
+    pub fn misfiled(&self) -> usize {
+        self.misfiled
+    }
+
+    /// Whether the last load moved an id counter past the keys in the store (the head record was behind them).
+    pub fn counters_lifted(&self) -> bool {
+        self.counters_lifted
     }
     /// "N records … could not be read", for the refusals.
     fn unreadable_records(&self) -> String {

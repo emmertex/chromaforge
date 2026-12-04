@@ -663,25 +663,21 @@ fn apply(app: &mut LccApp, ctx: &egui::Context, action: Action) {
     let ids = |v: &[PhotoId]| json!({"ids": v.iter().map(|i| i.0).collect::<Vec<_>>()});
     match action {
         Action::Remove(list) => {
-            let n = list.len();
-            if app.run("photo.delete", ids(&list)).is_ok() {
-                if let Some(f) = app.duplicates.as_mut() {
-                    f.drop_ids(&list);
-                }
-                app.toast(ctx, tr_format!("Removed {n} photo{} to Recently Deleted", if n == 1 { "" } else { "s" }, n = n));
+            if app.run("photo.delete", ids(&list)).is_ok()
+                && let Some(f) = app.duplicates.as_mut()
+            {
+                f.drop_ids(&list);
             }
         }
         Action::Reject(list) => {
-            let n = list.len();
-            if app.run("photo.reject", ids(&list)).is_ok() {
-                if let Some(f) = app.duplicates.as_mut() {
-                    for m in f.groups.iter_mut().flat_map(|g| g.members.iter_mut()) {
-                        if list.contains(&m.id) {
-                            m.marked = false;
-                        }
+            if app.run("photo.reject", ids(&list)).is_ok()
+                && let Some(f) = app.duplicates.as_mut()
+            {
+                for m in f.groups.iter_mut().flat_map(|g| g.members.iter_mut()) {
+                    if list.contains(&m.id) {
+                        m.marked = false;
                     }
                 }
-                app.toast(ctx, tr_format!("Rejected {n} photo{}", if n == 1 { "" } else { "s" }, n = n));
             }
         }
         Action::Stack(groups) => {

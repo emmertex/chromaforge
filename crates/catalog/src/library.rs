@@ -296,6 +296,22 @@ impl Journal {
         log::info!("catalog: loaded {} photos from {} in {:.0} ms", catalog.len(), db_path.display(), t.elapsed().as_secs_f64() * 1e3);
         report.failed += bad;
         report.unreadable = bad;
+        // The store is used as it was read: nothing of it is repaired, renumbered or pruned on opening, since a repair
+        // that is wrong for one store (a record the load couldn't read, an old log written against the unrepaired state,
+        // History a user is deep in) loses data for good, and none of the damage it would fix arises in normal use. What
+        // the load did is protective: the id counters lie past every key in the store, unreadable records included.
+        // What a repair WOULD change is found on a copy and reported.
+        report.misfiled = db.misfiled();
+        report.damage_found = catalog.damage_found();
+        if db.counters_lifted() {
+            report.damage_found.push(crate::RepairNote {
+                kind: crate::RepairKind::Counters,
+                message: "id counters behind the ids in the store: moved past them".into(),
+            });
+        }
+        for r in &report.damage_found {
+            log::warn!("{}: {}", db_path.display(), r.message);
+        }
         let log = store.read(LOG).map_err(ioe)?;
         // An older build wrote the store: mark it with this build's format before anything is
         // appended to the log, as the JSON snapshot is upgraded, so the older build refuses the
@@ -815,9 +831,15 @@ pub struct IntegrityReport {
     pub photos: u64,
     /// Album / stack references to photos that don't exist.
     pub dangling_refs: usize,
+    /// Records of the store the load could not read (of any kind: photos, collections, stacks, previews), as counted
+    /// when the library opened. They are left out of what the library shows and kept as they are in the store.
+    pub unreadable_records: usize,
 }
 
 impl IntegrityReport {
+    /// The store and the catalog in memory hold together. Not about unreadable records ([`Self::unreadable_records`]):
+    /// the backup's integrity test goes by this, and counting them here would stop the backup of a library whose only
+    /// damage is a collection or a stack it can't read, which is the library that most needs one.
     pub fn ok(&self) -> bool {
         self.store_ok && self.stored_photos == self.photos && self.dangling_refs == 0
     }
@@ -858,7 +880,8 @@ impl Journal {
             .chain(catalog.stacks().flat_map(|s| s.photos.iter()))
             .filter(|id| catalog.photo(**id).is_none())
             .count();
-        Ok(IntegrityReport { store_ok, stored_photos, photos: catalog.len() as u64, dangling_refs })
+        let unreadable_records = db.unreadable();
+        Ok(IntegrityReport { store_ok, stored_photos, photos: catalog.len() as u64, dangling_refs, unreadable_records })
     }
 
     /// Optimise: rewrite the store from `catalog` (drops develop settings nothing uses, rebuilds

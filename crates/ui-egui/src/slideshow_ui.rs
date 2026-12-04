@@ -514,15 +514,19 @@ fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
     let dir = dir.to_string();
     app.ui.slides.export_busy = true;
     app.ui.slides.export_status = Some(crate::i18n::tr("Exporting…").to_string());
-    let started = crate::tasks::spawn(
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = cancel.clone();
+    let started = crate::tasks::spawn_tracked(
         app,
         match out {
             Out::Jpeg => "Exporting JPEG slideshow",
             Out::Pdf => "Exporting PDF slideshow",
             Out::Video => "Exporting slideshow video",
         },
-        Some("export"),
-        move || job.run(&mut |_, _| true),
+        "export",
+        cancel,
+        // the row's ✕ and Quit stop it between frames
+        move |_| job.run(&mut |_, _| !stop.load(std::sync::atomic::Ordering::Relaxed)),
         move |app, ctx, r: Result<Vec<String>, String>| {
             app.ui.slides.export_busy = false;
             match r {

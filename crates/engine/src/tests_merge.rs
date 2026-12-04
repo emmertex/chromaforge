@@ -157,7 +157,7 @@ fn hdr_merge_command_creates_and_imports_a_dng() {
     assert_eq!(img.image.width, 256);
     // Create Stack: the result tops a collapsed stack of its sources, so the grid shows the result
     let st = s.catalog.stack_of(id).expect("merge result stacked").clone();
-    assert_eq!(st.top(), id);
+    assert_eq!(st.top(), Some(id));
     assert_eq!(st.photos[1..].iter().map(|p| p.0).collect::<Vec<_>>(), ids);
     assert!(st.collapsed);
     assert_eq!(s.visible_cloned(), vec![id]);
@@ -495,7 +495,7 @@ fn focus_stack_command_creates_and_imports_a_dng() {
     let id = lcc_catalog::PhotoId(r["id"].as_u64().unwrap());
     let p = s.catalog.photo(id).unwrap().clone();
     assert_eq!((p.width, p.height), (480, 320));
-    assert_eq!(s.catalog.stack_of(id).expect("stacked on its sources").top(), id);
+    assert_eq!(s.catalog.stack_of(id).expect("stacked on its sources").top(), Some(id));
     s.execute("library.filter", &json!({"merged": "focusStack"})).unwrap();
     assert_eq!(s.catalog.query(&s.filter, &Default::default()), vec![id]);
     assert!(s.execute("merge.focusStack", &json!({"ids": [ids[0]]})).is_err());
@@ -591,7 +591,7 @@ fn hdr_merge_writes_aligned_layers() {
     let dng = lcc_catalog::PhotoId(r["id"].as_u64().unwrap());
     let lid = lcc_catalog::PhotoId(r["layers"]["id"].as_u64().unwrap());
     let st = s.catalog.stack_of(dng).expect("stacked").clone();
-    assert_eq!(st.top(), dng);
+    assert_eq!(st.top(), Some(dng));
     assert!(st.photos.contains(&lid) && ids.iter().all(|i| st.photos.contains(&lcc_catalog::PhotoId(*i))));
     // a preview never writes layers; non-HDR merges refuse them
     s.execute("merge.hdr", &json!({"ids": ids, "preview": true, "layers": true})).unwrap();

@@ -86,7 +86,7 @@ fn virtual_copy_edits_stack_with_the_master() {
     s.execute("stack.ungroup", &json!({"ids": [vc.0, master.0]})).ok();
     let (e, _) = edit(&mut s, json!({"id": vc.0}));
     let st = s.catalog.stack_of(e).unwrap();
-    assert_eq!(st.top(), e);
+    assert_eq!(st.top(), Some(e));
     assert!(st.photos.contains(&vc) && st.photos.contains(&master), "{:?}", st.photos);
     let (m, v) = (s.render_now(master, 8, 8).unwrap(), s.render_now(e, 8, 8).unwrap());
     let sum = |r: &lcc_pipeline::Rendered| r.image.data.iter().map(|p| p[1] as u32).sum::<u32>();

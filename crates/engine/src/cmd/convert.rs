@@ -297,8 +297,10 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
             Some((copy, path)) => {
                 // as for a new copy, it ends on top of the original's stack and the stack is open, so both show: a
                 // restored copy left its stack when it was deleted, and one still in it may be under the original or collapsed
-                let shown =
-                    s.catalog.stack_of(lcc_catalog::PhotoId(copy)).is_some_and(|st| st.photos.contains(&id) && st.top().0 == copy && !st.collapsed);
+                let shown = s
+                    .catalog
+                    .stack_of(lcc_catalog::PhotoId(copy))
+                    .is_some_and(|st| st.photos.contains(&id) && st.top().is_some_and(|t| t.0 == copy) && !st.collapsed);
                 if !shown {
                     stack_on_top(s, copy, id.0);
                 }

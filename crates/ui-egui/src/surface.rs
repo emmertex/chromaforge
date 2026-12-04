@@ -122,6 +122,13 @@ pub struct SurfaceHost {
     pub osd_seq: u64,
     /// The overlay was kept off the photo in the last frame: an on-photo tool is in use (note 15).
     pub osd_held: bool,
+    /// When the pill on screen first appeared (app clock, s), kept while it updates in place, so its place in the stack
+    /// (`crate::stack`) doesn't change with every update. `None` while no pill shows.
+    pub pill_since: Option<f64>,
+    /// The pill's position setting and how far from its edge it was drawn last, kept while it shows (a different
+    /// position setting forgets it): a message that leaves doesn't let it jump
+    /// back to the edge, and while the position setting stays the same it only moves inward, until it fades.
+    pub pill_d: Option<(ls::settings::OsdPosition, f32)>,
     /// What loading the settings changed, to say once as a toast (information, not a problem: test notes
     /// 2026-10-25 note 1).
     pub info: Option<String>,
@@ -159,6 +166,8 @@ impl Default for SurfaceHost {
             action: None,
             osd_seq: 0,
             osd_held: false,
+            pill_since: None,
+            pill_d: None,
             info: None,
         }
     }

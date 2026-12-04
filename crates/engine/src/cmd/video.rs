@@ -223,7 +223,8 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     let t = player::snap(t, x.fps).clamp(0.0, x.meta.duration);
     let be = adapter::backend(s)?;
     let clip = adapter::clip_path(s, x.id)?;
-    let _task = s.activity.start("video.captureFrame", "Capturing a video frame", crate::activity::Cancel::No);
+    let _task =
+        s.activity.start("video.captureFrame", "Capturing a video frame", crate::activity::Cancel::Drop("one frame, decoded inside the command"));
     let frame = be.frame_at(&clip, t, None).map_err(|e| EngineError::Other(format!("can't decode the frame at {t:.3} s: {e}")))?;
     if frame.width == 0 || frame.height == 0 || frame.data.len() != frame.width.saturating_mul(frame.height) {
         return Err(EngineError::Other("the decoder returned an empty frame".into()));

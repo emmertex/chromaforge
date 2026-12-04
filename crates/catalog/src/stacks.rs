@@ -200,7 +200,7 @@ impl Catalog {
     /// The op that moves `photo` to the top of its stack (`None` if unstacked or already on top).
     pub fn set_top_ops(&self, photo: PhotoId) -> Option<Op> {
         let s = self.stack_of(photo)?;
-        if s.top() == photo {
+        if s.top() == Some(photo) {
             return None;
         }
         let mut photos = vec![photo];
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(c.stack_of(f).unwrap().photos, vec![f, a, e, b, x, d]);
         // set top, remove from stack, ungroup
         c.apply(c.set_top_ops(x).unwrap()).unwrap();
-        assert_eq!(c.stack_of(f).unwrap().top(), x);
+        assert_eq!(c.stack_of(f).unwrap().top(), Some(x));
         assert!(c.set_top_ops(x).is_none());
         c.apply(Op::Batch { ops: c.remove_from_stacks_ops(&[x, a, e, b]) }).unwrap();
         assert_eq!(c.stack_of(f).unwrap().photos, vec![f, d]);

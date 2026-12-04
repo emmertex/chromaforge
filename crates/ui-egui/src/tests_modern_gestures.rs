@@ -493,7 +493,7 @@ fn activity_cards_sit_below_the_top_buttons_inside_the_insets() {
     // a folding phone's cover screen with a status bar and a side cutout
     let mut h = library([412.0, 960.0]);
     exec(&mut h, "modern.insets", json!({"top": 28.0, "left": 12.0}));
-    let g = h.app.session.activity.start("faces", "Finding faces", lcc_engine::activity::Cancel::No);
+    let g = h.app.session.activity.start("faces", "Finding faces", lcc_engine::activity::Cancel::Drop("test"));
     std::thread::sleep(Duration::from_millis(600));
     h.step();
     h.step();

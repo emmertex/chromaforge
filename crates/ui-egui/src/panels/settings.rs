@@ -1743,10 +1743,15 @@ fn performance_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let activity = &app.session.activity;
     // (read off screen for the Settings search, it starts no count)
     let off_screen = crate::settings_search::off_screen(ui.ctx());
-    let used = rendered
-        .disk()
-        .filter(|_| !off_screen)
-        .map(|_| rendered.disk_size_now_with(|| activity.start("cache", "Counting the preview cache", lcc_engine::activity::Cancel::No)));
+    let used = rendered.disk().filter(|_| !off_screen).map(|_| {
+        rendered.disk_size_now_with(|| {
+            activity.start(
+                "cache",
+                "Counting the preview cache",
+                lcc_engine::activity::Cancel::Drop("reads only; Settings counts again when it is next shown"),
+            )
+        })
+    });
     if matches!(used, Some(None)) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
@@ -2882,7 +2887,11 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if new.exists() && !same_folder {
         return Err(format!("{C}: {} exists already; choose another name", new.display()));
     }
-    let _task = app.session.activity.start("renameCatalog", "Renaming the catalog", lcc_engine::activity::Cancel::No);
+    let _task = app.session.activity.start(
+        "renameCatalog",
+        "Renaming the catalog",
+        lcc_engine::activity::Cancel::MustFinish("closes, renames and reopens the catalog, undoing it on failure"),
+    );
     // save and release the catalog (its log file and lock); on failure it stays open as it was
     app.session.close_library().map_err(|e| format!("{C}: the catalog couldn't be saved, so it was not renamed: {e}"))?;
     app.session.library = None;

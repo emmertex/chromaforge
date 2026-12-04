@@ -502,7 +502,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
             app.export = None;
-            app.toast(ctx, crate::i18n::tr("Export stopped unexpectedly"));
+            app.toast_error(ctx, crate::i18n::tr("Export stopped unexpectedly"));
             start_next(app, ctx);
         }
     }
@@ -646,5 +646,24 @@ mod tests {
             apple_photos_note(&json!({"skipped": "an earlier, cancelled request is still running"})),
             "not added to Apple Photos: an earlier, cancelled request is still running"
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_died_tests {
+    use super::*;
+
+    #[test]
+    fn an_export_whose_worker_died_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let guard = app.session.activity.start("export", "Exporting", Cancel::Flag(cancel.clone()));
+        app.export = Some(ExportTask::new(1, Arc::new(Mutex::new((0, String::new()))), cancel, rx, guard));
+        poll(&mut app, &ctx);
+        assert!(app.export.is_none());
+        assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
     }
 }

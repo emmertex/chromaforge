@@ -6,10 +6,11 @@
 # the app's executable, which runs as the CLI when started under that name. The craft-fonts faces
 # are files in Contents/Resources/fonts/, read by both.
 #
-# Usage: packaging/macos/package.sh [--arch universal|arm64|x64] [--skip-build]
-#   arm64 (Apple silicon) and x64 (Intel) hold one build each; universal holds both. The names are
-#   arm64 and x64, never aarch64 and x86_64: earlier builds take any `-macos-universal`,
-#   `-macos-aarch64` or `-macos-x86_64` image as theirs and pick the smallest (issue #1228).
+# Usage: packaging/macos/package.sh --arch arm64|x64 [--skip-build]
+#   arm64 (Apple silicon) and x64 (Intel) hold one build each. The names are arm64 and x64, never
+#   aarch64 and x86_64: builds before the per-architecture images took any `-macos-aarch64` or
+#   `-macos-x86_64` image as theirs and picked the smallest (issue #1228). No universal image is
+#   built any more (issue #1269).
 # Fonts: use CRAFT_FONTS_DIR or ../craft-fonts; download the pinned checkout if absent.
 #
 # Signing (env):
@@ -23,11 +24,11 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 HERE="$ROOT/packaging/macos"
 
-ARCH=universal
+ARCH=
 SKIP_BUILD=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --arch) ARCH="$2"; shift 2 ;;
+    --arch) [[ $# -ge 2 ]] || { echo "--arch needs arm64 or x64" >&2; exit 2; }; ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -35,10 +36,9 @@ while [[ $# -gt 0 ]]; do
 done
 # LIPO_ARCHS: what `lipo -archs` must print for each binary, sorted
 case "$ARCH" in
-  universal) TARGETS=(aarch64-apple-darwin x86_64-apple-darwin) LIPO_ARCHS="arm64 x86_64" ;;
   arm64) TARGETS=(aarch64-apple-darwin) LIPO_ARCHS="arm64" ;;
   x64) TARGETS=(x86_64-apple-darwin) LIPO_ARCHS="x86_64" ;;
-  *) echo "unknown --arch $ARCH (universal, arm64 or x64)" >&2; exit 2 ;;
+  *) echo "unknown or missing --arch '${ARCH}' (arm64 or x64)" >&2; exit 2 ;;
 esac
 
 # Keep in sync with LSMinimumSystemVersion in Info.plist.in.
@@ -124,9 +124,15 @@ notarize() {
 echo "==> assembling $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Executable and icon carry the display name (CFBundleExecutable / CFBundleIconFile).
-cp "$WORK/bin/$BRAND_BINARY" "$APP/Contents/MacOS/$NAME"
+mv "$WORK/bin/$BRAND_BINARY" "$APP/Contents/MacOS/$NAME"
 ICNS="$(find "$ROOT/assets/app-icon" -maxdepth 1 -name '*.icns' | sort | head -n 1)"
-cp "$ICNS" "$APP/Contents/Resources/$NAME.icns"
+# cp -c where it clones every source this build copies from (the icon, the craft-fonts checkout, the DMG files, the
+# README and licences), into the build folder: tested once here, plain cp otherwise (packaging/env.sh).
+# $CRAFT_FONTS_DIR is set by prepare_fonts above, so the probe's use of it is safe under set -u.
+clone_probe "$WORK" "$ICNS" "$CRAFT_FONTS_DIR/fonts/manifest.txt" "$HERE/dmg/background.tiff" \
+  "$HERE/dmg/dmg-layout.DS_Store" "$ROOT/README.md"
+echo "==> cp: ${CP_CLONE[*]:-plain cp (no APFS clone here)}"
+cp_clone "$ICNS" "$APP/Contents/Resources/$NAME.icns"
 brand_render "$HERE/Info.plist.in" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
@@ -144,7 +150,7 @@ trim() {
 copy_fonts() {
   local src="$1" dest="$2" line file lfile sum n=0
   mkdir -p "$dest/fonts"
-  cp "$src/fonts/manifest.txt" "$dest/fonts/manifest.txt"
+  cp_clone "$src/fonts/manifest.txt" "$dest/fonts/manifest.txt"
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
     # family | style | file | scripts | licence | licence file | sha256 | source
@@ -153,7 +159,7 @@ copy_fonts() {
     for f in "$file" "$lfile"; do
       case "$f" in "" | /* | *..*) echo "error: fonts/manifest.txt: unexpected path '$f'" >&2; return 1 ;; esac
       mkdir -p "$dest/$(dirname "$f")"
-      cp "$src/$f" "$dest/$f"
+      cp_clone "$src/$f" "$dest/$f"
     done
     if [[ "$(shasum -a 256 "$dest/$file" | cut -d' ' -f1)" != "$sum" ]]; then
       echo "error: $file does not match its checksum in fonts/manifest.txt" >&2
@@ -201,8 +207,8 @@ copy_docs "$APP/Contents/Resources/Licenses"
 if [[ "$ARCH" != x64 ]]; then
   (cd "$ROOT" && cargo xtask onnxruntime fetch --dest "$WORK/onnxruntime" --platform macos-aarch64)
   mkdir -p "$APP/Contents/Frameworks"
-  cp "$WORK/onnxruntime/"*.dylib "$APP/Contents/Frameworks/"
-  cp "$WORK/onnxruntime/"*.txt "$APP/Contents/Resources/Licenses/"
+  mv "$WORK/onnxruntime/"*.dylib "$APP/Contents/Frameworks/"
+  mv "$WORK/onnxruntime/"*.txt "$APP/Contents/Resources/Licenses/"
 fi
 
 # Remove inherited build-time extended attributes BEFORE code signing.
@@ -232,15 +238,15 @@ fi
 echo "==> building $DMG"
 STAGE="$WORK/dmg"
 mkdir -p "$STAGE"
-ditto "$APP" "$STAGE/$NAME.app"
+mv "$APP" "$STAGE/$NAME.app"
 # While [legacy] display_names is non-empty in the brand file, add a hidden `<name>.app` copy under each
 # earlier name: the updater of a build released under that name looks for its own name in the image
 # (fork #411). Restore the block from 0a528340e when the next rename needs it.
 ln -s /Applications "$STAGE/Applications"
 # Finder window layout: background, icon size and positions (packaging/macos/dmg/README.md).
 mkdir -p "$STAGE/.background"
-cp "$HERE/dmg/background.tiff" "$STAGE/.background/background.tiff"
-cp "$HERE/dmg/dmg-layout.DS_Store" "$STAGE/.DS_Store"
+cp_clone "$HERE/dmg/background.tiff" "$STAGE/.background/background.tiff"
+cp_clone "$HERE/dmg/dmg-layout.DS_Store" "$STAGE/.DS_Store"
 rm -f "$DMG"
 # hdiutil makehybrid -hfs injects FinderInfo metadata into the signed app.
 # create -srcfolder preserves the signed app and the existing .DS_Store layout.
@@ -286,6 +292,24 @@ verify_dmg_app() {
   if [[ "$rc" = 0 ]] && [[ "$NOTARIZE" = 1 ]]; then
     spctl --assess --type execute -vvv "$copy/$NAME.app" || rc=1
   fi
+  # The CLI of the finished image, from the install copy (not the read-only mount, where a CLI may try to
+  # write beside itself). Only where this Mac runs the architecture natively: an Intel build on Apple silicon
+  # needs Rosetta, which a build machine needn't have. A fresh settings folder: no settings written, no update check.
+  if [[ "$rc" = 0 ]]; then
+    if [[ " $LIPO_ARCHS " == *" $(uname -m) "* ]]; then
+      local cfg
+      cfg="$(mktemp -d "$WORK/verify-cfg.XXXXXX")" || cfg=""
+      if [[ -n "$cfg" ]]; then
+        env "${BRAND_ENV_PREFIX}_CONFIG_DIR=$cfg" "$copy/$NAME.app/Contents/MacOS/$CLI" --version || rc=1
+        rm -rf "$cfg"
+      else
+        echo "error: could not make a scratch settings folder for the CLI check" >&2
+        rc=1
+      fi
+    else
+      echo "==> not running the $ARCH CLI on this $(uname -m) Mac"
+    fi
+  fi
   if [[ "$rc" != 0 ]]; then
     echo "error: published-image app verification failed; reject $DMG" >&2
     xattr -lr "$mount/$NAME.app" >&2 || true
@@ -303,14 +327,6 @@ if [[ "$NOTARIZE" = 1 ]]; then
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"
   spctl --assess --type open --context context:primary-signature -vvv "$DMG"
-fi
-
-# only where this Mac runs it natively: an Intel build on Apple silicon needs Rosetta, which a
-# build machine needn't have
-if [[ " $LIPO_ARCHS " == *" $(uname -m) "* ]]; then
-  "$APP/Contents/MacOS/$CLI" --version
-else
-  echo "==> not running the $ARCH CLI on this $(uname -m) Mac"
 fi
 echo "==> done"
 ls -lh "$DMG"

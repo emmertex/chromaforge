@@ -656,8 +656,10 @@ pub(crate) enum FaceScanMode {
     New,
     /// Rebuild embeddings for every existing face region in the selected scope.
     Rebuild,
-    /// Rebuild embeddings for named faces in the selected scope, refreshing the recognition gallery.
+    /// Rebuild embeddings for named faces in the selected scope, refreshing the recognition gallery and prototypes.
     RebuildNamed,
+    /// Train / rebuild identity prototypes from confirmed (named) faces, embedding any missing ones first.
+    TrainPrototypes,
     /// Run detection again and merge detections with existing regions.
     Rescan,
 }
@@ -670,6 +672,7 @@ impl FaceScanMode {
             Self::New => "new",
             Self::Rebuild => "rebuild",
             Self::RebuildNamed => "rebuildNamed",
+            Self::TrainPrototypes => "trainPrototypes",
             Self::Rescan => "rescan",
         }
     }
@@ -683,8 +686,19 @@ impl FaceScanMode {
     }
 
     pub(crate) fn named_only(self) -> bool {
-        self == Self::RebuildNamed
+        matches!(self, Self::RebuildNamed | Self::TrainPrototypes)
     }
+}
+
+/// Confirmed faces to train prototypes from when a maintenance scan completes.
+#[derive(Clone, Debug)]
+pub(crate) struct PrototypePlan {
+    pub faces: Vec<(u64, usize, Rect)>,
+    pub rebuild_embeddings: bool,
+    pub replace: bool,
+    /// Add these faces to what each person was trained on, instead of choosing again.
+    pub merge: bool,
+    pub recognize_after: bool,
 }
 
 /// One photo's first or follow-up stage in a maintenance scan.
@@ -710,11 +724,13 @@ pub(crate) struct FaceScanStatus {
     pub failed: u64,
     pub cancelled: bool,
     pub task_id: Option<u64>,
+    pub trained_faces: Option<usize>,
+    pub people_updated: Option<usize>,
 }
 
 impl FaceScanStatus {
     pub(crate) fn value(&self) -> Value {
-        json!({
+        let mut out = json!({
             "state": self.state,
             "mode": self.mode,
             "scope": self.scope,
@@ -724,7 +740,14 @@ impl FaceScanStatus {
             "failed": self.failed,
             "cancelled": self.cancelled,
             "taskId": self.task_id,
-        })
+        });
+        if let (Some(trained), Some(people)) = (self.trained_faces, self.people_updated)
+            && let Some(map) = out.as_object_mut()
+        {
+            map.insert("trainedFaces".to_string(), json!(trained));
+            map.insert("peopleUpdated".to_string(), json!(people));
+        }
+        out
     }
 }
 
@@ -739,6 +762,8 @@ pub(crate) struct FaceScanRun {
     pub named_only: bool,
     /// Region keys to embed for a face-scoped pass; detection still operates on whole photos.
     pub selected_regions: Option<HashSet<Key>>,
+    /// Prototype training plan executed once the required confirmed faces have embeddings.
+    pub prototype_plan: Option<PrototypePlan>,
     /// The subset of `FacesState::in_flight` belonging to this request.
     pub in_flight: HashSet<lcc_catalog::PhotoId>,
     pub total: u64,
@@ -759,6 +784,8 @@ impl FaceScanRun {
             failed: self.failed,
             cancelled: self.cancelled,
             task_id: Some(self.task.id()),
+            trained_faces: None,
+            people_updated: None,
         }
     }
 }
@@ -773,6 +800,8 @@ pub(crate) struct FacesState {
     /// `<model id>@<sha256>` and the loaded model.
     pub embedder: Option<(String, Arc<lcc_faces::runtime::Embedder>)>,
     pub index: Index,
+    /// Trained identity prototypes for the active recognition model (issue #1886).
+    pub prototypes: crate::face_prototypes::Prototypes,
     /// When the models folder was last looked at (the per-frame pump trusts a look for a second).
     pub checked: Option<std::time::Instant>,
     /// How many of a person's best matching faces a match is based on when last looked up, and when.
@@ -819,6 +848,7 @@ impl FacesState {
         }
         self.last_maintenance = None;
         self.index.reset("", 0, None);
+        self.prototypes.reset("", 0, None);
         self.scanned.reset(None);
         self.scan_failed.clear();
         self.manifest = None;

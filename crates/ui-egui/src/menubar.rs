@@ -2453,6 +2453,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Stopping Find Missing Photos (its row's ✕, Quit) ends the search between photos: nothing is relinked, though the
+    /// folder holds the missing photo's file (an unstopped search relinks it: `find_missing_waited_structured_results_and_background_mode`).
+    #[test]
+    fn stopping_find_missing_relinks_nothing() {
+        let dir = lcc_testkit::TempDir::new("lc-ui-missing-stop");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("orig")).unwrap();
+        std::fs::create_dir_all(dir.join("found")).unwrap();
+        let img = lcc_raster::Rgba8::from_fn(8, 8, |_, _| [10, 20, 30, 255]);
+        let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
+        std::fs::write(dir.join("orig/pic.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+        let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), Default::default());
+        app.session.execute("library.import", &json!({"paths": [dir.join("orig").to_string_lossy()]})).unwrap();
+        std::fs::rename(dir.join("orig/pic.png"), dir.join("found/pic.png")).unwrap();
+        let paths = |app: &LccApp| lcc_engine::cmd::missing::find_candidates(&app.session.catalog).into_iter().map(|c| c.path).collect::<Vec<_>>();
+        let before = paths(&app);
+        // the search waits a moment before it looks, so the stop lands first
+        app.ui.find_missing_test_delay = Some(std::time::Duration::from_millis(300));
+        let bg = run_item(&mut app, "file.findMissing", json!({"folder": dir.join("found").to_string_lossy()})).unwrap();
+        assert_eq!(bg, json!({"background": true}));
+        let row = app.session.activity.list().first().map(|t| t.id).expect("the search has a row");
+        app.session.activity.cancel(row).expect("its row can be stopped");
+        let t0 = std::time::Instant::now();
+        let ctx = app.tasks.repaint.clone().unwrap_or_default();
+        assert!(crate::tasks::wait(&mut app, &ctx, std::time::Duration::from_secs(5)), "it stopped within a few seconds");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+        let result = app.ui.last_find_missing_result.clone();
+        assert!(
+            matches!(&result, Some(Err(e)) if e.contains(lcc_engine::cmd::missing::FIND_MISSING_STOPPED)),
+            "the search says it was stopped: {result:?}"
+        );
+        assert_eq!(paths(&app), before, "nothing was relinked");
+        assert!(app.ui.toast().is_none(), "a stop the user asked for needs no message: {:?}", app.ui.toast().map(|t| t.text.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1528: `file.findMissing` with `wait: true` must return when its own search finishes,
     /// even if unrelated background tasks remain active in `app.tasks`.
     #[test]
@@ -2474,7 +2510,7 @@ mod tests {
         crate::tasks::spawn(
             &mut app,
             "Unrelated Long Background Task",
-            None,
+            crate::tasks::Row::None("a test's stand-in for work with no row"),
             move || {
                 let _ = rx_unblock.recv();
             },

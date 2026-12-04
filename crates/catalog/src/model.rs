@@ -29,8 +29,10 @@ pub struct Stack {
 }
 
 impl Stack {
-    pub fn top(&self) -> PhotoId {
-        self.photos[0]
+    /// The photo on top of the stack; `None` for a stack without members (none is kept: [`crate::Catalog::repair`] takes it
+    /// off when a catalog loads).
+    pub fn top(&self) -> Option<PhotoId> {
+        self.photos.first().copied()
     }
     pub fn position(&self, id: PhotoId) -> Option<usize> {
         self.photos.iter().position(|p| *p == id)
