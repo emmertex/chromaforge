@@ -664,3 +664,40 @@ fn albums_list_counts_a_set_and_marks_a_collection_that_tests_a_broken_one() {
     let marked = find(outer)["problems"].to_string();
     assert!(marked.contains("rules need fixing"), "the collection that tests it is marked: {marked}");
 }
+
+/// `album.delete` says which smart collections that stay test what it deleted (directly, through another smart
+/// collection, or through a folder that went with it): they list fewer photos from now on. Collections that go with
+/// it, and ones that test nothing deleted, are not named; Undo brings everything back.
+#[test]
+fn album_delete_names_the_smart_collections_that_tested_what_it_deleted() {
+    let mut s = Session::with_demo();
+    let made = |s: &mut Session, params: serde_json::Value| -> u64 { s.execute("album.create", &params).unwrap()["id"].as_u64().unwrap() };
+    let smart_testing = |s: &mut Session, name: &str, album: u64| -> u64 {
+        let rules = json!({"ruleSet": {"rules": [{"field": "album", "op": "isNot", "value": album}]}});
+        s.execute("album.createSmart", &json!({"name": name, "rules": rules})).unwrap()["id"].as_u64().unwrap()
+    };
+    let target = made(&mut s, json!({"name": "Target", "addSelected": false}));
+    let other = made(&mut s, json!({"name": "Other", "addSelected": false}));
+    let direct = smart_testing(&mut s, "Direct", target);
+    let through = smart_testing(&mut s, "Through", direct);
+    let unrelated = smart_testing(&mut s, "Unrelated", other);
+    let affected =
+        |r: &serde_json::Value| -> Vec<u64> { r["smartCollectionsAffected"].as_array().unwrap().iter().map(|a| a["id"].as_u64().unwrap()).collect() };
+    let r = s.execute("album.delete", &json!({"id": target})).unwrap();
+    assert_eq!(r["ok"], true);
+    assert_eq!(affected(&r), vec![direct, through], "the smart collection that tests it, and the one that tests that one");
+    assert!(!affected(&r).contains(&unrelated));
+    assert_eq!(r["smartCollectionsAffected"][0]["name"], "Direct");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.album(lcc_catalog::AlbumId(target)).is_some(), "undo brings the collection back");
+    // a folder: a smart collection outside it that tests a collection inside is named; one that goes with it is not
+    let folder = made(&mut s, json!({"name": "Folder", "folder": true, "addSelected": false}));
+    let inside = made(&mut s, json!({"name": "Inside", "parent": folder, "addSelected": false}));
+    let outside_tests_inside = smart_testing(&mut s, "Outside", inside);
+    let r = s.execute("album.delete", &json!({"id": folder})).unwrap();
+    assert_eq!(affected(&r), vec![outside_tests_inside]);
+    // nothing tests it: an empty list, still there
+    let alone = made(&mut s, json!({"name": "Alone", "addSelected": false}));
+    let r = s.execute("album.delete", &json!({"id": alone})).unwrap();
+    assert_eq!(r["smartCollectionsAffected"], json!([]));
+}

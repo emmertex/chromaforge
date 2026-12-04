@@ -2437,7 +2437,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Collection",
             [],
             None,
-            "{id}: deletes the collection or folder and its descendants, keeping photos in the library; one undo step",
+            "{id} → {ok, smartCollectionsAffected: [{id, name}]}: deletes the collection or folder and its descendants, keeping photos in the library; one undo step. smartCollectionsAffected are the smart collections left that test what was deleted (directly or through another smart collection): they list fewer photos now, and Undo brings them back",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.delete")?;
@@ -2463,11 +2463,19 @@ pub fn specs() -> Vec<CommandSpec> {
                         pending.extend(nested);
                     }
                 }
+                // the smart collections that stay and test what goes (directly or through another smart collection): their
+                // lists change, so the caller can say so
+                let affected: Vec<Value> = s
+                    .catalog
+                    .albums()
+                    .filter(|a| a.is_smart() && !removed.contains(&a.id) && removed.iter().any(|gone| s.catalog.album_reaches(a.id, *gone)))
+                    .map(|a| json!({"id": a.id.0, "name": a.name}))
+                    .collect();
                 let ops = order.into_iter().rev().map(|id| Op::RemoveAlbum { id }).collect();
                 // a deleted album that was being shown gives way to All Photos, as after any
                 // other way it goes (`Session::reconcile_view`)
                 s.commit(if folder { "Delete Folder" } else { "Delete Collection" }, Op::Batch { ops })?;
-                ok()
+                Ok(json!({"ok": true, "smartCollectionsAffected": affected}))
             }
         ),
         cmd!("album.move", "Move Collection", [], None, "{id, parent?: folderId|null}", always, |s, p| {

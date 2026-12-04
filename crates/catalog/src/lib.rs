@@ -902,9 +902,7 @@ impl Catalog {
                 self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).count()
             }
             // a collection set holds the photos of the collections in it, each once (as its list and grid show them)
-            Some(a) if a.folder => {
-                self.album_photos(id).iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count()
-            }
+            Some(a) if a.folder => self.album_photos(id).iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count(),
             Some(a) => a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count(),
             None => 0,
         }
@@ -2081,7 +2079,8 @@ fn foresee<'a>(graph: &mut AlbumGraph, op: &'a Op, edited: &mut Vec<(AlbumId, Op
 
 /// What a repair changes (or, for [`Catalog::damage_found`], would change), by kind, so that whoever shows it needs no
 /// reading of the message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum RepairKind {
     /// A photo, collection or stack filed under an id that isn't its own.
     FiledAs,
@@ -2100,7 +2099,7 @@ pub enum RepairKind {
 }
 
 /// One change of a repair: what kind, and the sentence for a log or a message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct RepairNote {
     pub kind: RepairKind,
     pub message: String,
