@@ -84,7 +84,7 @@ fn small(x: f32, k: f32) -> f32 {
 
 // `skin::norm`.
 fn norm(v: vec4<f32>, fallback: vec3<f32>) -> vec3<f32> {
-    if (v.w > 1e-3) {
+    if (v.w > SKIN_MIN_BAND_WEIGHT) {
         let r = 1.0 / v.w;
         return vec3<f32>(v.x * r, v.y * r, v.z * r);
     }
@@ -300,14 +300,14 @@ fn skin_combine(@builtin(global_invocation_id) g: vec3<u32>) {
     let lo = v2.x - v3.x;
     var dl = -amount * md * small(md, k_mid) - even * lo * small(lo, k_low) + tex * hi;
     let hot = max(md + lo - margin, 0.0);
-    let shine = shine_amt * min(hot * 3.0, 1.0);
+    let shine = shine_amt * min(hot * SKIN_SHINE_RAMP, 1.0);
     dl -= shine_amt * strength * hot;
     let va = v1.y - v3.y;
     let vb = v1.z - v3.z;
     let ma = v1.y - v2.y;
     let mb = v1.z - v2.z;
-    let da = -even_c * va * small(va, k_chroma) - red * max(va, 0.0) * (1.0 - even_c) - 0.5 * amount * ma - shine * 0.6 * va;
-    let db = -even_c * vb * small(vb, k_chroma) - 0.5 * amount * mb - shine * 0.6 * vb;
+    let da = -even_c * va * small(va, k_chroma) - red * max(va, 0.0) * (1.0 - even_c) - SKIN_AMOUNT_COLOUR * amount * ma - shine * SKIN_SHINE_COLOUR * va;
+    let db = -even_c * vb * small(vb, k_chroma) - SKIN_AMOUNT_COLOUR * amount * mb - shine * SKIN_SHINE_COLOUR * vb;
     let out = shifted(px, dl, da, db, k);
     let res = px + m * (out - px);
     img[ii] = res.x;

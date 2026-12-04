@@ -850,6 +850,13 @@ fn constants() -> String {
     s += &format!("const POINT_WORDS: u32 = {}u;\n", lcc_pipeline::colorops::POINT_WORDS);
     // the HSL curves' table length and Smooth Skin's face limit: one source with the CPU's (`HslK`, the settings' limit)
     s += &format!("const HSL_N: u32 = {}u;\nconst SKIN_FACES: u32 = {}u;\n", lcc_pipeline::colorops::HSL_LUT_N, lcc_develop::MAX_SKIN_FACES);
+    // Smooth Skin's combine numbers (`skin::SHINE_RAMP` and the others), shared with the kernel's `skin_combine`
+    {
+        use lcc_pipeline::skin::{AMOUNT_COLOUR, MIN_BAND_WEIGHT, SHINE_COLOUR, SHINE_RAMP};
+        s += &format!(
+            "const SKIN_SHINE_RAMP: f32 = {SHINE_RAMP:?};\nconst SKIN_SHINE_COLOUR: f32 = {SHINE_COLOUR:?};\nconst SKIN_AMOUNT_COLOUR: f32 = {AMOUNT_COLOUR:?};\nconst SKIN_MIN_BAND_WEIGHT: f32 = {MIN_BAND_WEIGHT:?};\n"
+        );
+    }
     // the narrowest input domain a LUT has, as `Lut3d::apply` clamps it (the kernel's `lut_apply` does the same)
     s += &format!("const LUT_MIN_SPAN: f32 = {:?};\n", lcc_pipeline::lut::MIN_DOMAIN_SPAN);
     s += &format!("const LOCAL_POINT_WORDS: u32 = {}u;\n", crate::params::LOCAL_POINT_WORDS);
@@ -1968,6 +1975,36 @@ mod tests {
             }
         }
         assert!(!src.contains("1.8"), "the curve space's gamma is typed into finish.wgsl");
+    }
+
+    /// Smooth Skin's combine numbers (the shine ramp and colour pull, Amount's colour term, the band weight floor) are the
+    /// pipeline's own, written into the prelude, and `skin.wgsl` uses them by name: a literal typed back into the kernel
+    /// (which agrees by luck until the CPU's number moves, with no GPU runner to see it) leaves a name unused or a number
+    /// in the source and fails here. The dl / da / db formula itself is the same text on both sides, held by the GPU tests
+    /// (`tests/skin_gpu.rs`) where there is an adapter.
+    #[test]
+    fn smooth_skins_combine_numbers_are_injected_and_used_by_name() {
+        use lcc_pipeline::skin::{AMOUNT_COLOUR, MIN_BAND_WEIGHT, SHINE_COLOUR, SHINE_RAMP};
+        let consts = super::constants();
+        let src = include_str!("wgsl/skin.wgsl");
+        for (name, value) in [
+            ("SKIN_SHINE_RAMP", SHINE_RAMP),
+            ("SKIN_SHINE_COLOUR", SHINE_COLOUR),
+            ("SKIN_AMOUNT_COLOUR", AMOUNT_COLOUR),
+            ("SKIN_MIN_BAND_WEIGHT", MIN_BAND_WEIGHT),
+        ] {
+            assert!(consts.contains(&format!("const {name}: f32 = {value:?};")), "{name} is not injected");
+            assert!(src.contains(name), "skin.wgsl does not use {name}");
+            // (a literal of the number in a line that holds the combine step's other terms)
+            let typed = format!("{value:?}");
+            assert!(
+                !src.lines().any(|l| !l.trim_start().starts_with("//")
+                    && l.contains(&typed)
+                    && (l.contains("shine") || l.contains("amount") || l.contains("v.w"))),
+                "{typed} is typed into skin.wgsl"
+            );
+        }
+        assert!(!src.contains("1e-3"), "the band weight floor is typed into skin.wgsl");
     }
 
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.

@@ -50,6 +50,14 @@ const BUCKET_RATIO: f64 = 1.5;
 const MIN_COVERAGE: f32 = 1.0 / 256.0;
 /// Skin cells whose logit is above this bound the work (sigmoid ≈ 0.02).
 const MIN_LOGIT: f32 = -4.0;
+/// Shine: the excess brightness (log2) at which the colour pull is fully on is `1 / SHINE_RAMP`.
+pub const SHINE_RAMP: f32 = 3.0;
+/// Shine: the share of a hot spot's colour (its distance from the skin around it) the pull takes back, at Reduce Shine 100.
+pub const SHINE_COLOUR: f32 = 0.6;
+/// Amount's colour term: the share of the middle band's colour swing Amount takes out.
+pub const AMOUNT_COLOUR: f32 = 0.5;
+/// A band image whose skin weight is at or under this has no value of its own: the band below it stands in ([`norm`]).
+pub const MIN_BAND_WEIGHT: f32 = 1e-3;
 /// Rec. 2020 luminance weights (the pipeline's working space).
 const KR: f32 = 0.2627;
 const KG: f32 = 0.6780;
@@ -252,7 +260,7 @@ fn reduce(src: &Image<[f32; 4]>, f: usize) -> Image<[f32; 4]> {
 /// The normalized band value `v[..3] / v[3]`, or `fallback` where the skin weight is too thin.
 #[inline]
 fn norm(v: [f32; 4], fallback: [f32; 3]) -> [f32; 3] {
-    if v[3] > 1e-3 {
+    if v[3] > MIN_BAND_WEIGHT {
         let r = 1.0 / v[3];
         [v[0] * r, v[1] * r, v[2] * r]
     } else {
@@ -586,14 +594,15 @@ fn smooth_bucket(img: &mut Rgb32f, work: &Work, b: &Bucket) {
             // shine: what stands brighter than the skin around it (the middle and low bands above
             // a small margin, so the face's own light and shading stay) toned down towards it
             let hot = (md + lo - SHINE_MARGIN).max(0.0);
-            let shine = p.shine * (hot * 3.0).min(1.0);
+            let shine = p.shine * (hot * SHINE_RAMP).min(1.0);
             dl -= p.shine * SHINE_STRENGTH * hot;
             // colour: blotches (middle + low bands) evened, redder patches reduced, the middle band softened
             let (va, vb) = (v1[1] - v3[1], v1[2] - v3[2]);
             let (ma, mb) = (v1[1] - v2[1], v1[2] - v2[2]);
             // (and a hot spot's washed-out colour back towards the skin's)
-            let da = -even_c * va * small(va, k_chroma) - p.red * va.max(0.0) * (1.0 - even_c) - 0.5 * p.amount * ma - shine * 0.6 * va;
-            let db = -even_c * vb * small(vb, k_chroma) - 0.5 * p.amount * mb - shine * 0.6 * vb;
+            let da =
+                -even_c * va * small(va, k_chroma) - p.red * va.max(0.0) * (1.0 - even_c) - AMOUNT_COLOUR * p.amount * ma - shine * SHINE_COLOUR * va;
+            let db = -even_c * vb * small(vb, k_chroma) - AMOUNT_COLOUR * p.amount * mb - shine * SHINE_COLOUR * vb;
             let out = shifted(px, dl, da, db);
             if let Some(o) = row.get_mut(gx) {
                 *o = std::array::from_fn(|k| px[k] + m * (out[k] - px[k]));
