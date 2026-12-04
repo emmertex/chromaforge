@@ -384,6 +384,8 @@ impl Session {
                 && let Some(before) = self.develop_of(f.id)
                 // turned by hand meanwhile: the answer is about how it was
                 && before.orientation == f.shown
+                // (a clip's frames are never turned: see `photo.rotateLeft`)
+                && !self.is_clip(f.id)
             {
                 let d = crate::cmd::library::turned(self, f.id, &before, true, f.verdict.correction);
                 if let Some(op) = self.develop_op(f.id, d, "Auto Orient") {

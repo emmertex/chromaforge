@@ -2192,6 +2192,11 @@ impl Session {
         }
     }
 
+    /// Whether photo `id` is a video clip.
+    pub(crate) fn is_clip(&self, id: PhotoId) -> bool {
+        self.catalog.photo(id).is_some_and(|p| p.kind == lcc_catalog::MediaKind::Video)
+    }
+
     /// The uncropped frame of photo `id` under settings `d`, with its lens: where mask
     /// coordinates go through its warp ([`lcc_pipeline::geometry::Frame::for_mask`]).
     pub(crate) fn mask_frame(&self, id: PhotoId, d: &DevelopSettings) -> Option<lcc_pipeline::geometry::Frame> {

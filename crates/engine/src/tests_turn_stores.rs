@@ -142,3 +142,46 @@ fn a_sync_that_turns_the_photo_turns_the_stores_it_kept_only() {
     assert!(near(now.geometry.guides[0].0, cw(before.geometry.guides[0].0)));
     assert!((now.geometry.horizontal + 30.0).abs() < 1e-9);
 }
+
+fn clip_in(s: &mut Session) -> lcc_catalog::PhotoId {
+    let id = s.catalog.alloc_photo_id();
+    let mut p = lcc_catalog::Photo::new(id, lcc_catalog::Source::File { path: "/v/c.mp4".into() }, "c.mp4", "mp4", 64, 48, "2026-10-12T00:00:00");
+    p.kind = lcc_catalog::MediaKind::Video;
+    p.video = Some(lcc_catalog::VideoMeta {
+        duration: 2.0,
+        fps_num: 25,
+        fps_den: 1,
+        width: 64,
+        height: 48,
+        codec: "h264".into(),
+        has_audio: false,
+        trim_in: 0.0,
+        trim_out: None,
+        poster_time: None,
+    });
+    s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    id
+}
+
+/// Rotate on a clip is refused (a clip's frames are never turned, so a stored turn would only turn its crop under a
+/// picture that did not move); in a selection with photos, the photos turn and the clip is left as it was.
+#[test]
+fn a_clip_is_not_rotated() {
+    let mut s = Session::with_demo();
+    let photo = s.active().unwrap();
+    let clip = clip_in(&mut s);
+    let mut d = DevelopSettings::default();
+    d.crop.geometry.rect = lcc_geom::Rect::new(0.1, 0.2, 0.6, 0.9);
+    s.set_develop(clip, d.clone(), "Crop").unwrap();
+    for name in ["photo.rotateRight", "photo.rotateLeft"] {
+        let err = s.execute(name, &json!({"ids": [clip.0]})).unwrap_err().to_string();
+        assert!(err.contains("video clip can't be rotated"), "{err}");
+        assert_eq!(s.develop_of(clip).unwrap().crop.geometry.rect, d.crop.geometry.rect, "the clip's crop is as it was");
+    }
+    // a mixed selection: the photo turns, the clip does not, and the answer says so
+    let out = s.execute("photo.rotateRight", &json!({"ids": [photo.0, clip.0]})).unwrap();
+    assert_eq!(out["changed"], 1);
+    assert_eq!(out["skippedClips"], 1);
+    assert_ne!(s.develop_of(photo).unwrap().orientation, lcc_geom::Orientation::Normal);
+    assert_eq!(s.develop_of(clip).unwrap().crop.geometry.rect, d.crop.geometry.rect);
+}

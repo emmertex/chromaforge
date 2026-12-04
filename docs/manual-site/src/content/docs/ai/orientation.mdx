@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 - **Where**: select photos in the Library grid or the filmstrip, then **Photo ▸ Rotate & Flip ▸ Auto Orient (AI)**.
 - **What it does**: it looks at each photo as it is shown now and turns the ones it is sure are sideways or upside down by 90°, 180° or 270°. This is for scans, photos from messaging apps, and shots taken straight down or up, whose files say nothing or the wrong thing about which way is up.
-- **Like Rotate Left / Right**: the turn is an edit in the library, never a change to the file, and everything placed on the photo turns with it: the crop, masks, spot removal, red eye, the Lens Blur focus point and brush, and the Upright and Transform corrections. All the photos one run turns are one step: **Edit ▸ Undo** puts them all back.
+- **Like Rotate Left / Right**: the turn is an edit in the library, never a change to the file, and everything placed on the photo turns with it: the crop, masks, spot removal, red eye, the Lens Blur focus point and brush, and the Upright and Transform corrections. Video clips are never turned. All the photos one run turns are one step: **Edit ▸ Undo** puts them all back.
 - **Only when sure**: a photo it can't decide (a flat-lay, a texture, a sky) is left as it is. A photo you turn by hand while it runs is left alone too.
 - **In the background**: an activity row "Detecting orientation · 3 of 20" shows progress; its **✕** stops the run, and then nothing is turned.
 - **Needs** the CLIP model (`clip-vit-b32-laion2b`, MIT) from Settings ▸ **AI Models** ▸ Semantic search, the same one AI search uses, and an orientation classifier for it (below). Semantic search itself may be off.

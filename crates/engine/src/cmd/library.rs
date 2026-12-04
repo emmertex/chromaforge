@@ -723,9 +723,16 @@ pub(crate) fn turned(s: &Session, id: PhotoId, before: &DevelopSettings, cw: boo
 }
 
 fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
+    let cmd = if cw { "photo.rotateRight" } else { "photo.rotateLeft" };
     let targets = s.targets(p)?;
+    // a clip's frames are drawn as they were shot ([`lcc_pipeline::grade::video_develop`] keeps no orientation), so
+    // a turn stored for one would turn its crop and Transform under a picture that did not turn: clips are left out
+    let (clips, photos): (Vec<PhotoId>, Vec<PhotoId>) = targets.into_iter().partition(|id| s.is_clip(*id));
+    if photos.is_empty() && !clips.is_empty() {
+        return Err(bad(cmd, "a video clip can't be rotated (its frames are shown as they were shot); Flip and Crop do apply to a clip"));
+    }
     let mut ops = Vec::new();
-    for id in targets {
+    for id in photos {
         if let Some(before) = s.develop_of(id) {
             let d = turned(s, id, &before, cw, 1);
             ops.extend(s.develop_op(id, d, "Rotate"));
@@ -733,7 +740,11 @@ fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
     }
     let n = ops.len();
     s.commit(if cw { "Rotate Right" } else { "Rotate Left" }, Op::Batch { ops })?;
-    Ok(json!({"changed": n}))
+    let mut out = json!({"changed": n});
+    if !clips.is_empty() {
+        out["skippedClips"] = json!(clips.len());
+    }
+    Ok(out)
 }
 
 fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
