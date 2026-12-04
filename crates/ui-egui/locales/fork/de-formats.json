@@ -227,6 +227,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Kachel-Cache: {mb} MB, {n} Kacheln",
   "Top {count}": "Top {count}",
   "Trained on {date} from {faces} confirmed faces": "Trainiert am {date} aus {faces} bestätigten Gesichtern",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Trainiert am {date} mit {faces} bestätigten Gesichtern; {excluded} ihrer bestätigten Gesichter bleiben beim Abgleich außen vor",
   "Trained on: {provenance}": "Trainiert mit: {provenance}",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Prototypen aus {faces} bestätigten Gesichtern von {people} Personen trainiert.",
   "Training prototypes ({photos} photos to embed)…": "Prototypen werden trainiert ({photos} Fotos einzubetten)…",

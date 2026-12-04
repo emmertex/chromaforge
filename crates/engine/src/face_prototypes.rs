@@ -1,10 +1,12 @@
 //! Trained identity prototypes computed from confirmed (**Named**) faces (issue #1886).
 //!
-//! Each person's prototype is an L2-normalized embedding centroid computed from the confirmed faces
-//! the user chose to train on (all confirmed faces, a high-count top-N subset, or a multi-selected
-//! subset in People mode). Prototypes are tied to the active recognition model's tag and dimension,
-//! stored locally beside the library (`face-prototypes-<model id>.json`, never written to XMP or
-//! exports), and reloaded when the library or model changes.
+//! Training picks *which* of a person's confirmed faces recognition learns from (all of them, a
+//! top-of-the-list subset, or a multi-selected subset in People mode) and records the ones it left out;
+//! faces confirmed later join at once, so a prototype never freezes a person's identity. The stored
+//! centroid is the summary of the trained faces (shown in the UI, and the fallback when their embeddings
+//! are gone). Prototypes are tied to the active recognition model's tag and dimension, stored locally
+//! beside the library (`face-prototypes-<model id>.json`, never written to XMP or exports), and reloaded
+//! when the library or model changes.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,8 +43,22 @@ pub(crate) struct PersonPrototype {
     /// skipped or some faces lacked embeddings).
     pub selected: usize,
     pub samples: Vec<PrototypeSample>,
+    /// Confirmed faces the training left out of matching (a per-person cap, or a picked subset). A face named
+    /// after training is not here, so it teaches recognition immediately.
+    pub excluded: Vec<PrototypeSample>,
     /// `YYYY-MM-DD` when this prototype was last trained.
     pub trained_at: String,
+}
+
+impl PersonPrototype {
+    /// Whether every face this prototype was trained on still carries the person's name with the box it had:
+    /// `present` is the person's named faces now, by photo and region index. A renamed, moved or removed face
+    /// makes the prototype stale (the caller then matches their faces as the library holds them).
+    pub fn is_current(&self, present: &std::collections::HashMap<(u64, usize), Rect>) -> bool {
+        self.samples
+            .iter()
+            .all(|sample| present.get(&(sample.photo, sample.index)).is_some_and(|rect| *rect == sample.rect))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +79,8 @@ struct StoredPerson {
     selected: usize,
     #[serde(default)]
     samples: Vec<PrototypeSample>,
+    #[serde(default)]
+    excluded: Vec<PrototypeSample>,
     #[serde(default)]
     trained_at: String,
 }
@@ -111,6 +129,7 @@ impl Prototypes {
             return;
         }
         proto.samples.truncate(MAX_SAMPLES_PER_PERSON);
+        proto.excluded.truncate(MAX_SAMPLES_PER_PERSON);
         if self.people.len() >= MAX_PEOPLE && !self.people.contains_key(&key) {
             return;
         }
@@ -214,6 +233,12 @@ impl Prototypes {
                 .take(MAX_SAMPLES_PER_PERSON)
                 .filter(|s| [s.rect.x0, s.rect.y0, s.rect.x1, s.rect.y1].iter().all(|v| v.is_finite()))
                 .collect();
+            let excluded: Vec<PrototypeSample> = person
+                .excluded
+                .into_iter()
+                .take(MAX_SAMPLES_PER_PERSON)
+                .filter(|s| [s.rect.x0, s.rect.y0, s.rect.x1, s.rect.y1].iter().all(|v| v.is_finite()))
+                .collect();
             let key = person_key(name);
             self.people.insert(
                 key,
@@ -223,6 +248,7 @@ impl Prototypes {
                     faces: person.faces.max(1),
                     selected: person.selected.max(person.faces),
                     samples,
+                    excluded,
                     trained_at: person.trained_at,
                 },
             );
@@ -250,6 +276,7 @@ impl Prototypes {
                 faces: p.faces,
                 selected: p.selected,
                 samples: p.samples.clone(),
+                excluded: p.excluded.clone(),
                 trained_at: p.trained_at.clone(),
             })
             .collect();
@@ -296,6 +323,7 @@ mod tests {
             faces: 5,
             selected: 6,
             samples: vec![sample(1, 0), sample(2, 1)],
+            excluded: vec![sample(3, 2)],
             trained_at: "2026-12-04".into(),
         });
         store.save().unwrap();
@@ -307,6 +335,12 @@ mod tests {
         assert_eq!(alice.faces, 5);
         assert_eq!(alice.selected, 6);
         assert_eq!(alice.samples.len(), 2);
+        assert_eq!(alice.excluded, vec![sample(3, 2)], "the faces left out of matching survive a restart");
+        // and a face still where the training left it keeps the prototype current, while a moved one does not
+        let here = HashMap::from([((1, 0), Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 }), ((2, 1), Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 })]);
+        assert!(alice.is_current(&here));
+        let moved = HashMap::from([((1, 0), Rect { x0: 0.5, y0: 0.2, x1: 0.7, y1: 0.4 })]);
+        assert!(!alice.is_current(&moved));
 
         // Wrong model tag or wrong dimension ignores the file cleanly.
         let mut wrong_tag = Prototypes::default();
@@ -337,6 +371,7 @@ mod tests {
             faces: 2,
             selected: 2,
             samples: vec![sample(3, 0)],
+            excluded: Vec::new(),
             trained_at: "2026-12-04".into(),
         });
         assert!(loaded.rename("Alicia", "Bob", true));

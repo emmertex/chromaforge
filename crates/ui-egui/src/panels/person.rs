@@ -34,9 +34,16 @@ pub struct Face {
 /// Summary of the persisted trained identity prototype for this person (if trained).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrototypeInfo {
+    /// The confirmed faces recognition matches them against.
     pub faces: usize,
+    /// The faces the training chose, embedded or not.
     pub selected: usize,
+    /// The confirmed faces the training left out of matching (a cap, or a picked subset).
+    pub excluded: usize,
     pub trained_at: String,
+    /// A face the training used has since been renamed, moved or removed: the prototype no longer fits the
+    /// person's faces, and retraining brings it back in line.
+    pub stale: bool,
 }
 
 /// What `faces.person` said about one person.
@@ -74,8 +81,10 @@ pub fn parse(v: &Value) -> PersonPage {
     let prototype = v.get("prototype").filter(|p| p.is_object()).and_then(|p| {
         let faces = usize::try_from(p["faces"].as_u64()?).ok()?;
         let selected = usize::try_from(p["selected"].as_u64().unwrap_or(faces as u64)).ok().unwrap_or(faces);
+        let excluded = usize::try_from(p["excluded"].as_u64().unwrap_or(0)).unwrap_or(0);
         let trained_at = p["trainedAt"].as_str().unwrap_or("").to_string();
-        Some(PrototypeInfo { faces, selected, trained_at })
+        let stale = p["stale"].as_bool().unwrap_or(false);
+        Some(PrototypeInfo { faces, selected, excluded, trained_at, stale })
     });
     PersonPage {
         name: v["name"].as_str().unwrap_or("").to_string(),
@@ -519,12 +528,23 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
         ui.label(RichText::new(count).color(t.text_dim));
         if let Some(proto) = &page.prototype {
             let badge = ui.label(RichText::new(crate::i18n::tr_format!("Prototype: {faces} faces", faces = proto.faces)).color(t.accent));
-            if !proto.trained_at.is_empty() {
-                badge.on_hover_text(crate::i18n::tr_format!(
-                    "Trained on {date} from {faces} confirmed faces",
+            let tip = if proto.excluded > 0 {
+                crate::i18n::tr_format!(
+                    "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching",
                     date = proto.trained_at,
-                    faces = proto.faces
-                ));
+                    faces = proto.faces,
+                    excluded = proto.excluded
+                )
+            } else {
+                crate::i18n::tr_format!("Trained on {date} from {faces} confirmed faces", date = proto.trained_at, faces = proto.faces)
+            };
+            badge.on_hover_text(tip);
+            if proto.stale {
+                let mark = ui.label(RichText::new(crate::i18n::tr("Stale")).color(t.caution));
+                let hint = crate::i18n::tr(
+                    "A face it was trained on has since been renamed, moved or removed: retrain to match the faces as they are now",
+                );
+                mark.on_hover_text(hint);
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -690,7 +710,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
                     "index": f.index,
                     "rect": {"x0": f.region_rect.x0, "y0": f.region_rect.y0, "x1": f.region_rect.x1, "y1": f.region_rect.y1},
                 }]);
-                run_prototype_training(app, ui.ctx(), json!({"mode": "trainPrototypes", "faces": single, "recognizeAfter": true}));
+                // `merge` adds this face to what the person was trained on, instead of training from this one face
+                run_prototype_training(app, ui.ctx(), json!({"mode": "trainPrototypes", "faces": single, "merge": true, "recognizeAfter": true}));
             }
             Hit::MaintainConfirmedOne => {
                 let single = json!([{
@@ -897,14 +918,20 @@ mod tests {
                 {"photo": "x", "index": 0, "rect": {"x0": 0.1, "y0": 0.2, "x1": 0.3, "y1": 0.5}},
             ],
             "more": [{"photo": 9, "index": 2, "score": 0.5, "rect": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}}],
-            "prototype": {"faces": 12, "selected": 15, "trainedAt": "2026-12-04"},
+            "prototype": {"faces": 12, "selected": 15, "excluded": 3, "trainedAt": "2026-12-04", "stale": true},
         });
         let page = parse(&v);
         assert_eq!((page.name.as_str(), page.total, page.ready, page.pending), ("Jane Doe", 2, true, 7));
         assert_eq!(page.confirmed.len(), 1, "a face without a box or a photo is dropped");
         assert_eq!((page.confirmed[0].photo, page.confirmed[0].index), (3, 0));
         assert_eq!((page.more.len(), page.more[0].score), (1, 0.5));
-        assert_eq!(page.prototype, Some(PrototypeInfo { faces: 12, selected: 15, trained_at: "2026-12-04".to_string() }));
+        assert_eq!(
+            page.prototype,
+            Some(PrototypeInfo { faces: 12, selected: 15, excluded: 3, trained_at: "2026-12-04".to_string(), stale: true })
+        );
+        // a prototype trained before `excluded` and `stale` existed still reads: nothing left out, and current
+        let older = parse(&json!({"prototype": {"faces": 4, "selected": 4, "trainedAt": "2026-12-01"}}));
+        assert_eq!(older.prototype.map(|p| (p.excluded, p.stale)), Some((0, false)));
         // nothing, or nonsense, is an empty page and not a crash
         for bad in [Value::Null, json!([]), json!({"confirmed": "x", "more": 5, "total": -1})] {
             assert_eq!(parse(&bad), PersonPage::default(), "{bad}");

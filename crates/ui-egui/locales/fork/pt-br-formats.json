@@ -227,6 +227,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Cache de blocos: {mb} MB, {n} blocos",
   "Top {count}": "Principais {count}",
   "Trained on {date} from {faces} confirmed faces": "Treinado em {date} com {faces} rostos confirmados",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Treinado em {date} com {faces} rostos confirmados; {excluded} dos rostos confirmados ficam fora da comparação",
   "Trained on: {provenance}": "Treinado com: {provenance}",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Protótipos treinados com {faces} rostos confirmados de {people} pessoas.",
   "Training prototypes ({photos} photos to embed)…": "Treinando protótipos ({photos} fotos para incorporar)…",

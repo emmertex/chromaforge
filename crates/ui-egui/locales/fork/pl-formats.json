@@ -233,6 +233,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Pamięć podręczna kafelków: {mb} MB, kafelki: {n}",
   "Top {count}": "Czołowe {count}",
   "Trained on {date} from {faces} confirmed faces": "Wytrenowano {date} z {faces} potwierdzonych twarzy",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Wytrenowano {date} na {faces} potwierdzonych twarzach; {excluded} ich potwierdzonych twarzy pomija się w porównywaniu",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Wytrenowano prototypy z {faces} potwierdzonych twarzy u {people} osób.",
   "Training prototypes ({photos} photos to embed)…": "Trenowanie prototypów ({photos} zdjęć do osadzenia)…",
   "Trust the SSH host key of {host} ({fingerprint})": "Ufaj kluczowi SSH hosta {host} ({fingerprint})",

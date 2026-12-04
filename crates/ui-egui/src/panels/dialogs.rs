@@ -674,6 +674,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             });
                         crate::widgets::register(ui.ctx(), "combo:faceMaintenanceMode", combo.response.rect);
                     });
+                    if mode == "rebuildNamed" {
+                        ui.add_space(6.0);
+                        let why = crate::i18n::tr("Rebuild Named Faces refreshes the people who were trained already; it trains no one new.");
+                        crate::dialog_frame::note(ui, egui::RichText::new(why).color(t.text_dim));
+                    }
                     if mode == "reset" {
                         ui.add_space(6.0);
                         crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Reset removes every face region, name, recognition example, and decision across the catalog, then pauses the face scan.")).color(t.caution));

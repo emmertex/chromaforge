@@ -244,6 +244,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Ruutuvälimuisti: {mb} Mt, ruutuja {n}",
   "Top {count}": "Top {count}",
   "Trained on {date} from {faces} confirmed faces": "Koulutettu {date} {faces} vahvistetusta kasvosta",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Koulutettu {date} {faces} vahvistetusta kasvosta; {excluded} heidän vahvistetusta kasvostaan jätetään vertailun ulkopuolelle",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Prototyypit koulutettu {faces} vahvistetusta kasvosta {people} henkilöltä.",
   "Training prototypes ({photos} photos to embed)…": "Koulutetaan prototyyppejä ({photos} kuvaa upotettavana)…",
   "Trust the SSH host key of {host} ({fingerprint})": "Luota palvelimen {host} SSH-isäntäavaimeen ({fingerprint})",

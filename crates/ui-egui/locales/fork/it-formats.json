@@ -234,6 +234,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Cache dei riquadri: {mb} MB, {n} riquadri",
   "Top {count}": "Primi {count}",
   "Trained on {date} from {faces} confirmed faces": "Addestrato il {date} su {faces} volti confermati",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Addestrato il {date} su {faces} volti confermati; {excluded} dei suoi volti confermati restano esclusi dal confronto",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Prototipi addestrati su {faces} volti confermati di {people} persone.",
   "Training prototypes ({photos} photos to embed)…": "Addestramento dei prototipi ({photos} foto da incorporare)…",
   "Trust the SSH host key of {host} ({fingerprint})": "Considerare attendibile la chiave host SSH di {host} ({fingerprint})",

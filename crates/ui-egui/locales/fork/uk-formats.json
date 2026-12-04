@@ -220,6 +220,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Кеш тайлів: {mb} МБ, тайлів: {n}",
   "Top {count}": "Топ {count}",
   "Trained on {date} from {faces} confirmed faces": "Навчено {date} на {faces} підтверджених обличчях",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Навчено {date} на {faces} підтверджених обличчях; {excluded} їхніх підтверджених облич не беруть участі в порівнянні",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Прототипи навчено на {faces} підтверджених обличчях у {people} людей.",
   "Training prototypes ({photos} photos to embed)…": "Навчання прототипів ({photos} фото для обчислення ембедінгів)…",
   "Trust the SSH host key of {host} ({fingerprint})": "Довіряти SSH-ключу хоста {host} ({fingerprint})",

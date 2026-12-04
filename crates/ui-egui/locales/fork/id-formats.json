@@ -243,6 +243,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Cache ubin: {mb} MB, {n} ubin",
   "Top {count}": "Teratas {count}",
   "Trained on {date} from {faces} confirmed faces": "Dilatih pada {date} dari {faces} wajah terkonfirmasi",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Dilatih pada {date} dari {faces} wajah terkonfirmasi; {excluded} wajah terkonfirmasi mereka dikecualikan dari pencocokan",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Prototipe dilatih dari {faces} wajah terkonfirmasi pada {people} orang.",
   "Training prototypes ({photos} photos to embed)…": "Melatih prototipe ({photos} foto untuk disematkan)…",
   "Trust the SSH host key of {host} ({fingerprint})": "Percayai kunci host SSH {host} ({fingerprint})",

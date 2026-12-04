@@ -270,6 +270,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Bộ nhớ đệm ô: {mb} MB, {n} ô",
   "Top {count}": "Hàng đầu {count}",
   "Trained on {date} from {faces} confirmed faces": "Huấn luyện ngày {date} từ {faces} khuôn mặt đã xác nhận",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Huấn luyện ngày {date} từ {faces} khuôn mặt đã xác nhận; {excluded} khuôn mặt đã xác nhận của họ bị loại khỏi so khớp",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Đã huấn luyện nguyên mẫu từ {faces} khuôn mặt đã xác nhận của {people} người.",
   "Training prototypes ({photos} photos to embed)…": "Đang huấn luyện nguyên mẫu ({photos} ảnh cần nhúng)…",
   "Trust the SSH host key of {host} ({fingerprint})": "Tin cậy khóa máy chủ SSH của {host} ({fingerprint})",

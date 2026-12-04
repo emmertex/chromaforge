@@ -284,6 +284,7 @@
   "Tile cache: {mb} MB, {n} tiles": "ფილების ქეში: {mb} მბ, {n} ფილა",
   "Top {count}": "ტოპ {count}",
   "Trained on {date} from {faces} confirmed faces": "ნაწვრთნი {date}, {faces} დადასტურებული სახიდან",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "გაწვრთნილია {date}-ზე {faces} დადასტურებული სახეებით; მათი {excluded} დადასტურებული სახე გამორიცხულია შედარებიდან",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "პროტოტიპები ნაწვრთნია {faces} დადასტურებული სახიდან {people} ადამიანის.",
   "Training prototypes ({photos} photos to embed)…": "პროტოტიპების წვრთნა ({photos} ფოტოს ჩანერგვა)…",
   "Trust the SSH host key of {host} ({fingerprint})": "{host}-ის SSH ჰოსტის გასაღებისთვის ნდობა ({fingerprint})",

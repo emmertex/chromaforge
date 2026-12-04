@@ -227,6 +227,7 @@
   "Tile cache: {mb} MB, {n} tiles": "瓦片缓存：{mb} MB，{n} 个瓦片",
   "Top {count}": "前 {count} 个",
   "Trained on {date} from {faces} confirmed faces": "训练于 {date}，基于 {faces} 张已确认人脸",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "训练于 {date}，基于 {faces} 张已确认人脸；其中 {excluded} 张已确认人脸被排除在匹配之外",
   "Trained on: {provenance}": "训练数据：{provenance}",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "已用 {people} 人的 {faces} 张已确认人脸训练原型。",
   "Training prototypes ({photos} photos to embed)…": "正在训练原型（{photos} 张照片待嵌入）…",

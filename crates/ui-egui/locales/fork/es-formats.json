@@ -227,6 +227,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Caché de teselas: {mb} MB, {n} teselas",
   "Top {count}": "Las {count} mejores",
   "Trained on {date} from {faces} confirmed faces": "Entrenado el {date} con {faces} caras confirmadas",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Entrenado el {date} con {faces} caras confirmadas; {excluded} de sus caras confirmadas quedan fuera de la comparación",
   "Trained on: {provenance}": "Entrenado con: {provenance}",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Prototipos entrenados con {faces} caras confirmadas de {people} personas.",
   "Training prototypes ({photos} photos to embed)…": "Entrenando prototipos ({photos} fotos para calcular embeddings)…",

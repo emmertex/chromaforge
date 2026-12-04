@@ -227,6 +227,7 @@
   "Tile cache: {mb} MB, {n} tiles": "タイルキャッシュ: {mb} MB、{n} タイル",
   "Top {count}": "上位 {count} 人",
   "Trained on {date} from {faces} confirmed faces": "{date} に {faces} 個の確定済みの顔からトレーニング",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "{date} に {faces} 個の確認済みの顔で学習しました。確認済みの顔のうち {excluded} 個は照合の対象外です",
   "Trained on: {provenance}": "学習データ：{provenance}",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "{people} 人の {faces} 個の確定済みの顔からプロトタイプをトレーニングしました。",
   "Training prototypes ({photos} photos to embed)…": "プロトタイプをトレーニング中 ({photos} 枚の写真を埋め込みます)…",

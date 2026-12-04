@@ -696,6 +696,8 @@ pub(crate) struct PrototypePlan {
     pub faces: Vec<(u64, usize, Rect)>,
     pub rebuild_embeddings: bool,
     pub replace: bool,
+    /// Add these faces to what each person was trained on, instead of choosing again.
+    pub merge: bool,
     pub recognize_after: bool,
 }
 

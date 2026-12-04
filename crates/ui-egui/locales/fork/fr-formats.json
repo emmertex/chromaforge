@@ -220,6 +220,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Cache de tuiles : {mb} Mo, {n} tuiles",
   "Top {count}": "Les {count} premiers",
   "Trained on {date} from {faces} confirmed faces": "Entraîné le {date} sur {faces} visages confirmés",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Entraîné le {date} sur {faces} visages confirmés ; {excluded} de ses visages confirmés sont exclus de la comparaison",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Prototypes entraînés sur {faces} visages confirmés de {people} personnes.",
   "Training prototypes ({photos} photos to embed)…": "Entraînement des prototypes ({photos} photos à intégrer)…",
   "Trust the SSH host key of {host} ({fingerprint})": "Faire confiance à la clé d’hôte SSH de {host} ({fingerprint})",

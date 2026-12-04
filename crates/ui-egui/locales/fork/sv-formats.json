@@ -248,6 +248,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Rutcache: {mb} MB, {n} rutor",
   "Top {count}": "Topp {count}",
   "Trained on {date} from {faces} confirmed faces": "Tränad {date} på {faces} bekräftade ansikten",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Tränad {date} på {faces} bekräftade ansikten; {excluded} av deras bekräftade ansikten lämnas utanför jämförelsen",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Prototyper tränade på {faces} bekräftade ansikten hos {people} personer.",
   "Training prototypes ({photos} photos to embed)…": "Tränar prototyper ({photos} foton att bädda in)…",
   "Trust the SSH host key of {host} ({fingerprint})": "Lita på SSH-värdnyckeln för {host} ({fingerprint})",

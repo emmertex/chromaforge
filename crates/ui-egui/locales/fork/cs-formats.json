@@ -233,6 +233,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Mezipaměť dlaždic: {mb} MB, {n} dlaždic",
   "Top {count}": "Top {count}",
   "Trained on {date} from {faces} confirmed faces": "Trénováno {date} z {faces} potvrzených obličejů",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Trénováno {date} na {faces} potvrzených tvářích; {excluded} jejich potvrzených tváří je vynecháno z porovnávání",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Prototypy trénovány z {faces} potvrzených obličejů u {people} osob.",
   "Training prototypes ({photos} photos to embed)…": "Trénování prototypů ({photos} fotografií k vložení)…",
   "Trust the SSH host key of {host} ({fingerprint})": "Důvěřovat klíči SSH hostitele {host} ({fingerprint})",

@@ -227,6 +227,7 @@
   "Tile cache: {mb} MB, {n} tiles": "Кэш тайлов: {mb} МБ, тайлов: {n}",
   "Top {count}": "Топ {count}",
   "Trained on {date} from {faces} confirmed faces": "Обучено {date} на {faces} подтверждённых лицах",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "Обучено {date} на {faces} подтверждённых лицах; {excluded} их подтверждённых лиц не участвуют в сравнении",
   "Trained on: {provenance}": "Обучена на: {provenance}",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "Прототипы обучены на {faces} подтверждённых лицах у {people} человек.",
   "Training prototypes ({photos} photos to embed)…": "Обучение прототипов ({photos} фото для расчёта эмбеддингов)…",

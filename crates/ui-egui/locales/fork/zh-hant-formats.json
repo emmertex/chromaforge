@@ -227,6 +227,7 @@
   "Tile cache: {mb} MB, {n} tiles": "圖磚快取：{mb} MB，{n} 個圖磚",
   "Top {count}": "前 {count} 個",
   "Trained on {date} from {faces} confirmed faces": "訓練於 {date}，依據 {faces} 張已確認人臉",
+  "Trained on {date} from {faces} confirmed faces; {excluded} of their confirmed faces are left out of matching": "訓練於 {date}，依據 {faces} 張已確認人臉；其中 {excluded} 張已確認人臉被排除在比對之外",
   "Trained on: {provenance}": "訓練資料：{provenance}",
   "Trained prototypes from {faces} confirmed faces across {people} people.": "已用 {people} 人的 {faces} 張已確認人臉訓練原型。",
   "Training prototypes ({photos} photos to embed)…": "正在訓練原型（{photos} 張照片待嵌入）…",
