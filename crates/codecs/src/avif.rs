@@ -714,7 +714,8 @@ fn to_rgb<T: Sample>(p: &Pic, nclx: Nclx) -> Result<Vec<T>> {
     let max = ((1u32 << p.bits) - 1) as f32;
     let scale = f32::from(1u16 << (p.bits - 8).min(8));
     // Normalised Y = (v − y_off)·y_mul, Cb/Cr = (v − mid)·c_mul.
-    let (y_off, y_mul, c_mul) = if nclx.full_range { (0.0, 1.0 / max, 1.0 / max) } else { (16.0 * scale, 1.0 / (219.0 * scale), 1.0 / (224.0 * scale)) };
+    let (y_off, y_mul, c_mul) =
+        if nclx.full_range { (0.0, 1.0 / max, 1.0 / max) } else { (16.0 * scale, 1.0 / (219.0 * scale), 1.0 / (224.0 * scale)) };
     let mid = f32::from(1u16 << (p.bits - 1).min(15));
     let (cw, ch) = ((p.w + p.ssx) >> p.ssx, (p.h + p.ssy) >> p.ssy);
     let matrix = Matrix::from_code(nclx.matrix);
@@ -879,7 +880,14 @@ fn check_picture<T: Sample>(p: &Pic, opts: &DecodeOptions) -> Result<()> {
 
 /// The converted pixels, transforms applied, and the bit depth of the source: one picture, or a
 /// grid whose `first` tile has been decoded.
-fn pixels<T: Sample>(c: &Container, grid: Option<&Grid>, first: Pic, nclx: Nclx, ts: &[Transform], opts: &DecodeOptions) -> Result<(Vec<T>, usize, usize, u8)> {
+fn pixels<T: Sample>(
+    c: &Container,
+    grid: Option<&Grid>,
+    first: Pic,
+    nclx: Nclx,
+    ts: &[Transform],
+    opts: &DecodeOptions,
+) -> Result<(Vec<T>, usize, usize, u8)> {
     let bits = first.bits;
     let (rgb, w, h) = match grid {
         None => {
@@ -1019,7 +1027,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     };
     // the size the file declared and the picture agree ([`decode_item`], [`primary_size`]), so
     // the buffer's size is the source size
-    let source = (u32::try_from(w).map_err(|_| Error::TooLarge(w as u64, h as u64))?, u32::try_from(h).map_err(|_| Error::TooLarge(w as u64, h as u64))?);
+    let source =
+        (u32::try_from(w).map_err(|_| Error::TooLarge(w as u64, h as u64))?, u32::try_from(h).map_err(|_| Error::TooLarge(w as u64, h as u64))?);
     let raw = Raw { width: w, height: h, model: Model::Rgb, alpha: false, premultiplied: false, buf, bit_depth: bits };
     finish(F, raw, meta, source, opts)
 }
@@ -1178,7 +1187,8 @@ mod tests {
                 let mut m = file.clone();
                 m[i] ^= x;
                 let _ = header(&m);
-                let _ = crate::decode(&m, crate::DecodeOptions::default());
+                // the unguarded decode, so a panic in our own code is not turned into an error by the guard
+                let _ = crate::decode_unguarded(&m, Format::Avif, &crate::DecodeOptions::default());
             }
         }
         // box sizes that point far outside the file
@@ -1247,7 +1257,8 @@ mod tests {
 
     #[test]
     fn every_matrix_code_inverts_its_own_forward_conversion() {
-        let colours: [[f32; 3]; 8] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.2, 0.5, 0.9], [0.9, 0.1, 0.4], [0.5, 0.5, 0.5]];
+        let colours: [[f32; 3]; 8] =
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.2, 0.5, 0.9], [0.9, 0.1, 0.4], [0.5, 0.5, 0.5]];
         for &(code, kr, kb) in MATRICES {
             for full in [true, false] {
                 // 12-bit codes from the forward conversion with these coefficients
@@ -1505,8 +1516,6 @@ mod tests {
         data: Vec<u8>,
         /// The primary item's properties, whole boxes (`av1C`, `ispe`, `colr`, …).
         props: Vec<Vec<u8>>,
-        w: u32,
-        h: u32,
     }
 
     fn donor(w: usize, h: usize) -> Donor {
@@ -1520,7 +1529,7 @@ mod tests {
         let ipco = boxes(iprp).unwrap().into_iter().find(|(t, _)| t == b"ipco").unwrap().1;
         let all: Vec<Vec<u8>> = boxes(ipco).unwrap().iter().map(|(t, b)| bx(t, b)).collect();
         let props = c.assoc[&c.primary].iter().map(|&i| all[i - 1].clone()).collect();
-        Donor { data, props, w: w as u32, h: h as u32 }
+        Donor { data, props }
     }
 
     struct ItemSpec {
@@ -1541,14 +1550,25 @@ mod tests {
     /// (type, from, to…).
     fn container(primary: u16, items: &[ItemSpec], props: &[Vec<u8>], refs: &[([u8; 4], u16, Vec<u16>)]) -> Vec<u8> {
         let infe = |i: &ItemSpec| bx(b"infe", &[&[2u8, 0, 0, 0][..], &i.id.to_be_bytes(), &[0, 0], &i.ty, &[0]].concat());
-        let iinf = bx(b"iinf", &[&[0u8, 0, 0, 0][..], &(items.len() as u16).to_be_bytes(), &items.iter().flat_map(infe).collect::<Vec<_>>()].concat());
+        let iinf =
+            bx(b"iinf", &[&[0u8, 0, 0, 0][..], &(items.len() as u16).to_be_bytes(), &items.iter().flat_map(infe).collect::<Vec<_>>()].concat());
         let iref = bx(
             b"iref",
             &[
                 &[0u8; 4][..],
                 &refs
                     .iter()
-                    .flat_map(|(t, from, to)| bx(t, &[&from.to_be_bytes()[..], &(to.len() as u16).to_be_bytes(), &to.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<_>>()].concat()))
+                    .flat_map(|(t, from, to)| {
+                        bx(
+                            t,
+                            &[
+                                &from.to_be_bytes()[..],
+                                &(to.len() as u16).to_be_bytes(),
+                                &to.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<_>>(),
+                            ]
+                            .concat(),
+                        )
+                    })
                     .collect::<Vec<_>>(),
             ]
             .concat(),
@@ -1830,7 +1850,8 @@ mod tests {
         // and a tile whose ispe disagrees with its picture
         let props: Vec<Vec<u8>> = d.props.iter().map(|p| if p.get(4..8) == Some(b"ispe") { ispe_box(8, 8) } else { p.clone() }).collect();
         let ix: Vec<u8> = (1..=props.len() as u8).collect();
-        let f = container(1, &[item(1, b"grid", &grid_payload(1, 1, 16, 16), &[]), item(2, b"av01", &d.data, &ix)], &props, &[(*b"dimg", 1, vec![2])]);
+        let f =
+            container(1, &[item(1, b"grid", &grid_payload(1, 1, 16, 16), &[]), item(2, b"av01", &d.data, &ix)], &props, &[(*b"dimg", 1, vec![2])]);
         malformed(crate::decode(&f, opts()), "ispe");
     }
 
