@@ -706,22 +706,18 @@ fn row_step(p: &Value) -> isize {
     p.get("rows").and_then(Value::as_u64).unwrap_or(1).clamp(1, 1 << 20) as isize
 }
 
-/// `before` (photo `id`'s settings) turned `quarter_turns` × 90° (clockwise when `cw`), with its crop and masks.
+/// `before` (photo `id`'s settings) turned `quarter_turns` × 90° (clockwise when `cw`), with every store of
+/// coordinates of the oriented photo ([`lcc_pipeline::settings_turn::turn_stores`]: crop, masks, spots, red eye,
+/// Lens Blur, Guided Upright, the stored Upright and the Transform sliders).
 pub(crate) fn turned(s: &Session, id: PhotoId, before: &DevelopSettings, cw: bool, quarter_turns: u8) -> DevelopSettings {
     let mut d = before.clone();
     for i in 0..quarter_turns % 4 {
         d.orientation = d.orientation.rotated(cw);
-        // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts the photo)
-        let turn = lcc_geom::Orientation::Normal.rotated(cw);
-        d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);
-        // and so do the masks: on the photo first (an old one), then turned with it
+        // old masks go on the photo first (from the frame they were drawn on), then turn with it
         if i == 0 {
             s.attach_masks(id, before, &mut d);
         }
-        for m in &mut d.masks {
-            lcc_pipeline::mask_space::turn(m, turn);
-        }
-        d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
+        lcc_pipeline::settings_turn::turn_stores(&mut d, lcc_geom::Orientation::Normal.rotated(cw));
     }
     d
 }

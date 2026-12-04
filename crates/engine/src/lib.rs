@@ -2137,6 +2137,11 @@ impl Session {
                 }
             }
         }
+        // the other stores of the oriented photo the edit kept (spots, red eye, Lens Blur, guides, Upright, the
+        // Transform sliders) follow the change of orientation too
+        if let (Some(b), Some(t)) = (&before, turn) {
+            lcc_pipeline::settings_turn::follow_kept(b, &mut settings, t);
+        }
         // a clip takes only the global grading controls and the crop: presets, paste and sync drop the rest
         let settings = Arc::new(if p.kind == lcc_catalog::MediaKind::Video { lcc_pipeline::grade::video_develop(&settings) } else { settings });
         // An edit made at a past History step (not a move between steps) rewrites the history:
@@ -3226,6 +3231,8 @@ mod tests_target_params;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_timelapse;
+#[cfg(test)]
+mod tests_turn_stores;
 #[cfg(test)]
 mod tests_upright_jobs;
 #[cfg(test)]
