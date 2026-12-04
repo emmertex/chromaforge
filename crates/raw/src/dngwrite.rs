@@ -339,8 +339,6 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     ifd.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![cpp as u16]));
     ifd.set(t::PLANAR_CONFIGURATION, Value::Short(vec![1]));
     ifd.set(t::PHOTOMETRIC, Value::Short(vec![if raw.cfa.is_some() { photometric::CFA } else { photometric::LINEAR_RAW }]));
-    ifd.set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
-    ifd.set(t::DNG_BACKWARD_VERSION, Value::Byte(vec![1, 3, 0, 0]));
     let make = raw.metadata.make.as_deref().unwrap_or_default();
     let model = raw.metadata.model.as_deref().unwrap_or_default();
     if !make.is_empty() {
@@ -650,7 +648,53 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
             }
         }
     }
+    // last, from what the IFD holds: the version tags state what was written, not what the code meant to write
+    let (version, backward) = dng_versions(&ifd, &raw.opcodes);
+    ifd.set(t::DNG_VERSION, Value::Byte(version.to_vec()));
+    ifd.set(t::DNG_BACKWARD_VERSION, Value::Byte(backward.to_vec()));
     Ok(TiffWriter::new(opts.order, false).write(&[ifd])?)
+}
+
+/// A DNG specification version, (major, minor).
+type SpecVersion = (u8, u8);
+
+/// What every DNG this writer makes needs of a reader at least: DNG 1.3 (opcode lists, the profile look table, the tags of
+/// the colour profile), the backward version this writer has always stated.
+const BASELINE_BACKWARD: SpecVersion = (1, 3);
+/// The specification this writer targets: `DNGVersion` is never below it (nor below what the file needs).
+const WRITER_VERSION: SpecVersion = (1, 4);
+
+/// The `DNGVersion` and `DNGBackwardVersion` of the raw IFD `ifd` (four bytes each, patch levels 0): the backward version is the
+/// oldest DNG specification a reader must implement to read what is in `ifd` and `opcodes`, the highest requirement of
+/// [`BASELINE_BACKWARD`] and each feature found there; `DNGVersion` is that or [`WRITER_VERSION`], whichever is newer. The one
+/// place that knows which feature needs which version; it reads the IFD that is going to be written, so a feature added to
+/// the writer is counted or it is not written without anyone deciding so. Requirements (DNG 1.7 specification, "Compression",
+/// "SampleFormat", "Predictor" and the tag tables): Adobe Deflate, 32-bit or 16-bit float samples, the floating-point
+/// predictors and the lossy JPEG coding are DNG 1.4; `ProfileGainTableMap` is 1.6 and `ProfileGainTableMap2` 1.7; a list
+/// holding `WarpRectilinear2` is 1.6.
+fn dng_versions(ifd: &IfdBuilder, opcodes: &crate::OpcodeLists) -> ([u8; 4], [u8; 4]) {
+    let shorts = |tag: u16| match ifd.entries.get(&tag) {
+        Some(Value::Short(v)) => v.as_slice(),
+        _ => &[],
+    };
+    let mut need = BASELINE_BACKWARD;
+    let mut require = |v: SpecVersion, present: bool| {
+        if present {
+            need = need.max(v);
+        }
+    };
+    require((1, 4), shorts(t::COMPRESSION).iter().any(|c| [compression::ADOBE_DEFLATE, compression::LOSSY_JPEG].contains(c)));
+    require((1, 4), shorts(t::SAMPLE_FORMAT).contains(&3));
+    require((1, 4), shorts(t::PREDICTOR).iter().any(|p| [3, 34894, 34895].contains(p)));
+    require((1, 6), ifd.entries.contains_key(&t::PROFILE_GAIN_TABLE_MAP));
+    require((1, 7), ifd.entries.contains_key(&t::PROFILE_GAIN_TABLE_MAP_2));
+    for list in [&opcodes.list1, &opcodes.list2, &opcodes.list3] {
+        if let Some(v) = opcodes::required_dng_version(list) {
+            require(v, true);
+        }
+    }
+    let version = need.max(WRITER_VERSION);
+    ([version.0, version.1, 0, 0], [need.0, need.1, 0, 0])
 }
 
 /// Exif `LightSource` code of a white point the rendered DNG writer knows (D65 = 21, D50 = 23).
@@ -862,6 +906,76 @@ mod tests {
         let wide = back(false);
         assert_eq!(wide.get(0), Some(&70000.0));
         assert_eq!(wide.get(5), Some(&-3.5));
+    }
+
+    /// (`DNGVersion`, `DNGBackwardVersion`) of a DNG as written.
+    fn versions(dng: &[u8]) -> ([u8; 4], [u8; 4]) {
+        let tiff = lcc_tiff::Tiff::parse(dng).expect("the DNG parses");
+        let tag = |t| <[u8; 4]>::try_from(tiff.ifds[0].bytes(t).expect("the version tag is written")).expect("four bytes");
+        (tag(t::DNG_VERSION), tag(t::DNG_BACKWARD_VERSION))
+    }
+
+    fn float_raw() -> RawImage {
+        RawImage { data: RawData::F32(vec![0.25; 64]), bits: 32, white: vec![1.0], ..tiny_raw() }
+    }
+
+    fn gain_map(gamma: f32) -> crate::gaintable::GainTableMap {
+        crate::gaintable::GainTableMap {
+            points_v: 1,
+            points_h: 1,
+            points_n: 2,
+            spacing_v: 1.0,
+            spacing_h: 1.0,
+            origin_v: 0.0,
+            origin_h: 0.0,
+            weights: [0.0, 1.0, 0.0, 0.0, 0.0],
+            gamma,
+            gains: vec![1.0, 2.0],
+        }
+    }
+
+    /// `DNGBackwardVersion` is the oldest specification that has everything the file uses, `DNGVersion` is that or 1.4, and the
+    /// two always agree with the tags actually written: a plain integer raw is 1.3 (what the writer has always said), Adobe
+    /// Deflate, float samples, the floating-point predictor and the lossy coding are 1.4, a gain table map 1.6 (version 1) or
+    /// 1.7 (version 2), a `WarpRectilinear2` opcode 1.6. Never a backward version the reader refuses (above 1.7) nor above
+    /// `DNGVersion`.
+    #[test]
+    fn the_dng_versions_follow_the_features_written() {
+        let opts = |compression| DngWriteOptions { compression, ..DngWriteOptions::default() };
+        let plain = [
+            ("uncompressed integer", tiny_raw(), opts(DngCompression::Uncompressed), [1, 3]),
+            ("lossless JPEG integer", tiny_raw(), opts(DngCompression::Lj92 { tile: 16 }), [1, 3]),
+            ("deflate integer (predictor 2)", tiny_raw(), opts(DngCompression::Deflate { tile: 16, half: false }), [1, 4]),
+            ("deflate float", float_raw(), opts(DngCompression::Deflate { tile: 16, half: false }), [1, 4]),
+            ("deflate half float", float_raw(), opts(DngCompression::Deflate { tile: 16, half: true }), [1, 4]),
+            ("uncompressed float", float_raw(), opts(DngCompression::Uncompressed), [1, 4]),
+            ("lossy JPEG", tiny_raw(), opts(DngCompression::LossyJpeg { tile: 16, quality: 90, long_edge: None }), [1, 4]),
+        ];
+        let mut cases: Vec<(String, RawImage, DngWriteOptions, [u8; 2])> =
+            plain.into_iter().map(|(what, raw, o, need)| (what.to_string(), raw, o, need)).collect();
+        for (what, gamma, need) in [("gain table map version 1", 1.0, [1, 6]), ("gain table map version 2", 2.0, [1, 7])] {
+            let mut raw = tiny_raw();
+            raw.color.profile.gain_table_map = Some(gain_map(gamma));
+            cases.push((what.to_string(), raw, opts(DngCompression::Uncompressed), need));
+        }
+        let wr2 = crate::Opcode::WarpRectilinear2 { planes: vec![[0.0; crate::opcodes::WR2_LEN]; 3], center: [0.5, 0.5], reciprocal: false, optional: false };
+        let fix = crate::Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 };
+        for (what, list, need) in [("a WarpRectilinear2 opcode", vec![fix.clone(), wr2], [1, 6]), ("a 1.3 opcode", vec![fix], [1, 3])] {
+            let mut raw = tiny_raw();
+            raw.opcodes.list2 = list;
+            cases.push((what.to_string(), raw, opts(DngCompression::Uncompressed), need));
+        }
+        // the newest feature decides, not the first one found
+        let mut both = float_raw();
+        both.color.profile.gain_table_map = Some(gain_map(1.0));
+        cases.push(("float and a version 1 map".to_string(), both, opts(DngCompression::Deflate { tile: 16, half: true }), [1, 6]));
+        for (what, raw, o, need) in cases {
+            let dng = write_dng(&raw, &o).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (version, backward) = versions(&dng);
+            assert_eq!(backward, [need[0], need[1], 0, 0], "{what}: DNGBackwardVersion");
+            assert_eq!(version, [1, need[1].max(4), 0, 0], "{what}: DNGVersion");
+            assert!(crate::decode(&dng).is_ok(), "{what}: the reader (which refuses a backward version past 1.7) takes it");
+        }
     }
 
     /// An 8×8 linear 12-bit raw.
