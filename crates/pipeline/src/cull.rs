@@ -216,7 +216,7 @@ pub fn cull_score(sharp: f32, clip: f32, best: bool, grouped: bool, eyes: Option
     score.is_finite().then_some(score)
 }
 
-/// Eyes-open 0..1 from YuNet-style landmarks on a luma image: local contrast around each eye.
+/// Eyes-open 0..1 from the face model's five-point landmarks on a luma image: local contrast around each eye.
 /// Five-point landmarks cannot measure eyelid gap; this is an honest pupil/iris contrast heuristic.
 /// `landmarks` are fractions of width/height (y down); the first two are the eyes.
 pub fn eyes_open(img: &Rgb32f, landmarks: &[(f32, f32)]) -> Option<f32> {
