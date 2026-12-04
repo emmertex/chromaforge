@@ -926,3 +926,126 @@ pub fn homography(g: &Geometry, ow: f64, oh: f64) -> Homography {
         _ => g.upright_transform.or_else(|| g.lrc_upright.as_ref().and_then(|m| from_lrc(m, ow, oh))).unwrap_or(Homography::IDENTITY),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A segment at `deg` degrees from the x axis through `(0, y)`, 1.6 long (half a long edge each way).
+    fn horizontal_line(deg: f64, y: f64) -> Segment {
+        let (s, c) = deg.to_radians().sin_cos();
+        Segment { a: Point::new(-0.8 * c, y - 0.8 * s), b: Point::new(0.8 * c, y + 0.8 * s) }
+    }
+
+    fn horizontals(deg: f64, n: usize) -> Analysis {
+        Analysis { horizontal: (0..n).map(|i| horizontal_line(deg, -0.3 + 0.15 * i as f64)).collect(), ..Analysis::default() }
+    }
+
+    /// Auto straighten answers for at most `STRAIGHTEN_MAX_DEGREES`, with at least `STRAIGHTEN_MIN_LINES` agreeing
+    /// lines. At, below and above each: 9.9° is leveled (and with the sign the crop angle takes), 10.1° and 15.1° are
+    /// left alone, and two lines are too few where three are enough.
+    #[test]
+    fn auto_straighten_acts_up_to_ten_degrees_and_from_three_lines() {
+        for (deg, want) in [(0.0, Some(0.0)), (4.0, Some(-4.0)), (-9.9, Some(9.9)), (9.9, Some(-9.9)), (10.1, None), (-10.1, None), (15.1, None), (45.0, None)] {
+            let got = straighten_angle(&horizontals(deg, 3));
+            match (got, want) {
+                (Some(g), Some(w)) => assert!((g - w).abs() < 1e-9, "{deg}°: {g}"),
+                (g, w) => assert_eq!(g, w, "{deg}°"),
+            }
+        }
+        assert_eq!(straighten_angle(&horizontals(4.0, 2)), None, "two lines are too few");
+        assert_eq!(straighten_angle(&horizontals(4.0, 1)), None, "one is");
+        assert!(straighten_angle(&horizontals(4.0, 3)).is_some() && straighten_angle(&horizontals(4.0, 5)).is_some());
+        // lines that do not agree (a median 4° with the others 3°+ away) are texture, not a horizon
+        let mixed = Analysis { horizontal: vec![horizontal_line(4.0, -0.3), horizontal_line(8.5, -0.1), horizontal_line(-0.6, 0.1)], ..Analysis::default() };
+        assert_eq!(straighten_angle(&mixed), None);
+    }
+
+    /// Auto's own level: a horizon up to 5° is leveled, past it left alone (and says why), whatever it was elsewhere
+    /// (Level, which takes any angle, still levels it).
+    #[test]
+    fn upright_auto_levels_a_horizon_up_to_five_degrees() {
+        for (deg, acts) in [(0.0, true), (2.0, true), (4.9, true), (-4.9, true), (5.1, false), (-5.1, false), (9.0, false), (-9.0, false)] {
+            let a = horizontals(deg, 2);
+            let h = solve(Upright::Auto, &a);
+            assert_eq!(shortfall(Upright::Auto, &a).is_none(), acts, "{deg}°: the note says what Auto did");
+            if deg != 0.0 {
+                assert_eq!(h != Homography::IDENTITY, acts, "{deg}°");
+                // Level is not held to it
+                assert_ne!(solve(Upright::Level, &a), Homography::IDENTITY, "{deg}°: Level still levels");
+            }
+            if acts && deg != 0.0 {
+                // the rotation that levels it: the horizon's right end, at `deg`° from the axis, comes back to it
+                let end = horizontal_line(deg, 0.0).b;
+                assert!(h.apply(end).y.abs() < end.y.abs() * 0.05, "{deg}°: the end of the line is at {:?}", h.apply(end));
+            }
+        }
+    }
+
+    /// Two vanishing points of a camera pitched `pitch`° and yawed `yaw`° (the vertical one straight above the
+    /// centre, so Auto's roll check passes), for the focal length the correction assumes.
+    fn camera_vps(pitch: f64, yaw: f64) -> ([f64; 3], [f64; 3]) {
+        let (sp, cp) = pitch.to_radians().sin_cos();
+        let (sy, cy) = yaw.to_radians().sin_cos();
+        let f = DEFAULT_FOCAL;
+        // R = Rx(pitch) · Ry(yaw); its image of the vertical axis and of the horizontal one
+        let (dv, dh) = ([0.0, cp, sp], [cy, sy * sp, -sy * cp]);
+        ([f * dv[0], f * dv[1], dv[2]], [f * dh[0], f * dh[1], dh[2]])
+    }
+
+    /// The rotation angle (degrees) of the full correction for the camera of [`camera_vps`].
+    fn full_angle(pitch: f64, yaw: f64) -> f64 {
+        let (v, h) = camera_vps(pitch, yaw);
+        let f = focal_from_vps(v, h).unwrap_or(DEFAULT_FOCAL);
+        rotation_angle(&solve_full(v, h, f)).to_degrees()
+    }
+
+    /// A yaw (degrees) at which the full correction of a camera pitched `pitch`° turns by `target`°.
+    fn yaw_for(pitch: f64, target: f64) -> f64 {
+        let (mut lo, mut hi) = (0.0, 60.0);
+        for _ in 0..60 {
+            let mid = (lo + hi) / 2.0;
+            if full_angle(pitch, mid) < target { lo = mid } else { hi = mid }
+        }
+        (lo + hi) / 2.0
+    }
+
+    /// Auto does the full correction only when it is moderate (< 20°), else only the vertical one: a correction that
+    /// turns the camera 19° is the full one; at 21° it is the vertical one alone.
+    #[test]
+    fn upright_auto_does_the_full_correction_only_under_twenty_degrees() {
+        let pitch = 12.0;
+        for (target, full) in [(15.0, true), (19.0, true), (21.0, false), (28.0, false)] {
+            let yaw = yaw_for(pitch, target);
+            let (v, h) = camera_vps(pitch, yaw);
+            let got = full_angle(pitch, yaw);
+            assert!((got - target).abs() < 1e-6, "the test's camera turns {got}° (wanted {target}°)");
+            let a = Analysis { vertical_vp: Some(v), horizontal_vp: Some(h), ..Analysis::default() };
+            let f = focal_from_vps(v, h).unwrap_or(DEFAULT_FOCAL);
+            let full_h = recentre(&rotation_homography(&solve_full(v, h, f), f));
+            let vertical_h = recentre(&rotation_homography(&solve_vertical(v, DEFAULT_FOCAL), DEFAULT_FOCAL));
+            assert!(full_h != vertical_h, "the two corrections differ for this camera");
+            let got = solve(Upright::Auto, &a);
+            assert_eq!(got, if full { full_h } else { vertical_h }, "{target}°: {}", if full { "the full correction" } else { "the vertical one" });
+            assert_eq!(shortfall(Upright::Auto, &a), None);
+        }
+    }
+
+    /// A vertical family backs a vanishing point with at least three inlier lines: two long, spread lines that agree
+    /// are too few ("too few straight lines"), three are enough. (Lines leaning in toward a point far above the photo.)
+    #[test]
+    fn a_vertical_vanishing_point_needs_three_agreeing_lines() {
+        // posts leaning together toward (0, −14.4): x = ±0.5 at y = 0.6, ±0.46 at y = −0.6, and the middle one straight
+        let post = |x0: f64, x1: f64| Segment { a: Point::new(x0, 0.6), b: Point::new(x1, -0.6) };
+        let (left, right, middle) = (post(-0.5, -0.46), post(0.5, 0.46), post(0.0, 0.0));
+        let two = analyze(&[left, right]);
+        assert!(two.vertical_vp.is_none(), "{:?}", two.vertical_vp);
+        assert_eq!(two.vertical_why, Some(Reject::TooFew));
+        let three = analyze(&[left, right, middle]);
+        assert!(three.vertical_vp.is_some(), "{:?}", three.vertical_why);
+        assert_eq!(three.vertical_why, None);
+        // the vanishing point is where the posts meet: far above the photo, on the axis
+        let v = three.vertical_vp.unwrap_or_default();
+        assert!(v[0].abs() < 1e-6 * v[1].abs().max(1.0) && (v[1] / v[2] + 14.4).abs() < 0.5, "{v:?}");
+    }
+}
