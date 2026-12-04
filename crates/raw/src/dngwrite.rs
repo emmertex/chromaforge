@@ -10,29 +10,23 @@ use rayon::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DngCompression {
+    /// Uncompressed 16-bit words (integer data) or 32-bit floats.
     Uncompressed,
-    /// Lossless JPEG tiles of `tile × tile` pixels (`tile` even, at most 2048). CFA tiles are encoded as two interleaved
-    /// components of half the tile width (the common DNG layout), linear data with one component per sample.
-    Lj92 {
-        tile: u32,
-    },
-    /// Deflate (zlib) tiles of `tile × tile` pixels. Floating-point data is stored as 16-bit (`half`) or
-    /// 32-bit IEEE floats with the floating-point predictor (TIFF predictor 3, Adobe TIFF Technical Note 3);
+    /// Lossless JPEG tiles of `tile × tile` pixels (`tile` even, at most 2048: a larger one is refused). CFA tiles are encoded as
+    /// two interleaved components of half the tile width (the common DNG layout), linear data with one component per sample.
+    /// Lossless JPEG codes integers: floating-point data is written as uncompressed 32-bit floats instead (as it is for
+    /// [`DngCompression::Uncompressed`]; only [`DngCompression::Deflate`] compresses floats).
+    Lj92 { tile: u32 },
+    /// Deflate (zlib) tiles of `tile × tile` pixels (`tile` is rounded down to a multiple of 16 and held to 16..=2048).
+    /// Floating-point data is stored as 16-bit (`half`) or 32-bit IEEE floats with the floating-point predictor (TIFF predictor 3, Adobe TIFF Technical Note 3);
     /// integer data with horizontal differencing (predictor 2). 16-bit float is what HDR merges usually use.
-    Deflate {
-        tile: u32,
-        half: bool,
-    },
+    Deflate { tile: u32, half: bool },
     /// Lossy DNG (DNG 1.4 compression 34892): the raw data demosaiced to linear camera RGB (with `OpcodeList3`
     /// and the default crop applied), scaled down to at most `long_edge` pixels on the long side when given,
-    /// then stored as 8-bit baseline JPEG tiles of `tile × tile` pixels at JPEG `quality` (1–100). The 8-bit
+    /// then stored as 8-bit baseline JPEG tiles of `tile × tile` pixels (`tile` as for Deflate) at JPEG `quality` (1–100). The 8-bit
     /// codes follow a 1/2.2 power curve that a `LinearizationTable` maps back to linear 16-bit values, so
     /// shadows keep their precision. The colour tags (matrices, white balance, profile look) are kept.
-    LossyJpeg {
-        tile: u32,
-        quality: u8,
-        long_edge: Option<u32>,
-    },
+    LossyJpeg { tile: u32, quality: u8, long_edge: Option<u32> },
 }
 
 /// Gamma of the 8-bit codes in a lossy DNG (own choice: perceptually close to even steps, like sRGB).
