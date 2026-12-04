@@ -1213,8 +1213,8 @@ fn legacy_app_dng_keeps_the_sensor_anchored_pattern() {
         raw.set(t::SOFTWARE, Value::Ascii(software.into()));
         decode(&dng(raw, ByteOrder::Little)).unwrap()
     };
-    assert_eq!(build(lcc_brand::DISPLAY_NAME).cfa.unwrap().name(), "GRBG");
-    for legacy in lcc_brand::LEGACY_SETTINGS_DIRS {
+    assert!(!lcc_brand::LEGACY_BARE_SOFTWARE_NAMES.is_empty(), "this app's brand lists the names of its older DNG writers");
+    for legacy in lcc_brand::LEGACY_BARE_SOFTWARE_NAMES {
         assert_eq!(build(legacy).cfa.unwrap().name(), "GRBG", "{legacy}");
     }
     assert_eq!(build("Adobe Photoshop Lightroom").cfa.unwrap().name(), "BGGR");

@@ -106,18 +106,25 @@ fn lossy_source(raw: &RawImage, long_edge: Option<u32>) -> Result<RawImage> {
     })
 }
 
-/// Software tag of the DNGs this writer makes: `<app> DNG 2`. A bare app name (this one's or a previous one's,
-/// see [`is_legacy_software`]) marks older files, whose CFAPattern is anchored at the sensor
-/// origin instead of the ActiveArea (the reader keeps their original reading).
+/// Software tag of the DNGs this writer makes: `<app> DNG 2`. A bare app name (one of
+/// [`lcc_brand::LEGACY_BARE_SOFTWARE_NAMES`], see [`is_legacy_software`]) marks older files, whose CFAPattern is anchored at
+/// the sensor origin instead of the ActiveArea (the reader keeps their original reading).
 pub fn software() -> String {
     format!("{} DNG 2", lcc_brand::DISPLAY_NAME)
 }
 
-/// Whether a DNG's Software tag is the bare app name the writer used before it anchored the CFAPattern at the
-/// ActiveArea: this app's name or a previous one ([`lcc_brand::LEGACY_SETTINGS_DIRS`], the upstream project's among them).
+/// Whether a DNG's Software tag is a bare app name the writer used before it anchored the CFAPattern at the ActiveArea. The
+/// names are their own list in `brand.toml` (`[legacy] bare_software_names`), a frozen fact of the writer's history: neither
+/// the current display name (a rename must not make old bare-name files read with a shifted CFA, and a new name is stamped
+/// with ` DNG 2`) nor the settings-directory names (that list grows for migrations and would make a foreign DNG
+/// read the old way) take part.
 pub fn is_legacy_software(software: &str) -> bool {
-    let s = software.trim();
-    s == lcc_brand::DISPLAY_NAME || lcc_brand::LEGACY_SETTINGS_DIRS.contains(&s)
+    is_bare_name_of(software, lcc_brand::LEGACY_BARE_SOFTWARE_NAMES)
+}
+
+/// [`is_legacy_software`] against an explicit list of bare names (surrounding white space ignored, the match exact).
+fn is_bare_name_of(software: &str, names: &[&str]) -> bool {
+    names.contains(&software.trim())
 }
 
 /// zlib level of Deflate tiles. On a 67 MP focus-stack merge (half floats) level 6 took 7× as long as level 1
@@ -975,6 +982,27 @@ mod tests {
             assert_eq!(backward, [need[0], need[1], 0, 0], "{what}: DNGBackwardVersion");
             assert_eq!(version, [1, need[1].max(4), 0, 0], "{what}: DNGVersion");
             assert!(crate::decode(&dng).is_ok(), "{what}: the reader (which refuses a backward version past 1.7) takes it");
+        }
+    }
+
+    /// Which Software tags mean "the older writer, CFA at the sensor origin": exactly the names of the list given, trimmed, exact
+    /// (no prefix, no case folding), and no name of the app's own: not the current display name, not a settings directory,
+    /// not what this writer stamps now, unless the list has it. The real list is the brand file's.
+    #[test]
+    fn only_the_listed_bare_names_mark_the_older_writer() {
+        let names = ["Old Name", "Older"];
+        for yes in ["Old Name", "  Old Name\t", "Older", "Older\n"] {
+            assert!(is_bare_name_of(yes, &names), "{yes:?}");
+        }
+        let own = [lcc_brand::DISPLAY_NAME, &software(), "Old Name DNG 2", "old name", "Old", "Old Names", "", "Adobe Photoshop Lightroom"];
+        for no in own.into_iter().chain(lcc_brand::LEGACY_SETTINGS_DIRS.iter().copied()) {
+            assert!(!is_bare_name_of(no, &names), "{no:?}");
+        }
+        assert!(!is_bare_name_of("Old Name", &[]), "no list, no legacy writer");
+        // the real list: what the writer stamps today is not in it, and every entry of it is read as legacy
+        assert!(!is_legacy_software(&software()));
+        for name in lcc_brand::LEGACY_BARE_SOFTWARE_NAMES {
+            assert!(is_legacy_software(name), "{name}");
         }
     }
 
