@@ -150,6 +150,35 @@ fn white_levels(entries: &[f64], default_white: f32) -> Vec<f32> {
     if entries.is_empty() { vec![default_white] } else { entries.iter().map(|&v| level(v)).collect() }
 }
 
+/// The repeat pattern and values of a `BlackLevel` from its `BlackLevelRepeatDim` (`dim`: rows, columns, each 1..=16; anything
+/// else is 1 x 1) and its `values`, for `cpp`-sample pixels. The values must be exactly `rows x columns x cpp` ([`BlackLevel::fits`]
+/// is what the image check holds them to): any other count (a per-site table written without a matching repeat dimension, a
+/// missing tag) collapses to its first value as one level for every site, 0 when there is none, and the pattern to 1 x 1.
+fn black_pattern(dim: &[u64], values: Vec<f32>, cpp: usize) -> (usize, usize, Vec<f32>) {
+    let (rows, cols) = match dim {
+        [r, c] if (1..=16).contains(r) && (1..=16).contains(c) => (*r as usize, *c as usize),
+        _ => (1, 1),
+    };
+    if values.len() == rows * cols * cpp {
+        (rows, cols, values)
+    } else {
+        (1, 1, vec![values.first().copied().unwrap_or(0.0)])
+    }
+}
+
+/// The active area from `ActiveArea` (top, left, bottom, right): the whole `full_w x full_h` frame unless the tag has four
+/// values describing a non-empty rectangle inside it (touching the far edges is inside). Compared as `u64`, as stored: a
+/// 32-bit target must not truncate a hostile bottom below the frame height.
+fn active_area_of(tag: Option<&[u64]>, full_w: usize, full_h: usize) -> Rect {
+    let whole = Rect::new(0, 0, full_w, full_h);
+    let Some([top, left, bottom, right]) = tag else { return whole };
+    if bottom > top && right > left && *bottom <= full_h as u64 && *right <= full_w as u64 {
+        Rect::new(*left as usize, *top as usize, (*right - *left) as usize, (*bottom - *top) as usize)
+    } else {
+        whole
+    }
+}
+
 /// The default crop from `DefaultCropOrigin` and `DefaultCropSize` (both, two values each), inside `area`: rounded to whole
 /// pixels and clipped to the area. The whole area when either tag is missing or the wrong length, when the size is under
 /// one pixel or the origin negative or NaN, and when the clip leaves nothing (an origin on or past the area's far edge,
@@ -178,6 +207,14 @@ fn vec3(v: Option<Vec<f64>>) -> Option<[f64; 3]> {
     (v.len() == 3 && v.iter().all(|x| x.is_finite() && *x > 0.0)).then(|| [v[0], v[1], v[2]])
 }
 
+/// Largest `BaselineSharpness` taken as stated; above it the tag is a stray value and the pipeline's own default stands.
+const MAX_BASELINE_SHARPNESS: f64 = 16.0;
+
+/// A `BaselineSharpness` value if it is finite, above 0 and at most [`MAX_BASELINE_SHARPNESS`].
+fn usable_baseline_sharpness(v: f64) -> Option<f64> {
+    (v.is_finite() && v > 0.0 && v <= MAX_BASELINE_SHARPNESS).then_some(v)
+}
+
 /// Colour tags: DNG puts them in IFD0, but some writers use the raw IFD; prefer the raw IFD.
 /// `order` is the file's byte order (for the binary gain-table-map tags).
 pub(crate) fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
@@ -196,7 +233,7 @@ pub(crate) fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
         white_extension_ev: 0.0,
         raw_baseline_exposure: 0.0,
         // DNG 1.7 BaselineSharpness (IFD 0 or the enhanced IFD); implausible values are ignored
-        baseline_sharpness: get(t::BASELINE_SHARPNESS).and_then(|v| v.first().copied()).filter(|v| v.is_finite() && *v > 0.0 && *v <= 16.0),
+        baseline_sharpness: get(t::BASELINE_SHARPNESS).and_then(|v| v.first().copied()).and_then(usable_baseline_sharpness),
         profile: profile_look(ifd0, raw, order),
         kelvin_presets: None,
         balanced_as_shot: None,
@@ -376,18 +413,13 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
         }
     }
 
-    let dim = levels(t::BLACK_LEVEL).u64s(t::BLACK_LEVEL_REPEAT_DIM).unwrap_or_default();
-    let (br, bc) = match dim.as_slice() {
-        [r, c] if (1..=16).contains(r) && (1..=16).contains(c) => (*r as usize, *c as usize),
-        _ => (1, 1),
-    };
     // (a FLOAT / DOUBLE tag can hold NaN or infinity: such a level reads as 0, in its place)
     let level = |v: f64| Some(v as f32).filter(|v| v.is_finite()).unwrap_or(0.0);
-    let mut values: Vec<f32> = levels(t::BLACK_LEVEL).f64s(t::BLACK_LEVEL).unwrap_or_default().into_iter().map(level).collect();
-    if values.len() != br * bc * cpp {
-        values = vec![values.first().copied().unwrap_or(0.0)];
-    }
-    let (br, bc) = if values.len() == 1 { (1, 1) } else { (br, bc) };
+    let (br, bc, values) = black_pattern(
+        &levels(t::BLACK_LEVEL).u64s(t::BLACK_LEVEL_REPEAT_DIM).unwrap_or_default(),
+        levels(t::BLACK_LEVEL).f64s(t::BLACK_LEVEL).unwrap_or_default().into_iter().map(level).collect(),
+        cpp,
+    );
     let floats = |tag| raw.f64s(tag).unwrap_or_default().into_iter().map(level).collect::<Vec<f32>>();
     let black =
         BlackLevel { repeat_rows: br, repeat_cols: bc, values, delta_h: floats(t::BLACK_LEVEL_DELTA_H), delta_v: floats(t::BLACK_LEVEL_DELTA_V) };
@@ -401,12 +433,7 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
     if full_w == 0 || full_h == 0 {
         return Err(RawError::Corrupt("raw image IFD without a size".into()));
     }
-    let active_area = match raw.u64s(t::ACTIVE_AREA).as_deref() {
-        Some([top, left, bottom, right]) if bottom > top && right > left && (*bottom as usize) <= full_h && (*right as usize) <= full_w => {
-            Rect::new(*left as usize, *top as usize, (*right - *left) as usize, (*bottom - *top) as usize)
-        }
-        _ => Rect::new(0, 0, full_w, full_h),
-    };
+    let active_area = active_area_of(raw.u64s(t::ACTIVE_AREA).as_deref(), full_w, full_h);
     let crop = default_crop(raw.f64s(t::DEFAULT_CROP_ORIGIN).as_deref(), raw.f64s(t::DEFAULT_CROP_SIZE).as_deref(), active_area);
     // the developed size, which the metadata reports whatever copy the samples come from: the one rule `RawInfo::developed_size`
     // applies (the crop, else the area, rows stretched by a tall pixel), in the main image's pixels
@@ -1067,5 +1094,85 @@ mod tests {
             let (w, h) = img.into_info().developed_size();
             assert_eq!((w as u32, h as u32), want, "{what}: the metadata and the developed size agree");
         }
+    }
+
+    /// `ActiveArea` falls back to the whole frame unless it is four values describing a non-empty rectangle inside it, and
+    /// every edge of that is pinned: touching the far edges is inside (the common case), one past is not, an empty
+    /// rectangle is not, a one-pixel one is.
+    #[test]
+    fn the_active_area_is_the_whole_frame_unless_it_is_a_non_empty_rectangle_inside_it() {
+        let whole = Rect::new(0, 0, 100, 80);
+        let area = |a: &[u64]| active_area_of(Some(a), 100, 80);
+        assert_eq!(active_area_of(None, 100, 80), whole, "no tag");
+        assert_eq!(area(&[4, 6, 76, 94]), Rect::new(6, 4, 88, 72), "inside");
+        assert_eq!(area(&[0, 0, 80, 100]), whole, "stated as the whole frame");
+        assert_eq!(area(&[4, 6, 80, 100]), Rect::new(6, 4, 94, 76), "bottom and right equal to the frame size are inside");
+        assert_eq!(area(&[4, 6, 81, 94]), whole, "bottom one past the height");
+        assert_eq!(area(&[4, 6, 76, 101]), whole, "right one past the width");
+        assert_eq!(area(&[4, 6, 5, 94]), Rect::new(6, 4, 88, 1), "one row high");
+        assert_eq!(area(&[4, 6, 76, 7]), Rect::new(6, 4, 1, 72), "one column wide");
+        assert_eq!(area(&[4, 6, 4, 94]), whole, "bottom = top is empty");
+        assert_eq!(area(&[4, 6, 76, 6]), whole, "right = left is empty");
+        assert_eq!(area(&[76, 6, 4, 94]), whole, "top below bottom");
+        assert_eq!(area(&[4, 94, 76, 6]), whole, "left right of right");
+        assert_eq!(area(&[0, 0, u64::MAX, 100]), whole, "a bottom beyond usize on a 32-bit target");
+        assert_eq!(area(&[0, 0, (1 << 32) + 5, 100]), whole, "a bottom that truncates to 5 in 32 bits");
+        assert_eq!(area(&[0, 0, 80, (1 << 32) + 5]), whole, "a right that truncates to 5 in 32 bits");
+        assert_eq!(area(&[4, 6, 76]), whole, "three values");
+        assert_eq!(area(&[4, 6, 76, 94, 0]), whole, "five values");
+        assert_eq!(area(&[]), whole, "none");
+    }
+
+    /// `BlackLevel` values must be `rows x cols x cpp` to be kept as a pattern; anything else is one level (the first), and a
+    /// bad or absent repeat dimension is 1 x 1. Pinned as deliberate: no known writer does it, and the first value is the
+    /// only consistent reading.
+    #[test]
+    fn black_levels_keep_a_matching_pattern_and_collapse_any_other_count_to_the_first() {
+        let v = |n: usize| (1..=n).map(|i| i as f32 * 10.0).collect::<Vec<f32>>();
+        // a 2 x 2 pattern of one sample: kept
+        assert_eq!(black_pattern(&[2, 2], v(4), 1), (2, 2, v(4)));
+        // 2 x 2 of three samples: 12 values
+        assert_eq!(black_pattern(&[2, 2], v(12), 3), (2, 2, v(12)));
+        // a count one short or one over: the first value alone
+        assert_eq!(black_pattern(&[2, 2], v(3), 1), (1, 1, vec![10.0]));
+        assert_eq!(black_pattern(&[2, 2], v(5), 1), (1, 1, vec![10.0]));
+        // four values with no repeat dimension: the dimension is 1 x 1 and 4 != 1
+        assert_eq!(black_pattern(&[], v(4), 1), (1, 1, vec![10.0]));
+        // a per-sample table (3 values for 3 samples) with no dimension is a 1 x 1 pattern of three samples
+        assert_eq!(black_pattern(&[], v(3), 3), (1, 1, v(3)));
+        assert_eq!(black_pattern(&[1, 1], v(3), 3), (1, 1, v(3)));
+        // one value: one level
+        assert_eq!(black_pattern(&[2, 2], v(1), 1), (1, 1, vec![10.0]));
+        assert_eq!(black_pattern(&[], v(1), 1), (1, 1, vec![10.0]));
+        // none: 0
+        assert_eq!(black_pattern(&[2, 2], vec![], 1), (1, 1, vec![0.0]));
+        // the repeat dimension bound is 1..=16 on each axis, inclusive
+        assert_eq!(black_pattern(&[16, 16], v(256), 1), (16, 16, v(256)));
+        assert_eq!(black_pattern(&[1, 16], v(16), 1), (1, 16, v(16)));
+        assert_eq!(black_pattern(&[16, 1], v(16), 1), (16, 1, v(16)));
+        assert_eq!(black_pattern(&[17, 1], v(17), 1), (1, 1, vec![10.0]), "17 rows is out of range");
+        assert_eq!(black_pattern(&[1, 17], v(17), 1), (1, 1, vec![10.0]), "17 columns is out of range");
+        assert_eq!(black_pattern(&[0, 2], v(0), 1), (1, 1, vec![0.0]), "0 rows is out of range");
+        assert_eq!(black_pattern(&[2, 0], v(2), 1), (1, 1, vec![10.0]), "0 columns is out of range");
+        assert_eq!(black_pattern(&[2], v(2), 1), (1, 1, vec![10.0]), "a dimension of one value");
+        assert_eq!(black_pattern(&[2, 2, 2], v(8), 1), (1, 1, vec![10.0]), "a dimension of three values");
+        // the result always satisfies what the image check demands of a black level
+        for (dim, n, cpp) in [(&[2u64, 2][..], 3usize, 1usize), (&[2, 2], 4, 1), (&[], 4, 1), (&[17, 1], 17, 1), (&[2, 2], 0, 3)] {
+            let (r, c, values) = black_pattern(dim, v(n), cpp);
+            assert!(BlackLevel { repeat_rows: r, repeat_cols: c, values, delta_h: vec![], delta_v: vec![] }.fits(cpp), "{dim:?} {n} {cpp}");
+        }
+    }
+
+    /// `BaselineSharpness` is taken when it is finite, above 0 and at most 16: both ends of that pinned.
+    #[test]
+    fn baseline_sharpness_is_usable_above_zero_up_to_sixteen_inclusive() {
+        assert_eq!(usable_baseline_sharpness(1.0), Some(1.0));
+        assert_eq!(usable_baseline_sharpness(16.0), Some(16.0), "16 is the top");
+        assert_eq!(usable_baseline_sharpness(16.0001), None);
+        assert_eq!(usable_baseline_sharpness(0.0001), Some(0.0001));
+        assert_eq!(usable_baseline_sharpness(0.0), None, "0 is no sharpness");
+        assert_eq!(usable_baseline_sharpness(-1.0), None);
+        assert_eq!(usable_baseline_sharpness(f64::NAN), None);
+        assert_eq!(usable_baseline_sharpness(f64::INFINITY), None);
     }
 }
