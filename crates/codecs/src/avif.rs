@@ -7,7 +7,11 @@
 //! and monochrome; full or limited range; the `nclx` colour description (or the AV1 sequence
 //! header's) and an ICC profile (`prof` / `rICC`); `clap`, `irot` and `imir` are applied (so the
 //! reported orientation is 1, as for HEIC); EXIF and XMP items. PQ and HLG files decode to linear
-//! light with SDR white (203 cd/m²) at 1.0, highlights above it kept. Alpha (an auxiliary image)
+//! light with SDR white (203 cd/m²) at 1.0, highlights above it kept, unless the file carries an ICC
+//! profile: then the profile describes the samples and they go through it as they are. A hostile
+//! file is an error, not an abort: extents, container counts, transform properties and grid tiles
+//! are capped, a grid is held to a pixel budget and must cover its output, and the decode honours
+//! `max_pixels` and `max_bytes`. Alpha (an auxiliary image)
 //! is ignored: the colour image is shown as if over black, as Lightroom shows it. EXIF and XMP come
 //! from `lcc_meta` (`crates/meta/src/heif.rs`), the reader import uses. Native only: on wasm32 a
 //! panic aborts instead of unwinding, so the web build refuses AVIF rather than risk the decoder.
@@ -1880,6 +1884,24 @@ mod tests {
         let hat = |max_bytes: u64| crate::decode(&hdr, DecodeOptions { max_bytes, ..opts() });
         assert!(hat(256 * 18).is_ok());
         assert!(matches!(hat(256 * 18 - 1), Err(Error::TooLarge(16, 16))));
+    }
+
+    #[test]
+    fn pq_and_hlg_reference_levels_decode_to_sdr_white() {
+        // BT.2408: 203 cd/m² is 58.07 % of the PQ signal range and 75 % of the HLG one (a 1000 cd/m² display)
+        let mut pq = [0.5807f32; 6];
+        to_linear(&mut pq, 2, 16);
+        close(&pq, &[1.0; 6], 0.01);
+        let mut hlg = [0.75f32; 6];
+        to_linear(&mut hlg, 2, 18);
+        close(&hlg, &[1.0; 6], 0.01);
+        // black stays black, and the signal peak is above SDR white: PQ 1.0 is 10 000 cd/m², HLG 1.0 is the 1 000 cd/m² peak
+        let mut peak = [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0];
+        to_linear(&mut peak, 2, 16);
+        close(&peak, &[0.0, 0.0, 0.0, 10000.0 / 203.0, 10000.0 / 203.0, 10000.0 / 203.0], 0.5);
+        let mut peak = [1.0f32; 3];
+        to_linear(&mut peak, 1, 18);
+        close(&peak, &[1000.0 / 203.0; 3], 0.05);
     }
 
     #[test]
