@@ -531,7 +531,8 @@ mod tests {
         s.light.shadows = 0.0;
         let (mean, p99) = lut_error(&s);
         eprintln!("LUT ΔE (point-wise controls): mean {mean:.2}, p99 {p99:.2}");
-        assert!(mean < 1.0 && p99 < 3.0, "mean {mean}, p99 {p99}");
+        // (measured 0.44 / 1.57)
+        assert!(mean < 0.7 && p99 < 2.5, "mean {mean}, p99 {p99}");
     }
 
     /// Highlights / Shadows enter the LUT with the pixel's own luminance as their base: exact on a flat area,
@@ -553,8 +554,11 @@ mod tests {
 
     #[test]
     fn lut_identity_is_near_exact() {
+        // (measured 0.39 / 1.27: the lattice is stored in 8 bits and the shaper is sampled; a lookup that picks
+        // the wrong cell or a shaper that is a little off moves these, the wrong-tetrahedron case itself is
+        // pinned by `lookup_picks_the_right_tetrahedron_for_every_channel_ordering`)
         let (mean, p99) = lut_error(&DevelopSettings::default());
-        assert!(mean < 1.0 && p99 < 3.0, "mean {mean}, p99 {p99}");
+        assert!(mean < 0.6 && p99 < 2.0, "mean {mean}, p99 {p99}");
     }
 
     #[test]
