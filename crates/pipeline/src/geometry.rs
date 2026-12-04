@@ -782,6 +782,55 @@ mod tests {
         assert!((p.x - 1.0).abs() < 1e-9 && (p.y - 1.0).abs() < 1e-9, "{p:?}");
     }
 
+    /// A box that is the frame's aspect up to rounding (an export size) is the size, not fitted again: fitting rounds
+    /// twice and lost a pixel of an edge that was asked for. The window is half a pixel either way: a box a pixel off
+    /// the aspect (two pixels of the long side off) is still the box, one past it is fitted.
+    #[test]
+    fn a_box_of_the_frames_aspect_up_to_rounding_is_the_size() {
+        let f = Frame::new(6000, 4000, &DevelopSettings::default(), true); // 3:2
+        // below the window: (2000 − ½) / 1.5 = 1333 > 1332 + ½ → fitted
+        assert_eq!(f.fit(2000, 1332), (1998, 1332));
+        // inside it, both ends: the box itself
+        assert_eq!(f.fit(2000, 1333), (2000, 1333));
+        assert_eq!(f.fit(2000, 1334), (2000, 1334), "a fit would give 1333 rows");
+        // above it: (2000 + ½) / 1.5 = 1333.67 < 1335 − ½ → fitted
+        assert_eq!(f.fit(2000, 1335), (2000, 1333));
+        // a frame a hair narrower than 3:2 (a raw's default crop in floats): 1333 × 1.5 is just under 1999.5, and
+        // fitting into the box would give 1999 columns for 2000 asked
+        let mut s = DevelopSettings::default();
+        s.crop.geometry.rect = Rect::new(0.0, 0.0, 1.0 - 1e-9, 1.0);
+        let hair = Frame::new(6000, 4000, &s, true);
+        assert_eq!(hair.fit(2000, 1333), (2000, 1333));
+        // the window's ends are inclusive (on 3:1 they are exact in f64): 302 × 100 and 298 × 100 sit on them, and a pixel
+        // more either way is a fit
+        let wide = Frame::new(600, 200, &DevelopSettings::default(), true);
+        assert_eq!(wide.fit(302, 100), (302, 100), "(302 − ½) / 3 = 100 + ½");
+        assert_eq!(wide.fit(298, 100), (298, 100), "(298 + ½) / 3 = 100 − ½");
+        assert_eq!(wide.fit(303, 100), (300, 100));
+        assert_eq!(wide.fit(297, 100), (297, 99));
+    }
+
+    /// The crop is pulled in about its centre, but never below 2 % of its size: a warp that puts even the centre
+    /// outside the photo (an Upright translation far off it) leaves a small crop, not a crop of no size.
+    #[test]
+    fn constrain_crop_never_shrinks_below_two_percent() {
+        let mut s = DevelopSettings::default();
+        s.geometry.upright = lcc_develop::Upright::Vertical;
+        // lens-corrected → transformed, centred units of half the long edge: the centre lands 3 long edges away
+        s.geometry.upright_transform = Some(Homography([1.0, 0.0, 6.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]));
+        s.geometry.constrain_crop = true;
+        let f = Frame::new(600, 400, &s, true);
+        let w = f.crop.rect.width();
+        assert!((w - 0.02).abs() < 1e-9, "the crop is {w} wide");
+        assert!((f.crop.rect.height() - 0.02).abs() < 1e-9);
+        // a warp that fits at a larger crop is not held to the floor: the keystone's crop is well above it
+        let mut s = DevelopSettings::default();
+        s.geometry.vertical = 40.0;
+        s.geometry.constrain_crop = true;
+        let k = Frame::new(600, 400, &s, true).crop.rect.width();
+        assert!(k > 0.2 && k < 0.98, "{k}");
+    }
+
     /// A request box far beyond the photo comes back at the render pixel ceiling instead of the
     /// 2e10 px the caller asked for (which the render then allocated, aborting the process;
     /// issue #3320): 200000×100000 lands at exactly 512 megapixels.
