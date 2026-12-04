@@ -131,8 +131,10 @@ impl Halo {
         let long = w.max(h) as f32;
         let frame_long = if px_per_long.is_finite() && px_per_long >= 1.0 { px_per_long as f32 } else { long };
         // a quarter of the window, kept between 384 and 1024 cells along its long side (and no more
-        // than its pixels there): a halo holds no finer detail, and every size renders the same field
-        // (within the proxy's tolerance)
+        // than its pixels there): a halo holds no finer detail. The cells are anchored at the window's
+        // origin, so a window and the whole frame sample the field on different lattices: the same
+        // field to about a level of 8-bit output (1 measured on zoomed windows, `tests_glow`), not
+        // bit for bit
         let target = (long * 0.25).clamp(384.0, 1024.0).min(long.max(1.0));
         let k = long / target;
         // the H/V ratio lives here: resampling x by k·√ratio and y by k/√ratio, then sampling
