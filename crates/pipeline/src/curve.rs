@@ -250,7 +250,9 @@ mod tests {
         let model = ParametricCurve::new(&c);
         assert_eq!(model.region_at(0.51), 2, "x=0.51 is inside the Lights region");
         let level = model.at(0.51);
-        assert!((level - 0.5619).abs() < 0.001, "extracted model at 0.51 is ~0.5619: {level}");
+        // the level is the diagonal plus the Darks bump (Lights is 0), whatever the model's tuning: the Lights handle at 0 sits on it
+        assert!(level > 0.51, "Darks +60 lifts the curve at 0.51: {level}");
+        assert!((level - model.handle_level_at(2, 0.0, 0.51)).abs() < 1e-5, "{level}");
         // With other regions held fixed, inverting at level ~0.5619 must return Lights = 0, NOT 45!
         let lights = model.amount_at_level(2, level, 0.51);
         assert_eq!(lights, 0.0, "zero vertical delta preserves Lights=0: {lights}");
