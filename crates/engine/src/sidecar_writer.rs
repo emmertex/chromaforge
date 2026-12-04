@@ -176,7 +176,13 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
                     if let Some(job) = s.jobs.remove(&id) {
                         s.busy += 1;
                         s.current = job.preferred.parent().map(PathBuf::from);
-                        let guard = row.get_or_insert_with(|| activity.start("sidecars", "Writing XMP sidecars", crate::activity::Cancel::No));
+                        let guard = row.get_or_insert_with(|| {
+                            activity.start(
+                                "sidecars",
+                                "Writing XMP sidecars",
+                                crate::activity::Cancel::MustFinish("XMP files are being written; closing the catalog waits for the queue"),
+                            )
+                        });
                         guard.progress(s.batch_done, s.batch_total);
                         s.row = Some(guard.handle());
                         break job;

@@ -110,7 +110,8 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     let why = failed("validation error");
     assert!(why.contains("device error"), "{why}");
     assert!(!lcc_gpu::available());
-    assert!(lcc_gpu::unavailable_reason().is_some_and(|r| r.contains("device error")), "{:?}", lcc_gpu::unavailable_reason());
+    // (the kind is the typed `Unavailable`; the reason inside it is the producer's own text)
+    assert!(matches!(lcc_gpu::unavailable(), Some(lcc_gpu::Unavailable::Stopped(r)) if r.contains("device error")), "{:?}", lcc_gpu::unavailable());
     assert_eq!(lcc_gpu::render(&src, &info, &s, &req, None).map(|_| ()), None, "no GPU render on this thread after a fatal fault");
     let elsewhere = std::thread::spawn(|| (lcc_gpu::available(), lcc_gpu::unavailable_reason())).join();
     assert_eq!(elsewhere.ok(), Some((true, None)), "a simulated failure switches the GPU off for its own thread only");
@@ -126,6 +127,13 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     assert!(!lcc_gpu::available());
     lcc_gpu::reset_failures();
     ok("after dropped work");
+
+    // the device raised an error outside the render's scopes meanwhile (the uncaptured-error handler on another thread):
+    // the render itself saw nothing wrong, but its picture is not trusted and is redone on the CPU
+    lcc_gpu::inject_fault(Fault::DeviceError);
+    let why = failed("an uncaptured device error");
+    assert!(why.contains("device failure during the render"), "{why}");
+    ok("after an uncaptured device error");
 
     // a black photo is still rendered (on the CPU, to be sure)
     let black = Arc::new(lcc_raster::Rgb32f::from_fn(256, 256, |_, _| [0.0; 3]));

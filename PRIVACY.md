@@ -25,7 +25,7 @@ User-Agent of the form `chromaforge/<version>`. No identifier for you or your de
 | AI models (denoise, faces, masking) | github.com, huggingface.co, or a model source you configure | A download request | Only when you ask for a model and accept its terms | Don't download them |
 | Immich | Your own Immich server | Your API key, and the photos, albums and metadata you import or publish | When you connect, import or publish, and on the sync interval you set | Settings ▸ Connections: remove the account or set the interval to 0 |
 | Sync between your devices | Your other paired devices on the local network (mDNS discovery and an encrypted connection) | The device name, then your catalog changes, encrypted | Only after you pair a device in Settings ▸ Sync; from then on at each start | Unpair every device in Settings ▸ Sync |
-| Plug-ins | Only hosts you grant to that plug-in | What the plug-in sends | When the plug-in runs | Grant no network access (none is granted by default) |
+| Plug-ins | Only hosts you grant to that plug-in, for web requests and SFTP; for a plug-in you allow to print, printers on your local network | What the plug-in sends: requests, files it may read, print jobs | When the plug-in runs | Grant no network access or printing (none is granted by default) |
 | Printing | Your CUPS / IPP print server (localhost by default) | The pages you print | Find Printers and Print | Don't print over the network |
 | Web gallery publishing (SFTP) | Your own SSH server | The gallery files | When you publish | Don't configure it |
 | Wi-Fi tethering | Your camera | Camera commands | When you tether over Wi-Fi | Don't use it |

@@ -463,6 +463,9 @@ pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
     for e in &not_saved {
         log::warn!("synchronize {name}: not saved: {e}");
     }
+    // what a new file's import or a sidecar read could not carry over whole is kept as an import's is (File ▸ More Imports ▸
+    // Import Warnings…), logged, and counted in the toast
+    let warned = (!r.warnings.is_empty()).then(|| crate::import_report::record(app, r.imported, &r.warnings, false));
     let mut parts: Vec<String> =
         [("Imported", r.imported), ("Relinked", r.relinked), ("Removed", r.removed), ("Metadata read", r.read), ("Failed", r.failed.len())]
             .into_iter()
@@ -475,6 +478,7 @@ pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
     } else if stopped {
         parts.insert(0, crate::i18n::tr("Stopped").to_string());
     }
+    parts.extend(warned);
     if let Some(e) = not_saved.first() {
         parts.push(format!("{}: {e}", crate::i18n::tr("Not saved")));
     }

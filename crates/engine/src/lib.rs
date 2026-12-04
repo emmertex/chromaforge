@@ -128,6 +128,8 @@ pub mod people_store;
 pub mod phash;
 pub mod phash_store;
 pub mod placement;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod plugin_background;
 pub mod prep;
 pub mod preset_import;
 pub mod preset_luminar;
@@ -3080,6 +3082,8 @@ mod tests_fuzz_lightroom;
 #[cfg(test)]
 mod tests_genfill;
 #[cfg(test)]
+mod tests_gpu_text;
+#[cfg(test)]
 mod tests_history_cursor;
 #[cfg(test)]
 mod tests_history_groups;
@@ -3153,6 +3157,9 @@ mod tests_people_masks;
 mod tests_people_scope;
 #[cfg(test)]
 mod tests_persist;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_plugin_background;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_plugin_develop;

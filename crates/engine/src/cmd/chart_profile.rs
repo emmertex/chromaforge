@@ -36,7 +36,11 @@ fn corners_param(p: &Value, c: &str) -> Result<Option<[[f64; 2]; 4]>> {
 fn find_chart(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.findChart";
     let (id, path) = chart_source(s, p, C)?;
-    let _task = s.activity.start("cameraProfile", "Finding the color chart", crate::activity::Cancel::No);
+    let _task = s.activity.start(
+        "cameraProfile",
+        "Finding the color chart",
+        crate::activity::Cancel::Drop("one read and fit inside the command; writes nothing"),
+    );
     let prep = cp::prepare_path(&path).map_err(|e| bad(C, e))?;
     let found = prep.located.map(|l| {
         let light = cp::estimate_light(&prep, &l);
@@ -138,7 +142,11 @@ fn create_from_chart(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let library =
         crate::camera_profiles::dcp_library_dir().ok_or_else(|| bad(C, "no camera-profiles folder (no configuration folder on this system)"))?;
-    let task = s.activity.start("cameraProfile", "Creating camera profile", crate::activity::Cancel::No);
+    let task = s.activity.start(
+        "cameraProfile",
+        "Creating camera profile",
+        crate::activity::Cancel::Drop("builds the profile inside the command; it is installed after the row ends"),
+    );
     task.detail(&file_name(&path));
     let prep_a = cp::prepare_path(&path).map_err(|e| bad(C, e))?;
     let prep_b = match &second {

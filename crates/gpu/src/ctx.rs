@@ -380,10 +380,330 @@ impl Drop for Tracked {
     }
 }
 
+/// How a poll of this thread ends in a test (see [`simulate_poll`]): a timeout, another poll error, or a panic with
+/// the given text (wgpu's do once a Vulkan or DX12 device is lost, #1858; the text is whatever the test says, because
+/// nothing decides by it).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SimulatedPoll {
+    Timeout,
+    Other,
+    Panic(&'static str),
+}
+
+/// What wgpu 30's poll panics with once a device is lost (a test's stand-in for the real text).
+#[cfg(test)]
+pub(crate) const LOST_POLL_PANIC: &str = "Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost (simulated)";
+
 #[cfg(test)]
 thread_local! {
-    /// Polls on this thread panic as wgpu's do once a Vulkan or DX12 device is lost (#1858).
-    static SIMULATED_LOST_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SIMULATED_POLL: std::cell::Cell<Option<SimulatedPoll>> = const { std::cell::Cell::new(None) };
+}
+
+/// Polls on this thread end as `how` says until the guard is dropped: the device is polled for real first (the work
+/// it was waited on finishes), then the result is replaced.
+#[cfg(test)]
+pub(crate) fn simulate_poll(how: SimulatedPoll) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SIMULATED_POLL.with(|c| c.set(None));
+        }
+    }
+    SIMULATED_POLL.with(|c| c.set(Some(how)));
+    Reset
+}
+
+/// Why a [`Gpu::poll`] (or [`poll_device`]) failed. Typed, not text: what a failed wait means decides what happens to
+/// the render and the device (a timeout is a busy GPU, this render only; a lost device is replaced), and the decision
+/// used to compare the error's message with `PollError::Timeout.to_string()`, so a rewording in wgpu would have turned
+/// every slow readback into a lost device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PollFailure {
+    /// The wait ran out of time: the GPU is busy, not broken.
+    Timeout,
+    /// The device is lost: wgpu said so, or its poll panicked (as wgpu's do once a Vulkan or DX12 device is lost; any
+    /// panic out of the poll is read this way, see [`poll_panic`]).
+    Lost(String),
+    /// Any other error of the poll.
+    Other(String),
+}
+
+impl std::fmt::Display for PollFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PollFailure::Timeout => f.write_str(&wgpu::PollError::Timeout.to_string()),
+            PollFailure::Lost(why) | PollFailure::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<wgpu::PollError> for PollFailure {
+    fn from(e: wgpu::PollError) -> Self {
+        match e {
+            wgpu::PollError::Timeout => PollFailure::Timeout,
+            other => PollFailure::Other(other.to_string()),
+        }
+    }
+}
+
+/// Keep the first error text a device raised (the ones after it are usually its consequences).
+fn record_device_error(into: &std::sync::Mutex<Option<String>>, text: &str) {
+    let mut e = into.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if e.is_none() {
+        *e = Some(text.to_string());
+    }
+}
+
+/// `device.poll(t)` that never panics (#1858): wgpu 30 panics in `poll` once a device is lost, which is a
+/// [`PollFailure::Lost`] here. For a device that is not a [`Gpu`] (the window's, [`read_texture`]); a [`Gpu`] goes through
+/// [`Gpu::poll`], which also remembers the loss.
+pub(crate) fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollStatus, PollFailure> {
+    let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let polled = device.poll(t);
+        #[cfg(test)]
+        match SIMULATED_POLL.with(std::cell::Cell::get) {
+            Some(SimulatedPoll::Timeout) => return Err(wgpu::PollError::Timeout),
+            Some(SimulatedPoll::Other) => return Err(wgpu::PollError::WrongSubmissionIndex(0, 0)),
+            Some(SimulatedPoll::Panic(text)) => panic!("{text}"),
+            None => {}
+        }
+        polled
+    }));
+    match polled {
+        Ok(r) => r.map_err(PollFailure::from),
+        Err(payload) => Err(poll_panic(payload.as_ref())),
+    }
+}
+
+/// What a panic out of `Device::poll` means: a lost device, always, WHATEVER raised it. wgpu 30 panics there once the
+/// device is lost ("Parent device is lost") and gives no typed signal of it that is available at that point (the
+/// device-lost callback of a [`Gpu`] and of the modules' devices runs on wgpu's own schedule, not before the panic), so
+/// the payload is not read for a reason: its text is kept as the message and nothing decides by it.
+///
+/// That includes a panic that is not wgpu's: wgpu runs the application's own callbacks (the `map_async` closures, the
+/// uncaptured-error and device-lost handlers) and a buffer's destructor on the polling thread, so a panic in one of
+/// ours would unwind out of the poll and be read as a loss too, retiring a healthy device (a module's own, or the render
+/// device, which is replaced and counts against `MAX_RECOVERIES`). Nothing in the poll tells the two apart. Ours do
+/// nothing that panics (the closures lock with poison recovery, log, set flags and send on a channel whose result is
+/// ignored, under the rule that production code has no `unwrap`/`expect`/`panic!`/indexing), so this is a reading for a
+/// bug of ours that has none today, not a path a card can take. The other way round, a lost device that was taken for a
+/// healthy one is polled and panics again for every job, so a lost device is the safe reading of any panic out of a
+/// poll; a typed flag could only demote a real loss.
+fn poll_panic(payload: &(dyn std::any::Any + Send)) -> PollFailure {
+    let text = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "Device::poll panicked (no message)".into());
+    PollFailure::Lost(text)
+}
+
+/// The check every module that waits on its own device runs on its wait path (denoise, BM3D, faces, CLIP), with the
+/// module's own job: `job` is a small real job of the module (it must work on a healthy device), `broken` says why the
+/// module's device was given up on (the module's own flag, the one its closure to [`wait_outcome`] sets), `other_card` the
+/// same for the module's device on the other card. A timeout and any other poll error fail that job and leave the device
+/// in service; a poll that panics fails it and retires the device FOR REAL (the module's closure runs, so the flag flips,
+/// with the poll's text in its reason, and the other card's device is not touched).
+///
+/// The retirement is process-wide, so call this only in a test process of its own ([`run_test_in_child`]): the module's
+/// test is the parent, and the child runs this.
+#[cfg(test)]
+pub(crate) fn check_the_wait_of_a_module(
+    module: &str,
+    broken: impl Fn() -> Option<String>,
+    other_card: impl Fn() -> Option<String>,
+    job: impl Fn() -> Result<(), String>,
+) {
+    assert_eq!(broken(), None, "{module}: in service to begin with");
+    assert_eq!(other_card(), None, "{module}: the other card's device is in service to begin with");
+    assert_eq!(job(), Ok(()), "{module}: the job works on a healthy device");
+    for how in [SimulatedPoll::Timeout, SimulatedPoll::Other] {
+        let sim = simulate_poll(how);
+        let r = job();
+        drop(sim);
+        assert!(r.is_err(), "{module}, {how:?}: the job whose wait failed fails");
+        assert_eq!(broken(), None, "{module}, {how:?}: a failed wait that is not a loss leaves the device in service");
+    }
+    assert_eq!(job(), Ok(()), "{module}: the job works again once the waits do");
+    let sim = simulate_poll(SimulatedPoll::Panic("an assertion that names no loss"));
+    let r = job();
+    drop(sim);
+    assert!(r.is_err(), "{module}: the job whose poll panicked fails");
+    let why = broken().unwrap_or_else(|| panic!("{module}: a poll that panics retires the module's device"));
+    assert!(why.contains("an assertion that names no loss"), "{module}: the reason keeps the poll's text: {why}");
+    assert_eq!(other_card(), None, "{module}: the other card's device is not retired with it");
+}
+
+/// Run `test` (the full path of an `#[ignore]`d test in this crate, `ctx::tests::name`) in a test process of its own, for
+/// a test that changes what the whole process sees (a device lost, a card retired: no test running beside it may see
+/// that). The child prints `CHILD: survived` when it ends well and `CHILD: no GPU` when it has nothing to run on.
+/// Returns its stdout, or `None` without a GPU.
+#[cfg(test)]
+pub(crate) fn run_test_in_child(test: &str) -> Option<String> {
+    run_test_in_child_with_env(test, &[])
+}
+
+/// [`run_test_in_child`] with environment variables set for the child (a switch that is read once per process).
+#[cfg(test)]
+pub(crate) fn run_test_in_child_with_env(test: &str, env: &[(&str, &str)]) -> Option<String> {
+    let exe = std::env::current_exe().unwrap();
+    // output goes to files: a pipe nobody reads while we wait could fill and stall the child
+    let tag = test.replace("::", "-");
+    let log = |stream: &str| std::env::temp_dir().join(format!("lc-gpu-{tag}-{}.{stream}", std::process::id()));
+    let (out_path, err_path) = (log("out"), log("err"));
+    let mut proc = std::process::Command::new(exe)
+        .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+        .envs(env.iter().copied())
+        .stdout(std::fs::File::create(&out_path).unwrap())
+        .stderr(std::fs::File::create(&err_path).unwrap())
+        .spawn()
+        .unwrap();
+    // a driver that stalls must fail the test, not hang CI
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = proc.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = proc.kill();
+            let _ = proc.wait();
+            panic!("{test}: still running after 120 s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = (std::fs::remove_file(&out_path), std::fs::remove_file(&err_path));
+    if stdout.contains("CHILD: no GPU") {
+        return None;
+    }
+    // an abort (SIGABRT, "panic in a destructor during cleanup") has no exit code
+    assert!(status.success(), "{test}: {status:?}\n{stdout}\n{stderr}");
+    assert!(stdout.contains("CHILD: survived"), "{test}: {stdout}");
+    Some(stdout)
+}
+
+/// What a failed wait of a module's own device (the denoisers', the face models', CLIP's) means for the job and the
+/// device. Only a [`PollFailure::Lost`] is retired, through `retire` (with the reason): a typed poll error that is a
+/// timeout or anything else is not, and neither fails more than this job (the `Err`, for the CPU to redo) -- but every
+/// panic out of the poll is a `Lost` ([`poll_panic`]), so a panic that is not a lost device (one in a callback of ours
+/// that wgpu runs inside the poll) retires the device too. A timeout is a busy GPU and any other poll error leaves the
+/// device usable.
+/// Every such wait used to retire the device on any error, so a slow job on a healthy card turned the card off.
+pub(crate) fn wait_outcome(waited: Result<wgpu::PollStatus, PollFailure>, what: &str, retire: impl FnOnce(&str)) -> Result<(), String> {
+    match waited {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if matches!(e, PollFailure::Lost(_)) {
+                let why = format!("the GPU did not finish {what}: {e}");
+                retire(&why);
+            }
+            Err(format!("the GPU did not finish: {e}"))
+        }
+    }
+}
+
+/// The first axis of `groups` over `max` workgroups, as the failure text of a dispatch the device would reject.
+pub(crate) fn groups_over_limit(max: u32, name: &str, groups: [u32; 3]) -> Option<String> {
+    let over = groups.iter().find(|&&g| g > max)?;
+    Some(format!("{name}: {over} workgroups along one axis is over the device's limit of {max}"))
+}
+
+/// `Ok` when every one of `groups` is within `limits`' workgroups per dimension; else the text that fails the job (this
+/// job only, not the device: the device would have rejected the dispatch as a validation error, which reads as a failed
+/// device). For a caller that wants to refuse a job's size before it allocates anything (CLIP's batches); what is
+/// dispatched is checked by [`Groups`], which no pass can be given without.
+pub(crate) fn check_groups(limits: &wgpu::Limits, name: &str, groups: &[[u32; 3]]) -> Result<(), String> {
+    match groups.iter().find_map(|g| groups_over_limit(limits.max_compute_workgroups_per_dimension, name, *g)) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
+/// `n` as a workgroup count: past `u32::MAX` it is `u32::MAX`, over every device's limit, so a size too large is refused
+/// and never wrapped (`as u32` would turn 2^32 groups into none).
+pub(crate) fn sat_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Workgroup counts within a device's limit per dimension: the only thing a module's compute pass is given to
+/// [`dispatch`](Groups::dispatch), so the counts that were checked ARE the counts that are dispatched (a dispatch the
+/// limit refuses is a validation error, which reads as a failed device and retires it; here it is this job's failure).
+/// Every dispatch outside [`Gpu::run`]'s own (which goes through this too) takes one: BM3D, the denoise networks, the video
+/// LUT, CLIP and the face models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Groups([u32; 3]);
+
+impl Groups {
+    /// `groups`, if no axis is over `max` (the device's `max_compute_workgroups_per_dimension`); else the job's failure
+    /// text, naming the pass `name`.
+    pub(crate) fn new(max: u32, name: &str, groups: [u32; 3]) -> Result<Groups, String> {
+        match groups_over_limit(limit_in_force(max), name, groups) {
+            Some(why) => Err(why),
+            None => Ok(Groups(groups)),
+        }
+    }
+
+    /// [`Groups::new`] for counts as sizes: past `u32::MAX` is over any limit, not a wrapped small number.
+    pub(crate) fn of(max: u32, name: &str, counts: [usize; 3]) -> Result<Groups, String> {
+        Groups::new(max, name, counts.map(sat_u32))
+    }
+
+    /// Record the dispatch in `pass`.
+    pub(crate) fn dispatch(self, pass: &mut wgpu::ComputePass<'_>) {
+        pass.dispatch_workgroups(self.0[0], self.0[1], self.0[2]);
+    }
+}
+
+/// The workgroup limit a [`Groups`] is held to: the device's `max`, and in a test also what [`simulate_max_groups`] says
+/// (the early size checks, [`check_groups`], are held to the device's own).
+fn limit_in_force(max: u32) -> u32 {
+    #[cfg(test)]
+    let max = SIMULATED_MAX_GROUPS.with(std::cell::Cell::get).map_or(max, |s| s.min(max));
+    max
+}
+
+#[cfg(test)]
+thread_local! {
+    static SIMULATED_MAX_GROUPS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Until the guard is dropped, every [`Groups`] made on this thread is held to at most `max` workgroups per dimension (a
+/// real device's limit is fixed, 65,535 or more, and no test image reaches it).
+#[cfg(test)]
+pub(crate) fn simulate_max_groups(max: u32) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SIMULATED_MAX_GROUPS.with(|c| c.set(None));
+        }
+    }
+    SIMULATED_MAX_GROUPS.with(|c| c.set(Some(max)));
+    Reset
+}
+
+/// The check every module that dispatches on its own device runs on its dispatch path, with the module's own job: a job
+/// whose dispatch the device's limit refuses (a limit of 0 workgroups: every dispatch is over it) fails with the limit's
+/// text (returned, for the module to say more about), leaves the module's device in service, and the module works again
+/// once the limit is back. `in_service` is the module's own flag; a module that keeps none (the video grader runs on the
+/// window's device and has nothing to retire) passes `None`, and the job working again is what it proves.
+#[cfg(test)]
+pub(crate) fn check_the_limit_of_a_module(
+    module: &str,
+    in_service: Option<&dyn Fn() -> bool>,
+    mut job: impl FnMut() -> Result<(), String>,
+) -> String {
+    let in_service = || in_service.is_none_or(|f| f());
+    assert!(in_service(), "{module}: in service to begin with");
+    assert_eq!(job(), Ok(()), "{module}: the job works within the limit");
+    let limit = simulate_max_groups(0);
+    let r = job();
+    drop(limit);
+    let why = r.expect_err(&format!("{module}: a dispatch over the limit is refused"));
+    assert!(in_service(), "{module}: refusing the job did not retire the device");
+    assert_eq!(job(), Ok(()), "{module}: the job works again");
+    why
 }
 
 thread_local! {
@@ -464,6 +784,8 @@ pub struct Gpu {
     staging: Staging,
     /// Largest storage buffer the device accepts (bytes).
     pub max_buffer: u64,
+    /// Most workgroups a dispatch may name along one axis (65,535 on Metal, DX12 and Mesa): [`Gpu::run`] refuses more.
+    max_groups: u32,
     /// Which device this is: each one created in the process gets the next number, so buffers and
     /// cached stages of a device that was replaced are told apart.
     pub generation: u64,
@@ -472,6 +794,10 @@ pub struct Gpu {
     /// This device is lost: wgpu's `poll` panics from then on, so [`Gpu::poll`] stops calling it.
     /// Other failures leave the device usable for releasing its buffers.
     lost: Arc<AtomicBool>,
+    /// The first error this device raised outside a render's error scopes (on another thread, or after the render's
+    /// scopes were popped), as the uncaptured-error handler saw it: such a render's picture can't be trusted
+    /// ([`Gpu::has_device_error`]). This device's own record, so a second card's error never discards this card's render.
+    device_error: Arc<std::sync::Mutex<Option<String>>>,
     /// The device is the window's (eframe's): renders can hand it textures to draw directly.
     pub window: bool,
 }
@@ -515,6 +841,10 @@ fn constants() -> String {
         LIGHT_FADE[1]
     );
     s += &format!("const POINT_WORDS: u32 = {}u;\n", lcc_pipeline::colorops::POINT_WORDS);
+    // the HSL curves' table length and Smooth Skin's face limit: one source with the CPU's (`HslK`, the settings' limit)
+    s += &format!("const HSL_N: u32 = {}u;\nconst SKIN_FACES: u32 = {}u;\n", lcc_pipeline::colorops::HSL_LUT_N, lcc_develop::MAX_SKIN_FACES);
+    // the narrowest input domain a LUT has, as `Lut3d::apply` clamps it (the kernel's `lut_apply` does the same)
+    s += &format!("const LUT_MIN_SPAN: f32 = {:?};\n", lcc_pipeline::lut::MIN_DOMAIN_SPAN);
     s += &format!("const LOCAL_POINT_WORDS: u32 = {}u;\n", crate::params::LOCAL_POINT_WORDS);
     s += &format!("const LOCAL_POINT_SAMPLES: u32 = {}u;\n", crate::params::LOCAL_POINT_SAMPLES);
     s += &format!("const EYE_WORDS: u32 = {}u;\n", lcc_pipeline::redeye::EYE_WORDS);
@@ -615,11 +945,11 @@ fn keep_staging<T>(pool: &std::sync::Mutex<Vec<T>>, buf: T, size: impl Fn(&T) ->
 
 impl Gpu {
     /// Create a device on the best available adapter (no software fallback), or why there is none.
-    pub fn new(backends: wgpu::Backends) -> Result<Gpu, String> {
+    pub fn new(backends: wgpu::Backends) -> Result<Gpu, crate::backend::CreateFailure> {
         let instance = instance(backends);
         // the card `<PREFIX>_GPU_ADAPTER` names, else the high-performance one
         let adapter = crate::backend::pick_adapter(&instance, backends)?;
-        Gpu::on_adapter(&adapter)
+        Ok(Gpu::on_adapter(&adapter)?)
     }
 
     /// Create a device on `adapter` (not a software one), or why it can't be.
@@ -678,12 +1008,15 @@ impl Gpu {
         }
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let lost = Arc::new(AtomicBool::new(false));
+        let device_error = Arc::new(std::sync::Mutex::new(None));
         // Errors outside a render's error scopes (see `ErrorScopes`): log, and replace the device,
         // unless it is the window's own surface failing on the window's device (adapted from upstream #4032).
+        let recorded = device_error.clone();
         device.on_uncaptured_error(std::sync::Arc::new(move |e| {
             let text = e.to_string();
             if stops_renderer(window, &text) {
                 log::error!("gpu: {text}");
+                record_device_error(&recorded, &text);
                 crate::mark_broken(generation, &format!("device error: {text}"));
             } else {
                 log::warn!("gpu: the window's surface: {text}");
@@ -693,11 +1026,13 @@ impl Gpu {
         // error — so without this callback a lost device went unnoticed. (A device dropped after
         // it was replaced reports `Destroyed`: not a failure.)
         let flag = lost.clone();
+        let lost_recorded = device_error.clone();
         device.set_device_lost_callback(move |reason, msg| {
             flag.store(true, Ordering::Relaxed);
             if reason == wgpu::DeviceLostReason::Destroyed {
                 return;
             }
+            record_device_error(&lost_recorded, &format!("device lost ({reason:?}): {msg}"));
             log::error!("gpu: device lost ({reason:?}): {msg}");
             crate::mark_broken(generation, &format!("device lost ({reason:?}): {msg}"));
         });
@@ -741,9 +1076,11 @@ impl Gpu {
             free: Default::default(),
             staging: Staging::default(),
             max_buffer,
+            max_groups: limits.max_compute_workgroups_per_dimension,
             generation,
             vram,
             lost,
+            device_error,
             window,
         })
     }
@@ -848,30 +1185,40 @@ impl Gpu {
         }
     }
 
-    /// Process finished GPU work: `device.poll`, with its error as text. Never panics (#1858): once a
+    /// Whether this device has been lost (the device-lost callback or a poll that panicked set it): the device of a
+    /// render, not whichever the process uses for editing.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Whether this device raised an error outside a render's error scopes, or was lost (the callbacks record both): a
+    /// render that ran on it meanwhile is not to be trusted. Per device (a second card's error says nothing of this one),
+    /// and, unlike [`crate::unavailable_reason`], not the editing slot's state.
+    pub fn has_device_error(&self) -> bool {
+        self.device_error().is_some()
+    }
+
+    /// The first error this device raised or lost it by, as its own handlers recorded it.
+    pub fn device_error(&self) -> Option<String> {
+        self.device_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Process finished GPU work: `device.poll`, with its failure typed ([`PollFailure`]). Never panics (#1858): once a
     /// device is lost, wgpu 30 panics in `poll` rather than returning an error (a device error is
     /// not a `PollError`), and the buffer pool polls from destructors ([`Gpu::trim`]), where a
     /// second panic while a failed render unwinds aborts the process. A lost device is not polled
-    /// again; a poll that panics counts as one and stops the GPU.
-    pub(crate) fn poll(&self, t: wgpu::PollType) -> Result<wgpu::PollStatus, String> {
+    /// again; a poll that panics counts as a lost device too (whatever its text says: [`poll_panic`]) and stops the GPU.
+    pub(crate) fn poll(&self, t: wgpu::PollType) -> Result<wgpu::PollStatus, PollFailure> {
         if self.lost.load(Ordering::Relaxed) {
-            return Err("the device is lost".into());
+            return Err(PollFailure::Lost("the device is lost".into()));
         }
-        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #[cfg(test)]
-            if SIMULATED_LOST_POLL.with(std::cell::Cell::get) {
-                panic!("Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost (simulated)");
-            }
-            self.device.poll(t)
-        }));
-        match polled {
-            Ok(r) => r.map_err(|e| e.to_string()),
-            Err(_) => {
-                self.lost.store(true, Ordering::Relaxed);
-                crate::mark_broken(self.generation, "device lost: Device::poll failed");
-                Err("the device is lost (Device::poll failed)".into())
-            }
+        let polled = poll_device(&self.device, t);
+        if let Err(PollFailure::Lost(why)) = &polled {
+            self.lost.store(true, Ordering::Relaxed);
+            record_device_error(&self.device_error, why);
+            crate::mark_broken(self.generation, "device lost: Device::poll failed");
         }
+        polled
     }
 
     /// Upload 32-bit values.
@@ -1032,15 +1379,24 @@ impl Gpu {
         if failed() {
             return; // the render is redone on the CPU: don't spend the GPU on it
         }
+        // A dispatch over the device's limit is a validation error, which a render takes for a failed device (and
+        // retires it): an image of a million pixels on one side is a Limit for this render, as an oversized buffer is.
+        let groups = match Groups::new(self.max_groups, name, groups) {
+            Ok(g) => g,
+            Err(why) => {
+                fail(FailKind::Limit, why);
+                return;
+            }
+        };
         let Some(k) = self.kernels.get(name) else {
             // a kernel name typo: fail this render over to the CPU instead of crashing
-            fail(FailKind::Fatal, format!("unknown kernel {name}"));
+            fail(FailKind::Caller, format!("unknown kernel {name}"));
             return;
         };
         if bufs.len() != k.nbuf {
             // a caller/kernel mismatch would bind the wrong buffers: fail this render over to the
             // CPU instead of crashing
-            fail(FailKind::Fatal, format!("{name}: binding count {} != {}", bufs.len(), k.nbuf));
+            fail(FailKind::Caller, format!("{name}: binding count {} != {}", bufs.len(), k.nbuf));
             return;
         }
         let params = crate::upload::buffer_init(
@@ -1053,7 +1409,7 @@ impl Gpu {
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }];
         for (i, b) in bufs.iter().enumerate() {
             let Some(buf) = b.map(|b| b.raw()).or_else(|| self.dummy.get(i)) else {
-                fail(FailKind::Fatal, format!("{name}: no placeholder for binding {i}"));
+                fail(FailKind::Caller, format!("{name}: no placeholder for binding {i}"));
                 return;
             };
             entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: buf.as_entire_binding() });
@@ -1062,14 +1418,16 @@ impl Gpu {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(name), timestamp_writes: None });
         pass.set_pipeline(&k.pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+        groups.dispatch(&mut pass);
     }
 
     /// Submit `enc`, then read back the first `len` 32-bit values of `src`.
     ///
-    /// A failed readback (device lost, map error, timeout) fails the render ([`FailKind::Fatal`])
-    /// and returns zeros, which the caller discards; after an earlier failure in the same render
-    /// nothing more is submitted.
+    /// A failed readback (device lost, map error, a poll error) fails the render ([`FailKind::Fatal`]: the device is
+    /// replaced) and returns zeros, which the caller discards; a timeout is only a busy GPU and fails the render without
+    /// the device. After an earlier failure in the same render nothing more is submitted. (A module's own device, whose
+    /// waits go through [`wait_outcome`], is retired only when its poll says it is lost or panics; the render device is
+    /// replaced for any wait failure but a timeout.)
     pub fn finish_and_read<T: bytemuck::Pod>(&self, enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
         self.finish_and_read_parts(enc, src, &[len]).pop().unwrap_or_default()
     }
@@ -1077,9 +1435,15 @@ impl Gpu {
     /// [`Self::finish_and_read`] of consecutive parts of `src` (the first `lens[0]` values, the
     /// `lens[1]` after them, …), each into its own vector, with one submission and one mapping.
     pub fn finish_and_read_parts<T: bytemuck::Pod>(&self, mut enc: wgpu::CommandEncoder, src: &Buf, lens: &[usize]) -> Vec<Vec<T>> {
-        let len: usize = lens.iter().sum();
         // (lengths are in 32-bit values, as for `finish_and_read`; a part holds as many `T` as fit)
-        let count = |l: usize| l * 4 / std::mem::size_of::<T>().max(1);
+        let count = |l: usize| l.saturating_mul(4) / std::mem::size_of::<T>().max(1);
+        // the parts' total, and its size in bytes, must be representable: a caller's sizes that are not fail the render
+        // (the CPU redoes it; the device did nothing wrong), with no allocation sized by them
+        let Some(len) = lens.iter().try_fold(0usize, |n, &l| n.checked_add(l)).filter(|n| n.checked_mul(4).is_some_and(|b| u64::try_from(b).is_ok()))
+        else {
+            fail(FailKind::Caller, format!("readback of {} parts does not fit in memory", lens.len()));
+            return lens.iter().map(|_| Vec::new()).collect();
+        };
         let zeros = || lens.iter().map(|&l| vec![<T as bytemuck::Zeroable>::zeroed(); count(l)]).collect::<Vec<_>>();
         if failed() {
             return zeros();
@@ -1093,7 +1457,7 @@ impl Gpu {
         }
         if len > src.len {
             // a caller bug would read past the buffer: fail this render over to the CPU
-            fail(FailKind::Fatal, format!("readback of {len} values from a buffer of {}", src.len));
+            fail(FailKind::Caller, format!("readback of {len} values from a buffer of {}", src.len));
             return zeros();
         }
         let size = (len * 4) as u64;
@@ -1138,11 +1502,11 @@ impl Gpu {
         match self.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(READBACK_TIMEOUT) }) {
             Ok(_) => {}
             // the GPU is busy, not broken: this render goes to the CPU, the GPU stays in use
-            Err(e) if e == wgpu::PollError::Timeout.to_string() => {
+            Err(PollFailure::Timeout) => {
                 fail(FailKind::Busy, format!("the GPU did not finish within {} s (busy)", READBACK_TIMEOUT.as_secs()));
                 return zeros();
             }
-            Err(e) => return failed(e),
+            Err(e) => return failed(e.to_string()),
         }
         // another thread's poll may be the one that runs the callback: allow it a moment
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
@@ -1154,13 +1518,18 @@ impl Gpu {
             Ok(d) => d,
             Err(e) => return failed(format!("{e:?}")),
         };
-        let mut at = 0;
+        let mut at = 0usize;
         let out = lens
             .iter()
             .map(|&l| {
-                let part = data.get(at..at + 4 * l).and_then(|b| bytemuck::try_cast_slice::<u8, T>(b).ok()).map(<[T]>::to_vec);
-                at += 4 * l;
-                part.unwrap_or_else(|| vec![<T as bytemuck::Zeroable>::zeroed(); count(l)])
+                let end = l.checked_mul(4).and_then(|b| at.checked_add(b));
+                let part = end.and_then(|e| data.get(at..e)).and_then(|b| bytemuck::try_cast_slice::<u8, T>(b).ok()).map(<[T]>::to_vec);
+                at = end.unwrap_or(at);
+                part.unwrap_or_else(|| {
+                    // (cannot happen with the sizes above; if it did, zeros must not pass for samples: the render is redone)
+                    fail(FailKind::Caller, format!("readback part of {l} values does not fit what was mapped"));
+                    vec![<T as bytemuck::Zeroable>::zeroed(); count(l)]
+                })
             })
             .collect();
         drop(data);
@@ -1229,7 +1598,7 @@ pub(crate) fn read_texture(
         },
         wgpu::Extent3d { width: w32, height: h32, depth_or_array_layers: 1 },
     );
-    queue.submit([enc.finish()]);
+    let submitted = queue.submit([enc.finish()]);
     if let Some(e) = pollster::block_on(scope.pop()) {
         return Err(format!("texture copy failed: {e}"));
     }
@@ -1240,7 +1609,9 @@ pub(crate) fn read_texture(
     });
     // (the render path's wait: queued work ahead of the copy can take that long too)
     let wait = READBACK_TIMEOUT;
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(wait) }).map_err(|e| format!("{e}"))?;
+    // (for this copy's own submission, not the whole queue: exports sharing the device queue work ahead of it that this
+    // wait would sit through; and never a panic on a lost device, as `Gpu::poll`)
+    poll_device(device, wgpu::PollType::Wait { submission_index: Some(submitted), timeout: Some(wait) }).map_err(|e| e.to_string())?;
     match rx.recv_timeout(wait) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(format!("{e}")),
@@ -1287,6 +1658,10 @@ pub(crate) enum FailKind {
     Blank,
     /// The GPU took too long (busy with other work): this render only.
     Busy,
+    /// A request the host itself got wrong (a readback longer than its buffer, sizes that overflow, a copy past a buffer, a
+    /// kernel that does not exist, a binding count or a table of the wrong length): this render goes to the CPU, and the
+    /// device, which did nothing wrong, is kept (and no recovery of [`crate::MAX_RECOVERIES`] is spent on a bug of ours).
+    Caller,
     /// Device error or loss, readback failure, incomplete image: the device is replaced
     /// ([`crate::device`] recovers after a pause), the render redone on the CPU.
     Fatal,
@@ -1409,14 +1784,15 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 
 /// Workgroups covering a `w × h` grid with `wg`-sized groups.
 pub fn groups2(w: usize, h: usize, wg: [usize; 2]) -> [u32; 3] {
-    [w.div_ceil(wg[0]).max(1) as u32, h.div_ceil(wg[1]).max(1) as u32, 1]
+    // (saturating, not `as u32`: a grid of 2^32 groups is over every limit, not none)
+    [sat_u32(w.div_ceil(wg[0]).max(1)), sat_u32(h.div_ceil(wg[1]).max(1)), 1]
 }
 
 /// Workgroups for a 1-D kernel of `n` threads (256 per group) on a 2-D grid (see `lin_index`).
 pub fn groups1(n: usize) -> [u32; 3] {
     let g = n.div_ceil(256).max(1);
     let x = g.min(32768);
-    [x as u32, g.div_ceil(x) as u32, 1]
+    [sat_u32(x), sat_u32(g.div_ceil(x)), 1]
 }
 
 /// Whether an uncaptured error on the renderer's device stops the GPU renderer. The renderer's own
@@ -1460,6 +1836,17 @@ mod tests {
             let name = m.entries.first().copied().unwrap_or("?");
             assert_eq!(crate::validate_wgsl(name, &super::module_source(m, &consts)), Ok(()));
         }
+    }
+
+    /// The narrowest LUT domain the kernel resolves is the CPU's constant, injected with the others (a literal of its own
+    /// in `finish.wgsl` agreed with it by luck). That the kernel USES it is not read off its source: a domain narrower than
+    /// the floor is rendered on both and compared (`lut_profiles_with_a_domain_at_the_floor_match`, in
+    /// `tests/it/equivalence.rs`, whose flat black/white cases fail for any other floor in the kernel).
+    #[test]
+    fn the_luts_domain_floor_is_injected_from_the_pipelines_constant() {
+        let consts = super::constants();
+        let floor = lcc_pipeline::lut::MIN_DOMAIN_SPAN;
+        assert!(consts.contains(&format!("const LUT_MIN_SPAN: f32 = {floor:?};")), "{consts}");
     }
 
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
@@ -1550,12 +1937,28 @@ mod tests {
 
         let past: Vec<u32> = g.finish_and_read(g.encoder(), &b, 1 << 20);
         assert!(past.iter().all(|v| *v == 0));
-        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Fatal), "a readback past the buffer fails the render");
+        assert_eq!(
+            super::take_failure().map(|f| f.kind),
+            Some(super::FailKind::Caller),
+            "a readback past the buffer fails the render, not the device"
+        );
+        assert!(crate::available(), "and the device stays in use: {:?}", crate::unavailable());
+        // sizes that overflow fail the render the same way, without a huge allocation of zeros
+        let huge: Vec<Vec<u32>> = g.finish_and_read_parts(g.encoder(), &b, &[usize::MAX, 2]);
+        assert!(huge.iter().all(Vec::is_empty), "nothing sized by the overflowing lengths");
+        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Caller), "overflowing part lengths fail the render");
+        let huge: Vec<Vec<u32>> = g.finish_and_read_parts(g.encoder(), &b, &[usize::MAX / 4 + 1]);
+        assert!(huge.iter().all(Vec::is_empty));
+        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Caller), "a byte size past usize fails it too");
+        assert!(crate::available(), "{:?}", crate::unavailable());
 
         let mut enc = g.encoder();
         let kernel = super::MODULES.iter().flat_map(|m| m.entries.iter().copied()).next().unwrap_or("?");
         g.run(&mut enc, kernel, &[], &[], [1, 1, 1]);
-        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Fatal), "a binding count mismatch fails the render");
+        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Caller), "a binding count mismatch fails the render, not the device");
+        g.run(&mut g.encoder(), "no such kernel", &[], &[], [1, 1, 1]);
+        assert_eq!(super::take_failure().map(|f| f.kind), Some(super::FailKind::Caller), "an unknown kernel too");
+        // (a failure that is the device's own stays the device's)
 
         super::fail(super::FailKind::Fatal, "simulated failure before an upload".into());
         let up = g.upload(&[7u32; 1024]);
@@ -1567,39 +1970,7 @@ mod tests {
     /// Run `child` (an ignored test in this module) in its own process: it loses the device, which
     /// no other test running beside it may see. Returns its stdout, or `None` without a GPU.
     fn run_child(child: &str) -> Option<String> {
-        let exe = std::env::current_exe().unwrap();
-        // output goes to files: a pipe nobody reads while we wait could fill and stall the child
-        let log = |stream: &str| std::env::temp_dir().join(format!("lc-gpu-{child}-{}.{stream}", std::process::id()));
-        let (out_path, err_path) = (log("out"), log("err"));
-        let mut proc = std::process::Command::new(exe)
-            .args(["--exact", &format!("ctx::tests::{child}"), "--ignored", "--nocapture", "--test-threads=1"])
-            .stdout(std::fs::File::create(&out_path).unwrap())
-            .stderr(std::fs::File::create(&err_path).unwrap())
-            .spawn()
-            .unwrap();
-        // a driver that stalls must fail the test, not hang CI
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let status = loop {
-            if let Some(status) = proc.try_wait().unwrap() {
-                break status;
-            }
-            if std::time::Instant::now() > deadline {
-                let _ = proc.kill();
-                let _ = proc.wait();
-                panic!("{child}: still running after 120 s");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
-        let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
-        let _ = (std::fs::remove_file(&out_path), std::fs::remove_file(&err_path));
-        if stdout.contains("CHILD: no GPU") {
-            return None;
-        }
-        // an abort (SIGABRT, "panic in a destructor during cleanup") has no exit code
-        assert!(status.success(), "{child}: {status:?}\n{stdout}\n{stderr}");
-        assert!(stdout.contains("CHILD: survived"), "{child}: {stdout}");
-        Some(stdout)
+        super::run_test_in_child(&format!("ctx::tests::{child}"))
     }
 
     /// Issue #1858: once a Vulkan or DX12 device is lost, wgpu 30 panics in `Device::poll` instead of
@@ -1662,7 +2033,7 @@ mod tests {
         };
         let src = g.upload(&[1u32; 1024]);
         drop(g.upload(&[2u32; 1024])); // pooled: trimming it polls
-        super::SIMULATED_LOST_POLL.with(|c| c.set(true));
+        let _sim = super::simulate_poll(super::SimulatedPoll::Panic(super::LOST_POLL_PANIC));
         // a render (caught as `try_render` catches it) whose readback finds the device lost
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _trim = TrimOnDrop(g.clone());
@@ -1698,9 +2069,13 @@ mod tests {
                 e.finish()
             })
             .collect();
-        assert!(crate::unavailable_reason().is_some_and(|r| r.contains("device lost")), "{:?}", crate::unavailable_reason());
+        assert!(
+            matches!(crate::unavailable(), Some(crate::Unavailable::Stopped(r) | crate::Unavailable::Paused(r)) if r.contains("device lost")),
+            "{:?}",
+            crate::unavailable()
+        );
         let e = g.poll(wgpu::PollType::Poll).unwrap_err();
-        assert!(e.contains("lost"), "{e}");
+        assert!(matches!(e, super::PollFailure::Lost(_)) && e.to_string().contains("lost"), "{e}");
         drop(held);
         println!("CHILD: survived");
     }
@@ -1750,6 +2125,221 @@ mod tests {
         }))
         .ok()?;
         Some((device, queue, info))
+    }
+
+    /// An error a device raises outside a render's error scopes (on another thread) is that device's own record: a render
+    /// that ran on it is redone on the CPU, one that ran on another card is kept. `Gpu::is_lost` alone missed it (only the
+    /// device-lost callback and a panicking poll set that), so the render of a device that had raised an error was accepted.
+    #[test]
+    fn an_uncaptured_error_is_recorded_on_the_device_that_raised_it_only() {
+        let (Some((da, qa, ia)), Some((db, qb, ib))) = (test_device(), test_device()) else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        let a = super::Gpu::adopt_capped(da, qa, ia, None, None).expect("kernels build");
+        let b = super::Gpu::adopt_capped(db, qb, ib, None, None).expect("kernels build");
+        assert!(!a.has_device_error() && !a.is_lost() && crate::device_failure_of(&a, false).is_none());
+        // a buffer with no usage: a validation error the device reports to its uncaptured-error handler (no scope is open)
+        let _bad = a.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bad"),
+            size: 16,
+            usage: wgpu::BufferUsages::empty(),
+            mapped_at_creation: false,
+        });
+        for _ in 0..200 {
+            if a.has_device_error() {
+                break;
+            }
+            let _ = a.poll(wgpu::PollType::Poll);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(a.has_device_error(), "the uncaptured error is recorded on its device");
+        assert!(!a.is_lost(), "an error is not a loss: the test would have passed on `is_lost` alone otherwise");
+        // (the device's own record of what it raised, whatever wgpu words it as)
+        let raised = a.device_error().expect("the error is recorded");
+        assert!(!raised.trim().is_empty(), "the record says something");
+        assert_eq!(a.device_error().as_deref(), Some(raised.as_str()), "and keeps it");
+        assert!(crate::device_failure_of(&a, false).is_some_and(|w| !w.is_empty()), "a render on it is not accepted");
+        assert!(!b.has_device_error() && crate::device_failure_of(&b, false).is_none(), "the other card's render is kept");
+        assert!(crate::device_failure_of(&b, true).is_some(), "the injected fault stands for the error");
+    }
+
+    /// What a failed wait does to a module's own device (the denoisers', the face models', CLIP's): a timeout is a busy GPU
+    /// and fails the job only; a lost device is retired (and replaced); another poll error leaves the device be.
+    #[test]
+    fn a_failed_wait_retires_the_device_only_when_it_is_lost() {
+        use super::{PollFailure, wait_outcome};
+        let run = |waited: Result<wgpu::PollStatus, PollFailure>| {
+            let mut retired = Vec::new();
+            let r = wait_outcome(waited, "a tile", |why| retired.push(why.to_string()));
+            (r, retired)
+        };
+        assert_eq!(run(Ok(wgpu::PollStatus::QueueEmpty)), (Ok(()), vec![]));
+        let (r, retired) = run(Err(PollFailure::Timeout));
+        assert!(r.is_err_and(|e| e.contains("did not finish")), "the job still fails");
+        assert!(retired.is_empty(), "a slow job on a healthy card does not retire it: {retired:?}");
+        let (r, retired) = run(Err(PollFailure::Other("wrong submission index".into())));
+        assert!(r.is_err() && retired.is_empty(), "{retired:?}");
+        let (r, retired) = run(Err(PollFailure::Lost("the device is lost".into())));
+        assert!(r.is_err_and(|e| e.contains("lost")));
+        assert_eq!(retired.len(), 1, "a lost device is retired once");
+        assert!(retired[0].contains("a tile") && retired[0].contains("lost"), "{retired:?}");
+    }
+
+    /// The workgroup counts a pass is given are checked against the limit: exactly the limit is a dispatch, one more along
+    /// any axis is not (the device would reject it, and that reads as a failed device). Counts as sizes saturate: 2^32
+    /// groups is over the limit, not none.
+    #[test]
+    fn workgroup_counts_are_held_to_the_limit_at_below_and_above() {
+        use super::{Groups, sat_u32};
+        let limits = wgpu::Limits { max_compute_workgroups_per_dimension: 65535, ..wgpu::Limits::default() };
+        let max = limits.max_compute_workgroups_per_dimension;
+        assert_eq!(Groups::new(max, "k", [65535, 65535, 65535]), Ok(Groups([65535, 65535, 65535])), "at the limit");
+        assert!(Groups::new(max, "k", [65534, 1, 1]).is_ok(), "below it");
+        for over in [[65536, 1, 1], [1, 65536, 1], [1, 1, 65536], [1, 1, u32::MAX]] {
+            let e = Groups::new(max, "k", over).expect_err("over the limit");
+            assert!(e.starts_with("k: ") && e.contains("65535"), "{over:?}: {e}");
+        }
+        assert!(Groups::new(u32::MAX, "k", [u32::MAX; 3]).is_ok(), "no count is over a limit of u32::MAX");
+        // as sizes
+        assert_eq!(Groups::of(max, "k", [65535, 1, 1]), Ok(Groups([65535, 1, 1])));
+        assert!(Groups::of(max, "k", [65536, 1, 1]).is_err());
+        assert!(Groups::of(max, "k", [1usize << 32, 1, 1]).is_err(), "2^32 groups wrapped to none would pass");
+        assert!(Groups::of(max, "k", [(1usize << 32) + 1, 1, 1]).is_err(), "and 2^32 + 1 to one");
+        assert_eq!(sat_u32(u32::MAX as usize), u32::MAX);
+        assert_eq!(sat_u32(u32::MAX as usize + 1), u32::MAX, "saturates, does not wrap");
+        assert_eq!(sat_u32(usize::MAX), u32::MAX);
+        assert_eq!(sat_u32(7), 7);
+        // the early size check (CLIP's batches) is the same rule
+        assert_eq!(super::check_groups(&limits, "k", &[[65535, 65535, 65535], [1, 1, 1]]), Ok(()), "at the limit");
+        assert_eq!(super::check_groups(&limits, "k", &[]), Ok(()), "nothing to dispatch");
+        let e = super::check_groups(&limits, "k", &[[1, 1, 1], [1, 65536, 1]]).expect_err("over the limit");
+        assert!(e.starts_with("k: ") && e.contains("65535"), "{e}");
+        // the grids the renderer builds saturate too
+        assert_eq!(super::groups2(usize::MAX, 16, [1, 16]), [u32::MAX, 1, 1], "a grid of 2^64 columns is over every limit");
+        assert_eq!(super::groups2((1 << 32) + 16, 16, [1, 16]), [u32::MAX, 1, 1], "and one of 2^32 + 16 is not 16");
+        assert_eq!(super::groups2(33, 17, [16, 16]), [3, 2, 1], "an ordinary grid is rounded up");
+        assert_eq!(super::groups1(1), [1, 1, 1]);
+        assert_eq!(super::groups1(256 * 32768 + 1), [32768, 2, 1], "a long 1-D kernel wraps onto rows");
+    }
+
+    /// A panic out of `Device::poll` is a lost device whatever its text says (nothing decides by wgpu's wording: a
+    /// reworded "lost" must not leave a lost device in service): the text is only the message.
+    #[test]
+    fn a_poll_panic_is_a_lost_device_whatever_it_says() {
+        use super::{PollFailure, poll_panic};
+        let lost = "Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost";
+        assert_eq!(poll_panic(&lost), PollFailure::Lost(lost.into()), "a &str payload");
+        assert_eq!(poll_panic(&lost.to_string()), PollFailure::Lost(lost.into()), "a String payload");
+        let other = "index out of bounds: the len is 3 but the index is 7";
+        assert_eq!(poll_panic(&other), PollFailure::Lost(other.into()), "an unrelated text: still a lost device, text kept");
+        assert_eq!(poll_panic(&"wgpu says the adapter went away"), PollFailure::Lost("wgpu says the adapter went away".into()), "a reworded loss");
+        assert!(matches!(poll_panic(&42u32), PollFailure::Lost(_)), "a payload that is no text");
+    }
+
+    /// End to end on a real device: a poll that panics with text that names no loss retires a module's own device (one with
+    /// no lost flag of its own to ask), a typed timeout or other poll error does not.
+    #[test]
+    fn a_panicking_poll_on_a_module_device_retires_it_whatever_the_text() {
+        use super::{SimulatedPoll, poll_device, simulate_poll, wait_outcome};
+        let Some(g) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        for (how, retires) in [
+            (SimulatedPoll::Panic("index out of bounds: the len is 3 but the index is 7"), true),
+            (SimulatedPoll::Panic(super::LOST_POLL_PANIC), true),
+            (SimulatedPoll::Timeout, false),
+            (SimulatedPoll::Other, false),
+        ] {
+            let sim = simulate_poll(how);
+            let waited = poll_device(&g.device, wgpu::PollType::Poll);
+            drop(sim);
+            let mut retired = 0;
+            let r = wait_outcome(waited, "a tile", |_| retired += 1);
+            assert!(r.is_err(), "{how:?}: the job fails");
+            assert_eq!(retired, usize::from(retires), "{how:?}");
+        }
+        // and a poll that is not simulated is no failure
+        let mut retired = 0;
+        assert!(wait_outcome(poll_device(&g.device, wgpu::PollType::Poll), "a tile", |_| retired += 1).is_ok());
+        assert_eq!(retired, 0);
+    }
+
+    /// A device keeps the FIRST error it raised (the ones after it are usually its consequences).
+    #[test]
+    fn a_device_keeps_the_first_error_it_raised() {
+        let into = std::sync::Mutex::new(None);
+        super::record_device_error(&into, "first");
+        super::record_device_error(&into, "a consequence");
+        assert_eq!(into.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref(), Some("first"));
+    }
+
+    /// A timeout is its own kind of failure, not a message to be compared: the readback decides between a busy GPU (this
+    /// render goes to the CPU) and a lost device (replaced) on it. Whatever wgpu words its errors, the kind survives.
+    #[test]
+    fn poll_failures_are_typed_not_matched_by_their_text() {
+        use super::PollFailure;
+        assert_eq!(PollFailure::from(wgpu::PollError::Timeout), PollFailure::Timeout);
+        assert!(matches!(PollFailure::from(wgpu::PollError::WrongSubmissionIndex(1, 2)), PollFailure::Other(_)));
+        // the text a person reads is unchanged
+        assert_eq!(PollFailure::Timeout.to_string(), wgpu::PollError::Timeout.to_string());
+        assert_eq!(PollFailure::Lost("the device is lost".into()).to_string(), "the device is lost");
+    }
+
+    /// The window's device is polled like the renderer's: a poll that panics (wgpu's do once a Vulkan or DX12 device is
+    /// lost) is an error out of `read_texture`, not a panic through the screenshot that asked for it.
+    #[test]
+    fn read_texture_on_a_lost_device_is_an_error_not_a_panic() {
+        let Some(g) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        let texture = g.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test frame"),
+            size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        assert!(super::read_texture(&g.device, &g.queue, &texture, 8, 8).is_ok(), "a healthy device reads it");
+        let sim = super::simulate_poll(super::SimulatedPoll::Panic(super::LOST_POLL_PANIC));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::read_texture(&g.device, &g.queue, &texture, 8, 8)));
+        drop(sim);
+        let r = r.expect("read_texture did not panic");
+        assert!(r.as_ref().is_err_and(|e| e.contains("lost")), "{r:?}");
+    }
+
+    /// A dispatch over the device's workgroup limit is refused as a Limit for this render (the CPU redoes it), not
+    /// recorded for the device to reject: that validation error read as a failed device, and retired the GPU for the session.
+    #[test]
+    fn a_dispatch_over_the_device_limit_fails_the_render_not_the_device() {
+        let Some(g) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        let (a, out) = (g.upload(&[0u32; 64]), g.upload(&[0u32; 64]));
+        let max = g.device.limits().max_compute_workgroups_per_dimension;
+        // (an adapter that reports u32::MAX has no count over its limit: nothing to refuse, and `max + 1` would overflow)
+        let Some(over) = max.checked_add(1) else {
+            lcc_testkit::skip!(Gpu, "the adapter's workgroup limit is u32::MAX: no dispatch is over it");
+            return;
+        };
+        let _ = super::take_failure();
+        let mut enc = g.encoder();
+        g.run(&mut enc, "box_h", &[0; 5], &[Some(&a), Some(&out)], [max, 1, 1]);
+        assert!(super::take_failure().is_none(), "exactly the limit is a dispatch");
+        for groups in [[over, 1, 1], [1, over, 1], [1, 1, over], [u32::MAX, 1, 1]] {
+            g.run(&mut enc, "box_h", &[0; 5], &[Some(&a), Some(&out)], groups);
+            let f = super::take_failure().unwrap_or_else(|| panic!("{groups:?} was recorded"));
+            assert_eq!(f.kind, super::FailKind::Limit, "{groups:?}: {}", f.reason);
+        }
+        assert!(crate::available(), "the device is still in use: {:?}", crate::unavailable());
+        // (dropped unsubmitted: the test asks only what is recorded)
+        drop(enc);
     }
 
     #[test]

@@ -178,6 +178,71 @@ impl<H: HostApi> HostApi for Holding<H> {
     fn start_program(&mut self, run: lcc_plugins::StartRequest) -> Result<(), String> {
         self.inner.start_program(run)
     }
+
+    // everything else is the job's own host's, as without the hold
+
+    fn library_import(&mut self, params: &Value) -> Result<Value, String> {
+        self.inner.library_import(params)
+    }
+
+    fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
+        self.inner.copy_file(req, tick)
+    }
+
+    fn secret(&mut self, req: &lcc_plugins::SecretRequest) -> Result<Value, String> {
+        self.inner.secret(req)
+    }
+
+    fn spawn_job(&mut self, req: lcc_plugins::SpawnRequest) -> Result<Value, String> {
+        self.inner.spawn_job(req)
+    }
+
+    fn run_program(&mut self, run: lcc_plugins::StartRequest, stop: &mut dyn FnMut() -> bool) -> Result<lcc_plugins::Ran, String> {
+        self.inner.run_program(run, stop)
+    }
+
+    fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
+        self.inner.write_dng(req)
+    }
+
+    fn waiting(&mut self) {
+        self.inner.waiting();
+    }
+
+    fn sftp_host_key(&mut self, host: &str, port: u16) -> Result<String, String> {
+        self.inner.sftp_host_key(host, port)
+    }
+
+    fn sftp_open(
+        &mut self,
+        target: &lcc_plugins::sftp::SftpTarget,
+    ) -> Result<Box<dyn lcc_plugins::sftp::SftpConn>, lcc_plugins::sftp::SftpOpenError> {
+        self.inner.sftp_open(target)
+    }
+
+    fn sftp_server(&mut self, name: &str, login: bool) -> Result<lcc_plugins::sftp::SavedServer, String> {
+        self.inner.sftp_server(name, login)
+    }
+
+    fn print_printers(&mut self, server: &str) -> Result<Value, String> {
+        self.inner.print_printers(server)
+    }
+
+    fn print_info(&mut self, printer: &lcc_plugins::print::PrintTarget) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.inner.print_info(printer)
+    }
+
+    fn print_send(
+        &mut self,
+        printer: &lcc_plugins::print::PrintTarget,
+        job: &lcc_plugins::print::PrintJob,
+    ) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.inner.print_send(printer, job)
+    }
+
+    fn print_status(&mut self, printer: &lcc_plugins::print::PrintTarget, job: i32) -> Result<Value, lcc_plugins::print::PrintFailure> {
+        self.inner.print_status(printer, job)
+    }
 }
 
 /// Held writes on their way to the session's thread ([`super::plugins::Relayed::ApplyHeld`]).

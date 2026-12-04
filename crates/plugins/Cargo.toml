@@ -25,6 +25,8 @@ wasmi = { version = "2.0.0", default-features = false, features = ["std", "valid
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-net = { workspace = true }
+# `fs.freeSpace`: the free space on a drive.
+lcc-sysmem = { workspace = true }
 
 [dev-dependencies]
 # WebAssembly text -> binary for the hostile-module fixtures (Apache-2.0 WITH LLVM-exception).
@@ -35,3 +37,7 @@ plugin-stamp = { path = "../../sdk/stamp" }
 lcc-testkit = { workspace = true }
 # Hand-made signature sections for the hostile-input tests (MIT OR Apache-2.0).
 base64 = { workspace = true }
+# An in-process HTTPS server for the `http.request` certificate tests, as `lcc-net`'s own tests run
+# one (Apache-2.0 OR ISC OR MIT; MIT OR Apache-2.0).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"

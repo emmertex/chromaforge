@@ -82,7 +82,15 @@ fn register_profiles(profiles: &Path, list: &[LutProfile], budget: usize) {
     for p in list {
         let Some(f) = own_copy(profiles, p) else { continue };
         let lut = by_file.entry(f.clone()).or_insert_with(|| {
-            let l = read_cube(&f).and_then(|t| lcc_pipeline::lut::Lut3d::parse_cube(&t).ok())?;
+            let text = read_cube(&f)?;
+            let l = match lcc_pipeline::lut::Lut3d::parse_cube(&text) {
+                Ok(l) => l,
+                Err(e) => {
+                    // (a copy imported before the reader refused what it now refuses: the profile stays listed, unloaded, with the reason)
+                    log::warn!("LUT profile {}: {} is not loaded: {e}", p.id, f.display());
+                    return None;
+                }
+            };
             let bytes = l.data.len().saturating_mul(12);
             if held.saturating_add(bytes) > budget {
                 log::warn!("LUT profile {}: the profiles' tables together pass {} MiB; this one is not loaded", p.id, budget >> 20);
@@ -341,6 +349,30 @@ mod register_tests {
         let (one, two) = (lcc_pipeline::lut::get("lut:share-1").unwrap(), lcc_pipeline::lut::get("lut:share-2").unwrap());
         assert!(std::sync::Arc::ptr_eq(&one, &two));
         assert!(lcc_pipeline::lut::get("lut:share-3").is_none());
+        for p in &ps {
+            lcc_pipeline::lut::unregister(&p.id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy a reader now refuses (a range keyword that changes the mapping) is left unloaded, with the reason logged, and does not
+    /// stop the others from loading; a copy saved with a byte-order mark loads.
+    #[test]
+    fn a_copy_the_reader_refuses_is_not_registered_and_the_others_are() {
+        let dir = std::env::temp_dir().join(format!("lc-lut-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        let write = |name: &str, head: &str| {
+            let f = dir.join(name);
+            std::fs::write(&f, format!("{head}\n{data}")).unwrap();
+            f
+        };
+        let ranged = write("ranged.cube", "LUT_3D_SIZE 2\nLUT_IN_VIDEO_RANGE 16 235");
+        let bom = write("bom.cube", "\u{feff}LUT_3D_SIZE 2");
+        let ps = [profile("lut:refused-ranged", &ranged), profile("lut:refused-bom", &bom)];
+        register_profiles(&dir, &ps, 1 << 20);
+        assert!(lcc_pipeline::lut::get("lut:refused-ranged").is_none(), "the table that would be read as full range");
+        assert!(lcc_pipeline::lut::get("lut:refused-bom").is_some(), "a byte-order mark is no reason to refuse");
         for p in &ps {
             lcc_pipeline::lut::unregister(&p.id);
         }

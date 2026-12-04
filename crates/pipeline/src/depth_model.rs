@@ -21,10 +21,39 @@ use crate::SourceInfo;
 pub type DepthModel = dyn Fn(&[u8], usize, usize) -> Option<Plane> + Send + Sync;
 
 static MODEL: RwLock<Option<Arc<DepthModel>>> = RwLock::new(None);
-static CACHE: Mutex<Vec<(u64, Plane)>> = Mutex::new(Vec::new());
+static CACHE: Mutex<Memory> = Mutex::new(Memory::new());
+
+/// What the model has left, by photo: the grids it gave (a few, oldest out first) and, apart from them, when it last
+/// gave nothing usable (or panicked). They are kept apart so a run of failed photos cannot push good grids out.
+struct Memory {
+    grids: Vec<(u64, Plane)>,
+    failed: Vec<(u64, std::time::Instant)>,
+}
+
+impl Memory {
+    const fn new() -> Self {
+        Memory { grids: Vec::new(), failed: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.grids.clear();
+        self.failed.clear();
+    }
+}
+
+/// How long a failed run stands in for the next ones: `lens_blur::resolve` asks on every `plan()`, so without it a
+/// model that fails reran its inference (under the global [`BUSY`] lock) at every slider tick; not for good, since the
+/// failure may be a busy device that is free a moment later. At exactly this long after, the model is asked again.
+const FAILED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 /// Held while the model runs: a second render of the same photo waits and takes the cached result.
 static BUSY: Mutex<()> = Mutex::new(());
+/// Grids kept, and failures remembered.
 const CACHE_LEN: usize = 8;
+
+/// Held by the tests that read or clear the process-wide caches ([`set_depth_model`] clears the depth memory and the
+/// automatic-selection cache with it), so they do not clear each other's state mid-test.
+#[cfg(test)]
+pub(crate) static GLOBAL_CACHES: Mutex<()> = Mutex::new(());
 
 /// Long edge of the image the depth model is given (it works at ≈ 518 px on the short side).
 pub const MODEL_EDGE: usize = 1036;
@@ -32,6 +61,7 @@ pub const MODEL_EDGE: usize = 1036;
 /// Install (or with `None` remove) the depth model; cached depth maps are dropped.
 pub fn set_depth_model(m: Option<Arc<DepthModel>>) {
     *MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
+    // (the failures too: a model installed again is asked again at once)
     CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
     crate::auto_mask::clear_cache();
 }
@@ -53,6 +83,27 @@ pub(crate) fn usable(p: &Plane) -> bool {
 /// The installed model's depth grid of `src` under `s` (cached), if there is a model and it ran.
 pub(crate) fn depth(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
     let model = MODEL.read().unwrap_or_else(PoisonError::into_inner).clone()?;
+    depth_with(&*model, src, info, s)
+}
+
+/// [`depth`] with `model` given (the installed one; a test's own, so the installed one is left alone).
+fn depth_with(model: &DepthModel, src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
+    depth_in(&CACHE, std::time::Instant::now(), &std::time::Instant::now, model, src, info, s)
+}
+
+/// [`depth_with`] against a given memory and clocks, so the expiry is testable without waiting and without the
+/// process-wide memory: `now` is when the call was made (what a remembered failure's age is read against), and `clock`
+/// is read when a failure happens, so the failure is stamped with the time it was made, after the lock wait and the run
+/// that failed, not with the time the call started (a run of 20 s that fails would otherwise be remembered for 10).
+fn depth_in(
+    cache: &Mutex<Memory>,
+    now: std::time::Instant,
+    clock: &dyn Fn() -> std::time::Instant,
+    model: &DepthModel,
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+) -> Option<Plane> {
     let mut frame = crate::frame_for(src, info, s, false);
     // stored unflipped: sampling applies the render's flips (as the other automatic grids)
     frame.flip_h = false;
@@ -64,28 +115,44 @@ pub(crate) fn depth(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Opt
         c.map(f32::to_bits).hash(&mut hs);
     }
     let key = hs.finish();
-    let cached = || CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone());
-    if let Some(p) = cached() {
-        return Some(p);
+    // `Some(grid)`, `Some(None)` (it failed lately), `None` (not run, or the failure is old)
+    let cached = || {
+        let c = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, p)) = c.grids.iter().find(|(k, _)| *k == key) {
+            return Some(Some(p.clone()));
+        }
+        match c.failed.iter().find(|(k, _)| *k == key) {
+            Some((_, at)) if now.saturating_duration_since(*at) < FAILED_FOR => Some(None),
+            _ => None,
+        }
+    };
+    if let Some(hit) = cached() {
+        return hit;
     }
     let _busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(p) = cached() {
-        return Some(p);
+    if let Some(hit) = cached() {
+        return hit;
     }
     let (w, h) = frame.fit(MODEL_EDGE, MODEL_EDGE);
     let (w, h) = (w.max(1), h.max(1));
     let img = frame.sample(src, w, h);
     let rgb = crate::auto_mask::model_input(&img);
-    let mut p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model(&rgb, w, h))).ok().flatten()?;
-    if !usable(&p) {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model(&rgb, w, h))).ok().flatten().filter(usable);
+    let mut c = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    c.grids.retain(|(k, _)| *k != key);
+    c.failed.retain(|(k, _)| *k != key);
+    let Some(mut p) = ran else {
+        if c.failed.len() >= CACHE_LEN {
+            c.failed.remove(0);
+        }
+        c.failed.push((key, clock()));
         return None;
-    }
+    };
     p.data.iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
-    let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if c.len() >= CACHE_LEN {
-        c.remove(0);
+    if c.grids.len() >= CACHE_LEN {
+        c.grids.remove(0);
     }
-    c.push((key, p.clone()));
+    c.grids.push((key, p.clone()));
     Some(p)
 }
 
@@ -119,6 +186,181 @@ mod tests {
             let a = range_alpha(d, lo, hi, f);
             assert!((0.0..=1.0).contains(&a), "{a}");
         }
+    }
+
+    fn photo(seed: u32) -> Rgb32f {
+        Rgb32f::from_fn(64, 48, |x, y| [x as f32 / 64.0, y as f32 / 48.0, 0.01 + seed as f32 / 997.0])
+    }
+
+    /// A model that counts its calls and answers `grid` (None: it fails) or, for the photo-dependent test, panics.
+    fn counting(grid: bool) -> (Arc<std::sync::atomic::AtomicUsize>, impl Fn(&[u8], usize, usize) -> Option<Plane>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        (calls, move |_: &[u8], w: usize, h: usize| -> Option<Plane> {
+            counted.fetch_add(1, Ordering::SeqCst);
+            grid.then(|| Plane { width: w, height: h, data: vec![0.5; w * h] })
+        })
+    }
+
+    /// [`depth_in`] at time `at`, a failure made at the same time (a model that takes no time).
+    fn depth_at(
+        memory: &Mutex<Memory>,
+        at: std::time::Instant,
+        model: &DepthModel,
+        src: &Rgb32f,
+        info: &SourceInfo,
+        s: &DevelopSettings,
+    ) -> Option<Plane> {
+        depth_in(memory, at, &|| at, model, src, info, s)
+    }
+
+    fn runs(calls: &std::sync::atomic::AtomicUsize) -> usize {
+        calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A model that fails is asked once, not at every render (`lens_blur::resolve` calls `depth` from every `plan()`), and
+    /// asked again once the failure is 30 s old (the literal: not before 29.9 s, at it, nor never). The memory and the
+    /// clock are the test's own, so it neither waits nor touches the process-wide memory the other tests use.
+    #[test]
+    fn a_failing_model_is_not_rerun_inside_the_failure_window_and_is_after_it() {
+        let memory = Mutex::new(Memory::new());
+        let (calls, failing) = counting(false);
+        let (info, s, src) = (SourceInfo::default(), DevelopSettings::default(), photo(1));
+        let t0 = std::time::Instant::now();
+        let ask = |at: std::time::Instant| depth_at(&memory, at, &failing, &src, &info, &s);
+        for _ in 0..5 {
+            assert!(ask(t0).is_none());
+        }
+        assert_eq!(runs(&calls), 1, "five renders of one photo ran the failing model once");
+        let (just_under, window) = (std::time::Duration::from_millis(29_900), std::time::Duration::from_secs(30));
+        assert!(ask(t0 + just_under).is_none());
+        assert_eq!(runs(&calls), 1, "just inside the window: still remembered");
+        assert!(ask(t0 + window).is_none());
+        assert_eq!(runs(&calls), 2, "at the window's end it is asked again");
+        // the new failure starts a new window (stamped with the time it was made)
+        assert!(ask(t0 + window + just_under).is_none());
+        assert_eq!(runs(&calls), 2);
+        assert!(ask(t0 + window + window).is_none());
+        assert_eq!(runs(&calls), 3);
+        // another photo is its own question
+        assert!(depth_at(&memory, t0, &failing, &photo(2), &info, &s).is_none());
+        assert_eq!(runs(&calls), 4);
+    }
+
+    /// A model that works after failing is used (a failure is not a verdict for good), and its grid is kept.
+    #[test]
+    fn a_model_that_works_after_the_window_is_used_and_kept() {
+        let memory = Mutex::new(Memory::new());
+        let (info, s, src) = (SourceInfo::default(), DevelopSettings::default(), photo(3));
+        let t0 = std::time::Instant::now();
+        let (fails, failing) = counting(false);
+        assert!(depth_at(&memory, t0, &failing, &src, &info, &s).is_none());
+        let (works, working) = counting(true);
+        assert!(depth_at(&memory, t0, &working, &src, &info, &s).is_none(), "inside the window the working model is not asked either");
+        assert_eq!(runs(&works), 0);
+        let grid = depth_at(&memory, t0 + FAILED_FOR, &working, &src, &info, &s).expect("after the window it is asked, and answers");
+        assert!(grid.data.iter().all(|v| *v == 0.5));
+        assert_eq!(runs(&works), 1);
+        // kept: asked again (long after), the failing model is not consulted and the grid comes back
+        assert!(depth_at(&memory, t0 + FAILED_FOR * 10, &failing, &src, &info, &s).is_some());
+        assert_eq!((runs(&fails), runs(&works)), (1, 1));
+    }
+
+    /// A run of photos the model fails on does not push good grids out of the memory (they are kept apart from the
+    /// failures), and each list is bounded at `CACHE_LEN` with the OLDEST entry going first: three more grids than fit
+    /// leave exactly the newest `CACHE_LEN`, and the same for the failures.
+    #[test]
+    fn failures_do_not_evict_grids_and_each_list_drops_its_oldest() {
+        let memory = Mutex::new(Memory::new());
+        let (info, s) = (SourceInfo::default(), DevelopSettings::default());
+        let t0 = std::time::Instant::now();
+        let (works, working) = counting(true);
+        let grids = CACHE_LEN as u32 + 3;
+        for i in 0..grids {
+            assert!(depth_at(&memory, t0, &working, &photo(10 + i), &info, &s).is_some());
+        }
+        assert_eq!(runs(&works), grids as usize);
+        assert_eq!(memory.lock().unwrap().grids.len(), CACHE_LEN, "the grids are bounded, not one more nor one fewer");
+        // a run of failures in between (a bound of its own)
+        let (fails, failing) = counting(false);
+        let failures = 3 * CACHE_LEN as u32;
+        for i in 0..failures {
+            assert!(depth_at(&memory, t0, &failing, &photo(100 + i), &info, &s).is_none());
+        }
+        assert_eq!(runs(&fails), failures as usize);
+        assert_eq!(memory.lock().unwrap().failed.len(), CACHE_LEN);
+        // the newest failures are remembered (not asked again) ...
+        for i in failures - CACHE_LEN as u32..failures {
+            assert!(depth_at(&memory, t0, &failing, &photo(100 + i), &info, &s).is_none());
+        }
+        assert_eq!(runs(&fails), failures as usize, "the newest failures were not asked again");
+        // ... and every one of the newest CACHE_LEN grids is still there
+        for i in grids - CACHE_LEN as u32..grids {
+            assert!(depth_at(&memory, t0, &failing, &photo(10 + i), &info, &s).is_some(), "photo {i}'s grid survived");
+        }
+        assert_eq!(runs(&fails), failures as usize, "no surviving grid was asked for again");
+        // the oldest three grids went (asking for them runs the model, which here fails), and the oldest failures too
+        for i in 0..3 {
+            assert!(depth_at(&memory, t0, &failing, &photo(10 + i), &info, &s).is_none(), "photo {i}'s grid is gone");
+        }
+        assert_eq!(runs(&fails), failures as usize + 3);
+        for i in 0..CACHE_LEN as u32 {
+            assert!(depth_at(&memory, t0, &failing, &photo(100 + i), &info, &s).is_none());
+        }
+        assert_eq!(runs(&fails), failures as usize + 3 + CACHE_LEN, "the oldest failures were forgotten");
+        let held = memory.lock().unwrap();
+        assert_eq!((held.grids.len(), held.failed.len()), (CACHE_LEN, CACHE_LEN));
+    }
+
+    /// A failure is stamped when it happens, not when the call began: a model that takes 20 s and then fails is
+    /// remembered for the whole window after the 20 s, not for what is left of it. (A fake clock the model itself
+    /// advances.)
+    #[test]
+    fn a_failure_is_remembered_from_the_time_it_happens() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let memory = Mutex::new(Memory::new());
+        let (info, s, src) = (SourceInfo::default(), DevelopSettings::default(), photo(7));
+        let t0 = std::time::Instant::now();
+        let elapsed_ms = Arc::new(AtomicU64::new(0));
+        let clock = {
+            let elapsed_ms = elapsed_ms.clone();
+            move || t0 + std::time::Duration::from_millis(elapsed_ms.load(Ordering::SeqCst))
+        };
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_failure = {
+            let (elapsed_ms, calls) = (elapsed_ms.clone(), calls.clone());
+            move |_: &[u8], _: usize, _: usize| -> Option<Plane> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                elapsed_ms.fetch_add(20_000, Ordering::SeqCst);
+                None
+            }
+        };
+        // the call starts at t0; the model fails 20 s later
+        assert!(depth_in(&memory, t0, &clock, &slow_failure, &src, &info, &s).is_none());
+        assert_eq!(runs(&calls), 1);
+        // the call ends at 20 s: 29.9 s later (49.9 s) the failure is still remembered, at 30 s later (50 s) it is not
+        let ask = |ms: u64| depth_in(&memory, t0 + std::time::Duration::from_millis(ms), &clock, &slow_failure, &src, &info, &s);
+        assert!(ask(20_000 + 29_900).is_none());
+        assert_eq!(runs(&calls), 1, "29.9 s after the failure: still remembered");
+        assert!(ask(20_000 + 30_000).is_none());
+        assert_eq!(runs(&calls), 2, "30 s after the failure: asked again");
+    }
+
+    /// Installing (or removing) a model forgets the failures too: the process-wide memory is cleared by `set_depth_model`.
+    /// (Only `set_depth_model(None)` is called, which leaves the installed model, none, as it was for the tests beside
+    /// this; the photo is this test's own.)
+    #[test]
+    fn setting_the_model_forgets_the_failures() {
+        let _caches = GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let (info, s, src) = (SourceInfo::default(), DevelopSettings::default(), photo(500));
+        let (calls, failing) = counting(false);
+        assert!(depth_with(&failing, &src, &info, &s).is_none());
+        assert!(depth_with(&failing, &src, &info, &s).is_none());
+        assert_eq!(runs(&calls), 1);
+        set_depth_model(None);
+        assert!(depth_with(&failing, &src, &info, &s).is_none());
+        assert_eq!(runs(&calls), 2, "asked again at once");
     }
 
     #[test]

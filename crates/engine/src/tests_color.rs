@@ -487,6 +487,8 @@ fn one_field_wb_preset_apply_keeps_the_other_field_on_its_scale() {
 fn one_field_wb_preset_gives_the_same_result_in_command_preview_and_import() {
     use lcc_catalog::{MediaKind, Op, Photo, Source};
     use lcc_develop::{Preset, WbMode, WbScale};
+    // the SONY develops from its own matrices (Kelvin), whatever another test installed
+    let _profiles = crate::camera_profiles::NoInstalledProfiles::hold();
     let as_shot = (4986.0, -2.0);
     let photo = |camera: &str| {
         let mut p = Photo::new(

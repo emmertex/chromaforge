@@ -229,7 +229,10 @@ const CANON_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x
 /// The `uuid` of the top-level box holding the XMP packet.
 pub const XMP_UUID: [u8; 16] = [0xbe, 0x7a, 0xcf, 0xcb, 0x97, 0xa9, 0x42, 0xe8, 0x9c, 0x71, 0x99, 0x94, 0x91, 0xe3, 0xaf, 0xac];
 const MAX_DEPTH: usize = 12;
-const MAX_BOXES: usize = 4096;
+/// Boxes `parse_cr3` reads in all, nested ones included (a budget shared by the whole walk). `lcc_raw::sparse`'s plan
+/// walks the top-level boxes with this same constant, so a file it calls whole (more top-level boxes than this) is one
+/// `parse_cr3` has already stopped reading.
+pub const MAX_BOXES: usize = 4096;
 /// A `VisualSampleEntry` (78 bytes after the box header) plus 4 bytes Canon adds before the child boxes.
 const CRAW_CHILDREN_AT: usize = 82;
 

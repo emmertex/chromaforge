@@ -3291,6 +3291,13 @@ fn shapes_graphics(id: &str) -> bool {
         || id.starts_with("crop.")
 }
 
+/// Whether the All-Masks view (Ctrl+Shift+O) outlines mask `m` on the photo besides painting its region: the masks the
+/// render draws it for, by the renderer's own predicate ([`lcc_pipeline::masks::live`]; the render's mask cap, which the
+/// loupe does not know, can leave out more of them).
+pub(crate) fn outlined_in_all_masks_view(app: &LccApp, m: &lcc_develop::Mask) -> bool {
+    app.ui.mask_overlay_all && lcc_pipeline::masks::live(m)
+}
+
 pub(crate) fn view_overlay(app: &LccApp, d: &DevelopSettings, alt_held: bool) -> lcc_pipeline::Overlay {
     use lcc_pipeline::{MaskView, Overlay, SharpenView};
     if app.ui.fullscreen {
@@ -3317,7 +3324,7 @@ pub(crate) fn view_overlay(app: &LccApp, d: &DevelopSettings, alt_held: bool) ->
     let shown = !adjusting(app);
     // Show every visible mask's region at once (Ctrl+Shift+O / Cmd+Shift+O), ahead of the selected-mask overlay
     // so the shortcut is not shadowed by the always-on single-mask overlay.
-    if shown && app.ui.right == RightPanel::Masking && app.ui.mask_overlay_all && d.masks.iter().any(|m| m.visible && !m.components.is_empty()) {
+    if shown && app.ui.right == RightPanel::Masking && app.ui.mask_overlay_all && d.masks.iter().any(lcc_pipeline::masks::live) {
         return Overlay::AllMasks {
             view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
             color: app.ui.mask_overlay_color,
@@ -4740,11 +4747,10 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         let sel = Some(m.id) == active;
         // (its coordinates on the photo, or an old mask's on the corrected frame)
         let map = &map.for_mask(m.on_photo);
-        // Ctrl+Shift+O (`mask_overlay_all`) shows every visible mask's region; outline each one
+        // Ctrl+Shift+O (`mask_overlay_all`) shows every live mask's region; outline each one
         // too, not just the selected mask. Handles and the rotation grip stay on the selected
-        // mask so nothing else becomes draggable. The component check keeps this in step with the
-        // painted region (`view_overlay` at detail.rs:1354 only covers masks with components).
-        let show_outline = sel || (app.ui.mask_overlay_all && m.visible && !m.components.is_empty());
+        // mask so nothing else becomes draggable.
+        let show_outline = sel || outlined_in_all_masks_view(app, m);
         let stroke_a: u8 = if sel { 230 } else { 170 };
         for (ci, c) in m.components.iter().enumerate() {
             match &c.shape {

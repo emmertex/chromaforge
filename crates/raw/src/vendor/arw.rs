@@ -372,6 +372,18 @@ fn is_quad_tiled(bytes: &[u8], info: &ImageInfo) -> bool {
             .is_some_and(|(fw, fh, nc, _)| nc == 4 && fw * 2 == tile_width as usize && fh * 2 == tile_height as usize)
 }
 
+/// Whether a tile's coded frame of `frame` samples in one direction is the shape its place in the grid allows: the tile
+/// is `slot` pixels there (the nominal size), starts at `origin`, and the image is `image` pixels. An interior tile is
+/// coded at exactly half its slot (a smaller frame would leave cells black, a larger one does not fit). A tile on the
+/// image's far edge (it overhangs: `origin + slot > image`) is observed whole on the files checked (the test fixture
+/// codes it whole, as `read_ycbcr_tiles` requires of its tiles) but nothing shows Sony never codes it at the clipped
+/// size, so it may also be any frame that covers what is visible of it (`2 * frame >= image - origin`) and fits the slot
+/// (`2 * frame <= slot`): never a frame the half-slot cannot hold, never one that leaves a visible cell uncoded.
+fn frame_fits_slot(frame: usize, slot: u32, origin: u32, image: usize) -> bool {
+    let (Some(coded), slot, origin) = (frame.checked_mul(2), slot as usize, origin as usize) else { return false };
+    if origin.saturating_add(slot) <= image { coded == slot } else { coded <= slot && coded >= image.saturating_sub(origin) }
+}
+
 /// Decode Sony's lossless-compressed raw data. Each tile is one LJ92 frame of half the tile's width and height whose
 /// four components are the tile's 2×2 CFA cells in raster order (top-left, top-right, bottom-left, bottom-right), so
 /// all four colour planes are predicted separately. Observed in the files' own frame headers (512×512 tiles holding
@@ -382,8 +394,6 @@ fn read_quad_tiles(bytes: &[u8], info: &ImageInfo) -> Result<Vec<u16>> {
     let total = check_image(bytes, info)?;
     let chunks = info.chunks(bytes.len() as u64);
     let mut out = vec![0u16; total];
-    let mut ok = 0usize;
-    let mut first_err = None;
     // decoded a group at a time: all tiles at once would hold every frame (up to four times the image, the tile grid
     // check_image allows) beside the output (issue #2554)
     for group in decode_groups(&chunks, 1, total) {
@@ -391,11 +401,26 @@ fn read_quad_tiles(bytes: &[u8], info: &ImageInfo) -> Result<Vec<u16>> {
             .par_iter()
             .map(|c| {
                 let src = chunk_bytes(bytes, c).ok_or_else(|| RawError::Corrupt("tile offset past end of file".into()))?;
+                // a tile cut off by the end of the file is no tile: the decoder tolerates a stream that runs out a few
+                // bytes early (zeros fill the rest of the frame), which would show as a black patch
+                if (src.len() as u64) < c.len {
+                    return Err(RawError::Corrupt(format!(
+                        "lossless ARW tile {} is cut off: {} of {} bytes are in the file",
+                        c.index,
+                        src.len(),
+                        c.len
+                    )));
+                }
                 // a tile's frame is half its nominal width and height with four components, so it holds the tile's
                 // samples: no more are decoded, however small the tile (adapted from craft-libs #2232)
                 let f = ljpeg::decode(src, (c.width as usize).saturating_mul(c.height as usize))?;
-                // a frame of another shape is no Sony tile (upstream #3700)
-                if f.components != 4 || f.data.len() < f.width * f.height * 4 || f.width * 2 > c.width as usize || f.height * 2 > c.height as usize {
+                // a frame of another shape is no Sony tile (upstream #3700); see `frame_fits_slot` for the shape each
+                // direction must have (a smaller one would leave the cells it does not cover black)
+                if f.components != 4
+                    || f.data.len() < f.width * f.height * 4
+                    || !frame_fits_slot(f.width, c.width, c.x, w)
+                    || !frame_fits_slot(f.height, c.height, c.y, h)
+                {
                     return Err(RawError::Corrupt(format!(
                         "lossless ARW tile: {} samples in a {}×{}×{} frame",
                         f.data.len(),
@@ -408,14 +433,9 @@ fn read_quad_tiles(bytes: &[u8], info: &ImageInfo) -> Result<Vec<u16>> {
             })
             .collect();
         for r in decoded {
-            let (c, f) = match r {
-                Ok(v) => v,
-                Err(e) => {
-                    first_err.get_or_insert(e);
-                    continue;
-                }
-            };
-            ok += 1;
+            // a tile that fails fails the image, as in `read_ycbcr_tiles`: skipping it left that region of the
+            // picture black with no sign of it (a file cut short, or one tile corrupt, opened as a damaged picture)
+            let (c, f) = r?;
             let (x0, y0) = (c.x as usize, c.y as usize);
             for fy in 0..f.height {
                 for k in 0..4 {
@@ -432,9 +452,6 @@ fn read_quad_tiles(bytes: &[u8], info: &ImageInfo) -> Result<Vec<u16>> {
                 }
             }
         }
-    }
-    if ok == 0 {
-        return Err(first_err.unwrap_or_else(|| RawError::Corrupt("no decodable tiles".into())));
     }
     Ok(out)
 }
@@ -1736,8 +1753,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn quad_tiles_place_cfa_cells() {
+    /// A 14×12 mosaic stored as four 8×8 quad tiles: the file, its image info and the mosaic it decodes to.
+    fn quad_file() -> (Vec<u8>, ImageInfo, Vec<u16>) {
         // 14×12 mosaic in 8×8 tiles (the right and bottom tiles overhang), each tile a 4×4 frame of 2×2 cells,
         // stored column by column in the file as Sony does while TileOffsets stay in raster order
         let (w, h, tw) = (14usize, 12usize, 8usize);
@@ -1776,8 +1793,127 @@ mod tests {
             offsets,
             byte_counts: counts,
         };
+        (file, info, mosaic)
+    }
+
+    #[test]
+    fn quad_tiles_place_cfa_cells() {
+        let (file, info, mosaic) = quad_file();
         assert!(is_quad_tiled(&file, &info));
         assert_eq!(read_quad_tiles(&file, &info).unwrap(), mosaic);
+    }
+
+    /// One bad tile fails the image (as `read_ycbcr_tiles` does): it used to be skipped, so a file with a corrupt or
+    /// cut-off tile opened as a picture with that region black. Every tile in turn, corrupt and cut short.
+    #[test]
+    fn a_quad_tile_that_fails_fails_the_image() {
+        let (file, info, _) = quad_file();
+        for t in 0..info.offsets.len() {
+            let (at, len) = (info.offsets[t] as usize, info.byte_counts[t] as usize);
+            // the tile's bytes replaced by garbage
+            let mut corrupt = file.clone();
+            corrupt[at..at + len].fill(0xa5);
+            assert!(read_quad_tiles(&corrupt, &info).is_err(), "tile {t} corrupt");
+            // the headers intact and the entropy data replaced by one bits (FF 00 pairs), which no Huffman code of the table is
+            let sos = file[at..at + len].windows(2).position(|p| p == [0xff, 0xda]).unwrap() + at;
+            let entropy = sos + 2 + usize::from(u16::from_be_bytes([file[sos + 2], file[sos + 3]]));
+            let mut damaged = file.clone();
+            for pair in damaged[entropy..at + len - 2].chunks_mut(2) {
+                pair.copy_from_slice(&[0xff, 0x00][..pair.len()]);
+            }
+            assert!(read_quad_tiles(&damaged, &info).is_err(), "tile {t} with damaged entropy data");
+            // the file cut off inside the tile (its copy placed last in the file, `lost` bytes short of the length the
+            // table records): by a few bytes, which the decoder alone tolerates, and by half the tile
+            for lost in [1, 3, len / 2] {
+                let mut cut = file.clone();
+                let mut table = info.clone();
+                table.offsets[t] = cut.len() as u64;
+                cut.extend_from_slice(&file[at..at + len - lost]);
+                assert!(read_quad_tiles(&file, &info).is_ok());
+                let e = read_quad_tiles(&cut, &table);
+                assert!(matches!(&e, Err(RawError::Corrupt(m)) if m.contains("cut off")), "tile {t} short by {lost}: {e:?}");
+            }
+            // the tile's offset moved past the end of the file
+            let mut moved = info.clone();
+            moved.offsets[t] = file.len() as u64 + 100;
+            assert!(read_quad_tiles(&file, &moved).is_err(), "tile {t} outside the file");
+        }
+    }
+
+    /// The frame a tile may be coded as, per tile of `quad_file` (14×12 in 8×8 tiles, so the right tiles show 6 columns
+    /// and the bottom ones 4 rows of their 8): an interior direction is coded at exactly 4 (half of 8), an overhanging
+    /// one at 4 or at the fewest frames that cover what is visible (3 across, 2 down), never fewer, never more. The
+    /// accepted ones decode to the mosaic whatever their size (a frame placed wrongly would not); the others are refused,
+    /// as a corrupt tile is, with the shape message where the frame passes the decoder's own sample limit.
+    #[test]
+    fn a_quad_tile_frame_is_exact_inside_the_picture_and_may_be_clipped_at_its_edge() {
+        let (file, info, mosaic) = quad_file();
+        let (w, h) = (14usize, 12usize);
+        let at = |x: usize, y: usize| if x < w && y < h { mosaic[y * w + x] } else { 0 };
+        for t in 0..4usize {
+            let (tx, ty) = (t % 2, t / 2);
+            let (x0, y0) = (tx * 8, ty * 8);
+            for fw in 1..=5usize {
+                for fh in 1..=5usize {
+                    let mut frame = Vec::new();
+                    for fy in 0..fh {
+                        for fx in 0..fw {
+                            let (x, y) = (x0 + 2 * fx, y0 + 2 * fy);
+                            frame.extend([at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)]);
+                        }
+                    }
+                    let tile = ljpeg::encode(&frame, fw, fh, 4, 14, 1, 0);
+                    let mut file = file.clone();
+                    let mut table = info.clone();
+                    table.offsets[t] = file.len() as u64;
+                    table.byte_counts[t] = tile.len() as u64;
+                    file.extend_from_slice(&tile);
+                    let got = read_quad_tiles(&file, &table);
+                    let across = fw == 4 || (tx == 1 && fw == 3);
+                    let down = fh == 4 || (ty == 1 && (fh == 2 || fh == 3));
+                    let case = format!("tile {t} (column {tx}, row {ty}) as a {fw}x{fh} frame");
+                    if across && down {
+                        assert_eq!(got.as_ref().ok(), Some(&mosaic), "{case}: {:?}", got.as_ref().err());
+                    } else if fw * fh * 4 <= 64 {
+                        assert!(matches!(&got, Err(RawError::Corrupt(m)) if m.contains("lossless ARW tile:")), "{case}: {got:?}");
+                    } else {
+                        assert!(got.is_err(), "{case}: {got:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `frame_fits_slot` at its boundaries, away from any file: an 8-pixel tile at 0 in a 14-pixel image is interior
+    /// (exactly 4), one at 8 shows 6 pixels (3 or 4), one at 8 in a 16-pixel image is interior again, and one at 12 in 14
+    /// shows 2 (1 to 4); frames whose double overflows, or tiles past the image, stay in bounds.
+    #[test]
+    fn the_frame_a_tile_slot_takes_at_its_boundaries() {
+        let fits = |frame: usize, origin: u32, image: usize| frame_fits_slot(frame, 8, origin, image);
+        for (frame, ok) in [(0, false), (3, false), (4, true), (5, false)] {
+            assert_eq!(fits(frame, 0, 14), ok, "interior, frame {frame}");
+        }
+        // tile 8..16 of 14: 6 visible
+        for (frame, ok) in [(2, false), (3, true), (4, true), (5, false)] {
+            assert_eq!(fits(frame, 8, 14), ok, "6 visible, frame {frame}");
+        }
+        // tile 8..16 of 16: not overhanging, exact; of 15: 7 visible (3 frames cover 6, so only 4); of 13: 5 visible
+        for (frame, ok) in [(3, false), (4, true), (5, false)] {
+            assert_eq!(fits(frame, 8, 16), ok, "ending at the image edge, frame {frame}");
+        }
+        for (frame, ok) in [(3, false), (4, true), (5, false)] {
+            assert_eq!(fits(frame, 8, 15), ok, "overhanging by one, frame {frame}");
+        }
+        for (frame, ok) in [(2, false), (3, true), (4, true), (5, false)] {
+            assert_eq!(fits(frame, 8, 13), ok, "5 visible, frame {frame}");
+        }
+        // 2 visible: frame 1 covers exactly, 0 covers nothing
+        for (frame, ok) in [(0, false), (1, true), (4, true), (5, false)] {
+            assert_eq!(fits(frame, 12, 14), ok, "2 visible, frame {frame}");
+        }
+        assert!(!fits(usize::MAX, 0, 14) && !fits(usize::MAX / 2 + 1, 8, 14), "a frame whose double wraps");
+        assert!(!fits(0, 100, 14) || fits(4, 100, 14), "a tile past the image does not panic");
+        assert!(!frame_fits_slot(4, 7, 0, 14), "an odd slot has no exact half");
     }
 
     /// craft-libs #2232: 256 tiles of 2×2 all pointing at one frame of 64×64×4 samples are refused by the decoder's
