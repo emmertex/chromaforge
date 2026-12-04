@@ -299,7 +299,8 @@ const BIG_W: usize = 7680;
 const BIG_H: usize = 5120;
 
 /// A window of a 7680 × 5120 frame against the same pixels of the whole render. The wide stages
-/// (dehaze, clarity, highlights/shadows base) have XX/// can't contain them, so they come from the whole frame at reduced size.
+/// (dehaze, clarity, highlights/shadows base) have kernels wider than any margin a window can hold, so they are taken from the
+/// whole frame at reduced size.
 fn check_big(name: &str, s: &DevelopSettings, max_ok: u8, mean_ok: f64) {
     let src = blocks();
     let f = render(&src, &SourceInfo::default(), s, &RenderRequest::fit(BIG_W, BIG_H)).image;
