@@ -1813,8 +1813,9 @@ impl RenderJob {
                     (Some(d), Some(_)) => {
                         let keep = self.view_cache.is_some() && self.request.quality == Quality::Full;
                         let (s, h) = crate::display::finish_render(&mut rendered.image, d, keep, rendered.coverage.as_deref());
-                        // (an HDR edit's HDR histogram stays)
-                        if let Some(h) = h.filter(|_| rendered.histogram.hdr.is_none()) {
+                        // (an HDR edit's HDR histogram stays, and so does the photo's under a diagnostic overlay: the
+                        // render's own histogram was taken before the overlay was drawn, this one would be the overlay's)
+                        if let Some(h) = h.filter(|_| rendered.histogram.hdr.is_none() && self.request.overlay == lcc_pipeline::Overlay::None) {
                             rendered.histogram = h;
                         }
                         srgb = s;
@@ -4001,6 +4002,31 @@ mod tests {
         let r = s.quick_view_job(id, 800, true).unwrap().run();
         assert!(matches!(r.quick, Some(QuickSource::Cached | QuickSource::Last)), "{:?}", r.quick);
         assert_eq!(r.placement.map(|p| p.look), Some(want.look));
+    }
+
+    /// With a display profile the loupe's histogram is the photo's, also while a diagnostic overlay (here the
+    /// shadow-clipping view: almost all white) is drawn over it: the histogram is not taken from the overlaid image.
+    #[test]
+    fn a_diagnostic_overlay_leaves_the_photo_s_histogram_with_a_display_profile() {
+        let display =
+            Arc::new(crate::display::Display::from_bytes("p3.icc", &lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::DisplayP3)).unwrap());
+        let mean_luma = |h: &Histogram| h.luma.iter().enumerate().map(|(i, n)| i as f64 * *n as f64).sum::<f64>() / h.total.max(1) as f64;
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let photo = s.loupe_job(id, 1024, 1024, true).unwrap().with_display(Some(display.clone())).run().rendered.unwrap();
+        let shown = s
+            .loupe_job(id, 1024, 1024, true)
+            .unwrap()
+            .with_display(Some(display))
+            .with_overlay(lcc_pipeline::Overlay::Clipping(Some(true)))
+            .run()
+            .rendered
+            .unwrap();
+        let overlay_alone = mean_luma(&Histogram::of_srgb8(&shown.image));
+        let (p, o) = (mean_luma(&photo.histogram), mean_luma(&shown.histogram));
+        assert!(overlay_alone > p + 40.0, "the overlay is much brighter than the photo ({overlay_alone} vs {p}): the test can tell them apart");
+        // (the pre-overlay histogram reads the display's pixels as sRGB while the plain one converts them: close, not equal)
+        assert!((o - p).abs() < 8.0, "the histogram under the overlay is the photo's: mean luma {o} vs {p}, the overlay's would be {overlay_alone}");
     }
 
     /// A loupe job with a display fit returns its image shrunk to the drawn size, aspect kept;
