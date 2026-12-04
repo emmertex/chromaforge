@@ -379,6 +379,20 @@ pub fn sharpen_view(o: Overlay, img: &mut Rgba8, s: &DevelopSettings, log_l: &Pl
 /// Blur radius (Gaussian sigma) of the spot view, as a fraction of the long edge.
 const SPOT_SIGMA: f64 = 0.006;
 
+/// How far (output pixels) overlay `o` reads around a pixel of the finished image: the Visualize Spots view blurs the
+/// image to take the high-pass of it, so a window must hold the blur's reach more than it shows to draw what the whole
+/// frame does ([`crate::plan`] grows it); 0 for every other overlay.
+pub fn reach(o: Overlay, ppl: f64) -> f64 {
+    match o {
+        Overlay::Spots(_) => {
+            let sigma = (SPOT_SIGMA * ppl).max(0.8) as f32;
+            // (the box radii the blur is made of, as `gaussian` takes them, for an image of any size)
+            lcc_raster::blur::radii_for(sigma, usize::MAX / 4, usize::MAX / 4).map_or(0.0, |r| r.iter().map(|&v| v as f64).sum())
+        }
+        _ => 0.0,
+    }
+}
+
 /// High-pass threshold (encoded luminance) for slider value `t` (0..100): 100 shows the faintest
 /// specks, 0 only strong ones.
 pub fn spot_threshold(t: u8) -> f32 {

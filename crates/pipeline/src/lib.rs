@@ -820,7 +820,9 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
                 let w = grow_window(w, tone_eq::reach(s, px_per_long), full_w, full_h);
                 let w = grow_window(w, lens_blur::reach(s, px_per_long, mask_cap), full_w, full_h);
                 let w = grow_window(w, joint_nr_reach(s, detail_scale), full_w, full_h);
-                grow_window(w, glow::reach(s, px_per_long), full_w, full_h)
+                let w = grow_window(w, glow::reach(s, px_per_long), full_w, full_h);
+                // and a diagnostic overlay that blurs the finished image (Visualize Spots)
+                grow_window(w, visualize::reach(req.overlay, px_per_long), full_w, full_h)
             };
             let spots_window = |w: PixelWindow| spots::window_for_reads_checked_with(s, &frame, full_w, full_h, px_per_long, w, &patches);
             // (a stroke or span too wide for the spot growth gives no answer in the grown window: the order a window

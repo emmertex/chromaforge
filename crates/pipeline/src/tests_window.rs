@@ -965,3 +965,30 @@ fn the_windows_of_a_view_share_one_colour_noise_measurement() {
     let fresh = render(&src, &info, &v8_colour_nr(), &at(600)).image;
     assert!(first.data == fresh.data, "a window rendered through the shared cache is the fresh render");
 }
+
+// Given the Visualize Spots view, a window of it is the whole render's view up to its very edge: the view blurs the finished
+// picture and thresholds the high-pass, so the window is grown by the blur's reach and cut back. It was only right about
+// three sigmas (1.8 % of the long edge) in from the window's edge, which the loupe's margin happened to cover; a window
+// without that margin (another caller, a smaller margin) drew an edge band and tile seams.
+#[test]
+fn the_spots_view_of_a_window_is_the_whole_renders_to_the_window_edge() {
+    use crate::Overlay;
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let mut s = DevelopSettings::default();
+    s.detail.sharpen_amount = 60.0;
+    let overlay = Overlay::Spots(70);
+    let req = RenderRequest { overlay, ..RenderRequest::fit(W, H) };
+    let f = render(&noisy_scene(), &info, &s, &req).image;
+    assert!(f.data.iter().any(|p| p[0] == 255) && f.data.iter().any(|p| p[0] == 0), "the view draws both black and white");
+    for win in [MID, PixelWindow { x: 0, y: 0, w: 320, h: 240 }, PixelWindow { x: W - 300, y: H - 200, w: 300, h: 200 }] {
+        let part = render(&noisy_scene(), &info, &s, &RenderRequest { window: Some(win), ..req }).image;
+        assert_eq!((part.width, part.height), (win.w, win.h));
+        // (a binary threshold: a pixel at it may flip on a one-level difference underneath, but not a band of them)
+        let (_, mean) = compare_inset(&f, &part, win, 0);
+        assert!(mean <= 0.05, "{win:?}: mean {mean:.3} (≤ 0.05) over the whole window");
+    }
+    // the reach is what grows it: three boxes of a Gaussian of 0.6 % of the long edge, and no other overlay's
+    let ppl = crate::geometry::Frame::new(480, 320, &s, true).px_per_long(W);
+    assert!(crate::visualize::reach(overlay, ppl) >= 3.0 * 0.006 * ppl * 0.9, "the view reads about three sigma around a pixel");
+    assert_eq!(crate::visualize::reach(Overlay::None, ppl), 0.0);
+}
