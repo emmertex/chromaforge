@@ -189,7 +189,7 @@ pub fn alpha_key(masks: &[Mask], ev: f32, w: usize, h: usize, mattes: Option<&Ma
     let mut parts = String::new();
     let mut exposure = false;
     let mut automatic = false;
-    for m in masks.iter().filter(|m| m.visible && !m.components.is_empty()) {
+    for m in masks.iter().filter(|m| live(m)) {
         let _ = write!(parts, "{}|{}|{}|{}|{}|{}", m.id, m.invert, m.refine.to_bits(), m.feather.to_bits(), m.adjust.amount.to_bits(), m.on_photo);
         for c in &m.components {
             // (the whole component: a field added to it later counts too)
@@ -211,31 +211,83 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Most bytes of alpha planes a render keeps at once, and the fewest masks it always keeps: every evaluated mask
-/// retains a full-size `f32` plane, so a sidecar listing thousands of masks must not multiply the output size
-/// (upstream #3699).
-const MAX_ALPHA_BYTES: usize = 8 << 30;
+/// Bytes of alpha planes a render keeps at once for a pointer `bits` wide, and the fewest masks it always keeps: every
+/// evaluated mask retains a full-size `f32` plane, so a sidecar listing thousands of masks must not multiply the
+/// output size (upstream #3699). 4 GiB on a 64-bit target (44 masks of a 24 MP render, over any real edit; it was
+/// 8 GiB, more than the machines it runs on have), and 512 MiB on a 32-bit one, where `8 << 30` lost its high bits
+/// and was 0. A function of the width (not of the host) so both arms are tested on any machine.
+const fn alpha_budget(bits: u32) -> usize {
+    // (u64 so the 64-bit arm is no overflow where `usize` is 32 bits wide; that arm is never taken there)
+    let bytes: u64 = if bits >= 64 { 4 << 30 } else { 512 << 20 };
+    bytes as usize
+}
+const MAX_ALPHA_BYTES: usize = alpha_budget(usize::BITS);
 const MIN_MASKS: usize = 16;
 
-/// How many masks of a `w` × `h` render are evaluated (the first ones, in order).
+/// How many masks of a `w` × `h` render are evaluated (the first ones, in order): as many as fit the alpha
+/// budget, but never fewer than `MIN_MASKS`, which on a frame so large that even that many planes exceed the
+/// budget is the one case the budget is overrun. Callers pass the size of the WHOLE output frame, not of a
+/// window of it, so a zoomed window of an export keeps exactly the masks the export keeps.
 pub fn max_masks(w: usize, h: usize) -> usize {
-    (MAX_ALPHA_BYTES / w.saturating_mul(h).saturating_mul(4).max(1)).max(MIN_MASKS)
+    max_masks_within(MAX_ALPHA_BYTES, w, h)
 }
 
-/// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
+fn max_masks_within(budget: usize, w: usize, h: usize) -> usize {
+    (budget / w.saturating_mul(h).saturating_mul(4).max(1)).max(MIN_MASKS)
+}
+
+/// Whether mask `m` takes part in a render at all: shown, with at least one component. The one place that says so.
+pub fn live(m: &Mask) -> bool {
+    m.visible && !m.components.is_empty()
+}
+
+/// The masks a render applies, in order: the [`live`] ones, the first `cap` of them (see [`max_masks`]). Every list
+/// that runs parallel to the evaluated alpha planes (tone ranges, local Point Color and Color Mixers, Lens Blur and
+/// base-plane flags, overlays) is built over exactly this, so a mask past the cap contributes nothing anywhere and
+/// the lists stay aligned with the planes.
+pub fn kept_within(masks: &[Mask], cap: usize) -> impl Iterator<Item = &Mask> + Clone {
+    masks.iter().filter(|m| live(m)).take(cap)
+}
+
+/// How many of the [`live`] masks (`masks`) a render that keeps `cap` of them leaves out. [`crate::plan_warnings`]
+/// reports it.
+pub fn dropped_within(masks: &[Mask], cap: usize) -> usize {
+    masks.iter().filter(|m| live(m)).count().saturating_sub(cap)
+}
+
+/// The [`kept_within`] masks, evaluated in order (`mattes`: the source's, see [`Mattes`]), up to [`max_masks`] of the `w` × `h`
+/// plane ITSELF: right for a plane that is the whole output frame, not for a window of a larger one. Tests only: a render
+/// passes the whole frame's cap ([`crate::Plan::mask_cap`]) to [`evaluate_capped`], and nothing else may spell the cap.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
-    masks
-        .iter()
-        .filter(|m| m.visible && !m.components.is_empty())
-        .take(max_masks(w, h))
+    evaluate_capped(masks, frame, w, h, max_masks(w, h), img, log_l, ev, mattes).0
+}
+
+/// [`evaluate`] with the number of masks kept given (`cap`: from [`max_masks`] of the whole output frame), and how
+/// many visible masks were left out because of it.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_capped(
+    masks: &[Mask],
+    frame: &Frame,
+    w: usize,
+    h: usize,
+    cap: usize,
+    img: &Rgb32f,
+    log_l: &Plane,
+    ev: f32,
+    mattes: Option<&Mattes>,
+) -> (Vec<Evaluated>, usize) {
+    let dropped = dropped_within(masks, cap);
+    let kept = kept_within(masks, cap)
         .map(|m| Evaluated {
             id: m.id,
             alpha: std::sync::Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes)),
             adjust: m.adjust,
             curve: crate::finish::local_curve_luts(&m.curve),
         })
-        .collect()
+        .collect();
+    (kept, dropped)
 }
 
 /// The alpha plane of mask `m` (whether visible or not): its components combined, inverted and
@@ -780,6 +832,9 @@ pub fn brush_dabs_within(s: &BrushStroke, frame: &Frame, w: usize, h: usize, max
     }
     let to_out = frame.mask_to_out(w, h);
     let ppl = frame.px_per_long(w);
+    // a size that is not a number (or overflows to infinity once scaled) lays no dab: `max` of NaN is the 0.5 px floor,
+    // and a stroke of no size is not a one-pixel stroke
+    let max = if (s.size * ppl).is_finite() { max } else { 0 };
     let r = (s.size * ppl).max(0.5);
     let hard = r * (1.0 - (s.feather / 100.0).clamp(0.0, 1.0));
     // Densify the path so dabs overlap (spacing r/4). Coverage builds up by passes, not by how
@@ -830,6 +885,8 @@ fn lrc_brush_dabs(s: &BrushStroke, frame: &Frame, w: usize, h: usize, max: usize
     use lcc_develop::brush_model;
     let to_out = frame.mask_to_out(w, h);
     let ppl = frame.px_per_long(w);
+    // (a size that is not a number lays no dab, as on the legacy path; the radius below is only a placeholder)
+    let max = if (s.size * ppl).is_finite() { max } else { 0 };
     let r0 = (s.size * ppl).max(0.5);
     let r0 = if r0.is_finite() { r0 } else { 0.5 };
     let r = r0 * brush_model::outer_ratio(s.feather);
@@ -849,7 +906,7 @@ fn lrc_brush_dabs(s: &BrushStroke, frame: &Frame, w: usize, h: usize, max: usize
         let pq = s.pressure_at(i);
         let had = walk.prev.is_some();
         ts.clear();
-        if walk_dabs(&mut dabs, &mut emitted, &mut walk, q_out, DAB_SPACING * r, &mut ts) {
+        if walk_dabs_within(&mut dabs, &mut emitted, &mut walk, q_out, DAB_SPACING * r, &mut ts, max) {
             if with_pressure {
                 let from = if had { prev_p } else { pq };
                 pressure.extend(ts.iter().map(|t| from + (pq - from) * *t as f32));
@@ -892,6 +949,23 @@ pub struct DabWalk {
 /// is skipped; returns whether `q` was taken. A stroke holding [`MAX_STROKE_DABS`] (counting
 /// `emitted`) takes no more dabs.
 pub fn walk_dabs(dabs: &mut Vec<Point>, emitted: &mut usize, walk: &mut DabWalk, q: Point, spacing: f64, ts: &mut Vec<f64>) -> bool {
+    walk_dabs_within(dabs, emitted, walk, q, spacing, ts, MAX_STROKE_DABS)
+}
+
+/// [`walk_dabs`] against a caller's own budget rather than [`MAX_STROKE_DABS`] (as [`push_dabs_within`] is of
+/// [`push_dabs_counted`]): a caller that will not look at more than `max` dabs builds no more than `max`, not the
+/// million a long segment may otherwise lay (and as many pressure positions) before the stroke is cut (#1520).
+#[allow(clippy::too_many_arguments)]
+pub fn walk_dabs_within(
+    dabs: &mut Vec<Point>,
+    emitted: &mut usize,
+    walk: &mut DabWalk,
+    q: Point,
+    spacing: f64,
+    ts: &mut Vec<f64>,
+    max: usize,
+) -> bool {
+    let max = max.min(MAX_STROKE_DABS);
     if !(q.x.is_finite() && q.y.is_finite()) {
         return false;
     }
@@ -899,7 +973,7 @@ pub fn walk_dabs(dabs: &mut Vec<Point>, emitted: &mut usize, walk: &mut DabWalk,
     let before = dabs.len();
     match walk.prev {
         None => {
-            if *emitted < MAX_STROKE_DABS {
+            if *emitted < max {
                 dabs.push(q);
                 ts.push(1.0);
             }
@@ -911,7 +985,7 @@ pub fn walk_dabs(dabs: &mut Vec<Point>, emitted: &mut usize, walk: &mut DabWalk,
                 return false;
             }
             // a hostile, huge segment lays at most 1 M dabs (and the stroke's budget)
-            let room = MAX_STROKE_DABS.saturating_sub(*emitted).min(1_000_000);
+            let room = max.saturating_sub(*emitted).min(1_000_000);
             let mut t = walk.left;
             // (a hair of slack: dabs saved exactly `spacing` apart land on the samples)
             let end = seg + 1e-3 * spacing;
@@ -1203,12 +1277,52 @@ fn chroma_plane(img: &Rgb32f) -> Vec<[f32; 3]> {
 }
 
 /// [`stamp_dabs`] with the image's chromaticity given ([`chroma_plane`]; empty for a stroke
-/// without Auto Mask).
-fn stamp_dabs_with(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[[f32; 3]], out: &mut Plane) {
+/// without Auto Mask). Returns how many dabs were stamped (see [`stamp_dabs_budgeted`]).
+fn stamp_dabs_with(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[[f32; 3]], out: &mut Plane) -> usize {
+    stamp_dabs_budgeted(bd, w, h, log_l, chroma, out, MAX_STAMP_WORK)
+}
+
+/// Most pixel visits one stroke's stamping may cost before its dabs are thinned (see [`stamp_step`]): a few seconds on
+/// a 24 MP plane. The dab count is capped ([`MAX_STROKE_DABS`]), but a dab covers up to the whole plane, and `size`
+/// is not bounded: 100,000 points a pixel apart at size 0.5 are about 10^12 visits and no way to cancel them.
+const MAX_STAMP_WORK: f64 = 4.0e9;
+
+/// Counted work of one dab whose radius is not a number or is beyond what a float can square: far over any budget, and
+/// finite, so that a sum of them (up to 2,000,000 dabs) cannot reach infinity.
+const MAX_DAB_WORK: f64 = 1e30;
+
+/// Every how-many-th dab to stamp so that the stroke's visits stay within `budget`: 1 (all of them) for any stroke
+/// that fits it, as every realistic stroke does. A stroke over it is thinned evenly (the dabs of a dense path overlap
+/// ever more, so a flat stroke's coverage barely changes; a stroke with flow or density under 100 builds its opacity
+/// from the overlap, so dropping dabs lightens it). The work is counted per dab at its full disc, not clipped to the
+/// plane, so a zoomed window thins exactly as the whole frame does (a dab that misses the plane is still counted).
+fn stamp_step(bd: &BrushDabs, budget: f64) -> usize {
+    let work = (0..bd.dabs.len()).fold(0.0f64, |sum, k| {
+        let side = 2.0 * bd.dab(k).0.max(0.0) + 2.0;
+        let one = if side.is_finite() { (side * side).min(MAX_DAB_WORK) } else { MAX_DAB_WORK };
+        (sum + one).min(f64::MAX / 2.0)
+    });
+    if work <= budget { 1 } else { (work / budget.max(1.0)).ceil().min(usize::MAX as f64) as usize }
+}
+
+/// Whether the CPU stamps this stroke thinned ([`stamp_step`] over [`MAX_STAMP_WORK`]): more pixel visits than the budget
+/// allows. A renderer that runs every dab of a stroke (the GPU's brush kernel) must leave such a stroke to the CPU: for a
+/// stroke whose opacity builds up from overlap (flow or density under 100) every dab it ran would paint darker than the
+/// thinned stamping the CPU, the reference, gives.
+pub fn thins_when_stamped(bd: &BrushDabs) -> bool {
+    stamp_step(bd, MAX_STAMP_WORK) > 1
+}
+
+/// Stamps `bd` into `out`, thinned to `budget` pixel visits ([`stamp_step`]); returns how many dabs it stamped (the
+/// ones that reach the plane, less the ones thinned away), which is the stroke's work in dabs.
+fn stamp_dabs_budgeted(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[[f32; 3]], out: &mut Plane, budget: f64) -> usize {
     use rayon::prelude::*;
     if w == 0 || h == 0 || out.data.len() < w * h {
-        return;
+        return 0;
     }
+    let mut stamped = 0usize;
+    let step = stamp_step(bd, budget);
+    let last = bd.dabs.len().saturating_sub(1);
     let (dens, auto) = (bd.density, bd.auto);
     let bands = h.div_ceil(BRUSH_BAND);
     // per dab: radius, hard core, flow and (Auto Mask) the colour under its centre
@@ -1225,10 +1339,13 @@ fn stamp_dabs_with(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[
         info.push((r, hard, flow, refc));
         // (NaN fails these too)
         let reaches = d.x + r > 0.0 && d.x - r < w as f64 && d.y + r > 0.0 && d.y - r < h as f64;
-        let Ok(k) = u32::try_from(k) else { break };
-        if !reaches || (auto && refc.is_none()) {
+        let Ok(k32) = u32::try_from(k) else { break };
+        // (thinned strokes keep their first and last dab, and the rest at an even step)
+        if !reaches || (auto && refc.is_none()) || (step > 1 && k % step != 0 && k != last) {
             continue;
         }
+        let k = k32;
+        stamped += 1;
         let b0 = ((d.y - r).floor().max(0.0) as usize) / BRUSH_BAND;
         let b1 = (((d.y + r).ceil().max(0.0) as usize).min(h).saturating_sub(1) / BRUSH_BAND).min(bands - 1);
         for list in lists.iter_mut().take(b1 + 1).skip(b0) {
@@ -1281,6 +1398,7 @@ fn stamp_dabs_with(bd: &BrushDabs, w: usize, h: usize, log_l: &Plane, chroma: &[
             }
         }
     });
+    stamped
 }
 
 /// Whether the strokes of one brush mask hold more dabs than the mask's shared budget ([`MAX_STROKE_DABS`]), so that
@@ -1355,13 +1473,124 @@ mod tests_brush_lrc;
 mod tests {
     use super::*;
 
+    /// The cap keeps the alpha planes within the budget, except at `MIN_MASKS` (which a huge frame overruns by
+    /// design): at, below and above the exact count the budget holds.
     #[test]
     fn the_evaluated_mask_count_is_bounded_by_the_alpha_plane_memory() {
-        // a 24 MP render keeps a few dozen planes, a 100 MP one fewer, but never fewer than MIN_MASKS
-        assert!(max_masks(6000, 4000) * 6000 * 4000 * 4 <= MAX_ALPHA_BYTES);
-        assert_eq!(max_masks(20_000, 20_000), MIN_MASKS);
+        // never more planes than the budget holds, unless that is the guaranteed minimum
+        for (w, h) in [(6000, 4000), (1, 1), (3000, 2000), (8000, 8000), (20_000, 20_000)] {
+            let n = max_masks(w, h);
+            assert!(n >= MIN_MASKS, "{w}x{h}");
+            assert!(n == MIN_MASKS || n * w * h * 4 <= MAX_ALPHA_BYTES, "{w}x{h}: {n} planes");
+        }
+        // the boundary: a budget of exactly 20 planes of 10 x 10 keeps 20, one byte short keeps 19, one plane more 21
+        assert_eq!(max_masks_within(20 * 400, 10, 10), 20);
+        assert_eq!(max_masks_within(20 * 400 - 1, 10, 10), 19);
+        assert_eq!(max_masks_within(21 * 400, 10, 10), 21);
+        // and the floor: a budget holding fewer than MIN_MASKS (or none) still keeps MIN_MASKS, and does not stop at it
+        assert_eq!(max_masks_within(0, 10, 10), MIN_MASKS);
+        assert_eq!(max_masks_within(MIN_MASKS * 400 - 1, 10, 10), MIN_MASKS);
+        assert_eq!(max_masks_within((MIN_MASKS + 1) * 400, 10, 10), MIN_MASKS + 1);
+        // the real budget at 32 planes' worth of pixels
+        let px = MAX_ALPHA_BYTES / 4 / 32;
+        assert_eq!(max_masks(px, 1), 32);
+        assert_eq!(max_masks(px - 1, 1), 32);
+        assert_eq!(max_masks(px + 1, 1), 31);
+        // an empty or overflowing frame is no division by zero and no wrap
         assert!(max_masks(1, 1) >= 1000);
         assert!(max_masks(0, 0) >= MIN_MASKS);
+        assert_eq!(max_masks(usize::MAX, usize::MAX), MIN_MASKS);
+    }
+
+    /// The budget is a real figure on each pointer width (T10): both arms are checked on any host.
+    #[test]
+    fn the_alpha_budget_is_a_real_figure_on_every_pointer_width() {
+        assert_eq!(alpha_budget(32), 512 << 20, "a 32-bit pointer");
+        if usize::BITS >= 64 {
+            assert_eq!(alpha_budget(64), 4 << 30, "a 64-bit pointer");
+            assert!(alpha_budget(64) > alpha_budget(32));
+        }
+        // not 0 (a lost shift), and at most a quarter of the address space
+        const { assert!(MAX_ALPHA_BYTES >= 256 << 20 && MAX_ALPHA_BYTES <= usize::MAX / 4) };
+    }
+
+    fn radial(id: u32, visible: bool, with_component: bool) -> Mask {
+        let components = if with_component {
+            vec![lcc_develop::MaskComponent {
+                anchor: None,
+                name: None,
+                op: lcc_develop::MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 20.0, invert: false },
+            }]
+        } else {
+            Vec::new()
+        };
+        Mask { id, visible, components, ..Default::default() }
+    }
+
+    /// How many masks are left out is counted over the masks that would be drawn (visible, with a component), against
+    /// the cap of the WHOLE frame ([`crate::Plan::mask_cap`]): at the cap none, one over it one.
+    #[test]
+    fn masks_over_the_cap_are_counted_as_dropped() {
+        // a frame whose cap is the minimum
+        let cap = max_masks(20_000, 20_000);
+        assert_eq!(cap, MIN_MASKS);
+        let many = |n: usize| (0..n as u32).map(|i| radial(i + 1, true, true)).collect::<Vec<_>>();
+        assert_eq!(dropped_within(&many(cap - 1), cap), 0, "below the cap");
+        assert_eq!(dropped_within(&many(cap), cap), 0, "at the cap");
+        assert_eq!(dropped_within(&many(cap + 1), cap), 1, "one over");
+        assert_eq!(dropped_within(&many(cap + 5), cap), 5);
+        // hidden masks and masks with no component are not drawn, so they are not "dropped" either
+        let mut list = many(cap);
+        list.push(radial(100, false, true));
+        list.push(radial(101, true, false));
+        assert_eq!(dropped_within(&list, cap), 0);
+        // a small frame has room for them all
+        assert_eq!(dropped_within(&many(200), max_masks(600, 400)), 0);
+    }
+
+    /// Masks over the cap are said so, in the plan's warnings (both renderers report them): at the cap and below
+    /// there is none, one over names how many of how many, and the cap follows the whole frame, not a window of it.
+    #[test]
+    fn masks_over_the_cap_are_reported_in_the_plan_warnings() {
+        let src = Rgb32f::filled(24, 16, [0.3, 0.3, 0.3]);
+        let info = crate::SourceInfo::default();
+        let req = crate::RenderRequest::fit(24, 16);
+        let warnings = |count: u32, full: (usize, usize)| {
+            let s = lcc_develop::DevelopSettings { masks: (1..=count).map(|i| radial(i, true, true)).collect(), ..Default::default() };
+            let mut plan = crate::plan(&src, &info, &s, &req);
+            plan.full_size = full;
+            crate::plan_warnings(&plan)
+        };
+        let cap = max_masks(20_000, 20_000) as u32;
+        assert!(warnings(cap - 1, (20_000, 20_000)).is_empty(), "below the cap");
+        assert!(warnings(cap, (20_000, 20_000)).is_empty(), "at the cap");
+        let over = warnings(cap + 1, (20_000, 20_000));
+        assert_eq!(over.len(), 1, "{over:?}");
+        // it says how many of how many (1 of the 17), and why
+        assert!(over[0].contains(&format!("1 of the {}", cap + 1)) && over[0].contains(&cap.to_string()), "{}", over[0]);
+        assert!(warnings(cap + 5, (20_000, 20_000))[0].contains(&format!("5 of the {}", cap + 5)));
+        // the same masks on a frame with room for them all: no warning (and the window's own size is not what counts)
+        assert!(warnings(cap + 5, (24, 16)).is_empty());
+    }
+
+    /// `evaluate_capped` keeps the first `cap` masks in order and says how many it left out; `evaluate` is the same
+    /// with the cap of its own plane.
+    #[test]
+    fn evaluate_keeps_the_first_masks_and_reports_the_rest() {
+        let (w, h) = (24, 16);
+        let frame = Frame::new(w, h, &lcc_develop::DevelopSettings::default(), true);
+        let img = Rgb32f::filled(w, h, [0.3, 0.3, 0.3]);
+        let log_l = Plane::new(w, h);
+        let list: Vec<Mask> = (1..=5).map(|i| radial(i, true, true)).collect();
+        for cap in [0, 1, 4, 5, 6] {
+            let (kept, dropped) = evaluate_capped(&list, &frame, w, h, cap, &img, &log_l, 0.0, None);
+            assert_eq!(kept.len(), cap.min(5), "cap {cap}");
+            assert_eq!(dropped, 5usize.saturating_sub(cap), "cap {cap}");
+            assert!(kept.iter().map(|e| e.id).eq(1..=cap.min(5) as u32), "the first ones, in order");
+        }
+        assert_eq!(evaluate(&list, &frame, w, h, &img, &log_l, 0.0, None).len(), 5);
     }
 
     // Given masks, the key of their planes changes with what the planes depend on and only that:
@@ -1920,6 +2149,211 @@ mod tests {
         assert_eq!(pressure_radius(10.0, f32::NAN), 10.0);
         assert_eq!(pressure_radius(10.0, 0.0), 1.0);
         assert_eq!(pressure_flow(0.8, 2.0), 0.8);
+    }
+
+    /// A stroke whose stamping would cost far more than the budget is thinned to it (a crafted sidecar: 100,000 points
+    /// of size 0.5 were about 10^12 pixel visits, with no way to cancel); one inside the budget is stamped dab by dab as
+    /// ever; and the thinned stroke of a dense path covers what the whole one does.
+    #[test]
+    fn a_stroke_over_the_stamping_budget_is_thinned_and_one_inside_it_is_not() {
+        use lcc_develop::BrushStroke;
+        let (w, h) = (400usize, 300usize);
+        let frame = Frame::new(w, h, &lcc_develop::DevelopSettings::default(), true);
+        // (a plain stroke reads no image: the luminance plane is only for Auto Mask)
+        let l = Plane::new(w, h);
+        // 20,000 points 0.05 px apart along a line: ever more dabs at the same place
+        let points: Vec<Point> = (0..20_000).map(|i| Point::new(0.2 + 0.6 * i as f64 / 20_000.0, 0.5)).collect();
+        let stroke = BrushStroke { points, size: 0.05, feather: 0.0, flow: 100.0, density: 100.0, ..Default::default() };
+        let bd = brush_dabs(&stroke, &frame, w, h);
+        let r = bd.dab(0).0;
+        let per_dab = (2.0 * r + 2.0) * (2.0 * r + 2.0);
+        assert!(bd.dabs.len() > 10_000, "the stroke is dense: {} dabs", bd.dabs.len());
+        // all of them when the budget allows (and the exact boundary of "allows")
+        let all = per_dab * bd.dabs.len() as f64;
+        assert_eq!(stamp_step(&bd, all), 1);
+        assert_eq!(stamp_step(&bd, all * 0.999), 2);
+        assert_eq!(stamp_step(&bd, all / 7.0), 7);
+        // thinned: the coverage of a dense flat stroke is what it was
+        let mut full = Plane::new(w, h);
+        stamp_dabs_budgeted(&bd, w, h, &l, &[], &mut full, f64::MAX);
+        let mut thin = Plane::new(w, h);
+        let t = std::time::Instant::now();
+        stamp_dabs_budgeted(&bd, w, h, &l, &[], &mut thin, all / 50.0);
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        let worst = full.data.iter().zip(&thin.data).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 0.1, "thinning a dense hard stroke by 50x moved its coverage by up to {worst}");
+    }
+
+    /// `n` dabs of radius `r` on a small plane, each a disc that covers it whole: the stamping is cheap, the stroke's
+    /// counted work (a full disc per dab) is large.
+    fn wide_dabs(n: usize, r: f64) -> BrushDabs {
+        BrushDabs {
+            dabs: (0..n).map(|i| Point::new(10.0 + (i % 20) as f64, 10.0 + (i % 7) as f64)).collect(),
+            r,
+            hard: 0.0,
+            lrc: None,
+            flow: 1.0,
+            density: 1.0,
+            erase: false,
+            auto: false,
+            auto_scale: 1.0,
+            pressure: Vec::new(),
+        }
+    }
+
+    /// Thinning is the work cut: a stroke over its budget stamps fewer dabs than it holds (and about 1 / step of them,
+    /// the first and last kept), one inside it stamps every dab, and the boundary is the budget itself. `stamp_dabs_with`
+    /// is `MAX_STAMP_WORK` of it. The count is of dabs stamped, not time.
+    #[test]
+    fn thinning_cuts_the_stamping_work_only_over_the_budget() {
+        let (w, h) = (40usize, 30usize);
+        let l = Plane::new(w, h);
+        let bd = wide_dabs(41, 5000.0);
+        let all = (0..bd.dabs.len()).map(|k| (2.0 * bd.dab(k).0 + 2.0).powi(2)).sum::<f64>();
+        let run = |bd: &BrushDabs, budget: f64| stamp_dabs_budgeted(bd, w, h, &l, &[], &mut Plane::new(w, h), budget);
+        let n = bd.dabs.len();
+        // inside the budget, and exactly at it: every dab
+        assert_eq!(run(&bd, f64::MAX), n);
+        assert_eq!(run(&bd, all), n, "at the budget");
+        // just over it, and far over: thinned, by about the step, never to nothing
+        let just_over = run(&bd, all * 0.999);
+        assert!(just_over < n && just_over >= n / 2, "{just_over} of {n} dabs just over the budget");
+        let far_over = run(&bd, all / 10.0);
+        assert!(far_over < n / 5 && far_over >= 2, "{far_over} of {n} dabs at a tenth of the budget");
+        // 44 dabs thinned to every 10th: the first, every 10th and the last (43, which is not one of them) are kept
+        let odd = wide_dabs(44, 5000.0);
+        let odd_all = (0..44).map(|k| (2.0 * odd.dab(k).0 + 2.0).powi(2)).sum::<f64>();
+        assert_eq!(stamp_step(&odd, odd_all / 9.5), 10);
+        assert_eq!(run(&odd, odd_all / 9.5), 5 + 1, "dabs 0, 10, 20, 30, 40 and the last, 43");
+        // the budget a stroke gets by default: `stamp_dabs_with` is `stamp_dabs_budgeted(MAX_STAMP_WORK)`
+        let per_dab = (2.0 * 5000.0 + 2.0f64).powi(2);
+        let fits = (MAX_STAMP_WORK / per_dab).floor() as usize;
+        assert!((10..1000).contains(&fits), "the fixture's own boundary: {fits} dabs");
+        let with = |count: usize| stamp_dabs_with(&wide_dabs(count, 5000.0), w, h, &l, &[], &mut Plane::new(w, h));
+        assert_eq!(with(fits - 1), fits - 1, "below the default budget");
+        assert_eq!(with(fits), fits, "at the default budget");
+        assert!(with(fits + 1) < fits + 1, "one dab over the default budget is thinned");
+        assert!(with(fits * 3) < fits * 3 / 2, "well over it is thinned hard");
+        // the question a renderer that runs every dab asks: the same boundary, at the default budget
+        assert!(!thins_when_stamped(&wide_dabs(fits - 1, 5000.0)), "below the budget");
+        assert!(!thins_when_stamped(&wide_dabs(fits, 5000.0)), "at the budget");
+        assert!(thins_when_stamped(&wide_dabs(fits + 1, 5000.0)), "one dab over it");
+        // exactly the budget, counted as the stamper counts it: 1,000 dabs of (2 * 999 + 2)^2 = 4e6 visits are 4e9
+        assert!(!thins_when_stamped(&wide_dabs(1000, 999.0)), "4e9 visits: at the budget, not over it");
+        assert!(thins_when_stamped(&wide_dabs(1001, 999.0)), "4.004e9");
+    }
+
+    /// A stroke whose size is not a number (or overflows once scaled) lays no dab, on both brush models, where it used to
+    /// become a one-pixel stroke (`NaN.max(0.5)` is 0.5); a stroke beside it, and a finite size, are as before.
+    #[test]
+    fn a_stroke_of_no_numeric_size_paints_nothing_on_either_brush_model() {
+        use lcc_develop::{BRUSH_MODEL_LRC, BrushStroke};
+        let (w, h) = (200usize, 100usize);
+        let frame = Frame::new(w, h, &lcc_develop::DevelopSettings::default(), true);
+        let stroke =
+            |size: f64, model: u8| BrushStroke { points: vec![Point::new(0.2, 0.5), Point::new(0.8, 0.5)], size, model, ..Default::default() };
+        for model in [0u8, BRUSH_MODEL_LRC] {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX] {
+                let bd = brush_dabs(&stroke(bad, model), &frame, w, h);
+                assert!(bd.dabs.is_empty(), "model {model}: size {bad} laid {} dabs", bd.dabs.len());
+                let mut out = Plane::new(w, h);
+                stamp_dabs_with(&bd, w, h, &Plane::new(w, h), &[], &mut out);
+                assert!(out.data.iter().all(|v| v.is_finite()), "model {model}: size {bad}");
+            }
+            // a sound size lays dabs, and so does a finite negative one (the 0.5 px floor, as it always was)
+            assert!(!brush_dabs(&stroke(0.03, model), &frame, w, h).dabs.is_empty());
+            assert!(!brush_dabs(&stroke(-1.0, model), &frame, w, h).dabs.is_empty(), "model {model}: a negative size is the floor");
+            // a mask holding the bad stroke and a good one: the good one paints, the bad one does not break it
+            let f = frame.clone();
+            let img = Rgb32f::new(w, h);
+            let l = Plane::new(w, h);
+            let both = MaskShape::Brush {
+                strokes: vec![stroke(f64::NAN, model), BrushStroke { points: vec![Point::new(0.5, 0.5)], size: 0.05, model, ..Default::default() }],
+            };
+            let alpha = shape_alpha(&both, &f, w, h, &img, &l, 0.0, None);
+            assert!(alpha.get(100, 50) > 0.5 && alpha.data.iter().all(|v| v.is_finite()), "model {model}");
+            assert!(alpha.get(20, 50) < 0.01, "model {model}: the NaN stroke's line is not there");
+        }
+    }
+
+    /// The counted work of a dab whose radius is not a number or overflows when squared is finite, and a sum of them
+    /// (2,000,000 dabs of f64::MAX / 4 would have been infinity) stays finite: the step is a real number of dabs.
+    #[test]
+    fn the_stamping_step_is_finite_for_dabs_of_no_numeric_radius() {
+        let dab = |r: f64| BrushDabs {
+            dabs: vec![Point::new(5.0, 5.0); 100],
+            r,
+            hard: 0.0,
+            lrc: None,
+            flow: 1.0,
+            density: 1.0,
+            erase: false,
+            auto: false,
+            auto_scale: 1.0,
+            pressure: Vec::new(),
+        };
+        // (a radius that is NaN reaches no pixel: it costs nothing, is counted as none, and stamps no dab)
+        assert_eq!(stamp_step(&dab(f64::NAN), MAX_STAMP_WORK), 1);
+        let l = Plane::new(16, 16);
+        assert_eq!(stamp_dabs_budgeted(&dab(f64::NAN), 16, 16, &l, &[], &mut Plane::new(16, 16), MAX_STAMP_WORK), 0);
+        for r in [f64::INFINITY, 1e200, f64::MAX, 1e150] {
+            // (far over any budget: thinned to the ends of the stroke; never 0, which `k % step` would divide by)
+            let step = stamp_step(&dab(r), MAX_STAMP_WORK);
+            assert!(step > 1, "r {r}: step {step}");
+        }
+        // many of them: the sum is clamped, not infinite, and the step is still a number of dabs
+        let many = BrushDabs { dabs: vec![Point::new(5.0, 5.0); 50_000], ..dab(f64::INFINITY) };
+        assert!(stamp_step(&many, MAX_STAMP_WORK) > 1);
+        // a radius whose work is just a big finite number is thinned by its ratio to the budget (1e150 squares to 1e300:
+        // clamped to the per-dab ceiling)
+        assert_eq!(stamp_step(&dab(1e150), MAX_STAMP_WORK), ((MAX_DAB_WORK * 100.0) / MAX_STAMP_WORK).ceil() as usize);
+        // an ordinary stroke is untouched: step 1; and the budget's boundary is as before
+        assert_eq!(stamp_step(&dab(3.0), MAX_STAMP_WORK), 1);
+        let one = (2.0f64 * 3.0 + 2.0).powi(2) * 100.0;
+        assert_eq!(stamp_step(&dab(3.0), one), 1, "at the budget");
+        assert_eq!(stamp_step(&dab(3.0), one * 0.999), 2, "just under it");
+    }
+
+    /// `walk_dabs_within` lays at most `max` dabs (counting the first sample's) at max 0, and on either side of 1 and 2: it
+    /// never lays one more than it is asked for, whatever the segment holds.
+    #[test]
+    fn walking_a_segment_lays_no_more_dabs_than_the_budget_at_its_edges() {
+        for max in [0usize, 1, 2, 3, 50] {
+            let (mut dabs, mut emitted, mut walk, mut ts) = (Vec::new(), 0usize, DabWalk::default(), Vec::new());
+            assert!(walk_dabs_within(&mut dabs, &mut emitted, &mut walk, Point::new(0.0, 0.0), 1.0, &mut ts, max), "the first sample is taken");
+            assert_eq!(dabs.len(), max.min(1), "max {max}: the first sample's dab");
+            assert!(walk_dabs_within(&mut dabs, &mut emitted, &mut walk, Point::new(100.0, 0.0), 1.0, &mut ts, max), "a long segment is taken");
+            // a hundred more dabs fit that segment: the budget is what stops it
+            assert_eq!(dabs.len(), max.min(101), "max {max}");
+            assert_eq!(emitted, dabs.len(), "max {max}: the count is the dabs laid");
+            assert_eq!(ts.len(), dabs.len(), "max {max}: a position along the segment for each");
+        }
+        // a stroke already holding its budget takes the next sample but lays nothing; a walk that has the room left lays on
+        let (mut dabs, mut emitted, mut walk, mut ts) = (vec![Point::new(0.0, 0.0)], 1usize, DabWalk::default(), Vec::new());
+        walk.prev = Some(Point::new(0.0, 0.0));
+        walk.left = 1.0;
+        assert!(walk_dabs_within(&mut dabs, &mut emitted, &mut walk, Point::new(10.0, 0.0), 1.0, &mut ts, 1));
+        assert_eq!((dabs.len(), emitted), (1, 1), "budget 1 with one emitted: no more");
+        assert!(walk_dabs_within(&mut dabs, &mut emitted, &mut walk, Point::new(20.0, 0.0), 1.0, &mut ts, 2));
+        assert_eq!((dabs.len(), emitted), (2, 2), "budget 2 with one emitted: exactly one more");
+    }
+
+    /// A Lightroom-model stroke asked for `max` dabs builds no more than `max` (it laid up to a million per segment, and
+    /// as many pressure positions, and cut the stroke afterwards): the GPU eligibility check and the spot window ask for
+    /// 4,097 and 200,001. A long single segment shows it; the legacy model has always stopped at `max`.
+    #[test]
+    fn a_stroke_asked_for_max_dabs_builds_no_more_for_either_brush_model() {
+        use lcc_develop::{BRUSH_MODEL_LRC, BrushStroke};
+        let (w, h) = (4000usize, 3000usize);
+        let frame = Frame::new(w, h, &lcc_develop::DevelopSettings::default(), true);
+        for model in [0u8, BRUSH_MODEL_LRC] {
+            // one segment across the photo at a size whose dabs are 0.5 px apart: 4,000+ dabs per 2 px, far over 200
+            let stroke = BrushStroke { points: vec![Point::new(0.05, 0.5), Point::new(0.95, 0.5)], size: 0.0001, model, ..Default::default() };
+            let (unlimited, capped) = (brush_dabs(&stroke, &frame, w, h), brush_dabs_within(&stroke, &frame, w, h, 200));
+            assert!(unlimited.dabs.len() > 200, "model {model}: the segment holds {} dabs", unlimited.dabs.len());
+            assert_eq!(capped.dabs.len(), 200, "model {model}: cut at the budget");
+            assert!(capped.dabs.capacity() < 5_000, "model {model}: built {} dabs of room for a budget of 200", capped.dabs.capacity());
+        }
     }
 
     #[test]

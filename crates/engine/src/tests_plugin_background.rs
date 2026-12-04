@@ -167,19 +167,100 @@ fn a_timer_hook_runs_with_an_activity_row() {
     let worker = std::thread::spawn(move || to.deliver(&plugin, &name, &event));
     let until = Instant::now() + Duration::from_secs(30);
     let mut seen_row = false;
+    // the hook waits on its catalog request: while it does, it is running, and its row has no ✕
+    let mut seen_running = false;
     while !worker.is_finished() && Instant::now() < until {
-        seen_row |= s.activity.list().iter().any(|t| t.kind == "pluginBackground");
-        answer_requests(&mut s);
+        let row = s.activity.list().into_iter().find(|t| t.kind == "pluginBackground");
+        seen_row |= row.is_some();
+        seen_running |= row.is_some_and(|t| !t.cancellable);
+        if seen_running {
+            answer_requests(&mut s);
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     worker.join().unwrap().unwrap();
     assert!(seen_row, "a row while the hook ran");
+    assert!(seen_running, "a running hook can't be stopped, and its row says so");
     assert!(s.activity.list().iter().all(|t| t.kind != "pluginBackground"));
     let log = log_of(&mut s, "t.timer");
     assert!(log.contains(r#""hook":"timer""#), "{log}");
     assert!(!log.contains("timer failed"), "its catalog request was answered: {log}");
     forget_answered();
     s.execute("plugin.uninstall", &json!({"id": "t.timer"})).unwrap();
+}
+
+/// A hook waiting for its plug-in to be free stops when its row is cancelled, and never runs.
+#[test]
+fn a_hook_waiting_for_a_busy_plugin_stops_when_its_row_is_cancelled() {
+    let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::use_in_memory_manager();
+    let manifest = json!({"id": "t.held", "name": "Held", "version": "1.0.0", "requires": ["timers"], "hooks": {"timer": true},
+        "commands": [{"id": "go", "label": "Go"}]});
+    let calls = [json!({"method": "timer.start", "params": {"id": "tick", "everySeconds": 10}})];
+    install(&calls_module(&manifest, &calls), json!({}));
+    let mut s = Session::new();
+    s.execute("plugin.run", &json!({"plugin": "t.held", "command": "go"})).unwrap();
+    // another call of the plug-in is out: the hook waits for it
+    let held = crate::cmd::plugins::manager().get_or_insert_with(lcc_plugins::Manager::in_memory).timer_call("t.held", "tick").unwrap();
+    let to = BackgroundTo::of(&s);
+    let event = Event::Timer { id: "tick".into() };
+    let worker = std::thread::spawn(move || to.deliver("t.held", "Held", &event));
+    let until = Instant::now() + Duration::from_secs(10);
+    let row = loop {
+        if let Some(t) = s.activity.list().into_iter().find(|t| t.kind == "pluginBackground") {
+            break t;
+        }
+        assert!(Instant::now() < until, "a row while the hook waits");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(row.cancellable, "the waiting hook can be stopped");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!worker.is_finished(), "still waiting for the plug-in");
+    s.activity.cancel(row.id).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !worker.is_finished() {
+        assert!(Instant::now() < until, "the stop ends the wait");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let err = worker.join().unwrap().unwrap_err();
+    assert!(err.contains(crate::cmd::plugin_programs::HOOK_STOPPED), "{err}");
+    assert!(s.activity.list().iter().all(|t| t.kind != "pluginBackground"));
+    let _ = crate::cmd::plugins::manager().get_or_insert_with(lcc_plugins::Manager::in_memory).end(held, None);
+    let log = log_of(&mut s, "t.held");
+    assert!(!log.contains(r#""hook":"timer""#), "the stopped hook never ran: {log}");
+    s.execute("plugin.uninstall", &json!({"id": "t.held"})).unwrap();
+}
+
+/// A ✕ that lands as the plug-in becomes free, before the row loses its ✕, still stops the hook: it never runs, and
+/// the plug-in is free for the next one.
+#[test]
+fn a_hook_stopped_as_its_call_begins_never_runs() {
+    let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::use_in_memory_manager();
+    let manifest = json!({"id": "t.late", "name": "Late", "version": "1.0.0", "requires": ["timers"], "hooks": {"timer": true},
+        "commands": [{"id": "go", "label": "Go"}]});
+    let calls = [json!({"method": "timer.start", "params": {"id": "tick", "everySeconds": 10}})];
+    install(&calls_module(&manifest, &calls), json!({}));
+    let mut s = Session::new();
+    s.execute("plugin.run", &json!({"plugin": "t.late", "command": "go"})).unwrap();
+    let to = BackgroundTo::of(&s);
+    let event = Event::Timer { id: "tick".into() };
+    // the ✕ comes in just before the row is locked
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let r = to.deliver_now("t.late", &event, &|| stopped.load(std::sync::atomic::Ordering::SeqCst), &|| {
+        stopped.store(true, std::sync::atomic::Ordering::SeqCst)
+    });
+    let err = r.unwrap_err();
+    assert!(err.contains(crate::cmd::plugin_programs::HOOK_STOPPED), "{err}");
+    let log = log_of(&mut s, "t.late");
+    assert!(!log.contains(r#""hook":"timer""#), "the stopped hook never ran: {log}");
+    // (the module's `timer.start` is refused inside a hook: the call fails, but it ran)
+    let _ = to.deliver_now("t.late", &event, &|| false, &|| {});
+    let log = log_of(&mut s, "t.late");
+    assert!(log.contains(r#""hook":"timer""#), "the plug-in was left free, and the next hook runs: {log}");
+    s.execute("plugin.uninstall", &json!({"id": "t.late"})).unwrap();
 }
 
 /// The folder the service watches is the plug-in's to read: a watch is planned only while it is.

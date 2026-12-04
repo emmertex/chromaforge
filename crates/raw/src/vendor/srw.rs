@@ -88,6 +88,24 @@ enum Coding {
     Blocks16,
 }
 
+impl Coding {
+    /// The samples a decode of a `width` x `height` picture allocates, from [`super::srwc::buffer_shape`] (the rule the
+    /// decoders themselves size with), or its `Limit` refusal. The uncompressed codings are exactly `width * height`.
+    fn allocated_samples(self, width: usize, height: usize) -> Result<usize> {
+        let rows = match self {
+            Coding::RowBlocks(_) | Coding::Blocks16 => super::srwc::Rows::Blocks,
+            Coding::Words | Coding::Packed12 | Coding::Huffman => super::srwc::Rows::Stored,
+        };
+        super::srwc::buffer_shape(rows, width, height).map(|(_, len)| len)
+    }
+}
+
+/// Most samples a compressed SRW strip may claim per byte, and the samples it may claim whatever its size. A
+/// hostile-input bound far above what the coders reach on a real picture (the cheapest coding spends over a bit per 16
+/// samples, about 128 samples a byte, and the test of it pins only the arithmetic at 76 and 75 bytes), not a measured one.
+const MAX_COMPRESSED_SAMPLES_PER_BYTE: u64 = 1024;
+const FREE_COMPRESSED_SAMPLES: u64 = 1 << 20;
+
 fn coding(compression: u16, w: usize, h: usize, strip: u64, row_table: Option<u64>) -> Option<Coding> {
     let n = (w as u64).checked_mul(h as u64)?;
     match compression {
@@ -117,6 +135,17 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
             strip as f64 * 8.0 / n as f64
         )));
     };
+    // The compressed codings have no strip length to check against the samples (the uncompressed ones are exactly
+    // sized), so a header naming 2^30 samples with a hundred bytes of data would allocate for all of them first: the
+    // cheapest coding spends over a bit per 16 samples, this allows 1024 per byte (see MAX_COMPRESSED_SAMPLES_PER_BYTE).
+    if matches!(coding, Coding::RowBlocks(_) | Coding::Huffman | Coding::Blocks16) {
+        // what the decoders allocate (the row-block codings pad rows to whole blocks: a 1 to 15 sample wide picture of many
+        // rows costs up to 16 times its `n`), from the one rule they size their buffers with
+        let allocated = coding.allocated_samples(w, h)?;
+        crate::check_samples_fit_bytes(allocated as u64, strip, MAX_COMPRESSED_SAMPLES_PER_BYTE, FREE_COMPRESSED_SAMPLES, || {
+            RawError::Corrupt("SRW strip is too short for the image size".into())
+        })?;
+    }
     let mut depth = None;
     // the compressed codings' CFA phase (from the camera JPEG) and bit depth come from the samples, so a header-only
     // probe of those decodes them too, or it would disagree with the full decode
@@ -126,25 +155,32 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         if src.len() as u64 != strip {
             return Err(RawError::Corrupt("SRW strip shorter than its rows".into()));
         }
-        let mut d = vec![0u16; n];
-        match coding {
+        // (each coding makes its one buffer: the compressed ones used to find a second `vec![0; n]` already made)
+        let d = match coding {
             Coding::RowBlocks(table) => {
                 let table = usize::try_from(table).map_err(|_| RawError::Corrupt("SRW row table offset".into()))?;
                 let strip = usize::try_from(chunks[0].offset).map_err(|_| RawError::Corrupt("SRW strip offset".into()))?;
-                d = super::srwc::decode_v0(bytes, strip, table, w, h)?;
+                super::srwc::decode_v0(bytes, strip, table, w, h)?
             }
-            Coding::Huffman => d = super::srwc::decode_v1(src, w, h, u32::from(info.bits()))?,
+            Coding::Huffman => super::srwc::decode_v1(src, w, h, u32::from(info.bits()))?,
             Coding::Blocks16 => {
                 let (v, b) = super::srwc::decode_v2(src, w, h)?;
-                (d, depth) = (v, Some(b));
+                depth = Some(b);
+                v
             }
-            Coding::Words => read_u16s(src, ByteOrder::Little, &mut d),
+            Coding::Words => {
+                let mut d = vec![0u16; n];
+                read_u16s(src, ByteOrder::Little, &mut d);
+                d
+            }
             Coding::Packed12 => {
+                let mut d = vec![0u16; n];
                 let stride = w / 2 * 3;
                 let unpack: fn(&[u8], u32, &mut [u16]) = if lsb_is_smoother(src, w, h) { unpack_lsb } else { unpack_msb };
                 d.par_chunks_mut(w).zip(src.par_chunks(stride)).for_each(|(row, s)| unpack(s, 12, row));
+                d
             }
-        }
+        };
         RawData::U16(d)
     } else {
         RawData::U16(Vec::new())
@@ -622,6 +658,90 @@ mod tests {
     }
 
     /// #2561: a small file whose strip declares a large frame is refused before the full decode allocates the frame.
+    /// A compressed strip of a hundred bytes naming 32768 x 32768 samples is refused before any buffer is made (the
+    /// decoders each allocated `w * h` first, 4 GiB at once with the shared one), at its exact boundary.
+    #[test]
+    fn a_compressed_strip_that_cannot_hold_its_samples_is_refused() {
+        for compression in [32772, 32773] {
+            let f = srw(Spec { w: 32768, h: 32768, compression, strip: vec![0u8; 100], pattern: Some([0, 1, 1, 2]), note: None, picture: None });
+            for mode in [Mode::Header, Mode::Full] {
+                let e = super::decode(&f, mode).unwrap_err();
+                assert!(matches!(&e, RawError::Corrupt(m) if m.contains("too short for the image size")), "{compression} {mode:?}: {e:?}");
+            }
+        }
+        // 1024 samples a byte plus 2^20 are allowed: 76 bytes allow 1,048,576 + 76 x 1024 = 1,126,400 = 1024 x 1100 samples
+        let at = |strip: usize| {
+            let f =
+                srw(Spec { w: 1024, h: 1100, compression: 32773, strip: vec![0u8; strip], pattern: Some([0, 1, 1, 2]), note: None, picture: None });
+            matches!(super::decode(&f, Mode::Header), Err(RawError::Corrupt(m)) if m.contains("too short for the image size"))
+        };
+        assert!(!at(76), "exactly enough");
+        assert!(at(75), "one byte short");
+    }
+
+    /// The bound counts what the row-block codings allocate, rows padded to 16 samples: 4 samples wide, 100 bytes allow
+    /// 1,048,576 + 102,400 = 1,150,976 samples, which is 71,936 rows of 16 (not 287,744 rows of 4). Compression 32773 pads;
+    /// 32772 (Huffman, no padding) is held to its stored count.
+    #[test]
+    fn a_narrow_compressed_strip_is_bounded_by_its_padded_rows() {
+        let refused = |compression: u16, h: u32| {
+            let f = srw(Spec { w: 4, h, compression, strip: vec![0u8; 100], pattern: Some([0, 1, 1, 2]), note: None, picture: None });
+            matches!(super::decode(&f, Mode::Header), Err(RawError::Corrupt(m)) if m.contains("too short for the image size"))
+        };
+        assert!(!refused(32773, 71_936), "16 x 71,936 = 1,150,976: at the bound");
+        assert!(refused(32773, 71_937), "one row over");
+        assert!(refused(32773, 287_744), "4 x 287,744 is 1,150,976 stored samples, 4.6 M padded");
+        // no padding in 32772: its stored count is what it allocates
+        assert!(!refused(32772, 287_744), "stored count at the bound");
+        assert!(refused(32772, 287_745), "one row over");
+    }
+
+    /// The plausibility bound counts what each coding's real decoder allocates, at widths either side of the 16-sample
+    /// block (1 to 17), several heights and every coding: the samples the decoder sized its buffer to (recorded by the
+    /// one function they all size through) equal `Coding::allocated_samples`, which the bound uses. Row-block codings
+    /// (32770, 32773) pad a 1 to 15 wide row to 16; Huffman (32772) does not (a finder claimed it did: it is exact);
+    /// the uncompressed ones are `w * h`.
+    #[test]
+    fn the_bound_counts_what_each_decoder_allocates() {
+        use super::super::srwc::{self, ALLOCATED_FOR_TEST};
+        let recorded = |run: &dyn Fn()| {
+            ALLOCATED_FOR_TEST.with(|a| a.set(None));
+            run();
+            ALLOCATED_FOR_TEST.with(|a| a.get())
+        };
+        // a v2 header of 8-bit depth, so the decoder gets as far as allocating, then fails on the empty rows
+        let mut v2 = vec![0u8; 16];
+        v2[1] = 7;
+        for w in 1..=17usize {
+            for h in [1usize, 2, 3, 5, 33] {
+                let padded = w.next_multiple_of(16) * h;
+                // 32770: refused before allocating below 2 x 2
+                let got = recorded(&|| drop(srwc::decode_v0(&[], 0, 0, w, h)));
+                if w < 2 || h < 2 {
+                    assert_eq!(got, None, "v0 {w}x{h} is refused before it allocates");
+                } else {
+                    assert_eq!(got, Some(padded), "v0 {w}x{h}");
+                    assert_eq!(Coding::RowBlocks(0).allocated_samples(w, h), Ok(padded), "RowBlocks {w}x{h}");
+                }
+                let got = recorded(&|| drop(srwc::decode_v1(&[], w, h, 12)));
+                assert_eq!(got, Some(w * h), "v1 {w}x{h}: Huffman rows are not padded");
+                assert_eq!(Coding::Huffman.allocated_samples(w, h), Ok(w * h), "Huffman {w}x{h}");
+                let got = recorded(&|| drop(srwc::decode_v2(&v2, w, h)));
+                assert_eq!(got, Some(padded), "v2 {w}x{h}");
+                assert_eq!(Coding::Blocks16.allocated_samples(w, h), Ok(padded), "Blocks16 {w}x{h}");
+                for uncompressed in [Coding::Words, Coding::Packed12] {
+                    assert_eq!(uncompressed.allocated_samples(w, h), Ok(w * h), "{uncompressed:?} {w}x{h}");
+                }
+            }
+        }
+        // past the sample cap the padded picture is refused (as the decoder refuses it), not wrapped
+        assert!(matches!(Coding::Blocks16.allocated_samples(usize::MAX - 3, 1), Err(RawError::Limit(_))));
+        let rows = crate::MAX_SAMPLES / 16;
+        assert_eq!(Coding::Blocks16.allocated_samples(1, rows), Ok(crate::MAX_SAMPLES), "16 x rows is exactly the cap");
+        assert!(matches!(Coding::Blocks16.allocated_samples(1, rows + 1), Err(RawError::Limit(_))), "one row of padding over the cap");
+        assert_eq!(Coding::Huffman.allocated_samples(1, rows + 1), Ok(rows + 1), "unpadded, far under it");
+    }
+
     #[test]
     fn a_strip_cut_short_is_refused_before_allocating() {
         let (w, h) = (3000u32, 2000u32);

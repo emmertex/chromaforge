@@ -111,7 +111,11 @@ fn install(dir: &Path, activity: Activity) {
     let dir = dir.to_path_buf();
     let model: Mutex<Option<SceneModel>> = Mutex::new(None);
     let run = move |rgb: &[u8], w: usize, h: usize| -> Option<lcc_pipeline::scene_model::SceneSelection> {
-        let _task = activity.start("segment", "Finding sky, water, plants and people", crate::activity::Cancel::No);
+        let _task = activity.start(
+            "segment",
+            "Finding sky, water, plants and people",
+            crate::activity::Cancel::Drop("one model run inside a render; writes nothing"),
+        );
         let mut m = model.lock().unwrap_or_else(PoisonError::into_inner);
         if m.is_none() {
             match SceneModel::load(&dir).or_else(|e| {

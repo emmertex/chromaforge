@@ -781,6 +781,18 @@ fn import_preview(ui: &mut egui::Ui, v: &Value, rule: &mut String, t: &crate::th
         (crate::i18n::tr("New collections"), n("newAlbums").to_string()),
         (crate::i18n::tr("Collections photos are added to"), n("extendedAlbums").to_string()),
     ];
+    // what did not come across, only when something did not (a clean import shows none of these)
+    let mut rows: Vec<(String, String)> = rows.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let count = |key: &str| v[key].as_u64().unwrap_or(0);
+    if count("readLeftOut") > 0 {
+        rows.push((crate::i18n::tr("Could not be read, left out").to_string(), count("readLeftOut").to_string()));
+    }
+    if count("readEventsFailed") > 0 {
+        rows.push((crate::i18n::tr("Changes that could not be applied").to_string(), count("readEventsFailed").to_string()));
+    }
+    if count("droppedTotal") > 0 {
+        rows.push((crate::i18n::tr("Names in collections that are in neither catalog, left out").to_string(), count("droppedTotal").to_string()));
+    }
     egui::Grid::new("import-catalog-preview").num_columns(2).show(ui, |ui| {
         for (k, v) in rows {
             ui.label(egui::RichText::new(k).color(t.text_label));

@@ -68,6 +68,10 @@ pub mod eye_store;
 pub mod eyes;
 pub mod face_download;
 #[cfg(not(target_arch = "wasm32"))]
+mod face_gallery;
+#[cfg(not(target_arch = "wasm32"))]
+mod face_prototypes;
+#[cfg(not(target_arch = "wasm32"))]
 mod face_suggestions;
 pub mod face_thumbs;
 pub mod face_tiles;
@@ -3081,6 +3085,8 @@ mod tests_fuji;
 mod tests_fuzz_lightroom;
 #[cfg(test)]
 mod tests_genfill;
+#[cfg(test)]
+mod tests_gpu_text;
 #[cfg(test)]
 mod tests_history_cursor;
 #[cfg(test)]

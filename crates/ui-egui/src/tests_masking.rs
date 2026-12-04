@@ -322,6 +322,37 @@ fn radial_body_drag_keeps_resize_and_rotation_handles() {
     }
 }
 
+/// The All-Masks view is offered, and outlines a mask, by the renderer's rule (shown, with a component): a hidden mask
+/// and a mask without components count for neither, a mask that is both shown and has a component counts for both.
+#[test]
+fn the_all_masks_view_follows_the_masks_the_render_draws() {
+    use lcc_pipeline::Overlay;
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.4], "rx": 0.1, "ry": 0.1}));
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.7, 0.2], "end": [0.7, 0.6]}));
+    h.app.ui.mask_overlay_all = true;
+    let mut d = develop(&h);
+    assert_eq!(d.masks.len(), 2);
+    let all =
+        |h: &Headless, d: &lcc_develop::DevelopSettings| matches!(crate::panels::detail::view_overlay(&h.app, d, false), Overlay::AllMasks { .. });
+    let outlined = |h: &Headless, d: &lcc_develop::DevelopSettings| {
+        d.masks.iter().map(|m| crate::panels::detail::outlined_in_all_masks_view(&h.app, m)).collect::<Vec<_>>()
+    };
+    assert!(all(&h, &d));
+    assert_eq!(outlined(&h, &d), [true, true]);
+    d.masks[0].visible = false;
+    assert!(all(&h, &d), "the other mask is still drawn");
+    assert_eq!(outlined(&h, &d), [false, true], "a hidden mask is not outlined");
+    d.masks[1].components.clear();
+    assert!(!all(&h, &d), "one hidden, one empty: nothing is drawn");
+    assert_eq!(outlined(&h, &d), [false, false], "a mask without a component is not outlined");
+    d.masks[0].visible = true;
+    assert!(all(&h, &d));
+    assert_eq!(outlined(&h, &d), [true, false]);
+    h.app.ui.mask_overlay_all = false;
+    assert_eq!(outlined(&h, &d), [false, false], "the view is off");
+}
+
 #[test]
 fn mask_overlay_keys_and_pins() {
     use lcc_pipeline::{MaskView, Overlay};

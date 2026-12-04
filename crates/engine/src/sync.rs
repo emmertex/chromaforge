@@ -181,6 +181,13 @@ pub struct SyncReport {
     pub read: usize,
     /// (path or photo, why) for what couldn't be done.
     pub failed: Vec<(String, String)>,
+    /// What the run could not carry over whole, typed as an import's are ([`crate::import::ImportWarning`], `path` the file
+    /// and `photo` its photo): for a new file the import's own warnings (its saved develop settings that could not be read
+    /// [`crate::import::ImportWarningCode::SettingsUnreadable`], foreign settings with no equivalent here, a Copy as DNG
+    /// that was not made), and for a sidecar read onto a photo its saved develop settings that could not be read (the rest
+    /// of it was applied).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<crate::import::ImportWarning>,
 }
 
 fn invalid(msg: impl Into<String>) -> EngineError {
@@ -687,6 +694,8 @@ fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarNaming, listing:
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
     let Ok(sc) = crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(p)) else { return false };
+    // (no word about an unreadable settings block here: this only asks whether the file changed, on every check of the
+    // folder; the read that applies it, `read_sidecar`, says it)
     let sc = sc.with_file_orientation(path).resolve_label(labels);
     let mut q = p.clone();
     crate::sidecar::merge_into(&mut q, &sc, "");
@@ -942,6 +951,7 @@ impl SyncCommit {
                 Ok(r) => {
                     report.imported += r.imported.len();
                     report.failed.extend(r.failed);
+                    report.warnings.extend(r.warnings);
                 }
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
@@ -973,10 +983,15 @@ impl SyncCommit {
                 let mut ops = Vec::new();
                 let mut fields = Vec::new();
                 for (id, path, sc) in read {
-                    if let Ok(sc) = &sc
-                        && !sc.plugin_fields.is_empty()
-                    {
-                        fields.push((id, sc.plugin_fields.clone()));
+                    if let Ok(sc) = &sc {
+                        if !sc.plugin_fields.is_empty() {
+                            fields.push((id, sc.plugin_fields.clone()));
+                        }
+                        if let Some(mut w) = sc.settings_warning(|| format!("sync {path}")) {
+                            w.path = path.clone();
+                            w.photo = Some(id.0);
+                            report.warnings.push(w);
+                        }
                     }
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
                         Ok(op) => ops.push(op),

@@ -198,7 +198,8 @@ impl Session {
                 let _ = tx.send(RetouchDone { key, look, result: Ok(masks) });
                 return Ok(());
             }
-            let task = self.activity.start("retouch", "Finding teeth", crate::activity::Cancel::No);
+            let task =
+                self.activity.start("retouch", "Finding teeth", crate::activity::Cancel::Drop("writes nothing: the UI thread applies what it finds"));
             let spawned = std::thread::Builder::new().name("retouch-parts".into()).spawn(move || {
                 let _task = task;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

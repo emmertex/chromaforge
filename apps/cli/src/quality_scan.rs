@@ -10,7 +10,7 @@
 
 use serde_json::{Map, Value, json};
 
-const USAGE: &str = "quality-scan [--demo] [--library DIR] [--import PATH]… [--connect [ADDR]] [--scope selection|view|folder|catalog] [--accepted N] [--rejected N] [--apply-flags|--auto-flag] [--auto-rate] [--overwrite-metadata] [--star-breaks a,b,c,d,e] [--rescan] [--weights a,b,c,d] [--ids 1,2,3] [FOLDER]";
+const USAGE: &str = "quality-scan [--demo] [--library DIR] [--import PATH]… [--connect [ADDR]] [--scope selection|view|folder|catalog] [--accepted N] [--rejected N] [--apply-flags|--auto-flag] [--auto-rate] [--overwrite-metadata] [--star-breaks a,b,c,d,e] [--rescan] [--weights a,b,c,d] [--face-aware|--no-face-aware] [--ids 1,2,3] [FOLDER]";
 
 /// The `run` arguments that scan quality with these options.
 pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
@@ -74,6 +74,13 @@ pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
             }
             "--rescan" => {
                 params.insert("rescan".into(), json!(true));
+            }
+            // face-aware sharpness is on by default; --no-face-aware measures the whole frame
+            "--face-aware" => {
+                params.insert("faceAware".into(), json!(true));
+            }
+            "--no-face-aware" => {
+                params.insert("faceAware".into(), json!(false));
             }
             "--weights" => {
                 let v = value!();
@@ -177,6 +184,18 @@ mod tests {
         for bad in bads {
             assert!(to_run_args(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn face_aware_sharpness_is_the_commands_param() {
+        // on by default: a bare scan carries no faceAware (the engine's default is on)
+        let p = params(&to_run_args(&s(&["--library", "/l"])).unwrap());
+        assert!(p.get("faceAware").is_none(), "the default is the engine's (on)");
+        // the explicit switches
+        let p = params(&to_run_args(&s(&["--no-face-aware"])).unwrap());
+        assert_eq!(p["faceAware"], false);
+        let p = params(&to_run_args(&s(&["--face-aware"])).unwrap());
+        assert_eq!(p["faceAware"], true);
     }
 
     #[test]

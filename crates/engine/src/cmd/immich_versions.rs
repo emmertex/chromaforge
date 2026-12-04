@@ -182,7 +182,13 @@ fn upload_version(s: &mut Session, p: &Value) -> Result<Value> {
         anchor,
         replace,
     };
-    let task = s.activity.start("immich", &format!("Uploading {} to Immich", ph.file_name), crate::activity::Cancel::No);
+    let task = s.activity.start(
+        "immich",
+        &format!("Uploading {} to Immich", ph.file_name),
+        // upload, stack, albums, trash the old version, then link it here: cut off, Immich and the
+        // catalog disagree
+        crate::activity::Cancel::MustFinish("an upload and the stacking, albums and catalog link that follow it"),
+    );
     let tx = s.remote.sender();
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(true);
     let run = move || {

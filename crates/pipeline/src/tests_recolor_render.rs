@@ -122,3 +122,23 @@ fn a_preview_and_an_export_agree() {
         }
     }
 }
+
+/// The crop tool's view (the whole photo, `apply_crop` off) of a photo cropped to its blue half, with Recolor on a mask
+/// over its red half: the area's main colour is measured on the uncropped photo, so the red recolors. It was measured
+/// from the cropped render's colours (blue) under the uncropped frame's alphas, so the red half was left alone.
+#[test]
+fn recolor_in_the_uncropped_view_of_a_cropped_photo_recolors_its_area() {
+    let src = Rgb32f::from_fn(W, H, |x, _| if x < W / 2 { [0.5, 0.06, 0.05] } else { [0.05, 0.06, 0.5] });
+    let mut a = lcc_develop::LocalAdjustments::default();
+    (a.recolor, a.recolor_r, a.recolor_g, a.recolor_b) = (100.0, 0.2, 0.7, 0.2);
+    let mut on = masked(a, left());
+    on.crop.geometry.rect = lcc_geom::Rect::new(0.5, 0.0, 1.0, 1.0);
+    let mut off = on.clone();
+    off.masks[0].adjust.recolor = 0.0;
+    let req = RenderRequest { apply_crop: false, ..RenderRequest::fit(W, H) };
+    let (a, b) = (render(&src, &SourceInfo::default(), &on, &req).image, render(&src, &SourceInfo::default(), &off, &req).image);
+    let moved = max_diff(&a, &b, 5..55);
+    assert!(moved > 60, "the red half takes the new colour in the uncropped view: moved by up to {moved}");
+    // the unmasked half is untouched
+    assert!(max_diff(&a, &b, 100..155) <= 2);
+}
