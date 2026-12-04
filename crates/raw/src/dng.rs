@@ -852,4 +852,64 @@ mod tests {
         assert!(matches!(alloc_samples::<u16>(usize::MAX), Err(RawError::Limit(_))));
         assert_eq!(alloc_samples::<u16>(3).unwrap(), vec![0, 0, 0]);
     }
+
+    /// A 16-bit RGGB CFA DNG of `w` x `h` whose strip holds `stored`, with `extra` tags on the raw IFD.
+    fn cfa_dng(w: u32, h: u32, stored: &[u16], extra: &[(u16, lcc_tiff::Value)]) -> Vec<u8> {
+        use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
+        let mut raw = IfdBuilder::new();
+        for (tag, value) in extra {
+            raw.set(*tag, value.clone());
+        }
+        for (tag, value) in [
+            (t::IMAGE_WIDTH, Value::Long(vec![w])),
+            (t::IMAGE_LENGTH, Value::Long(vec![h])),
+            (t::BITS_PER_SAMPLE, Value::Short(vec![16])),
+            (t::SAMPLES_PER_PIXEL, Value::Short(vec![1])),
+            (t::PHOTOMETRIC, Value::Short(vec![photometric::CFA])),
+            (t::COMPRESSION, Value::Short(vec![1])),
+            (t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2])),
+            (t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2])),
+        ] {
+            raw.set(tag, value);
+        }
+        raw.set_image(ImageData::Strips { rows_per_strip: h, strips: vec![stored.iter().flat_map(|s| s.to_le_bytes()).collect()] });
+        TiffWriter::new(ByteOrder::Little, false).write(&[raw]).unwrap()
+    }
+
+    /// The interleave tags reach the decoder, each on its own axis: a DNG written with `RowInterleaveFactor` and
+    /// `ColumnInterleaveFactor` decodes to the picture it stores, with the CFA pattern as stated. With different factors
+    /// per axis, a decoder that read the row tag for the columns (or ignored either) shows a different raster.
+    #[test]
+    fn a_dng_with_interleave_tags_decodes_to_the_image_it_stores() {
+        use lcc_tiff::Value;
+        let (w, h) = (8usize, 6usize);
+        let image: Vec<u16> = (0..h).flat_map(|r| (0..w).map(move |c| (r * 100 + c) as u16)).collect();
+        // stored row order for 3 row fields over 6 rows: [0,3,1,4,2,5]; 2 column fields over 8: [0,2,4,6,1,3,5,7]
+        let rows3 = [0, 3, 1, 4, 2, 5];
+        let cols2 = [0, 2, 4, 6, 1, 3, 5, 7];
+        let ident_r: Vec<usize> = (0..h).collect();
+        let ident_c: Vec<usize> = (0..w).collect();
+        let decode_samples = |stored: &[u16], row: Option<u16>, col: Option<u16>| {
+            let mut tags = Vec::new();
+            tags.extend(row.map(|f| (t::ROW_INTERLEAVE_FACTOR, Value::Short(vec![f]))));
+            tags.extend(col.map(|f| (t::COLUMN_INTERLEAVE_FACTOR, Value::Short(vec![f]))));
+            let img = decode_as(&cfa_dng(w as u32, h as u32, stored, &tags), Mode::Full, RawFormat::Dng).unwrap();
+            assert_eq!(img.cfa.as_ref().map(|c| c.name()).as_deref(), Some("RGGB"), "the CFA is read as stated");
+            samples(&img.data)
+        };
+        // both axes, factors 3 and 2
+        assert_eq!(decode_samples(&store(&image, w, &rows3, &cols2), Some(3), Some(2)), image, "rows 3 × columns 2");
+        // either axis alone
+        assert_eq!(decode_samples(&store(&image, w, &rows3, &ident_c), Some(3), None), image, "rows only");
+        assert_eq!(decode_samples(&store(&image, w, &ident_r, &cols2), None, Some(2)), image, "columns only");
+        // the same stored raster with the factors the other way round is another picture: the tags are not interchangeable
+        let swapped = decode_samples(&store(&image, w, &rows3, &cols2), Some(2), Some(3));
+        assert_ne!(swapped, image);
+        // a raster stored without the tags is returned as stored (no interleave is assumed)
+        let stored = store(&image, w, &rows3, &cols2);
+        assert_eq!(decode_samples(&stored, None, None), stored);
+        // a factor the bound refuses fails the decode with its own error, not a scrambled image
+        let hostile = cfa_dng(w as u32, h as u32, &stored, &[(t::ROW_INTERLEAVE_FACTOR, Value::Short(vec![17]))]);
+        assert!(matches!(decode_as(&hostile, Mode::Full, RawFormat::Dng), Err(RawError::Unsupported(_))));
+    }
 }
