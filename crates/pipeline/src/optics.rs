@@ -603,7 +603,7 @@ fn znorm(v: &mut [f32]) -> bool {
     let n = v.len() as f32;
     let m = v.iter().sum::<f32>() / n;
     let sd = (v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / n).sqrt();
-    if !(sd >= 1e-5) {
+    if sd.is_nan() || sd < 1e-5 {
         return false;
     }
     v.iter_mut().for_each(|x| *x = (*x - m) / sd);
