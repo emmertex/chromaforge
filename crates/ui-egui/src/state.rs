@@ -2064,6 +2064,9 @@ pub struct UiState {
     /// The toast with a button, if one is showing ([`ToastAction`]).
     #[serde(skip)]
     pub toast_action: Option<ToastAction>,
+    /// How tall the toast with a button was drawn last frame (it sizes itself), so the stack can make room for it.
+    #[serde(skip)]
+    pub toast_action_h: f32,
     /// The result of the last Find Missing Photos (it searches in the background).
     #[serde(skip)]
     pub last_find_missing: Option<serde_json::Value>,
@@ -2463,6 +2466,9 @@ pub enum Dialog {
         rescan: bool,
         /// The factors measured, as `photo.qualityScan`'s `weights`: blur, noise, exposure, compression.
         weights: [f32; 4],
+        /// Measure sharpness inside detected faces so background bokeh doesn't lower the score
+        /// (`photo.qualityScan`'s `faceAware`, on by default; photos without faces use the whole frame).
+        face_aware: bool,
         /// Write the star ratings the scores ask for (photos the user never rated themselves).
         auto_rate: bool,
         /// “Overwrite existing”: write the ratings and flags even onto photos the user set.
@@ -3117,6 +3123,7 @@ impl Default for UiState {
             toasts: Vec::new(),
             toasts_dismissed: std::collections::HashSet::new(),
             toast_action: None,
+            toast_action_h: 0.0,
             last_dng_validation: None,
             last_find_missing: None,
             last_find_missing_result: None,

@@ -293,7 +293,7 @@ fn capture_frame_writes_a_jpeg_imports_and_stacks_it() {
     let id = PhotoId(r["id"].as_u64().unwrap());
     assert!(s.catalog.photo(id).is_some());
     let st = s.catalog.stack_of(id).expect("stacked");
-    assert!(st.photos.contains(&PhotoId(900)) && st.top() == PhotoId(900));
+    assert!(st.photos.contains(&PhotoId(900)) && st.top() == Some(PhotoId(900)));
     assert_eq!(s.undo.last().map(|e| e.label.as_str()), Some("Capture Frame"));
     assert!(s.activity.list().is_empty(), "the task row is gone when done");
     // a second capture at the same time never overwrites

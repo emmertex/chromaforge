@@ -473,7 +473,7 @@ fn start_checks(app: &mut LccApp, paths: Vec<String>) {
         let started = crate::tasks::spawn(
             app,
             CHECK_LABEL,
-            Some(("library", lcc_engine::activity::Cancel::Drop("reads the catalog's folder; writes nothing"))),
+            crate::tasks::Row::Show("library", lcc_engine::activity::Cancel::Drop("reads the catalog's folder; writes nothing")),
             move || check(&p),
             {
                 let path = path.clone();
@@ -848,7 +848,7 @@ pub fn start_upgrade(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<Strin
     let started = crate::tasks::spawn(
         app,
         UPGRADE_LABEL,
-        None,
+        crate::tasks::Row::Show("library", lcc_engine::activity::Cancel::MustFinish("upgrades the catalog's format on disk")),
         move || lcc_engine::library::migrate_library(&dir).map_err(|e| e.to_string()),
         move |app, _ctx, res: Result<bool, String>| {
             if let Some(p) = app.library_problem.as_mut() {
@@ -896,7 +896,7 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
         app,
         OPEN_LABEL,
         // an activity row (TaskGuard) for the open's work off the interface's thread
-        Some(("library", lcc_engine::activity::Cancel::MustFinish("may upgrade the catalog's format on disk first"))),
+        crate::tasks::Row::Show("library", lcc_engine::activity::Cancel::MustFinish("may upgrade the catalog's format on disk first")),
         // the catalog is read here too, off the interface's thread: on a large library that read
         // was a frame of seconds once the worker was done (#979)
         move || {

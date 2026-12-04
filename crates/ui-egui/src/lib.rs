@@ -140,6 +140,7 @@ pub mod soft_keyboard;
 pub mod softpaint;
 pub mod space_hand;
 pub mod speed_edit;
+pub mod stack;
 pub mod state;
 pub mod surface;
 pub mod surface_icons;
@@ -2858,7 +2859,7 @@ impl LccApp {
                     import::auto_import_take(app, &r);
                 };
                 // listed every few seconds: quiet, no row in the activity stack
-                if let Err(e) = tasks::spawn(self, LABEL, None, work, done) {
+                if let Err(e) = tasks::spawn(self, LABEL, tasks::Row::None("listed every few seconds; a row would only flicker"), work, done) {
                     log::warn!("{e}");
                 }
             }

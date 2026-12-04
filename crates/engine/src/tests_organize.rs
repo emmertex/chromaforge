@@ -340,7 +340,7 @@ fn stacks_group_collapse_and_replay() {
     assert_eq!(r["stacks"], 1);
     let st = s.catalog.stack_of(jpg[0]).unwrap();
     assert_eq!(st.photos.len(), loose.len());
-    assert_eq!(st.top(), raw1, "the first raw in time is on top");
+    assert_eq!(st.top(), Some(raw1), "the first raw in time is on top");
     let rest: Vec<_> = st.photos.iter().copied().filter(|id| *id != raw1).collect();
     assert_eq!(rest, loose.iter().copied().filter(|id| *id != raw1).collect::<Vec<_>>(), "the others keep their order");
     assert!(s.execute("stack.auto", &json!({"gap": 1e9, "top": "tif"})).is_err(), "an unknown choice is an error");
@@ -349,7 +349,7 @@ fn stacks_group_collapse_and_replay() {
     let r = s.execute("stack.auto", &json!({"gap": 1e9, "top": "jpeg"})).unwrap();
     assert_eq!(r["stacks"], 1);
     let st = s.catalog.stack_of(raw1).unwrap();
-    assert_eq!(st.top(), jpg[0], "the first JPEG in time is on top");
+    assert_eq!(st.top(), Some(jpg[0]), "the first JPEG in time is on top");
     let p = s.execute("stack.auto", &json!({"gap": 1e9, "top": "first", "preview": true})).unwrap();
     assert_eq!((p["stacks"].as_u64(), p["photos"].as_u64()), (Some(0), Some(0)), "a preview changes nothing");
     // the kinds were set outside the journal: back to what a replay of it produces

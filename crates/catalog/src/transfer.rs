@@ -9,18 +9,18 @@
 //! what is new, what differs and how). [`ImportPlan::ops`] turns the plan and a
 //! [`ConflictRule`] into one undoable op the caller applies and logs like any other.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
 
 use crate::db::{CatalogDb, DB_FILE};
-use crate::journal::{LOG, SNAPSHOT, decode_record};
+use crate::journal::{LOG, SNAPSHOT};
 use crate::library;
 use crate::query::folder_within;
 use crate::store::{MemStore, Store};
-use crate::{Album, AlbumId, Catalog, CatalogError, Journal, Op, Photo, PhotoId, Result, Source, Stack};
+use crate::{Album, AlbumId, Catalog, CatalogError, Creation, Filter, Journal, Op, Photo, PhotoId, Result, RuleSet, Source, Stack};
 
 fn ioe(e: std::io::Error) -> CatalogError {
     CatalogError::Io(e.to_string())
@@ -215,29 +215,91 @@ pub fn export_catalog(cat: &Catalog, opts: &ExportOptions, parent: &Path, name: 
 /// Read the catalog at `path` (entry point or folder) without changing anything there: the v4
 /// store read-only, the log replayed in memory; a v3 library read from copies of its files.
 pub fn load_readonly(path: &Path) -> Result<Catalog> {
+    load_readonly_with_report(path).map(|(cat, _)| cat)
+}
+
+/// What reading the other catalog left out or could not apply: what its photos and collections can't say about it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadReport {
+    /// For a legacy-format library (converted as it is read): what that left out or put right
+    /// ([`crate::legacy::LegacyReport`]). `None` for any other catalog.
+    pub legacy: Option<crate::legacy::LegacyReport>,
+    /// Records of a native store that could not be read, so the photos, collections and stacks they held are not in
+    /// the catalog the plan compares (things, one per record; the store is not changed).
+    pub unreadable_records: usize,
+    /// Records of the store's log, after the store, whose op did not apply (events, one per record).
+    pub log_records_failed: usize,
+}
+
+impl ReadReport {
+    /// Whether reading left anything out.
+    pub fn any_loss(&self) -> bool {
+        self.unreadable_records > 0 || self.log_records_failed > 0 || self.legacy.as_ref().is_some_and(crate::legacy::LegacyReport::any_loss)
+    }
+}
+
+/// [`load_readonly`], and what reading it left out ([`ReadReport`]). Give the report to the plan
+/// ([`ImportPlan::with_read_report`]) so whoever shows the plan can say what did not come across.
+pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
     let dir = library::resolve(path)?;
     // a library in the catalog format of this app's earlier name (crate::legacy), converted as it is read
     if crate::legacy::is_legacy(&dir) {
         let (cat, report) = crate::legacy::load(&dir)?;
-        log::info!("older library {}: {report:?}", dir.display());
-        return Ok(cat);
+        if report.any_loss() {
+            log::warn!("older library {}: {report:?}", dir.display());
+        } else {
+            log::info!("older library {}: {report:?}", dir.display());
+        }
+        return Ok((cat, ReadReport { legacy: Some(report), ..Default::default() }));
     }
     let db_path = dir.join(DB_FILE);
     if db_path.exists() {
         let mut db = CatalogDb::open(&db_path)?;
-        let (mut cat, seq, _) = db.load()?;
+        let (mut cat, seq, unreadable) = db.load()?;
         drop(db);
+        // (the copy read here is only imported from, nothing is written back to the store, and what a damaged store holds
+        // inconsistently (a photo in two stacks, a folder loop) would fail the import's batch: it is put right in memory,
+        // without trimming any photo's History. A record that wasn't read can't be imported, so a stack or folder that named
+        // one is only as complete as what can be brought across.)
+        for r in cat.repair_structure() {
+            log::warn!("{}: {r}", dir.display());
+        }
+        let mut report = ReadReport { unreadable_records: unreadable, ..Default::default() };
+        // the log as `Journal::open` follows it: records after the store's, in order, up to the first that is damaged or
+        // doesn't follow (what comes after it is left out, and counted; a torn end is not)
         let log = std::fs::read(dir.join(LOG)).unwrap_or_default();
-        for line in log.split(|b| *b == b'\n') {
-            let Ok(line) = std::str::from_utf8(line) else { continue };
-            if let Some((s, op)) = decode_record(line.trim_end_matches('\r'))
-                && s > seq
-            {
-                let _ = cat.apply(op);
+        let mut next = seq.saturating_add(1);
+        let mut lines = log.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace));
+        for line in lines.by_ref() {
+            let Some((s, op)) = crate::journal::decode_line_or_resync(line, next.saturating_sub(1)) else {
+                // a bad line with no record after it is the torn end of an append the app never finished (the open drops it as
+                // torn, not as damage): nothing committed was left out. One with a record after it is damage.
+                if lines.clone().any(crate::journal::line_is_a_record) {
+                    report.log_records_failed += 1;
+                } else {
+                    let _ = lines.by_ref().count();
+                }
+                break;
+            };
+            if s < next {
+                continue;
+            }
+            if s != next {
+                report.log_records_failed += 1;
+                break;
+            }
+            next = next.saturating_add(1);
+            if cat.apply(op).is_err() {
+                report.log_records_failed += 1;
             }
         }
+        report.log_records_failed += lines.count();
+        if report.any_loss() {
+            log::warn!("{}: {report:?}", dir.display());
+        }
         cat.revision = 0;
-        return Ok(cat);
+        return Ok((cat, report));
     }
     let m = MemStore::new();
     for f in [SNAPSHOT, LOG] {
@@ -245,8 +307,8 @@ pub fn load_readonly(path: &Path) -> Result<Catalog> {
             m.set(f, b);
         }
     }
-    let (_, cat, _) = Journal::open_json(Box::new(m) as Box<dyn Store>, false)?;
-    Ok(cat)
+    let (_, cat, loaded) = Journal::open_json(Box::new(m) as Box<dyn Store>, false)?;
+    Ok((cat, ReadReport { log_records_failed: loaded.failed, ..Default::default() }))
 }
 
 /// What to do with a photo both catalogs have, when they differ.
@@ -290,6 +352,43 @@ pub struct ImportPlan {
     /// that it would add photos to.
     pub new_albums: Vec<String>,
     pub extended_albums: Vec<String>,
+    /// What the new collections held that names nothing in the other catalog (so nothing here either) and is left out.
+    pub dropped: ImportDropped,
+    /// What reading the other catalog left out ([`load_readonly_with_report`]; set by [`ImportPlan::with_read_report`]).
+    pub read: ReadReport,
+}
+
+/// What the import leaves out of the new collections and photos it brings, because it names a photo or a collection
+/// that is in no catalog (damage in the other catalog already): never kept as the other catalog's number, which would
+/// name a stranger here. Each count is of references, not of collections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDropped {
+    /// Entries of a collection's list of photos (and covers) that name no photo, in new collections and in the ones both
+    /// catalogs have.
+    pub album_photos: usize,
+    /// Photos of the other catalog's regular collection whose place here is a smart collection or a folder, which hold
+    /// no photos of their own: they come in with the rest of the import, not into that collection.
+    pub membership: usize,
+    /// Custom Order entries that name no photo of the collection.
+    pub order_photos: usize,
+    /// Photos named by a smart collection's list of photos.
+    pub filter_photos: usize,
+    /// Collections named by a smart collection (its Album rules or its collection filter).
+    pub album_refs: usize,
+    /// Photos placed in a saved layout.
+    pub layout_photos: usize,
+    /// Saved layouts that could not be read, so the collection comes without one.
+    pub layouts: usize,
+    /// Frames of a merged photo whose own photo is in no catalog.
+    pub merge_frames: usize,
+}
+
+impl ImportDropped {
+    /// Whether anything was left out.
+    pub fn any(&self) -> bool {
+        *self != ImportDropped::default()
+    }
 }
 
 /// How photos are matched: the file, and the virtual copy's name (a photo that isn't one may carry a Copy Name too).
@@ -344,22 +443,178 @@ pub fn plan_import(cat: &Catalog, other: &Catalog) -> ImportPlan {
         }
     }
     let here_albums: HashMap<Vec<String>, &Album> = cat.albums().map(|a| (album_path(cat, a), a)).collect();
+    // what a new collection or photo would leave out is counted by the code that brings it, with the ids the other
+    // catalog has standing for the ones they will become (an id that exists there is one that will be mapped)
+    let (photo_of, album_of) = (|p: PhotoId| other.photo(p).map(|_| p), |a: AlbumId| other.album(a).map(|_| a));
+    // (the kind it will have here: the collection of that name and place when this library has one, as `ops` decides)
+    let is_smart = |a: AlbumId| match other.album(a) {
+        Some(theirs) => here_albums.get(&album_path(other, theirs)).map_or_else(|| theirs.is_smart(), |h| h.is_smart()),
+        None => false,
+    };
+    let lookup = Lookup { photo: &photo_of, album: &album_of, is_smart: &is_smart };
     for a in other.albums().filter(|a| !a.folder) {
         let path = album_path(other, a);
         let name = path.join(" / ");
         match here_albums.get(&path) {
-            None => plan.new_albums.push(name),
-            Some(h) if !h.is_smart() && !a.is_smart() && !a.photos.is_empty() => plan.extended_albums.push(name),
+            None => {
+                plan.new_albums.push(name);
+                remap_album(a.clone(), &lookup, &mut plan.dropped);
+            }
+            Some(h) if !h.folder && !h.is_smart() && !a.is_smart() => {
+                plan.dropped.album_photos += a.photos.iter().filter(|p| photo_of(**p).is_none()).count();
+                if !a.photos.is_empty() {
+                    plan.extended_albums.push(name);
+                }
+            }
+            // a regular collection whose place here holds no photos of its own (a smart collection, a folder)
+            Some(_) if !a.is_smart() => plan.dropped.membership += a.photos.iter().filter(|p| photo_of(**p).is_some()).count(),
             Some(_) => {}
+        }
+    }
+    for p in plan.new_photos.iter().filter_map(|id| other.photo(*id)) {
+        if let Some(m) = &p.merge_sources {
+            plan.dropped.merge_frames += m.frames.iter().filter(|f| f.photo.is_some_and(|ph| photo_of(ph).is_none())).count();
         }
     }
     plan
 }
 
+/// Where an id of the other catalog goes in this library: `None` for one that names nothing there (nothing to carry over).
+struct Lookup<'a> {
+    photo: &'a dyn Fn(PhotoId) -> Option<PhotoId>,
+    album: &'a dyn Fn(AlbumId) -> Option<AlbumId>,
+    /// Whether the other catalog's collection is a smart one (a filter's collection field can't test one).
+    is_smart: &'a dyn Fn(AlbumId) -> bool,
+}
+
+/// `a`, a collection of the other catalog, as a new collection here: everything that names a photo or a collection
+/// names this library's, and what can't be named is left out and counted in `dropped`. Its `id` and `parent` are the
+/// caller's to set.
+///
+/// - its photos and cover, as the photos they are here; its Custom Order, of the members only, each once;
+/// - a smart collection's list of photos and its Album rules and collection filter (a list left empty by this shows
+///   nothing, as it did, rather than everything; an Album rule that names no collection gets a null value, which the
+///   rule editor shows as "choose a collection"; what such a rule then matches is the rule engine's to say);
+/// - the photos of a saved layout (an empty slot where the photo is in no catalog; a layout that can't be read goes).
+fn remap_album(mut a: Album, to: &Lookup<'_>, dropped: &mut ImportDropped) -> Album {
+    let listed = a.photos.len() + usize::from(a.cover.is_some());
+    a.photos = a.photos.iter().filter_map(|p| (to.photo)(*p)).collect();
+    a.cover = a.cover.and_then(|c| (to.photo)(c));
+    dropped.album_photos += listed.saturating_sub(a.photos.len() + usize::from(a.cover.is_some()));
+    a.quick = false;
+    let members: HashSet<PhotoId> = a.photos.iter().copied().collect();
+    let mut seen: HashSet<PhotoId> = HashSet::with_capacity(a.photo_order.len());
+    let before = a.photo_order.len();
+    a.photo_order = a.photo_order.iter().filter_map(|p| (to.photo)(*p)).filter(|p| members.contains(p) && seen.insert(*p)).collect();
+    dropped.order_photos += before.saturating_sub(a.photo_order.len());
+    if let Some(f) = a.smart.as_mut() {
+        remap_filter(f, to, dropped);
+    }
+    if let Some(c) = a.creation.take() {
+        a.creation = remap_creation(c, to, dropped);
+    }
+    a
+}
+
+fn remap_filter(f: &mut Filter, to: &Lookup<'_>, dropped: &mut ImportDropped) {
+    if !f.only.is_empty() {
+        let before = f.only.len();
+        f.only = f.only.iter().filter_map(|p| (to.photo)(*p)).collect();
+        dropped.filter_photos += before - f.only.len();
+        // (an empty list means "no constraint": a list whose photos are all gone must say "nothing" instead)
+        f.only_none |= f.only.is_empty();
+    }
+    if let Some(a) = f.album {
+        match (to.album)(a).filter(|_| !(to.is_smart)(a)) {
+            Some(n) => f.album = Some(n),
+            None => {
+                f.album = None;
+                f.only_none = true;
+                dropped.album_refs += 1;
+            }
+        }
+    }
+    if let Some(rs) = f.rule_set.as_mut() {
+        remap_rules(rs, to, dropped);
+    }
+}
+
+fn remap_rules(rs: &mut RuleSet, to: &Lookup<'_>, dropped: &mut ImportDropped) {
+    for rule in &mut rs.rules {
+        match rule {
+            crate::Rule::Group { group } => remap_rules(group, to, dropped),
+            crate::Rule::Field { field, value, .. } if field == "album" => {
+                // (a value that isn't a whole number names no collection to begin with: it stays as it is)
+                if let Some(id) = crate::rules::album_rule_id(value) {
+                    *value = match (to.album)(id) {
+                        Some(n) => serde_json::json!(n.0),
+                        None => {
+                            dropped.album_refs += 1;
+                            serde_json::Value::Null
+                        }
+                    };
+                }
+            }
+            crate::Rule::Field { .. } => {}
+        }
+    }
+}
+
+/// A saved layout with this library's photos in its cells. The document is the layout crate's JSON, opaque to the
+/// catalog but for `pages[].cells[]` with `"type":"photo"` and the photo's id as text in `photo`; a document that is
+/// not that JSON can't be mapped and is left out. A document with nothing to map is kept as it is, byte for byte.
+fn remap_creation(c: Creation, to: &Lookup<'_>, dropped: &mut ImportDropped) -> Option<Creation> {
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&c.document) else {
+        dropped.layouts += 1;
+        return None;
+    };
+    let mut changed = false;
+    if let Some(pages) = doc.get_mut("pages").and_then(serde_json::Value::as_array_mut) {
+        for cell in pages.iter_mut().filter_map(|p| p.get_mut("cells")).filter_map(serde_json::Value::as_array_mut).flatten() {
+            let Some(cell) = cell.as_object_mut().filter(|c| c.get("type").and_then(serde_json::Value::as_str) == Some("photo")) else { continue };
+            let Some(id) = cell.get("photo").and_then(serde_json::Value::as_str).and_then(|s| s.parse::<u64>().ok()) else { continue };
+            match (to.photo)(PhotoId(id)) {
+                Some(n) if n.0 == id => {}
+                Some(n) => {
+                    cell.insert("photo".into(), serde_json::Value::String(n.0.to_string()));
+                    changed = true;
+                }
+                None => {
+                    cell.remove("photo");
+                    dropped.layout_photos += 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return Some(c);
+    }
+    match serde_json::to_string_pretty(&doc) {
+        Ok(document) => Some(Creation { document, ..c }),
+        Err(_) => {
+            dropped.layouts += 1;
+            None
+        }
+    }
+}
+
 impl ImportPlan {
+    /// The plan carrying what reading the other catalog left out ([`load_readonly_with_report`]).
+    pub fn with_read_report(mut self, report: ReadReport) -> ImportPlan {
+        self.read = report;
+        self
+    }
+
     /// The op that carries out the import into `cat` (ids allocated from it), as one undo step.
     pub fn ops(&self, cat: &mut Catalog, other: &Catalog, rule: ConflictRule) -> Op {
+        self.ops_counted(cat, other, rule).0
+    }
+
+    /// [`ImportPlan::ops`], and what it left out (what [`ImportPlan::dropped`] said it would).
+    pub(crate) fn ops_counted(&self, cat: &mut Catalog, other: &Catalog, rule: ConflictRule) -> (Op, ImportDropped) {
         let mut ops = Vec::new();
+        let mut dropped = ImportDropped::default();
         // ids of the other catalog → this library's
         let mut map: HashMap<PhotoId, PhotoId> = self.changed.iter().map(|c| (c.source, c.target)).collect();
         let here: HashMap<(String, Option<String>), PhotoId> = cat.photos().filter_map(|p| match_key(p).map(|k| (k, p.id))).collect();
@@ -396,6 +651,12 @@ impl ImportPlan {
             let mut q = (**p).clone();
             q.id = id;
             q.copy_of = p.copy_of.and_then(|m| map.get(&m).copied());
+            // the frames of a merge: this library's photos for them, none for a frame that is in no catalog
+            if let Some(m) = q.merge_sources.as_mut() {
+                for f in &mut m.frames {
+                    f.photo = f.photo.and_then(|ph| map.get(&ph).copied());
+                }
+            }
             ops.push(Op::AddPhoto { photo: Box::new(q) });
             for r in other.remote_of(p.id) {
                 if cat.photo_of_remote(&r.service, &r.account_id, &r.remote_id).is_none() {
@@ -424,34 +685,66 @@ impl ImportPlan {
                 ops.push(Op::SetMeta { id: c.target, meta: Box::new(p.meta.clone()) });
             }
         }
-        // albums: new ones (with their folders), and photos added to the ones both have
+        // albums: new ones (with their folders), and photos added to the ones both have. First every collection is
+        // given its place (this library's id for it, found or new), so that what one names another by (a smart
+        // collection's rules, a filter) can be written under the ids here whatever order they come in.
+        enum Place {
+            /// The collection both catalogs have.
+            Found(AlbumId),
+            /// A new one: its id and its folder.
+            New(AlbumId, Option<AlbumId>),
+        }
         let mut here_albums: HashMap<Vec<String>, AlbumId> = cat.albums().map(|a| (album_path(cat, a), a.id)).collect();
         let mut others: Vec<&Album> = other.albums().collect();
-        others.sort_by_key(|a| album_path(other, a).len());
+        others.sort_by_cached_key(|a| album_path(other, a).len());
+        let mut placed: Vec<(&Album, Place)> = Vec::with_capacity(others.len());
+        let mut album_map: HashMap<AlbumId, AlbumId> = HashMap::with_capacity(others.len());
         for a in others {
             let path = album_path(other, a);
-            let photos: Vec<PhotoId> = a.photos.iter().filter_map(|p| map.get(p).copied()).collect();
             match here_albums.get(&path).and_then(|id| cat.album(*id)) {
                 Some(h) => {
-                    if !h.folder && !h.is_smart() && !a.is_smart() {
-                        let mut all = h.photos.clone();
-                        all.extend(photos.into_iter().filter(|p| !h.photos.contains(p)));
-                        if all.len() != h.photos.len() {
-                            ops.push(Op::SetAlbumPhotos { id: h.id, photos: all });
-                        }
-                    }
+                    album_map.insert(a.id, h.id);
+                    placed.push((a, Place::Found(h.id)));
                 }
                 None => {
                     let parent_path = path.get(..path.len().saturating_sub(1)).unwrap_or(&[]).to_vec();
                     let parent = if parent_path.is_empty() { None } else { here_albums.get(&parent_path).copied() };
                     let id = cat.alloc_album_id();
-                    let mut n = a.clone();
+                    here_albums.insert(path, id);
+                    album_map.insert(a.id, id);
+                    placed.push((a, Place::New(id, parent)));
+                }
+            }
+        }
+        let photo_of = |p: PhotoId| map.get(&p).copied();
+        let album_of = |a: AlbumId| album_map.get(&a).copied();
+        // (a collection filter may not name a smart collection, as this library will have it: the one found here by path
+        // when there is one, the other catalog's kind for one that is new)
+        let is_smart = |a: AlbumId| match album_map.get(&a).and_then(|n| cat.album(*n)) {
+            Some(here) => here.is_smart(),
+            None => other.album(a).is_some_and(Album::is_smart),
+        };
+        let lookup = Lookup { photo: &photo_of, album: &album_of, is_smart: &is_smart };
+        for (a, place) in placed {
+            match place {
+                Place::Found(h) => {
+                    let Some(h) = cat.album(h) else { continue };
+                    if !h.folder && !h.is_smart() && !a.is_smart() {
+                        let have: HashSet<PhotoId> = h.photos.iter().copied().collect();
+                        let mut all = h.photos.clone();
+                        all.extend(a.photos.iter().filter_map(|p| map.get(p).copied()).filter(|p| !have.contains(p)));
+                        dropped.album_photos += a.photos.iter().filter(|p| !map.contains_key(p)).count();
+                        if all.len() != h.photos.len() {
+                            ops.push(Op::SetAlbumPhotos { id: h.id, photos: all });
+                        }
+                    } else if !a.is_smart() {
+                        dropped.membership += a.photos.iter().filter(|p| map.contains_key(p)).count();
+                    }
+                }
+                Place::New(id, parent) => {
+                    let mut n = remap_album(a.clone(), &lookup, &mut dropped);
                     n.id = id;
                     n.parent = parent;
-                    n.photos = photos;
-                    n.cover = a.cover.and_then(|c| map.get(&c).copied());
-                    n.quick = false;
-                    here_albums.insert(path, id);
                     ops.push(Op::AddAlbum { album: n });
                 }
             }
@@ -472,14 +765,20 @@ impl ImportPlan {
             }
         }
         // stacks made only of new photos
+        let new_photos: HashSet<PhotoId> = self.new_photos.iter().copied().collect();
         for s in other.stacks() {
             let ids: Vec<PhotoId> = s.photos.iter().filter_map(|p| map.get(p).copied()).collect();
-            let all_new = s.photos.iter().all(|p| self.new_photos.contains(p));
+            let all_new = s.photos.iter().all(|p| new_photos.contains(p));
             if all_new && ids.len() >= 2 {
                 ops.push(Op::AddStack { stack: Stack { id: cat.alloc_stack_id(), photos: ids, collapsed: s.collapsed } });
             }
         }
-        Op::Batch { ops }
+        for p in self.new_photos.iter().filter_map(|id| other.photo(*id)) {
+            if let Some(m) = &p.merge_sources {
+                dropped.merge_frames += m.frames.iter().filter(|f| f.photo.is_some_and(|ph| !map.contains_key(&ph))).count();
+            }
+        }
+        (Op::Batch { ops }, dropped)
     }
 }
 
