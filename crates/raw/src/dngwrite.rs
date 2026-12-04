@@ -492,21 +492,21 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
         }
     };
     let flat = |table: &crate::profile::HsvTable| Value::Float(table.data.iter().flatten().copied().collect());
-    match &p.hue_sat_map {
-        [Some(a), b] => {
-            table_tags(&mut ifd, a, t::PROFILE_HUE_SAT_MAP_DIMS, t::PROFILE_HUE_SAT_MAP_ENCODING);
-            ifd.set(t::PROFILE_HUE_SAT_MAP_DATA_1, flat(a));
-            if let Some(b) =
-                b.as_ref().filter(|b| (b.hue_divisions, b.sat_divisions, b.val_divisions) == (a.hue_divisions, a.sat_divisions, a.val_divisions))
-            {
-                ifd.set(t::PROFILE_HUE_SAT_MAP_DATA_2, flat(b));
+    // `ProfileHueSatMapDims` and `...Encoding` are one tag each, shared by both data tags: the first table present sets them (a
+    // table of calibration 2 alone is stored as `Data2`, where the reader looks for it), and a second table with other dims or
+    // another encoding cannot be stored beside it, so it is left out (the file keeps the first alone)
+    let [first, second] = &p.hue_sat_map;
+    if let Some(base) = first.as_ref().or(second.as_ref()) {
+        table_tags(&mut ifd, base, t::PROFILE_HUE_SAT_MAP_DIMS, t::PROFILE_HUE_SAT_MAP_ENCODING);
+        let same_layout = |b: &crate::profile::HsvTable| {
+            (b.hue_divisions, b.sat_divisions, b.val_divisions, b.srgb_value)
+                == (base.hue_divisions, base.sat_divisions, base.val_divisions, base.srgb_value)
+        };
+        for (table, tag) in [(first, t::PROFILE_HUE_SAT_MAP_DATA_1), (second, t::PROFILE_HUE_SAT_MAP_DATA_2)] {
+            if let Some(table) = table.as_ref().filter(|t| same_layout(t)) {
+                ifd.set(tag, flat(table));
             }
         }
-        [None, Some(b)] => {
-            table_tags(&mut ifd, b, t::PROFILE_HUE_SAT_MAP_DIMS, t::PROFILE_HUE_SAT_MAP_ENCODING);
-            ifd.set(t::PROFILE_HUE_SAT_MAP_DATA_1, flat(b));
-        }
-        [None, None] => {}
     }
     if let Some(l) = &p.look_table {
         table_tags(&mut ifd, l, t::PROFILE_LOOK_TABLE_DIMS, t::PROFILE_LOOK_TABLE_ENCODING);
@@ -1342,6 +1342,39 @@ mod tests {
         both.color_matrix = [m(), m()];
         both.forward_matrix[0] = m();
         assert_eq!(illuminants(both), ([Some(17), Some(21)], [17, 21]));
+    }
+
+    fn hsv(hue: usize, shift: f32, srgb_value: bool) -> crate::profile::HsvTable {
+        crate::profile::HsvTable {
+            hue_divisions: hue,
+            sat_divisions: 2,
+            val_divisions: 2,
+            data: (0..hue * 2 * 2).map(|i| [shift + i as f32, 1.0, 1.0]).collect(),
+            srgb_value,
+        }
+    }
+
+    /// The hue/saturation tables of the two calibrations round trip in the slot they were in: a table of calibration 2 alone
+    /// stays in slot 2 (it used to come back as calibration 1's), both with one layout are kept, and the second of two that
+    /// differ in dims or in the value encoding (one tag for both) is left out rather than written under the first's layout.
+    #[test]
+    fn the_hue_sat_tables_keep_their_calibration_slots() {
+        let a = hsv(3, 0.0, false);
+        let b = hsv(3, 10.0, false);
+        let read = |maps: [Option<crate::profile::HsvTable>; 2]| {
+            let mut raw = tiny_raw();
+            raw.color.profile.hue_sat_map = maps;
+            let dng = write_dng(&raw, &DngWriteOptions::default()).expect("writes");
+            crate::decode(&dng).expect("decodes").color.profile.hue_sat_map
+        };
+        assert_eq!(read([Some(a.clone()), Some(b.clone())]), [Some(a.clone()), Some(b.clone())], "both, one layout");
+        assert_eq!(read([Some(a.clone()), None]), [Some(a.clone()), None], "calibration 1 alone");
+        assert_eq!(read([None, Some(b.clone())]), [None, Some(b.clone())], "calibration 2 alone stays in slot 2");
+        assert_eq!(read([None, None]), [None, None]);
+        assert_eq!(read([Some(a.clone()), Some(hsv(4, 10.0, false))]), [Some(a.clone()), None], "other dims: the second is left out");
+        assert_eq!(read([Some(a.clone()), Some(hsv(3, 10.0, true))]), [Some(a.clone()), None], "other encoding: the second is left out");
+        let srgb = hsv(3, 0.0, true);
+        assert_eq!(read([Some(srgb.clone()), Some(hsv(3, 10.0, true))]), [Some(srgb), Some(hsv(3, 10.0, true))], "both sRGB-encoded");
     }
 
     /// An 8×8 linear 12-bit raw.
