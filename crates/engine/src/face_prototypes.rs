@@ -322,11 +322,7 @@ mod tests {
         corrupt.reset("tiny@abc", 3, Some(path.clone()));
         assert!(corrupt.is_empty());
 
-        std::fs::write(
-            &path,
-            br#"{"version":1,"tag":"tiny@abc","dim":3,"people":[{"name":"Zero","centroid":[0.0,0.0,0.0],"faces":1}]}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, br#"{"version":1,"tag":"tiny@abc","dim":3,"people":[{"name":"Zero","centroid":[0.0,0.0,0.0],"faces":1}]}"#).unwrap();
         let mut zero = Prototypes::default();
         zero.reset("tiny@abc", 3, Some(path.clone()));
         assert!(zero.is_empty());
