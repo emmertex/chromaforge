@@ -358,3 +358,84 @@ fn a_raw_named_by_this_app_is_not_taken_for_its_preview() {
         assert_eq!(pixels(&done.bytes), pixels(&original), "{what}");
     }
 }
+
+/// `n` more entries in the raw's directory: private tags with a text value too long to sit in the entry, so each holds
+/// out-of-line bytes the update must leave where they are.
+fn with_filler(n: usize) -> impl FnOnce(&mut IfdBuilder) {
+    move |raw: &mut IfdBuilder| {
+        for i in 0..n {
+            raw.set(40_000 + i as u16, Value::Ascii(format!("filler value {i:05}")));
+        }
+    }
+}
+
+/// The directory of the raw (sub-directory 0) and its out-of-line values, as byte ranges.
+fn raw_directory_spans(file: &[u8], l: Layout) -> (Option<Span>, Vec<Span>) {
+    let tiff = Tiff::parse(file).expect("parses");
+    let raw = &tiff.ifds[0].sub_ifds[0];
+    (directory_slot(file, l, raw.offset), stored_values(file, l, raw.offset).into_iter().map(|(_, s)| s).collect())
+}
+
+/// How many entries the raw's directory of a camera fixture has before any filler.
+fn raw_entries_without_filler(order: ByteOrder, big: bool) -> usize {
+    Tiff::parse(&camera_dng(order, big, 0, false)).expect("parses").ifds[0].sub_ifds[0].entries.len()
+}
+
+/// The protected set covers a directory as large as the reader parses (8192 entries, `lcc_tiff::DEFAULT_MAX_ENTRIES`), not only
+/// the 1024 an IFD0 may have here: a sub-directory of 1023 to 8192 entries (the raw's, in a camera layout) is protected with
+/// every out-of-line value in it, the update leaves it byte for byte, and a directory past what the reader reads is
+/// refused (the SubIFD it names could not be read) rather than left unprotected.
+#[test]
+fn a_directory_the_reader_parses_is_protected_whole_whatever_its_size() {
+    for (order, big) in [(ByteOrder::Little, false), (ByteOrder::Big, true)] {
+        let l = Layout { order, big };
+        let base = raw_entries_without_filler(order, big);
+        let limit = lcc_tiff::DEFAULT_MAX_ENTRIES;
+        for total in [MAX_ENTRIES - 1, MAX_ENTRIES, MAX_ENTRIES + 1, 1100, limit - 1, limit] {
+            let what = format!("{order:?}, BigTIFF {big}, a directory of {total} entries");
+            let file = camera_dng_with(order, big, 0, false, with_filler(total - base));
+            let raw = Tiff::parse(&file).expect("parses").ifds[0].sub_ifds[0].clone();
+            assert_eq!(raw.entries.len(), total, "{what}: fixture: the reader reads them all");
+            let (slot, values) = raw_directory_spans(&file, l);
+            let slot = slot.unwrap_or_else(|| panic!("{what}: the directory has a slot"));
+            assert_eq!(slot.1 - slot.0, l.directory_len(total), "{what}: the slot is the whole directory");
+            assert!(values.len() >= total - base, "{what}: fixture: out-of-line values {}", values.len());
+            let tiff = Tiff::parse(&file).expect("parses");
+            let spans = protected(&file, &tiff, l);
+            let covered = |s: Span| spans.iter().any(|p| p.0 <= s.0 && s.1 <= p.1);
+            assert!(covered(slot), "{what}: the directory");
+            assert!(values.iter().all(|v| covered(*v)), "{what}: every out-of-line value");
+            let done = update(&file, &jpeg(32, 24), XMP).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(untouched(&spans, &file, &done.bytes), "{what}: what the file references is as it was");
+            assert_eq!(pixels(&done.bytes), pixels(&file), "{what}: the raw");
+        }
+        // one past what the reader reads: it takes the first 8192 entries and the rest are never listed, so the file is refused
+        // (by `check` too) rather than updated with the values of those entries unguarded
+        for total in [limit + 1, limit + 100] {
+            let over = camera_dng_with(order, big, 0, false, with_filler(total - base));
+            let read = Tiff::parse(&over).expect("parses").ifds[0].sub_ifds[0].entries.len();
+            assert_eq!(read, limit, "{order:?}: fixture: the reader cuts a directory of {total} entries at its limit");
+            for r in [update(&over, &jpeg(32, 24), XMP).map(|_| ()), check(&over)] {
+                assert!(
+                    r.is_err_and(|e| e.to_string().contains(&format!("{total} entries"))),
+                    "{order:?}: {total} entries refused, not updated around"
+                );
+            }
+        }
+    }
+}
+
+/// A sub-directory that declares more entries than the file holds after its table starts (a copy cut short, a damaged count)
+/// is guarded to its declared end, which is past the file's end, so the file is refused as cut short: the entries the reader
+/// could read are not taken for the whole directory.
+#[test]
+fn a_directory_declaring_more_entries_than_the_file_holds_is_refused() {
+    let original = camera_dng(ByteOrder::Little, false, 0, false);
+    let raw = Tiff::parse(&original).expect("parses").ifds[0].sub_ifds[0].offset as usize;
+    let mut file = original.clone();
+    file[raw..raw + 2].copy_from_slice(&4000u16.to_le_bytes());
+    assert!(Tiff::parse(&file).is_ok(), "fixture: the reader still reads what is there");
+    for r in [update(&file, &jpeg(32, 24), XMP).map(|_| ()), check(&file)] {
+        assert!(r.is_err_and(|e| e.to_string().contains("past the end")), "refused as cut short");
+    }
+}
