@@ -398,6 +398,20 @@ pub fn key() -> u64 {
     KEY.load(Ordering::Relaxed)
 }
 
+/// Whether this file's camera reads with lcc-raw (no choice, Auto or lcc-raw): only then does a reduced decode of
+/// it ([`lcc_raw::decode_reduced`], a C-RAW CR3's coarsest wavelet levels) give the same levels and colour as the
+/// full decode its other pictures come from. A camera set to LibRaw or dnglab decodes whole every time.
+pub fn reads_with_lcc(bytes: &[u8]) -> bool {
+    let camera = {
+        if choices().read().unwrap_or_else(PoisonError::into_inner).is_empty() {
+            return true;
+        }
+        let m = lcc_meta::extract(bytes);
+        lcc_catalog::camera_label(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default())
+    };
+    matches!(choice_for(&camera), Decoder::Auto | Decoder::Lcc)
+}
+
 /// The decoder that read a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Used {

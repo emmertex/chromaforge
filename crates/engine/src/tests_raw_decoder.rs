@@ -386,3 +386,29 @@ fn dng_export_reads_the_raw_with_the_cameras_chosen_decoder() {
     let back = lcc_raw::decode(&exported.bytes).unwrap();
     assert_eq!((back.width, back.height), (34, 24), "the DNG was not written from the chosen decoder's mosaic");
 }
+
+/// A reduced decode (a C-RAW CR3's coarsest wavelet levels) is lcc-raw's: it stands in only for a camera that reads
+/// with lcc-raw, so a camera set to LibRaw or dnglab shows no tier from another decoder than its sharp render's.
+#[test]
+fn reduced_decodes_are_only_for_cameras_that_read_with_lcc_raw() {
+    let _turn = CHOICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bytes = tiff_of("Tier Maker", "Tier Model");
+    let m = lcc_meta::extract(&bytes);
+    let camera = lcc_catalog::camera_label(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default());
+    let none = reads_with_lcc(&bytes);
+    let each: Vec<(Decoder, bool)> = Decoder::ALL
+        .iter()
+        .map(|&d| {
+            install_choices(&BTreeMap::from([(camera.clone(), d)]));
+            (d, reads_with_lcc(&bytes))
+        })
+        .collect();
+    // another camera's choice leaves this one on Auto
+    install_choices(&BTreeMap::from([("Other Body".to_string(), Decoder::Libraw)]));
+    let other = reads_with_lcc(&bytes);
+    install_choices(&BTreeMap::new());
+    assert!(!camera.is_empty(), "the fixture names its camera");
+    assert!(none, "no choices: lcc-raw");
+    assert_eq!(each, vec![(Decoder::Auto, true), (Decoder::Lcc, true), (Decoder::Libraw, false), (Decoder::Dnglab, false)]);
+    assert!(other, "a choice for another camera");
+}
