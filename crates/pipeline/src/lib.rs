@@ -997,7 +997,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
 /// ([`local::nrc_params`], [`nrc_joint::reach`]: the GPU's band halo): a window is grown by it and
 /// cut back. 0 when it is off.
 fn joint_nr_reach(s: &DevelopSettings, detail_scale: f32) -> f64 {
-    if !local::joint_colour_nr(s) {
+    if !local::joint_colour_nr_runs(s, detail_scale) {
         return 0.0;
     }
     // the plan of an image larger than any window (a smaller one only stops the plan sooner)
@@ -1015,7 +1015,7 @@ fn joint_nr_reach(s: &DevelopSettings, detail_scale: f32) -> f64 {
 /// them; the noise is measured on the rendered pixels).
 pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc_joint::JointNoise> {
     let s = &*p.settings;
-    if !local::joint_colour_nr(s) || local::nrc_params(s, p.detail_scale).is_none() || !p.source_filters.is_empty() {
+    if !local::joint_colour_nr_runs(s, p.detail_scale) || !p.source_filters.is_empty() {
         return None;
     }
     let full = &p.whole_frame;

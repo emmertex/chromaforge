@@ -1340,3 +1340,30 @@ fn a_defringe_window_matches_the_whole_render() {
     s.optics.defringe_green_amount = 4.0;
     assert_windows_match(vec![Case { name: "defringe", src: fringed_bars(), info: SourceInfo::default(), s, out: (W, H) }], 1, 0.02);
 }
+
+// Given the joint colour NR on a preview so much smaller than the original that its blur fades out (the filter changes no
+// pixel), the window neither reserves the filter's reach nor measures the whole frame's noise: the three places that ask
+// whether the filter runs ask one function. A preview at a normal scale still does both.
+#[test]
+fn a_preview_the_colour_nr_fades_out_of_measures_no_noise_and_reserves_no_reach() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let (w, h) = (768usize, 128usize);
+    let src = Arc::new(crate::tests::colour_noise_scene(w, h, w * 2 / 3));
+    let s = v8_colour_nr();
+    let req = RenderRequest { window: Some(PixelWindow { x: 300, y: 32, w: 96, h: 64 }), ..RenderRequest::fit(w, h) };
+    let runs = || crate::COLOUR_NOISE_RUNS.with(std::cell::Cell::get);
+    for (native_long, runs_the_filter) in [(None, true), (Some(100_000), false)] {
+        let info = SourceInfo { native_long, ..Default::default() };
+        let p = crate::plan(&src, &info, &s, &req);
+        assert_eq!(
+            crate::joint_nr_reach(&s, p.detail_scale) > 0.0,
+            runs_the_filter,
+            "reach, native long edge {native_long:?} (scale {})",
+            p.detail_scale
+        );
+        let before = runs();
+        let _ = render_cached(&src, &info, &s, &req, &StageCache::default());
+        assert_eq!(runs() - before, usize::from(runs_the_filter), "noise measurements, native long edge {native_long:?}");
+    }
+}

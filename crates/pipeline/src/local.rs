@@ -621,6 +621,14 @@ pub fn joint_colour_nr(s: &DevelopSettings) -> bool {
     s.process.process() >= lcc_develop::Process::V8
 }
 
+/// Whether the joint colour NR does anything at `scale` output pixels per pixel of the original ([`nr_params`]): it is
+/// the process's filter ([`joint_colour_nr`]) and its blur is not faded out ([`NR_MIN_BLEND`]: the render's preview of a
+/// photo far smaller than the original changes no pixel). The one rule [`denoise_with`], the noise model
+/// ([`crate::colour_noise`]) and the window's reach ([`crate::plan`]) all ask.
+pub fn joint_colour_nr_runs(s: &DevelopSettings, scale: f32) -> bool {
+    joint_colour_nr(s) && nr_params(s, scale).1.is_some()
+}
+
 /// Color Detail and Color as fractions (0..=1) for the joint colour NR; a value that is not a
 /// number counts as 0.
 pub fn nrc_sliders(s: &DevelopSettings) -> (f32, f32) {
