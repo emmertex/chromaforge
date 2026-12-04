@@ -2858,7 +2858,7 @@ impl LccApp {
                     import::auto_import_take(app, &r);
                 };
                 // listed every few seconds: quiet, no row in the activity stack
-                if let Err(e) = tasks::spawn(self, LABEL, None, work, done) {
+                if let Err(e) = tasks::spawn(self, LABEL, tasks::Row::None("listed every few seconds; a row would only flicker"), work, done) {
                     log::warn!("{e}");
                 }
             }

@@ -2510,7 +2510,7 @@ mod tests {
         crate::tasks::spawn(
             &mut app,
             "Unrelated Long Background Task",
-            None,
+            crate::tasks::Row::None("a test's stand-in for work with no row"),
             move || {
                 let _ = rx_unblock.recv();
             },

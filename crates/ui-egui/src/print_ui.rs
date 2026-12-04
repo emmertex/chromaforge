@@ -799,7 +799,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 crate::tasks::spawn(
                     app,
                     "Reading printer paper sizes",
-                    None,
+                    crate::tasks::Row::Show("printer", lcc_engine::activity::Cancel::Drop("asks the printer about itself; writes nothing")),
                     move || lcc_print::ipp::printer_info(&uri),
                     |app, ctx, r| {
                         sync_trust(&mut app.print);
@@ -913,7 +913,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 crate::tasks::spawn(
                     app,
                     "Finding printers",
-                    None,
+                    crate::tasks::Row::Show("printer", lcc_engine::activity::Cancel::Drop("asks the print server for its printers; writes nothing")),
                     move || lcc_print::send::find_printers(&server),
                     |app, ctx, r| match r {
                         Ok(list) => {
