@@ -829,8 +829,10 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             // that is held by its spots first was grown in before, so what worked still does)
             let work = spots_window(after_spots(win)).unwrap_or_else(|| after_spots(spots_window(win).unwrap_or(win)));
             // and film dust, which fills a mark from the pixels around it, ring after ring (it runs BEFORE the spots, on
-            // the resample they read, so it grows what the spots grew)
+            // the resample they read, so it grows what the spots grew), and Defringe, which reads the edge contrast
+            // around a pixel (a min / max filter), also before them
             let work = grow_window(work, film_dust::reach(s, info), full_w, full_h);
+            let work = grow_window(work, optics::defringe_reach(s, px_per_long / optics::DEFRINGE_REF_LONG), full_w, full_h);
             if work != win {
                 keep = Some(PixelWindow { x: win.x - work.x, y: win.y - work.y, ..win });
             }

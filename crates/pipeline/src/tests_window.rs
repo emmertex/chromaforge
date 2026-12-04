@@ -1315,3 +1315,27 @@ fn the_fill_of_an_extended_crop_matches_the_whole_render_in_a_window() {
     }
     assert_windows_match(cases, 1, 0.02);
 }
+// ---- Defringe ------------------------------------------------------------------------------------
+
+/// Vertical bars of dark and bright grey, each bright edge with a purple fringe on its dark side (3 px wide, as a lens
+/// leaves it), so the window's edges cross fringes whose edge contrast comes from pixels beyond the window.
+fn fringed_bars() -> Rgb32f {
+    Rgb32f::from_fn(480, 320, |x, y| {
+        let phase = (x + y / 40) % 40;
+        match phase {
+            0..=19 => [0.04, 0.04, 0.04],
+            20..=22 => [0.30, 0.08, 0.42],
+            _ => [0.7, 0.7, 0.7],
+        }
+    })
+}
+
+// Given Defringe, a window is the whole render's pixels to its very edge: the stage reads the dilated contrast around a
+// pixel (a min/max filter of its radius), so the window must hold that much more than it shows
+#[test]
+fn a_defringe_window_matches_the_whole_render() {
+    let mut s = DevelopSettings::default();
+    s.optics.defringe_purple_amount = 12.0;
+    s.optics.defringe_green_amount = 4.0;
+    assert_windows_match(vec![Case { name: "defringe", src: fringed_bars(), info: SourceInfo::default(), s, out: (W, H) }], 1, 0.02);
+}

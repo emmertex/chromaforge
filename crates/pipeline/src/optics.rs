@@ -814,6 +814,14 @@ pub fn defringe_params(s: &DevelopSettings, scale: f64, w: usize, h: usize) -> O
     })
 }
 
+/// How far (output pixels) Defringe reads around a pixel it changes: the radius of the min / max filter that gives the
+/// edge contrast. A windowed render holds this much more around itself to match the whole render ([`crate::plan`]); 0
+/// when it does nothing. `scale`: output pixels per reference pixel, as [`defringe`] takes it.
+pub fn defringe_reach(s: &DevelopSettings, scale: f64) -> f64 {
+    // (the radius is only held to the picture's size, which no window or frame is asked to be larger than here)
+    defringe_params(s, scale, usize::MAX, usize::MAX).map_or(0.0, |p| p.radius as f64)
+}
+
 /// Defringe: desaturate purple / green colour fringes that sit next to high-contrast edges. `scale` is output
 /// pixels per reference pixel (output long edge / [`DEFRINGE_REF_LONG`]) so the fringe width is the same
 /// fraction of the image at any size.
