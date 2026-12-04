@@ -276,4 +276,142 @@ mod tests {
             assert_eq!(q, plain.data[(img.height / 2) * img.width + img.width / 10]);
         }
     }
+
+    const RED: [f32; 3] = [0.5, 0.04, 0.04];
+
+    /// The default ellipse (centre (0.45, 0.52), 0.1 x 0.08 of the long edge) over a 400 x 200 image.
+    fn ellipse() -> RedEye {
+        RedEye { center: Point::new(0.45, 0.52), rx: 0.1, ry: 0.08, ..Default::default() }
+    }
+
+    /// Detection finds a red pupil's centre and size, and says so when it finds nothing: no red in the ellipse, a pupil
+    /// smaller than the detection grid can see, an ellipse off the image or an empty image all give the ellipse's own
+    /// centre and `found: false` (never a NaN centre).
+    #[test]
+    fn detection_finds_a_red_pupil_and_falls_back_when_there_is_nothing_to_find() {
+        let (w, h) = (400, 200);
+        let eye = ellipse();
+        let o = Orientation::Normal;
+        // a pupil of radius 6 px at (180, 104)
+        let found = detect(&eye_image(w, h, 180.0, 104.0, 6.0, RED), o, w as f64, h as f64, &eye);
+        assert!(found.found);
+        assert!((found.center.x * w as f64 - 180.0).abs() < 2.0 && (found.center.y * h as f64 - 104.0).abs() < 2.0, "{found:?}");
+        let radius_px = found.radius * w as f64;
+        assert!((4.5..8.5).contains(&radius_px), "radius {radius_px} px for a 6 px pupil");
+        // no red anywhere: nothing found, the ellipse centre, half its smaller radius
+        let skin = Rgb32f::from_fn(w, h, |_, _| [0.45, 0.3, 0.22]);
+        let none = detect(&skin, o, w as f64, h as f64, &eye);
+        assert!(!none.found);
+        assert_eq!(none.center, eye.center);
+        assert!((none.radius - 0.04).abs() < 1e-12, "{none:?}");
+        // a speck under half a pixel is under what the grid (a sample every 2 px here) can see: not a pupil
+        let speck = detect(&eye_image(w, h, 180.0, 104.0, 0.5, RED), o, w as f64, h as f64, &eye);
+        assert!(!speck.found && speck.center.x.is_finite() && speck.center.y.is_finite(), "{speck:?}");
+        // an ellipse wholly off the image has no samples
+        let off = RedEye { center: Point::new(1.6, 0.5), ..eye };
+        assert!(!detect(&eye_image(w, h, 180.0, 104.0, 6.0, RED), o, w as f64, h as f64, &off).found);
+        // an image with no pixels
+        let empty = detect(&Rgb32f::new(0, 0), o, w as f64, h as f64, &eye);
+        assert!(!empty.found && empty.center == eye.center);
+    }
+
+    /// Detection counts only the samples that lie on the image: an ellipse hanging over the right edge, with red along
+    /// the last columns, finds a centre on the image (the samples past the edge would read the last column again and
+    /// pull the centre out past it).
+    #[test]
+    fn detection_ignores_samples_beyond_the_image_edge() {
+        let (w, h) = (400, 200);
+        let src = Rgb32f::from_fn(w, h, |x, _| if x >= w - 6 { RED } else { [0.45, 0.3, 0.22] });
+        let eye = RedEye { center: Point::new(0.995, 0.5), rx: 0.1, ry: 0.08, ..Default::default() };
+        let p = detect(&src, Orientation::Normal, w as f64, h as f64, &eye);
+        assert!(p.found);
+        assert!(p.center.x < 1.0 && p.center.x > 0.97, "the centre {:?} is on the image, over the red strip", p.center);
+    }
+
+    /// A pet eye is the glow that stands out in the ellipse: a bright patch among darker pixels is found, a flat
+    /// ellipse (no glow to speak of) is not, whatever its brightness.
+    #[test]
+    fn pet_detection_needs_a_glow_that_stands_out() {
+        let (w, h) = (400, 200);
+        let eye = RedEye { pet: true, ..ellipse() };
+        let o = Orientation::Normal;
+        // a green-white tapetum glow (any colour) of radius 6 px in a dark iris
+        let glow = eye_image(w, h, 182.0, 100.0, 6.0, [0.9, 1.0, 0.8]);
+        let p = detect(&glow, o, w as f64, h as f64, &eye);
+        assert!(p.found, "{p:?}");
+        assert!((p.center.x * w as f64 - 182.0).abs() < 2.0 && (p.center.y * h as f64 - 100.0).abs() < 2.0, "{p:?}");
+        // a flat bright ellipse has no glow in it
+        let flat = Rgb32f::from_fn(w, h, |_, _| [0.8, 0.8, 0.8]);
+        assert!(!detect(&flat, o, w as f64, h as f64, &eye).found);
+        // nor does a black one
+        let black = Rgb32f::from_fn(w, h, |_, _| [0.0; 3]);
+        assert!(!detect(&black, o, w as f64, h as f64, &eye).found);
+    }
+
+    /// The pupil that is drawn is at most 1.1 times the ellipse's longer radius, however large Pupil Size makes it, and
+    /// a catchlight (pet eyes only) sits where it was asked for with a fifth of the pupil's radius.
+    #[test]
+    fn resolving_caps_the_pupil_and_places_the_catchlight() {
+        let (w, h) = (400usize, 200usize);
+        let s = lcc_develop::DevelopSettings::default();
+        let frame = Frame::new(w, h, &s, true);
+        let ppl = frame.px_per_long(w);
+        // red all over: the detected pupil fills the ellipse, and 100 % Pupil Size would make it half as large again
+        let all_red = Rgb32f::from_fn(w, h, |_, _| RED);
+        let big = RedEye { pupil_size: 100.0, ..ellipse() };
+        let e = resolve(&all_red, &[big], Orientation::Normal, &frame, w, h, ppl)[0];
+        let cap = 1.1 * 0.1 * ppl as f32;
+        assert!(e.r <= cap * 1.001 && e.r >= cap * 0.99, "{} px against the cap of {cap}", e.r);
+        // the detected size at 50 % is kept, under the cap
+        let kept = resolve(&all_red, &[RedEye { pupil_size: 50.0, ..ellipse() }], Orientation::Normal, &frame, w, h, ppl)[0];
+        assert!(kept.r < cap && kept.r > 0.5 * cap, "{} against {cap}", kept.r);
+        // a catchlight on a pet eye: 0.4 pupil radii to the right, 0.22 of its radius
+        let glow = eye_image(w, h, 182.0, 100.0, 6.0, [0.9, 1.0, 0.8]);
+        let pet = RedEye { pet: true, catchlight: Some(Point::new(0.4, -0.3)), ..ellipse() };
+        let p = resolve(&glow, &[pet], Orientation::Normal, &frame, w, h, ppl)[0];
+        let (lx, ly, lr) = p.catchlight.expect("a pet eye with a catchlight has one");
+        assert!((lx - (p.cx + 0.4 * p.r)).abs() < 0.01 && (ly - (p.cy - 0.3 * p.r)).abs() < 0.01, "{lx},{ly} against {p:?}");
+        assert!((lr - 0.22 * p.r).abs() < 0.01 || lr == 0.5, "{lr}");
+        // a red eye has none, whatever was asked
+        let red = resolve(&glow, &[RedEye { pet: false, ..pet }], Orientation::Normal, &frame, w, h, ppl)[0];
+        assert!(red.catchlight.is_none());
+    }
+
+    /// The pet eye path: the pupil is replaced by a dark one (Darken lowers it, never raises it, and a bright pixel is
+    /// held to the black level), the catchlight lifts the pixel it covers, and pixels past the disc are untouched.
+    #[test]
+    fn a_pet_pupil_is_darkened_and_the_catchlight_lifts_its_pixel() {
+        let eye = |darken: f32, catchlight| EyeK { cx: 50.5, cy: 50.5, r: 10.0, darken, pet: true, catchlight };
+        let glow = [0.9f32, 0.95, 0.7];
+        let lum = |c: [f32; 3]| lcc_color::luminance_2020(c);
+        let at = |darken| eye_pixel(glow, 50.5, 50.5, &[eye(darken, None)]);
+        let (plain, full) = (lum(at(0.0)), lum(at(1.0)));
+        assert!(plain > 0.03 && plain <= 0.04 + 1e-6, "no darken holds the pupil to the black level: {plain}");
+        assert!(full < 0.25 * plain, "full darken is much darker: {full} against {plain}");
+        // a dim pixel is not lifted to the level
+        assert!(lum(eye_pixel([0.01; 3], 50.5, 50.5, &[eye(0.0, None)])) <= 0.0101);
+        // outside the disc (1.2 radii and past) nothing changes
+        assert_eq!(eye_pixel(glow, 50.5 + 12.5, 50.5, &[eye(1.0, None)]), glow);
+        // the catchlight: its centre is lifted to the catchlight level, a pixel two of its radii away is not
+        let with = eye(0.0, Some((55.5, 45.5, 3.0)));
+        let c = eye_pixel(glow, 55.5, 45.5, &[with]);
+        assert!(c.iter().all(|v| (v - 0.9).abs() < 1e-5), "{c:?}");
+        let far = eye_pixel(glow, 50.5, 50.5, &[with]);
+        assert_eq!(far, eye_pixel(glow, 50.5, 50.5, &[eye(0.0, None)]));
+    }
+
+    /// The red eye path: only the red inside the disc is neutralised (the iris stays), and Darken takes
+    /// the pupil down.
+    #[test]
+    fn a_red_pupil_is_neutralised_where_it_is_red_and_darkened() {
+        let eye = |darken: f32| EyeK { cx: 50.5, cy: 50.5, r: 10.0, darken, pet: false, catchlight: None };
+        let red = eye_pixel(RED, 50.5, 50.5, &[eye(0.0)]);
+        assert!(red[0] < 0.1 && (red[0] - red[1]).abs() < 0.03, "the red is gone: {red:?}");
+        let dark = eye_pixel(RED, 50.5, 50.5, &[eye(1.0)]);
+        assert!(dark[0] < 0.25 * red[0], "darkened: {dark:?} against {red:?}");
+        // the iris (a brownish dark) is under the red gate: left as it is inside the disc
+        let iris = [0.12, 0.1, 0.08];
+        assert_eq!(eye_pixel(iris, 50.5, 50.5, &[eye(0.5)]), iris, "the iris is not red enough to change");
+        assert_eq!(eye_pixel(RED, 50.5 + 14.0, 50.5, &[eye(0.5)]), RED, "past 1.35 radii nothing changes");
+    }
 }
