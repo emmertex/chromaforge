@@ -613,81 +613,124 @@ fn decode_av1(c: &Container, id: u32) -> Result<Pic> {
     Ok(Pic { w, h, bits: p.bit_depth.clamp(8, 16), ssx, ssy, mono: p.mono_chrome, planes: p.planes, nclx })
 }
 
-/// Kr, Kb of an H.273 matrix code point; `None` = identity (GBR).
-fn coefficients(matrix: u16) -> Option<(f32, f32)> {
-    match matrix {
-        0 => None,
-        1 => Some((0.2126, 0.0722)),
-        4 => Some((0.30, 0.11)),
-        7 => Some((0.212, 0.087)),
-        9 | 10 => Some((0.2627, 0.0593)),
-        // 5, 6 (BT.601), 2 (unspecified: AVIF readers assume BT.601) and the rest
-        _ => Some((0.299, 0.114)),
+/// How the three coded channels map to R, G, B (H.273 `MatrixCoefficients`).
+///
+/// The same table as `lcc-heif`'s `ycc.rs` (that crate keeps it private, so it is repeated here):
+/// unknown, reserved and unspecified codes are BT.601, as libheif and the AVIF readers have it, 10
+/// (BT.2020 constant luminance) is approximated by its non-constant matrix, and 11 to 14 (SMPTE
+/// 2085, chromaticity-derived, ICtCp) are not modelled, so they read as BT.601 too.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Matrix {
+    /// 0: the channels are G, B, R.
+    Identity,
+    /// 8: YCgCo.
+    YCgCo,
+    /// Every Kr/Kb matrix: R = Y + `cr_r`·Cr, G = Y − `cb_g`·Cb − `cr_g`·Cr, B = Y + `cb_b`·Cb.
+    Kr { cr_r: f32, cb_g: f32, cr_g: f32, cb_b: f32 },
+}
+
+impl Matrix {
+    fn from_code(code: u16) -> Matrix {
+        let (kr, kb) = match code {
+            0 => return Matrix::Identity,
+            8 => return Matrix::YCgCo,
+            1 => (0.2126, 0.0722),
+            4 => (0.30, 0.11),
+            7 => (0.212, 0.087),
+            9 | 10 => (0.2627, 0.0593),
+            // 5, 6 (BT.601), 2 (unspecified) and the rest
+            _ => (0.299, 0.114),
+        };
+        let kg = 1.0 - kr - kb;
+        Matrix::Kr { cr_r: 2.0 * (1.0 - kr), cb_g: 2.0 * kb * (1.0 - kb) / kg, cr_g: 2.0 * kr * (1.0 - kr) / kg, cb_b: 2.0 * (1.0 - kb) }
     }
 }
 
-/// A chroma sample at luma position (x, y), bilinear between chroma sites centred on their luma pairs.
-#[inline]
-fn chroma_at(plane: &[u16], cw: usize, ch: usize, ssx: usize, ssy: usize, x: usize, y: usize) -> f32 {
-    let pos = |v: usize, ss: usize, n: usize| -> (usize, usize, f32) {
-        if ss == 0 {
-            return (v.min(n - 1), v.min(n - 1), 0.0);
-        }
-        let f = (v as f32 + 0.5) / 2.0 - 0.5;
-        let f = f.max(0.0);
-        let i = f as usize;
-        let i0 = i.min(n - 1);
-        (i0, (i + 1).min(n - 1), f - i as f32)
-    };
-    let (x0, x1, fx) = pos(x, ssx, cw);
-    let (y0, y1, fy) = pos(y, ssy, ch);
-    let s = |xx: usize, yy: usize| f32::from(plane.get(yy * cw + xx).copied().unwrap_or(0));
-    let top = s(x0, y0) * (1.0 - fx) + s(x1, y0) * fx;
-    let bot = s(x0, y1) * (1.0 - fx) + s(x1, y1) * fx;
-    top * (1.0 - fy) + bot * fy
+/// A sample type a picture is converted to: `f32` keeps what is outside 0..1 (HDR), `u16` is the
+/// 16-bit result an ordinary picture needs, converted in one pass.
+trait Sample: Copy + Default + Send + Sync {
+    fn from_unit(v: f32) -> Self;
 }
 
-/// YCbCr → non-linear R'G'B' 0..1 (may slightly exceed it), interleaved.
-fn to_rgb(p: &Pic, nclx: Nclx) -> Vec<f32> {
+impl Sample for f32 {
+    fn from_unit(v: f32) -> f32 {
+        v
+    }
+}
+
+impl Sample for u16 {
+    fn from_unit(v: f32) -> u16 {
+        (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
+    }
+}
+
+/// For each luma position along one axis of a picture of `len` samples, the two chroma sites it
+/// mixes and the weight of the second: bilinear between chroma sites centred on their luma pairs.
+fn chroma_axis(len: usize, ss: usize, n: usize) -> Vec<(usize, usize, f32)> {
+    let last = n.saturating_sub(1);
+    (0..len)
+        .map(|v| {
+            if ss == 0 {
+                return (v.min(last), v.min(last), 0.0);
+            }
+            let f = ((v as f32 + 0.5) / 2.0 - 0.5).max(0.0);
+            let i = f as usize;
+            (i.min(last), (i + 1).min(last), f - i as f32)
+        })
+        .collect()
+}
+
+/// YCbCr → non-linear R'G'B' 0..1 (`f32` may slightly exceed it), interleaved. Reads the sample
+/// range as the file says: full, or limited (16..235 luma, 16..240 chroma at 8 bits, scaled up for
+/// more); an identity matrix (GBR) scales all three planes like luma. A monochrome picture is grey
+/// whatever the matrix. The result is allocated fallibly and converted a row at a time in parallel.
+fn to_rgb<T: Sample>(p: &Pic, nclx: Nclx) -> Result<Vec<T>> {
     let max = ((1u32 << p.bits) - 1) as f32;
     let scale = f32::from(1u16 << (p.bits - 8).min(8));
-    let (yoff, yrange, crange) = if nclx.full_range { (0.0, max, max) } else { (16.0 * scale, 219.0 * scale, 224.0 * scale) };
+    // Normalised Y = (v − y_off)·y_mul, Cb/Cr = (v − mid)·c_mul.
+    let (y_off, y_mul, c_mul) = if nclx.full_range { (0.0, 1.0 / max, 1.0 / max) } else { (16.0 * scale, 1.0 / (219.0 * scale), 1.0 / (224.0 * scale)) };
     let mid = f32::from(1u16 << (p.bits - 1).min(15));
     let (cw, ch) = ((p.w + p.ssx) >> p.ssx, (p.h + p.ssy) >> p.ssy);
-    let k = coefficients(nclx.matrix);
-    let mut out = vec![0f32; p.w * p.h * 3];
-    for y in 0..p.h {
-        for x in 0..p.w {
-            let i = y * p.w + x;
-            let luma = (f32::from(p.planes[0].get(i).copied().unwrap_or(0)) - yoff) / yrange;
-            let (cb, cr) = if p.mono {
-                (0.0, 0.0)
+    let matrix = Matrix::from_code(nclx.matrix);
+    let mut out = crate::convert::try_filled(crate::checked_samples(p.w, p.h, 3)?, T::default(), (p.w, p.h))?;
+    let (xs, ys) = (chroma_axis(p.w, p.ssx, cw), chroma_axis(p.h, p.ssy, ch));
+    let site = |plane: &[u16], x: usize, y: usize| f32::from(plane.get(y * cw + x).copied().unwrap_or(0));
+    let luma_plane = p.planes.first().map_or(&[][..], Vec::as_slice);
+    lcc_raster::par_rows(&mut out, p.w * 3, |y, row| {
+        let Some(&(y0, y1, fy)) = ys.get(y) else { return };
+        for (x, px) in row.chunks_exact_mut(3).enumerate() {
+            let yv = f32::from(luma_plane.get(y * p.w + x).copied().unwrap_or(0));
+            let rgb = if p.mono {
+                let v = (yv - y_off) * y_mul;
+                [v, v, v]
             } else {
-                (
-                    (chroma_at(&p.planes[1], cw, ch, p.ssx, p.ssy, x, y) - mid) / crange,
-                    (chroma_at(&p.planes[2], cw, ch, p.ssx, p.ssy, x, y) - mid) / crange,
-                )
-            };
-            let rgb = match k {
-                // identity: Y = G, Cb = B, Cr = R (no offsets on the "chroma" planes)
-                None => {
-                    let g = luma;
-                    let b = cb + mid / crange - yoff / yrange;
-                    let r = cr + mid / crange - yoff / yrange;
-                    [r, g, b]
+                let Some(&(x0, x1, fx)) = xs.get(x) else { return };
+                let chroma = |plane: &[u16]| {
+                    let top = site(plane, x0, y0) * (1.0 - fx) + site(plane, x1, y0) * fx;
+                    let bot = site(plane, x0, y1) * (1.0 - fx) + site(plane, x1, y1) * fx;
+                    top * (1.0 - fy) + bot * fy
+                };
+                let (u, v) = (chroma(&p.planes[1]), chroma(&p.planes[2]));
+                match matrix {
+                    // G, B, R all read like luma
+                    Matrix::Identity => [(v - y_off) * y_mul, (yv - y_off) * y_mul, (u - y_off) * y_mul],
+                    Matrix::YCgCo => {
+                        let (yn, cg, co) = ((yv - y_off) * y_mul, (u - mid) * c_mul, (v - mid) * c_mul);
+                        let t = yn - cg;
+                        [t + co, yn + cg, t - co]
+                    }
+                    Matrix::Kr { cr_r, cb_g, cr_g, cb_b } => {
+                        let (yn, u, v) = ((yv - y_off) * y_mul, (u - mid) * c_mul, (v - mid) * c_mul);
+                        [yn + cr_r * v, yn - cb_g * u - cr_g * v, yn + cb_b * u]
+                    }
                 }
-                Some((kr, kb)) => {
-                    let kg = 1.0 - kr - kb;
-                    let r = luma + 2.0 * (1.0 - kr) * cr;
-                    let b = luma + 2.0 * (1.0 - kb) * cb;
-                    let g = (luma - kr * r - kb * b) / kg;
-                    [r, g, b]
-                }
             };
-            out[i * 3..i * 3 + 3].copy_from_slice(&rgb);
+            for (o, c) in px.iter_mut().zip(rgb) {
+                *o = T::from_unit(c);
+            }
         }
-    }
-    out
+    });
+    Ok(out)
 }
 
 /// A `nw` × `nh` interleaved 3-channel image whose pixel (x, y) is the source's pixel `src(x, y)`.
@@ -796,7 +839,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
                 return Err(bad("grid tiles differ in size"));
             }
             let Some(n) = nclx else { return Err(bad("grid without tiles")) };
-            let tile = to_rgb(&p, n);
+            let tile = to_rgb::<f32>(&p, n)?;
             let (r, col) = (i / cols as usize, i % cols as usize);
             for y in 0..th {
                 let oy = r * th + y;
@@ -819,7 +862,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         let p = decode_av1(&c, id)?;
         check(&p)?;
         let n = file_nclx.unwrap_or(p.nclx);
-        (to_rgb(&p, n), p.w, p.h, p.bits, n)
+        (to_rgb::<f32>(&p, n)?, p.w, p.h, p.bits, n)
     };
     let (rgb, w, h) = apply_transforms(rgb, w, h, &ts)?;
 
@@ -830,7 +873,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let hdr = icc.is_none() && matches!(nclx.transfer, 16 | 18);
     let (buf, meta) = if hdr {
         // PQ / HLG: linear light with SDR white at 1.0, kept above it.
-        let k = coefficients(9).unwrap_or((0.2627, 0.0593));
+        let k = (lcc_color::LUMA_2020[0], lcc_color::LUMA_2020[2]);
         let lin: Vec<f32> = if nclx.transfer == 16 {
             rgb.iter().map(|&e| crate::encode::pq_decode(e) / crate::encode::HDR_REFERENCE_WHITE_NITS).collect()
         } else {
@@ -1023,6 +1066,133 @@ mod tests {
         let mut b = b"\0\0\0\x14ftypavif\0\0\0\0avif".to_vec();
         b.extend_from_slice(b"\0\0\0\x01meta\xff\xff\xff\xff\xff\xff\xff\xff");
         assert!(header(&b).is_err());
+    }
+
+    // ---- colour conversion ------------------------------------------------------------------------
+
+    fn nclx(matrix: u16, full_range: bool) -> Nclx {
+        Nclx { primaries: 1, transfer: 13, matrix, full_range }
+    }
+
+    /// A 4:4:4 picture, one pixel per entry of the three planes.
+    fn pic444(bits: u8, y: &[u16], cb: &[u16], cr: &[u16]) -> Pic {
+        Pic { w: y.len(), h: 1, bits, ssx: 0, ssy: 0, mono: false, planes: [y.to_vec(), cb.to_vec(), cr.to_vec()], nclx: nclx(1, true) }
+    }
+
+    fn close(got: &[f32], want: &[f32], tol: f32) {
+        assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= tol, "{got:?} vs {want:?}");
+        }
+    }
+
+    #[test]
+    fn limited_range_ends_map_to_black_and_white_at_every_depth() {
+        // 8 bit: luma 16..235, chroma 128 is neutral; 10 bit: 64..940, 512; 12 bit: 256..3760, 2048
+        for (bits, lo, hi, mid) in [(8u8, 16u16, 235u16, 128u16), (10, 64, 940, 512), (12, 256, 3760, 2048)] {
+            let half = (lo + hi) / 2;
+            let p = pic444(bits, &[lo, half, hi], &[mid; 3], &[mid; 3]);
+            let m = f32::from(half - lo) / f32::from(hi - lo);
+            let want = [0.0, 0.0, 0.0, m, m, m, 1.0, 1.0, 1.0];
+            close(&to_rgb::<f32>(&p, nclx(1, false)).unwrap(), &want, 1e-6);
+            // the same samples read as full range are not black and white
+            let full = to_rgb::<f32>(&p, nclx(1, true)).unwrap();
+            assert!(full[0] > 0.05 && full[6] < 0.95, "{bits}-bit full range {full:?}");
+        }
+        // 16-bit-input scaling (bits = 16 is `scale` 256)
+        let p = pic444(16, &[4096, 60160], &[32768; 2], &[32768; 2]);
+        close(&to_rgb::<f32>(&p, nclx(1, false)).unwrap(), &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 1e-6);
+    }
+
+    /// (matrix code, Kr, Kb) as H.273 (and BT.601 for the codes it leaves out), written out here
+    /// separately from the decoder's table.
+    const MATRICES: &[(u16, f32, f32)] = &[
+        (1, 0.2126, 0.0722),
+        (2, 0.299, 0.114),
+        (3, 0.299, 0.114),
+        (4, 0.30, 0.11),
+        (5, 0.299, 0.114),
+        (6, 0.299, 0.114),
+        (7, 0.212, 0.087),
+        (9, 0.2627, 0.0593),
+        (10, 0.2627, 0.0593),
+        (11, 0.299, 0.114),
+        (14, 0.299, 0.114),
+        (15, 0.299, 0.114),
+        (99, 0.299, 0.114),
+        (u16::MAX, 0.299, 0.114),
+    ];
+
+    #[test]
+    fn every_matrix_code_inverts_its_own_forward_conversion() {
+        let colours: [[f32; 3]; 8] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.2, 0.5, 0.9], [0.9, 0.1, 0.4], [0.5, 0.5, 0.5]];
+        for &(code, kr, kb) in MATRICES {
+            for full in [true, false] {
+                // 12-bit codes from the forward conversion with these coefficients
+                let (mut yy, mut cb, mut cr) = (vec![], vec![], vec![]);
+                for [r, g, b] in colours {
+                    let kg = 1.0 - kr - kb;
+                    let y = kr * r + kg * g + kb * b;
+                    let (u, v) = ((b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr)));
+                    let (yc, cc) = if full { (y * 4095.0, 2048.0 + u * 4095.0) } else { (256.0 + y * 3504.0, 2048.0 + u * 3584.0) };
+                    let cr_c = if full { 2048.0 + v * 4095.0 } else { 2048.0 + v * 3584.0 };
+                    yy.push(yc.round().clamp(0.0, 4095.0) as u16);
+                    cb.push(cc.round().clamp(0.0, 4095.0) as u16);
+                    cr.push(cr_c.round().clamp(0.0, 4095.0) as u16);
+                }
+                let got = to_rgb::<f32>(&pic444(12, &yy, &cb, &cr), nclx(code, full)).unwrap();
+                let want: Vec<f32> = colours.iter().flatten().copied().collect();
+                close(&got, &want, 4e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn identity_matrix_reads_all_three_planes_like_luma() {
+        // planes are G, B, R; limited range at 10 bits is 64..940 for every one of them
+        let p = pic444(10, &[940, 64], &[64, 940], &[502, 502]);
+        close(&to_rgb::<f32>(&p, nclx(0, false)).unwrap(), &[0.5, 1.0, 0.0, 0.5, 0.0, 1.0], 1e-6);
+        // full range: the codes over the maximum
+        let p = pic444(8, &[255, 0], &[0, 255], &[51, 51]);
+        close(&to_rgb::<f32>(&p, nclx(0, true)).unwrap(), &[0.2, 1.0, 0.0, 0.2, 0.0, 1.0], 1e-6);
+    }
+
+    #[test]
+    fn a_monochrome_picture_is_grey_under_every_matrix() {
+        for code in [0u16, 1, 6, 8, 9] {
+            let p = Pic { w: 2, h: 1, bits: 8, ssx: 1, ssy: 1, mono: true, planes: [vec![0, 255], vec![], vec![]], nclx: nclx(code, true) };
+            close(&to_rgb::<f32>(&p, nclx(code, true)).unwrap(), &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 1e-6);
+        }
+    }
+
+    #[test]
+    fn ycgco_is_decoded_not_read_as_bt601() {
+        // full range: Y = 255 with neutral Cg and Co is white; Cg = +51/255 moves green up and red/blue down
+        let p = pic444(8, &[255, 128], &[128, 179], &[128, 128]);
+        close(&to_rgb::<f32>(&p, nclx(8, true)).unwrap(), &[1.0, 1.0, 1.0, 0.30196, 0.70196, 0.30196], 1e-4);
+        // Co alone moves red up and blue down
+        let p = pic444(8, &[128], &[128], &[179]);
+        close(&to_rgb::<f32>(&p, nclx(8, true)).unwrap(), &[0.70196, 0.50196, 0.30196], 1e-4);
+        // limited range: 16 is black, 235 white, chroma 128 neutral
+        let p = pic444(8, &[16, 235], &[128; 2], &[128; 2]);
+        close(&to_rgb::<f32>(&p, nclx(8, false)).unwrap(), &[0.0; 3].iter().chain(&[1.0; 3]).copied().collect::<Vec<_>>(), 1e-6);
+    }
+
+    #[test]
+    fn subsampled_chroma_stays_flat_up_to_the_edges() {
+        // 3 × 3 at 4:2:0 (2 × 2 chroma samples): a constant blue chroma gives one blue everywhere
+        let p = Pic { w: 3, h: 3, bits: 8, ssx: 1, ssy: 1, mono: false, planes: [vec![128; 9], vec![200; 4], vec![128; 4]], nclx: nclx(1, true) };
+        let rgb = to_rgb::<f32>(&p, nclx(1, true)).unwrap();
+        for px in rgb.chunks(3) {
+            close(px, &rgb[..3], 1e-6);
+        }
+        assert!(rgb[2] > rgb[0]);
+    }
+
+    #[test]
+    fn the_16_bit_conversion_clamps_and_rounds() {
+        assert_eq!([-1.0f32, 0.0, 0.5, 1.0, 2.0, f32::NAN].map(u16::from_unit), [0, 0, 32768, 65535, 65535, 0]);
+        assert_eq!(f32::from_unit(2.5), 2.5);
     }
 
     // ---- hand-built containers -----------------------------------------------------------------
