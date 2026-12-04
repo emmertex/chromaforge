@@ -529,6 +529,28 @@ mod tests {
         assert_eq!(Overlay::from_parts(k, v), Overlay::Spots(37));
     }
 
+    // Given a mask overlay's opacity above its 0..100 range, it is held to 100 when packed (a 7-bit field: 150 would come
+    // back as 22), and a packed word that is negative or not a number is no overlay, not mask 0
+    #[test]
+    fn a_mask_overlay_s_opacity_is_held_to_100_and_a_negative_word_is_no_overlay() {
+        let mask = |opacity: u8| Overlay::Mask { id: 7, view: MaskView::WhiteOnBlack, color: [10, 20, 30], opacity };
+        let all = |opacity: u8| Overlay::AllMasks { view: MaskView::WhiteOnBlack, color: [10, 20, 30], opacity };
+        for (what, over, held) in [("mask", mask(150), mask(100)), ("mask at 127", mask(127), mask(100)), ("all masks", all(255), all(100))] {
+            let (k, v) = over.to_parts();
+            assert_eq!(Overlay::from_parts(k, v), held, "{what}");
+        }
+        // (100 itself, and below, are kept)
+        for opacity in [0u8, 99, 100] {
+            let (k, v) = mask(opacity).to_parts();
+            assert_eq!(Overlay::from_parts(k, v), mask(opacity), "opacity {opacity}");
+        }
+        for kind in [3u8, 5] {
+            for v in [-1.0, -1e9, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+                assert_eq!(Overlay::from_parts(kind, v), Overlay::None, "kind {kind}, word {v}");
+            }
+        }
+    }
+
     #[test]
     fn mask_overlay_shows_the_evaluated_alpha() {
         use lcc_develop::{Mask, MaskComponent, MaskOp, MaskShape};
