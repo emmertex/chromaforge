@@ -557,11 +557,19 @@ fn fills() -> std::sync::MutexGuard<'static, FillCache> {
     CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The keys of the fills solved so far, in order (tests).
+/// The keys (and seeds) of the fills solved so far, in order (tests).
 #[cfg(test)]
-static FILLS_SOLVED: std::sync::Mutex<Vec<u128>> = std::sync::Mutex::new(Vec::new());
+static FILLS_SOLVED: std::sync::Mutex<Vec<(u128, u64)>> = std::sync::Mutex::new(Vec::new());
 
-/// Key of a fill: the box's pixels, the stroke's alpha, where the box is and the seed (two independent 64-bit hashes).
+/// The seed of `spot`'s fill: what its stored source offset hashes to (a fill ignores the offset's place, but keeps the
+/// pattern it gave), or 1.
+fn fill_seed(spot: &Spot) -> u64 {
+    spot.source_offset.map(|o| (o.x.to_bits() ^ o.y.to_bits().rotate_left(32)).wrapping_add(1)).unwrap_or(1)
+}
+
+/// Key of a fill: the box's pixels, which of them the stroke covers (the hole [`fill_box`] rebuilds: `alpha > 0`; how
+/// much it shows, Opacity and Feather, is applied after the fill and is not part of what it solves), where the box is
+/// and the seed (two independent 64-bit hashes).
 fn fill_key(tgt: &[[f32; 3]], alpha: &[f32], geometry: [u64; 4], seed: u64) -> u128 {
     use std::hash::{Hash, Hasher};
     let half = |salt: u64| {
@@ -573,7 +581,7 @@ fn fill_key(tgt: &[[f32; 3]], alpha: &[f32], geometry: [u64; 4], seed: u64) -> u
             c.map(f32::to_bits).hash(&mut h);
         }
         for a in alpha {
-            a.to_bits().hash(&mut h);
+            (*a > 0.0).hash(&mut h);
         }
         h.finish()
     };
@@ -637,7 +645,7 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
             }
         }
         if fill {
-            let seed = spot.source_offset.map(|o| (o.x.to_bits() ^ o.y.to_bits().rotate_left(32)).wrapping_add(1)).unwrap_or(1);
+            let seed = fill_seed(spot);
             let mut exclude = vec![false; bw * bh];
             for (j, (pts, rj)) in areas.iter().enumerate() {
                 if j == k || pts.is_empty() {
@@ -681,7 +689,7 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 Some(done) => done.as_ref().clone(),
                 None => {
                     #[cfg(test)]
-                    FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(key);
+                    FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, seed));
                     fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed);
                     fills().put(key, std::sync::Arc::new(src.clone()));
                     src
@@ -902,12 +910,12 @@ mod tests {
         let before = solved().len();
         let mut a = striped_with_blot(w, h, 7);
         apply(&mut a, &[fill_spot()], &frame, frame.px_per_long(w));
-        let first: Vec<u128> = solved()[before..].to_vec();
+        let first: Vec<u128> = solved()[before..].iter().map(|(k, _)| *k).collect();
         assert!(!first.is_empty(), "the first render solves it");
         let mid = solved().len();
         let mut b = striped_with_blot(w, h, 7);
         apply(&mut b, &[fill_spot()], &frame, frame.px_per_long(w));
-        assert!(solved()[mid..].iter().all(|k| !first.contains(k)), "the second render solved it again");
+        assert!(solved()[mid..].iter().all(|(k, _)| !first.contains(k)), "the second render solved it again");
         assert_eq!(a.data, b.data);
     }
 
@@ -1344,4 +1352,37 @@ mod tests {
         }
     }
 
+    /// Opacity and Feather change how much of a solved fill shows, not what it solves: dragging them takes the patch
+    /// from the cache instead of running the PatchMatch completion again.
+    #[test]
+    fn dragging_opacity_or_feather_does_not_solve_a_fill_again() {
+        let (w, h) = (214, 154);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let spot = |opacity: f64, feather: f64| Spot {
+            mode: SpotMode::Fill,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 0.06,
+            feather,
+            opacity,
+            // (a seed no other test uses)
+            source_offset: Some(Point::new(0.271828, 0.0)),
+            ..Default::default()
+        };
+        let seed = fill_seed(&spot(100.0, 0.0));
+        let solved = || FILLS_SOLVED.lock().unwrap().iter().filter(|(_, s)| *s == seed).count();
+        let mut a = striped_with_blot(w, h, 9);
+        apply(&mut a, &[spot(100.0, 0.0)], &frame, frame.px_per_long(w));
+        let first = solved();
+        assert!(first >= 1, "the first render solves it");
+        for (opacity, feather) in [(40.0, 0.0), (100.0, 90.0), (65.0, 30.0)] {
+            let mut b = striped_with_blot(w, h, 9);
+            apply(&mut b, &[spot(opacity, feather)], &frame, frame.px_per_long(w));
+            assert_eq!(solved(), first, "opacity {opacity}, feather {feather} solved it again");
+            assert_ne!(a.data, b.data, "(and the picture does change with them)");
+        }
+        // a stroke that covers other pixels is another fill
+        let mut c = striped_with_blot(w, h, 9);
+        apply(&mut c, &[Spot { size: 0.07, ..spot(100.0, 0.0) }], &frame, frame.px_per_long(w));
+        assert!(solved() > first);
+    }
 }
