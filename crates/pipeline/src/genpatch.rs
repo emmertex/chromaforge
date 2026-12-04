@@ -187,22 +187,17 @@ pub fn seed_of(id: &str, variant: u32) -> u64 {
 }
 
 /// Boxes normalized to the EXIF-oriented source (faces) as boxes in output pixels of a `w × h`
-/// render of `frame`, a little larger (lens corrections are left out: they move a face by far
-/// less than the margin).
+/// render of `frame`, a little larger: each corner goes where the frame puts that place of the source, through the user
+/// orientation, the lens and perspective warp (a strong Upright or Transform moves a face further than the margin, so
+/// the warp is not left out), the crop and the flips ([`Frame::source_to_out`]). A box with a corner the warp cannot place is left out.
 pub fn avoid_boxes(boxes: &[[f64; 4]], frame: &Frame, w: usize, h: usize) -> Vec<[f32; 4]> {
-    let to_out = frame.norm_to_out(w, h);
+    let to_out = frame.source_to_out(w, h);
     boxes
         .iter()
         .filter_map(|b| {
             let (mx, my) = ((b[2] - b[0]) * 0.1, (b[3] - b[1]) * 0.1);
             let corners = [(b[0] - mx, b[1] - my), (b[2] + mx, b[1] - my), (b[0] - mx, b[3] + my), (b[2] + mx, b[3] + my)];
-            let pts: Vec<Point> = corners
-                .iter()
-                .map(|(x, y)| {
-                    let (ox, oy) = frame.orient.map(*x, *y, 1.0, 1.0);
-                    to_out.apply(Point::new(ox, oy))
-                })
-                .collect();
+            let pts: Vec<Point> = corners.iter().map(|(x, y)| to_out(Point::new(*x, *y))).collect::<Option<_>>()?;
             let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
             let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
             [x0, y0, x1, y1].iter().all(|v| v.is_finite()).then_some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
@@ -533,6 +528,35 @@ mod tests {
         // a box that is not a number excludes nothing: none given, or one with no area (the min / max skip a NaN)
         let hostile = avoid_boxes(&[[f64::NAN, 0.0, 1.0, 1.0], [0.0, 0.0, f64::INFINITY, 1.0]], &frame, w, h);
         assert!(hostile.iter().all(|b| !(b[0] < b[2] && b[1] < b[3])), "{hostile:?}");
+    }
+
+    /// A face's box follows the face through the lens correction, the keystone, the turns and the flips: the box is in
+    /// the source's coordinates and the render has moved the content (a face box drawn through the orientation and the
+    /// crop alone was displaced by the warp, past its tenth of margin).
+    #[test]
+    fn an_avoided_face_box_follows_the_face_through_the_warp() {
+        let at = (310.0, 70.0);
+        for (name, edit) in crate::tests_skin::warped_edits() {
+            let mut s = DevelopSettings::default();
+            edit(&mut s);
+            let (frame, w, h, dot) = crate::tests_skin::dot_in_render(&s, at);
+            // a box 40 px wide around the dot, in the source's own coordinates
+            let b = [(at.0 - 20.0) / 400.0, (at.1 - 20.0) / 300.0, (at.0 + 20.0) / 400.0, (at.1 + 20.0) / 300.0];
+            let out = avoid_boxes(&[b], &frame, w, h);
+            assert_eq!(out.len(), 1, "{name}");
+            let o = out[0];
+            let c = ((f64::from(o[0]) + f64::from(o[2])) / 2.0, (f64::from(o[1]) + f64::from(o[3])) / 2.0);
+            assert!(
+                (c.0 - dot.x).hypot(c.1 - dot.y) < 3.0,
+                "{name}: the box is centred at ({:.1}, {:.1}), the face is at ({:.1}, {:.1})",
+                c.0,
+                c.1,
+                dot.x,
+                dot.y
+            );
+            // (and it is about the face's size, a tenth larger each side, whatever the warp does to it)
+            assert!(o[2] > o[0] && o[3] > o[1] && f64::from(o[2] - o[0]) > 30.0, "{name}: {o:?}");
+        }
     }
 
     /// A patch smaller than a block of the coarse grid that finds the output pixels near it still lands, wherever it sits
