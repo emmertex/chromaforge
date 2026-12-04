@@ -2794,8 +2794,23 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "dialog.faceMaintenance" => {
             let mut dialog = Dialog::face_maintenance(&app.session);
-            if let Dialog::FaceMaintenance { mode, scope, folders, album_ids, album_choice, include_subfolders, min_score, behavior, .. } =
-                &mut dialog
+            if let Dialog::FaceMaintenance {
+                mode,
+                scope,
+                folders,
+                album_ids,
+                album_choice,
+                include_subfolders,
+                min_score,
+                behavior,
+                confirmed_faces,
+                people,
+                confirmed_count,
+                max_per_person,
+                rebuild_embeddings,
+                recognize_after,
+                ..
+            } = &mut dialog
             {
                 if let Some(value) = p.get("mode").and_then(Value::as_str) {
                     *mode = match value.trim().to_ascii_lowercase().as_str() {
@@ -2804,6 +2819,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         "new" | "newitems" | "new-only" => "new",
                         "rebuild" | "all" => "rebuild",
                         "rebuildnamed" | "named" | "confirmed" => "rebuildNamed",
+                        "trainprototypes" | "train" | "prototypes" => "trainPrototypes",
                         "rescan" | "redetect" | "re-detect" => "rescan",
                         "reset" => "reset",
                         _ => "detect",
@@ -2811,9 +2827,36 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     .to_string();
                 }
                 if let Some(value) = p.get("scope").and_then(Value::as_str)
-                    && matches!(value, "all" | "visible" | "selected" | "people" | "folder" | "album")
+                    && matches!(value, "all" | "visible" | "selected" | "confirmed" | "people" | "folder" | "album")
                 {
                     *scope = value.to_string();
+                }
+                if let Some(values) = p.get("faces").and_then(Value::as_array)
+                    && !values.is_empty()
+                {
+                    confirmed_faces.clone_from(values);
+                    *people = Vec::new();
+                    *confirmed_count = values.len();
+                    *scope = "confirmed".to_string();
+                }
+                if let Some(values) = p.get("people").and_then(Value::as_array) {
+                    let names: Vec<String> =
+                        values.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                    if !names.is_empty() {
+                        *people = names;
+                        *confirmed_faces = Vec::new();
+                        *confirmed_count = p.get("confirmedCount").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                        *scope = "confirmed".to_string();
+                    }
+                }
+                if let Some(value) = p.get("maxPerPerson").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) {
+                    *max_per_person = value.min(10_000);
+                }
+                if let Some(value) = p.get("rebuildEmbeddings").and_then(Value::as_bool) {
+                    *rebuild_embeddings = value;
+                }
+                if let Some(value) = p.get("recognizeAfter").and_then(Value::as_bool) {
+                    *recognize_after = value;
                 }
                 if let Some(value) = p.get("folder").and_then(Value::as_str) {
                     *folders = value.to_string();

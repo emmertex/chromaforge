@@ -1703,6 +1703,20 @@ pub struct UiState {
     pub person_anchor: Option<usize>,
     #[serde(skip)]
     pub person_assign_focus: bool,
+    /// Confirmed faces picked on a person's page (for prototype training / Face Maintenance),
+    /// as `(photo id, region index)`. Cleared when leaving that person's page.
+    #[serde(skip)]
+    pub person_confirmed_selected: std::collections::HashSet<(u64, usize)>,
+    /// Index in the person's `confirmed` grid of the last confirmed-face click, for Shift-click ranges.
+    #[serde(skip)]
+    pub person_confirmed_anchor: Option<usize>,
+    /// People (lowercased keys) picked in the People Confirmed grid for bulk prototype training
+    /// and Face Maintenance.
+    #[serde(skip)]
+    pub people_confirmed_selected: std::collections::HashSet<String>,
+    /// Index in the visible Confirmed people grid of the last click, for Shift-click ranges.
+    #[serde(skip)]
+    pub people_confirmed_anchor: Option<usize>,
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
@@ -2188,6 +2202,12 @@ impl Dialog {
             min_score: face_score_default(),
             behavior: face_behavior_default(),
             confirm_reset: false,
+            confirmed_faces: Vec::new(),
+            people: Vec::new(),
+            confirmed_count: 0,
+            max_per_person: 0,
+            rebuild_embeddings: false,
+            recognize_after: true,
         }
     }
 }
@@ -2423,10 +2443,10 @@ pub enum Dialog {
         suggest_flags: bool,
     },
     FaceMaintenance {
-        /// `detect`, `recognize`, `new`, `rebuild`, `rebuildNamed` or `rescan`.
+        /// `detect`, `recognize`, `new`, `rebuild`, `rebuildNamed`, `trainPrototypes`, `rescan` or `reset`.
         #[serde(default = "face_mode_default")]
         mode: String,
-        /// `all`, `visible`, `selected`, `folder` or `album`.
+        /// `all`, `visible`, `selected`, `confirmed`, `folder` or `album`.
         #[serde(default = "face_scope_default")]
         scope: String,
         /// One or more folder paths, separated by newlines or semicolons.
@@ -2448,6 +2468,24 @@ pub enum Dialog {
         /// Explicit acknowledgement for the destructive reset action.
         #[serde(default)]
         confirm_reset: bool,
+        /// Explicit confirmed faces `[{photo, index, rect}]` passed from a person's page selection.
+        #[serde(default)]
+        confirmed_faces: Vec<serde_json::Value>,
+        /// Explicit people names passed from the People Confirmed multi-select grid.
+        #[serde(default)]
+        people: Vec<String>,
+        /// Total confirmed face count represented by `confirmed_faces` or `people`.
+        #[serde(default)]
+        confirmed_count: usize,
+        /// Optional per-person cap (0 = all matching confirmed faces; > 0 = top N largest faces per person).
+        #[serde(default)]
+        max_per_person: usize,
+        /// Also re-embed selected confirmed faces when training prototypes (instead of reusing cached embeddings).
+        #[serde(default)]
+        rebuild_embeddings: bool,
+        /// Run a suggestion recognition pass immediately after prototype training completes.
+        #[serde(default = "default_true")]
+        recognize_after: bool,
     },
     /// Library ▸ Image Quality Scanner… (issue #1313): score photos for technical
     /// quality (blur, noise, exposure, JPEG blockiness) in the background and flag them Pick /
@@ -2979,6 +3017,10 @@ impl Default for UiState {
             person_assign: String::new(),
             person_anchor: None,
             person_assign_focus: false,
+            person_confirmed_selected: Default::default(),
+            person_confirmed_anchor: None,
+            people_confirmed_selected: Default::default(),
+            people_confirmed_anchor: None,
             hidden_locations: Vec::new(),
             dragging_control: None,
             external_edits: Vec::new(),

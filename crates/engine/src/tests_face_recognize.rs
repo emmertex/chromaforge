@@ -489,6 +489,18 @@ fn unit64(parts: &[(usize, f32)]) -> Vec<f32> {
     v.iter().map(|x| x / n).collect()
 }
 
+/// Run a scoped maintenance pass to its end on the shared worker, and return the scan status afterwards.
+fn pump_maintenance(s: &mut Session) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.faces.maintenance.is_some() {
+        assert!(std::time::Instant::now() < deadline, "the maintenance pass did not finish in time");
+        s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+    s.execute("faces.status", &json!({})).unwrap()
+}
+
 /// Wait for the background grouping worker; queries may initially return an ungrouped page.
 fn clustered(s: &mut Session, params: Value) -> Value {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1602,4 +1614,237 @@ fn split_outlier_is_removed_from_group_and_can_be_restored() {
     s.execute("faces.splitUnknown", &json!({"faces": selected, "split": false})).unwrap();
     let again = clustered(&mut s, json!({}));
     assert_eq!(again["faces"][0]["group"], again["faces"][1]["group"]);
+}
+
+#[test]
+fn prototypes_train_from_confirmed_faces_and_are_listed_cleared_and_capped() {
+    let d = temp("prototypes-train");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    // Ann has two confirmed faces (one per photo), Bob one; the unnamed face teaches nothing
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.6, Some("Bob"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    // training without naming anyone's faces is refused, and nothing is stored
+    assert!(s.execute("faces.trainPrototypes", &json!({"people": ["Nobody"]})).is_err());
+    assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 0);
+
+    let r = s.execute("faces.trainPrototypes", &json!({"scope": "all", "recognizeAfter": false})).unwrap();
+    assert_eq!((r["peopleUpdated"].clone(), r["trainedFaces"].clone()), (json!(2), json!(3)), "{r}");
+    assert_eq!(r["selectedFaces"], 3, "{r}");
+    assert_eq!(r["missingEmbeddings"], 0, "{r}");
+    assert_eq!(r["totalPrototypes"], 2, "{r}");
+    let names: Vec<&str> = r["prototypes"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names, vec!["Ann", "Bob"], "{r}");
+    assert!(r["prototypes"][0]["trainedAt"].is_string(), "a trained prototype says when: {r}");
+
+    // the prototype is on the person's page and in the listing, keyed by the model it was trained for
+    let person = s.execute("faces.person", &json!({"name": "ann"})).unwrap();
+    assert_eq!((person["prototype"]["faces"].clone(), person["prototype"]["selected"].clone()), (json!(2), json!(2)), "{person}");
+    let listed = s.execute("faces.prototypes", &json!({})).unwrap();
+    assert_eq!((listed["totalPeople"].clone(), listed["totalFaces"].clone()), (json!(2), json!(3)), "{listed}");
+    assert_eq!(listed["model"], s.faces.index.tag, "{listed}");
+    let bob = s.execute("faces.prototypes", &json!({"name": "BOB"})).unwrap();
+    assert_eq!(bob["prototypes"].as_array().unwrap().len(), 1, "a name finds its prototype whatever its case: {bob}");
+    assert!(s.execute("faces.prototypes", &json!({"name": 7})).is_err());
+
+    // a cap keeps the selected faces per person (the largest boxes first), while the whole scope still counts
+    let capped = s.execute("faces.trainPrototypes", &json!({"scope": "all", "maxPerPerson": 1, "recognizeAfter": false})).unwrap();
+    assert_eq!((capped["selectedFaces"].clone(), capped["trainedFaces"].clone()), (json!(2), json!(2)), "{capped}");
+    // each person keeps one face, so Ann's prototype no longer averages her second confirmed face
+    assert_eq!(capped["prototypes"][0]["selected"], 1, "{capped}");
+    assert_eq!(s.execute("faces.person", &json!({"name": "Ann"})).unwrap()["prototype"]["selected"], 1);
+    // one person at a time: clearing Bob's prototype leaves Ann's alone
+    s.execute("faces.clearPrototypes", &json!({"people": ["Bob"]})).unwrap();
+    let cleared = s.execute("faces.prototypes", &json!({})).unwrap();
+    assert_eq!(cleared["prototypes"].as_array().unwrap().len(), 1, "{cleared}");
+    assert_eq!(cleared["prototypes"][0]["name"], "Ann");
+    // and clearing everything leaves the person pages with no prototype
+    assert_eq!(s.execute("faces.clearPrototypes", &json!({})).unwrap()["clearedPeople"], 1);
+    assert!(s.execute("faces.person", &json!({"name": "Ann"})).unwrap()["prototype"].is_null());
+    assert!(s.execute("faces.trainPrototypes", &json!({"scope": "all", "maxPerPerson": 0})).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn maintenance_trains_prototypes_and_renames_and_index_drops_keep_them_in_step() {
+    let d = temp("prototypes-maintenance");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    // a capped, named-face maintenance pass embeds nothing new (the faces are indexed) and trains on finishing
+    let r = s.execute("faces.maintain", &json!({"mode": "trainPrototypes", "scope": "all", "maxPerPerson": 1, "recognizeAfter": false})).unwrap();
+    assert_eq!(r["state"], "complete", "{r}");
+    assert_eq!((r["trainedFaces"].clone(), r["peopleUpdated"].clone()), (json!(1), json!(1)), "{r}");
+    let trained = s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(trained["prototypes"][0]["selected"], 1, "{trained}");
+    // renaming a person carries the trained prototype over, so recognition does not fall back to raw faces
+    s.execute("faces.renamePerson", &json!({"from": "Ann", "to": "Anna"})).unwrap();
+    assert!(s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap()["prototypes"].as_array().unwrap().is_empty());
+    assert_eq!(s.execute("faces.prototypes", &json!({"name": "Anna"})).unwrap()["prototypes"].as_array().unwrap().len(), 1);
+    // merging two people drops the stale centroids of both, to be retrained on the combined faces
+    set_regions(&mut s, b, vec![region(0.1, Some("Bea"))]);
+    s.execute("faces.trainPrototypes", &json!({"people": ["Bea"], "recognizeAfter": false})).unwrap();
+    assert_eq!(s.faces.prototypes.len(), 2);
+    s.execute("faces.renamePerson", &json!({"from": "Anna", "to": "Bea", "merge": true})).unwrap();
+    assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 0, "a merge's faces are retrained from scratch");
+    // a rebuild of every named face keeps the prototypes in step with the new embeddings
+    s.execute("faces.trainPrototypes", &json!({"scope": "all", "recognizeAfter": false})).unwrap();
+    assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_face_named_after_training_is_matched_against_at_once() {
+    let d = temp("prototypes-late-name");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    // both faces are embedded while the second is still unnamed
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    let trained = s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(trained["prototypes"][0]["faces"], 1, "{trained}");
+    // the prototype trained on one face, but a face named later teaches recognition at once: the gallery is the
+    // person's faces, not the ones their training happened to see (issue #1886)
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    let gallery = crate::face_gallery::references(&s);
+    let hers: Vec<(u64, usize)> = gallery.iter().filter(|(name, ..)| name.as_str() == "Ann").map(|(_, photo, index, _)| (*photo, *index)).collect();
+    assert_eq!(hers, vec![(a.0, 0), (b.0, 0)], "a name given after training joins the gallery: {gallery:?}");
+    let page = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(page["prototype"]["stale"], false, "a face added later leaves the prototype current: {page}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_face_given_to_someone_else_leaves_the_gallery_and_makes_the_prototype_stale() {
+    let d = temp("prototypes-moved-face");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    assert_eq!(s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap()["prototypes"][0]["faces"], 2);
+    // the second face becomes Bea's: Ann stops matching on it at once (the library's faces are the gallery), and
+    // her prototype says it no longer fits them
+    set_regions(&mut s, b, vec![region(0.1, Some("Bea"))]);
+    let gallery = crate::face_gallery::references(&s);
+    assert!(!gallery.iter().any(|(name, photo, ..)| name.as_str() == "Ann" && *photo == b.0), "a moved face leaves at once: {gallery:?}");
+    assert!(gallery.iter().any(|(name, photo, ..)| name.as_str() == "Bea" && *photo == b.0), "and Bea, untrained, matches on it: {gallery:?}");
+    assert!(crate::face_gallery::stale(&s).contains("ann"));
+    let page = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(page["prototype"]["stale"], true, "{page}");
+    // retraining brings the prototype back in line with the faces the library holds
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    assert!(!crate::face_gallery::stale(&s).contains("ann"));
+    assert_eq!(s.execute("faces.person", &json!({"name": "Ann"})).unwrap()["prototype"]["faces"], 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_trained_person_and_an_untrained_one_are_scored_the_same_way() {
+    let d = temp("prototypes-one-scale");
+    let (mut s, _) = setup(&d, 64);
+    // set the model up first, so the embeddings below are the ones training and recognition see
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, Some("Bob"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.5, Some("Bob"))]);
+    // the two people look exactly alike (the same two faces each), so one query must score them the same — whether
+    // one of them was trained or not: training narrows what is matched, it does not move them onto another scale
+    for id in [a, b] {
+        s.faces.index.insert(id.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+        s.faces.index.insert(id.0, &region(0.5, None).rect, unit64(&[(0, 0.8), (1, 0.6)]));
+    }
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    assert_eq!(s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap()["prototypes"][0]["faces"], 2);
+    let gallery = crate::face_gallery::references(&s);
+    let refs: Vec<(&str, &[f32])> = gallery.iter().map(|(name, _, _, e)| (name.as_str(), &e[..])).collect();
+    let query = unit64(&[(0, 0.9), (1, 0.3)]);
+    let ranked = lcc_faces::matching::rank_top(&query, &refs, 2);
+    let score = |name: &str| ranked.iter().find(|r| r.name == name).map(|r| r.score).expect("both are in the gallery");
+    assert!((score("Ann") - score("Bob")).abs() < 1e-6, "a trained person is scored like an untrained one: {ranked:?}");
+    // and that score is the mean of their two best faces, not their centroid's: before the fix recognition compared
+    // a trained person's centroid alone, which is a different number than the faces everyone else is judged on
+    let centroid = s.faces.prototypes.get("Ann").expect("trained").centroid.clone();
+    let own: Vec<&[f32]> = gallery.iter().filter(|(name, ..)| name.as_str() == "Ann").map(|(_, _, _, e)| &e[..]).collect();
+    let by_faces: f32 = own.iter().filter_map(|e| lcc_faces::matching::cosine(&query, e)).sum::<f32>() / own.len() as f32;
+    assert!((score("Ann") - by_faces).abs() < 1e-6, "scored on their faces: {} vs {by_faces}", score("Ann"));
+    let by_centroid = lcc_faces::matching::cosine(&query, &centroid).expect("comparable");
+    assert!((score("Ann") - by_centroid).abs() > 1e-3, "and not on their centroid: {} vs {by_centroid}", score("Ann"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rebuilding_named_faces_re_embeds_every_named_face_but_trains_only_the_trained() {
+    let d = temp("prototypes-rebuild-embeds");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Bea"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    // a model or alignment change makes every named embedding stale: their photos are queued for the rebuild
+    s.faces.index.forget_region(a.0, &region(0.1, None).rect);
+    s.faces.index.forget_region(b.0, &region(0.1, None).rect);
+    let r = s.execute("faces.maintain", &json!({"mode": "rebuildNamed", "scope": "all"})).unwrap();
+    assert_eq!(r["total"], 2, "every named face in scope is rebuilt, trained or not: {r}");
+    pump_maintenance(&mut s);
+    assert!(!s.faces.index.needs(a.0, &region(0.1, None).rect), "the trained person's face is re-embedded");
+    assert!(!s.faces.index.needs(b.0, &region(0.1, None).rect), "and so is the untrained person's");
+    assert!(s.faces.prototypes.get("Bea").is_none(), "a rebuild trains nobody new");
+    assert_eq!(s.faces.prototypes.get("Ann").expect("trained").faces, 1, "and refreshes the person it does train");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rebuilding_named_faces_refreshes_the_trained_people_and_trains_no_one_new() {
+    let d = temp("prototypes-rebuild-named");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, Some("Bob"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    // another face for Ann, named after her training (embedded, so the maintenance pass has nothing to re-embed)
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.5, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    // a rebuild of the named faces picks her faces up as they are now, and leaves Bob (never trained) alone
+    let r = s.execute("faces.maintain", &json!({"mode": "rebuildNamed", "scope": "all", "rebuildEmbeddings": false})).unwrap();
+    assert_eq!(r["state"], "complete", "{r}");
+    assert_eq!(s.faces.prototypes.get("Ann").unwrap().faces, 3, "the rebuild re-chooses from the faces as they are now");
+    assert!(s.faces.prototypes.get("Bob").is_none(), "a rebuild trains nobody new");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn merging_adds_a_face_to_what_a_person_was_trained_on() {
+    let d = temp("prototypes-merge");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    let one = json!([{"photo": a.0, "index": 0}]);
+    let two = json!([{"photo": b.0, "index": 0}]);
+    // one face, the rest of her confirmed faces recorded as left out of matching
+    let first = s.execute("faces.trainPrototypes", &json!({"faces": one, "recognizeAfter": false})).unwrap();
+    assert_eq!((first["selectedFaces"].clone(), first["prototypes"][0]["selected"].clone()), (json!(1), json!(1)), "{first}");
+    assert_eq!((first["excludedFaces"].clone(), first["prototypes"][0]["excluded"].clone()), (json!(1), json!(1)), "{first}");
+    let left_out = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(left_out["prototype"]["excluded"], 1, "{left_out}");
+    // `merge` adds the chosen face to the trained one, instead of choosing again
+    let merged = s.execute("faces.trainPrototypes", &json!({"faces": two, "merge": true, "recognizeAfter": false})).unwrap();
+    assert_eq!((merged["selectedFaces"].clone(), merged["prototypes"][0]["selected"].clone()), (json!(1), json!(2)), "{merged}");
+    assert_eq!(merged["excludedFaces"], 0, "everything she has is matched now: {merged}");
+    // without `merge`, a chosen face replaces the choice: the face not chosen is left out again
+    let again = s.execute("faces.trainPrototypes", &json!({"faces": two, "recognizeAfter": false})).unwrap();
+    assert_eq!((again["selectedFaces"].clone(), again["prototypes"][0]["selected"].clone()), (json!(1), json!(1)), "{again}");
+    assert_eq!(again["excludedFaces"], 1, "{again}");
+    assert!(s.execute("faces.trainPrototypes", &json!({"faces": two, "merge": 1})).is_err());
+    let _ = std::fs::remove_dir_all(&d);
 }

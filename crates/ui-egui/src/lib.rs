@@ -3840,6 +3840,8 @@ pub struct Caches {
     pub faces_indexed: u64,
     pub faces_pending: u64,
     pub faces_next_pump: f64,
+    /// Last face-maintenance task id whose completion toast has already been shown.
+    pub faces_maintenance_notified: Option<u64>,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,
     /// When to ask the source-colour reader again (`focus_scan::pump`).
