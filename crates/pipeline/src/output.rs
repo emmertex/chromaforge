@@ -537,7 +537,7 @@ mod tests {
     #[test]
     fn sixteen_bit_samples_round_to_the_nearest_eight_bit_code() {
         let mut v: Vec<u16> = (0..=u16::MAX).collect();
-        while v.len() % 3 != 0 {
+        while !v.len().is_multiple_of(3) {
             v.push(0);
         }
         let n = v.len() / 3;
