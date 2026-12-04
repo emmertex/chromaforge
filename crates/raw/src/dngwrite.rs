@@ -1148,6 +1148,145 @@ mod tests {
         assert_eq!(tile_grid(5, 4, 2), (3, 6), "one pixel past a multiple needs another column of tiles");
     }
 
+    /// The Exif directory a DNG gets with `exif: true`, read back: the capture time and its sub-seconds (three digits) and
+    /// time-zone offset (sign, hours, minutes) in both the original and digitized slots, the exposure data as rationals, ISO and
+    /// the 35 mm focal length as SHORTs held to 65535, and the lens. A value that is no value (a zero or negative exposure time,
+    /// aperture or focal length, a 35 mm focal length under 1, an empty lens name, a date that stops at the month) is left out,
+    /// and a directory with nothing in it is not written.
+    #[test]
+    fn the_exif_directory_is_written_from_the_metadata_and_read_back() {
+        use lcc_meta::{DatePrecision, DateTime, Metadata};
+        let when = |offset_minutes| DateTime {
+            year: 2026,
+            month: 3,
+            day: 4,
+            hour: 5,
+            minute: 6,
+            second: 7,
+            millis: 8,
+            offset_minutes,
+            ..Default::default()
+        };
+        let exif_of = |m: Metadata| {
+            let raw = RawImage { metadata: m, ..tiny_raw() };
+            let dng = write_dng(&raw, &DngWriteOptions { exif: true, ..DngWriteOptions::default() }).expect("writes");
+            lcc_tiff::Tiff::parse(&dng).expect("parses").ifds[0].exif.as_deref().cloned()
+        };
+        let m = Metadata {
+            capture_time: Some(when(Some(-330))),
+            exposure_time: Some(0.004),
+            f_number: Some(2.8),
+            iso: Some(100_000),
+            exposure_bias: Some(-0.7),
+            focal_length: Some(50.0),
+            focal_length_35mm: Some(75.4),
+            lens_make: Some("Lens Maker".into()),
+            lens_model: Some("Lens 50".into()),
+            ..Default::default()
+        };
+        let e = exif_of(m.clone()).expect("an Exif directory");
+        for (date, subsec, off) in [
+            (t::DATE_TIME_ORIGINAL, t::SUBSEC_TIME_ORIGINAL, t::OFFSET_TIME_ORIGINAL),
+            (t::DATE_TIME_DIGITIZED, t::SUBSEC_TIME_DIGITIZED, t::OFFSET_TIME_DIGITIZED),
+        ] {
+            assert_eq!(e.string(date).as_deref(), Some("2026:03:04 05:06:07"));
+            assert_eq!(e.string(subsec).as_deref(), Some("008"), "milliseconds, three digits");
+            assert_eq!(e.string(off).as_deref(), Some("-05:30"), "a negative offset is -hh:mm");
+        }
+        let close = |tag, want: f64| {
+            assert!(e.f64s(tag).and_then(|v| v.first().copied()).is_some_and(|v| (v - want).abs() < 1e-9), "tag {tag}: {:?}", e.f64s(tag))
+        };
+        close(t::EXPOSURE_TIME, 0.004);
+        close(t::F_NUMBER, 2.8);
+        close(t::EXPOSURE_BIAS, -0.7);
+        close(t::FOCAL_LENGTH, 50.0);
+        assert_eq!(e.u32(t::ISO_SPEED), Some(65535), "ISO is held to a SHORT");
+        assert_eq!(e.u32(t::FOCAL_LENGTH_35MM), Some(75));
+        assert_eq!(e.string(t::LENS_MAKE).as_deref(), Some("Lens Maker"));
+        assert_eq!(e.string(t::LENS_MODEL).as_deref(), Some("Lens 50"));
+        // offsets: positive, on the hour, a quarter hour, the day's edges
+        for (minutes, want) in [(90, "+01:30"), (0, "+00:00"), (-60, "-01:00"), (345, "+05:45"), (-1, "-00:01")] {
+            let e = exif_of(Metadata { capture_time: Some(when(Some(minutes))), ..Default::default() }).expect("a directory");
+            assert_eq!(e.string(t::OFFSET_TIME_ORIGINAL).as_deref(), Some(want), "{minutes} minutes");
+        }
+        // no offset stated: none written
+        let e = exif_of(Metadata { capture_time: Some(when(None)), ..Default::default() }).expect("a directory");
+        assert!(!e.contains(t::OFFSET_TIME_ORIGINAL) && e.contains(t::DATE_TIME_ORIGINAL));
+        // sub-seconds are zero padded to three digits, and 999 is as written
+        for (millis, want) in [(0, "000"), (9, "009"), (999, "999")] {
+            let e = exif_of(Metadata { capture_time: Some(DateTime { millis, ..when(None) }), ..Default::default() }).expect("a directory");
+            assert_eq!(e.string(t::SUBSEC_TIME_ORIGINAL).as_deref(), Some(want), "{millis} ms");
+        }
+        // values that are no values
+        let none = Metadata {
+            capture_time: Some(DateTime { precision: DatePrecision::Month, ..when(None) }),
+            exposure_time: Some(0.0),
+            f_number: Some(0.0),
+            focal_length: Some(-1.0),
+            focal_length_35mm: Some(0.99),
+            lens_make: Some(String::new()),
+            lens_model: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(exif_of(none).is_none(), "nothing to say, no directory");
+        assert!(exif_of(Metadata::default()).is_none());
+        // the smallest values that are values
+        let e = exif_of(Metadata { f_number: Some(0.1), exposure_time: Some(1e-4), focal_length_35mm: Some(1.0), ..Default::default() })
+            .expect("a directory");
+        assert!(e.contains(t::F_NUMBER) && e.contains(t::EXPOSURE_TIME));
+        assert_eq!(e.u32(t::FOCAL_LENGTH_35MM), Some(1), "a 35 mm focal length of exactly 1 is kept");
+        // and the directory is off unless asked for
+        let raw = RawImage { metadata: m, ..tiny_raw() };
+        let plain = lcc_tiff::Tiff::parse(&write_dng(&raw, &DngWriteOptions::default()).expect("writes")).expect("parses");
+        assert!(plain.ifds[0].exif.is_none());
+    }
+
+    /// The bit depth a lossless JPEG tile is coded at is at least 2 (the coder has no 1-bit precision): all-zero data from a
+    /// 1-bit source is stored at 2 bits, and reads back; the depth is otherwise the larger of the data's own and the source's.
+    #[test]
+    fn the_stored_bit_depth_has_a_floor_of_two_and_follows_the_data() {
+        let bits_of = |raw: &RawImage| {
+            let dng =
+                write_dng(raw, &DngWriteOptions { compression: DngCompression::Lj92 { tile: 16 }, ..DngWriteOptions::default() }).expect("writes");
+            let tiff = lcc_tiff::Tiff::parse(&dng).expect("parses");
+            assert_eq!(crate::decode(&dng).expect("decodes").data, raw.data, "reads back");
+            tiff.ifds[0].u32(t::BITS_PER_SAMPLE).expect("BitsPerSample")
+        };
+        assert_eq!(bits_of(&RawImage { data: RawData::U16(vec![0; 64]), bits: 1, ..tiny_raw() }), 2);
+        assert_eq!(bits_of(&RawImage { data: RawData::U16(vec![0; 64]), bits: 0, ..tiny_raw() }), 2);
+        assert_eq!(bits_of(&RawImage { data: RawData::U16(vec![1; 64]), bits: 1, ..tiny_raw() }), 2, "data of 1 needs one bit, the floor is 2");
+        assert_eq!(bits_of(&RawImage { data: RawData::U16(vec![0; 64]), bits: 3, ..tiny_raw() }), 3, "the source's depth");
+        assert_eq!(bits_of(&RawImage { data: RawData::U16(vec![7; 64]), bits: 3, ..tiny_raw() }), 3);
+        assert_eq!(bits_of(&RawImage { data: RawData::U16(vec![8; 64]), bits: 3, ..tiny_raw() }), 4, "data past the source's depth");
+        assert_eq!(bits_of(&RawImage { data: RawData::U16(vec![u16::MAX; 64]), bits: 12, ..tiny_raw() }), 16);
+    }
+
+    /// A black level stated once is written once per sample of a pixel (RGB data), and one stated per sample is written as is.
+    #[test]
+    fn a_single_black_level_is_written_for_every_sample_of_a_pixel() {
+        let blacks = |black: BlackLevel, cpp: usize| {
+            let (w, h) = (4usize, 4usize);
+            let full = Rect::new(0, 0, w, h);
+            let raw = RawImage {
+                cpp,
+                width: w,
+                height: h,
+                data: RawData::U16(vec![100; w * h * cpp]),
+                black,
+                white: vec![4095.0],
+                active_area: full,
+                crop: full,
+                ..tiny_raw()
+            };
+            let dng = write_dng(&raw, &DngWriteOptions { compression: DngCompression::Uncompressed, ..DngWriteOptions::default() }).expect("writes");
+            lcc_tiff::Tiff::parse(&dng).expect("parses").ifds[0].f64s(t::BLACK_LEVEL).expect("BlackLevel")
+        };
+        assert_eq!(blacks(BlackLevel::uniform(5.0), 3), vec![5.0, 5.0, 5.0]);
+        assert_eq!(blacks(BlackLevel::uniform(5.0), 1), vec![5.0]);
+        let per_sample = BlackLevel { values: vec![1.0, 2.0, 3.0], ..BlackLevel::uniform(0.0) };
+        assert_eq!(blacks(per_sample, 3), vec![1.0, 2.0, 3.0]);
+    }
+
     /// An 8×8 linear 12-bit raw.
     fn tiny_raw() -> RawImage {
         let (w, h) = (8usize, 8usize);
