@@ -764,7 +764,7 @@ fn with_spot_left_of_in(mut s: DevelopSettings, win: PixelWindow, gap: f64, out:
     // (the box's right edge moves with the centre one for one)
     let cx = 0.3 + (win.x as f64 - gap - first) / ow as f64;
     let sp = at(cx);
-    let Some((target, _)) = crate::spots::spot_reads(&sp, &frame, ow, oh, ppl) else { unreachable!("a spot on the frame has a layout") };
+    let (target, _) = crate::spots::spot_reads(&sp, &frame, ow, oh, ppl).expect("a spot on the frame has a layout");
     assert!(
         target.x1 <= win.x as f64 - gap + 1.0 && target.x1 >= win.x as f64 - gap - 1.0,
         "the spot's box ends {gap} px left of the window: {target:?}"
