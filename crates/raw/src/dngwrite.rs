@@ -123,36 +123,11 @@ fn deflate_tile(tile: u32) -> usize {
     (tile.max(16) & !15).min(MAX_DEFLATE_TILE) as usize
 }
 
-/// IEEE 754 binary32 → binary16 (round to nearest even; overflow → ±inf, NaN kept).
+/// IEEE 754 binary32 → binary16 bits: round to nearest, ties to even; a value past the half range (65520 and up) is
+/// ±infinity, a NaN stays a (quiet) NaN. The `half` crate's conversion, the one the rest of the workspace uses, so the writer
+/// has no converter of its own (the bit patterns at each edge are pinned in this file's tests).
 pub fn f32_to_f16(v: f32) -> u16 {
-    let b = v.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let exp = ((b >> 23) & 0xff) as i32;
-    let man = b & 0x7f_ffff;
-    if exp == 0xff {
-        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
-    }
-    let e = exp - 127 + 15;
-    if e >= 0x1f {
-        return sign | 0x7c00;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        // subnormal half
-        let m = man | 0x80_0000;
-        let shift = (14 - e) as u32;
-        let half = m >> shift;
-        let rem = m & ((1 << shift) - 1);
-        let mid = 1 << (shift - 1);
-        let r = if rem > mid || (rem == mid && half & 1 == 1) { half + 1 } else { half };
-        return sign | r as u16;
-    }
-    let half = ((e as u32) << 10) | (man >> 13);
-    let rem = man & 0x1fff;
-    let r = if rem > 0x1000 || (rem == 0x1000 && half & 1 == 1) { half + 1 } else { half };
-    sign | r as u16
+    half::f16::from_f32(v).to_bits()
 }
 
 /// Apply the floating-point predictor (inverse of `unpack::undo_float_predictor`) to one row of
@@ -764,6 +739,67 @@ mod tests {
         }
         let back = crate::decode(&write_dng(&raw, &DngWriteOptions::default()).expect("default tiles write")).expect("decodes");
         assert_eq!(back.data, raw.data, "default tiles keep the samples");
+    }
+
+    /// `f32_to_f16` at every edge of the binary16 range, against bit patterns worked out by hand from the format (1 sign,
+    /// 5 exponent, 10 mantissa bits): the largest finite value and the tie that rounds to infinity, the smallest normal and
+    /// the largest subnormal, the smallest subnormal and the ties around it, round-half-to-even in the normal and the
+    /// subnormal range, signed zero, infinities and NaN.
+    #[test]
+    fn f32_to_f16_is_pinned_at_the_edges_of_the_half_range() {
+        let ulp = |e: i32| 2f32.powi(e);
+        let cases: Vec<(&str, f32, u16)> = vec![
+            ("one", 1.0, 0x3c00),
+            ("minus two", -2.0, 0xc000),
+            ("zero", 0.0, 0x0000),
+            ("minus zero", -0.0, 0x8000),
+            // the top: 65504 is the largest finite half; halfway to the next (65536) is 65520, a tie to the even
+            // neighbour, which is infinity (the mantissa of 65504 is odd)
+            ("largest finite half", 65504.0, 0x7bff),
+            ("just under the overflow tie", f32::from_bits(65520f32.to_bits() - 1), 0x7bff),
+            ("the overflow tie", 65520.0, 0x7c00),
+            ("just over the overflow tie", f32::from_bits(65520f32.to_bits() + 1), 0x7c00),
+            ("minus largest finite half", -65504.0, 0xfbff),
+            ("minus the overflow tie", -65520.0, 0xfc00),
+            ("a billion", 1e9, 0x7c00),
+            ("f32 max", f32::MAX, 0x7c00),
+            // the bottom of the normal range and the top of the subnormals
+            ("smallest normal, 2^-14", ulp(-14), 0x0400),
+            ("largest subnormal, 1023 * 2^-24", 1023.0 * ulp(-24), 0x03ff),
+            ("smallest subnormal, 2^-24", ulp(-24), 0x0001),
+            ("minus smallest subnormal", -ulp(-24), 0x8001),
+            // 2^-25 is halfway between 0 and 2^-24: ties to even (0), just above it up
+            ("the underflow tie, 2^-25", ulp(-25), 0x0000),
+            ("just over the underflow tie", ulp(-25) * (1.0 + f32::EPSILON), 0x0001),
+            ("just under the underflow tie", ulp(-25) * (1.0 - f32::EPSILON / 2.0), 0x0000),
+            ("minus the underflow tie", -ulp(-25), 0x8000),
+            ("below it, 2^-26", ulp(-26), 0x0000),
+            ("smallest f32 subnormal", f32::from_bits(1), 0x0000),
+            // subnormal ties: 1.5 * 2^-24 (between 1 and 2, even is 2) and 2.5 * 2^-24 (between 2 and 3, even is 2)
+            ("tie between subnormals 1 and 2", 1.5 * ulp(-24), 0x0002),
+            ("tie between subnormals 2 and 3", 2.5 * ulp(-24), 0x0002),
+            ("just over the tie between 2 and 3", 2.5 * ulp(-24) * (1.0 + f32::EPSILON), 0x0003),
+            // a subnormal tie that carries into the normal range: halfway between the largest subnormal and 2^-14
+            ("tie up into the smallest normal", 1023.5 * ulp(-24), 0x0400),
+            // normal ties: 1 + 2^-11 is halfway between 0x3c00 (even) and 0x3c01; 1 + 3 * 2^-11 between 0x3c01 and 0x3c02 (even)
+            ("normal tie, even below", 1.0 + ulp(-11), 0x3c00),
+            ("normal tie, even above", 1.0 + 3.0 * ulp(-11), 0x3c02),
+            ("just over a normal tie", 1.0 + ulp(-11) + ulp(-23), 0x3c01),
+            ("just under a normal tie", 1.0 + ulp(-11) - ulp(-23), 0x3c00),
+            ("a mantissa carry into the exponent", 2.0 - ulp(-12), 0x4000),
+            // not finite
+            ("infinity", f32::INFINITY, 0x7c00),
+            ("minus infinity", f32::NEG_INFINITY, 0xfc00),
+        ];
+        for (what, v, want) in cases {
+            assert_eq!(f32_to_f16(v), want, "{what}: {v:e} -> {:#06x}", f32_to_f16(v));
+        }
+        // NaN stays a NaN (exponent all ones, a mantissa bit set), never infinity, whatever its payload or sign
+        for bits in [0x7fc0_0000u32, 0x7f80_0001, 0xffc0_0000, 0x7fff_ffff] {
+            let h = f32_to_f16(f32::from_bits(bits));
+            assert_eq!(h & 0x7c00, 0x7c00, "{bits:#x}: exponent");
+            assert_ne!(h & 0x03ff, 0, "{bits:#x}: a NaN must not become infinity ({h:#06x})");
+        }
     }
 
     /// An 8×8 linear 12-bit raw.

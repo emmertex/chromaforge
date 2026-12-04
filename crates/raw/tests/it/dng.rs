@@ -262,10 +262,8 @@ fn deflate_roundtrips_integer_and_float() {
             assert!((a - b).abs() <= tol, "{a} vs {b} (half: {half})");
         }
     }
+    // (the edge cases of the converter are pinned in `dngwrite`'s unit tests)
     assert_eq!(lcc_raw::dngwrite::f32_to_f16(1.0), 0x3c00);
-    assert_eq!(lcc_raw::dngwrite::f32_to_f16(-2.0), 0xc000);
-    assert_eq!(lcc_raw::dngwrite::f32_to_f16(1e9), 0x7c00);
-    assert_eq!(lcc_raw::dngwrite::f32_to_f16(2f32.powi(-24)), 0x0001);
 }
 
 #[test]
@@ -456,15 +454,8 @@ fn fp_encode(vals: &[f32], bytes_per: usize, stride: usize, w_samples: usize) ->
 }
 
 fn f32_to_f16(v: f32) -> u16 {
-    // exact for the test values (multiples of 1/64 in [0, 4))
-    let b = v.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    if v == 0.0 {
-        return sign;
-    }
-    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-    let man = ((b >> 13) & 0x3ff) as u16;
-    sign | ((exp as u16) << 10) | man
+    // the reference the reader's tests encode with (the writer's own converter is `half`'s too: not an oracle for it)
+    half::f16::from_f32(v).to_bits()
 }
 
 fn f32_to_f24(v: f32) -> u32 {
