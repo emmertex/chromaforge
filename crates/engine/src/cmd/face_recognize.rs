@@ -1641,7 +1641,7 @@ mod imp {
         {
             let filter = s.people_filter();
             let mut ids: Vec<PhotoId> = Vec::new();
-            for id in s.catalog.query(&filter) {
+            for id in s.catalog.query(&filter, &lcc_catalog::Sort::default()) {
                 if s.catalog.photo(id).is_some_and(|ph| ph.in_library()) {
                     ids.push(id);
                 }
