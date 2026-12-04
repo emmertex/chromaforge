@@ -588,7 +588,7 @@ fn automatic_ai_masks_do_not_depend_on_the_window() {
         };
         m.adjust.exposure = -2.0;
         s.masks.push(m);
-        check(&format!("{shape:?}"), &s, PixelWindow { x: 100, y: 0, w: 400, h: 300 }, 40, 2.0);
+        check(&format!("{shape:?}"), &s, PixelWindow { x: 100, y: 0, w: 400, h: 300 }, 1, 0.05);
     }
 }
 
