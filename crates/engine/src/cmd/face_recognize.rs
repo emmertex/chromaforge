@@ -2891,6 +2891,7 @@ mod imp {
     /// offered until the faces of the person it looks more like are embedded. [`RIVAL_CHECKS`] times `limit` faces are
     /// checked against everyone else, and up to [`RIVAL_CHECKS`] times as many until one is kept; `ready` says whether a
     /// recognition model is chosen and its index is available.
+    #[cfg(test)]
     pub fn similar(s: &mut Session, key: &str, limit: usize, scope: &super::Scope) -> Similar {
         let none = Similar { items: Vec::new(), ready: false, pending: 0 };
         let Some(_) = s.face_models_dir.clone() else { return none };
@@ -2902,7 +2903,7 @@ mod imp {
     }
 
     /// What a person's page needs from recognition — the unnamed faces that look like them, and their prototype as
-    /// stored — from one walk of the library: [`similar`] and the prototype's staleness both read the gallery, so
+    /// stored — from one walk of the library: the look-alike search and the prototype's staleness both read the gallery, so
     /// it is built once here. `looking` is false when no face carries the name, so the page says "none yet" rather
     /// than "not looking".
     pub fn person_page(s: &mut Session, key: &str, limit: usize, scope: &super::Scope, looking: bool) -> (Similar, Value) {
@@ -3889,10 +3890,6 @@ mod imp {
 
     pub fn restart(_: &mut Session, _: &Value) -> Result<Value> {
         Err(bad("faces.restart", "this build cannot run face recognition"))
-    }
-
-    pub fn similar(_: &mut Session, _: &str, _: usize, _: &super::Scope) -> super::Similar {
-        super::Similar { items: Vec::new(), ready: false, pending: 0 }
     }
 
     pub fn suggest_for(_: &mut Session, _: &[(u64, usize, lcc_geom::Rect)]) -> std::collections::HashMap<(u64, usize), (String, f32)> {
