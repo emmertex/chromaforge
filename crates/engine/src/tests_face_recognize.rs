@@ -1603,3 +1603,83 @@ fn split_outlier_is_removed_from_group_and_can_be_restored() {
     let again = clustered(&mut s, json!({}));
     assert_eq!(again["faces"][0]["group"], again["faces"][1]["group"]);
 }
+
+#[test]
+fn prototypes_train_from_confirmed_faces_and_are_listed_cleared_and_capped() {
+    let d = temp("prototypes-train");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    // Ann has two confirmed faces (one per photo), Bob one; the unnamed face teaches nothing
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.6, Some("Bob"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    // training without naming anyone's faces is refused, and nothing is stored
+    assert!(s.execute("faces.trainPrototypes", &json!({"people": ["Nobody"]})).is_err());
+    assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 0);
+
+    let r = s.execute("faces.trainPrototypes", &json!({"scope": "all", "recognizeAfter": false})).unwrap();
+    assert_eq!((r["peopleUpdated"].clone(), r["trainedFaces"].clone()), (json!(2), json!(3)), "{r}");
+    assert_eq!(r["selectedFaces"], 3, "{r}");
+    assert_eq!(r["missingEmbeddings"], 0, "{r}");
+    assert_eq!(r["totalPrototypes"], 2, "{r}");
+    let names: Vec<&str> = r["prototypes"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names, vec!["Ann", "Bob"], "{r}");
+    assert!(r["prototypes"][0]["trainedAt"].is_string(), "a trained prototype says when: {r}");
+
+    // the prototype is on the person's page and in the listing, keyed by the model it was trained for
+    let person = s.execute("faces.person", &json!({"name": "ann"})).unwrap();
+    assert_eq!((person["prototype"]["faces"].clone(), person["prototype"]["selected"].clone()), (json!(2), json!(2)), "{person}");
+    let listed = s.execute("faces.prototypes", &json!({})).unwrap();
+    assert_eq!((listed["totalPeople"].clone(), listed["totalFaces"].clone()), (json!(2), json!(3)), "{listed}");
+    assert_eq!(listed["model"], s.faces.index.tag, "{listed}");
+    let bob = s.execute("faces.prototypes", &json!({"name": "BOB"})).unwrap();
+    assert_eq!(bob["prototypes"].as_array().unwrap().len(), 1, "a name finds its prototype whatever its case: {bob}");
+    assert!(s.execute("faces.prototypes", &json!({"name": 7})).is_err());
+
+    // a cap keeps the selected faces per person (the largest boxes first), while the whole scope still counts
+    let capped = s.execute("faces.trainPrototypes", &json!({"scope": "all", "maxPerPerson": 1, "recognizeAfter": false})).unwrap();
+    assert_eq!((capped["selectedFaces"].clone(), capped["trainedFaces"].clone()), (json!(2), json!(2)), "{capped}");
+    // each person keeps one face, so Ann's prototype no longer averages her second confirmed face
+    assert_eq!(capped["prototypes"][0]["selected"], 1, "{capped}");
+    assert_eq!(s.execute("faces.person", &json!({"name": "Ann"})).unwrap()["prototype"]["selected"], 1);
+    // one person at a time: clearing Bob's prototype leaves Ann's alone
+    s.execute("faces.clearPrototypes", &json!({"people": ["Bob"]})).unwrap();
+    let cleared = s.execute("faces.prototypes", &json!({})).unwrap();
+    assert_eq!(cleared["prototypes"].as_array().unwrap().len(), 1, "{cleared}");
+    assert_eq!(cleared["prototypes"][0]["name"], "Ann");
+    // and clearing everything leaves the person pages with no prototype
+    assert_eq!(s.execute("faces.clearPrototypes", &json!({})).unwrap()["clearedPeople"], 1);
+    assert!(s.execute("faces.person", &json!({"name": "Ann"})).unwrap()["prototype"].is_null());
+    assert!(s.execute("faces.trainPrototypes", &json!({"scope": "all", "maxPerPerson": 0})).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn maintenance_trains_prototypes_and_renames_and_index_drops_keep_them_in_step() {
+    let d = temp("prototypes-maintenance");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    // a capped, named-face maintenance pass embeds nothing new (the faces are indexed) and trains on finishing
+    let r = s.execute("faces.maintain", &json!({"mode": "trainPrototypes", "scope": "all", "maxPerPerson": 1, "recognizeAfter": false})).unwrap();
+    assert_eq!(r["state"], "complete", "{r}");
+    assert_eq!((r["trainedFaces"].clone(), r["peopleUpdated"].clone()), (json!(1), json!(1)), "{r}");
+    let trained = s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(trained["prototypes"][0]["selected"], 1, "{trained}");
+    // renaming a person carries the trained prototype over, so recognition does not fall back to raw faces
+    s.execute("faces.renamePerson", &json!({"from": "Ann", "to": "Anna"})).unwrap();
+    assert!(s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap()["prototypes"].as_array().unwrap().is_empty());
+    assert_eq!(s.execute("faces.prototypes", &json!({"name": "Anna"})).unwrap()["prototypes"].as_array().unwrap().len(), 1);
+    // merging two people drops the stale centroids of both, to be retrained on the combined faces
+    set_regions(&mut s, b, vec![region(0.1, Some("Bea"))]);
+    s.execute("faces.trainPrototypes", &json!({"people": ["Bea"], "recognizeAfter": false})).unwrap();
+    assert_eq!(s.faces.prototypes.len(), 2);
+    s.execute("faces.renamePerson", &json!({"from": "Anna", "to": "Bea", "merge": true})).unwrap();
+    assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 0, "a merge's faces are retrained from scratch");
+    // a rebuild of every named face keeps the prototypes in step with the new embeddings
+    s.execute("faces.trainPrototypes", &json!({"scope": "all", "recognizeAfter": false})).unwrap();
+    assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 1);
+    let _ = std::fs::remove_dir_all(&d);
+}

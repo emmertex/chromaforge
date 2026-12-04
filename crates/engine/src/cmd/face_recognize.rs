@@ -206,6 +206,40 @@ fn unnamed_faces_param(s: &Session, cmd: &str, p: &Value) -> Result<Vec<(u64, us
     Ok(out)
 }
 
+/// Confirmed (**Named**) face regions given to prototype training or maintenance commands, checked
+/// before anything runs: each must be a `RegionKind::Face` with a non-empty name on an in-library
+/// photo (a stale list or an unnamed face is refused without changing anything).
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_faces_param(s: &Session, cmd: &str, p: &Value) -> Result<Vec<(u64, usize, lcc_geom::Rect)>> {
+    let list = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(cmd, "missing `faces`"))?;
+    if list.is_empty() || list.len() > 100_000 {
+        return Err(bad(cmd, "select between 1 and 100000 faces"));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    let mut seen = std::collections::HashSet::new();
+    for face in list {
+        let id = lcc_catalog::PhotoId(face.get("photo").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "missing `photo`"))?);
+        let index =
+            face.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "invalid face `index`"))?;
+        if !seen.insert((id, index)) {
+            continue;
+        }
+        let photo = s.catalog.photo(id).filter(|p| p.in_library()).ok_or_else(|| bad(cmd, "photo is no longer in the catalog"))?;
+        let region = photo.meta.regions.get(index).ok_or_else(|| bad(cmd, "face no longer exists"))?;
+        if region.kind != lcc_meta::RegionKind::Face || region.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+            return Err(bad(cmd, "selected faces must be confirmed (named) faces; reload People and try again"));
+        }
+        if let Some(rect) = face.get("rect") {
+            let rect: lcc_geom::Rect = serde_json::from_value(rect.clone()).map_err(|_| bad(cmd, "invalid `rect`"))?;
+            if rect != region.rect {
+                return Err(bad(cmd, "a selected face changed; reload the faces and try again"));
+            }
+        }
+        out.push((id.0, index, region.rect));
+    }
+    Ok(out)
+}
+
 /// Split an unnamed face out of automatic grouping, or restore it. This is a reversible local
 /// People decision rather than a photo edit; its box prevents a changed region inheriting it.
 fn split_unknown(s: &mut Session, p: &Value) -> Result<Value> {
@@ -487,6 +521,14 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     let photos = ops.len();
     s.commit(if other { "Merge People" } else { "Rename Person" }, Op::Batch { ops })?;
     s.skip_auto_write = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.faces.prototypes.rename(&from, &to, other) {
+        if let Err(e) = s.faces.prototypes.save() {
+            log::warn!("could not save face prototypes after rename: {e}");
+        }
+        s.faces.suggestions.complete = false;
+        s.faces.suggestions.indexed = usize::MAX;
+    }
     if s.filter.person.as_deref().is_some_and(|n| n.trim().to_lowercase() == from_key) {
         s.filter.person = Some(to.clone());
     }
@@ -942,8 +984,9 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
     let confirmed: Vec<Value> =
         confirmed.iter().map(|f| json!({"photo": f.photo, "index": f.index, "rect": rect_json(&f.rect), "view": rect_json(&f.view)})).collect();
     let similar = if total > 0 { imp::similar(s, &key, limit, &scope) } else { Similar { items: Vec::new(), ready: false, pending: 0 } };
+    let prototype = imp::person_prototype_json(s, &key);
     Ok(
-        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending}),
+        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "prototype": prototype}),
     )
 }
 
@@ -965,7 +1008,8 @@ mod imp {
     use super::super::face_detect::{LABEL, MARK};
     use super::super::face_models::{finish_downloads, installed_models, read_settings, set_paused, switches, top_faces_value};
     use super::Similar;
-    use crate::faces_index::{FaceScanItem, FaceScanMode, FaceScanRun, FaceScanStatus};
+    use crate::face_prototypes::{PersonPrototype, PrototypeSample, person_key};
+    use crate::faces_index::{FaceScanItem, FaceScanMode, FaceScanRun, FaceScanStatus, PrototypePlan};
     use crate::faces_worker::{Done, EDGE, PREFETCH, Pace, Prepared, Worker, max_workers, process, target_workers};
     use crate::{Result, Session};
 
@@ -1030,14 +1074,18 @@ mod imp {
             s.faces.scanned.reset(scan_path);
         }
         let cache = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(format!("face-embeddings-{id}.bin")));
+        let proto_path = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(format!("face-prototypes-{id}.json")));
         if s.faces.index.tag != tag || s.faces.index.path != cache {
             if s.faces.maintenance.is_some() {
                 abort_maintenance(s);
             }
             s.faces.index.reset(&tag, dim, cache);
+            s.faces.prototypes.reset(&tag, dim, proto_path);
             s.faces.queue.clear();
             s.faces.queue_stamp = None;
             s.faces.in_flight.clear();
+        } else if s.faces.prototypes.tag != tag || s.faces.prototypes.path != proto_path {
+            s.faces.prototypes.reset(&tag, dim, proto_path);
         }
         s.faces.manifest = Some((tag, installed.manifest.clone()));
         Ok(installed.manifest)
@@ -1323,8 +1371,9 @@ mod imp {
             "new" | "newitems" | "new-only" => Ok(FaceScanMode::New),
             "rebuild" | "all" => Ok(FaceScanMode::Rebuild),
             "rebuildnamed" | "named" | "confirmed" => Ok(FaceScanMode::RebuildNamed),
+            "trainprototypes" | "train" | "prototypes" => Ok(FaceScanMode::TrainPrototypes),
             "rescan" | "redetect" | "re-detect" => Ok(FaceScanMode::Rescan),
-            _ => Err(bad(C, "`mode` is `detect`, `recognize`, `new`, `rebuild`, `rebuildNamed`, or `rescan`")),
+            _ => Err(bad(C, "`mode` is `detect`, `recognize`, `new`, `rebuild`, `rebuildNamed`, `trainPrototypes`, or `rescan`")),
         }
     }
 
@@ -1492,8 +1541,347 @@ mod imp {
             FaceScanMode::New => !s.faces.scanned.contains(id.0) && (needs_embedding || needs_search(s, photo)),
             FaceScanMode::Rebuild => has_face,
             FaceScanMode::RebuildNamed => has_named_face,
+            FaceScanMode::TrainPrototypes => photo.meta.regions.iter().any(|region| {
+                region.kind == RegionKind::Face
+                    && region.name.as_deref().is_some_and(|name| !name.trim().is_empty())
+                    && s.faces.index.needs(id.0, &region.rect)
+            }),
             FaceScanMode::Rescan => true,
         }
+    }
+
+    pub fn person_prototype_json(s: &mut Session, key: &str) -> Value {
+        let _ = current_manifest(s, "faces.person", false);
+        match s.faces.prototypes.get(key) {
+            Some(p) => json!({"faces": p.faces, "selected": p.selected, "trainedAt": p.trained_at}),
+            None => Value::Null,
+        }
+    }
+
+    /// Optional `people: [name]` selector for confirmed-face training and maintenance.
+    fn people_filter_param(p: &Value, cmd: &str) -> Result<Option<std::collections::HashSet<String>>> {
+        let Some(value) = p.get("people") else { return Ok(None) };
+        if value.is_null() {
+            return Ok(None);
+        }
+        let list = value.as_array().ok_or_else(|| bad(cmd, "`people` must be a list of person names"))?;
+        if list.is_empty() || list.len() > 10_000 {
+            return Err(bad(cmd, "select between 1 and 10000 people"));
+        }
+        let mut keys = std::collections::HashSet::with_capacity(list.len());
+        for item in list {
+            let text = item.as_str().ok_or_else(|| bad(cmd, "every `people` entry must be text"))?.trim();
+            if text.is_empty() || text.chars().count() > 200 || text.chars().any(char::is_control) {
+                return Err(bad(cmd, "every `people` entry must be a valid person name"));
+            }
+            keys.insert(person_key(text));
+        }
+        Ok(Some(keys))
+    }
+
+    /// Optional `maxPerPerson` cap (1..=10000, or null for all confirmed faces).
+    fn max_per_person_param(p: &Value, cmd: &str) -> Result<Option<usize>> {
+        let Some(value) = p.get("maxPerPerson") else { return Ok(None) };
+        if value.is_null() {
+            return Ok(None);
+        }
+        let count = value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=crate::face_prototypes::MAX_SAMPLES_PER_PERSON).contains(n))
+            .ok_or_else(|| bad(cmd, format!("`maxPerPerson` must be a whole number from 1 to {}", crate::face_prototypes::MAX_SAMPLES_PER_PERSON)))?;
+        Ok(Some(count))
+    }
+
+    /// Face box pixel area used to rank highest-resolution confirmed examples when capping `maxPerPerson`.
+    fn confirmed_face_area(photo: &Photo, rect: &Rect) -> f64 {
+        let w = f64::from(photo.width.max(1));
+        let h = f64::from(photo.height.max(1));
+        let area = (rect.x1 - rect.x0).max(0.0) * (rect.y1 - rect.y0).max(0.0) * w * h;
+        if area.is_finite() { area } else { f64::NEG_INFINITY }
+    }
+
+    /// Keep at most `limit` confirmed faces per person, preferring the largest (highest-resolution) face boxes.
+    fn cap_confirmed_per_person(s: &Session, faces: Vec<(u64, usize, Rect)>, limit: usize) -> Vec<(u64, usize, Rect)> {
+        let mut by_person: std::collections::HashMap<String, Vec<(f64, u64, usize, Rect)>> = std::collections::HashMap::new();
+        for (photo_id, index, rect) in faces {
+            let Some(photo) = s.catalog.photo(PhotoId(photo_id)) else { continue };
+            let Some(name) = photo.meta.regions.get(index).and_then(|r| r.name.as_deref()).map(str::trim).filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let area = confirmed_face_area(photo, &rect);
+            by_person.entry(person_key(name)).or_default().push((area, photo_id, index, rect));
+        }
+        let mut out = Vec::new();
+        for (_, mut group) in by_person {
+            group.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            group.truncate(limit);
+            out.extend(group.into_iter().map(|(_, photo, index, rect)| (photo, index, rect)));
+        }
+        out.sort_by_key(|(photo, index, _)| (*photo, *index));
+        out
+    }
+
+    /// Resolve confirmed (named) faces targeted for prototype training or named-face rebuild.
+    fn resolve_confirmed_targets(s: &mut Session, cmd: &str, p: &Value) -> Result<(Vec<(u64, usize, Rect)>, String)> {
+        let max_per_person = max_per_person_param(p, cmd)?;
+        if p.get("faces").is_some() {
+            if ["ids", "scope", "folder", "folders", "album", "albums", "people"].iter().any(|key| p.get(*key).is_some()) {
+                return Err(bad(cmd, "`faces` cannot be combined with photo or people scope selectors"));
+            }
+            let mut faces = super::confirmed_faces_param(s, cmd, p)?;
+            if let Some(limit) = max_per_person {
+                faces = cap_confirmed_per_person(s, faces, limit);
+            }
+            return Ok((faces, "selected confirmed faces".to_string()));
+        }
+        let people_filter = people_filter_param(p, cmd)?;
+        let (scope_ids, mut description) = if p.get("scope").and_then(Value::as_str).map(str::trim) == Some("filter")
+            && ["ids", "folder", "folders", "album", "albums"].iter().all(|key| p.get(*key).is_none())
+        {
+            let filter = s.people_filter();
+            let mut ids: Vec<PhotoId> = Vec::new();
+            for id in s.catalog.query(&filter) {
+                if s.catalog.photo(id).is_some_and(|ph| ph.in_library()) {
+                    ids.push(id);
+                }
+            }
+            ids.sort_by_key(|id| id.0);
+            ids.dedup();
+            (ids, "filter".to_string())
+        } else {
+            maintenance_scope(s, p)?
+        };
+        let mut faces = Vec::new();
+        for id in &scope_ids {
+            let Some(photo) = s.catalog.photo(*id).filter(|ph| ph.in_library()) else { continue };
+            for (index, region) in photo.meta.regions.iter().enumerate() {
+                if region.kind != RegionKind::Face {
+                    continue;
+                }
+                let Some(name) = region.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
+                if let Some(allowed) = &people_filter
+                    && !allowed.contains(&person_key(name))
+                {
+                    continue;
+                }
+                faces.push((id.0, index, region.rect));
+            }
+        }
+        if let Some(limit) = max_per_person {
+            faces = cap_confirmed_per_person(s, faces, limit);
+        }
+        if let Some(allowed) = &people_filter {
+            description = if description == "all" {
+                format!("{} selected person(s)", allowed.len())
+            } else {
+                format!("{} selected person(s) in {description}", allowed.len())
+            };
+        }
+        Ok((faces, description))
+    }
+
+    struct PrototypeSummary {
+        trained_faces: usize,
+        selected_faces: usize,
+        missing_embeddings: usize,
+        people_updated: usize,
+        prototypes: Vec<Value>,
+        scan: Option<Value>,
+    }
+
+    /// Compute and persist prototypes from the embedded confirmed faces in `targets`, then invalidate
+    /// suggestion caches so subsequent recognition passes immediately use the updated prototypes.
+    fn apply_prototype_training(s: &mut Session, targets: &[(u64, usize, Rect)], replace: bool, recognize_after: bool) -> Result<PrototypeSummary> {
+        // one person's confirmed faces as the training pass collects them
+        struct Collected {
+            name: String,
+            embeddings: Vec<Arc<[f32]>>,
+            samples: Vec<PrototypeSample>,
+            selected: usize,
+        }
+
+        let skip_odd = s.face_models_dir.as_deref().is_some_and(|d| read_settings(d).skip_odd);
+        let mut by_person: std::collections::HashMap<String, Collected> = std::collections::HashMap::new();
+        let mut selected_faces = 0usize;
+        let mut missing_embeddings = 0usize;
+        for (photo_id, index, rect) in targets {
+            let Some(photo) = s.catalog.photo(PhotoId(*photo_id)).filter(|ph| ph.in_library()) else { continue };
+            let Some(region) = photo.meta.regions.get(*index).filter(|r| r.kind == RegionKind::Face) else { continue };
+            let Some(name) = region.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
+            selected_faces = selected_faces.saturating_add(1);
+            let key = person_key(name);
+            let collected = by_person.entry(key).or_insert_with(|| Collected {
+                name: name.to_string(),
+                embeddings: Vec::new(),
+                samples: Vec::new(),
+                selected: 0,
+            });
+            collected.selected = collected.selected.saturating_add(1);
+            if let Some(emb) = s.faces.index.get(*photo_id, rect) {
+                collected.embeddings.push(emb.clone());
+                if collected.samples.len() < crate::face_prototypes::MAX_SAMPLES_PER_PERSON {
+                    collected.samples.push(PrototypeSample { photo: *photo_id, index: *index, rect: *rect });
+                }
+            } else {
+                missing_embeddings = missing_embeddings.saturating_add(1);
+            }
+        }
+        let day = super::today();
+        let mut built: Vec<PersonPrototype> = Vec::new();
+        for (_, collected) in by_person {
+            let refs: Vec<&[f32]> = collected.embeddings.iter().map(|e| &e[..]).collect();
+            let Some((centroid, used)) = matching::prototype(&refs, skip_odd) else { continue };
+            let proto = PersonPrototype {
+                name: collected.name,
+                centroid: centroid.into(),
+                faces: used,
+                selected: collected.selected,
+                samples: collected.samples,
+                trained_at: day.clone(),
+            };
+            built.push(proto);
+        }
+        built.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        if replace {
+            s.faces.prototypes.clear();
+        }
+        let mut trained_faces = 0usize;
+        let mut people_updated = 0usize;
+        let mut list = Vec::with_capacity(built.len());
+        for proto in built {
+            trained_faces = trained_faces.saturating_add(proto.faces);
+            people_updated = people_updated.saturating_add(1);
+            list.push(json!({"name": proto.name, "faces": proto.faces, "selected": proto.selected, "trainedAt": proto.trained_at}));
+            s.faces.prototypes.set(proto);
+        }
+        if let Err(e) = s.faces.prototypes.save() {
+            log::warn!("could not save face prototypes: {e}");
+        }
+        // Invalidate the suggestion cache immediately so the updated prototypes govern all recognition passes.
+        s.faces.suggestions.complete = false;
+        s.faces.suggestions.indexed = usize::MAX;
+        let scan = if recognize_after {
+            let progress = scan_suggestions(s, Duration::from_millis(50), &[]);
+            Some(json!({"total": progress.total, "judged": progress.judged, "complete": progress.complete}))
+        } else {
+            None
+        };
+        Ok(PrototypeSummary { trained_faces, selected_faces, missing_embeddings, people_updated, prototypes: list, scan })
+    }
+
+    /// `faces.trainPrototypes`: train or rebuild identity prototypes from confirmed (named) faces — either
+    /// explicitly selected faces/people or a catalog/folder/album/filter scope, optionally capping per person.
+    pub fn train_prototypes(s: &mut Session, p: &Value) -> Result<Value> {
+        const C: &str = "faces.trainPrototypes";
+        current_manifest(s, C, true)?;
+        collect(s);
+        let (targets, scope) = resolve_confirmed_targets(s, C, p)?;
+        if targets.is_empty() {
+            return Err(bad(C, "no confirmed faces found in that scope"));
+        }
+        let replace = match p.get("replace") {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(C, "`replace` must be true or false"))?,
+        };
+        let recognize_after = match p.get("recognizeAfter") {
+            None => true,
+            Some(v) => v.as_bool().ok_or_else(|| bad(C, "`recognizeAfter` must be true or false"))?,
+        };
+        let budget = Duration::from_millis(p.get("budgetMs").and_then(Value::as_u64).unwrap_or(0).min(600_000));
+        if !budget.is_zero() {
+            let mut missing_photos: Vec<PhotoId> =
+                targets.iter().filter(|(photo, _, rect)| s.faces.index.needs(*photo, rect)).map(|(photo, _, _)| PhotoId(*photo)).collect();
+            missing_photos.sort_by_key(|id| id.0);
+            missing_photos.dedup();
+            if !missing_photos.is_empty() {
+                let embedder = current(s, C)?;
+                let started = Instant::now();
+                let mut done = 0usize;
+                for id in missing_photos {
+                    if done > 0 && started.elapsed() >= budget {
+                        break;
+                    }
+                    embed_photo(s, id, &embedder)?;
+                    done += 1;
+                }
+                if let Err(e) = s.faces.index.save() {
+                    log::warn!("could not save the face embeddings: {e}");
+                }
+            }
+        }
+        let summary = apply_prototype_training(s, &targets, replace, recognize_after)?;
+        let mut out = json!({
+            "model": s.faces.index.tag,
+            "scope": scope,
+            "trainedFaces": summary.trained_faces,
+            "selectedFaces": summary.selected_faces,
+            "missingEmbeddings": summary.missing_embeddings,
+            "peopleUpdated": summary.people_updated,
+            "totalPrototypes": s.faces.prototypes.len(),
+            "prototypes": summary.prototypes,
+        });
+        if let Some(scan) = summary.scan
+            && let Some(map) = out.as_object_mut()
+        {
+            map.insert("scan".to_string(), scan);
+        }
+        Ok(out)
+    }
+
+    /// `faces.prototypes`: inspect the trained prototypes currently stored for the active recognition model.
+    pub fn list_prototypes(s: &mut Session, p: &Value) -> Result<Value> {
+        const C: &str = "faces.prototypes";
+        let _ = current_manifest(s, C, false);
+        let filter_name = match p.get("name") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().ok_or_else(|| bad(C, "`name` must be text"))?.trim().to_string()).filter(|n| !n.is_empty()),
+        };
+        let mut rows: Vec<&PersonPrototype> = if let Some(name) = &filter_name {
+            s.faces.prototypes.get(name).into_iter().collect()
+        } else {
+            s.faces.prototypes.iter().map(|(_, p)| p).collect()
+        };
+        rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        let list: Vec<Value> =
+            rows.iter().map(|p| json!({"name": p.name, "faces": p.faces, "selected": p.selected, "trainedAt": p.trained_at})).collect();
+        Ok(json!({
+            "model": s.faces.prototypes.tag,
+            "totalPeople": s.faces.prototypes.len(),
+            "totalFaces": s.faces.prototypes.total_faces(),
+            "prototypes": list,
+        }))
+    }
+
+    /// `faces.clearPrototypes`: discard trained prototypes for selected people (or all people),
+    /// reverting them to matching against all confirmed faces in the catalog.
+    pub fn clear_prototypes(s: &mut Session, p: &Value) -> Result<Value> {
+        const C: &str = "faces.clearPrototypes";
+        let _ = current_manifest(s, C, false);
+        let people = people_filter_param(p, C)?;
+        // nothing trained: no file to rewrite and no suggestion cache to refresh
+        if s.faces.prototypes.is_empty() {
+            return Ok(json!({"clearedPeople": 0, "remainingPeople": 0}));
+        }
+        let cleared = if let Some(keys) = people {
+            let mut count = 0usize;
+            for key in keys {
+                if s.faces.prototypes.remove(&key) {
+                    count += 1;
+                }
+            }
+            count
+        } else {
+            let count = s.faces.prototypes.len();
+            s.faces.prototypes.clear();
+            count
+        };
+        if let Err(e) = s.faces.prototypes.save() {
+            log::warn!("could not save cleared face prototypes: {e}");
+        }
+        s.faces.suggestions.complete = false;
+        s.faces.suggestions.indexed = usize::MAX;
+        Ok(json!({"clearedPeople": cleared, "remainingPeople": s.faces.prototypes.len()}))
     }
 
     /// Start a scoped, cancellable maintenance pass. It uses the existing recognition worker and detector; the ordinary
@@ -1532,6 +1920,75 @@ mod imp {
         if mode.detects() {
             super::super::face_detect::detector(s).map_err(|e| e.into_error(C))?;
         }
+
+        // Confirmed-face modes (`trainPrototypes` and `rebuildNamed`): accept selected confirmed faces,
+        // selected people, or a photo scope with optional `maxPerPerson`, embed any missing (or rebuilt)
+        // confirmed faces on the shared worker, and automatically update identity prototypes on finish.
+        if matches!(mode, FaceScanMode::TrainPrototypes | FaceScanMode::RebuildNamed) {
+            if p.get("behavior").is_some() || p.get("replaceDetections").is_some() {
+                return Err(bad(C, "`behavior` and `replaceDetections` apply only to `mode: rescan`"));
+            }
+            let rebuild_embeddings = match p.get("rebuildEmbeddings") {
+                None => mode == FaceScanMode::RebuildNamed,
+                Some(v) => v.as_bool().ok_or_else(|| bad(C, "`rebuildEmbeddings` must be true or false"))?,
+            };
+            let replace_prototypes = match p.get("replace") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| bad(C, "`replace` must be true or false"))?,
+            };
+            let recognize_after = match p.get("recognizeAfter") {
+                None => mode == FaceScanMode::TrainPrototypes,
+                Some(v) => v.as_bool().ok_or_else(|| bad(C, "`recognizeAfter` must be true or false"))?,
+            };
+            let (confirmed_targets, scope) = resolve_confirmed_targets(s, C, p)?;
+            let selected_regions: std::collections::HashSet<_> =
+                confirmed_targets.iter().map(|(photo, _, rect)| (*photo, crate::faces_index::region_key(rect))).collect();
+            let mut scope_ids: Vec<PhotoId> = confirmed_targets.iter().map(|(photo, _, _)| PhotoId(*photo)).collect();
+            scope_ids.sort_by_key(|id| id.0);
+            scope_ids.dedup();
+            if rebuild_embeddings {
+                for (photo, _, rect) in &confirmed_targets {
+                    s.faces.index.forget_region(*photo, rect);
+                }
+            }
+            let mut queue = std::collections::VecDeque::new();
+            for id in &scope_ids {
+                let needs = confirmed_targets.iter().any(|(photo, _, rect)| *photo == id.0 && s.faces.index.needs(*photo, rect));
+                if needs {
+                    queue.push_back(FaceScanItem { photo: *id, search: false, redetect: false, replace_detections: false });
+                }
+            }
+            let total = queue.len() as u64;
+            let label = if mode == FaceScanMode::TrainPrototypes { "Train Face Prototypes" } else { "Face Maintenance Scan" };
+            let task = s.activity.start_batch("faces", label, crate::activity::Cancel::Yes);
+            task.progress(0, total);
+            task.set_controls(Some(crate::activity::Controls {
+                paused: switches_cached(s).1,
+                pause: "faces.pause",
+                resume: "faces.resume",
+                settings_tab: "faces",
+                settings_section: None,
+            }));
+            s.faces.last_maintenance = None;
+            s.faces.maintenance = Some(FaceScanRun {
+                mode,
+                scope,
+                queue,
+                min_score: crate::faces_worker::REGION_SCORE,
+                named_only: true,
+                selected_regions: Some(selected_regions),
+                prototype_plan: Some(PrototypePlan { faces: confirmed_targets, rebuild_embeddings, replace: replace_prototypes, recognize_after }),
+                in_flight: std::collections::HashSet::new(),
+                total,
+                done: 0,
+                failed: 0,
+                cancelled: false,
+                task,
+            });
+            finish_maintenance_if_done(s);
+            return maintenance_status(s, p);
+        }
+
         // Face selectors are exclusive: accidentally unioning them with a catalog or photo scope could
         // rebuild unrelated embeddings. Detection actions intentionally operate on their containing photos.
         let selected_faces = if p.get("faces").is_some() {
@@ -1550,9 +2007,6 @@ mod imp {
         } else {
             maintenance_scope(s, p)?
         };
-        if selected_faces.is_some() && mode == FaceScanMode::RebuildNamed {
-            return Err(bad(C, "selected faces are unnamed; choose rebuild instead"));
-        }
         let selected_regions: Option<std::collections::HashSet<_>> =
             selected_faces.as_ref().map(|faces| faces.iter().map(|(photo, _, rect)| (*photo, crate::faces_index::region_key(rect))).collect());
         if mode.detects() {
@@ -1620,17 +2074,6 @@ mod imp {
             }
             if mode == FaceScanMode::Rebuild && selected_faces.is_none() {
                 s.faces.index.forget_photo(id.0);
-            } else if mode == FaceScanMode::RebuildNamed
-                && let Some(photo) = s.catalog.photo(*id)
-            {
-                for region in photo
-                    .meta
-                    .regions
-                    .iter()
-                    .filter(|region| region.kind == RegionKind::Face && region.name.as_deref().is_some_and(|name| !name.trim().is_empty()))
-                {
-                    s.faces.index.forget_region(id.0, &region.rect);
-                }
             }
             queue.push_back(FaceScanItem {
                 photo: *id,
@@ -1657,6 +2100,7 @@ mod imp {
             min_score,
             named_only: mode.named_only(),
             selected_regions: if mode.detects() { None } else { selected_regions },
+            prototype_plan: None,
             in_flight: std::collections::HashSet::new(),
             total,
             done: 0,
@@ -1677,8 +2121,17 @@ mod imp {
         }
         let done = s.faces.maintenance.as_ref().is_some_and(|run| run.queue.is_empty() && run.in_flight.is_empty());
         if done && let Some(run) = s.faces.maintenance.take() {
-            let state = if run.cancelled || run.task.is_cancelled() { "cancelled" } else { "complete" };
-            s.faces.last_maintenance = Some(run.status(state));
+            let cancelled = run.cancelled || run.task.is_cancelled();
+            let state = if cancelled { "cancelled" } else { "complete" };
+            let mut status = run.status(state);
+            if !cancelled
+                && let Some(plan) = &run.prototype_plan
+                && let Ok(summary) = apply_prototype_training(s, &plan.faces, plan.replace, plan.recognize_after)
+            {
+                status.trained_faces = Some(summary.trained_faces);
+                status.people_updated = Some(summary.people_updated);
+            }
+            s.faces.last_maintenance = Some(status);
         }
     }
 
@@ -1757,7 +2210,7 @@ mod imp {
             // A continuous indexing job may have been in flight when this rebuild was requested.
             // Drop the selected vectors again after that job drains, immediately before preparing ours.
             if let Some(run) = s.faces.maintenance.as_ref()
-                && run.mode == FaceScanMode::Rebuild
+                && (run.mode == FaceScanMode::Rebuild || run.prototype_plan.as_ref().is_some_and(|p| p.rebuild_embeddings))
                 && let Some(regions) = &run.selected_regions
                 && let Some(photo) = s.catalog.photo(item.photo)
             {
@@ -2037,6 +2490,7 @@ mod imp {
         let _ = current_manifest(s, cmd, true);
         s.faces.epoch = s.faces.epoch.wrapping_add(1);
         s.faces.index.clear();
+        s.faces.prototypes.clear();
         s.faces.scanned.clear();
         s.faces.scan_failed.clear();
         s.faces.queue.clear();
@@ -2054,6 +2508,7 @@ mod imp {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
+            crate::face_prototypes::Prototypes::remove_files(&dir);
         }
         // the chosen model's file and the searched list come back empty, so what is learned next is appended to them
         if let Err(e) = s.faces.index.save() {
@@ -2296,6 +2751,7 @@ mod imp {
             "searchedPhotos": s.faces.scanned.len(),
             "workers": target,
             "embedded": embedded,
+            "maintenance": maintenance_status(s, &Value::Null)?,
         }))
     }
 
@@ -2315,8 +2771,12 @@ mod imp {
         let (mut gallery, mut candidates): (Vec<Arc<[f32]>>, Vec<(u64, usize, Rect, Arc<[f32]>)>) = (Vec::new(), Vec::new());
         // everyone else's named faces, by person (anywhere in the library, like theirs)
         let mut others: std::collections::HashMap<String, Vec<Arc<[f32]>>> = std::collections::HashMap::new();
+        let mut present: std::collections::HashSet<String> = std::collections::HashSet::new();
         for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
             for (index, r) in ph.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == RegionKind::Face) {
+                if let Some(n) = r.name.as_deref().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()) {
+                    present.insert(n);
+                }
                 let Some(e) = s.faces.index.get(ph.id.0, &r.rect) else { continue };
                 match r.name.as_deref().map(|n| n.trim().to_lowercase()) {
                     Some(n) if n == key => gallery.push(e.clone()),
@@ -2326,6 +2786,18 @@ mod imp {
                     None if super::in_scope(scope, ph.id.0) => candidates.push((ph.id.0, index, r.rect, e.clone())),
                     None => {}
                 }
+            }
+        }
+        // Trained prototypes replace raw confirmed faces for any person who has one (issue #1886).
+        let self_trained = if present.contains(key) { s.faces.prototypes.get(key).map(|p| p.centroid.clone()) } else { None };
+        if let Some(centroid) = &self_trained {
+            gallery = vec![centroid.clone()];
+        }
+        for other_key in &present {
+            if other_key != key
+                && let Some(proto) = s.faces.prototypes.get(other_key)
+            {
+                others.insert(other_key.clone(), vec![proto.centroid.clone()]);
             }
         }
         let ready = Similar { items: Vec::new(), ready: true, pending };
@@ -2340,7 +2812,7 @@ mod imp {
             let all: Vec<&[f32]> = faces.iter().map(|e| &e[..]).collect();
             if skip_odd { matching::typical(&all) } else { all }
         }
-        let refs: Vec<&[f32]> = faces_of(&gallery, skip_odd);
+        let refs: Vec<&[f32]> = faces_of(&gallery, skip_odd && self_trained.is_none());
         let top = top_faces(s);
         // every unnamed face against every face of theirs: hundreds of millions of comparisons in a large
         // library, so on every core (minutes on one)
@@ -2413,12 +2885,14 @@ mod imp {
         h.finish()
     }
 
-    /// The named faces the suggestions are made from, as one number: each one's name, photo and region. A different one
-    /// has every face judged again, over the answer the last one gave (a view that emptied on every name would be no
-    /// use on a large library).
-    fn gallery_stamp(gallery: &[(String, u64, usize, Arc<[f32]>)]) -> u64 {
+    /// The named faces (and trained prototypes) the suggestions are made from, as one number: each one's
+    /// name, photo, region, plus the prototype store's revision. A different one has every face judged
+    /// again, over the answer the last one gave (a view that emptied on every name would be no use on a
+    /// large library).
+    fn gallery_stamp(proto_revision: u64, gallery: &[(String, u64, usize, Arc<[f32]>)]) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        proto_revision.hash(&mut h);
         gallery.len().hash(&mut h);
         for (name, photo, index, _) in gallery {
             name.trim().to_lowercase().hash(&mut h);
@@ -2428,22 +2902,31 @@ mod imp {
         h.finish()
     }
 
-    /// The unnamed faces a suggestion is made from, and the named ones it is compared with: the named faces of the
-    /// library with an embedding, each with the photo and region it is (so one gallery is told from another).
+    /// The named-face recognition gallery: any person with a trained prototype contributes their
+    /// prototype centroid; people without a trained prototype contribute their embedded confirmed faces
+    /// as before (issue #1886).
     fn suggestion_gallery(s: &Session) -> Vec<(String, u64, usize, Arc<[f32]>)> {
-        s.catalog
-            .photos()
-            .filter(|ph| ph.in_library())
-            .flat_map(|ph| {
-                ph.meta
-                    .regions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.kind == RegionKind::Face)
-                    .filter_map(|(index, r)| Some((r.name.clone()?, ph.id.0, index, s.faces.index.get(ph.id.0, &r.rect)?.clone())))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+        let mut present_trained: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut out: Vec<(String, u64, usize, Arc<[f32]>)> = Vec::new();
+        for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+            for (index, r) in ph.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == RegionKind::Face) {
+                let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
+                let key = person_key(name);
+                if s.faces.prototypes.get(&key).is_some() {
+                    present_trained.insert(key);
+                    continue;
+                }
+                if let Some(emb) = s.faces.index.get(ph.id.0, &r.rect) {
+                    out.push((name.to_string(), ph.id.0, index, emb.clone()));
+                }
+            }
+        }
+        for key in present_trained {
+            if let Some(proto) = s.faces.prototypes.get(&key) {
+                out.push((proto.name.clone(), 0, 0, proto.centroid.clone()));
+            }
+        }
+        out
     }
 
     /// The name the named faces suggest for each of `faces`, as `faces.suggest` would, worked out here and now: a
@@ -2483,7 +2966,7 @@ mod imp {
         let threshold = manifest.thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD);
         let top = top_faces(s);
         let gallery = suggestion_gallery(s);
-        let (model, named) = (model_stamp(&s.faces.index.tag, s.faces.epoch, threshold, top), gallery_stamp(&gallery));
+        let (model, named) = (model_stamp(&s.faces.index.tag, s.faces.epoch, threshold, top), gallery_stamp(s.faces.prototypes.revision, &gallery));
         {
             let scan = &mut s.faces.suggestions;
             if scan.model != model {
@@ -2704,20 +3187,8 @@ mod imp {
             }
         }
         let pending_photos: Vec<u64> = todo.iter().skip(done).map(|id| id.0).collect();
-        let gallery: Vec<(String, Arc<[f32]>)> = s
-            .catalog
-            .photos()
-            .filter(|ph| ph.in_library())
-            .flat_map(|ph| {
-                ph.meta
-                    .regions
-                    .iter()
-                    .filter(|r| r.kind == RegionKind::Face)
-                    .filter_map(|r| Some((r.name.clone()?, s.faces.index.get(ph.id.0, &r.rect)?.clone())))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let refs: Vec<(&str, &[f32])> = gallery.iter().map(|(n, e)| (n.as_str(), &e[..])).collect();
+        let gallery = suggestion_gallery(s);
+        let refs: Vec<(&str, &[f32])> = gallery.iter().map(|(n, _, _, e)| (n.as_str(), &e[..])).collect();
         let mut photos = Vec::new();
         for id in &targets {
             let Some(photo) = s.catalog.photo(*id) else { continue };
@@ -3234,6 +3705,22 @@ mod imp {
         Err(bad("faces.maintain", "this build cannot run face recognition"))
     }
 
+    pub fn train_prototypes(_: &mut Session, _: &Value) -> Result<Value> {
+        Err(bad("faces.trainPrototypes", "this build cannot run face recognition"))
+    }
+
+    pub fn list_prototypes(_: &mut Session, _: &Value) -> Result<Value> {
+        Ok(serde_json::json!({"model": "", "totalPeople": 0, "totalFaces": 0, "prototypes": []}))
+    }
+
+    pub fn clear_prototypes(_: &mut Session, _: &Value) -> Result<Value> {
+        Err(bad("faces.clearPrototypes", "this build cannot run face recognition"))
+    }
+
+    pub fn person_prototype_json(_: &mut Session, _: &str) -> Value {
+        Value::Null
+    }
+
     pub fn maintenance_status(_: &mut Session, _: &Value) -> Result<Value> {
         Ok(
             serde_json::json!({"state": "idle", "mode": null, "scope": null, "done": 0, "total": 0, "pendingPhotos": 0, "failed": 0, "cancelled": false, "taskId": null}),
@@ -3341,9 +3828,36 @@ pub fn specs() -> Vec<CommandSpec> {
             "Maintain Face Index",
             [],
             None,
-            "{mode?: detect | recognize | new | rebuild | rebuildNamed | rescan | clear, scope?: all | visible | selected, faces?: [{photo, index, rect?}], ids?, folder?, folders?, album?, albums?, includeSubfolders?: bool (filesystem folders only; collection sets include nested collections), minScore?: 0..1, behavior?: merge | replace} → {state, mode, scope, done, total, pendingPhotos, failed, taskId}: start a cancellable background maintenance pass. `detect` finds and embeds missing faces; `recognize` embeds existing boxes only; `new` skips indexed/searched photos; `rebuild` re-embeds existing boxes; `rebuildNamed` rebuilds the named-face gallery; `rescan` runs detection again and merges, or replaces earlier automatic detections with `behavior: replace`. Select faces (exclusive of photo selectors), folders/albums/ids, or the whole library by default. Recognition and rebuilding are face-scoped; detection uses the containing photos. `clear` forgets the selected unnamed faces’ cached embeddings and suggestions; background indexing may recreate them. Pause with `faces.pause`, cancel its `taskId` with `activity.cancel`, and poll `faces.scanStatus`",
+            "{mode?: detect | recognize | new | rebuild | rebuildNamed | trainPrototypes | rescan | clear, scope?: all | visible | selected | filter, faces?: [{photo, index, rect?}], people?: [name], maxPerPerson?: 1..10000, rebuildEmbeddings?: bool, replace?: bool, recognizeAfter?: bool, ids?, folder?, folders?, album?, albums?, includeSubfolders?: bool (filesystem folders only; collection sets include nested collections), minScore?: 0..1, behavior?: merge | replace} → {state, mode, scope, done, total, pendingPhotos, failed, taskId, trainedFaces?, peopleUpdated?}: start a cancellable background maintenance pass. `detect` finds and embeds missing faces; `recognize` embeds existing boxes only; `new` skips indexed/searched photos; `rebuild` re-embeds existing boxes; `rebuildNamed` re-embeds named faces and rebuilds their prototypes; `trainPrototypes` trains identity prototypes from confirmed (named) faces (embedding any missing ones first, or re-embedding with `rebuildEmbeddings: true`); `rescan` runs detection again and merges, or replaces earlier automatic detections with `behavior: replace`. Select faces (exclusive of photo/people selectors), people, folders/albums/ids, or the whole library by default. Recognition, rebuilding and prototype training are face-scoped; detection uses the containing photos. `clear` forgets the selected unnamed faces’ cached embeddings and suggestions; background indexing may recreate them. Pause with `faces.pause`, cancel its `taskId` with `activity.cancel`, and poll `faces.scanStatus`",
             super::always,
             imp::maintain
+        ),
+        cmd!(
+            "faces.trainPrototypes",
+            "Train Face Prototypes",
+            [],
+            None,
+            "{faces?: [{photo, index, rect?}], people?: [name], scope?: all | visible | selected | filter, ids?, folder?, folders?, album?, albums?, includeSubfolders?: bool, maxPerPerson?: 1..10000, replace?: bool (false), recognizeAfter?: bool (true), budgetMs?: 0} → {model, scope, trainedFaces, selectedFaces, missingEmbeddings, peopleUpdated, totalPrototypes, prototypes: [{name, faces, selected, trainedAt}], scan?}: compute and persist identity prototypes from confirmed (named) faces (selected faces, selected people, or a catalog/folder/album/filter scope, optionally capped to the top `maxPerPerson` largest faces per person). Updated prototypes are immediately used by `faces.suggest`, `faces.unnamed` and `faces.person`",
+            super::always,
+            imp::train_prototypes
+        ),
+        cmd!(
+            query "faces.prototypes",
+            "Face Prototypes",
+            [],
+            None,
+            "{name?} → {model, totalPeople, totalFaces, prototypes: [{name, faces, selected, trainedAt}]}: list the trained identity prototypes stored for the active recognition model (or one person when `name` is given)",
+            super::always,
+            imp::list_prototypes
+        ),
+        cmd!(
+            "faces.clearPrototypes",
+            "Clear Face Prototypes",
+            [],
+            None,
+            "{people?: [name]} → {clearedPeople, remainingPeople}: discard trained identity prototypes for the given people (or all people when omitted), reverting recognition to all confirmed faces in the catalog",
+            super::always,
+            imp::clear_prototypes
         ),
         cmd!(
             "faces.buildThumbnails",

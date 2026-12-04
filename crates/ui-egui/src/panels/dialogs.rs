@@ -613,15 +613,33 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Lower it when a panning or moving burst splits into several groups.")).color(t.text_dim));
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Scores stay on the photos: filter or make smart collections with Focus, Eyes Open, Aesthetic and Cull Score.")).color(t.text_dim));
                 }
-                Dialog::FaceMaintenance { mode, scope, folders, album_ids, album_choice, include_subfolders, min_score, behavior, confirm_reset } => {
+                Dialog::FaceMaintenance {
+                    mode,
+                    scope,
+                    folders,
+                    album_ids,
+                    album_choice,
+                    include_subfolders,
+                    min_score,
+                    behavior,
+                    confirm_reset,
+                    confirmed_faces,
+                    people,
+                    confirmed_count,
+                    max_per_person,
+                    rebuild_embeddings,
+                    recognize_after,
+                } => {
                     ui.label(egui::RichText::new(crate::i18n::tr("Named, ignored, and manually drawn face regions are preserved by scans.")).color(t.text_label));
                     ui.add_space(4.0);
+                    let has_confirmed_selection = !confirmed_faces.is_empty() || !people.is_empty();
                     let mode_label = match mode.as_str() {
                         "recognize" => "Recognize Existing Faces",
                         "clear" => "Clear Selected Face Data",
                         "new" => "Scan New Items",
                         "rebuild" => "Rebuild All Embeddings",
                         "rebuildNamed" => "Rebuild Named Faces",
+                        "trainPrototypes" => "Train Face Prototypes",
                         "rescan" => "Rescan and Merge",
                         "reset" => "Reset All Face Data",
                         _ => "Detect and Recognize",
@@ -639,14 +657,18 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     ("new", "Scan New Items"),
                                     ("rebuild", "Rebuild All Embeddings"),
                                     ("rebuildNamed", "Rebuild Named Faces"),
+                                    ("trainPrototypes", "Train Face Prototypes"),
                                     ("rescan", "Rescan and Merge"),
                                     ("reset", "Reset All Face Data"),
                                 ] {
+                                    let disabled = (scope == "people" && matches!(value, "rebuildNamed" | "trainPrototypes"))
+                                        || (scope != "people" && value == "clear");
                                     let r = ui
-                                        .add_enabled_ui(!(scope == "people" && value == "rebuildNamed") && !(scope != "people" && value == "clear"), |ui| {
-                                            ui.pick_value(mode, value.to_string(), crate::i18n::tr(label))
-                                        })
+                                        .add_enabled_ui(!disabled, |ui| ui.pick_value(mode, value.to_string(), crate::i18n::tr(label)))
                                         .inner;
+                                    if r.clicked() && scope == "confirmed" && !matches!(value, "trainPrototypes" | "rebuildNamed" | "reset") {
+                                        *scope = "all".to_string();
+                                    }
                                     crate::widgets::register(ui.ctx(), format!("faceMaintenance:mode:{value}"), r.rect);
                                 }
                             });
@@ -665,27 +687,45 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(crate::i18n::tr("Face scan")).font(t.semibold(12.5)).color(t.text));
                         let selected_count = app.session.selected().len();
+                        let confirmed_mode = matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed");
                         ui.horizontal_wrapped(|ui| {
                             for (value, label) in [
                                 ("visible", "the photos in view"),
                                 ("selected", "the selected photos"),
                                 ("people", "selected faces in People"),
+                                ("confirmed", "selected confirmed faces in People"),
                                 ("all", "the whole catalog"),
                                 ("folder", "Folder"),
                                 ("album", "Collection"),
                             ] {
                                 let enabled = match value {
                                     "selected" => selected_count > 0,
-                                    "people" => !app.ui.unnamed_selected.is_empty(),
+                                    "people" => !app.ui.unnamed_selected.is_empty() && !confirmed_mode,
+                                    "confirmed" => has_confirmed_selection && confirmed_mode,
                                     _ => true,
                                 };
-                                let r = ui.add_enabled_ui(enabled, |ui| {
-                                    ui.radio_value(scope, value.to_string(), crate::i18n::tr(label))
-                                }).inner;
+                                let r = ui
+                                    .add_enabled_ui(enabled, |ui| ui.radio_value(scope, value.to_string(), crate::i18n::tr(label)))
+                                    .inner;
                                 crate::widgets::register(ui.ctx(), format!("faceMaintenance:scope:{value}"), r.rect);
                             }
                         });
                         match scope.as_str() {
+                            "confirmed" => {
+                                let summary = if !confirmed_faces.is_empty() {
+                                    crate::i18n::tr_format!(
+                                        "{count} confirmed faces selected for prototype training.",
+                                        count = confirmed_faces.len()
+                                    )
+                                } else {
+                                    crate::i18n::tr_format!(
+                                        "{people} people selected ({faces} confirmed faces).",
+                                        people = people.len(),
+                                        faces = *confirmed_count
+                                    )
+                                };
+                                crate::dialog_frame::note(ui, egui::RichText::new(summary).color(t.text_dim));
+                            }
                             "people" => {
                                 if matches!(mode.as_str(), "detect" | "new" | "rescan") {
                                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Detection runs on the entire photos containing the selected faces, including other faces in those photos.")).color(t.caution));
@@ -732,6 +772,41 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                 }
                             }
                             _ => {}
+                        }
+                        if confirmed_mode {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(crate::i18n::tr("Max faces per person")).color(t.text_label));
+                                for (cap, label) in [(0usize, "All"), (25, "25"), (50, "50"), (100, "100"), (250, "250")] {
+                                    let text = if cap == 0 { crate::i18n::tr(label).to_string() } else { label.to_string() };
+                                    let r = ui.selectable_label(*max_per_person == cap, text);
+                                    if r.clicked() {
+                                        *max_per_person = cap;
+                                    }
+                                    crate::widgets::register(ui.ctx(), format!("faceMaintenance:maxPerPerson:{cap}"), r.rect);
+                                }
+                            });
+                            if mode == "trainPrototypes" {
+                                let r = crate::dialog_frame::checkbox(
+                                    ui,
+                                    rebuild_embeddings,
+                                    crate::i18n::tr("Rebuild embeddings for selected confirmed faces"),
+                                );
+                                crate::widgets::register(ui.ctx(), "check:faceMaintenanceRebuildEmbeddings", r.rect);
+                            }
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                recognize_after,
+                                crate::i18n::tr("Run recognition on unconfirmed faces afterward"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:faceMaintenanceRecognizeAfter", r.rect);
+                            crate::dialog_frame::note(
+                                ui,
+                                egui::RichText::new(crate::i18n::tr(
+                                    "Updated prototypes are saved for the active model and used immediately in People and face suggestions.",
+                                ))
+                                .color(t.text_dim),
+                            );
                         }
                         if matches!(mode.as_str(), "detect" | "new" | "rescan") {
                             ui.add_space(6.0);
@@ -2051,6 +2126,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::Cull { .. } => "Cull",
                     Dialog::QualityScanner { .. } => "Scan",
                     Dialog::FaceMaintenance { mode, .. } if mode == "reset" => "Reset Face Data",
+                    Dialog::FaceMaintenance { mode, .. } if mode == "trainPrototypes" => "Train Prototypes",
                     Dialog::FaceMaintenance { .. } => "Scan",
                     Dialog::CopySettings { .. } => "Copy",
                     Dialog::PasteSettings { .. } => "Paste",
@@ -2069,12 +2145,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 };
                 let face_maintenance_blocked = matches!(
                     &dlg,
-                    Dialog::FaceMaintenance { mode, scope, folders, album_ids, album_choice, confirm_reset, .. }
+                    Dialog::FaceMaintenance { mode, scope, folders, album_ids, album_choice, confirm_reset, confirmed_faces, people, .. }
                         if (mode == "reset" && !*confirm_reset)
                             || (scope == "folder" && folders.trim().is_empty())
                             || (scope == "album" && album_ids.is_empty() && album_choice.is_none())
                             || (scope == "selected" && app.session.selected().is_empty())
-                            || (mode != "reset" && scope == "people" && (app.ui.unnamed_selected.is_empty() || mode == "rebuildNamed"))
+                            || (mode != "reset" && scope == "people" && (app.ui.unnamed_selected.is_empty() || matches!(mode.as_str(), "rebuildNamed" | "trainPrototypes")))
+                            || (mode != "reset" && scope == "confirmed" && ((confirmed_faces.is_empty() && people.is_empty()) || !matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed")))
                             || (mode == "clear" && scope != "people")
                 );
                 let can_confirm = !rename_blocked
@@ -2207,7 +2284,27 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 app.toast(ctx, crate::i18n::tr("Reset"));
                 close = true;
             }
-            Ok(_) if matches!(dlg, Dialog::FaceMaintenance { .. }) => close = true,
+            Ok(r) if matches!(dlg, Dialog::FaceMaintenance { .. }) => {
+                if let (Some(trained), Some(people)) = (r.field("trainedFaces").as_u64(), r.field("peopleUpdated").as_u64())
+                    && r.field("state").as_str() == Some("complete")
+                {
+                    app.caches.faces_maintenance_notified = r.field("taskId").as_u64();
+                    app.toast(
+                        ctx,
+                        crate::i18n::tr_format!(
+                            "Trained prototypes from {faces} confirmed faces across {people} people.",
+                            faces = trained,
+                            people = people
+                        ),
+                    );
+                } else if matches!(&dlg, Dialog::FaceMaintenance { mode, .. } if mode == "trainPrototypes")
+                    && r.field("state").as_str() == Some("scanning")
+                {
+                    let total = r.field("total").as_u64().unwrap_or(0);
+                    app.toast(ctx, crate::i18n::tr_format!("Training prototypes ({photos} photos to embed)…", photos = total));
+                }
+                close = true;
+            }
             Ok(r) if matches!(dlg, Dialog::NewAlbum { .. }) && r.get("skipped").and_then(serde_json::Value::as_u64).is_some_and(|n| n > 0) => {
                 // albums hold library photos (issue #684): say which part of the selection stayed out
                 crate::panels::grid::toast_skipped(app, ctx, &r);
@@ -2869,10 +2966,29 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
             r
         }
-        Dialog::FaceMaintenance { mode, scope, folders, album_ids, album_choice, include_subfolders, min_score, behavior, confirm_reset } => {
+        Dialog::FaceMaintenance {
+            mode,
+            scope,
+            folders,
+            album_ids,
+            album_choice,
+            include_subfolders,
+            min_score,
+            behavior,
+            confirm_reset,
+            confirmed_faces,
+            people,
+            confirmed_count: _,
+            max_per_person,
+            rebuild_embeddings,
+            recognize_after,
+        } => {
             if mode == "reset" {
                 let result = app.run("faces.reset", json!({"confirmed": confirm_reset}))?;
                 app.caches.faces_epoch = app.caches.faces_epoch.wrapping_add(1);
+                app.caches.person_page = None;
+                app.caches.unnamed = None;
+                app.caches.face_hints = None;
                 app.caches.faces_next_pump = 0.0;
                 return Ok(result);
             }
@@ -2882,6 +2998,15 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                 "people" => {
                     let selected: Vec<_> = app.ui.unnamed_selected.iter().copied().collect();
                     *params.field_mut("faces") = json!(super::unnamed::selection_snapshot(app, &selected)?);
+                }
+                "confirmed" => {
+                    if !confirmed_faces.is_empty() {
+                        *params.field_mut("faces") = json!(confirmed_faces);
+                    } else if !people.is_empty() {
+                        *params.field_mut("people") = json!(people);
+                    } else {
+                        return Err(crate::i18n::tr("Select at least one confirmed face or person").to_string());
+                    }
                 }
                 "folder" => {
                     let paths: Vec<&str> = folders.lines().map(str::trim).filter(|path| !path.is_empty()).collect();
@@ -2907,11 +3032,23 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                 }
                 _ => return Err(crate::i18n::tr("Choose a valid face-maintenance scope").to_string()),
             }
+            if matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed") {
+                if *max_per_person > 0 {
+                    *params.field_mut("maxPerPerson") = json!(*max_per_person);
+                }
+                if mode == "trainPrototypes" {
+                    *params.field_mut("rebuildEmbeddings") = json!(*rebuild_embeddings);
+                }
+                *params.field_mut("recognizeAfter") = json!(*recognize_after);
+            }
             if mode == "rescan" {
                 *params.field_mut("behavior") = json!(behavior);
             }
             let result = app.run("faces.maintain", params)?;
             app.caches.faces_epoch = app.caches.faces_epoch.wrapping_add(1);
+            app.caches.person_page = None;
+            app.caches.unnamed = None;
+            app.caches.face_hints = None;
             app.caches.faces_next_pump = 0.0;
             Ok(result)
         }
