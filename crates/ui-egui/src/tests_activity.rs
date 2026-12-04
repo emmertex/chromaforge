@@ -138,7 +138,7 @@ fn a_task_takes_the_identity_plates_place_and_gives_it_back() {
     h.step();
 
     // a task that can't be cancelled has no ✕, in the header or the list
-    let g = h.app.session.activity.start("faces", "Finding faces", Cancel::No);
+    let g = h.app.session.activity.start("faces", "Finding faces", Cancel::Drop("test"));
     wait_visible(&mut h);
     assert!(has(&h, PLATE), "the uncancellable task shows");
     assert!(!has(&h, &format!("activity:cancel:{}", g.id())), "no ✕ in the header");
@@ -475,7 +475,7 @@ fn quit_with_a_running_task_asks_and_quit_anyway_cancels() {
     {
         let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
         h.app.session.activity.cancel(g.id()).unwrap();
-        let _f = h.app.session.activity.start("faces", "Finding faces", Cancel::No);
+        let _f = h.app.session.activity.start("faces", "Finding faces", Cancel::Drop("test"));
         assert!(crate::panels::notices::may_close(&mut h.app), "a cancelling task doesn't block quit");
     }
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
@@ -549,6 +549,93 @@ fn quit_anyway_ends_when_the_timer_runs_out_and_the_log_names_the_task() {
     h.step();
     assert!(h.app.quit_drain.is_none() && h.quit_requested(), "the process ends with the task still running");
     drop(g);
+}
+
+/// A task that can't be stopped but must finish (moving photos) raises the question on its own, and the prompt says
+/// it can't be stopped; Quit Anyway waits for it to finish.
+#[test]
+fn quit_with_only_a_task_that_must_finish_asks_and_waits_for_it() {
+    let mut h = demo();
+    let g = h.app.session.activity.start("move", "Moving 3 photos", Cancel::MustFinish("test"));
+    wait_visible(&mut h);
+    assert!(!crate::panels::notices::may_close(&mut h.app), "Quit asks, though the task can't be cancelled");
+    let text = h.app.quit_prompt.as_ref().map(|p| p.text().to_string()).unwrap_or_default();
+    assert!(text.contains("Moving 3 photos") && text.contains("can't be stopped"), "the prompt names it and says it can't be stopped: {text}");
+    assert!(!text.contains("Quitting stops"), "and doesn't promise that quitting stops it: {text}");
+    click(&mut h, "button:quitAnyway");
+    assert!(h.app.quit_drain.is_some() && !h.quit_requested(), "Quit Anyway waits for it");
+    drop(g);
+    h.step();
+    h.step();
+    assert!(h.app.quit_drain.is_none() && h.quit_requested(), "and quits once it has finished");
+}
+
+/// A task that can't be stopped never holds Quit past the app's timer.
+#[test]
+fn a_task_that_must_finish_holds_quit_no_longer_than_the_timer() {
+    let mut h = demo();
+    let g = h.app.session.activity.start("move", "Moving 3 photos", Cancel::MustFinish("test"));
+    wait_visible(&mut h);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    click(&mut h, "button:quitAnyway");
+    assert!(!h.quit_requested());
+    // the app's timer, run out
+    if let Some(d) = h.app.quit_drain.as_mut() {
+        d.started = -1.0e9;
+    }
+    h.step();
+    h.step();
+    assert!(h.app.quit_drain.is_none() && h.quit_requested(), "the process ends with the task still running");
+    // the host answers the app's close with a close request, as a real window does: it isn't asked again
+    h.host_close = true;
+    h.step();
+    h.step();
+    assert!(h.app.quit_prompt.is_none(), "the task isn't asked about a second time");
+    assert!(!h.window_commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose)), "and the window isn't kept open");
+    let lines = crate::panels::notices::still_running(&h.app.session.activity, "now");
+    assert!(lines.iter().any(|l| l.contains("Moving 3 photos")), "the log names it: {lines:?}");
+    drop(g);
+}
+
+/// A quit whose wait ran out, then cancelled at the unsaved-changes question, is over: a later quit doesn't log
+/// that its tasks outlasted that wait.
+#[test]
+fn cancelling_the_question_after_the_wait_forgets_that_the_wait_ran_out() {
+    let mut h = demo();
+    h.app.quit_wait_timed_out = Some(std::time::Duration::from_secs(5));
+    h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("changes not saved".into()));
+    click(&mut h, "button:quitCancel");
+    assert!(h.app.quit_prompt.is_none() && !h.quit_requested(), "Cancel keeps the app open");
+    assert!(h.app.quit_wait_timed_out.is_none(), "and forgets the wait");
+}
+
+/// Both kinds at once: the prompt names the task quitting stops and the one it may cut off, each with its own words;
+/// a task that loses nothing when cut off is in neither.
+#[test]
+fn the_quit_prompt_names_tasks_it_stops_and_tasks_it_may_cut_off() {
+    let mut h = demo();
+    let _export = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    let _photos = h.app.session.activity.start("applePhotos", "Adding to Apple Photos", Cancel::MustFinish("test"));
+    let _lens = h.app.session.activity.start("lensDatabase", "Reading the lens database", Cancel::Drop("test"));
+    wait_visible(&mut h);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    let text = h.app.quit_prompt.as_ref().map(|p| p.text().to_string()).unwrap_or_default();
+    assert!(text.contains("Exporting. Quitting stops it."), "{text}");
+    assert!(text.contains("may be cut off if you quit now: Adding to Apple Photos."), "{text}");
+    assert!(!text.contains("lens database"), "a task that loses nothing isn't named: {text}");
+}
+
+/// Only tasks that lose nothing when cut off: Quit doesn't ask, and the log still names them as the window closes.
+#[test]
+fn quit_with_only_tasks_that_lose_nothing_closes_and_the_log_names_them() {
+    let mut h = demo();
+    let _lens = h.app.session.activity.start("lensDatabase", "Reading the lens database", Cancel::Drop("test"));
+    let _export = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.app.session.activity.cancel_all();
+    assert!(crate::panels::notices::may_close(&mut h.app), "nothing to ask about");
+    let lines = crate::panels::notices::still_running(&h.app.session.activity, "now");
+    assert_eq!(lines.len(), 2, "every task still running is named, cancellable or not: {lines:?}");
+    assert!(lines.iter().any(|l| l.contains("Reading the lens database")) && lines.iter().any(|l| l.contains("Exporting")), "{lines:?}");
 }
 
 #[test]
@@ -861,7 +948,7 @@ fn batch_merge_runs_each_set_in_turn() {
 }
 
 #[test]
-fn find_missing_shows_an_indeterminate_row() {
+fn find_missing_shows_an_indeterminate_row_that_can_be_stopped() {
     let dir = lcc_testkit::TempDir::new("lc-activity-findmissing");
     let mut h = demo();
     std::fs::create_dir_all(&dir).unwrap();
@@ -872,7 +959,7 @@ fn find_missing_shows_an_indeterminate_row() {
     let rows = h.app.session.activity.list();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!((rows[0].kind, rows[0].label.as_str()), ("findMissing", "Find Missing Photos"));
-    assert_eq!((rows[0].total, rows[0].cancellable), (0, false), "indeterminate, no ✕");
+    assert_eq!((rows[0].total, rows[0].cancellable), (0, true), "indeterminate, with ✕");
     assert!(h.step_until(T, |h| h.app.tasks.is_empty()));
     assert!(h.app.session.activity.list().is_empty(), "the row goes with the task");
     let _ = std::fs::remove_dir_all(dir);
@@ -1142,7 +1229,7 @@ fn a_job_with_controls_has_pause_resume_and_a_gear_on_its_row() {
         settings_tab: "ai",
         settings_section: Some("semanticSearch"),
     };
-    let g = h.app.session.activity.start("mlIndex", "Indexing photos", Cancel::No);
+    let g = h.app.session.activity.start("mlIndex", "Indexing photos", Cancel::Drop("test"));
     g.set_controls(Some(controls(false)));
     wait_visible(&mut h);
     let id = g.id();
@@ -1365,4 +1452,51 @@ fn the_window_answers_the_os_during_the_wait() {
     h.step();
     h.step();
     assert!(h.quit_requested(), "the wait ended with the task");
+}
+
+/// Print to file, the slideshow export and the web gallery export stop from their rows (the ✕, or
+/// Quit) before they write anything.
+#[test]
+fn print_slideshow_and_web_gallery_exports_stop_from_their_rows() {
+    let dir = lcc_testkit::TempDir::new("lc-ui-export-stops");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = || Services { write_shared: Some(std::sync::Arc::new(|p, _| panic!("a stopped export wrote {p}"))), ..Default::default() };
+    let stop = |app: &mut LccApp, what: &str| {
+        let rows = app.session.activity.list();
+        let row = rows.iter().find(|t| t.kind == "export").unwrap_or_else(|| panic!("{what}: no row in {rows:?}"));
+        assert!(row.cancellable, "{what}: its row can be stopped");
+        app.session.activity.cancel(row.id).unwrap();
+        let ctx = egui::Context::default();
+        assert!(crate::tasks::wait(app, &ctx, Duration::from_secs(10)), "{what}: stopped within a few seconds");
+        assert!(app.session.activity.list().is_empty(), "{what}: the row is gone");
+    };
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+
+    let mut app = LccApp::new(lcc_engine::Session::with_demo(), services());
+    app.tasks.start_delay = Some(Duration::from_millis(300));
+    app.run("module.print", json!({})).unwrap();
+    app.run("printui.print", json!({"path": dir.join("Print.pdf").to_string_lossy()})).unwrap();
+    stop(&mut app, "print");
+    let last = app.print.last.clone().unwrap();
+    assert!(last["error"].as_str().is_some_and(|e| e.contains("cancel")), "{last}");
+    assert!(!app.print.busy);
+
+    let mut app = LccApp::new(lcc_engine::Session::with_demo(), services());
+    app.tasks.start_delay = Some(Duration::from_millis(300));
+    app.run("slideshow.exportPdf", json!({"dir": dir.to_string_lossy(), "width": 64, "height": 48, "name": "Show"})).unwrap();
+    stop(&mut app, "slideshow");
+    let last = app.ui.slides.export_last.clone().unwrap();
+    assert!(last["error"].as_str().is_some_and(|e| e.contains("cancelled")), "{last}");
+    assert!(!app.ui.slides.export_busy);
+
+    let mut app = LccApp::new(lcc_engine::Session::with_demo(), services());
+    app.tasks.start_delay = Some(Duration::from_millis(300));
+    let id = app.session.visible_cloned()[0].0;
+    app.run("webui.export", json!({"dir": dir.join("web").to_string_lossy(), "ids": [id]})).unwrap();
+    stop(&mut app, "web gallery");
+    assert!(!dir.join("web").exists(), "nothing written");
+
+    assert_eq!(files(), 0, "no file from any of them");
+    let _ = std::fs::remove_dir_all(&dir);
 }

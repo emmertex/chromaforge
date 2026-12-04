@@ -181,7 +181,8 @@ pub fn preload_in_background(activity: &crate::activity::Activity) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let task = activity.start("lensDatabase", "Reading the lens database", crate::activity::Cancel::No);
+        let task =
+            activity.start("lensDatabase", "Reading the lens database", crate::activity::Cancel::Drop("reads only; the first use reads it again"));
         let started = std::thread::Builder::new().name("lens-database".into()).spawn(move || {
             let _task = task;
             let _ = database();

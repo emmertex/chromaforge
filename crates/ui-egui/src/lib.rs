@@ -873,7 +873,7 @@ pub struct Perf {
     pub was_busy: bool,
 }
 
-/// Quit Anyway waiting for the tasks it asked to stop (`panels::notices`).
+/// Quit Anyway waiting for the tasks it asked to stop, and those that must finish (`panels::notices`).
 #[derive(Clone, Debug)]
 pub struct QuitDrain {
     /// egui's clock (seconds) when the wait began: `Instant::now` panics in the browser.
@@ -952,7 +952,7 @@ impl QuitDrain {
                 if over() {
                     return;
                 }
-                let left = activity.stopping();
+                let left = activity.list();
                 // the frame loop may have ended the drain while the list was made: it quits the usual way (with its saves)
                 if over() {
                     return;
@@ -1044,6 +1044,11 @@ pub struct LccApp {
     /// The Tasks question has been answered (Quit Anyway) and the drain is over: the quit goes on to its other
     /// questions without asking about tasks again, whatever started during the wait.
     pub quit_tasks_answered: bool,
+    /// The wait after Quit Anyway ended on its timer: the log at close says the tasks it names outlasted it.
+    pub quit_wait_timed_out: Option<std::time::Duration>,
+    /// The quit questions allowed the close: the close request the host sends back for the app's own close goes
+    /// through without asking again (a task that can't be stopped is still running) or logging twice.
+    pub quit_closing: bool,
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
@@ -1503,6 +1508,8 @@ impl LccApp {
             quit_confirmed: false,
             quit_drain: None,
             quit_tasks_answered: false,
+            quit_wait_timed_out: None,
+            quit_closing: false,
             exit_backup: None,
             control_rx: None,
             midi_rx: None,
@@ -2704,8 +2711,9 @@ impl LccApp {
         self.sync_theme(ctx);
         panels::notices::logic(self);
         panels::cells::auto_read(self);
-        // closing the window (or Quit) with changes only in memory: retry, else ask first
-        if ctx.input(|i| i.viewport().close_requested()) && !panels::notices::may_close(self) {
+        // closing the window (or Quit) with changes only in memory: retry, else ask first; the request that comes
+        // back for a close the quit questions already allowed goes through
+        if ctx.input(|i| i.viewport().close_requested()) && !std::mem::take(&mut self.quit_closing) && !panels::notices::may_close(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         // (once a frame: a pass drawn again after a discard has no input of its own, and still the

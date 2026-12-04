@@ -683,11 +683,14 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let total = queue.len() as u64;
     if p.get("wait").and_then(Value::as_bool).unwrap_or(false) {
-        let task = s.activity.start_batch("qualityScan", "Scanning image quality", Cancel::No);
+        // the row's ✕ (from an agent's other connection, a test) stops it between batches, as in
+        // the background; what was measured is kept
+        let cancel = Arc::new(AtomicBool::new(false));
+        let task = s.activity.start_batch("qualityScan", "Scanning image quality", Cancel::Flag(cancel.clone()));
         s.quality_scan = Some(QualityScanRun {
             queue: queue.into(),
             options,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
             inflight: None,
             results: Vec::new(),
             measured: 0,

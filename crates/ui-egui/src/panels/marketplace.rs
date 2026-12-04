@@ -233,7 +233,11 @@ fn start(app: &mut LccApp, ctx: &egui::Context, label: &str, work: impl FnOnce()
             repaint.request_repaint();
         })
         .map_err(|e| e.to_string())?;
-    let guard = app.session.activity.start("plugins", label, Cancel::No);
+    let guard = app.session.activity.start(
+        "plugins",
+        label,
+        Cancel::Drop("one fetch or download; nothing is installed until the UI thread takes the result"),
+    );
     *g = Some(Task { done, _guard: guard });
     Ok(())
 }

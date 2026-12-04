@@ -1960,7 +1960,13 @@ mod imp {
             return 0;
         }
         s.faces.peak = s.faces.peak.max(pending);
-        let task = s.faces.task.get_or_insert_with(|| s.activity.start("faces", "Finding faces", crate::activity::Cancel::No));
+        let task = s.faces.task.get_or_insert_with(|| {
+            s.activity.start(
+                "faces",
+                "Finding faces",
+                crate::activity::Cancel::Drop("a summary row over the face queue, which is kept; Pause is how it stops"),
+            )
+        });
         task.progress(s.faces.peak.saturating_sub(pending), s.faces.peak);
         task.detail(if paused { "Paused" } else { "" });
         task.set_controls(Some(crate::activity::Controls {

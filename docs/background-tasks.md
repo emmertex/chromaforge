@@ -3,10 +3,12 @@
 Everything that takes a while runs off the UI thread and shows up in **one** place, the activity stack (issue #345).
 Each task has a row with its name, a progress bar (a sweep while the amount of work isn't known), the count and what
 it's working on, and ✕ if it can stop. A task shows once it is half a second old. Quitting asks first while a task
-that can stop is running. Quit Anyway asks those tasks to stop and waits for them (`lcc_engine::activity::QUIT_DRAIN`,
-5 s) before the library closes: after half a second the prompt's buttons give way to a spinner naming what is
+that can stop is running, or one that must finish (`Cancel::MustFinish`, named in the prompt as "can't be stopped and
+may be cut off"). Quit Anyway asks the tasks that can stop to stop, and waits for those and the ones that must finish
+(`Activity::quit_waits_for`; `lcc_engine::activity::QUIT_DRAIN`, 5 s) before the library closes: after half a second the prompt's buttons give way to a spinner naming what is
 still stopping, the prompt takes every click and key (Esc included), and control, CLI and MCP requests are refused with
-"the app is shutting down". `PLUGIN_QUIT_WINDOW` (2 s) is the budget a plug-in's shutdown will get; it is kept shorter than the app's timer.
+"the app is shutting down". Every task still listed when the window closes, or when the wait ends, is logged
+(`quit: <label> was still running …`). `PLUGIN_QUIT_WINDOW` (2 s) is the budget a plug-in's shutdown will get; it is kept shorter than the app's timer.
 Agents see the same list through `activity.list` / `activity.cancel`, and `ui.inspect`
 reports it as `activity`.
 
@@ -74,8 +76,21 @@ guard.detail(&file_name);
   - `Cancel::Flag(Arc<AtomicBool>)` adopts the flag the job already checks. The row's ✕, `activity.cancel` and the
     job's own Cancel then all set the same atomic.
   - `Cancel::Yes`: the job polls `guard.is_cancelled()` itself.
-  - `Cancel::No`: the job can't stop; it gets no ✕ and doesn't make Quit ask.
-  - `set_cancellable(false)` for a phase that has to finish once started (a Lightroom import adding its photos).
+  - **Make work stoppable; an uncancellable row is rare.** Give it a flag the job checks between steps (files,
+    photos, pages, requests), even when one step can't be interrupted. A row is uncancellable only when another
+    program or the OS is doing the work (Photos importing, an editor open on the file), or when a write has to
+    complete once started (a file half moved, a catalog half rewritten), and never because adding a flag is work.
+    A job whose last step can't stop (writing the file, an upload) keeps its flag and calls `set_cancellable(false)`
+    as that step starts. An uncancellable row says why in one of:
+  - `Cancel::MustFinish(why)`: stopping or cutting it off can lose or damage the user's data (moving files, writing
+    sidecars, renaming the catalog, the app opening or upgrading a catalog). No ✕; Quit asks, names it as one it may
+    cut off, and Quit Anyway waits for it up to `QUIT_DRAIN`.
+  - `Cancel::Drop(why)`: cutting it off loses nothing that matters (it only reads, or its result is written whole or
+    not at all, or the next start redoes it). No ✕, Quit doesn't ask or wait; the exit log still names it.
+  - `why` is a short reason for readers of the code, never shown. A batch's per-photo child rows are `Drop` when the
+    batch is uncancellable: the batch row stands for them at Quit.
+  - `set_cancellable(false)` for a phase that has to finish once started (a Lightroom import adding its photos):
+    while it is off, Quit treats the row as `MustFinish`.
   - **A stop that throws work away:** `guard.warn_on_stop(text)` for a task that waits on something outside the app
     and loses what it would still bring back when stopped (a plug-in's wait for a program: what the program makes
     afterwards never comes back). The row then has no ✕ anywhere; the Classic list and the Modern card give it
@@ -129,9 +144,9 @@ let photo = batch.child("denoise", "AI Denoise"); // the photo in progress, unde
 | Model downloads | `crates/engine/src/face_download.rs` | report progress through a `TaskHandle` in shared state |
 | Lightroom catalog import | `crates/ui-egui/src/lightroom_import.rs` | stop being cancellable for a phase that must finish |
 | Face scan | `crates/engine/src/cmd/face_recognize.rs` | a continuous job with no ✕, kept in session state; pause / resume and a gear (`set_controls`), the row kept while paused |
-| Filling spots | `crates/ui-egui/src/render.rs` (`Renderer::track_fills`) | a row held while a render that solves a content-aware fill is out, with no ✕ (`Cancel::No`); solved fills are cached, so it shows for a new fill only |
+| Filling spots | `crates/ui-egui/src/render.rs` (`Renderer::track_fills`) | a row held while a render that solves a content-aware fill is out, with no ✕ (`Cancel::Drop`: a summary over renders, which write nothing); solved fills are cached, so it shows for a new fill only |
 | AI Denoise | `crates/engine/src/denoise.rs` (`denoise_track`) | a continuous queue shown as a batch while busy (photos counted since it was last idle), the running photo's tiles as its child; ✕ empties the queue and holds those photos until asked for again |
-| Find Missing Photos | `crates/ui-egui/src/tasks.rs` | a generic background task with a row (`kind: Some(..)`) |
+| Find Missing Photos | `crates/ui-egui/src/menus.rs`, `crates/engine/src/cmd/missing.rs` | `tasks::spawn_tracked` with a `Cancel::Flag`: the search stops between photos and in its looks at the disk, and a stopped search relinks nothing |
 | Background XMP sidecar writes | `crates/engine/src/sidecar_writer.rs` | one row per batch from a worker thread, no ✕; the stack's 0.5 s delay keeps a quick write after an edit from showing |
 | Reload from Disk | `crates/ui-egui/src/reload.rs`, `crates/engine/src/cmd/reload.rs` | a command split into plan / probe / apply so the app reads the files on a worker thread (`tasks::spawn_tracked`: progress and `Cancel::Flag`); the result is committed through `Session::execute_fn` (undo step, save, XMP auto-write), and dropped for a photo a later-started reload has already updated; `wait: true` runs it in place |
 | Automatic preview-only RAW recheck | `crates/ui-egui/src/recheck.rs`, `crates/engine/src/cmd/recheck.rs` | the app-version recheck uses `tasks::spawn_tracked`, reports completed files out of the known total, and checks a shared `Cancel::Flag` between files; completed successful probes may be applied while failed or unstarted files remain unchanged and stale; cancellation is cooperative: a file already being read may finish, and the once-per-library guard keeps a cancelled recheck from restarting every frame |

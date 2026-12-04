@@ -389,3 +389,32 @@ fn scan_ratings_are_filterable() {
     want.sort_unstable();
     assert_eq!(shown, want, "the filter's answer is the scan's rating, through the same op");
 }
+
+/// `wait` runs the scan inside the command, under a row that can still be stopped (from another
+/// connection): it stops between batches, keeps the scores it measured and says it was cancelled.
+#[test]
+fn a_waited_scan_stops_when_its_row_is_cancelled_and_keeps_what_it_measured() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().map(|i| i.0).collect();
+    assert!(ids.len() > 8, "more photos than one batch: {}", ids.len());
+    let activity = s.activity.clone();
+    let stopper = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < until {
+            if let Some(t) = activity.list().into_iter().find(|t| t.kind == "qualityScan" && t.done > 0) {
+                assert!(t.cancellable, "the waited scan's row can be stopped");
+                activity.cancel(t.id).unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    });
+    let r = s.execute("photo.qualityScan", &json!({"ids": ids, "wait": true})).unwrap();
+    assert!(stopper.join().unwrap(), "the row showed progress: {r}");
+    assert_eq!(r["cancelled"], true, "{r}");
+    let measured = r["measured"].as_u64().unwrap();
+    assert!(measured > 0 && (measured as usize) < ids.len(), "stopped part way: {r}");
+    let scored = ids.iter().filter(|id| s.catalog.photo(lcc_catalog::PhotoId(**id)).unwrap().analysis.and_then(|a| a.quality).is_some()).count();
+    assert_eq!(scored as u64, measured, "every score measured is stored whole, and only those");
+}

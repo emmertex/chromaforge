@@ -562,7 +562,7 @@ pub const ACTIVITY_LABEL: &str = "Adding to Apple Photos";
 /// export, whose row covers it): no ✕ (Photos can't be stopped once asked), no count (Photos
 /// reports none until it is done), the album as its detail.
 fn row(activity: Option<&Activity>, album: &str) -> Option<TaskGuard> {
-    let row = activity?.start(ACTIVITY_KIND, ACTIVITY_LABEL, Cancel::No);
+    let row = activity?.start(ACTIVITY_KIND, ACTIVITY_LABEL, Cancel::MustFinish("Photos can't be stopped once it is asked to import"));
     row.progress(0, 0);
     if !album.is_empty() {
         row.detail(album);

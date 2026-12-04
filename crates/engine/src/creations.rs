@@ -172,8 +172,21 @@ pub fn prepare_jobs_depth(
     Ok((jobs, infos))
 }
 
+/// What [`run_jobs_until`] returns once stopped.
+pub const RENDERS_STOPPED: &str = "cancelled before every photo was rendered";
+
 /// Runs the jobs from [`prepare_jobs`].
 pub fn run_jobs(jobs: Vec<(String, RenderJob)>, infos: HashMap<String, PhotoInfo>) -> std::result::Result<PreparedPhotos, String> {
+    run_jobs_until(jobs, infos, &|| false)
+}
+
+/// [`run_jobs`] that stops between its batches of renders once `stopped()` says so (a print's
+/// row cancelled), with [`RENDERS_STOPPED`].
+pub fn run_jobs_until(
+    jobs: Vec<(String, RenderJob)>,
+    infos: HashMap<String, PhotoInfo>,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> std::result::Result<PreparedPhotos, String> {
     // a few renders at once (P6.1: a contact sheet's 20 photos one by one took 8 s)
     #[cfg(not(target_arch = "wasm32"))]
     let width = crate::cmd::publish::render_width();
@@ -185,6 +198,9 @@ pub fn run_jobs(jobs: Vec<(String, RenderJob)>, infos: HashMap<String, PhotoInfo
     type Done = std::result::Result<(Rgba8, Option<lcc_pipeline::DeepImage>), String>;
     let run = |j: RenderJob| -> Done { j.run().rendered.map(|r| (r.image, r.deep)) };
     while jobs.peek().is_some() {
+        if stopped() {
+            return Err(RENDERS_STOPPED.into());
+        }
         let batch: Vec<(String, RenderJob)> = jobs.by_ref().take(width).collect();
         let done: Vec<(String, Done)> = if batch.len() <= 1 || cfg!(target_arch = "wasm32") {
             batch.into_iter().map(|(k, j)| (k, run(j))).collect()
@@ -559,6 +575,21 @@ mod tests {
         high.sharpen_for_print(lcc_print::PrintSharpening::High, lcc_print::PrintMedia::Matte);
         let (dark, light) = (high.images["1"].get(15, 16)[0], high.images["1"].get(16, 16)[0]);
         assert!(dark < 80 && light > 170, "unsharp mask overshoots at the edge: {dark} {light}");
+    }
+
+    /// A stopped render (a print's row cancelled) ends between batches, before the next photo is rendered.
+    #[test]
+    fn renders_stop_between_batches_once_stopped() {
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.catalog.photos().take(4).map(|p| p.id.0).collect();
+        let doc = document_from(&s, "print.render", &json!({"template": "2×2 Cells, A4", "ids": ids}), Some(CreationKind::Print)).unwrap();
+        let (jobs, infos) = prepare_jobs(&mut s, &doc, 30.0).unwrap();
+        assert!(!jobs.is_empty());
+        let r = run_jobs_until(jobs, infos, &|| true);
+        assert_eq!(r.err().as_deref(), Some(RENDERS_STOPPED), "stopped before a render");
+        let (jobs, infos) = prepare_jobs(&mut s, &doc, 30.0).unwrap();
+        let n = jobs.len();
+        assert_eq!(run_jobs_until(jobs, infos, &|| false).unwrap().images.len(), n, "not stopped: every photo");
     }
 
     #[test]
