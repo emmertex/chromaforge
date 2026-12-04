@@ -172,3 +172,25 @@ fn the_rule_fields_read_the_stored_scan() {
         assert_eq!(rules::field_group(field), Some("Image Quality"), "{field}");
     }
 }
+
+/// `Sort::order` (which places one new or edited photo among a listed order) and the sort a query runs put photos in
+/// the same order by Quality: unscanned first ascending; scores read to a thousandth, so two within it tie and go by
+/// file name; a score outside 0..100 is the nearest end (a score that is not a number is refused when stored).
+#[test]
+fn the_quality_order_of_one_photo_agrees_with_the_sort_of_a_query() {
+    let mut c = Catalog::new();
+    let scores = [Some(50.0001), Some(50.0004), Some(50.0006), Some(50.0), None, None, Some(150.0), Some(100.0), Some(-5.0), Some(0.0), Some(0.0004)];
+    for (i, score) in scores.into_iter().enumerate() {
+        // names run against the ids, so a tie decided by the name differs from one decided by the id
+        let mut p = photo(i as u64 + 1, score.map(|s| QualityScan { score: s, ..Default::default() }));
+        p.file_name = format!("IMG_{:04}.jpg", 100 - i);
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    for ascending in [true, false] {
+        let sort = Sort { key: SortKey::Quality, ascending, ..Default::default() };
+        let mut by_order: Vec<&Photo> = c.photos().map(|p| &**p).collect();
+        by_order.sort_by(|a, b| sort.order(a, b));
+        let by_order: Vec<PhotoId> = by_order.into_iter().map(|p| p.id).collect();
+        assert_eq!(by_order, c.query(&Filter::default(), &sort), "ascending={ascending}");
+    }
+}
