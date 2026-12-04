@@ -151,8 +151,18 @@ pub struct LoadReport {
     /// With [`Self::upgraded_from`] on disk: the verified copy of the library as it was before the
     /// upgrade (`backups/before-v<N> <time>/`), which the older version still opens.
     pub upgrade_backup: Option<std::path::PathBuf>,
-    /// What [`Catalog::repair`] changed in a damaged snapshot (empty for a sound one).
+    /// What [`Catalog::repair`] changed in a damaged JSON snapshot (empty for a sound one): one line per change, so a stack
+    /// that lost a member and then went counts twice. The v4 store is not repaired as it opens: see [`Self::damage_found`].
     pub repaired: Vec<String>,
+    /// For a v4 store: what [`Catalog::repair`] would change in the catalog as loaded (a stack with fewer than two photos,
+    /// a photo in two stacks, a folder loop, History beyond the limit…), found on a copy and by kind
+    /// ([`crate::RepairKind`]); empty for a sound store. Nothing is changed or written for it: user data is not
+    /// rewritten on opening, so this is for whoever shows the library's state ("this library has N inconsistencies").
+    /// Counters lifted past the store's ids are reported as [`crate::RepairKind::Counters`].
+    pub damage_found: Vec<crate::RepairNote>,
+    /// Collections and stacks of the v4 store filed under a key other than their own id: left in the store, not loaded
+    /// (the record under the real key, when there is one, is the one kept), and counted in [`Self::unreadable`] too.
+    pub misfiled: usize,
 }
 
 /// Where persistence time goes (reported by `library.info` → `persistence`; printed to stderr
@@ -219,6 +229,21 @@ fn ms_since(t: web_time::Instant) -> f64 {
 pub(crate) type DbSlot = Option<crate::db::CatalogDb>;
 #[cfg(target_arch = "wasm32")]
 pub(crate) type DbSlot = Option<()>;
+
+/// Whether the log carries every change since the checkpoint the v4 store holds, and the store is the file this session
+/// loaded or wrote (the baseline the proof starts from: a store replaced under it is not that). `false` without a v4 store.
+#[cfg(not(target_arch = "wasm32"))]
+fn log_proves_the_store(db: &DbSlot, log: &[u8], seq: u64, catalog: &Catalog) -> bool {
+    db.as_ref().is_some_and(|db| db.is_as_left() && db.log_carries_every_change(log, seq, catalog))
+}
+
+/// The web build keeps no v4 store, so there is nothing to prove against and the close checkpoints, as it always did. (Not
+/// reached today: the gate in [`Journal::close_with_unlogged`] needs `v4`, which is never set here. It is the same answer
+/// as the native function gives without a store, kept so that answer is stated in one place per target.)
+#[cfg(target_arch = "wasm32")]
+fn log_proves_the_store(_db: &DbSlot, _log: &[u8], _seq: u64, _catalog: &Catalog) -> bool {
+    false
+}
 
 pub struct Journal {
     /// The v4 store: snapshots are its checkpoints. `None` while a background checkpoint has it
@@ -322,6 +347,21 @@ pub fn decode_record(line: &str) -> Option<(u64, Op)> {
         Line::Record(seq, op) => Some((seq, op)),
         Line::Newer(_) | Line::Bad => None,
     }
+}
+
+/// A log line's record as `Journal::open` reads it: the record itself, or the one that retried a failed append after the torn
+/// fragment on the same line (`resync`); `last` is the number of the last record read. For the readers that follow a log
+/// without opening the library.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
+pub(crate) fn decode_line_or_resync(line: &[u8], last: u64) -> Option<(u64, Op)> {
+    std::str::from_utf8(line).ok().and_then(|l| decode_record(l.trim_end_matches('\r'))).or_else(|| resync(line, last).map(|(_, record)| record))
+}
+
+/// Whether a log line is a whole, checksummed record: what makes a bad line before it damage, not a torn tail
+/// ([`Journal::open`] drops a bad line with no record after it as torn, and keeps the log as damaged when one follows).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
+pub(crate) fn line_is_a_record(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|l| matches!(decode_line(l.trim_end_matches('\r')), Line::Record(..)))
 }
 
 /// One log line, decoded.
@@ -614,6 +654,7 @@ impl Journal {
                 refuse_unknown_layout(store.as_mut(), Some(bytes.as_slice()))?;
                 let s: SnapFile = serde_json::from_slice(&bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
                 let mut catalog = s.catalog;
+                // (a snapshot is read whole or refused: it has no records the load skipped, so the full repair applies)
                 report.repaired = catalog.repair();
                 for r in &report.repaired {
                     log::warn!("{SNAPSHOT}: {r}");
@@ -721,7 +762,12 @@ impl Journal {
                 }
                 _ => {
                     // bad record (or a gap): torn tail if nothing good follows, else damage
-                    let mut rest_has_good = false;
+                    // A well-formed record that doesn't follow the store (its number is past the next one) is not a torn
+                    // tail: the log belongs to a later state than the store holds (a store restored from an older copy
+                    // over a log that now routinely holds records). It is kept as a damaged copy, as when good records
+                    // follow a bad one, not dropped unannounced.
+                    let gap = matches!(record, Some((seq, _)) if seq > j.seq.saturating_add(1));
+                    let mut rest_has_good = gap;
                     for l in log[next..].split(|b| *b == b'\n') {
                         match std::str::from_utf8(l).map(|l| decode_line(l.trim_end_matches('\r'))) {
                             Ok(Line::Record(..)) => rest_has_good = true,
@@ -949,7 +995,11 @@ impl Journal {
         self.lost = 0;
         let t2 = web_time::Instant::now();
         // A crash here leaves old records in the log; they are skipped by seq on load.
-        self.store.write_atomic(LOG, b"").map_err(io)?;
+        // (A log that is empty already is left as it is: replacing it with another empty file gives it a new inode and
+        // modification time, which a backup copies again.)
+        if !self.log_is_empty() {
+            self.store.write_atomic(LOG, b"").map_err(io)?;
+        }
         timing.reset_ms = ms_since(t2);
         timing.total_ms = ms_since(t0);
         timing.blocking_ms = timing.total_ms;
@@ -961,6 +1011,51 @@ impl Journal {
         self.tail_dirty = false;
         self.mark_all_durable();
         Ok(())
+    }
+
+    /// Whether the log holds nothing: nothing appended since it was reset (or opened empty) and the file is empty or absent.
+    fn log_is_empty(&mut self) -> bool {
+        self.log_bytes == 0
+            && self.log_records == 0
+            && !self.tail_dirty
+            && self.pending.is_none()
+            && self.store.read(LOG).is_ok_and(|l| l.is_none_or(|b| b.is_empty()))
+    }
+
+    /// What closing a library does with the catalog. A v4 library whose log is short, with nothing queued that the log
+    /// doesn't hold, only makes the log durable ([`Journal::flush`]) and leaves the store alone: the next open replays the
+    /// log to the state at close, and a store the close doesn't touch isn't copied again by a file-level backup. That is
+    /// done only when it is shown that the log carries EVERY change since the last checkpoint (the store's baseline with the
+    /// log's records applied is the live catalog, id counters included: [`crate::db::CatalogDb::log_carries_every_change`]),
+    /// so a change made without an op (an id allocated and unused, a catalog edited without being logged) is saved too, and
+    /// a failed log write is still rescued by the checkpoint, as before. The checkpoint is made when the log has grown to
+    /// what compacts it mid-session ([`SnapshotPolicy`], as [`Journal::wants_snapshot`]: at 2,000 records or 16 MiB, not
+    /// below), when changes are queued that the log doesn't hold (`unlogged`, or a lost log write), when the log can't be
+    /// followed, and for a library that isn't a v4 store. A checkpoint of a catalog the store already holds writes nothing
+    /// (`CatalogDb::matches_baseline`), so a close with no edit changes no file.
+    pub fn close_with_unlogged(&mut self, catalog: &Catalog, unlogged: u64) -> Result<()> {
+        if let Err(e) = self.wait() {
+            log::warn!("catalog: background snapshot failed ({e}); writing one now");
+        }
+        let _ = self.check_log();
+        let short = self.log_records < self.policy.max_records && self.log_bytes < self.policy.max_bytes;
+        // (`unlogged == 0` matters even when the proof holds: a queued change that changes nothing leaves `seq` where it was, and
+        // the engine, which keeps its queue until `seq` has moved by `unlogged`, would keep reporting the queue as unsaved;
+        // `lost == 0` only saves reading the log: `flush` fails when a write was lost)
+        if self.v4 && unlogged == 0 && self.lost == 0 && self.log_records > 0 && short && self.log_is_all_there_is(catalog) {
+            return Ok(());
+        }
+        // (a log write that failed shows in `flush`; the checkpoint saves what the log lost, `check_log` folds it in)
+        self.snapshot_with_unlogged(catalog, unlogged)
+    }
+
+    /// The log is durable and carries every change since the last checkpoint.
+    fn log_is_all_there_is(&mut self, catalog: &Catalog) -> bool {
+        if self.flush().is_err() || self.lost > 0 {
+            return false;
+        }
+        let Some(log) = self.store.read(LOG).ok().flatten() else { return false };
+        log_proves_the_store(&self.db, &log, self.seq, catalog)
     }
 
     /// Compact like [`Journal::snapshot`], but write the snapshot on a worker thread from a copy

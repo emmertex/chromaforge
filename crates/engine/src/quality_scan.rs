@@ -23,12 +23,21 @@
 //!
 //! The pixels are measured on the CPU, on several lanes at once: the scan is a decode and a few
 //! passes over the plane, and the decode dominates.
+//!
+//! **Face-aware sharpness** (issue #1857, on by default): when a photo carries detected face boxes
+//! in the catalog (`meta.regions` of kind Face), the blur/sharpness factor is measured inside them
+//! rather than across the whole frame, so a Portrait Mode / shallow depth-of-field photo whose
+//! background is deliberately soft is scored on its subject, not its bokeh. Photos without a
+//! measurable face fall back to whole-frame sharpness; `faceAware: false` measures the whole frame
+//! for every photo. The other three factors stay whole-frame.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use lcc_catalog::{Flag, Op, Photo, PhotoId, QualityScan, QualityVerdict, Source};
+use lcc_geom::Rect;
+use lcc_meta::RegionKind;
 use lcc_pipeline::quality::{QualityFactors, QualityWeights};
 use serde_json::{Value, json};
 
@@ -57,6 +66,10 @@ pub struct ScanOptions {
     pub rescan: bool,
     /// The factors measured and their weights.
     pub weights: QualityWeights,
+    /// Measure sharpness inside the photo's detected face boxes (the catalog's face regions) so a
+    /// deliberately soft background (Portrait Mode, bokeh) does not lower the score; a photo with
+    /// no measurable face falls back to whole-frame sharpness. On by default (issue #1857).
+    pub face_aware: bool,
     /// Write the star rating the score asks for (only onto photos the user never rated themselves).
     pub auto_rate: bool,
     /// "Overwrite existing": write the rating and the flag even onto photos the user rated/flagged.
@@ -79,6 +92,7 @@ impl Default for ScanOptions {
             apply_flags: false,
             rescan: false,
             weights: QualityWeights::default(),
+            face_aware: true,
             auto_rate: false,
             overwrite_metadata: false,
             star_breaks: DEFAULT_STAR_BREAKS,
@@ -113,6 +127,7 @@ impl ScanOptions {
             apply_flags: p.get("applyFlags").and_then(Value::as_bool).unwrap_or(d.apply_flags),
             rescan: p.get("rescan").and_then(Value::as_bool).unwrap_or(d.rescan),
             weights,
+            face_aware: p.get("faceAware").and_then(Value::as_bool).unwrap_or(d.face_aware),
             auto_rate: p.get("autoRate").and_then(Value::as_bool).unwrap_or(d.auto_rate),
             overwrite_metadata: p.get("overwriteMetadata").and_then(Value::as_bool).unwrap_or(d.overwrite_metadata),
             star_breaks,
@@ -200,10 +215,28 @@ fn stale_compression(photo: &Photo, scan: &QualityScan) -> bool {
 }
 
 /// Score one decoded source: the factors, their combined score, and the verdict the two cutoffs
-/// read from it.
+/// read from it. Sharpness is measured across the whole frame; [`score_with_faces`] reads it inside
+/// the photo's face boxes instead (issue #1857).
 pub fn score(img: &lcc_raster::Rgb32f, options: &ScanOptions, jpeg: bool) -> QualityScan {
-    let factors: QualityFactors = QualityFactors::measure(img, options.weights, jpeg);
+    score_with_faces(img, options, jpeg, &[])
+}
+
+/// [`score`] with face-aware sharpness: `faces` are the photo's face boxes (normalized, on the
+/// upright photo — the frame the decoded source is in). When the scan is face-aware and a box is
+/// measurable, sharpness is read inside the boxes rather than across the whole frame; an empty list
+/// (or `face_aware` off, which leaves the list empty upstream) measures the whole frame.
+pub fn score_with_faces(img: &lcc_raster::Rgb32f, options: &ScanOptions, jpeg: bool, faces: &[Rect]) -> QualityScan {
+    let factors: QualityFactors = QualityFactors::measure_with_faces(img, options.weights, jpeg, faces);
     score_from_factors(factors, options)
+}
+
+/// The face boxes a face-aware scan reads sharpness from: the photo's stored Face regions, named or
+/// detected. An `IgnoredFace` is one the user chose to leave out (as people and matching leave it
+/// out), so it is not measured. The boxes are normalized on the upright (EXIF-oriented) photo — the
+/// same frame the decoded source is in: the file's own orientation is applied at decode, and the
+/// user's Rotate Left/Right is a render-time turn the scan's source does not carry.
+fn face_regions(photo: &Photo) -> Vec<Rect> {
+    photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face).map(|r| r.rect).collect()
 }
 
 /// The scan `factors` ask for, as [`score`] stores it.
@@ -372,13 +405,19 @@ struct Frame {
     id: PhotoId,
     flag: Flag,
     jpeg: bool,
+    /// The face boxes sharpness is read from when the scan is face-aware (empty otherwise, or when
+    /// the photo has no face regions): the whole frame is measured then.
+    faces: Vec<Rect>,
     source: crate::media::SourceRef,
 }
 
 impl Frame {
-    /// The frame of `photo` read through `source`: blockiness is measured when [`blockiness_measured`] says it can be seen.
-    fn of(photo: &Photo, source: crate::media::SourceRef) -> Frame {
-        Frame { id: photo.id, flag: photo.flag, jpeg: blockiness_measured(photo), source }
+    /// The frame of `photo` read through `source`: blockiness is measured when [`blockiness_measured`] says it can be seen,
+    /// and the face boxes sharpness is read from are carried when the scan is face-aware (issue #1857; empty otherwise, so
+    /// the whole frame is measured).
+    fn of(photo: &Photo, source: crate::media::SourceRef, options: &ScanOptions) -> Frame {
+        let faces = if options.face_aware { face_regions(photo) } else { Vec::new() };
+        Frame { id: photo.id, flag: photo.flag, jpeg: blockiness_measured(photo), faces, source }
     }
 }
 
@@ -437,7 +476,7 @@ impl Session {
             // (cloned out: `source_ref` takes `&mut self`)
             let Some(photo) = self.catalog.photo(id).cloned() else { continue };
             let source = self.media.source_ref(&photo, crate::media::SourceLevel::Thumb);
-            frames.push(Frame::of(&photo, source));
+            frames.push(Frame::of(&photo, source, &options));
         }
         if frames.is_empty() {
             return None;
@@ -449,8 +488,11 @@ impl Session {
         let spawned = std::thread::Builder::new().name("quality-scan".into()).spawn(move || {
             use rayon::prelude::*;
             frames.into_par_iter().for_each_with(tx, |tx, frame| {
-                let measured =
-                    frame.source.load().map_err(|e| format!("can't read the {}: {e}", frame.id.0)).map(|img| score(&img, &options, frame.jpeg));
+                let measured = frame
+                    .source
+                    .load()
+                    .map_err(|e| format!("can't read the {}: {e}", frame.id.0))
+                    .map(|img| score_with_faces(&img, &options, frame.jpeg, &frame.faces));
                 match &measured {
                     Ok(_) => handle.item_done(),
                     Err(why) => handle.item_failed(why),
@@ -683,11 +725,14 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let total = queue.len() as u64;
     if p.get("wait").and_then(Value::as_bool).unwrap_or(false) {
-        let task = s.activity.start_batch("qualityScan", "Scanning image quality", Cancel::No);
+        // the row's ✕ (from an agent's other connection, a test) stops it between batches, as in
+        // the background; what was measured is kept
+        let cancel = Arc::new(AtomicBool::new(false));
+        let task = s.activity.start_batch("qualityScan", "Scanning image quality", Cancel::Flag(cancel.clone()));
         s.quality_scan = Some(QualityScanRun {
             queue: queue.into(),
             options,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
             inflight: None,
             results: Vec::new(),
             measured: 0,
@@ -772,7 +817,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Image Quality Scan",
             ["Library"],
             None,
-            "{scope?: selected|view|folder|catalog (selected with `ids`, else the selection or the photo in view; view: the photos in view; folder: the folder shown (the Folders panel's or Browse's), or `path`; catalog: the whole library), ids?, path?, subfolders?: bool (true), accepted?: 0..100 (70), rejected?: 0..100 (25), applyFlags?: bool (false), rescan?: bool (false), weights?: {blur, noise, exposure, compression: 0..10 (1)}, autoRate?: bool (false), overwriteMetadata?: bool (false), starBreaks?: [number, number, number, number, number] ([20, 40, 55, 70, 85]; the scores at which a star steps up), wait?: bool, cancel?: bool, status?: bool}: score photos for technical quality (sharpness or blur, noise, exposure and JPEG compression artifacts) and store each score on the photo with a verdict from the two cutoffs; `applyFlags` also writes Pick / Reject onto photos the user has not flagged (a flag an earlier scan wrote is the scan's own, so a rescan may change it) and `autoRate` writes the star rating the score asks for the same way (a rating the user set always stays; `overwriteMetadata` replaces both, \"Overwrite existing\"); `rescan` measures photos that carry a score already; runs in the background (an activity row, cancellable: cancelling keeps what it measured) and `wait` runs it now → the summary {active: false, done: true, measured, skipped, clips, accepted, pending, rejected, flagged, rated, failed, failures, cancelled, photos} or, started in the background, {started: true, done: false, photos, skipped, clips}",
+            "{scope?: selected|view|folder|catalog (selected with `ids`, else the selection or the photo in view; view: the photos in view; folder: the folder shown (the Folders panel's or Browse's), or `path`; catalog: the whole library), ids?, path?, subfolders?: bool (true), accepted?: 0..100 (70), rejected?: 0..100 (25), applyFlags?: bool (false), rescan?: bool (false), weights?: {blur, noise, exposure, compression: 0..10 (1)}, faceAware?: bool (true), autoRate?: bool (false), overwriteMetadata?: bool (false), starBreaks?: [number, number, number, number, number] ([20, 40, 55, 70, 85]; the scores at which a star steps up), wait?: bool, cancel?: bool, status?: bool}: score photos for technical quality (sharpness or blur, noise, exposure and JPEG compression artifacts) and store each score on the photo with a verdict from the two cutoffs; `faceAware` measures sharpness inside the photo's detected face boxes (the catalog's face regions) so a Portrait Mode / bokeh background does not lower the score, falling back to the whole frame when a photo has no measurable face (the other factors stay whole-frame); `applyFlags` also writes Pick / Reject onto photos the user has not flagged (a flag an earlier scan wrote is the scan's own, so a rescan may change it) and `autoRate` writes the star rating the score asks for the same way (a rating the user set always stays; `overwriteMetadata` replaces both, \"Overwrite existing\"); `rescan` measures photos that carry a score already; runs in the background (an activity row, cancellable: cancelling keeps what it measured) and `wait` runs it now → the summary {active: false, done: true, measured, skipped, clips, accepted, pending, rejected, flagged, rated, failed, failures, cancelled, photos} or, started in the background, {started: true, done: false, photos, skipped, clips}",
             always,
             quality_scan
         ),
@@ -985,7 +1030,7 @@ mod tests {
             photo.width = w;
             photo.height = h;
             let source = s.media.source_ref(&photo, crate::media::SourceLevel::Thumb);
-            assert_eq!(Frame::of(&photo, source).jpeg, measured, "{w}x{h}");
+            assert_eq!(Frame::of(&photo, source, &ScanOptions::default()).jpeg, measured, "{w}x{h}");
         }
     }
 
@@ -1091,5 +1136,79 @@ mod tests {
         // names a scan does not take are ignored rather than refused, so a command written by hand
         // (or with a key this scanner never had) still runs
         assert!(parse(json!({"gpu": true, "precision": "fp16", "batchSize": 8})).is_ok());
+    }
+
+    /// Face-aware sharpness is on by default and reads as a bool (issue #1857).
+    #[test]
+    fn face_aware_defaults_on_and_parses() {
+        let parse = |v: Value| ScanOptions::parse(&v);
+        assert!(parse(json!({})).map(|o| o.face_aware).unwrap_or(false), "on by default");
+        assert!(parse(json!({"faceAware": null})).map(|o| o.face_aware).unwrap_or(false), "absent takes the default");
+        assert_eq!(parse(json!({"faceAware": false})).map(|o| o.face_aware).ok(), Some(false));
+        assert_eq!(parse(json!({"faceAware": true})).map(|o| o.face_aware).ok(), Some(true));
+        // a non-bool is not read as one: the default stands (the scanner ignores what it cannot use)
+        assert!(parse(json!({"faceAware": "yes"})).map(|o| o.face_aware).unwrap_or(false));
+    }
+
+    /// A portrait for the face-aware tests: a smooth gradient background (the bokeh) with a
+    /// fine-detail face box — the only sharp part of the frame.
+    fn portrait(face: Rect, sharp: bool) -> lcc_raster::Rgb32f {
+        let (x0, y0, x1, y1) = (
+            (face.x0 * 256.0).round() as usize,
+            (face.y0 * 256.0).round() as usize,
+            (face.x1 * 256.0).round() as usize,
+            (face.y1 * 256.0).round() as usize,
+        );
+        let mut data = vec![[0f32; 3]; 256 * 256];
+        for y in 0..256 {
+            for x in 0..256 {
+                let v = if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    if sharp { if (x / 2 + y / 2) % 2 == 0 { 0.65 } else { 0.25 } } else { 0.45 }
+                } else {
+                    0.30 + 0.30 * (x as f32 / 256.0)
+                };
+                data[y * 256 + x] = [v, v, v];
+            }
+        }
+        lcc_raster::Rgb32f { width: 256, height: 256, data }
+    }
+
+    /// Scoring with face boxes reads the sharp subject, not the soft background; with no boxes it is
+    /// exactly the whole-frame score (issue #1857).
+    #[test]
+    fn face_aware_scoring_reads_the_face_boxes() {
+        let face = Rect { x0: 0.35, y0: 0.30, x1: 0.55, y1: 0.55 };
+        let img = portrait(face, true);
+        let options = ScanOptions::default();
+        let whole = score(&img, &options, true);
+        let aware = score_with_faces(&img, &options, true, &[face]);
+        assert!(whole.sharpness < 5.0, "the bokeh background drags the whole frame down: {}", whole.sharpness);
+        assert!(aware.sharpness > 20.0, "the sharp face reads as sharp: {}", aware.sharpness);
+        assert!(aware.sharpness > whole.sharpness + 15.0, "{} vs {}", aware.sharpness, whole.sharpness);
+        assert_eq!(score_with_faces(&img, &options, true, &[]), whole, "no boxes: the whole frame");
+        // blur-only weights isolate sharpness: the combined score is the face's sharpness
+        let blur_only = ScanOptions { weights: QualityWeights { blur: 1.0, noise: 0.0, exposure: 0.0, compression: 0.0 }, ..ScanOptions::default() };
+        let aware_blur = score_with_faces(&img, &blur_only, true, &[face]);
+        assert!((aware_blur.score - aware_blur.sharpness).abs() < 1e-3, "{} vs {}", aware_blur.score, aware_blur.sharpness);
+        // a blurred face still reads low: face-aware rescues deliberate bokeh, not missed focus
+        let blurred = score_with_faces(&portrait(face, false), &options, true, &[face]);
+        assert!(blurred.sharpness < 5.0, "{}", blurred.sharpness);
+    }
+
+    /// The boxes a face-aware scan reads are the photo's Face regions — named or detected — and not
+    /// an IgnoredFace (one the user chose to leave out) or another kind of region.
+    #[test]
+    fn face_regions_reads_face_boxes_not_ignored() {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "JPEG", 4, 4, "2026-01-01");
+        let face = Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.5 };
+        let ignored = Rect { x0: 0.6, y0: 0.6, x1: 0.8, y1: 0.9 };
+        p.meta.regions = vec![
+            lcc_meta::Region { rect: face, kind: RegionKind::Face, name: Some("Ann".into()), description: None },
+            lcc_meta::Region { rect: ignored, kind: RegionKind::IgnoredFace, name: None, description: None },
+            lcc_meta::Region { rect: face, kind: RegionKind::Pet, name: None, description: None },
+        ];
+        assert_eq!(face_regions(&p), vec![face], "only the Face region, not the ignored one or the pet");
+        p.meta.regions.clear();
+        assert!(face_regions(&p).is_empty(), "a photo with no regions carries no boxes");
     }
 }

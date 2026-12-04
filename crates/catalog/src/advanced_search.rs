@@ -509,7 +509,7 @@ impl AdvancedSearch {
             }
         }
         out.extend(self.pick_rules());
-        out.extend(self.field_rules(false)?.into_iter().map(rule_of));
+        out.extend(self.field_rules()?.into_iter().map(rule_of));
         if let Some(f) = &self.faces {
             if let Some(spec) = f.count.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
                 let spec = crate::query::parse_face_spec(spec).map_err(|e| format!("faces count: {e}"))?;
@@ -526,9 +526,9 @@ impl AdvancedSearch {
     }
 
     /// The categories' field conditions as `{"field", "op", "value"}` triples: everything but the words, the
-    /// collection, the people and the face count, and the keywords only when `keywords` (a group of one search
-    /// whose conditions all match lists them here, as it always has).
-    fn field_rules(&self, keywords: bool) -> Result<Vec<Value>, String> {
+    /// keywords, the collection, the people and the face count (those are filter fields or conditions of their own,
+    /// so the keywords' any / all is said once).
+    fn field_rules(&self) -> Result<Vec<Value>, String> {
         let mut rules: Vec<Value> = Vec::new();
         if let Some(f) = &self.file
             && !f.is_empty()
@@ -544,11 +544,6 @@ impl AdvancedSearch {
             }
             if let Some(rule) = text_rule("folder", &f.folder) {
                 rules.push(rule);
-            }
-            if keywords && let Some(list) = trimmed(&f.keywords) {
-                for k in list {
-                    rules.push(json!({"field": "keywords", "op": "contains", "value": k}));
-                }
             }
         }
         if let Some(p) = &self.properties
@@ -698,7 +693,7 @@ impl AdvancedSearch {
     }
 
     fn all_of_one_group(&self) -> Result<Filter, String> {
-        let rules = self.field_rules(true)?;
+        let rules = self.field_rules()?;
         let mut filter = Filter { text: self.words.trim().to_string(), ..Filter::default() };
         if let Some(f) = &self.file
             && !f.is_empty()
@@ -1207,6 +1202,47 @@ mod tests {
         assert_eq!(serde_json::to_value(&d).unwrap()["dates"]["month"], json!(5));
         let p = props(PropertiesCategory { file_size_mb: Range { min: Some(1.0), max: None }, ..Default::default() });
         assert_eq!(serde_json::to_value(&p).unwrap()["properties"]["fileSizeMb"]["min"], json!(1.0));
+    }
+
+    /// Picked keywords combine as their own any / all says in every shape a query can take: the one-group "all"
+    /// form (the filter's own keyword list) and the forms lowered to rule groups, with or without another condition
+    /// in the group.
+    #[test]
+    fn keyword_any_and_all_hold_in_every_query_shape() {
+        let mut c = Catalog::new();
+        let mut add = |id: u64, keywords: &[&str], rating: u8| {
+            let mut p = Photo::new(PhotoId(id), Source::Demo { scene: 1 }, &format!("k{id}.jpg"), "JPEG", 60, 40, "2026-05-01T10:00:00");
+            p.rating = rating;
+            p.meta.keywords = keywords.iter().map(|k| k.to_string()).collect();
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        };
+        add(1, &["travel"], 4);
+        add(2, &["ocean"], 4);
+        add(3, &["travel", "ocean"], 4);
+        add(4, &["travel"], 1);
+        add(5, &[], 4);
+        let ids = |q: &AdvancedSearch| -> Vec<u64> { matches(&c, q).into_iter().map(|p| p.0).collect() };
+        let keywords = |op: MatchOp| FileCategory { keywords: vec!["travel".into(), "ocean".into()], keyword_op: op, ..Default::default() };
+        // a second group that every photo meets: the query is lowered to rule groups instead
+        let everything = AdvancedSearch { properties: Some(PropertiesCategory { rating: Some(0), ..Default::default() }), ..q() };
+        let rated = PropertiesCategory { rating: Some(3), rating_op: RatingOp::AtLeast, ..Default::default() };
+        for (shape, with_group) in [("one group", false), ("one group and a second", true)] {
+            let query = |op: MatchOp, properties: Option<PropertiesCategory>| AdvancedSearch {
+                file: Some(keywords(op)),
+                properties,
+                groups: if with_group { vec![everything.clone()] } else { Vec::new() },
+                ..q()
+            };
+            assert_eq!(ids(&query(MatchOp::Any, None)), vec![1, 2, 3, 4], "{shape}: any of the keywords");
+            assert_eq!(ids(&query(MatchOp::All, None)), vec![3], "{shape}: all of the keywords");
+            assert_eq!(ids(&query(MatchOp::Any, Some(rated.clone()))), vec![1, 2, 3], "{shape}: any of the keywords, and rated");
+            assert_eq!(ids(&query(MatchOp::All, Some(rated.clone()))), vec![3], "{shape}: all of the keywords, and rated");
+        }
+        // the group's own match still decides how the keywords meet the other conditions
+        let either = AdvancedSearch { mode: SearchMatch::Any, file: Some(keywords(MatchOp::Any)), properties: Some(rated.clone()), ..q() };
+        assert_eq!(ids(&either), vec![1, 2, 3, 4, 5], "match any: a keyword, or rated");
+        let neither = AdvancedSearch { mode: SearchMatch::None, ..either };
+        assert!(ids(&neither).is_empty(), "match none: no keyword and not rated");
     }
 
     #[test]

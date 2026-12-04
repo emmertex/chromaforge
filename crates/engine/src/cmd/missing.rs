@@ -278,6 +278,9 @@ pub struct AmbiguousFile {
     pub candidates: Vec<String>,
 }
 
+/// The error of a search stopped before it ended ([`plan_find_missing_until`]).
+pub const FIND_MISSING_STOPPED: &str = "Find Missing Photos was stopped";
+
 /// What Find Missing Photos found ([`plan_find_missing`]), before relinking.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FindPlan {
@@ -351,13 +354,23 @@ fn name_key(path: &str) -> String {
 /// are not used, except by a virtual copy of that photo or by the photo a copy was made from
 /// (they share one file).
 pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::result::Result<FindPlan, String> {
+    plan_find_missing_until(candidates, folder, &|| false)
+}
+
+/// [`plan_find_missing`] that stops between missing photos once `stopped()` says so (the activity row's ✕, Quit):
+/// it then finds nothing ([`FIND_MISSING_STOPPED`]), so nothing is relinked. The looks at the disk
+/// (a stat, a file's size or hash) give up once stopped too, so a large folder stops as quickly.
+pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopped: &dyn Fn() -> bool) -> std::result::Result<FindPlan, String> {
     if !Path::new(folder).is_dir() {
         return Err(format!("{folder}: not a folder"));
     }
     if cfg!(target_arch = "wasm32") {
         return Ok(FindPlan::default());
     }
-    let lost: Vec<&FindCandidate> = candidates.iter().filter(|c| !Path::new(&c.path).exists()).collect();
+    let lost: Vec<&FindCandidate> = candidates.iter().filter(|c| !stopped() && !Path::new(&c.path).exists()).collect();
+    if stopped() {
+        return Err(FIND_MISSING_STOPPED.into());
+    }
     if lost.is_empty() {
         return Ok(FindPlan::default());
     }
@@ -365,6 +378,9 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
     let files: Vec<String> = crate::import::expand(&[folder.to_string()], None);
+    if stopped() {
+        return Err(FIND_MISSING_STOPPED.into());
+    }
     for f in &files {
         let name = name_key(f);
         if !name.is_empty() {
@@ -373,10 +389,14 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
     }
     let mut by_size: Option<HashMap<u64, Vec<String>>> = None;
     let mut hashes: HashMap<String, Option<String>> = HashMap::new();
-    let mut hash_of = |f: &str| hashes.entry(f.to_string()).or_insert_with(|| file_hash(f)).clone();
-    let size_of = |f: &str| std::fs::metadata(f).map(|m| m.len()).ok();
+    // (once stopped they look no further and find nothing; the stop is returned after the loop)
+    let mut hash_of = |f: &str| if stopped() { None } else { hashes.entry(f.to_string()).or_insert_with(|| file_hash(f)).clone() };
+    let size_of = |f: &str| if stopped() { None } else { std::fs::metadata(f).map(|m| m.len()).ok() };
     let mut plan = FindPlan::default();
     for c in &lost {
+        if stopped() {
+            return Err(FIND_MISSING_STOPPED.into());
+        }
         let name = name_key(&c.path);
         let size = c.size;
         let hash = c.hash.as_deref();
@@ -427,6 +447,9 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
         let Some((path, by)) = hit else { continue };
         owners.entry(path.clone()).or_default().insert(c.original);
         plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by });
+    }
+    if stopped() {
+        return Err(FIND_MISSING_STOPPED.into());
     }
     plan.missing = lost.len() - plan.found.len();
     Ok(plan)

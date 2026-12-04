@@ -1057,7 +1057,11 @@ fn hand_over(s: &mut Session, pr: &EditorPreset, path: &Path, edited: u64, p: &V
         let caps = editor::capabilities(&pr.app, &pr.args);
         let line = editor::wait_command_line(&pr.app, &pr.args, path, caps);
         let who = if pr.name.is_empty() { pr.app.clone() } else { pr.name.clone() };
-        let task = s.activity.start("editIn", &format!("Editing in {who}…"), crate::activity::Cancel::No);
+        let task = s.activity.start(
+            "editIn",
+            &format!("Editing in {who}…"),
+            crate::activity::Cancel::MustFinish("the editor has the photo; cut off, its saved edits are not reloaded"),
+        );
         let saved = s.desktop.run_and_wait(&line).map_err(|e| bad(cmd, format!("couldn't start the editor: {e}")));
         drop(task);
         let saved = saved?;

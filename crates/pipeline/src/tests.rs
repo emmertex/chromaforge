@@ -1043,7 +1043,10 @@ fn a_cube_header_is_read_exactly() {
     assert_eq!(Lut3d::parse_cube(&cube("\u{feff}LUT_3D_SIZE 2")).map(|l| l.size), Ok(2));
     assert_eq!(Lut3d::parse_cube(&cube("\u{feff}# made by a grader\nLUT_3D_SIZE 2")).map(|l| l.size), Ok(2));
     // the range keywords change the mapping: refused, naming the keyword, wherever they stand
-    assert_eq!(RANGE_KEYWORDS, ["LUT_3D_INPUT_RANGE", "LUT_IN_VIDEO_RANGE", "LUT_OUT_VIDEO_RANGE"]);
+    // the keywords real files use are among them, whatever else the list holds
+    for kw in ["LUT_3D_INPUT_RANGE", "LUT_IN_VIDEO_RANGE"] {
+        assert!(Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{kw} 0.0 1.0"))).is_err(), "{kw}");
+    }
     for kw in RANGE_KEYWORDS {
         for line in [format!("{kw} 0.0 1.0"), kw.to_string(), format!("  {kw}\t16 235")] {
             let e = Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{line}"))).unwrap_err();

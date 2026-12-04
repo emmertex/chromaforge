@@ -148,6 +148,42 @@ pub fn typical<'a>(faces: &[&'a [f32]]) -> Vec<&'a [f32]> {
     if kept.len() < 3 { faces.to_vec() } else { kept }
 }
 
+/// Compute an L2-normalized identity prototype (unit centroid) from confirmed face embeddings.
+///
+/// Embeddings that are empty, contain non-finite values, or do not match the dimension of the first
+/// valid embedding are skipped. When `skip_odd` is true, [`typical`] filters out outlier faces far
+/// from the person's average before computing the final centroid (falling back to all valid faces
+/// when fewer than three remain). Accumulation uses `f64` so high-count selections (hundreds or
+/// thousands of faces) stay accurate. Returns `(unit_centroid, used_face_count)`, or `None` when
+/// no valid faces can be combined into a finite non-zero vector.
+pub fn prototype(faces: &[&[f32]], skip_odd: bool) -> Option<(Vec<f32>, usize)> {
+    let dim = faces.iter().find(|f| !f.is_empty() && f.iter().all(|v| v.is_finite()))?.len();
+    let valid: Vec<&[f32]> = faces.iter().copied().filter(|f| f.len() == dim && f.iter().all(|v| v.is_finite())).collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let chosen = if skip_odd { typical(&valid) } else { valid };
+    if chosen.is_empty() {
+        return None;
+    }
+    let mut sum = vec![0.0f64; dim];
+    for face in &chosen {
+        for (acc, &v) in sum.iter_mut().zip(face.iter()) {
+            *acc += f64::from(v);
+        }
+    }
+    let norm_sq: f64 = sum.iter().map(|&v| v * v).sum();
+    let norm = norm_sq.sqrt();
+    if !norm.is_finite() || norm == 0.0 {
+        return None;
+    }
+    let out: Vec<f32> = sum.into_iter().map(|v| (v / norm) as f32).collect();
+    if !out.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some((out, chosen.len()))
+}
+
 /// The best person if they pass both bars: a score of at least `threshold`, and at least `margin` ahead of the
 /// next person (when there is one).
 pub fn suggest(ranked: &[Ranked], threshold: f32, margin: f32) -> Option<Suggestion> {
@@ -303,5 +339,42 @@ mod tests {
         assert_eq!(ranked.len(), 1);
         assert!(rank(&[], &gallery).is_empty());
         assert!(rank(&good, &[]).is_empty());
+    }
+
+    #[test]
+    fn prototype_computes_unit_centroid_and_handles_outliers_and_hostile_inputs() {
+        let a = unit(&[1.0, 0.2, 0.0]);
+        let b = unit(&[1.0, -0.2, 0.0]);
+        let c = unit(&[1.0, 0.0, 0.1]);
+        let odd = unit(&[-0.2, 0.0, 1.0]);
+        // Single face prototype equals the normalized face.
+        let (single, used) = prototype(&[&a[..]], false).unwrap();
+        assert_eq!(used, 1);
+        assert!((cosine(&single, &a).unwrap() - 1.0).abs() < 1e-6);
+        // Symmetric offsets cancel out into a unit centroid along the shared axis.
+        let (cent, used) = prototype(&[&a[..], &b[..]], false).unwrap();
+        assert_eq!(used, 2);
+        let norm = cent.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6);
+        assert!(cent[0] > 0.999 && cent[1].abs() < 1e-6);
+        // With skip_odd, an outlier far from the person's average is excluded.
+        let (clean, used_clean) = prototype(&[&a[..], &b[..], &odd[..], &c[..]], true).unwrap();
+        assert_eq!(used_clean, 3);
+        let (with_odd, used_all) = prototype(&[&a[..], &b[..], &odd[..], &c[..]], false).unwrap();
+        assert_eq!(used_all, 4);
+        assert!(cosine(&clean, &unit(&[1.0, 0.0, 0.0])).unwrap() > cosine(&with_odd, &unit(&[1.0, 0.0, 0.0])).unwrap());
+        // Hostile inputs never panic and skip malformed embeddings.
+        let nan = [f32::NAN; 3];
+        let inf = [f32::INFINITY; 3];
+        let zero = [0.0f32; 3];
+        let short = [1.0f32];
+        assert!(prototype(&[], false).is_none());
+        assert!(prototype(&[&nan[..], &inf[..]], false).is_none());
+        assert!(prototype(&[&zero[..]], false).is_none());
+        // Opposite vectors cancel to zero norm -> None, not NaN.
+        assert!(prototype(&[&[1.0, 0.0][..], &[-1.0, 0.0][..]], false).is_none());
+        let (mixed, used_mixed) = prototype(&[&nan[..], &a[..], &short[..], &inf[..], &b[..]], false).unwrap();
+        assert_eq!(used_mixed, 2);
+        assert!(mixed[0] > 0.999);
     }
 }

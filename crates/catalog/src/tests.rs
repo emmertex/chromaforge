@@ -64,6 +64,49 @@ fn memories_match_the_calendar_day_only_in_past_years() {
     assert!(!got.contains(&partial), "a month-only date is not a calendar-day match");
 }
 
+/// A day the filter cannot read, or a before-year without a day, matches no photo (it used to drop the whole day
+/// block and match every one); the days it can read still find their photos, February 29 included.
+#[test]
+fn an_unreadable_memories_day_matches_no_photo() {
+    let mut c = Catalog::new();
+    let leap = photo(&mut c, "leap.jpg", "2024-02-29T10:00:00");
+    let eve = photo(&mut c, "eve.jpg", "2026-12-31T23:59:59");
+    let day1 = photo(&mut c, "day1.jpg", "2027-01-01T00:00:00");
+    let day = |s: &str| Filter { capture_month_day: Some(s.to_string()), ..Default::default() };
+    let sort = Sort::default();
+    // readable days, at the ends of the calendar
+    assert_eq!(c.query(&day("02-29"), &sort), vec![leap]);
+    assert_eq!(c.query(&day("12-31"), &sort), vec![eve]);
+    assert_eq!(c.query(&day("01-01"), &sort), vec![day1]);
+    assert!(valid_month_day("02-29") && valid_month_day("01-01") && valid_month_day("12-31"));
+    // one past each end, impossible days, and text that is not `MM-DD`
+    for bad in
+        ["02-30", "04-31", "00-10", "13-01", "01-00", "01-32", "garbage", "02/29", "feb-29", "", "2-5", "02-9", "+2-+9", " 02-29", "02-29 ", "002-29"]
+    {
+        assert!(!valid_month_day(bad), "{bad:?} is not a day");
+        assert!(c.query(&day(bad), &sort).is_empty(), "{bad:?} matches nothing");
+        assert_eq!(c.count(&day(bad)), 0, "{bad:?} counts nothing");
+        let with_year = Filter { capture_before_year: Some(2030), ..day(bad) };
+        assert!(c.query(&with_year, &sort).is_empty(), "{bad:?} before 2030 matches nothing");
+    }
+    // a before-year says "before" only for a day; alone, or out of the years a date has, it matches nothing
+    let year = |y: i32| Filter { capture_before_year: Some(y), ..Default::default() };
+    assert!(c.query(&year(2020), &sort).is_empty());
+    assert!(c.query(&year(2030), &sort).is_empty());
+    for y in [0, -1, 10_000] {
+        assert!(c.query(&Filter { capture_before_year: Some(y), ..day("12-31") }, &sort).is_empty(), "year {y}");
+    }
+    // the year is strict: the photo's own year is not before it
+    assert_eq!(c.query(&Filter { capture_before_year: Some(2027), ..day("12-31") }, &sort), vec![eve]);
+    assert!(c.query(&Filter { capture_before_year: Some(2026), ..day("12-31") }, &sort).is_empty());
+    // a smart album carrying such a filter lists nothing as well
+    let id = c.alloc_album_id();
+    let smart = Album { smart: Some(Box::new(day("garbage"))), ..Album::new(id, "Junk day") };
+    c.apply(Op::AddAlbum { album: smart }).unwrap();
+    assert!(c.album_photos(id).is_empty());
+    assert_eq!(c.album_count(id), 0);
+}
+
 #[test]
 fn date_token_matches_time_part_case_insensitively() {
     let mut c = Catalog::new();

@@ -532,6 +532,15 @@ fn scan_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         }
     } else {
+        if state == "complete"
+            && let (Some(trained), Some(people)) = (maintenance.field("trainedFaces").as_u64(), maintenance.field("peopleUpdated").as_u64())
+        {
+            hint(
+                ui,
+                t,
+                &crate::i18n::tr_format!("Trained prototypes from {faces} confirmed faces across {people} people.", faces = trained, people = people),
+            );
+        }
         let failed = maintenance.field("failed").as_u64().unwrap_or(0);
         if failed > 0 {
             ui.label(RichText::new(format!("{}: {failed}", crate::i18n::tr("Failed photos"))).color(t.caution));
@@ -947,6 +956,23 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     app.caches.faces_active = v.field("active") == true;
     app.caches.faces_indexed = v.field("indexedFaces").as_u64().unwrap_or(0);
     app.caches.faces_pending = v.field("pendingPhotos").as_u64().unwrap_or(0);
+    let maintenance = v.field("maintenance");
+    if maintenance.field("state").as_str() == Some("complete")
+        && let (Some(trained), Some(people)) = (maintenance.field("trainedFaces").as_u64(), maintenance.field("peopleUpdated").as_u64())
+    {
+        let task_id = maintenance.field("taskId").as_u64();
+        if task_id != app.caches.faces_maintenance_notified {
+            app.caches.faces_maintenance_notified = task_id;
+            app.caches.faces_epoch = app.caches.faces_epoch.wrapping_add(1);
+            app.caches.person_page = None;
+            app.caches.unnamed = None;
+            app.caches.face_hints = None;
+            app.toast(
+                ctx,
+                crate::i18n::tr_format!("Trained prototypes from {faces} confirmed faces across {people} people.", faces = trained, people = people),
+            );
+        }
+    }
     // the progress bar's whole: the most photos that were left at once since the scan last finished (the engine keeps
     // it, so Settings and the activity stack agree)
     app.caches.faces_peak = v.field("peak").as_u64().unwrap_or(0);

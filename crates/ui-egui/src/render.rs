@@ -1986,7 +1986,11 @@ impl Renderer {
         if self.fill_jobs.is_empty() {
             self.fill_row = None;
         } else if self.fill_row.is_none() {
-            self.fill_row = Some(session.activity.start("fill", "Filling spots", lcc_engine::activity::Cancel::No));
+            self.fill_row = Some(session.activity.start(
+                "fill",
+                "Filling spots",
+                lcc_engine::activity::Cancel::Drop("a summary row over renders, which write nothing"),
+            ));
         }
     }
 

@@ -180,7 +180,7 @@ pub fn split_side(ui: &mut egui::Ui, area: &mut Rect, left: bool, id: &str, widt
 pub fn toast(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     app.ui.expire_toasts(now);
-    let action_h = toast_action(app, ctx, now);
+    toast_action(app, ctx, now);
     if app.ui.toasts.is_empty() {
         return;
     }
@@ -190,28 +190,18 @@ pub fn toast(app: &mut LccApp, ctx: &egui::Context) {
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("toast")));
     // long messages (a save warning, the web build's notices) wrap within the canvas
     let wrap = (canvas.width() - 80.0).clamp(200.0, 720.0);
-    // a slideshow's playback controls sit at the bottom: the toasts go to the top there, clear of them
-    let top = m.from_top(app.ui.slideshow.is_some());
-    let gap = m.edge_gap();
-    let mut edge = if top { canvas.top() + gap + action_h } else { canvas.bottom() - gap - action_h };
     let mut dismissed = None;
-    let shown: Vec<_> = app.ui.toasts_shown().into_iter().cloned().collect();
-    for toast in shown.iter().rev() {
+    // where each sits is the stack's to say (a slideshow's messages go to the top there, clear of its controls; the
+    // pill and the message with a button share the window with them)
+    let rects = crate::stack::layout(app, ctx).messages();
+    let shown: Vec<_> = app.ui.toasts_shown().into_iter().filter(|t| t.until >= now).cloned().collect();
+    for (toast, r) in shown.iter().zip(rects) {
+        let Some(r) = r else { continue };
         let fade = ((toast.until - now) / 0.25).clamp(0.0, 1.0) as f32;
         let look = crate::toast::look(&t, toast.kind, fade, &m);
         // a sticky message keeps room at its right for the button that dismisses it
         let button = if toast.key.is_some() { crate::toast::DISMISS_WIDTH * m.size.clamp(0.5, 2.0) as f32 } else { 0.0 };
         let galley = painter.layout(toast.text.clone(), t.font(look.font), look.text, wrap - button);
-        let size = look.size(galley.size()) + vec2(button, 0.0);
-        let r = if top {
-            Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, edge), size)
-        } else {
-            Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, edge - size.y), size)
-        };
-        // never past the view
-        if r.top() < canvas.top() || r.bottom() > canvas.bottom() {
-            break;
-        }
         look.paint(&painter, r);
         crate::widgets::register(ctx, format!("toast:{}", toast.kind.id()), r);
         painter.galley(pos2(r.left() + look.pad_x, r.center().y - galley.size().y / 2.0), galley, look.text);
@@ -226,7 +216,6 @@ pub fn toast(app: &mut LccApp, ctx: &egui::Context) {
                 dismissed = Some(key.clone());
             }
         }
-        edge = if top { r.bottom() + 8.0 } else { r.top() - 8.0 };
     }
     if let Some(key) = dismissed {
         app.ui.dismiss_toast(&key);
@@ -236,12 +225,15 @@ pub fn toast(app: &mut LccApp, ctx: &egui::Context) {
 
 /// The toast with a button ([`crate::state::ToastAction`]), in the toasts' look, at the bottom
 /// centre of the canvas (top during a slideshow) with the others stacked past it. A click runs its
-/// command once. Returns the room it takes (0 without one).
-fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) -> f32 {
+/// command once. Its height is kept for the stack (`UiState::toast_action_h`), which makes room for it.
+fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) {
     if app.ui.toast_action.as_ref().is_some_and(|a| a.until < now) {
         app.ui.toast_action = None;
     }
-    let (Some(a), Some(canvas)) = (app.ui.toast_action.clone(), app.canvas_rect) else { return 0.0 };
+    let (Some(a), Some(canvas)) = (app.ui.toast_action.clone(), app.canvas_rect) else {
+        app.ui.toast_action_h = 0.0;
+        return;
+    };
     let t = Tokens::get(ctx);
     let fade = ((a.until - now) / 0.25).clamp(0.0, 1.0) as f32;
     let m = app.ui.settings.messages.clone();
@@ -274,10 +266,11 @@ fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) -> f32 {
             Ok(_) => {}
             Err(e) => app.toast_error(ctx, e),
         }
-        return 0.0;
+        app.ui.toast_action_h = 0.0;
+        return;
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(30));
-    shown.response.rect.height() + 8.0
+    app.ui.toast_action_h = shown.response.rect.height();
 }
 
 /// Paint a centred, dimmed message (empty states).

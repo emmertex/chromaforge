@@ -542,11 +542,23 @@ fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Resu
         "web.shareImmich" => "Sharing via Immich",
         _ => "Exporting web gallery",
     };
-    crate::tasks::spawn(
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = cancel.clone();
+    crate::tasks::spawn_tracked(
         app,
         label,
-        Some("export"),
-        move || job.run(&mut |_, _| true),
+        "export",
+        cancel,
+        // the row's ✕ and Quit stop it between images, before anything is written or sent; the
+        // writing, upload or share that follows the last image can't stop, and the row says so
+        move |handle| {
+            job.run(&mut |done, total| {
+                if done.saturating_add(1) >= total {
+                    handle.set_cancellable(false);
+                }
+                !stop.load(std::sync::atomic::Ordering::Relaxed)
+            })
+        },
         move |app, ctx, r: Result<Value, String>| {
             let mut st = state(ctx);
             if let Ok(v) = &r

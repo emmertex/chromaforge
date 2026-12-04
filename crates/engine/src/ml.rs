@@ -1794,7 +1794,9 @@ impl Session {
             }
         }
         if self.ml.paused && ready && unindexed > 0 && !busy {
-            let row = self.ml.paused_row.get_or_insert_with(|| self.activity.start(ROW_KIND, ROW_LABEL, Cancel::No));
+            let row = self.ml.paused_row.get_or_insert_with(|| {
+                self.activity.start(ROW_KIND, ROW_LABEL, Cancel::Drop("no work runs: the row holds Resume for a paused index"))
+            });
             row.progress(indexed as u64, (indexed + unindexed) as u64);
             row.detail("Paused");
             row.set_controls(Some(row_controls(true)));
