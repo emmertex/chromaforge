@@ -142,10 +142,26 @@ struct Nclx {
     full_range: bool,
 }
 
+/// A `clap` clean aperture as stored: width and height are unsigned (numerator, denominator),
+/// the offsets of the aperture's centre from the image's are signed numerators over unsigned
+/// denominators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Clap {
+    w: (u32, u32),
+    h: (u32, u32),
+    dx: (i32, u32),
+    dy: (i32, u32),
+}
+
+/// The most transform properties (`clap`/`irot`/`imir`) one item may carry. Real files have at
+/// most one of each; every one costs a pass over the picture, so a list of hundreds is hostile.
+/// The same cap as `lcc-heif`'s.
+const MAX_TRANSFORMS: usize = 12;
+
 #[derive(Clone, Copy, Debug)]
 enum Transform {
-    /// Clean aperture: width, height, horizontal and vertical offset of the centre (rationals as f64).
-    Clap { w: f64, h: f64, dx: f64, dy: f64 },
+    /// Clean aperture.
+    Clap(Clap),
     /// Anticlockwise rotation by `n` × 90°.
     Rot(u8),
     /// Mirror, as HEIF amendment 2, libheif and libavif read it: 0 = top and bottom exchanged, 1 = left and right exchanged.
@@ -346,17 +362,12 @@ fn parse_prop(t: &[u8; 4], b: &[u8]) -> Result<Prop> {
         }
         b"irot" => Prop::T(Transform::Rot(r.u8()? & 3)),
         b"imir" => Prop::T(Transform::Mir(r.u8()? & 1)),
+        // A zero denominator is not refused here but when the crop is worked out ([`crop_rect`]), so
+        // the header and the decode agree on it and an item nobody decodes cannot fail the file.
         b"clap" => {
-            let mut q = || -> Result<f64> {
-                let n = r.u32()? as i32;
-                let d = r.u32()? as i32;
-                if d == 0 {
-                    return Err(bad("clap with a zero denominator"));
-                }
-                Ok(f64::from(n) / f64::from(d))
-            };
-            let (w, h, dx, dy) = (q()?, q()?, q()?, q()?);
-            Prop::T(Transform::Clap { w, h, dx, dy })
+            let (w, h) = ((r.u32()?, r.u32()?), (r.u32()?, r.u32()?));
+            let (dx, dy) = ((r.u32()? as i32, r.u32()?), (r.u32()? as i32, r.u32()?));
+            Prop::T(Transform::Clap(Clap { w, h, dx, dy }))
         }
         _ => Prop::Other,
     })
@@ -434,26 +445,62 @@ impl<'a> Container<'a> {
     fn ispe(&self, id: u32) -> Option<(u32, u32)> {
         self.props_of(id).find_map(|p| if let Prop::Ispe(w, h) = p { Some((*w, *h)) } else { None })
     }
-    fn transforms(&self, id: u32) -> Vec<Transform> {
-        self.props_of(id).filter_map(|p| if let Prop::T(t) = p { Some(*t) } else { None }).collect()
+    /// The item's transforms in order, at most [`MAX_TRANSFORMS`].
+    fn transforms(&self, id: u32) -> Result<Vec<Transform>> {
+        let mut out = Vec::new();
+        for t in self.props_of(id).filter_map(|p| if let Prop::T(t) = p { Some(*t) } else { None }) {
+            if out.len() >= MAX_TRANSFORMS {
+                return Err(bad(format!("the image carries more than {MAX_TRANSFORMS} transform properties")));
+            }
+            out.push(t);
+        }
+        Ok(out)
     }
 }
 
+/// The rectangle `(left, top, width, height)` a `clap` selects from a `w` × `h` image. Its centre
+/// is `((w - 1) / 2 + horizOff, (h - 1) / 2 + vertOff)`; a corner that falls between two pixels
+/// is rounded as libheif does (measured against libheif 1.23, as `lcc-heif` pins): left down, top
+/// up. An aperture that is empty, larger than the image or leaves it, or has a zero denominator,
+/// is an error, as in `lcc-heif`.
+fn crop_rect(w: usize, h: usize, c: Clap) -> Result<(usize, usize, usize, usize)> {
+    let impossible = || bad("clap selects an impossible rectangle");
+    let size = |(n, d): (u32, u32)| (d != 0).then(|| n / d).ok_or_else(impossible);
+    let (cw, ch) = (size(c.w)? as usize, size(c.h)? as usize);
+    if cw == 0 || ch == 0 || cw > w || ch > h {
+        return Err(impossible());
+    }
+    // twice the corner, so the half pixels of odd sizes stay exact
+    let twice = |full: usize, cropped: usize, (n, d): (i32, u32)| -> Result<i64> {
+        if d == 0 {
+            return Err(impossible());
+        }
+        Ok((full - cropped) as i64 + (2 * i64::from(n)).div_euclid(i64::from(d)))
+    };
+    let left = twice(w, cw, c.dx)?.div_euclid(2);
+    let top = (twice(h, ch, c.dy)? + 1).div_euclid(2);
+    let left = usize::try_from(left).map_err(|_| impossible())?;
+    let top = usize::try_from(top).map_err(|_| impossible())?;
+    if left.saturating_add(cw) > w || top.saturating_add(ch) > h {
+        return Err(impossible());
+    }
+    Ok((left, top, cw, ch))
+}
+
 /// The size after `clap` / `irot`, from a stored size.
-fn displayed(mut w: u32, mut h: u32, ts: &[Transform]) -> (u32, u32) {
+fn displayed(mut w: u32, mut h: u32, ts: &[Transform]) -> Result<(u32, u32)> {
     for t in ts {
         match *t {
-            Transform::Clap { w: cw, h: ch, .. } => {
-                if cw >= 1.0 && ch >= 1.0 {
-                    w = (cw.round() as u32).min(w).max(1);
-                    h = (ch.round() as u32).min(h).max(1);
-                }
+            Transform::Clap(c) => {
+                let (_, _, cw, ch) = crop_rect(w as usize, h as usize, c)?;
+                // the aperture is no larger than the image, so these cannot fall back
+                (w, h) = (u32::try_from(cw).unwrap_or(w), u32::try_from(ch).unwrap_or(h));
             }
             Transform::Rot(n) if n % 2 == 1 => std::mem::swap(&mut w, &mut h),
             _ => {}
         }
     }
-    (w, h)
+    Ok((w, h))
 }
 
 fn primary_size(c: &Container) -> Result<(u32, u32)> {
@@ -505,7 +552,7 @@ pub(crate) fn gain_map(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)>
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let c = parse(bytes)?;
     let (w, h) = primary_size(&c)?;
-    let (w, h) = displayed(w, h, &c.transforms(c.primary));
+    let (w, h) = displayed(w, h, &c.transforms(c.primary)?)?;
     Ok((w, h, 1))
 }
 
@@ -643,55 +690,70 @@ fn to_rgb(p: &Pic, nclx: Nclx) -> Vec<f32> {
     out
 }
 
-/// Apply the container's transforms in order to an interleaved 3-channel image.
-fn apply_transforms(mut v: Vec<f32>, mut w: usize, mut h: usize, ts: &[Transform]) -> (Vec<f32>, usize, usize) {
+/// A `nw` × `nh` interleaved 3-channel image whose pixel (x, y) is the source's pixel `src(x, y)`.
+fn remap<T: Copy + Default + Send + Sync>(
+    v: &[T],
+    w: usize,
+    (nw, nh): (usize, usize),
+    src: impl Fn(usize, usize) -> (usize, usize) + Sync + Send,
+) -> Result<Vec<T>> {
+    let mut o = crate::convert::try_filled(crate::checked_samples(nw, nh, 3)?, T::default(), (nw, nh))?;
+    lcc_raster::par_rows(&mut o, nw * 3, |y, row| {
+        for (x, px) in row.chunks_exact_mut(3).enumerate() {
+            let (sx, sy) = src(x, y);
+            let at = (sy * w + sx) * 3;
+            if let Some(s) = v.get(at..at + 3) {
+                px.copy_from_slice(s);
+            }
+        }
+    });
+    Ok(o)
+}
+
+/// Apply the container's transforms in order to an interleaved 3-channel image. A quarter-turn
+/// rotation is one pass, whatever its count, and a mirror works in place; a crop and a rotation
+/// allocate the result fallibly. An impossible `clap` is an error ([`crop_rect`]).
+fn apply_transforms<T: Copy + Default + Send + Sync>(mut v: Vec<T>, mut w: usize, mut h: usize, ts: &[Transform]) -> Result<(Vec<T>, usize, usize)> {
     for t in ts {
         match *t {
-            Transform::Clap { w: cw, h: ch, dx, dy } => {
-                if !(cw >= 1.0 && ch >= 1.0 && cw.is_finite() && ch.is_finite() && dx.is_finite() && dy.is_finite()) {
-                    continue;
-                }
-                let nw = (cw.round() as usize).clamp(1, w);
-                let nh = (ch.round() as usize).clamp(1, h);
-                // centre of the aperture = image centre + offset
-                let x0 = ((w as f64 - 1.0) / 2.0 + dx - (nw as f64 - 1.0) / 2.0).round().clamp(0.0, (w - nw) as f64) as usize;
-                let y0 = ((h as f64 - 1.0) / 2.0 + dy - (nh as f64 - 1.0) / 2.0).round().clamp(0.0, (h - nh) as f64) as usize;
-                let mut o = Vec::with_capacity(nw * nh * 3);
-                for y in y0..y0 + nh {
-                    o.extend_from_slice(&v[(y * w + x0) * 3..(y * w + x0 + nw) * 3]);
+            Transform::Clap(c) => {
+                let (x0, y0, nw, nh) = crop_rect(w, h, c)?;
+                let mut o = Vec::new();
+                o.try_reserve_exact(crate::checked_samples(nw, nh, 3)?).map_err(|_| Error::TooLarge(nw as u64, nh as u64))?;
+                for row in v.chunks_exact(w * 3).skip(y0).take(nh) {
+                    o.extend_from_slice(row.get(x0 * 3..(x0 + nw) * 3).ok_or_else(|| bad("clap selects an impossible rectangle"))?);
                 }
                 (v, w, h) = (o, nw, nh);
             }
             Transform::Rot(n) => {
-                for _ in 0..n {
-                    // 90° anticlockwise: (x, y) → (y, w-1-x), new size h × w
-                    let mut o = vec![0f32; v.len()];
-                    for y in 0..h {
-                        for x in 0..w {
-                            let (nx, ny) = (y, w - 1 - x);
-                            let d = (ny * h + nx) * 3;
-                            let s = (y * w + x) * 3;
-                            o[d..d + 3].copy_from_slice(&v[s..s + 3]);
-                        }
+                // anticlockwise: n = 1 sends (x, y) to (y, w-1-x) and the size to h × w
+                let (r, size) = match n & 3 {
+                    1 => (remap(&v, w, (h, w), |x, y| (w - 1 - y, x))?, (h, w)),
+                    2 => (remap(&v, w, (w, h), |x, y| (w - 1 - x, h - 1 - y))?, (w, h)),
+                    3 => (remap(&v, w, (h, w), |x, y| (y, h - 1 - x))?, (h, w)),
+                    _ => continue,
+                };
+                (v, (w, h)) = (r, size);
+            }
+            Transform::Mir(0) => {
+                // top and bottom exchanged
+                let row = w * 3;
+                for y in 0..h / 2 {
+                    let (top, bottom) = v.split_at_mut((h - 1 - y) * row);
+                    if let (Some(a), Some(b)) = (top.get_mut(y * row..(y + 1) * row), bottom.get_mut(..row)) {
+                        a.swap_with_slice(b);
                     }
-                    (v, w, h) = (o, h, w);
                 }
             }
-            Transform::Mir(axis) => {
-                for y in 0..h {
-                    for x in 0..w {
-                        let (sx, sy) = if axis == 0 { (x, h - 1 - y) } else { (w - 1 - x, y) };
-                        if (sy * w + sx) > (y * w + x) {
-                            for c in 0..3 {
-                                v.swap((y * w + x) * 3 + c, (sy * w + sx) * 3 + c);
-                            }
-                        }
-                    }
+            Transform::Mir(_) => {
+                // left and right exchanged
+                for row in v.chunks_exact_mut(w * 3) {
+                    row.as_chunks_mut::<3>().0.reverse();
                 }
             }
         }
     }
-    (v, w, h)
+    Ok((v, w, h))
 }
 
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
@@ -701,6 +763,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         return Err(Error::TooLarge(u64::from(sw), u64::from(sh)));
     }
     let id = c.primary;
+    let ts = c.transforms(id)?;
+    displayed(sw, sh, &ts)?; // an impossible clap is refused before anything is decoded
     let file_nclx = c.props_of(id).find_map(|p| if let Prop::Nclx(n) = p { Some(*n) } else { None });
     let icc = c.props_of(id).find_map(|p| if let Prop::Icc(b) = p { Some(b.clone()) } else { None });
     let check = |p: &Pic| -> Result<()> {
@@ -757,7 +821,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         let n = file_nclx.unwrap_or(p.nclx);
         (to_rgb(&p, n), p.w, p.h, p.bits, n)
     };
-    let (rgb, w, h) = apply_transforms(rgb, w, h, &c.transforms(id));
+    let (rgb, w, h) = apply_transforms(rgb, w, h, &ts)?;
 
     // EXIF and XMP: the same reader the catalogue uses (`lcc_meta`'s HEIF items, iPhone prefixes and
     // grid tiles included), so a decode and an import agree.
@@ -791,7 +855,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         (Buf::U16(v), Meta { icc, exif, xmp, orientation: Some(1), hint, ..Default::default() })
     };
     let raw = Raw { width: w, height: h, model: Model::Rgb, alpha: false, premultiplied: false, buf, bit_depth: bits };
-    let (dw, dh) = displayed(sw, sh, &c.transforms(id));
+    let (dw, dh) = displayed(sw, sh, &ts)?;
     finish(F, raw, meta, (dw, dh), opts)
 }
 
@@ -869,18 +933,69 @@ mod tests {
         // 3 × 2 image, pixel value = index
         let v: Vec<f32> = (0..6).flat_map(|i| [i as f32; 3]).collect();
         let g = |v: &[f32]| v.chunks(3).map(|c| c[0] as u8).collect::<Vec<_>>();
-        let (r, w, h) = apply_transforms(v.clone(), 3, 2, &[Transform::Rot(1)]);
+        let run = |ts: &[Transform]| {
+            let (r, w, h) = apply_transforms(v.clone(), 3, 2, ts).unwrap();
+            (w, h, g(&r))
+        };
         // anticlockwise: the right column becomes the top row
-        assert_eq!((w, h, g(&r)), (2, 3, vec![2, 5, 1, 4, 0, 3]));
-        let (m, ..) = apply_transforms(v.clone(), 3, 2, &[Transform::Mir(0)]);
+        assert_eq!(run(&[Transform::Rot(1)]), (2, 3, vec![2, 5, 1, 4, 0, 3]));
+        assert_eq!(run(&[Transform::Rot(2)]), (3, 2, vec![5, 4, 3, 2, 1, 0]));
+        assert_eq!(run(&[Transform::Rot(3)]), (2, 3, vec![3, 0, 4, 1, 5, 2]));
+        assert_eq!(run(&[Transform::Rot(0)]), (3, 2, vec![0, 1, 2, 3, 4, 5]));
         // axis 0 exchanges top and bottom, axis 1 left and right (libheif's and libavif's reading)
-        assert_eq!(g(&m), vec![3, 4, 5, 0, 1, 2]);
-        let (m, ..) = apply_transforms(v.clone(), 3, 2, &[Transform::Mir(1)]);
-        assert_eq!(g(&m), vec![2, 1, 0, 5, 4, 3]);
-        let (c, w, h) = apply_transforms(v, 3, 2, &[Transform::Clap { w: 1.0, h: 1.0, dx: 1.0, dy: 0.0 }]);
-        assert_eq!((w, h), (1, 1));
-        assert!(g(&c)[0] == 2 || g(&c)[0] == 5);
-        assert_eq!(displayed(3, 2, &[Transform::Rot(3)]), (2, 3));
+        assert_eq!(run(&[Transform::Mir(0)]), (3, 2, vec![3, 4, 5, 0, 1, 2]));
+        assert_eq!(run(&[Transform::Mir(1)]), (3, 2, vec![2, 1, 0, 5, 4, 3]));
+        // a mirror over an odd number of rows leaves the middle row where it is
+        let (m, ..) = apply_transforms((0..9).flat_map(|i| [i as f32; 3]).collect(), 3, 3, &[Transform::Mir(0)]).unwrap();
+        assert_eq!(g(&m), vec![6, 7, 8, 3, 4, 5, 0, 1, 2]);
+        assert_eq!(displayed(3, 2, &[Transform::Rot(3)]).unwrap(), (2, 3));
+    }
+
+    fn clap(w: u32, h: u32, ho: i32, vo: i32) -> Clap {
+        Clap { w: (w, 1), h: (h, 1), dx: (ho, 1), dy: (vo, 1) }
+    }
+
+    #[test]
+    fn clap_corners_round_like_libheif() {
+        // The same values `lcc-heif` pins, measured against libheif 1.23 on a 512 × 512 picture.
+        assert_eq!(crop_rect(512, 512, clap(301, 201, 0, 0)).unwrap(), (105, 156, 301, 201));
+        assert_eq!(crop_rect(512, 512, clap(300, 200, 0, 0)).unwrap(), (106, 156, 300, 200));
+        assert_eq!(crop_rect(512, 512, clap(301, 201, 37, -21)).unwrap(), (142, 135, 301, 201));
+        assert_eq!(crop_rect(512, 512, clap(301, 201, -3, 5)).unwrap(), (102, 161, 301, 201));
+        assert_eq!(crop_rect(512, 512, clap(300, 201, 0, 0)).unwrap(), (106, 156, 300, 201));
+        assert_eq!(crop_rect(1500, 1000, clap(1001, 701, 37, -21)).unwrap(), (286, 129, 1001, 701));
+        // a fractional aperture size is cut down, as libheif does: 601/2 = 300
+        let half = Clap { w: (601, 2), ..clap(300, 200, 0, 0) };
+        assert_eq!(crop_rect(512, 512, half).unwrap(), (106, 156, 300, 200));
+        // 3 × 2, a 1 × 1 aperture one pixel right of centre: the half-pixel top rounds up a row
+        let v: Vec<f32> = (0..6).flat_map(|i| [i as f32; 3]).collect();
+        let (c, w, h) = apply_transforms(v.clone(), 3, 2, &[Transform::Clap(clap(1, 1, 1, 0))]).unwrap();
+        assert_eq!((w, h, c[0] as u8), (1, 1, 5));
+        let (c, ..) = apply_transforms(v, 3, 2, &[Transform::Clap(clap(2, 1, 1, 0))]).unwrap();
+        assert_eq!(c.chunks(3).map(|p| p[0] as u8).collect::<Vec<_>>(), vec![4, 5]);
+        assert_eq!(displayed(512, 512, &[Transform::Clap(clap(301, 201, 0, 0)), Transform::Rot(1)]).unwrap(), (201, 301));
+    }
+
+    #[test]
+    fn impossible_claps_are_errors() {
+        for c in [
+            clap(0, 1, 0, 0),
+            clap(4, 1, 0, 0),
+            clap(3, 2, 1, 0),
+            clap(3, 2, 0, -1),
+            Clap { w: (1, 0), ..clap(1, 1, 0, 0) },
+            Clap { dx: (0, 0), ..clap(1, 1, 0, 0) },
+            // a numerator of 2^31 or more is a large unsigned size, not a negative one
+            Clap { w: (u32::MAX, 1), ..clap(1, 1, 0, 0) },
+        ] {
+            assert!(crop_rect(3, 2, c).is_err(), "{c:?}");
+            assert!(apply_transforms(vec![0f32; 18], 3, 2, &[Transform::Clap(c)]).is_err(), "{c:?}");
+            assert!(displayed(3, 2, &[Transform::Clap(c)]).is_err(), "{c:?}");
+        }
+        // the whole image, and a corner of it, are fine: the cap is at the image, not below it
+        assert_eq!(crop_rect(3, 2, clap(3, 2, 0, 0)).unwrap(), (0, 0, 3, 2));
+        assert_eq!(crop_rect(3, 2, clap(1, 1, 1, 0)).unwrap(), (2, 1, 1, 1));
+        assert_eq!(crop_rect(3, 2, clap(1, 1, -1, 0)).unwrap(), (0, 1, 1, 1));
     }
 
     #[test]
@@ -1086,6 +1201,153 @@ mod tests {
         malformed(boxes(&big(17, b"")).map(|_| ()), "bad size");
         // a tail shorter than a header is padding
         assert_eq!(boxes(&[with(8, b""), vec![0; 7]].concat()).unwrap().len(), 1);
+    }
+
+    // ---- containers around real AV1 data ---------------------------------------------------------
+
+    /// What the encoder wrote for a small picture: its AV1 data and the property boxes it travels with.
+    struct Donor {
+        data: Vec<u8>,
+        /// The primary item's properties, whole boxes (`av1C`, `ispe`, `colr`, …).
+        props: Vec<Vec<u8>>,
+        w: u32,
+        h: u32,
+    }
+
+    fn donor(w: usize, h: usize) -> Donor {
+        let px = card(w, h);
+        let file = encode_avif(&EncodeImage::new(w as u32, h as u32, 3, Samples::U8(&px)), 80, 10, &EncodeMeta::default()).unwrap();
+        let c = parse(&file).unwrap();
+        let data = c.data(c.primary).unwrap().into_owned();
+        let top = boxes(&file).unwrap();
+        let meta = top.iter().find(|(t, _)| t == b"meta").unwrap().1;
+        let iprp = boxes(&meta[4..]).unwrap().into_iter().find(|(t, _)| t == b"iprp").unwrap().1;
+        let ipco = boxes(iprp).unwrap().into_iter().find(|(t, _)| t == b"ipco").unwrap().1;
+        let all: Vec<Vec<u8>> = boxes(ipco).unwrap().iter().map(|(t, b)| bx(t, b)).collect();
+        let props = c.assoc[&c.primary].iter().map(|&i| all[i - 1].clone()).collect();
+        Donor { data, props, w: w as u32, h: h as u32 }
+    }
+
+    struct ItemSpec {
+        id: u16,
+        ty: [u8; 4],
+        data: Vec<u8>,
+        /// 1-based indices into the property list
+        props: Vec<u8>,
+    }
+
+    fn item(id: u16, ty: &[u8; 4], data: &[u8], props: &[u8]) -> ItemSpec {
+        ItemSpec { id, ty: *ty, data: data.to_vec(), props: props.to_vec() }
+    }
+
+    /// A whole file: `items` (each one extent in `mdat`), the property boxes, and `iref` entries
+    /// (type, from, to…).
+    fn container(primary: u16, items: &[ItemSpec], props: &[Vec<u8>], refs: &[([u8; 4], u16, Vec<u16>)]) -> Vec<u8> {
+        let infe = |i: &ItemSpec| bx(b"infe", &[&[2u8, 0, 0, 0][..], &i.id.to_be_bytes(), &[0, 0], &i.ty, &[0]].concat());
+        let iinf = bx(b"iinf", &[&[0u8, 0, 0, 0][..], &(items.len() as u16).to_be_bytes(), &items.iter().flat_map(infe).collect::<Vec<_>>()].concat());
+        let iref = bx(
+            b"iref",
+            &[
+                &[0u8; 4][..],
+                &refs
+                    .iter()
+                    .flat_map(|(t, from, to)| bx(t, &[&from.to_be_bytes()[..], &(to.len() as u16).to_be_bytes(), &to.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<_>>()].concat()))
+                    .collect::<Vec<_>>(),
+            ]
+            .concat(),
+        );
+        let ipma = bx(
+            b"ipma",
+            &[
+                &[0u8; 4][..],
+                &(items.len() as u32).to_be_bytes(),
+                &items.iter().flat_map(|i| [&i.id.to_be_bytes()[..], &[i.props.len() as u8], &i.props].concat()).collect::<Vec<_>>(),
+            ]
+            .concat(),
+        );
+        let iprp = bx(b"iprp", &[bx(b"ipco", &props.concat()), ipma].concat());
+        let ftyp = bx(b"ftyp", b"avif\0\0\0\0avif");
+        let meta = |offsets: &[u32]| {
+            let ex: Vec<[(u32, u32); 1]> = items.iter().zip(offsets).map(|(i, &o)| [(o, i.data.len() as u32)]).collect();
+            let locs: Vec<(u16, u16, &[(u32, u32)])> = items.iter().zip(&ex).map(|(i, e)| (i.id, 0u16, &e[..])).collect();
+            let kids = [pitm(primary), iinf.clone(), iloc4(&locs), iref.clone(), iprp.clone()].concat();
+            bx(b"meta", &[&[0u8; 4][..], &kids].concat())
+        };
+        // every iloc field has a fixed width, so the size of meta does not depend on the offsets
+        let mut at = (ftyp.len() + meta(&vec![0; items.len()]).len() + 8) as u32;
+        let offsets: Vec<u32> = items
+            .iter()
+            .map(|i| {
+                let o = at;
+                at += i.data.len() as u32;
+                o
+            })
+            .collect();
+        [ftyp, meta(&offsets), bx(b"mdat", &items.iter().flat_map(|i| i.data.clone()).collect::<Vec<_>>())].concat()
+    }
+
+    fn irot(n: u8) -> Vec<u8> {
+        bx(b"irot", &[n])
+    }
+    fn clap_box(c: Clap) -> Vec<u8> {
+        let words = [c.w.0, c.w.1, c.h.0, c.h.1, c.dx.0 as u32, c.dx.1, c.dy.0 as u32, c.dy.1];
+        bx(b"clap", &words.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<_>>())
+    }
+
+    /// One AV1 item with the donor's properties and `extra` ones after them.
+    fn single(d: &Donor, extra: &[Vec<u8>]) -> Vec<u8> {
+        let props: Vec<Vec<u8>> = d.props.iter().chain(extra).cloned().collect();
+        let ix: Vec<u8> = (1..=props.len() as u8).collect();
+        container(1, &[item(1, b"av01", &d.data, &ix)], &props, &[])
+    }
+
+    fn opts() -> DecodeOptions {
+        DecodeOptions::default()
+    }
+
+    #[test]
+    fn a_donor_container_decodes_like_the_encoder_file() {
+        // the hand-built container the later tests vary: no transform, the donor's own size
+        let d = donor(32, 16);
+        let f = single(&d, &[]);
+        assert_eq!(header(&f).unwrap(), (32, 16, 1));
+        let img = crate::decode(&f, opts()).unwrap();
+        assert_eq!((img.width, img.height, img.source_width, img.source_height), (32, 16, 32, 16));
+    }
+
+    #[test]
+    fn transform_properties_are_capped_at_the_limit() {
+        let d = donor(32, 16);
+        // MAX_TRANSFORMS identity rotations are read, one more is refused, by the header and the decode alike
+        let f = single(&d, &vec![irot(0); MAX_TRANSFORMS]);
+        assert_eq!(header(&f).unwrap().0, 32);
+        assert_eq!(crate::decode(&f, opts()).unwrap().width, 32);
+        let f = single(&d, &vec![irot(0); MAX_TRANSFORMS + 1]);
+        malformed(header(&f), "transform properties");
+        malformed(crate::decode(&f, opts()), "transform properties");
+        // a thousand of them through repeated associations and a thousand-entry list
+        let f = single(&d, &vec![irot(0); 1000]);
+        malformed(crate::decode(&f, opts()), "transform properties");
+    }
+
+    #[test]
+    fn the_header_and_the_decode_agree_on_a_cropped_and_turned_image() {
+        let d = donor(32, 16);
+        // a 21 × 9 aperture, then a quarter turn: 9 × 21
+        let f = single(&d, &[clap_box(clap(21, 9, 0, 0)), irot(1)]);
+        assert_eq!(header(&f).unwrap(), (9, 21, 1));
+        let img = crate::decode(&f, opts()).unwrap();
+        assert_eq!((img.width, img.height, img.source_width, img.source_height, img.orientation), (9, 21, 9, 21, 1));
+        // the crop takes the pixels libheif's rounding picks: left (32 - 21) / 2 rounded down = 5, top (16 - 9 + 1) / 2 = 4
+        let whole = crate::decode(&single(&d, &[]), opts()).unwrap();
+        let cropped = crate::decode(&single(&d, &[clap_box(clap(21, 9, 0, 0))]), opts()).unwrap();
+        assert_eq!(cropped.image.data[0], whole.image.data[4 * 32 + 5]);
+        // an impossible aperture is an error in both, a zero denominator included
+        for bad_clap in [clap(40, 9, 0, 0), Clap { w: (21, 0), ..clap(21, 9, 0, 0) }] {
+            let f = single(&d, &[clap_box(bad_clap)]);
+            malformed(header(&f), "impossible rectangle");
+            malformed(crate::decode(&f, opts()), "impossible rectangle");
+        }
     }
 
     #[test]
