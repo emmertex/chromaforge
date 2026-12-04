@@ -141,6 +141,15 @@ fn permute<T: Copy + Default + Send + Sync>(v: &mut Vec<T>, w: usize, h: usize, 
     Ok(())
 }
 
+/// The white level of each sample from a `WhiteLevel` tag, `default_white` where the tag says nothing usable: for an absent
+/// tag one level, else one per entry in the entry's own position. An entry that is not a finite positive number (zero,
+/// negative, NaN, infinity, or a double beyond `f32`) takes the default *in its place* and does not shift the later entries
+/// down a channel; the default is the sample range's own top, so an unusable entry reads as "no clipping point stated".
+fn white_levels(entries: &[f64], default_white: f32) -> Vec<f32> {
+    let level = |v: f64| Some(v as f32).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(default_white);
+    if entries.is_empty() { vec![default_white] } else { entries.iter().map(|&v| level(v)).collect() }
+}
+
 fn mat3(v: Option<Vec<f64>>) -> Option<Mat3> {
     let v = v?;
     if v.len() != 9 || v.iter().any(|x| !x.is_finite()) {
@@ -341,11 +350,7 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
     let levels = |tag| if pixels.contains(tag) { pixels } else { raw };
     let float = matches!(data, RawData::F32(_));
     let default_white = if float { 1.0 } else { ((1u64 << bits.min(16)) - 1) as f32 };
-    let mut white: Vec<f32> =
-        levels(t::WHITE_LEVEL).f64s(t::WHITE_LEVEL).unwrap_or_default().into_iter().map(|v| v as f32).filter(|v| *v > 0.0).collect();
-    if white.is_empty() {
-        white = vec![default_white];
-    }
+    let white = white_levels(&levels(t::WHITE_LEVEL).f64s(t::WHITE_LEVEL).unwrap_or_default(), default_white);
     // No sensor records NaN or infinity, so such a float sample is damage. Left in, it turns into NaN in demosaic
     // arithmetic and spreads; NaN and −∞ read as black (0), +∞ as the white level (a clipped highlight). Finite
     // samples, negative or above white included, are kept as stored.
@@ -911,5 +916,62 @@ mod tests {
         // a factor the bound refuses fails the decode with its own error, not a scrambled image
         let hostile = cfa_dng(w as u32, h as u32, &stored, &[(t::ROW_INTERLEAVE_FACTOR, Value::Short(vec![17]))]);
         assert!(matches!(decode_as(&hostile, Mode::Full, RawFormat::Dng), Err(RawError::Unsupported(_))));
+    }
+
+    /// `WhiteLevel` entries keep their channel positions, an unusable one reads as the default, and the edge of "usable" is
+    /// pinned: positive and finite in `f32`.
+    #[test]
+    fn white_levels_keep_their_channel_positions_and_fall_back_one_entry_at_a_time() {
+        const D: f32 = 16383.0;
+        assert_eq!(white_levels(&[], D), vec![D], "no tag");
+        assert_eq!(white_levels(&[4000.0], D), vec![4000.0]);
+        assert_eq!(white_levels(&[4000.0, 5000.0, 6000.0], D), vec![4000.0, 5000.0, 6000.0]);
+        // a bad entry does not move the ones after it down a channel
+        assert_eq!(white_levels(&[4000.0, 0.0, 6000.0], D), vec![4000.0, D, 6000.0], "zero in the middle");
+        assert_eq!(white_levels(&[0.0, 5000.0, 6000.0], D), vec![D, 5000.0, 6000.0], "zero first");
+        assert_eq!(white_levels(&[4000.0, 5000.0, -1.0], D), vec![4000.0, 5000.0, D], "negative last");
+        assert_eq!(white_levels(&[f64::NAN, 5000.0], D), vec![D, 5000.0], "NaN");
+        // every entry bad: still one default per entry, not an empty list
+        assert_eq!(white_levels(&[0.0, 0.0, 0.0], D), vec![D, D, D]);
+        // the edges of "positive": zero is refused, the smallest positive f32 is kept
+        assert_eq!(white_levels(&[0.0], D), vec![D], "zero is not a white level");
+        assert_eq!(white_levels(&[f64::from(f32::MIN_POSITIVE)], D), vec![f32::MIN_POSITIVE]);
+        assert_eq!(white_levels(&[1.0], D), vec![1.0]);
+        // the edges of "finite": the largest f32 is kept, infinity and a double that rounds to it are not
+        assert_eq!(white_levels(&[f64::from(f32::MAX)], D), vec![f32::MAX]);
+        assert_eq!(white_levels(&[f64::INFINITY], D), vec![D], "+inf");
+        assert_eq!(white_levels(&[f64::NEG_INFINITY], D), vec![D], "-inf");
+        assert_eq!(white_levels(&[f64::MAX], D), vec![D], "a double above f32::MAX");
+        // a float image's default is 1.0
+        assert_eq!(white_levels(&[], 1.0), vec![1.0]);
+        assert_eq!(white_levels(&[f64::INFINITY, 0.5], 1.0), vec![1.0, 0.5]);
+    }
+
+    /// A float DNG with an infinite `WhiteLevel` develops with the default white, not as black (1 / inf = 0), and an
+    /// infinite sample is restored to that white.
+    #[test]
+    fn a_float_dng_with_an_infinite_white_level_keeps_a_usable_white() {
+        use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
+        let mut raw = IfdBuilder::new();
+        for (tag, value) in [
+            (t::IMAGE_WIDTH, Value::Long(vec![2])),
+            (t::IMAGE_LENGTH, Value::Long(vec![2])),
+            (t::BITS_PER_SAMPLE, Value::Short(vec![32])),
+            (t::SAMPLE_FORMAT, Value::Short(vec![3])),
+            (t::SAMPLES_PER_PIXEL, Value::Short(vec![1])),
+            (t::PHOTOMETRIC, Value::Short(vec![photometric::CFA])),
+            (t::COMPRESSION, Value::Short(vec![1])),
+            (t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2])),
+            (t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2])),
+            (t::WHITE_LEVEL, Value::Double(vec![f64::INFINITY])),
+        ] {
+            raw.set(tag, value);
+        }
+        let px = [0.25f32, f32::INFINITY, 0.5, 0.75];
+        raw.set_image(ImageData::Strips { rows_per_strip: 2, strips: vec![px.iter().flat_map(|v| v.to_le_bytes()).collect()] });
+        let bytes = TiffWriter::new(ByteOrder::Little, false).write(&[raw]).unwrap();
+        let img = decode_as(&bytes, Mode::Full, RawFormat::Dng).unwrap();
+        assert_eq!(img.white, vec![1.0]);
+        assert_eq!(img.data, RawData::F32(vec![0.25, 1.0, 0.5, 0.75]), "the infinite sample is the white, finite ones are kept");
     }
 }
