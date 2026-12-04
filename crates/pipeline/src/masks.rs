@@ -205,11 +205,7 @@ pub fn alpha_key(masks: &[Mask], ev: f32, w: usize, h: usize, mattes: Option<&Ma
     BuildHasherDefault::<DefaultHasher>::default().hash_one((parts, w, h, ev, models))
 }
 
-#[inline]
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 /// Bytes of alpha planes a render keeps at once for a pointer `bits` wide, and the fewest masks it always keeps: every
 /// evaluated mask retains a full-size `f32` plane, so a sidecar listing thousands of masks must not multiply the

@@ -32,6 +32,20 @@ pub fn finite_sample(v: f32) -> f32 {
         0.0
     }
 }
+/// Smoothstep: 0 at and below `e0`, 1 at and above `e1`, the cubic `3t² − 2t³` of the position between them. The one
+/// definition the pipeline's masks, weights and tone curves share. Edges that meet (`e0 == e1`, or a NaN edge) are a hard
+/// step at `e1`, never 0/0: a pixel on the edge is 1, and the result is always a number for a number `x`. Descending
+/// edges (`e0 > e1`) give the falling curve (`1 − smoothstep(e1, e0, x)`). A NaN `x` stays NaN, as in the plain formula.
+#[inline]
+pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let width = e1 - e0;
+    if width == 0.0 || width.is_nan() {
+        return if x < e1 { 0.0 } else { 1.0 };
+    }
+    let t = ((x - e0) / width).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 pub use histogram::{Channel, Clipped, Clipping, HdrBins, Histogram, HistogramMode, HistogramScale, robust_peak, scope_cell, scope_rgb, scope_uv};
 
 /// Run `f` over row chunks, in parallel when the `parallel` feature is on.
@@ -574,5 +588,48 @@ mod tests {
         let img = Rgba8::from_fn(16, 16, |x, y| [(x * 16) as u8, (y * 16) as u8, 7, 255]);
         assert_eq!(img.to_linear().to_srgb8(), img);
         assert_eq!(Rgba8::from_bytes(16, 16, &img.as_bytes()).unwrap(), img);
+    }
+
+    /// The plain formula the pipeline's private copies each wrote.
+    fn plain(e0: f32, e1: f32, x: f32) -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Where the old copies were safe (distinct edges) the shared one is the same number, bit for bit; meeting edges are a
+    /// hard step at `e1` (the old unguarded ones gave 0/0 = NaN on the edge), and a NaN `x` is still NaN.
+    #[test]
+    fn smoothstep_is_the_plain_formula_with_distinct_edges_and_a_hard_step_when_they_meet() {
+        use super::smoothstep;
+        let edges = [(0.0f32, 1.0f32), (0.2, 0.2001), (-4.8, 0.3), (1e-3, 1e-3 + f32::EPSILON), (0.5, 0.0), (3.0, -2.0), (-1e9, 1e9)];
+        for (e0, e1) in edges {
+            for i in -20..=120 {
+                let x = i as f32 / 100.0 * (e1 - e0).abs().max(1.0) + e0.min(e1);
+                assert_eq!(smoothstep(e0, e1, x).to_bits(), plain(e0, e1, x).to_bits(), "({e0}, {e1}) at {x}");
+            }
+            // exactly on and just either side of the edges
+            for x in [e0, e1, f32::from_bits(e1.to_bits().wrapping_add(1)), f32::MAX, f32::MIN] {
+                assert_eq!(smoothstep(e0, e1, x).to_bits(), plain(e0, e1, x).to_bits(), "({e0}, {e1}) at {x}");
+            }
+        }
+        // ends and midpoint
+        assert_eq!((smoothstep(0.0, 1.0, 0.0), smoothstep(0.0, 1.0, 0.5), smoothstep(0.0, 1.0, 1.0)), (0.0, 0.5, 1.0));
+        // meeting edges: below is 0, on and above are 1, at any value of the edge (zero included), and finite
+        for e in [0.0f32, 0.3, -2.0, 1e30, f32::MIN_POSITIVE] {
+            let below = f32::from_bits(e.to_bits() - u32::from(e > 0.0) + u32::from(e < 0.0));
+            assert_eq!(smoothstep(e, e, e), 1.0, "on the edge {e}");
+            assert_eq!(smoothstep(e, e, e + e.abs().max(1.0)), 1.0);
+            assert_eq!(smoothstep(e, e, e - e.abs().max(1.0)), 0.0);
+            assert!(smoothstep(e, e, below).is_finite());
+        }
+        // a NaN edge is a step too (at most a number), a NaN `x` is NaN with real edges and a step's answer with meeting ones
+        assert_eq!(smoothstep(f32::NAN, 1.0, 2.0), 1.0);
+        assert_eq!(smoothstep(0.0, f32::NAN, 2.0), 1.0);
+        assert!(smoothstep(0.0, 1.0, f32::NAN).is_nan());
+        assert!(smoothstep(0.5, 0.5, f32::NAN).is_finite());
+        // infinities
+        assert_eq!(smoothstep(0.0, 1.0, f32::INFINITY), 1.0);
+        assert_eq!(smoothstep(0.0, 1.0, f32::NEG_INFINITY), 0.0);
+        assert!(smoothstep(0.0, f32::INFINITY, 5.0).is_finite());
     }
 }

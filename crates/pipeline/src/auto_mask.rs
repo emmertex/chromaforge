@@ -391,10 +391,7 @@ fn model_subject(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option
     Some(p)
 }
 
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 fn d2(a: [f32; 3], b: [f32; 3]) -> f32 {
     // lightness at half weight: a sky's gradient changes it more than its hue

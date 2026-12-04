@@ -762,12 +762,7 @@ fn apply_lum(img: &mut Rgb32f, nr: NrLum, filter: impl FnOnce(&Plane) -> Plane) 
 pub const SPECKLE_LO: f32 = 0.16;
 pub const SPECKLE_HI: f32 = 0.26;
 
-/// `smooth(e0, e1, x)`: 0 below `e0`, 1 above `e1`, a smooth step between (the same easing the
-/// sharpening mask uses, [`crate::finish`]).
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 /// The chromaticity (rgb / Y) of every pixel.
 fn chroma_plane(img: &Rgb32f) -> Rgb32f {

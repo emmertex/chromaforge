@@ -754,10 +754,7 @@ pub const DEFRINGE_CHROMA: [f32; 2] = [0.015, 0.05];
 /// The soft shoulder (degrees of OkLab hue) outside a hue range in which its weight falls from 1 to 0.
 pub const DEFRINGE_HUE_FEATHER: f32 = 8.0;
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep;
 
 /// Membership of hue `h` (deg) in `[lo, hi]` (deg) with soft shoulders.
 fn hue_weight(h: f32, lo: f32, hi: f32) -> f32 {

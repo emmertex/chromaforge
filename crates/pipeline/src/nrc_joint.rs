@@ -494,10 +494,7 @@ fn median8(v: [f32; 8]) -> f32 {
     0.5 * (d + e)
 }
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep;
 
 /// How much of a pixel's chroma the speck brake replaces by the median of the ring around it, and that
 /// median (Y, R−Y, B−Y), from the pixel `p`, the ring `ring` and the rest of the 5 × 5 border `rest`. A

@@ -18,16 +18,7 @@ use lcc_raster::Rgb32f;
 
 use crate::geometry::Frame;
 
-#[inline]
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    // Zero feather is a hard edge, including when the pixel lies exactly on the radius.
-    // Dividing 0 by 0 here would give that pixel a NaN alpha, even at zero opacity.
-    if e0 >= e1 {
-        return if x < e1 { 0.0 } else { 1.0 };
-    }
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 /// Most a spot's size counts for, in long edges: a size read from a sidecar isn't held to the slider's range, and one
 /// far past the picture (or infinite) made the radius, the blur it heals with and the patch it reads from unbounded
