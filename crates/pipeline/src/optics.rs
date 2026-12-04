@@ -854,7 +854,19 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
 mod tests {
     use super::*;
 
-    // An empty image (no pixel to sample) has a fingerprint, its dimensions' (indexing its first pixel panicked)
+    /// An empty image (no pixel to sample) has a fingerprint, its dimensions' (indexing its first pixel panicked); two images
+    /// differ in it by size and by what a sample of their pixels holds, and the same one gives the same.
+    #[test]
+    fn an_empty_image_has_a_fingerprint() {
+        let (a, b, c) = (Rgb32f::new(0, 0), Rgb32f::new(0, 7), Rgb32f::new(7, 0));
+        assert_eq!(fingerprint(&a), fingerprint(&Rgb32f::new(0, 0)));
+        assert!(fingerprint(&a) != fingerprint(&b) && fingerprint(&b) != fingerprint(&c), "the dimensions are the fingerprint");
+        let (x, y) = (Rgb32f::filled(16, 16, [0.2; 3]), Rgb32f::filled(16, 16, [0.3; 3]));
+        assert_eq!(fingerprint(&x), fingerprint(&x.clone()));
+        assert!(fingerprint(&x) != fingerprint(&y), "the pixels are");
+        assert!(fingerprint(&x) != fingerprint(&Rgb32f::filled(8, 32, [0.2; 3])), "and so is the shape of the same count");
+    }
+
     /// splitmix64: deterministic pseudo-random numbers for the warp tests.
     struct Rng(u64);
 
