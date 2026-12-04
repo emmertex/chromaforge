@@ -423,4 +423,18 @@ mod tests {
         let far = x + half + 0.01;
         assert!((model.at(far) - far).abs() < 1e-4, "outside the reach the curve is the identity: {}", model.at(far));
     }
+
+    #[test]
+    fn a_position_on_a_split_belongs_to_the_darker_region() {
+        // default splits 0.25, 0.5, 0.75: `region_at` is `<=` on each, so ties go to the lower region
+        let model = ParametricCurve::new(&ToneCurve::default());
+        let next = |x: f64| f64::from_bits(x.to_bits() + 1);
+        for (split, below) in [(0.25, 0), (0.5, 1), (0.75, 2)] {
+            assert_eq!(model.region_at(split), below, "on the split at {split}");
+            assert_eq!(model.region_at(next(split)), below + 1, "just past the split at {split}");
+        }
+        assert_eq!((model.region_at(0.0), model.region_at(1.0)), (0, 3));
+        // the end regions own what is beyond the graph as well
+        assert_eq!((model.region_at(-1.0), model.region_at(2.0)), (0, 3));
+    }
 }
