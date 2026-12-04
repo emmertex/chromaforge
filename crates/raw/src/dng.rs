@@ -20,8 +20,10 @@ pub(crate) fn raw_ifd(tiff: &Tiff) -> Option<&Ifd> {
         .max_by_key(|i| i.u64(t::IMAGE_WIDTH).unwrap_or(0).saturating_mul(i.u64(t::IMAGE_LENGTH).unwrap_or(0)))
 }
 
-/// The mosaic of a GoPro GPR: one tile holding the whole image as a VC-5 stream, laid out by the 2×2 `CFAPattern`.
-fn vc5_image(bytes: &[u8], ifd: &Ifd, info: &lcc_tiff::image::ImageInfo) -> Result<Vec<u16>> {
+/// What a GoPro GPR's raw IFD must be for [`vc5_image`] to read it: one tile holding the whole image as a VC-5 stream, laid
+/// out by the 2×2 `CFAPattern`. Returns the layout and the tile's bytes, or the error the decode gives. The header probe asks
+/// the same function, so it refuses exactly the files the full decode does.
+fn vc5_tile<'a>(bytes: &'a [u8], ifd: &Ifd, info: &lcc_tiff::image::ImageInfo) -> Result<(crate::vc5::Layout, &'a [u8])> {
     let (w, h) = (info.width as usize, info.height as usize);
     let pattern = ifd.bytes(t::CFA_PATTERN_EP).unwrap_or_default();
     let layout =
@@ -34,7 +36,12 @@ fn vc5_image(bytes: &[u8], ifd: &Ifd, info: &lcc_tiff::image::ImageInfo) -> Resu
         return Err(RawError::Unsupported("GoPro VC-5 tile smaller than the image".into()));
     }
     let src = lcc_tiff::image::chunk_bytes(bytes, chunk).ok_or_else(|| RawError::Corrupt("VC-5 tile outside the file".into()))?;
-    crate::vc5::decode(src, w, h, layout)
+    Ok((layout, src))
+}
+
+/// The mosaic of a GoPro GPR: the tile [`vc5_tile`] found, decoded.
+fn vc5_decode((layout, src): (crate::vc5::Layout, &[u8]), info: &lcc_tiff::image::ImageInfo) -> Result<Vec<u16>> {
+    crate::vc5::decode(src, info.width as usize, info.height as usize, layout)
 }
 
 /// Most fields an interleave factor may name. The spec sets no bound on the value (it is only "the number of interleaved
@@ -373,9 +380,18 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
     if !matches!(cpp, 1 | 3 | 4) {
         return Err(RawError::Unsupported(format!("{cpp} samples per pixel")));
     }
-    // GoPro's GPR: the raw image is one VC-5 coded tile (`crate::vc5`)
-    let mut data = if mode == Mode::Full && info.compression == t::compression::VC5 {
-        RawData::U16(vc5_image(bytes, pixels, &info)?)
+    // DNG 1.7 interleave factors: refused before any sample is read, by the rule the full decode and the header probe share
+    let (rows, cols) = interleave_factors(pixels);
+    check_interleave(rows, cols)?;
+    // GoPro's GPR: the raw image is one VC-5 coded tile (`crate::vc5`). Both modes apply the image and tile checks first (the
+    // chunk table against the file, the sample count against the bytes, the tile layout); the full decode then reads the tile
+    let mut data = if info.compression == t::compression::VC5 {
+        crate::tiffraw::check_image(bytes, &info)?;
+        let tile = vc5_tile(bytes, pixels, &info)?;
+        match mode {
+            Mode::Full => RawData::U16(vc5_decode(tile, &info)?),
+            Mode::Header => RawData::U16(Vec::new()),
+        }
     } else {
         read_image_in(mode, bytes, &info, tiff.order, Packing::Msb)?
     };
@@ -384,7 +400,6 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
     // DNG 1.7 interleaved storage: the raster is a permutation of the mosaic, so undo it before
     // anything reads a sample as a pixel.
     if mode == Mode::Full {
-        let (rows, cols) = interleave_factors(pixels);
         deinterleave(&mut data, w, h, cpp, rows, cols)?;
     }
 
@@ -900,9 +915,6 @@ mod tests {
     fn cfa_dng(w: u32, h: u32, stored: &[u16], extra: &[(u16, lcc_tiff::Value)]) -> Vec<u8> {
         use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
         let mut raw = IfdBuilder::new();
-        for (tag, value) in extra {
-            raw.set(*tag, value.clone());
-        }
         for (tag, value) in [
             (t::IMAGE_WIDTH, Value::Long(vec![w])),
             (t::IMAGE_LENGTH, Value::Long(vec![h])),
@@ -914,6 +926,10 @@ mod tests {
             (t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2])),
         ] {
             raw.set(tag, value);
+        }
+        // (the extra tags last: they may replace a stated one)
+        for (tag, value) in extra {
+            raw.set(*tag, value.clone());
         }
         raw.set_image(ImageData::Strips { rows_per_strip: h, strips: vec![stored.iter().flat_map(|s| s.to_le_bytes()).collect()] });
         TiffWriter::new(ByteOrder::Little, false).write(&[raw]).unwrap()
@@ -1174,5 +1190,31 @@ mod tests {
         assert_eq!(usable_baseline_sharpness(-1.0), None);
         assert_eq!(usable_baseline_sharpness(f64::NAN), None);
         assert_eq!(usable_baseline_sharpness(f64::INFINITY), None);
+    }
+
+    /// The header probe judges the layout as the full decode does: a compression no chunk decoder reads and an interleave
+    /// factor outside the bound fail both, with the same kind of error (before, the probe described them as an editable raw).
+    #[test]
+    fn the_header_probe_refuses_what_the_full_decode_refuses() {
+        use lcc_tiff::Value;
+        let stored: Vec<u16> = (0..48).collect();
+        let kind = |r: Result<RawImage>| r.err().map(|e| std::mem::discriminant(&e));
+        let both = |tags: &[(u16, Value)]| {
+            let bytes = cfa_dng(8, 6, &stored, tags);
+            (kind(decode_as(&bytes, Mode::Full, RawFormat::Dng)), kind(decode_as(&bytes, Mode::Header, RawFormat::Dng)))
+        };
+        let unsupported = Some(std::mem::discriminant(&RawError::Unsupported(String::new())));
+        // control: a plain file passes both
+        assert_eq!(both(&[]), (None, None));
+        // LZW, PackBits, old-style JPEG, an unknown code: no decoder reads them
+        for c in [5u16, 6, 32773, 12345] {
+            assert_eq!(both(&[(t::COMPRESSION, Value::Short(vec![c]))]), (unsupported, unsupported), "compression {c}");
+        }
+        // an interleave factor outside 1..=16 on either axis; a factor within it passes both
+        for tag in [t::ROW_INTERLEAVE_FACTOR, t::COLUMN_INTERLEAVE_FACTOR] {
+            assert_eq!(both(&[(tag, Value::Short(vec![17]))]), (unsupported, unsupported), "factor 17 on {tag}");
+            assert_eq!(both(&[(tag, Value::Short(vec![16]))]), (None, None), "factor 16 on {tag}");
+            assert_eq!(both(&[(tag, Value::Short(vec![2]))]), (None, None), "factor 2 on {tag}");
+        }
     }
 }

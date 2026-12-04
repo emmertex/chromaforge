@@ -152,6 +152,9 @@ pub(crate) fn read_image_in(mode: crate::Mode, data: &[u8], info: &ImageInfo, or
         crate::Mode::Full => read_image(data, info, order, packing),
         crate::Mode::Header => {
             check_image(data, info)?;
+            if !compression_supported(info.compression) {
+                return Err(unsupported_compression(info.compression));
+            }
             // a lossless-JPEG layout the decoder rejects (subsampled components, e.g. Sony's
             // lossless M/S sizes) must fail here too, as the full decode will; likewise a JPEG XL
             // chunk whose headers don't match the IFD
@@ -468,8 +471,23 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
             unpack_chunk(&raw, order, packing, cw, ch, cpp, bits, float, info.predictor)
         }
         comp::JPEG_XL => jxl_chunk(src, cw, ch, vw, vh, cpp, bits, float),
-        other => Err(RawError::Unsupported(format!("TIFF compression {other}"))),
+        other => Err(unsupported_compression(other)),
     }
+}
+
+/// The compression codes [`decode_chunk`] reads. The header probe ([`read_image_in`]) refuses every other code with the same
+/// error the decode gives, so a file the decoder cannot read never probes as an editable raw. The list and `decode_chunk`'s
+/// match are two statements of one fact: `every_listed_compression_has_a_decoder_and_no_other_does` runs every code through the
+/// decoder and fails when they disagree either way.
+pub(crate) fn compression_supported(compression: u16) -> bool {
+    matches!(
+        compression,
+        comp::NONE | comp::JPEG | comp::LOSSY_JPEG | comp::ADOBE_DEFLATE | comp::DEFLATE | comp::JPEG_XL
+    )
+}
+
+fn unsupported_compression(compression: u16) -> RawError {
+    RawError::Unsupported(format!("TIFF compression {compression}"))
 }
 
 /// How many times a lossy chunk, rounded up to whole MCUs, its JPEG frame may hold.
@@ -1422,5 +1440,49 @@ mod jpeg_coding_tests {
         assert!(matches!(check_jpeg_frame(&frame(0xc0, 10, 0x11)), Err(RawError::Unsupported(_))), "10-bit DCT");
         assert!(check_jpeg_frame(&ljpeg::encode(&[300u16; 16], 4, 4, 1, 14, 1, 0)).is_ok());
         assert!(check_jpeg_frame(b"not a jpeg").is_err());
+    }
+}
+
+/// The compression list the header probe and the decoder share ([`compression_supported`]).
+#[cfg(test)]
+mod compression_list_tests {
+    use super::*;
+    use lcc_tiff::image::Layout;
+    use lcc_tiff::tags::photometric;
+
+    /// Every one of the 65,536 compression codes goes through `decode_chunk`: it answers "unsupported compression" for a
+    /// code exactly when the list says unsupported, so a listed code without a decoder, or a decoder arm without a list
+    /// entry, fails here. The list itself is pinned as literals.
+    #[test]
+    fn every_listed_compression_has_a_decoder_and_no_other_does() {
+        let data = vec![0u8; 64];
+        let mut listed = Vec::new();
+        for c in 0..=u16::MAX {
+            let info = ImageInfo {
+                width: 4,
+                height: 4,
+                bits_per_sample: vec![16],
+                samples_per_pixel: 1,
+                compression: c,
+                photometric: photometric::CFA,
+                planar: 1,
+                predictor: 1,
+                sample_format: 1,
+                new_subfile_type: 0,
+                layout: Layout::Strips { rows_per_strip: 4 },
+                offsets: vec![0],
+                byte_counts: vec![32],
+            };
+            let chunk = info.chunks(data.len() as u64)[0];
+            let refused = matches!(
+                decode_chunk(&data, &info, &chunk, ByteOrder::Little, Packing::Msb, 1, 16, false),
+                Err(e) if e.to_string() == unsupported_compression(c).to_string()
+            );
+            assert_eq!(refused, !compression_supported(c), "compression {c}");
+            if compression_supported(c) {
+                listed.push(c);
+            }
+        }
+        assert_eq!(listed, vec![1, 7, 8, 32946, 34892, 52546], "none, JPEG, Adobe Deflate, Deflate, lossy JPEG, JPEG XL");
     }
 }

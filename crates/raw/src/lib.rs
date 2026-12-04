@@ -1792,7 +1792,44 @@ mod tests {
         // a layout GoPro's SDK doesn't write
         let bytes = gpr(crate::vc5::synthetic_stream(64, 48, [4000, 8192, 8192, 8192], 0), [2, 1, 1, 0]);
         assert!(matches!(decode(&bytes), Err(RawError::Unsupported(why)) if why.contains("GoPro VC-5")));
-        assert!(probe_info(&bytes).is_ok(), "the header probe still describes it");
+        // the header probe refuses what the decode refuses (it used to describe such a file as an editable raw whose first
+        // render then failed)
+        assert!(matches!(probe_info(&bytes), Err(RawError::Unsupported(why)) if why.contains("GoPro VC-5")), "{:?}", probe_info(&bytes));
+    }
+
+    /// A VC-5 DNG's tile layout is judged the same by the probe and the decode: a tile that is not the whole image, or
+    /// several tiles, or a tile outside the file.
+    #[test]
+    fn the_vc5_probe_and_decode_refuse_the_same_tile_layouts() {
+        let stream = crate::vc5::synthetic_stream(64, 48, [4000, 8192, 8192, 8192], 0);
+        let gpr = |tile_w: u32, tile_h: u32, tiles: Vec<Vec<u8>>| {
+            let mut ifd = IfdBuilder::new();
+            ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+            ifd.set(t::IMAGE_WIDTH, Value::Long(vec![64]));
+            ifd.set(t::IMAGE_LENGTH, Value::Long(vec![48]));
+            ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+            ifd.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+            ifd.set(t::PHOTOMETRIC, Value::Short(vec![32803]));
+            ifd.set(t::COMPRESSION, Value::Short(vec![9]));
+            ifd.set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+            ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+            ifd.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+            ifd.set_image(ImageData::Tiles { tile_width: tile_w, tile_height: tile_h, tiles });
+            write(&[ifd])
+        };
+        let same = |bytes: &[u8], what: &str, ok: bool| {
+            let (full, header) = (decode(bytes), probe_info(bytes));
+            assert_eq!(full.is_ok(), ok, "{what}: decode {:?}", full.as_ref().err());
+            assert_eq!(header.is_ok(), ok, "{what}: probe {:?}", header.as_ref().err());
+            if let (Err(a), Err(b)) = (full, header) {
+                assert_eq!(std::mem::discriminant(&a), std::mem::discriminant(&b), "{what}: {a:?} against {b:?}");
+            }
+        };
+        same(&gpr(64, 48, vec![stream.clone()]), "one whole tile", true);
+        same(&gpr(32, 48, vec![stream.clone(), stream.clone()]), "two tiles", false);
+        same(&gpr(32, 24, vec![stream.clone()]), "a tile smaller than the image (4 tiles declared, one given)", false);
+        // a larger tile than the image holds the image too: the one-tile rule is about the tile covering it
+        same(&gpr(64, 64, vec![stream]), "a taller tile than the image", true);
     }
 
     /// A LinearRaw DNG in the layout of Lightroom's merges: a `w` × `h` main image (samples 1000) with a default
