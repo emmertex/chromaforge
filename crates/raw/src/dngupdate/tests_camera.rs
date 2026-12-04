@@ -10,8 +10,49 @@ use crate::{BlackLevel, OpcodeLists, RawData, RawFormat, RawImage, Rect};
 use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
 
 const XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
-/// The camera's maker note: opaque bytes that must stay where they are.
-const MAKER_NOTE: &[u8] = b"FIXTURE-MAKERNOTE\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f-end";
+/// Where the out-of-line value of the maker note's `Lens` entry is, counted from the embedded TIFF header (not the file).
+const NOTE_LENS_AT: u32 = 0x30;
+const NOTE_LENS: &[u8] = b"AF-S FIXTURE 50mm\0";
+
+/// The camera's maker note in Nikon's type 3 layout: `Nikon\0`, a version, then a TIFF structure of its own whose directory
+/// offsets count from its embedded header (here the note's byte 10), so the note is valid only where its bytes stay. The
+/// fixture has a version entry (inline) and a `Lens` entry whose value sits out of line, at an offset relative to the header.
+fn maker_note() -> Vec<u8> {
+    let mut n = b"Nikon\0\x02\x10\0\0".to_vec();
+    let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    // version, UNDEFINED x 4, inline
+    tiff.extend_from_slice(&[1, 0, 7, 0, 4, 0, 0, 0, b'0', b'2', b'1', b'0']);
+    // lens, ASCII, out of line at NOTE_LENS_AT from the embedded header
+    tiff.extend_from_slice(&[0x84, 0, 2, 0]);
+    tiff.extend_from_slice(&(NOTE_LENS.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&NOTE_LENS_AT.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.resize(NOTE_LENS_AT as usize, 0);
+    tiff.extend_from_slice(NOTE_LENS);
+    n.extend_from_slice(&tiff);
+    n
+}
+
+/// What a camera's embedded maker-note TIFF says: its lens string, read by the embedded offsets (`None` when the structure
+/// does not read).
+fn note_lens(note: &[u8]) -> Option<String> {
+    let embedded = lcc_tiff::Tiff::parse(note.get(10..)?).ok()?;
+    embedded.ifds.first()?.string(0x84)
+}
+
+/// A camera's XMP packet: padded with spaces to a fixed size as cameras and Adobe's packet writers do, so a smaller packet
+/// fits in its place, and holding a camera serial that a rewrite must not leave behind.
+const CAMERA_SERIAL: &str = "CAMERA-SERIAL-7731842";
+fn camera_xmp() -> Vec<u8> {
+    let mut x = format!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:aux=\"http://ns.adobe.com/exif/1.0/aux/\" aux:SerialNumber=\"{CAMERA_SERIAL}\"/></rdf:RDF></x:xmpmeta>"
+    )
+    .into_bytes();
+    x.resize(2000, b' ');
+    x.extend_from_slice(b"<?xpacket end=\"w\"?>");
+    x
+}
 /// The layouts: (byte order, BigTIFF).
 const LAYOUTS: [(ByteOrder, bool); 3] = [(ByteOrder::Little, false), (ByteOrder::Big, false), (ByteOrder::Little, true)];
 
@@ -22,22 +63,22 @@ fn jpeg(w: u16, h: u16) -> Vec<u8> {
     out
 }
 
-/// The 16 × 12 linear raw every fixture holds.
+/// The 16 × 12 raw every fixture holds: a Bayer mosaic (RGGB at the sensor origin) with an active area inside the frame
+/// (the CFAPattern, CFARepeatPatternDim, ActiveArea and DefaultCrop tags of a camera's raw) rather than a mono LinearRaw.
 fn raw_image() -> RawImage {
     let (w, h) = (16usize, 12usize);
-    let full = Rect::new(0, 0, w, h);
     RawImage {
         format: RawFormat::Dng,
         width: w,
         height: h,
         cpp: 1,
         data: RawData::U16((0..w * h).map(|i| (i * 53 % 4000) as u16).collect()),
-        cfa: None,
+        cfa: crate::Cfa::bayer("RGGB"),
         bits: 12,
-        black: BlackLevel::uniform(0.0),
+        black: BlackLevel::uniform(64.0),
         white: vec![4095.0],
-        active_area: full,
-        crop: full,
+        active_area: Rect::new(2, 2, 12, 8),
+        crop: Rect::new(1, 1, 10, 6),
         orientation: lcc_geom::Orientation::Normal,
         color: crate::ColorData::default(),
         wb_multipliers: None,
@@ -95,7 +136,13 @@ fn camera_preview(jpeg: &[u8], w: u32, h: u32) -> IfdBuilder {
 /// `raw_named_ours`, the raw's directory also carries this app's `PreviewApplicationName` (a full-resolution image is
 /// still not a preview).
 fn camera_dng(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bool) -> Vec<u8> {
+    camera_dng_with(order, big, extra, raw_named_ours, |_| {})
+}
+
+/// [`camera_dng`] with `tweak` applied to the raw's directory before the file is written (more entries, say).
+fn camera_dng_with(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bool, tweak: impl FnOnce(&mut IfdBuilder)) -> Vec<u8> {
     let (mut raw, _) = raw_directory(order);
+    tweak(&mut raw);
     if raw_named_ours {
         raw.set(PREVIEW_APPLICATION_NAME, Value::Ascii(lcc_brand::DISPLAY_NAME.into()));
     }
@@ -116,13 +163,11 @@ fn camera_dng(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bool) -
         .set(t::MAKE, Value::Ascii("Fixture".into()))
         .set(t::MODEL, Value::Ascii("Camera One".into()))
         .set(t::SOFTWARE, Value::Ascii("Fixture Camera Firmware 1.00".into()))
-        .set(t::XMP, Value::Byte(b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">the camera's packet</x:xmpmeta>".to_vec()));
+        .set(t::XMP, Value::Byte(camera_xmp()));
     ifd0.set_image(ImageData::Strips { rows_per_strip: 6, strips: vec![(0..8 * 6 * 3).map(|i| (i * 7 % 256) as u8).collect()] });
     ifd0.set_child(
         t::EXIF_IFD,
-        IfdBuilder::new()
-            .with(t::DATE_TIME_ORIGINAL, Value::Ascii("2026:01:01 10:00:00".into()))
-            .with(t::MAKER_NOTE, Value::Undefined(MAKER_NOTE.to_vec())),
+        IfdBuilder::new().with(t::DATE_TIME_ORIGINAL, Value::Ascii("2026:01:01 10:00:00".into())).with(t::MAKER_NOTE, Value::Undefined(maker_note())),
     );
     ifd0.add_sub_ifd(raw).add_sub_ifd(camera_preview(&jpeg(24, 18), 24, 18));
     for i in 0..extra {
@@ -134,6 +179,10 @@ fn camera_dng(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bool) -
         ifd0.add_sub_ifd(small);
     }
     TiffWriter::new(order, big).write(&[ifd0]).expect("writes")
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 fn pixels(file: &[u8]) -> Vec<u16> {
@@ -183,7 +232,15 @@ fn a_camera_layout_dng_keeps_its_raw_and_camera_preview_through_two_updates() {
         let kept = [raw.offset, camera.offset];
         let (raw_strips, camera_strips, thumb) = (strips(&original, raw), strips(&original, camera), strips(&original, &before.ifds[0]));
         let note = before.ifds[0].exif.as_deref().and_then(|e| e.get(t::MAKER_NOTE)).expect("maker note").offset as usize;
-        assert_eq!(original.get(note..note + MAKER_NOTE.len()), Some(MAKER_NOTE), "{what}: fixture");
+        let note_bytes = maker_note();
+        assert_eq!(original.get(note..note + note_bytes.len()), Some(&note_bytes[..]), "{what}: fixture");
+        assert_eq!(note_lens(&note_bytes).as_deref(), Some("AF-S FIXTURE 50mm"), "{what}: fixture: the note's own offsets read");
+        let decoded = crate::decode(&original).expect("decodes");
+        assert!(
+            decoded.cfa.as_ref().is_some_and(|c| c.is_bayer()) && decoded.active_area == Rect::new(2, 2, 12, 8),
+            "{what}: fixture: a CFA camera raw"
+        );
+        assert!(contains(&original, CAMERA_SERIAL.as_bytes()), "{what}: fixture: the camera's XMP names a serial number");
 
         let mut file = original.clone();
         for (round, edge) in [(1, 32u16), (2, 48)] {
@@ -199,7 +256,14 @@ fn a_camera_layout_dng_keeps_its_raw_and_camera_preview_through_two_updates() {
             assert_eq!(strips(&file, &after.ifds[0].sub_ifds[0]), raw_strips, "{what}, update {round}: the raw's bytes");
             assert_eq!(strips(&file, &after.ifds[0].sub_ifds[1]), camera_strips, "{what}, update {round}: the camera preview's bytes");
             assert_eq!(strips(&file, &after.ifds[0]), thumb, "{what}, update {round}: the thumbnail");
-            assert_eq!(file.get(note..note + MAKER_NOTE.len()), Some(MAKER_NOTE), "{what}, update {round}: the maker note");
+            assert_eq!(file.get(note..note + note_bytes.len()), Some(&note_bytes[..]), "{what}, update {round}: the maker note, in place");
+            assert_eq!(
+                note_lens(&file[note..note + note_bytes.len()]).as_deref(),
+                Some("AF-S FIXTURE 50mm"),
+                "{what}, update {round}: the maker note's own offsets still read"
+            );
+            assert!(!contains(&file, CAMERA_SERIAL.as_bytes()), "{what}, update {round}: the camera's replaced XMP is not left behind");
+            assert_eq!(crate::decode(&file).expect("decodes").cfa, decoded.cfa, "{what}, update {round}: the CFA");
             assert_eq!(pixels(&file), pixels(&original), "{what}, update {round}: the raw decodes the same");
             assert_eq!(after.ifds[0].bytes(t::XMP), Some(XMP));
         }
