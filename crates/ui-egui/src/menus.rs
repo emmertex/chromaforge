@@ -2785,6 +2785,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 apply_flags: s.apply_flags,
                 rescan: s.rescan,
                 weights: s.weights,
+                face_aware: s.face_aware,
                 auto_rate: s.auto_rate,
                 overwrite_metadata: s.overwrite_metadata,
                 star_breaks: s.star_breaks,
