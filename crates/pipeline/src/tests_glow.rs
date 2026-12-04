@@ -297,6 +297,23 @@ fn halo_width(halo: &[f32], w: usize, h: usize, horizontal: bool) -> f32 {
     (second / sum.max(1e-9)).sqrt()
 }
 
+// Given a point source, Gamma sets the falloff of the halo in the documented direction: at 0 the exponent is 2 (the
+// halo is the square of the even one, a tight falloff), at 50 it is 1, at 100 it is a half (the halo's square root:
+// a wide, shallow one)
+#[test]
+fn gamma_sets_the_falloff_of_the_halo() {
+    let (w, h) = (600, 600);
+    let at = |g: Glow| halo_of(w, h, 80, Glow { spread: 60.0, ..g });
+    let (tight, even, wide) = (at(Glow { gamma: 0.0, ..Glow::default() }), at(Glow::default()), at(Glow { gamma: 100.0, ..Glow::default() }));
+    for dx in [45usize, 55, 70] {
+        let i = (h / 2) * w + w / 2 + dx;
+        let (t, e, v) = (tight[i], even[i], wide[i]);
+        assert!(0.0 < t && t < e && e < v && v < 1.0, "{dx} px from the source: Gamma 0 {t}, 50 {e}, 100 {v}");
+        assert!((t - e * e).abs() <= 0.02 * e.max(1e-3) + 1e-4, "{dx} px: the tight falloff squares the even halo ({t} vs {})", e * e);
+        assert!((v - e.sqrt()).abs() <= 0.02 * v, "{dx} px: the wide falloff takes its square root ({v} vs {})", e.sqrt());
+    }
+}
+
 // Given a small window (a thumbnail, a draft preview: under about 768 px on its long side) the H/V Ratio gives the
 // halo the same shape as in a large one: the proxy's cells keep their ratio instead of being cut to the window's pixels
 // on one axis (a 300 px window at Ratio 100 had a halo twice as wide as it was high, not four times)
