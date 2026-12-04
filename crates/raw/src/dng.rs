@@ -20,6 +20,26 @@ pub(crate) fn raw_ifd(tiff: &Tiff) -> Option<&Ifd> {
         .max_by_key(|i| i.u64(t::IMAGE_WIDTH).unwrap_or(0).saturating_mul(i.u64(t::IMAGE_LENGTH).unwrap_or(0)))
 }
 
+/// The newest DNG specification (major, minor) this reader implements: 1.7, the one whose JPEG XL coding and interleave tags
+/// it reads. A file whose `DNGBackwardVersion` is newer says that a reader older than that must not read it: its raw data may
+/// be coded by a structure this reader has no code for, and what would come out is a wrong picture, not an error.
+const IMPLEMENTED_DNG_VERSION: (u8, u8) = (1, 7);
+
+/// Refuse a file whose `DNGBackwardVersion` (IFD 0) is newer than [`IMPLEMENTED_DNG_VERSION`], naming the version. The patch
+/// levels do not count (a 1.7.1.0 file is a 1.7 file to this reader), and an absent or malformed tag (fewer than the four
+/// bytes the specification gives) is no statement: every file this app has written or opened so far (backward version 1.3 or
+/// 1.4, or none) reads as before.
+fn check_backward_version(ifd0: &Ifd) -> Result<()> {
+    let Some(&[major, minor, patch, build]) = ifd0.bytes(t::DNG_BACKWARD_VERSION).and_then(|v| v.get(..4)) else { return Ok(()) };
+    if (major, minor) > IMPLEMENTED_DNG_VERSION {
+        return Err(RawError::Unsupported(format!(
+            "DNG {major}.{minor}.{patch}.{build} files (this reader implements DNG up to {}.{})",
+            IMPLEMENTED_DNG_VERSION.0, IMPLEMENTED_DNG_VERSION.1
+        )));
+    }
+    Ok(())
+}
+
 /// What a GoPro GPR's raw IFD must be for [`vc5_image`] to read it: one tile holding the whole image as a VC-5 stream, laid
 /// out by the 2×2 `CFAPattern`. Returns the layout and the tile's bytes, or the error the decode gives. The header probe asks
 /// the same function, so it refuses exactly the files the full decode does.
@@ -373,6 +393,7 @@ pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<Raw
 /// scaled to its size.
 fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, format: RawFormat) -> Result<RawImage> {
     let ifd0 = &tiff.ifds[0];
+    check_backward_version(ifd0)?;
     let raw = main;
     let info = if std::ptr::eq(pixels, raw) { raw_image_info(bytes, raw)? } else { pixels.image()? };
     let (w, h, cpp) = (info.width as usize, info.height as usize, info.samples_per_pixel as usize);
@@ -1216,5 +1237,32 @@ mod tests {
             assert_eq!(both(&[(tag, Value::Short(vec![16]))]), (None, None), "factor 16 on {tag}");
             assert_eq!(both(&[(tag, Value::Short(vec![2]))]), (None, None), "factor 2 on {tag}");
         }
+    }
+
+    /// A file that needs a newer DNG reader than 1.7 is refused, in both modes, with its version in the error; every
+    /// version this reader (or the writer's 1.3 / 1.4 stamps) can read passes, and only the major and minor count.
+    #[test]
+    fn a_dng_that_needs_a_newer_reader_is_refused_with_its_version() {
+        use lcc_tiff::Value;
+        let stored: Vec<u16> = (0..48).collect();
+        let result = |backward: &[u8], mode: Mode| {
+            let tags = [(t::DNG_VERSION, Value::Byte(vec![1, 7, 0, 0])), (t::DNG_BACKWARD_VERSION, Value::Byte(backward.to_vec()))];
+            decode_as(&cfa_dng(8, 6, &stored, &tags), mode, RawFormat::Dng)
+        };
+        for mode in [Mode::Full, Mode::Header] {
+            for ok in [[1u8, 3, 0, 0], [1, 4, 0, 0], [1, 6, 0, 0], [1, 7, 0, 0], [1, 7, 1, 0], [1, 7, 255, 255], [0, 9, 0, 0], [1, 0, 0, 0]] {
+                assert!(result(&ok, mode).is_ok(), "{ok:?} {mode:?}: {:?}", result(&ok, mode).err());
+            }
+            for (bad, shown) in [([1u8, 8, 0, 0], "1.8.0.0"), ([1, 8, 2, 3], "1.8.2.3"), ([2, 0, 0, 0], "2.0.0.0"), ([1, 255, 0, 0], "1.255.0.0")] {
+                let Err(RawError::Unsupported(why)) = result(&bad, mode) else { panic!("{bad:?} {mode:?} should be refused") };
+                assert!(why.contains(shown), "the error names the version: {why}");
+            }
+            // a tag that is not four bytes states nothing
+            for short in [&[][..], &[1], &[1, 9], &[1, 9, 0]] {
+                assert!(result(short, mode).is_ok(), "{short:?} {mode:?}");
+            }
+        }
+        // no tag at all (what a plain TIFF raw has)
+        assert!(decode_as(&cfa_dng(8, 6, &stored, &[]), Mode::Full, RawFormat::Dng).is_ok());
     }
 }
