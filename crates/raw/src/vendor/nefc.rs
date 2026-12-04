@@ -412,10 +412,13 @@ mod tests {
 
     #[test]
     fn tables_are_complete_prefix_codes() {
-        for t in [LOSSLESS_12, LOSSLESS_14, LOSSY_12, LOSSY_14] {
+        for (t, lossless) in [(LOSSLESS_12, true), (LOSSLESS_14, true), (LOSSY_12, false), (LOSSY_14, false)] {
             assert_eq!(t.counts.iter().map(|&c| c as usize).sum::<usize>(), t.symbols.len());
             let kraft: f64 = t.counts.iter().enumerate().map(|(i, &c)| c as f64 / (1u64 << (i + 1)) as f64).sum();
-            assert!(kraft <= 1.0);
+            assert!(kraft <= 1.0, "not a prefix code");
+            // the lossless tables are complete codes (every bit pattern starts a code word); the lossy tables leave
+            // patterns unused by design (module docs: code words that never occurred are not in them)
+            assert_eq!(kraft == 1.0, lossless, "kraft sum {kraft}");
             assert!(Huffman::new(&t.codes()).is_ok());
         }
         assert_eq!(LOSSLESS_14.codes()[7], (0b00 << 10, 2));
