@@ -2,14 +2,23 @@
 //! heal spots tagged *auto dust* — and what the photo teaches the body's map.
 //!
 //! The photo is analysed as rendered uncropped (≈1600 px, without its auto-dust spots: they'd hide the dust) by
-//! `lcc_pipeline::dust`. Positions on it are turned into sensor positions (the developed area before the
-//! file's and the user's rotation; crops never move spots, which live in the uncropped frame) to be matched with
-//! the body's map, and back. Each spot is healed, or evened out (a flat-field lift that keeps the texture inside)
+//! `lcc_pipeline::dust`. Three coordinate systems meet here, and every conversion goes through the render's
+//! [`Frame`] ([`PhotoContext::frame`]), never a hand-written part of the chain:
+//!
+//! - **render** positions (0..1 of the analysed image): what the detector finds and probes. The render carries the photo's
+//!   flips and its lens / perspective correction;
+//! - **spot** coordinates (0..1 of the transformed image: the render without its flips; crops never move spots, which
+//!   live in the uncropped frame): where a heal spot is stored;
+//! - **sensor** positions (the developed area before the file's and the user's rotation and before the corrections):
+//!   what the body's map holds, so every photo of the body, however it is turned, flipped or corrected, shares it.
+//!
+//! Each spot is healed, or evened out (a flat-field lift that keeps the texture inside)
 //! when that leaves it closer to its surroundings — the usual case for large, faint shadows at wide apertures.
 
 use lcc_develop::{AutoSpot, AutoSpotKind, Spot, SpotMode};
 use lcc_geom::{Orientation, Point};
 use lcc_pipeline::dust::{DustField, DustSpot};
+use lcc_pipeline::geometry::Frame;
 use lcc_raster::{Rgb32f, Rgba8};
 
 use crate::sensor_maps::{self, DustCheck, DustSeen, Shot};
@@ -28,23 +37,58 @@ pub struct PhotoContext {
     pub sensor: [usize; 2],
     /// The file's orientation and the user's on top of it.
     pub exif: Orientation,
+    /// The user's orientation: used when there is no [`Self::frame`] (which carries it).
     pub user: Orientation,
     /// The developed area (before rotation), for the map's aspect.
     pub developed: [usize; 2],
     pub shot: Shot,
+    /// The analysed render's geometry: uncropped, with its flips and the lens and perspective correction it was drawn
+    /// with. `None`: neither (a photo alone with no flips or corrections: only the orientations apply).
+    pub frame: Option<Frame>,
 }
 
 impl PhotoContext {
-    /// A position on the photo (0..1 of the uncropped, rotated frame) on the sensor.
-    pub fn to_sensor(&self, p: (f64, f64)) -> (f64, f64) {
-        let (x, y) = self.user.inverse().map(p.0, p.1, 1.0, 1.0);
-        self.exif.inverse().map(x, y, 1.0, 1.0)
+    /// A position read off the analysed image (0..1 of it) → spot coordinates (0..1 of the transformed image): the render's
+    /// flips undone.
+    pub fn to_spot(&self, p: (f64, f64)) -> (f64, f64) {
+        match &self.frame {
+            Some(f) => {
+                let q = f.out_to_norm(1, 1).apply(Point::new(p.0, p.1));
+                (q.x, q.y)
+            }
+            None => p,
+        }
     }
 
-    /// A sensor position on the photo.
-    pub fn to_photo(&self, p: (f64, f64)) -> (f64, f64) {
-        let (x, y) = self.exif.map(p.0, p.1, 1.0, 1.0);
-        self.user.map(x, y, 1.0, 1.0)
+    /// A position read off the analysed image (0..1 of it) → on the sensor: through the render's flips, the lens and
+    /// perspective correction and the user's and the file's orientation.
+    pub fn to_sensor(&self, p: (f64, f64)) -> (f64, f64) {
+        let s = match &self.frame {
+            Some(f) => {
+                let t = self.to_spot(p);
+                f.transformed_to_source(Point::new(t.0, t.1))
+            }
+            None => lcc_pipeline::geometry::photo_to_source(self.user, Point::new(p.0, p.1)),
+        };
+        let q = lcc_pipeline::geometry::photo_to_source(self.exif, s);
+        (q.x, q.y)
+    }
+
+    /// A sensor position → on the analysed image (0..1 of it): the inverse of [`Self::to_sensor`]. `None` where the
+    /// correction cannot place it (far outside a strong one): the map's spot has no place on this photo.
+    pub fn to_render(&self, p: (f64, f64)) -> Option<(f64, f64)> {
+        let s = lcc_pipeline::geometry::source_to_photo(self.exif, Point::new(p.0, p.1));
+        match &self.frame {
+            Some(f) => {
+                let t = f.source_to_transformed(s)?;
+                let q = f.norm_to_out(1, 1).apply(t);
+                (q.x.is_finite() && q.y.is_finite()).then_some((q.x, q.y))
+            }
+            None => {
+                let q = lcc_pipeline::geometry::source_to_photo(self.user, s);
+                Some((q.x, q.y))
+            }
+        }
     }
 }
 
@@ -126,19 +170,25 @@ fn choose(img: &Rgb32f, c: (f32, f32), r: f32) -> (SpotMode, Option<(f32, f32)>)
     if flat <= heal * 3.0 { (SpotMode::Flat, None) } else { (SpotMode::Heal, src) }
 }
 
-/// The spot for a dust shadow at `(x, y)` (0..1 of the photo) of radius `radius` (fraction of the long edge).
-fn make_spot(img: &Rgb32f, x: f64, y: f64, radius: f64, auto: AutoSpot) -> Spot {
+/// The spot for a dust shadow at `(x, y)` (0..1 of the analysed image `img`) of radius `radius` (fraction of the long
+/// edge). The spot is stored in spot coordinates ([`PhotoContext::to_spot`]), and so is its source offset: the offset
+/// `choose` finds is a step in the render's pixels, which a flipped render turns round.
+fn make_spot(img: &Rgb32f, ctx: &PhotoContext, x: f64, y: f64, radius: f64, auto: AutoSpot) -> Spot {
     let (w, h) = (img.width as f64, img.height as f64);
     let long = w.max(h);
     let r = (radius * long).max(1.0) as f32;
     let (mode, offset) = choose(img, ((x * w) as f32, (y * h) as f32), r);
+    let at = ctx.to_spot((x, y));
     Spot {
         mode,
-        points: vec![Point::new(x, y)],
+        points: vec![Point::new(at.0, at.1)],
         size: radius.clamp(crate::cmd::SPOT_SIZE.0, crate::cmd::SPOT_SIZE.1),
         feather: 60.0,
         opacity: 100.0,
-        source_offset: offset.map(|o| Point::new(f64::from(o.0) / w, f64::from(o.1) / h)),
+        source_offset: offset.map(|o| {
+            let to = ctx.to_spot((x + f64::from(o.0) / w, y + f64::from(o.1) / h));
+            Point::new(to.0 - at.0, to.1 - at.1)
+        }),
         generated: None,
         auto: Some(auto),
     }
@@ -163,7 +213,7 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
             })
             .collect();
         let check = |x: f64, y: f64, r: f64| {
-            let (px, py) = ctx.to_photo((x, y));
+            let (px, py) = ctx.to_render((x, y))?;
             field.probe(px, py, r).map(|p| DustCheck { dip: p.dip, testable: p.testable })
         };
         let aspect = if ctx.developed[1] > 0 { ctx.developed[0] as f64 / ctx.developed[1] as f64 } else { 1.5 };
@@ -181,12 +231,13 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
         && let Some(b) = body
         && let Some(m) = sensor_maps::get(b).filter(|m| m.fits(&ctx.model, ctx.sensor))
     {
+        // (a map spot the correction cannot place on this photo is left out)
         map_spots = m
             .dust_for(ctx.shot.time(), ctx.shot.f_number)
             .into_iter()
-            .map(|(x, y, r, strength, confirmed)| {
-                let (px, py) = ctx.to_photo((x, y));
-                (px, py, r, strength, confirmed)
+            .filter_map(|(x, y, r, strength, confirmed)| {
+                let (px, py) = ctx.to_render((x, y))?;
+                Some((px, py, r, strength, confirmed))
             })
             .collect();
     }
@@ -203,7 +254,7 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
         }
         out.confirmed += usize::from(confirmed);
         let confidence = if confirmed { d.confidence.max(0.9) } else { d.confidence };
-        out.spots.push(make_spot(&lin, d.x, d.y, d.radius, AutoSpot { kind: AutoSpotKind::Dust, confirmed, confidence }));
+        out.spots.push(make_spot(&lin, ctx, d.x, d.y, d.radius, AutoSpot { kind: AutoSpotKind::Dust, confirmed, confidence }));
     }
     for (m, u) in map_spots.iter().zip(&used) {
         if *u {
@@ -221,7 +272,7 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
         }
         out.from_map += 1;
         let confidence = if p.dark >= 0.4 * strength { 0.8 } else { 0.6 };
-        out.spots.push(make_spot(&lin, x, y, r, AutoSpot { kind: AutoSpotKind::Dust, confirmed, confidence }));
+        out.spots.push(make_spot(&lin, ctx, x, y, r, AutoSpot { kind: AutoSpotKind::Dust, confirmed, confidence }));
     }
     out
 }
@@ -244,19 +295,126 @@ mod tests {
                 let ctx = PhotoContext { exif, user, ..Default::default() };
                 let p = (0.23, 0.71);
                 let s = ctx.to_sensor(p);
-                let back = ctx.to_photo(s);
+                let back = ctx.to_render(s).expect("no correction: always placed");
                 assert!((back.0 - p.0).abs() < 1e-12 && (back.1 - p.1).abs() < 1e-12, "{exif:?} {user:?}");
             }
         }
         // a portrait shot (the camera turned clockwise: the file says Rotate90) puts the sensor's top-left corner at
         // the photo's top-right
         let ctx = PhotoContext { exif: Orientation::Rotate90, ..Default::default() };
-        let (x, y) = ctx.to_photo((0.0, 0.0));
+        let (x, y) = ctx.to_render((0.0, 0.0)).expect("placed");
         assert!((x - 1.0).abs() < 1e-12 && y.abs() < 1e-12);
         // and the user's Rotate Left on top undoes it
         let ctx = PhotoContext { exif: Orientation::Rotate90, user: Orientation::Rotate270, ..Default::default() };
-        let (x, y) = ctx.to_photo((0.2, 0.3));
+        let (x, y) = ctx.to_render((0.2, 0.3)).expect("placed");
         assert!((x - 0.2).abs() < 1e-12 && (y - 0.3).abs() < 1e-12);
+    }
+
+    /// The edits the coordinate tests run under: flips, a lens correction, a keystone, a turn, and some of them together.
+    fn edits() -> [(&'static str, fn(&mut lcc_develop::DevelopSettings)); 6] {
+        [
+            ("flip h", |s| s.crop.flip_h = true),
+            ("flip v", |s| s.crop.flip_v = true),
+            ("lens distortion", |s| s.optics.distortion = 100.0),
+            ("keystone and turn", |s| {
+                s.geometry.vertical = 45.0;
+                s.geometry.rotate = 6.0;
+            }),
+            ("quarter turn, flip h and distortion", |s| {
+                s.orientation = Orientation::Rotate90;
+                s.crop.flip_h = true;
+                s.optics.distortion = -60.0;
+            }),
+            ("quarter turn and keystone", |s| {
+                s.orientation = Orientation::Rotate270;
+                s.geometry.vertical = -40.0;
+            }),
+        ]
+    }
+
+    /// A dark 400 x 300 source with a bright dot at `dot` (source pixels), and the centre of the dot in the render of `frame`
+    /// (output pixels of the whole, uncropped photo, as the analysis sees it).
+    fn render_dot(frame: &Frame, dot: (f64, f64)) -> (usize, usize, (f64, f64)) {
+        let src = Rgb32f::from_fn(400, 300, |x, y| if (x as f64 + 0.5 - dot.0).hypot(y as f64 + 0.5 - dot.1) < 10.0 { [1.0; 3] } else { [0.1; 3] });
+        let (nw, nh) = frame.native_size();
+        let (w, h) = (nw.round() as usize, nh.round() as usize);
+        let out = frame.sample(&src, w, h);
+        let (mut n, mut sx, mut sy) = (0.0, 0.0, 0.0);
+        for (i, p) in out.data.iter().enumerate() {
+            // (the blank canvas past a correction is a light grey, 0.55)
+            if p[0] > 0.8 {
+                n += 1.0;
+                sx += (i % w) as f64 + 0.5;
+                sy += (i / w) as f64 + 0.5;
+            }
+        }
+        assert!(n > 50.0, "the dot is in the render");
+        (w, h, (sx / n, sy / n))
+    }
+
+    /// One dust shadow has one sensor position however the photo is turned, flipped or corrected: what the render shows
+    /// at the shadow (through the render's own resampler) is the sensor position of the dot, with the file's orientation on
+    /// top, and the position goes back to where the render shows it. (The flips were never undone and the corrections
+    /// were taken for the sensor's own: a body's map learned mirrored or displaced positions that every later photo shared.)
+    #[test]
+    fn a_dust_shadow_has_one_sensor_position_however_the_render_is_flipped_turned_or_corrected() {
+        let dot = (310.0, 70.0);
+        for exif in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH] {
+            let want = lcc_pipeline::geometry::photo_to_source(exif, Point::new(dot.0 / 400.0, dot.1 / 300.0));
+            for (name, edit) in edits() {
+                let mut s = lcc_develop::DevelopSettings::default();
+                edit(&mut s);
+                let frame = Frame::new(400, 300, &s, false);
+                let (w, h, c) = render_dot(&frame, dot);
+                let ctx = PhotoContext { exif, user: s.orientation, frame: Some(frame), ..Default::default() };
+                let read = (c.0 / w as f64, c.1 / h as f64);
+                let got = ctx.to_sensor(read);
+                assert!((got.0 - want.x).abs() < 0.004 && (got.1 - want.y).abs() < 0.004, "{exif:?} {name}: sensor {got:?}, expected {want:?}");
+                let back = ctx.to_render((want.x, want.y)).expect("placed");
+                assert!(
+                    (back.0 - read.0).abs() < 0.004 && (back.1 - read.1).abs() < 0.004,
+                    "{exif:?} {name}: back at {back:?}, the render shows it at {read:?}"
+                );
+            }
+        }
+    }
+
+    /// A spot is stored in the coordinates of the transformed image (the render without its flips), and so is its source
+    /// offset: the step `choose` finds in the flipped render's pixels is turned round, so the render of the stored spot copies
+    /// from the side it measured. A spot at the middle stays at the middle; one off it is mirrored back.
+    #[test]
+    fn a_made_spot_is_stored_unflipped_with_its_source_offset_turned_round() {
+        let (w, h) = (200usize, 150usize);
+        let blot = Rgb32f::from_fn(w, h, |x, y| {
+            let d = ((x as f32 - 100.0).powi(2) + (y as f32 - 75.0).powi(2)).sqrt();
+            if d < 5.0 {
+                [0.0; 3]
+            } else if ((x + y) / 4) % 2 == 0 {
+                [0.2; 3]
+            } else {
+                [0.7; 3]
+            }
+        });
+        let auto = AutoSpot { kind: AutoSpotKind::Dust, confirmed: false, confidence: 0.9 };
+        let flipped = |h_: bool, v: bool| {
+            let mut s = lcc_develop::DevelopSettings::default();
+            s.crop.flip_h = h_;
+            s.crop.flip_v = v;
+            PhotoContext { frame: Some(Frame::new(w, h, &s, false)), ..Default::default() }
+        };
+        let plain = make_spot(&blot, &PhotoContext::default(), 0.5, 0.5, 6.0 / 200.0, auto);
+        let o = plain.source_offset.expect("a Heal spot has a source");
+        assert!(o.x.abs() > 1e-3 && o.y.abs() > 1e-3, "an offset in both directions: {o:?}");
+        for (fh, fv) in [(true, false), (false, true), (true, true)] {
+            let spot = make_spot(&blot, &flipped(fh, fv), 0.5, 0.5, 6.0 / 200.0, auto);
+            let f = spot.source_offset.expect("a source");
+            let (ex, ey) = (if fh { -o.x } else { o.x }, if fv { -o.y } else { o.y });
+            assert!((f.x - ex).abs() < 1e-9 && (f.y - ey).abs() < 1e-9, "flip h {fh} v {fv}: {f:?} against ({ex}, {ey})");
+            assert!((spot.points[0].x - 0.5).abs() < 1e-9 && (spot.points[0].y - 0.5).abs() < 1e-9);
+        }
+        // off the middle the position is mirrored back to where the shadow is on the unflipped picture
+        let off = make_spot(&blot, &flipped(true, true), 0.3, 0.2, 6.0 / 200.0, auto);
+        assert!((off.points[0].x - 0.7).abs() < 1e-9 && (off.points[0].y - 0.8).abs() < 1e-9, "{:?}", off.points);
     }
 
     /// What `choose` returns matches what the render does with a spot: an Even Out spot carries no source (and the
@@ -271,7 +429,14 @@ mod tests {
             let v = (0.3 + 0.001 * x as f32) * (1.0 - 0.08 * (-d2 / (2.0 * 36.0)).exp());
             [v; 3]
         });
-        let flat = make_spot(&soft, 0.5, 0.5, 6.0 / 200.0, AutoSpot { kind: AutoSpotKind::Dust, confirmed: false, confidence: 0.9 });
+        let flat = make_spot(
+            &soft,
+            &PhotoContext::default(),
+            0.5,
+            0.5,
+            6.0 / 200.0,
+            AutoSpot { kind: AutoSpotKind::Dust, confirmed: false, confidence: 0.9 },
+        );
         assert_eq!(flat.mode, SpotMode::Flat);
         assert!(flat.source_offset.is_none());
         assert!(!lcc_pipeline::spots::reads_a_source(&flat) && !lcc_pipeline::spots::needs_picked_source(&flat));
@@ -285,7 +450,14 @@ mod tests {
                 [0.7; 3]
             }
         });
-        let heal = make_spot(&blot, 0.5, 0.5, 6.0 / 200.0, AutoSpot { kind: AutoSpotKind::Dust, confirmed: false, confidence: 0.9 });
+        let heal = make_spot(
+            &blot,
+            &PhotoContext::default(),
+            0.5,
+            0.5,
+            6.0 / 200.0,
+            AutoSpot { kind: AutoSpotKind::Dust, confirmed: false, confidence: 0.9 },
+        );
         assert_eq!(heal.mode, SpotMode::Heal);
         assert!(heal.source_offset.is_some());
         assert!(lcc_pipeline::spots::reads_a_source(&heal) && !lcc_pipeline::spots::needs_picked_source(&heal));

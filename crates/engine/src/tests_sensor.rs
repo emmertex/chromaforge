@@ -387,6 +387,141 @@ fn a_body_dust_map_finds_faint_dust_on_later_photos() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The edits the dust tests run under: a flip, a lens correction, a keystone, and a quarter turn with a flip and a lens.
+fn dust_edits() -> [(&'static str, fn(&mut lcc_develop::DevelopSettings)); 5] {
+    [
+        ("flip h", |d| d.crop.flip_h = true),
+        ("flip v", |d| d.crop.flip_v = true),
+        ("lens distortion", |d| d.optics.distortion = 60.0),
+        ("keystone", |d| {
+            d.geometry.vertical = 30.0;
+            d.geometry.rotate = 4.0;
+        }),
+        ("quarter turn, flip h, distortion", |d| {
+            d.orientation = lcc_geom::Orientation::Rotate90;
+            d.crop.flip_h = true;
+            d.optics.distortion = -40.0;
+        }),
+    ]
+}
+
+/// Remove Dust stores each spot at the dust's place on the transformed picture (the render without its flips), whatever
+/// the photo is flipped, turned or lens-corrected with: the analysis reads positions off the render, which carries the
+/// flips. (A flipped photo got its spots mirrored: healed in the wrong place.)
+#[test]
+fn remove_dust_puts_spots_on_the_dust_whatever_the_photo_is_flipped_or_corrected_with() {
+    let _maps = crate::sensor_maps::change_generation();
+    let dir = temp_dir("sensor-dust-flips");
+    let (w, h) = (900usize, 600usize);
+    let spots = [(180.0f32, 140.0f32), (600.0, 300.0)];
+    let data: Vec<[u8; 4]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let mut v = 0.5 + 0.3 * (y / h as f32);
+            for (cx, cy) in spots {
+                v -= 0.07 * (-((x - cx).powi(2) + (y - cy).powi(2)) / (2.0 * 25.0)).exp();
+            }
+            let b = (v * 255.0) as u8;
+            [b, b, (b as f32 * 1.15).min(255.0) as u8, 255]
+        })
+        .collect();
+    let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&lcc_raster::Rgba8 { width: w, height: h, data }), &Default::default()).unwrap();
+    std::fs::write(dir.join("sky.png"), png).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("sky.png").to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let plain = (*s.develop_of(id).unwrap()).clone();
+    for (name, edit) in dust_edits() {
+        let mut d = plain.clone();
+        edit(&mut d);
+        s.set_develop(id, d.clone(), "edit").unwrap();
+        let r = s.execute("spot.findDust", &json!({"replace": true})).unwrap();
+        assert_eq!(r["added"], 2, "{name}: {r}");
+        // where the dust is on the transformed picture: the frame that draws it, without its flips
+        let frame = s.mask_frame(id, &d).expect("a frame");
+        for (cx, cy) in spots {
+            let want = frame
+                .source_to_transformed(lcc_geom::Point::new(f64::from(cx) / w as f64, f64::from(cy) / h as f64))
+                .expect("the dust is on the picture");
+            let found = r["spots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|sp| (sp["x"].as_f64().unwrap() - want.x).abs() < 0.012 && (sp["y"].as_f64().unwrap() - want.y).abs() < 0.012);
+            assert!(found, "{name}: no spot at ({:.3}, {:.3}) for the dust at ({cx}, {cy}): {r}", want.x, want.y);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A body's dust map is in sensor positions, so photos that are flipped, turned or lens-corrected differently teach and
+/// use the same one: learned from photos with one set of edits, the dust is found at the right place on a photo with
+/// another. (The map took transformed-picture positions for sensor ones: mirrored by a flip, displaced by a correction,
+/// so a later photo of the body with other edits healed the wrong place.)
+#[test]
+fn a_body_dust_map_learned_under_some_edits_finds_the_dust_under_others() {
+    let _maps = crate::sensor_maps::change_generation();
+    let dir = temp_dir("sensor-dustmap-edits");
+    let (w, h) = (600usize, 400usize);
+    let photo = |seed: u64, depth: f32| {
+        let mut n = seed.wrapping_add(7);
+        (0..w * h)
+            .map(|i| {
+                n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let d2 = (x - 420.0).powi(2) + (y - 130.0).powi(2);
+                let t = 1.0 - depth * (-d2 / (2.0 * 5.0 * 5.0)).exp();
+                (256.0 + (2600.0 + 2.0 * y) * t + ((n >> 40) % 9) as f32) as u16
+            })
+            .collect::<Vec<u16>>()
+    };
+    let mut paths = Vec::new();
+    for k in 0..4u32 {
+        let p = dir.join(format!("_U6_{k:04}.dng"));
+        std::fs::write(&p, synthetic_dng_of(w, h, "RGGB", photo(k as u64, 0.16), None, meta(k * 40, None))).unwrap();
+        paths.push(p);
+    }
+    let faint = dir.join("_U6_0100.dng");
+    std::fs::write(&faint, synthetic_dng_of(w, h, "RGGB", photo(50, 0.03), None, meta(300, None))).unwrap();
+    let mut s = Session::new().with_fs();
+    let all: Vec<String> = paths.iter().chain([&faint]).map(|p| p.to_string_lossy().into_owned()).collect();
+    s.execute("library.import", &json!({"paths": all})).unwrap();
+    let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    // the learning photos are flipped and lens-corrected; the faint one is keystoned and flipped the other way
+    let learn: Vec<lcc_catalog::PhotoId> = (0..4).map(|k| id_of(&s, &format!("_U6_{k:04}.dng"))).collect();
+    for id in &learn {
+        let mut d = (*s.develop_of(*id).unwrap()).clone();
+        d.crop.flip_h = true;
+        d.optics.distortion = 60.0;
+        s.set_develop(*id, d, "edit").unwrap();
+    }
+    let ids: Vec<u64> = learn.iter().map(|i| i.0).collect();
+    s.execute("camera.dustMap.rebuild", &json!({"ids": ids, "wait": true})).unwrap();
+    let st = s.execute("camera.dustMap.status", &json!({"body": "file:U6", "list": true})).unwrap();
+    assert_eq!(st["bodies"][0]["dust"]["confirmed"], 1, "{st}");
+    let fid = id_of(&s, "_U6_0100.dng");
+    let mut d = (*s.develop_of(fid).unwrap()).clone();
+    d.crop.flip_v = true;
+    d.geometry.vertical = 25.0;
+    d.geometry.rotate = 3.0;
+    s.set_develop(fid, d.clone(), "edit").unwrap();
+    s.execute("library.select", &json!({"ids": [fid.0]})).unwrap();
+    let r = s.execute("spot.findDust", &json!({})).unwrap();
+    assert_eq!(r["added"], 1, "{r}");
+    let want =
+        s.mask_frame(fid, &d).unwrap().source_to_transformed(lcc_geom::Point::new(420.0 / w as f64, 130.0 / h as f64)).expect("on the picture");
+    let sp = &r["spots"][0];
+    assert!(
+        (sp["x"].as_f64().unwrap() - want.x).abs() < 0.02 && (sp["y"].as_f64().unwrap() - want.y).abs() < 0.02,
+        "the dust is at ({:.3}, {:.3}) on this photo's transformed picture: {r}",
+        want.x,
+        want.y
+    );
+    assert_eq!(sp["confirmed"], true, "{r}");
+    let _ = crate::sensor_maps::clear("file:U6", true, true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Settings → Import → Remove dust on import: an import starts Remove Dust on the new raws in the background (off
 /// by default; a PNG is never included).
 #[test]

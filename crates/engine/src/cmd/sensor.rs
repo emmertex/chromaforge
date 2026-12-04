@@ -278,6 +278,9 @@ struct DustItem {
     job: RenderJob,
     user: lcc_geom::Orientation,
     shot: Shot,
+    /// The render's geometry (uncropped, with its flips and its lens and perspective correction): where positions on it
+    /// lie on the photo ([`PhotoContext::frame`]).
+    frame: Option<lcc_pipeline::geometry::Frame>,
 }
 
 /// The render jobs of `ids` for dust analysis (uncropped, without auto-dust spots), oldest first.
@@ -287,7 +290,8 @@ fn dust_items(s: &mut Session, ids: &[PhotoId]) -> Vec<DustItem> {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
         let settings = dust_map::without_auto_dust(&s.develop_of(id).unwrap_or_default());
         let Some(job) = s.preview_job(id, dust_map::EDGE, dust_map::EDGE, false, &settings) else { continue };
-        items.push((ph.captured.clone(), DustItem { id, job, user: settings.orientation, shot: shot_of_photo(&ph) }));
+        let frame = s.mask_frame(id, &settings);
+        items.push((ph.captured.clone(), DustItem { id, job, user: settings.orientation, shot: shot_of_photo(&ph), frame }));
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
     items.into_iter().map(|(_, i)| i).collect()
@@ -317,8 +321,9 @@ fn analyse_item(
             user: item.user,
             developed: px.developed,
             shot: item.shot,
+            frame: item.frame,
         },
-        None => PhotoContext { user: item.user, shot: item.shot, ..Default::default() },
+        None => PhotoContext { user: item.user, shot: item.shot, frame: item.frame, ..Default::default() },
     };
     let body = ctx.body.clone();
     let learn = learn && only.is_none_or(|o| body.as_deref() == Some(o));
