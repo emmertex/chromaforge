@@ -329,6 +329,87 @@ mod tests {
     }
 
     #[test]
+    fn black_and_white_looks_switch_the_treatment_at_any_amount_and_colour_looks_do_not() {
+        for id in LOOK_IDS {
+            let bw = *id == "lc.mono" || id.starts_with("lc.bw.");
+            for amount in [1.0, 50.0, 100.0, 200.0] {
+                let t = effective(&with(id, amount)).treatment;
+                assert_eq!(t == Treatment::Bw, bw, "{id} at {amount} %: treatment {t:?}");
+            }
+        }
+        assert!(LOOK_IDS.contains(&"lc.mono") && LOOK_IDS.iter().any(|id| id.starts_with("lc.bw.")));
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn a_looks_wheel_has_the_looks_hue_and_adds_to_the_users_tint_as_a_vector() {
+        // warm-print's highlights: hue 40, saturation 18, scaled by the amount
+        for (amount, sat) in [(100.0, 18.0), (50.0, 9.0), (200.0, 36.0)] {
+            let h = effective(&with("lc.film.warm-print", amount)).grading.highlights;
+            assert!(near(h.hue, 40.0) && near(h.sat, sat), "{amount} %: hue {} sat {}", h.hue, h.sat);
+        }
+        // on the user's own tint it is a vector sum: two equal vectors 50 degrees apart meet on the bisector, the
+        // sum is 2 cos(25 deg) as long as either
+        let mut s = with("lc.film.warm-print", 100.0);
+        s.grading.highlights = Wheel { hue: 90.0, sat: 18.0, lum: 10.0 };
+        let h = effective(&s).grading.highlights;
+        assert!(near(h.hue, 65.0), "hue {}", h.hue);
+        assert!(near(h.sat, 36.0 * 25f64.to_radians().cos()), "sat {}", h.sat);
+        assert!(near(h.lum, 10.0), "a look with no luminance leaves the user's");
+        // a hue below the look's, the sum goes the other way round the wheel (this is what swapping atan2's
+        // arguments would mirror)
+        s.grading.highlights = Wheel { hue: 10.0, sat: 18.0, lum: 0.0 };
+        let h = effective(&s).grading.highlights;
+        assert!(near(h.hue, 25.0), "hue {}", h.hue);
+        // across the 0/360 seam: 350 (that is -10) and 40 meet at 15
+        s.grading.highlights = Wheel { hue: 350.0, sat: 18.0, lum: 0.0 };
+        let h = effective(&s).grading.highlights;
+        assert!(near(h.hue, 15.0), "hue {}", h.hue);
+        // opposite vectors cancel: no tint left, and the user's hue is kept rather than a rounding artefact
+        s.grading.highlights = Wheel { hue: 220.0, sat: 18.0, lum: 0.0 };
+        let h = effective(&s).grading.highlights;
+        assert!(h.sat < 1e-6 && near(h.hue, 220.0), "hue {} sat {}", h.hue, h.sat);
+        // saturation tops out at 100
+        s.grading.highlights = Wheel { hue: 40.0, sat: 95.0, lum: 0.0 };
+        assert!(near(effective(&s).grading.highlights.sat, 100.0));
+        // an untinted wheel of a look with a luminance of its own gets it, scaled and clamped
+        let n = effective(&with("lc.cine.night-blue", 100.0)).grading.shadows;
+        assert!(near(n.lum, -4.0) && near(n.hue, 220.0) && near(n.sat, 28.0), "{n:?}");
+        assert!(near(effective(&with("lc.cine.night-blue", 200.0)).grading.shadows.lum, -8.0));
+    }
+
+    #[test]
+    fn a_fade_moves_both_ends_of_the_curve_with_the_amount() {
+        let ends = |s: &DevelopSettings| {
+            let m = &s.curve.master;
+            (m.first().map_or(f64::NAN, |p| p.y), m.last().map_or(f64::NAN, |p| p.y))
+        };
+        // warm-print fades to black 0.04 and white 0.97 at 100 %
+        for (amount, black, white) in [(50.0, 0.02, 0.985), (100.0, 0.04, 0.97), (200.0, 0.08, 0.94)] {
+            let (b, w) = ends(&effective(&with("lc.film.warm-print", amount)));
+            assert!(near(b, black) && near(w, white), "{amount} %: black {b} white {w}");
+        }
+        // a white level of 1.0 and a black level of 0 stay where they are at any amount
+        let slide = effective(&with("lc.film.faded-slide", 200.0)).into_owned();
+        let (blue, red) = (&slide.curve.blue, &slide.curve.red);
+        assert!(near(blue.first().map_or(f64::NAN, |p| p.y), 0.12) && near(blue.last().map_or(f64::NAN, |p| p.y), 1.0));
+        assert!(near(red.first().map_or(f64::NAN, |p| p.y), 0.0) && near(red.last().map_or(f64::NAN, |p| p.y), 0.94));
+        // composed after the user's own curve: a midpoint at 0.7 goes to black + 0.7 (white - black)
+        let mut s = with("lc.film.warm-print", 100.0);
+        s.curve.master = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.7), Point::new(1.0, 1.0)];
+        let mid = effective(&s).curve.master.get(1).map_or(f64::NAN, |p| p.y);
+        assert!(near(mid, 0.04 + 0.7 * (0.97 - 0.04)), "{mid}");
+        // an empty curve is the identity before the fade
+        let mut s = with("lc.film.warm-print", 100.0);
+        s.curve.master.clear();
+        let (b, w) = ends(&effective(&s));
+        assert!(near(b, 0.04) && near(w, 0.97), "{b} {w}");
+    }
+
+    #[test]
     fn a_nan_or_out_of_range_amount_never_reaches_the_sliders() {
         let base = with("lc.vivid", 100.0);
         let full = effective(&base).into_owned();
