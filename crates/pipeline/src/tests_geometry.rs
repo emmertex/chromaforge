@@ -834,7 +834,8 @@ fn the_sampling_entry_points_give_the_same_pixels() {
     use crate::geometry::Frame;
     use lcc_geom::{Orientation, Rect};
     let (w, h) = (240usize, 160usize);
-    let src = Rgb32f::from_fn(w, h, |x, y| [grid_value(Point::new(x as f64 + 0.5, y as f64 + 0.5), 24.0), 0.2 + 0.003 * x as f32, 0.1 + 0.004 * y as f32]);
+    let src =
+        Rgb32f::from_fn(w, h, |x, y| [grid_value(Point::new(x as f64 + 0.5, y as f64 + 0.5), 24.0), 0.2 + 0.003 * x as f32, 0.1 + 0.004 * y as f32]);
     let mut turned = DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
     turned.crop.geometry.rect = Rect::new(0.1, 0.2, 0.9, 0.7);
     turned.crop.flip_h = true;
@@ -856,7 +857,10 @@ fn the_sampling_entry_points_give_the_same_pixels() {
                     for y in 0..oh {
                         for x in 0..win.w {
                             let (got, want) = (part.get(x, y), a.get(win.x + x, y));
-                            assert!((0..3).all(|c| (got[c] - want[c]).abs() < 1e-3), "{name} {filter:?} {ow}×{oh}: window pixel {x},{y}: {got:?} vs {want:?}");
+                            assert!(
+                                (0..3).all(|c| (got[c] - want[c]).abs() < 1e-3),
+                                "{name} {filter:?} {ow}×{oh}: window pixel {x},{y}: {got:?} vs {want:?}"
+                            );
                         }
                     }
                 }

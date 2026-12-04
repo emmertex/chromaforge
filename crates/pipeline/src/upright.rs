@@ -961,7 +961,9 @@ mod tests {
     /// left alone, and two lines are too few where three are enough.
     #[test]
     fn auto_straighten_acts_up_to_ten_degrees_and_from_three_lines() {
-        for (deg, want) in [(0.0, Some(0.0)), (4.0, Some(-4.0)), (-9.9, Some(9.9)), (9.9, Some(-9.9)), (10.1, None), (-10.1, None), (15.1, None), (45.0, None)] {
+        for (deg, want) in
+            [(0.0, Some(0.0)), (4.0, Some(-4.0)), (-9.9, Some(9.9)), (9.9, Some(-9.9)), (10.1, None), (-10.1, None), (15.1, None), (45.0, None)]
+        {
             let got = straighten_angle(&horizontals(deg, 3));
             match (got, want) {
                 (Some(g), Some(w)) => assert!((g - w).abs() < 1e-9, "{deg}°: {g}"),
@@ -972,7 +974,8 @@ mod tests {
         assert_eq!(straighten_angle(&horizontals(4.0, 1)), None, "one is");
         assert!(straighten_angle(&horizontals(4.0, 3)).is_some() && straighten_angle(&horizontals(4.0, 5)).is_some());
         // lines that do not agree (a median 4° with the others 3°+ away) are texture, not a horizon
-        let mixed = Analysis { horizontal: vec![horizontal_line(4.0, -0.3), horizontal_line(8.5, -0.1), horizontal_line(-0.6, 0.1)], ..Analysis::default() };
+        let mixed =
+            Analysis { horizontal: vec![horizontal_line(4.0, -0.3), horizontal_line(8.5, -0.1), horizontal_line(-0.6, 0.1)], ..Analysis::default() };
         assert_eq!(straighten_angle(&mixed), None);
     }
 

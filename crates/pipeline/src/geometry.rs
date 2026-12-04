@@ -438,11 +438,7 @@ impl Frame {
     /// The source, oriented as this frame's user orientation says: borrowed when that is none (rotating
     /// or flipping makes a copy).
     fn oriented<'a, T: Pixel>(&self, src: &'a Image<T>) -> std::borrow::Cow<'a, Image<T>> {
-        if self.orient == Orientation::Normal {
-            std::borrow::Cow::Borrowed(src)
-        } else {
-            std::borrow::Cow::Owned(src.oriented(self.orient))
-        }
+        if self.orient == Orientation::Normal { std::borrow::Cow::Borrowed(src) } else { std::borrow::Cow::Owned(src.oriented(self.orient)) }
     }
 
     /// The prologue of every sampling of a `w × h` output ([`Self::sample`], [`Self::try_sample`],
