@@ -740,8 +740,7 @@ impl Prepared {
 
 /// Whether `day` is a calendar day written `MM-DD`: two digits, a hyphen, two digits, naming a day that exists in a
 /// leap year (so `02-29` is one, `02-30` and `13-01` are not). The one reading of the Memories day in the catalog: the
-/// matcher and [`Filter::memories_problem`] use it. (The engine's commands still carry a copy of it, `valid_memories_day`,
-/// until they call this.)
+/// matcher, [`Filter::memories_problem`] and the engine's commands use it.
 pub fn valid_month_day(day: &str) -> bool {
     month_day_of(day).is_some()
 }
@@ -761,7 +760,7 @@ impl Filter {
     /// What is wrong with the Memories (On This Day) fields, if anything: a day that is not a calendar day
     /// (`MM-DD`, February 29 included), a year outside 1 to 9999, or a year without a day. A filter with such a
     /// problem matches no photo (a day it can't read must not widen the view to every photo). The engine's commands refuse
-    /// the same three things, with their own copy of the check until they call this.
+    /// the same three things by asking this.
     pub fn memories_problem(&self) -> Option<&'static str> {
         if self.capture_month_day.as_deref().is_some_and(|day| !valid_month_day(day)) {
             return Some("captureMonthDay must be a valid MM-DD date");

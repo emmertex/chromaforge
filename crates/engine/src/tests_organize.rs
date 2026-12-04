@@ -634,3 +634,33 @@ fn set_copy_as_original_refuses_damaged_copy_links() {
         assert_eq!((&s.catalog.photo(a).unwrap().develop, &s.catalog.photo(c).unwrap().develop), (&before_a, &before_c));
     }
 }
+
+/// `albums.list` gives a collection set the number of photos in the collections inside it (each once; it said 0 while
+/// the set's list and grid showed photos), and marks a smart collection that tests one whose rules need fixing.
+#[test]
+fn albums_list_counts_a_set_and_marks_a_collection_that_tests_a_broken_one() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.catalog.photos().filter(|p| !p.deleted).take(3).map(|p| p.id.0).collect();
+    let set = s.execute("album.create", &json!({"name": "Set", "folder": true, "addSelected": false})).unwrap()["id"].as_u64().unwrap();
+    let plain = s.execute("album.create", &json!({"name": "Held", "parent": set, "addSelected": false})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": plain, "ids": ids})).unwrap();
+    let gone = s.execute("album.create", &json!({"name": "Gone", "addSelected": false})).unwrap()["id"].as_u64().unwrap();
+    let tests_gone = json!({"ruleSet": {"rules": [{"field": "album", "op": "isNot", "value": gone}]}});
+    let broken = s.execute("album.createSmart", &json!({"name": "Not in Gone", "rules": tests_gone})).unwrap()["id"].as_u64().unwrap();
+    let tests_broken = json!({"ruleSet": {"rules": [{"field": "album", "op": "is", "value": broken}]}});
+    let outer = s.execute("album.createSmart", &json!({"name": "Tests broken", "rules": tests_broken})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.delete", &json!({"id": gone})).unwrap();
+    let list = s.execute("albums.list", &json!({})).unwrap();
+    let find = |id: u64| {
+        fn walk(v: &serde_json::Value, id: u64) -> Option<serde_json::Value> {
+            let items = v.as_array()?;
+            items.iter().find_map(|a| if a["id"].as_u64() == Some(id) { Some(a.clone()) } else { walk(&a["children"], id) })
+        }
+        walk(&list, id).unwrap_or_else(|| panic!("album {id} in {list}"))
+    };
+    assert_eq!(find(set)["count"].as_u64(), Some(ids.len() as u64), "the set counts the photos in its collection");
+    assert_eq!(find(plain)["count"].as_u64(), Some(ids.len() as u64));
+    assert_eq!(find(broken)["problems"].as_array().map(Vec::len), Some(1), "its own problem: a collection that is gone");
+    let marked = find(outer)["problems"].to_string();
+    assert!(marked.contains("rules need fixing"), "the collection that tests it is marked: {marked}");
+}

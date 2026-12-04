@@ -42,10 +42,8 @@ fn assert_views_agree(c: &Catalog, what: &str) {
         let filter = Filter { album: Some(a.id), ..Default::default() };
         let view: BTreeSet<u64> = c.query(&filter, &Sort::default()).iter().map(|p| p.0).collect();
         assert_eq!(view, list, "{what}: the grid view of {:?} is its list", a.name);
-        if !a.folder {
-            assert_eq!(c.count(&filter), list.len(), "{what}: the count of the view of {:?}", a.name);
-            assert_eq!(c.album_count(a.id), list.len(), "{what}: the sidebar count of {:?}", a.name);
-        }
+        assert_eq!(c.count(&filter), list.len(), "{what}: the count of the view of {:?}", a.name);
+        assert_eq!(c.album_count(a.id), list.len(), "{what}: the count of {:?}", a.name);
     }
 }
 
@@ -938,4 +936,127 @@ fn rules_nested_past_the_limit_are_refused_and_never_walked() {
         assert!(set_rules.is_err());
     }
     assert_eq!(c.album_photos(at_limit).len(), 3, "the album is as it was");
+}
+
+/// A collection set counts the photos of the collections in it, each once, as its list and grid show them: plain and
+/// smart collections together, a photo in two of them once, a trashed photo not at all, and a set within a set. (It
+/// used to count 0 while its list showed photos.) The sidebar's tally keeps no count for a set.
+#[test]
+fn a_collection_set_counts_the_photos_of_the_collections_in_it() {
+    let (mut c, ids) = library();
+    let set_id = c.alloc_album_id();
+    c.apply(Op::AddAlbum { album: Album { folder: true, ..Album::new(set_id, "Set") } }).unwrap();
+    assert_eq!(c.album_count(set_id), 0, "an empty set");
+    let in_set = |c: &mut Catalog, id: AlbumId, parent: AlbumId| c.apply(Op::MoveAlbum { id, parent: Some(parent) }).unwrap();
+    let held = plain(&mut c, "Held", &ids[..2]);
+    in_set(&mut c, held, set_id);
+    assert_eq!(c.album_count(set_id), 2, "a plain collection");
+    let picked = smart(&mut c, "Picked", all_of(json!([{"field": "flag", "op": "is", "value": "pick"}])));
+    in_set(&mut c, picked, set_id);
+    assert_eq!(c.album_count(set_id), 2, "a smart collection holding a photo the plain one holds counts it once");
+    let rejected = smart(&mut c, "Plain ones", all_of(json!([{"field": "flag", "op": "is", "value": "none"}])));
+    in_set(&mut c, rejected, set_id);
+    assert_eq!(c.album_count(set_id), 3, "a smart collection holding a photo no other holds");
+    assert_views_agree(&c, "a set of mixed collections");
+    let inner = c.alloc_album_id();
+    c.apply(Op::AddAlbum { album: Album { folder: true, parent: Some(set_id), ..Album::new(inner, "Inner set") } }).unwrap();
+    let other = plain(&mut c, "Other", &ids[2..]);
+    in_set(&mut c, other, inner);
+    assert_eq!(c.album_count(set_id), 3, "a set within the set adds nothing already counted");
+    assert_eq!(c.album_count(inner), 1);
+    c.apply(Op::SetDeleted { id: ids[0], deleted: true }).unwrap();
+    assert_eq!(c.album_count(set_id), listed(&c, set_id).iter().filter(|p| !c.photo(PhotoId(**p)).unwrap().deleted).count());
+    assert_eq!(c.album_count(set_id), 2, "a trashed photo is not counted");
+    let view = Filter { album: Some(set_id), ..Default::default() };
+    assert_eq!(c.count(&view), 2, "the grid of the set leaves it out as well");
+    let tally = tally::AlbumTally::of(&c);
+    assert!(!tally.counts().contains_key(&set_id) && !tally.counts().contains_key(&inner), "the tally keeps no count for a set");
+    assert!(tally.counts().contains_key(&held) && tally.counts().contains_key(&picked), "but one for each collection");
+    assert_eq!(tally.counts().get(&held).copied(), Some(c.album_count(held)));
+}
+
+fn issues(c: &Catalog, album: AlbumId) -> Vec<(Vec<usize>, rules::Issue)> {
+    c.smart_album_problems(album).into_iter().map(|p| (p.path, p.issue)).collect()
+}
+
+/// A smart collection that tests a smart collection whose rules need fixing says so at the rule that tests it, through
+/// a chain of them and inside a group; the collection it tests says what is wrong with it as before. One that tests
+/// only sound collections has no mark. The fix is in the other collection, so the collection's own editor
+/// ([`RuleSet::check_for`]) does not call it a problem and saving it stays possible.
+#[test]
+fn a_smart_collection_that_tests_a_broken_one_is_marked() {
+    let (mut c, _ids, [a, _b, gone]) = three_collections();
+    let broken = smart(&mut c, "Broken", all_of(json!([is(gone)])));
+    let sound = smart(&mut c, "Sound", all_of(json!([{"field": "flag", "op": "is", "value": "pick"}])));
+    let tests_sound = smart(&mut c, "Tests sound", all_of(json!([is(sound), is(a)])));
+    let tests_broken = smart(&mut c, "Tests broken", all_of(json!([is(a), is(broken)])));
+    let in_group = smart(&mut c, "In a group", all_of(json!([is(a), {"group": {"match": "any", "rules": [is(sound), is(broken)]}}])));
+    let chain = smart(&mut c, "Chain", all_of(json!([is(tests_broken)])));
+    let undo = c.apply(Op::RemoveAlbum { id: gone }).unwrap();
+    assert_eq!(issues(&c, broken), vec![(vec![0], rules::Issue::NoSuchAlbum)], "its own problem, as before");
+    assert!(issues(&c, sound).is_empty() && issues(&c, tests_sound).is_empty(), "sound albums have no mark");
+    assert_eq!(issues(&c, tests_broken), vec![(vec![1], rules::Issue::UnreadableAlbum)]);
+    assert_eq!(issues(&c, in_group), vec![(vec![1, 1], rules::Issue::UnreadableAlbum)], "inside a group, at the rule's place");
+    assert_eq!(issues(&c, chain), vec![(vec![0], rules::Issue::UnreadableAlbum)], "through a chain of smart collections");
+    let Some(Album { smart: Some(own), .. }) = c.album(tests_broken) else { panic!("a smart collection") };
+    let mut rule_set = own.rule_set.clone().unwrap();
+    rule_set.upgrade();
+    assert!(rule_set.check_for(&c, Some(tests_broken)).is_empty(), "the editor sees nothing wrong with it: saving is not blocked");
+    // undo brings the deleted collection back: no mark anywhere
+    c.apply(undo).unwrap();
+    for album in [broken, tests_broken, in_group, chain] {
+        assert!(issues(&c, album).is_empty(), "{album:?} is sound again");
+    }
+}
+
+/// The walk down the collections a smart collection tests ends at a depth and on a loop: a very long chain of them
+/// (a replayed log) takes no stack and no time to speak of, and a broken album past the depth is not seen.
+#[test]
+fn the_mark_for_a_broken_collection_it_tests_has_a_depth_and_no_recursion() {
+    let (mut c, _ids) = library();
+    let mut below = smart(&mut c, "base", all_of(json!([{"field": "aFieldFromANewerBuild", "op": "is", "value": 1}])));
+    let base = below;
+    let mut by_height = vec![base];
+    for k in 0..3_000 {
+        below = smart(&mut c, &format!("level {k}"), all_of(json!([is(below)])));
+        by_height.push(below);
+    }
+    let started = std::time::Instant::now();
+    let near = by_height[rules::MAX_ALBUM_DEPTH];
+    let far = by_height[rules::MAX_ALBUM_DEPTH + 2];
+    assert_eq!(issues(&c, near), vec![(vec![0], rules::Issue::UnreadableAlbum)], "the base is within the depth of this one");
+    assert!(issues(&c, far).is_empty(), "past the depth the walk has ended");
+    assert!(issues(&c, below).is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+/// A smart collection whose On This Day settings can't be read lists no photo and says so; a day that exists
+/// (February 29 included) is fine.
+#[test]
+fn a_smart_collection_with_an_unreadable_on_this_day_is_marked() {
+    let (mut c, _ids) = library();
+    let with = |c: &mut Catalog, day: Option<&str>, year: Option<i32>| {
+        let id = c.alloc_album_id();
+        let filter = Filter { capture_month_day: day.map(String::from), capture_before_year: year, ..Default::default() };
+        c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(filter)), ..Album::new(id, "On This Day") } }).unwrap();
+        id
+    };
+    let bad = [("02-30", None), ("13-01", None), ("2-29", None), ("", None)];
+    for (day, year) in bad {
+        let id = with(&mut c, Some(day), year);
+        assert_eq!(issues(&c, id), vec![(vec![], rules::Issue::BadMemoriesDay)], "{day:?}");
+        assert!(c.album_photos(id).is_empty(), "{day:?} lists nothing");
+    }
+    let year_without_day = with(&mut c, None, Some(2020));
+    assert_eq!(issues(&c, year_without_day), vec![(vec![], rules::Issue::BadMemoriesDay)]);
+    let year_out_of_range = with(&mut c, Some("08-14"), Some(10_000));
+    assert_eq!(issues(&c, year_out_of_range), vec![(vec![], rules::Issue::BadMemoriesDay)]);
+    for day in ["02-29", "01-01", "12-31"] {
+        let id = with(&mut c, Some(day), Some(2026));
+        assert!(issues(&c, id).is_empty(), "{day} is a day");
+    }
+    // a collection that tests a broken On This Day one is marked too
+    let broken = with(&mut c, Some("02-30"), None);
+    let tests = smart(&mut c, "Tests it", all_of(json!([is(broken)])));
+    assert_eq!(issues(&c, tests), vec![(vec![0], rules::Issue::UnreadableAlbum)]);
 }
