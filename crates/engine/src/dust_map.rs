@@ -288,27 +288,27 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
 /// and the spots the user made or moved (untagged; they heal dust the finder should not find again). Auto-dust spots are
 /// dropped: they would hide the dust.
 pub fn analysis_settings(s: &lcc_develop::DevelopSettings) -> lcc_develop::DevelopSettings {
-    use lcc_develop::{DevelopSettings, Optics};
-    let mut a = DevelopSettings::default();
-    a.wb = s.wb;
-    a.sensor = s.sensor;
-    a.detail.nr_outliers = s.detail.nr_outliers;
-    a.orientation = s.orientation;
-    a.crop.flip_h = s.crop.flip_h;
-    a.crop.flip_v = s.crop.flip_v;
-    a.geometry = s.geometry.clone();
+    use lcc_develop::{Crop, Detail, DevelopSettings, Optics};
     // (a manual vignette and the defringe change the light the dust is measured in; the lens's own correction stays)
     let d = Optics::default();
-    a.optics = Optics {
-        vignetting: d.vignetting,
-        vignetting_midpoint: d.vignetting_midpoint,
-        defringe_purple_amount: d.defringe_purple_amount,
-        defringe_green_amount: d.defringe_green_amount,
-        ..s.optics.clone()
-    };
-    a.disabled_sections = s.disabled_sections.clone();
-    a.spots = without_auto_dust(s).spots;
-    a
+    DevelopSettings {
+        wb: s.wb,
+        sensor: s.sensor,
+        detail: Detail { nr_outliers: s.detail.nr_outliers, ..Default::default() },
+        orientation: s.orientation,
+        crop: Crop { flip_h: s.crop.flip_h, flip_v: s.crop.flip_v, ..Default::default() },
+        geometry: s.geometry.clone(),
+        optics: Optics {
+            vignetting: d.vignetting,
+            vignetting_midpoint: d.vignetting_midpoint,
+            defringe_purple_amount: d.defringe_purple_amount,
+            defringe_green_amount: d.defringe_green_amount,
+            ..s.optics.clone()
+        },
+        disabled_sections: s.disabled_sections.clone(),
+        spots: without_auto_dust(s).spots,
+        ..Default::default()
+    }
 }
 
 /// Settings without their auto-dust spots (the ones a user moved or resized are theirs, untagged, and stay).
@@ -457,8 +457,7 @@ mod tests {
     #[test]
     fn the_analysis_render_keeps_the_geometry_and_drops_the_look() {
         use lcc_develop::{DevelopSettings, Spot, SpotMode, Treatment};
-        let mut base = DevelopSettings::default();
-        base.orientation = Orientation::Rotate90;
+        let mut base = DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
         base.crop.flip_h = true;
         base.crop.geometry.rect = lcc_geom::Rect::new(0.1, 0.1, 0.6, 0.6);
         base.optics.distortion = 30.0;
