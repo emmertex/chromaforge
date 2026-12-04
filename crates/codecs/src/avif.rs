@@ -17,53 +17,59 @@
 
 use crate::convert::{Buf, Meta, Model, Raw, finish};
 use crate::{DecodeOptions, Decoded, Error, Format, Result};
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 const F: Format = Format::Avif;
-/// Deepest box nesting we follow (meta → iprp → ipco → property is 4).
-const MAX_DEPTH: u32 = 8;
-/// Most grid tiles / items / properties we accept: far above real files, bounds hostile ones.
+/// Most boxes in one box list, items, properties and `iref` boxes we accept: far above real files,
+/// bounds hostile ones. The boundary is strict: this many is read, one more is refused.
 const MAX_ITEMS: usize = 1 << 16;
+/// Most `iloc` extents over all items. Zero-width `iloc` fields make an extent cost no bytes, so
+/// this is what bounds the extent lists a tiny file can ask for (item count alone does not).
+const MAX_EXTENTS: usize = 1 << 16;
+/// Most item-to-property associations over all items (an `ipma` entry lists up to 255).
+const MAX_ASSOCIATIONS: usize = 1 << 18;
 
 fn bad(m: impl Into<String>) -> Error {
     Error::Malformed(F, m.into())
 }
 
-/// A big-endian reader over a byte slice that never panics.
-struct Rd<'a> {
+/// A big-endian reader over a byte slice that never panics: every read past the end is an error.
+/// Shared with the gain-map writer, which reads the base file it just encoded with it.
+pub(crate) struct Rd<'a> {
     b: &'a [u8],
     p: usize,
 }
 
 impl<'a> Rd<'a> {
-    fn new(b: &'a [u8]) -> Self {
+    pub(crate) fn new(b: &'a [u8]) -> Self {
         Rd { b, p: 0 }
     }
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.p.checked_add(n).ok_or_else(|| bad("box overflows"))?;
         let s = self.b.get(self.p..end).ok_or_else(|| bad("box truncated"))?;
         self.p = end;
         Ok(s)
     }
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
+    pub(crate) fn u8(&mut self) -> Result<u8> {
+        self.take(1)?.first().copied().ok_or_else(|| bad("box truncated"))
     }
-    fn u16(&mut self) -> Result<u16> {
-        let s = self.take(2)?;
-        Ok(u16::from_be_bytes([s[0], s[1]]))
+    pub(crate) fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_be_bytes(self.take(2)?.try_into().map_err(|_| bad("box truncated"))?))
     }
-    fn u32(&mut self) -> Result<u32> {
-        let s = self.take(4)?;
-        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    pub(crate) fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().map_err(|_| bad("box truncated"))?))
     }
     /// An unsigned big-endian number of `n` (0, 1, 2, 4 or 8) bytes.
-    fn uint(&mut self, n: usize) -> Result<u64> {
+    pub(crate) fn uint(&mut self, n: usize) -> Result<u64> {
         if n > 8 {
             return Err(bad("field too wide"));
         }
         Ok(self.take(n)?.iter().fold(0u64, |a, &x| (a << 8) | u64::from(x)))
     }
-    fn cstr(&mut self) -> Result<&'a [u8]> {
-        let rest = self.b.get(self.p..).unwrap_or(&[]);
+    /// A NUL-terminated string (the terminator is consumed; an unterminated one runs to the end).
+    pub(crate) fn cstr(&mut self) -> Result<&'a [u8]> {
+        let rest = self.rest();
         let n = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
         let s = self.take(n)?;
         if self.p < self.b.len() {
@@ -71,7 +77,7 @@ impl<'a> Rd<'a> {
         }
         Ok(s)
     }
-    fn rest(&self) -> &'a [u8] {
+    pub(crate) fn rest(&self) -> &'a [u8] {
         self.b.get(self.p..).unwrap_or(&[])
     }
 }
@@ -80,24 +86,21 @@ impl<'a> Rd<'a> {
 pub(crate) fn boxes(b: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
     let mut out = Vec::new();
     let mut p = 0usize;
-    while p < b.len() {
-        let mut r = Rd::new(b.get(p..).unwrap_or(&[]));
-        if r.b.len() < 8 {
-            break; // trailing padding
-        }
+    // a tail shorter than a box header is padding
+    while let Some(rest) = b.get(p..).filter(|r| r.len() >= 8) {
+        let mut r = Rd::new(rest);
         let size32 = r.u32()?;
-        let t = r.take(4)?;
-        let ty = [t[0], t[1], t[2], t[3]];
+        let ty: [u8; 4] = r.take(4)?.try_into().map_err(|_| bad("box truncated"))?;
         let (hdr, size) = match size32 {
-            0 => (8usize, r.b.len() as u64),
+            0 => (8usize, rest.len() as u64),
             1 => (16, r.uint(8)?),
             s => (8, u64::from(s)),
         };
         let size = usize::try_from(size).map_err(|_| bad("box too large"))?;
-        if size < hdr || size > r.b.len() {
+        if size < hdr || size > rest.len() {
             return Err(bad(format!("box {} has a bad size", String::from_utf8_lossy(&ty))));
         }
-        out.push((ty, r.b.get(hdr..size).unwrap_or(&[])));
+        out.push((ty, rest.get(hdr..size).unwrap_or(&[])));
         if out.len() > MAX_ITEMS {
             return Err(bad("too many boxes"));
         }
@@ -115,8 +118,20 @@ struct Extent {
 #[derive(Clone, Debug, Default)]
 struct Loc {
     method: u8,
+    /// `iloc` data reference index: 0 = this file.
+    dref: u16,
     base: u64,
     extents: Vec<Extent>,
+}
+
+/// One `infe`. The item's name and (for `mime` items) content type are not read: EXIF and XMP
+/// items are found by `lcc_meta`, which the decode uses for them.
+#[derive(Clone, Copy, Debug)]
+struct ItemInfo {
+    id: u32,
+    ty: [u8; 4],
+    /// A non-zero protection index: the item's data is protected (encrypted or signed), not plain bytes.
+    protected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,12 +166,19 @@ enum Prop {
 struct Container<'a> {
     file: &'a [u8],
     primary: u32,
-    types: Vec<(u32, [u8; 4], Option<String>)>,
+    types: Vec<ItemInfo>,
+    /// item id → index into `types` (the first description of an id wins)
+    type_ix: HashMap<u32, usize>,
     locs: Vec<(u32, Loc)>,
+    /// item id → index into `locs` (the first location of an id wins)
+    loc_ix: HashMap<u32, usize>,
+    extents: usize,
     idat: &'a [u8],
     props: Vec<Prop>,
-    /// item → 1-based property indices, in order.
-    assoc: Vec<(u32, Vec<usize>)>,
+    /// item → 1-based property indices, in file order over every `ipma` entry naming it.
+    assoc: HashMap<u32, Vec<usize>>,
+    assoc_entries: usize,
+    assoc_total: usize,
     /// (type, from, to…)
     refs: Vec<([u8; 4], u32, Vec<u32>)>,
 }
@@ -192,12 +214,10 @@ fn parse(file: &[u8]) -> Result<Container<'_>> {
                         continue;
                     }
                     let id = if v == 2 { u32::from(r.u16()?) } else { r.u32()? };
-                    r.u16()?; // protection index
-                    let ty = r.take(4)?;
-                    let ty = [ty[0], ty[1], ty[2], ty[3]];
-                    let _name = r.cstr()?;
-                    let mime = (&ty == b"mime").then(|| r.cstr().map(|s| String::from_utf8_lossy(s).into_owned()).ok()).flatten();
-                    c.types.push((id, ty, mime));
+                    let protected = r.u16()? != 0;
+                    let ty: [u8; 4] = r.take(4)?.try_into().map_err(|_| bad("box truncated"))?;
+                    c.type_ix.entry(id).or_insert(c.types.len());
+                    c.types.push(ItemInfo { id, ty, protected });
                     if c.types.len() > MAX_ITEMS {
                         return Err(bad("too many items"));
                     }
@@ -211,15 +231,18 @@ fn parse(file: &[u8]) -> Result<Container<'_>> {
                     let id = |r: &mut Rd| if v == 0 { r.u16().map(u32::from) } else { r.u32() };
                     let from = id(&mut r)?;
                     let n = r.u16()?;
-                    let mut to = Vec::with_capacity(usize::from(n));
+                    let mut to = Vec::with_capacity(usize::from(n).min(64));
                     for _ in 0..n {
                         to.push(id(&mut r)?);
                     }
                     c.refs.push((t, from, to));
+                    if c.refs.len() > MAX_ITEMS {
+                        return Err(bad("too many references"));
+                    }
                 }
             }
             b"idat" => c.idat = b,
-            b"iprp" => parse_iprp(b, &mut c, 0)?,
+            b"iprp" => parse_iprp(b, &mut c)?,
             _ => {}
         }
     }
@@ -243,17 +266,23 @@ fn parse_iloc(r: &mut Rd, c: &mut Container) -> Result<()> {
     for _ in 0..count {
         let id = if v < 2 { u32::from(r.u16()?) } else { r.u32()? };
         let method = if v >= 1 { (r.u16()? & 15) as u8 } else { 0 };
-        r.u16()?; // data reference index
+        let dref = r.u16()?;
         let base = r.uint(base_size)?;
-        let n = r.u16()?;
-        let mut extents = Vec::with_capacity(usize::from(n).min(64));
+        let n = usize::from(r.u16()?);
+        // zero-width fields make an extent cost no input bytes: count them before reading any
+        c.extents = c.extents.saturating_add(n);
+        if c.extents > MAX_EXTENTS {
+            return Err(bad("too many item extents"));
+        }
+        let mut extents = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             r.uint(index_size)?;
             let offset = r.uint(off_size)?;
             let length = r.uint(len_size)?;
             extents.push(Extent { offset, length });
         }
-        c.locs.push((id, Loc { method, base, extents }));
+        c.loc_ix.entry(id).or_insert(c.locs.len());
+        c.locs.push((id, Loc { method, dref, base, extents }));
         if c.locs.len() > MAX_ITEMS {
             return Err(bad("too many items"));
         }
@@ -261,10 +290,7 @@ fn parse_iloc(r: &mut Rd, c: &mut Container) -> Result<()> {
     Ok(())
 }
 
-fn parse_iprp(b: &[u8], c: &mut Container, depth: u32) -> Result<()> {
-    if depth > MAX_DEPTH {
-        return Err(bad("boxes nested too deep"));
-    }
+fn parse_iprp(b: &[u8], c: &mut Container) -> Result<()> {
     for (t, b) in boxes(b)? {
         match &t {
             b"ipco" => {
@@ -284,14 +310,15 @@ fn parse_iprp(b: &[u8], c: &mut Container, depth: u32) -> Result<()> {
                 for _ in 0..n {
                     let id = if v == 0 { u32::from(r.u16()?) } else { r.u32()? };
                     let k = r.u8()?;
-                    let mut list = Vec::with_capacity(usize::from(k));
+                    c.assoc_entries += 1;
+                    c.assoc_total = c.assoc_total.saturating_add(usize::from(k));
+                    if c.assoc_entries > MAX_ITEMS || c.assoc_total > MAX_ASSOCIATIONS {
+                        return Err(bad("too many associations"));
+                    }
+                    let list = c.assoc.entry(id).or_default();
                     for _ in 0..k {
                         let idx = if wide { usize::from(r.u16()? & 0x7fff) } else { usize::from(r.u8()? & 0x7f) };
                         list.push(idx);
-                    }
-                    c.assoc.push((id, list));
-                    if c.assoc.len() > MAX_ITEMS {
-                        return Err(bad("too many associations"));
                     }
                 }
             }
@@ -335,21 +362,35 @@ fn parse_prop(t: &[u8; 4], b: &[u8]) -> Result<Prop> {
     })
 }
 
-impl Container<'_> {
+impl<'a> Container<'a> {
     fn item_type(&self, id: u32) -> Option<[u8; 4]> {
-        self.types.iter().find(|t| t.0 == id).map(|t| t.1)
+        self.info(id).map(|t| t.ty)
+    }
+    fn info(&self, id: u32) -> Option<&ItemInfo> {
+        self.type_ix.get(&id).and_then(|&i| self.types.get(i))
     }
     fn props_of(&self, id: u32) -> impl Iterator<Item = &Prop> {
-        self.assoc.iter().filter(move |a| a.0 == id).flat_map(|a| a.1.iter()).filter_map(|&i| i.checked_sub(1).and_then(|i| self.props.get(i)))
+        self.assoc.get(&id).into_iter().flatten().filter_map(|&i| i.checked_sub(1).and_then(|i| self.props.get(i)))
     }
-    fn data(&self, id: u32) -> Result<Vec<u8>> {
-        let loc = self.locs.iter().find(|l| l.0 == id).map(|l| &l.1).ok_or_else(|| bad(format!("item {id} has no location")))?;
+    /// Where item `id`'s bytes are: the data they sit in (the file, or `idat`) and one range of it
+    /// per extent. The extents together may hold no more bytes than that data does: a length of 0
+    /// means "to the end of the data", so zero-width or repeated extents would otherwise multiply
+    /// the file by the extent count.
+    fn ranges(&self, id: u32) -> Result<(&'a [u8], Vec<std::ops::Range<usize>>)> {
+        if self.info(id).is_some_and(|t| t.protected) {
+            return Err(Error::Unsupported(F, "a protected item"));
+        }
+        let loc = self.loc_ix.get(&id).and_then(|&i| self.locs.get(i)).map(|l| &l.1).ok_or_else(|| bad(format!("item {id} has no location")))?;
+        if loc.dref != 0 {
+            return Err(Error::Unsupported(F, "item data in another file"));
+        }
         let src = match loc.method {
             0 => self.file,
             1 => self.idat,
             _ => return Err(Error::Unsupported(F, "item data by reference to another item")),
         };
-        let mut out = Vec::new();
+        let mut total = 0usize;
+        let mut out = Vec::with_capacity(loc.extents.len().min(64));
         for e in &loc.extents {
             let start = loc.base.checked_add(e.offset).ok_or_else(|| bad("item offset overflows"))?;
             let start = usize::try_from(start).map_err(|_| bad("item offset out of range"))?;
@@ -358,9 +399,34 @@ impl Container<'_> {
             } else {
                 usize::try_from(e.length).ok().and_then(|l| start.checked_add(l)).ok_or_else(|| bad("item length overflows"))?
             };
-            out.extend_from_slice(src.get(start..end).ok_or_else(|| bad("item data runs past the end of the file"))?);
+            if src.get(start..end).is_none() {
+                return Err(bad("item data runs past the end of the file"));
+            }
+            total = total.saturating_add(end - start);
+            if total > src.len() {
+                return Err(bad("the item's extents hold more bytes than the data they are in"));
+            }
+            out.push(start..end);
         }
-        Ok(out)
+        Ok((src, out))
+    }
+    /// The size of item `id`'s data, without reading it ([`Self::ranges`]' checks apply).
+    fn data_len(&self, id: u32) -> Result<usize> {
+        Ok(self.ranges(id)?.1.iter().map(|r| r.len()).sum())
+    }
+    /// Item `id`'s data: borrowed from the file when it is one extent, assembled otherwise.
+    fn data(&self, id: u32) -> Result<Cow<'a, [u8]>> {
+        let (src, ranges) = self.ranges(id)?;
+        if let [one] = ranges.as_slice() {
+            return src.get(one.clone()).map(Cow::Borrowed).ok_or_else(|| bad("item data runs past the end of the file"));
+        }
+        let total: usize = ranges.iter().map(|r| r.len()).sum();
+        let mut out = Vec::new();
+        out.try_reserve_exact(total).map_err(|_| Error::TooLarge(0, 0))?;
+        for r in ranges {
+            out.extend_from_slice(src.get(r).ok_or_else(|| bad("item data runs past the end of the file"))?);
+        }
+        Ok(Cow::Owned(out))
     }
     fn refs_from(&self, kind: &[u8; 4], from: u32) -> Vec<u32> {
         self.refs.iter().filter(|r| &r.0 == kind && r.1 == from).flat_map(|r| r.2.iter().copied()).collect()
@@ -417,7 +483,8 @@ const MAX_GAIN_MAP_PIXELS: u64 = 1 << 27;
 pub(crate) fn gain_map(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)> {
     let c = parse(bytes).ok()?;
     // as libavif reads it: the first `dimg` input of the `tmap` item is the base, the second the gain map
-    let (tmap, gain_id) = c.types.iter().filter(|(_, ty, _)| ty == b"tmap").find_map(|(id, _, _)| {
+    let (tmap, gain_id) = c.types.iter().filter(|t| &t.ty == b"tmap").find_map(|t| {
+        let id = &t.id;
         let inputs = c.refs_from(b"dimg", *id);
         let [base, gain] = inputs.as_slice() else { return None };
         (*base == c.primary && c.item_type(*gain) == Some(*b"av01")).then_some((*id, *gain))
@@ -431,7 +498,7 @@ pub(crate) fn gain_map(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)>
     // the luma plane's code, full range, brought to 8 bits
     let max = ((1u32 << p.bits.min(16)) - 1) as f32;
     let codes = luma[..w * h].iter().map(|&v| (f32::from(v) / max * 255.0).round().clamp(0.0, 255.0) as u8).collect();
-    Some((c.data(tmap).ok()?, w, h, codes))
+    Some((c.data(tmap).ok()?.into_owned(), w, h, codes))
 }
 
 /// The displayed size (container transforms applied, so orientation 1), from the boxes alone.
@@ -475,10 +542,10 @@ fn decode_av1(c: &Container, id: u32) -> Result<Pic> {
         other => bad(format!("AV1: {other}")),
     };
     // The sequence header normally travels in the item too; the av1C copy covers files where it doesn't.
-    let config = c.props_of(id).find_map(|p| if let Prop::Av1c(o) = p { Some(o.clone()) } else { None });
+    let config = c.props_of(id).find_map(|p| if let Prop::Av1c(o) = p { Some(o.as_slice()) } else { None });
     let mut pics = Vec::new();
     if let Some(cfg) = config.filter(|o| !o.is_empty()) {
-        pics.extend(dec.decode(&cfg).map_err(e)?);
+        pics.extend(dec.decode(cfg).map_err(e)?);
     }
     pics.extend(dec.decode(&data).map_err(e)?);
     pics.extend(dec.flush_result().map_err(e)?);
@@ -841,6 +908,184 @@ mod tests {
         let mut b = b"\0\0\0\x14ftypavif\0\0\0\0avif".to_vec();
         b.extend_from_slice(b"\0\0\0\x01meta\xff\xff\xff\xff\xff\xff\xff\xff");
         assert!(header(&b).is_err());
+    }
+
+    // ---- hand-built containers -----------------------------------------------------------------
+
+    fn bx(ty: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut v = (u32::try_from(payload.len() + 8).unwrap()).to_be_bytes().to_vec();
+        v.extend_from_slice(ty);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    /// ftyp + meta over `children` (the meta box's version and flags are added).
+    fn meta_file(children: &[Vec<u8>]) -> Vec<u8> {
+        let mut m = vec![0, 0, 0, 0];
+        for c in children {
+            m.extend_from_slice(c);
+        }
+        let mut f = bx(b"ftyp", b"avif\0\0\0\0avif");
+        f.extend(bx(b"meta", &m));
+        f
+    }
+
+    fn pitm(id: u16) -> Vec<u8> {
+        bx(b"pitm", &[&[0u8; 4][..], &id.to_be_bytes()].concat())
+    }
+
+    /// An `iloc` (version 0, 4-byte offsets and lengths) of (id, data reference index, extents).
+    fn iloc4(items: &[(u16, u16, &[(u32, u32)])]) -> Vec<u8> {
+        let mut p = vec![0, 0, 0, 0, 0x44, 0];
+        p.extend_from_slice(&u16::try_from(items.len()).unwrap().to_be_bytes());
+        for (id, dref, ex) in items {
+            p.extend_from_slice(&[&id.to_be_bytes()[..], &dref.to_be_bytes(), &u16::try_from(ex.len()).unwrap().to_be_bytes()].concat());
+            for (o, l) in *ex {
+                p.extend_from_slice(&o.to_be_bytes());
+                p.extend_from_slice(&l.to_be_bytes());
+            }
+        }
+        bx(b"iloc", &p)
+    }
+
+    /// An `iloc` whose offset, length and base fields are all zero bytes wide, so every extent
+    /// costs no input at all: (id, extent count) per item.
+    fn iloc0(items: &[(u16, u16)]) -> Vec<u8> {
+        let mut p = vec![0, 0, 0, 0, 0, 0];
+        p.extend_from_slice(&u16::try_from(items.len()).unwrap().to_be_bytes());
+        for (id, n) in items {
+            p.extend_from_slice(&[&id.to_be_bytes()[..], &[0, 0], &n.to_be_bytes()].concat());
+        }
+        bx(b"iloc", &p)
+    }
+
+    fn malformed(r: Result<impl std::fmt::Debug>, what: &str) {
+        match r {
+            Err(Error::Malformed(Format::Avif, m)) => assert!(m.contains(what), "{m:?} does not mention {what:?}"),
+            other => panic!("expected a malformed-file error mentioning {what:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extents_are_capped_over_all_items_at_the_limit() {
+        // zero-width extents: 65 535 + 1 = MAX_EXTENTS is read, one more is refused
+        let ok = meta_file(&[pitm(1), iloc0(&[(1, 65535), (2, 1)])]);
+        let c = parse(&ok).unwrap();
+        assert_eq!(c.extents, MAX_EXTENTS);
+        let over = meta_file(&[pitm(1), iloc0(&[(1, 65535), (2, 2)])]);
+        malformed(parse(&over).map(|_| ()), "extents");
+        // two items of the maximum count: far over, and refused before either list is read
+        let over = meta_file(&[pitm(1), iloc0(&[(1, 65535), (2, 65535)])]);
+        malformed(parse(&over).map(|_| ()), "extents");
+    }
+
+    #[test]
+    fn item_data_may_not_exceed_the_data_it_sits_in() {
+        let one = |ex: &[(u32, u32)]| meta_file(&[pitm(1), iloc4(&[(1, 0, ex)])]);
+        // the file's size depends only on how many extents the item has
+        let size = |k: usize| one(&vec![(0, 0); k]).len() as u32;
+        let len = |f: &[u8]| parse(f).unwrap().data(1).map(|d| d.len());
+        // extent length 0 reads to the end of the file: once is the file, twice is refused
+        let f = one(&[(0, 0)]);
+        assert_eq!(len(&f).unwrap(), f.len());
+        malformed(len(&one(&[(0, 0), (0, 0)])), "more bytes");
+        // zero-length extents from the last byte on take one byte each, still bounded by the file
+        assert_eq!(len(&one(&[(size(8) - 1, 0); 8])).unwrap(), 8);
+        // extents that cover the file exactly are fine, one byte more is not
+        let n = size(2);
+        assert_eq!(len(&one(&[(0, n - 40), (n - 40, 40)])).unwrap(), n as usize);
+        malformed(len(&one(&[(0, n), (0, 1)])), "more bytes");
+        // an extent that starts or ends past the file
+        let n = size(1);
+        malformed(len(&one(&[(n, 1)])), "past the end");
+        malformed(len(&one(&[(n - 1, 2)])), "past the end");
+    }
+
+    #[test]
+    fn data_in_another_file_or_protected_is_unsupported() {
+        let f = meta_file(&[pitm(1), iloc4(&[(1, 1, &[(0, 4)])])]);
+        assert!(matches!(parse(&f).unwrap().data(1), Err(Error::Unsupported(Format::Avif, _))));
+        let infe = |prot: u8| bx(b"infe", &[&[2u8, 0, 0, 0, 0, 1, 0, prot][..], b"av01", &[0]].concat());
+        let iinf = |prot| bx(b"iinf", &[&[0u8, 0, 0, 0, 0, 1][..], &infe(prot)].concat());
+        let f = meta_file(&[pitm(1), iloc4(&[(1, 0, &[(0, 4)])]), iinf(0)]);
+        assert_eq!(parse(&f).unwrap().data(1).unwrap().len(), 4);
+        let f = meta_file(&[pitm(1), iloc4(&[(1, 0, &[(0, 4)])]), iinf(1)]);
+        assert!(matches!(parse(&f).unwrap().data(1), Err(Error::Unsupported(Format::Avif, _))));
+    }
+
+    #[test]
+    fn box_counts_are_capped_at_the_limit() {
+        let empty = bx(b"free", b"");
+        let n = |k: usize| empty.repeat(k);
+        assert_eq!(boxes(&n(MAX_ITEMS)).unwrap().len(), MAX_ITEMS);
+        malformed(boxes(&n(MAX_ITEMS + 1)).map(|_| ()), "too many boxes");
+    }
+
+    #[test]
+    fn items_properties_and_associations_are_capped_at_the_limit() {
+        let infe = |id: u32| bx(b"infe", &[&[2u8, 0, 0, 0][..], &(id as u16).to_be_bytes(), &[0, 0], b"av01", &[0]].concat());
+        let iinf = |k: usize| bx(b"iinf", &[&[0u8; 6][..], &(0..k).flat_map(|i| infe(i as u32)).collect::<Vec<_>>()].concat());
+        let half = MAX_ITEMS / 2;
+        parse(&meta_file(&[pitm(1), iinf(half), iinf(half)])).unwrap();
+        malformed(parse(&meta_file(&[pitm(1), iinf(half), iinf(half + 1)])).map(|_| ()), "too many items");
+        // locations: version 2 counts items in 32 bits, zero-width fields
+        let iloc2 = |k: u32| {
+            let mut p = vec![2u8, 0, 0, 0, 0, 0];
+            p.extend_from_slice(&k.to_be_bytes());
+            for i in 0..k {
+                // id, method, data reference index, extent count
+                p.extend_from_slice(&[&i.to_be_bytes()[..], &[0, 0, 0, 0, 0, 0]].concat());
+            }
+            bx(b"iloc", &p)
+        };
+        parse(&meta_file(&[pitm(1), iloc2(MAX_ITEMS as u32)])).unwrap();
+        malformed(parse(&meta_file(&[pitm(1), iloc2(MAX_ITEMS as u32 + 1)])).map(|_| ()), "too many items");
+        // properties, over two `ipco` boxes
+        let ipco = |k: usize| bx(b"ipco", &bx(b"free", b"").repeat(k));
+        let iprp = |a: usize, b: usize| bx(b"iprp", &[ipco(a), ipco(b)].concat());
+        parse(&meta_file(&[pitm(1), iprp(half, half)])).unwrap();
+        malformed(parse(&meta_file(&[pitm(1), iprp(half, half + 1)])).map(|_| ()), "too many properties");
+        // `ipma` entries (3 bytes each: id, no associations) and association counts (255 per entry)
+        let ipma = |entries: &[u8]| {
+            let mut p = vec![0u8, 0, 0, 0];
+            p.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for (i, &k) in entries.iter().enumerate() {
+                p.extend_from_slice(&(i as u16).to_be_bytes());
+                p.push(k);
+                p.extend(std::iter::repeat_n(0u8, usize::from(k)));
+            }
+            bx(b"iprp", &bx(b"ipma", &p))
+        };
+        parse(&meta_file(&[pitm(1), ipma(&vec![0; MAX_ITEMS])])).unwrap();
+        malformed(parse(&meta_file(&[pitm(1), ipma(&vec![0; MAX_ITEMS + 1])])).map(|_| ()), "too many associations");
+        let mut ks = vec![255u8; MAX_ASSOCIATIONS / 255];
+        ks.push(u8::try_from(MAX_ASSOCIATIONS % 255).unwrap());
+        parse(&meta_file(&[pitm(1), ipma(&ks)])).unwrap();
+        *ks.last_mut().unwrap() += 1;
+        malformed(parse(&meta_file(&[pitm(1), ipma(&ks)])).map(|_| ()), "too many associations");
+    }
+
+    #[test]
+    fn box_sizes_at_and_around_the_header() {
+        let with = |size: u32, rest: &[u8]| [&size.to_be_bytes()[..], b"free", rest].concat();
+        // exactly the header: an empty payload is valid
+        assert_eq!(boxes(&with(8, b"")).unwrap()[0].1, b"");
+        // below the header
+        for s in 2..8 {
+            malformed(boxes(&with(s, b"abcd")).map(|_| ()), "bad size");
+        }
+        // exactly the rest of the data, and one more than it
+        assert_eq!(boxes(&with(12, b"abcd")).unwrap()[0].1, b"abcd");
+        malformed(boxes(&with(13, b"abcd")).map(|_| ()), "bad size");
+        // size 0 runs to the end
+        assert_eq!(boxes(&with(0, b"abcdefgh")).unwrap()[0].1, b"abcdefgh");
+        // size 1: a 64-bit size follows; 16 is an empty box, 15 is below its header
+        let big = |n: u64, rest: &[u8]| [&1u32.to_be_bytes()[..], b"free", &n.to_be_bytes(), rest].concat();
+        assert_eq!(boxes(&big(16, b"")).unwrap()[0].1, b"");
+        malformed(boxes(&big(15, b"")).map(|_| ()), "bad size");
+        malformed(boxes(&big(17, b"")).map(|_| ()), "bad size");
+        // a tail shorter than a header is padding
+        assert_eq!(boxes(&[with(8, b""), vec![0; 7]].concat()).unwrap().len(), 1);
     }
 
     #[test]
