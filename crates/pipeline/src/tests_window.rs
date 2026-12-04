@@ -387,6 +387,25 @@ fn a_remove_spot_without_a_source_is_filled_in_the_window_as_in_the_whole_render
     assert!(hmax > max, "a heal (max {hmax}) must be further from the fill than the window's render (max {max})");
 }
 
+// Given a Fill or Generate spot (carrying a stored source offset, as one switched from a Heal does) whose work box
+// reaches into the requested window from outside it, the window shows the whole render's fill: the box the fill is
+// solved in, and so what it picks, is the one the whole frame lays out
+#[test]
+fn a_fill_whose_box_reaches_the_window_edge_matches_the_whole_render() {
+    use lcc_develop::SpotMode;
+    // the spot is at x = 384 (radius 38.4): its hole spans x 340..428 and its box x 263..505; the window asked for
+    // starts inside the hole, so the box reaches in from the left only through the growth
+    let win = PixelWindow { x: 400, y: 220, w: 240, h: 200 };
+    for mode in [SpotMode::Fill, SpotMode::Generate] {
+        for offset in [None, Some((0.12, 0.05))] {
+            let s = with_spot(mode, (0.40, 0.5), offset);
+            let (f, w) = (full(&s), window(&s, win));
+            let (max, mean) = compare_inset(&f, &w, win, 0);
+            assert!(max <= 1 && mean <= 0.05, "{mode:?} with offset {offset:?}: max {max}, mean {mean:.4}");
+        }
+    }
+}
+
 // Given a 16-bit or HDR window, the effects that read beyond it grow the window as they do at 8 bits: a spot whose
 // source lies outside the window used to be cut at the edge, because only 8-bit windows were grown
 #[test]
