@@ -725,7 +725,7 @@ fn to_rgb<T: Sample>(p: &Pic, nclx: Nclx) -> Result<Vec<T>> {
     let luma_plane = p.planes.first().map_or(&[][..], Vec::as_slice);
     lcc_raster::par_rows(&mut out, p.w * 3, |y, row| {
         let Some(&(y0, y1, fy)) = ys.get(y) else { return };
-        for (x, px) in row.chunks_exact_mut(3).enumerate() {
+        for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let yv = f32::from(luma_plane.get(y * p.w + x).copied().unwrap_or(0));
             let rgb = if p.mono {
                 let v = (yv - y_off) * y_mul;
@@ -769,7 +769,7 @@ fn remap<T: Copy + Default + Send + Sync>(
 ) -> Result<Vec<T>> {
     let mut o = crate::convert::try_filled(crate::checked_samples(nw, nh, 3)?, T::default(), (nw, nh))?;
     lcc_raster::par_rows(&mut o, nw * 3, |y, row| {
-        for (x, px) in row.chunks_exact_mut(3).enumerate() {
+        for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let (sx, sy) = src(x, y);
             let at = (sy * w + sx) * 3;
             if let Some(s) = v.get(at..at + 3) {
@@ -1033,7 +1033,10 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     finish(F, raw, meta, source, opts)
 }
 
+// The helpers below are not `#[test]` functions and the cfg is not a bare `test`, so clippy's
+// allow-in-tests settings do not reach them.
 #[cfg(all(test, feature = "avif", not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::{EncodeImage, EncodeMeta, HdrTransfer, Samples, encode_avif, encode_avif_hdr};

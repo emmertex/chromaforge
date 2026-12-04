@@ -611,6 +611,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "avif", not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod gain_map_tests {
     use super::*;
     use crate::gainmap::test_support::fixture;
