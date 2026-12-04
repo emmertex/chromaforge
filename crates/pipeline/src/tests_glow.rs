@@ -135,23 +135,30 @@ fn recovery_brings_detail_back() {
 #[test]
 fn glow_scales_with_the_frame() {
     // the halo is measured against the long edge: a preview and an export lift the dark field
-    // by about the same amount (not by their pixel counts)
-    let lift = |w: usize| {
+    // beside the patch (a fortieth of the long edge from its edge) by the same amount
+    // (not by their pixel counts)
+    let lift_at = |w: usize| {
         let h = w * 2 / 3;
         let src = Rgb32f::from_fn(w, h, |x, y| {
             let (sx, sy) = (x as f32 * 240.0 / w as f32, y as f32 * 160.0 / h as f32);
             let inside = (90..150).contains(&(sx as usize)) && (60..100).contains(&(sy as usize));
             if inside { [0.9, 0.85, 0.7] } else { [0.02, 0.025, 0.03] }
         });
-        let (base, lit) = (out(&src, &DevelopSettings::default()), out(&src, &glow(|g| g.amount = 100.0)));
-        (base.get((w * 5 / 100).min(w - 1), h / 2)[1] as f32, lit.get((w * 5 / 100).min(w - 1), h / 2)[1] as f32)
+        let lit = out(
+            &src,
+            &glow(|g| {
+                g.amount = 100.0;
+                g.spread = 70.0;
+            }),
+        );
+        let x = w * 90 / 240 - w / 40;
+        lit.get(x, h / 2)[1] as i32 - out(&src, &DevelopSettings::default()).get(x, h / 2)[1] as i32
     };
-    let lift_at = |w: usize| {
-        let (base, lit) = lift(w);
-        lit - base
-    };
-    let (a, b) = (lift_at(480), lift_at(1440));
-    assert!((a - b).abs() <= (a.max(b) * 0.35 + 3.0), "the halo's lift is relative: {a} vs {b}");
+    let sizes = [(480, lift_at(480)), (960, lift_at(960)), (1440, lift_at(1440))];
+    assert!(sizes.iter().all(|&(_, lift)| lift > 20), "the halo lifts the dark field beside the patch: {sizes:?}");
+    // (a third of the size is the proxy on another lattice: 1 level measured, 2 allowed)
+    let (min, max) = sizes.iter().fold((i32::MAX, i32::MIN), |(lo, hi), &(_, l)| (lo.min(l), hi.max(l)));
+    assert!(max - min <= 2, "the halo's lift is relative to the frame: {sizes:?}");
 }
 
 #[test]
@@ -205,7 +212,7 @@ fn a_small_render_glows_on_every_side() {
     // the patch spans 90..150: 80 and 159 are its mirror images
     let (left, right) = (lift(80), lift(159));
     assert!(left > 0 && right > 0, "both sides take the halo: {left} vs {right}");
-    assert!((left - right).abs() <= 2 + left.max(right) / 4, "the halo is centred on its source: {left} vs {right}");
+    assert!((left - right).abs() <= 1, "the halo is centred on its source: {left} vs {right}");
 }
 
 #[test]
@@ -217,7 +224,7 @@ fn a_zoomed_window_shows_the_whole_renders_halo() {
     });
     let s = glow(|g| {
         g.amount = 100.0;
-        g.spread = 60.0;
+        g.spread = 70.0;
     });
     let info = SourceInfo::default();
     let whole = render(&src, &info, &s, &RenderRequest::fit(1200, 800)).image;
@@ -232,7 +239,7 @@ fn a_zoomed_window_shows_the_whole_renders_halo() {
         }
     }
     assert!(whole.get(win.x + 100, win.y + 60)[1] > 20, "the window lies in the halo");
-    assert!(worst <= 6, "the window matches the whole render within the proxy's tolerance: {worst}");
+    assert!(worst <= 2, "the window matches the whole render within the proxy's tolerance: {worst}");
 }
 
 #[test]
@@ -403,5 +410,47 @@ fn a_zoomed_window_shows_the_halos_that_reach_in_along_the_stretched_axis() {
         }
         assert!(lift > 8, "Ratio {ratio}: the window lies in the halo ({lift} levels over the dark field)");
         assert!(worst <= 2, "Ratio {ratio}: the window differs from the whole render by {worst} levels");
+    }
+}
+
+// Given a buffer the post-pass cannot work on, it leaves it exactly as it is: no width or height, a buffer shorter than
+// `w × h`, a `w × h` that overflows; and a pixel that is not a number stays as it is, with no light around it going
+// missing or turning into NaN
+#[test]
+fn the_post_pass_leaves_a_degenerate_buffer_and_non_finite_pixels_alone() {
+    let params = crate::glow::Params::of(&Glow { amount: 100.0, spread: 60.0, gain: 100.0, ..Glow::default() }).expect("glow is on");
+    let (w, h) = (96usize, 64usize);
+    let apply = |img: &mut Vec<[f32; 3]>, w: usize, h: usize| crate::glow::apply(img, w, h, &params, w as f64);
+    let mut empty: Vec<[f32; 3]> = vec![];
+    apply(&mut empty, 0, 5);
+    apply(&mut empty, 5, 0);
+    apply(&mut empty, usize::MAX, 2);
+    assert!(empty.is_empty());
+    for (len, (w, h)) in [(w * h - 1, (w, h)), (w * h, (w, h + 1)), (w * h, (usize::MAX / 2 + 1, 2)), (0, (w, h))] {
+        let mut img = point_source(w.min(96), h.min(64), 8);
+        img.resize(len, [0.3; 3]);
+        let before = img.clone();
+        apply(&mut img, w, h);
+        assert_eq!(img, before, "a buffer of {len} for {w}x{h}");
+    }
+    // a NaN and an infinity beside the source: left as they are, and the halo elsewhere is the clean image's
+    let clean = {
+        let mut img = point_source(w, h, 8);
+        apply(&mut img, w, h);
+        img
+    };
+    let mut img = point_source(w, h, 8);
+    let (nan, inf) = (10 * w + 20, 50 * w + 70);
+    img[nan] = [f32::NAN, 0.5, 0.5];
+    img[inf] = [0.5, f32::INFINITY, 0.5];
+    let before = img.clone();
+    apply(&mut img, w, h);
+    assert!(img[nan][0].is_nan() && img[nan][1..] == before[nan][1..], "a NaN pixel is left alone: {:?}", img[nan]);
+    assert!(img[inf][1].is_infinite() && img[inf][0] == 0.5 && img[inf][2] == 0.5, "an infinite pixel is left alone: {:?}", img[inf]);
+    for (i, (a, c)) in img.iter().zip(&clean).enumerate() {
+        if i != nan && i != inf {
+            assert!(a.iter().all(|v| v.is_finite()), "pixel {i} is {a:?}");
+            assert!((0..3).all(|k| (a[k] - c[k]).abs() < 0.02), "pixel {i}: {a:?} against the clean image's {c:?}");
+        }
     }
 }
