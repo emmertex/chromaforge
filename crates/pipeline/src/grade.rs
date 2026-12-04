@@ -677,6 +677,42 @@ mod tests {
         }
     }
 
+    /// Draft (playback) frames fit `DRAFT_MAX_WIDTH`: at the limit and below nothing changes (never
+    /// upscaled), above it the width is the limit and the height follows the aspect, rounded up; Full is
+    /// the frame's own size. Pinned at the limit and one pixel either side.
+    #[test]
+    fn a_draft_request_fits_the_playback_width() {
+        let size = |w: usize, h: usize, q: Quality| {
+            let r = grade_request(w, h, q);
+            (r.max_w, r.max_h, r.quality)
+        };
+        assert_eq!(DRAFT_MAX_WIDTH, 960, "the playback width the docs and the player assume");
+        assert_eq!(size(960, 540, Quality::Draft), (960, 540, Quality::Draft), "at the limit: unchanged");
+        assert_eq!(size(959, 539, Quality::Draft), (959, 539, Quality::Draft), "below: not upscaled");
+        assert_eq!(size(640, 360, Quality::Draft), (640, 360, Quality::Draft));
+        assert_eq!(size(961, 541, Quality::Draft), (960, 541, Quality::Draft), "one over: scaled (540.44 rounds up)");
+        assert_eq!(size(1920, 1080, Quality::Draft), (960, 540, Quality::Draft));
+        assert_eq!(size(3840, 2160, Quality::Draft), (960, 540, Quality::Draft));
+        assert_eq!(size(1000, 501, Quality::Draft), (960, 481, Quality::Draft), "the height rounds up (480.96)");
+        assert_eq!(size(4000, 1, Quality::Draft), (960, 1, Quality::Draft), "never a zero height");
+        assert_eq!(size(1920, 1080, Quality::Full), (1920, 1080, Quality::Full));
+        assert_eq!(size(0, 0, Quality::Draft), (1, 1, Quality::Draft), "an empty frame asks for one pixel");
+    }
+
+    /// The LUT grade renders a draft frame at the draft size and a full one at its own.
+    #[test]
+    fn the_lut_grade_applies_the_draft_size() {
+        let lut = GradeLut::bake(&DevelopSettings::default()).unwrap();
+        let big = Rgb32f::filled(1920, 1080, [0.2, 0.3, 0.4]);
+        let d = lut.apply(&big, Quality::Draft);
+        assert_eq!((d.width, d.height), (960, 540));
+        let f = lut.apply(&big, Quality::Full);
+        assert_eq!((f.width, f.height), (1920, 1080));
+        let small = Rgb32f::filled(320, 180, [0.2, 0.3, 0.4]);
+        let s = lut.apply(&small, Quality::Draft);
+        assert_eq!((s.width, s.height), (320, 180), "no upscaling");
+    }
+
     /// A horizontal ramp frame: brightness rises left to right.
     fn ramp(w: usize, h: usize) -> Rgb32f {
         let mut f = Rgb32f::new(w, h);
