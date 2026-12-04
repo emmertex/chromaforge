@@ -492,8 +492,9 @@ pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_cro
     frame.add_vignetting_calibration(vignetting_calibration::field_for(info, s, frame.orient));
     if s.optics.remove_ca && s.section_enabled("optics") {
         frame.add_lateral_ca(optics::estimate_lateral_ca(src));
-        if apply_crop {
-            // The estimated CA moves the colour planes too: keep the crop inside every one of them.
+        if geometry::Frame::keeps_crop_inside_photo(s, apply_crop) {
+            // The estimated CA moves the colour planes too: keep the crop inside every one of them (an extended
+            // crop is left past the photo, as `with_lens` leaves it).
             frame.constrain_to_image(s.geometry.constrain_crop);
         }
     }

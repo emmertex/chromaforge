@@ -73,7 +73,7 @@ impl Frame {
         // a crop extended past the photo (issue #861) shows blank canvas there: sampled through a warp
         // (an identity one when nothing else warps), whose pixels past the source are blank, never the
         // photo's edge pixels drawn out
-        let extend = apply_crop && s.crop.extend;
+        let extend = Frame::extends_past_photo(s, apply_crop);
         // bounded: a crop from a sidecar or an agent can reach far past the photo (issue #2555)
         let crop = match (apply_crop, extend) {
             (false, _) => CropGeometry::default(),
@@ -105,10 +105,23 @@ impl Frame {
             masks_on_photo: false,
         };
         // (an extended crop keeps the canvas the lens correction shows past the photo, for the fill)
-        if apply_crop && !extend {
+        if Frame::keeps_crop_inside_photo(s, apply_crop) {
             f.constrain_to_image(s.geometry.constrain_crop);
         }
         f
+    }
+
+    /// Whether the frame for `s` draws a crop extended past the photo (Extend Past the Edge, issue #861).
+    pub(crate) fn extends_past_photo(s: &DevelopSettings, apply_crop: bool) -> bool {
+        apply_crop && s.crop.extend
+    }
+
+    /// Whether the frame for `s` pulls its crop inside the warped photo ([`Frame::constrain_to_image`]): a crop
+    /// that is cut to size does, an extended one never (it shows the canvas past the photo on purpose). One
+    /// answer for every place that constrains: the frame's own, and the one after the estimated lateral CA
+    /// ([`crate::frame_for`]) that used to skip this test and shrank an extended crop back inside.
+    pub(crate) fn keeps_crop_inside_photo(s: &DevelopSettings, apply_crop: bool) -> bool {
+        apply_crop && !Frame::extends_past_photo(s, apply_crop)
     }
 
     /// `crop` as the crop tool draws it on this frame's photo: shrunk about its centre as the

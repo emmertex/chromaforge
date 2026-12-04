@@ -716,3 +716,50 @@ fn the_size_queries_see_the_embedded_lens_the_render_uses() {
     }
     assert!(shrunk_cases >= 1, "one sign of the correction pulls the crop in");
 }
+
+/// A grid of discs with lateral CA: the red plane magnified by `ar`, the blue by `ab` (about the centre).
+/// `cell` is the grid's pitch as a fraction of the width.
+pub(crate) fn ca_grid(w: usize, h: usize, ar: f64, ab: f64) -> Rgb32f {
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    // smooth-edged discs on a grid (edges in every direction); the edge is about a pixel and a quarter wide
+    // at every size, so a bigger picture is the same scene drawn finer, not the same scene sharper
+    let cell = w as f64 / 10.0;
+    let soft = 1.2 * w as f64 / 600.0;
+    let val = move |x: f64, y: f64| -> f32 {
+        let (fx, fy) = ((x / cell).fract() - 0.5, (y / cell).fract() - 0.5);
+        let d = fx.hypot(fy) * cell - cell * 0.28;
+        (0.05 + 0.85 * (d / soft).clamp(-0.5, 0.5) + 0.425) as f32
+    };
+    Rgb32f::from_fn(w, h, |x, y| {
+        let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+        let at = |a: f64| val(cx + (x - cx) / (1.0 + a), cy + (y - cy) / (1.0 + a));
+        [at(ar), at(0.0), at(ab)]
+    })
+}
+
+/// Issue #861 with Remove CA: Extend Past the Edge keeps its crop past the photo when the lateral CA is estimated
+/// from the pixels, as it does when the CA is set by hand. (`frame_for` pulled the crop back inside every colour
+/// plane after the estimate, undoing the extension and its fill.)
+#[test]
+fn an_extended_crop_keeps_its_extent_when_remove_ca_estimates_a_shift() {
+    let src = ca_grid(600, 400, 0.004, -0.003);
+    let mut s = DevelopSettings::default();
+    s.optics.remove_ca = true;
+    s.crop.extend = true;
+    s.crop.geometry.rect = lcc_geom::Rect::new(-0.25, 0.0, 1.0, 1.0);
+    let info = SourceInfo::default();
+    let frame = crate::frame_for(&src, &info, &s, true);
+    let est = frame.warp.as_ref().expect("a warp").ca;
+    assert!(est[0] > 0.002 && est[2] < -0.001, "the test needs a CA estimate for the crop to react to: {est:?}");
+    let by_hand = crate::geometry::Frame::with_lens(600, 400, &s, true, None);
+    assert_eq!(frame.crop, by_hand.crop, "the extension survives the estimated CA");
+    assert!(frame.crop.rect.x0 < -0.2);
+    // and the render still shows blank canvas past the photo where the crop reaches beyond it
+    let out = render(&src, &info, &s, &RenderRequest::fit(750, 400));
+    assert!(out.coverage.is_some(), "the extension past the photo is still reported as not the photo");
+    // without Extend the same estimate does pull the crop inside the photo's colour planes
+    s.crop.extend = false;
+    s.crop.geometry.rect = lcc_geom::Rect::UNIT;
+    let shrunk = crate::frame_for(&src, &info, &s, true);
+    assert!(shrunk.crop.rect.width() < 1.0 - 1e-4, "a cut crop is constrained: {:?}", shrunk.crop.rect);
+}
