@@ -903,3 +903,159 @@ fn messages_are_drawn_as_their_settings_say() {
     assert!(!base.from_top(false) && base.from_top(true), "a slideshow puts them at the top");
     assert!(toast::MessageSettings { position: lcc_surface::settings::OsdPosition::Top, ..base }.from_top(false));
 }
+
+// ---------------------------------------------------------------------------------- the pill and messages together
+
+/// Show the pill (a slider change) and a plain message, `first` raised first, each with `pill_at` / `message_at` as its
+/// position and a long time, so neither fades while the test looks. Returns (pill, message) rects.
+fn pill_and_message(h: &mut Headless, pill_at: &str, message_at: &str, message_first: bool) -> (egui::Rect, egui::Rect) {
+    run(h, "osd.settings", json!({"mode": "always", "displayMs": 10_000, "position": pill_at}));
+    run(h, "messages.settings", json!({"displayMs": 10_000, "position": message_at}));
+    let message = |h: &mut Headless| {
+        assert_eq!(h.request("ui.toast", json!({"text": "Saved", "seconds": 30}), T)["ok"], true);
+        h.step();
+    };
+    let pill = |h: &mut Headless, value: f64| {
+        run(h, "develop.set", json!({"control": "light.exposure", "value": value}));
+        h.step();
+    };
+    if message_first {
+        message(h);
+        pill(h, 0.33);
+    } else {
+        pill(h, 0.33);
+        message(h);
+    }
+    h.step();
+    (widget(h, "osd:surface").expect("the pill is on screen"), widget(h, "toast:message").expect("the message is on screen"))
+}
+
+/// A pill and a message never overlap at any pair of positions the settings allow, whichever came first. Where both hang
+/// from the same position the later one takes the place nearest the edge and the earlier one moves inward.
+#[test]
+fn a_pill_and_a_message_never_overlap_at_any_pair_of_positions() {
+    let positions = ["down", "downLow", "up", "upHigh"];
+    for pill_at in positions {
+        for message_at in positions {
+            for message_first in [true, false] {
+                let mut h = demo();
+                open(&mut h, 1);
+                let (pill, message) = pill_and_message(&mut h, pill_at, message_at, message_first);
+                let case = format!("pill {pill_at}, message {message_at}, message first {message_first}");
+                assert!(!pill.intersects(message), "{case}: pill {pill:?} over message {message:?}");
+                if pill_at == message_at {
+                    let (later, earlier) = if message_first { (pill, message) } else { (message, pill) };
+                    let nearer = if pill_at.starts_with("up") { later.top() < earlier.top() } else { later.bottom() > earlier.bottom() };
+                    assert!(nearer, "{case}: the later one is nearer the edge: later {later:?}, earlier {earlier:?}");
+                }
+            }
+        }
+    }
+}
+
+/// At two different edges the two don't interact: the pill at the top and the message at the bottom stay where
+/// their own settings put them.
+#[test]
+fn a_pill_and_a_message_at_different_edges_keep_their_own_places() {
+    let mut h = demo();
+    open(&mut h, 1);
+    let (pill, message) = pill_and_message(&mut h, "up", "down", false);
+    let mid = h.app.canvas_rect.expect("the photo view").center().y;
+    assert!(pill.center().y < mid && message.center().y > mid, "pill {pill:?}, message {message:?}");
+    let alone = {
+        let mut h = demo();
+        open(&mut h, 1);
+        run(&mut h, "osd.settings", json!({"mode": "always", "displayMs": 10_000, "position": "up"}));
+        run(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.33}));
+        h.step();
+        h.step();
+        widget(&h, "osd:surface").expect("the pill alone")
+    };
+    assert_eq!(pill.top(), alone.top(), "a message at the other edge does not move the pill");
+}
+
+/// A pill that updates while a slider is dragged keeps the place it got when it appeared: a message that arrives moves
+/// it along the stack once, and further updates neither move it back to the edge nor make it jump.
+#[test]
+fn a_pill_that_updates_keeps_its_place_in_the_stack() {
+    let mut h = demo();
+    open(&mut h, 1);
+    run(&mut h, "osd.settings", json!({"mode": "always", "displayMs": 10_000, "position": "downLow"}));
+    run(&mut h, "messages.settings", json!({"displayMs": 10_000, "position": "downLow"}));
+    run(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.33}));
+    h.step();
+    h.step();
+    let before = widget(&h, "osd:surface").expect("the pill alone");
+    assert_eq!(h.request("ui.toast", json!({"text": "Saved", "seconds": 30}), T)["ok"], true);
+    h.step();
+    let mut seen = Vec::new();
+    for step in 0..4 {
+        run(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.4 + f64::from(step) * 0.1}));
+        h.step();
+        seen.push(widget(&h, "osd:surface").expect("the pill"));
+    }
+    let message = widget(&h, "toast:message").expect("the message");
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "the pill does not move while it updates: {seen:?}");
+    assert!(seen[0].bottom() < message.top(), "and it stays behind the message that came later: pill {:?}, message {message:?}", seen[0]);
+    assert!(seen[0].bottom() < before.bottom(), "the message pushed it inward: before {before:?}, after {:?}", seen[0]);
+}
+
+/// A pill that has moved inward for a message stays there when the message leaves, instead of jumping back to the edge.
+#[test]
+fn a_pill_does_not_jump_when_the_message_in_front_of_it_leaves() {
+    let mut h = demo();
+    open(&mut h, 1);
+    let (pill, _) = pill_and_message(&mut h, "downLow", "downLow", false);
+    h.app.ui.toasts.clear();
+    h.step();
+    h.step();
+    assert!(widget(&h, "toast:message").is_none(), "the message is gone");
+    assert_eq!(widget(&h, "osd:surface"), Some(pill), "the pill stays where it was");
+}
+
+/// `ui.inspect` lists the stack in the order things arrived, each with its kind, text and seconds left, and one box's
+/// time is its own: raising the pill again doesn't restart a message's, and the message doesn't change the pill's.
+#[test]
+fn inspect_lists_the_pill_and_the_messages_in_the_order_they_arrived() {
+    let mut h = demo();
+    open(&mut h, 1);
+    pill_and_message(&mut h, "down", "down", true);
+    let stack = |h: &mut Headless| h.request("ui.inspect", json!({}), T)["result"]["stack"].as_array().cloned().unwrap_or_default();
+    let before = stack(&mut h);
+    let kinds: Vec<&str> = before.iter().filter_map(|e| e["kind"].as_str()).collect();
+    assert_eq!(kinds, ["message", "pill"], "{before:?}");
+    assert_eq!(before[0]["text"], "Saved", "{before:?}");
+    assert_eq!(before[1]["text"], "Exposure", "{before:?}");
+    let left = |s: &[Value], i: usize| s[i]["secsLeft"].as_f64().unwrap_or(-1.0);
+    assert!(left(&before, 0) > 20.0 && left(&before, 0) <= 30.0, "the message was given 30 s: {before:?}");
+    assert!(left(&before, 1) > 8.0 && left(&before, 1) <= 10.0, "the pill shows for the 10 s its setting gives: {before:?}");
+    for _ in 0..30 {
+        h.step();
+    }
+    // the pill is raised again: its time starts over, the message's keeps running down
+    run(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.6}));
+    h.step();
+    let after = stack(&mut h);
+    assert!(left(&after, 0) < left(&before, 0), "the message's time kept running: {before:?} then {after:?}");
+    assert!(left(&after, 1) > left(&before, 1), "the pill's time started over: {before:?} then {after:?}");
+}
+
+/// Moving the pill's position while it shows puts it at the new position's own place: where it was pushed to under the
+/// old setting doesn't follow it.
+#[test]
+fn changing_the_pills_position_puts_it_at_the_new_positions_own_place() {
+    let mut h = demo();
+    open(&mut h, 1);
+    let (pushed, _) = pill_and_message(&mut h, "down", "down", false);
+    h.app.ui.toasts.clear();
+    h.step();
+    h.step();
+    assert!(widget(&h, "toast:message").is_none(), "the message is gone");
+    assert_eq!(widget(&h, "osd:surface"), Some(pushed), "and the pill stays where the message put it");
+    run(&mut h, "osd.settings", json!({"position": "downLow"}));
+    h.step();
+    h.step();
+    let moved = widget(&h, "osd:surface").expect("the pill");
+    let canvas = h.app.canvas_rect.expect("the photo view");
+    assert_eq!(canvas.bottom() - moved.bottom(), 20.0, "at Down Low's own offset, not where Down had pushed it: {pushed:?} then {moved:?}");
+}
