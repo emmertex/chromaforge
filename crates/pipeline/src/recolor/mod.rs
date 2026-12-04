@@ -36,7 +36,7 @@ pub(crate) mod measure;
 use lcc_color::perceptual::{lab_to_lch, oklab_from_2020};
 use lcc_color::transfer::srgb_to_linear;
 use lcc_color::{REC2020, SRGB};
-use lcc_develop::LocalAdjustments;
+use lcc_develop::{LocalAdjustments, clamp_finite};
 
 /// Below this main chroma an area counts as grey: all of it changes, and its chroma comes from its
 /// shading.
@@ -120,7 +120,7 @@ pub fn source_rgb(j: &LocalAdjustments) -> Option<[f64; 3]> {
 
 /// OkLab of an sRGB-encoded colour (channels clamped to 0..1, NaN as 0).
 pub fn srgb_to_oklab(rgb: [f64; 3]) -> [f32; 3] {
-    let lin = rgb.map(|v| srgb_to_linear(if v.is_finite() { v.clamp(0.0, 1.0) as f32 } else { 0.0 }));
+    let lin = rgb.map(|v| srgb_to_linear(clamp_finite(v, 0.0, 1.0, 0.0) as f32));
     oklab_from_2020(SRGB.to_space(&REC2020).apply_f32(lin))
 }
 
@@ -141,7 +141,7 @@ pub fn parse_hex(s: &str) -> Option<[f64; 3]> {
 
 /// sRGB-encoded 0..1 channels as `"#rrggbb"` (out-of-range and NaN channels clamped).
 pub fn to_hex(rgb: [f64; 3]) -> String {
-    let [r, g, b] = rgb.map(|v| (if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 } * 255.0).round() as u8);
+    let [r, g, b] = rgb.map(|v| (clamp_finite(v, 0.0, 1.0, 0.0) * 255.0).round() as u8);
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 

@@ -38,6 +38,10 @@ pub(crate) struct Server {
     /// as a duplicate, with the asset's id. (Off by default: the publish tests upload files the
     /// server "has" and count on every upload being accepted.)
     pub(crate) check_checksums: bool,
+    /// Milliseconds each `PUT /assets/{id}` takes (a slow server).
+    slow_update_ms: u64,
+    /// `PUT /assets/{id}` requests received so far (counted as they arrive, before the wait).
+    updates_started: u32,
 }
 
 impl Server {
@@ -60,6 +64,11 @@ pub(crate) fn serve_state(state: Shared, down: Arc<AtomicBool>, hits: Arc<Atomic
             let Ok(mut s) = s else { return };
             let Some((m, t, key, body)) = read_req(&mut s) else { continue };
             hits.fetch_add(1, Ordering::SeqCst);
+            let slow = state.lock().unwrap().slow_update_ms;
+            if m == "PUT" && t.starts_with("/api/assets/") {
+                state.lock().unwrap().updates_started += 1;
+                std::thread::sleep(std::time::Duration::from_millis(slow));
+            }
             let out = handle(&state, &down, &m, &t, key.as_deref(), &body);
             let _ = s.write_all(&out);
         }
@@ -910,6 +919,44 @@ fn a_run_cut_short_sends_the_rest_next_time_and_pulls_nothing_back() {
     assert_eq!(remote(&state, &first_asset)["exifInfo"]["rating"], 5);
     assert_eq!(remote(&state, &last_asset)["exifInfo"]["rating"], 3);
     assert_eq!((s.catalog.photo(first).unwrap().rating, s.catalog.photo(last).unwrap().rating), (5, 3), "nothing was pulled back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stopping a sync (its row's ✕, Quit) ends it between photos: what it didn't send isn't counted as synced, so the
+/// next run sends it.
+#[test]
+fn a_stopped_sync_sends_the_rest_next_time() {
+    let Setup { mut s, state, one, two, dir, .. } = setup("sync-stop");
+    assert_eq!(s.execute("immich.sync", &json!({})).unwrap()["ok"], true);
+    s.execute("photo.rate", &json!({"ids": [one.0], "rating": 2})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [two.0], "rating": 3})).unwrap();
+    // each update takes a while, so the stop lands while the first is out: in the push, between pairs
+    state.lock().unwrap().slow_update_ms = 400;
+    assert_eq!(s.execute("immich.sync", &json!({"background": true})).unwrap()["started"], true);
+    let row = s.activity.list().into_iter().find(|t| t.kind == "immich").expect("the sync has a row");
+    assert!(row.cancellable, "its row has a ✕");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.lock().unwrap().updates_started == 0 {
+        assert!(std::time::Instant::now() < until, "the sync reached its first update");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    s.activity.cancel(row.id).unwrap();
+    let t0 = std::time::Instant::now();
+    pump_until(&mut s, |s, _| s.remote.sync.values().all(|a| !a.running));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "it stopped within a few seconds: {:?}", t0.elapsed());
+    let st = s.execute("immich.syncStatus", &json!({})).unwrap();
+    assert_eq!(st["last"]["stopped"], true, "{st}");
+    let sent = [("aaaa-1", 2), ("bbbb-2", 3)].iter().filter(|(a, r)| remote(&state, a)["exifInfo"]["rating"] == *r).count();
+    assert_eq!(sent, 1, "the update that was out finished, the next wasn't sent: {st}");
+    assert_eq!(state.lock().unwrap().updates_started, 1, "{st}");
+    // the next run sends what the stopped one didn't reach
+    state.lock().unwrap().slow_update_ms = 0;
+    assert_eq!(s.execute("immich.sync", &json!({})).unwrap()["ok"], true);
+    assert_eq!(
+        (remote(&state, "aaaa-1")["exifInfo"]["rating"].clone(), remote(&state, "bbbb-2")["exifInfo"]["rating"].clone()),
+        (json!(2), json!(3))
+    );
+    assert_eq!((s.catalog.photo(one).unwrap().rating, s.catalog.photo(two).unwrap().rating), (2, 3), "nothing was pulled back");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

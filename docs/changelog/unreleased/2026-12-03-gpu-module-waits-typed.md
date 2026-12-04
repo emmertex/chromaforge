@@ -1,0 +1,4 @@
+## Fixes
+
+- **A slow AI Denoise, face or CLIP job on a healthy graphics card no longer switches the card off:** those modules waited on their own device and treated every failed wait, a timeout included, as a broken card. A wait that times out or fails with an ordinary error no longer retires the card: it fails that one job (the processor redoes it). A wait that panics, as the graphics library's do once a device is lost, is still read as a lost device whatever its message says, so the card is retired then.
+- **A denoise tile, video frame, CLIP batch or face-model layer too large for the card's workgroup limit fails that job, not the card:** the dispatch was handed to the device, which rejects it as a validation error and was then taken for failed. Every such dispatch (denoise, video grading, CLIP, face models) now goes through one check, and the counts that are checked are the counts that are dispatched.

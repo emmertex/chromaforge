@@ -100,8 +100,15 @@ fn claim(key: u64, src_long: usize) -> Option<Claim> {
         if rayon::current_thread_index().is_some() {
             return Some(Claim { run: None, give_way: Arc::new(AtomicBool::new(false)) });
         }
+        // the wait looks at this render's own cancel now and then: a render a newer edit replaced would otherwise sit here
+        // for the whole of another render's native run, holding its thread
+        let cancel = crate::cancel_flag();
         while serves(&g) {
-            g = RAN.wait(g).unwrap_or_else(PoisonError::into_inner);
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                crate::note_cut();
+                return None;
+            }
+            g = RAN.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
         }
         return None;
     }
@@ -237,7 +244,13 @@ fn native(
         }
         // another render running this very stack from a source as large: its result, once it
         // lands (and when that run failed or gave way, this one takes over)
-        let Some(running) = claim(key, src_long) else { continue };
+        let Some(running) = claim(key, src_long) else {
+            // (a cancelled wait: this render is not wanted, its filters stop at the cancel as the rest of them do)
+            if crate::was_cut() {
+                return None;
+            }
+            continue;
+        };
         // (it may have landed between the look and the claim)
         if let Some((img, w)) = native_hit(key, src_long) {
             warnings.extend(w);
@@ -351,4 +364,31 @@ pub fn aux_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Optio
     }
     c.push((key, img.clone()));
     Some(img)
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A render waiting for another render's native run stops waiting when its own cancel is set (it waited for the whole
+    /// run before, holding its thread), and says it was cut short so nothing of it is kept.
+    #[test]
+    fn a_render_waiting_for_a_native_run_stops_when_it_is_cancelled() {
+        let key = 0x5ca1_ab1e_u64;
+        let held = claim(key, 1000).expect("the first claim runs");
+        let flag = Arc::new(AtomicBool::new(false));
+        let theirs = flag.clone();
+        let waiter = std::thread::spawn(move || crate::with_cancel(Some(theirs), || claim(key, 1000).is_none()));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!waiter.is_finished(), "it waits for the run while it is wanted");
+        flag.store(true, Ordering::Relaxed);
+        let t = Instant::now();
+        let (waited_and_got_none, cut) = waiter.join().unwrap();
+        assert!(waited_and_got_none && cut, "cancelled: no run to share, and marked cut short");
+        assert!(t.elapsed() < Duration::from_secs(2), "stopped within a moment: {:?}", t.elapsed());
+        // the run it was waiting for is untouched and ends normally
+        drop(held);
+        assert!(claim(key, 1000).is_some(), "the key is free again once the run ends");
+    }
 }

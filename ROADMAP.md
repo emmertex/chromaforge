@@ -1,6 +1,6 @@
 # Roadmap
 
-*Last updated 2026-11-30 (version 0.8.2). Revision history: [Log](#log).*
+*Last updated 2026-12-02 (version 0.8.2). Revision history: [Log](#log).*
 
 Milestones toward full Adobe Lightroom Classic parity, with the Classic shell and output modules (Map, Book, Slideshow,
 Print, Web, publish) and Immich integration as Chromaforge's own focus on top of the upstream engine. Estimates are for
@@ -236,6 +236,26 @@ history/snapshots remain source data, and smart collections import current membe
 database is read-only; the app owns subsequent edits. See `docs/lightroom-catalog-import.md`.
 
 ## Log
+- 2026-12-02: plug-ins work in the background: a command starts watching a folder (new files that have
+  settled are handed to the plug-in) or a timer; both resume when the app starts and are listed with Stop in the
+  Plug-in Manager (`watch`, `timers`; #1776, gap 19 narrows; LRC-SHELL-PLUGINS stays 🟡, the numbers are
+  unchanged).
+- 2026-12-02: plug-in publish services are told when a publish run begins and ends: they set up and tidy up
+  once, pass a context to the run's calls, and may answer the collection's address; a service that can't start
+  fails the run before anything is sent (`publishBatch`; #1775, gap 19 narrows; LRC-SHELL-PLUGINS and
+  LRC-LIB-PUBLISH stay 🟡, the numbers are unchanged).
+- 2026-12-02: plug-ins transfer files over HTTP (streamed uploads and forms, downloads saved whole, binary answers,
+  headers, timeouts) and reach servers whose certificates the user trusts, use SFTP with host keys the user trusts, and
+  print ready-made PDFs and JPEGs on network printers (`httpFiles`, `sftp`, `print`; #1774, gap 19 narrows;
+  LRC-SHELL-PLUGINS stays 🟡, the numbers are unchanged).
+- 2026-12-02: plug-in import hooks handle real files (every plug-in asked in turn, a scratch folder, temporary
+  replacements, where each photo came from; Auto Import and the camera roll too), and plug-ins queue background work,
+  run programs to their end from hooks and jobs, convert raws to DNG and import files (`importFiles`, `jobSpawn`,
+  `programRun`, `convert`, `libraryImport`; #1773, gap 19 narrows; LRC-SHELL-PLUGINS stays 🟡, the numbers are
+  unchanged).
+- 2026-12-01: plug-ins work with files of any size (`fsFiles`, a verified host-side copy) and take folders, hosts and
+  secrets the user chooses in their settings (`folderSettings`, `secrets`; #1772, gap 19 narrows; LRC-SHELL-PLUGINS stays
+  🟡, the numbers are unchanged).
 - 2026-11-30: FITS, the format of astrophotography cameras and software, decodes (#1604; beyond the Lightroom target: no
   row moves, the numbers are unchanged).
 - 2026-11-25: adaptive presets (plan 7.8; LR-PRE-ADAPTIVE, LR-MASK-ADAPTIVE): 90.6% of 630 rows, P2 81.2%.

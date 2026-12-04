@@ -57,6 +57,11 @@ pub struct ProgramDecl {
     /// Linux and other systems: a command name found on `PATH`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_exe: Option<String>,
+    /// The program may also be run from hooks and background jobs (`program.run`; `program.start`
+    /// from a hook), with nobody there to choose it each time: a standing grant the Plug-in
+    /// Manager spells out. Needs `"programRun"` in `requires`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hooks: bool,
 }
 
 fn valid_bundle_id(id: &str) -> bool {
@@ -84,10 +89,12 @@ impl ProgramDecl {
     /// Does this entry name only what `granted` names? Its bundle ids are among `granted`'s, and
     /// each executable is `granted`'s or none. The name and the order don't count, so an update
     /// that renames, reorders or narrows a granted entry keeps the grant; one that widens it
-    /// (another bundle id, another executable) doesn't: the user granted particular programs.
+    /// (another bundle id, another executable, `hooks` where the grant had none) doesn't: the
+    /// user granted particular programs, run in particular ways.
     pub fn within(&self, granted: &ProgramDecl) -> bool {
         let exe = |mine: &Option<String>, theirs: &Option<String>| mine.is_none() || mine == theirs;
         self.id == granted.id
+            && (!self.hooks || granted.hooks)
             && self.mac_bundle_ids.iter().all(|b| granted.mac_bundle_ids.contains(b))
             && exe(&self.windows_exe, &granted.windows_exe)
             && exe(&self.linux_exe, &granted.linux_exe)
@@ -172,6 +179,15 @@ impl StartRequest {
     pub fn run(&self) -> &str {
         self.reservation.run()
     }
+}
+
+/// A run `program.run` waited for ([`crate::HostApi::run_program`]): the program exited.
+#[derive(Debug)]
+pub struct Ran {
+    /// Its exit code, when the app knows it ([`Exit::code`]).
+    pub code: Option<i32>,
+    /// The run's folder, lent to the rest of the call for reading and deleted when it ends.
+    pub dir: RunDir,
 }
 
 /// How a program exited.
@@ -335,7 +351,9 @@ pub fn runs_root() -> PathBuf {
 /// Makes `root` (when missing) and checks only this user can use it: a real folder, not a link,
 /// that the user can make private (only its owner can change its mode). Another user's folder
 /// at that path, or a link, is refused, so no one else can reach into a run. Returns the folder's
-/// canonical path, checked again, so swapping `root` for a link afterwards changes nothing.
+/// canonical path, checked again, so swapping `root` for a link afterwards changes nothing; on
+/// Windows in its plain form ([`crate::paths::plain`]: the same folder, without the verbatim
+/// prefix), as it is lent to plug-ins, which join names to it with `/`.
 fn private_root(root: &Path) -> std::result::Result<PathBuf, String> {
     let refuse = |why: &str| format!("the run folder parent {} {why}", root.display());
     if let Some(parent) = root.parent() {
@@ -362,7 +380,7 @@ fn private_root(root: &Path) -> std::result::Result<PathBuf, String> {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| refuse(&format!("belongs to someone else ({e})")))?;
         }
     }
-    Ok(real)
+    Ok(crate::paths::plain(&real))
 }
 
 /// A run's private folder: the program's temp folder, the plug-in's handoff files. Deleted when
@@ -562,6 +580,7 @@ mod tests {
             mac_bundle_ids: vec!["com.example.tool3".into(), "com.example.tool2".into()],
             windows_exe: Some("Tool.exe".into()),
             linux_exe: None,
+            hooks: false,
         }
     }
 

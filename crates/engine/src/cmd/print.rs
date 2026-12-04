@@ -254,7 +254,11 @@ fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     let title = std::path::Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("Print").to_string();
     let work = crate::print::compose::prepare(s, &settings, &ids).map_err(|e| bad(ID, e))?;
     let total = work.len() as u64;
-    let row = s.activity.start("export", "Printing to PDF", crate::activity::Cancel::No);
+    let row = s.activity.start(
+        "export",
+        "Printing to PDF",
+        crate::activity::Cancel::Drop("runs inside the command, so Quit can't be asked meanwhile; the PDF is written only at the end"),
+    );
     row.progress(0, total);
     let pages = work
         .run(&mut |done, name| {

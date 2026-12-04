@@ -104,8 +104,9 @@ never a panic. Never ship a panic path; fix crashes before building on them. Thi
 - **Everything is a command** (`crates/engine`): id, label, menu path, shortcut, params, `enabled()`, `run()`. UI,
   CLI, control channel, MCP all dispatch by id. Every slider is a `develop` control spec.
 - **Activity stack** ([`docs/background-tasks.md`](docs/background-tasks.md)): off-UI-thread work longer than a moment
-  holds a `TaskGuard` from `session.activity.start(kind, label, cancel)`; adopts the job's `Cancel::Flag` or
-  `Cancel::No`. No own progress UI; tests assert the row.
+  holds a `TaskGuard` from `session.activity.start(kind, label, cancel)`; adopts the job's `Cancel::Flag`. Rarely
+  uncancellable: `Cancel::MustFinish(why)` / `Cancel::Drop(why)` only when stopping between steps would do harm (when:
+  that doc → Cancel). No own progress UI; tests assert the row.
 - **Resolution independence:** normalized image coordinates, relative radii; previews == exports.
 - **Time via `chrono`.** Never hand-roll calendar math. One exception: past chrono's range, shift by whole 400-year
   Gregorian cycles (146,097 days), let chrono compute, add cycles back.

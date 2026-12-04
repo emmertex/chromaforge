@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::clamp_finite;
+
 /// Number of luminance bands.
 pub const BANDS: usize = 9;
 /// The darkest band's centre, in EV relative to middle grey; the others follow one EV apart up to 0.
@@ -67,7 +69,7 @@ impl ToneEq {
     /// The band exposures, darkest first (each in −2..+2; anything else, NaN included, is brought into range).
     pub fn bands(&self) -> [f64; BANDS] {
         [self.ev8, self.ev7, self.ev6, self.ev5, self.ev4, self.ev3, self.ev2, self.ev1, self.ev0]
-            .map(|v| if v.is_finite() { v.clamp(-MAX_BAND_EV, MAX_BAND_EV) } else { 0.0 })
+            .map(|v| clamp_finite(v, -MAX_BAND_EV, MAX_BAND_EV, 0.0))
     }
 
     /// Whether it changes the picture: some band is not at 0.
@@ -78,7 +80,7 @@ impl ToneEq {
     /// Brought into range: every value finite and within its control's range, `-0` as `0`.
     pub fn sanitized(&self) -> ToneEq {
         let d = ToneEq::default();
-        let f = |v: f64, lo: f64, hi: f64, def: f64| if v.is_finite() { v.clamp(lo, hi) + 0.0 } else { def };
+        let f = |v: f64, lo: f64, hi: f64, def: f64| clamp_finite(v, lo, hi, def);
         let [ev8, ev7, ev6, ev5, ev4, ev3, ev2, ev1, ev0] = self.bands().map(|v| v + 0.0);
         ToneEq {
             ev8,

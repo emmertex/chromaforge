@@ -38,6 +38,17 @@ pub(crate) fn write_dng_for(s: &Session, path: &str, packet: String) -> std::res
 /// decode, encode and check between them as computing, and the DNG's flush as flushing (§5.2 of
 /// the I/O spec).
 pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
+    write_dng_to(file_bytes, path, packet, &mut dng_names(path))
+}
+
+/// [`write_dng_with`], the DNG given the first free name of `names` (a plug-in's `convert.toDng`
+/// names one: taken, nothing is written).
+pub(crate) fn write_dng_to(
+    file_bytes: Option<&crate::merge::ByteReader>,
+    path: &str,
+    packet: String,
+    names: &mut dyn Iterator<Item = std::path::PathBuf>,
+) -> std::result::Result<String, String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
         None => crate::bounded_read::read_bounded_as(Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES, ByteKind::ReadBack)
@@ -63,7 +74,7 @@ pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path
         dng
     };
     crate::bounded_read::on(Side::Dest);
-    let out = lcc_catalog::safe_file::write_new_unique_progress(&mut dng_names(path), &dng, &JobWrites)
+    let out = lcc_catalog::safe_file::write_new_unique_progress(names, &dng, &JobWrites)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
     Ok(out.to_string_lossy().to_string())
 }

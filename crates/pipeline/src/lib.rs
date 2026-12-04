@@ -372,7 +372,8 @@ pub fn check_brush_budget(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
         return Ok(());
     }
     let p = plan(src, info, s, req);
-    for m in s.masks.iter().filter(|m| brush(m)) {
+    // (the masks the render applies: one past the cap is never drawn, so its strokes cannot fail the render)
+    for m in masks::kept_within(&s.masks, p.mask_cap()).filter(|m| brush(m)) {
         for c in &m.components {
             if let lcc_develop::MaskShape::Brush { strokes } = &c.shape
                 && masks::brush_over_budget(strokes, &p.frame.for_mask(m.on_photo), p.w, p.h)
@@ -465,6 +466,8 @@ pub(crate) struct Prepared {
     pub recolor: Vec<(u32, recolor::Reference)>,
     /// Output pixels per unit of the source long edge.
     pub px_per_long: f64,
+    /// How many masks the render applies ([`Plan::mask_cap`]); the per-mask lists the per-pixel stage builds follow it.
+    pub mask_cap: usize,
 }
 
 /// Output size for a source of `src_w × src_h` under `s`, fitting `max_w × max_h`.
@@ -557,6 +560,9 @@ impl StageCache {
         };
         for e in self.lock().iter() {
             add(Arc::as_ptr(&e.sampled) as usize, size(&e.sampled));
+            if let Some((_, d)) = &e.dusted {
+                add(Arc::as_ptr(d) as usize, size(d));
+            }
             if let Some((_, f)) = &e.filtered {
                 add(Arc::as_ptr(f) as usize, size(f));
             }
@@ -607,7 +613,11 @@ struct CacheEntry {
     src: Arc<Rgb32f>,
     geo: u64,
     sampled: Arc<Rgb32f>,
-    /// `sampled` after the Source plug-in filters, keyed by [`Plan::source_key`] (and draft).
+    /// `sampled` with the film dust of the infrared pass filled in, keyed by [`film_dust_key`]: `sampled` itself stays
+    /// the plain resample, which the key `geo` stands for (it does not include the film dust settings, so a dusted
+    /// image kept there came back after Film Dust was turned off or its sensitivity lowered).
+    dusted: Option<(u64, Arc<Rgb32f>)>,
+    /// `sampled` (dusted) after the Source plug-in filters, keyed by [`Plan::source_key`] (and draft).
     filtered: Option<(u64, Arc<Rgb32f>)>,
     lin: Option<(u64, Arc<Rgb32f>)>,
     /// The denoised image before Smooth Skin (the same buffer as `lin` when Smooth Skin is off): a
@@ -695,6 +705,33 @@ pub struct Plan<'a> {
     pub lens_blur: Option<Arc<lens_blur::Depth>>,
 }
 
+impl Plan<'_> {
+    /// How many masks this render applies ([`masks::max_masks`] of the WHOLE output frame, so every window of one
+    /// export keeps the same masks): the cap every per-mask list of the render is built under ([`masks::kept_within`]).
+    pub fn mask_cap(&self) -> usize {
+        masks::max_masks(self.full_size.0, self.full_size.1)
+    }
+}
+
+/// What a render of `plan` can already say it will not do, before drawing a pixel: plain-language warnings for
+/// [`Rendered::warnings`]. Both renderers report these, so a CPU and a GPU render of one edit say the same.
+pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if plan.lens_blur.as_ref().is_some_and(|d| d.source == lens_blur::DepthSource::Subject) {
+        warnings.push(lens_blur::NO_MODEL_WARNING.to_string());
+    }
+    let cap = plan.mask_cap();
+    let dropped = masks::dropped_within(&plan.settings.masks, cap);
+    if dropped > 0 {
+        let was = if dropped == 1 { "was" } else { "were" };
+        warnings.push(format!(
+            "{dropped} of the {} masks {was} not applied, none of their adjustments is drawn: at this size only the first {cap} fit in memory (a smaller size keeps more, so a small preview can show masks the export leaves out). Export smaller, or delete masks you no longer use.",
+            cap + dropped
+        ));
+    }
+    warnings
+}
+
 /// Long edge of the small render a windowed render estimates the whole frame's airlight from.
 const AIRLIGHT_PROXY_EDGE: usize = 384;
 
@@ -710,9 +747,15 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     visualize::adjust_settings(req.overlay, &mut settings);
     // a window must not choose a spot's source from the pixels it happens to hold: fix them
     // from a fixed-size render of the whole frame first
-    if req.window.is_some() && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
-        let picked: Vec<Option<lcc_geom::Point>> =
-            settings.spots.iter().map(|sp| sp.source_offset.or_else(|| spots::pick_source(aux(), info, &settings, sp, None))).collect();
+    // (a Remove spot without a source is rebuilt from its surroundings, not copied from a source: giving it one here
+    // turned it into a Heal in the window while the whole render, and the export, kept the fill)
+    let wants_source = |sp: &lcc_develop::Spot| sp.source_offset.is_none() && !spots::synthesises(sp);
+    if req.window.is_some() && settings.spots.iter().any(wants_source) {
+        let picked: Vec<Option<lcc_geom::Point>> = settings
+            .spots
+            .iter()
+            .map(|sp| sp.source_offset.or_else(|| wants_source(sp).then(|| spots::pick_source(aux(), info, &settings, sp, None)).flatten()))
+            .collect();
         for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {
             sp.source_offset = o;
         }
@@ -720,6 +763,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let s = &*settings;
     let mut frame = frame_for(src, info, s, req.apply_crop);
     let (full_w, full_h) = req.size(&frame);
+    // how many masks this render applies, asked once of the WHOLE output frame (what `Plan::mask_cap` answers later)
+    let mask_cap = masks::max_masks(full_w, full_h);
     let shrink = frame.crop.rect_px(frame.ow, frame.oh).width() / full_w.max(1) as f64;
     frame.downscale = req.downscale.filter_for(req.quality, shrink);
     let whole_frame = frame.clone();
@@ -735,21 +780,26 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let (frame, w, h) = match req.window {
         Some(win) => {
             let win = win.clamped(full_w, full_h);
-            if s.section_enabled("effects") && (s.effects.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)) {
+            // (the masks that dehaze are the applied ones: a hidden one, or one past the cap, leaves the frame's airlight alone)
+            if s.section_enabled("effects") && (s.effects.dehaze != 0.0 || masks::kept_within(&s.masks, mask_cap).any(|m| m.adjust.dehaze != 0.0)) {
                 let k = (AIRLIGHT_PROXY_EDGE as f64 / full_w.max(full_h) as f64).min(1.0);
                 let (pw, ph) = (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1));
                 fixed_air = Some(local::frame_airlight(aux(), info, s, &frame, pw, ph));
             }
-            // (spots grow the rendered window; only 8-bit renders are cut back to the request)
-            let work = if req.depth == OutputDepth::U8 { spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win) } else { win };
+            // (spots grow the rendered window, and so do the effects below; every depth is cut back to the request by
+            // `keep`: 8-bit only was the rule before the deep path cut its window back, and left a zoomed HDR or 16-bit
+            // window with its spots, Smooth Skin, Tone Equalizer and Lens Blur cut off at its edge)
+            let work = spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win);
             // and so does Smooth Skin, which reads the skin around what it changes
-            let work = if req.depth == OutputDepth::U8 { grow_window(work, skin::reach(s, px_per_long), full_w, full_h) } else { work };
+            let work = grow_window(work, skin::reach(s, px_per_long), full_w, full_h);
             // (the retouch of people's parts is per pixel: retouch::reach is 0)
-            let work = if req.depth == OutputDepth::U8 { grow_window(work, retouch::reach(s, px_per_long), full_w, full_h) } else { work };
-            // and so does the Tone Equalizer, whose mask is smoothed
-            let work = if req.depth == OutputDepth::U8 { grow_window(work, tone_eq::reach(s, px_per_long), full_w, full_h) } else { work };
+            let work = grow_window(work, retouch::reach(s, px_per_long), full_w, full_h);
+            // and the Tone Equalizer, whose mask is smoothed
+            let work = grow_window(work, tone_eq::reach(s, px_per_long), full_w, full_h);
             // and Lens Blur, which gathers from up to its largest radius away
-            let work = if req.depth == OutputDepth::U8 { grow_window(work, lens_blur::reach(s, px_per_long), full_w, full_h) } else { work };
+            let work = grow_window(work, lens_blur::reach(s, px_per_long, mask_cap), full_w, full_h);
+            // and film dust, which fills a mark from the pixels around it, ring after ring
+            let work = grow_window(work, film_dust::reach(s, info), full_w, full_h);
             // The joint colour NR (process V8) reads a chain of neighbours across its scales: keep
             // those reads outside the requested window too, at every depth (cut back below)
             let work = grow_window(work, joint_nr_reach(s, detail_scale), full_w, full_h);
@@ -847,7 +897,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail].map(f64::to_bits), detail_scale.to_bits()));
     // Lens Blur's distance grid (the depth model's, else from the Subject selection)
     let lens_depth = lens_blur::resolve(aux(), info, s);
-    let lens_key = lens_blur::key(s, lens_depth.as_deref());
+    let lens_key = lens_blur::key(s, lens_depth.as_deref(), mask_cap);
     let lin_key = match (skin::key(s), retouch::key(s), tone_eq::key(s), &lens_key) {
         (None, None, None, None) => nr_key,
         (k, r, t, l) => hash_of((nr_key, k, r, t, l)),
@@ -872,8 +922,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     } else {
         info.mattes.clone()
     };
-    let mask_tone = mask_tone::ranges(aux(), info, s, &whole_frame, mattes.as_deref());
-    let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref());
+    let mask_tone = mask_tone::ranges(aux(), info, s, &whole_frame, mattes.as_deref(), mask_cap);
+    let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
     Plan {
         settings,
         frame,
@@ -1111,9 +1161,16 @@ pub fn render_plane(src: &Rgb32f, plane: &Plane, info: &SourceInfo, s: &DevelopS
     })
 }
 
+// Times this thread's renders ran the film dust stage on a resample (a hit on the cached dusted copy does not), for
+// the tests that say a frame reused it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DUST_STAGE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What film dust removal does to a render: nothing without the pass or while off, else its settings.
 fn film_dust_key(info: &SourceInfo, s: &DevelopSettings) -> u64 {
-    match info.infrared.as_ref().filter(|_| s.film_dust.on()) {
+    match info.infrared.as_ref().filter(|_| film_dust::active(info, s)) {
         Some(ir) => hash_of((Arc::as_ptr(ir) as usize, ir.width, ir.height, s.film_dust.sensitivity.to_bits(), s.film_dust.expand.to_bits())),
         None => 0,
     }
@@ -1145,10 +1202,8 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     let plan = plan(src_img, info, s, req);
     let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, nr_key, .. } = plan;
     let s = &*plan.settings;
-    let mut warnings = Vec::new();
-    if plan.lens_blur.as_ref().is_some_and(|d| d.source == lens_blur::DepthSource::Subject) {
-        warnings.push(lens_blur::NO_MODEL_WARNING.to_string());
-    }
+    // (what the plan alone says about the render: the GPU renderer reports the same ones, `plan_warnings`)
+    let mut warnings = plan_warnings(&plan);
 
     let shared = match (&src, cache) {
         (Src::Shared(a), Some(c)) => Some((*a, c)),
@@ -1169,14 +1224,26 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         },
     };
     lap("sample", &mut t);
-    // film dust: the infrared pass's marks filled in before anything reads the pixels
-    let sampled = if s.film_dust.on() && info.infrared.is_some() {
-        let mut img = (*sampled).clone();
-        film_dust::stage(&mut img, src_img, info, s, frame);
-        lap("film dust", &mut t);
-        Arc::new(img)
+    // film dust: the infrared pass's marks filled in before anything reads the pixels. The cache keeps the plain
+    // resample (`raw`) under `geo` and the dusted copy under its own key.
+    let raw = sampled;
+    let (sampled, dusted) = if film_dust::active(info, s) {
+        let key = film_dust_key(info, s);
+        let hit = cached.as_ref().and_then(|e| e.dusted.clone()).filter(|(k, _)| *k == key);
+        let d = match hit {
+            Some((_, d)) => d,
+            None => {
+                let mut img = (*raw).clone();
+                #[cfg(test)]
+                DUST_STAGE_RUNS.with(|c| c.set(c.get() + 1));
+                film_dust::stage(&mut img, src_img, info, s, frame);
+                lap("film dust", &mut t);
+                Arc::new(img)
+            }
+        };
+        (d.clone(), Some((key, d)))
     } else {
-        sampled
+        (raw.clone(), None)
     };
 
     // Source plug-in filters: cached by their stack; a draft that can't reuse a result runs them
@@ -1259,7 +1326,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         Some(p) if req.quality == Quality::Draft && p.pre_nr == plan.pre_nr_key => p.for_other_nr(),
         _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
     };
-    let mut prep = local::prepare(lin.clone(), s, frame, px_per_long, req.quality, &mut planes, plan.mattes.as_ref());
+    let mut prep = local::prepare(lin.clone(), s, frame, px_per_long, req.quality, &mut planes, plan.mattes.as_ref(), plan.full_size);
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
@@ -1272,7 +1339,8 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
             c.put(CacheEntry {
                 src: a.clone(),
                 geo,
-                sampled,
+                sampled: raw,
+                dusted,
                 filtered,
                 lin: Some((lin_key, lin)),
                 nr: nr.map(|n| (nr_key, n)),
@@ -1361,6 +1429,10 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
 /// exposed scene colours, as [`MaskShape::ColorRange`](lcc_develop::MaskShape) compares
 /// them), averaged over 3 × 3 pixels of a render fitting `req`. `None` outside the image.
 pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, p: lcc_geom::Point) -> Option<[f64; 3]> {
+    // (a point that is not a place: NaN would floor to 0 below, the photo's top-left pixel, instead of nothing)
+    if !(p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
     // Pick from the same settings as the render: disabled panels contribute nothing, and an
     // SDR preview of an HDR edit includes the SDR rendition's exposure offset.
     let effective = s.effective();
@@ -1372,6 +1444,10 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     }
     lin_cpu(&mut img, info, &plan);
     let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
+    // (a finite point can still map to NaN or infinity: `NaN as i64` is 0, the photo's top-left pixel, not nothing)
+    if !(o.x.is_finite() && o.y.is_finite()) {
+        return None;
+    }
     let (cx, cy) = (o.x.floor() as i64, o.y.floor() as i64);
     if cx < 0 || cy < 0 || cx >= plan.w as i64 || cy >= plan.h as i64 {
         return None;
@@ -1381,7 +1457,7 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     let mut n = 0.0;
     for y in (cy - 1).max(0)..=(cy + 1).min(plan.h as i64 - 1) {
         for x in (cx - 1).max(0)..=(cx + 1).min(plan.w as i64 - 1) {
-            let c = img.data[y as usize * plan.w + x as usize].map(|v| v * gain);
+            let Some(c) = img.data.get(y as usize * plan.w + x as usize).map(|c| c.map(|v| v * gain)) else { continue };
             let lab = lcc_color::perceptual::oklab_from_2020(masks::tonemap_for_select(c));
             for k in 0..3 {
                 acc[k] += lab[k] as f64;
@@ -1389,7 +1465,8 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
             n += 1.0;
         }
     }
-    Some(acc.map(|v| v / n))
+    // (every pixel read: none missing from a short buffer; otherwise there is nothing to average)
+    (n > 0.0).then(|| acc.map(|v| v / n))
 }
 
 /// What the Colour Range and Luminance Range pickers see in `area` (normalized `[x0, y0, x1, y1]`
@@ -1416,7 +1493,8 @@ pub fn range_area_pixels(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, r
     let (mut y0, mut y1) = (a.y.min(b.y).floor() as i64, a.y.max(b.y).floor() as i64);
     if x0 == x1 && y0 == y1 {
         // a click: the pixels round it
-        (x0, x1, y0, y1) = (x0 - 1, x1 + 1, y0 - 1, y1 + 1);
+        // (saturating: a point far outside the photo saturates `as i64` to i64::MAX or MIN)
+        (x0, x1, y0, y1) = (x0.saturating_sub(1), x1.saturating_add(1), y0.saturating_sub(1), y1.saturating_add(1));
     }
     let (x0, y0) = (x0.max(0), y0.max(0));
     let (x1, y1) = (x1.min(plan.w as i64 - 1), y1.min(plan.h as i64 - 1));
@@ -1458,7 +1536,7 @@ fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> 
     Some(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()))
 }
 
-/// The alpha planes an `Overlay::AllMasks` shows: one per visible mask that has components,
+/// The alpha planes an `Overlay::AllMasks` shows: one per kept mask ([`masks::kept_within`]),
 /// reusing the render's own evaluation where available (a fresh evaluation otherwise).
 fn overlay_alphas_all(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Vec<Plane>> {
     if !matches!(o, Overlay::AllMasks { .. }) {
@@ -1466,7 +1544,8 @@ fn overlay_alphas_all(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Ve
     }
     let ev = plan.settings.light.exposure as f32;
     let mut out = Vec::new();
-    for m in plan.settings.masks.iter().filter(|m| m.visible && !m.components.is_empty()) {
+    // (the masks the render applies: one past the cap is "not applied" ([`plan_warnings`]), so it shows nothing here either)
+    for m in masks::kept_within(&plan.settings.masks, plan.mask_cap()) {
         if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
             out.push((*e.alpha).clone());
         } else {
@@ -1588,6 +1667,8 @@ mod tests_dehaze;
 #[cfg(test)]
 mod tests_draft_nr;
 #[cfg(test)]
+mod tests_film_dust_cache;
+#[cfg(test)]
 mod tests_geometry;
 #[cfg(test)]
 mod tests_glow;
@@ -1596,9 +1677,13 @@ mod tests_hdr;
 #[cfg(test)]
 mod tests_local_curve;
 #[cfg(test)]
+mod tests_mask_cap;
+#[cfg(test)]
 mod tests_mask_geometry;
 #[cfg(test)]
 mod tests_mask_point_color;
+#[cfg(test)]
+mod tests_mask_ranges;
 #[cfg(test)]
 mod tests_nr_scale;
 #[cfg(test)]

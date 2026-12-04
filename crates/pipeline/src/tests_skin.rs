@@ -12,7 +12,7 @@ const SKIN: [f32; 3] = [0.42, 0.27, 0.20];
 
 /// Settings with Smooth Skin at `k`, its skin `inside(x, y)` (normalized) on a 256 grid, one face
 /// at the centre with eyes `eyes` of the long edge apart.
-fn settings(k: SkinSmoothing, eyes: f64, inside: impl Fn(f64, f64) -> bool) -> DevelopSettings {
+pub(crate) fn settings(k: SkinSmoothing, eyes: f64, inside: impl Fn(f64, f64) -> bool) -> DevelopSettings {
     let side = 256;
     let logits: Vec<f32> = (0..side * side)
         .map(|i| {

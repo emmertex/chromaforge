@@ -163,7 +163,7 @@ fn load(app: &mut LccApp, slot: usize, photo: Option<PhotoId>, path: String) -> 
     crate::tasks::spawn(
         app,
         PREPARING,
-        Some("cameraProfile"),
+        Some(("cameraProfile", lcc_engine::activity::Cancel::Drop("reads the photo and finds the chart; writes nothing"))),
         move || cp::prepare_path(&p),
         move |app, ctx, result| {
             let Some(Some(shot)) = app.chart_profile.shots.get_mut(slot) else { return };
@@ -407,7 +407,7 @@ fn build_now(app: &mut LccApp, opts: &ChartProfileDialog, on_exists: cp::OnExist
     crate::tasks::spawn(
         app,
         BUILDING,
-        Some("cameraProfile"),
+        Some(("cameraProfile", lcc_engine::activity::Cancel::Drop("builds the profile; the UI thread installs it"))),
         move || {
             let out = cp::build((&first, &req_a), second.as_deref().map(|p| (p, &req_b)), &options)?;
             let preps: Vec<&Prepared> = std::iter::once(first.as_ref()).chain(second.as_deref()).collect();
@@ -893,17 +893,34 @@ fn scan_candidates(app: &mut LccApp, list: &[Candidate]) {
     if todo.is_empty() {
         return;
     }
-    let _ = crate::tasks::spawn(
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = cancel.clone();
+    let _ = crate::tasks::spawn_tracked(
         app,
         SCANNING,
-        Some("cameraProfile"),
-        move || todo.into_iter().map(|(id, path)| (id, cp::scan_path(&path))).collect::<Vec<_>>(),
+        "cameraProfile",
+        cancel,
+        // the row's ✕ and Quit stop it between photos; the charts found so far are kept, and the
+        // picker's next look goes on with the rest
+        move |_| scan_until(todo, &|| stop.load(std::sync::atomic::Ordering::Relaxed)),
         |app, _, found| {
             for (id, scan) in found {
                 app.chart_profile.scans.insert(id, scan);
             }
         },
     );
+}
+
+/// Looks for a chart in each photo of `todo` in turn, until `stopped()` says so → what it looked at.
+fn scan_until(todo: Vec<(PhotoId, String)>, stopped: &dyn Fn() -> bool) -> Vec<(PhotoId, Option<cp::ChartScan>)> {
+    let mut found = Vec::with_capacity(todo.len());
+    for (id, path) in todo {
+        if stopped() {
+            break;
+        }
+        found.push((id, cp::scan_path(&path)));
+    }
+    found
 }
 
 /// `cameraProfile.pickSecond`: open the picker (`{close: true}` closes it).
@@ -1340,5 +1357,38 @@ mod remember_tests {
         assert_eq!((o.lights.clone(), o.natural), (["A".to_string(), "D55".to_string()], false));
         app.run("dialog.remember", json!({"dialog": REMEMBER, "choices": {"lights": ["X", 3], "natural": "yes"}})).unwrap();
         assert_eq!(remembered(&app), ChartProfileDialog::default());
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The picker's chart search stops between photos from its row (✕, Quit), and keeps only what
+    /// it looked at.
+    #[test]
+    fn the_chart_search_stops_between_photos_and_keeps_what_it_looked_at() {
+        let todo: Vec<(PhotoId, String)> = (1..=5).map(|i| (PhotoId(i), format!("/no/such/chart-{i}.dng"))).collect();
+        let looks = AtomicUsize::new(0);
+        let found = scan_until(todo.clone(), &|| looks.fetch_add(1, Ordering::Relaxed) >= 2);
+        assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [PhotoId(1), PhotoId(2)]);
+        assert_eq!(scan_until(todo.clone(), &|| false).len(), 5, "not stopped: every photo");
+
+        // in the app: its row has a ✕, and a search stopped before its first photo records none
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        app.tasks.start_delay = Some(Duration::from_millis(300));
+        let list: Vec<Candidate> = todo
+            .iter()
+            .map(|(id, path)| Candidate { id: *id, path: path.clone(), file_name: String::new(), captured: None, camera: String::new(), scan: None })
+            .collect();
+        scan_candidates(&mut app, &list);
+        let row = app.session.activity.list().into_iter().find(|t| t.kind == "cameraProfile").expect("the search has a row");
+        assert!(row.cancellable, "its row can be stopped");
+        app.session.activity.cancel(row.id).unwrap();
+        assert!(crate::tasks::wait(&mut app, &egui::Context::default(), Duration::from_secs(5)), "it stopped");
+        assert!(app.chart_profile.scans.is_empty(), "{:?}", app.chart_profile.scans);
     }
 }

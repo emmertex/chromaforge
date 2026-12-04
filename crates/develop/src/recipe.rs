@@ -14,7 +14,7 @@
 use lcc_geom::Point;
 use serde::{Deserialize, Serialize};
 
-use crate::{Mask, MaskShape};
+use crate::{Mask, MaskShape, clamp_finite};
 
 /// Who a People selection is about.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -70,7 +70,7 @@ pub struct Anchor {
 
 /// A sane box: finite, inside 0..1, not empty.
 pub fn valid_box(b: [f64; 4]) -> Option<[f64; 4]> {
-    let c = b.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { f64::NAN });
+    let c = b.map(|v| clamp_finite(v, 0.0, 1.0, f64::NAN));
     (c.iter().all(|v| v.is_finite()) && c[2] - c[0] > 1e-4 && c[3] - c[1] > 1e-4).then_some(c)
 }
 
@@ -87,7 +87,7 @@ impl Anchor {
                 // (box width × width / long edge)
                 let a = if aspect.is_finite() && aspect > 0.0 { aspect.clamp(0.05, 20.0) } else { 1.0 };
                 let (wf, hf) = if a >= 1.0 { (1.0, 1.0 / a) } else { (a, 1.0) };
-                let fin = |v: f64| if v.is_finite() { v.clamp(0.0, 4.0) } else { 0.0 };
+                let fin = |v: f64| clamp_finite(v, 0.0, 4.0, 0.0);
                 Some(MaskShape::Radial {
                     center: map(*center),
                     rx: fin(*rx) * (b[2] - b[0]) * wf,

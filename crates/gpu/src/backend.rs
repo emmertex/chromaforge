@@ -228,6 +228,17 @@ fn env_choice() -> BackendChoice {
     })
 }
 
+/// Why there is no GPU when `{ENV_PREFIX}_GPU_BACKEND=off`: the one text of it ([`crate::env_off_reason`], the render
+/// device's creation and every module's creation say it).
+pub(crate) fn off_reason() -> String {
+    format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))
+}
+
+/// [`compute_backends`], or [`off_reason`] when the backend is switched off.
+pub(crate) fn compute_backends_or_off() -> Result<Backends, String> {
+    compute_backends().ok_or_else(off_reason)
+}
+
 /// The backends of the compute device (`None`: `{ENV_PREFIX}_GPU_BACKEND=off`).
 pub fn compute_backends() -> Option<Backends> {
     let choice = compute_choice(env_choice(), env_is_set(), COMPUTE_PREFERENCE.get().copied());
@@ -338,16 +349,21 @@ pub fn find_named_adapter<'a>(wanted: &str, adapters: impl IntoIterator<Item = (
 /// on `instance` with `backends`: the card `<PREFIX>_GPU_ADAPTER` names, else the
 /// high-performance one. A name that matches no card is logged and the high-performance one is
 /// used; never a panic.
-pub fn pick_adapter(instance: &wgpu::Instance, backends: Backends) -> Result<wgpu::Adapter, String> {
+pub fn pick_adapter(instance: &wgpu::Instance, backends: Backends) -> Result<wgpu::Adapter, CreateFailure> {
     pick_adapter_named(instance, backends, wanted_adapter().as_deref())
 }
 
 /// [`pick_adapter`] for an explicit `wanted` name (part of it, any case) instead of the variable's.
-pub fn pick_adapter_named(instance: &wgpu::Instance, backends: Backends, wanted: Option<&str>) -> Result<wgpu::Adapter, String> {
+pub fn pick_adapter_named(instance: &wgpu::Instance, backends: Backends, wanted: Option<&str>) -> Result<wgpu::Adapter, CreateFailure> {
     if software_forced() {
         // wgpu's fallback adapter is the software one (WARP on DX12, lavapipe on Vulkan)
         return pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() }))
-            .map_err(|e| format!("{} is set but there is no software adapter among {backends:?} ({e})", lcc_brand::env_var("GPU_SOFTWARE")));
+            .map_err(|e| {
+                CreateFailure::Other(format!(
+                    "{} is set but there is no software adapter among {backends:?} ({e})",
+                    lcc_brand::env_var("GPU_SOFTWARE")
+                ))
+            });
     }
     if let Some(w) = wanted {
         let all = pollster::block_on(instance.enumerate_adapters(backends));
@@ -363,7 +379,33 @@ pub fn pick_adapter_named(instance: &wgpu::Instance, backends: Backends, wanted:
     pollster::block_on(
         instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
     )
-    .map_err(|e| format!("no GPU adapter among {backends:?} ({e})"))
+    .map_err(|e| CreateFailure::NoAdapter(format!("no GPU adapter among {backends:?} ({e})")))
+}
+
+/// Why a GPU device could not be made, by kind (what the app tells the user depends on it, so it is a value and not
+/// something to be read back out of the text): no graphics adapter at all (no driver or Vulkan loader), or anything
+/// else (a software adapter skipped, a card too limited, kernels that did not build, a driver that did not answer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateFailure {
+    /// wgpu found no adapter among the backends it was asked to try.
+    NoAdapter(String),
+    Other(String),
+}
+
+/// The text a person reads.
+impl std::fmt::Display for CreateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CreateFailure::NoAdapter(t) | CreateFailure::Other(t) => f.write_str(t),
+        }
+    }
+}
+
+/// (an error that is only text is of no particular kind)
+impl From<String> for CreateFailure {
+    fn from(text: String) -> Self {
+        CreateFailure::Other(text)
+    }
 }
 
 /// `{ENV_PREFIX}_GPU_BACKEND=off`.

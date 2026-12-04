@@ -99,7 +99,7 @@ pub(super) fn brush_refinement(app: &mut LccApp, ui: &mut egui::Ui, b: &lcc_deve
 }
 
 /// The sliders of a mask's Lens Blur block (key = `LocalAdjustments` field name).
-const MASK_LENS_BLUR: &[ControlSpec] =
+pub(crate) const MASK_LENS_BLUR: &[ControlSpec] =
     &[spec("lens_blur", "Blur Amount", 0.0, 100.0, 1.0, 0, Track::Plain), spec("lens_blur_boost", "Boost", 0.0, 100.0, 1.0, 0, Track::Plain)];
 
 const fn spec(id: &'static str, label: &'static str, min: f64, max: f64, step: f64, decimals: u8, track: Track) -> ControlSpec {

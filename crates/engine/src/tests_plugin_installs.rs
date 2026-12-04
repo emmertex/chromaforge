@@ -732,8 +732,12 @@ fn the_update_commands_check_ask_and_install() {
         g.as_ref().unwrap().get(id).unwrap().log.iter().filter(|l| l.text.starts_with("update check:")).count()
     };
     let before = check_lines();
+    // stopped (the Plug-in Manager's row cancelled) before the first feed: nothing is fetched
+    let stopped = crate::cmd::plugins::check_updates_until(Some(id), true, &|| true).unwrap();
+    assert_eq!((&stopped["stopped"], &stopped["checked"]), (&json!(true), &json!([])), "{stopped}");
+    assert_eq!(check_lines(), before, "a stopped check fetches nothing");
     let checked = s.execute("plugin.checkUpdates", &json!({"due": true})).unwrap();
-    assert_eq!(checked["checked"], json!([id]), "{checked}");
+    assert_eq!((&checked["checked"], &checked["stopped"]), (&json!([id]), &json!(false)), "{checked}");
     let offer = &checked["plugins"][0]["updates"]["offer"];
     assert_eq!((&offer["version"], &offer["notes"], &offer["adds"]), (&json!("2.0.0"), &json!("Writes captions now."), &json!([])), "{checked}");
     assert_eq!(check_lines(), before + 1, "the check that ran logged one line");

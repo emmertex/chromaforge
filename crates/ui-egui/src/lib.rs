@@ -420,6 +420,8 @@ mod tests_pickers;
 #[cfg(test)]
 mod tests_pixel_shift;
 #[cfg(test)]
+mod tests_plugin_choose;
+#[cfg(test)]
 mod tests_plugin_jobs;
 #[cfg(test)]
 mod tests_plugin_signing;
@@ -871,6 +873,102 @@ pub struct Perf {
     pub was_busy: bool,
 }
 
+/// Quit Anyway waiting for the tasks it asked to stop, and those that must finish (`panels::notices`).
+#[derive(Clone, Debug)]
+pub struct QuitDrain {
+    /// egui's clock (seconds) when the wait began: `Instant::now` panics in the browser.
+    pub started: f64,
+    /// The app's timer: the process ends when it runs out, whatever is still running.
+    pub timeout: std::time::Duration,
+    /// Stops the watchdog when the drain ends ([`QuitDrain::finish`]), or when the last copy goes.
+    watch: std::sync::Arc<DrainWatch>,
+}
+
+/// Set when a drain is over; the watchdog thread reads it.
+#[derive(Debug, Default)]
+struct DrainWatch(std::sync::atomic::AtomicBool);
+
+impl DrainWatch {
+    fn finish(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for DrainWatch {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// How long past the app's timer the watchdog waits for the frame loop to end the drain before it ends the process.
+pub const QUIT_WATCHDOG_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The watchdog's last resort: the frame loop never ended the drain, so the process ends here. This skips the host's
+/// exit path (the settings and window save, the due backup, closing the library, the diagnostics): it is for a UI that
+/// draws no frames. Only the GPU-start marker is let go, so the next launch doesn't take this for a crash in the driver.
+pub(crate) fn end_process() {
+    #[cfg(not(target_arch = "wasm32"))]
+    lcc_engine::gpu::backend::release_init_marker_on_quit();
+    std::process::exit(0);
+}
+
+impl QuitDrain {
+    /// The wait is over (the frame loop is ending it): the watchdog stands down now, not when the last clone of this
+    /// drain is dropped, which is after the quit's saves, where the watchdog could end the process in the middle of them.
+    pub fn finish(&self) {
+        self.watch.finish();
+    }
+
+    pub fn start(now: f64, ctx: &egui::Context, activity: &lcc_engine::activity::Activity) -> Self {
+        Self::start_with(now, ctx, activity, lcc_engine::activity::QUIT_DRAIN, QUIT_WATCHDOG_GRACE, end_process)
+    }
+
+    /// [`start`](Self::start) with its own timer, grace and last resort (a test's, so it doesn't end the process).
+    ///
+    /// A watchdog thread covers a window that draws no frames (minimised, occluded), where the drain's end is never
+    /// checked: at `timeout` it wakes the UI, and `grace` later, if the drain is still not over, it logs what was
+    /// still running and calls `ends_process`.
+    pub(crate) fn start_with(
+        now: f64,
+        ctx: &egui::Context,
+        activity: &lcc_engine::activity::Activity,
+        timeout: std::time::Duration,
+        grace: std::time::Duration,
+        ends_process: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let watch = std::sync::Arc::new(DrainWatch::default());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (watch, ctx, activity) = (std::sync::Arc::downgrade(&watch), ctx.clone(), activity.clone());
+            // (a thread that can't start leaves the frame loop to end the drain, as before)
+            let _ = std::thread::Builder::new().name("quit-watchdog".into()).spawn(move || {
+                let over = || watch.upgrade().is_none_or(|w| w.0.load(std::sync::atomic::Ordering::Acquire));
+                std::thread::sleep(timeout);
+                if over() {
+                    return;
+                }
+                ctx.request_repaint();
+                std::thread::sleep(grace);
+                if over() {
+                    return;
+                }
+                let left = activity.list();
+                // the frame loop may have ended the drain while the list was made: it quits the usual way (with its saves)
+                if over() {
+                    return;
+                }
+                for t in left {
+                    log::warn!("quit: {} was still running when the window drew no frames to end the wait", t.label);
+                }
+                ends_process();
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (ctx, activity, ends_process, grace);
+        Self { started: now, timeout, watch }
+    }
+}
+
 /// Why quitting stopped to ask first (`panels::notices`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum QuitPrompt {
@@ -941,6 +1039,16 @@ pub struct LccApp {
     pub quit_prompt: Option<QuitPrompt>,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// Quit Anyway asked running tasks to stop and is waiting for them: input is refused until the process ends.
+    pub quit_drain: Option<QuitDrain>,
+    /// The Tasks question has been answered (Quit Anyway) and the drain is over: the quit goes on to its other
+    /// questions without asking about tasks again, whatever started during the wait.
+    pub quit_tasks_answered: bool,
+    /// The wait after Quit Anyway ended on its timer: the log at close says the tasks it names outlasted it.
+    pub quit_wait_timed_out: Option<std::time::Duration>,
+    /// The quit questions allowed the close: the close request the host sends back for the app's own close goes
+    /// through without asking again (a task that can't be stopped is still running) or logging twice.
+    pub quit_closing: bool,
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
@@ -1398,6 +1506,10 @@ impl LccApp {
             notices: vec![],
             quit_prompt: None,
             quit_confirmed: false,
+            quit_drain: None,
+            quit_tasks_answered: false,
+            quit_wait_timed_out: None,
+            quit_closing: false,
             exit_backup: None,
             control_rx: None,
             midi_rx: None,
@@ -2234,6 +2346,10 @@ impl LccApp {
         use lcc_engine::midi::Action;
 
         let now = ctx.input(|i| i.time);
+        // the app is waiting for its tasks to stop before it ends: no new action starts
+        if self.quit_drain.is_some() {
+            return;
+        }
         if let Some(rx) = self.midi_rx.take() {
             // within a frame only the latest fader position and the sum of the knob ticks matter
             let mut actions: Vec<Action> = vec![];
@@ -2320,6 +2436,13 @@ impl LccApp {
     fn drain_control(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.control_rx.take() else { return };
         while let Ok(req) = rx.try_recv() {
+            // the app is waiting for its tasks to stop before it ends: nothing new starts
+            if self.quit_drain.is_some() {
+                if req.take() {
+                    let _ = req.reply.send(serde_json::json!({"ok": false, "error": "the app is shutting down"}));
+                }
+                continue;
+            }
             // a request its sender gave up on (the window drew nothing for a while) is not run
             // late: it would happen twice once the sender retries (issue #718)
             if !req.take() {
@@ -2588,8 +2711,9 @@ impl LccApp {
         self.sync_theme(ctx);
         panels::notices::logic(self);
         panels::cells::auto_read(self);
-        // closing the window (or Quit) with changes only in memory: retry, else ask first
-        if ctx.input(|i| i.viewport().close_requested()) && !panels::notices::may_close(self) {
+        // closing the window (or Quit) with changes only in memory: retry, else ask first; the request that comes
+        // back for a close the quit questions already allowed goes through
+        if ctx.input(|i| i.viewport().close_requested()) && !std::mem::take(&mut self.quit_closing) && !panels::notices::may_close(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         // (once a frame: a pass drawn again after a discard has no input of its own, and still the
@@ -2814,6 +2938,10 @@ impl LccApp {
     /// presets, photos and folders go to the import review (or straight in, Settings ▸ Import).
     #[cfg(not(target_arch = "wasm32"))]
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        // the app is waiting for its tasks to stop before it ends: a drop starts nothing (an import, a review…)
+        if self.quit_drain.is_some() {
+            return;
+        }
         let dropped: Vec<String> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).filter(|p| !p.is_empty()).collect());
         if dropped.is_empty() {

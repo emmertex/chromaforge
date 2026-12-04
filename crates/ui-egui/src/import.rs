@@ -532,6 +532,10 @@ struct ImportRun {
     now: String,
     album: Option<u64>,
     album_name: Option<String>,
+    /// The plug-ins' `beforeImport` hook, kept until the last batch is committed: it holds the
+    /// import's scratch folder, which the `afterImport` hooks may still read from (the worker drops
+    /// its job, and its own hold, once it has prepared the last batch).
+    _before_import: Option<std::sync::Arc<lcc_engine::cmd::plugins::BeforeImportHook>>,
 }
 
 impl std::fmt::Debug for ImportRun {
@@ -558,8 +562,9 @@ impl ImportRun {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (total, done) = (job.total.clone(), job.done.clone());
         let (opts, now) = (job.opts.clone(), job.now().to_string());
+        let before_import = job.before_import.clone();
         let runner = Self::spawn(job, queue, cancel.clone(), ctx)?;
-        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name })
+        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name, _before_import: before_import })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -893,7 +898,7 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
         }
         Err(_) => {
             app.scan = None;
-            app.toast(ctx, crate::i18n::tr("Scan failed"));
+            app.toast_error(ctx, crate::i18n::tr("Scan failed"));
             return;
         }
     };
@@ -1243,12 +1248,14 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
             .and_then(|req| Ok((lcc_engine::import::ImportJob::new(&mut app.session, req.opts)?, req.album, req.album_name)))
             .map_err(|e| e.to_string())
             .and_then(|(mut job, album, name)| {
-                // the beforeImport hook is asked on the worker that prepares the files (the
-                // session's thread answers its catalog requests in the poll): an Auto Import, a
-                // camera roll or a browse is unattended, so its hook may not start programs
-                if job.opts.plugin_hooks && !task.auto && !task.camera_roll && !task.browse {
+                // the beforeImport hooks are asked on the worker that prepares the files (the
+                // session's thread answers their catalog requests in the poll), never about a
+                // browsed folder; an Auto Import or a camera roll is unattended, so its hooks may
+                // not start programs
+                if job.opts.plugin_hooks && !task.browse {
                     let source = lcc_engine::cmd::plugins::import_source(&app.session);
-                    job.before_import = lcc_engine::cmd::plugins::before_import_hook(&app.session, source, true);
+                    let attended = !task.auto && !task.camera_roll;
+                    job.before_import = lcc_engine::cmd::plugins::before_import_hook(&app.session, source, attended);
                 }
                 ImportRun::start(job, std::mem::take(&mut task.queue), album, name, ctx)
             });
@@ -3003,5 +3010,35 @@ mod tests {
         d.last_clicked = Some(99);
         d.click(2, true);
         assert_eq!(d.checked, [true, true, false, false, true, true]);
+    }
+}
+
+#[cfg(test)]
+mod worker_died_tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_scan_whose_worker_died_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel::<ScanOutput>();
+        drop(tx);
+        let progress = std::sync::Arc::new(ScanProgress::default());
+        let guard = scan_guard(&app, &progress, false);
+        app.scan = Some(ScanTask {
+            progress,
+            rx,
+            copy: false,
+            destination: None,
+            album: None,
+            browse: false,
+            sources: vec!["/folder".into()],
+            guard,
+            subfolders: true,
+            camera_roll: false,
+        });
+        poll_scan(&mut app, &ctx);
+        assert!(app.scan.is_none());
+        assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
     }
 }

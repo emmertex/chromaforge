@@ -1309,7 +1309,11 @@ impl Session {
         if !lib.journal.snapshot_running() {
             lib.compaction_row = None;
         } else if lib.compaction_row.is_none() {
-            lib.compaction_row = Some(self.activity.start("compaction", "Optimizing the catalog", crate::activity::Cancel::No));
+            lib.compaction_row = Some(self.activity.start(
+                "compaction",
+                "Optimizing the catalog",
+                crate::activity::Cancel::Drop("the snapshot is renamed into place only when whole, and closing the catalog writes one"),
+            ));
         }
     }
 

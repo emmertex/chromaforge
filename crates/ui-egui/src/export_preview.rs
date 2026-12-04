@@ -208,7 +208,8 @@ fn request(app: &mut LccApp, ctx: &egui::Context, id: lcc_catalog::PhotoId, o: &
         *n = n.saturating_add(1);
     });
     ctx.data_mut(|d| d.insert_temp(Id::new(BASE), (key, base.clone())));
-    let guard = app.session.activity.start(KIND, TASK, Cancel::No);
+    // (no ✕: a stopped render leaves no result, and the preview would wait for one that never comes)
+    let guard = app.session.activity.start(KIND, TASK, Cancel::Drop("a preview render that writes nothing; a newer one replaces it"));
     let prepared = lcc_engine::export::prepare_preview(&mut app.session, id, o);
     let started = std::thread::Builder::new().name("lc-export-preview".into()).spawn({
         let (state, cancel, ctx) = (Arc::clone(&base.state), Arc::clone(&base.cancel), ctx.clone());
@@ -320,7 +321,7 @@ fn request_fit(app: &LccApp, ctx: &egui::Context, key: u64, fit: [usize; 2], fra
     ctx.data_mut(|d| d.remove::<String>(Id::new(FIT_ERROR)));
     let out: Shared<Option<Result<Arc<Fitted>, String>>> = Arc::new(Mutex::new(None));
     ctx.data_mut(|d| d.insert_temp(Id::new(FIT), (key, fit, Arc::clone(&out))));
-    let guard = app.session.activity.start(KIND, TASK, Cancel::No);
+    let guard = app.session.activity.start(KIND, TASK, Cancel::Drop("a short resize that writes nothing"));
     let repaint = ctx.clone();
     let frame = Arc::clone(frame);
     let shared = Arc::clone(&out);

@@ -103,7 +103,7 @@ Lightroom XMP; your catalog and presets keep them.
 
 - **Profile Browser** and **Profile Manager**: hide, rename, group, reorder.
 - Built-in raw and creative looks, with an Amount slider.
-- **Import** `.cube` LUT profiles; **export** a look as a LUT.
+- **Import** `.cube` LUT profiles; **export** a look as a LUT. A `.cube` that declares an input or video range (`LUT_3D_INPUT_RANGE`, `LUT_IN_VIDEO_RANGE`, `LUT_OUT_VIDEO_RANGE`), or gives its size or domain twice, is refused with the reason (import lists it as failed) instead of loading with wrong colours.
 - **Camera profiles**: import, use, export DCP profiles; per-camera-body defaults.
 - **Create a camera profile** from a colour chart photo: **ColorChecker 24** or **SpyderCHECKR 24**. Uneven light across the chart (falloff, glare) is evened out before fitting by default.
 - **Camera Matching looks** from your own photos: shoot RAW + JPEG, select the raws together with their camera JPEGs (same names, same folder) and choose **Photo ▸ Develop Settings ▸ Create Camera Matching Look from Raw + JPEG**. The camera's tone and colour are fitted to the app's render of each raw and kept as a profile in the Profile Browser's **Camera Matching** group, with an Amount slider. Fit from raws at their import settings; a JPEG cropped or shaped differently from its raw is skipped. Shoot the JPEGs in another picture style (Vivid, Neutral, an older style) to make a look for that style. Only the fitted table is kept, nothing of the photos. More pairs with varied colours fit better.

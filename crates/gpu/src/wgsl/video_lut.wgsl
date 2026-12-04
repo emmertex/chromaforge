@@ -24,8 +24,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= p.w || gid.y >= p.h { return; }
     let o = (gid.y * p.w + gid.x) * 3u;
     var c = vec3<f32>(src[o], src[o + 1u], src[o + 2u]);
-    // NaN → 0 (as the CPU lookup); then the lattice coordinate
-    c = select(vec3<f32>(0.0), c, c == c);
+    // non-finite → 0 (as the CPU lookup); then the lattice coordinate
+    // (NaN and ±infinity → 0, as the CPU lookup's `is_finite`: clamping alone sent +inf to white)
+    c = select(vec3<f32>(0.0), c, (c == c) & (abs(c) <= vec3<f32>(3.4028234e38)));
     c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     let top = f32(p.n - 1u);
     let x = vec3<f32>(encode(c.x), encode(c.y), encode(c.z)) * top;

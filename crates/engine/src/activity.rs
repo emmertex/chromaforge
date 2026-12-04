@@ -80,10 +80,17 @@ pub struct BatchSummary {
     pub reported: bool,
 }
 
-/// How a task can be cancelled.
+/// How a task can be cancelled. Give a task a flag wherever its work has a step to stop at; one that can't be
+/// cancelled says why, as [`Cancel::MustFinish`] or [`Cancel::Drop`] (`docs/background-tasks.md` → Cancel).
 pub enum Cancel {
-    /// Not at all (no ✕): the face scan, AI Denoise.
-    No,
+    /// Not at all (no ✕), and cutting it off loses or breaks something: another program or the OS is doing the work
+    /// (Photos importing), or a write that has to complete (moving files with the catalog). Quit names it, says it
+    /// can't be stopped, and Quit Anyway waits for it up to [`QUIT_DRAIN`]. The text is why it can't be stopped.
+    MustFinish(&'static str),
+    /// Not at all (no ✕), and cutting it off loses nothing: it writes nothing (a read, a model run whose result the
+    /// UI thread applies later), or it is a row with no work of its own (a paused queue). Quit neither asks about it
+    /// nor waits for it. The text is why it can't be stopped.
+    Drop(&'static str),
     /// With a flag of its own ([`TaskGuard::cancel_flag`]).
     Yes,
     /// With the job's existing flag.
@@ -238,6 +245,8 @@ struct Entry {
     detail: Mutex<String>,
     cancel: Option<Arc<AtomicBool>>,
     cancellable: AtomicBool,
+    /// [`Cancel::MustFinish`]: cutting it off loses or breaks something.
+    must_finish: bool,
     /// Held while a cancel is decided ([`Activity::cancel`], [`Activity::cancel_all`]) and while
     /// cancelling is switched ([`TaskGuard::set_cancellable`], [`TaskHandle::set_cancellable`]): a
     /// step that turns it off and then reads the cancel flag either sees a cancel that was
@@ -268,6 +277,26 @@ fn capped(text: &str) -> String {
     text.chars().take(MAX_TEXT).collect()
 }
 
+/// A failure's reason as a row and its summary show it: paths plain (never Windows verbatim
+/// ones, [`lcc_plugins::paths::plain_in_text`]) and, when too long, cut in the middle, so both
+/// what failed and why stay (a message's cause comes last: "fs.copy …: access denied").
+fn capped_reason(text: &str) -> String {
+    const HEAD: usize = 60;
+    #[cfg(not(target_arch = "wasm32"))]
+    let text = lcc_plugins::paths::plain_in_text(text);
+    #[cfg(target_arch = "wasm32")]
+    let text = text.to_string();
+    let n = text.chars().count();
+    if n <= MAX_TEXT {
+        return text;
+    }
+    let tail = MAX_TEXT - HEAD - 1;
+    let mut out: String = text.chars().take(HEAD).collect();
+    out.push('…');
+    out.extend(text.chars().skip(n - tail));
+    out
+}
+
 impl Entry {
     fn set_cancellable(&self, yes: bool) {
         let _gate = lock(&self.gate);
@@ -292,6 +321,12 @@ impl Entry {
 
     fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Can't be stopped now, and cutting it off loses or breaks something: a [`Cancel::MustFinish`] task, or a
+    /// cancellable one in a step that has turned cancelling off ([`TaskGuard::set_cancellable`]).
+    fn must_finish_now(&self) -> bool {
+        if self.cancel.is_some() { !self.cancellable.load(Ordering::Relaxed) } else { self.must_finish }
     }
 
     fn progress(&self, done: u64, total: u64) {
@@ -324,7 +359,7 @@ impl Entry {
         self.failed.fetch_add(1, Ordering::Relaxed);
         let mut r = lock(&self.reasons);
         if r.len() < MAX_REASONS {
-            r.push(capped(why));
+            r.push(capped_reason(why));
         }
     }
 
@@ -451,10 +486,11 @@ impl Activity {
 
     fn register(&self, kind: &'static str, label: &str, cancel: Cancel, parent: Option<u64>, batch: bool) -> TaskGuard {
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        let cancel = match cancel {
-            Cancel::No => None,
-            Cancel::Yes => Some(Arc::new(AtomicBool::new(false))),
-            Cancel::Flag(flag) => Some(flag),
+        let (cancel, must_finish) = match cancel {
+            Cancel::MustFinish(_) => (None, true),
+            Cancel::Drop(_) => (None, false),
+            Cancel::Yes => (Some(Arc::new(AtomicBool::new(false))), false),
+            Cancel::Flag(flag) => (Some(flag), false),
         };
         let entry = Arc::new(Entry {
             id,
@@ -467,6 +503,7 @@ impl Activity {
             detail: Mutex::new(String::new()),
             cancellable: AtomicBool::new(cancel.is_some()),
             cancel,
+            must_finish,
             gate: Mutex::new(()),
             parent,
             batch,
@@ -518,11 +555,39 @@ impl Activity {
         lock(&self.inner.finished).iter().cloned().collect()
     }
 
+    /// Tasks that were asked to stop and still hold their row: what Quit Anyway waits for.
+    pub fn stopping(&self) -> Vec<TaskInfo> {
+        lock(&self.inner.tasks).iter().filter(|e| e.is_cancellable() && e.is_cancelled()).map(|e| e.info()).collect()
+    }
+
     /// Tasks that quitting would cut short: cancellable ones not already stopping.
     pub fn running_cancellable(&self) -> Vec<TaskInfo> {
         lock(&self.inner.tasks).iter().filter(|e| e.is_cancellable() && !e.is_cancelled()).map(|e| e.info()).collect()
     }
+
+    /// Tasks that can't be stopped now and that quitting would cut off with something lost ([`Cancel::MustFinish`],
+    /// or a step that turned cancelling off): Quit names them, and Quit Anyway waits for them.
+    pub fn running_must_finish(&self) -> Vec<TaskInfo> {
+        lock(&self.inner.tasks).iter().filter(|e| e.must_finish_now()).map(|e| e.info()).collect()
+    }
+
+    /// What Quit Anyway waits for, up to [`QUIT_DRAIN`]: the tasks asked to stop that still hold their row
+    /// ([`Self::stopping`]), and those that must finish ([`Self::running_must_finish`]).
+    pub fn quit_waits_for(&self) -> Vec<TaskInfo> {
+        lock(&self.inner.tasks).iter().filter(|e| (e.is_cancellable() && e.is_cancelled()) || e.must_finish_now()).map(|e| e.info()).collect()
+    }
 }
+
+/// How long Quit Anyway waits for the tasks it asked to stop and those that must finish, before the process ends
+/// anyway.
+pub const QUIT_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a plug-in gets to wind down once quitting tells it to: shorter than [`QUIT_DRAIN`], so a plug-in that
+/// stalls can't hold the app past its own limit.
+pub const PLUGIN_QUIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long the drain may take before the quit prompt swaps its buttons for a spinner.
+pub const QUIT_SPINNER_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A task's place in the list, held by whoever owns the job; dropping it removes the row.
 pub struct TaskGuard {
@@ -609,7 +674,7 @@ impl TaskGuard {
     pub fn child(&self, kind: &'static str, label: &str) -> TaskGuard {
         let cancel = match &self.entry.cancel {
             Some(flag) => Cancel::Flag(flag.clone()),
-            None => Cancel::No,
+            None => Cancel::Drop("the batch's row stands for it at Quit"),
         };
         self.activity.register(kind, label, cancel, Some(self.entry.id), false)
     }
@@ -748,7 +813,7 @@ mod tests {
     #[test]
     fn names_are_capped() {
         let a = Activity::default();
-        let g = a.start("x", "{k}", Cancel::No);
+        let g = a.start("x", "{k}", Cancel::Drop("test"));
         g.name("k", &"n".repeat(5000));
         for i in 0..20 {
             g.name(["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"][i % 10], "v");
@@ -780,6 +845,23 @@ mod tests {
     }
 
     #[test]
+    fn the_plug_in_window_is_shorter_than_the_app_timer() {
+        assert!(PLUGIN_QUIT_WINDOW < QUIT_DRAIN, "a stalled plug-in must not hold the app past its own limit");
+        assert!(QUIT_SPINNER_AFTER < PLUGIN_QUIT_WINDOW);
+    }
+
+    #[test]
+    fn stopping_lists_cancelled_tasks_until_they_end() {
+        let a = Activity::default();
+        let g = a.start("export", "Exporting", Cancel::Yes);
+        assert!(a.stopping().is_empty(), "nothing was asked to stop");
+        assert_eq!(a.cancel_all(), 1);
+        assert_eq!(a.stopping().len(), 1);
+        drop(g);
+        assert!(a.stopping().is_empty(), "the row goes when the task ends");
+    }
+
+    #[test]
     fn cancel_sets_the_adopted_flag() {
         let a = Activity::default();
         let flag = Arc::new(AtomicBool::new(false));
@@ -793,8 +875,10 @@ mod tests {
     fn cancel_errors_instead_of_panicking() {
         let a = Activity::default();
         assert!(a.cancel(42).is_err());
-        let g = a.start("faces", "Finding faces", Cancel::No);
+        let g = a.start("faces", "Finding faces", Cancel::Drop("test"));
         assert!(a.cancel(g.id()).is_err());
+        let m = a.start("move", "Moving", Cancel::MustFinish("test"));
+        assert!(a.cancel(m.id()).is_err());
         let h = a.start("lightroom", "Importing Lightroom catalog", Cancel::Yes);
         h.set_cancellable(false);
         assert!(a.cancel(h.id()).is_err());
@@ -804,9 +888,34 @@ mod tests {
     #[test]
     fn cancel_all_counts_only_cancellable() {
         let a = Activity::default();
-        let (_x, _y, _z) = (a.start("export", "E", Cancel::Yes), a.start("import", "I", Cancel::Yes), a.start("faces", "F", Cancel::No));
+        let (_x, _y, _z) = (a.start("export", "E", Cancel::Yes), a.start("import", "I", Cancel::Yes), a.start("faces", "F", Cancel::Drop("test")));
         assert_eq!(a.cancel_all(), 2);
         assert!(a.running_cancellable().is_empty());
+    }
+
+    /// Quit names and waits for what must finish (a `MustFinish` task, a step that turned cancelling off), and
+    /// neither names nor waits for a task that loses nothing when cut off.
+    #[test]
+    fn quit_waits_for_tasks_that_must_finish_and_not_for_those_that_lose_nothing() {
+        let a = Activity::default();
+        let must = a.start("move", "Moving", Cancel::MustFinish("test"));
+        let _drop = a.start("lensDatabase", "Reading", Cancel::Drop("test"));
+        let commit = a.start("lightroom", "Importing", Cancel::Yes);
+        let stopping = a.start("export", "Exporting", Cancel::Yes);
+        let running = a.start("import", "Importing", Cancel::Yes);
+        commit.set_cancellable(false);
+        a.cancel(stopping.id()).unwrap();
+        let ids = |v: Vec<TaskInfo>| v.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(a.running_must_finish()), vec![must.id(), commit.id()], "the MustFinish row and the step that must finish");
+        assert_eq!(ids(a.running_cancellable()), vec![running.id()]);
+        assert_eq!(ids(a.quit_waits_for()), vec![must.id(), commit.id(), stopping.id()], "the drain waits for these, not the Drop row");
+        // once its step is over, the import can be stopped again, and stops being one that must finish
+        commit.set_cancellable(true);
+        assert_eq!(ids(a.running_must_finish()), vec![must.id()]);
+        // a batch that can't be stopped stands for its photos' rows: they are never named twice
+        let batch = a.start_batch("ai", "AI", Cancel::MustFinish("test"));
+        let _child = batch.child("ai", "photo");
+        assert_eq!(ids(a.running_must_finish()), vec![must.id(), batch.id()]);
     }
 
     #[test]
@@ -915,10 +1024,10 @@ mod tests {
     #[test]
     fn a_child_of_a_batch_that_ended_is_a_row_of_its_own() {
         let a = Activity::default();
-        let b = a.start_batch("ai", "Updating AI masks", Cancel::No);
+        let b = a.start_batch("ai", "Updating AI masks", Cancel::Drop("test"));
         let id = b.id();
         drop(b);
-        let c = a.start_child(id, "ai", "Analyzing photo for AI masks", Cancel::No);
+        let c = a.start_child(id, "ai", "Analyzing photo for AI masks", Cancel::Drop("test"));
         assert_eq!(a.list()[0].parent, None);
         drop(c);
         // the estimate is never absurd: total unknown, all done
@@ -935,6 +1044,25 @@ mod tests {
         }
         assert_eq!(a.finished().len(), MAX_FINISHED);
         assert_eq!(a.finished()[0].reasons[0].chars().count(), MAX_TEXT);
+    }
+
+    /// A long reason keeps its start and its end (the cause), and a Windows path in it is plain.
+    #[test]
+    fn long_reasons_keep_the_cause() {
+        let a = Activity::default();
+        let g = a.start_batch("plugin", "P", Cancel::Drop("test"));
+        let long = format!(r"fs.copy failed: the disk is full (copying {}\a.dng)", r"C:\Users\x".repeat(40));
+        g.item_failed(&long);
+        g.item_failed(r"fs.copy failed: access denied (copying \\?\C:\Users\a.dng)");
+        g.item_failed(&format!("{}: the disk is full", "a".repeat(400)));
+        drop(g);
+        let r = &a.finished()[0].reasons;
+        assert_eq!(r[0].chars().count(), MAX_TEXT, "{}", r[0]);
+        assert!(r[0].starts_with("fs.copy failed: the disk is full") && r[0].ends_with(r"\a.dng)"), "{}", r[0]);
+        assert!(r[2].ends_with(": the disk is full"), "{}", r[2]);
+        if cfg!(windows) {
+            assert_eq!(r[1], r"fs.copy failed: access denied (copying C:\Users\a.dng)");
+        }
     }
 
     #[test]

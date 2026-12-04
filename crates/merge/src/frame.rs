@@ -301,15 +301,44 @@ fn raw_frame(
     Ok(f)
 }
 
-/// Negative values to 0, and NaN / infinite ones (a damaged float file) too: one would spread over
-/// every filter that reads it.
+/// Negative values to 0, and NaN / infinite ones (a damaged float file) to what every other float reader makes of them
+/// ([`lcc_codecs::finite_sample`]: NaN and -inf are 0, +inf is the brightest an EXR can say, 65504): one would spread
+/// over every filter that reads it, and +inf is a highlight, not a black hole.
 fn sanitize(img: &mut Rgb32f) {
-    img.data.par_iter_mut().for_each(|p| *p = p.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }));
+    img.data.par_iter_mut().for_each(|p| *p = p.map(sanitized_sample));
+}
+
+/// One sample of a frame as the merge reads it: [`lcc_codecs::finite_sample`], then negatives to 0.
+fn sanitized_sample(v: f32) -> f32 {
+    lcc_codecs::finite_sample(v).max(0.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Not-a-number and infinite samples, and negative ones, as the merge reads them: NaN, -inf and negatives are 0, +inf is
+    /// the brightest value the other float readers give it (65504, not black), a finite sample is kept, and a frame's
+    /// pixels all go through it.
+    #[test]
+    fn samples_are_read_as_the_other_float_readers_read_them() {
+        for (v, want) in [
+            (f32::INFINITY, 65504.0),
+            (f32::NEG_INFINITY, 0.0),
+            (f32::NAN, 0.0),
+            (-0.5, 0.0),
+            (-0.0, 0.0),
+            (0.0, 0.0),
+            (0.25, 0.25),
+            (65504.0, 65504.0),
+            (1e30, 1e30),
+        ] {
+            assert_eq!(sanitized_sample(v), want, "{v}");
+        }
+        let mut img = Rgb32f::from_fn(2, 1, |x, _| if x == 0 { [f32::INFINITY, f32::NAN, -1.0] } else { [0.5, f32::NEG_INFINITY, 2.0] });
+        sanitize(&mut img);
+        assert_eq!(img.data, [[65504.0, 0.0, 0.0], [0.5, 0.0, 2.0]]);
+    }
 
     #[test]
     fn exposure_from_exif() {

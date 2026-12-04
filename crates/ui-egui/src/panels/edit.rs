@@ -797,7 +797,6 @@ fn treatment_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSe
                 let r = ui.add_enabled_ui(!applied, |ui| text_button(ui, "auto", crate::i18n::tr("Auto"), false)).inner;
                 if r.clicked() {
                     let _ = app.run("develop.auto", json!({}));
-                    app.toast(ui.ctx(), crate::i18n::tr("Auto settings applied"));
                 }
             });
         });
@@ -1739,9 +1738,8 @@ fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         if r.clicked() {
             let target = app.ui.proof_profile.as_ref().map_or_else(|| app.ui.proof.space.label().to_string(), |(_, n)| n.clone());
             let name = crate::i18n::tr_format!("Proof Copy ({})", target);
-            if app.run("photo.virtualCopy", json!({"ids": [id.0], "name": name})).is_ok() {
-                app.toast(ui.ctx(), crate::i18n::tr("Proof copy created"));
-            }
+            // (the overlay says "Create Virtual Copy")
+            let _ = app.run("photo.virtualCopy", json!({"ids": [id.0], "name": name}));
         }
     });
     divider(ui);
@@ -3610,7 +3608,13 @@ fn start_vignetting_calibration_create(app: &mut LccApp, ctx: &egui::Context, id
             }
         }
     };
-    if let Err(e) = crate::tasks::spawn(app, tr("Measuring the vignetting reference"), Some("vignettingCalibration"), work, done) {
+    if let Err(e) = crate::tasks::spawn(
+        app,
+        tr("Measuring the vignetting reference"),
+        Some(("vignettingCalibration", lcc_engine::activity::Cancel::Drop("measures; the UI thread keeps the map"))),
+        work,
+        done,
+    ) {
         app.ui.vignetting_calibration_creating = None;
         app.toast_error(ctx, e);
     }
