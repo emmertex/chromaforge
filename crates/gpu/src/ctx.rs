@@ -2007,6 +2007,31 @@ mod tests {
         assert!(!src.contains("1e-3"), "the band weight floor is typed into skin.wgsl");
     }
 
+    /// The joint colour NR's median of 8 (`med8` in `nrcj.wgsl`, written on plain variables a to h) is the CPU's sorting
+    /// network, comparator for comparator and in order (`nrc_joint::MEDIAN8_NETWORK`): a pair edited on one side only
+    /// (which the equivalence test sees only with an adapter, and only if it changes a pixel it happens to compare) fails
+    /// here. Each comparator reads `let tN = min(X, Y); Y = max(X, Y); X = tN;`, the result is the mean of the middle two.
+    #[test]
+    fn the_kernels_median_network_is_the_cpus() {
+        use lcc_pipeline::nrc_joint::{MEDIAN8_MIDDLE, MEDIAN8_NETWORK};
+        let src = include_str!("wgsl/nrcj.wgsl");
+        let body = src.split("fn med8(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap_or_default();
+        assert!(!body.is_empty(), "med8 moved");
+        let letter = |i: usize| ["a", "b", "c", "d", "e", "f", "g", "h"].get(i).copied().unwrap_or("?");
+        let lines: Vec<&str> = body.lines().map(str::trim).collect();
+        let at = |k: usize| lines.iter().position(|l| l.starts_with(&format!("let t{k} = min(")));
+        for (k, &(i, j)) in MEDIAN8_NETWORK.iter().enumerate() {
+            let (x, y) = (letter(i), letter(j));
+            let Some(p) = at(k) else { panic!("comparator {k} is missing from med8") };
+            assert_eq!(lines.get(p).copied(), Some(format!("let t{k} = min({x}, {y});").as_str()), "comparator {k}");
+            assert_eq!(lines.get(p + 1).copied(), Some(format!("{y} = max({x}, {y});").as_str()), "comparator {k}");
+            assert_eq!(lines.get(p + 2).copied(), Some(format!("{x} = t{k};").as_str()), "comparator {k}");
+        }
+        assert!(at(MEDIAN8_NETWORK.len()).is_none(), "med8 has more comparators than the CPU's table");
+        let (m, n) = (letter(MEDIAN8_MIDDLE.0), letter(MEDIAN8_MIDDLE.1));
+        assert!(lines.contains(&format!("return 0.5 * ({m} + {n});").as_str()), "the median is not the mean of {m} and {n}");
+    }
+
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
     #[test]
     fn every_entry_point_has_a_kernel() {

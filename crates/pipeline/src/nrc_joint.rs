@@ -469,35 +469,42 @@ impl SpeckBrake {
     pub const OFF: SpeckBrake = SpeckBrake { threshold: f32::INFINITY, share: 0.0 };
 }
 
-/// The median (mean of the middle two) of 8 values, by an optimal 19-comparator sorting network
-/// (the GPU kernel uses the same one).
+/// The comparators of the 19-comparator sorting network of 8 values (an optimal one): each `(i, j)` puts the smaller of
+/// element `i` and `j` into `i`, the larger into `j`, in this order. The speck brake's CPU ([`median8`]) and the GPU kernel
+/// (`med8` in `nrcj.wgsl`, written on plain variables a to h = elements 0 to 7) run exactly these; the gpu crate's tests
+/// read the kernel's comparators against this table without an adapter.
+pub const MEDIAN8_NETWORK: [(usize, usize); 19] = [
+    (0, 2),
+    (1, 3),
+    (4, 6),
+    (5, 7),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+    (0, 1),
+    (2, 3),
+    (4, 5),
+    (6, 7),
+    (2, 4),
+    (3, 5),
+    (1, 4),
+    (3, 6),
+    (1, 2),
+    (3, 4),
+    (5, 6),
+];
+/// The two elements of the sorted 8 whose mean is the median.
+pub const MEDIAN8_MIDDLE: (usize, usize) = (3, 4);
+
+/// The median (mean of the middle two) of 8 values, by the sorting network [`MEDIAN8_NETWORK`].
 fn median8(v: [f32; 8]) -> f32 {
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = v;
-    let cmp = |x: &mut f32, y: &mut f32| {
-        let (lo, hi) = (x.min(*y), x.max(*y));
-        (*x, *y) = (lo, hi);
-    };
-    cmp(&mut a, &mut c);
-    cmp(&mut b, &mut d);
-    cmp(&mut e, &mut g);
-    cmp(&mut f, &mut h);
-    cmp(&mut a, &mut e);
-    cmp(&mut b, &mut f);
-    cmp(&mut c, &mut g);
-    cmp(&mut d, &mut h);
-    cmp(&mut a, &mut b);
-    cmp(&mut c, &mut d);
-    cmp(&mut e, &mut f);
-    cmp(&mut g, &mut h);
-    cmp(&mut c, &mut e);
-    cmp(&mut d, &mut f);
-    cmp(&mut b, &mut e);
-    cmp(&mut d, &mut g);
-    cmp(&mut b, &mut c);
-    cmp(&mut d, &mut e);
-    cmp(&mut f, &mut g);
-    let _ = (a, b, c, f, g, h);
-    0.5 * (d + e)
+    let mut v = v;
+    for (i, j) in MEDIAN8_NETWORK {
+        let (a, b) = (v[i], v[j]);
+        (v[i], v[j]) = (a.min(b), a.max(b));
+    }
+    0.5 * (v[MEDIAN8_MIDDLE.0] + v[MEDIAN8_MIDDLE.1])
 }
 
 use lcc_raster::smoothstep;
@@ -1390,5 +1397,26 @@ mod tests {
             assert_eq!(margin, GUIDE_MARGIN, "the margin is the named one");
         }
         assert_eq!(reach(&[]), GUIDE_MARGIN, "no scales: the guide's margin alone");
+    }
+
+    /// The network sorts: its median is the mean of the middle two of the sorted values, for every ordering of ties and
+    /// sign, and the comparators are 19 pairs of distinct elements.
+    #[test]
+    fn median8_is_the_median_of_eight() {
+        assert!(MEDIAN8_NETWORK.iter().all(|&(i, j)| i < j && j < 8));
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // a handful of distinct values, so ties are common, both signs
+            (seed >> 40) as f32 % 5.0 - 2.0
+        };
+        for _ in 0..5000 {
+            let v: [f32; 8] = std::array::from_fn(|_| next());
+            let mut sorted = v;
+            sorted.sort_by(f32::total_cmp);
+            assert_eq!(median8(v), 0.5 * (sorted[3] + sorted[4]), "{v:?}");
+        }
     }
 }
