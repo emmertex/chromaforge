@@ -75,7 +75,7 @@ macro_rules! looks {
 /// positive is no look at all (the user's settings, borrowed); above 200 % it is 200 %.
 pub fn effective(s: &DevelopSettings) -> Cow<'_, DevelopSettings> {
     let amount = s.profile.amount;
-    let k = (amount / 100.0).clamp(0.0, 2.0);
+    let k = if amount.is_nan() { 0.0 } else { (amount / 100.0).clamp(0.0, 2.0) };
     let id = s.profile.id.as_str();
     if id == "lc.color" || id.is_empty() || k == 0.0 {
         return Cow::Borrowed(s);
@@ -326,5 +326,29 @@ mod tests {
             let s = with(id, 100.0);
             assert!(matches!(effective(&s), Cow::Borrowed(_)), "{id:?} is no look and must leave the settings alone");
         }
+    }
+
+    #[test]
+    fn a_nan_or_out_of_range_amount_never_reaches_the_sliders() {
+        let base = with("lc.vivid", 100.0);
+        let full = effective(&base).into_owned();
+        for amount in [f64::NAN, 0.0, -0.0, -1.0, -100.0, f64::NEG_INFINITY] {
+            let s = with("lc.vivid", amount);
+            assert!(matches!(effective(&s), Cow::Borrowed(_)), "amount {amount} renders no look");
+        }
+        // above 200 % is 200 %, and nothing but the amount's own field is touched
+        let double = effective(&with("lc.vivid", 200.0)).into_owned();
+        for amount in [200.5, 1000.0, f64::INFINITY] {
+            let e = effective(&with("lc.vivid", amount)).into_owned();
+            assert_eq!(e.light.contrast, double.light.contrast, "amount {amount}");
+            assert_eq!(e.color.saturation, double.color.saturation);
+        }
+        assert!(double.light.contrast > full.light.contrast, "200 % is more than 100 %");
+        for e in [&full, &double] {
+            assert!(e.light.contrast.is_finite() && e.color.saturation.is_finite() && e.color.vibrance.is_finite());
+        }
+        // a tiny positive amount is a tiny look, not none
+        let tiny = effective(&with("lc.vivid", 1e-6)).into_owned();
+        assert!(tiny.light.contrast > 0.0 && tiny.light.contrast < 1e-3);
     }
 }
