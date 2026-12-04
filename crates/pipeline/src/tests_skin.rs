@@ -369,6 +369,44 @@ fn the_retouch_fades_out_over_the_segmentations_soft_edge() {
     assert!(edge < 0.2 * inside, "and by that share: {edge:.5} against {inside:.5} inside");
 }
 
+/// Pixels with less skin coverage than 1/256 are left exactly as they are; at and above it they are retouched. A hard
+/// edge's far side and the box around a skin shape sit at a coverage of 1e-5 and below, a soft edge crosses the floor
+/// between the logits -5.5 and -4.1.
+#[test]
+fn pixels_below_the_coverage_floor_are_left_alone_and_those_above_it_are_retouched() {
+    let (w, h, d) = (800usize, 300usize, 100.0);
+    // full skin up to x = 0.5, then a ramp of 120 logits per unit down to -12 at 0.6; a spot of skin in the far corner
+    // makes the box cover the ramp's whole length
+    let skin = |x: f64, y: f64| if x > 0.95 && y > 0.8 { 12.0 } else { (12.0 - (x - 0.5).max(0.0) * 240.0).max(-12.0) as f32 };
+    let s = settings_soft(SkinSmoothing { amount: 100.0, ..Default::default() }, d / w as f64, skin);
+    let before = banded(w, h, d, &[(0.06, 0.05), (0.01, 0.05)]);
+    let frame = Frame::new(w, h, &s, true);
+    let work = skin::plan(w, h, &s, &frame, frame.px_per_long(w)).expect("skin is found");
+    let mut after = before.clone();
+    smooth(&mut after, &s);
+    let floor = 1.0f32 / 256.0; // the documented floor: a coverage under 1/256 is left alone
+    let (mut below, mut above, mut unchanged_below, mut changed_above, mut in_the_band, mut changed_in_the_band) = (0, 0, 0, 0, 0, 0);
+    for (i, c) in work.cover.data.iter().enumerate() {
+        let (x, y) = (i % work.cover.width + work.origin.0, i / work.cover.width + work.origin.1);
+        let moved = after.data[y * w + x] != before.data[y * w + x];
+        if *c < floor * 0.999 {
+            below += 1;
+            unchanged_below += usize::from(!moved);
+        } else if *c > floor * 1.001 {
+            above += 1;
+            changed_above += usize::from(moved);
+            if *c < 4.0 * floor {
+                in_the_band += 1;
+                changed_in_the_band += usize::from(moved);
+            }
+        }
+    }
+    assert!(below > 1000 && in_the_band > 100, "the fixture has pixels below the floor ({below}) and just above it ({in_the_band})");
+    assert_eq!(unchanged_below, below, "a pixel under the floor is left exactly as it is");
+    assert!(changed_above >= above * 99 / 100, "pixels above the floor are retouched: {changed_above} of {above}");
+    assert!(changed_in_the_band >= in_the_band * 95 / 100, "and those just above it: {changed_in_the_band} of {in_the_band}");
+}
+
 /// Skin without a face (somebody facing away): the bands are measured by an average portrait's eye distance
 /// ([`skin::NO_FACE_EYES`] of the long edge), the skin is smoothed at that scale and a window reads that scale's room.
 #[test]
