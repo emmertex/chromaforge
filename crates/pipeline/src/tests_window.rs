@@ -852,3 +852,116 @@ fn a_spot_in_the_tone_equalizer_s_ring_leaves_the_window_as_close_to_the_whole_r
     }
     check_whole("spot in the tone equalizer's ring", &with_spot_left_of(tone, win, 20.0), win, 3, 0.05);
 }
+
+// ---- The whole frame's colour noise model is the frame's -----------------------------------------
+
+fn v8_colour_nr() -> DevelopSettings {
+    let mut s = DevelopSettings { process: lcc_develop::Process::V8.version(), ..Default::default() };
+    s.detail.nr_color = 25.0;
+    s.detail.nr_color_smoothness = 0.0;
+    s
+}
+
+fn clone_spot(at: (f64, f64)) -> lcc_develop::Spot {
+    lcc_develop::Spot {
+        mode: lcc_develop::SpotMode::Clone,
+        points: vec![lcc_geom::Point::new(at.0, at.1)],
+        size: 0.02,
+        feather: 30.0,
+        opacity: 100.0,
+        source_offset: Some(lcc_geom::Point::new(0.1, 0.05)),
+        generated: None,
+        auto: None,
+    }
+}
+
+// Given the joint colour NR, the key of the whole frame's noise model is what the model is measured from (the frame, the
+// white balance, the camera's local tone map and the luminance NR) and nothing else: not the window, and not the spots
+// (the tiles it is measured on leave the retouching out). A window used to carry its own geometry into the key, so every
+// pan of the loupe and every spot edit measured the noise again.
+#[test]
+fn the_colour_noise_key_is_what_the_model_is_measured_from() {
+    let (w, h) = (1664usize, 1536usize);
+    let src = crate::tests::colour_noise_scene(w, h, w * 2 / 3);
+    let req = RenderRequest::fit(w, h);
+    let key =
+        |s: &DevelopSettings, window: Option<PixelWindow>| crate::plan(&src, &SourceInfo::default(), s, &RenderRequest { window, ..req }).noise_key;
+    let nr = v8_colour_nr();
+    let whole = key(&nr, None);
+    for win in [PixelWindow { x: 1400, y: 700, w: 128, h: 128 }, PixelWindow { x: 100, y: 50, w: 300, h: 200 }] {
+        assert_eq!(key(&nr, Some(win)), whole, "a window of the frame shares the frame's model: {win:?}");
+    }
+    // the retouching is not in the tiles: a spot, and a spot moved
+    let mut spotted = nr.clone();
+    spotted.spots.push(clone_spot((0.5, 0.5)));
+    assert_eq!(key(&spotted, None), whole, "a spot");
+    spotted.spots[0].points[0] = lcc_geom::Point::new(0.3, 0.6);
+    assert_eq!(key(&spotted, Some(PixelWindow { x: 1400, y: 700, w: 128, h: 128 })), whole, "a spot moved, seen through a window");
+    // what is measured is in the key
+    let differs = |name: &str, f: &dyn Fn(&mut DevelopSettings)| {
+        let mut s = nr.clone();
+        f(&mut s);
+        assert_ne!(key(&s, None), whole, "{name}");
+    };
+    differs("luminance NR", &|s| s.detail.nr_luminance = 30.0);
+    differs("luminance NR detail", &|s| s.detail.nr_detail = 80.0);
+    differs("white balance", &|s| {
+        s.wb.mode = lcc_develop::WbMode::Custom;
+        s.wb.temp = 3200.0;
+    });
+    differs("the frame (crop)", &|s| s.crop.geometry.rect = Rect { x0: 0.1, y0: 0.1, x1: 0.9, y1: 0.9 });
+    differs("the frame (flip)", &|s| s.crop.flip_h = true);
+}
+
+// Given a frame of many noise tiles, a window of it and the whole frame measure the same noise model, a spot or no spot
+#[test]
+fn a_window_measures_the_noise_of_the_whole_frame() {
+    let (w, h) = (1664usize, 1536usize);
+    let src = crate::tests::colour_noise_scene(w, h, w * 2 / 3);
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(w, h);
+    let nr = v8_colour_nr();
+    let mut spotted = nr.clone();
+    spotted.spots.push(clone_spot((0.45, 0.5)));
+    let model = |s: &DevelopSettings, window: Option<PixelWindow>| {
+        let p = crate::plan(&src, &info, s, &RenderRequest { window, ..req });
+        let n = crate::colour_noise(&src, &info, &p).expect("a frame of many tiles has a model");
+        format!("{n:?}")
+    };
+    let whole = model(&nr, None);
+    assert_eq!(model(&nr, Some(PixelWindow { x: 1400, y: 700, w: 128, h: 128 })), whole);
+    assert_eq!(model(&nr, Some(PixelWindow { x: 100, y: 50, w: 300, h: 200 })), whole);
+    assert_eq!(model(&spotted, Some(PixelWindow { x: 300, y: 600, w: 300, h: 200 })), whole, "a spot is not measured");
+}
+
+// Given the windows of one view rendered through a stage cache, the whole frame's noise model is measured once: the next
+// window finds it in the view's cache, and so does the same window after a spot is moved (neither changes what is measured)
+#[test]
+fn the_windows_of_a_view_share_one_colour_noise_measurement() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let (w, h) = (768usize, 128usize);
+    let src = Arc::new(crate::tests::colour_noise_scene(w, h, w * 2 / 3));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(w, h);
+    let cache = StageCache::default();
+    let mut s = v8_colour_nr();
+    let runs = || crate::COLOUR_NOISE_RUNS.with(std::cell::Cell::get);
+    let at = |x: usize| RenderRequest { window: Some(PixelWindow { x, y: 32, w: 96, h: 64 }), ..req };
+    let before = runs();
+    let first = render_cached(&src, &info, &s, &at(600), &cache).image;
+    assert_eq!(runs() - before, 1, "the first window measures the frame");
+    // another window of the view
+    let _ = render_cached(&src, &info, &s, &at(300), &cache);
+    assert_eq!(runs() - before, 1, "the next window does not");
+    // a spot, placed and moved, in the first window: its pixels change, the measurement is not redone
+    s.spots.push(clone_spot((0.42, 0.5)));
+    let spotted = render_cached(&src, &info, &s, &at(300), &cache).image;
+    s.spots[0].points[0] = lcc_geom::Point::new(0.45, 0.5);
+    let moved = render_cached(&src, &info, &s, &at(300), &cache).image;
+    assert!(spotted.data != moved.data, "the spot moved");
+    assert_eq!(runs() - before, 1, "a spot edit does not measure the noise again");
+    // the shared model is the one a fresh render measures: the window renders as without the cache
+    let fresh = render(&src, &info, &v8_colour_nr(), &at(600)).image;
+    assert!(first.data == fresh.data, "a window rendered through the shared cache is the fresh render");
+}

@@ -604,6 +604,12 @@ impl StageCache {
         self.lock().iter().find(|e| e.geo == geo && Arc::ptr_eq(&e.src, src)).cloned()
     }
 
+    /// The joint colour NR's noise model of the whole frame ([`colour_noise`]) kept under `key` ([`Plan::noise_key`]) by any
+    /// entry of this view for `src`: it is the frame's, not a window's, so the window beside this one has measured it already.
+    fn colour_noise_of(&self, src: &Arc<Rgb32f>, key: u64) -> Option<nrc_joint::JointNoise> {
+        self.lock().iter().filter(|e| Arc::ptr_eq(&e.src, src)).find_map(|e| e.colour_noise.filter(|(k, _)| *k == key).map(|(_, n)| n))
+    }
+
     fn put(&self, e: CacheEntry) {
         let mut v = self.lock();
         v.retain(|o| !(o.geo == e.geo && Arc::ptr_eq(&o.src, &e.src)));
@@ -912,7 +918,19 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // the process picks the colour filter (Update to Current Process, undo)
         joint_nr,
     ));
-    let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail].map(f64::to_bits), detail_scale.to_bits()));
+    // What `colour_noise` measures, and nothing else: the whole output frame's tiles (the frame, not the window, so every window
+    // of it shares the model), as the camera's local tone map, the white balance and the luminance NR leave them. The
+    // retouching (spots, red eye, film dust, generated patches, defringe, the faces to avoid) is left out of the tiles, so
+    // moving a spot does not make the model be measured again.
+    let noise_key = hash_of((
+        format!("{whole_frame:?}"),
+        (full_w, full_h),
+        [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+        format!("{:?}", s.wb),
+        local_tone::enabled(info, s),
+        [d.nr_luminance, d.nr_detail].map(f64::to_bits),
+        detail_scale.to_bits(),
+    ));
     // Lens Blur's distance grid (the depth model's, else from the Subject selection)
     let lens_depth = lens_blur::resolve(aux(), info, s);
     let lens_key = lens_blur::key(s, lens_depth.as_deref(), mask_cap);
@@ -1002,6 +1020,8 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
     if (p.w, p.h) == (fw, fh) && windows.len() == 1 {
         return None;
     }
+    #[cfg(test)]
+    COLOUR_NOISE_RUNS.with(|c| c.set(c.get() + 1));
     let t = profiling().then(std::time::Instant::now);
     let (lum, _) = local::nr_params(s, p.detail_scale);
     // the source oriented and prefiltered once for all tiles
@@ -1179,6 +1199,13 @@ pub fn render_plane(src: &Rgb32f, plane: &Plane, info: &SourceInfo, s: &DevelopS
     })
 }
 
+// Times this thread measured the whole frame's colour noise ([`colour_noise`] past its early returns), for the tests that say
+// a view's windows share one measurement.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COLOUR_NOISE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Times this thread's renders ran the film dust stage on a resample (a hit on the cached dusted copy does not), for
 // the tests that say a frame reused it.
 #[cfg(test)]
@@ -1286,7 +1313,12 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     let cached_nr = cached.as_ref().and_then(|e| e.nr.clone()).filter(|(k, _)| *k == nr_key);
     // kept from the cache unless this render makes a new one (a full render drops it)
     let mut draft_col = cached.as_ref().and_then(|e| e.draft_col.clone()).filter(|_| plan.draft_col_key.is_some());
-    let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
+    // (the model of the whole frame: another window's entry of the same view holds it as well as this one's does)
+    let mut colour_noise = cached
+        .as_ref()
+        .and_then(|e| e.colour_noise)
+        .filter(|(k, _)| *k == plan.noise_key)
+        .or_else(|| shared.and_then(|(a, c)| c.colour_noise_of(a, plan.noise_key)).map(|n| (plan.noise_key, n)));
     let (lin, nr) = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
         Some((_, img)) => (img, cached_nr.map(|(_, n)| n)),
         None => {
