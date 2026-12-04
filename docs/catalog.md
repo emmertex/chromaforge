@@ -205,6 +205,18 @@ My Catalog/
   finds the store changed by another writer (its changes stay in the log). `backup_if_due` makes the backup and
   leaves out its optimise. Skipped photo records also fail the integrity test (`stored_photos != photos`).
 
+- **Damaged log**: a record that fails its checksum with a good record after it ends the replay there (a record can't
+  follow a missing one); the whole log is kept as `catalog.log.damaged-<seq>` and the library carries on from the last
+  good record (`LoadReport::damaged`). A log can hold many sessions' edits (the close no longer compacts it), so the
+  engine says so at every such open (`damaged_log_notice` in `crates/engine/src/library.rs`, shown through
+  `Library::settings_warnings` like the torn-tail and unreadable-record notices), naming the file, and `library.info` →
+  `load.damaged` reports it. A bad record with nothing good after it is a torn end, not damage: dropped, and not
+  counted as left out by the reader an import uses (`transfer::load_readonly_with_report`).
+- **Stale head record**: the load lifts the id counters past every key in the store (`CatalogDb::counters_lifted`); the
+  lifted counters live in memory, and the first checkpoint that writes anything also writes the head (`head_behind`),
+  so a photo removed meanwhile does not give its id to the next one after a reopen. A checkpoint that would write
+  nothing stays a no-op, so a library opened and closed with no edit is still not written.
+
 ## Export as library / import from another library
 
 `crates/catalog/src/transfer.rs`: `export_catalog(catalog, ExportOptions { photos, include_originals,

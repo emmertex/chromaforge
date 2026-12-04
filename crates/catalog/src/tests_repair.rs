@@ -372,7 +372,10 @@ pub(crate) mod v4 {
         let changed: Vec<u64> = after.iter().zip(&before).filter(|(a, b)| a != b).map(|(a, _)| a.0).collect();
         assert_eq!(changed, [ids[3].0], "only the photo that was edited is written");
         let (_, _, second) = open(s.path());
-        assert_eq!(second.damage_found, first.damage_found, "the same damage is found again: nothing was written for it");
+        // (the counters were lifted in memory and the first save wrote the lifted head: that one is no longer reported)
+        let mut first_found = first.damage_found;
+        first_found.retain(|n| n.kind != RepairKind::Counters);
+        assert_eq!(second.damage_found, first_found, "the same damage is found again: nothing was written for it");
     }
 
     /// A sound store is opened as it is: no damage is reported, and the first save writes no photo and changes no collection

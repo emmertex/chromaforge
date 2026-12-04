@@ -1171,3 +1171,44 @@ fn a_damaged_thumbnail_cache_opens_and_its_bad_files_go() {
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A log with one damaged record in the middle: the library opens at the state before it, and says so in plain words, with
+/// the file that keeps the changes after it. A sound log says nothing. (Closing no longer compacts the log, so a damaged
+/// record can cost weeks of edits; the user must not find out only from their ratings.)
+#[test]
+fn a_library_whose_log_is_damaged_part_way_tells_the_user_at_open() {
+    let dir = temp_dir("damaged-log");
+    let mut s = open(&dir, true);
+    let ids = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [ids[3].0]})).unwrap();
+    for rating in [1, 2, 3, 4, 5, 1] {
+        s.execute("photo.rate", &json!({"rating": rating})).unwrap();
+    }
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut sound = open(&dir, true);
+    assert!(sound.take_library_warnings().iter().all(|w| !w.contains("damaged part-way")), "a sound log says nothing");
+    sound.close_library().unwrap();
+    drop(sound);
+
+    // one byte flipped inside the second record
+    let log_path = dir.join(lcc_catalog::journal::LOG);
+    let mut bytes = std::fs::read(&log_path).unwrap();
+    let newlines: Vec<usize> = bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i).collect();
+    assert!(newlines.len() >= 4, "the session left several records: {}", newlines.len());
+    bytes[newlines[0] + 20] ^= 0x01;
+    std::fs::write(&log_path, &bytes).unwrap();
+
+    let mut s = open(&dir, true);
+    let report = s.library.as_ref().unwrap().report.clone();
+    let kept = report.damaged.clone().expect("the damaged log was kept under a name");
+    assert!(dir.join(&kept).exists(), "{kept}");
+    let warnings = s.take_library_warnings();
+    let said = warnings.iter().find(|w| w.contains("damaged part-way")).unwrap_or_else(|| panic!("no notice: {warnings:?}"));
+    assert!(said.contains(&kept) && said.contains("nothing was deleted"), "{said}");
+    assert!(s.take_library_warnings().is_empty(), "handed out once");
+    let info = s.execute("library.info", &json!({})).unwrap();
+    assert!(info["settingsWarnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains(&kept)))), "{info}");
+    drop(s);
+}

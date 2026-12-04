@@ -720,3 +720,150 @@ fn a_catalog_read_for_an_import_follows_a_retried_record_after_a_torn_fragment()
     let (_, opened, r) = open(s.path());
     assert_eq!((opened.photo(id).unwrap().rating, r.torn_fragments), (4, 1));
 }
+
+// ---- review round 4
+
+const META: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
+
+/// Raw access to the head record, as a store written by something that did not keep the id counters has it.
+fn set_head_counter(dir: &Path, field: &str, value: u64) {
+    use redb::ReadableTable;
+    let db = redb::Database::open(dir.join(DB_FILE)).unwrap();
+    let txn = db.begin_write().unwrap();
+    {
+        let mut meta = txn.open_table(META).unwrap();
+        let head = meta.get("head").unwrap().unwrap().value().to_vec();
+        let mut v: serde_json::Value = serde_json::from_slice(&head).unwrap();
+        v[field] = serde_json::json!(value);
+        meta.insert("head", serde_json::to_vec(&v).unwrap().as_slice()).unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+/// The store's head record behind the ids in it (the damage the load's lift of the counters exists for): the first
+/// checkpoint that happens anyway writes the lifted head, so the id of a photo removed meanwhile is not handed out again.
+/// Opening and closing without an edit, and a checkpoint that has nothing to write, still touch no file.
+#[test]
+fn a_stale_head_is_written_by_the_first_checkpoint_so_a_removed_id_is_not_reused() {
+    let s = base_library("close-stale-head", 6);
+    set_head_counter(s.path(), "next_photo", 1);
+    let before = state(s.path());
+    pause();
+    // a session with no edit: the store and the log are left alone, the head stays as it is
+    let (j, c, report) = open(s.path());
+    assert_eq!(c.photos().count(), 6, "{report:?}");
+    close(j, &c, 0);
+    assert_untouched(&before, s.path(), "opening and closing a store with a stale head");
+    // the top photo is removed and the catalog checkpointed (a backup, a compaction, a long log)
+    let (mut j, mut c, _) = open(s.path());
+    let top = c.photos().map(|p| p.id).max().unwrap();
+    edit(&mut j, &mut c, vec![Op::RemovePhoto { id: top }]);
+    j.snapshot(&c).unwrap();
+    drop(j);
+    let (_, mut again, _) = open(s.path());
+    assert_eq!(again.alloc_photo_id().0, top.0 + 1, "the removed photo's id is not handed out again");
+}
+
+/// Same, for a checkpoint with nothing to write: it stays a no-op even beside a stale head (the head waits for a checkpoint
+/// that writes something).
+#[test]
+fn a_checkpoint_that_has_nothing_to_write_does_not_write_a_stale_head() {
+    let s = base_library("close-stale-head-noop", 6);
+    set_head_counter(s.path(), "next_photo", 1);
+    let before = state(s.path());
+    pause();
+    let (mut j, c, _) = open(s.path());
+    j.snapshot(&c).unwrap();
+    drop(j);
+    assert_untouched(&before, s.path(), "a checkpoint of a catalog the store already holds");
+}
+
+/// The store file is gone while the library is open: the close fails, saying so, and the edit is still in the log; nothing
+/// is claimed saved and no store is created from memory.
+#[test]
+fn a_store_that_cannot_be_read_at_close_is_an_error_and_the_edit_stays_in_the_log() {
+    let s = base_library("close-store-gone", 12);
+    let (mut j, mut c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    edit(&mut j, &mut c, vec![Op::SetRating { id, rating: 5 }]);
+    j.flush().unwrap();
+    std::fs::remove_file(s.path().join(DB_FILE)).unwrap();
+    let err = j.close_with_unlogged(&c, 0).expect_err("a close that could not save says so");
+    assert!(err.to_string().contains(DB_FILE), "{err}");
+    assert!(!s.path().join(DB_FILE).exists(), "no store is made from memory");
+    let log = std::fs::read_to_string(s.path().join(LOG)).unwrap();
+    assert!(log.contains("setRating"), "the edit is in the log: {log}");
+}
+
+/// A torn final record (the app was killed while appending it) was never committed: reading the library for an import
+/// leaves nothing out because of it, as the open drops it without calling it damage. A bad record with a good one after
+/// it is damage, and is counted.
+#[test]
+fn an_import_does_not_count_a_torn_final_record_as_left_out() {
+    let torn = |tag: &str, tail: &dyn Fn(&str, u64) -> String| {
+        let s = base_library(tag, 8);
+        let (j, c, _) = open(s.path());
+        let id = c.photos().next().unwrap().id;
+        let seq = j.seq();
+        drop(j);
+        let rate = |n: u64, rating: u8| crate::journal::encode_record(n, &Op::SetRating { id, rating });
+        let log = format!("{}\n{}\n{}", rate(seq + 1, 2), rate(seq + 2, 3), tail(&rate(seq + 3, 4), seq + 3));
+        std::fs::write(s.path().join(LOG), log).unwrap();
+        let (other, report) = transfer::load_readonly_with_report(s.path()).unwrap();
+        let (_, _, opened) = open(s.path());
+        (other.photo(id).unwrap().rating, report, opened, s)
+    };
+    // cut in half, no newline
+    let (rating, report, opened, _s) = torn("close-torn-half", &|r, _| r[..r.len() / 2].to_string());
+    assert_eq!(rating, 3, "the committed records are applied");
+    assert!(!report.any_loss(), "{report:?}");
+    assert!(opened.torn_bytes > 0 && opened.damaged.is_none(), "the open calls it torn: {opened:?}");
+    // a whole bad line ending in a newline, nothing after it: torn as well
+    let (rating, report, opened, _s) = torn("close-torn-line", &|r, _| format!("{}\n", r.replacen("crc\":", "crc\":9", 1)));
+    assert_eq!(rating, 3);
+    assert!(!report.any_loss(), "{report:?}");
+    assert!(opened.torn_bytes > 0 && opened.damaged.is_none(), "{opened:?}");
+    // a bad record with a good one after it: damage, counted, as the open keeps the log as damaged
+    let (rating, report, opened, _s) = torn("close-damaged", &|r, seq| {
+        let id = PhotoId(1);
+        format!("{}\n{}", r.replacen("crc\":", "crc\":9", 1), crate::journal::encode_record(seq + 1, &Op::SetRating { id, rating: 1 }))
+    });
+    assert_eq!(rating, 3, "nothing past the damage is applied");
+    assert!(report.any_loss() && report.log_records_failed >= 1, "{report:?}");
+    assert!(opened.damaged.is_some(), "{opened:?}");
+}
+
+/// One damaged record in the middle of a long log: the replay ends there, every record after it (a good record each,
+/// but none can follow a missing one) is kept whole in `catalog.log.damaged-<seq>`, and the library carries on from the
+/// last good record. (The engine says so at open: `a_library_whose_log_is_damaged_part_way_tells_the_user_at_open`.)
+#[test]
+fn a_damaged_record_mid_log_keeps_the_records_after_it_in_the_named_file() {
+    let s = base_library("close-damaged-mid", 30);
+    let (_, mut reference, _) = open(s.path());
+    let ids: Vec<PhotoId> = reference.photos().map(|p| p.id).collect();
+    let mut all = Vec::new();
+    // three sessions of 20 edits, each closed cleanly: the log keeps them all
+    for session in 0..3u8 {
+        let (mut j, mut c, _) = open(s.path());
+        let ops: Vec<Op> = (0..20).map(|i| Op::SetRating { id: ids[(i + session as usize * 20) % ids.len()], rating: session + 1 }).collect();
+        all.extend(ops.iter().cloned());
+        edit(&mut j, &mut c, ops);
+        close(j, &c, 0);
+    }
+    let log_path = s.path().join(LOG);
+    let mut bytes = std::fs::read(&log_path).unwrap();
+    let ends: Vec<usize> = bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i).collect();
+    assert_eq!(ends.len(), 60, "three closed sessions of 20 records are all in the log");
+    bytes[ends[23] + 20] ^= 0x01; // the 25th record
+    std::fs::write(&log_path, &bytes).unwrap();
+    let (_, c, report) = open(s.path());
+    assert_eq!(report.replayed, 24, "{report:?}");
+    let name = report.damaged.clone().expect("the log was kept as damaged");
+    assert!(name.starts_with("catalog.log.damaged-"), "{name}");
+    assert_eq!(std::fs::read(s.path().join(&name)).unwrap(), bytes, "the damaged log is kept whole, the records after the damage included");
+    // the library is the state before the damage
+    for op in all.into_iter().take(24) {
+        reference.apply(op).unwrap();
+    }
+    assert_eq!(c.to_snapshot(), reference.to_snapshot());
+}

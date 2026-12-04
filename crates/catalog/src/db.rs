@@ -199,6 +199,10 @@ pub struct CatalogDb {
     misfiled: usize,
     /// Whether the last load moved an id counter past the keys in the store.
     counters_lifted: bool,
+    /// Whether the head record on disk is still behind the counters in memory (the load lifted them and no checkpoint has
+    /// written the head since). The baseline's head is the lifted one, so without this a checkpoint that does not move the
+    /// counters leaves the stale head behind, and a removed top id is handed out again after the next open.
+    head_behind: bool,
     /// The `seq` the store holds (`meta.seq`) as of the last open, load or checkpoint.
     stored_seq: u64,
 }
@@ -408,6 +412,7 @@ impl CatalogDb {
             unreadable: 0,
             misfiled: 0,
             counters_lifted: false,
+            head_behind: false,
             stored_seq: 0,
         }
     }
@@ -704,6 +709,7 @@ impl CatalogDb {
         // No id counter lies at or below a key in the store: the next id issued must not be that of a record, one the load
         // couldn't read included (the next save would write over it). The head record is the counters' own place, and a
         // stale one is the damage this protects against.
+        let as_stored = (cat.next_photo, cat.next_album, cat.next_stack);
         cat.next_photo = cat.next_photo.max(cat.photos.keys().next_back().map_or(1, |k| k.0.saturating_add(1)));
         let before = (cat.next_photo, cat.next_album, cat.next_stack);
         let past = |last: Option<u64>| last.map_or(0, |k| k.saturating_add(1));
@@ -711,6 +717,8 @@ impl CatalogDb {
         cat.next_album = cat.next_album.max(past(last_album));
         cat.next_stack = cat.next_stack.max(past(last_stack));
         self.counters_lifted = (cat.next_photo, cat.next_album, cat.next_stack) != before;
+        // (the baseline's head is the lifted one: what is on disk is what the head record said)
+        self.head_behind = (cat.next_photo, cat.next_album, cat.next_stack) != as_stored;
         self.unreadable = bad;
         self.misfiled = misfiled;
         self.stored_seq = seq;
@@ -913,7 +921,9 @@ impl CatalogDb {
             meta.insert("seq", seq.to_string().as_bytes()).map_err(dberr)?;
             meta.insert("generation", generation.to_string().as_bytes()).map_err(dberr)?;
             let head = Head::of(cat);
-            if full || head != self.base.head {
+            // (a stale head is written by the first checkpoint that happens anyway; one that would write nothing is
+            // not made for it, so opening and closing a library still touch no file)
+            if full || head != self.base.head || self.head_behind {
                 // (a head record the load can't read refuses the whole library)
                 if let Some(field) = crate::finite::non_finite_field(&head) {
                     return Err(CatalogError::Invalid(format!(
@@ -1004,6 +1014,7 @@ impl CatalogDb {
         self.generation = generation;
         self.version = crate::journal::VERSION;
         self.stored_seq = seq;
+        self.head_behind = false;
         stats.bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
         stats.commit_ms = t1.elapsed().as_secs_f64() * 1e3;
 
@@ -1055,6 +1066,8 @@ impl CatalogDb {
         };
         let CatalogDb { generation, version, known, base, last, .. } = fresh;
         (self.generation, self.version, self.known, self.base, self.last) = (generation, version, known, base, last);
+        // (the new file's head is `cat`'s)
+        self.head_behind = false;
         Ok(())
     }
 

@@ -139,8 +139,9 @@ fn opening_a_library_with_unreadable_records_writes_nothing() {
     assert_untouched(&before, s.path(), "a library with an unreadable record");
 }
 
-/// The id counters the open lifts are in memory: the store keeps its head record until an edit that changes the head
-/// is saved, and that save (and any edit's) writes only what the edit changes, not the tables it did not touch.
+/// The id counters the open lifts are in memory: the store keeps its head record until the first checkpoint that happens
+/// anyway, which writes the lifted head (so a photo removed meanwhile does not give its id away again); that save, and any
+/// edit's, writes only what the edit changes besides the head, not the tables it did not touch.
 #[test]
 fn the_first_edit_of_a_damaged_library_writes_only_what_it_changes() {
     let s = Scratch::new("open-first-edit");
@@ -157,11 +158,16 @@ fn the_first_edit_of_a_damaged_library_writes_only_what_it_changes() {
     }
     let after = tables(s.path());
     for (table, rows) in &before {
-        if matches!(*table, "photos" | "meta.other") {
+        if matches!(*table, "photos" | "meta.other" | "meta.head") {
             continue;
         }
         assert_eq!(&after[table], rows, "the table {table} was not touched by the edit");
     }
+    let lifted = |t: &BTreeMap<&str, Vec<(String, Vec<u8>)>>| {
+        serde_json::from_slice::<serde_json::Value>(&t["meta.head"][0].1).unwrap()["next_album"].as_u64().unwrap()
+    };
+    assert_eq!(lifted(&before), 1, "setup: the stored counter was behind");
+    assert!(lifted(&after) > 1, "the first checkpoint wrote the lifted head");
     let changed: Vec<&String> = after["photos"].iter().zip(&before["photos"]).filter(|(a, b)| a != b).map(|(a, _)| &a.0).collect();
     assert_eq!(changed.len(), 1, "only the edited photo's record is written: {changed:?}");
     assert_eq!(after["photos"].len(), before["photos"].len());
@@ -172,11 +178,7 @@ fn the_first_edit_of_a_damaged_library_writes_only_what_it_changes() {
     j.append(&[Op::AddAlbum { album: Album::new(new, "New") }]).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
-    let head = |t: &BTreeMap<&str, Vec<(String, Vec<u8>)>>| {
-        serde_json::from_slice::<serde_json::Value>(&t["meta.head"][0].1).unwrap()["next_album"].as_u64().unwrap()
-    };
-    assert_eq!(head(&before), 1, "setup: the stored counter was behind");
-    assert!(head(&tables(s.path())) > new.0, "now past the id in use");
+    assert!(lifted(&tables(s.path())) > new.0, "now past the id in use");
 }
 
 /// Reading another catalog to import from it is no write to it either.

@@ -1055,6 +1055,7 @@ impl Session {
         let frozen = if own_store { serde_json::Map::new() } else { read_frozen(files.as_mut()) };
         let upgraded = upgrade_notice(&report);
         let torn = torn_notice(&report);
+        let damaged = damaged_log_notice(&report, &dir);
         let unreadable = unreadable_notice(&report);
         self.library = Some(Library {
             dir,
@@ -1074,6 +1075,7 @@ impl Session {
                 .into_iter()
                 .chain(upgraded)
                 .chain(torn)
+                .chain(damaged)
                 .chain(unreadable)
                 .chain(settings.warnings)
                 .collect(),
@@ -1842,6 +1844,23 @@ fn torn_notice(report: &LoadReport) -> Option<String> {
     })
 }
 
+/// What a library whose log of recent changes was damaged part-way must tell the user: the open replays the log up to the
+/// damaged record and stops there, since the records after it cannot follow a missing one, and the whole log is kept
+/// untouched as `catalog.log.damaged-<n>` while the library carries on from the last good record. The changes after the
+/// damage are therefore not in the library the user sees, which is exactly what they must be told (a log can hold weeks of
+/// edits: closing a library no longer rewrites it). Always worth a word, however few records follow.
+fn damaged_log_notice(report: &LoadReport, dir: &std::path::Path) -> Option<String> {
+    let name = report.damaged.as_deref()?;
+    Some(format!(
+        "The library's list of recent changes was damaged part-way, so only the changes made before the damage are in the \
+         library now. The changes made after it (ratings, flags, keywords, collections and other edits) are not in what \
+         you see, but nothing was deleted: they are kept in the file {name} in {}. Keep that file. To get those changes \
+         back, restore the library's catalog files from a backup made before this happened, or report the problem and \
+         attach that file. If you only want to carry on, nothing needs to be done.",
+        dir.display()
+    ))
+}
+
 /// What a library whose catalog store holds records this version could not read must tell the user: they are left
 /// out of what the library shows, kept as they are in the store, and the store is not optimised meanwhile (that would
 /// delete them). The likely cause is a version of the app that wrote something this one can't read.
@@ -1916,6 +1935,17 @@ mod resolve_tests {
         let big = torn_notice(&r(6_442_450_941)).unwrap();
         assert!(big.contains("6.4 GB") && big.contains("import them"), "{big}");
         assert!(torn_notice(&r(49_000_000)).unwrap().contains("49 MB"));
+    }
+
+    /// A log damaged part-way is said at open, with the name of the file that keeps what came after the damage; a sound log
+    /// says nothing.
+    #[test]
+    fn a_damaged_log_is_said_in_plain_words_with_the_file_that_keeps_the_rest() {
+        let dir = std::path::Path::new("/lib");
+        assert!(damaged_log_notice(&LoadReport::default(), dir).is_none());
+        let r = LoadReport { damaged: Some("catalog.log.damaged-119".into()), ..Default::default() };
+        let n = damaged_log_notice(&r, dir).unwrap();
+        assert!(n.contains("catalog.log.damaged-119") && n.contains("/lib") && n.contains("nothing was deleted") && n.contains("backup"), "{n}");
     }
 
     /// Records the catalog store could not decode are said in plain words at open; a library read whole says nothing.

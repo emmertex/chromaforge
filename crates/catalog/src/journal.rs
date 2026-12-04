@@ -230,6 +230,21 @@ pub(crate) type DbSlot = Option<crate::db::CatalogDb>;
 #[cfg(target_arch = "wasm32")]
 pub(crate) type DbSlot = Option<()>;
 
+/// Whether the log carries every change since the checkpoint the v4 store holds, and the store is the file this session
+/// loaded or wrote (the baseline the proof starts from: a store replaced under it is not that). `false` without a v4 store.
+#[cfg(not(target_arch = "wasm32"))]
+fn log_proves_the_store(db: &DbSlot, log: &[u8], seq: u64, catalog: &Catalog) -> bool {
+    db.as_ref().is_some_and(|db| db.is_as_left() && db.log_carries_every_change(log, seq, catalog))
+}
+
+/// The web build keeps no v4 store, so there is nothing to prove against and the close checkpoints, as it always did. (Not
+/// reached today: the gate in [`Journal::close_with_unlogged`] needs `v4`, which is never set here. It is the same answer
+/// as the native function gives without a store, kept so that answer is stated in one place per target.)
+#[cfg(target_arch = "wasm32")]
+fn log_proves_the_store(_db: &DbSlot, _log: &[u8], _seq: u64, _catalog: &Catalog) -> bool {
+    false
+}
+
 pub struct Journal {
     /// The v4 store: snapshots are its checkpoints. `None` while a background checkpoint has it
     /// (see `v4`).
@@ -340,6 +355,13 @@ pub fn decode_record(line: &str) -> Option<(u64, Op)> {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
 pub(crate) fn decode_line_or_resync(line: &[u8], last: u64) -> Option<(u64, Op)> {
     std::str::from_utf8(line).ok().and_then(|l| decode_record(l.trim_end_matches('\r'))).or_else(|| resync(line, last).map(|(_, record)| record))
+}
+
+/// Whether a log line is a whole, checksummed record: what makes a bad line before it damage, not a torn tail
+/// ([`Journal::open`] drops a bad line with no record after it as torn, and keeps the log as damaged when one follows).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
+pub(crate) fn line_is_a_record(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|l| matches!(decode_line(l.trim_end_matches('\r')), Line::Record(..)))
 }
 
 /// One log line, decoded.
@@ -1033,16 +1055,7 @@ impl Journal {
             return false;
         }
         let Some(log) = self.store.read(LOG).ok().flatten() else { return false };
-        let seq = self.seq;
-        // (the baseline the proof starts from is the store this session loaded or wrote: a store replaced under it is not that)
-        #[cfg(not(target_arch = "wasm32"))]
-        return self.db.as_ref().is_some_and(|db| db.is_as_left() && db.log_carries_every_change(&log, seq, catalog));
-        // (the web build keeps no v4 store, so there is nothing to prove against: the close checkpoints, as it always did)
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (&log, seq, catalog);
-            return false;
-        }
+        log_proves_the_store(&self.db, &log, self.seq, catalog)
     }
 
     /// Compact like [`Journal::snapshot`], but write the snapshot on a worker thread from a copy

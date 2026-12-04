@@ -267,13 +267,19 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         }
         let mut report = ReadReport { unreadable_records: unreadable, ..Default::default() };
         // the log as `Journal::open` follows it: records after the store's, in order, up to the first that is damaged or
-        // doesn't follow (what comes after it is left out, and counted)
+        // doesn't follow (what comes after it is left out, and counted; a torn end is not)
         let log = std::fs::read(dir.join(LOG)).unwrap_or_default();
         let mut next = seq.saturating_add(1);
         let mut lines = log.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace));
         for line in lines.by_ref() {
             let Some((s, op)) = crate::journal::decode_line_or_resync(line, next.saturating_sub(1)) else {
-                report.log_records_failed += 1;
+                // a bad line with no record after it is the torn end of an append the app never finished (the open drops it as
+                // torn, not as damage): nothing committed was left out. One with a record after it is damage.
+                if lines.clone().any(crate::journal::line_is_a_record) {
+                    report.log_records_failed += 1;
+                } else {
+                    let _ = lines.by_ref().count();
+                }
                 break;
             };
             if s < next {
