@@ -2064,6 +2064,9 @@ pub struct UiState {
     /// The toast with a button, if one is showing ([`ToastAction`]).
     #[serde(skip)]
     pub toast_action: Option<ToastAction>,
+    /// How tall the toast with a button was drawn last frame (it sizes itself), so the stack can make room for it.
+    #[serde(skip)]
+    pub toast_action_h: f32,
     /// The result of the last Find Missing Photos (it searches in the background).
     #[serde(skip)]
     pub last_find_missing: Option<serde_json::Value>,
@@ -3117,6 +3120,7 @@ impl Default for UiState {
             toasts: Vec::new(),
             toasts_dismissed: std::collections::HashSet::new(),
             toast_action: None,
+            toast_action_h: 0.0,
             last_dng_validation: None,
             last_find_missing: None,
             last_find_missing_result: None,

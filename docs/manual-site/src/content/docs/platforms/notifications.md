@@ -12,6 +12,9 @@ The app tells you what happened in two places. Both are set under **Edit ▸ Set
 - A short message for each change you make: what changed, and how many photos it touched ("Create Virtual Copy",
   "Remove from Catalog"). It is the same whether you use a menu, a shortcut, a panel button or a script.
 - Panel buttons that run such a command do not add a second message under it.
+- The overlay and the messages share the window: at the same position they stack, the one that came later nearer the
+  edge and the earlier one moved inward (messages show up to three at a time). An overlay that updates as you drag a
+  slider keeps its place, and stays there when a message leaves.
 - **Show changes** turns it off or limits it to a control surface. **In Develop** and **Elsewhere** choose which
   changes get one.
 

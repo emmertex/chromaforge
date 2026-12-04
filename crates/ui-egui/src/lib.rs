@@ -140,6 +140,7 @@ pub mod soft_keyboard;
 pub mod softpaint;
 pub mod space_hand;
 pub mod speed_edit;
+pub mod stack;
 pub mod state;
 pub mod surface;
 pub mod surface_icons;
