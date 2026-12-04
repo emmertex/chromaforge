@@ -495,6 +495,52 @@ fn a_change_the_overlay_reports_is_never_also_a_toast() {
     }
 }
 
+/// What a panel's button runs, the overlay reports, so the panel adds no toast of its own: Auto and Create Proof Copy
+/// in the Develop panel, and the Find Duplicates window's Remove and Reject. Each button is clicked here, the way a
+/// person does, because these toasts sat in the panels, not in the commands.
+#[test]
+fn a_panel_button_that_runs_a_reported_command_adds_no_toast() {
+    // every button is tried, and what went wrong with each is reported together
+    fn click(h: &mut Headless, id: &str, problems: &mut Vec<String>) {
+        h.app.ui.toasts.clear();
+        let r = h.request("ui.clickWidget", json!({"id": id}), T);
+        if r["ok"] != true {
+            problems.push(format!("{id}: the click failed: {r}"));
+            return;
+        }
+        let s = shown(h);
+        if !s.is_object() {
+            problems.push(format!("{id}: the overlay should report it"));
+        }
+        if h.app.ui.toast().is_some() {
+            problems.push(format!("{id}: the overlay says {s}, so no toast: {:?}", h.app.ui.toasts));
+        }
+    }
+
+    let mut problems = Vec::new();
+    let mut h = demo();
+    open(&mut h, 1);
+    run(&mut h, "osd.settings", json!({"mode": "always"}));
+    click(&mut h, "button:auto", &mut problems);
+    h.request("ui.key", json!({"key": "s"}), T);
+    h.settle(T);
+    click(&mut h, "button:createProofCopy", &mut problems);
+
+    for button in ["button:duplicates.remove", "button:duplicates.reject"] {
+        let src = scratch("duplicates");
+        gradient_jpeg(&src.0.join("one.jpg"), 90);
+        std::fs::copy(src.0.join("one.jpg"), src.0.join("one-again.jpg")).unwrap();
+        let services = Services { png: None, ..Default::default() };
+        let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo().with_fs(), services), [1300.0, 900.0], 1.0);
+        run(&mut h, "library.import", json!({"paths": [src.0.to_string_lossy()], "mode": "add", "importDuplicates": true}));
+        run(&mut h, "library.findDuplicates", json!({}));
+        h.settle(Duration::from_millis(300));
+        run(&mut h, "osd.settings", json!({"mode": "always"}));
+        click(&mut h, button, &mut problems);
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 /// A scratch folder that goes away with the test, however it ends.
 struct Scratch(std::path::PathBuf);
 

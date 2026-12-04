@@ -122,7 +122,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         Err(_) => {
             app.sync = None;
             app.ui.dialog = None;
-            app.toast(ctx, crate::i18n::tr("Scan failed"));
+            app.toast_error(ctx, crate::i18n::tr("Scan failed"));
             return;
         }
     };
@@ -483,5 +483,36 @@ pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
         app.toast(ctx, format!("{name}: {text}"));
     } else {
         app.toast_error(ctx, format!("{name}: {text}"));
+    }
+}
+
+#[cfg(test)]
+mod worker_died_tests {
+    use super::*;
+
+    #[test]
+    fn a_scan_whose_worker_died_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel::<FolderChanges>();
+        drop(tx);
+        let progress = Arc::new(SyncProgress::default());
+        let guard = app.session.activity.start("sync", "Looking for changes", Cancel::Flag(progress.files.cancel.clone()));
+        app.sync = Some(SyncTask { path: "/folder".into(), name: "folder".into(), progress, rx, guard });
+        let d = SyncChoice::default();
+        app.ui.dialog = Some(Dialog::SynchronizeFolder {
+            path: "/folder".into(),
+            name: "folder".into(),
+            disk: false,
+            counts: None,
+            import_new: d.import_new,
+            import_duplicates: false,
+            relink_moved: d.relink_moved,
+            remove_missing: d.remove_missing,
+            read_metadata: d.read_metadata,
+        });
+        poll(&mut app, &ctx);
+        assert!(app.sync.is_none());
+        assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
     }
 }

@@ -111,7 +111,26 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
             app.dng_update = None;
-            app.toast(ctx, crate::i18n::tr("Updating the DNG previews stopped unexpectedly"));
+            app.toast_error(ctx, crate::i18n::tr("Updating the DNG previews stopped unexpectedly"));
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_died_tests {
+    use super::*;
+
+    #[test]
+    fn an_update_whose_worker_died_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = channel::<(Vec<Updated>, bool)>();
+        drop(tx);
+        let guard = app.session.activity.start("dngUpdate", "Updating DNG previews", Cancel::Flag(Arc::new(AtomicBool::new(false))));
+        let library_generation = app.session.library_generation();
+        app.dng_update = Some(DngUpdateTask { total: 1, done: Arc::new(AtomicUsize::new(0)), rx, guard, library_generation });
+        poll(&mut app, &ctx);
+        assert!(app.dng_update.is_none());
+        assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
     }
 }
