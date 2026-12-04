@@ -426,12 +426,18 @@ pub fn scale_plan(sigma: f32, w: usize, h: usize) -> Vec<(usize, f32)> {
 /// wrong value at a window's edge (treated as an image border) moves inwards by delta per sweep, two
 /// sweeps per scale; at the farthest pixel it reaches, a scale's weight and path still read up to delta
 /// further (at most the largest delta); the guide's blur and pilot reach a few pixels, the speck brake
-/// two more. Hence 2·Σdelta + max delta + 10. A window grown by it (or a GPU band's halo) filters its
+/// two more. Hence 2·Σdelta + max delta + [`GUIDE_MARGIN`]. A window grown by it (or a GPU band's halo) filters its
 /// kept pixels as the whole image does.
 pub fn reach(plan: &[(usize, f32)]) -> usize {
     let deltas = plan.iter().map(|d| d.0).fold(0usize, |a, d| a.saturating_add(d.saturating_mul(2)));
-    deltas.saturating_add(plan.last().map_or(0, |d| d.0)).saturating_add(10)
+    deltas.saturating_add(plan.last().map_or(0, |d| d.0)).saturating_add(GUIDE_MARGIN)
 }
+
+/// What [`reach`] adds past the scales: the guide's own reach (the pilot reads a pixel's blur and its axis means, 1 px
+/// around it, of the despeckled image, each pixel of which reads the speck brake's 5 × 5 window, 2 px: 3 px in all)
+/// and room to spare, since the weights decay but the dependence on a pixel does not stop (test:
+/// `the_windows_margin_covers_the_guides_own_reach`, which holds the margin at or over that bound).
+pub const GUIDE_MARGIN: usize = 10;
 
 /// Share of the filtered colour at Color `amount` (0..=1): a ramp up to the default 25.
 pub fn strength(amount: f32) -> f32 {
@@ -1331,5 +1337,58 @@ mod tests {
             assert!(sampled.iter().any(|i| (i % w) % 2 == parity), "no sample in a column of parity {parity}");
             assert!(sampled.iter().any(|i| (i / w) % 2 == parity), "no sample in a row of parity {parity}");
         }
+    }
+
+    /// How far (px, along an axis) a change of one input pixel moves the guide the filter reads its weights from (the
+    /// speck brake's 5 × 5 window, then the pilot's blur and its axis means): the farthest guide pixel that changes by more
+    /// than float noise, for a colour speck, a luminance spike and a plain step, at brake strength 100.
+    fn guide_support() -> usize {
+        let (w, h) = (61usize, 61usize);
+        let clean = Rgb32f::from_fn(w, h, |x, _| if x < 30 { [0.03, 0.02, 0.01] } else { [0.02, 0.03, 0.012] });
+        let input = noisy(&clean, 0x2545_f491_4f6c_dd1d, 0.003);
+        let noise = noise_of_tiles(&[input.clone()]);
+        let guide = |img: &Rgb32f| {
+            let mut original = img.map(yuv);
+            despeck(&mut original, &noise, speck_brake(1.0));
+            pilot(&original, &noise)
+        };
+        let base = guide(&input);
+        let (cx, cy) = (30usize, 30usize);
+        let mut support = 0;
+        for change in [[0.05f32, -0.02377, 0.05], [0.4, 0.4, 0.4], [-0.02, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.0, 0.02]] {
+            let mut changed = input.clone();
+            if let Some(p) = changed.data.get_mut(cy * w + cx) {
+                *p = std::array::from_fn(|k| p[k] + change[k]);
+            }
+            let moved = guide(&changed);
+            for (a, b) in base.c.iter().zip(&moved.c) {
+                for (i, (p, q)) in a.iter().zip(b).enumerate() {
+                    if (p - q).abs() > 1e-6 {
+                        support = support.max((i % w).abs_diff(cx)).max((i / w).abs_diff(cy));
+                    }
+                }
+            }
+        }
+        support
+    }
+
+    /// The window margin past the scales' reach covers what the guide itself reads around a pixel: the speck brake's
+    /// 5 × 5 window (2 px), then the pilot (the blur of 0.8, whose three boxes read their radii's sum, or the axis means
+    /// at one pixel: the larger). A single input pixel moves the guide a pixel away at least, and never past that formal bound, and the
+    /// margin is at least the bound at every scale (the margin has to stay under the stages it covers, and over them).
+    #[test]
+    fn the_windows_margin_covers_the_guides_own_reach() {
+        let blur: usize = lcc_raster::blur::box_radii(0.8).iter().sum();
+        let formal = 2 + blur.max(1);
+        let support = guide_support();
+        assert!((1..=formal).contains(&support), "a pixel moves the guide up to {support} px away; the formal bound is {formal}");
+        for sigma in [4.0f32, 12.0, 27.0] {
+            let plan = scale_plan(sigma, usize::MAX, usize::MAX);
+            let scales: usize = plan.iter().map(|d| 2 * d.0).sum::<usize>() + plan.last().map_or(0, |d| d.0);
+            let margin = reach(&plan) - scales;
+            assert!(margin >= formal, "sigma {sigma}: a margin of {margin} px past the scales does not cover the guide's {formal}");
+            assert_eq!(margin, GUIDE_MARGIN, "the margin is the named one");
+        }
+        assert_eq!(reach(&[]), GUIDE_MARGIN, "no scales: the guide's margin alone");
     }
 }
