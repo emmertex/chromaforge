@@ -2621,8 +2621,14 @@ pub fn updates_running() -> bool {
     update_lock().is_some()
 }
 
-/// Runs `work` on a worker with an activity row `label`, one at a time.
-fn start_update_work(app: &mut LccApp, ctx: &egui::Context, label: &str, work: impl FnOnce() -> UpdateDone + Send + 'static) -> Result<(), String> {
+/// Runs `work` on a worker with an activity row `label` (`cancel` as the row's), one at a time.
+fn start_update_work(
+    app: &mut LccApp,
+    ctx: &egui::Context,
+    label: &str,
+    cancel: Cancel,
+    work: impl FnOnce() -> UpdateDone + Send + 'static,
+) -> Result<(), String> {
     let mut g = update_lock();
     if g.is_some() {
         return Err(tr("A plug-in update is already being checked or downloaded").to_string());
@@ -2636,7 +2642,7 @@ fn start_update_work(app: &mut LccApp, ctx: &egui::Context, label: &str, work: i
             repaint.request_repaint();
         })
         .map_err(|e| e.to_string())?;
-    let guard = app.session.activity.start("plugins", label, Cancel::No);
+    let guard = app.session.activity.start("plugins", label, cancel);
     *g = Some(UpdateTask { done, _guard: guard });
     Ok(())
 }
@@ -2652,14 +2658,19 @@ fn start_check(app: &mut LccApp, ctx: &egui::Context, id: Option<String>, due: b
             return Ok(());
         }
     }
-    start_update_work(app, ctx, "Checking plug-ins for updates", move || {
-        UpdateDone::Checked(lcc_engine::cmd::plugins::check_updates(id.as_deref(), due).map_err(|e| e.to_string()))
+    // stops between feeds: the ones not fetched are due again
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    start_update_work(app, ctx, "Checking plug-ins for updates", Cancel::Flag(cancel), move || {
+        let stopped = || stop.load(Ordering::Relaxed);
+        UpdateDone::Checked(lcc_engine::cmd::plugins::check_updates_until(id.as_deref(), due, &stopped).map_err(|e| e.to_string()))
     })
 }
 
 /// Downloads plug-in `id`'s update on a worker; [`poll_updates`] installs it.
 fn start_update(app: &mut LccApp, ctx: &egui::Context, id: String, accept: bool, by_user: bool) -> Result<(), String> {
-    start_update_work(app, ctx, "Downloading a plug-in update", move || {
+    let why = "one download; the UI thread installs it only once it is whole";
+    start_update_work(app, ctx, "Downloading a plug-in update", Cancel::Drop(why), move || {
         let bytes = lcc_engine::cmd::plugins::download_update(&id).map_err(|e| e.to_string());
         UpdateDone::Downloaded { id, accept, by_user, bytes }
     })
@@ -2939,6 +2950,26 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> bo
 mod tests {
     use super::*;
 
+    /// The update check runs under a row the user can stop (✕, Quit): the row carries the flag the
+    /// check reads between feeds (`check_updates_until`, tested in the engine), and a stopped check ends.
+    #[test]
+    fn the_update_check_runs_under_a_row_that_can_be_stopped() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        start_check(&mut app, &ctx, Some("test.panel.no-such-plugin".into()), false).unwrap();
+        let rows = app.session.activity.list();
+        let row = rows.iter().find(|t| t.kind == "plugins").unwrap_or_else(|| panic!("the check has a row: {rows:?}"));
+        assert!(row.cancellable, "its row has a ✕");
+        app.session.activity.cancel(row.id).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while updates_running() {
+            assert!(std::time::Instant::now() < until, "the check ended");
+            poll_updates(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.session.activity.list().iter().all(|t| t.kind != "plugins"), "the row goes with it");
+    }
+
     /// Folder, host and secret settings draw what is chosen (a secret: only whether one is kept),
     /// never the secret, and leave Save alone; odd values from the host draw without trouble.
     #[test]
@@ -3026,7 +3057,7 @@ mod tests {
             let session = lcc_engine::Session::new();
             let (_asks, requests) = std::sync::mpsc::channel();
             let (_ends, results) = std::sync::mpsc::channel();
-            let guard = session.activity.start("plugins", "Running plug-in export hooks", Cancel::No);
+            let guard = session.activity.start("plugins", "Running plug-in export hooks", Cancel::Drop("test"));
             *task_lock() = Some(ExportHooksTask { total: 1, progress: Arc::default(), requests, results, guard });
             let running = export_hooks_running();
             *task_lock() = None;

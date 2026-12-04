@@ -466,7 +466,7 @@ fn gpu_probe_for(target_card: Option<String>) -> Result<String, String> {
         return Err(why);
     }
     if !lcc_gpu::enabled() {
-        return Err("disabled by the GPU rendering preference (app.gpu)".into());
+        return Err(lcc_gpu::SWITCHED_OFF_BY_PREFERENCE.into());
     }
     if let Some(ref pref) = target_card
         && pref.eq_ignore_ascii_case("cpu")
@@ -1794,7 +1794,9 @@ impl Session {
             }
         }
         if self.ml.paused && ready && unindexed > 0 && !busy {
-            let row = self.ml.paused_row.get_or_insert_with(|| self.activity.start(ROW_KIND, ROW_LABEL, Cancel::No));
+            let row = self.ml.paused_row.get_or_insert_with(|| {
+                self.activity.start(ROW_KIND, ROW_LABEL, Cancel::Drop("no work runs: the row holds Resume for a paused index"))
+            });
             row.progress(indexed as u64, (indexed + unindexed) as u64);
             row.detail("Paused");
             row.set_controls(Some(row_controls(true)));

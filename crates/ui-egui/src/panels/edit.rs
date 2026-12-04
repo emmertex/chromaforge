@@ -3608,7 +3608,13 @@ fn start_vignetting_calibration_create(app: &mut LccApp, ctx: &egui::Context, id
             }
         }
     };
-    if let Err(e) = crate::tasks::spawn(app, tr("Measuring the vignetting reference"), Some("vignettingCalibration"), work, done) {
+    if let Err(e) = crate::tasks::spawn(
+        app,
+        tr("Measuring the vignetting reference"),
+        Some(("vignettingCalibration", lcc_engine::activity::Cancel::Drop("measures; the UI thread keeps the map"))),
+        work,
+        done,
+    ) {
         app.ui.vignetting_calibration_creating = None;
         app.toast_error(ctx, e);
     }

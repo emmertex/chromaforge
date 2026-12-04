@@ -442,6 +442,10 @@ pub enum ImportWarningCode {
     UprightGeometry,
     /// One or more other XMP develop fields have no mapping in the app.
     UnmappedXmp,
+    /// The app's own saved develop settings in a sidecar (`lc:settings`) could not be read whole (a newer build wrote them, or
+    /// the file is damaged): `fields` names what was left out, `lc:settings` for the whole block or `lc:settings.<key>` for each
+    /// key of it. What could be read was used ([`crate::sidecar::SidecarData::settings_warning`]).
+    SettingsUnreadable,
     /// Copy as DNG: the import was cancelled while the raw waited to be converted; it was imported
     /// as its raw copy.
     DngCancelled,
@@ -2456,9 +2460,7 @@ impl ImportJob {
         let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
             Ok(mut sc) => {
                 // (the context string is made only for a sidecar that has something to say)
-                if sc.settings_error.is_some() {
-                    sc.warn_settings(&format!("import {path}"));
-                }
+                sc.warnings.extend(sc.settings_warning(|| format!("import {path}")));
                 Some(sc)
             }
             Err(e) => {

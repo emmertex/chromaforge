@@ -57,7 +57,7 @@ fn install(dir: &Path, activity: Activity) {
     let dir = dir.to_path_buf();
     let model: Mutex<Option<DepthModel>> = Mutex::new(None);
     let run = move |rgb: &[u8], w: usize, h: usize| -> Option<lcc_raster::Plane> {
-        let _task = activity.start("segment", "Estimating depth", crate::activity::Cancel::No);
+        let _task = activity.start("segment", "Estimating depth", crate::activity::Cancel::Drop("one model run inside a render; writes nothing"));
         let mut m = model.lock().unwrap_or_else(PoisonError::into_inner);
         if m.is_none() {
             match DepthModel::load(&dir).or_else(|e| {

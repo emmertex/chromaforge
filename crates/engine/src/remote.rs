@@ -155,6 +155,8 @@ pub(crate) struct SidecarsDone {
     pub local_written: Vec<String>,
     pub local_failed: Vec<serde_json::Value>,
     pub local_skipped: Vec<serde_json::Value>,
+    /// The run was stopped (its activity row's ✕, Quit) before every photo was done: the photos done are kept whole.
+    pub stopped: bool,
 }
 
 /// One photo's sidecar push work (the session builds it from the catalog; the worker sends it).

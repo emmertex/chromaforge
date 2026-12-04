@@ -456,9 +456,8 @@ fn magnitude_bits(st: &[i32; 3]) -> u32 {
 /// [`crate::implausible_for_bytes`] (ARW6, CRX, SRW, ARW1 at 3 a byte, the lossless-JPEG readers at 8 and 512 free),
 /// but exact rather than slack, and with no free allowance: the coder cannot spend fewer bits, so 8 / 6 samples a byte
 /// is a ceiling no file can exceed, not a hostile-input guess. It states the ratio in bits (`n * 6 > 8 * bytes`)
-/// because 8 / 6 is not a whole number of samples a byte; the helper's form would be `implausible_for_bytes(3 * n,
-/// bytes, 4, 0)`, which is the same refusal for every size (the two differ in no input), so the bound is shared in
-/// meaning if not in code.
+/// because 8 / 6 is not a whole number of samples a byte, through [`crate::implausible_for_bits`], the shared helper
+/// of that form (the same refusal as `implausible_for_bytes(3 * n, bytes, 4, 0)` for every size).
 const MIN_SAMPLE_BITS: u64 = 6;
 
 /// The prediction for sample (x, y) from already decoded same-colour neighbours.
@@ -489,9 +488,9 @@ fn predict(out: &[u16], w: usize, x: usize, y: usize) -> i32 {
 /// never reports a size a full decode refuses.
 fn compressed_stream(src: &[u8], n: usize) -> Result<&[u8]> {
     let stream = src.get(7..).ok_or_else(|| RawError::Corrupt("ORF compressed strip too short".into()))?;
-    if (stream.len() as u64).saturating_mul(8) < (n as u64).saturating_mul(MIN_SAMPLE_BITS) {
-        return Err(RawError::Corrupt("ORF compressed data is too short for the image".into()));
-    }
+    crate::check_samples_fit_bits(n as u64, stream.len() as u64, MIN_SAMPLE_BITS, || {
+        RawError::Corrupt("ORF compressed data is too short for the image".into())
+    })?;
     Ok(stream)
 }
 
@@ -1225,5 +1224,29 @@ mod tests {
         assert!(too_short(decode_compressed(&[0u8; 7 + 5], 8, 1)), "5 bytes for 8 samples");
         // zero samples need no stream at all beyond the header
         assert!(!too_short(decode_compressed(&[0u8; 7], 0, 5)));
+    }
+
+    /// `compressed_stream` accepts exactly the sizes the hand-written comparison it replaced did
+    /// (`bytes * 8 < n * 6` refuses), and exactly what `implausible_for_bytes(3 * n, bytes, 4, 0)` does, at every small
+    /// size, at the 4-bytes-per-3-samples boundary for several sizes, and for hostile counts.
+    #[test]
+    fn compressed_stream_accepts_exactly_what_the_old_comparison_did() {
+        let old_refuses = |bytes: usize, n: usize| (bytes as u64).saturating_mul(8) < (n as u64).saturating_mul(MIN_SAMPLE_BITS);
+        let mut cases: Vec<(usize, usize)> = (0..=48).flat_map(|bytes| (0..=70).map(move |n| (bytes, n))).collect();
+        for bytes in [100usize, 4095, 4096, 1 << 20] {
+            let at = bytes * 4 / 3;
+            cases.extend([at - 1, at, at + 1, at + 2].map(|n| (bytes, n)));
+        }
+        cases.extend([(10, usize::MAX), (10, usize::MAX / 6), (10, usize::MAX / 6 + 1), (0, usize::MAX), (1 << 20, 1 << 30)]);
+        for (bytes, n) in cases {
+            let src = vec![0u8; 7 + bytes];
+            let refused = compressed_stream(&src, n).is_err();
+            assert_eq!(refused, old_refuses(bytes, n), "{bytes} bytes, {n} samples");
+            if n <= usize::MAX / 3 {
+                assert_eq!(refused, crate::implausible_for_bytes(3 * n as u64, bytes as u64, 4, 0), "{bytes} bytes, {n} samples (per-byte form)");
+            }
+        }
+        // the header itself is not the stream: under 7 bytes is refused whatever n is
+        assert!(compressed_stream(&[0u8; 6], 0).is_err() && compressed_stream(&[0u8; 7], 0).is_ok());
     }
 }

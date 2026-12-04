@@ -1044,25 +1044,24 @@ pub fn render(
         }
     });
     // every visible mask's alpha, for `Overlay::AllMasks` (one tint over all masks at once).
-    // The masks buffer holds each visible mask's alpha back-to-back in the same `list` order the
+    // The masks buffer holds each visible mask's alpha back-to-back in the same `kept` order the
     // single-mask overlay uses, so read the whole buffer back in ONE GPU->CPU transfer and split it
     // on the CPU, instead of one synchronous readback per mask (which stalls the pipeline N times).
     let all_overlay_alphas: Option<Vec<Plane>> = if matches!(req.overlay, lcc_pipeline::Overlay::AllMasks { .. }) {
         masks.as_ref().map(|all| {
-            let list = &kept;
-            if list.is_empty() {
+            if kept.is_empty() {
                 return Vec::new();
             }
             let all = match &**all {
                 MaskAlpha::Joined(b) => b,
                 // (planes too big for one buffer: one readback each)
                 MaskAlpha::Split { planes, .. } => {
-                    return planes.iter().take(list.len()).map(|b| Plane { width: w, height: h, data: cx.read(b, n.min(b.len)) }).collect();
+                    return planes.iter().take(kept.len()).map(|b| Plane { width: w, height: h, data: cx.read(b, n.min(b.len)) }).collect();
                 }
             };
-            let raw: Vec<f32> = cx.read(all, n * list.len());
-            let mut alphas = Vec::with_capacity(list.len());
-            for mi in 0..list.len() {
+            let raw: Vec<f32> = cx.read(all, n * kept.len());
+            let mut alphas = Vec::with_capacity(kept.len());
+            for mi in 0..kept.len() {
                 let s = mi * n;
                 alphas.push(Plane { width: w, height: h, data: raw.get(s..s + n).map(<[f32]>::to_vec).unwrap_or_default() });
             }
@@ -2701,8 +2700,6 @@ mod tests {
         Mask { id, components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() }
     }
 
-    /// The masks a render applies are `kept_within` the plan's cap, hidden and empty ones passed over (no device: the plan
-    /// of a tiny image given the whole-frame size of a huge export, so its cap is the floor of 16).
     /// What the host got wrong fails the render but not the device (REVIEW2 low 8): a copy past a buffer, and a curve table
     /// of the wrong length (it would shift every later offset of the parameter block), are the caller's mistakes.
     #[test]
@@ -2758,6 +2755,8 @@ mod tests {
         assert!(!finish_params(&plan, &info, 0.0, space, true).dither, "a deep one is not");
     }
 
+    /// The masks a render applies are `kept_within` the plan's cap, hidden and empty ones passed over (no device: the plan
+    /// of a tiny image given the whole-frame size of a huge export, so its cap is the floor of 16).
     #[test]
     fn the_masks_of_a_render_are_the_first_live_ones_up_to_the_plans_cap() {
         let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);

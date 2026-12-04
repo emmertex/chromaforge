@@ -228,6 +228,17 @@ fn env_choice() -> BackendChoice {
     })
 }
 
+/// Why there is no GPU when `{ENV_PREFIX}_GPU_BACKEND=off`: the one text of it ([`crate::env_off_reason`], the render
+/// device's creation and every module's creation say it).
+pub(crate) fn off_reason() -> String {
+    format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))
+}
+
+/// [`compute_backends`], or [`off_reason`] when the backend is switched off.
+pub(crate) fn compute_backends_or_off() -> Result<Backends, String> {
+    compute_backends().ok_or_else(off_reason)
+}
+
 /// The backends of the compute device (`None`: `{ENV_PREFIX}_GPU_BACKEND=off`).
 pub fn compute_backends() -> Option<Backends> {
     let choice = compute_choice(env_choice(), env_is_set(), COMPUTE_PREFERENCE.get().copied());
@@ -381,18 +392,12 @@ pub enum CreateFailure {
     Other(String),
 }
 
-impl CreateFailure {
-    /// The text a person reads.
-    pub fn text(&self) -> &str {
-        match self {
-            CreateFailure::NoAdapter(t) | CreateFailure::Other(t) => t,
-        }
-    }
-}
-
+/// The text a person reads.
 impl std::fmt::Display for CreateFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.text())
+        match self {
+            CreateFailure::NoAdapter(t) | CreateFailure::Other(t) => f.write_str(t),
+        }
     }
 }
 

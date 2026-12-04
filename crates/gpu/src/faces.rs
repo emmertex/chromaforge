@@ -378,7 +378,7 @@ fn dev() -> Result<&'static Dev, String> {
         if let Some(cached) = &*slot {
             Some(cached.clone())
         } else {
-            let _work = crate::exit::enter().ok_or("the app is closing")?;
+            let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
             let res = create_auto_device().map(|d| &*Box::leak(Box::new(d)));
             *slot = Some(res.clone());
             Some(res)
@@ -430,7 +430,7 @@ fn dev_named(key: AdapterKey) -> Result<&'static Dev, String> {
         }
         return Ok(d);
     }
-    let _work = crate::exit::enter().ok_or("the app is closing")?;
+    let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
     let key_clone = key.clone();
     let res = create_named_device(key_clone).map(|d| &*Box::leak(Box::new(d)));
     map.lock().unwrap_or_else(PoisonError::into_inner).insert(key, res.clone());
@@ -450,24 +450,24 @@ fn dev_on(card: Card) -> Result<&'static Dev, String> {
     if let Some(cached) = &*dev {
         return cached.clone();
     }
-    let _work = crate::exit::enter().ok_or("the app is closing")?;
+    let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
     let res = create_device(card).map(|d| &*Box::leak(Box::new(d)));
     *dev = Some(res.clone());
     res
 }
 
 fn create_device(card: Card) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     crate::init::create(backends, move || make_device_on(backends, card))
 }
 
 fn create_auto_device() -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     crate::init::create(backends, move || make_auto_device(backends))
 }
 
 fn create_named_device(key: AdapterKey) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     crate::init::create(backends, move || make_named_device(backends, key))
 }
 
@@ -1326,7 +1326,7 @@ impl FaceGpu {
         {
             return Err("convolution values exceed FP16 range".into());
         }
-        let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+        let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
         let _turn = Turn::take(self.dev.card);
         let d = self.dev;
         let scopes = self.scopes();
@@ -1512,7 +1512,7 @@ impl FaceGpu {
             }
         }
         let out_elems_one: usize = prog.outputs.iter().map(|(_, v, _)| prog.lens.get(*v).copied().unwrap_or(0)).sum();
-        let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
+        let Some(_work) = crate::exit::enter() else { return Err(crate::CLOSING.into()) };
         let _turn = Turn::take(self.dev.card);
 
         let chunk_max = self.max_batch_chunk(prog, inputs.len());
@@ -1900,6 +1900,18 @@ mod tests {
         out
     }
 
+    /// The data of a small convolution the module tests run on the card: 3 channels to 8, a 3 x 3 kernel on a 9 x 9 input.
+    fn small_conv_data() -> (Vec<f32>, Vec<f32>) {
+        let weights = (0..8 * 3 * 9).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.03).collect();
+        let input = (0..3 * 9 * 9).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07).collect();
+        (weights, input)
+    }
+
+    /// The job of [`small_conv_data`] (a convolution that keeps the 9 x 9 size: stride 1, padding 1), numbered `layer`.
+    fn small_conv<'a>(layer: usize, weights: &'a [f32], input: &'a [f32]) -> ConvJob<'a> {
+        ConvJob { layer, cin: 3, h: 9, w: 9, cout: 8, groups: 1, kh: 3, kw: 3, sh: 1, sw: 1, pt: 1, pl: 1, oh: 9, ow: 9, weights, bias: None, input }
+    }
+
     #[test]
     fn the_gpu_convolution_gives_what_the_definition_gives() {
         let Some(gpu) = gpu() else { return };
@@ -1949,41 +1961,36 @@ mod tests {
     }
 
     /// The wait of a face-model job: a timeout or another poll error fails the job and leaves the device in service, a
-    /// poll that panics fails it and retires the device (REVIEW2-190).
+    /// poll that panics fails it and retires the device (REVIEW2-190). The retirement is real (REVIEW3-23, -37), so it
+    /// runs in a process of its own.
     #[test]
     fn a_job_whose_wait_failed_retires_the_device_only_when_it_is_lost() {
-        let Some(gpu) = gpu() else { return };
-        let (cin, cout, h, w) = (3usize, 8usize, 9usize, 9usize);
-        let weights: Vec<f32> = (0..cout * cin * 9).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.03).collect();
-        let input: Vec<f32> = (0..cin * h * w).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07).collect();
-        let job = ConvJob {
-            layer: 90,
-            cin,
-            h,
-            w,
-            cout,
-            groups: 1,
-            kh: 3,
-            kw: 3,
-            sh: 1,
-            sw: 1,
-            pt: 1,
-            pl: 1,
-            oh: h,
-            ow: w,
-            weights: &weights,
-            bias: None,
-            input: &input,
+        if crate::ctx::run_test_in_child("faces::tests::a_job_whose_wait_failed_child").is_none() {
+            lcc_testkit::skip!(Gpu, "no GPU for the face kernels");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_job_whose_wait_failed_retires_the_device_only_when_it_is_lost"]
+    fn a_job_whose_wait_failed_child() {
+        let Some(gpu) = gpu() else {
+            println!("CHILD: no GPU");
+            return;
         };
+        let (weights, input) = small_conv_data();
+        let job = small_conv(90, &weights, &input);
+        let other = gpu.dev.card.other();
         crate::ctx::check_the_wait_of_a_module(
             "faces",
-            || dev_broken_reason(gpu.dev).is_none(),
+            || dev_broken_reason(gpu.dev),
+            || broken_reason_on(other),
             || match gpu.run(&job) {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => Err("not run".into()),
                 Err(e) => Err(e),
             },
         );
+        println!("CHILD: survived");
     }
 
     /// A layer whose counts the device's workgroup limit refuses is not run on the card, which stays in service
@@ -1991,37 +1998,13 @@ mod tests {
     #[test]
     fn a_layer_over_the_workgroup_limit_is_declined_not_run_and_the_device_stays() {
         let Some(gpu) = gpu() else { return };
-        let (cin, cout, h, w) = (3usize, 8usize, 9usize, 9usize);
-        let weights: Vec<f32> = (0..cout * cin * 9).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.03).collect();
-        let input: Vec<f32> = (0..cin * h * w).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07).collect();
-        let job = ConvJob {
-            layer: 91,
-            cin,
-            h,
-            w,
-            cout,
-            groups: 1,
-            kh: 3,
-            kw: 3,
-            sh: 1,
-            sw: 1,
-            pt: 1,
-            pl: 1,
-            oh: h,
-            ow: w,
-            weights: &weights,
-            bias: None,
-            input: &input,
-        };
-        let why = crate::ctx::check_the_limit_of_a_module(
-            "faces",
-            || dev_broken_reason(gpu.dev).is_none(),
-            || match gpu.run(&job) {
-                Ok(Some(_)) => Ok(()),
-                Ok(None) => Err("declined".into()),
-                Err(e) => Err(e),
-            },
-        );
+        let (weights, input) = small_conv_data();
+        let job = small_conv(91, &weights, &input);
+        let why = crate::ctx::check_the_limit_of_a_module("faces", Some(&|| dev_broken_reason(gpu.dev).is_none()), || match gpu.run(&job) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err("declined".into()),
+            Err(e) => Err(e),
+        });
         assert_eq!(why, "declined", "the layer is left to the processor, not failed");
     }
 

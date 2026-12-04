@@ -7,7 +7,7 @@
 //! (DNG semantic masks, e.g. iPhone ProRAW's) when it has a matching one, else a heuristic.
 
 use lcc_color::spline::Lut1;
-use lcc_develop::{BrushStroke, DevelopSettings, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
+use lcc_develop::{BrushStroke, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
 use lcc_geom::{Orientation, Point};
 use lcc_raster::{Image, Plane, Rgb32f};
 
@@ -249,27 +249,16 @@ pub fn kept_within(masks: &[Mask], cap: usize) -> impl Iterator<Item = &Mask> + 
     masks.iter().filter(|m| live(m)).take(cap)
 }
 
-/// [`kept_within`] for a render whose WHOLE output frame is `full_size` (the cap of [`max_masks`]: a zoomed window
-/// of an export keeps exactly the masks the export keeps; a preview of the same edit at a smaller output size has a
-/// larger cap and so keeps more).
-pub fn kept(s: &DevelopSettings, full_size: (usize, usize)) -> Vec<&Mask> {
-    kept_within(&s.masks, max_masks(full_size.0, full_size.1)).collect()
-}
-
 /// How many of the [`live`] masks (`masks`) a render that keeps `cap` of them leaves out. [`crate::plan_warnings`]
 /// reports it.
 pub fn dropped_within(masks: &[Mask], cap: usize) -> usize {
     masks.iter().filter(|m| live(m)).count().saturating_sub(cap)
 }
 
-/// [`dropped_within`] for a render whose whole output frame is `full_w` × `full_h`.
-pub fn dropped(masks: &[Mask], full_w: usize, full_h: usize) -> usize {
-    dropped_within(masks, max_masks(full_w, full_h))
-}
-
-/// The [`kept`] masks, evaluated in order (`mattes`: the source's, see [`Mattes`]), up to [`max_masks`] of the `w` × `h` plane
-/// ITSELF: right for a plane that is the whole output frame, not for a window of a larger one (a render passes the whole
-/// frame's cap to [`evaluate_capped`]; this is for callers with no window, tests included).
+/// The [`kept_within`] masks, evaluated in order (`mattes`: the source's, see [`Mattes`]), up to [`max_masks`] of the `w` × `h`
+/// plane ITSELF: right for a plane that is the whole output frame, not for a window of a larger one. Tests only: a render
+/// passes the whole frame's cap ([`crate::Plan::mask_cap`]) to [`evaluate_capped`], and nothing else may spell the cap.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
     evaluate_capped(masks, frame, w, h, max_masks(w, h), img, log_l, ev, mattes).0
@@ -1541,24 +1530,24 @@ mod tests {
     }
 
     /// How many masks are left out is counted over the masks that would be drawn (visible, with a component), against
-    /// the cap of the WHOLE frame: at the cap none, one over it one.
+    /// the cap of the WHOLE frame ([`crate::Plan::mask_cap`]): at the cap none, one over it one.
     #[test]
     fn masks_over_the_cap_are_counted_as_dropped() {
         // a frame whose cap is the minimum
-        let (w, h) = (20_000, 20_000);
-        assert_eq!(max_masks(w, h), MIN_MASKS);
-        let many = |n: u32| (0..n).map(|i| radial(i + 1, true, true)).collect::<Vec<_>>();
-        assert_eq!(dropped(&many(MIN_MASKS as u32 - 1), w, h), 0, "below the cap");
-        assert_eq!(dropped(&many(MIN_MASKS as u32), w, h), 0, "at the cap");
-        assert_eq!(dropped(&many(MIN_MASKS as u32 + 1), w, h), 1, "one over");
-        assert_eq!(dropped(&many(MIN_MASKS as u32 + 5), w, h), 5);
+        let cap = max_masks(20_000, 20_000);
+        assert_eq!(cap, MIN_MASKS);
+        let many = |n: usize| (0..n as u32).map(|i| radial(i + 1, true, true)).collect::<Vec<_>>();
+        assert_eq!(dropped_within(&many(cap - 1), cap), 0, "below the cap");
+        assert_eq!(dropped_within(&many(cap), cap), 0, "at the cap");
+        assert_eq!(dropped_within(&many(cap + 1), cap), 1, "one over");
+        assert_eq!(dropped_within(&many(cap + 5), cap), 5);
         // hidden masks and masks with no component are not drawn, so they are not "dropped" either
-        let mut list = many(MIN_MASKS as u32);
+        let mut list = many(cap);
         list.push(radial(100, false, true));
         list.push(radial(101, true, false));
-        assert_eq!(dropped(&list, w, h), 0);
+        assert_eq!(dropped_within(&list, cap), 0);
         // a small frame has room for them all
-        assert_eq!(dropped(&many(200), 600, 400), 0);
+        assert_eq!(dropped_within(&many(200), max_masks(600, 400)), 0);
     }
 
     /// Masks over the cap are said so, in the plan's warnings (both renderers report them): at the cap and below

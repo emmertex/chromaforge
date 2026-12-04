@@ -136,12 +136,16 @@ fn measuring() -> bool {
 }
 
 thread_local! {
+    /// How many times this thread ran [`measure_all`] (the cache missed): what the cache tests count.
+    #[cfg(test)]
+    pub(crate) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEASURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The settings the references read: everything but each mask's Recolor amount, target colour and
-/// Range (which act after the measurement, and whose drag must not measure again).
-fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, cap: usize) -> u64 {
+/// Range (which act after the measurement, and whose drag must not measure again), and the masks measured (`on`, by
+/// id: what the render's mask cap changes, so a document that fits every cap shares one entry across output sizes).
+fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, on: &[&Mask]) -> u64 {
     let mut m = s.clone();
     for mask in &mut m.masks {
         let a = &mut mask.adjust;
@@ -156,7 +160,7 @@ fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, m
         format!("{frame:?}"),
         [info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
         mattes_id,
-        cap,
+        on.iter().map(|m| m.id).collect::<Vec<u32>>(),
     ))
 }
 
@@ -183,13 +187,15 @@ pub(crate) fn references(
     }
     type Entry = (u64, Vec<(u32, Reference)>);
     static LAST: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    let key = key_of(src, info, s, frame, mattes, cap);
+    let key = key_of(src, info, s, frame, mattes, &on);
     {
         let cache = LAST.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(found) = cache.iter().rev().find(|e| e.0 == key) {
             return found.1.clone();
         }
     }
+    #[cfg(test)]
+    MEASURED.with(|n| n.set(n.get() + 1));
     let out = measure_all(src, info, s, frame, mattes, &on);
     let mut cache = LAST.lock().unwrap_or_else(PoisonError::into_inner);
     cache.push((key, out.clone()));

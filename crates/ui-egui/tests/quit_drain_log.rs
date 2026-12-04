@@ -1,5 +1,5 @@
-//! Quit Anyway's wait: when the app's timer ends it with a task still running, the log names that task. The test
-//! sets the process's logger, hence a binary of its own.
+//! Quit Anyway's wait: when the app's timer ends it with a task still running, the log names that task, once,
+//! whether it can be stopped or not. The test sets the process's logger, hence a binary of its own.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -40,9 +40,11 @@ fn the_log_names_each_task_still_running_when_the_timer_ends_the_wait() {
     let services = Services { png: None, ..Default::default() };
     let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1200.0, 800.0], 1.0);
     h.settle(Duration::from_secs(120));
-    // two tasks that ignore their cancel flag
+    // two tasks that ignore their cancel flag, one that must finish and one that may be cut off
     let _export = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     let _import = h.app.session.activity.start("import", "Importing", Cancel::Yes);
+    let _move = h.app.session.activity.start("move", "Moving files", Cancel::MustFinish("test"));
+    let _count = h.app.session.activity.start("cache", "Counting the cache", Cancel::Drop("test"));
     std::thread::sleep(Duration::from_millis(600));
     h.step();
     h.step();
@@ -60,12 +62,17 @@ fn the_log_names_each_task_still_running_when_the_timer_ends_the_wait() {
     drain.started = -1.0e9;
     h.step();
     h.step();
-    let lines = LINES.lock().map(|l| l.clone()).unwrap_or_default();
     assert!(h.quit_requested() && h.app.quit_drain.is_none(), "the timer ended the wait");
-    for label in ["Exporting", "Importing"] {
-        assert!(
-            lines.iter().any(|l| l.starts_with("WARN") && l.contains("quit:") && l.contains(label) && l.contains("still running")),
-            "the log names {label}: {lines:?}"
-        );
+    // the host answers the app's close with a close request, as a real window does
+    h.host_close = true;
+    h.step();
+    h.step();
+    assert!(h.app.quit_prompt.is_none(), "the tasks aren't asked about again");
+    assert!(!h.window_commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose)), "and the window isn't kept open");
+    let lines = LINES.lock().map(|l| l.clone()).unwrap_or_default();
+    for label in ["Exporting", "Importing", "Moving files", "Counting the cache"] {
+        let named = lines.iter().filter(|l| l.starts_with("WARN") && l.contains("quit:") && l.contains(label) && l.contains("still running"));
+        assert_eq!(named.count(), 1, "the log names {label} once: {lines:?}");
     }
+    assert!(quit_lines().iter().all(|l| !l.contains("still running") || l.contains("wait ended")), "they outlasted the wait: {lines:?}");
 }

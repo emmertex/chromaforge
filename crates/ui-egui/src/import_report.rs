@@ -50,6 +50,8 @@ pub enum Kind {
     Dng,
     /// A plug-in's replacement that couldn't be imported: the file itself was.
     Replacement,
+    /// The app's own saved settings in a sidecar that could not be read whole.
+    Settings,
 }
 
 impl Report {
@@ -65,6 +67,7 @@ impl Report {
                 ImportWarningCode::DngMemoryHeld => (3, "memory".into()),
                 ImportWarningCode::DngFailed => (3, "failed".into()),
                 ImportWarningCode::ReplacementFailed => (4, String::new()),
+                ImportWarningCode::SettingsUnreadable => (5, String::new()),
             };
             let entry = by.entry(key).or_default();
             if !entry.0.iter().any(|(p, _)| *p == w.path) {
@@ -84,11 +87,12 @@ impl Report {
                         tr("These photos start from the camera's own look instead, so colours may differ from the other editor.").to_string(),
                     ),
                     1 => upright_text(mode.unwrap_or(ImportUprightMode::Unknown)),
-                    2 => {
+                    2 | 5 => {
                         let mut fields: Vec<(String, usize)> = fields.into_iter().collect();
                         fields.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                         let list = fields.iter().map(|(f, n)| format!("{f} ({n})")).collect::<Vec<_>>().join(", ");
-                        (tr("Settings with no equivalent here").to_string(), format!("{}: {list}.", tr("Left out")))
+                        let title = if kind == 5 { tr("Saved settings not fully read") } else { tr("Settings with no equivalent here") };
+                        (title.to_string(), format!("{}: {list}.", tr("Left out")))
                     }
                     3 => (tr("Copy as DNG: not converted").to_string(), dng_note(&detail).to_string()),
                     _ => (tr("Plug-in's replacement not imported").to_string(), replacement_note().to_string()),
@@ -96,6 +100,7 @@ impl Report {
                 let kind = match kind {
                     3 => Kind::Dng,
                     4 => Kind::Replacement,
+                    5 => Kind::Settings,
                     _ => Kind::Xmp,
                 };
                 Group { title, note, photos, kind }
@@ -117,10 +122,14 @@ impl Report {
 
     /// One line for a toast.
     pub fn summary(&self) -> String {
-        let (xmp, dng, replaced) = (self.photos_of(Kind::Xmp), self.photos_of(Kind::Dng), self.photos_of(Kind::Replacement));
+        let (xmp, dng, replaced, saved) =
+            (self.photos_of(Kind::Xmp), self.photos_of(Kind::Dng), self.photos_of(Kind::Replacement), self.photos_of(Kind::Settings));
         let mut parts = Vec::new();
-        if xmp > 0 || dng == 0 && replaced == 0 {
+        if xmp > 0 || dng == 0 && replaced == 0 && saved == 0 {
             parts.push(format!("{}: {xmp}", tr("Photos with settings that didn't carry over")));
+        }
+        if saved > 0 {
+            parts.push(format!("{}: {saved}", tr("Photos whose saved settings were not fully read")));
         }
         if dng > 0 {
             parts.push(format!("{}: {dng}", tr("Raws imported without their DNG")));
@@ -145,14 +154,24 @@ impl Report {
 
     fn intro(&self) -> String {
         let n = self.photos();
-        let (xmp, dng, replaced) = (self.photos_of(Kind::Xmp), self.photos_of(Kind::Dng), self.photos_of(Kind::Replacement));
+        let (xmp, dng, replaced, saved) =
+            (self.photos_of(Kind::Xmp), self.photos_of(Kind::Dng), self.photos_of(Kind::Replacement), self.photos_of(Kind::Settings));
         let mut out = format!("{}: {}", tr("Photos imported"), self.imported.max(n));
-        if xmp > 0 || dng == 0 && replaced == 0 {
+        if xmp > 0 || dng == 0 && replaced == 0 && saved == 0 {
             out.push_str(&format!(
                 "\n{}: {xmp}\n{}",
                 tr("With settings that didn't carry over"),
                 tr(
                     "These photos have develop settings in an XMP sidecar from another editor that can't be applied here. The photos were imported and the sidecars are unchanged; only these settings were left out."
+                ),
+            ));
+        }
+        if saved > 0 {
+            out.push_str(&format!(
+                "\n{}: {saved}\n{}",
+                tr("Photos whose saved settings were not fully read"),
+                tr(
+                    "These photos' own saved develop settings in an XMP sidecar could not be read in full. What could be read was used and the rest was left as it was; the sidecars are unchanged."
                 ),
             ));
         }
@@ -418,6 +437,38 @@ mod tests {
         let r = super::Report::new(2, &both);
         assert!(r.summary().starts_with(super::tr("Photos with settings that didn't carry over")), "{}", r.summary());
         assert_eq!(r.photos(), 2);
+    }
+
+    /// The app's own saved settings that could not be read whole are their own group, titled and explained as that (not as
+    /// "settings from another editor"), the dropped keys are listed, and the summary and intro say so without counting it as
+    /// settings that didn't carry over.
+    #[test]
+    fn unreadable_saved_settings_are_their_own_group() {
+        let mut w = warning("/a/1.nef", ImportWarningCode::SettingsUnreadable);
+        w.fields = vec!["lc:settings.light".into()];
+        let r = super::Report::new(2, std::slice::from_ref(&w));
+        assert_eq!(r.groups.len(), 1);
+        let g = &r.groups[0];
+        assert_eq!(g.kind, super::Kind::Settings);
+        assert_eq!(g.title, super::tr("Saved settings not fully read"));
+        assert!(g.note.contains("lc:settings.light (1)"), "{}", g.note);
+        assert_ne!(g.title, super::tr("Settings with no equivalent here"), "not the other editors' group");
+        assert_eq!(r.summary(), format!("{}: 1", super::tr("Photos whose saved settings were not fully read")));
+        assert!(!r.intro().contains(super::tr("With settings that didn't carry over")), "{}", r.intro());
+        assert!(r.intro().contains(super::tr("Photos whose saved settings were not fully read")));
+        // beside another editor's unmapped settings: two groups, each photo counted in its own
+        let mut both = vec![warning("/a/2.nef", ImportWarningCode::UnmappedXmp)];
+        both.push(w);
+        let r = super::Report::new(2, &both);
+        assert_eq!(r.groups.len(), 2);
+        assert_eq!(
+            r.summary(),
+            format!(
+                "{}: 1 · {}: 1",
+                super::tr("Photos with settings that didn't carry over"),
+                super::tr("Photos whose saved settings were not fully read")
+            )
+        );
     }
 
     #[test]

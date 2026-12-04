@@ -181,10 +181,13 @@ pub struct SyncReport {
     pub read: usize,
     /// (path or photo, why) for what couldn't be done.
     pub failed: Vec<(String, String)>,
-    /// (path, what) for a sidecar that was read but not whole: the parts of its saved develop settings that could not be
-    /// read (the rest of it was applied).
+    /// What the run could not carry over whole, typed as an import's are ([`crate::import::ImportWarning`], `path` the file
+    /// and `photo` its photo): for a new file the import's own warnings (its saved develop settings that could not be read
+    /// [`crate::import::ImportWarningCode::SettingsUnreadable`], foreign settings with no equivalent here, a Copy as DNG
+    /// that was not made), and for a sidecar read onto a photo its saved develop settings that could not be read (the rest
+    /// of it was applied).
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<(String, String)>,
+    pub warnings: Vec<crate::import::ImportWarning>,
 }
 
 fn invalid(msg: impl Into<String>) -> EngineError {
@@ -909,13 +912,7 @@ fn read_sidecar(path: &str, naming: SidecarNaming, target: crate::crs::Target) -
         return Err(format!("{}: too large for an XMP sidecar", file.display()));
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    crate::sidecar::parse_sidecar(&text, target)
-        .map(|sc| {
-            let mut sc = sc.with_file_orientation(path);
-            sc.warn_settings(&format!("sync {}", file.display()));
-            sc
-        })
-        .map_err(|e| format!("{}: {e}", file.display()))
+    crate::sidecar::parse_sidecar(&text, target).map(|sc| sc.with_file_orientation(path)).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 impl SyncCommit {
@@ -954,6 +951,7 @@ impl SyncCommit {
                 Ok(r) => {
                     report.imported += r.imported.len();
                     report.failed.extend(r.failed);
+                    report.warnings.extend(r.warnings);
                 }
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
@@ -989,8 +987,10 @@ impl SyncCommit {
                         if !sc.plugin_fields.is_empty() {
                             fields.push((id, sc.plugin_fields.clone()));
                         }
-                        if let Some(why) = sc.settings_problem(&path) {
-                            report.warnings.push((path.clone(), why));
+                        if let Some(mut w) = sc.settings_warning(|| format!("sync {path}")) {
+                            w.path = path.clone();
+                            w.photo = Some(id.0);
+                            report.warnings.push(w);
                         }
                     }
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {

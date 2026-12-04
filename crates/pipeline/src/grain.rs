@@ -30,7 +30,7 @@
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::sync::{Mutex, PoisonError};
 
-use lcc_develop::Grain;
+use lcc_develop::{Grain, clamp_finite};
 
 /// Hash constants (shared with the GPU kernel).
 pub const GRAIN_HASH: [u32; 4] = [0x2c9277b5, 0xac564b05, 0x9e37_79b9, 0x85eb_ca6b];
@@ -210,10 +210,6 @@ pub struct GrainParams {
     pub px_per_long: f32,
 }
 
-fn finite(v: f64, lo: f64, hi: f64, default: f64) -> f64 {
-    if v.is_finite() { v.clamp(lo, hi) } else { default }
-}
-
 /// What Size and Roughness map to (calibrated against Lightroom Classic exports: see
 /// [`GrainLook::new`] and `docs/grain.md`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -238,8 +234,8 @@ impl GrainLook {
     /// at Size 0, 25 and 100 (Roughness 50) and at Roughness 0 and 100 (Size 25). Between those
     /// points the curves are smooth guesses.
     pub fn new(size: f64, roughness: f64) -> GrainLook {
-        let size = finite(size, 0.0, 100.0, 25.0);
-        let rough = finite(roughness, 0.0, 100.0, 50.0) / 100.0;
+        let size = clamp_finite(size, 0.0, 100.0, 25.0);
+        let rough = clamp_finite(roughness, 0.0, 100.0, 50.0) / 100.0;
         // mean radius at 6000 px: 0.3 px at Size 0 (grain finer than a pixel), 0.83 at 25, 3 at
         // 100; Roughness 0 is finer, 100 coarser
         let r_px = (0.3 + 2.7 * (size / 100.0).powf(1.17)) * (0.96 - 0.33 * rough + 0.82 * rough * rough);
@@ -553,23 +549,23 @@ impl GrainParams {
     /// Parameters for a render with `px_per_long` output pixels per long edge of the uncropped
     /// frame; `None` when there is no grain. Out-of-range or non-finite settings are clamped.
     pub fn new(g: &Grain, px_per_long: f64) -> Option<GrainParams> {
-        let look = GrainLook::new(finite(g.size, 0.0, 100.0, 25.0), finite(g.roughness, 0.0, 100.0, 50.0));
+        let look = GrainLook::new(clamp_finite(g.size, 0.0, 100.0, 25.0), clamp_finite(g.roughness, 0.0, 100.0, 50.0));
         GrainParams::with_look(g, px_per_long, &look)
     }
 
     /// [`GrainParams::new`] with the Size and Roughness mapping given explicitly (calibration).
     pub fn with_look(g: &Grain, px_per_long: f64, look: &GrainLook) -> Option<GrainParams> {
-        let amount = finite(g.amount, 0.0, 100.0, 0.0) / 100.0;
-        let ppl = finite(px_per_long, 1.0, 1e7, 1.0);
+        let amount = clamp_finite(g.amount, 0.0, 100.0, 0.0) / 100.0;
+        let ppl = clamp_finite(px_per_long, 1.0, 1e7, 1.0);
         if amount <= 0.0 {
             return None;
         }
-        let variation = finite(g.size_variation, 0.0, 100.0, 40.0) / 100.0;
-        let shape = finite(look.shape, 0.0, 1.0, 0.5);
-        let clumping = finite(g.clumping, 0.0, 100.0, 30.0) / 100.0;
-        let r_norm = finite(look.radius, 1e-6, 0.01, 0.000_14);
-        let halo = finite(look.halo, 0.0, HALO_MAX, 0.0);
-        let halo_r = if halo > 0.0 { finite(look.halo_r, 1.05, HALO_R_MAX, 2.0) } else { 1.0 };
+        let variation = clamp_finite(g.size_variation, 0.0, 100.0, 40.0) / 100.0;
+        let shape = clamp_finite(look.shape, 0.0, 1.0, 0.5);
+        let clumping = clamp_finite(g.clumping, 0.0, 100.0, 30.0) / 100.0;
+        let r_norm = clamp_finite(look.radius, 1e-6, 0.01, 0.000_14);
+        let halo = clamp_finite(look.halo, 0.0, HALO_MAX, 0.0);
+        let halo_r = if halo > 0.0 { clamp_finite(look.halo_r, 1.05, HALO_R_MAX, 2.0) } else { 1.0 };
         // the softness, quantized so that nearby render sizes share their cached moments
         let pixel_soft = PIXEL_SOFTNESS[0] + (PIXEL_SOFTNESS[1] - PIXEL_SOFTNESS[0]) * clumping;
         let soft_at = |ppl: f64, pixel_soft: f64| {
@@ -607,13 +603,13 @@ impl GrainParams {
             k_ah_ref: 0.0,
             halo: 0.0,
             halo_r: halo_r as f32,
-            tilt: (finite(g.response, -100.0, 100.0, 0.0) / 100.0 * RESPONSE_TILT) as f32,
+            tilt: (clamp_finite(g.response, -100.0, 100.0, 0.0) / 100.0 * RESPONSE_TILT) as f32,
             w_field: 1.0,
             w_noise: 0.0,
             noise_e: 0.0,
             noise_n: 1.0,
-            color: (finite(g.color, 0.0, 100.0, 0.0) / 100.0) as f32,
-            gamma: 2f64.powf(-finite(g.response, -100.0, 100.0, 0.0) / 50.0) as f32,
+            color: (clamp_finite(g.color, 0.0, 100.0, 0.0) / 100.0) as f32,
+            gamma: 2f64.powf(-clamp_finite(g.response, -100.0, 100.0, 0.0) / 50.0) as f32,
             seed: g.seed,
             px_per_long: ppl as f32,
         };
@@ -655,7 +651,7 @@ impl GrainParams {
         set_soft(&mut gp, ppl);
         let s = gp.s as f64;
         (gp.area, gp.kappa, gp.halo_mean, gp.k_hh, gp.k_ah) = ratios(&clump_moments(&gp));
-        gp.amp = (amount * finite(look.level, 0.0, 1.0, 0.0)) as f32;
+        gp.amp = (amount * clamp_finite(look.level, 0.0, 1.0, 0.0)) as f32;
         if let Some(v) = ref_block {
             // what this render's own statistics give, scaled to the box-averaged reference render
             let own = coverage_std_at(0.5, gp.area, gp.kappa, gp.k_hh, gp.k_ah, gp.cell) as f64;
