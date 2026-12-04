@@ -1374,9 +1374,13 @@ pub(crate) mod tests {
     fn measured_d800e_covers_both_bit_depths() {
         for bits in [12u32, 14] {
             let body = measured_body("NIKON D800E", 7424, 4924, bits).expect("the 12-bit readout is the D800's");
-            assert_eq!(body.crop, (8, 6, 7360, 4912));
+            let d800 = measured_body("NIKON D800", 7424, 4924, bits).expect("the D800 is measured at both depths");
+            assert_eq!(body.crop, d800.crop, "the D800E reads out the D800's area at {bits} bits");
             assert!(body.crop.0 + body.crop.2 <= 7368, "the masked columns are outside the image");
         }
+        // the lookup is keyed on size and depth: a D800E frame of another size or depth has no measured area
+        assert!(measured_body("NIKON D800E", 7424, 4924, 16).is_none());
+        assert!(measured_body("NIKON D800E", 7424, 4925, 14).is_none());
     }
 
     /// Issue #708: the active width is judged from the first [`MASK_ROWS`] rows in both modes, so the header probe
