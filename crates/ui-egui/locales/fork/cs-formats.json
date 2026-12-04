@@ -223,6 +223,7 @@
   "Tagged {n} photos from the tracklog": "Podle záznamu trasy označeno {n} fotek",
   "Target: {name}": "Cíl: {name}",
   "The XMP sidecars of {n} photos couldn't be written (is their folder offline?). {app} keeps trying.": "Přidružené soubory XMP se nepodařilo zapsat u tolika fotografií: {n} (není jejich složka offline?). Aplikace {app} to zkouší dál.",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "Katalog neprošel testem integrity. Záznamy, které se při otevření nepodařilo přečíst: {n}. Obnovte jej ze zálohy.",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "Katalog prošel kontrolou integrity, ale {n} položek v něm je nekonzistentních. Zůstávají tak, jak jsou.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Zaškrtnutá nastavení aktivní fotky se zkopírují na další vybrané fotky: {n}",
   "The collection is at {url}": "Kolekce je na adrese {url}",

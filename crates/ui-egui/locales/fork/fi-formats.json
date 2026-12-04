@@ -234,6 +234,7 @@
   "Tagged {n} photos from the tracklog": "Reittilokista merkittyjä kuvia: {n}",
   "Target: {name}": "Kohde: {name}",
   "The area is larger than {name} takes at full resolution: it will be softer than the rest of the photo ({}%).": "Alue on suurempi kuin {name} ottaa täydellä tarkkuudella: se on pehmeämpi kuin muu kuva ({} %).",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "Katalogi ei läpäissyt eheystestiä. Avattaessa lukematta jääneet tietueet: {n}. Palauta se varmuuskopiosta.",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "Luettelo läpäisi eheystestin, mutta {n} sen kohdetta on ristiriitaisia. Ne jätetään sellaisiksi kuin ovat.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Aktiivisen kuvan valitut asetukset kopioidaan muihin valittuihin kuviin ({n})",
   "The collection is at {url}": "Kokoelma on osoitteessa {url}",

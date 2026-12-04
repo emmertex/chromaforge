@@ -210,6 +210,7 @@
   "Syncing: {what}.": "Синхронізується: {what}.",
   "Tagged {n} photos from the tracklog": "Позначено фото за треком: {n}",
   "Target: {name}": "Ціль: {name}",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "Каталог не пройшов перевірку цілісності. Записи, які не вдалося прочитати під час відкриття: {n}. Відновіть його з резервної копії.",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "Каталог пройшов перевірку цілісності, але {n} елементів у ньому неузгоджені. Їх залишено як є.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Позначені налаштування активного фото копіюються на інші вибрані фото: {n}",
   "The collection is at {url}": "Колекція розташована за адресою {url}",

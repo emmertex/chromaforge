@@ -272,6 +272,7 @@
   "Template preview: {name}": "შაბლონის გადახედვა: {name}",
   "The XMP sidecars of {n} photos couldn't be written (is their folder offline?). {app} keeps trying.": "ფოტოების ({n}) XMP თანმხლები ფაილები ვერ ჩაიწერა (მათი საქაღალდე მიუწვდომელია?). {app} ცდას განაგრძობს.",
   "The area is larger than {name} takes at full resolution: it will be softer than the rest of the photo ({}%).": "არე უფრო დიდია, ვიდრე {name} იღებს სრული გარჩევადობით: დანარჩენ ფოტოზე რბილი იქნება ({}%).",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "კატალოგმა მთლიანობის შემოწმება ვერ გაიარა. გახსნისას წაუკითხავი ჩანაწერები: {n}. აღადგინეთ სარეზერვო ასლიდან.",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "კატალოგმა მთლიანობის ტესტი გაიარა, მაგრამ მასში {n} ელემენტი შეუსაბამოა. ისინი ისე რჩება, როგორიც არის.",
   "The chart's greys measure about {cct:.0} K": "სამიზნის ნაცრისფრების გაზომილი ტემპერატურა: დაახლ. {cct:.0} K",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "აქტიური ფოტოს მონიშნული პარამეტრები დაკოპირდება {n} სხვა არჩეულ ფოტოზე",

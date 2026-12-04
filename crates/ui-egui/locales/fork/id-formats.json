@@ -233,6 +233,7 @@
   "Tagged {n} photos from the tracklog": "{n} foto diberi lokasi dari log jejak GPS",
   "Target: {name}": "Tujuan: {name}",
   "The area is larger than {name} takes at full resolution: it will be softer than the rest of the photo ({}%).": "Area lebih besar dari yang diterima {name} pada resolusi penuh: hasilnya akan lebih lembut dari bagian foto lainnya ({}%).",
+  "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.": "Katalog gagal dalam uji integritas. Rekaman yang tidak dapat dibaca saat dibuka: {n}. Pulihkan dari cadangan.",
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "Katalog lolos uji integritas, tetapi {n} item di dalamnya tidak konsisten. Item tersebut dibiarkan apa adanya.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Pengaturan yang dicentang dari foto aktif disalin ke {n} foto lain yang dipilih",
   "The collection is at {url}": "Koleksi ada di {url}",

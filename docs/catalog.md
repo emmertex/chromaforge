@@ -203,7 +203,10 @@ My Catalog/
   what changed), and everything that rewrites the store whole from memory, which would delete it, is refused while
   `CatalogDb::unreadable` is non-zero: `CatalogDb::rewrite` (Optimise), and the full rewrite of a checkpoint that
   finds the store changed by another writer (its changes stay in the log). `backup_if_due` makes the backup and
-  leaves out its optimise. Skipped photo records also fail the integrity test (`stored_photos != photos`).
+  leaves out its optimise. Skipped photo records also fail the integrity test (`stored_photos != photos`); records of any
+  kind are counted in `IntegrityReport::unreadable_records`, which `catalog.checkIntegrity` answers as `unreadableRecords`
+  and fails on (`ok: false`), with a message of its own in the app. `IntegrityReport::ok()` is not changed by them: the
+  backup's integrity test goes by it, and a library whose only damage is a collection it can't read is still backed up.
 
 - **Damaged log**: a record that fails its checksum with a good record after it ends the replay there (a record can't
   follow a missing one); the whole log is kept as `catalog.log.damaged-<seq>` and the library carries on from the last
