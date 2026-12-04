@@ -1198,4 +1198,52 @@ mod tests {
             assert_eq!(d.to_bits(), distance(img.get(x, 0), img.get(x, 2), &noise).to_bits(), "pixel {x}");
         }
     }
+
+    /// The Color slider's mappings are the documented ones: the share of the filtered colour ramps from 0 to 1 at the
+    /// default 25 and stays; Color Detail moves the edge tolerance from 1.5 to 0.5; the speck brake is the same up to 25,
+    /// then stronger up to 100. And the production entry (`denoise`) is the filter at those values, bit for bit.
+    #[test]
+    fn the_color_sliders_map_as_documented() {
+        assert_eq!(strength(0.0), 0.0);
+        assert!((strength(0.125) - 0.5).abs() < 1e-6, "{}", strength(0.125));
+        assert_eq!(strength(0.25), 1.0, "the default Color 25 is the full share");
+        assert_eq!(strength(1.0), 1.0);
+        assert_eq!((strength(-1.0), strength(7.0)), (0.0, 1.0));
+        let shares: Vec<f32> = (0..=40).map(|i| strength(i as f32 / 40.0)).collect();
+        assert!(shares.windows(2).all(|w| w[0] <= w[1]), "monotone: {shares:?}");
+        assert!(shares.iter().take(11).all(|&v| v < 1.0 || v == shares[10]), "the ramp reaches 1 at 25 and not before");
+        assert_eq!(tolerance(0.0), 1.5);
+        assert_eq!(tolerance(0.5), 1.0);
+        assert_eq!(tolerance(1.0), 0.5);
+        assert_eq!((tolerance(-3.0), tolerance(3.0)), (1.5, 0.5));
+        for amount in [0.0, 0.1, 0.25] {
+            let b = speck_brake(amount);
+            assert_eq!((b.threshold, b.share), (64.0, 0.5), "Color {amount}: the brake is the weak one up to 25");
+        }
+        let mid = speck_brake(0.625);
+        assert!((mid.threshold - 44.5).abs() < 1e-4 && (mid.share - 0.75).abs() < 1e-6, "{mid:?}");
+        for amount in [1.0, 4.0] {
+            let b = speck_brake(amount);
+            assert_eq!((b.threshold, b.share), (25.0, 1.0), "Color {amount}: the strongest brake");
+        }
+        // `denoise` is `denoise_grid` at the mapped values
+        let clean = Rgb32f::from_fn(64, 48, |x, _| if x < 30 { [0.02, 0.012, 0.006] } else { [0.012, 0.03, 0.01] });
+        let input = noisy(&clean, 0x2545_f491_4f6c_dd1d, 0.004);
+        for (amount, detail) in [(0.1, 0.3), (0.125, 0.5), (0.25, 0.5), (0.6, 0.9)] {
+            let (mut a, mut b) = (input.clone(), input.clone());
+            denoise(&mut a, &params(1), detail, amount, None);
+            denoise_grid(&mut b, &params(1), 1, detail, strength(amount), speck_brake(amount));
+            assert_eq!(a.data, b.data, "Color {amount}, detail {detail}");
+            // and the share is the ramp's: half the correction at 12.5 as at 25
+            if amount == 0.125 {
+                let mut full = input.clone();
+                denoise(&mut full, &params(1), detail, 0.25, None);
+                for ((p, h), f) in input.data.iter().zip(&a.data).zip(&full.data) {
+                    for k in 0..3 {
+                        assert!((h[k] - p[k] - 0.5 * (f[k] - p[k])).abs() < 1e-6, "half the correction at Color 12.5");
+                    }
+                }
+            }
+        }
+    }
 }
