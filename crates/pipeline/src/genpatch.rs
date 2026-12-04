@@ -80,6 +80,43 @@ fn mapper(frame: &Frame, w: usize, h: usize, past_edge: bool) -> impl Fn(usize, 
     }
 }
 
+/// The boxes of the `w × h` output of `frame` (output pixels) that the generated patches `s` shows occupy, with the
+/// fill of a crop's area past the photo: what a render must hold whole when it holds any of a patch, because the grain a
+/// patch is given is fitted from the photo's own pixels over the patch's whole rectangle ([`apply`]: the pixels of the
+/// rectangle the patch leaves unchanged, and their neighbours). A window that held only some of them fitted other noise (none,
+/// when it lay inside the filled area), where the whole render and the export fit the same. The rectangle's edges are
+/// walked (a lens bends them); a point the warp cannot place makes the whole output the box.
+pub fn patch_boxes(s: &lcc_develop::DevelopSettings, store: Option<&GenStore>, frame: &Frame, w: usize, h: usize) -> Vec<lcc_geom::Rect> {
+    const STEPS: usize = 16;
+    let mut layers: Vec<Arc<PatchLayer>> = shown(&s.spots, store).into_iter().flatten().collect();
+    layers.extend(edge_fill(s, store));
+    if layers.is_empty() {
+        return Vec::new();
+    }
+    let to_out = frame.source_to_out(w, h);
+    let all = lcc_geom::Rect::new(0.0, 0.0, w as f64, h as f64);
+    layers
+        .iter()
+        .map(|layer| {
+            let [x0, y0, x1, y1] = layer.info.rect;
+            let mut pts = Vec::with_capacity(4 * (STEPS + 1));
+            for i in 0..=STEPS {
+                let t = i as f64 / STEPS as f64;
+                let (x, y) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+                pts.extend([Point::new(x, y0), Point::new(x, y1), Point::new(x0, y), Point::new(x1, y)]);
+            }
+            let placed: Vec<Point> = pts.iter().filter_map(|p| to_out(*p)).collect();
+            if placed.len() < pts.len() {
+                return all;
+            }
+            let (lx, hx) = placed.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
+            let (ly, hy) = placed.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
+            // (a pixel and the 3 x 3 neighbourhood the fit reads, and a pixel of slack for the rounding of the edges)
+            lcc_geom::Rect::new(lx, ly, hx, hy).inflate(2.0, 2.0)
+        })
+        .collect()
+}
+
 /// Size of the coarse grid that finds the output pixels near a patch.
 const BLOCK: usize = 8;
 
@@ -194,6 +231,11 @@ mod tests {
 
     /// [`scene`] with the object at source pixel (`cx`, `cy`).
     fn scene_at(cx: f32, cy: f32) -> (Rgb32f, GenStore, Spot) {
+        scene_sized(cx, cy, 25.0 / 400.0)
+    }
+
+    /// [`scene_at`] with the spot `size` (of the long edge) as given: the patch's own rectangle is the same, 80 px square.
+    fn scene_sized(cx: f32, cy: f32, size: f64) -> (Rgb32f, GenStore, Spot) {
         let src =
             Rgb32f::from_fn(400, 300, |x, y| if (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) < 20.0 { [0.8, 0.05, 0.05] } else { [0.18; 3] });
         let rgb = Rgb32f::from_fn(80, 80, |_, _| [0.18; 3]);
@@ -206,7 +248,7 @@ mod tests {
             ..Default::default()
         };
         let layer = Arc::new(PatchLayer::new(info, rgb, alpha).unwrap());
-        let mut spot = Spot { mode: SpotMode::Generate, points: vec![Point::new(cx / 400.0, cy / 300.0)], size: 25.0 / 400.0, ..Default::default() };
+        let mut spot = Spot { mode: SpotMode::Generate, points: vec![Point::new(cx / 400.0, cy / 300.0)], size, ..Default::default() };
         spot.generated = Some(GenFill { id: "00000000000000aa".into(), variants: 1, stroke: spot.stroke_key(), scale: 1.0, ..Default::default() });
         (src, GenStore(Arc::new(One(layer))), spot)
     }
@@ -263,6 +305,172 @@ mod tests {
             let (with, without) = (render(&src, &s, Some(&store), 400), render(&src, &s, None, 400));
             assert!(red(&without) > 1000, "{name}: the object is drawn without its patch ({} red pixels)", red(&without));
             assert!(red(&with) < 40, "{name}: the patch covers it ({} red pixels left of {})", red(&with), red(&without));
+        }
+    }
+
+    /// `scene` with the sensor's grain on the source (a hash of the pixel: the same every run), `sigma` in linear light.
+    fn grainy(mut src: Rgb32f, sigma: f32) -> Rgb32f {
+        for (i, p) in src.data.iter_mut().enumerate() {
+            for (c, v) in p.iter_mut().enumerate() {
+                let h = (i as u64 * 3 + c as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+                *v += sigma * ((h % 2001) as f32 / 1000.0 - 1.0) * 1.732;
+            }
+        }
+        src
+    }
+
+    /// A zoomed window's pixels are the whole render's: the grain a generated patch gets is fitted from the photo around it,
+    /// and that fit has to come from the same pixels in a window as in the whole frame. A window inside the patch's filled
+    /// area holds none of the pixels the fit measures (the patch's own unfilled ring), and one across its edge holds some of them: they gave a
+    /// patch with no grain, and one with another level of it.
+    #[test]
+    fn a_windows_grain_on_a_patch_is_the_whole_renders() {
+        let (src, store, spot) = scene_sized(200.0, 150.0, 6.0 / 400.0);
+        let src = grainy(src, 0.01);
+        let s = DevelopSettings { spots: vec![spot], ..Default::default() };
+        let info = crate::SourceInfo { generated: Some(store), ..Default::default() };
+        let render_win = |win: Option<crate::PixelWindow>| {
+            let req = crate::RenderRequest { window: win, ..crate::RenderRequest::fit(400, 300) };
+            crate::render(&src, &info, &s, &req).image
+        };
+        let whole = render_win(None);
+        // the grain is really there in the whole render: the patch's pixels are not flat
+        let spread = |img: &lcc_raster::Rgba8, x0: usize, y0: usize, w: usize, h: usize| {
+            let v: Vec<f64> =
+                (y0..y0 + h).flat_map(|y| (x0..x0 + w).map(move |x| (x, y))).map(|(x, y)| f64::from(img.data[y * img.width + x][1])).collect();
+            let m = v.iter().sum::<f64>() / v.len() as f64;
+            (v.iter().map(|a| (a - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+        };
+        assert!(spread(&whole, 190, 140, 20, 20) > 0.8, "the patch carries grain: {}", spread(&whole, 190, 140, 20, 20));
+        // inside the filled area, across its edge, and a window around it
+        for (name, win) in [
+            ("inside the fill", crate::PixelWindow { x: 188, y: 138, w: 24, h: 24 }),
+            ("across the patch's edge", crate::PixelWindow { x: 150, y: 120, w: 60, h: 60 }),
+            ("the patch's corner", crate::PixelWindow { x: 215, y: 165, w: 60, h: 60 }),
+        ] {
+            let w = render_win(Some(win));
+            let (mut max, mut sum) = (0u8, 0.0f64);
+            for y in 0..win.h {
+                for x in 0..win.w {
+                    let (a, b) = (whole.data[(win.y + y) * 400 + win.x + x], w.data[y * win.w + x]);
+                    for k in 0..3 {
+                        max = max.max(a[k].abs_diff(b[k]));
+                        sum += f64::from(a[k].abs_diff(b[k]));
+                    }
+                }
+            }
+            let mean = sum / (win.w * win.h * 3) as f64;
+            assert!(max <= 2 && mean < 0.2, "{name}: the window differs from the whole render (max {max}, mean {mean:.3})");
+        }
+    }
+
+    /// The box a render must hold of a patch is its rectangle in the output (two pixels of slack for the fit's neighbourhood
+    /// and the edges' rounding), under flips, turns and a lens correction: every point of the rectangle's edge lies in it,
+    /// and with no warp it is exactly the rectangle grown by the slack. A photo with no patch shown has no box.
+    #[test]
+    fn a_patch_box_is_its_rectangle_in_the_output() {
+        let (_, store, spot) = scene_at(200.0, 150.0);
+        let plain = DevelopSettings { spots: vec![spot.clone()], ..Default::default() };
+        let frame = Frame::new(400, 300, &plain, true);
+        let boxes = patch_boxes(&plain, Some(&store), &frame, 400, 300);
+        assert_eq!(boxes.len(), 1);
+        let b = boxes[0];
+        assert!((b.x0 - 158.0).abs() < 1e-6 && (b.y0 - 108.0).abs() < 1e-6 && (b.x1 - 242.0).abs() < 1e-6 && (b.y1 - 192.0).abs() < 1e-6, "{b:?}");
+        // no store, a spot that was never generated, and a store that holds nothing for it: no box
+        assert!(patch_boxes(&plain, None, &frame, 400, 300).is_empty());
+        let ungenerated = DevelopSettings { spots: vec![Spot { generated: None, ..spot.clone() }], ..Default::default() };
+        assert!(patch_boxes(&ungenerated, Some(&store), &frame, 400, 300).is_empty());
+        // flips mirror the box in the output; a lens bends the rectangle's edges, and the box holds them all
+        for (name, edit) in [
+            ("flip h", (|s: &mut DevelopSettings| s.crop.flip_h = true) as fn(&mut DevelopSettings)),
+            ("flip v", |s| s.crop.flip_v = true),
+            ("quarter turn", |s| s.orientation = lcc_geom::Orientation::Rotate90),
+            ("lens distortion", |s| s.optics.distortion = 100.0),
+            ("keystone", |s| s.geometry.vertical = 40.0),
+        ] {
+            let mut s = plain.clone();
+            edit(&mut s);
+            let frame = Frame::new(400, 300, &s, true);
+            let (w, h) = frame.fit(400, 300);
+            let boxes = patch_boxes(&s, Some(&store), &frame, w, h);
+            assert_eq!(boxes.len(), 1, "{name}");
+            let to_out = frame.source_to_out(w, h);
+            for i in 0..=40 {
+                let t = f64::from(i) / 40.0;
+                let (x, y) = (0.4 + 0.2 * t, 110.0 / 300.0 + (80.0 / 300.0) * t);
+                for p in [Point::new(x, 110.0 / 300.0), Point::new(x, 190.0 / 300.0), Point::new(0.4, y), Point::new(0.6, y)] {
+                    let q = to_out(p).unwrap_or_else(|| panic!("{name}: {p:?} is placed"));
+                    assert!(
+                        q.x >= boxes[0].x0 && q.x <= boxes[0].x1 && q.y >= boxes[0].y0 && q.y <= boxes[0].y1,
+                        "{name}: {q:?} outside {:?}",
+                        boxes[0]
+                    );
+                }
+            }
+        }
+        // off the middle, a flip puts the box on the other side
+        let (_, store, spot) = scene_at(95.0, 80.0);
+        let at = |flip_h: bool| {
+            let mut s = DevelopSettings { spots: vec![spot.clone()], ..Default::default() };
+            s.crop.flip_h = flip_h;
+            let f = Frame::new(400, 300, &s, true);
+            patch_boxes(&s, Some(&store), &f, 400, 300)[0]
+        };
+        let (a, b) = (at(false), at(true));
+        assert!((a.x0 - 53.0).abs() < 1e-6 && (a.x1 - 137.0).abs() < 1e-6, "{a:?}");
+        assert!((b.x0 - 263.0).abs() < 1e-6 && (b.x1 - 347.0).abs() < 1e-6 && (b.y0 - a.y0).abs() < 1e-9, "{b:?}");
+    }
+
+    /// The same for the fill of a crop extended past the photo: a window inside the blank area the fill covers holds none of
+    /// the photo strip its grain is fitted from, and its fill had none while the whole render's has it.
+    #[test]
+    fn a_windows_grain_on_an_extended_crops_fill_is_the_whole_renders() {
+        let src = grainy(Rgb32f::from_fn(400, 300, |_, _| [0.18; 3]), 0.01);
+        // the fill covers the 100 px strip of the photo along the right edge and the 100 px of canvas past it
+        let info = lcc_genfill::PatchInfo { rect: [0.75, 0.0, 1.25, 1.0], source_w: 400, source_h: 300, ..Default::default() };
+        let layer = Arc::new(
+            PatchLayer::new(info, Rgb32f::from_fn(200, 300, |_, _| [0.18; 3]), Plane::from_fn(200, 300, |x, _| if x >= 100 { 1.0 } else { 0.0 }))
+                .unwrap(),
+        );
+        let mut s = DevelopSettings::default();
+        s.crop.extend = true;
+        s.crop.geometry.rect = lcc_geom::Rect::new(0.0, 0.0, 1.25, 1.0);
+        s.edge_fill = Some(lcc_develop::EdgeFill {
+            fill: GenFill { id: "00000000000000aa".into(), variants: 1, ..Default::default() },
+            rect: [0.75, 0.0, 1.25, 1.0],
+            ..Default::default()
+        });
+        let info = crate::SourceInfo { generated: Some(GenStore(Arc::new(One(layer)))), ..Default::default() };
+        let render_win = |win: Option<crate::PixelWindow>| {
+            let req = crate::RenderRequest { window: win, ..crate::RenderRequest::fit(500, 300) };
+            crate::render(&src, &info, &s, &req).image
+        };
+        let whole = render_win(None);
+        assert_eq!((whole.width, whole.height), (500, 300), "the crop is drawn past the photo");
+        let spread = |img: &lcc_raster::Rgba8, x0: usize, y0: usize, w: usize, h: usize| {
+            let v: Vec<f64> =
+                (y0..y0 + h).flat_map(|y| (x0..x0 + w).map(move |x| (x, y))).map(|(x, y)| f64::from(img.data[y * img.width + x][1])).collect();
+            let m = v.iter().sum::<f64>() / v.len() as f64;
+            (v.iter().map(|a| (a - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+        };
+        assert!(spread(&whole, 420, 100, 40, 40) > 0.8, "the fill carries grain: {}", spread(&whole, 420, 100, 40, 40));
+        for (name, win) in [
+            ("inside the canvas", crate::PixelWindow { x: 420, y: 100, w: 40, h: 40 }),
+            ("across the photo's edge", crate::PixelWindow { x: 380, y: 120, w: 60, h: 60 }),
+        ] {
+            let w = render_win(Some(win));
+            let (mut max, mut sum) = (0u8, 0.0f64);
+            for y in 0..win.h {
+                for x in 0..win.w {
+                    let (a, b) = (whole.data[(win.y + y) * 500 + win.x + x], w.data[y * win.w + x]);
+                    for k in 0..3 {
+                        max = max.max(a[k].abs_diff(b[k]));
+                        sum += f64::from(a[k].abs_diff(b[k]));
+                    }
+                }
+            }
+            let mean = sum / (win.w * win.h * 3) as f64;
+            assert!(max <= 2 && mean < 0.2, "{name}: the window differs from the whole render (max {max}, mean {mean:.3})");
         }
     }
 

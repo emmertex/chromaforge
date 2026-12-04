@@ -797,7 +797,9 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             // (spots grow the rendered window, and so do the effects below; every depth is cut back to the request by
             // `keep`: 8-bit only was the rule before the deep path cut its window back, and left a zoomed HDR or 16-bit
             // window with its spots, Smooth Skin, Tone Equalizer and Lens Blur cut off at its edge)
-            let work = spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win);
+            // (and the generated patches it touches, whole: the grain a patch is given is fitted from its whole rectangle)
+            let patches = genpatch::patch_boxes(s, info.generated.as_ref(), &frame, full_w, full_h);
+            let work = spots::window_for_reads_with(s, &frame, full_w, full_h, px_per_long, win, &patches);
             // and so does Smooth Skin, which reads the skin around what it changes
             let work = grow_window(work, skin::reach(s, px_per_long), full_w, full_h);
             // (the retouch of people's parts is per pixel: retouch::reach is 0)

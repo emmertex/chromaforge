@@ -2873,7 +2873,8 @@ impl crate::Session {
             p.embedded_lens.as_deref(),
         );
         let ppl = frame.px_per_long(full_w);
-        lcc_pipeline::spots::window_for_reads_checked(&job.settings, &frame, full_w, full_h, ppl, window.clamped(full_w, full_h))?;
+        let patches = lcc_pipeline::genpatch::patch_boxes(&job.settings, job.info.generated.as_ref(), &frame, full_w, full_h);
+        lcc_pipeline::spots::window_for_reads_checked_with(&job.settings, &frame, full_w, full_h, ppl, window.clamped(full_w, full_h), &patches)?;
         job.request.window = Some(window);
         job.key = Hasher128::new()
             .u64(job.key)

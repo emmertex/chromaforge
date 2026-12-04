@@ -191,7 +191,21 @@ pub fn window_for_reads(
     ppl: f64,
     win: crate::PixelWindow,
 ) -> crate::PixelWindow {
-    window_for_reads_checked(s, frame, full_w, full_h, ppl, win).unwrap_or(win)
+    window_for_reads_with(s, frame, full_w, full_h, ppl, win, &[])
+}
+
+/// [`window_for_reads`] that also holds every box of `patches` (output pixels: [`crate::genpatch::patch_boxes`]) it
+/// touches, whole.
+pub fn window_for_reads_with(
+    s: &lcc_develop::DevelopSettings,
+    frame: &Frame,
+    full_w: usize,
+    full_h: usize,
+    ppl: f64,
+    win: crate::PixelWindow,
+    patches: &[Rect],
+) -> crate::PixelWindow {
+    window_for_reads_checked_with(s, frame, full_w, full_h, ppl, win, patches).unwrap_or(win)
 }
 
 /// What [`apply`] reads and writes for `spot` in the `w × h` output of `frame`, in output pixels: the box the spot
@@ -237,6 +251,22 @@ pub fn window_for_reads_checked(
     ppl: f64,
     win: crate::PixelWindow,
 ) -> Option<crate::PixelWindow> {
+    window_for_reads_checked_with(s, frame, full_w, full_h, ppl, win, &[])
+}
+
+/// [`window_for_reads_checked`] that also holds every box of `patches` (output pixels: [`crate::genpatch::patch_boxes`])
+/// that the window touches, whole: the grain a generated patch gets is fitted from the pixels of its whole rectangle, so a
+/// window with part of it would fit other noise than the whole render does. `None` when that takes more than
+/// [`MAX_SPOT_SPAN`] pixels along an axis, like everything else a window reads.
+pub fn window_for_reads_checked_with(
+    s: &lcc_develop::DevelopSettings,
+    frame: &Frame,
+    full_w: usize,
+    full_h: usize,
+    ppl: f64,
+    win: crate::PixelWindow,
+    patches: &[Rect],
+) -> Option<crate::PixelWindow> {
     let spots = &s.spots;
     let autos: Vec<&lcc_develop::BrushStroke> = s
         .masks
@@ -250,10 +280,12 @@ pub fn window_for_reads_checked(
         .flatten()
         .filter(|st| st.auto_mask)
         .collect();
-    if spots.is_empty() && autos.is_empty() {
+    if spots.is_empty() && autos.is_empty() && patches.is_empty() {
         return Some(win);
     }
-    let reads: Vec<(Rect, Rect)> = spots.iter().filter_map(|spot| spot_reads(spot, frame, full_w, full_h, ppl)).collect();
+    let mut reads: Vec<(Rect, Rect)> = spots.iter().filter_map(|spot| spot_reads(spot, frame, full_w, full_h, ppl)).collect();
+    // (a patch is read whole: it is its own box and its own source)
+    reads.extend(patches.iter().map(|p| (*p, *p)));
     // Auto Mask strokes weigh each dab by its similarity to the pixel under the dab's centre and
     // refine the stroke over a couple of radii: each dab matters to pixels that far
     let mut dab_boxes: Vec<Rect> = Vec::new();
@@ -1377,6 +1409,36 @@ mod tests {
         assert_eq!(reads(cap - 151).map(|g| g.w), Some(cap), "exactly the cap is granted");
         assert_eq!(reads(cap - 150), None, "one pixel over the cap is refused");
         assert_eq!(reads(cap + 1000), None);
+    }
+
+    /// A window that touches a generated patch's box holds it whole (the grain is fitted from the whole rectangle), one that
+    /// does not is left as asked, and a box past the cap is refused like any other read.
+    #[test]
+    fn a_window_holds_the_whole_of_a_patch_it_touches() {
+        let (fw, fh) = (4000usize, 3000usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = crate::PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        let patch = Rect::new(900.0, 800.0, 1600.0, 1500.0);
+        let s = with_spots(vec![]);
+        // touching: the window grows to the patch's box (not one pixel more of it)
+        let g = window_for_reads_checked_with(&s, &frame, fw, fh, ppl, win, &[patch]).expect("held");
+        assert_eq!((g.x, g.y, g.w, g.h), (900, 800, 700, 700), "{g:?}");
+        // a patch the window does not touch changes nothing; with none given nothing changes either
+        let far = Rect::new(3000.0, 2000.0, 3500.0, 2500.0);
+        assert_eq!(window_for_reads_checked_with(&s, &frame, fw, fh, ppl, win, &[far]), Some(win));
+        assert_eq!(window_for_reads_checked_with(&s, &frame, fw, fh, ppl, win, &[]), Some(win));
+        // one pixel short of touching, and one pixel touching
+        let just_clear = Rect::new(1400.0, 1000.0, 1700.0, 1300.0);
+        assert_eq!(window_for_reads_checked_with(&s, &frame, fw, fh, ppl, win, &[just_clear]), Some(win), "the window ends at 1400");
+        let just_in = Rect::new(1399.0, 1000.0, 1700.0, 1300.0);
+        assert_eq!(window_for_reads_checked_with(&s, &frame, fw, fh, ppl, win, &[just_in]).map(|g| g.w), Some(700), "1000..1700");
+        // wider than the cap: refused (the loupe then draws the whole frame), and the lenient form returns the window as asked
+        let huge = Rect::new(0.0, 900.0, (MAX_SPOT_SPAN + 1) as f64, 1200.0);
+        let wide = Frame::new(20_000, 3000, &DevelopSettings::default(), true);
+        let wppl = wide.px_per_long(20_000);
+        assert_eq!(window_for_reads_checked_with(&s, &wide, 20_000, 3000, wppl, win, &[huge]), None);
+        assert_eq!(window_for_reads_with(&s, &wide, 20_000, 3000, wppl, win, &[huge]), win);
     }
 
     /// The radius floor, the cap and the brushed test, at each side of their boundary.
