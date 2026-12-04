@@ -1071,3 +1071,89 @@ fn a_lightroom_jpeg_quality_is_a_fraction_of_one() {
     assert_eq!(quality("2"), Some(2), "above 1: a percentage already");
     assert_eq!(quality("85"), Some(85));
 }
+
+/// An `.lcexport` file with two export presets, `A` and `B`.
+fn two_export_presets(path: &std::path::Path) -> String {
+    let presets = json!([{"name": "A", "params": {"quality": 70}}, {"name": "B", "params": {"quality": 80}}]);
+    write(path, &json!({"format": "photo.exportPresets", "version": 1, "presets": presets}).to_string())
+}
+
+/// What a wrong-typed `dryRun` of `export.importPresets` does: a refusal that names `dryRun`, and the library
+/// untouched: a string `"true"` meant a dry run, and ran the import for real.
+#[test]
+fn a_wrong_typed_dry_run_is_refused_and_imports_nothing() {
+    let dir = temp_dir("export-preset-dry-run-type");
+    let f = two_export_presets(&dir.join("two.lcexport"));
+    for bad in [json!("true"), json!("false"), json!(1), json!(0), json!({}), json!([true]), json!(1.5), json!("")] {
+        let mut s = Session::new();
+        let e = s.execute("export.importPresets", &json!({"paths": [f], "dryRun": bad})).unwrap_err().to_string();
+        assert!(e.contains("`dryRun` must be true or false"), "{bad}: {e}");
+        assert!(s.export_presets.is_empty(), "{bad}: imported for real");
+    }
+    // true: a dry run, reported but not added; false, absent and null: the import is real
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [f], "dryRun": true})).unwrap();
+    assert_eq!((r["imported"].as_array().map(Vec::len), s.export_presets.len()), (Some(2), 0), "{r}");
+    for given in [json!({"dryRun": false}), json!({"dryRun": null}), json!({})] {
+        let mut s = Session::new();
+        let mut p = json!({"paths": [f]});
+        p.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+        s.execute("export.importPresets", &p).unwrap();
+        assert_eq!(s.export_presets.len(), 2, "{given}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `paths` entries that are not text are refused, not dropped: the other paths are not imported either.
+#[test]
+fn an_export_preset_import_refuses_a_path_that_is_not_text() {
+    let dir = temp_dir("export-preset-path-type");
+    let f = two_export_presets(&dir.join("two.lcexport"));
+    for paths in [json!([f, 5]), json!([f, null]), json!([f, ["x"]]), json!(f), json!({"a": f})] {
+        let mut s = Session::new();
+        let e = s.execute("export.importPresets", &json!({"paths": paths})).unwrap_err().to_string();
+        assert!(e.contains("`paths` must be an array of file or folder paths"), "{paths}: {e}");
+        assert!(s.export_presets.is_empty(), "{paths}");
+    }
+    // null or absent is the old "missing" refusal
+    let e = Session::new().execute("export.importPresets", &json!({"paths": null})).unwrap_err().to_string();
+    assert!(e.contains("missing `paths`"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a wrong-typed `names` of `export.exportPresets` does: a refusal that names `names`, and no file written
+/// (a string, a number or an object used to mean "every preset"; a non-text entry was dropped).
+#[test]
+fn a_wrong_typed_names_is_refused_and_writes_no_file() {
+    let dir = temp_dir("export-preset-names-type");
+    let mut s = Session::new();
+    s.execute("export.importPresets", &json!({"paths": [two_export_presets(&dir.join("two.lcexport"))]})).unwrap();
+    assert_eq!(s.export_presets.len(), 2);
+    let out = dir.join("out.lcexport");
+    for names in [
+        json!("A"),
+        json!(5),
+        json!(true),
+        json!({"A": 1}),
+        json!(["A", 5]),
+        json!([5]),
+        json!([null, "A"]),
+        json!(["A", ["B"]]),
+        json!([{"name": "A"}]),
+    ] {
+        let e = s.execute("export.exportPresets", &json!({"path": out.to_string_lossy(), "names": names})).unwrap_err().to_string();
+        assert!(e.contains("`names` must be an array of preset names"), "{names}: {e}");
+        assert!(!out.exists(), "{names}: a file was written");
+    }
+    // the entry that is wrong is named by position
+    let e = s.execute("export.exportPresets", &json!({"path": out.to_string_lossy(), "names": ["A", 5]})).unwrap_err().to_string();
+    assert!(e.contains("entry 2 is 5"), "{e}");
+    // absent and null: every preset; an array of text: those, matched without case
+    for (given, count) in [(json!({}), 2), (json!({"names": null}), 2), (json!({"names": ["a"]}), 1), (json!({"names": ["A", "b"]}), 2)] {
+        let mut p = json!({"path": out.to_string_lossy()});
+        p.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+        let r = s.execute("export.exportPresets", &p).unwrap();
+        assert_eq!(r["count"], count, "{given}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
