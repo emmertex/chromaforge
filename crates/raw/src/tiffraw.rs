@@ -122,6 +122,29 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     Ok(total)
 }
 
+/// How the chunks of a compression-7 (JPEG) image are coded: lossless (the DNG and TIFF raw codings) or DCT (Blackmagic's
+/// lossy CinemaDNG tiles). The one place that tells them apart: the decoder, the header probe, the plain-TIFF gate, the
+/// `OtherTiff` reason and the DNG digest check all ask here, so a new JPEG flavour is one edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JpegCoding {
+    Lossless,
+    Dct,
+}
+
+/// The coding of the JPEG stream `src` ([`JpegCoding`]).
+pub(crate) fn jpeg_coding(src: &[u8]) -> JpegCoding {
+    if dctjpeg::is_dct(src) { JpegCoding::Dct } else { JpegCoding::Lossless }
+}
+
+/// Header-only check that the decoder takes the frame of the JPEG stream `src`, whichever way it is coded.
+pub(crate) fn check_jpeg_frame(src: &[u8]) -> Result<()> {
+    match jpeg_coding(src) {
+        JpegCoding::Dct => dctjpeg::frame_info(src),
+        JpegCoding::Lossless => ljpeg::frame_info(src),
+    }
+    .map(|_| ())
+}
+
 /// Read the samples of `info` in `mode`: [`Mode::Header`] only checks them ([`check_image`]) and
 /// returns no samples (floating-point data as an empty `F32`).
 pub(crate) fn read_image_in(mode: crate::Mode, data: &[u8], info: &ImageInfo, order: ByteOrder, packing: Packing) -> Result<RawData> {
@@ -137,13 +160,7 @@ pub(crate) fn read_image_in(mode: crate::Mode, data: &[u8], info: &ImageInfo, or
                 && let Some(src) = chunk_bytes(data, &c)
             {
                 match info.compression {
-                    7 => {
-                        if dctjpeg::is_dct(src) {
-                            dctjpeg::frame_info(src)?;
-                        } else {
-                            ljpeg::frame_info(src)?;
-                        }
-                    }
+                    7 => check_jpeg_frame(src)?,
                     comp::JPEG_XL => {
                         let planar = info.planar == 2 && info.samples_per_pixel > 1;
                         let cpp = if planar { 1 } else { info.samples_per_pixel as usize };
@@ -383,8 +400,10 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
             // A lossless frame may hold at most twice the tile's samples, with no floor: a 65,536-sample floor let each
             // of many tiny tiles decode (and keep) a frame far larger than the tile budget counts (adapted from
             // craft-libs #2232). DCT tiles keep the floor: they are padded to whole MCUs.
-            let f =
-                if dctjpeg::is_dct(src) { dctjpeg::decode(src, n.saturating_mul(2).max(1 << 16))? } else { ljpeg::decode(src, n.saturating_mul(2))? };
+            let f = match jpeg_coding(src) {
+                JpegCoding::Dct => dctjpeg::decode(src, n.saturating_mul(2).max(1 << 16))?,
+                JpegCoding::Lossless => ljpeg::decode(src, n.saturating_mul(2))?,
+            };
             if f.data.len() < n {
                 // Some writers encode edge tiles smaller than nominal: accept a frame that covers the rows inside the image.
                 if f.data.is_empty() || f.data.len() % (cw * cpp) != 0 || f.data.len() / (cw * cpp) < vh {
@@ -1371,5 +1390,37 @@ mod per_byte_bound_tests {
         (info.width, info.height, info.layout) = (256, 256, Layout::Tiles { tile_width: 256, tile_height: 256 });
         assert_eq!(check_image(&tile, &info), Ok(256 * 256));
         assert!((6..=8).contains(&((256 * 256) / tile.len())), "premise: a flat tile is {} a byte", (256 * 256) / tile.len());
+    }
+}
+
+/// The one lossless-or-DCT rule for a compression-7 chunk ([`jpeg_coding`], [`check_jpeg_frame`]).
+#[cfg(test)]
+mod jpeg_coding_tests {
+    use super::*;
+
+    /// SOI + one SOF segment (`marker`: 0xC0 = baseline DCT, 0xC3 = lossless) of a 8 x 8 image with one component
+    /// sampled `sampling` (0x11 = full resolution) at `precision` bits; no scan, no tables.
+    fn frame(marker: u8, precision: u8, sampling: u8) -> Vec<u8> {
+        vec![0xff, 0xd8, 0xff, marker, 0, 11, precision, 0, 8, 0, 8, 1, 1, sampling, 0]
+    }
+
+    #[test]
+    fn a_dct_frame_and_a_lossless_one_are_told_apart() {
+        assert_eq!(jpeg_coding(&frame(0xc0, 8, 0x11)), JpegCoding::Dct, "baseline DCT");
+        assert_eq!(jpeg_coding(&frame(0xc1, 12, 0x11)), JpegCoding::Dct, "extended sequential DCT");
+        assert_eq!(jpeg_coding(&frame(0xc3, 16, 0x11)), JpegCoding::Lossless, "lossless");
+        assert_eq!(jpeg_coding(&ljpeg::encode(&[300u16; 16], 4, 4, 1, 14, 1, 0)), JpegCoding::Lossless);
+        assert_eq!(jpeg_coding(b"not a jpeg"), JpegCoding::Lossless, "no frame at all is left to the lossless decoder to refuse");
+    }
+
+    /// The frame check is the DCT reader's for a DCT stream and the lossless reader's for the rest: a layout only one of
+    /// them rejects is rejected through this function whichever way it is reached.
+    #[test]
+    fn the_frame_check_asks_the_reader_of_that_coding() {
+        assert!(check_jpeg_frame(&frame(0xc0, 8, 0x11)).is_ok());
+        assert!(matches!(check_jpeg_frame(&frame(0xc0, 8, 0x22)), Err(RawError::Unsupported(_))), "subsampled DCT");
+        assert!(matches!(check_jpeg_frame(&frame(0xc0, 10, 0x11)), Err(RawError::Unsupported(_))), "10-bit DCT");
+        assert!(check_jpeg_frame(&ljpeg::encode(&[300u16; 16], 4, 4, 1, 14, 1, 0)).is_ok());
+        assert!(check_jpeg_frame(b"not a jpeg").is_err());
     }
 }
