@@ -131,6 +131,13 @@ fn old_catalog_is_upgraded_with_progress_then_opened() {
     let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), Services::default());
     crate::panels::library_problem::start_upgrade(&mut app, lib.clone(), Vec::new());
     assert!(app.library_problem.as_ref().is_some_and(|p| p.upgrading));
+    // it writes the catalog, so it has a row that can't be stopped, and Quit asks about it
+    let rows = app.session.activity.running_must_finish();
+    assert!(rows.iter().any(|r| r.label == "Upgrade catalog"), "the upgrade has an activity row: {rows:?}");
+    assert!(!crate::panels::notices::may_close(&mut app), "Quit asks while the catalog is upgraded");
+    let text = app.quit_prompt.as_ref().map(|p| p.text().to_string()).unwrap_or_default();
+    assert!(text.contains("Upgrade catalog") && text.contains("can't be stopped"), "the prompt names it: {text}");
+    app.quit_prompt = None;
     let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
     let t0 = std::time::Instant::now();
     while h.app.session.library.is_none() {
@@ -209,7 +216,7 @@ fn catalog_opens_on_a_worker_with_a_window() {
             }
         }
     };
-    crate::tasks::spawn(&mut held, "Open catalog", None, wait, |_, _, _| {}).unwrap();
+    crate::tasks::spawn(&mut held, "Open catalog", crate::tasks::Row::None("a stand-in that only keeps the window up"), wait, |_, _, _| {}).unwrap();
     let mut h = Headless::new(held, [1300.0, 900.0], 1.0);
     h.step();
     h.step();

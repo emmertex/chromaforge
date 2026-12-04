@@ -66,7 +66,7 @@ use lcc_develop::DevelopSettings;
 pub use local::{DEFAULT_FORGET_DAYS, ForgetPlan, LocalRecords, folder_of};
 pub use lock::{LibraryLock, LockError, LockOwner};
 pub use model::*;
-pub use query::{DateGroup, Filter, MatchOp, Person, RatingOp, Sort, SortKey, Tally, date_groups_from, mix64};
+pub use query::{DateGroup, Filter, MatchOp, Person, RatingOp, Sort, SortKey, Tally, date_groups_from, mix64, valid_month_day};
 pub use remote::{PreviewEntry, RemoteIdentity, RemoteKey, RemoteTable, SyncState};
 pub use rules::{Match, Rule, RuleSet};
 use serde::{Deserialize, Serialize};
@@ -200,6 +200,11 @@ pub enum Op {
     AddAlbum {
         album: Album,
     },
+    /// Removes a collection. The smart albums that test it are left as they are: "in it" is then no for every photo,
+    /// and "isn't in it" is unknown, not yes ([`RuleSet::matches`]), so "rated 3+ and not in Excluded" lists nothing
+    /// instead of the photos Excluded held. Undo brings the collection back, and with it what they list. The removal
+    /// is never refused for them, so that an undo, a replayed log and the commands that remove several collections at
+    /// once end the same way.
     RemoveAlbum {
         id: AlbumId,
     },
@@ -444,6 +449,9 @@ pub struct Catalog {
     /// Whole-catalog sort orders kept between queries (see [`query::SortCache`]).
     #[serde(skip)]
     sort_cache: query::SortCache,
+    /// How smart albums' rules were read for a pass, kept per revision ([`query::PreparedCache`]).
+    #[serde(skip)]
+    prepared: query::PreparedCache,
     /// Which photos the latest ops touched ([`Catalog::touched_since`]).
     #[serde(skip)]
     changes: Changes,
@@ -724,13 +732,49 @@ impl Catalog {
     /// Whether album `id` contains `p` (a smart album evaluates its rules; deleted photos are in
     /// no smart album; a collection set holds what the collections inside it hold, at any depth).
     pub fn album_contains(&self, id: AlbumId, p: &Photo) -> bool {
+        self.album_test(id)(p)
+    }
+
+    /// [`Catalog::album_contains`] asked once for many photos: the smart album's rules are read once, here (and kept
+    /// for the revision, so asking for one photo after another does not read them again).
+    pub(crate) fn album_test(&self, id: AlbumId) -> impl Fn(&Photo) -> bool + '_ {
+        let smart = match self.albums.get(&id) {
+            Some(Album { smart: Some(rules), .. }) => {
+                // (what is read inside an evaluation counts from the depth it is at: that reading is not kept)
+                let prepared = if rules::evaluating_depth() == 0 {
+                    self.prepared.get((self.revision, rules::numeric_fields_generation()), id, || rules.prepare_album_one(self))
+                } else {
+                    std::sync::Arc::new(rules.prepare_album_one(self))
+                };
+                Some((&**rules, prepared))
+            }
+            _ => None,
+        };
+        move |p| match &smart {
+            Some((rules, prepared)) => self.smart_album_has(id, rules, prepared, p),
+            None => self.album_contains_nested(id, p),
+        }
+    }
+
+    /// [`Catalog::album_contains`] for the Album rule of a rule set whose rules were read as a whole already
+    /// ([`rules::Walk`] looks through the smart albums they test, and reads the ones that can't be read as a whole
+    /// apart): a smart album here is one that can be.
+    pub(crate) fn album_contains_nested(&self, id: AlbumId, p: &Photo) -> bool {
         match self.albums.get(&id) {
-            Some(Album { smart: Some(rules), .. }) => self.smart_album_has(id, rules, &rules.prepare_one(), p),
+            Some(Album { smart: Some(rules), .. }) => self.smart_album_has(id, rules, &rules.prepare_nested(), p),
             // a folder (a collection set) holds what its collections hold, at any depth
             Some(a) if a.folder => self.folder_collections(a.id).iter().any(|c| self.album_contains(*c, p)),
             Some(a) => self.album_lists(a.id, p.id),
             None => false,
         }
+    }
+
+    /// Whether smart album `id`, which can't be read as a whole, lists `p` (its rules answered in three values; only
+    /// a yes lists). `nested` has the filters of such albums, prepared with the rules that test them.
+    pub(crate) fn member_of_unreadable(&self, id: AlbumId, p: &Photo, nested: &rules::Nested) -> bool {
+        let (Some(Album { smart: Some(filter), .. }), Some(prepared)) = (self.albums.get(&id), nested.get(&id)) else { return false };
+        // (through the same memo as a readable album: an album tested twice by each of many albums is asked once)
+        !p.deleted && rules::smart_album_holds(id, p.id, || filter.matches_in_with(p, self, prepared, nested))
     }
 
     /// Whether smart album `id` with `rules` (as [`Filter::prepare`]d) holds `p`.
@@ -790,7 +834,7 @@ impl Catalog {
     pub fn album_photos(&self, id: AlbumId) -> Vec<PhotoId> {
         match self.albums.get(&id) {
             Some(Album { smart: Some(rules), .. }) => {
-                let prepared = rules.prepare();
+                let prepared = rules.prepare_album(self);
                 self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).map(|p| p.id).collect()
             }
             Some(a) if a.folder => {
@@ -808,7 +852,7 @@ impl Catalog {
         match self.albums.get(&id) {
             // counted in place: no id list is built just for its length
             Some(Album { smart: Some(rules), .. }) => {
-                let prepared = rules.prepare();
+                let prepared = rules.prepare_album(self);
                 self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).count()
             }
             Some(a) => a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count(),
@@ -820,6 +864,11 @@ impl Catalog {
     fn validate_rules(&self, rules: &Filter) -> Result<()> {
         if rules.deleted {
             return Err(CatalogError::Invalid("smart collection rules can't select deleted photos".into()));
+        }
+        if let Some(rs) = &rules.rule_set
+            && rs.nesting() > rules::MAX_RULE_NESTING
+        {
+            return Err(CatalogError::Invalid(format!("smart collection rules nest more than {} groups deep", rules::MAX_RULE_NESTING)));
         }
         if let Some(a) = rules.album
             && self.albums.get(&a).is_some_and(Album::is_smart)
@@ -937,6 +986,7 @@ impl Catalog {
 
     /// What is remembered of the latest changes is of another past when the revision was set from outside.
     fn forget_other_past(&mut self) {
+        self.prepared.clear();
         if self.changes.seen != self.revision {
             self.changes = Changes { floor: self.revision, seen: self.revision, ..Default::default() };
         }
@@ -1163,6 +1213,8 @@ impl Catalog {
                 self.sort_cache.bump(true)
             }
             Op::SetRating { .. } | Op::SetDevelop { .. } | Op::SetContent { .. } => self.sort_cache.bump(false),
+            // (a scan scores photos by the thousand: the Quality order only, not the rating, edit-time or size orders)
+            Op::SetAnalysis { .. } => self.sort_cache.bump_quality(),
             _ => {}
         }
         Ok(match op {
@@ -2111,6 +2163,8 @@ mod tests_custom_order;
 #[cfg(test)]
 mod tests_folder_index;
 #[cfg(test)]
+mod tests_folder_moves;
+#[cfg(test)]
 mod tests_folder_records;
 #[cfg(test)]
 mod tests_folder_union;
@@ -2120,6 +2174,8 @@ mod tests_folders;
 mod tests_follow;
 #[cfg(test)]
 mod tests_format_version;
+#[cfg(test)]
+mod tests_id_guards;
 #[cfg(test)]
 mod tests_import_remap;
 #[cfg(test)]
@@ -2141,9 +2197,13 @@ mod tests_open_writes_nothing;
 #[cfg(test)]
 mod tests_quality;
 #[cfg(test)]
+mod tests_random_worlds;
+#[cfg(test)]
 mod tests_repair;
 #[cfg(test)]
 mod tests_robust;
+#[cfg(test)]
+mod tests_rule_readability;
 #[cfg(test)]
 mod tests_search_text;
 #[cfg(test)]

@@ -104,7 +104,8 @@ guard.detail(&file_name);
   reports them as `controls` and `activity.pause {id, paused?}` runs the same commands. Keep the row while paused, with
   "Paused" as its detail, so resume is there.
 - **Quiet periodic work** shows no row: the auto-import folder listing runs every few seconds through
-  `tasks::spawn(.., None, ..)`.
+  `tasks::spawn(.., Row::None("why"), ..)`. `tasks::spawn` takes a `Row`: `Row::Show(kind, cancel)` or `Row::None(why)`,
+  so work with no row says why in the code. The auto-import folder listing is the only production `Row::None`.
 
 ## Batches: one row for a job over many photos
 

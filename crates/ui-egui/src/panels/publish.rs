@@ -526,7 +526,16 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
         }
         Err(e) => app.toast_error(ctx, e.to_string()),
     };
-    if let Err(e) = crate::tasks::spawn(app, TASK, None, work, done) {
+    if let Err(e) = crate::tasks::spawn(
+        app,
+        TASK,
+        crate::tasks::Row::Show(
+            "publish",
+            lcc_engine::activity::Cancel::MustFinish("uploads and removes on the service; the links are recorded when it ends"),
+        ),
+        work,
+        done,
+    ) {
         app.toast_error(ctx, e);
     }
 }
