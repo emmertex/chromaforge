@@ -17,8 +17,8 @@ pub const BLANK: [f32; 3] = [0.55, 0.55, 0.55];
 
 /// The most pixels a render enlarged past its photo's own size can have: 512 megapixels,
 /// Lightroom's ceiling too, and the same cap the export path applies (`MAX_ENLARGED_PIXELS` in
-/// `crates/engine/src/export/options.rs`; that path was already bounded — this bounds the pipeline
-/// itself, so every caller of [`Frame::fit`] is covered). An output at or under the photo's own
+/// `crates/engine/src/export.rs` *is* this constant, so the two cannot drift; that path was already
+/// bounded — this bounds the pipeline itself, so every caller of [`Frame::fit`] is covered). An output at or under the photo's own
 /// pixel count is never held to the ceiling, so a full-size render of a photo larger than this is
 /// unaffected. [`Frame::fit`] scales an over-ceiling output down to it instead of allocating it: a
 /// request box far beyond the photo aborted the process on allocation, which `catch_unwind` cannot

@@ -309,8 +309,9 @@ impl Default for Resize {
 
 /// The most pixels an export enlarged past its photo's own size can have: 512 megapixels, also
 /// Lightroom's ceiling. A full-size or smaller export is never held to it.
-/// The develop pipeline holds its own renders to the same ceiling (`lcc_pipeline::geometry::MAX_RENDER_PIXELS`).
-pub const MAX_ENLARGED_PIXELS: f64 = 512e6;
+/// It is the develop pipeline's own ceiling, one constant ([`lcc_pipeline::geometry::MAX_RENDER_PIXELS`]): an export that
+/// asked for more or fewer pixels than the render allows would have its size scaled down silently by the render.
+pub const MAX_ENLARGED_PIXELS: f64 = lcc_pipeline::geometry::MAX_RENDER_PIXELS;
 
 /// Below this many bits per pixel a JPEG file-size limit can force a quality low enough to break
 /// smooth areas such as skies into flat blocks: baseline JPEG degrades sharply between about 0.5
