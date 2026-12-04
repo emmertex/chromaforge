@@ -1742,7 +1742,7 @@ mod imp {
             };
             built.push(proto);
         }
-        built.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        built.sort_by_key(|a| a.name.to_lowercase());
         if replace {
             s.faces.prototypes.clear();
         }
@@ -1797,13 +1797,11 @@ mod imp {
             if !missing_photos.is_empty() {
                 let embedder = current(s, C)?;
                 let started = Instant::now();
-                let mut done = 0usize;
-                for id in missing_photos {
+                for (done, id) in missing_photos.into_iter().enumerate() {
                     if done > 0 && started.elapsed() >= budget {
                         break;
                     }
                     embed_photo(s, id, &embedder)?;
-                    done += 1;
                 }
                 if let Err(e) = s.faces.index.save() {
                     log::warn!("could not save the face embeddings: {e}");
@@ -1842,7 +1840,7 @@ mod imp {
         } else {
             s.faces.prototypes.iter().map(|(_, p)| p).collect()
         };
-        rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        rows.sort_by_key(|a| a.name.to_lowercase());
         let list: Vec<Value> =
             rows.iter().map(|p| json!({"name": p.name, "faces": p.faces, "selected": p.selected, "trainedAt": p.trained_at})).collect();
         Ok(json!({
