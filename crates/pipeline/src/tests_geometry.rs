@@ -584,21 +584,28 @@ fn a_render_with_lightrooms_matrix_shows_lightrooms_frame() {
     let pattern = |p: Point| grid_value(p, 24.0);
     let src = synth(w, h, |p| p, |p| [pattern(p); 3]);
     let s = lrc_auto_settings();
-    let out = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h)).image;
+    let rendered = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
+    let out = &rendered.image;
     // what Lightroom shows at each output pixel: the grid at the measured source point
     let (ow, oh) = (out.width, out.height);
-    let (mut got, mut want, mut blank) = (Vec::new(), Vec::new(), 0usize);
+    let (mut got, mut want) = (Vec::new(), Vec::new());
     for y in (0..oh).step_by(2) {
         for x in (0..ow).step_by(2) {
             let q = measured_source_of((x as f64 + 0.5) / ow as f64, (y as f64 + 0.5) / oh as f64);
             want.push(f64::from(pattern(Point::new(q.x * w as f64, q.y * h as f64))));
             let px = out.get(x, y);
             got.push(f64::from(px[1]));
-            if px[3] < 255 || px[0..3].iter().all(|&c| c == 0) {
-                blank += 1;
-            }
         }
     }
+    // the share of the frame the render shows as blank canvas: what the render reports as not the photo. (The blank canvas is an
+    // opaque light grey, so it is neither an alpha under 255 nor a black pixel, and a pixel of the grid can have its value:
+    // a count by colour read 0.5 % of this render as blank when none of it is.)
+    let blank_share = |r: &crate::Rendered| {
+        r.coverage.as_deref().map_or(0.0, |c| {
+            let (w, h) = (r.image.width, r.image.height);
+            (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| !c.covers(x, y)).count() as f64 / (w * h) as f64
+        })
+    };
     let ncc = {
         let (mg, mw) = (got.iter().sum::<f64>() / got.len() as f64, want.iter().sum::<f64>() / want.len() as f64);
         let (mut sgw, mut sgg, mut sww) = (0.0, 0.0, 0.0);
@@ -610,7 +617,16 @@ fn a_render_with_lightrooms_matrix_shows_lightrooms_frame() {
         sgw / (sgg * sww).sqrt().max(1e-12)
     };
     assert!(ncc > 0.8, "the render follows Lightroom's stored correction: NCC {ncc:.3}");
-    assert_eq!(blank, 0, "Lightroom's crop shows no blank corner");
+    assert_eq!(blank_share(&rendered), 0.0, "Lightroom's crop shows no blank corner");
+    // the count is live: a strong keystone leaves blank corners, and it counts the same share as the pixels' own colour does on
+    // a source without that grey in it (a smooth gradient)
+    let mut keystoned = DevelopSettings::default();
+    keystoned.geometry.vertical = -60.0;
+    keystoned.geometry.rotate = 4.0;
+    let gradient = Rgb32f::from_fn(w, h, |x, y| [0.05 + 0.0005 * x as f32, 0.1 + 0.0005 * y as f32, 0.3]);
+    let bent = render(&gradient, &SourceInfo::default(), &keystoned, &RenderRequest::fit(w, h));
+    let (share, by_colour) = (blank_share(&bent), blank_fraction(&bent.image));
+    assert!(share > 0.03 && (share - by_colour).abs() < 0.005, "a keystone leaves blank corners: {share} by coverage, {by_colour} by colour");
 }
 
 /// Decoding keeps negative channels (upstream #2278); Upright's line finding still sees the source clipped at zero.
