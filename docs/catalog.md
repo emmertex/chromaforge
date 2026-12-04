@@ -113,7 +113,9 @@ fast (below), not about leaving photos on disk.
   0/0) is let through: it is written as `null` and reads back as "not known", as before;
 - redb panics on some damaged files: every call into it is wrapped (`guarded`), so a damaged store is an error
   ("restore it from a backup"), never a crash (`tests_v4::damaged_or_missing_store_is_an_error_not_a_crash` flips and
-  truncates bytes).
+  truncates bytes). A store whose format or version value reads as another app's or a newer format is first checked for
+  damage, on a private copy (redb checks page checksums only on a writable handle, which rewrites the file; opening must
+  not): a copy that fails is reported as damaged, not as foreign or newer (`tests_damaged_format`).
 
 The web build (OPFS) and in-memory libraries keep the JSON snapshot (`Store::dir` is `None` for them); both formats
 carry the same catalog (format version 13, listed in `crates/catalog/src/journal.rs`; 5 adds the keyword list and folder records, kept in the `meta` table's head record; 6 adds saved map locations; 7 adds saved creations, a layout document on an album).
