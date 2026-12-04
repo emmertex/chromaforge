@@ -330,3 +330,70 @@ fn photos_of_a_collection_whose_place_here_holds_none_are_counted() {
     let mut here_plain = here_with_regular_trip();
     assert_eq!(import(&mut here_plain, &other).dropped.membership, 0);
 }
+
+/// The numbers a window shows about an import ("N could not be read", "N changes could not be applied", "N names left
+/// out") count each field of the reports once and leave out what is not that kind of thing: a legacy library's
+/// put-right lines, the photos and records it did read.
+#[test]
+fn the_leftover_totals_count_each_field_once() {
+    use crate::legacy::LegacyReport;
+    use crate::transfer::{ImportDropped, ReadReport};
+    // every field its own power of two: a missing or doubled field changes the sum
+    let legacy = LegacyReport {
+        version: Some(4),
+        photos: 900,
+        replayed: 901,
+        photos_unreadable: 1,
+        albums_unreadable: 2,
+        stacks_unreadable: 4,
+        keywords_unreadable: 8,
+        folders_unreadable: 16,
+        other_unreadable: 32,
+        masks_left_out: 64,
+        edits_unreadable: 128,
+        records_after_damage: 256,
+        skipped_records: 3,
+        skipped_batch_ops: 5,
+        repaired: 1000,
+    };
+    let report = ReadReport { legacy: Some(legacy), unreadable_records: 512, log_records_failed: 7 };
+    assert_eq!(report.left_out(), 1023, "1 + 2 + … + 512: every thing once, not the put-right lines or the photos read");
+    assert_eq!(report.events_failed(), 15, "3 + 5 + 7");
+    let native = ReadReport { legacy: None, unreadable_records: 2, log_records_failed: 1 };
+    assert_eq!((native.left_out(), native.events_failed()), (2, 1));
+    assert_eq!((ReadReport::default().left_out(), ReadReport::default().events_failed()), (0, 0));
+    let huge = ReadReport { legacy: None, unreadable_records: usize::MAX, log_records_failed: usize::MAX };
+    assert_eq!((huge.left_out(), huge.events_failed()), (usize::MAX, usize::MAX), "saturates");
+    let dropped = ImportDropped {
+        album_photos: 1,
+        membership: 2,
+        order_photos: 4,
+        filter_photos: 8,
+        album_refs: 16,
+        layout_photos: 32,
+        layouts: 64,
+        merge_frames: 128,
+    };
+    assert_eq!(dropped.total(), 255);
+    assert_eq!(ImportDropped::default().total(), 0);
+    assert!(dropped.any() && !ImportDropped::default().any());
+}
+
+/// What a repair would change is handed to callers as typed data: the kind by its name (`counters`, `stackRemoved`…)
+/// and the sentence, so a window can tell an id counter that was behind from a stack that is wrong without reading it.
+#[test]
+fn a_repair_note_serialises_with_its_kind_by_name() {
+    let note = RepairNote { kind: RepairKind::Counters, message: "an id counter was behind".into() };
+    assert_eq!(serde_json::to_value(&note).unwrap(), serde_json::json!({"kind": "counters", "message": "an id counter was behind"}));
+    for (kind, name) in [
+        (RepairKind::FiledAs, "filedAs"),
+        (RepairKind::History, "history"),
+        (RepairKind::StackMembers, "stackMembers"),
+        (RepairKind::StackRemoved, "stackRemoved"),
+        (RepairKind::StackShared, "stackShared"),
+        (RepairKind::FolderLink, "folderLink"),
+        (RepairKind::Counters, "counters"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(name));
+    }
+}

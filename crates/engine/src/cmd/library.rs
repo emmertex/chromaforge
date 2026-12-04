@@ -949,15 +949,10 @@ fn next_seed(prev: u64, now: &str) -> u64 {
     (lcc_catalog::mix64(prev.wrapping_add(1)) ^ t) & (MAX_SEED - 1)
 }
 
-/// A valid month/day for Memories. The leap year admits February 29 while rejecting impossible dates.
+/// A valid month/day for Memories: the catalog's reading of it ([`lcc_catalog::valid_month_day`], which admits
+/// February 29 and rejects impossible dates).
 pub(crate) fn valid_memories_day(day: &str) -> bool {
-    let bytes = day.as_bytes();
-    if bytes.len() != 5 || bytes.get(2) != Some(&b'-') || !bytes.iter().enumerate().all(|(i, b)| i == 2 || b.is_ascii_digit()) {
-        return false;
-    }
-    let Some(month) = day.get(..2).and_then(|part| part.parse::<u32>().ok()) else { return false };
-    let Some(date) = day.get(3..).and_then(|part| part.parse::<u32>().ok()) else { return false };
-    chrono::NaiveDate::from_ymd_opt(2000, month, date).is_some()
+    lcc_catalog::valid_month_day(day)
 }
 
 pub(crate) fn today_month_day(s: &Session) -> String {
@@ -967,16 +962,10 @@ pub(crate) fn today_month_day(s: &Session) -> String {
 /// The Memories fields of a filter set by a command (`library.filter`, a smart collection's
 /// rules): a day that can't match, or a year without a day, is an error, not an empty view.
 pub(crate) fn check_memories_fields(f: &Filter) -> Result<()> {
-    if f.capture_month_day.as_deref().is_some_and(|day| !valid_memories_day(day)) {
-        return Err(bad("library.filter", "captureMonthDay must be a valid MM-DD date"));
+    match f.memories_problem() {
+        Some(message) => Err(bad("library.filter", message)),
+        None => Ok(()),
     }
-    if f.capture_before_year.is_some_and(|year| !(1..=9999).contains(&year)) {
-        return Err(bad("library.filter", "captureBeforeYear must be a year from 1 to 9999"));
-    }
-    if f.capture_before_year.is_some() && f.capture_month_day.is_none() {
-        return Err(bad("library.filter", "captureBeforeYear needs captureMonthDay"));
-    }
-    Ok(())
 }
 
 /// `library.source`: show the source `p` names (the part of it that is not Go Back's bookkeeping).
@@ -2448,7 +2437,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Collection",
             [],
             None,
-            "{id}: deletes the collection or folder and its descendants, keeping photos in the library; one undo step",
+            "{id} → {ok, smartCollectionsAffected: [{id, name}]}: deletes the collection or folder and its descendants, keeping photos in the library; one undo step. smartCollectionsAffected are the smart collections left that test what was deleted (directly or through another smart collection): they list fewer photos now, and Undo brings them back",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.delete")?;
@@ -2474,11 +2463,19 @@ pub fn specs() -> Vec<CommandSpec> {
                         pending.extend(nested);
                     }
                 }
+                // the smart collections that stay and test what goes (directly or through another smart collection): their
+                // lists change, so the caller can say so
+                let affected: Vec<Value> = s
+                    .catalog
+                    .albums()
+                    .filter(|a| a.is_smart() && !removed.contains(&a.id) && removed.iter().any(|gone| s.catalog.album_reaches(a.id, *gone)))
+                    .map(|a| json!({"id": a.id.0, "name": a.name}))
+                    .collect();
                 let ops = order.into_iter().rev().map(|id| Op::RemoveAlbum { id }).collect();
                 // a deleted album that was being shown gives way to All Photos, as after any
                 // other way it goes (`Session::reconcile_view`)
                 s.commit(if folder { "Delete Folder" } else { "Delete Collection" }, Op::Batch { ops })?;
-                ok()
+                Ok(json!({"ok": true, "smartCollectionsAffected": affected}))
             }
         ),
         cmd!("album.move", "Move Collection", [], None, "{id, parent?: folderId|null}", always, |s, p| {

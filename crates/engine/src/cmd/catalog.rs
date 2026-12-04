@@ -113,6 +113,8 @@ fn check(s: &mut Session, _: &Value) -> Result<Value> {
     let ok = r.ok();
     let mut v = serde_json::to_value(r).unwrap_or_default();
     v["ok"] = json!(ok);
+    // what a repair would change in the catalog as it opened (found at open, never applied: opening writes nothing)
+    v["inconsistencies"] = serde_json::to_value(s.library.as_ref().map(|l| l.report.damage_found.as_slice()).unwrap_or_default()).unwrap_or_default();
     Ok(v)
 }
 
@@ -158,11 +160,15 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(C, "that is the catalog that is open"));
     }
-    let other = transfer::load_readonly(Path::new(path))?;
-    let plan = transfer::plan_import(&s.catalog, &other);
+    let (other, read) = transfer::load_readonly_with_report(Path::new(path))?;
+    let plan = transfer::plan_import(&s.catalog, &other).with_read_report(read);
     let mut out = serde_json::to_value(&plan).unwrap_or_default();
     out["changedSettings"] = json!(plan.changed.iter().filter(|c| c.settings_differ).count());
     out["changedMetadata"] = json!(plan.changed.iter().filter(|c| c.metadata_differ).count());
+    // what did not come across, as the numbers a window says (the detail is in `read` and `dropped`)
+    out["readLeftOut"] = json!(plan.read.left_out());
+    out["readEventsFailed"] = json!(plan.read.events_failed());
+    out["droppedTotal"] = json!(plan.dropped.total());
     if bool_or(p, "preview", false) {
         return Ok(out);
     }
@@ -201,7 +207,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Libraries"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup}", on_disk, backup),
         cmd!(query "catalog.backupIfDue", "Back Up Catalog If Due", [], None, "{}: the exit-time backup: only when the schedule says so → {backup: path|null}", always, backup_if_due),
-        cmd!(query "catalog.checkIntegrity", "Test Catalog Integrity", ["File", "Libraries"], None, "{} → {ok, storeOk, storedPhotos, photos, danglingRefs}", on_disk, check),
+        cmd!(query "catalog.checkIntegrity", "Test Catalog Integrity", ["File", "Libraries"], None, "{} → {ok, storeOk, storedPhotos, photos, danglingRefs, inconsistencies: [{kind, message}]: what a repair would change in the catalog as it was opened (stacks, folders, History…); nothing is changed for them}", on_disk, check),
         cmd!(query "catalog.optimize", "Optimize Catalog Store", [], None, "{}: rewrite the store, rebuild indexes, compact → {bytesBefore, bytesAfter, ms}", on_disk, optimize),
         cmd!(
             query "catalog.export",
@@ -217,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import from Another Catalog",
             [],
             None,
-            "{path, rule?: keep|replaceSettings|replaceMetadata|replaceSettingsAndMetadata, preview?: bool}: photos, albums and stacks from another catalog (read-only), one undo step; with preview only the change preview → {newPhotos, changed, unchanged, newAlbums, extendedAlbums, changedSettings, changedMetadata, imported}",
+            "{path, rule?: keep|replaceSettings|replaceMetadata|replaceSettingsAndMetadata, preview?: bool}: photos, albums and stacks from another catalog (read-only), one undo step; with preview only the change preview → {newPhotos, changed, unchanged, newAlbums, extendedAlbums, changedSettings, changedMetadata, imported, read: what reading the other catalog left out, dropped: what new collections named that is in neither catalog and is left out, readLeftOut / readEventsFailed / droppedTotal: those as numbers}",
             always,
             import
         ),

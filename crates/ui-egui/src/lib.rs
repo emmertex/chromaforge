@@ -1891,7 +1891,7 @@ impl LccApp {
                 // from File ▸ Libraries or Library Settings
                 "catalog.backup" => r.as_ref().ok().map(|v| format!("{} {}", i18n::tr("Catalog backed up to"), v["backup"].as_str().unwrap_or(""))),
                 "catalog.checkIntegrity" if r.as_ref().is_ok_and(|v| v["ok"] == true) => {
-                    Some(i18n::tr("The catalog passed the integrity test").to_string())
+                    Some(integrity_passed_message(r.as_ref().unwrap_or(&Value::Null)))
                 }
                 "catalog.checkIntegrity" => Some(i18n::tr("The catalog failed the integrity test: back it up and optimize it").to_string()),
                 "catalog.optimize" => Some(i18n::tr("Catalog optimized").to_string()),
@@ -4592,5 +4592,37 @@ mod gpu_warm_up_tests {
         assert!(!super::gpu_warm_up_due(0), "not before the first frame is drawn");
         assert!(!super::gpu_warm_up_due(1), "not while the swapchain is new");
         assert!((2..10).any(super::gpu_warm_up_due), "within the first few frames");
+    }
+}
+
+/// What a passed integrity test says. When opening found things a repair would change (never changed on their own),
+/// they are said, not hidden; an id counter that was behind is not one of them (it is lifted as the library opens).
+pub(crate) fn integrity_passed_message(done: &Value) -> String {
+    let found = done["inconsistencies"].as_array().map_or(0, |all| all.iter().filter(|c| c["kind"] != "counters").count());
+    if found > 0 {
+        i18n::tr_format!("The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.", n = found)
+    } else {
+        i18n::tr("The catalog passed the integrity test").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests_integrity_message {
+    use serde_json::json;
+
+    /// A passed integrity test says so; when opening found things a repair would change it says that too, but an id
+    /// counter that was behind is not one of them, and an answer with no list (an older engine) says only that it passed.
+    #[test]
+    fn a_passed_integrity_test_says_what_opening_found_but_not_counters() {
+        let plain = super::integrity_passed_message(&json!({"ok": true}));
+        assert_eq!(super::integrity_passed_message(&json!({"ok": true, "inconsistencies": []})), plain);
+        let counters = json!({"ok": true, "inconsistencies": [{"kind": "counters", "message": "an id counter was behind"}]});
+        assert_eq!(super::integrity_passed_message(&counters), plain, "a counter lifted in memory is not an inconsistency");
+        let two = json!({"ok": true, "inconsistencies": [
+            {"kind": "counters", "message": "x"}, {"kind": "stackRemoved", "message": "a stack of one"}, {"kind": "folderLink", "message": "a loop"}
+        ]});
+        let said = super::integrity_passed_message(&two);
+        assert_ne!(said, plain);
+        assert!(said.contains('2') && !said.contains('3'), "the two that count: {said}");
     }
 }
