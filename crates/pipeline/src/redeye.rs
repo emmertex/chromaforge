@@ -138,7 +138,8 @@ pub fn detect(src: &Rgb32f, o: Orientation, ow: f64, oh: f64, eye: &RedEye) -> P
             .collect()
     };
     let total: f32 = weights.iter().sum();
-    if total < 3.0 {
+    // (a NaN pixel in the ellipse makes the total NaN, for which `total < 3.0` is false: it is no pupil either)
+    if !(total >= 3.0 && total.is_finite()) {
         return fallback;
     }
     let (mut x, mut y) = (0.0, 0.0);
@@ -413,5 +414,34 @@ mod tests {
         let iris = [0.12, 0.1, 0.08];
         assert_eq!(eye_pixel(iris, 50.5, 50.5, &[eye(0.5)]), iris, "the iris is not red enough to change");
         assert_eq!(eye_pixel(RED, 50.5 + 14.0, 50.5, &[eye(0.5)]), RED, "past 1.35 radii nothing changes");
+    }
+
+    /// A pixel that is not a number in the ellipse is no pupil: the fallback, with a finite centre (the total weight was
+    /// NaN, which `total < 3.0` let through as a found pupil at a NaN centre).
+    #[test]
+    fn a_nan_pixel_in_the_ellipse_gives_the_fallback_not_a_nan_centre() {
+        let (w, h) = (400, 200);
+        let mut src = eye_image(w, h, 180.0, 104.0, 6.0, RED);
+        // (a block of them: the detection grid takes a sample every two pixels or so)
+        for y in 96..112 {
+            for x in 150..166 {
+                src.set(x, y, [0.5, f32::NAN, f32::NAN]);
+            }
+        }
+        for pet in [false, true] {
+            let eye = RedEye { pet, ..ellipse() };
+            let p = detect(&src, Orientation::Normal, w as f64, h as f64, &eye);
+            assert!(!p.found && p.center == eye.center && p.radius.is_finite(), "pet {pet}: {p:?}");
+        }
+    }
+
+    /// Up to `MAX_RED_EYES` eyes render and no more: 63 and 64 are all kept, 65 and a flood are cut at 64.
+    #[test]
+    fn the_red_eye_cap_is_sixty_four() {
+        assert_eq!(lcc_develop::MAX_RED_EYES, 64);
+        let src = eye_image(40, 20, 18.0, 10.0, 2.0, RED);
+        let frame = Frame::new(40, 20, &lcc_develop::DevelopSettings::default(), true);
+        let at = |n: usize| resolve(&src, &vec![RedEye::default(); n], Orientation::Normal, &frame, 40, 20, 40.0).len();
+        assert_eq!((at(0), at(1), at(63), at(64), at(65), at(5_000)), (0, 1, 63, 64, 64, 64));
     }
 }
