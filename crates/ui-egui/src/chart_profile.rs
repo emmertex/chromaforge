@@ -163,7 +163,7 @@ fn load(app: &mut LccApp, slot: usize, photo: Option<PhotoId>, path: String) -> 
     crate::tasks::spawn(
         app,
         PREPARING,
-        Some(("cameraProfile", lcc_engine::activity::Cancel::Drop("reads the photo and finds the chart; writes nothing"))),
+        crate::tasks::Row::Show("cameraProfile", lcc_engine::activity::Cancel::Drop("reads the photo and finds the chart; writes nothing")),
         move || cp::prepare_path(&p),
         move |app, ctx, result| {
             let Some(Some(shot)) = app.chart_profile.shots.get_mut(slot) else { return };
@@ -407,7 +407,7 @@ fn build_now(app: &mut LccApp, opts: &ChartProfileDialog, on_exists: cp::OnExist
     crate::tasks::spawn(
         app,
         BUILDING,
-        Some(("cameraProfile", lcc_engine::activity::Cancel::Drop("builds the profile; the UI thread installs it"))),
+        crate::tasks::Row::Show("cameraProfile", lcc_engine::activity::Cancel::Drop("builds the profile; the UI thread installs it")),
         move || {
             let out = cp::build((&first, &req_a), second.as_deref().map(|p| (p, &req_b)), &options)?;
             let preps: Vec<&Prepared> = std::iter::once(first.as_ref()).chain(second.as_deref()).collect();

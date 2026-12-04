@@ -1,8 +1,9 @@
 //! Background tasks for commands whose file-system work can take long on a slow or offline drive
 //! (Find Missing Photos walking a folder, listing the auto-import folder…): the work runs on a
 //! worker thread and its result is applied on the UI thread between frames, so the window keeps
-//! answering. Imports, scans, exports and preview builds have their own tasks with progress. A task the user started
-//! (Find Missing Photos) shows in the activity stack while it runs; quiet ones (the auto-import listing) don't.
+//! answering. Imports, scans, exports and preview builds have their own tasks with progress. Every task shows in the
+//! activity stack while it runs ([`Row::Show`], with the reason it can't be stopped when it can't), except one that
+//! says why it has no row ([`Row::None`]: the auto-import listing, which runs every few seconds).
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -46,18 +47,30 @@ impl Tasks {
     }
 }
 
+/// The activity row of work started by [`spawn`].
+pub enum Row {
+    /// The activity stack shows the task (a kind, and [`Cancel::MustFinish`] or [`Cancel::Drop`] saying why it can't
+    /// be stopped), without a count and without ✕.
+    Show(&'static str, Cancel),
+    /// No row, for the reason given: work too short or too frequent for one to be more than a flicker.
+    None(&'static str),
+}
+
 /// Run `work` on a worker thread, then `done(app, ctx, result)` on the UI thread (in the browser
-/// build, which has no threads, `work` runs at once and `done` on the next frame). With `row` (a kind, and
-/// [`Cancel::MustFinish`] or [`Cancel::Drop`] saying why it can't be stopped), the activity stack shows `label`
-/// meanwhile, without a count and without ✕. Work that has a step to stop at goes through [`spawn_tracked`] instead.
+/// build, which has no threads, `work` runs at once and `done` on the next frame). `row` is the activity row
+/// `label` shows meanwhile, or the reason there is none. Work that has a step to stop at goes through
+/// [`spawn_tracked`] instead.
 pub fn spawn<T: Send + 'static>(
     app: &mut LccApp,
     label: &str,
-    row: Option<(&'static str, Cancel)>,
+    row: Row,
     work: impl FnOnce() -> T + Send + 'static,
     done: impl FnOnce(&mut LccApp, &egui::Context, T) + Send + 'static,
 ) -> Result<(), String> {
-    let guard = row.map(|(kind, cancel)| app.session.activity.start(kind, label, cancel));
+    let guard = match row {
+        Row::Show(kind, cancel) => Some(app.session.activity.start(kind, label, cancel)),
+        Row::None(_) => None,
+    };
     start(app, label, guard, work, done)
 }
 
