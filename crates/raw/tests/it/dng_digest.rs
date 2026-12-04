@@ -182,7 +182,18 @@ struct Fx {
 
 impl Fx {
     fn new(w: usize, h: usize, cpp: usize, bits: u16) -> Fx {
-        Fx { w, h, cpp, bits, compression: compression::NONE, tiles: None, dng_version: true, photometric: photometric::CFA, tags: vec![], payload: None }
+        Fx {
+            w,
+            h,
+            cpp,
+            bits,
+            compression: compression::NONE,
+            tiles: None,
+            dng_version: true,
+            photometric: photometric::CFA,
+            tags: vec![],
+            payload: None,
+        }
     }
     fn with(mut self, tag: u16, v: Value) -> Fx {
         self.tags.push((tag, v));

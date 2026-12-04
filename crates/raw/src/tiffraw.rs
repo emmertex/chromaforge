@@ -480,10 +480,7 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
 /// match are two statements of one fact: `every_listed_compression_has_a_decoder_and_no_other_does` runs every code through the
 /// decoder and fails when they disagree either way.
 pub(crate) fn compression_supported(compression: u16) -> bool {
-    matches!(
-        compression,
-        comp::NONE | comp::JPEG | comp::LOSSY_JPEG | comp::ADOBE_DEFLATE | comp::DEFLATE | comp::JPEG_XL
-    )
+    matches!(compression, comp::NONE | comp::JPEG | comp::LOSSY_JPEG | comp::ADOBE_DEFLATE | comp::DEFLATE | comp::JPEG_XL)
 }
 
 fn unsupported_compression(compression: u16) -> RawError {

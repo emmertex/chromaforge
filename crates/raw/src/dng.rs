@@ -193,11 +193,7 @@ fn black_pattern(dim: &[u64], values: Vec<f32>, cpp: usize) -> (usize, usize, Ve
         [r, c] if (1..=16).contains(r) && (1..=16).contains(c) => (*r as usize, *c as usize),
         _ => (1, 1),
     };
-    if values.len() == rows * cols * cpp {
-        (rows, cols, values)
-    } else {
-        (1, 1, vec![values.first().copied().unwrap_or(0.0)])
-    }
+    if values.len() == rows * cols * cpp { (rows, cols, values) } else { (1, 1, vec![values.first().copied().unwrap_or(0.0)]) }
 }
 
 /// The active area from `ActiveArea` (top, left, bottom, right): the whole `full_w x full_h` frame unless the tag has four
@@ -1316,7 +1312,11 @@ mod tests {
             let bytes = cfa_dng(8, 6, &stored, &tags);
             let img = decode_as(&bytes, Mode::Full, RawFormat::Dng).unwrap();
             assert_eq!(img.orientation, want, "{what}");
-            assert_eq!(Some(img.orientation), Some(lcc_meta::extract(&bytes).orientation.unwrap_or(Orientation::Normal)), "{what}: the library's reading");
+            assert_eq!(
+                Some(img.orientation),
+                Some(lcc_meta::extract(&bytes).orientation.unwrap_or(Orientation::Normal)),
+                "{what}: the library's reading"
+            );
         }
     }
 
@@ -1465,7 +1465,7 @@ mod tests {
             let bytes = cfa_dng(8, 6, &stored, tags);
             is_plain_cfa_tiff(&Tiff::parse(&bytes).unwrap(), &bytes)
         };
-        assert!(plain(&[neutral.clone()]), "integer, 16 bits, a neutral");
+        assert!(plain(std::slice::from_ref(&neutral)), "integer, 16 bits, a neutral");
         assert!(!plain(&[]), "no white balance");
         assert!(!plain(&[neutral.clone(), (t::SAMPLE_FORMAT, Value::Short(vec![3])), (t::BITS_PER_SAMPLE, Value::Short(vec![32]))]), "float");
         assert!(!plain(&[neutral.clone(), (t::SAMPLE_FORMAT, Value::Short(vec![3]))]), "half-precision float, 16 bits");

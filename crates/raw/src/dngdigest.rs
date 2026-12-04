@@ -18,11 +18,11 @@
 //! Never panics on malformed input: a file that cannot be parsed or decoded is reported, not unwound.
 
 use lcc_hash::{Md5, Md5Digest};
-use lcc_tiff::{Tiff, TiffError};
 use lcc_tiff::tags as t;
+use lcc_tiff::{Tiff, TiffError};
 
-use crate::{RawData, RawError};
 use crate::tiffraw::{Packing, read_image};
+use crate::{RawData, RawError};
 
 /// `RawImageDigest` (DNG 1.0).
 pub const RAW_IMAGE_DIGEST: u16 = 50972;
@@ -54,7 +54,9 @@ pub enum DngCheck {
 enum Stored {
     Absent,
     /// The tag is there but is not a 16-byte MD5 (`len` bytes): damage to the tag, not a raw-data verdict.
-    Malformed { len: usize },
+    Malformed {
+        len: usize,
+    },
     Valid([u8; 16]),
 }
 
@@ -68,7 +70,11 @@ fn stored(ifd: &lcc_tiff::Ifd, tag: u16) -> Stored {
 /// The digest `tag` in the first of `ifds` that carries a well-formed one, else the first malformed one, else absent.
 fn stored_in(ifds: [&lcc_tiff::Ifd; 2], tag: u16) -> Stored {
     let all = ifds.map(|i| stored(i, tag));
-    all.iter().find(|s| matches!(s, Stored::Valid(_))).or_else(|| all.iter().find(|s| matches!(s, Stored::Malformed { .. }))).copied().unwrap_or(Stored::Absent)
+    all.iter()
+        .find(|s| matches!(s, Stored::Valid(_)))
+        .or_else(|| all.iter().find(|s| matches!(s, Stored::Malformed { .. })))
+        .copied()
+        .unwrap_or(Stored::Absent)
 }
 
 fn feed(samples: &[u16], md5: &mut Md5) {
