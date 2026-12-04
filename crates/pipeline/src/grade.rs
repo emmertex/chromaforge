@@ -564,6 +564,106 @@ mod tests {
         }
     }
 
+    /// A lattice whose values are a fixed non-linear function of the lattice point (a product term and a
+    /// hash-like wobble, different per output channel), with an identity shaper: input `i / 16383` lands on
+    /// lattice coordinate `i * 32 / 16383`. A linear table would not do: any affine function interpolates
+    /// exactly in every tetrahedron, wrong or right.
+    fn wobbly_lut() -> GradeLut {
+        let n = LUT_SIZE;
+        let mut data = Vec::with_capacity(n * n * n);
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    let (r, g, b) = (r as f32 / 32.0, g as f32 / 32.0, b as f32 / 32.0);
+                    data.push([
+                        (r * g + 0.3 * b * b + 0.1 * (11.0 * g).sin()).clamp(0.0, 1.0),
+                        (g * b + 0.4 * r * r + 0.1 * (13.0 * b).sin()).clamp(0.0, 1.0),
+                        (b * r + 0.5 * g * g + 0.1 * (7.0 * r).sin()).clamp(0.0, 1.0),
+                    ]);
+                }
+            }
+        }
+        let shaper = (0..SHAPER_SIZE).map(|i| i as f32 * 32.0 / (SHAPER_SIZE - 1) as f32).collect();
+        GradeLut { data, shaper }
+    }
+
+    /// Tetrahedral interpolation the textbook way, independent of `lookup`'s six branches: sort the three
+    /// fractions, walk from the cube's 000 corner to 111 one axis at a time, weights the gaps between them.
+    fn tetra_reference(lut: &GradeLut, lo: [usize; 3], f: [f32; 3]) -> [f32; 3] {
+        let n = LUT_SIZE;
+        let at = |c: [usize; 3]| lut.data[(lo[0] + c[0]) + n * ((lo[1] + c[1]) + n * (lo[2] + c[2]))];
+        let mut axes = [0usize, 1, 2];
+        axes.sort_by(|&a, &b| f[b].total_cmp(&f[a]));
+        let (hi, mid, low) = (f[axes[0]], f[axes[1]], f[axes[2]]);
+        let mut v = [0usize; 3];
+        let mut out = [0f32; 3];
+        let mut add = |w: f32, c: [usize; 3]| {
+            let p = at(c);
+            for k in 0..3 {
+                out[k] += w * p[k];
+            }
+        };
+        add(1.0 - hi, v);
+        v[axes[0]] = 1;
+        add(hi - mid, v);
+        v[axes[1]] = 1;
+        add(mid - low, v);
+        v[axes[2]] = 1;
+        add(low, v);
+        out
+    }
+
+    /// Points strictly inside a cell for each of the six orderings of (r, g, b) fractions, and the ties: the
+    /// lookup equals the textbook tetrahedral interpolation, its weights partition unity (checked through a
+    /// constant table), and it never leaves the range of the cell's eight corners (a wrong simplex has
+    /// negative weights and does).
+    #[test]
+    fn lookup_picks_the_right_tetrahedron_for_every_channel_ordering() {
+        let lut = wobbly_lut();
+        let top = (SHAPER_SIZE - 1) as f32;
+        let lo = [5usize, 11, 20];
+        // fractions for rank (largest, middle, smallest), distinct and not near the faces
+        let orders: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        let mut cases: Vec<[f32; 3]> = Vec::new();
+        for o in orders {
+            let mut f = [0f32; 3];
+            f[o[0]] = 0.8;
+            f[o[1]] = 0.45;
+            f[o[2]] = 0.15;
+            cases.push(f);
+        }
+        // ties (two equal fractions, all equal) sit on a shared face of two tetrahedra: both agree there
+        cases.extend([[0.6, 0.6, 0.2], [0.2, 0.6, 0.6], [0.6, 0.2, 0.6], [0.4, 0.4, 0.4]]);
+        for f in cases {
+            let input: [f32; 3] = std::array::from_fn(|k| (((lo[k] as f32 + f[k]) / 32.0) * top).round() / top);
+            // the fractions the lookup actually sees, from the same lattice coordinate
+            let x: [f32; 3] = std::array::from_fn(|k| (input[k] * top + 0.5).floor() * 32.0 / top);
+            let fr: [f32; 3] = std::array::from_fn(|k| x[k] - lo[k] as f32);
+            let got = lut.lookup(input);
+            let want = tetra_reference(&lut, lo, fr);
+            for k in 0..3 {
+                assert!((got[k] - want[k]).abs() < 2e-4, "fractions {f:?}: channel {k}: {got:?} vs {want:?}");
+            }
+            // inside the hull of the cell's corners
+            let n = LUT_SIZE;
+            for k in 0..3 {
+                let corners: Vec<f32> =
+                    (0..8usize).map(|c| lut.data[(lo[0] + (c & 1)) + n * ((lo[1] + ((c >> 1) & 1)) + n * (lo[2] + ((c >> 2) & 1)))][k]).collect();
+                let (mn, mx) = (corners.iter().cloned().fold(f32::MAX, f32::min), corners.iter().cloned().fold(f32::MIN, f32::max));
+                assert!(got[k] >= mn - 1e-5 && got[k] <= mx + 1e-5, "fractions {f:?}: channel {k} = {} outside [{mn}, {mx}]", got[k]);
+            }
+        }
+        // partition of unity: a constant table comes back as that constant, whichever tetrahedron
+        let flat = GradeLut { data: vec![[0.25, 0.5, 0.75]; LUT_SIZE.pow(3)], shaper: lut.shaper.clone() };
+        for f in [[0.8, 0.45, 0.15], [0.15, 0.45, 0.8], [0.45, 0.15, 0.8], [0.8, 0.15, 0.45]] {
+            let input: [f32; 3] = std::array::from_fn(|k| (((lo[k] as f32 + f[k]) / 32.0) * top).round() / top);
+            let got = flat.lookup(input);
+            for (g, w) in got.iter().zip([0.25, 0.5, 0.75]) {
+                assert!((g - w).abs() < 1e-5, "{got:?}");
+            }
+        }
+    }
+
     /// A horizontal ramp frame: brightness rises left to right.
     fn ramp(w: usize, h: usize) -> Rgb32f {
         let mut f = Rgb32f::new(w, h);
