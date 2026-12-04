@@ -625,6 +625,9 @@ fn affine_bits(a: &lcc_geom::Affine) -> [u32; 6] {
     a.0.map(|v| (v as f32).to_bits())
 }
 
+/// How many words [`warp_params`] writes: the length of the `sample_warp` block, written into the kernels as `WP_N`.
+pub(crate) const WARP_PARAMS: usize = 68;
+
 /// The `sample_warp` kernel's parameters (layout documented in `geom.wgsl`).
 fn warp_params(wp: &lcc_pipeline::optics::Warp, base: (usize, usize), out: (usize, usize), o2t: &lcc_geom::Affine, sx: f64, sy: f64) -> Vec<u32> {
     let f = |v: f64| (v as f32).to_bits();
@@ -653,7 +656,7 @@ fn warp_params(wp: &lcc_pipeline::optics::Warp, base: (usize, usize), out: (usiz
     // the flat-field gain (`Warp::field`): on?, amount, nodes per side; its EV grid is the `field` binding
     let amount = wp.field_amount();
     p.extend([(amount != 0.0) as u32, amount.to_bits(), lcc_pipeline::vignetting_calibration::FIELD_NODES as u32]);
-    debug_assert_eq!(p.len(), 68);
+    debug_assert_eq!(p.len(), WARP_PARAMS);
     p
 }
 
@@ -1537,13 +1540,13 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
         cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt)], groups);
         // Heal: the tone correction is the masked difference's normalized blur
         let blurred = l.heal.then(|| {
-            let sigma = (l.r * 0.6).max(1.0);
+            let sigma = spots::surround_sigma(l.r);
             (gaussian(cx, &df, l.bw, l.bh, 3, sigma), gaussian(cx, &wt, l.bw, l.bh, 1, sigma))
         });
         // Even Out: the surroundings' and weights' blur, and the target's own finer one in place of the patch
         let flat = l.flat.then(|| {
-            let sigma = (l.r * 0.6).max(1.0);
-            let own = gaussian(cx, &sp, l.bw, l.bh, 3, (l.r * 0.15).max(1.0));
+            let sigma = spots::surround_sigma(l.r);
+            let own = gaussian(cx, &sp, l.bw, l.bh, 3, spots::own_sigma(l.r));
             (gaussian(cx, &df, l.bw, l.bh, 3, sigma), gaussian(cx, &wt, l.bw, l.bh, 1, sigma), own)
         });
         let (bd, bm, sp) = match (&blurred, &flat) {
@@ -2659,6 +2662,19 @@ fn mask_plane(
 mod tests {
     use super::*;
     use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+
+    /// `warp_params` writes exactly the block the `sample_warp` kernel reads (`WP_N`, injected from `WARP_PARAMS`), with a
+    /// plain warp and with every optional part present: its `debug_assert` is gone in a release build, where a shorter
+    /// block would be silently misread.
+    #[test]
+    fn the_warp_block_has_the_length_the_kernel_reads() {
+        use lcc_pipeline::optics::Warp;
+        let o2t = lcc_geom::Affine::IDENTITY;
+        let plain = Warp::identity(400.0, 300.0);
+        assert_eq!(warp_params(&plain, (400, 300), (200, 150), &o2t, 2.0, 2.0).len(), WARP_PARAMS);
+        let busy = Warp { k1: 0.1, vig_stops: 1.0, ca: [0.001, 0.0, -0.001], lens_dist: 1.0, lens_vig: 1.0, ..Warp::identity(400.0, 300.0) };
+        assert_eq!(warp_params(&busy, (400, 300), (200, 150), &o2t, 2.0, 2.0).len(), WARP_PARAMS);
+    }
 
     fn dabs_of(n: usize, r: f64) -> lcc_pipeline::masks::BrushDabs {
         lcc_pipeline::masks::BrushDabs {

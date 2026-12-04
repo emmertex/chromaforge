@@ -75,7 +75,7 @@ fn sample_affine(@builtin(global_invocation_id) g: vec3<u32>) {
 // 52 vig_power, 53 lens_vig, 54 vignette?, 55..60 vignette k, 60 vignette centre x, 61 y,
 // 62 vignette radius, 63 per-channel?, 64 gain?, 65 flat field?, 66 its amount, 67 its nodes per side
 // (the `field` binding: nodes × nodes EV values, row-major, from the frame's top-left corner to its bottom-right).
-const WP_N: u32 = 68u;
+// (WP_N, the length of this block, is `warp_params`' own count, written into the prelude by `constants()`.)
 
 // `FieldGain::ev_at`: the flat field's EV at normalised frame position `t`, bilinear between nodes, clamped.
 fn field_ev(t: vec2<f32>) -> f32 {

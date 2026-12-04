@@ -41,24 +41,31 @@ fn radius_px(size: f64, ppl: f64) -> f64 {
     (size * ppl).max(1.0)
 }
 
-/// Directions (cos, sin) of the 24 spokes [`ring_stats`] samples along.
-pub fn ring_dirs() -> [(f32, f32); 24] {
+/// Spokes [`ring_stats`] samples along.
+pub const RING_SPOKES: usize = 24;
+/// Radii on each spoke (inner, middle, outer: [`score_radii`]).
+pub const RING_RADII: usize = 3;
+/// How much the inside of a source (texture continuity) counts in [`score`], against the surroundings' match.
+pub const SCORE_INSIDE_WEIGHT: f32 = 0.5;
+
+/// Directions (cos, sin) of the [`RING_SPOKES`] spokes [`ring_stats`] samples along.
+pub fn ring_dirs() -> [(f32, f32); RING_SPOKES] {
     std::array::from_fn(|i| {
-        let a = i as f32 / 24.0 * std::f32::consts::TAU;
+        let a = i as f32 / RING_SPOKES as f32 * std::f32::consts::TAU;
         (a.cos(), a.sin())
     })
 }
 
 /// The radii (inner, middle, outer) of the rings a source is scored on for a spot of radius `r`:
 /// the surroundings (compared between target and source) and the inside of the source.
-pub fn score_radii(r: f32) -> [[f32; 3]; 2] {
+pub fn score_radii(r: f32) -> [[f32; RING_RADII]; 2] {
     let ring = |r0: f32, r1: f32| [r0, (r0 + r1) / 2.0, r1];
     [ring(r * 1.05, r * 1.6), ring(r * 0.2, r * 0.9)]
 }
 
 /// Samples of `img` along the spokes at three radii (spoke by spoke); `None` when one falls
 /// outside the image.
-fn ring_stats(img: &Rgb32f, c: (f32, f32), radii: [f32; 3]) -> Option<Vec<[f32; 3]>> {
+fn ring_stats(img: &Rgb32f, c: (f32, f32), radii: [f32; RING_RADII]) -> Option<Vec<[f32; 3]>> {
     let mut out = Vec::new();
     for (cos, sin) in ring_dirs() {
         for rr in radii {
@@ -87,7 +94,7 @@ fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32) -> f32 {
     if let Some(ins) = inside {
         let mean_a: f32 = a.iter().map(|p| p[1].max(0.0).sqrt()).sum::<f32>() / a.len() as f32;
         let var: f32 = ins.iter().map(|p| (p[1].max(0.0).sqrt() - mean_a).powi(2)).sum::<f32>() / ins.len() as f32;
-        s += var * a.len() as f32 * 0.5;
+        s += var * a.len() as f32 * SCORE_INSIDE_WEIGHT;
     }
     s
 }
@@ -338,26 +345,71 @@ pub fn brushed(spot: &Spot) -> bool {
     spot.points.iter().any(|p| (p.x - first.x).hypot(p.y - first.y) > r)
 }
 
-/// Even Out ([`SpotMode::Flat`]): per pixel and channel, the gain that lifts the box's smooth tone under the stroke
-/// to the tone its surroundings reach there (a membrane-like interpolation from outside the stroke, as Heal's tone
-/// correction), so a soft shadow — sensor dust, a transmission dip — is divided out and the texture inside stays.
-fn flat_gain(tgt: &[[f32; 3]], alpha: &[f32], bw: usize, bh: usize, r: f32) -> Vec<[f32; 3]> {
-    let outside: Vec<f32> = alpha.iter().map(|a| if *a < 0.02 { 1.0 } else { 0.0 }).collect();
-    let around = Rgb32f { width: bw, height: bh, data: tgt.iter().zip(&outside).map(|(t, m)| [t[0] * m, t[1] * m, t[2] * m]).collect() };
+/// A pixel whose stroke alpha is under this is outside the stroke: the surroundings the tone correction is read from.
+/// With [`WEIGHT_FLOOR`], [`GAIN_RANGE`], [`GAIN_OWN_FLOOR`] and the two sigmas below, the numbers of the Heal tone
+/// correction and of Even Out, which the GPU kernels (`spot.wgsl`) are given by the GPU's `constants()` and the
+/// renderer's sigmas from the functions here: one recipe, `surround_field`.
+pub const OUTSIDE_ALPHA: f32 = 0.02;
+/// The least a blurred weight counts as, where the stroke leaves no surroundings in reach.
+pub const WEIGHT_FLOOR: f32 = 1e-4;
+/// The range of Even Out's gain, and the least tone of the spot's own it divides by.
+pub const GAIN_RANGE: [f32; 2] = [0.5, 3.0];
+pub const GAIN_OWN_FLOOR: f32 = 1e-5;
+
+/// The blur (pixels) that interpolates the surroundings' tone across the stroke, for a spot of radius `r`.
+pub fn surround_sigma(r: f32) -> f32 {
+    (r * 0.6).max(1.0)
+}
+
+/// The finer blur (pixels) of Even Out's own smooth tone: finer than the shadow, coarser than grain.
+pub fn own_sigma(r: f32) -> f32 {
+    (r * 0.15).max(1.0)
+}
+
+/// Normalized convolution of `value` over the pixels outside the stroke (`alpha < OUTSIDE_ALPHA`) of a `bw × bh` box: per
+/// pixel the smooth field those pixels make, interpolated across the stroke (a membrane-like interpolation).
+fn surround_field(alpha: &[f32], bw: usize, bh: usize, r: f32, value: impl Fn(usize) -> [f32; 3]) -> Vec<[f32; 3]> {
+    let outside: Vec<f32> = alpha.iter().map(|a| if *a < OUTSIDE_ALPHA { 1.0 } else { 0.0 }).collect();
+    let around = Rgb32f {
+        width: bw,
+        height: bh,
+        data: outside
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let v = value(i);
+                [v[0] * m, v[1] * m, v[2] * m]
+            })
+            .collect(),
+    };
     let wts = lcc_raster::Plane { width: bw, height: bh, data: outside };
-    let sigma = (r * 0.6).max(1.0);
+    let sigma = surround_sigma(r);
     let (ba, bm) = (lcc_raster::blur::gaussian(&around, sigma), lcc_raster::blur::gaussian(&wts, sigma));
-    // the spot's own smooth tone: blurred finer than the shadow, coarser than grain
-    let own = lcc_raster::blur::gaussian(&Rgb32f { width: bw, height: bh, data: tgt.to_vec() }, (r * 0.15).max(1.0));
     ba.data
         .iter()
         .zip(&bm.data)
+        .map(|(a, m)| {
+            let m = m.max(WEIGHT_FLOOR);
+            [a[0] / m, a[1] / m, a[2] / m]
+        })
+        .collect()
+}
+
+/// Even Out ([`SpotMode::Flat`]): per pixel and channel, the gain that lifts the box's smooth tone under the stroke
+/// to the tone its surroundings reach there (a membrane-like interpolation from outside the stroke, as Heal's tone
+/// correction: [`surround_field`]), so a soft shadow — sensor dust, a transmission dip — is divided out and the
+/// texture inside stays.
+fn flat_gain(tgt: &[[f32; 3]], alpha: &[f32], bw: usize, bh: usize, r: f32) -> Vec<[f32; 3]> {
+    let wanted = surround_field(alpha, bw, bh, r, |i| tgt.get(i).copied().unwrap_or_default());
+    // the spot's own smooth tone: blurred finer than the shadow, coarser than grain
+    let own = lcc_raster::blur::gaussian(&Rgb32f { width: bw, height: bh, data: tgt.to_vec() }, own_sigma(r));
+    wanted
+        .iter()
         .zip(&own.data)
-        .map(|((a, m), o)| {
-            let m = m.max(1e-4);
+        .map(|(want, has)| {
             std::array::from_fn(|c| {
-                let (want, has) = (a[c] / m, o[c]);
-                if has > 1e-5 && want.is_finite() { (want / has).clamp(0.5, 3.0) } else { 1.0 }
+                let (want, has) = (want[c], has[c]);
+                if has > GAIN_OWN_FLOOR && want.is_finite() { (want / has).clamp(GAIN_RANGE[0], GAIN_RANGE[1]) } else { 1.0 }
             })
         })
         .collect()
@@ -718,28 +770,11 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
         let low = if heal {
             // Tone correction from the spot's *surroundings* only: normalized convolution of
             // (target − source) over pixels outside the stroke (a membrane-like interpolation).
-            let outside: Vec<f32> = alpha.iter().map(|a| if *a < 0.02 { 1.0 } else { 0.0 }).collect();
-            let diff = Rgb32f {
-                width: bw,
-                height: bh,
-                data: tgt.iter().zip(&src).zip(&outside).map(|((t, s), m)| [(t[0] - s[0]) * m, (t[1] - s[1]) * m, (t[2] - s[2]) * m]).collect(),
+            let diff = |i: usize| {
+                let (t, s) = (tgt.get(i).copied().unwrap_or_default(), src.get(i).copied().unwrap_or_default());
+                [t[0] - s[0], t[1] - s[1], t[2] - s[2]]
             };
-            let wts = lcc_raster::Plane { width: bw, height: bh, data: outside };
-            let sigma = (r * 0.6).max(1.0);
-            let (bd, bm) = (lcc_raster::blur::gaussian(&diff, sigma), lcc_raster::blur::gaussian(&wts, sigma));
-            Some(Rgb32f {
-                width: bw,
-                height: bh,
-                data: bd
-                    .data
-                    .iter()
-                    .zip(&bm.data)
-                    .map(|(d, m)| {
-                        let m = m.max(1e-4);
-                        [d[0] / m, d[1] / m, d[2] / m]
-                    })
-                    .collect(),
-            })
+            Some(Rgb32f { width: bw, height: bh, data: surround_field(&alpha, bw, bh, r, diff) })
         } else {
             None
         };
@@ -1404,5 +1439,30 @@ mod tests {
         let mut c = striped_with_blot(w, h, 9);
         apply(&mut c, &[Spot { size: 0.07, ..spot(100.0, 0.0) }], &frame, frame.px_per_long(w));
         assert!(solved() > first);
+    }
+
+    /// The one recipe both Heal's tone correction and Even Out read their surroundings with: the field is made of the
+    /// pixels outside the stroke only (what lies under it, however wild, is ignored), a pixel counts as outside only
+    /// while its alpha is under [`OUTSIDE_ALPHA`], and with no surroundings at all it is finite (zero), not NaN.
+    #[test]
+    fn the_surround_field_is_made_of_the_pixels_outside_the_stroke() {
+        let (bw, bh) = (40usize, 40usize);
+        let disc = |i: usize| (((i % bw) as f32 + 0.5 - 20.0).powi(2) + ((i / bw) as f32 + 0.5 - 20.0).powi(2)).sqrt() < 8.0;
+        let alpha: Vec<f32> = (0..bw * bh).map(|i| if disc(i) { 1.0 } else { 0.0 }).collect();
+        // the surroundings are one tone; under the stroke is garbage
+        let field = surround_field(&alpha, bw, bh, 8.0, |i| if disc(i) { [9.0, -9.0, 50.0] } else { [0.3, 0.5, 0.7] });
+        for (i, v) in field.iter().enumerate().filter(|(i, _)| disc(*i)) {
+            assert!((v[0] - 0.3).abs() < 1e-3 && (v[1] - 0.5).abs() < 1e-3 && (v[2] - 0.7).abs() < 1e-3, "pixel {i}: {v:?}");
+        }
+        // just under OUTSIDE_ALPHA is outside, at it is not (strict), whatever the value there
+        let all = |a: f32| surround_field(&vec![a; bw * bh], bw, bh, 8.0, |_| [5.0; 3]);
+        assert!(all(0.019).iter().all(|v| (v[0] - 5.0).abs() < 1e-3), "a nearly clear stroke is all surroundings");
+        assert!(all(0.02).iter().all(|v| v.iter().all(|c| *c == 0.0)), "no surroundings: zero, not NaN");
+        assert!(all(1.0).iter().all(|v| v.iter().all(|c| c.is_finite())));
+        // the blurs follow the radius, never under a pixel
+        assert_eq!(surround_sigma(0.5), 1.0);
+        assert_eq!(surround_sigma(10.0), 6.0);
+        assert_eq!(own_sigma(2.0), 1.0);
+        assert_eq!(own_sigma(40.0), 6.0);
     }
 }

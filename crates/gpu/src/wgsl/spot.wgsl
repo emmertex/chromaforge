@@ -4,6 +4,8 @@
 //
 // Parameters of spot_prep / spot_apply: W, H, BX, BY, BW, BH, NPTS, R, INNER, OPACITY, OFFX, OFFY,
 // HEAL, FLAT (Even Out: `spots::flat_gain`). `pts`: the stroke's points (x, y; output pixels).
+// SPOT_OUTSIDE_ALPHA, SPOT_WEIGHT_FLOOR, SPOT_GAIN_RANGE and SPOT_GAIN_FLOOR are `spots`' own numbers, written into
+// the prelude by `constants()`; the blur sigmas come from `spots::surround_sigma` / `own_sigma` on the host.
 
 // `f32::MAX` exactly ("doesn't fit", as the CPU's score; a decimal literal may round below it,
 // and naga can't evaluate bitcast in a const).
@@ -74,7 +76,7 @@ fn spot_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
     sp[3u * i + 2u] = s.z;
     let gi = gy * pu(0u) + gx;
     let t = vec3<f32>(img[3u * gi], img[3u * gi + 1u], img[3u * gi + 2u]);
-    let outside = select(0.0, 1.0, alpha < 0.02);
+    let outside = select(0.0, 1.0, alpha < SPOT_OUTSIDE_ALPHA);
     var m = (t - s) * outside;
     if (pu(13u) != 0u) {
         // Even Out: the target itself (its own smooth tone, once blurred) and the target outside the stroke
@@ -104,7 +106,7 @@ fn spot_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var v = vec3<f32>(sp[3u * i], sp[3u * i + 1u], sp[3u * i + 2u]);
     if (pu(12u) != 0u) {
-        let m = max(wt[i], 1e-4);
+        let m = max(wt[i], SPOT_WEIGHT_FLOOR);
         v = v + vec3<f32>(df[3u * i] / m, df[3u * i + 1u] / m, df[3u * i + 2u] / m);
     }
     let gi = (pu(3u) + gid.y) * pu(0u) + pu(2u) + gid.x;
@@ -112,14 +114,14 @@ fn spot_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pu(13u) != 0u) {
         // Even Out (`spots::flat_gain`): sp is the target's own smooth tone, df / wt the blurred
         // surroundings and their weight; the gain lifts the one to the other
-        let m = max(wt[i], 1e-4);
+        let m = max(wt[i], SPOT_WEIGHT_FLOOR);
         var g = vec3<f32>(1.0);
         for (var c = 0u; c < 3u; c++) {
             let want = df[3u * i + c] / m;
             let has = sp[3u * i + c];
             // (`is_finite`: want is NaN or inf only when the image held one)
-            if (has > 1e-5 && abs(want) <= f32_max()) {
-                g[c] = clamp(want / has, 0.5, 3.0);
+            if (has > SPOT_GAIN_FLOOR && abs(want) <= f32_max()) {
+                g[c] = clamp(want / has, SPOT_GAIN_RANGE.x, SPOT_GAIN_RANGE.y);
             }
         }
         v = t * g;
@@ -130,11 +132,12 @@ fn spot_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     img[3u * gi + 2u] = o.z;
 }
 
-// `spots::ring_stats`: sample k (spoke-major, 3 radii each) of the rings around c, or a NaN-free
-// flag in .w = 0 when it falls outside the image.
+// `spots::ring_stats`: sample k (spoke-major, RING_RADII radii each) of the rings around c, or a NaN-free
+// flag in .w = 0 when it falls outside the image. RING_SPOKES, RING_RADII, RING_N and SCORE_INSIDE_WEIGHT are
+// `spots`' own numbers, written into the prelude by `constants()`.
 fn ring_sample(c: vec2<f32>, k: u32, radii: u32) -> vec4<f32> {
-    let spoke = k / 3u;
-    let rr = pf(radii + k % 3u);
+    let spoke = k / RING_RADII;
+    let rr = pf(radii + k % RING_RADII);
     let o = 2u * NCAND + 2u * spoke;
     let x = c.x + pts[o] * rr;
     let y = c.y + pts[o + 1u] * rr;
@@ -145,7 +148,7 @@ fn ring_sample(c: vec2<f32>, k: u32, radii: u32) -> vec4<f32> {
 }
 
 fn ring_fits(c: vec2<f32>, radii: u32) -> bool {
-    for (var k = 0u; k < 72u; k++) {
+    for (var k = 0u; k < RING_N; k++) {
         if (ring_sample(c, k, radii).w == 0.0) {
             return false;
         }
@@ -159,7 +162,7 @@ fn sq(v: f32) -> f32 {
 
 // `spots::score` of every candidate source (one invocation each) into `al`.
 // Parameters: W, H, TX, TY, then the surroundings' radii (3) and the inside's (3).
-// `pts`: NCAND candidate offsets (x, y), then the 24 spoke directions (cos, sin).
+// `pts`: NCAND candidate offsets (x, y), then the RING_SPOKES spoke directions (cos, sin).
 @compute @workgroup_size(64)
 fn spot_score(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = gid.x;
@@ -173,7 +176,7 @@ fn spot_score(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     var s = 0.0;
-    for (var k = 0u; k < 72u; k++) {
+    for (var k = 0u; k < RING_N; k++) {
         let p = ring_sample(tgt, k, 4u).xyz;
         let q = ring_sample(src, k, 4u).xyz;
         for (var c = 0u; c < 3u; c++) {
@@ -184,17 +187,17 @@ fn spot_score(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (ring_fits(src, 7u)) {
         var mean_a = 0.0;
-        for (var k = 0u; k < 72u; k++) {
+        for (var k = 0u; k < RING_N; k++) {
             mean_a += sq(ring_sample(tgt, k, 4u).y);
         }
-        mean_a = mean_a / 72.0;
+        mean_a = mean_a / f32(RING_N);
         var var_ = 0.0;
-        for (var k = 0u; k < 72u; k++) {
+        for (var k = 0u; k < RING_N; k++) {
             let e = sq(ring_sample(src, k, 7u).y) - mean_a;
             var_ += e * e;
         }
-        var_ = var_ / 72.0;
-        s += var_ * 72.0 * 0.5;
+        var_ = var_ / f32(RING_N);
+        s += var_ * f32(RING_N) * SCORE_INSIDE_WEIGHT;
     }
     al[j] = s;
 }

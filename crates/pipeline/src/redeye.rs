@@ -22,6 +22,21 @@ use crate::geometry::Frame;
 /// `f32`s per eye in [`EyeK::words`] (the GPU parameter layout).
 pub const EYE_WORDS: usize = 9;
 
+/// The fitted numbers of [`eye_pixel`], shared with the GPU kernel `redeye_k` (the GPU's `constants()` writes them into
+/// every kernel module, so the two cannot drift): `smoothstep` edges of the red disc, of the pet disc (both in pupil
+/// radii) and of the red gate (how red a pixel must be to be neutralised).
+pub const RED_DISC: [f32; 2] = [1.0, 1.35];
+pub const PET_DISC: [f32; 2] = [0.95, 1.2];
+pub const RED_GATE: [f32; 2] = [0.25, 0.5];
+/// A pet pupil's black level (linear luminance, at most) and how much Darken takes of it (0..1 of the level).
+pub const PET_BLACK: f32 = 0.04;
+pub const PET_DARKEN: f32 = 0.85;
+/// How much of the grey a neutralised red pupil keeps at full Darken is `1 - RED_DARKEN`.
+pub const RED_DARKEN: f32 = 0.9;
+/// The catchlight's `smoothstep` edges (in its radii) and the level it lifts to.
+pub const CATCH_EDGE: [f32; 2] = [0.5, 1.0];
+pub const CATCH_LEVEL: f32 = 0.9;
+
 /// Samples per axis of the detection grid over the ellipse's bounding box.
 const GRID: usize = 40;
 
@@ -162,23 +177,23 @@ pub fn eye_pixel(c: [f32; 3], x: f32, y: f32, eyes: &[EyeK]) -> [f32; 3] {
     for e in eyes {
         let d = ((x - e.cx) * (x - e.cx) + (y - e.cy) * (y - e.cy)).sqrt() / e.r;
         // red: generous disc (the red gate protects the iris); pet: the disc itself is replaced
-        let m = if e.pet { 1.0 - smooth(0.95, 1.2, d) } else { 1.0 - smooth(1.0, 1.35, d) };
+        let m = if e.pet { 1.0 - smooth(PET_DISC[0], PET_DISC[1], d) } else { 1.0 - smooth(RED_DISC[0], RED_DISC[1], d) };
         if m > 0.0 {
             if e.pet {
-                let k = lcc_color::luminance_2020(c).min(0.04) * (1.0 - 0.85 * e.darken);
+                let k = lcc_color::luminance_2020(c).min(PET_BLACK) * (1.0 - PET_DARKEN * e.darken);
                 c = c.map(|v| v + (k - v) * m);
             } else {
                 let red = (c[0] - c[1].max(c[2])) / c[0].max(1e-6);
-                let a = m * smooth(0.25, 0.5, red);
-                let n = 0.5 * (c[1] + c[2]) * (1.0 - 0.9 * e.darken);
+                let a = m * smooth(RED_GATE[0], RED_GATE[1], red);
+                let n = 0.5 * (c[1] + c[2]) * (1.0 - RED_DARKEN * e.darken);
                 c = c.map(|v| v + (n - v) * a);
             }
         }
         if let Some((lx, ly, lr)) = e.catchlight {
             let dc = ((x - lx) * (x - lx) + (y - ly) * (y - ly)).sqrt() / lr;
-            let mc = 1.0 - smooth(0.5, 1.0, dc);
+            let mc = 1.0 - smooth(CATCH_EDGE[0], CATCH_EDGE[1], dc);
             if mc > 0.0 {
-                c = c.map(|v| v + (0.9 - v) * mc);
+                c = c.map(|v| v + (CATCH_LEVEL - v) * mc);
             }
         }
     }

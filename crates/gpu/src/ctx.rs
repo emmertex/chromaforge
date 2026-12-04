@@ -848,9 +848,33 @@ fn constants() -> String {
     s += &format!("const LOCAL_POINT_WORDS: u32 = {}u;\n", crate::params::LOCAL_POINT_WORDS);
     s += &format!("const LOCAL_POINT_SAMPLES: u32 = {}u;\n", crate::params::LOCAL_POINT_SAMPLES);
     s += &format!("const EYE_WORDS: u32 = {}u;\n", lcc_pipeline::redeye::EYE_WORDS);
+    // the fitted numbers of the red / pet eye, shared with `redeye::eye_pixel`
+    {
+        use lcc_pipeline::redeye::{CATCH_EDGE, CATCH_LEVEL, PET_BLACK, PET_DARKEN, PET_DISC, RED_DARKEN, RED_DISC, RED_GATE};
+        s += &format!(
+            "const EYE_RED_DISC = vec2<f32>({:?}, {:?});\nconst EYE_PET_DISC = vec2<f32>({:?}, {:?});\nconst EYE_RED_GATE = vec2<f32>({:?}, {:?});\nconst EYE_CATCH_EDGE = vec2<f32>({:?}, {:?});\nconst EYE_PET_BLACK: f32 = {PET_BLACK:?};\nconst EYE_PET_DARKEN: f32 = {PET_DARKEN:?};\nconst EYE_RED_DARKEN: f32 = {RED_DARKEN:?};\nconst EYE_CATCH_LEVEL: f32 = {CATCH_LEVEL:?};\n",
+            RED_DISC[0], RED_DISC[1], PET_DISC[0], PET_DISC[1], RED_GATE[0], RED_GATE[1], CATCH_EDGE[0], CATCH_EDGE[1]
+        );
+    }
     use lcc_pipeline::masks::{AUTO_LRC_CHROMA, AUTO_LRC_EV, AUTO_TOL_CHROMA, AUTO_TOL_EV};
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
     s += &format!("const NCAND: u32 = {}u;\n", lcc_pipeline::spots::candidates(1.0).len());
+    // the spot score's rings (`spots::ring_stats`, `spots::score`): spokes x radii samples, and the inside's weight
+    {
+        use lcc_pipeline::spots::{RING_RADII, RING_SPOKES, SCORE_INSIDE_WEIGHT};
+        s += &format!(
+            "const RING_SPOKES: u32 = {RING_SPOKES}u;\nconst RING_RADII: u32 = {RING_RADII}u;\nconst RING_N: u32 = {}u;\nconst SCORE_INSIDE_WEIGHT: f32 = {SCORE_INSIDE_WEIGHT:?};\n",
+            RING_SPOKES * RING_RADII
+        );
+    }
+    {
+        use lcc_pipeline::spots::{GAIN_OWN_FLOOR, GAIN_RANGE, OUTSIDE_ALPHA, WEIGHT_FLOOR};
+        s += &format!(
+            "const SPOT_OUTSIDE_ALPHA: f32 = {OUTSIDE_ALPHA:?};\nconst SPOT_WEIGHT_FLOOR: f32 = {WEIGHT_FLOOR:?};\nconst SPOT_GAIN_FLOOR: f32 = {GAIN_OWN_FLOOR:?};\nconst SPOT_GAIN_RANGE = vec2<f32>({:?}, {:?});\n",
+            GAIN_RANGE[0], GAIN_RANGE[1]
+        );
+    }
+    s += &format!("const WP_N: u32 = {}u;\n", crate::render::WARP_PARAMS);
     s += &format!(
         "const AUTO_LRC_EV0: f32 = {:?};\nconst AUTO_LRC_EV1: f32 = {:?};\nconst AUTO_LRC_CH0: f32 = {:?};\nconst AUTO_LRC_CH1: f32 = {:?};\n",
         AUTO_LRC_EV.0, AUTO_LRC_EV.1, AUTO_LRC_CHROMA.0, AUTO_LRC_CHROMA.1
@@ -1836,6 +1860,34 @@ mod tests {
             let name = m.entries.first().copied().unwrap_or("?");
             assert_eq!(crate::validate_wgsl(name, &super::module_source(m, &consts)), Ok(()));
         }
+    }
+
+    /// The red / pet eye's fitted numbers, the spot score's rings and the warp block's length are the pipeline's own,
+    /// written into the prelude, and the kernels use them by name: a literal typed back into a kernel (which would agree
+    /// by luck until the CPU's number moved, with no GPU runner to see it) leaves a name unused and fails here. The
+    /// values are the CPU's because they are read from it (`constants()`); that is also what a drift test needs.
+    #[test]
+    fn the_eye_the_spot_score_and_the_warp_block_numbers_are_injected_and_used_by_name() {
+        let consts = super::constants();
+        let kernel = |entry: &str| super::MODULES.iter().find(|m| m.entries.contains(&entry)).map(|m| m.src).unwrap_or_default();
+        let eye = kernel("redeye_k");
+        for name in [
+            "EYE_RED_DISC", "EYE_PET_DISC", "EYE_RED_GATE", "EYE_CATCH_EDGE", "EYE_PET_BLACK", "EYE_PET_DARKEN", "EYE_RED_DARKEN", "EYE_CATCH_LEVEL",
+        ] {
+            assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
+            assert!(eye.contains(name), "redeye_k does not use {name}");
+        }
+        let spot = kernel("spot_score");
+        for name in ["RING_SPOKES", "RING_RADII", "RING_N", "SCORE_INSIDE_WEIGHT", "SPOT_OUTSIDE_ALPHA", "SPOT_WEIGHT_FLOOR", "SPOT_GAIN_FLOOR", "SPOT_GAIN_RANGE"] {
+            assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
+            assert!(spot.contains(name), "spot.wgsl does not use {name}");
+        }
+        // (a sample count typed into the score kernel: 24 spokes of 3 radii)
+        assert!(!spot.contains("72"), "a ring sample count is typed in spot.wgsl");
+        assert!(consts.contains(&format!("const RING_N: u32 = {}u;", lcc_pipeline::spots::ring_dirs().len() * 3)));
+        assert!(consts.contains(&format!("const WP_N: u32 = {}u;", crate::render::WARP_PARAMS)));
+        // the numbers the CPU draws with are the ones written
+        assert!(consts.contains(&format!("const EYE_PET_BLACK: f32 = {:?};", lcc_pipeline::redeye::PET_BLACK)));
     }
 
     /// The narrowest LUT domain the kernel resolves is the CPU's constant, injected with the others (a literal of its own
