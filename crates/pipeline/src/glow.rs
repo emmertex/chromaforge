@@ -67,7 +67,8 @@ impl Params {
         }
         let p = Params {
             amount: amount.min(1.0),
-            // a hair under 1, so at 100 the knee still has room and nothing glows
+            // a hair under 1, so at 100 the knee still has room; only what is at 1 or past it (clipped whites, HDR
+            // headroom) still glows there, in full
             threshold: (t * 0.98).clamp(0.0, 0.98),
             knee: ((1.0 - t) * 0.4).clamp(0.02, 0.15),
             // 0.25 % of the long edge at 0 to 10 % at 100 (exponential, like every blur control)
