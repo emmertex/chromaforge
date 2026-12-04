@@ -43,6 +43,23 @@ fn lossy_linearization() -> Vec<u16> {
     (0..256u32).map(|i| ((i as f64 / 255.0).powf(LOSSY_GAMMA) * 65535.0).round() as u16).collect()
 }
 
+/// The 8-bit code (0–255) of one linear sample of a lossy DNG's picture on the [`LOSSY_GAMMA`] curve (`inv` its reciprocal):
+/// the shared finite rule first ([`lcc_raster::finite_sample`]: +infinity is the brightest value, NaN and -infinity black),
+/// then held to 0..=1.
+fn lossy_code(v: f32, inv: f32) -> u16 {
+    (lcc_raster::finite_sample(v).clamp(0.0, 1.0).powf(inv) * 255.0).round() as u16
+}
+
+/// The largest finite half float: what a half-float DNG can hold of a brighter sample.
+const HALF_MAX: f32 = 65504.0;
+
+/// A float sample as a half-float DNG stores it: the shared finite rule ([`lcc_raster::finite_sample`]), then held to the
+/// half range (a value past 65504 would round to infinity, which no reader treats as a number). Negative values within the
+/// range stay (black-subtracted raw data); callers whose data has none hold it to 0 as well.
+fn half_sample(v: f32) -> f32 {
+    lcc_raster::finite_sample(v).clamp(-HALF_MAX, HALF_MAX)
+}
+
 /// The image a lossy DNG stores: `raw` developed to linear camera RGB (white = 1), scaled to fit
 /// `long_edge`, as 8-bit codes (in `u16` samples) on the [`LOSSY_GAMMA`] curve, with the levels,
 /// geometry and opcode lists that this data needs (black 0, white 65535 after linearization).
@@ -65,7 +82,7 @@ fn lossy_source(raw: &RawImage, long_edge: Option<u32>) -> Result<RawImage> {
     let data: Vec<u16> = rgb
         .data
         .par_iter()
-        .flat_map_iter(|px| px.map(|v| if v.is_finite() { (v.clamp(0.0, 1.0).powf(inv) * 255.0).round() as u16 } else { 0 }))
+        .flat_map_iter(|px| px.map(|v| lossy_code(v, inv)))
         .collect();
     let full = crate::Rect::new(0, 0, w, h);
     Ok(RawImage {
@@ -489,7 +506,7 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
                             for s in 0..cpp {
                                 let f = v[(sy * w + sx) * cpp + s];
                                 if half {
-                                    row.extend_from_slice(&f32_to_f16(f).to_be_bytes());
+                                    row.extend_from_slice(&f32_to_f16(half_sample(f)).to_be_bytes());
                                 } else {
                                     row.extend_from_slice(&f.to_bits().to_be_bytes());
                                 }
@@ -643,7 +660,8 @@ fn illuminant_of(white: lcc_color::Xy) -> u16 {
 
 /// Render to DNG: a linear DNG (`LinearRaw`, 16-bit float Deflate tiles) of an already rendered,
 /// oriented image. `rgb` is `width × height` interleaved linear RGB in `space` (white = 1; values
-/// above 1 are kept up to the half-float maximum, negative and non-finite ones become 0). The colour tags describe `space`
+/// above 1 are kept up to the half-float maximum, +infinity is that maximum, negative values, NaN and -infinity become 0). The
+/// colour tags describe `space`
 /// exactly — `ColorMatrix1` = XYZ → space, `ForwardMatrix1` = space → XYZ D50, a neutral
 /// `AsShotNeutral` — and an identity `ProfileToneCurve` keeps raw converters from adding their
 /// default tone curve on top of the baked-in edit.
@@ -660,7 +678,7 @@ pub fn write_rendered_dng(
         return Err(RawError::Corrupt(format!("cannot write a {width}×{height} DNG")));
     }
     let src = rgb.get(..n).ok_or_else(|| RawError::Corrupt(format!("{} samples for a {width}×{height} RGB image", rgb.len())))?;
-    let data: Vec<f32> = src.iter().map(|&v| if v.is_finite() { v.clamp(0.0, 65504.0) } else { 0.0 }).collect();
+    let data: Vec<f32> = src.iter().map(|&v| half_sample(v).max(0.0)).collect();
     let full = crate::Rect::new(0, 0, width, height);
     let forward = lcc_color::bradford(space.white, lcc_color::D50).mul(&space.to_xyz());
     let color = crate::ColorData {
@@ -800,6 +818,50 @@ mod tests {
             assert_eq!(h & 0x7c00, 0x7c00, "{bits:#x}: exponent");
             assert_ne!(h & 0x03ff, 0, "{bits:#x}: a NaN must not become infinity ({h:#06x})");
         }
+    }
+
+    /// The lossy DNG's 8-bit code of a linear sample: the shared finite rule, then 0..=1 on the 1/2.2 curve. +infinity is white
+    /// (it used to be black), NaN and -infinity black, out-of-range values held, a mid value on the curve.
+    #[test]
+    fn a_lossy_code_follows_the_shared_finite_rule() {
+        let inv = 1.0 / LOSSY_GAMMA as f32;
+        let code = |v: f32| lossy_code(v, inv);
+        assert_eq!([code(f32::INFINITY), code(f32::MAX), code(2.0), code(1.0)], [255; 4], "white and above");
+        assert_eq!([code(f32::NAN), code(f32::NEG_INFINITY), code(-1.0), code(-0.0), code(0.0)], [0; 5], "black and below");
+        assert_eq!(code(0.5), 186, "0.5^(1/2.2) * 255 = 186.1");
+    }
+
+    /// A half-float DNG holds every sample as a finite half: +infinity and anything past 65504 are 65504 (past the half range
+    /// it would round to infinity, which readers of the file take for damage), NaN and -infinity are 0, negative values within
+    /// the range are kept (black-subtracted data). 32-bit float data is stored as it is.
+    #[test]
+    fn half_float_samples_are_finite_and_held_to_the_half_range() {
+        let vals = [70000.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -70000.0, -3.5, 65504.0, 0.25];
+        let (w, h) = (4usize, 2usize);
+        let full = Rect::new(0, 0, w, h);
+        let raw = RawImage {
+            cpp: 1,
+            width: w,
+            height: h,
+            data: RawData::F32(vals.to_vec()),
+            bits: 32,
+            white: vec![1.0],
+            active_area: full,
+            crop: full,
+            ..tiny_raw()
+        };
+        let back = |half| {
+            let opts = DngWriteOptions { compression: DngCompression::Deflate { tile: 16, half }, ..DngWriteOptions::default() };
+            match crate::decode(&write_dng(&raw, &opts).expect("writes")).expect("decodes").data {
+                RawData::F32(v) => v,
+                other => panic!("float data expected, got {other:?}"),
+            }
+        };
+        assert_eq!(back(true), vec![65504.0, 65504.0, 0.0, 0.0, -65504.0, -3.5, 65504.0, 0.25]);
+        // 32-bit floats are not touched here (the reader makes them finite when it reads them)
+        let wide = back(false);
+        assert_eq!(wide.get(0), Some(&70000.0));
+        assert_eq!(wide.get(5), Some(&-3.5));
     }
 
     /// An 8×8 linear 12-bit raw.

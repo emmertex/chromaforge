@@ -29,10 +29,13 @@
 //! | [`Decoded::to_srgb8`] (float sources; the same clean and [`after_matrix`] as `to_working`) | 65504, so 255 once encoded | 0 | 0 |
 //! | the denoise model's input (`lcc_engine`'s `srgb_encoded`, through [`Decoded::finite_alpha`] and [`finite_sample`]) | 65504, so 1.0 once clipped | 0 | 0 |
 //! | raw decode (`lcc_raw` `normalized`) | 0 | 0 | 0 |
+//! | DNG writers (`lcc_raw`: Render to DNG, the lossy DNG's picture, half-float HDR data; [`finite_sample`], then held to the half range) | 65504 | 0 | 0 |
 //! | video LUT grade (gpu `video_lut`, cpu `GradeLut::apply`) | not stated here | not stated here | not stated here |
 //!
-//! The last two rows are other crates': the raw row is read from `lcc_raw`'s `normalized`, and the video row is only
-//! checked there for the CPU and GPU grades agreeing on a NaN (its value is not pinned anywhere); neither is tested here. A
+//! The last three rows are other crates': the raw row is read from `lcc_raw`'s `normalized`, the DNG writers' row is
+//! pinned in `lcc_raw`'s tests (`dngwrite`, `rendered_dng`; they take [`finite_sample`] from `lcc_raster`, where it is defined,
+//! because `lcc_raw` cannot depend on this crate), and the video row is only checked there for the CPU and GPU grades
+//! agreeing on a NaN (its value is not pinned anywhere); none is tested here. A
 //! float file decoded to a size (`DecodeOptions::max_size`) is made finite by `normalize_float` before the resize
 //! (EXR decode does not resize at all), so one +infinity cannot spread across the resize kernel. [`to_working`] also
 //! cleans after the colour matrix ([`after_matrix`]): finite samples near `f32::MAX` can overflow in the multiply. A NaN alpha
@@ -516,16 +519,9 @@ pub fn to_working(d: &Decoded) -> Rgb32f {
 }
 
 /// A float sample the working space can hold: NaN and negative infinity are 0 (as the 8-bit path reads them), positive
-/// infinity is the largest finite half float, 65504 (as bright as an EXR can say).
-pub fn finite_sample(v: f32) -> f32 {
-    if v.is_finite() {
-        v
-    } else if v == f32::INFINITY {
-        65504.0
-    } else {
-        0.0
-    }
-}
+/// infinity is the largest finite half float, 65504 (as bright as an EXR can say). Defined in `lcc_raster`, where the DNG writers
+/// (`lcc_raw`, which cannot depend on this crate) take the same rule, so there is one.
+pub use lcc_raster::finite_sample;
 
 /// Undo [`to_working`]'s flatten onto white for an output that keeps transparency (issue #2976):
 /// the straight colour `c` from the flattened `f = c·a + (1 − a)` and the alpha `a` it was flattened
