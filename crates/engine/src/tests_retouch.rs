@@ -303,3 +303,133 @@ fn the_teeth_found_render_ride_in_the_sidecar_and_are_never_copied() {
     assert!(db.retouch_analysis.is_none(), "photo b gets its own");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A grey picture with a skin-coloured face (an off-centre oval `fw` wide) and dark spots on its cheeks (`dots`: in face
+/// sizes from the face's centre), the landmarks and the skin the models would have found on it (normalized to the picture:
+/// the photo before any flip or correction).
+fn face_photo(w: usize, h: usize, (cx, cy, fw): (f64, f64, f64), dots: &[(f64, f64)]) -> (lcc_raster::Rgba8, crate::segment::FoundFace, SegMask) {
+    use lcc_pipeline::blemish::mesh;
+    let fh = fw * 1.3;
+    let mut img = lcc_raster::Rgba8::filled(w, h, [120, 120, 120, 255]);
+    let mut skin = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+            if ((px - cx) / (fw * 0.5)).powi(2) + ((py - cy) / (fh * 0.5)).powi(2) <= 1.0 {
+                img.data[y * w + x] = [222, 180, 160, 255];
+                skin[y * w + x] = true;
+            }
+        }
+    }
+    for &(dx, dy) in dots {
+        let (sx, sy, r) = (cx + dx * fw, cy + dy * fh, (0.012 * fw).max(1.5));
+        for y in 0..h {
+            for x in 0..w {
+                if (x as f64 + 0.5 - sx).powi(2) + (y as f64 + 0.5 - sy).powi(2) <= r * r {
+                    img.data[y * w + x] = [150, 90, 85, 255];
+                }
+            }
+        }
+    }
+    let n = |x: f64, y: f64| [(x / w as f64) as f32, (y / h as f64) as f32];
+    let mut lm = vec![n(cx, cy); 478];
+    let ring = |idx: &[usize], ex: f64, ey: f64, rx: f64, ry: f64, lm: &mut Vec<[f32; 2]>| {
+        for (k, i) in idx.iter().enumerate() {
+            let a = k as f64 / idx.len() as f64 * std::f64::consts::TAU;
+            lm[*i] = n(ex + rx * a.cos(), ey + ry * a.sin());
+        }
+    };
+    ring(&mesh::FACE_OVAL, cx, cy, fw * 0.48, fh * 0.48, &mut lm);
+    ring(&mesh::EYES[0], cx - fw * 0.2, cy - fh * 0.12, fw * 0.08, fh * 0.025, &mut lm);
+    ring(&mesh::EYES[1], cx + fw * 0.2, cy - fh * 0.12, fw * 0.08, fh * 0.025, &mut lm);
+    for (b, sx) in [(0usize, -1.0), (1, 1.0)] {
+        let (upper, lower) = mesh::BROWS[b];
+        for (k, i) in upper.iter().enumerate() {
+            lm[*i] = n(cx + sx * fw * (0.1 + 0.05 * k as f64), cy - fh * 0.2);
+        }
+        for (k, i) in lower.iter().enumerate() {
+            lm[*i] = n(cx + sx * fw * (0.1 + 0.05 * k as f64), cy - fh * 0.18);
+        }
+    }
+    ring(&mesh::LIPS_OUTER, cx, cy + fh * 0.28, fw * 0.15, fh * 0.05, &mut lm);
+    ring(&mesh::NOSE, cx, cy + fh * 0.06, fw * 0.08, fh * 0.06, &mut lm);
+    let face = crate::segment::FoundFace {
+        rect: [
+            (cx - fw / 2.0) as f32 / w as f32,
+            (cy - fh / 2.0) as f32 / h as f32,
+            (cx + fw / 2.0) as f32 / w as f32,
+            (cy + fh / 2.0) as f32 / h as f32,
+        ],
+        score: 0.99,
+        keypoints: [
+            n(cx - fw * 0.2, cy - fh * 0.12),
+            n(cx + fw * 0.2, cy - fh * 0.12),
+            n(cx, cy + fh * 0.08),
+            n(cx, cy + fh * 0.28),
+            n(cx, cy),
+            n(cx, cy),
+        ],
+        mesh: Some(lm),
+        aspect: w as f32 / h as f32,
+    };
+    let side = 256;
+    let logits: Vec<f32> = (0..side * side)
+        .map(|i| {
+            let (x, y) =
+                ((((i % side) as f64 + 0.5) / side as f64 * w as f64) as usize, (((i / side) as f64 + 0.5) / side as f64 * h as f64) as usize);
+            if skin[y.min(h - 1) * w + x.min(w - 1)] { 12.0 } else { -12.0 }
+        })
+        .collect();
+    (img, face, SegMask::from_logits(side, &logits))
+}
+
+/// Find Blemishes puts each heal spot on the blemish it found, whatever the photo is flipped or lens-corrected with: the faces
+/// and the skin are on the photo before the flips and the corrections, the search is on the picture that has them, and a
+/// spot is stored on the picture without the flips. (A flipped photo's blemishes were searched with its face mirrored and
+/// its spots stored mirrored.)
+#[test]
+fn find_blemishes_puts_the_spots_on_the_blemishes_whatever_the_photo_is_flipped_or_corrected_with() {
+    let dir = crate::tests_xmp::temp_dir("blemish-flips");
+    let (w, h) = (800usize, 600usize);
+    let (cx, cy, fw) = (280.0, 300.0, 300.0);
+    let dots = [(-0.28, 0.08), (0.3, 0.12), (-0.2, 0.3)];
+    let (img, face, seg) = face_photo(w, h, (cx, cy, fw), &dots);
+    let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+    std::fs::write(dir.join("face.png"), png).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("face.png").to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let plain = (*s.develop_of(id).unwrap()).clone();
+    let found = crate::segment::SkinFound { seg: Some(seg), faces: vec![face] };
+    let edits: [(&str, fn(&mut lcc_develop::DevelopSettings)); 4] = [
+        ("flip h", |d| d.crop.flip_h = true),
+        ("flip v", |d| d.crop.flip_v = true),
+        ("lens distortion", |d| d.optics.distortion = 40.0),
+        ("keystone, flip h", |d| {
+            d.geometry.vertical = 25.0;
+            d.crop.flip_h = true;
+        }),
+    ];
+    for (name, edit) in edits {
+        let mut d = plain.clone();
+        edit(&mut d);
+        s.set_develop(id, d.clone(), "edit").unwrap();
+        let r = crate::cmd::retouch::add_blemishes_with(&mut s, id, &found, &lcc_pipeline::blemish::Options::default(), true).unwrap();
+        assert_eq!(r["added"], 3, "{name}: {r}");
+        let frame = s.mask_frame(id, &d).expect("a frame");
+        for (dx, dy) in dots {
+            let at = lcc_geom::Point::new((cx + dx * fw) / w as f64, (cy + dy * fw * 1.3) / h as f64);
+            let want = frame.source_to_transformed(at).expect("on the picture");
+            let spots = s.develop_of(id).unwrap().spots.clone();
+            assert!(
+                spots.iter().any(|sp| (sp.points[0].x - want.x).abs() < 0.012 && (sp.points[0].y - want.y).abs() < 0.012),
+                "{name}: no spot at ({:.3}, {:.3}): {:?}",
+                want.x,
+                want.y,
+                spots.iter().map(|sp| sp.points[0]).collect::<Vec<_>>()
+            );
+        }
+        // (each run adds its own: start the next from the plain settings again)
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
