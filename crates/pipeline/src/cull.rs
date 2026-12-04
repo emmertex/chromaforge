@@ -1,6 +1,8 @@
-//! Assisted culling measurements on a decoded source (any size; measured on a fixed-size copy so
-//! scores compare across photos): focus, clipping, a tiny signature for finding similar shots
-//! (bursts), and classical aesthetic / eyes-open heuristics. No learned models and no weights.
+//! Assisted culling measurements on a decoded source (any size): focus, a tiny signature for finding
+//! similar shots (bursts) and the luminance-based terms of the aesthetic score are measured on a
+//! fixed-size copy so scores compare across photos; clipping and the colour term read the source
+//! itself (the colour term samples about 4096 of its pixels, so it does not grow with the size).
+//! Also classical eyes-open heuristics. No learned models and no weights.
 
 use lcc_raster::Rgb32f;
 
